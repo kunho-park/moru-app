@@ -1,0 +1,6 @@
+[install]
+# Every package.json version is exact: `bun add` saves "x.y.z", never a range.
+exact = true
+
+[test]
+root = "./src"

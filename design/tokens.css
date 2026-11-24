@@ -1,0 +1,158 @@
+/* moru design tokens, shared by the desktop app (app/) and moru.gg. This file is the original; moru.gg keeps a
+   byte-identical copy, so change both together. Every colour has a role; contrast ratios are WCAG 2 against --bg
+   (#201f1c) unless noted. Dark only for now; the role names leave room for a light theme. */
+
+@font-face {
+  font-family: 'Pretendard Variable';
+  src: url('fonts/PretendardVariable.woff2') format('woff2-variations'); /* Pretendard 1.3.9, OFL-1.1: fonts/Pretendard-LICENSE.txt */
+  font-weight: 45 920;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: dark;
+
+  /* Surfaces, deepest to raised — depth comes from tone + hairline, not shadow */
+  --bg-deep: #1a1917;     /* code, overlays, app sidebar */
+  --bg: #201f1c;          /* page, conversation */
+  --surface: #2a2925;     /* search bar, cards, panels */
+  --surface-2: #34332e;   /* hover, selected row, chips */
+  --surface-3: #3d3b36;   /* pressed, menus on surface */
+
+  /* Lines */
+  --line-soft: #34332e;   /* row separators inside a card */
+  --line: #45433c;        /* card edges, inputs, dividers */
+  --line-strong: #57554f; /* emphasis, scrollbars */
+
+  /* Text, strongest to faintest */
+  --fg: #f3f0e7;          /* titles, body — 14.5:1 on bg, 12.8:1 on surface */
+  --fg-2: #cec9bb;        /* secondary body — 10.0:1 */
+  --fg-muted: #aaa69b;    /* meta — 6.8:1 */
+  --fg-subtle: #97948a;   /* faintest text on bg and surface only — 5.4:1 / 4.8:1; on any tinted row use --fg-muted (≥ 4.8:1) */
+  --fg-faint: #66645c;    /* icons and rules only, never text — 2.8:1 */
+
+  /* Brand */
+  --cream: #ded5bd;       /* anvil mark, active chip, focus ring, prose links — 11.3:1 */
+  --cream-strong: #ece4cf;
+  --cream-soft: #3a3830;  /* active chip background on surface */
+  --on-cream: #201f1c;    /* text on cream — 11.3:1 */
+  --sage: #a6c875;        /* the one call to action per view; progress fill — 8.7:1 */
+  --sage-strong: #b9d88d; /* hover */
+  --sage-soft: #2f3826;   /* sage-tinted row (selected lane, passed check) */
+  --on-sage: #1b2410;     /* text on sage — 8.5:1 */
+
+  /* Status (text and icons; backgrounds use the *-soft mixes) */
+  --ok: #a6c875;
+  --warn: #e3b86a;        /* 8.9:1 */
+  --danger: #e3876f;      /* 6.3:1 */
+  --info: #93b4d6;        /* 7.6:1 */
+  --star: #e9c46a;
+  /* 10 % of the status over surface: the status colour stays ≥ 4.7:1 and --fg-muted ≥ 4.8:1 on these rows */
+  --warn-soft: color-mix(in srgb, var(--warn) 10%, var(--surface));
+  --danger-soft: color-mix(in srgb, var(--danger) 10%, var(--surface));
+  --info-soft: color-mix(in srgb, var(--info) 10%, var(--surface));
+
+  /* Data tones — language badges, lane identity, placeholder art. Never for actions. */
+  --tone-1: #c9a27c;
+  --tone-2: #9fb98a;
+  --tone-3: #8fa8c4;
+  --tone-4: #c48f9c;
+  --tone-5: #b4a6d6;
+
+  /* Imagery */
+  --scrim: rgb(20 19 17 / 0.82);
+  --scrim-bottom: linear-gradient(180deg, rgb(20 19 17 / 0) 30%, rgb(20 19 17 / 0.6) 62%, rgb(20 19 17 / 0.95) 100%);
+  --scrim-side: linear-gradient(90deg, rgb(20 19 17 / 0.94) 0%, rgb(20 19 17 / 0.7) 42%, rgb(20 19 17 / 0.1) 80%);
+
+  /* Type — per language (applied by :lang below). Pretendard covers Korean + Latin; ja/zh use their own families. */
+  --font-ko: 'Pretendard Variable', Pretendard, 'Apple SD Gothic Neo', 'Noto Sans KR', 'Malgun Gothic', system-ui, sans-serif;
+  --font-en: 'Pretendard Variable', Pretendard, -apple-system, 'Segoe UI', system-ui, sans-serif;
+  --font-ja: 'Pretendard JP Variable', 'Pretendard JP', 'Hiragino Sans', 'Yu Gothic UI', 'Noto Sans JP', 'Noto Sans CJK JP', Meiryo, sans-serif;
+  --font-zh: 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC', 'Noto Sans CJK SC', 'Source Han Sans SC', sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace;
+
+  /* Type scale — role names; display sizes get negative tracking, body never */
+  --text-2xs: 11px;  /* badges only */
+  --text-xs: 12px;   /* meta, table headers */
+  --text-sm: 13px;   /* secondary rows, app chrome */
+  --text-base: 15px; /* body (web), messages (app) */
+  --text-md: 17px;   /* lead, card titles */
+  --text-lg: 20px;   /* section titles (app), h3 */
+  --text-xl: 24px;   /* section titles (web) */
+  --text-2xl: 30px;  /* page h1 (mobile display) */
+  --text-3xl: 38px;  /* page h1 (desktop display) */
+  --leading-body: 1.65;
+  --leading-ui: 1.45;
+  --leading-tight: 1.22;
+  --tracking-display: -0.02em;
+
+  /* Spacing — 4 px grid */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+
+  /* Radius — by role, not size; full-bleed bands and images at a card edge use 0 */
+  --radius-control: 6px; /* inputs, chips, buttons, badges */
+  --radius-card: 8px;    /* cards, panels, table frames */
+  --radius-pop: 12px;    /* menus, dialogs, popovers */
+  --radius-full: 999px;  /* composer, avatars, pills */
+
+  /* Elevation — only things that float get a shadow */
+  --shadow-pop: 0 24px 64px -24px rgb(0 0 0 / 0.75), 0 0 0 1px rgb(255 255 255 / 0.04);
+
+  /* Motion — frequency rule: none on search, filters, send, keyboard actions */
+  --dur-fast: 120ms;   /* hover, press */
+  --dur-base: 200ms;   /* panels, popovers */
+  --dur-slow: 320ms;   /* first-viewport intro */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-standard: cubic-bezier(0.25, 1, 0.5, 1);
+
+  /* Layout */
+  --gutter: 20px;
+  --content-max: 1312px;
+  --prose-max: 68ch;      /* Korean/English guide text; ja/zh use 40em (see :lang) */
+  --header-h: 64px;
+  --app-sidebar: 232px;   /* desktop: jobs list */
+  --app-panel: 420px;     /* desktop: lanes / review / log / upload */
+}
+
+@media (min-width: 768px) {
+  :root { --gutter: 40px; --header-h: 72px; }
+}
+@media (min-width: 1280px) {
+  :root { --gutter: 64px; }
+}
+
+/* Base — shared by both surfaces */
+html {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-ko);
+  font-size: var(--text-base);
+  line-height: var(--leading-body);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: 'ss06' on;
+}
+:lang(ko) { word-break: keep-all; overflow-wrap: anywhere; }
+:lang(en) { font-family: var(--font-en); overflow-wrap: anywhere; }
+:lang(ja) { font-family: var(--font-ja); word-break: auto-phrase; line-break: strict; --prose-max: 40em; }
+:lang(zh) { font-family: var(--font-zh); line-break: strict; --prose-max: 40em; }
+/* Original (English) names inside any language keep Latin metrics and normal breaking */
+.name-original { font-family: var(--font-en); word-break: normal; }
+
+.tabular { font-variant-numeric: tabular-nums; }
+:focus-visible { outline: 2px solid var(--cream); outline-offset: 3px; border-radius: 4px; }
+::selection { background: rgb(222 213 189 / 0.28); color: var(--fg); }
+* { scrollbar-color: var(--line-strong) transparent; scrollbar-width: thin; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}

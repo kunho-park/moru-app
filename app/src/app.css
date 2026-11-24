@@ -1,0 +1,89 @@
+@import 'tailwindcss';
+@import '../../design/tokens.css';
+
+/* Utilities point at the tokens (`bg-surface` → var(--surface)). Tailwind's own palette and scales are cleared so a
+   colour that isn't a token can't slip in, and `reference` stops Tailwind emitting second copies of the values. */
+@theme inline reference {
+  --color-*: initial;
+  --color-bg-deep: var(--bg-deep);
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-line-soft: var(--line-soft);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg);
+  --color-fg-2: var(--fg-2);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-subtle: var(--fg-subtle);
+  --color-fg-faint: var(--fg-faint);
+  --color-cream: var(--cream);
+  --color-cream-strong: var(--cream-strong);
+  --color-cream-soft: var(--cream-soft);
+  --color-on-cream: var(--on-cream);
+  --color-sage: var(--sage);
+  --color-sage-strong: var(--sage-strong);
+  --color-sage-soft: var(--sage-soft);
+  --color-on-sage: var(--on-sage);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-danger: var(--danger);
+  --color-info: var(--info);
+  --color-warn-soft: var(--warn-soft);
+  --color-danger-soft: var(--danger-soft);
+  --color-info-soft: var(--info-soft);
+  --color-tone-1: var(--tone-1);
+  --color-tone-2: var(--tone-2);
+  --color-tone-3: var(--tone-3);
+  --color-tone-4: var(--tone-4);
+  --color-tone-5: var(--tone-5);
+
+  --font-*: initial;
+  --font-ko: var(--font-ko);
+  --font-en: var(--font-en);
+  --font-mono: var(--font-mono);
+
+  --text-*: initial;
+  --text-2xs: var(--text-2xs);
+  --text-xs: var(--text-xs);
+  --text-sm: var(--text-sm);
+  --text-base: var(--text-base);
+  --text-md: var(--text-md);
+  --text-lg: var(--text-lg);
+  --text-xl: var(--text-xl);
+
+  --leading-*: initial;
+  --leading-body: var(--leading-body);
+  --leading-ui: var(--leading-ui);
+  --leading-tight: var(--leading-tight);
+
+  --radius-*: initial;
+  --radius-control: var(--radius-control);
+  --radius-card: var(--radius-card);
+  --radius-pop: var(--radius-pop);
+  --radius-full: var(--radius-full);
+
+  --shadow-*: initial;
+  --shadow-pop: var(--shadow-pop);
+
+  --spacing: 4px;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+body {
+  background: var(--bg-deep);
+  font-size: var(--text-sm);
+  line-height: var(--leading-ui);
+  overflow: hidden;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+}

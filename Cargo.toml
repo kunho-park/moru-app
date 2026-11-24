@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/moru-core", "crates/moru-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/kunho-park/moru-app"
+publish = false
+
+[workspace.dependencies]
+moru-core = { path = "crates/moru-core" }
+clap = { version = "4", features = ["derive"] }
+indexmap = { version = "2", features = ["serde"] }
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

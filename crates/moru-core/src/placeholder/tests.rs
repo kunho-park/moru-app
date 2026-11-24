@@ -1,0 +1,557 @@
+//! Ports of `engine/tests/test_placeholder_roundtrip.py` and
+//! `engine/tests/test_patchouli_placeholders.py`.
+
+use super::*;
+
+fn tokens_by_literal(protected: &ProtectedText) -> Vec<(&str, &str)> {
+    let mut pairs: Vec<(usize, &str, &str)> = protected
+        .placeholders
+        .iter()
+        .map(|p| (p.position, p.original.as_str(), p.token.as_str()))
+        .collect();
+    pairs.sort();
+    pairs.into_iter().map(|(_, o, t)| (o, t)).collect()
+}
+
+fn token_of<'a>(protected: &'a ProtectedText, literal: &str) -> &'a str {
+    &protected
+        .placeholders
+        .iter()
+        .find(|p| p.original == literal)
+        .unwrap_or_else(|| panic!("{literal} protected"))
+        .token
+}
+
+fn collapsed(token: &str, literal: &str, occurrences: usize) -> Option<CollapsedArg> {
+    Some(CollapsedArg {
+        token: token.to_owned(),
+        literal: literal.to_owned(),
+        occurrences,
+    })
+}
+
+// --- the {{KIND}} roundtrip ------------------------------------------------
+
+#[test]
+fn protect_covers_all_token_kinds() {
+    let protected = protect(r"§6Hello §b%s§6! Use %1$s and {player} plus <b>bold</b>\n done");
+    for literal in ["§", "%s", "{player}", "<b>", r"\n"] {
+        assert!(!protected.protected.contains(literal), "{literal} left");
+    }
+    assert!(protected.placeholders.len() >= 7);
+}
+
+#[test]
+fn roundtrip_restores_original() {
+    let protected = protect("§aTip:§r Press %s to open the §bQuest Book§r!");
+    let translated = protected
+        .protected
+        .replace("Press", "누르세요")
+        .replace("to open the", "열려면");
+    let restored = protected.restore(&translated).unwrap();
+    for literal in ["§a", "§r", "%s", "§b"] {
+        assert!(restored.contains(literal));
+    }
+    assert!(!TOKEN_RE.is_match(&restored));
+}
+
+#[test]
+fn missing_token_raises() {
+    let protected = protect("Durability: %s / %s");
+    let broken = protected
+        .protected
+        .replace(&protected.placeholders[0].token, "");
+    assert!(protected.restore(&broken).is_err());
+}
+
+#[test]
+fn leftover_unknown_token_raises() {
+    let protected = protect("Level %s");
+    assert!(
+        protected
+            .restore(&format!("{} {{{{PH99}}}}", protected.protected))
+            .is_err()
+    );
+}
+
+#[test]
+fn error_names_the_original_text() {
+    let error = protect("Level %s").restore("레벨").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Placeholder validation failed for original text: 'Level %s'"
+    );
+}
+
+#[test]
+fn placeholder_only_detection() {
+    assert!(protect("§a%s§r").is_only_placeholders());
+    assert!(!protect("§aHello§r").is_only_placeholders());
+    assert!(!protect("plain").is_only_placeholders());
+}
+
+#[test]
+fn token_kinds_are_semantic() {
+    let text = r"§aHello§r %s and &6gold&r {player} <b>\n";
+    let protected = protect(text);
+    for (literal, kind) in [
+        ("§a", "{{COLOR"),
+        ("§r", "{{RESET"),
+        ("&6", "{{COLOR"),
+        ("&r", "{{RESET"),
+        ("%s", "{{ARG"),
+        ("{player}", "{{VAR"),
+        ("<b>", "{{TAG"),
+        (r"\n", "{{BR"),
+    ] {
+        assert!(token_of(&protected, literal).starts_with(kind), "{literal}");
+    }
+    assert_eq!(protected.restore(&protected.protected).unwrap(), text);
+}
+
+#[test]
+fn identical_literals_share_one_bare_token() {
+    let text = r"§6Gold§r %s / %s\n§6More§r";
+    let protected = protect(text);
+    assert_eq!(token_of(&protected, "§6"), "{{COLOR}}");
+    assert_eq!(token_of(&protected, "§r"), "{{RESET}}");
+    assert_eq!(token_of(&protected, "%s"), "{{ARG}}");
+    assert_eq!(token_of(&protected, r"\n"), "{{BR}}");
+    assert_eq!(
+        protected.protected,
+        "{{COLOR}}Gold{{RESET}} {{ARG}} / {{ARG}}{{BR}}{{COLOR}}More{{RESET}}"
+    );
+    assert_eq!(protected.restore(&protected.protected).unwrap(), text);
+}
+
+#[test]
+fn distinct_literals_get_numbered_by_literal() {
+    let protected = protect("§6a§r §ab§r §6c");
+    assert_eq!(
+        tokens_by_literal(&protected),
+        [
+            ("§6", "{{COLOR1}}"),
+            ("§r", "{{RESET}}"),
+            ("§a", "{{COLOR2}}"),
+            ("§r", "{{RESET}}"),
+            ("§6", "{{COLOR1}}"),
+        ]
+    );
+    assert_eq!(
+        protected.restore(&protected.protected).unwrap(),
+        "§6a§r §ab§r §6c"
+    );
+}
+
+#[test]
+fn positions_count_scalar_values_not_bytes() {
+    let protected = protect("🍂 §a가 %s");
+    let positions: Vec<usize> = protected.placeholders.iter().map(|p| p.position).collect();
+    assert_eq!(positions, [6, 2]);
+}
+
+#[test]
+fn reordered_tokens_restore_correct_literals() {
+    let protected = protect("§6Gold§r and §aGreen§r");
+    let reordered = "{{COLOR2}}초록{{RESET}} 그리고 {{COLOR1}}금색{{RESET}}";
+    assert_eq!(
+        protected.restore(reordered).unwrap(),
+        "§a초록§r 그리고 §6금색§r"
+    );
+}
+
+#[test]
+fn partial_count_loss_raises() {
+    let protected = protect("Durability: %s / %s");
+    assert_eq!(protected.protected.matches("{{ARG}}").count(), 2);
+    assert!(protected.restore("내구도: {{ARG}}").is_err());
+}
+
+#[test]
+fn surplus_known_token_raises() {
+    assert!(protect("Level %s").restore("레벨 {{ARG}} {{ARG}}").is_err());
+}
+
+#[test]
+fn bracketed_prose_with_format_arg_roundtrips() {
+    let text = "<Error occurred, plz report to %s>";
+    let protected = protect(text);
+    assert_eq!(
+        protected.protected,
+        "<Error occurred, plz report to {{ARG}}>"
+    );
+    assert_eq!(protected.restore(&protected.protected).unwrap(), text);
+}
+
+#[test]
+fn real_tags_still_protected() {
+    let text = "<b>bold</b> and <color=red>red";
+    let protected = protect(text);
+    let mut tokens: Vec<&str> = protected
+        .placeholders
+        .iter()
+        .map(|p| p.token.as_str())
+        .collect();
+    tokens.sort();
+    assert_eq!(tokens, ["{{TAG1}}", "{{TAG2}}", "{{TAG3}}"]);
+    assert_eq!(protected.restore(&protected.protected).unwrap(), text);
+}
+
+#[test]
+fn overlapping_matches_keep_earlier_pattern() {
+    let protected = protect("<%s>");
+    assert_eq!(protected.protected, "<{{ARG}}>");
+    assert_eq!(protected.restore(&protected.protected).unwrap(), "<%s>");
+}
+
+#[test]
+fn attribute_tags_with_spaces_stay_protected() {
+    let text = "<font color=\"red\">hot</font> <a href='https://moru.gg'>link</a><br />";
+    let protected = protect(text);
+    let mut tags: Vec<&str> = protected
+        .placeholders
+        .iter()
+        .filter(|p| p.kind == Kind::Tag)
+        .map(|p| p.original.as_str())
+        .collect();
+    tags.sort();
+    assert_eq!(
+        tags,
+        [
+            "</a>",
+            "</font>",
+            "<a href='https://moru.gg'>",
+            "<br />",
+            "<font color=\"red\">"
+        ]
+    );
+    assert_eq!(protected.restore(&protected.protected).unwrap(), text);
+}
+
+#[test]
+fn valueless_words_after_tag_name_read_as_prose() {
+    assert!(
+        protect("<Error occurred plz report>")
+            .placeholders
+            .is_empty()
+    );
+}
+
+#[test]
+fn python_whitespace_and_word_classes_shape_tags() {
+    // U+001C is whitespace to Python, so this is an attribute tag.
+    assert_eq!(protect("<a\x1Chref=x>").protected, "{{TAG}}");
+    // SUPERSCRIPT TWO is \w to Python; a combining mark is not.
+    assert_eq!(protect("<tag\u{B2} a=b>").protected, "{{TAG}}");
+    assert!(protect("<e\u{301}x a=b>").placeholders.is_empty());
+}
+
+// --- collapsed positional arguments ------------------------------------------
+
+#[test]
+fn repeated_positional_arg_is_reported_as_collapsed() {
+    let protected = protect("Added %s to %s for %s (now %s)");
+    assert_eq!(
+        protected.protected,
+        "Added {{ARG}} to {{ARG}} for {{ARG}} (now {{ARG}})"
+    );
+    assert_eq!(
+        protected.collapsed_positional_arg(),
+        collapsed("{{ARG}}", "%s", 4)
+    );
+}
+
+#[test]
+fn per_occurrence_numbering_resolves_to_indexed_literals() {
+    let protected = protect("Added %s to %s for %s (now %s)");
+    let reordered = "{{ARG3}}의 {{ARG2}}에 {{ARG1}}을(를) 더했습니다 (이제 {{ARG4}}입니다)";
+    assert_eq!(
+        protected.restore(reordered).unwrap(),
+        "%3$s의 %2$s에 %1$s을(를) 더했습니다 (이제 %4$s입니다)"
+    );
+}
+
+#[test]
+fn collapsed_arg_resolution_keeps_other_kinds_intact() {
+    let protected = protect("§6Gold§r %s / %s");
+    assert_eq!(
+        protected
+            .restore("{{COLOR}}금{{RESET}} {{ARG2}} / {{ARG1}}")
+            .unwrap(),
+        "§6금§r %2$s / %1$s"
+    );
+}
+
+#[test]
+fn bare_shared_tokens_still_restore_unnumbered() {
+    let text = "Added %s to %s for %s (now %s)";
+    let protected = protect(text);
+    assert_eq!(protected.restore(&protected.protected).unwrap(), text);
+}
+
+#[test]
+fn single_positional_arg_is_not_collapsed() {
+    let protected = protect("Level %s");
+    assert_eq!(protected.collapsed_positional_arg(), None);
+    assert!(protected.restore("레벨 {{ARG1}}").is_err());
+}
+
+#[test]
+fn indexed_source_args_are_never_collapsed() {
+    let protected = protect("%1$s was slain by %2$s");
+    assert_eq!(protected.collapsed_positional_arg(), None);
+    assert!(
+        protected
+            .restore("{{ARG1}}이(가) {{ARG3}}에게 죽었습니다")
+            .is_err()
+    );
+}
+
+#[test]
+fn repeated_indexed_arg_is_not_collapsed() {
+    assert_eq!(protect("%1$s trusts %1$s").collapsed_positional_arg(), None);
+}
+
+#[test]
+fn mixed_bare_and_numbered_arg_forms_still_raise() {
+    let protected = protect("Added %s to %s for %s (now %s)");
+    assert!(
+        protected
+            .restore("{{ARG}}의 {{ARG2}}에 {{ARG3}} {{ARG4}}")
+            .is_err()
+    );
+}
+
+#[test]
+fn incomplete_occurrence_numbering_still_raises() {
+    let protected = protect("Added %s to %s for %s (now %s)");
+    assert!(protected.restore("{{ARG1}}의 {{ARG2}}").is_err());
+}
+
+#[test]
+fn duplicated_occurrence_number_still_raises() {
+    assert!(
+        protect("Durability: %s / %s")
+            .restore("내구도: {{ARG1}} / {{ARG1}}")
+            .is_err()
+    );
+}
+
+#[test]
+fn percent_literal_is_not_a_positional_argument() {
+    assert_eq!(protect("100%% of 100%%").collapsed_positional_arg(), None);
+}
+
+#[test]
+fn unicode_digits_count_as_python_digits() {
+    // "%١$s" is an indexed specifier and "{{ARG١}}" is token-shaped.
+    assert_eq!(protect("%\u{661}$s").placeholders[0].original, "%\u{661}$s");
+    assert!(protect("%s").restore("{{ARG}} {{ARG\u{661}}}").is_err());
+}
+
+// --- Patchouli macros ----------------------------------------------------------
+
+const REAL_PAGE: &str = "$(l)Stats$()$(li):coin: 80$(li)🍂 §4Autumn§r$(li)Yield: 1\
+$(li)Grow stages: 8$(br2)$(l)Notes$()$(li)See: \
+$(l:trees/pams/pawpaw)Pawpaw Tree$(/l)";
+
+#[test]
+fn macro_text_roundtrips_byte_identical() {
+    for text in [
+        "$()",
+        "$(li)",
+        "$(l)",
+        "$(br)",
+        "$(br2)",
+        "$(/l)",
+        "$(0)",
+        "$(p)",
+        "$(o)",
+        "$(bold)",
+        "$(clear)",
+        "$(item)Enchanting Table$()",
+        "$(thing)Prismatic Shard$()",
+        "See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)",
+        "See: $(l:buildinggadgets2:copypaste)Copy Paste$(/l)",
+        "Press $(k:inventory) to open your inventory.",
+        "$(#b0b)purple$() and $(#490)green$()",
+        "$(t:Hover me)tooltip$(/t)",
+        "$(li2)nested bullet",
+        "Hello $(playername)!",
+        "$(c:/give @s stone)run$(/c)",
+        REAL_PAGE,
+    ] {
+        let protected = protect(text);
+        assert!(!protected.protected.contains("$("), "{text}");
+        assert_eq!(protected.restore(&protected.protected).unwrap(), text);
+    }
+}
+
+#[test]
+fn a_real_page_survives_a_translation() {
+    let protected = protect(REAL_PAGE);
+    assert_eq!(
+        protected.protected,
+        "{{COLOR1}}Stats{{RESET1}}{{BR1}}:coin: 80{{BR1}}🍂 {{COLOR2}}Autumn\
+{{RESET2}}{{BR1}}Yield: 1{{BR1}}Grow stages: 8{{BR2}}{{COLOR1}}Notes\
+{{RESET1}}{{BR1}}See: {{TAG1}}Pawpaw Tree{{TAG2}}"
+    );
+    let translated = protected
+        .protected
+        .replace("Stats", "능력치")
+        .replace("Notes", "참고")
+        .replace("Yield", "수확량")
+        .replace("Grow stages", "성장 단계")
+        .replace("See:", "참조:")
+        .replace("Pawpaw Tree", "포포나무")
+        .replace("Autumn", "가을");
+    let restored = protected.restore(&translated).unwrap();
+    assert_eq!(
+        restored,
+        "$(l)능력치$()$(li):coin: 80$(li)🍂 §4가을§r$(li)수확량: 1\
+$(li)성장 단계: 8$(br2)$(l)참고$()$(li)참조: \
+$(l:trees/pams/pawpaw)포포나무$(/l)"
+    );
+    assert!(!TOKEN_RE.is_match(&restored));
+}
+
+#[test]
+fn a_dropped_macro_fails_the_roundtrip() {
+    let protected = protect("$(li)First$(li)Second");
+    assert_eq!(protected.protected.matches("{{BR}}").count(), 2);
+    assert!(protected.restore("첫째{{BR}}둘째").is_err());
+}
+
+#[test]
+fn macro_only_text_is_placeholder_only() {
+    assert!(protect("$(br2)$(li)").is_only_placeholders());
+    assert!(!protect("$(li)Yield: 1").is_only_placeholders());
+}
+
+#[test]
+fn macro_kinds_reuse_the_documented_vocabulary() {
+    for (macro_, kind) in [
+        ("$(br)", "BR"),
+        ("$(br2)", "BR"),
+        ("$(2br)", "BR"),
+        ("$(p)", "BR"),
+        ("$(li)", "BR"),
+        ("$(li2)", "BR"),
+        ("$()", "RESET"),
+        ("$(reset)", "RESET"),
+        ("$(clear)", "RESET"),
+        ("$(nocolor)", "RESET"),
+        ("$(l:entry/path)", "TAG"),
+        ("$(/l)", "TAG"),
+        ("$(t:Hover me)", "TAG"),
+        ("$(/t)", "TAG"),
+        ("$(c:/give @s stone)", "TAG"),
+        ("$(/c)", "TAG"),
+        ("$(k:inventory)", "VAR"),
+        ("$(playername)", "VAR"),
+        ("$(l)", "COLOR"),
+        ("$(o)", "COLOR"),
+        ("$(m)", "COLOR"),
+        ("$(n)", "COLOR"),
+        ("$(k)", "COLOR"),
+        ("$(bold)", "COLOR"),
+        ("$(italics)", "COLOR"),
+        ("$(0)", "COLOR"),
+        ("$(f)", "COLOR"),
+        ("$(#b0b)", "COLOR"),
+        ("$(#ff0000)", "COLOR"),
+        ("$(item)", "COLOR"),
+        ("$(thing)", "COLOR"),
+    ] {
+        let protected = protect(&format!("x{macro_}y"));
+        assert_eq!(protected.placeholders.len(), 1, "{macro_}");
+        assert_eq!(
+            protected.placeholders[0].token,
+            format!("{{{{{kind}}}}}"),
+            "{macro_}"
+        );
+    }
+}
+
+#[test]
+fn bold_l_and_link_l_are_told_apart() {
+    let text = "$(l)Bold$() $(l:page)Link$(/l)";
+    let protected = protect(text);
+    assert_eq!(token_of(&protected, "$(l)"), "{{COLOR}}");
+    assert_eq!(token_of(&protected, "$(l:page)"), "{{TAG1}}");
+    assert_eq!(token_of(&protected, "$(/l)"), "{{TAG2}}");
+    assert_eq!(protected.restore(&protected.protected).unwrap(), text);
+}
+
+#[test]
+fn repeated_identical_macros_share_one_bare_token() {
+    assert_eq!(
+        protect("$(li)a$(li)b$(li)c").protected,
+        "{{BR}}a{{BR}}b{{BR}}c"
+    );
+}
+
+#[test]
+fn a_macro_is_atomic_and_wins_over_nested_matches() {
+    let text = "$(t:Press %s now)Go$(/t)";
+    let protected = protect(text);
+    let literals: Vec<&str> = protected
+        .placeholders
+        .iter()
+        .map(|p| p.original.as_str())
+        .collect();
+    assert!(literals.contains(&"$(t:Press %s now)"));
+    assert!(!literals.contains(&"%s"));
+    assert_eq!(protected.restore(&protected.protected).unwrap(), text);
+}
+
+#[test]
+fn a_bare_dollar_is_not_a_macro() {
+    assert!(protect("Costs $5 per trade").placeholders.is_empty());
+    assert!(protect("100$ reward").placeholders.is_empty());
+}
+
+#[test]
+fn an_unterminated_macro_is_left_as_prose() {
+    assert!(protect("$(l unterminated").placeholders.is_empty());
+}
+
+#[test]
+fn collapsed_positional_args_still_resolve_next_to_macros() {
+    let protected = protect("$(li)Added %s to %s for %s (now %s)");
+    assert_eq!(
+        protected.protected,
+        "{{BR}}Added {{ARG}} to {{ARG}} for {{ARG}} (now {{ARG}})"
+    );
+    assert_eq!(
+        protected.collapsed_positional_arg(),
+        collapsed("{{ARG}}", "%s", 4)
+    );
+    let reordered = "{{BR}}{{ARG3}}의 {{ARG2}}에 {{ARG1}}을(를) 더했습니다 (이제 {{ARG4}}입니다)";
+    assert_eq!(
+        protected.restore(reordered).unwrap(),
+        "$(li)%3$s의 %2$s에 %1$s을(를) 더했습니다 (이제 %4$s입니다)"
+    );
+}
+
+#[test]
+fn bare_shared_args_still_restore_unnumbered_next_to_macros() {
+    let text = "$(li)Durability: %s / %s$(br)";
+    let protected = protect(text);
+    assert_eq!(protected.restore(&protected.protected).unwrap(), text);
+}
+
+#[test]
+fn a_macro_does_not_become_a_positional_arg() {
+    assert_eq!(protect("$(li)a$(li)b").collapsed_positional_arg(), None);
+}
+
+#[test]
+fn count_placeholders_counts_each_pattern_independently() {
+    // The macro and the nested %s both count: no overlap removal here.
+    let counts = count_placeholders("$(t:Press %s now)Go$(/t)");
+    assert_eq!(
+        counts,
+        [(Pattern::PatchouliMacro, 2), (Pattern::JavaFormat, 1)]
+    );
+}

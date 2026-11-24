@@ -21,6 +21,29 @@ jobs:
         run: uv sync --locked
       - name: Run pytest
         run: uv run pytest
+      # golden/ is v1's reference output for the Rust port (moru-next):
+      # it must be regenerated in the same change that alters the engine.
+      - name: Golden files match the engine
+        run: |
+          uv run python tools/golden_dump.py
+          git diff --exit-code -- ../golden/
+          test -z "$(git status --porcelain -- ../golden/)"
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test
+      - name: Golden parity with the Python engine
+        run: cargo run -p moru-cli -- golden check
 
   desktop-checks:
     runs-on: ubuntu-latest

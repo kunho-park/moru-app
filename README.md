@@ -9,6 +9,8 @@ Minecraft 모드팩 번역 도구 — DSPy 번역 엔진 + Electron 데스크톱
 - `engine/` — Python 3.13 번역 엔진 (DSPy) + FastAPI 로컬 서버. `uv`로 관리.
 - `desktop/` — Electron + React 데스크톱 앱. `bun`으로 관리.
 - `contracts/` — OpenAPI 계약: `engine-api.yaml` (engine↔desktop), `web-api.yaml` (desktop↔web, 공개 계약 원본).
+- `crates/` — 다음 앱(moru-next)의 Rust Cargo 워크스페이스: `moru-core`(엔진을 모듈별로 옮긴 번역 코어), `moru-cli`(`moru` 명령).
+- `golden/` — Python 엔진이 낸 정답(자리표시자 · 배치). `engine/tools/golden_dump.py`가 만들고 Rust 테스트가 바이트 단위로 맞춘다.
 
 ## 개발
 
@@ -17,6 +19,14 @@ cd engine
 uv sync
 uv run python -m moru_engine.cli scan ./test/modpack
 uv run pytest
+```
+
+Rust 워크스페이스(툴체인은 `rust-toolchain.toml`):
+
+```bash
+cargo test
+cargo run -p moru-cli -- golden check            # golden/ 전부를 Rust 이식으로 다시 계산해 비교
+(cd engine && uv run python tools/golden_dump.py) # 엔진 동작을 바꿨다면 golden/ 다시 만들기
 ```
 
 ## 릴리스

@@ -1,0 +1,22 @@
+[package]
+name = "moru-cli"
+description = "moru headless command line"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "moru"
+path = "src/main.rs"
+
+[dependencies]
+moru-core.workspace = true
+clap.workspace = true
+indexmap.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

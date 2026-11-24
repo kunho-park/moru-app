@@ -1,0 +1,192 @@
+//! `moru` — the headless command line of moru-next.
+
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use indexmap::IndexMap;
+use moru_core::batching::{self, Entries};
+use moru_core::golden;
+use serde_json::{Value, json};
+
+#[derive(Parser)]
+#[command(
+    name = "moru",
+    version,
+    about = "moru — Minecraft modpack Korean translation"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Parity checks against the Python engine's golden files.
+    Golden {
+        #[command(subcommand)]
+        command: GoldenCommand,
+    },
+    /// Placeholder protection over JSON stdin -> stdout.
+    Placeholder {
+        #[command(subcommand)]
+        command: PlaceholderCommand,
+    },
+    /// Dedup and pack entries (a JSON object on stdin) into prompt batches.
+    Batch {
+        #[arg(long, default_value_t = batching::DEFAULT_BATCH_SIZE)]
+        batch_size: usize,
+        #[arg(long, default_value_t = batching::DEFAULT_MAX_BATCH_CHARS)]
+        max_batch_chars: usize,
+        /// Pack every entry, without collapsing repeated texts.
+        #[arg(long)]
+        no_dedup: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GoldenCommand {
+    /// Recompute every golden case and print pass/fail counts per module.
+    Check {
+        #[arg(long, default_value = "golden")]
+        dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum PlaceholderCommand {
+    /// stdin: a string or a list of strings. stdout: the golden `protect`
+    /// shape for each.
+    Protect,
+    /// stdin: `{"text", "translated"}` or a list of them. stdout: the golden
+    /// `restore` shape for each.
+    Restore,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let outcome = match cli.command {
+        Command::Golden {
+            command: GoldenCommand::Check { dir },
+        } => golden_check(&dir),
+        Command::Placeholder { command } => read_stdin().and_then(|input| {
+            let output = match command {
+                PlaceholderCommand::Protect => map_one_or_many(&input, protect)?,
+                PlaceholderCommand::Restore => map_one_or_many(&input, restore)?,
+            };
+            print_json(&output);
+            Ok(ExitCode::SUCCESS)
+        }),
+        Command::Batch {
+            batch_size,
+            max_batch_chars,
+            no_dedup,
+        } => read_stdin().and_then(|input| {
+            print_json(&batch(&input, batch_size, max_batch_chars, no_dedup)?);
+            Ok(ExitCode::SUCCESS)
+        }),
+    };
+    outcome.unwrap_or_else(|message| {
+        eprintln!("moru: {message}");
+        ExitCode::from(2)
+    })
+}
+
+fn golden_check(dir: &std::path::Path) -> Result<ExitCode, String> {
+    let reports = golden::check_dir(dir).map_err(|error| error.to_string())?;
+    let mut modules: IndexMap<&str, (usize, usize)> = IndexMap::new();
+    for report in &reports {
+        let failed = report.failures.len();
+        println!(
+            "{:<12} {:<20} {:>5}/{:<5} {}",
+            report.module,
+            report.section,
+            report.passed,
+            report.total(),
+            if failed == 0 { "pass" } else { "FAIL" }
+        );
+        let module = modules.entry(report.module).or_default();
+        module.0 += report.passed;
+        module.1 += failed;
+    }
+    println!();
+    for (module, (passed, failed)) in &modules {
+        println!("{module}: {passed} passed, {failed} failed");
+    }
+    let failures: Vec<&String> = reports.iter().flat_map(|r| &r.failures).collect();
+    if failures.is_empty() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!();
+    for failure in failures.iter().take(20) {
+        println!("{failure}");
+    }
+    if failures.len() > 20 {
+        println!("… and {} more", failures.len() - 20);
+    }
+    Ok(ExitCode::FAILURE)
+}
+
+fn read_stdin() -> Result<Value, String> {
+    let mut text = String::new();
+    io::stdin()
+        .read_to_string(&mut text)
+        .map_err(|error| format!("reading stdin: {error}"))?;
+    serde_json::from_str(&text).map_err(|error| format!("stdin is not JSON: {error}"))
+}
+
+fn print_json(value: &Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).expect("a Value always serializes")
+    );
+}
+
+fn map_one_or_many(
+    input: &Value,
+    each: fn(&Value) -> Result<Value, String>,
+) -> Result<Value, String> {
+    match input {
+        Value::Array(items) => items
+            .iter()
+            .map(each)
+            .collect::<Result<_, _>>()
+            .map(Value::Array),
+        single => each(single),
+    }
+}
+
+fn protect(input: &Value) -> Result<Value, String> {
+    let text = input.as_str().ok_or("protect expects a string")?;
+    Ok(golden::protect_case(text))
+}
+
+fn restore(input: &Value) -> Result<Value, String> {
+    let field = |name: &str| {
+        input[name].as_str().ok_or_else(|| {
+            format!("restore expects {{\"text\", \"translated\"}}; `{name}` missing")
+        })
+    };
+    Ok(golden::restore_case(field("text")?, field("translated")?))
+}
+
+fn batch(
+    input: &Value,
+    batch_size: usize,
+    max_batch_chars: usize,
+    no_dedup: bool,
+) -> Result<Value, String> {
+    let entries: Entries = serde_json::from_value(input.clone())
+        .map_err(|_| "batch expects a JSON object of string entries".to_owned())?;
+    let (unique, aliases) = if no_dedup {
+        (entries.clone(), IndexMap::new())
+    } else {
+        batching::dedup_entries(&entries)
+    };
+    Ok(json!({
+        "groups": batching::continuation_groups(unique.keys().map(String::as_str)),
+        "aliases": aliases,
+        "batches": batching::pack_batches(&unique, batch_size, max_batch_chars),
+    }))
+}

@@ -1,0 +1,6755 @@
+{
+  "header": {
+    "engine_version": "1.4.0",
+    "generator": "engine/tools/golden_dump.py",
+    "generator_sha256": "ce2023ab0a0b7cd0eab83135ce0b14f3616c9a449b64c4f69f48c929a53de1f5",
+    "unicode_version": "15.1.0"
+  },
+  "protect": [
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 2,
+        "mc_color_section": 3,
+        "named_placeholder": 1,
+        "special_chars": 1,
+        "xml_tags": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "\\n",
+          "position": 54,
+          "token": "{{BR}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "</b>",
+          "position": 50,
+          "token": "{{TAG2}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "<b>",
+          "position": 43,
+          "token": "{{TAG1}}"
+        },
+        {
+          "kind": "VAR",
+          "original": "{player}",
+          "position": 29,
+          "token": "{{VAR}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%1$s",
+          "position": 20,
+          "token": "{{ARG2}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§6",
+          "position": 12,
+          "token": "{{COLOR1}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 10,
+          "token": "{{ARG1}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§b",
+          "position": 8,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§6",
+          "position": 0,
+          "token": "{{COLOR1}}"
+        }
+      ],
+      "protected": "{{COLOR1}}Hello {{COLOR2}}{{ARG1}}{{COLOR1}}! Use {{ARG2}} and {{VAR}} plus {{TAG1}}bold{{TAG2}}{{BR}} done",
+      "text": "§6Hello §b%s§6! Use %1$s and {player} plus <b>bold</b>\\n done"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1,
+        "mc_color_section": 4
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 42,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§b",
+          "position": 30,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 15,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 6,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§a",
+          "position": 0,
+          "token": "{{COLOR1}}"
+        }
+      ],
+      "protected": "{{COLOR1}}Tip:{{RESET}} Press {{ARG}} to open the {{COLOR2}}Quest Book{{RESET}}!",
+      "text": "§aTip:§r Press %s to open the §bQuest Book§r!"
+    },
+    {
+      "collapsed_positional_arg": [
+        "{{ARG}}",
+        "%s",
+        2
+      ],
+      "count_placeholders": {
+        "java_format": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 17,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 12,
+          "token": "{{ARG}}"
+        }
+      ],
+      "protected": "Durability: {{ARG}} / {{ARG}}",
+      "text": "Durability: %s / %s"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 6,
+          "token": "{{ARG}}"
+        }
+      ],
+      "protected": "Level {{ARG}}",
+      "text": "Level %s"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1,
+        "mc_color_section": 2
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 4,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 2,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§a",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}{{ARG}}{{RESET}}",
+      "text": "§a%s§r"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "mc_color_section": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 7,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§a",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}Hello{{RESET}}",
+      "text": "§aHello§r"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1,
+        "mc_color_ampersand": 2,
+        "mc_color_section": 2,
+        "named_placeholder": 1,
+        "special_chars": 1,
+        "xml_tags": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "\\n",
+          "position": 38,
+          "token": "{{BR}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "<b>",
+          "position": 35,
+          "token": "{{TAG}}"
+        },
+        {
+          "kind": "VAR",
+          "original": "{player}",
+          "position": 26,
+          "token": "{{VAR}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "&r",
+          "position": 23,
+          "token": "{{RESET2}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "&6",
+          "position": 17,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 10,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 7,
+          "token": "{{RESET1}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§a",
+          "position": 0,
+          "token": "{{COLOR1}}"
+        }
+      ],
+      "protected": "{{COLOR1}}Hello{{RESET1}} {{ARG}} and {{COLOR2}}gold{{RESET2}} {{VAR}} {{TAG}}{{BR}}",
+      "text": "§aHello§r %s and &6gold&r {player} <b>\\n"
+    },
+    {
+      "collapsed_positional_arg": [
+        "{{ARG}}",
+        "%s",
+        2
+      ],
+      "count_placeholders": {
+        "java_format": 2,
+        "mc_color_section": 4,
+        "special_chars": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 24,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§6",
+          "position": 18,
+          "token": "{{COLOR}}"
+        },
+        {
+          "kind": "BR",
+          "original": "\\n",
+          "position": 16,
+          "token": "{{BR}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 14,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 9,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 6,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§6",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}Gold{{RESET}} {{ARG}} / {{ARG}}{{BR}}{{COLOR}}More{{RESET}}",
+      "text": "§6Gold§r %s / %s\\n§6More§r"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "mc_color_section": 5
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "§6",
+          "position": 12,
+          "token": "{{COLOR1}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 9,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§a",
+          "position": 6,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 3,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§6",
+          "position": 0,
+          "token": "{{COLOR1}}"
+        }
+      ],
+      "protected": "{{COLOR1}}a{{RESET}} {{COLOR2}}b{{RESET}} {{COLOR1}}c",
+      "text": "§6a§r §ab§r §6c"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "mc_color_section": 4
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 20,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§a",
+          "position": 13,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 6,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§6",
+          "position": 0,
+          "token": "{{COLOR1}}"
+        }
+      ],
+      "protected": "{{COLOR1}}Gold{{RESET}} and {{COLOR2}}Green{{RESET}}",
+      "text": "§6Gold§r and §aGreen§r"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 31,
+          "token": "{{ARG}}"
+        }
+      ],
+      "protected": "<Error occurred, plz report to {{ARG}}>",
+      "text": "<Error occurred, plz report to %s>"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "xml_tags": 3
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "<color=red>",
+          "position": 16,
+          "token": "{{TAG3}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "</b>",
+          "position": 7,
+          "token": "{{TAG2}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "<b>",
+          "position": 0,
+          "token": "{{TAG1}}"
+        }
+      ],
+      "protected": "{{TAG1}}bold{{TAG2}} and {{TAG3}}red",
+      "text": "<b>bold</b> and <color=red>red"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1,
+        "xml_tags": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 1,
+          "token": "{{ARG}}"
+        }
+      ],
+      "protected": "<{{ARG}}>",
+      "text": "<%s>"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "xml_tags": 5
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "<br />",
+          "position": 63,
+          "token": "{{TAG5}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "</a>",
+          "position": 59,
+          "token": "{{TAG4}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "<a href='https://moru.gg'>",
+          "position": 29,
+          "token": "{{TAG3}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "</font>",
+          "position": 21,
+          "token": "{{TAG2}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "<font color=\"red\">",
+          "position": 0,
+          "token": "{{TAG1}}"
+        }
+      ],
+      "protected": "{{TAG1}}hot{{TAG2}} {{TAG3}}link{{TAG4}}{{TAG5}}",
+      "text": "<font color=\"red\">hot</font> <a href='https://moru.gg'>link</a><br />"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "<Error occurred plz report>",
+      "text": "<Error occurred plz report>"
+    },
+    {
+      "collapsed_positional_arg": [
+        "{{ARG}}",
+        "%s",
+        4
+      ],
+      "count_placeholders": {
+        "java_format": 4
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 27,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 19,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 12,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 6,
+          "token": "{{ARG}}"
+        }
+      ],
+      "protected": "Added {{ARG}} to {{ARG}} for {{ARG}} (now {{ARG}})",
+      "text": "Added %s to %s for %s (now %s)"
+    },
+    {
+      "collapsed_positional_arg": [
+        "{{ARG}}",
+        "%s",
+        2
+      ],
+      "count_placeholders": {
+        "java_format": 2,
+        "mc_color_section": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 14,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 9,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 6,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§6",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}Gold{{RESET}} {{ARG}} / {{ARG}}",
+      "text": "§6Gold§r %s / %s"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%2$s",
+          "position": 18,
+          "token": "{{ARG2}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%1$s",
+          "position": 0,
+          "token": "{{ARG1}}"
+        }
+      ],
+      "protected": "{{ARG1}} was slain by {{ARG2}}",
+      "text": "%1$s was slain by %2$s"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%1$s",
+          "position": 12,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%1$s",
+          "position": 0,
+          "token": "{{ARG}}"
+        }
+      ],
+      "protected": "{{ARG}} trusts {{ARG}}",
+      "text": "%1$s trusts %1$s"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%%",
+          "position": 12,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%%",
+          "position": 3,
+          "token": "{{ARG}}"
+        }
+      ],
+      "protected": "100{{ARG}} of 100{{ARG}}",
+      "text": "100%% of 100%%"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "$()",
+          "position": 0,
+          "token": "{{RESET}}"
+        }
+      ],
+      "protected": "{{RESET}}",
+      "text": "$()"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 0,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "{{BR}}",
+      "text": "$(li)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(l)",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}",
+      "text": "$(l)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(br)",
+          "position": 0,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "{{BR}}",
+      "text": "$(br)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(br2)",
+          "position": 0,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "{{BR}}",
+      "text": "$(br2)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(/l)",
+          "position": 0,
+          "token": "{{TAG}}"
+        }
+      ],
+      "protected": "{{TAG}}",
+      "text": "$(/l)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(0)",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}",
+      "text": "$(0)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(p)",
+          "position": 0,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "{{BR}}",
+      "text": "$(p)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(o)",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}",
+      "text": "$(o)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(bold)",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}",
+      "text": "$(bold)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "$(clear)",
+          "position": 0,
+          "token": "{{RESET}}"
+        }
+      ],
+      "protected": "{{RESET}}",
+      "text": "$(clear)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "$()",
+          "position": 23,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "$(item)",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}Enchanting Table{{RESET}}",
+      "text": "$(item)Enchanting Table$()"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "$()",
+          "position": 23,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "$(thing)",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}Prismatic Shard{{RESET}}",
+      "text": "$(thing)Prismatic Shard$()"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(/l)",
+          "position": 38,
+          "token": "{{TAG2}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "$(l:trees/pams/pawpaw)",
+          "position": 5,
+          "token": "{{TAG1}}"
+        }
+      ],
+      "protected": "See: {{TAG1}}Pawpaw Tree{{TAG2}}",
+      "text": "See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(/l)",
+          "position": 46,
+          "token": "{{TAG2}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "$(l:buildinggadgets2:copypaste)",
+          "position": 5,
+          "token": "{{TAG1}}"
+        }
+      ],
+      "protected": "See: {{TAG1}}Copy Paste{{TAG2}}",
+      "text": "See: $(l:buildinggadgets2:copypaste)Copy Paste$(/l)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "VAR",
+          "original": "$(k:inventory)",
+          "position": 6,
+          "token": "{{VAR}}"
+        }
+      ],
+      "protected": "Press {{VAR}} to open your inventory.",
+      "text": "Press $(k:inventory) to open your inventory."
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 4
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "$()",
+          "position": 33,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "$(#490)",
+          "position": 21,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "$()",
+          "position": 13,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "$(#b0b)",
+          "position": 0,
+          "token": "{{COLOR1}}"
+        }
+      ],
+      "protected": "{{COLOR1}}purple{{RESET}} and {{COLOR2}}green{{RESET}}",
+      "text": "$(#b0b)purple$() and $(#490)green$()"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(/t)",
+          "position": 20,
+          "token": "{{TAG2}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "$(t:Hover me)",
+          "position": 0,
+          "token": "{{TAG1}}"
+        }
+      ],
+      "protected": "{{TAG1}}tooltip{{TAG2}}",
+      "text": "$(t:Hover me)tooltip$(/t)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(li2)",
+          "position": 0,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "{{BR}}nested bullet",
+      "text": "$(li2)nested bullet"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "VAR",
+          "original": "$(playername)",
+          "position": 6,
+          "token": "{{VAR}}"
+        }
+      ],
+      "protected": "Hello {{VAR}}!",
+      "text": "Hello $(playername)!"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(/c)",
+          "position": 22,
+          "token": "{{TAG2}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "$(c:/give @s stone)",
+          "position": 0,
+          "token": "{{TAG1}}"
+        }
+      ],
+      "protected": "{{TAG1}}run{{TAG2}}",
+      "text": "$(c:/give @s stone)run$(/c)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "mc_color_section": 2,
+        "patchouli_macro": 12
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(/l)",
+          "position": 136,
+          "token": "{{TAG2}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "$(l:trees/pams/pawpaw)",
+          "position": 103,
+          "token": "{{TAG1}}"
+        },
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 93,
+          "token": "{{BR1}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "$()",
+          "position": 90,
+          "token": "{{RESET1}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "$(l)",
+          "position": 81,
+          "token": "{{COLOR1}}"
+        },
+        {
+          "kind": "BR",
+          "original": "$(br2)",
+          "position": 75,
+          "token": "{{BR2}}"
+        },
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 56,
+          "token": "{{BR1}}"
+        },
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 43,
+          "token": "{{BR1}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 41,
+          "token": "{{RESET2}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§4",
+          "position": 33,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 26,
+          "token": "{{BR1}}"
+        },
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 12,
+          "token": "{{BR1}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "$()",
+          "position": 9,
+          "token": "{{RESET1}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "$(l)",
+          "position": 0,
+          "token": "{{COLOR1}}"
+        }
+      ],
+      "protected": "{{COLOR1}}Stats{{RESET1}}{{BR1}}:coin: 80{{BR1}}🍂 {{COLOR2}}Autumn{{RESET2}}{{BR1}}Yield: 1{{BR1}}Grow stages: 8{{BR2}}{{COLOR1}}Notes{{RESET1}}{{BR1}}See: {{TAG1}}Pawpaw Tree{{TAG2}}",
+      "text": "$(l)Stats$()$(li):coin: 80$(li)🍂 §4Autumn§r$(li)Yield: 1$(li)Grow stages: 8$(br2)$(l)Notes$()$(li)See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 10,
+          "token": "{{BR}}"
+        },
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 0,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "{{BR}}First{{BR}}Second",
+      "text": "$(li)First$(li)Second"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 2
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 6,
+          "token": "{{BR2}}"
+        },
+        {
+          "kind": "BR",
+          "original": "$(br2)",
+          "position": 0,
+          "token": "{{BR1}}"
+        }
+      ],
+      "protected": "{{BR1}}{{BR2}}",
+      "text": "$(br2)$(li)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 0,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "{{BR}}Yield: 1",
+      "text": "$(li)Yield: 1"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(br)",
+          "position": 1,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "x{{BR}}y",
+      "text": "x$(br)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(br2)",
+          "position": 1,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "x{{BR}}y",
+      "text": "x$(br2)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(2br)",
+          "position": 1,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "x{{BR}}y",
+      "text": "x$(2br)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(p)",
+          "position": 1,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "x{{BR}}y",
+      "text": "x$(p)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 1,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "x{{BR}}y",
+      "text": "x$(li)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(li2)",
+          "position": 1,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "x{{BR}}y",
+      "text": "x$(li2)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "$()",
+          "position": 1,
+          "token": "{{RESET}}"
+        }
+      ],
+      "protected": "x{{RESET}}y",
+      "text": "x$()y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "$(reset)",
+          "position": 1,
+          "token": "{{RESET}}"
+        }
+      ],
+      "protected": "x{{RESET}}y",
+      "text": "x$(reset)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "$(clear)",
+          "position": 1,
+          "token": "{{RESET}}"
+        }
+      ],
+      "protected": "x{{RESET}}y",
+      "text": "x$(clear)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "$(nocolor)",
+          "position": 1,
+          "token": "{{RESET}}"
+        }
+      ],
+      "protected": "x{{RESET}}y",
+      "text": "x$(nocolor)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(l:entry/path)",
+          "position": 1,
+          "token": "{{TAG}}"
+        }
+      ],
+      "protected": "x{{TAG}}y",
+      "text": "x$(l:entry/path)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(/l)",
+          "position": 1,
+          "token": "{{TAG}}"
+        }
+      ],
+      "protected": "x{{TAG}}y",
+      "text": "x$(/l)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(t:Hover me)",
+          "position": 1,
+          "token": "{{TAG}}"
+        }
+      ],
+      "protected": "x{{TAG}}y",
+      "text": "x$(t:Hover me)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(/t)",
+          "position": 1,
+          "token": "{{TAG}}"
+        }
+      ],
+      "protected": "x{{TAG}}y",
+      "text": "x$(/t)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(c:/give @s stone)",
+          "position": 1,
+          "token": "{{TAG}}"
+        }
+      ],
+      "protected": "x{{TAG}}y",
+      "text": "x$(c:/give @s stone)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(/c)",
+          "position": 1,
+          "token": "{{TAG}}"
+        }
+      ],
+      "protected": "x{{TAG}}y",
+      "text": "x$(/c)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "VAR",
+          "original": "$(k:inventory)",
+          "position": 1,
+          "token": "{{VAR}}"
+        }
+      ],
+      "protected": "x{{VAR}}y",
+      "text": "x$(k:inventory)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "VAR",
+          "original": "$(playername)",
+          "position": 1,
+          "token": "{{VAR}}"
+        }
+      ],
+      "protected": "x{{VAR}}y",
+      "text": "x$(playername)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(l)",
+          "position": 1,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "x{{COLOR}}y",
+      "text": "x$(l)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(o)",
+          "position": 1,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "x{{COLOR}}y",
+      "text": "x$(o)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(m)",
+          "position": 1,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "x{{COLOR}}y",
+      "text": "x$(m)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(n)",
+          "position": 1,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "x{{COLOR}}y",
+      "text": "x$(n)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(k)",
+          "position": 1,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "x{{COLOR}}y",
+      "text": "x$(k)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(bold)",
+          "position": 1,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "x{{COLOR}}y",
+      "text": "x$(bold)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(italics)",
+          "position": 1,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "x{{COLOR}}y",
+      "text": "x$(italics)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(0)",
+          "position": 1,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "x{{COLOR}}y",
+      "text": "x$(0)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(f)",
+          "position": 1,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "x{{COLOR}}y",
+      "text": "x$(f)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(#b0b)",
+          "position": 1,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "x{{COLOR}}y",
+      "text": "x$(#b0b)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(#ff0000)",
+          "position": 1,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "x{{COLOR}}y",
+      "text": "x$(#ff0000)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(item)",
+          "position": 1,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "x{{COLOR}}y",
+      "text": "x$(item)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "$(thing)",
+          "position": 1,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "x{{COLOR}}y",
+      "text": "x$(thing)y"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 4
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(/l)",
+          "position": 25,
+          "token": "{{TAG2}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "$(l:page)",
+          "position": 12,
+          "token": "{{TAG1}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "$()",
+          "position": 8,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "$(l)",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}Bold{{RESET}} {{TAG1}}Link{{TAG2}}",
+      "text": "$(l)Bold$() $(l:page)Link$(/l)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 3
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 12,
+          "token": "{{BR}}"
+        },
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 6,
+          "token": "{{BR}}"
+        },
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 0,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "{{BR}}a{{BR}}b{{BR}}c",
+      "text": "$(li)a$(li)b$(li)c"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1,
+        "patchouli_macro": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "$(/t)",
+          "position": 19,
+          "token": "{{TAG2}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "$(t:Press %s now)",
+          "position": 0,
+          "token": "{{TAG1}}"
+        }
+      ],
+      "protected": "{{TAG1}}Go{{TAG2}}",
+      "text": "$(t:Press %s now)Go$(/t)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Costs $5 per trade",
+      "text": "Costs $5 per trade"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "100$ reward",
+      "text": "100$ reward"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "$(l unterminated",
+      "text": "$(l unterminated"
+    },
+    {
+      "collapsed_positional_arg": [
+        "{{ARG}}",
+        "%s",
+        4
+      ],
+      "count_placeholders": {
+        "java_format": 4,
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 32,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 24,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 17,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 11,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 0,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "{{BR}}Added {{ARG}} to {{ARG}} for {{ARG}} (now {{ARG}})",
+      "text": "$(li)Added %s to %s for %s (now %s)"
+    },
+    {
+      "collapsed_positional_arg": [
+        "{{ARG}}",
+        "%s",
+        2
+      ],
+      "count_placeholders": {
+        "java_format": 2,
+        "patchouli_macro": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(br)",
+          "position": 24,
+          "token": "{{BR2}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 22,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 17,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 0,
+          "token": "{{BR1}}"
+        }
+      ],
+      "protected": "{{BR1}}Durability: {{ARG}} / {{ARG}}{{BR2}}",
+      "text": "$(li)Durability: %s / %s$(br)"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 6,
+          "token": "{{BR}}"
+        },
+        {
+          "kind": "BR",
+          "original": "$(li)",
+          "position": 0,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "{{BR}}a{{BR}}b",
+      "text": "$(li)a$(li)b"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "mc_color_section": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "§6",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}Gold",
+      "text": "§6Gold"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "mc_color_section": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "§a",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}Gold",
+      "text": "§aGold"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Diamond",
+      "text": "Diamond"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Diamond Sword",
+      "text": "Diamond Sword"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Diamond Pickaxe",
+      "text": "Diamond Pickaxe"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Netherite Ingot",
+      "text": "Netherite Ingot"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Netherite Sword",
+      "text": "Netherite Sword"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Ender Pearl",
+      "text": "Ender Pearl"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Golden Apple",
+      "text": "Golden Apple"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Enchanted Golden Apple",
+      "text": "Enchanted Golden Apple"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Iron Ingot",
+      "text": "Iron Ingot"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Gold Ingot",
+      "text": "Gold Ingot"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Copper Ingot",
+      "text": "Copper Ingot"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Redstone",
+      "text": "Redstone"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Lapis Lazuli",
+      "text": "Lapis Lazuli"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Emerald",
+      "text": "Emerald"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Potion",
+      "text": "Potion"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Bottle o' Enchanting",
+      "text": "Bottle o' Enchanting"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Stone",
+      "text": "Stone"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Granite",
+      "text": "Granite"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Diorite",
+      "text": "Diorite"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Andesite",
+      "text": "Andesite"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Deepslate",
+      "text": "Deepslate"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Netherrack",
+      "text": "Netherrack"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "End Stone",
+      "text": "End Stone"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Obsidian",
+      "text": "Obsidian"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Enchanting Table",
+      "text": "Enchanting Table"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Crafting Table",
+      "text": "Crafting Table"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Furnace",
+      "text": "Furnace"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Blast Furnace",
+      "text": "Blast Furnace"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Smoker",
+      "text": "Smoker"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Beacon",
+      "text": "Beacon"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Zombie",
+      "text": "Zombie"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Skeleton",
+      "text": "Skeleton"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Creeper",
+      "text": "Creeper"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Spider",
+      "text": "Spider"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Enderman",
+      "text": "Enderman"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Ender Dragon",
+      "text": "Ender Dragon"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Wither",
+      "text": "Wither"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Villager",
+      "text": "Villager"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Iron Golem",
+      "text": "Iron Golem"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Blaze",
+      "text": "Blaze"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Done",
+      "text": "Done"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Cancel",
+      "text": "Cancel"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Back",
+      "text": "Back"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Yes",
+      "text": "Yes"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "No",
+      "text": "No"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Singleplayer",
+      "text": "Singleplayer"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Multiplayer",
+      "text": "Multiplayer"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Options...",
+      "text": "Options..."
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Quit Game",
+      "text": "Quit Game"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Sharpness",
+      "text": "Sharpness"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Smite",
+      "text": "Smite"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Bane of Arthropods",
+      "text": "Bane of Arthropods"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Fire Aspect",
+      "text": "Fire Aspect"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Looting",
+      "text": "Looting"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Unbreaking",
+      "text": "Unbreaking"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Mending",
+      "text": "Mending"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Efficiency",
+      "text": "Efficiency"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Fortune",
+      "text": "Fortune"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Silk Touch",
+      "text": "Silk Touch"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "mc_color_section": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "§d",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}Enchanted",
+      "text": "§dEnchanted"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 2,
+        "mc_color_section": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%2$s",
+          "position": 12,
+          "token": "{{ARG2}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%1$s",
+          "position": 2,
+          "token": "{{ARG1}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§7",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}{{ARG1}} from {{ARG2}}",
+      "text": "§7%1$s from %2$s"
+    },
+    {
+      "collapsed_positional_arg": [
+        "{{ARG}}",
+        "%s",
+        2
+      ],
+      "count_placeholders": {
+        "java_format": 2,
+        "mc_color_section": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 17,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 12,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§e",
+          "position": 10,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§6",
+          "position": 0,
+          "token": "{{COLOR1}}"
+        }
+      ],
+      "protected": "{{COLOR1}}Energy: {{COLOR2}}{{ARG}} / {{ARG}} RF",
+      "text": "§6Energy: §e%s / %s RF"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%1$s",
+          "position": 0,
+          "token": "{{ARG}}"
+        }
+      ],
+      "protected": "{{ARG}} was killed by magic",
+      "text": "%1$s was killed by magic"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Getting Started",
+      "text": "Getting Started"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Early Game",
+      "text": "Early Game"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Mid Game",
+      "text": "Mid Game"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "End Game",
+      "text": "End Game"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Craft a Diamond Sword",
+      "text": "Craft a Diamond Sword"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Kill the Ender Dragon",
+      "text": "Kill the Ender Dragon"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1,
+        "mc_color_section": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 11,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§a",
+          "position": 9,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "Unlocks: {{COLOR}}{{ARG}}",
+      "text": "Unlocks: §a%s"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Minecraft",
+      "text": "Minecraft"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "The heart and story of the game",
+      "text": "The heart and story of the game"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Stone Age",
+      "text": "Stone Age"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Mine stone with your new pickaxe",
+      "text": "Mine stone with your new pickaxe"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Nether",
+      "text": "Nether"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Bring summer clothes",
+      "text": "Bring summer clothes"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "The End",
+      "text": "The End"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Or the beginning?",
+      "text": "Or the beginning?"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1,
+        "mc_color_section": 3
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "§6",
+          "position": 17,
+          "token": "{{COLOR1}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 15,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§b",
+          "position": 13,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§6",
+          "position": 0,
+          "token": "{{COLOR1}}"
+        }
+      ],
+      "protected": "{{COLOR1}}Welcome to {{COLOR2}}{{ARG}}{{COLOR1}}!",
+      "text": "§6Welcome to §b%s§6!"
+    },
+    {
+      "collapsed_positional_arg": [
+        "{{ARG}}",
+        "%d",
+        2
+      ],
+      "count_placeholders": {
+        "java_format": 2,
+        "mc_color_section": 5
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "§7",
+          "position": 44,
+          "token": "{{COLOR1}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%d",
+          "position": 42,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§e",
+          "position": 40,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§7",
+          "position": 28,
+          "token": "{{COLOR1}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%d",
+          "position": 26,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§e",
+          "position": 24,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§7",
+          "position": 0,
+          "token": "{{COLOR1}}"
+        }
+      ],
+      "protected": "{{COLOR1}}This modpack features {{COLOR2}}{{ARG}}{{COLOR1}} mods and {{COLOR2}}{{ARG}}{{COLOR1}} quests.",
+      "text": "§7This modpack features §e%d§7 mods and §e%d§7 quests."
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "mc_color_section": 4
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 59,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§b",
+          "position": 47,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 6,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§a",
+          "position": 0,
+          "token": "{{COLOR1}}"
+        }
+      ],
+      "protected": "{{COLOR1}}Tip:{{RESET}} If this is your first time, check the {{COLOR2}}Quest Book{{RESET}}!",
+      "text": "§aTip:§r If this is your first time, check the §bQuest Book§r!"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "다이아몬드",
+      "text": "다이아몬드"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "다이아몬드 검",
+      "text": "다이아몬드 검"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "다이아몬드 곡괭이",
+      "text": "다이아몬드 곡괭이"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "네더라이트 주괴",
+      "text": "네더라이트 주괴"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "네더라이트 검",
+      "text": "네더라이트 검"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "엔더 진주",
+      "text": "엔더 진주"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "황금 사과",
+      "text": "황금 사과"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "철 주괴",
+      "text": "철 주괴"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "금 주괴",
+      "text": "금 주괴"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "레드스톤",
+      "text": "레드스톤"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "에메랄드",
+      "text": "에메랄드"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "돌",
+      "text": "돌"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "화강암",
+      "text": "화강암"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "섬록암",
+      "text": "섬록암"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "안산암",
+      "text": "안산암"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "심층암",
+      "text": "심층암"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "네더랙",
+      "text": "네더랙"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "엔드 돌",
+      "text": "엔드 돌"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "흑요석",
+      "text": "흑요석"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "마법 부여대",
+      "text": "마법 부여대"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "제작대",
+      "text": "제작대"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "좀비",
+      "text": "좀비"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "스켈레톤",
+      "text": "스켈레톤"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "크리퍼",
+      "text": "크리퍼"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "거미",
+      "text": "거미"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "엔더맨",
+      "text": "엔더맨"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "엔더 드래곤",
+      "text": "엔더 드래곤"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "완료",
+      "text": "완료"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "취소",
+      "text": "취소"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "뒤로",
+      "text": "뒤로"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "예",
+      "text": "예"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "아니오",
+      "text": "아니오"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "싱글플레이",
+      "text": "싱글플레이"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "멀티플레이",
+      "text": "멀티플레이"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "설정...",
+      "text": "설정..."
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "게임 종료",
+      "text": "게임 종료"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "날카로움",
+      "text": "날카로움"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "강타",
+      "text": "강타"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "발화",
+      "text": "발화"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "내구성",
+      "text": "내구성"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "수선",
+      "text": "수선"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "효율",
+      "text": "효율"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "행운",
+      "text": "행운"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "섬세한 손길",
+      "text": "섬세한 손길"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%1$s",
+          "position": 0,
+          "token": "{{ARG}}"
+        }
+      ],
+      "protected": "{{ARG}}이(가) 마법에 의해 죽었습니다",
+      "text": "%1$s이(가) 마법에 의해 죽었습니다"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%2$s",
+          "position": 9,
+          "token": "{{ARG2}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%1$s",
+          "position": 0,
+          "token": "{{ARG1}}"
+        }
+      ],
+      "protected": "{{ARG1}}이(가) {{ARG2}}에게 죽었습니다",
+      "text": "%1$s이(가) %2$s에게 죽었습니다"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "마인크래프트",
+      "text": "마인크래프트"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "게임의 심장이자 이야기",
+      "text": "게임의 심장이자 이야기"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Copper Wand",
+      "text": "Copper Wand"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1,
+        "mc_color_section": 3
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "§7",
+          "position": 26,
+          "token": "{{COLOR1}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 24,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§b",
+          "position": 22,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§7",
+          "position": 0,
+          "token": "{{COLOR1}}"
+        }
+      ],
+      "protected": "{{COLOR1}}Right-click to cast {{COLOR2}}{{ARG}}{{COLOR1}}.",
+      "text": "§7Right-click to cast §b%s§7."
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Arcane Stone",
+      "text": "Arcane Stone"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "minecraft:book",
+      "text": "minecraft:book"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "testbook:basics",
+      "text": "testbook:basics"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "patchouli:text",
+      "text": "patchouli:text"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1,
+        "patchouli_macro": 3
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "VAR",
+          "original": "$(k:inventory)",
+          "position": 62,
+          "token": "{{VAR}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 37,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "$()",
+          "position": 28,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "$(l)",
+          "position": 15,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "Welcome to the {{COLOR}}Test Book{{RESET}}. Use {{ARG}} to navigate and press {{VAR}} to open your inventory.",
+      "text": "Welcome to the $(l)Test Book$(). Use %s to navigate and press $(k:inventory) to open your inventory."
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "Next Steps",
+      "text": "Next Steps"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "RESET",
+          "original": "$()",
+          "position": 32,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "$(item)",
+          "position": 9,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "Craft an {{COLOR}}Enchanting Table{{RESET}} when you gather enough resources.",
+      "text": "Craft an $(item)Enchanting Table$() when you gather enough resources."
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "mc_color_section": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "§K",
+          "position": 0,
+          "token": "{{COLOR}}"
+        }
+      ],
+      "protected": "{{COLOR}}x",
+      "text": "§Kx"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "mc_color_ampersand": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "COLOR",
+          "original": "&K",
+          "position": 8,
+          "token": "{{COLOR2}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "&K",
+          "position": 0,
+          "token": "{{COLOR1}}"
+        }
+      ],
+      "protected": "{{COLOR1}}x and {{COLOR2}}x",
+      "text": "&Kx and &Kx"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%١$s",
+          "position": 11,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%١$s",
+          "position": 0,
+          "token": "{{ARG}}"
+        }
+      ],
+      "protected": "{{ARG}} twice {{ARG}}",
+      "text": "%١$s twice %١$s"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "patchouli_macro": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "BR",
+          "original": "$(li٣)",
+          "position": 0,
+          "token": "{{BR}}"
+        }
+      ],
+      "protected": "{{BR}}bullet",
+      "text": "$(li٣)bullet"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "xml_tags": 2
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "</a>",
+          "position": 14,
+          "token": "{{TAG2}}"
+        },
+        {
+          "kind": "TAG",
+          "original": "<a\u001chref=x>",
+          "position": 0,
+          "token": "{{TAG1}}"
+        }
+      ],
+      "protected": "{{TAG1}}link{{TAG2}}",
+      "text": "<a\u001chref=x>link</a>"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "xml_tags": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "<ahref=x>",
+          "position": 0,
+          "token": "{{TAG}}"
+        }
+      ],
+      "protected": "{{TAG}}",
+      "text": "<ahref=x>"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "xml_tags": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "<a　href=x>",
+          "position": 0,
+          "token": "{{TAG}}"
+        }
+      ],
+      "protected": "{{TAG}}",
+      "text": "<a　href=x>"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "xml_tags": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "<tag² a=b>",
+          "position": 0,
+          "token": "{{TAG}}"
+        }
+      ],
+      "protected": "{{TAG}}",
+      "text": "<tag² a=b>"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "<éx a=b>",
+      "text": "<éx a=b>"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "xml_tags": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "<x_y a=b>",
+          "position": 0,
+          "token": "{{TAG}}"
+        }
+      ],
+      "protected": "{{TAG}}",
+      "text": "<x_y a=b>"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1,
+        "mc_color_section": 2,
+        "named_placeholder": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "VAR",
+          "original": "{player}",
+          "position": 11,
+          "token": "{{VAR}}"
+        },
+        {
+          "kind": "RESET",
+          "original": "§r",
+          "position": 8,
+          "token": "{{RESET}}"
+        },
+        {
+          "kind": "COLOR",
+          "original": "§a",
+          "position": 5,
+          "token": "{{COLOR}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 2,
+          "token": "{{ARG}}"
+        }
+      ],
+      "protected": "🍂 {{ARG}} {{COLOR}}🍂{{RESET}} {{VAR}}",
+      "text": "🍂 %s §a🍂§r {player}"
+    },
+    {
+      "collapsed_positional_arg": [
+        "{{ARG}}",
+        "%s",
+        2
+      ],
+      "count_placeholders": {
+        "java_format": 2
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 3,
+          "token": "{{ARG}}"
+        },
+        {
+          "kind": "ARG",
+          "original": "%s",
+          "position": 0,
+          "token": "{{ARG}}"
+        }
+      ],
+      "protected": "{{ARG}}\n{{ARG}}",
+      "text": "%s\n%s"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "java_format": 1
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "ARG",
+          "original": "%%",
+          "position": 0,
+          "token": "{{ARG}}"
+        }
+      ],
+      "protected": "{{ARG}}",
+      "text": "%%"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "named_placeholder": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "VAR",
+          "original": "{{ARG}",
+          "position": 0,
+          "token": "{{VAR}}"
+        }
+      ],
+      "protected": "{{VAR}}}",
+      "text": "{{ARG}}"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "js_template": 1,
+        "named_placeholder": 2
+      },
+      "is_only_placeholders": true,
+      "placeholders": [
+        {
+          "kind": "VAR",
+          "original": "{b}",
+          "position": 4,
+          "token": "{{VAR2}}"
+        },
+        {
+          "kind": "VAR",
+          "original": "${a}",
+          "position": 0,
+          "token": "{{VAR1}}"
+        }
+      ],
+      "protected": "{{VAR1}}{{VAR2}}",
+      "text": "${a}{b}"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "named_placeholder": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "VAR",
+          "original": "{a{b}",
+          "position": 1,
+          "token": "{{VAR}}"
+        }
+      ],
+      "protected": "${{VAR}}}",
+      "text": "${a{b}}"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {
+        "xml_tags": 1
+      },
+      "is_only_placeholders": false,
+      "placeholders": [
+        {
+          "kind": "TAG",
+          "original": "<<b>",
+          "position": 0,
+          "token": "{{TAG}}"
+        }
+      ],
+      "protected": "{{TAG}}>",
+      "text": "<<b>>"
+    },
+    {
+      "collapsed_positional_arg": null,
+      "count_placeholders": {},
+      "is_only_placeholders": false,
+      "placeholders": [],
+      "protected": "",
+      "text": ""
+    }
+  ],
+  "restore": [
+    {
+      "error": null,
+      "result": "§aTip:§r 누르세요 %s 열려면 §bQuest Book§r!",
+      "text": "§aTip:§r Press %s to open the §bQuest Book§r!",
+      "translated": "{{COLOR1}}Tip:{{RESET}} 누르세요 {{ARG}} 열려면 {{COLOR2}}Quest Book{{RESET}}!"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Durability: %s / %s'",
+      "result": null,
+      "text": "Durability: %s / %s",
+      "translated": "Durability:  / "
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Level %s'",
+      "result": null,
+      "text": "Level %s",
+      "translated": "Level {{ARG}} {{PH99}}"
+    },
+    {
+      "error": null,
+      "result": "§aHello§r %s and &6gold&r {player} <b>\\n",
+      "text": "§aHello§r %s and &6gold&r {player} <b>\\n",
+      "translated": "{{COLOR1}}Hello{{RESET1}} {{ARG}} and {{COLOR2}}gold{{RESET2}} {{VAR}} {{TAG}}{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "§6Gold§r %s / %s\\n§6More§r",
+      "text": "§6Gold§r %s / %s\\n§6More§r",
+      "translated": "{{COLOR}}Gold{{RESET}} {{ARG}} / {{ARG}}{{BR}}{{COLOR}}More{{RESET}}"
+    },
+    {
+      "error": null,
+      "result": "§6a§r §ab§r §6c",
+      "text": "§6a§r §ab§r §6c",
+      "translated": "{{COLOR1}}a{{RESET}} {{COLOR2}}b{{RESET}} {{COLOR1}}c"
+    },
+    {
+      "error": null,
+      "result": "§a초록§r 그리고 §6금색§r",
+      "text": "§6Gold§r and §aGreen§r",
+      "translated": "{{COLOR2}}초록{{RESET}} 그리고 {{COLOR1}}금색{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Durability: %s / %s'",
+      "result": null,
+      "text": "Durability: %s / %s",
+      "translated": "내구도: {{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Level %s'",
+      "result": null,
+      "text": "Level %s",
+      "translated": "레벨 {{ARG}} {{ARG}}"
+    },
+    {
+      "error": null,
+      "result": "<Error occurred, plz report to %s>",
+      "text": "<Error occurred, plz report to %s>",
+      "translated": "<Error occurred, plz report to {{ARG}}>"
+    },
+    {
+      "error": null,
+      "result": "<b>bold</b> and <color=red>red",
+      "text": "<b>bold</b> and <color=red>red",
+      "translated": "{{TAG1}}bold{{TAG2}} and {{TAG3}}red"
+    },
+    {
+      "error": null,
+      "result": "<%s>",
+      "text": "<%s>",
+      "translated": "<{{ARG}}>"
+    },
+    {
+      "error": null,
+      "result": "<font color=\"red\">hot</font> <a href='https://moru.gg'>link</a><br />",
+      "text": "<font color=\"red\">hot</font> <a href='https://moru.gg'>link</a><br />",
+      "translated": "{{TAG1}}hot{{TAG2}} {{TAG3}}link{{TAG4}}{{TAG5}}"
+    },
+    {
+      "error": null,
+      "result": "%3$s의 %2$s에 %1$s을(를) 더했습니다 (이제 %4$s입니다)",
+      "text": "Added %s to %s for %s (now %s)",
+      "translated": "{{ARG3}}의 {{ARG2}}에 {{ARG1}}을(를) 더했습니다 (이제 {{ARG4}}입니다)"
+    },
+    {
+      "error": null,
+      "result": "§6금§r %2$s / %1$s",
+      "text": "§6Gold§r %s / %s",
+      "translated": "{{COLOR}}금{{RESET}} {{ARG2}} / {{ARG1}}"
+    },
+    {
+      "error": null,
+      "result": "Added %s to %s for %s (now %s)",
+      "text": "Added %s to %s for %s (now %s)",
+      "translated": "Added {{ARG}} to {{ARG}} for {{ARG}} (now {{ARG}})"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Level %s'",
+      "result": null,
+      "text": "Level %s",
+      "translated": "레벨 {{ARG1}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%1$s was slain by %2$s'",
+      "result": null,
+      "text": "%1$s was slain by %2$s",
+      "translated": "{{ARG1}}이(가) {{ARG3}}에게 죽었습니다"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Added %s to %s for %s (now %s)'",
+      "result": null,
+      "text": "Added %s to %s for %s (now %s)",
+      "translated": "{{ARG}}의 {{ARG2}}에 {{ARG3}} {{ARG4}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Added %s to %s for %s (now %s)'",
+      "result": null,
+      "text": "Added %s to %s for %s (now %s)",
+      "translated": "{{ARG1}}의 {{ARG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Durability: %s / %s'",
+      "result": null,
+      "text": "Durability: %s / %s",
+      "translated": "내구도: {{ARG1}} / {{ARG1}}"
+    },
+    {
+      "error": null,
+      "result": "$()",
+      "text": "$()",
+      "translated": "{{RESET}}"
+    },
+    {
+      "error": null,
+      "result": "$(li)",
+      "text": "$(li)",
+      "translated": "{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "$(l)",
+      "text": "$(l)",
+      "translated": "{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "$(br)",
+      "text": "$(br)",
+      "translated": "{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "$(br2)",
+      "text": "$(br2)",
+      "translated": "{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "$(/l)",
+      "text": "$(/l)",
+      "translated": "{{TAG}}"
+    },
+    {
+      "error": null,
+      "result": "$(0)",
+      "text": "$(0)",
+      "translated": "{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "$(p)",
+      "text": "$(p)",
+      "translated": "{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "$(o)",
+      "text": "$(o)",
+      "translated": "{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "$(bold)",
+      "text": "$(bold)",
+      "translated": "{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "$(clear)",
+      "text": "$(clear)",
+      "translated": "{{RESET}}"
+    },
+    {
+      "error": null,
+      "result": "$(item)Enchanting Table$()",
+      "text": "$(item)Enchanting Table$()",
+      "translated": "{{COLOR}}Enchanting Table{{RESET}}"
+    },
+    {
+      "error": null,
+      "result": "$(thing)Prismatic Shard$()",
+      "text": "$(thing)Prismatic Shard$()",
+      "translated": "{{COLOR}}Prismatic Shard{{RESET}}"
+    },
+    {
+      "error": null,
+      "result": "See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)",
+      "text": "See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)",
+      "translated": "See: {{TAG1}}Pawpaw Tree{{TAG2}}"
+    },
+    {
+      "error": null,
+      "result": "See: $(l:buildinggadgets2:copypaste)Copy Paste$(/l)",
+      "text": "See: $(l:buildinggadgets2:copypaste)Copy Paste$(/l)",
+      "translated": "See: {{TAG1}}Copy Paste{{TAG2}}"
+    },
+    {
+      "error": null,
+      "result": "Press $(k:inventory) to open your inventory.",
+      "text": "Press $(k:inventory) to open your inventory.",
+      "translated": "Press {{VAR}} to open your inventory."
+    },
+    {
+      "error": null,
+      "result": "$(#b0b)purple$() and $(#490)green$()",
+      "text": "$(#b0b)purple$() and $(#490)green$()",
+      "translated": "{{COLOR1}}purple{{RESET}} and {{COLOR2}}green{{RESET}}"
+    },
+    {
+      "error": null,
+      "result": "$(t:Hover me)tooltip$(/t)",
+      "text": "$(t:Hover me)tooltip$(/t)",
+      "translated": "{{TAG1}}tooltip{{TAG2}}"
+    },
+    {
+      "error": null,
+      "result": "$(li2)nested bullet",
+      "text": "$(li2)nested bullet",
+      "translated": "{{BR}}nested bullet"
+    },
+    {
+      "error": null,
+      "result": "Hello $(playername)!",
+      "text": "Hello $(playername)!",
+      "translated": "Hello {{VAR}}!"
+    },
+    {
+      "error": null,
+      "result": "$(c:/give @s stone)run$(/c)",
+      "text": "$(c:/give @s stone)run$(/c)",
+      "translated": "{{TAG1}}run{{TAG2}}"
+    },
+    {
+      "error": null,
+      "result": "$(l)Stats$()$(li):coin: 80$(li)🍂 §4Autumn§r$(li)Yield: 1$(li)Grow stages: 8$(br2)$(l)Notes$()$(li)See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)",
+      "text": "$(l)Stats$()$(li):coin: 80$(li)🍂 §4Autumn§r$(li)Yield: 1$(li)Grow stages: 8$(br2)$(l)Notes$()$(li)See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)",
+      "translated": "{{COLOR1}}Stats{{RESET1}}{{BR1}}:coin: 80{{BR1}}🍂 {{COLOR2}}Autumn{{RESET2}}{{BR1}}Yield: 1{{BR1}}Grow stages: 8{{BR2}}{{COLOR1}}Notes{{RESET1}}{{BR1}}See: {{TAG1}}Pawpaw Tree{{TAG2}}"
+    },
+    {
+      "error": null,
+      "result": "$(l)능력치$()$(li):coin: 80$(li)🍂 §4가을§r$(li)수확량: 1$(li)성장 단계: 8$(br2)$(l)참고$()$(li)참조: $(l:trees/pams/pawpaw)포포나무$(/l)",
+      "text": "$(l)Stats$()$(li):coin: 80$(li)🍂 §4Autumn§r$(li)Yield: 1$(li)Grow stages: 8$(br2)$(l)Notes$()$(li)See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)",
+      "translated": "{{COLOR1}}능력치{{RESET1}}{{BR1}}:coin: 80{{BR1}}🍂 {{COLOR2}}가을{{RESET2}}{{BR1}}수확량: 1{{BR1}}성장 단계: 8{{BR2}}{{COLOR1}}참고{{RESET1}}{{BR1}}참조: {{TAG1}}포포나무{{TAG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)First$(li)Second'",
+      "result": null,
+      "text": "$(li)First$(li)Second",
+      "translated": "첫째{{BR}}둘째"
+    },
+    {
+      "error": null,
+      "result": "$(l)Bold$() $(l:page)Link$(/l)",
+      "text": "$(l)Bold$() $(l:page)Link$(/l)",
+      "translated": "{{COLOR}}Bold{{RESET}} {{TAG1}}Link{{TAG2}}"
+    },
+    {
+      "error": null,
+      "result": "$(t:Press %s now)Go$(/t)",
+      "text": "$(t:Press %s now)Go$(/t)",
+      "translated": "{{TAG1}}Go{{TAG2}}"
+    },
+    {
+      "error": null,
+      "result": "$(li)%3$s의 %2$s에 %1$s을(를) 더했습니다 (이제 %4$s입니다)",
+      "text": "$(li)Added %s to %s for %s (now %s)",
+      "translated": "{{BR}}{{ARG3}}의 {{ARG2}}에 {{ARG1}}을(를) 더했습니다 (이제 {{ARG4}}입니다)"
+    },
+    {
+      "error": null,
+      "result": "$(li)Durability: %s / %s$(br)",
+      "text": "$(li)Durability: %s / %s$(br)",
+      "translated": "{{BR1}}Durability: {{ARG}} / {{ARG}}{{BR2}}"
+    },
+    {
+      "error": null,
+      "result": "§6금",
+      "text": "§6Gold",
+      "translated": "{{COLOR}}금"
+    },
+    {
+      "error": null,
+      "result": "§a금",
+      "text": "§aGold",
+      "translated": "{{COLOR}}금"
+    },
+    {
+      "error": null,
+      "result": "§6Hello §b%s§6! Use %1$s and {player} plus <b>bold</b>\\n done",
+      "text": "§6Hello §b%s§6! Use %1$s and {player} plus <b>bold</b>\\n done",
+      "translated": "{{COLOR1}}Hello {{COLOR2}}{{ARG1}}{{COLOR1}}! Use {{ARG2}} and {{VAR}} plus {{TAG1}}bold{{TAG2}}{{BR}} done"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Hello §b%s§6! Use %1$s and {player} plus <b>bold</b>\\n done'",
+      "result": null,
+      "text": "§6Hello §b%s§6! Use %1$s and {player} plus <b>bold</b>\\n done",
+      "translated": "Hello {{COLOR2}}{{ARG1}}{{COLOR1}}! Use {{ARG2}} and {{VAR}} plus {{TAG1}}bold{{TAG2}}{{BR}} done"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Hello §b%s§6! Use %1$s and {player} plus <b>bold</b>\\n done'",
+      "result": null,
+      "text": "§6Hello §b%s§6! Use %1$s and {player} plus <b>bold</b>\\n done",
+      "translated": "{{COLOR1}}Hello {{COLOR2}}{{ARG1}}{{COLOR1}}! Use {{ARG2}} and {{VAR}} plus {{TAG1}}bold{{TAG2}}{{BR}} done{{COLOR1}}"
+    },
+    {
+      "error": null,
+      "result": "§aTip:§r Press %s to open the §bQuest Book§r!",
+      "text": "§aTip:§r Press %s to open the §bQuest Book§r!",
+      "translated": "{{COLOR1}}Tip:{{RESET}} Press {{ARG}} to open the {{COLOR2}}Quest Book{{RESET}}!"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§aTip:§r Press %s to open the §bQuest Book§r!'",
+      "result": null,
+      "text": "§aTip:§r Press %s to open the §bQuest Book§r!",
+      "translated": "Tip:{{RESET}} Press {{ARG}} to open the {{COLOR2}}Quest Book{{RESET}}!"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§aTip:§r Press %s to open the §bQuest Book§r!'",
+      "result": null,
+      "text": "§aTip:§r Press %s to open the §bQuest Book§r!",
+      "translated": "{{COLOR1}}Tip:{{RESET}} Press {{ARG}} to open the {{COLOR2}}Quest Book{{RESET}}!{{COLOR1}}"
+    },
+    {
+      "error": null,
+      "result": "Durability: %s / %s",
+      "text": "Durability: %s / %s",
+      "translated": "Durability: {{ARG}} / {{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Durability: %s / %s'",
+      "result": null,
+      "text": "Durability: %s / %s",
+      "translated": "Durability:  / {{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Durability: %s / %s'",
+      "result": null,
+      "text": "Durability: %s / %s",
+      "translated": "Durability: {{ARG}} / {{ARG}}{{ARG}}"
+    },
+    {
+      "error": null,
+      "result": "Durability: %2$s / %1$s",
+      "text": "Durability: %s / %s",
+      "translated": "Durability: {{ARG2}} / {{ARG1}}"
+    },
+    {
+      "error": null,
+      "result": "Level %s",
+      "text": "Level %s",
+      "translated": "Level {{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Level %s'",
+      "result": null,
+      "text": "Level %s",
+      "translated": "Level "
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Level %s'",
+      "result": null,
+      "text": "Level %s",
+      "translated": "Level {{ARG}}{{ARG}}"
+    },
+    {
+      "error": null,
+      "result": "§a%s§r",
+      "text": "§a%s§r",
+      "translated": "{{COLOR}}{{ARG}}{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§a%s§r'",
+      "result": null,
+      "text": "§a%s§r",
+      "translated": "{{ARG}}{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§a%s§r'",
+      "result": null,
+      "text": "§a%s§r",
+      "translated": "{{COLOR}}{{ARG}}{{RESET}}{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "§aHello§r",
+      "text": "§aHello§r",
+      "translated": "{{COLOR}}Hello{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§aHello§r'",
+      "result": null,
+      "text": "§aHello§r",
+      "translated": "Hello{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§aHello§r'",
+      "result": null,
+      "text": "§aHello§r",
+      "translated": "{{COLOR}}Hello{{RESET}}{{COLOR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§aHello§r %s and &6gold&r {player} <b>\\n'",
+      "result": null,
+      "text": "§aHello§r %s and &6gold&r {player} <b>\\n",
+      "translated": "Hello{{RESET1}} {{ARG}} and {{COLOR2}}gold{{RESET2}} {{VAR}} {{TAG}}{{BR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§aHello§r %s and &6gold&r {player} <b>\\n'",
+      "result": null,
+      "text": "§aHello§r %s and &6gold&r {player} <b>\\n",
+      "translated": "{{COLOR1}}Hello{{RESET1}} {{ARG}} and {{COLOR2}}gold{{RESET2}} {{VAR}} {{TAG}}{{BR}}{{COLOR1}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Gold§r %s / %s\\n§6More§r'",
+      "result": null,
+      "text": "§6Gold§r %s / %s\\n§6More§r",
+      "translated": "Gold{{RESET}} {{ARG}} / {{ARG}}{{BR}}{{COLOR}}More{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Gold§r %s / %s\\n§6More§r'",
+      "result": null,
+      "text": "§6Gold§r %s / %s\\n§6More§r",
+      "translated": "{{COLOR}}Gold{{RESET}} {{ARG}} / {{ARG}}{{BR}}{{COLOR}}More{{RESET}}{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "§6Gold§r %2$s / %1$s\\n§6More§r",
+      "text": "§6Gold§r %s / %s\\n§6More§r",
+      "translated": "{{COLOR}}Gold{{RESET}} {{ARG2}} / {{ARG1}}{{BR}}{{COLOR}}More{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6a§r §ab§r §6c'",
+      "result": null,
+      "text": "§6a§r §ab§r §6c",
+      "translated": "a{{RESET}} {{COLOR2}}b{{RESET}} {{COLOR1}}c"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6a§r §ab§r §6c'",
+      "result": null,
+      "text": "§6a§r §ab§r §6c",
+      "translated": "{{COLOR1}}a{{RESET}} {{COLOR2}}b{{RESET}} {{COLOR1}}c{{COLOR1}}"
+    },
+    {
+      "error": null,
+      "result": "§6Gold§r and §aGreen§r",
+      "text": "§6Gold§r and §aGreen§r",
+      "translated": "{{COLOR1}}Gold{{RESET}} and {{COLOR2}}Green{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Gold§r and §aGreen§r'",
+      "result": null,
+      "text": "§6Gold§r and §aGreen§r",
+      "translated": "Gold{{RESET}} and {{COLOR2}}Green{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Gold§r and §aGreen§r'",
+      "result": null,
+      "text": "§6Gold§r and §aGreen§r",
+      "translated": "{{COLOR1}}Gold{{RESET}} and {{COLOR2}}Green{{RESET}}{{COLOR1}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<Error occurred, plz report to %s>'",
+      "result": null,
+      "text": "<Error occurred, plz report to %s>",
+      "translated": "<Error occurred, plz report to >"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<Error occurred, plz report to %s>'",
+      "result": null,
+      "text": "<Error occurred, plz report to %s>",
+      "translated": "<Error occurred, plz report to {{ARG}}>{{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<b>bold</b> and <color=red>red'",
+      "result": null,
+      "text": "<b>bold</b> and <color=red>red",
+      "translated": "bold{{TAG2}} and {{TAG3}}red"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<b>bold</b> and <color=red>red'",
+      "result": null,
+      "text": "<b>bold</b> and <color=red>red",
+      "translated": "{{TAG1}}bold{{TAG2}} and {{TAG3}}red{{TAG1}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<%s>'",
+      "result": null,
+      "text": "<%s>",
+      "translated": "<>"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<%s>'",
+      "result": null,
+      "text": "<%s>",
+      "translated": "<{{ARG}}>{{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<font color=\"red\">hot</font> <a href='https://moru.gg'>link</a><br />'",
+      "result": null,
+      "text": "<font color=\"red\">hot</font> <a href='https://moru.gg'>link</a><br />",
+      "translated": "hot{{TAG2}} {{TAG3}}link{{TAG4}}{{TAG5}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<font color=\"red\">hot</font> <a href='https://moru.gg'>link</a><br />'",
+      "result": null,
+      "text": "<font color=\"red\">hot</font> <a href='https://moru.gg'>link</a><br />",
+      "translated": "{{TAG1}}hot{{TAG2}} {{TAG3}}link{{TAG4}}{{TAG5}}{{TAG1}}"
+    },
+    {
+      "error": null,
+      "result": "<Error occurred plz report>",
+      "text": "<Error occurred plz report>",
+      "translated": "<Error occurred plz report>"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Added %s to %s for %s (now %s)'",
+      "result": null,
+      "text": "Added %s to %s for %s (now %s)",
+      "translated": "Added  to {{ARG}} for {{ARG}} (now {{ARG}})"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Added %s to %s for %s (now %s)'",
+      "result": null,
+      "text": "Added %s to %s for %s (now %s)",
+      "translated": "Added {{ARG}} to {{ARG}} for {{ARG}} (now {{ARG}}){{ARG}}"
+    },
+    {
+      "error": null,
+      "result": "Added %4$s to %3$s for %2$s (now %1$s)",
+      "text": "Added %s to %s for %s (now %s)",
+      "translated": "Added {{ARG4}} to {{ARG3}} for {{ARG2}} (now {{ARG1}})"
+    },
+    {
+      "error": null,
+      "result": "§6Gold§r %s / %s",
+      "text": "§6Gold§r %s / %s",
+      "translated": "{{COLOR}}Gold{{RESET}} {{ARG}} / {{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Gold§r %s / %s'",
+      "result": null,
+      "text": "§6Gold§r %s / %s",
+      "translated": "Gold{{RESET}} {{ARG}} / {{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Gold§r %s / %s'",
+      "result": null,
+      "text": "§6Gold§r %s / %s",
+      "translated": "{{COLOR}}Gold{{RESET}} {{ARG}} / {{ARG}}{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "§6Gold§r %2$s / %1$s",
+      "text": "§6Gold§r %s / %s",
+      "translated": "{{COLOR}}Gold{{RESET}} {{ARG2}} / {{ARG1}}"
+    },
+    {
+      "error": null,
+      "result": "%1$s was slain by %2$s",
+      "text": "%1$s was slain by %2$s",
+      "translated": "{{ARG1}} was slain by {{ARG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%1$s was slain by %2$s'",
+      "result": null,
+      "text": "%1$s was slain by %2$s",
+      "translated": " was slain by {{ARG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%1$s was slain by %2$s'",
+      "result": null,
+      "text": "%1$s was slain by %2$s",
+      "translated": "{{ARG1}} was slain by {{ARG2}}{{ARG1}}"
+    },
+    {
+      "error": null,
+      "result": "%1$s trusts %1$s",
+      "text": "%1$s trusts %1$s",
+      "translated": "{{ARG}} trusts {{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%1$s trusts %1$s'",
+      "result": null,
+      "text": "%1$s trusts %1$s",
+      "translated": " trusts {{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%1$s trusts %1$s'",
+      "result": null,
+      "text": "%1$s trusts %1$s",
+      "translated": "{{ARG}} trusts {{ARG}}{{ARG}}"
+    },
+    {
+      "error": null,
+      "result": "100%% of 100%%",
+      "text": "100%% of 100%%",
+      "translated": "100{{ARG}} of 100{{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '100%% of 100%%'",
+      "result": null,
+      "text": "100%% of 100%%",
+      "translated": "100 of 100{{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '100%% of 100%%'",
+      "result": null,
+      "text": "100%% of 100%%",
+      "translated": "100{{ARG}} of 100{{ARG}}{{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$()'",
+      "result": null,
+      "text": "$()",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$()'",
+      "result": null,
+      "text": "$()",
+      "translated": "{{RESET}}{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)'",
+      "result": null,
+      "text": "$(li)",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)'",
+      "result": null,
+      "text": "$(li)",
+      "translated": "{{BR}}{{BR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(l)'",
+      "result": null,
+      "text": "$(l)",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(l)'",
+      "result": null,
+      "text": "$(l)",
+      "translated": "{{COLOR}}{{COLOR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(br)'",
+      "result": null,
+      "text": "$(br)",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(br)'",
+      "result": null,
+      "text": "$(br)",
+      "translated": "{{BR}}{{BR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(br2)'",
+      "result": null,
+      "text": "$(br2)",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(br2)'",
+      "result": null,
+      "text": "$(br2)",
+      "translated": "{{BR}}{{BR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(/l)'",
+      "result": null,
+      "text": "$(/l)",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(/l)'",
+      "result": null,
+      "text": "$(/l)",
+      "translated": "{{TAG}}{{TAG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(0)'",
+      "result": null,
+      "text": "$(0)",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(0)'",
+      "result": null,
+      "text": "$(0)",
+      "translated": "{{COLOR}}{{COLOR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(p)'",
+      "result": null,
+      "text": "$(p)",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(p)'",
+      "result": null,
+      "text": "$(p)",
+      "translated": "{{BR}}{{BR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(o)'",
+      "result": null,
+      "text": "$(o)",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(o)'",
+      "result": null,
+      "text": "$(o)",
+      "translated": "{{COLOR}}{{COLOR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(bold)'",
+      "result": null,
+      "text": "$(bold)",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(bold)'",
+      "result": null,
+      "text": "$(bold)",
+      "translated": "{{COLOR}}{{COLOR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(clear)'",
+      "result": null,
+      "text": "$(clear)",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(clear)'",
+      "result": null,
+      "text": "$(clear)",
+      "translated": "{{RESET}}{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(item)Enchanting Table$()'",
+      "result": null,
+      "text": "$(item)Enchanting Table$()",
+      "translated": "Enchanting Table{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(item)Enchanting Table$()'",
+      "result": null,
+      "text": "$(item)Enchanting Table$()",
+      "translated": "{{COLOR}}Enchanting Table{{RESET}}{{COLOR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(thing)Prismatic Shard$()'",
+      "result": null,
+      "text": "$(thing)Prismatic Shard$()",
+      "translated": "Prismatic Shard{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(thing)Prismatic Shard$()'",
+      "result": null,
+      "text": "$(thing)Prismatic Shard$()",
+      "translated": "{{COLOR}}Prismatic Shard{{RESET}}{{COLOR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)'",
+      "result": null,
+      "text": "See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)",
+      "translated": "See: Pawpaw Tree{{TAG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)'",
+      "result": null,
+      "text": "See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)",
+      "translated": "See: {{TAG1}}Pawpaw Tree{{TAG2}}{{TAG1}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'See: $(l:buildinggadgets2:copypaste)Copy Paste$(/l)'",
+      "result": null,
+      "text": "See: $(l:buildinggadgets2:copypaste)Copy Paste$(/l)",
+      "translated": "See: Copy Paste{{TAG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'See: $(l:buildinggadgets2:copypaste)Copy Paste$(/l)'",
+      "result": null,
+      "text": "See: $(l:buildinggadgets2:copypaste)Copy Paste$(/l)",
+      "translated": "See: {{TAG1}}Copy Paste{{TAG2}}{{TAG1}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Press $(k:inventory) to open your inventory.'",
+      "result": null,
+      "text": "Press $(k:inventory) to open your inventory.",
+      "translated": "Press  to open your inventory."
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Press $(k:inventory) to open your inventory.'",
+      "result": null,
+      "text": "Press $(k:inventory) to open your inventory.",
+      "translated": "Press {{VAR}} to open your inventory.{{VAR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(#b0b)purple$() and $(#490)green$()'",
+      "result": null,
+      "text": "$(#b0b)purple$() and $(#490)green$()",
+      "translated": "purple{{RESET}} and {{COLOR2}}green{{RESET}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(#b0b)purple$() and $(#490)green$()'",
+      "result": null,
+      "text": "$(#b0b)purple$() and $(#490)green$()",
+      "translated": "{{COLOR1}}purple{{RESET}} and {{COLOR2}}green{{RESET}}{{COLOR1}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(t:Hover me)tooltip$(/t)'",
+      "result": null,
+      "text": "$(t:Hover me)tooltip$(/t)",
+      "translated": "tooltip{{TAG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(t:Hover me)tooltip$(/t)'",
+      "result": null,
+      "text": "$(t:Hover me)tooltip$(/t)",
+      "translated": "{{TAG1}}tooltip{{TAG2}}{{TAG1}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li2)nested bullet'",
+      "result": null,
+      "text": "$(li2)nested bullet",
+      "translated": "nested bullet"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li2)nested bullet'",
+      "result": null,
+      "text": "$(li2)nested bullet",
+      "translated": "{{BR}}nested bullet{{BR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Hello $(playername)!'",
+      "result": null,
+      "text": "Hello $(playername)!",
+      "translated": "Hello !"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Hello $(playername)!'",
+      "result": null,
+      "text": "Hello $(playername)!",
+      "translated": "Hello {{VAR}}!{{VAR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(c:/give @s stone)run$(/c)'",
+      "result": null,
+      "text": "$(c:/give @s stone)run$(/c)",
+      "translated": "run{{TAG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(c:/give @s stone)run$(/c)'",
+      "result": null,
+      "text": "$(c:/give @s stone)run$(/c)",
+      "translated": "{{TAG1}}run{{TAG2}}{{TAG1}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(l)Stats$()$(li):coin: 80$(li)🍂 §4Autumn§r$(li)Yield: 1$(li)Grow stages: 8$(br2)$(l)Notes$()$(li)See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)'",
+      "result": null,
+      "text": "$(l)Stats$()$(li):coin: 80$(li)🍂 §4Autumn§r$(li)Yield: 1$(li)Grow stages: 8$(br2)$(l)Notes$()$(li)See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)",
+      "translated": "Stats{{RESET1}}{{BR1}}:coin: 80{{BR1}}🍂 {{COLOR2}}Autumn{{RESET2}}{{BR1}}Yield: 1{{BR1}}Grow stages: 8{{BR2}}{{COLOR1}}Notes{{RESET1}}{{BR1}}See: {{TAG1}}Pawpaw Tree{{TAG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(l)Stats$()$(li):coin: 80$(li)🍂 §4Autumn§r$(li)Yield: 1$(li)Grow stages: 8$(br2)$(l)Notes$()$(li)See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)'",
+      "result": null,
+      "text": "$(l)Stats$()$(li):coin: 80$(li)🍂 §4Autumn§r$(li)Yield: 1$(li)Grow stages: 8$(br2)$(l)Notes$()$(li)See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)",
+      "translated": "{{COLOR1}}Stats{{RESET1}}{{BR1}}:coin: 80{{BR1}}🍂 {{COLOR2}}Autumn{{RESET2}}{{BR1}}Yield: 1{{BR1}}Grow stages: 8{{BR2}}{{COLOR1}}Notes{{RESET1}}{{BR1}}See: {{TAG1}}Pawpaw Tree{{TAG2}}{{COLOR1}}"
+    },
+    {
+      "error": null,
+      "result": "$(li)First$(li)Second",
+      "text": "$(li)First$(li)Second",
+      "translated": "{{BR}}First{{BR}}Second"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)First$(li)Second'",
+      "result": null,
+      "text": "$(li)First$(li)Second",
+      "translated": "First{{BR}}Second"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)First$(li)Second'",
+      "result": null,
+      "text": "$(li)First$(li)Second",
+      "translated": "{{BR}}First{{BR}}Second{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "$(br2)$(li)",
+      "text": "$(br2)$(li)",
+      "translated": "{{BR1}}{{BR2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(br2)$(li)'",
+      "result": null,
+      "text": "$(br2)$(li)",
+      "translated": "{{BR2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(br2)$(li)'",
+      "result": null,
+      "text": "$(br2)$(li)",
+      "translated": "{{BR1}}{{BR2}}{{BR1}}"
+    },
+    {
+      "error": null,
+      "result": "$(li)Yield: 1",
+      "text": "$(li)Yield: 1",
+      "translated": "{{BR}}Yield: 1"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)Yield: 1'",
+      "result": null,
+      "text": "$(li)Yield: 1",
+      "translated": "Yield: 1"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)Yield: 1'",
+      "result": null,
+      "text": "$(li)Yield: 1",
+      "translated": "{{BR}}Yield: 1{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(br)y",
+      "text": "x$(br)y",
+      "translated": "x{{BR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(br)y'",
+      "result": null,
+      "text": "x$(br)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(br)y'",
+      "result": null,
+      "text": "x$(br)y",
+      "translated": "x{{BR}}y{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(br2)y",
+      "text": "x$(br2)y",
+      "translated": "x{{BR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(br2)y'",
+      "result": null,
+      "text": "x$(br2)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(br2)y'",
+      "result": null,
+      "text": "x$(br2)y",
+      "translated": "x{{BR}}y{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(2br)y",
+      "text": "x$(2br)y",
+      "translated": "x{{BR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(2br)y'",
+      "result": null,
+      "text": "x$(2br)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(2br)y'",
+      "result": null,
+      "text": "x$(2br)y",
+      "translated": "x{{BR}}y{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(p)y",
+      "text": "x$(p)y",
+      "translated": "x{{BR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(p)y'",
+      "result": null,
+      "text": "x$(p)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(p)y'",
+      "result": null,
+      "text": "x$(p)y",
+      "translated": "x{{BR}}y{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(li)y",
+      "text": "x$(li)y",
+      "translated": "x{{BR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(li)y'",
+      "result": null,
+      "text": "x$(li)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(li)y'",
+      "result": null,
+      "text": "x$(li)y",
+      "translated": "x{{BR}}y{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(li2)y",
+      "text": "x$(li2)y",
+      "translated": "x{{BR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(li2)y'",
+      "result": null,
+      "text": "x$(li2)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(li2)y'",
+      "result": null,
+      "text": "x$(li2)y",
+      "translated": "x{{BR}}y{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "x$()y",
+      "text": "x$()y",
+      "translated": "x{{RESET}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$()y'",
+      "result": null,
+      "text": "x$()y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$()y'",
+      "result": null,
+      "text": "x$()y",
+      "translated": "x{{RESET}}y{{RESET}}"
+    },
+    {
+      "error": null,
+      "result": "x$(reset)y",
+      "text": "x$(reset)y",
+      "translated": "x{{RESET}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(reset)y'",
+      "result": null,
+      "text": "x$(reset)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(reset)y'",
+      "result": null,
+      "text": "x$(reset)y",
+      "translated": "x{{RESET}}y{{RESET}}"
+    },
+    {
+      "error": null,
+      "result": "x$(clear)y",
+      "text": "x$(clear)y",
+      "translated": "x{{RESET}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(clear)y'",
+      "result": null,
+      "text": "x$(clear)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(clear)y'",
+      "result": null,
+      "text": "x$(clear)y",
+      "translated": "x{{RESET}}y{{RESET}}"
+    },
+    {
+      "error": null,
+      "result": "x$(nocolor)y",
+      "text": "x$(nocolor)y",
+      "translated": "x{{RESET}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(nocolor)y'",
+      "result": null,
+      "text": "x$(nocolor)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(nocolor)y'",
+      "result": null,
+      "text": "x$(nocolor)y",
+      "translated": "x{{RESET}}y{{RESET}}"
+    },
+    {
+      "error": null,
+      "result": "x$(l:entry/path)y",
+      "text": "x$(l:entry/path)y",
+      "translated": "x{{TAG}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(l:entry/path)y'",
+      "result": null,
+      "text": "x$(l:entry/path)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(l:entry/path)y'",
+      "result": null,
+      "text": "x$(l:entry/path)y",
+      "translated": "x{{TAG}}y{{TAG}}"
+    },
+    {
+      "error": null,
+      "result": "x$(/l)y",
+      "text": "x$(/l)y",
+      "translated": "x{{TAG}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(/l)y'",
+      "result": null,
+      "text": "x$(/l)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(/l)y'",
+      "result": null,
+      "text": "x$(/l)y",
+      "translated": "x{{TAG}}y{{TAG}}"
+    },
+    {
+      "error": null,
+      "result": "x$(t:Hover me)y",
+      "text": "x$(t:Hover me)y",
+      "translated": "x{{TAG}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(t:Hover me)y'",
+      "result": null,
+      "text": "x$(t:Hover me)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(t:Hover me)y'",
+      "result": null,
+      "text": "x$(t:Hover me)y",
+      "translated": "x{{TAG}}y{{TAG}}"
+    },
+    {
+      "error": null,
+      "result": "x$(/t)y",
+      "text": "x$(/t)y",
+      "translated": "x{{TAG}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(/t)y'",
+      "result": null,
+      "text": "x$(/t)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(/t)y'",
+      "result": null,
+      "text": "x$(/t)y",
+      "translated": "x{{TAG}}y{{TAG}}"
+    },
+    {
+      "error": null,
+      "result": "x$(c:/give @s stone)y",
+      "text": "x$(c:/give @s stone)y",
+      "translated": "x{{TAG}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(c:/give @s stone)y'",
+      "result": null,
+      "text": "x$(c:/give @s stone)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(c:/give @s stone)y'",
+      "result": null,
+      "text": "x$(c:/give @s stone)y",
+      "translated": "x{{TAG}}y{{TAG}}"
+    },
+    {
+      "error": null,
+      "result": "x$(/c)y",
+      "text": "x$(/c)y",
+      "translated": "x{{TAG}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(/c)y'",
+      "result": null,
+      "text": "x$(/c)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(/c)y'",
+      "result": null,
+      "text": "x$(/c)y",
+      "translated": "x{{TAG}}y{{TAG}}"
+    },
+    {
+      "error": null,
+      "result": "x$(k:inventory)y",
+      "text": "x$(k:inventory)y",
+      "translated": "x{{VAR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(k:inventory)y'",
+      "result": null,
+      "text": "x$(k:inventory)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(k:inventory)y'",
+      "result": null,
+      "text": "x$(k:inventory)y",
+      "translated": "x{{VAR}}y{{VAR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(playername)y",
+      "text": "x$(playername)y",
+      "translated": "x{{VAR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(playername)y'",
+      "result": null,
+      "text": "x$(playername)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(playername)y'",
+      "result": null,
+      "text": "x$(playername)y",
+      "translated": "x{{VAR}}y{{VAR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(l)y",
+      "text": "x$(l)y",
+      "translated": "x{{COLOR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(l)y'",
+      "result": null,
+      "text": "x$(l)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(l)y'",
+      "result": null,
+      "text": "x$(l)y",
+      "translated": "x{{COLOR}}y{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(o)y",
+      "text": "x$(o)y",
+      "translated": "x{{COLOR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(o)y'",
+      "result": null,
+      "text": "x$(o)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(o)y'",
+      "result": null,
+      "text": "x$(o)y",
+      "translated": "x{{COLOR}}y{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(m)y",
+      "text": "x$(m)y",
+      "translated": "x{{COLOR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(m)y'",
+      "result": null,
+      "text": "x$(m)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(m)y'",
+      "result": null,
+      "text": "x$(m)y",
+      "translated": "x{{COLOR}}y{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(n)y",
+      "text": "x$(n)y",
+      "translated": "x{{COLOR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(n)y'",
+      "result": null,
+      "text": "x$(n)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(n)y'",
+      "result": null,
+      "text": "x$(n)y",
+      "translated": "x{{COLOR}}y{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(k)y",
+      "text": "x$(k)y",
+      "translated": "x{{COLOR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(k)y'",
+      "result": null,
+      "text": "x$(k)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(k)y'",
+      "result": null,
+      "text": "x$(k)y",
+      "translated": "x{{COLOR}}y{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(bold)y",
+      "text": "x$(bold)y",
+      "translated": "x{{COLOR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(bold)y'",
+      "result": null,
+      "text": "x$(bold)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(bold)y'",
+      "result": null,
+      "text": "x$(bold)y",
+      "translated": "x{{COLOR}}y{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(italics)y",
+      "text": "x$(italics)y",
+      "translated": "x{{COLOR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(italics)y'",
+      "result": null,
+      "text": "x$(italics)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(italics)y'",
+      "result": null,
+      "text": "x$(italics)y",
+      "translated": "x{{COLOR}}y{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(0)y",
+      "text": "x$(0)y",
+      "translated": "x{{COLOR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(0)y'",
+      "result": null,
+      "text": "x$(0)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(0)y'",
+      "result": null,
+      "text": "x$(0)y",
+      "translated": "x{{COLOR}}y{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(f)y",
+      "text": "x$(f)y",
+      "translated": "x{{COLOR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(f)y'",
+      "result": null,
+      "text": "x$(f)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(f)y'",
+      "result": null,
+      "text": "x$(f)y",
+      "translated": "x{{COLOR}}y{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(#b0b)y",
+      "text": "x$(#b0b)y",
+      "translated": "x{{COLOR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(#b0b)y'",
+      "result": null,
+      "text": "x$(#b0b)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(#b0b)y'",
+      "result": null,
+      "text": "x$(#b0b)y",
+      "translated": "x{{COLOR}}y{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(#ff0000)y",
+      "text": "x$(#ff0000)y",
+      "translated": "x{{COLOR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(#ff0000)y'",
+      "result": null,
+      "text": "x$(#ff0000)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(#ff0000)y'",
+      "result": null,
+      "text": "x$(#ff0000)y",
+      "translated": "x{{COLOR}}y{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(item)y",
+      "text": "x$(item)y",
+      "translated": "x{{COLOR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(item)y'",
+      "result": null,
+      "text": "x$(item)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(item)y'",
+      "result": null,
+      "text": "x$(item)y",
+      "translated": "x{{COLOR}}y{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "x$(thing)y",
+      "text": "x$(thing)y",
+      "translated": "x{{COLOR}}y"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(thing)y'",
+      "result": null,
+      "text": "x$(thing)y",
+      "translated": "xy"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'x$(thing)y'",
+      "result": null,
+      "text": "x$(thing)y",
+      "translated": "x{{COLOR}}y{{COLOR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(l)Bold$() $(l:page)Link$(/l)'",
+      "result": null,
+      "text": "$(l)Bold$() $(l:page)Link$(/l)",
+      "translated": "Bold{{RESET}} {{TAG1}}Link{{TAG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(l)Bold$() $(l:page)Link$(/l)'",
+      "result": null,
+      "text": "$(l)Bold$() $(l:page)Link$(/l)",
+      "translated": "{{COLOR}}Bold{{RESET}} {{TAG1}}Link{{TAG2}}{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "$(li)a$(li)b$(li)c",
+      "text": "$(li)a$(li)b$(li)c",
+      "translated": "{{BR}}a{{BR}}b{{BR}}c"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)a$(li)b$(li)c'",
+      "result": null,
+      "text": "$(li)a$(li)b$(li)c",
+      "translated": "a{{BR}}b{{BR}}c"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)a$(li)b$(li)c'",
+      "result": null,
+      "text": "$(li)a$(li)b$(li)c",
+      "translated": "{{BR}}a{{BR}}b{{BR}}c{{BR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(t:Press %s now)Go$(/t)'",
+      "result": null,
+      "text": "$(t:Press %s now)Go$(/t)",
+      "translated": "Go{{TAG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(t:Press %s now)Go$(/t)'",
+      "result": null,
+      "text": "$(t:Press %s now)Go$(/t)",
+      "translated": "{{TAG1}}Go{{TAG2}}{{TAG1}}"
+    },
+    {
+      "error": null,
+      "result": "Costs $5 per trade",
+      "text": "Costs $5 per trade",
+      "translated": "Costs $5 per trade"
+    },
+    {
+      "error": null,
+      "result": "100$ reward",
+      "text": "100$ reward",
+      "translated": "100$ reward"
+    },
+    {
+      "error": null,
+      "result": "$(l unterminated",
+      "text": "$(l unterminated",
+      "translated": "$(l unterminated"
+    },
+    {
+      "error": null,
+      "result": "$(li)Added %s to %s for %s (now %s)",
+      "text": "$(li)Added %s to %s for %s (now %s)",
+      "translated": "{{BR}}Added {{ARG}} to {{ARG}} for {{ARG}} (now {{ARG}})"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)Added %s to %s for %s (now %s)'",
+      "result": null,
+      "text": "$(li)Added %s to %s for %s (now %s)",
+      "translated": "Added {{ARG}} to {{ARG}} for {{ARG}} (now {{ARG}})"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)Added %s to %s for %s (now %s)'",
+      "result": null,
+      "text": "$(li)Added %s to %s for %s (now %s)",
+      "translated": "{{BR}}Added {{ARG}} to {{ARG}} for {{ARG}} (now {{ARG}}){{BR}}"
+    },
+    {
+      "error": null,
+      "result": "$(li)Added %4$s to %3$s for %2$s (now %1$s)",
+      "text": "$(li)Added %s to %s for %s (now %s)",
+      "translated": "{{BR}}Added {{ARG4}} to {{ARG3}} for {{ARG2}} (now {{ARG1}})"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)Durability: %s / %s$(br)'",
+      "result": null,
+      "text": "$(li)Durability: %s / %s$(br)",
+      "translated": "Durability: {{ARG}} / {{ARG}}{{BR2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)Durability: %s / %s$(br)'",
+      "result": null,
+      "text": "$(li)Durability: %s / %s$(br)",
+      "translated": "{{BR1}}Durability: {{ARG}} / {{ARG}}{{BR2}}{{BR1}}"
+    },
+    {
+      "error": null,
+      "result": "$(li)Durability: %2$s / %1$s$(br)",
+      "text": "$(li)Durability: %s / %s$(br)",
+      "translated": "{{BR1}}Durability: {{ARG2}} / {{ARG1}}{{BR2}}"
+    },
+    {
+      "error": null,
+      "result": "$(li)a$(li)b",
+      "text": "$(li)a$(li)b",
+      "translated": "{{BR}}a{{BR}}b"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)a$(li)b'",
+      "result": null,
+      "text": "$(li)a$(li)b",
+      "translated": "a{{BR}}b"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li)a$(li)b'",
+      "result": null,
+      "text": "$(li)a$(li)b",
+      "translated": "{{BR}}a{{BR}}b{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "§6Gold",
+      "text": "§6Gold",
+      "translated": "{{COLOR}}Gold"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Gold'",
+      "result": null,
+      "text": "§6Gold",
+      "translated": "Gold"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Gold'",
+      "result": null,
+      "text": "§6Gold",
+      "translated": "{{COLOR}}Gold{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "§aGold",
+      "text": "§aGold",
+      "translated": "{{COLOR}}Gold"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§aGold'",
+      "result": null,
+      "text": "§aGold",
+      "translated": "Gold"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§aGold'",
+      "result": null,
+      "text": "§aGold",
+      "translated": "{{COLOR}}Gold{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "Diamond",
+      "text": "Diamond",
+      "translated": "Diamond"
+    },
+    {
+      "error": null,
+      "result": "Diamond Sword",
+      "text": "Diamond Sword",
+      "translated": "Diamond Sword"
+    },
+    {
+      "error": null,
+      "result": "Diamond Pickaxe",
+      "text": "Diamond Pickaxe",
+      "translated": "Diamond Pickaxe"
+    },
+    {
+      "error": null,
+      "result": "Netherite Ingot",
+      "text": "Netherite Ingot",
+      "translated": "Netherite Ingot"
+    },
+    {
+      "error": null,
+      "result": "Netherite Sword",
+      "text": "Netherite Sword",
+      "translated": "Netherite Sword"
+    },
+    {
+      "error": null,
+      "result": "Ender Pearl",
+      "text": "Ender Pearl",
+      "translated": "Ender Pearl"
+    },
+    {
+      "error": null,
+      "result": "Golden Apple",
+      "text": "Golden Apple",
+      "translated": "Golden Apple"
+    },
+    {
+      "error": null,
+      "result": "Enchanted Golden Apple",
+      "text": "Enchanted Golden Apple",
+      "translated": "Enchanted Golden Apple"
+    },
+    {
+      "error": null,
+      "result": "Iron Ingot",
+      "text": "Iron Ingot",
+      "translated": "Iron Ingot"
+    },
+    {
+      "error": null,
+      "result": "Gold Ingot",
+      "text": "Gold Ingot",
+      "translated": "Gold Ingot"
+    },
+    {
+      "error": null,
+      "result": "Copper Ingot",
+      "text": "Copper Ingot",
+      "translated": "Copper Ingot"
+    },
+    {
+      "error": null,
+      "result": "Redstone",
+      "text": "Redstone",
+      "translated": "Redstone"
+    },
+    {
+      "error": null,
+      "result": "Lapis Lazuli",
+      "text": "Lapis Lazuli",
+      "translated": "Lapis Lazuli"
+    },
+    {
+      "error": null,
+      "result": "Emerald",
+      "text": "Emerald",
+      "translated": "Emerald"
+    },
+    {
+      "error": null,
+      "result": "Potion",
+      "text": "Potion",
+      "translated": "Potion"
+    },
+    {
+      "error": null,
+      "result": "Bottle o' Enchanting",
+      "text": "Bottle o' Enchanting",
+      "translated": "Bottle o' Enchanting"
+    },
+    {
+      "error": null,
+      "result": "Stone",
+      "text": "Stone",
+      "translated": "Stone"
+    },
+    {
+      "error": null,
+      "result": "Granite",
+      "text": "Granite",
+      "translated": "Granite"
+    },
+    {
+      "error": null,
+      "result": "Diorite",
+      "text": "Diorite",
+      "translated": "Diorite"
+    },
+    {
+      "error": null,
+      "result": "Andesite",
+      "text": "Andesite",
+      "translated": "Andesite"
+    },
+    {
+      "error": null,
+      "result": "Deepslate",
+      "text": "Deepslate",
+      "translated": "Deepslate"
+    },
+    {
+      "error": null,
+      "result": "Netherrack",
+      "text": "Netherrack",
+      "translated": "Netherrack"
+    },
+    {
+      "error": null,
+      "result": "End Stone",
+      "text": "End Stone",
+      "translated": "End Stone"
+    },
+    {
+      "error": null,
+      "result": "Obsidian",
+      "text": "Obsidian",
+      "translated": "Obsidian"
+    },
+    {
+      "error": null,
+      "result": "Enchanting Table",
+      "text": "Enchanting Table",
+      "translated": "Enchanting Table"
+    },
+    {
+      "error": null,
+      "result": "Crafting Table",
+      "text": "Crafting Table",
+      "translated": "Crafting Table"
+    },
+    {
+      "error": null,
+      "result": "Furnace",
+      "text": "Furnace",
+      "translated": "Furnace"
+    },
+    {
+      "error": null,
+      "result": "Blast Furnace",
+      "text": "Blast Furnace",
+      "translated": "Blast Furnace"
+    },
+    {
+      "error": null,
+      "result": "Smoker",
+      "text": "Smoker",
+      "translated": "Smoker"
+    },
+    {
+      "error": null,
+      "result": "Beacon",
+      "text": "Beacon",
+      "translated": "Beacon"
+    },
+    {
+      "error": null,
+      "result": "Zombie",
+      "text": "Zombie",
+      "translated": "Zombie"
+    },
+    {
+      "error": null,
+      "result": "Skeleton",
+      "text": "Skeleton",
+      "translated": "Skeleton"
+    },
+    {
+      "error": null,
+      "result": "Creeper",
+      "text": "Creeper",
+      "translated": "Creeper"
+    },
+    {
+      "error": null,
+      "result": "Spider",
+      "text": "Spider",
+      "translated": "Spider"
+    },
+    {
+      "error": null,
+      "result": "Enderman",
+      "text": "Enderman",
+      "translated": "Enderman"
+    },
+    {
+      "error": null,
+      "result": "Ender Dragon",
+      "text": "Ender Dragon",
+      "translated": "Ender Dragon"
+    },
+    {
+      "error": null,
+      "result": "Wither",
+      "text": "Wither",
+      "translated": "Wither"
+    },
+    {
+      "error": null,
+      "result": "Villager",
+      "text": "Villager",
+      "translated": "Villager"
+    },
+    {
+      "error": null,
+      "result": "Iron Golem",
+      "text": "Iron Golem",
+      "translated": "Iron Golem"
+    },
+    {
+      "error": null,
+      "result": "Blaze",
+      "text": "Blaze",
+      "translated": "Blaze"
+    },
+    {
+      "error": null,
+      "result": "Done",
+      "text": "Done",
+      "translated": "Done"
+    },
+    {
+      "error": null,
+      "result": "Cancel",
+      "text": "Cancel",
+      "translated": "Cancel"
+    },
+    {
+      "error": null,
+      "result": "Back",
+      "text": "Back",
+      "translated": "Back"
+    },
+    {
+      "error": null,
+      "result": "Yes",
+      "text": "Yes",
+      "translated": "Yes"
+    },
+    {
+      "error": null,
+      "result": "No",
+      "text": "No",
+      "translated": "No"
+    },
+    {
+      "error": null,
+      "result": "Singleplayer",
+      "text": "Singleplayer",
+      "translated": "Singleplayer"
+    },
+    {
+      "error": null,
+      "result": "Multiplayer",
+      "text": "Multiplayer",
+      "translated": "Multiplayer"
+    },
+    {
+      "error": null,
+      "result": "Options...",
+      "text": "Options...",
+      "translated": "Options..."
+    },
+    {
+      "error": null,
+      "result": "Quit Game",
+      "text": "Quit Game",
+      "translated": "Quit Game"
+    },
+    {
+      "error": null,
+      "result": "Sharpness",
+      "text": "Sharpness",
+      "translated": "Sharpness"
+    },
+    {
+      "error": null,
+      "result": "Smite",
+      "text": "Smite",
+      "translated": "Smite"
+    },
+    {
+      "error": null,
+      "result": "Bane of Arthropods",
+      "text": "Bane of Arthropods",
+      "translated": "Bane of Arthropods"
+    },
+    {
+      "error": null,
+      "result": "Fire Aspect",
+      "text": "Fire Aspect",
+      "translated": "Fire Aspect"
+    },
+    {
+      "error": null,
+      "result": "Looting",
+      "text": "Looting",
+      "translated": "Looting"
+    },
+    {
+      "error": null,
+      "result": "Unbreaking",
+      "text": "Unbreaking",
+      "translated": "Unbreaking"
+    },
+    {
+      "error": null,
+      "result": "Mending",
+      "text": "Mending",
+      "translated": "Mending"
+    },
+    {
+      "error": null,
+      "result": "Efficiency",
+      "text": "Efficiency",
+      "translated": "Efficiency"
+    },
+    {
+      "error": null,
+      "result": "Fortune",
+      "text": "Fortune",
+      "translated": "Fortune"
+    },
+    {
+      "error": null,
+      "result": "Silk Touch",
+      "text": "Silk Touch",
+      "translated": "Silk Touch"
+    },
+    {
+      "error": null,
+      "result": "§dEnchanted",
+      "text": "§dEnchanted",
+      "translated": "{{COLOR}}Enchanted"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§dEnchanted'",
+      "result": null,
+      "text": "§dEnchanted",
+      "translated": "Enchanted"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§dEnchanted'",
+      "result": null,
+      "text": "§dEnchanted",
+      "translated": "{{COLOR}}Enchanted{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "§7%1$s from %2$s",
+      "text": "§7%1$s from %2$s",
+      "translated": "{{COLOR}}{{ARG1}} from {{ARG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§7%1$s from %2$s'",
+      "result": null,
+      "text": "§7%1$s from %2$s",
+      "translated": "{{ARG1}} from {{ARG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§7%1$s from %2$s'",
+      "result": null,
+      "text": "§7%1$s from %2$s",
+      "translated": "{{COLOR}}{{ARG1}} from {{ARG2}}{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "§6Energy: §e%s / %s RF",
+      "text": "§6Energy: §e%s / %s RF",
+      "translated": "{{COLOR1}}Energy: {{COLOR2}}{{ARG}} / {{ARG}} RF"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Energy: §e%s / %s RF'",
+      "result": null,
+      "text": "§6Energy: §e%s / %s RF",
+      "translated": "Energy: {{COLOR2}}{{ARG}} / {{ARG}} RF"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Energy: §e%s / %s RF'",
+      "result": null,
+      "text": "§6Energy: §e%s / %s RF",
+      "translated": "{{COLOR1}}Energy: {{COLOR2}}{{ARG}} / {{ARG}} RF{{COLOR1}}"
+    },
+    {
+      "error": null,
+      "result": "§6Energy: §e%2$s / %1$s RF",
+      "text": "§6Energy: §e%s / %s RF",
+      "translated": "{{COLOR1}}Energy: {{COLOR2}}{{ARG2}} / {{ARG1}} RF"
+    },
+    {
+      "error": null,
+      "result": "%1$s was killed by magic",
+      "text": "%1$s was killed by magic",
+      "translated": "{{ARG}} was killed by magic"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%1$s was killed by magic'",
+      "result": null,
+      "text": "%1$s was killed by magic",
+      "translated": " was killed by magic"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%1$s was killed by magic'",
+      "result": null,
+      "text": "%1$s was killed by magic",
+      "translated": "{{ARG}} was killed by magic{{ARG}}"
+    },
+    {
+      "error": null,
+      "result": "Getting Started",
+      "text": "Getting Started",
+      "translated": "Getting Started"
+    },
+    {
+      "error": null,
+      "result": "Early Game",
+      "text": "Early Game",
+      "translated": "Early Game"
+    },
+    {
+      "error": null,
+      "result": "Mid Game",
+      "text": "Mid Game",
+      "translated": "Mid Game"
+    },
+    {
+      "error": null,
+      "result": "End Game",
+      "text": "End Game",
+      "translated": "End Game"
+    },
+    {
+      "error": null,
+      "result": "Craft a Diamond Sword",
+      "text": "Craft a Diamond Sword",
+      "translated": "Craft a Diamond Sword"
+    },
+    {
+      "error": null,
+      "result": "Kill the Ender Dragon",
+      "text": "Kill the Ender Dragon",
+      "translated": "Kill the Ender Dragon"
+    },
+    {
+      "error": null,
+      "result": "Unlocks: §a%s",
+      "text": "Unlocks: §a%s",
+      "translated": "Unlocks: {{COLOR}}{{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Unlocks: §a%s'",
+      "result": null,
+      "text": "Unlocks: §a%s",
+      "translated": "Unlocks: {{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Unlocks: §a%s'",
+      "result": null,
+      "text": "Unlocks: §a%s",
+      "translated": "Unlocks: {{COLOR}}{{ARG}}{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "Minecraft",
+      "text": "Minecraft",
+      "translated": "Minecraft"
+    },
+    {
+      "error": null,
+      "result": "The heart and story of the game",
+      "text": "The heart and story of the game",
+      "translated": "The heart and story of the game"
+    },
+    {
+      "error": null,
+      "result": "Stone Age",
+      "text": "Stone Age",
+      "translated": "Stone Age"
+    },
+    {
+      "error": null,
+      "result": "Mine stone with your new pickaxe",
+      "text": "Mine stone with your new pickaxe",
+      "translated": "Mine stone with your new pickaxe"
+    },
+    {
+      "error": null,
+      "result": "Nether",
+      "text": "Nether",
+      "translated": "Nether"
+    },
+    {
+      "error": null,
+      "result": "Bring summer clothes",
+      "text": "Bring summer clothes",
+      "translated": "Bring summer clothes"
+    },
+    {
+      "error": null,
+      "result": "The End",
+      "text": "The End",
+      "translated": "The End"
+    },
+    {
+      "error": null,
+      "result": "Or the beginning?",
+      "text": "Or the beginning?",
+      "translated": "Or the beginning?"
+    },
+    {
+      "error": null,
+      "result": "§6Welcome to §b%s§6!",
+      "text": "§6Welcome to §b%s§6!",
+      "translated": "{{COLOR1}}Welcome to {{COLOR2}}{{ARG}}{{COLOR1}}!"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Welcome to §b%s§6!'",
+      "result": null,
+      "text": "§6Welcome to §b%s§6!",
+      "translated": "Welcome to {{COLOR2}}{{ARG}}{{COLOR1}}!"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§6Welcome to §b%s§6!'",
+      "result": null,
+      "text": "§6Welcome to §b%s§6!",
+      "translated": "{{COLOR1}}Welcome to {{COLOR2}}{{ARG}}{{COLOR1}}!{{COLOR1}}"
+    },
+    {
+      "error": null,
+      "result": "§7This modpack features §e%d§7 mods and §e%d§7 quests.",
+      "text": "§7This modpack features §e%d§7 mods and §e%d§7 quests.",
+      "translated": "{{COLOR1}}This modpack features {{COLOR2}}{{ARG}}{{COLOR1}} mods and {{COLOR2}}{{ARG}}{{COLOR1}} quests."
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§7This modpack features §e%d§7 mods and §e%d§7 quests.'",
+      "result": null,
+      "text": "§7This modpack features §e%d§7 mods and §e%d§7 quests.",
+      "translated": "This modpack features {{COLOR2}}{{ARG}}{{COLOR1}} mods and {{COLOR2}}{{ARG}}{{COLOR1}} quests."
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§7This modpack features §e%d§7 mods and §e%d§7 quests.'",
+      "result": null,
+      "text": "§7This modpack features §e%d§7 mods and §e%d§7 quests.",
+      "translated": "{{COLOR1}}This modpack features {{COLOR2}}{{ARG}}{{COLOR1}} mods and {{COLOR2}}{{ARG}}{{COLOR1}} quests.{{COLOR1}}"
+    },
+    {
+      "error": null,
+      "result": "§7This modpack features §e%2$d§7 mods and §e%1$d§7 quests.",
+      "text": "§7This modpack features §e%d§7 mods and §e%d§7 quests.",
+      "translated": "{{COLOR1}}This modpack features {{COLOR2}}{{ARG2}}{{COLOR1}} mods and {{COLOR2}}{{ARG1}}{{COLOR1}} quests."
+    },
+    {
+      "error": null,
+      "result": "§aTip:§r If this is your first time, check the §bQuest Book§r!",
+      "text": "§aTip:§r If this is your first time, check the §bQuest Book§r!",
+      "translated": "{{COLOR1}}Tip:{{RESET}} If this is your first time, check the {{COLOR2}}Quest Book{{RESET}}!"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§aTip:§r If this is your first time, check the §bQuest Book§r!'",
+      "result": null,
+      "text": "§aTip:§r If this is your first time, check the §bQuest Book§r!",
+      "translated": "Tip:{{RESET}} If this is your first time, check the {{COLOR2}}Quest Book{{RESET}}!"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§aTip:§r If this is your first time, check the §bQuest Book§r!'",
+      "result": null,
+      "text": "§aTip:§r If this is your first time, check the §bQuest Book§r!",
+      "translated": "{{COLOR1}}Tip:{{RESET}} If this is your first time, check the {{COLOR2}}Quest Book{{RESET}}!{{COLOR1}}"
+    },
+    {
+      "error": null,
+      "result": "다이아몬드",
+      "text": "다이아몬드",
+      "translated": "다이아몬드"
+    },
+    {
+      "error": null,
+      "result": "다이아몬드 검",
+      "text": "다이아몬드 검",
+      "translated": "다이아몬드 검"
+    },
+    {
+      "error": null,
+      "result": "다이아몬드 곡괭이",
+      "text": "다이아몬드 곡괭이",
+      "translated": "다이아몬드 곡괭이"
+    },
+    {
+      "error": null,
+      "result": "네더라이트 주괴",
+      "text": "네더라이트 주괴",
+      "translated": "네더라이트 주괴"
+    },
+    {
+      "error": null,
+      "result": "네더라이트 검",
+      "text": "네더라이트 검",
+      "translated": "네더라이트 검"
+    },
+    {
+      "error": null,
+      "result": "엔더 진주",
+      "text": "엔더 진주",
+      "translated": "엔더 진주"
+    },
+    {
+      "error": null,
+      "result": "황금 사과",
+      "text": "황금 사과",
+      "translated": "황금 사과"
+    },
+    {
+      "error": null,
+      "result": "철 주괴",
+      "text": "철 주괴",
+      "translated": "철 주괴"
+    },
+    {
+      "error": null,
+      "result": "금 주괴",
+      "text": "금 주괴",
+      "translated": "금 주괴"
+    },
+    {
+      "error": null,
+      "result": "레드스톤",
+      "text": "레드스톤",
+      "translated": "레드스톤"
+    },
+    {
+      "error": null,
+      "result": "에메랄드",
+      "text": "에메랄드",
+      "translated": "에메랄드"
+    },
+    {
+      "error": null,
+      "result": "돌",
+      "text": "돌",
+      "translated": "돌"
+    },
+    {
+      "error": null,
+      "result": "화강암",
+      "text": "화강암",
+      "translated": "화강암"
+    },
+    {
+      "error": null,
+      "result": "섬록암",
+      "text": "섬록암",
+      "translated": "섬록암"
+    },
+    {
+      "error": null,
+      "result": "안산암",
+      "text": "안산암",
+      "translated": "안산암"
+    },
+    {
+      "error": null,
+      "result": "심층암",
+      "text": "심층암",
+      "translated": "심층암"
+    },
+    {
+      "error": null,
+      "result": "네더랙",
+      "text": "네더랙",
+      "translated": "네더랙"
+    },
+    {
+      "error": null,
+      "result": "엔드 돌",
+      "text": "엔드 돌",
+      "translated": "엔드 돌"
+    },
+    {
+      "error": null,
+      "result": "흑요석",
+      "text": "흑요석",
+      "translated": "흑요석"
+    },
+    {
+      "error": null,
+      "result": "마법 부여대",
+      "text": "마법 부여대",
+      "translated": "마법 부여대"
+    },
+    {
+      "error": null,
+      "result": "제작대",
+      "text": "제작대",
+      "translated": "제작대"
+    },
+    {
+      "error": null,
+      "result": "좀비",
+      "text": "좀비",
+      "translated": "좀비"
+    },
+    {
+      "error": null,
+      "result": "스켈레톤",
+      "text": "스켈레톤",
+      "translated": "스켈레톤"
+    },
+    {
+      "error": null,
+      "result": "크리퍼",
+      "text": "크리퍼",
+      "translated": "크리퍼"
+    },
+    {
+      "error": null,
+      "result": "거미",
+      "text": "거미",
+      "translated": "거미"
+    },
+    {
+      "error": null,
+      "result": "엔더맨",
+      "text": "엔더맨",
+      "translated": "엔더맨"
+    },
+    {
+      "error": null,
+      "result": "엔더 드래곤",
+      "text": "엔더 드래곤",
+      "translated": "엔더 드래곤"
+    },
+    {
+      "error": null,
+      "result": "완료",
+      "text": "완료",
+      "translated": "완료"
+    },
+    {
+      "error": null,
+      "result": "취소",
+      "text": "취소",
+      "translated": "취소"
+    },
+    {
+      "error": null,
+      "result": "뒤로",
+      "text": "뒤로",
+      "translated": "뒤로"
+    },
+    {
+      "error": null,
+      "result": "예",
+      "text": "예",
+      "translated": "예"
+    },
+    {
+      "error": null,
+      "result": "아니오",
+      "text": "아니오",
+      "translated": "아니오"
+    },
+    {
+      "error": null,
+      "result": "싱글플레이",
+      "text": "싱글플레이",
+      "translated": "싱글플레이"
+    },
+    {
+      "error": null,
+      "result": "멀티플레이",
+      "text": "멀티플레이",
+      "translated": "멀티플레이"
+    },
+    {
+      "error": null,
+      "result": "설정...",
+      "text": "설정...",
+      "translated": "설정..."
+    },
+    {
+      "error": null,
+      "result": "게임 종료",
+      "text": "게임 종료",
+      "translated": "게임 종료"
+    },
+    {
+      "error": null,
+      "result": "날카로움",
+      "text": "날카로움",
+      "translated": "날카로움"
+    },
+    {
+      "error": null,
+      "result": "강타",
+      "text": "강타",
+      "translated": "강타"
+    },
+    {
+      "error": null,
+      "result": "발화",
+      "text": "발화",
+      "translated": "발화"
+    },
+    {
+      "error": null,
+      "result": "내구성",
+      "text": "내구성",
+      "translated": "내구성"
+    },
+    {
+      "error": null,
+      "result": "수선",
+      "text": "수선",
+      "translated": "수선"
+    },
+    {
+      "error": null,
+      "result": "효율",
+      "text": "효율",
+      "translated": "효율"
+    },
+    {
+      "error": null,
+      "result": "행운",
+      "text": "행운",
+      "translated": "행운"
+    },
+    {
+      "error": null,
+      "result": "섬세한 손길",
+      "text": "섬세한 손길",
+      "translated": "섬세한 손길"
+    },
+    {
+      "error": null,
+      "result": "%1$s이(가) 마법에 의해 죽었습니다",
+      "text": "%1$s이(가) 마법에 의해 죽었습니다",
+      "translated": "{{ARG}}이(가) 마법에 의해 죽었습니다"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%1$s이(가) 마법에 의해 죽었습니다'",
+      "result": null,
+      "text": "%1$s이(가) 마법에 의해 죽었습니다",
+      "translated": "이(가) 마법에 의해 죽었습니다"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%1$s이(가) 마법에 의해 죽었습니다'",
+      "result": null,
+      "text": "%1$s이(가) 마법에 의해 죽었습니다",
+      "translated": "{{ARG}}이(가) 마법에 의해 죽었습니다{{ARG}}"
+    },
+    {
+      "error": null,
+      "result": "%1$s이(가) %2$s에게 죽었습니다",
+      "text": "%1$s이(가) %2$s에게 죽었습니다",
+      "translated": "{{ARG1}}이(가) {{ARG2}}에게 죽었습니다"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%1$s이(가) %2$s에게 죽었습니다'",
+      "result": null,
+      "text": "%1$s이(가) %2$s에게 죽었습니다",
+      "translated": "이(가) {{ARG2}}에게 죽었습니다"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%1$s이(가) %2$s에게 죽었습니다'",
+      "result": null,
+      "text": "%1$s이(가) %2$s에게 죽었습니다",
+      "translated": "{{ARG1}}이(가) {{ARG2}}에게 죽었습니다{{ARG1}}"
+    },
+    {
+      "error": null,
+      "result": "마인크래프트",
+      "text": "마인크래프트",
+      "translated": "마인크래프트"
+    },
+    {
+      "error": null,
+      "result": "게임의 심장이자 이야기",
+      "text": "게임의 심장이자 이야기",
+      "translated": "게임의 심장이자 이야기"
+    },
+    {
+      "error": null,
+      "result": "Copper Wand",
+      "text": "Copper Wand",
+      "translated": "Copper Wand"
+    },
+    {
+      "error": null,
+      "result": "§7Right-click to cast §b%s§7.",
+      "text": "§7Right-click to cast §b%s§7.",
+      "translated": "{{COLOR1}}Right-click to cast {{COLOR2}}{{ARG}}{{COLOR1}}."
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§7Right-click to cast §b%s§7.'",
+      "result": null,
+      "text": "§7Right-click to cast §b%s§7.",
+      "translated": "Right-click to cast {{COLOR2}}{{ARG}}{{COLOR1}}."
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§7Right-click to cast §b%s§7.'",
+      "result": null,
+      "text": "§7Right-click to cast §b%s§7.",
+      "translated": "{{COLOR1}}Right-click to cast {{COLOR2}}{{ARG}}{{COLOR1}}.{{COLOR1}}"
+    },
+    {
+      "error": null,
+      "result": "Arcane Stone",
+      "text": "Arcane Stone",
+      "translated": "Arcane Stone"
+    },
+    {
+      "error": null,
+      "result": "minecraft:book",
+      "text": "minecraft:book",
+      "translated": "minecraft:book"
+    },
+    {
+      "error": null,
+      "result": "testbook:basics",
+      "text": "testbook:basics",
+      "translated": "testbook:basics"
+    },
+    {
+      "error": null,
+      "result": "patchouli:text",
+      "text": "patchouli:text",
+      "translated": "patchouli:text"
+    },
+    {
+      "error": null,
+      "result": "Welcome to the $(l)Test Book$(). Use %s to navigate and press $(k:inventory) to open your inventory.",
+      "text": "Welcome to the $(l)Test Book$(). Use %s to navigate and press $(k:inventory) to open your inventory.",
+      "translated": "Welcome to the {{COLOR}}Test Book{{RESET}}. Use {{ARG}} to navigate and press {{VAR}} to open your inventory."
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Welcome to the $(l)Test Book$(). Use %s to navigate and press $(k:inventory) to open your inventory.'",
+      "result": null,
+      "text": "Welcome to the $(l)Test Book$(). Use %s to navigate and press $(k:inventory) to open your inventory.",
+      "translated": "Welcome to the Test Book{{RESET}}. Use {{ARG}} to navigate and press {{VAR}} to open your inventory."
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Welcome to the $(l)Test Book$(). Use %s to navigate and press $(k:inventory) to open your inventory.'",
+      "result": null,
+      "text": "Welcome to the $(l)Test Book$(). Use %s to navigate and press $(k:inventory) to open your inventory.",
+      "translated": "Welcome to the {{COLOR}}Test Book{{RESET}}. Use {{ARG}} to navigate and press {{VAR}} to open your inventory.{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "Next Steps",
+      "text": "Next Steps",
+      "translated": "Next Steps"
+    },
+    {
+      "error": null,
+      "result": "Craft an $(item)Enchanting Table$() when you gather enough resources.",
+      "text": "Craft an $(item)Enchanting Table$() when you gather enough resources.",
+      "translated": "Craft an {{COLOR}}Enchanting Table{{RESET}} when you gather enough resources."
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Craft an $(item)Enchanting Table$() when you gather enough resources.'",
+      "result": null,
+      "text": "Craft an $(item)Enchanting Table$() when you gather enough resources.",
+      "translated": "Craft an Enchanting Table{{RESET}} when you gather enough resources."
+    },
+    {
+      "error": "Placeholder validation failed for original text: 'Craft an $(item)Enchanting Table$() when you gather enough resources.'",
+      "result": null,
+      "text": "Craft an $(item)Enchanting Table$() when you gather enough resources.",
+      "translated": "Craft an {{COLOR}}Enchanting Table{{RESET}} when you gather enough resources.{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "§Kx",
+      "text": "§Kx",
+      "translated": "{{COLOR}}x"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§Kx'",
+      "result": null,
+      "text": "§Kx",
+      "translated": "x"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '§Kx'",
+      "result": null,
+      "text": "§Kx",
+      "translated": "{{COLOR}}x{{COLOR}}"
+    },
+    {
+      "error": null,
+      "result": "&Kx and &Kx",
+      "text": "&Kx and &Kx",
+      "translated": "{{COLOR1}}x and {{COLOR2}}x"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '&Kx and &Kx'",
+      "result": null,
+      "text": "&Kx and &Kx",
+      "translated": "x and {{COLOR2}}x"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '&Kx and &Kx'",
+      "result": null,
+      "text": "&Kx and &Kx",
+      "translated": "{{COLOR1}}x and {{COLOR2}}x{{COLOR1}}"
+    },
+    {
+      "error": null,
+      "result": "%١$s twice %١$s",
+      "text": "%١$s twice %١$s",
+      "translated": "{{ARG}} twice {{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%١$s twice %١$s'",
+      "result": null,
+      "text": "%١$s twice %١$s",
+      "translated": " twice {{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%١$s twice %١$s'",
+      "result": null,
+      "text": "%١$s twice %١$s",
+      "translated": "{{ARG}} twice {{ARG}}{{ARG}}"
+    },
+    {
+      "error": null,
+      "result": "$(li٣)bullet",
+      "text": "$(li٣)bullet",
+      "translated": "{{BR}}bullet"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li٣)bullet'",
+      "result": null,
+      "text": "$(li٣)bullet",
+      "translated": "bullet"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '$(li٣)bullet'",
+      "result": null,
+      "text": "$(li٣)bullet",
+      "translated": "{{BR}}bullet{{BR}}"
+    },
+    {
+      "error": null,
+      "result": "<a\u001chref=x>link</a>",
+      "text": "<a\u001chref=x>link</a>",
+      "translated": "{{TAG1}}link{{TAG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<a\u001chref=x>link</a>'",
+      "result": null,
+      "text": "<a\u001chref=x>link</a>",
+      "translated": "link{{TAG2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<a\u001chref=x>link</a>'",
+      "result": null,
+      "text": "<a\u001chref=x>link</a>",
+      "translated": "{{TAG1}}link{{TAG2}}{{TAG1}}"
+    },
+    {
+      "error": null,
+      "result": "<ahref=x>",
+      "text": "<ahref=x>",
+      "translated": "{{TAG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<ahref=x>'",
+      "result": null,
+      "text": "<ahref=x>",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<ahref=x>'",
+      "result": null,
+      "text": "<ahref=x>",
+      "translated": "{{TAG}}{{TAG}}"
+    },
+    {
+      "error": null,
+      "result": "<a　href=x>",
+      "text": "<a　href=x>",
+      "translated": "{{TAG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<a　href=x>'",
+      "result": null,
+      "text": "<a　href=x>",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<a　href=x>'",
+      "result": null,
+      "text": "<a　href=x>",
+      "translated": "{{TAG}}{{TAG}}"
+    },
+    {
+      "error": null,
+      "result": "<tag² a=b>",
+      "text": "<tag² a=b>",
+      "translated": "{{TAG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<tag² a=b>'",
+      "result": null,
+      "text": "<tag² a=b>",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<tag² a=b>'",
+      "result": null,
+      "text": "<tag² a=b>",
+      "translated": "{{TAG}}{{TAG}}"
+    },
+    {
+      "error": null,
+      "result": "<éx a=b>",
+      "text": "<éx a=b>",
+      "translated": "<éx a=b>"
+    },
+    {
+      "error": null,
+      "result": "<x_y a=b>",
+      "text": "<x_y a=b>",
+      "translated": "{{TAG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<x_y a=b>'",
+      "result": null,
+      "text": "<x_y a=b>",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<x_y a=b>'",
+      "result": null,
+      "text": "<x_y a=b>",
+      "translated": "{{TAG}}{{TAG}}"
+    },
+    {
+      "error": null,
+      "result": "🍂 %s §a🍂§r {player}",
+      "text": "🍂 %s §a🍂§r {player}",
+      "translated": "🍂 {{ARG}} {{COLOR}}🍂{{RESET}} {{VAR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '🍂 %s §a🍂§r {player}'",
+      "result": null,
+      "text": "🍂 %s §a🍂§r {player}",
+      "translated": "🍂  {{COLOR}}🍂{{RESET}} {{VAR}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '🍂 %s §a🍂§r {player}'",
+      "result": null,
+      "text": "🍂 %s §a🍂§r {player}",
+      "translated": "🍂 {{ARG}} {{COLOR}}🍂{{RESET}} {{VAR}}{{ARG}}"
+    },
+    {
+      "error": null,
+      "result": "%s\n%s",
+      "text": "%s\n%s",
+      "translated": "{{ARG}}\n{{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%s\n%s'",
+      "result": null,
+      "text": "%s\n%s",
+      "translated": "\n{{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%s\n%s'",
+      "result": null,
+      "text": "%s\n%s",
+      "translated": "{{ARG}}\n{{ARG}}{{ARG}}"
+    },
+    {
+      "error": null,
+      "result": "%2$s\n%1$s",
+      "text": "%s\n%s",
+      "translated": "{{ARG2}}\n{{ARG1}}"
+    },
+    {
+      "error": null,
+      "result": "%%",
+      "text": "%%",
+      "translated": "{{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%%'",
+      "result": null,
+      "text": "%%",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%%'",
+      "result": null,
+      "text": "%%",
+      "translated": "{{ARG}}{{ARG}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '{{ARG}}'",
+      "result": null,
+      "text": "{{ARG}}",
+      "translated": "{{VAR}}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '{{ARG}}'",
+      "result": null,
+      "text": "{{ARG}}",
+      "translated": "}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '{{ARG}}'",
+      "result": null,
+      "text": "{{ARG}}",
+      "translated": "{{VAR}}}{{VAR}}"
+    },
+    {
+      "error": null,
+      "result": "${a}{b}",
+      "text": "${a}{b}",
+      "translated": "{{VAR1}}{{VAR2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '${a}{b}'",
+      "result": null,
+      "text": "${a}{b}",
+      "translated": "{{VAR2}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '${a}{b}'",
+      "result": null,
+      "text": "${a}{b}",
+      "translated": "{{VAR1}}{{VAR2}}{{VAR1}}"
+    },
+    {
+      "error": null,
+      "result": "${a{b}}",
+      "text": "${a{b}}",
+      "translated": "${{VAR}}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '${a{b}}'",
+      "result": null,
+      "text": "${a{b}}",
+      "translated": "$}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '${a{b}}'",
+      "result": null,
+      "text": "${a{b}}",
+      "translated": "${{VAR}}}{{VAR}}"
+    },
+    {
+      "error": null,
+      "result": "<<b>>",
+      "text": "<<b>>",
+      "translated": "{{TAG}}>"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<<b>>'",
+      "result": null,
+      "text": "<<b>>",
+      "translated": ">"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '<<b>>'",
+      "result": null,
+      "text": "<<b>>",
+      "translated": "{{TAG}}>{{TAG}}"
+    },
+    {
+      "error": null,
+      "result": "",
+      "text": "",
+      "translated": ""
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%s and %s'",
+      "result": null,
+      "text": "%s and %s",
+      "translated": "{{ARG٢}} {{ARG١}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%s'",
+      "result": null,
+      "text": "%s",
+      "translated": "{{ARG}} {{X}}"
+    },
+    {
+      "error": "Placeholder validation failed for original text: '%s'",
+      "result": null,
+      "text": "%s",
+      "translated": "{{arg}}"
+    },
+    {
+      "error": null,
+      "result": "§a §6",
+      "text": "§6a §ab",
+      "translated": "{{COLOR2}} {{COLOR1}}"
+    }
+  ]
+}

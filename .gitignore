@@ -41,3 +41,6 @@ moru_output/
 
 # dev-built vanilla glossaries (runtime gets vanilla terms via server sync)
 engine/src/moru_engine/glossary/vanilla_glossaries/*.json
+
+# Rust (moru-next Cargo workspace)
+target/

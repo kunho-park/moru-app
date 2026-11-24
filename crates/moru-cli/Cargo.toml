@@ -15,10 +15,13 @@ path = "src/main.rs"
 [dependencies]
 moru-core.workspace = true
 moru-llm.workspace = true
+moru-agent.workspace = true
 tokio.workspace = true
 clap.workspace = true
 indexmap.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+schemars.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

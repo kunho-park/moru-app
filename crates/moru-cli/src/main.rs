@@ -1,5 +1,7 @@
 //! `moru`: the headless command line.
 
+mod agent;
+mod auth;
 mod bench;
 mod export;
 mod llm;
@@ -104,6 +106,16 @@ enum Command {
         #[command(subcommand)]
         command: llm::LlmCommand,
     },
+    /// The agent loop, driven by scripted model turns.
+    Agent {
+        #[command(subcommand)]
+        command: agent::AgentCommand,
+    },
+    /// Sign in to providers and see which credential each one uses.
+    Auth {
+        #[command(subcommand)]
+        command: auth::AuthCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -166,6 +178,8 @@ fn main() -> ExitCode {
         Command::Lock { command } => lock::run(command),
         Command::Bench { command } => bench::run(command),
         Command::Llm { command } => llm::run(command),
+        Command::Agent { command } => agent::run(command),
+        Command::Auth { command } => auth::run(command),
     };
     outcome.unwrap_or_else(|message| {
         eprintln!("moru: {message}");

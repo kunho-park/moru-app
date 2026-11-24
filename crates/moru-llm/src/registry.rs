@@ -1,6 +1,7 @@
 //! Provider + model + credential → [`Client`] (omp
 //! `coding-agent/src/config/model-registry.ts`: a model is usable with a
-//! stored or environment credential, a caller key, or a keyless provider).
+//! caller key, an environment variable, a stored key or login from an
+//! [`AuthStore`], or a keyless provider).
 //!
 //! Local servers (Ollama, LM Studio, vLLM, llama.cpp, LiteLLM, any
 //! OpenAI-compatible URL) have no catalog rows; their models are whatever the
@@ -11,6 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::auth::AuthStore;
 use crate::catalog::{Model, Protocol, catalog};
 use crate::client::Client;
 
@@ -37,6 +39,11 @@ pub enum RegistryError {
         provider: String,
         env_vars: Vec<String>,
     },
+    /// The credential store could not be read.
+    Credential {
+        provider: String,
+        message: String,
+    },
 }
 
 impl fmt::Display for RegistryError {
@@ -62,6 +69,9 @@ impl fmt::Display for RegistryError {
                 "`{provider}` needs an API key: set {} or pass one",
                 env_vars.join(" or ")
             ),
+            RegistryError::Credential { provider, message } => {
+                write!(f, "`{provider}` credentials: {message}")
+            }
         }
     }
 }
@@ -218,6 +228,7 @@ pub struct ClientBuilder {
     api_key: Option<String>,
     base_url: Option<String>,
     env: EnvLookup,
+    auth: Option<AuthStore>,
 }
 
 /// Starts building a client; see [`ClientBuilder::build`].
@@ -228,6 +239,7 @@ pub fn client(provider: &str, model: &str) -> ClientBuilder {
         api_key: None,
         base_url: None,
         env: Arc::new(|name: &str| std::env::var(name).ok()),
+        auth: None,
     }
 }
 
@@ -248,6 +260,13 @@ impl ClientBuilder {
     /// Read environment variables through `lookup` (tests, sandboxes).
     pub fn env(mut self, lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
         self.env = Arc::new(lookup);
+        self
+    }
+
+    /// Fall back to this store's API keys and logins when the environment
+    /// has no key.
+    pub fn auth(mut self, store: &AuthStore) -> Self {
+        self.auth = Some(store.clone());
         self
     }
 
@@ -304,7 +323,22 @@ impl ClientBuilder {
                 .iter()
                 .find_map(|name| (self.env)(name).filter(|value| !value.trim().is_empty()))
         };
-        let key = self.api_key.clone().or_else(from_env);
+        let mut key = self.api_key.clone().or_else(from_env);
+        if key.is_none()
+            && let Some(store) = &self.auth
+        {
+            key = store.stored_api_key(&self.provider).map_err(|error| {
+                RegistryError::Credential {
+                    provider: self.provider.clone(),
+                    message: error.to_string(),
+                }
+            })?;
+            if key.is_none()
+                && let Some(source) = store.credential_source(&self.provider)
+            {
+                return Ok(Client::with_credential_source(model, source));
+            }
+        }
         let keyless = local_server(&self.provider, &self.env).is_some()
             || rule.is_some_and(|rule| rule.keyless);
         if key.is_none() && !keyless {

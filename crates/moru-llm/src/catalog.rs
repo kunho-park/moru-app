@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 use crate::types::Effort;
 
 const MODELS_JSON: &str = include_str!("../data/models.json");
-const RULES_JSON: &str = include_str!("../data/rules.json");
+pub(crate) const RULES_JSON: &str = include_str!("../data/rules.json");
 
 /// Wire protocol of a model (omp's `api`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

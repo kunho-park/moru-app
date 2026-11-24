@@ -6,7 +6,14 @@ oh-my-pi (https://github.com/can1357/oh-my-pi)
 Used in crates/moru-llm: the model and provider catalog (data/models.json,
 data/rules.json, copied unchanged) and Rust ports of its provider stream
 parsers, event model, cost calculation and error classification
-(packages/ai, packages/catalog, packages/utils).
+(packages/ai, packages/catalog, packages/utils), and of its login engines,
+PKCE and callback server, device-code polling, OAuth refresh and Claude Code
+request fingerprint (packages/ai/src/registry, packages/ai/src/providers).
+
+Used in crates/moru-agent: Rust ports of its agent loop, tool contract,
+compaction trigger and summarization (packages/agent), its session file
+format and model fallback chains (packages/coding-agent), and its compaction
+prompts (crates/moru-agent/prompts, copied unchanged).
 
 MIT License
 

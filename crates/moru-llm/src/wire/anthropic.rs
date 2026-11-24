@@ -2,17 +2,19 @@
 //! prompt caching, the stream event loop) and the Anthropic branch of
 //! `stream.ts` `mapOptionsForApi`.
 //!
-//! API keys only: the Claude subscription login and its Claude Code
-//! fingerprint come later. Not ported: per-message effort and tool-change
-//! control records, server-side compaction and fallbacks, message threads,
-//! strict tool schemas (omp allow-lists a few of its own tools), fast mode and
-//! omp's retry ladders.
+//! A subscription token (`sk-ant-oat…`, from a Claude Pro/Max login) turns
+//! the request into Claude Code's, per [`crate::auth::claude`]: its headers,
+//! system lines, metadata and tool-name prefix. Not ported: per-message
+//! effort and tool-change control records, server-side compaction and
+//! fallbacks, message threads, strict tool schemas (omp allow-lists a few of
+//! its own tools), fast mode and omp's retry ladders.
 
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Decoder, Prepared, WireRequest, clamp_effort, schema, trim_base};
+use crate::auth::claude;
 use crate::catalog::Model;
 use crate::cost::calculate_usage_cost;
 use crate::event::Event;
@@ -308,6 +310,18 @@ pub(crate) fn build(prepared: &Prepared<'_>) -> Result<WireRequest, Failure> {
 
     let mut messages = encode_messages(prepared);
     apply_head_caching(&mut system, tools.as_mut(), cache.as_ref());
+    let oauth = prepared
+        .api_key
+        .as_deref()
+        .is_some_and(claude::is_oauth_token);
+    if oauth {
+        if model.compat.get("injectClaudeCodeInstruction") != Some(&Value::Bool(false)) {
+            let first = claude::first_user_text(&messages);
+            system = claude::system_blocks(system, &first, cache.as_ref());
+        }
+        // Claude Code always sends the list, empty or not.
+        tools.get_or_insert_with(Vec::new);
+    }
 
     let max_output = model.max_tokens.unwrap_or(UNKNOWN_MODEL_MAX_OUTPUT_TOKENS);
     let mut params = Map::new();
@@ -318,6 +332,14 @@ pub(crate) fn build(prepared: &Prepared<'_>) -> Result<WireRequest, Failure> {
     }
     if let Some(tools) = tools {
         params.insert("tools".into(), Value::Array(tools));
+    }
+    if oauth {
+        let user_id = claude::metadata_user_id(
+            &prepared.session_id,
+            prepared.account_id.as_deref(),
+            prepared.device_id.as_deref(),
+        );
+        params.insert("metadata".into(), json!({"user_id": user_id}));
     }
     params.insert(
         "max_tokens".into(),
@@ -362,6 +384,18 @@ pub(crate) fn build(prepared: &Prepared<'_>) -> Result<WireRequest, Failure> {
     ensure_max_tokens_for_thinking(&mut params, max_output)?;
     apply_prompt_caching(&mut messages, &params, cache.as_ref());
     params.insert("messages".into(), Value::Array(messages));
+
+    if let Some(token) = prepared.api_key.as_deref().filter(|_| oauth) {
+        claude::prefix_tools(&mut params);
+        let betas = claude::betas(model.reasoning, compat.supports_context_management);
+        let mut wire = WireRequest {
+            url: format!("{}/v1/messages", trim_base(&model.base_url)),
+            headers: Vec::new(),
+            body: Value::Object(params),
+        };
+        claude::apply_headers(&mut wire, token, &prepared.session_id, API_VERSION, &betas);
+        return Ok(wire);
+    }
 
     let mut betas = Vec::new();
     // omp's API-key profile: the effort beta for every reasoning model,
@@ -763,6 +797,8 @@ pub(crate) struct Stream {
     saw_start: bool,
     saw_terminal: bool,
     saw_stop: bool,
+    /// Tool names come back with Claude Code's prefix (subscription token).
+    tool_prefix: bool,
 }
 
 impl Stream {
@@ -775,7 +811,13 @@ impl Stream {
             saw_start: false,
             saw_terminal: false,
             saw_stop: false,
+            tool_prefix: false,
         }
+    }
+
+    pub fn with_tool_prefix(mut self, prefixed: bool) -> Self {
+        self.tool_prefix = prefixed;
+        self
     }
 
     fn apply_usage(&mut self, usage: &Value, replace: bool) {
@@ -869,7 +911,14 @@ impl Stream {
             "tool_use" => {
                 self.message.content.push(Block::ToolCall(ToolCall {
                     id: block["id"].as_str().unwrap_or("").to_owned(),
-                    name: block["name"].as_str().unwrap_or("").to_owned(),
+                    name: {
+                        let name = block["name"].as_str().unwrap_or("");
+                        if self.tool_prefix {
+                            claude::strip_tool_name(name).to_owned()
+                        } else {
+                            name.to_owned()
+                        }
+                    },
                     arguments: block["input"].as_object().cloned().unwrap_or_default(),
                     thought_signature: None,
                 }));

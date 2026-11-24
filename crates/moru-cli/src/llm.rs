@@ -18,7 +18,8 @@ pub enum LlmCommand {
     /// List providers: protocol, API-key variables, model count.
     Providers,
     /// Stream one reply from a model. Talks to the provider: paid models bill
-    /// the key in the provider's environment variable.
+    /// the key in the provider's environment variable, else the key or login
+    /// stored with `moru auth login`.
     Chat {
         #[arg(long)]
         provider: String,
@@ -191,6 +192,11 @@ fn chat(args: ChatArgs) -> Result<ExitCode, String> {
     let mut builder = moru_llm::client(&args.provider, &args.model);
     if let Some(url) = args.base_url {
         builder = builder.base_url(url);
+    }
+    // Without a key in the environment, stored keys and logins are next.
+    let store = moru_llm::AuthStore::open().ok();
+    if let Some(store) = &store {
+        builder = builder.auth(store);
     }
     let client = builder.build().map_err(|error| error.to_string())?;
     let request = Request {

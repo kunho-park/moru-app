@@ -2,12 +2,14 @@
 //! turns it into [`Event`]s.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures_util::{Stream, StreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use tokio::sync::mpsc;
 
+use crate::auth::{CredentialSource, ResolvedCredential, claude};
 use crate::catalog::{Model, Protocol};
 use crate::cost::now_ms;
 use crate::event::{DoneReason, ErrorReason, Event};
@@ -21,6 +23,8 @@ pub struct Client {
     http: reqwest::Client,
     model: Model,
     api_key: Option<String>,
+    /// A login looked up (and refreshed) before every request.
+    source: Option<Arc<dyn CredentialSource>>,
 }
 
 impl Client {
@@ -29,6 +33,16 @@ impl Client {
             http: reqwest::Client::new(),
             model,
             api_key,
+            source: None,
+        }
+    }
+
+    /// A client whose token comes from `source` right before each request,
+    /// so an expiring login is refreshed first.
+    pub fn with_credential_source(model: Model, source: Arc<dyn CredentialSource>) -> Self {
+        Client {
+            source: Some(source),
+            ..Client::new(model, None)
         }
     }
 
@@ -36,7 +50,8 @@ impl Client {
         &self.model
     }
 
-    /// The HTTP request [`Client::stream`] would send.
+    /// The HTTP request [`Client::stream`] would send (with the fixed key; a
+    /// login's token is only looked up when streaming).
     pub fn wire_request(&self, request: &Request) -> Result<WireRequest, Failure> {
         wire::build(&Prepared::new(&self.model, request, self.api_key.clone()))
     }
@@ -46,7 +61,45 @@ impl Client {
     /// the request.
     pub fn stream(&self, request: &Request) -> EventStream {
         let (sender, receiver) = mpsc::unbounded_channel();
-        let prepared = Prepared::new(&self.model, request, self.api_key.clone());
+        match &self.source {
+            None => {
+                let credential = ResolvedCredential {
+                    token: self.api_key.clone().unwrap_or_default(),
+                    ..ResolvedCredential::default()
+                };
+                self.start(request, credential, sender);
+            }
+            Some(source) => {
+                let source = source.clone();
+                let client = self.clone();
+                let request = request.clone();
+                tokio::spawn(async move {
+                    match source.credential().await {
+                        Ok(credential) => client.start(&request, credential, sender),
+                        Err(error) => {
+                            let prepared = Prepared::new(&client.model, &request, None);
+                            let mut decoder = wire::decoder(&prepared, now_ms());
+                            let _ = sender.send(Event::Start);
+                            let failure = Failure::new(error.to_string());
+                            let _ = sender.send(fail(decoder.as_mut(), failure, &mut Vec::new()));
+                        }
+                    }
+                });
+            }
+        }
+        EventStream { receiver }
+    }
+
+    fn start(
+        &self,
+        request: &Request,
+        credential: ResolvedCredential,
+        sender: mpsc::UnboundedSender<Event>,
+    ) {
+        let key = Some(credential.token).filter(|token| !token.is_empty());
+        let mut prepared = Prepared::new(&self.model, request, key);
+        prepared.account_id = credential.account_id;
+        prepared.device_id = credential.device_id;
         let started_ms = now_ms();
         let mut decoder = wire::decoder(&prepared, started_ms);
         match wire::build(&prepared) {
@@ -64,7 +117,6 @@ impl Client {
                 let _ = sender.send(fail(decoder.as_mut(), failure, &mut Vec::new()));
             }
         }
-        EventStream { receiver }
     }
 
     /// Runs a turn to the end and returns the finished message (an error turn
@@ -179,10 +231,15 @@ async fn drive(
             headers.insert(name, value);
         }
     }
+    let mut body = wire.body.to_string();
+    if *protocol == Protocol::AnthropicMessages {
+        // The billing line's attestation hashes the exact bytes sent.
+        claude::attest(&mut body);
+    }
     let response = http
         .post(&wire.url)
         .headers(headers)
-        .body(wire.body.to_string())
+        .body(body)
         .send()
         .await
         .map_err(|error| Some(transport_failure(&error)))?;

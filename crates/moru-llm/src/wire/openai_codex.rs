@@ -3,10 +3,10 @@
 //! The stream decoder is [`super::openai_responses::Stream`] in its Codex
 //! dialect.
 //!
-//! The credential is the ChatGPT OAuth access token; obtaining it (PKCE or
-//! device-code login) is not part of this crate yet. Not ported: the
-//! WebSocket transport, live steering, turn-state and client-metadata
-//! telemetry, zstd request compression and Responses Lite.
+//! The credential is the ChatGPT OAuth access token from [`crate::auth`]
+//! (moru's own login or the Codex CLI's). Not ported: the WebSocket
+//! transport, live steering, turn-state and client-metadata telemetry, zstd
+//! request compression and Responses Lite.
 
 use base64::Engine;
 use reqwest::header::HeaderMap;
@@ -23,7 +23,7 @@ const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 /// follows the npm release; this is the one it sent when the fixtures were
 /// recorded).
 const CODEX_CLIENT_VERSION: &str = "0.172.0";
-const ORIGINATOR: &str = "moru";
+pub(crate) const ORIGINATOR: &str = "moru";
 const BASE_INSTRUCTIONS_KIND: &str = "model.base_instructions";
 
 /// `…/codex/responses` for any spelling of the base URL.

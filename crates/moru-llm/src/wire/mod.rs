@@ -68,6 +68,10 @@ pub(crate) struct Prepared<'a> {
     pub session_id: String,
     pub messages: Vec<Message>,
     pub api_key: Option<String>,
+    /// Who the credential belongs to, when a login supplied it.
+    pub account_id: Option<String>,
+    /// A stable per-install id for that account (Claude metadata).
+    pub device_id: Option<String>,
 }
 
 impl<'a> Prepared<'a> {
@@ -104,6 +108,8 @@ impl<'a> Prepared<'a> {
             session_id,
             messages,
             api_key,
+            account_id: None,
+            device_id: None,
         }
     }
 
@@ -281,7 +287,13 @@ pub(crate) fn decoder(prepared: &Prepared<'_>, started_ms: i64) -> Box<dyn Decod
             started_ms,
             openai_responses::Dialect::Codex,
         )),
-        Protocol::AnthropicMessages => Box::new(anthropic::Stream::new(model, started_ms)),
+        Protocol::AnthropicMessages => {
+            let prefixed = prepared
+                .api_key
+                .as_deref()
+                .is_some_and(crate::auth::claude::is_oauth_token);
+            Box::new(anthropic::Stream::new(model, started_ms).with_tool_prefix(prefixed))
+        }
         Protocol::GoogleGenerativeAi => Box::new(google::Stream::new(model, started_ms)),
         Protocol::OllamaChat | Protocol::Other(_) => {
             Box::new(ollama::Stream::new(model, started_ms))

@@ -1,5 +1,6 @@
 //! moru's model layer: the provider and model catalog, the streaming wire
-//! protocols, turn cost and error classification.
+//! protocols, turn cost and error classification, and the credentials behind
+//! them (API keys and subscription logins, [`auth`]).
 //!
 //! Ported from oh-my-pi (MIT, Stencil Labs, Inc. and contributors; see
 //! `THIRD_PARTY_NOTICES`), whose provider layer is mostly data: `data/` holds
@@ -24,6 +25,7 @@
 //! # }
 //! ```
 
+pub mod auth;
 pub mod catalog;
 pub mod client;
 pub mod cost;
@@ -35,6 +37,7 @@ pub mod retry;
 pub mod types;
 pub mod wire;
 
+pub use auth::AuthStore;
 pub use catalog::{Model, Protocol, catalog};
 pub use client::{Client, EventStream};
 pub use event::{DoneReason, ErrorReason, Event};

@@ -1,0 +1,907 @@
+//! [`AuthStore`]: API keys, subscription logins and the coding CLIs' logins
+//! behind one interface, with refreshes that two processes never run at once.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::antigravity::{self, AgyStatus};
+use super::claude::{self, ClaudeCodeLogin};
+use super::codex;
+use super::engine::{self, Ctx, RefreshReason};
+use super::rules::{AuthRule, Login, auth_rule};
+use super::secret::{KeyringBackend, SecretBackend};
+use super::state::{LeaseGrant, LoginMeta, StateFile};
+use super::{
+    AuthError, CredentialFuture, CredentialSource, EnvLookup, LoginOptions, OAuthCredentials,
+    ResolvedCredential, now_ms,
+};
+use crate::catalog::catalog;
+use crate::registry::ClientBuilder;
+
+/// How long a refresh may hold the lease. A refresh request times out well
+/// before this, so a live holder never loses it; a crashed one blocks the
+/// others for this long at most.
+const LEASE_TTL_MS: u64 = 60_000;
+const LEASE_POLL: Duration = Duration::from_millis(100);
+/// Overrides where moru keeps its data.
+pub const DATA_DIR_ENV: &str = "MORU_DATA_DIR";
+const GOOGLE_OAUTH_REFUSAL: &str = "Google has suspended accounts that signed in through third-party apps, so moru does not run Google's OAuth; use a Gemini API key (`google`) or the official Antigravity CLI (`antigravity-cli`)";
+
+/// Where an API key came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    Env(String),
+    Stored,
+}
+
+/// What `moru auth login <provider>` can do for a provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginSupport {
+    /// A subscription login moru runs itself.
+    Subscription {
+        flow: &'static str,
+    },
+    /// The provider takes an API key.
+    ApiKey,
+    /// Sign in with the provider's own CLI; moru uses that login.
+    ViaCli {
+        command: &'static str,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+/// One way a provider could be authenticated right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceStatus {
+    Env {
+        var: String,
+    },
+    StoredKey,
+    Login {
+        email: Option<String>,
+        account_id: Option<String>,
+        expires_ms: u64,
+    },
+    /// The login of the provider's own CLI, used in place.
+    CliLogin {
+        cli: &'static str,
+        path: PathBuf,
+        email: Option<String>,
+        expires_ms: u64,
+    },
+    Agy(AgyStatus),
+    Keyless,
+}
+
+impl SourceStatus {
+    fn usable(&self) -> bool {
+        match self {
+            SourceStatus::Agy(status) => status.installed() && status.signed_in(),
+            _ => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderStatus {
+    pub provider: String,
+    pub label: Option<String>,
+    pub support: LoginSupport,
+    /// In the order a client would try them.
+    pub sources: Vec<SourceStatus>,
+}
+
+impl ProviderStatus {
+    /// The source a client would use.
+    pub fn active(&self) -> Option<&SourceStatus> {
+        self.sources.iter().find(|source| source.usable())
+    }
+}
+
+/// The result of a login.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginSummary {
+    pub provider: String,
+    pub email: Option<String>,
+    pub account_id: Option<String>,
+    pub expires_ms: u64,
+}
+
+/// The tokens of a moru-owned login, as stored in the keychain.
+#[derive(Serialize, Deserialize)]
+struct StoredTokens {
+    access: String,
+    #[serde(default)]
+    refresh: String,
+}
+
+/// Where a login lives.
+enum LoginKind {
+    Moru,
+    ClaudeCode(ClaudeCodeLogin),
+    CodexCli(PathBuf),
+}
+
+/// API keys and logins. Cheap to clone; clones share everything.
+#[derive(Clone)]
+pub struct AuthStore {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    secrets: Arc<dyn SecretBackend>,
+    state: StateFile,
+    data_dir: PathBuf,
+    home: Option<PathBuf>,
+    env: EnvLookup,
+    http: reqwest::Client,
+    rules: BTreeMap<String, AuthRule>,
+    /// Names this store as a lease holder.
+    owner: String,
+    cli_logins: bool,
+    macos_keychain: bool,
+    gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Configures an [`AuthStore`]; [`AuthStore::open`] is the product's.
+pub struct AuthStoreBuilder {
+    secrets: Option<Arc<dyn SecretBackend>>,
+    data_dir: Option<PathBuf>,
+    home: Option<Option<PathBuf>>,
+    env: Option<EnvLookup>,
+    http: Option<reqwest::Client>,
+    rules: BTreeMap<String, AuthRule>,
+    cli_logins: bool,
+}
+
+impl AuthStoreBuilder {
+    pub fn secrets(mut self, backend: impl SecretBackend + 'static) -> Self {
+        self.secrets = Some(Arc::new(backend));
+        self
+    }
+
+    /// Where the state file goes.
+    pub fn data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = Some(dir.into());
+        self
+    }
+
+    /// The home directory the CLIs' logins are looked up under (`None`: no
+    /// home, so no CLI logins unless their environment variables point at
+    /// one).
+    pub fn home(mut self, home: Option<PathBuf>) -> Self {
+        self.home = Some(home);
+        self
+    }
+
+    pub fn env(mut self, lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        self.env = Some(Arc::new(lookup));
+        self
+    }
+
+    pub fn http(mut self, client: reqwest::Client) -> Self {
+        self.http = Some(client);
+        self
+    }
+
+    /// Use this rule instead of the vendored one for `rule.id` (a mirror, a
+    /// test server).
+    pub fn rule(mut self, rule: AuthRule) -> Self {
+        self.rules.insert(rule.id.clone(), rule);
+        self
+    }
+
+    /// Whether Claude Code's and Codex's own logins are used (on by default).
+    pub fn cli_logins(mut self, enabled: bool) -> Self {
+        self.cli_logins = enabled;
+        self
+    }
+
+    pub fn build(self) -> Result<AuthStore, AuthError> {
+        let env = self
+            .env
+            .unwrap_or_else(|| Arc::new(|name: &str| std::env::var(name).ok()));
+        let home = self.home.unwrap_or_else(std::env::home_dir);
+        let data_dir = match self.data_dir {
+            Some(dir) => dir,
+            None => default_data_dir(&env, home.as_deref())
+                .ok_or_else(|| AuthError::Io(format!("no data directory: set {DATA_DIR_ENV}")))?,
+        };
+        let real_keychain = self.secrets.is_none();
+        Ok(AuthStore {
+            inner: Arc::new(Inner {
+                secrets: self.secrets.unwrap_or_else(|| Arc::new(KeyringBackend)),
+                state: StateFile::in_dir(&data_dir),
+                data_dir,
+                home,
+                env,
+                http: self.http.unwrap_or_default(),
+                rules: self.rules,
+                owner: uuid::Uuid::new_v4().to_string(),
+                cli_logins: self.cli_logins,
+                macos_keychain: real_keychain,
+                gates: Mutex::new(HashMap::new()),
+            }),
+        })
+    }
+}
+
+/// `$MORU_DATA_DIR`, else the platform's per-user data directory.
+pub fn default_data_dir(env: &EnvLookup, home: Option<&Path>) -> Option<PathBuf> {
+    let configured = |name: &str| {
+        env(name)
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(dir) = configured(DATA_DIR_ENV) {
+        return Some(dir);
+    }
+    if cfg!(windows) {
+        return configured("APPDATA").map(|dir| dir.join("moru"));
+    }
+    if cfg!(target_os = "macos") {
+        return home.map(|home| {
+            home.join("Library")
+                .join("Application Support")
+                .join("moru")
+        });
+    }
+    configured("XDG_DATA_HOME")
+        .or_else(|| home.map(|home| home.join(".local").join("share")))
+        .map(|dir| dir.join("moru"))
+}
+
+fn api_key_name(provider: &str) -> String {
+    format!("api-key/{provider}")
+}
+
+fn login_name(provider: &str) -> String {
+    format!("login/{provider}")
+}
+
+fn keychain(error: String) -> AuthError {
+    AuthError::Keychain(error)
+}
+
+impl AuthStore {
+    pub fn builder() -> AuthStoreBuilder {
+        AuthStoreBuilder {
+            secrets: None,
+            data_dir: None,
+            home: None,
+            env: None,
+            http: None,
+            rules: BTreeMap::new(),
+            cli_logins: true,
+        }
+    }
+
+    /// The product's store: the OS keychain, the per-user data directory,
+    /// the process environment and the real home directory.
+    pub fn open() -> Result<AuthStore, AuthError> {
+        AuthStore::builder().build()
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.inner.data_dir
+    }
+
+    pub fn state_path(&self) -> &Path {
+        self.inner.state.path()
+    }
+
+    /// The auth rule in effect for `provider`.
+    pub fn rule(&self, provider: &str) -> Option<AuthRule> {
+        self.inner
+            .rules
+            .get(provider)
+            .cloned()
+            .or_else(|| auth_rule(provider).cloned())
+    }
+
+    /// A [`ClientBuilder`] that uses this store's credentials.
+    pub fn client(&self, provider: &str, model: &str) -> ClientBuilder {
+        let env = self.inner.env.clone();
+        crate::registry::client(provider, model)
+            .env(move |name| env(name))
+            .auth(self)
+    }
+
+    fn ctx<'a>(&'a self, provider: &'a str) -> Ctx<'a> {
+        Ctx {
+            http: &self.inner.http,
+            env: &self.inner.env,
+            provider,
+        }
+    }
+
+    /// The provider's API-key environment variables, in lookup order.
+    pub fn env_vars(&self, provider: &str) -> Vec<String> {
+        let mut vars = catalog()
+            .rule(provider)
+            .map(|rule| rule.env_vars.clone())
+            .unwrap_or_default();
+        if let Some(rule) = self.rule(provider) {
+            for var in rule.oauth_token_env {
+                if !vars.contains(&var) {
+                    vars.push(var);
+                }
+            }
+        }
+        vars
+    }
+
+    fn env_key(&self, provider: &str) -> Option<(String, String)> {
+        self.env_vars(provider).into_iter().find_map(|var| {
+            (self.inner.env)(&var)
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| (var, value))
+        })
+    }
+
+    // --- API keys
+
+    pub fn set_api_key(&self, provider: &str, key: &str) -> Result<(), AuthError> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(AuthError::Invalid("the API key is empty".into()));
+        }
+        self.inner
+            .secrets
+            .set(&api_key_name(provider), key)
+            .map_err(keychain)?;
+        self.inner.state.update(|state| {
+            state
+                .providers
+                .entry(provider.to_owned())
+                .or_default()
+                .api_key = true;
+        })?;
+        Ok(())
+    }
+
+    /// Removes the stored key; `false` when there was none.
+    pub fn remove_api_key(&self, provider: &str) -> Result<bool, AuthError> {
+        self.inner
+            .secrets
+            .delete(&api_key_name(provider))
+            .map_err(keychain)?;
+        Ok(self.inner.state.update(|state| {
+            state
+                .providers
+                .get_mut(provider)
+                .is_some_and(|entry| std::mem::take(&mut entry.api_key))
+        })?)
+    }
+
+    /// Providers with a stored API key.
+    pub fn api_key_providers(&self) -> Result<Vec<String>, AuthError> {
+        Ok(self
+            .inner
+            .state
+            .read()?
+            .providers
+            .into_iter()
+            .filter(|(_, entry)| entry.api_key)
+            .map(|(provider, _)| provider)
+            .collect())
+    }
+
+    /// The stored key (not the environment's).
+    pub fn stored_api_key(&self, provider: &str) -> Result<Option<String>, AuthError> {
+        let indexed = self
+            .inner
+            .state
+            .read()?
+            .providers
+            .get(provider)
+            .is_some_and(|entry| entry.api_key);
+        if !indexed {
+            return Ok(None);
+        }
+        self.inner
+            .secrets
+            .get(&api_key_name(provider))
+            .map_err(keychain)
+    }
+
+    /// The key a client would use: the environment's first, then the stored
+    /// one.
+    pub fn api_key(&self, provider: &str) -> Result<Option<(String, KeySource)>, AuthError> {
+        if let Some((var, value)) = self.env_key(provider) {
+            return Ok(Some((value, KeySource::Env(var))));
+        }
+        Ok(self
+            .stored_api_key(provider)?
+            .map(|key| (key, KeySource::Stored)))
+    }
+
+    // --- logins
+
+    pub fn login_support(&self, provider: &str) -> LoginSupport {
+        if provider == "google-antigravity" {
+            return LoginSupport::Unavailable {
+                reason: GOOGLE_OAUTH_REFUSAL.into(),
+            };
+        }
+        if provider == antigravity::PROVIDER {
+            return LoginSupport::ViaCli { command: "agy" };
+        }
+        if provider == "openai-codex-device" {
+            return LoginSupport::Unavailable {
+                reason: "sign in to `openai-codex`; it switches to a device code by itself when the browser callback cannot work".into(),
+            };
+        }
+        let rule = self.rule(provider);
+        match rule.as_ref().and_then(|rule| rule.login.as_ref()) {
+            Some(Login::OAuthCode(_) | Login::DeviceCode(_)) => {
+                let rule = rule.as_ref().expect("checked");
+                let missing = engine::missing_hooks(rule);
+                if !missing.is_empty() {
+                    return LoginSupport::Unavailable {
+                        reason: format!(
+                            "its login needs omp's {} hook, which moru has not ported",
+                            missing.join(", ")
+                        ),
+                    };
+                }
+                if !speaks(provider) {
+                    return LoginSupport::Unavailable {
+                        reason: "moru does not speak this provider's protocol yet".into(),
+                    };
+                }
+                let flow = match (&rule.login, provider) {
+                    (_, codex::PROVIDER) => "browser, or a device code when port 1455 is busy",
+                    (Some(Login::DeviceCode(_)), _) => "device code",
+                    _ => "browser",
+                };
+                LoginSupport::Subscription { flow }
+            }
+            Some(Login::Custom { hook }) => LoginSupport::Unavailable {
+                reason: format!("its login is omp's `{hook}` code, which moru has not ported"),
+            },
+            Some(Login::ApiKey(_)) | None => {
+                if catalog().rule(provider).is_some() || rule.is_some() {
+                    LoginSupport::ApiKey
+                } else {
+                    LoginSupport::Unavailable {
+                        reason: "unknown provider".into(),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs the provider's subscription login and stores the result.
+    pub async fn login(
+        &self,
+        provider: &str,
+        mut options: LoginOptions,
+    ) -> Result<LoginSummary, AuthError> {
+        let unsupported = |reason: String| AuthError::Unsupported {
+            provider: provider.to_owned(),
+            reason,
+        };
+        match self.login_support(provider) {
+            LoginSupport::Subscription { .. } => {}
+            LoginSupport::ApiKey => {
+                return Err(unsupported("it takes an API key, not a login".into()));
+            }
+            LoginSupport::ViaCli { command } => {
+                return Err(unsupported(format!(
+                    "sign in with the official `{command}` CLI; moru uses that login"
+                )));
+            }
+            LoginSupport::Unavailable { reason } => return Err(unsupported(reason)),
+        }
+        let rule = self
+            .rule(provider)
+            .ok_or_else(|| unsupported("no login rule".into()))?;
+        let ctx = self.ctx(provider);
+        let credentials = if provider == codex::PROVIDER {
+            codex::login(&ctx, &rule, &mut options).await?
+        } else {
+            match &rule.login {
+                Some(Login::OAuthCode(login)) => {
+                    engine::login_oauth_code(&ctx, login, &mut options).await?
+                }
+                Some(Login::DeviceCode(login)) => {
+                    engine::login_device_code(&ctx, login, &mut options).await?
+                }
+                _ => return Err(unsupported("no login rule".into())),
+            }
+        };
+        self.save_moru_login(provider, &credentials, true)?;
+        Ok(LoginSummary {
+            provider: provider.to_owned(),
+            email: credentials.email,
+            account_id: credentials.account_id,
+            expires_ms: credentials.expires_ms,
+        })
+    }
+
+    /// Stores a login made elsewhere (an import, a test fixture).
+    pub fn store_login(
+        &self,
+        provider: &str,
+        credentials: &OAuthCredentials,
+    ) -> Result<(), AuthError> {
+        self.save_moru_login(provider, credentials, true)
+    }
+
+    /// Forgets moru's own login for `provider`; `false` when there was none.
+    /// The CLIs' logins are theirs to sign out of.
+    pub fn logout(&self, provider: &str) -> Result<bool, AuthError> {
+        self.inner
+            .secrets
+            .delete(&login_name(provider))
+            .map_err(keychain)?;
+        Ok(self.inner.state.update(|state| {
+            state
+                .providers
+                .get_mut(provider)
+                .and_then(|entry| entry.login.take())
+                .is_some()
+        })?)
+    }
+
+    fn save_moru_login(
+        &self,
+        provider: &str,
+        credentials: &OAuthCredentials,
+        interactive: bool,
+    ) -> Result<(), AuthError> {
+        let tokens = serde_json::to_string(&StoredTokens {
+            access: credentials.access.clone(),
+            refresh: credentials.refresh.clone(),
+        })
+        .map_err(|error| AuthError::Invalid(error.to_string()))?;
+        self.inner
+            .secrets
+            .set(&login_name(provider), &tokens)
+            .map_err(keychain)?;
+        let now = now_ms();
+        self.inner.state.update(|state| {
+            let entry = state.providers.entry(provider.to_owned()).or_default();
+            let authorized_ms = match (&entry.login, interactive) {
+                (Some(previous), false) => previous.authorized_ms,
+                _ => now,
+            };
+            entry.login = Some(LoginMeta {
+                expires_ms: credentials.expires_ms,
+                account_id: credentials.account_id.clone(),
+                email: credentials.email.clone(),
+                org_id: credentials.org_id.clone(),
+                org_name: credentials.org_name.clone(),
+                authorized_ms,
+                refreshed_ms: if interactive { 0 } else { now },
+            });
+        })?;
+        Ok(())
+    }
+
+    fn claude_path(&self) -> Option<PathBuf> {
+        claude::cli_credentials_path(&self.inner.env, self.inner.home.as_deref())
+    }
+
+    fn codex_path(&self) -> Option<PathBuf> {
+        codex::cli_auth_path(&self.inner.env, self.inner.home.as_deref())
+    }
+
+    fn load_login(
+        &self,
+        provider: &str,
+    ) -> Result<Option<(LoginKind, OAuthCredentials)>, AuthError> {
+        let meta = self
+            .inner
+            .state
+            .read()?
+            .providers
+            .remove(provider)
+            .and_then(|entry| entry.login);
+        if let Some(meta) = meta {
+            let Some(secret) = self
+                .inner
+                .secrets
+                .get(&login_name(provider))
+                .map_err(keychain)?
+            else {
+                return Ok(None);
+            };
+            let tokens: StoredTokens = serde_json::from_str(&secret).map_err(|_| {
+                AuthError::Keychain(format!("the stored `{provider}` login is damaged"))
+            })?;
+            let credentials = OAuthCredentials {
+                access: tokens.access,
+                refresh: tokens.refresh,
+                expires_ms: meta.expires_ms,
+                account_id: meta.account_id,
+                email: meta.email,
+                org_id: meta.org_id,
+                org_name: meta.org_name,
+                id_token: None,
+            };
+            return Ok(Some((LoginKind::Moru, credentials)));
+        }
+        if !self.inner.cli_logins {
+            return Ok(None);
+        }
+        match provider {
+            "anthropic" => {
+                let Some(path) = self.claude_path() else {
+                    return Ok(None);
+                };
+                Ok(
+                    ClaudeCodeLogin::read(&path, self.inner.macos_keychain)?.and_then(|login| {
+                        login
+                            .credentials()
+                            .map(|credentials| (LoginKind::ClaudeCode(login), credentials))
+                    }),
+                )
+            }
+            codex::PROVIDER => {
+                let Some(path) = self.codex_path() else {
+                    return Ok(None);
+                };
+                Ok(codex::read_cli_login(&path)?
+                    .map(|credentials| (LoginKind::CodexCli(path), credentials)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether `provider` has a login a client can use (moru's or a CLI's).
+    pub fn has_login(&self, provider: &str) -> bool {
+        matches!(self.load_login(provider), Ok(Some(_)))
+    }
+
+    fn gate(&self, provider: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.inner
+            .gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(provider.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    /// The login's credentials, refreshed first when they are about to
+    /// expire. One refresh at a time per provider: within this process by a
+    /// lock, across processes by the lease in the state file. Whoever waits
+    /// picks up the token the refresher stored.
+    pub async fn fresh_login(&self, provider: &str) -> Result<OAuthCredentials, AuthError> {
+        let gate = self.gate(provider);
+        let _held = gate.lock().await;
+        let not_logged_in = || AuthError::NotLoggedIn {
+            provider: provider.to_owned(),
+        };
+        loop {
+            let (_, credentials) = self.load_login(provider)?.ok_or_else(not_logged_in)?;
+            if !credentials.needs_refresh(now_ms()) {
+                return Ok(credentials);
+            }
+            let now = now_ms();
+            match self
+                .inner
+                .state
+                .try_lease(provider, &self.inner.owner, now, LEASE_TTL_MS)?
+            {
+                LeaseGrant::Acquired => {
+                    let outcome = self.refresh_holding_lease(provider).await;
+                    let released = self.inner.state.release_lease(provider, &self.inner.owner);
+                    let credentials = outcome?;
+                    released?;
+                    return Ok(credentials);
+                }
+                LeaseGrant::Held { until_ms, .. } => {
+                    let wait = Duration::from_millis(until_ms.saturating_sub(now).max(1));
+                    tokio::time::sleep(wait.min(LEASE_POLL)).await;
+                }
+            }
+        }
+    }
+
+    async fn refresh_holding_lease(&self, provider: &str) -> Result<OAuthCredentials, AuthError> {
+        // Somebody may have refreshed between our read and the lease.
+        let (kind, credentials) =
+            self.load_login(provider)?
+                .ok_or_else(|| AuthError::NotLoggedIn {
+                    provider: provider.to_owned(),
+                })?;
+        if !credentials.needs_refresh(now_ms()) {
+            return Ok(credentials);
+        }
+        let rule = self.rule(provider).ok_or_else(|| AuthError::Unsupported {
+            provider: provider.to_owned(),
+            reason: "no refresh rule".into(),
+        })?;
+        let refreshed = engine::refresh(
+            &self.ctx(provider),
+            &rule,
+            &credentials,
+            RefreshReason::Expiry,
+        )
+        .await?;
+        match kind {
+            LoginKind::Moru => self.save_moru_login(provider, &refreshed, false)?,
+            LoginKind::ClaudeCode(mut login) => login.write(&refreshed)?,
+            LoginKind::CodexCli(path) => codex::write_cli_login(&path, &refreshed)?,
+        }
+        Ok(refreshed)
+    }
+
+    /// A fresh access token and the identity a request carries with it.
+    pub async fn access_token(&self, provider: &str) -> Result<ResolvedCredential, AuthError> {
+        let credentials = self.fresh_login(provider).await?;
+        let device_id = if provider == "anthropic" {
+            Some(claude::device_id_for(
+                &self.install_id()?,
+                credentials.account_id.as_deref(),
+            ))
+        } else {
+            None
+        };
+        Ok(ResolvedCredential {
+            token: credentials.access,
+            account_id: credentials.account_id,
+            device_id,
+        })
+    }
+
+    /// A random id made once per data directory.
+    fn install_id(&self) -> Result<String, AuthError> {
+        let path = self.inner.data_dir.join("install-id");
+        match std::fs::read_to_string(&path) {
+            Ok(id) if !id.trim().is_empty() => return Ok(id.trim().to_owned()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        std::fs::create_dir_all(&self.inner.data_dir)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        std::fs::write(&path, &id)?;
+        Ok(id)
+    }
+
+    /// A per-request credential for `provider`'s login, if it has one.
+    pub fn credential_source(&self, provider: &str) -> Option<Arc<dyn CredentialSource>> {
+        self.has_login(provider).then(|| {
+            Arc::new(LoginSource {
+                store: self.clone(),
+                provider: provider.to_owned(),
+            }) as Arc<dyn CredentialSource>
+        })
+    }
+
+    // --- status
+
+    pub fn status(&self, provider: &str) -> ProviderStatus {
+        let mut sources = Vec::new();
+        for var in self.env_vars(provider) {
+            if (self.inner.env)(&var).is_some_and(|value| !value.trim().is_empty()) {
+                sources.push(SourceStatus::Env { var });
+            }
+        }
+        let entry = self
+            .inner
+            .state
+            .read()
+            .ok()
+            .and_then(|mut state| state.providers.remove(provider))
+            .unwrap_or_default();
+        if entry.api_key {
+            sources.push(SourceStatus::StoredKey);
+        }
+        if let Some(login) = entry.login {
+            sources.push(SourceStatus::Login {
+                email: login.email,
+                account_id: login.account_id,
+                expires_ms: login.expires_ms,
+            });
+        } else if self.inner.cli_logins {
+            match provider {
+                "anthropic" => {
+                    if let Some(path) = self.claude_path()
+                        && let Ok(Some(login)) =
+                            ClaudeCodeLogin::read(&path, self.inner.macos_keychain)
+                        && let Some(credentials) = login.credentials()
+                    {
+                        sources.push(SourceStatus::CliLogin {
+                            cli: "Claude Code",
+                            path: login.path.clone(),
+                            email: credentials.email,
+                            expires_ms: credentials.expires_ms,
+                        });
+                    }
+                }
+                codex::PROVIDER => {
+                    if let Some(path) = self.codex_path()
+                        && let Ok(Some(credentials)) = codex::read_cli_login(&path)
+                    {
+                        sources.push(SourceStatus::CliLogin {
+                            cli: "Codex CLI",
+                            path,
+                            email: credentials.email,
+                            expires_ms: credentials.expires_ms,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if provider == antigravity::PROVIDER {
+            sources.push(SourceStatus::Agy(antigravity::status(
+                &self.inner.env,
+                self.inner.home.as_deref(),
+            )));
+        }
+        if catalog().rule(provider).is_some_and(|rule| rule.keyless) {
+            sources.push(SourceStatus::Keyless);
+        }
+        ProviderStatus {
+            provider: provider.to_owned(),
+            label: self
+                .rule(provider)
+                .and_then(|rule| rule.name)
+                .or_else(|| catalog().rule(provider).and_then(|rule| rule.label.clone())),
+            support: self.login_support(provider),
+            sources,
+        }
+    }
+
+    /// The subscription providers, plus every provider with a stored key, a
+    /// login or a key in the environment.
+    pub fn statuses(&self) -> Vec<ProviderStatus> {
+        let mut providers: BTreeSet<String> = [
+            "anthropic",
+            codex::PROVIDER,
+            "google",
+            antigravity::PROVIDER,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        if let Ok(state) = self.inner.state.read() {
+            providers.extend(state.providers.into_keys());
+        }
+        for (id, rule) in catalog().rules() {
+            if rule
+                .env_vars
+                .iter()
+                .any(|var| (self.inner.env)(var).is_some_and(|value| !value.trim().is_empty()))
+            {
+                providers.insert(id.clone());
+            }
+        }
+        providers
+            .iter()
+            .map(|provider| self.status(provider))
+            .collect()
+    }
+}
+
+/// The catalog has a chat model for `provider` on a protocol moru speaks.
+fn speaks(provider: &str) -> bool {
+    catalog().models(provider).is_some_and(|models| {
+        models
+            .iter()
+            .any(|model| model.is_chat() && model.protocol.is_supported())
+    })
+}
+
+struct LoginSource {
+    store: AuthStore,
+    provider: String,
+}
+
+impl CredentialSource for LoginSource {
+    fn credential(&self) -> CredentialFuture<'_> {
+        Box::pin(self.store.access_token(&self.provider))
+    }
+}

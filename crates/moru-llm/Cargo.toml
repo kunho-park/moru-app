@@ -1,6 +1,6 @@
 [package]
 name = "moru-llm"
-description = "moru's model layer: provider and model catalog, streaming wire protocols, cost and error classification"
+description = "moru's model layer: provider and model catalog, streaming wire protocols, cost and error classification, credentials and logins"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,16 +11,24 @@ include = ["src/**", "data/**", "Cargo.toml"]
 
 [dependencies]
 base64.workspace = true
+form_urlencoded.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 httpdate.workspace = true
+keyring.workspace = true
 regex.workspace = true
-reqwest.workspace = true
+# The Claude subscription path advertises the encodings Claude Code accepts,
+# so the client has to be able to decode all of them.
+reqwest = { workspace = true, features = ["gzip", "brotli", "zstd", "deflate"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+xxhash-rust = { workspace = true, features = ["xxh64"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]

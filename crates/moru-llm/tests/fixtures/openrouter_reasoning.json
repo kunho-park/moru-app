@@ -1,0 +1,141 @@
+{
+	"scenario": {
+		"provider": "openrouter",
+		"model": "anthropic/claude-sonnet-4.5",
+		"env": {
+			"PI_OPENROUTER_RESPONSES": "0"
+		},
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001",
+			"reasoning": "high"
+		},
+		"response": {
+			"status": 200,
+			"body": "data: {\"id\": \"gen-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"anthropic/claude-sonnet-4.5\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"\", \"reasoning\": \"Short\", \"reasoning_details\": [{\"type\": \"reasoning.text\", \"text\": \"Short\", \"format\": \"anthropic-claude-v1\", \"index\": 0}]}}], \"provider\": \"Anthropic\"}\n\ndata: {\"id\": \"gen-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"anthropic/claude-sonnet-4.5\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"\", \"reasoning\": \" answer.\", \"reasoning_details\": [{\"type\": \"reasoning.text\", \"text\": \" answer.\", \"format\": \"anthropic-claude-v1\", \"index\": 0}]}}], \"provider\": \"Anthropic\"}\n\ndata: {\"id\": \"gen-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"anthropic/claude-sonnet-4.5\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"다이아몬드 검\"}}], \"provider\": \"Anthropic\"}\n\ndata: {\"id\": \"gen-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"anthropic/claude-sonnet-4.5\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}], \"native_finish_reason\": \"end_turn\", \"provider\": \"Anthropic\"}\n\ndata: {\"id\": \"gen-moru1\", \"provider\": \"Anthropic\", \"model\": \"anthropic/claude-sonnet-4.5\", \"object\": \"chat.completion.chunk\", \"choices\": [], \"usage\": {\"prompt_tokens\": 200, \"completion_tokens\": 40, \"total_tokens\": 240, \"cost\": 0.0012, \"prompt_tokens_details\": {\"cached_tokens\": 50, \"cache_write_tokens\": 10}, \"completion_tokens_details\": {\"reasoning_tokens\": 20}}}\n\ndata: [DONE]\n\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://openrouter.ai/api/v1/chat/completions",
+			"headers": {
+				"accept": "text/event-stream",
+				"authorization": "Bearer test-key",
+				"content-type": "application/json"
+			},
+			"body": {
+				"model": "anthropic/claude-sonnet-4.5",
+				"messages": [
+					{
+						"role": "system",
+						"content": "You translate Minecraft text into Korean."
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "text",
+								"text": "Translate: Diamond Sword",
+								"cache_control": {
+									"type": "ephemeral"
+								}
+							}
+						]
+					}
+				],
+				"stream": true,
+				"stream_options": {
+					"include_usage": true
+				},
+				"store": false,
+				"reasoning": {
+					"effort": "high"
+				}
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "thinking_start",
+				"index": 0
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": "Short"
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": " answer."
+			},
+			{
+				"type": "thinking_end",
+				"index": 0,
+				"content": "Short answer."
+			},
+			{
+				"type": "text_start",
+				"index": 1
+			},
+			{
+				"type": "text_delta",
+				"index": 1,
+				"delta": "다이아몬드 검"
+			},
+			{
+				"type": "text_end",
+				"index": 1,
+				"content": "다이아몬드 검"
+			},
+			{
+				"type": "done",
+				"reason": "stop",
+				"message": {
+					"stopReason": "stop",
+					"content": [
+						{
+							"type": "thinking",
+							"thinking": "Short answer.",
+							"signature": "{\"reasoningDetails\":[{\"type\":\"reasoning.text\",\"text\":\"Short answer.\",\"format\":\"anthropic-claude-v1\",\"index\":0}],\"field\":\"reasoning\"}"
+						},
+						{
+							"type": "text",
+							"text": "다이아몬드 검"
+						}
+					],
+					"usage": {
+						"input": 140,
+						"output": 40,
+						"cacheRead": 50,
+						"cacheWrite": 10,
+						"totalTokens": 240,
+						"cost": {
+							"input": 0.0004699300699300699,
+							"output": 0.0006713286713286713,
+							"cacheRead": 0.00001678321678321678,
+							"cacheWrite": 0.000041958041958041954,
+							"total": 0.0012
+						}
+					},
+					"responseId": "gen-moru1"
+				}
+			}
+		]
+	}
+}

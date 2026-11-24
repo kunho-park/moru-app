@@ -1,0 +1,277 @@
+//! A model client: builds the protocol request, streams the response and
+//! turns it into [`Event`]s.
+
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use futures_util::{Stream, StreamExt};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use tokio::sync::mpsc;
+
+use crate::catalog::{Model, Protocol};
+use crate::cost::now_ms;
+use crate::event::{DoneReason, ErrorReason, Event};
+use crate::http::{Failure, Frame, FrameReader};
+use crate::types::{AssistantMessage, Request, StopReason};
+use crate::wire::{self, Decoder, Prepared, WireRequest};
+
+/// Talks to one model with one credential.
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    model: Model,
+    api_key: Option<String>,
+}
+
+impl Client {
+    pub fn new(model: Model, api_key: Option<String>) -> Self {
+        Client {
+            http: reqwest::Client::new(),
+            model,
+            api_key,
+        }
+    }
+
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// The HTTP request [`Client::stream`] would send.
+    pub fn wire_request(&self, request: &Request) -> Result<WireRequest, Failure> {
+        wire::build(&Prepared::new(&self.model, request, self.api_key.clone()))
+    }
+
+    /// Streams one assistant turn. The stream always starts with
+    /// [`Event::Start`] and ends with `Done` or `Error`; dropping it cancels
+    /// the request.
+    pub fn stream(&self, request: &Request) -> EventStream {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let prepared = Prepared::new(&self.model, request, self.api_key.clone());
+        let started_ms = now_ms();
+        let mut decoder = wire::decoder(&prepared, started_ms);
+        match wire::build(&prepared) {
+            Ok(wire) => {
+                let job = Job {
+                    http: self.http.clone(),
+                    protocol: self.model.protocol.clone(),
+                    wire,
+                    sender,
+                };
+                tokio::spawn(job.run(decoder));
+            }
+            Err(failure) => {
+                let _ = sender.send(Event::Start);
+                let _ = sender.send(fail(decoder.as_mut(), failure, &mut Vec::new()));
+            }
+        }
+        EventStream { receiver }
+    }
+
+    /// Runs a turn to the end and returns the finished message (an error turn
+    /// carries `stop_reason` `error` and the message).
+    pub async fn complete(&self, request: &Request) -> AssistantMessage {
+        let mut stream = self.stream(request);
+        let mut last = None;
+        while let Some(event) = stream.next().await {
+            if let Event::Done { message, .. } | Event::Error { message, .. } = event {
+                last = Some(message);
+            }
+        }
+        last.unwrap_or_else(|| {
+            let mut message = AssistantMessage::new(
+                self.model.protocol.clone(),
+                &self.model.provider,
+                &self.model.id,
+            );
+            message.stop_reason = StopReason::Aborted;
+            message
+        })
+    }
+}
+
+/// The events of one turn.
+pub struct EventStream {
+    receiver: mpsc::UnboundedReceiver<Event>,
+}
+
+impl EventStream {
+    pub async fn next(&mut self) -> Option<Event> {
+        self.receiver.recv().await
+    }
+}
+
+impl Stream for EventStream {
+    type Item = Event;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        self.receiver.poll_recv(cx)
+    }
+}
+
+struct Job {
+    http: reqwest::Client,
+    protocol: Protocol,
+    wire: WireRequest,
+    sender: mpsc::UnboundedSender<Event>,
+}
+
+impl Job {
+    async fn run(self, mut decoder: Box<dyn Decoder>) {
+        let Job {
+            http,
+            protocol,
+            wire,
+            sender,
+        } = self;
+        let early_start = wire::starts_before_response(&protocol);
+        if early_start && sender.send(Event::Start).is_err() {
+            return;
+        }
+        let mut events = Vec::new();
+        let outcome = drive(
+            &http,
+            &protocol,
+            &wire,
+            decoder.as_mut(),
+            &sender,
+            &mut events,
+        )
+        .await;
+        let last = match outcome {
+            Ok(()) => match decoder.end(&mut events) {
+                Ok(()) => {
+                    let message = decoder.message().clone();
+                    Event::Done {
+                        reason: DoneReason::from_stop(message.stop_reason),
+                        message,
+                    }
+                }
+                Err(failure) => fail(decoder.as_mut(), failure, &mut events),
+            },
+            Err(Some(failure)) => fail(decoder.as_mut(), failure, &mut events),
+            // The consumer went away.
+            Err(None) => return,
+        };
+        for event in events.drain(..).chain(std::iter::once(last)) {
+            if sender.send(event).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Sends the request and feeds the body through the decoder. `Err(None)`
+/// means the receiver was dropped.
+async fn drive(
+    http: &reqwest::Client,
+    protocol: &Protocol,
+    wire: &WireRequest,
+    decoder: &mut dyn Decoder,
+    sender: &mpsc::UnboundedSender<Event>,
+    events: &mut Vec<Event>,
+) -> Result<(), Option<Failure>> {
+    let mut headers = HeaderMap::new();
+    for (name, value) in &wire.headers {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+    let response = http
+        .post(&wire.url)
+        .headers(headers)
+        .body(wire.body.to_string())
+        .send()
+        .await
+        .map_err(|error| Some(transport_failure(&error)))?;
+    let status = response.status();
+    if !status.is_success() {
+        let headers = response.headers().clone();
+        let body = response.text().await.unwrap_or_default();
+        return Err(Some(wire::http_failure(
+            protocol,
+            status.as_u16(),
+            &headers,
+            &body,
+            &wire.url,
+        )));
+    }
+    if !wire::starts_before_response(protocol) {
+        sender.send(Event::Start).map_err(|_| None)?;
+    }
+    let mut reader = FrameReader::new(wire::framing(protocol));
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut body = response.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|error| Some(transport_failure(&error)))?;
+        reader.push(&chunk, &mut frames);
+        if feed(decoder, &mut frames, sender, events)? {
+            return Ok(());
+        }
+    }
+    reader.finish(&mut frames);
+    feed(decoder, &mut frames, sender, events)?;
+    Ok(())
+}
+
+/// Decodes buffered frames and forwards their events. `Ok(true)` once the
+/// protocol's terminal event arrived.
+fn feed(
+    decoder: &mut dyn Decoder,
+    frames: &mut Vec<Frame>,
+    sender: &mpsc::UnboundedSender<Event>,
+    events: &mut Vec<Event>,
+) -> Result<bool, Option<Failure>> {
+    for frame in frames.drain(..) {
+        let terminal = decoder.frame(&frame, events).map_err(Some)?;
+        for event in events.drain(..) {
+            sender.send(event).map_err(|_| None)?;
+        }
+        if terminal {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn transport_failure(error: &reqwest::Error) -> Failure {
+    let mut message = if error.is_timeout() {
+        "Request timed out".to_owned()
+    } else if error.is_connect() {
+        "Connection error.".to_owned()
+    } else {
+        format!("Network error: {error}")
+    };
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        message = format!("{message} ({cause})");
+        source = cause.source();
+    }
+    Failure::new(message)
+}
+
+/// Settles a failed turn: closes what the protocol closes, records the error
+/// on the message and returns the terminal `Error` event.
+fn fail(decoder: &mut dyn Decoder, failure: Failure, events: &mut Vec<Event>) -> Event {
+    decoder.close_on_failure(events);
+    let message = decoder.message();
+    let id = failure.classify(message.protocol.as_str(), &message.provider, &message.model);
+    message.stop_reason = if failure.aborted {
+        StopReason::Aborted
+    } else {
+        StopReason::Error
+    };
+    message.error_message = Some(failure.message);
+    message.error_status = failure.status;
+    message.error_id = Some(id);
+    Event::Error {
+        reason: if failure.aborted {
+            ErrorReason::Aborted
+        } else {
+            ErrorReason::Error
+        },
+        message: message.clone(),
+    }
+}

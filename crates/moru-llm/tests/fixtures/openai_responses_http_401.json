@@ -1,0 +1,96 @@
+{
+	"scenario": {
+		"provider": "openai",
+		"model": "gpt-5.5",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001"
+		},
+		"response": {
+			"status": 401,
+			"headers": {
+				"content-type": "application/json"
+			},
+			"body": "{\"error\": {\"message\": \"Incorrect API key provided: test-key.\", \"type\": \"invalid_request_error\", \"param\": null, \"code\": \"invalid_api_key\"}}"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://api.openai.com/v1/responses",
+			"headers": {
+				"accept": "text/event-stream",
+				"authorization": "Bearer test-key",
+				"content-type": "application/json",
+				"session_id": "moru-session-0001",
+				"x-client-request-id": "moru-session-0001"
+			},
+			"body": {
+				"model": "gpt-5.5",
+				"input": [
+					{
+						"role": "developer",
+						"content": "You translate Minecraft text into Korean."
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "Translate: Diamond Sword"
+							}
+						]
+					}
+				],
+				"stream": true,
+				"prompt_cache_key": "moru-session-0001",
+				"store": false,
+				"stream_options": {
+					"include_obfuscation": false
+				},
+				"max_output_tokens": 64000,
+				"include": [
+					"reasoning.encrypted_content"
+				]
+			}
+		},
+		"events": [
+			{
+				"type": "error",
+				"reason": "error",
+				"message": {
+					"stopReason": "error",
+					"content": [],
+					"usage": {
+						"input": 0,
+						"output": 0,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 0,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					},
+					"errorMessage": "401 Incorrect API key provided: test-key. (type=invalid_request_error param=invalid_api_key)",
+					"errorStatus": 401
+				}
+			}
+		]
+	}
+}

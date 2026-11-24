@@ -1,0 +1,89 @@
+{
+	"scenario": {
+		"provider": "groq",
+		"model": "openai/gpt-oss-120b",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001"
+		},
+		"response": {
+			"status": 429,
+			"headers": {
+				"content-type": "application/json",
+				"retry-after": "7"
+			},
+			"body": "{\"error\": {\"message\": \"Rate limit reached for model openai/gpt-oss-120b. Please try again in 7s.\", \"type\": \"tokens\", \"code\": \"rate_limit_exceeded\"}}"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://api.groq.com/openai/v1/chat/completions",
+			"headers": {
+				"accept": "text/event-stream",
+				"authorization": "Bearer test-key",
+				"content-type": "application/json"
+			},
+			"body": {
+				"model": "openai/gpt-oss-120b",
+				"messages": [
+					{
+						"role": "system",
+						"content": "You translate Minecraft text into Korean."
+					},
+					{
+						"role": "user",
+						"content": "Translate: Diamond Sword"
+					}
+				],
+				"stream": true,
+				"stream_options": {
+					"include_usage": true
+				},
+				"store": false,
+				"max_completion_tokens": 64000
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "error",
+				"reason": "error",
+				"message": {
+					"stopReason": "error",
+					"content": [],
+					"usage": {
+						"input": 0,
+						"output": 0,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 0,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					},
+					"errorMessage": "429 Rate limit reached for model openai/gpt-oss-120b. Please try again in 7s. (type=tokens param=rate_limit_exceeded) retry-after-ms=7000",
+					"errorStatus": 429
+				}
+			}
+		]
+	}
+}

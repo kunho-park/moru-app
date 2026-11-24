@@ -1,0 +1,259 @@
+{
+	"scenario": {
+		"provider": "groq",
+		"model": "openai/gpt-oss-120b",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"tools": [
+				{
+					"name": "lookup_glossary",
+					"description": "Look up a term in the pack glossary",
+					"parameters": {
+						"type": "object",
+						"properties": {
+							"term": {
+								"type": "string",
+								"description": "English term"
+							}
+						},
+						"required": [
+							"term"
+						]
+					}
+				}
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Creeper",
+					"timestamp": 0
+				},
+				{
+					"role": "assistant",
+					"api": "openai-completions",
+					"provider": "groq",
+					"model": "openai/gpt-oss-120b",
+					"usage": {
+						"input": 0,
+						"output": 0,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 0,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					},
+					"stopReason": "toolUse",
+					"timestamp": 1,
+					"content": [
+						{
+							"type": "text",
+							"text": "Checking the glossary."
+						},
+						{
+							"type": "toolCall",
+							"id": "call_1",
+							"name": "lookup_glossary",
+							"arguments": {
+								"term": "Creeper"
+							}
+						}
+					]
+				},
+				{
+					"role": "toolResult",
+					"toolCallId": "call_1",
+					"toolName": "lookup_glossary",
+					"content": [
+						{
+							"type": "text",
+							"text": "크리퍼"
+						}
+					],
+					"isError": false,
+					"timestamp": 2
+				},
+				{
+					"role": "user",
+					"content": "Now translate: Creeper Head",
+					"timestamp": 3
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001",
+			"toolChoice": "auto"
+		},
+		"response": {
+			"status": 200,
+			"body": "data: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"openai/gpt-oss-120b\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"Let me check.\"}}]}\n\ndata: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"openai/gpt-oss-120b\", \"choices\": [{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": 0, \"id\": \"call_abc\", \"type\": \"function\", \"function\": {\"name\": \"lookup_glossary\", \"arguments\": \"\"}}]}}]}\n\ndata: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"openai/gpt-oss-120b\", \"choices\": [{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": 0, \"function\": {\"arguments\": \"{\\\"term\\\": \"}}]}}]}\n\ndata: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"openai/gpt-oss-120b\", \"choices\": [{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": 0, \"function\": {\"arguments\": \"\\\"Head\\\"}\"}}]}}]}\n\ndata: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"openai/gpt-oss-120b\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"tool_calls\"}], \"usage\": {\"prompt_tokens\": 300, \"completion_tokens\": 25, \"total_tokens\": 325}}\n\ndata: [DONE]\n\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://api.groq.com/openai/v1/chat/completions",
+			"headers": {
+				"accept": "text/event-stream",
+				"authorization": "Bearer test-key",
+				"content-type": "application/json"
+			},
+			"body": {
+				"model": "openai/gpt-oss-120b",
+				"messages": [
+					{
+						"role": "system",
+						"content": "You translate Minecraft text into Korean."
+					},
+					{
+						"role": "user",
+						"content": "Translate: Creeper"
+					},
+					{
+						"role": "assistant",
+						"content": "Checking the glossary.",
+						"tool_calls": [
+							{
+								"id": "call_1",
+								"type": "function",
+								"function": {
+									"name": "lookup_glossary",
+									"arguments": "{\"term\":\"Creeper\"}"
+								}
+							}
+						]
+					},
+					{
+						"role": "tool",
+						"content": "크리퍼",
+						"tool_call_id": "call_1"
+					},
+					{
+						"role": "user",
+						"content": "Now translate: Creeper Head"
+					}
+				],
+				"stream": true,
+				"stream_options": {
+					"include_usage": true
+				},
+				"store": false,
+				"tools": [
+					{
+						"type": "function",
+						"function": {
+							"name": "lookup_glossary",
+							"description": "Look up a term in the pack glossary",
+							"parameters": {
+								"type": "object",
+								"properties": {
+									"term": {
+										"type": "string",
+										"description": "English term"
+									}
+								},
+								"required": [
+									"term"
+								]
+							}
+						}
+					}
+				],
+				"tool_choice": "auto",
+				"max_completion_tokens": 64000
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "text_start",
+				"index": 0
+			},
+			{
+				"type": "text_delta",
+				"index": 0,
+				"delta": "Let me check."
+			},
+			{
+				"type": "text_end",
+				"index": 0,
+				"content": "Let me check."
+			},
+			{
+				"type": "toolcall_start",
+				"index": 1
+			},
+			{
+				"type": "toolcall_delta",
+				"index": 1,
+				"delta": ""
+			},
+			{
+				"type": "toolcall_delta",
+				"index": 1,
+				"delta": "{\"term\": "
+			},
+			{
+				"type": "toolcall_delta",
+				"index": 1,
+				"delta": "\"Head\"}"
+			},
+			{
+				"type": "toolcall_end",
+				"index": 1,
+				"toolCall": {
+					"id": "call_abc",
+					"name": "lookup_glossary",
+					"arguments": {
+						"term": "Head"
+					}
+				}
+			},
+			{
+				"type": "done",
+				"reason": "toolUse",
+				"message": {
+					"stopReason": "toolUse",
+					"content": [
+						{
+							"type": "text",
+							"text": "Let me check."
+						},
+						{
+							"type": "toolCall",
+							"id": "call_abc",
+							"name": "lookup_glossary",
+							"arguments": {
+								"term": "Head"
+							}
+						}
+					],
+					"usage": {
+						"input": 300,
+						"output": 25,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 325,
+						"cost": {
+							"input": 0.000044999999999999996,
+							"output": 0.000014999999999999999,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0.000059999999999999995
+						}
+					},
+					"responseId": "chatcmpl-moru1"
+				}
+			}
+		]
+	}
+}

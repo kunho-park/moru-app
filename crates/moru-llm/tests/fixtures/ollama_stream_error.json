@@ -1,0 +1,100 @@
+{
+	"scenario": {
+		"provider": "ollama-cloud",
+		"model": "beam",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001"
+		},
+		"response": {
+			"status": 200,
+			"headers": {
+				"content-type": "application/x-ndjson"
+			},
+			"body": "{\"model\": \"beam\", \"message\": {\"role\": \"assistant\", \"content\": \"다이\"}, \"done\": false}\n{\"error\": \"model runner has unexpectedly stopped\"}\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://ollama.com/api/chat",
+			"headers": {
+				"authorization": "Bearer test-key",
+				"content-type": "application/json"
+			},
+			"body": {
+				"model": "beam",
+				"messages": [
+					{
+						"role": "system",
+						"content": "You translate Minecraft text into Korean."
+					},
+					{
+						"role": "user",
+						"content": "Translate: Diamond Sword"
+					}
+				],
+				"stream": true
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "text_start",
+				"index": 0
+			},
+			{
+				"type": "text_delta",
+				"index": 0,
+				"delta": "다이"
+			},
+			{
+				"type": "text_end",
+				"index": 0,
+				"content": "다이"
+			},
+			{
+				"type": "error",
+				"reason": "error",
+				"message": {
+					"stopReason": "error",
+					"content": [
+						{
+							"type": "text",
+							"text": "다이"
+						}
+					],
+					"usage": {
+						"input": 0,
+						"output": 0,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 0,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					},
+					"errorMessage": "Ollama stream error: model runner has unexpectedly stopped"
+				}
+			}
+		]
+	}
+}

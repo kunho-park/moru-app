@@ -1,0 +1,253 @@
+{
+	"scenario": {
+		"provider": "together",
+		"model": "deepseek-ai/DeepSeek-V4-Pro",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"tools": [
+				{
+					"name": "lookup_glossary",
+					"description": "Look up a term in the pack glossary",
+					"parameters": {
+						"type": "object",
+						"properties": {
+							"term": {
+								"type": "string",
+								"description": "English term"
+							}
+						},
+						"required": [
+							"term"
+						]
+					}
+				}
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Creeper",
+					"timestamp": 0
+				},
+				{
+					"role": "assistant",
+					"api": "openai-completions",
+					"provider": "together",
+					"model": "deepseek-ai/DeepSeek-V4-Pro",
+					"usage": {
+						"input": 0,
+						"output": 0,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 0,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					},
+					"stopReason": "toolUse",
+					"timestamp": 1,
+					"content": [
+						{
+							"type": "thinking",
+							"thinking": "Look up the term.",
+							"thinkingSignature": "reasoning_content"
+						},
+						{
+							"type": "text",
+							"text": "Checking the glossary."
+						},
+						{
+							"type": "toolCall",
+							"id": "call_1",
+							"name": "lookup_glossary",
+							"arguments": {
+								"term": "Creeper"
+							}
+						}
+					]
+				},
+				{
+					"role": "toolResult",
+					"toolCallId": "call_1",
+					"toolName": "lookup_glossary",
+					"content": [
+						{
+							"type": "text",
+							"text": "크리퍼"
+						}
+					],
+					"isError": false,
+					"timestamp": 2
+				},
+				{
+					"role": "user",
+					"content": "Now translate: Creeper Head",
+					"timestamp": 3
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001",
+			"reasoning": "high"
+		},
+		"response": {
+			"status": 200,
+			"body": "data: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"deepseek-ai/DeepSeek-V4-Pro\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"reasoning_content\": \"Head means\"}}]}\n\ndata: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"deepseek-ai/DeepSeek-V4-Pro\", \"choices\": [{\"index\": 0, \"delta\": {\"reasoning_content\": \" 머리.\"}}]}\n\ndata: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"deepseek-ai/DeepSeek-V4-Pro\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"크리퍼 머리\"}}]}\n\ndata: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"deepseek-ai/DeepSeek-V4-Pro\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}]}\n\ndata: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"choices\": [], \"usage\": {\"prompt_tokens\": 400, \"completion_tokens\": 20, \"total_tokens\": 420}}\n\ndata: [DONE]\n\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://api.together.xyz/v1/chat/completions",
+			"headers": {
+				"accept": "text/event-stream",
+				"authorization": "Bearer test-key",
+				"content-type": "application/json"
+			},
+			"body": {
+				"model": "deepseek-ai/DeepSeek-V4-Pro",
+				"messages": [
+					{
+						"role": "system",
+						"content": "You translate Minecraft text into Korean."
+					},
+					{
+						"role": "user",
+						"content": "Translate: Creeper"
+					},
+					{
+						"role": "assistant",
+						"content": "Checking the glossary.",
+						"reasoning_content": "Look up the term.",
+						"tool_calls": [
+							{
+								"id": "call_1",
+								"type": "function",
+								"function": {
+									"name": "lookup_glossary",
+									"arguments": "{\"term\":\"Creeper\"}"
+								}
+							}
+						]
+					},
+					{
+						"role": "tool",
+						"content": "크리퍼",
+						"tool_call_id": "call_1"
+					},
+					{
+						"role": "user",
+						"content": "Now translate: Creeper Head"
+					}
+				],
+				"stream": true,
+				"stream_options": {
+					"include_usage": true
+				},
+				"store": false,
+				"tools": [
+					{
+						"type": "function",
+						"function": {
+							"name": "lookup_glossary",
+							"description": "Look up a term in the pack glossary",
+							"parameters": {
+								"properties": {
+									"term": {
+										"description": "English term",
+										"type": "string"
+									}
+								},
+								"required": [
+									"term"
+								],
+								"type": "object",
+								"additionalProperties": false
+							},
+							"strict": true
+						}
+					}
+				],
+				"max_completion_tokens": 64000,
+				"reasoning_effort": "high"
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "thinking_start",
+				"index": 0
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": "Head means"
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": " 머리."
+			},
+			{
+				"type": "thinking_end",
+				"index": 0,
+				"content": "Head means 머리."
+			},
+			{
+				"type": "text_start",
+				"index": 1
+			},
+			{
+				"type": "text_delta",
+				"index": 1,
+				"delta": "크리퍼 머리"
+			},
+			{
+				"type": "text_end",
+				"index": 1,
+				"content": "크리퍼 머리"
+			},
+			{
+				"type": "done",
+				"reason": "stop",
+				"message": {
+					"stopReason": "stop",
+					"content": [
+						{
+							"type": "thinking",
+							"thinking": "Head means 머리.",
+							"signature": "reasoning_content"
+						},
+						{
+							"type": "text",
+							"text": "크리퍼 머리"
+						}
+					],
+					"usage": {
+						"input": 400,
+						"output": 20,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 420,
+						"cost": {
+							"input": 0.000696,
+							"output": 0.0000696,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0.0007656
+						}
+					},
+					"responseId": "chatcmpl-moru1"
+				}
+			}
+		]
+	}
+}

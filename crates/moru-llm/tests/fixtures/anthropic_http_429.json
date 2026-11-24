@@ -1,0 +1,103 @@
+{
+	"scenario": {
+		"provider": "anthropic",
+		"model": "claude-sonnet-5",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001"
+		},
+		"response": {
+			"status": 429,
+			"headers": {
+				"content-type": "application/json",
+				"retry-after": "12"
+			},
+			"body": "{\"type\": \"error\", \"error\": {\"type\": \"rate_limit_error\", \"message\": \"Number of request tokens has exceeded your per-minute rate limit\"}}"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://api.anthropic.com/v1/messages",
+			"headers": {
+				"accept": "text/event-stream",
+				"anthropic-beta": "effort-2025-11-24,fallback-credit-2026-06-01",
+				"anthropic-version": "2023-06-01",
+				"content-type": "application/json",
+				"x-api-key": "test-key"
+			},
+			"body": {
+				"model": "claude-sonnet-5",
+				"messages": [
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "text",
+								"text": "Translate: Diamond Sword",
+								"cache_control": {
+									"type": "ephemeral"
+								}
+							}
+						]
+					}
+				],
+				"system": [
+					{
+						"type": "text",
+						"text": "You translate Minecraft text into Korean.",
+						"cache_control": {
+							"type": "ephemeral"
+						}
+					}
+				],
+				"max_tokens": 128000,
+				"output_config": {
+					"effort": "low"
+				},
+				"stream": true
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "error",
+				"reason": "error",
+				"message": {
+					"stopReason": "error",
+					"content": [],
+					"usage": {
+						"input": 0,
+						"output": 0,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 0,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					},
+					"errorMessage": "429 {\"type\": \"error\", \"error\": {\"type\": \"rate_limit_error\", \"message\": \"Number of request tokens has exceeded your per-minute rate limit\"}} retry-after-ms=12000",
+					"errorStatus": 429
+				}
+			}
+		]
+	}
+}

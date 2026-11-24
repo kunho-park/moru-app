@@ -1,0 +1,115 @@
+{
+	"scenario": {
+		"provider": "openai-codex",
+		"model": "gpt-5.6-luna",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "aaa.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOiB7ImNoYXRncHRfYWNjb3VudF9pZCI6ICJhY2N0X21vcnUifX0.bbb",
+			"sessionId": "moru-session-0001"
+		},
+		"response": {
+			"status": 429,
+			"headers": {
+				"content-type": "application/json"
+			},
+			"body": "{\"error\": {\"type\": \"usage_limit_reached\", \"message\": \"The usage limit has been reached\", \"resets_in_seconds\": 3600}}"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://chatgpt.com/backend-api/codex/responses",
+			"headers": {
+				"accept": "text/event-stream",
+				"authorization": "Bearer aaa.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOiB7ImNoYXRncHRfYWNjb3VudF9pZCI6ICJhY2N0X21vcnUifX0.bbb",
+				"chatgpt-account-id": "acct_moru",
+				"content-type": "application/json",
+				"originator": "omp",
+				"session-id": "moru-session-0001",
+				"version": "0.172.0",
+				"x-client-request-id": "moru-session-0001"
+			},
+			"body": {
+				"model": "gpt-5.6-luna",
+				"stream": true,
+				"input": [
+					{
+						"id": "msg_c37040e4-8f2f-5cb4-af87-8c34e292131d",
+						"type": "message",
+						"role": "developer",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "You translate Minecraft text into Korean."
+							}
+						],
+						"internal_chat_message_metadata_passthrough": {
+							"content_item_kinds": [
+								"model.base_instructions"
+							]
+						}
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "Translate: Diamond Sword"
+							}
+						]
+					}
+				],
+				"prompt_cache_key": "moru-session-0001",
+				"store": false,
+				"include": [
+					"reasoning.encrypted_content"
+				],
+				"client_metadata": {
+					"x-codex-installation-id": "0c1eb7e9-0aae-48a7-8456-ce2c0ba357e9",
+					"session_id": "moru-session-0001",
+					"thread_id": "85cc9dd8-3df5-478d-bb4f-6f06a9d54f0a",
+					"x-codex-window-id": "d24cb364-329a-4604-9b71-ee6257a4b13d",
+					"turn_id": "a97a3f18-cbb5-4f5c-85bd-25c9fbde0597",
+					"x-codex-turn-metadata": "{\"installation_id\":\"0c1eb7e9-0aae-48a7-8456-ce2c0ba357e9\",\"session_id\":\"moru-session-0001\",\"thread_id\":\"85cc9dd8-3df5-478d-bb4f-6f06a9d54f0a\",\"turn_id\":\"a97a3f18-cbb5-4f5c-85bd-25c9fbde0597\",\"window_id\":\"d24cb364-329a-4604-9b71-ee6257a4b13d\",\"request_kind\":\"turn\",\"turn_started_at_unix_ms\":0}"
+				}
+			}
+		},
+		"events": [
+			{
+				"type": "error",
+				"reason": "error",
+				"message": {
+					"stopReason": "error",
+					"content": [],
+					"usage": {
+						"input": 0,
+						"output": 0,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 0,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					},
+					"errorMessage": "You have hit your ChatGPT usage limit.",
+					"errorStatus": 429
+				}
+			}
+		]
+	}
+}

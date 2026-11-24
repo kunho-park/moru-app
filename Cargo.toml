@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/moru-core", "crates/moru-cli"]
+members = ["crates/moru-core", "crates/moru-llm", "crates/moru-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,15 +12,21 @@ publish = false
 
 [workspace.dependencies]
 moru-core = { path = "crates/moru-core" }
+moru-llm = { path = "crates/moru-llm" }
 base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+httpdate = "1"
 indexmap = { version = "2", features = ["serde"] }
 rayon = "1"
 regex = "1"
+reqwest = { version = "0.13", features = ["stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time"] }
 toml = "1"
+uuid = { version = "1", features = ["v4", "v5"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 

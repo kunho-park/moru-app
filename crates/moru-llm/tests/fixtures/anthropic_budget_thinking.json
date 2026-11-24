@@ -1,0 +1,148 @@
+{
+	"scenario": {
+		"provider": "anthropic",
+		"model": "claude-haiku-4-5",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001",
+			"reasoning": "low",
+			"maxTokens": 2000
+		},
+		"response": {
+			"status": 200,
+			"body": "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"msg_h2\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"claude-haiku-4-5\", \"content\": [], \"usage\": {\"input_tokens\": 40, \"output_tokens\": 1}}}\n\nevent: ping\ndata: {\"type\": \"ping\"}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"thinking\", \"thinking\": \"\", \"signature\": \"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"thinking_delta\", \"thinking\": \"Easy one.\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"signature_delta\", \"signature\": \"sig-1\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 0}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 1, \"content_block\": {\"type\": \"text\", \"text\": \"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 1, \"delta\": {\"type\": \"text_delta\", \"text\": \"다이아몬드 검\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 1}\n\nevent: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"end_turn\"}, \"usage\": {\"output_tokens\": 25}}\n\nevent: message_stop\ndata: {\"type\": \"message_stop\"}\n\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://api.anthropic.com/v1/messages",
+			"headers": {
+				"accept": "text/event-stream",
+				"anthropic-beta": "effort-2025-11-24,fallback-credit-2026-06-01,interleaved-thinking-2025-05-14,context-management-2025-06-27",
+				"anthropic-version": "2023-06-01",
+				"content-type": "application/json",
+				"x-api-key": "test-key"
+			},
+			"body": {
+				"model": "claude-haiku-4-5",
+				"messages": [
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "text",
+								"text": "Translate: Diamond Sword",
+								"cache_control": {
+									"type": "ephemeral"
+								}
+							}
+						]
+					}
+				],
+				"system": [
+					{
+						"type": "text",
+						"text": "You translate Minecraft text into Korean.",
+						"cache_control": {
+							"type": "ephemeral"
+						}
+					}
+				],
+				"max_tokens": 8096,
+				"thinking": {
+					"type": "enabled",
+					"budget_tokens": 4096,
+					"display": "summarized"
+				},
+				"context_management": {
+					"edits": [
+						{
+							"type": "clear_thinking_20251015",
+							"keep": "all"
+						}
+					]
+				},
+				"stream": true
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "thinking_start",
+				"index": 0
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": "Easy one."
+			},
+			{
+				"type": "thinking_end",
+				"index": 0,
+				"content": "Easy one."
+			},
+			{
+				"type": "text_start",
+				"index": 1
+			},
+			{
+				"type": "text_delta",
+				"index": 1,
+				"delta": "다이아몬드 검"
+			},
+			{
+				"type": "text_end",
+				"index": 1,
+				"content": "다이아몬드 검"
+			},
+			{
+				"type": "done",
+				"reason": "stop",
+				"message": {
+					"stopReason": "stop",
+					"content": [
+						{
+							"type": "thinking",
+							"thinking": "Easy one.",
+							"signature": "sig-1"
+						},
+						{
+							"type": "text",
+							"text": "다이아몬드 검"
+						}
+					],
+					"usage": {
+						"input": 40,
+						"output": 25,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 65,
+						"cost": {
+							"input": 0.000039999999999999996,
+							"output": 0.000125,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0.000165
+						}
+					},
+					"responseId": "msg_h2"
+				}
+			}
+		]
+	}
+}

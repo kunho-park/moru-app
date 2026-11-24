@@ -1,0 +1,244 @@
+{
+	"scenario": {
+		"provider": "ollama-cloud",
+		"model": "beam",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"tools": [
+				{
+					"name": "lookup_glossary",
+					"description": "Look up a term in the pack glossary",
+					"parameters": {
+						"type": "object",
+						"properties": {
+							"term": {
+								"type": "string",
+								"description": "English term"
+							}
+						},
+						"required": [
+							"term"
+						]
+					}
+				}
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Creeper",
+					"timestamp": 0
+				},
+				{
+					"role": "assistant",
+					"api": "ollama-chat",
+					"provider": "ollama-cloud",
+					"model": "beam",
+					"usage": {
+						"input": 0,
+						"output": 0,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 0,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					},
+					"stopReason": "toolUse",
+					"timestamp": 1,
+					"content": [
+						{
+							"type": "text",
+							"text": "Checking the glossary."
+						},
+						{
+							"type": "toolCall",
+							"id": "call_1",
+							"name": "lookup_glossary",
+							"arguments": {
+								"term": "Creeper"
+							}
+						}
+					]
+				},
+				{
+					"role": "toolResult",
+					"toolCallId": "call_1",
+					"toolName": "lookup_glossary",
+					"content": [
+						{
+							"type": "text",
+							"text": "크리퍼"
+						}
+					],
+					"isError": false,
+					"timestamp": 2
+				},
+				{
+					"role": "user",
+					"content": "Now translate: Creeper Head",
+					"timestamp": 3
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001"
+		},
+		"response": {
+			"status": 200,
+			"headers": {
+				"content-type": "application/x-ndjson"
+			},
+			"body": "{\"model\": \"beam\", \"message\": {\"role\": \"assistant\", \"content\": \"확인할게요.\"}, \"done\": false}\n{\"model\": \"beam\", \"message\": {\"role\": \"assistant\", \"content\": \"\", \"tool_calls\": [{\"function\": {\"name\": \"lookup_glossary\", \"arguments\": {\"term\": \"Head\"}}}]}, \"done\": false}\n{\"model\": \"beam\", \"message\": {\"role\": \"assistant\", \"content\": \"\"}, \"done\": true, \"done_reason\": \"stop\", \"prompt_eval_count\": 150, \"eval_count\": 20}\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://ollama.com/api/chat",
+			"headers": {
+				"authorization": "Bearer test-key",
+				"content-type": "application/json"
+			},
+			"body": {
+				"model": "beam",
+				"messages": [
+					{
+						"role": "system",
+						"content": "You translate Minecraft text into Korean."
+					},
+					{
+						"role": "user",
+						"content": "Translate: Creeper"
+					},
+					{
+						"role": "assistant",
+						"content": "Checking the glossary.",
+						"tool_calls": [
+							{
+								"type": "function",
+								"function": {
+									"name": "lookup_glossary",
+									"arguments": {
+										"term": "Creeper"
+									}
+								}
+							}
+						]
+					},
+					{
+						"role": "tool",
+						"tool_name": "lookup_glossary",
+						"content": "크리퍼"
+					},
+					{
+						"role": "user",
+						"content": "Now translate: Creeper Head"
+					}
+				],
+				"tools": [
+					{
+						"type": "function",
+						"function": {
+							"name": "lookup_glossary",
+							"description": "Look up a term in the pack glossary",
+							"parameters": {
+								"type": "object",
+								"properties": {
+									"term": {
+										"type": "string",
+										"description": "English term"
+									}
+								},
+								"required": [
+									"term"
+								]
+							}
+						}
+					}
+				],
+				"stream": true
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "text_start",
+				"index": 0
+			},
+			{
+				"type": "text_delta",
+				"index": 0,
+				"delta": "확인할게요."
+			},
+			{
+				"type": "text_end",
+				"index": 0,
+				"content": "확인할게요."
+			},
+			{
+				"type": "toolcall_start",
+				"index": 1
+			},
+			{
+				"type": "toolcall_delta",
+				"index": 1,
+				"delta": "{\"term\":\"Head\"}"
+			},
+			{
+				"type": "toolcall_end",
+				"index": 1,
+				"toolCall": {
+					"id": "ollama:1:lookup_glossary",
+					"name": "lookup_glossary",
+					"arguments": {
+						"term": "Head"
+					}
+				}
+			},
+			{
+				"type": "done",
+				"reason": "toolUse",
+				"message": {
+					"stopReason": "toolUse",
+					"content": [
+						{
+							"type": "text",
+							"text": "확인할게요."
+						},
+						{
+							"type": "toolCall",
+							"id": "ollama:1:lookup_glossary",
+							"name": "lookup_glossary",
+							"arguments": {
+								"term": "Head"
+							}
+						}
+					],
+					"usage": {
+						"input": 150,
+						"output": 20,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 170,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					}
+				}
+			}
+		]
+	}
+}

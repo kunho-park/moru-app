@@ -1,0 +1,96 @@
+{
+	"scenario": {
+		"provider": "openai",
+		"model": "gpt-5.5",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001"
+		},
+		"response": {
+			"status": 200,
+			"body": "event: response.created\ndata: {\"type\": \"response.created\", \"response\": {\"id\": \"resp_3\", \"status\": \"in_progress\"}}\n\nevent: response.failed\ndata: {\"type\": \"response.failed\", \"response\": {\"id\": \"resp_3\", \"status\": \"failed\", \"error\": {\"code\": \"invalid_prompt\", \"message\": \"Invalid prompt: unsafe content\"}}}\n\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://api.openai.com/v1/responses",
+			"headers": {
+				"accept": "text/event-stream",
+				"authorization": "Bearer test-key",
+				"content-type": "application/json",
+				"session_id": "moru-session-0001",
+				"x-client-request-id": "moru-session-0001"
+			},
+			"body": {
+				"model": "gpt-5.5",
+				"input": [
+					{
+						"role": "developer",
+						"content": "You translate Minecraft text into Korean."
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "Translate: Diamond Sword"
+							}
+						]
+					}
+				],
+				"stream": true,
+				"prompt_cache_key": "moru-session-0001",
+				"store": false,
+				"stream_options": {
+					"include_obfuscation": false
+				},
+				"max_output_tokens": 64000,
+				"include": [
+					"reasoning.encrypted_content"
+				]
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "error",
+				"reason": "error",
+				"message": {
+					"stopReason": "error",
+					"content": [],
+					"usage": {
+						"input": 0,
+						"output": 0,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 0,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					},
+					"responseId": "resp_3",
+					"errorMessage": "invalid_prompt: Invalid prompt: unsafe content"
+				}
+			}
+		]
+	}
+}

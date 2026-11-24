@@ -1,0 +1,129 @@
+{
+	"scenario": {
+		"provider": "google",
+		"model": "gemini-2.5-flash",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001",
+			"reasoning": "high",
+			"maxTokens": 1000
+		},
+		"response": {
+			"status": 200,
+			"body": "data: {\"candidates\": [{\"index\": 0, \"content\": {\"role\": \"model\", \"parts\": [{\"text\": \"Think.\", \"thought\": true}]}}]}\n\ndata: {\"candidates\": [{\"index\": 0, \"content\": {\"role\": \"model\", \"parts\": [{\"text\": \"다이아몬드 검\"}]}}]}\n\ndata: {\"candidates\": [{\"index\": 0, \"content\": {\"role\": \"model\", \"parts\": [{\"text\": \"\", \"thoughtSignature\": \"c2ln\"}]}, \"finishReason\": \"STOP\"}], \"usageMetadata\": {\"promptTokenCount\": 30, \"candidatesTokenCount\": 5, \"thoughtsTokenCount\": 10, \"totalTokenCount\": 45}}\n\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+			"headers": {
+				"accept": "text/event-stream",
+				"content-type": "application/json",
+				"x-goog-api-key": "test-key"
+			},
+			"body": {
+				"contents": [
+					{
+						"role": "user",
+						"parts": [
+							{
+								"text": "Translate: Diamond Sword"
+							}
+						]
+					}
+				],
+				"systemInstruction": {
+					"parts": [
+						{
+							"text": "You translate Minecraft text into Korean."
+						}
+					]
+				},
+				"generationConfig": {
+					"maxOutputTokens": 25576,
+					"thinkingConfig": {
+						"includeThoughts": true,
+						"thinkingBudget": 24576
+					}
+				}
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "thinking_start",
+				"index": 0
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": "Think."
+			},
+			{
+				"type": "thinking_end",
+				"index": 0,
+				"content": "Think."
+			},
+			{
+				"type": "text_start",
+				"index": 1
+			},
+			{
+				"type": "text_delta",
+				"index": 1,
+				"delta": "다이아몬드 검"
+			},
+			{
+				"type": "text_end",
+				"index": 1,
+				"content": "다이아몬드 검"
+			},
+			{
+				"type": "done",
+				"reason": "stop",
+				"message": {
+					"stopReason": "stop",
+					"content": [
+						{
+							"type": "thinking",
+							"thinking": "Think."
+						},
+						{
+							"type": "text",
+							"text": "다이아몬드 검"
+						}
+					],
+					"usage": {
+						"input": 30,
+						"output": 15,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 45,
+						"cost": {
+							"input": 0.000009,
+							"output": 0.000037500000000000003,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0.000046500000000000005
+						}
+					}
+				}
+			}
+		]
+	}
+}

@@ -1,0 +1,323 @@
+{
+	"scenario": {
+		"provider": "anthropic",
+		"model": "claude-sonnet-5",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"tools": [
+				{
+					"name": "lookup_glossary",
+					"description": "Look up a term in the pack glossary",
+					"parameters": {
+						"type": "object",
+						"properties": {
+							"term": {
+								"type": "string",
+								"description": "English term"
+							}
+						},
+						"required": [
+							"term"
+						]
+					}
+				}
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Creeper",
+					"timestamp": 0
+				},
+				{
+					"role": "assistant",
+					"api": "anthropic-messages",
+					"provider": "anthropic",
+					"model": "claude-sonnet-5",
+					"usage": {
+						"input": 0,
+						"output": 0,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 0,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					},
+					"stopReason": "toolUse",
+					"timestamp": 1,
+					"content": [
+						{
+							"type": "text",
+							"text": "Checking the glossary."
+						},
+						{
+							"type": "toolCall",
+							"id": "toolu_1",
+							"name": "lookup_glossary",
+							"arguments": {
+								"term": "Creeper"
+							}
+						}
+					]
+				},
+				{
+					"role": "toolResult",
+					"toolCallId": "toolu_1",
+					"toolName": "lookup_glossary",
+					"content": [
+						{
+							"type": "text",
+							"text": "크리퍼"
+						}
+					],
+					"isError": false,
+					"timestamp": 2
+				},
+				{
+					"role": "user",
+					"content": "Now translate: Creeper Head",
+					"timestamp": 3
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001",
+			"reasoning": "high",
+			"maxTokens": 4000
+		},
+		"response": {
+			"status": 200,
+			"body": "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"msg_a1\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"claude-sonnet-5\", \"content\": [], \"stop_reason\": null, \"usage\": {\"input_tokens\": 50, \"cache_read_input_tokens\": 1000, \"cache_creation_input_tokens\": 200, \"output_tokens\": 1}}}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"thinking\", \"thinking\": \"\", \"signature\": \"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"thinking_delta\", \"thinking\": \"Check the\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"thinking_delta\", \"thinking\": \" glossary.\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"signature_delta\", \"signature\": \"sig-abc\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 0}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 1, \"content_block\": {\"type\": \"text\", \"text\": \"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 1, \"delta\": {\"type\": \"text_delta\", \"text\": \"용어집을 볼게요.\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 1}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 2, \"content_block\": {\"type\": \"tool_use\", \"id\": \"toolu_2\", \"name\": \"lookup_glossary\", \"input\": {}}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 2, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": \"{\\\"term\\\": \"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 2, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": \"\\\"Head\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 2}\n\nevent: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"tool_use\", \"stop_sequence\": null}, \"usage\": {\"output_tokens\": 90}}\n\nevent: message_stop\ndata: {\"type\": \"message_stop\"}\n\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://api.anthropic.com/v1/messages",
+			"headers": {
+				"accept": "text/event-stream",
+				"anthropic-beta": "effort-2025-11-24,fallback-credit-2026-06-01,context-management-2025-06-27",
+				"anthropic-version": "2023-06-01",
+				"content-type": "application/json",
+				"x-api-key": "test-key"
+			},
+			"body": {
+				"model": "claude-sonnet-5",
+				"messages": [
+					{
+						"role": "user",
+						"content": "Translate: Creeper"
+					},
+					{
+						"role": "assistant",
+						"content": [
+							{
+								"type": "text",
+								"text": "Checking the glossary."
+							},
+							{
+								"type": "tool_use",
+								"id": "toolu_1",
+								"name": "lookup_glossary",
+								"input": {
+									"term": "Creeper"
+								}
+							}
+						]
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "tool_result",
+								"tool_use_id": "toolu_1",
+								"content": [
+									{
+										"type": "text",
+										"text": "크리퍼"
+									}
+								],
+								"is_error": false,
+								"cache_control": {
+									"type": "ephemeral"
+								}
+							}
+						]
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "text",
+								"text": "Now translate: Creeper Head",
+								"cache_control": {
+									"type": "ephemeral"
+								}
+							}
+						]
+					}
+				],
+				"system": [
+					{
+						"type": "text",
+						"text": "You translate Minecraft text into Korean.",
+						"cache_control": {
+							"type": "ephemeral"
+						}
+					}
+				],
+				"tools": [
+					{
+						"name": "lookup_glossary",
+						"description": "Look up a term in the pack glossary",
+						"input_schema": {
+							"type": "object",
+							"properties": {
+								"term": {
+									"type": "string",
+									"description": "English term"
+								}
+							},
+							"required": [
+								"term"
+							],
+							"additionalProperties": false
+						},
+						"eager_input_streaming": true,
+						"cache_control": {
+							"type": "ephemeral"
+						}
+					}
+				],
+				"max_tokens": 20384,
+				"thinking": {
+					"type": "adaptive",
+					"display": "summarized"
+				},
+				"context_management": {
+					"edits": [
+						{
+							"type": "clear_thinking_20251015",
+							"keep": "all"
+						}
+					]
+				},
+				"output_config": {
+					"effort": "high"
+				},
+				"stream": true
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "thinking_start",
+				"index": 0
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": "Check the"
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": " glossary."
+			},
+			{
+				"type": "thinking_end",
+				"index": 0,
+				"content": "Check the glossary."
+			},
+			{
+				"type": "text_start",
+				"index": 1
+			},
+			{
+				"type": "text_delta",
+				"index": 1,
+				"delta": "용어집을 볼게요."
+			},
+			{
+				"type": "text_end",
+				"index": 1,
+				"content": "용어집을 볼게요."
+			},
+			{
+				"type": "toolcall_start",
+				"index": 2
+			},
+			{
+				"type": "toolcall_delta",
+				"index": 2,
+				"delta": "{\"term\": "
+			},
+			{
+				"type": "toolcall_delta",
+				"index": 2,
+				"delta": "\"Head\"}"
+			},
+			{
+				"type": "toolcall_end",
+				"index": 2,
+				"toolCall": {
+					"id": "toolu_2",
+					"name": "lookup_glossary",
+					"arguments": {
+						"term": "Head"
+					}
+				}
+			},
+			{
+				"type": "done",
+				"reason": "toolUse",
+				"message": {
+					"stopReason": "toolUse",
+					"content": [
+						{
+							"type": "thinking",
+							"thinking": "Check the glossary.",
+							"signature": "sig-abc"
+						},
+						{
+							"type": "text",
+							"text": "용어집을 볼게요."
+						},
+						{
+							"type": "toolCall",
+							"id": "toolu_2",
+							"name": "lookup_glossary",
+							"arguments": {
+								"term": "Head"
+							}
+						}
+					],
+					"usage": {
+						"input": 50,
+						"output": 90,
+						"cacheRead": 1000,
+						"cacheWrite": 200,
+						"totalTokens": 1340,
+						"cost": {
+							"input": 0.00009999999999999999,
+							"output": 0.0009000000000000001,
+							"cacheRead": 0.0002,
+							"cacheWrite": 0.0005,
+							"total": 0.0017000000000000001
+						}
+					},
+					"responseId": "msg_a1"
+				}
+			}
+		]
+	}
+}

@@ -1,0 +1,130 @@
+{
+	"scenario": {
+		"provider": "ollama-cloud",
+		"model": "beam",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001",
+			"reasoning": "high",
+			"maxTokens": 1000
+		},
+		"response": {
+			"status": 200,
+			"headers": {
+				"content-type": "application/x-ndjson"
+			},
+			"body": "{\"model\": \"beam\", \"message\": {\"role\": \"assistant\", \"content\": \"\", \"thinking\": \"Simple\"}, \"done\": false}\n{\"model\": \"beam\", \"message\": {\"role\": \"assistant\", \"content\": \"\", \"thinking\": \" term.\"}, \"done\": false}\n{\"model\": \"beam\", \"message\": {\"role\": \"assistant\", \"content\": \"다이아몬드\"}, \"done\": false}\n{\"model\": \"beam\", \"message\": {\"role\": \"assistant\", \"content\": \" 검\"}, \"done\": false}\n{\"model\": \"beam\", \"message\": {\"role\": \"assistant\", \"content\": \"\"}, \"done\": true, \"done_reason\": \"stop\", \"prompt_eval_count\": 90, \"prompt_eval_cached_count\": 30, \"eval_count\": 12}\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://ollama.com/api/chat",
+			"headers": {
+				"authorization": "Bearer test-key",
+				"content-type": "application/json"
+			},
+			"body": {
+				"model": "beam",
+				"messages": [
+					{
+						"role": "system",
+						"content": "You translate Minecraft text into Korean."
+					},
+					{
+						"role": "user",
+						"content": "Translate: Diamond Sword"
+					}
+				],
+				"think": "high",
+				"stream": true
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "thinking_start",
+				"index": 0
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": "Simple"
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": " term."
+			},
+			{
+				"type": "thinking_end",
+				"index": 0,
+				"content": "Simple term."
+			},
+			{
+				"type": "text_start",
+				"index": 1
+			},
+			{
+				"type": "text_delta",
+				"index": 1,
+				"delta": "다이아몬드"
+			},
+			{
+				"type": "text_delta",
+				"index": 1,
+				"delta": " 검"
+			},
+			{
+				"type": "text_end",
+				"index": 1,
+				"content": "다이아몬드 검"
+			},
+			{
+				"type": "done",
+				"reason": "stop",
+				"message": {
+					"stopReason": "stop",
+					"content": [
+						{
+							"type": "thinking",
+							"thinking": "Simple term."
+						},
+						{
+							"type": "text",
+							"text": "다이아몬드 검"
+						}
+					],
+					"usage": {
+						"input": 60,
+						"output": 12,
+						"cacheRead": 30,
+						"cacheWrite": 0,
+						"totalTokens": 102,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					}
+				}
+			}
+		]
+	}
+}

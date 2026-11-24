@@ -1,0 +1,114 @@
+{
+	"scenario": {
+		"provider": "openai-codex",
+		"model": "gpt-5.6-luna",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "aaa.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOiB7ImNoYXRncHRfYWNjb3VudF9pZCI6ICJhY2N0X21vcnUifX0.bbb",
+			"sessionId": "moru-session-0001"
+		},
+		"response": {
+			"status": 200,
+			"body": "event: response.created\ndata: {\"type\": \"response.created\", \"response\": {\"id\": \"resp_c2\", \"status\": \"in_progress\"}}\n\nevent: error\ndata: {\"type\": \"error\", \"code\": \"context_length_exceeded\", \"message\": \"Your input exceeds the context window of this model.\"}\n\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://chatgpt.com/backend-api/codex/responses",
+			"headers": {
+				"accept": "text/event-stream",
+				"authorization": "Bearer aaa.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOiB7ImNoYXRncHRfYWNjb3VudF9pZCI6ICJhY2N0X21vcnUifX0.bbb",
+				"chatgpt-account-id": "acct_moru",
+				"content-type": "application/json",
+				"originator": "omp",
+				"session-id": "moru-session-0001",
+				"version": "0.172.0",
+				"x-client-request-id": "moru-session-0001"
+			},
+			"body": {
+				"model": "gpt-5.6-luna",
+				"stream": true,
+				"input": [
+					{
+						"id": "msg_c37040e4-8f2f-5cb4-af87-8c34e292131d",
+						"type": "message",
+						"role": "developer",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "You translate Minecraft text into Korean."
+							}
+						],
+						"internal_chat_message_metadata_passthrough": {
+							"content_item_kinds": [
+								"model.base_instructions"
+							]
+						}
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "Translate: Diamond Sword"
+							}
+						]
+					}
+				],
+				"prompt_cache_key": "moru-session-0001",
+				"store": false,
+				"include": [
+					"reasoning.encrypted_content"
+				],
+				"client_metadata": {
+					"x-codex-installation-id": "0c1eb7e9-0aae-48a7-8456-ce2c0ba357e9",
+					"session_id": "moru-session-0001",
+					"thread_id": "eff6a5bd-c793-4175-b6f1-25ed208cc0cf",
+					"x-codex-window-id": "b46f6917-c018-484b-b35f-98cbfa0dbcf2",
+					"turn_id": "0a9c6a4e-94c8-4580-9025-026503255bae",
+					"x-codex-turn-metadata": "{\"installation_id\":\"0c1eb7e9-0aae-48a7-8456-ce2c0ba357e9\",\"session_id\":\"moru-session-0001\",\"thread_id\":\"eff6a5bd-c793-4175-b6f1-25ed208cc0cf\",\"turn_id\":\"0a9c6a4e-94c8-4580-9025-026503255bae\",\"window_id\":\"b46f6917-c018-484b-b35f-98cbfa0dbcf2\",\"request_kind\":\"turn\",\"turn_started_at_unix_ms\":0}"
+				}
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "error",
+				"reason": "error",
+				"message": {
+					"stopReason": "error",
+					"content": [],
+					"usage": {
+						"input": 0,
+						"output": 0,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 0,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					},
+					"errorMessage": "Codex error event: Your input exceeds the context window of this model. (code=context_length_exceeded)"
+				}
+			}
+		]
+	}
+}

@@ -2,6 +2,7 @@
 
 mod bench;
 mod export;
+mod llm;
 mod lock;
 mod scan;
 
@@ -98,6 +99,11 @@ enum Command {
         #[command(subcommand)]
         command: bench::BenchCommand,
     },
+    /// Model catalog and a one-shot chat.
+    Llm {
+        #[command(subcommand)]
+        command: llm::LlmCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -159,6 +165,7 @@ fn main() -> ExitCode {
         Command::Export { entries, out, zip } => export::run(&entries, &out, zip.as_deref()),
         Command::Lock { command } => lock::run(command),
         Command::Bench { command } => bench::run(command),
+        Command::Llm { command } => llm::run(command),
     };
     outcome.unwrap_or_else(|message| {
         eprintln!("moru: {message}");

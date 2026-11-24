@@ -1,0 +1,82 @@
+{
+	"scenario": {
+		"provider": "ollama-cloud",
+		"model": "beam",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001"
+		},
+		"response": {
+			"status": 500,
+			"headers": {
+				"content-type": "application/json"
+			},
+			"body": "{\"error\": \"model failed to load\"}"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://ollama.com/api/chat",
+			"headers": {
+				"authorization": "Bearer test-key",
+				"content-type": "application/json"
+			},
+			"body": {
+				"model": "beam",
+				"messages": [
+					{
+						"role": "system",
+						"content": "You translate Minecraft text into Korean."
+					},
+					{
+						"role": "user",
+						"content": "Translate: Diamond Sword"
+					}
+				],
+				"stream": true
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "error",
+				"reason": "error",
+				"message": {
+					"stopReason": "error",
+					"content": [],
+					"usage": {
+						"input": 0,
+						"output": 0,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 0,
+						"cost": {
+							"input": 0,
+							"output": 0,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0
+						}
+					},
+					"errorMessage": "HTTP 500 from https://ollama.com/api/chat\nmodel failed to load",
+					"errorStatus": 500
+				}
+			}
+		]
+	}
+}

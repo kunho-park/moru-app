@@ -1,0 +1,135 @@
+{
+	"scenario": {
+		"provider": "groq",
+		"model": "openai/gpt-oss-120b",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001",
+			"reasoning": "medium",
+			"maxTokens": 2000
+		},
+		"response": {
+			"status": 200,
+			"body": "data: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"openai/gpt-oss-120b\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"reasoning\": \"The user wants\"}}]}\n\ndata: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"openai/gpt-oss-120b\", \"choices\": [{\"index\": 0, \"delta\": {\"reasoning\": \" a translation.\"}}]}\n\ndata: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"openai/gpt-oss-120b\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"다이아몬드\"}}]}\n\ndata: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"openai/gpt-oss-120b\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \" 검\"}}]}\n\ndata: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"created\": 1, \"model\": \"openai/gpt-oss-120b\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}]}\n\ndata: {\"id\": \"chatcmpl-moru1\", \"object\": \"chat.completion.chunk\", \"choices\": [], \"usage\": {\"prompt_tokens\": 120, \"completion_tokens\": 30, \"total_tokens\": 150, \"prompt_tokens_details\": {\"cached_tokens\": 20}, \"completion_tokens_details\": {\"reasoning_tokens\": 12}}}\n\ndata: [DONE]\n\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://api.groq.com/openai/v1/chat/completions",
+			"headers": {
+				"accept": "text/event-stream",
+				"authorization": "Bearer test-key",
+				"content-type": "application/json"
+			},
+			"body": {
+				"model": "openai/gpt-oss-120b",
+				"messages": [
+					{
+						"role": "system",
+						"content": "You translate Minecraft text into Korean."
+					},
+					{
+						"role": "user",
+						"content": "Translate: Diamond Sword"
+					}
+				],
+				"stream": true,
+				"stream_options": {
+					"include_usage": true
+				},
+				"store": false,
+				"max_completion_tokens": 2000,
+				"reasoning_effort": "medium"
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "thinking_start",
+				"index": 0
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": "The user wants"
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": " a translation."
+			},
+			{
+				"type": "thinking_end",
+				"index": 0,
+				"content": "The user wants a translation."
+			},
+			{
+				"type": "text_start",
+				"index": 1
+			},
+			{
+				"type": "text_delta",
+				"index": 1,
+				"delta": "다이아몬드"
+			},
+			{
+				"type": "text_delta",
+				"index": 1,
+				"delta": " 검"
+			},
+			{
+				"type": "text_end",
+				"index": 1,
+				"content": "다이아몬드 검"
+			},
+			{
+				"type": "done",
+				"reason": "stop",
+				"message": {
+					"stopReason": "stop",
+					"content": [
+						{
+							"type": "thinking",
+							"thinking": "The user wants a translation.",
+							"signature": "reasoning"
+						},
+						{
+							"type": "text",
+							"text": "다이아몬드 검"
+						}
+					],
+					"usage": {
+						"input": 100,
+						"output": 30,
+						"cacheRead": 20,
+						"cacheWrite": 0,
+						"totalTokens": 150,
+						"cost": {
+							"input": 0.000014999999999999999,
+							"output": 0.000018,
+							"cacheRead": 0.0000015,
+							"cacheWrite": 0,
+							"total": 0.000034500000000000005
+						}
+					},
+					"responseId": "chatcmpl-moru1"
+				}
+			}
+		]
+	}
+}

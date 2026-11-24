@@ -1,0 +1,110 @@
+{
+	"scenario": {
+		"provider": "google",
+		"model": "gemini-3.5-flash",
+		"context": {
+			"systemPrompt": [
+				"You translate Minecraft text into Korean."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"content": "Translate: Diamond Sword",
+					"timestamp": 0
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001"
+		},
+		"response": {
+			"status": 200,
+			"body": "data: {\"candidates\": [{\"index\": 0, \"content\": {\"role\": \"model\", \"parts\": [{\"text\": \"다이\"}]}}], \"modelVersion\": \"gemini-3.5-flash\"}\n\ndata: {\"candidates\": [{\"index\": 0, \"finishReason\": \"SAFETY\"}], \"usageMetadata\": {\"promptTokenCount\": 30, \"candidatesTokenCount\": 1, \"totalTokenCount\": 31}, \"modelVersion\": \"gemini-3.5-flash\"}\n\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:streamGenerateContent?alt=sse",
+			"headers": {
+				"accept": "text/event-stream",
+				"content-type": "application/json",
+				"x-goog-api-key": "test-key"
+			},
+			"body": {
+				"contents": [
+					{
+						"role": "user",
+						"parts": [
+							{
+								"text": "Translate: Diamond Sword"
+							}
+						]
+					}
+				],
+				"systemInstruction": {
+					"parts": [
+						{
+							"text": "You translate Minecraft text into Korean."
+						}
+					]
+				},
+				"generationConfig": {
+					"maxOutputTokens": 65536,
+					"thinkingConfig": {
+						"includeThoughts": true,
+						"thinkingLevel": "MINIMAL"
+					}
+				}
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "text_start",
+				"index": 0
+			},
+			{
+				"type": "text_delta",
+				"index": 0,
+				"delta": "다이"
+			},
+			{
+				"type": "text_end",
+				"index": 0,
+				"content": "다이"
+			},
+			{
+				"type": "error",
+				"reason": "error",
+				"message": {
+					"stopReason": "error",
+					"content": [
+						{
+							"type": "text",
+							"text": "다이"
+						}
+					],
+					"usage": {
+						"input": 30,
+						"output": 1,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 31,
+						"cost": {
+							"input": 0.000045,
+							"output": 0.000009,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0.000054000000000000005
+						}
+					},
+					"errorMessage": "Generation failed with finish reason: SAFETY"
+				}
+			}
+		]
+	}
+}

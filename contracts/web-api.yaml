@@ -44,8 +44,17 @@ info:
     for browser-assembled bundles; bundle downloads return presigned R2 GET
     URLs without proxying archive bytes. CurseForge search and file/version
     metadata use a one-hour upstream Data Cache.
-  version: "0.7.0"
-  x-contract-version: 7
+    Contract v8 is additive: uploads may carry the run summary `stats_v2`
+    (StatsV2) and the run's moru.lock (file kind `moru_lock`, served back by
+    GET /api/packs/{id}/lock); POST /api/glossary/proposals takes the app's
+    glossary terms as candidates plus one weighted vote each, and the
+    glossary snapshot ships only candidates the weighted majority settled
+    (or vanilla and admin-locked rules), one snapshot per language pair:
+    the manifests take an optional `source` (absent = en_us, what v1 apps
+    get); POST /api/reports takes the app's bug and untranslatable
+    reports. A v7 app that sends none of these keeps working unchanged.
+  version: "0.8.0"
+  x-contract-version: 8
 servers:
   - url: "https://moru.gg"
 paths:
@@ -60,8 +69,10 @@ paths:
         calls are rejected with 401.
         Files sharing a group share one translations/{uuid} prefix.
         Ungrouped files share a separate prefix, as before. Without groups
-        the maximum is five files; with any group the maximum is 200 and
-        only archive kinds are allowed.
+        the maximum is six files; with any group the maximum is 200 and
+        only archive kinds are allowed. A `moru_lock` file (at most 64 MB,
+        ungrouped only) is presigned as translations/{uuid}/moru.lock next to
+        the archives of the same request.
       security: [{ apiToken: [] }]
       requestBody:
         required: true
@@ -86,6 +97,7 @@ paths:
                           - overrides
                           - resource_pack_bilingual
                           - overrides_bilingual
+                          - moru_lock
                         description: >
                           overrides = plain text override files layered onto
                           the modpack instance folder (kubejs/, ftbquests/,
@@ -138,6 +150,11 @@ paths:
         languages and owner revise the existing published pack. Omitted
         artifact slots always carry forward. Mod registrations announce
         individually but never auto-fulfill modpack requests.
+        v8: a `moru_lock` file is stored with the new version and becomes
+        the pack's lock; it never carries forward, so a version registered
+        without one leaves the pack without a lock. `stats_v2` is stored
+        whole with the version (model names in maker form) and fills the
+        pack's token, cost and duration columns.
       security: [{ apiToken: [] }]
       requestBody:
         required: true
@@ -159,6 +176,100 @@ paths:
         "401": { description: authentication required, including anonymous desktop mod registrations }
         "403":
           description: pack_id is not owned by the caller
+  /api/packs/{id}/lock:
+    get:
+      summary: The moru.lock uploaded with a published pack (v8)
+      description: >
+        Unauthenticated. 307 to a presigned R2 GET (file name moru.lock) of
+        the latest version's lock, or of `version_id`'s. Not a download: no
+        counter moves. 404 when the pack or version is missing, unpublished,
+        or was registered without a lock.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: version_id, in: query, schema: { type: string } }
+      responses:
+        "307": { description: redirect to the presigned lock }
+        "404": { description: no such published pack or version, or no moru.lock }
+  /api/glossary/proposals:
+    post:
+      summary: Submit the app's glossary terms as candidates and votes (v8)
+      description: >
+        Signed-in callers (session or desktop API token) or the anonymous
+        app with `X-Moru-Client: moru-engine/<version>`; other anonymous
+        calls get 401. Every accepted term becomes a candidate - one per
+        (source_lang, source, target_lang, target, key_scope), matched
+        case-insensitively - plus one vote from the caller: weight 1 for a
+        signed-in review fix, 0.5 for an anonymous review fix, 0.25 for a
+        model suggestion. One vote per contributor per candidate (an account,
+        or else the installation); a repeat keeps the heavier vote. Anonymous
+        votes from one IPv4 /24 or IPv6 /48 count as one contributor; only a
+        keyed hash of the block is stored. Votes from a contributor an admin
+        hid count for nothing, and a contributor with at least 10 votes in
+        groups that have a winner, at least 80 % of them on candidates that
+        lost, counts at half weight. A group settles when it has at
+        least 3 distinct contributors and its leader holds at least 60 % of
+        the positive weight and leads the runner-up by at least 2; only
+        settled winners, vanilla rules and admin-locked rules reach the
+        glossary snapshot. Terms overlapping a vanilla rule with another
+        translation, and translations holding a listed profanity for the
+        target language, are refused. A malformed batch is a 400; a term that
+        fails a filter is skipped with its reason in `results` (same order
+        as `terms`). Limits per installation and per IP (per account when
+        signed in, doubled): 5 batches/hour, 1,000 terms/day; 256 KB body.
+      security: [{ apiToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/GlossaryProposalBatch" }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted, results]
+                properties:
+                  accepted: { type: integer, description: terms not rejected }
+                  results:
+                    type: array
+                    items: { $ref: "#/components/schemas/GlossaryProposalResult" }
+        "400": { description: malformed batch (installation_id, languages, model or terms) }
+        "401": { description: authentication required }
+        "413": { description: body over 256 KB }
+        "429": { description: rate limited }
+  /api/reports:
+    post:
+      summary: File an app bug or untranslatable report (v8)
+      description: >
+        Signed-in callers or the anonymous app with the X-Moru-Client marker.
+        One row per (kind, fingerprint): a known fingerprint only counts once
+        more and takes the latest context; its admin status (new, seen,
+        fixed) is untouched. Free text is masked again on the server (home
+        directories to `~`, key-shaped strings and e-mails to placeholders)
+        before it is stored. Limits: 20 reports/hour per installation and per
+        IP (per account when signed in); 32 KB body.
+      security: [{ apiToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AppReport" }
+      responses:
+        "201":
+          description: first report of this fingerprint
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AppReportReceipt" }
+        "200":
+          description: known fingerprint, counted again
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AppReportReceipt" }
+        "400": { description: malformed report }
+        "401": { description: authentication required }
+        "413": { description: body over 32 KB }
+        "429": { description: rate limited }
   /api/translations/compatible:
     get:
       summary: Published translations for one modpack (desktop pre-translation check)
@@ -215,7 +326,12 @@ paths:
         chunks of 50. Each mod follows the same revision/artifact retention
         semantics as /api/translations. No announcements or request
         auto-fulfillment; the owner's score is recomputed once per batch.
-        Individual failures do not roll back successful mods.
+        Packs created here are marked as derived from the modpack run: they
+        earn no upload points (the modpack pack already does) and do not
+        count as uploads on the leaderboard, profile or Discord linked-role
+        metadata. Mod packs registered individually via /api/translations
+        earn the standalone mod-upload points. Individual failures do not
+        roll back successful mods.
       security: [{ apiToken: [] }]
       requestBody:
         required: true
@@ -361,6 +477,42 @@ paths:
         "400": { description: invalid q }
         "429": { description: rate limited }
         "503": { description: search unavailable }
+  /api/requests/{id}/bundle-hint:
+    get:
+      summary: Can a translation request be served today by a per-mod bundle?
+      description: >
+        Unauthenticated, limited to 600 requests/hour per IP; responses carry
+        s-maxage=1800. The request's CurseForge id is matched against Modpack
+        Index (the resolved id is persisted on the request), the build is the
+        newest release for the request's MC version or the index default, and
+        the hint is null unless at least half the build's mods have a
+        translation compatible with that MC version, or when the request is
+        fulfilled. Bundles cover mod lang files only; quests, KubeJS scripts
+        and configs stay untranslated, which the board states next to the hint.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Hint or null
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hint]
+                properties:
+                  hint:
+                    type: object
+                    nullable: true
+                    required: [modpackIndexId, buildId, minecraftVersion, total, compatible]
+                    properties:
+                      modpackIndexId: { type: integer }
+                      buildId: { type: integer }
+                      minecraftVersion: { type: string, nullable: true }
+                      total: { type: integer, description: mods in the chosen build }
+                      compatible: { type: integer, description: mods with a translation for the build's MC version }
+        "404": { description: request not found }
+        "429": { description: rate limited }
+        "503": { description: Modpack Index unavailable }
   /api/bundles/download:
     post:
       summary: Sign selected mod translation archives for browser assembly
@@ -449,9 +601,14 @@ paths:
         body is downloaded directly from R2 - it never passes through Vercel.
       description: >
         The manifest only locates the snapshot; `url` serves a gzip JSON
-        array of TmSnapshotEntry.
+        array of TmSnapshotEntry. TM snapshots are English-source only:
+        `source` other than en_us finds none (404).
       parameters:
         - { name: lang, in: query, required: true, schema: { type: string } }
+        - name: source
+          in: query
+          description: v8 - source language of the pair; absent means en_us, as every request before v8 meant
+          schema: { type: string, default: en_us }
       responses:
         "200":
           content:
@@ -460,14 +617,25 @@ paths:
         "304": { description: not modified }
   /api/glossary/manifest:
     get:
-      summary: Approved community glossary snapshot manifest (same pattern as TM)
+      summary: Community glossary snapshot manifest (same pattern as TM)
       description: >
         The manifest only locates the snapshot; `url` serves a gzip JSON
         array of GlossarySnapshotEntry, whose `key_scope` restricts a rule
         to specific lang keys while `scope` only records where the rule
-        came from.
+        came from. Since v8 the snapshot holds one rule per (source_lang,
+        source, key_scope) group: a vanilla rule, an admin-locked rule, or the
+        candidate the weighted majority settled (see /api/glossary/proposals);
+        contested groups ship nothing. Snapshots are per language pair: a
+        request without `source` gets the English-source snapshot, exactly
+        what v1 apps (which apply every entry) have always received, and never
+        rules from another source language; v8 clients pass `source` for
+        their pair. Vanilla rules are English-source.
       parameters:
         - { name: lang, in: query, required: true, schema: { type: string } }
+        - name: source
+          in: query
+          description: v8 - source language of the pair (Minecraft locale); absent means en_us
+          schema: { type: string, default: en_us }
       responses:
         "200":
           content:
@@ -649,6 +817,14 @@ components:
           examples:
             - ["effect.*"]
             - ["entity.minecraft.wither"]
+        source_lang:
+          type: string
+          description: >
+            v8: language of `source` (a Minecraft locale). Rules decided per
+            language pair; absent in snapshots published before v8, where
+            every rule's source is en_us. Engines that ignore the field should
+            apply only en_us rules to English packs.
+          examples: [en_us, zh_cn]
     SnapshotManifest:
       type: object
       required: [version, hash, size, url]
@@ -709,6 +885,7 @@ components:
                   - overrides
                   - resource_pack_bilingual
                   - overrides_bilingual
+                  - moru_lock
                 description: >
                   One entry per uploaded archive; at most one per kind. The
                   `_bilingual` kinds are optional - registering only
@@ -718,10 +895,262 @@ components:
                   append that re-renders only the plain archives does not drop
                   a previously uploaded bilingual pair. Downloads pick the
                   variant with `?variant=plain|bilingual` (absent = plain).
+                  v8 `moru_lock` is the run's lock file, not an archive: at
+                  least one archive must come with it, and it does not carry
+                  forward to later versions.
               object_key: { type: string }
+              size:
+                type: integer
+                minimum: 1
+                description: v8, optional - the uploaded byte count (as sent to /api/upload-url), kept for display
         engine_version: { type: string }
         is_manual_translation: { type: boolean, description: 'Explicit manual/auto flag; server falls back to engine_version == "web-manual".' }
         artifact_id:
           type: string
           description: which compiled DSPy artifact produced this pack
         stats: { $ref: "#/components/schemas/PackStats" }
+        stats_v2: { $ref: "#/components/schemas/StatsV2" }
+    StatsV2:
+      type: object
+      description: >
+        v8, optional: the run summary from the app's job records. Stored as
+        sent (at most 64 KB) except that model names are rewritten into maker
+        form. Never carries prompts, source text, key lists or how a model was
+        reached: `maker` and `model` name the company and the model only, and
+        every cost is the model's public API list price, never what a
+        subscription login actually charged. Every field is optional; the site
+        shows what is present.
+      properties:
+        engine_version: { type: string }
+        harness_version: { type: string }
+        prompt_artifact: { type: string }
+        source_lang: { type: string, example: en_us }
+        target_lang: { type: string, example: ko_kr }
+        roles:
+          type: array
+          items:
+            type: object
+            properties:
+              role: { type: string, enum: [lead, terms, translate, review, review_merge, summarize] }
+              maker: { type: string, examples: [openai, anthropic, google, deepseek, qwen, open] }
+              model: { type: string, example: anthropic/claude-opus-5 }
+              calls: { type: integer }
+              input_tokens: { type: integer }
+              output_tokens: { type: integer }
+              cache_read_tokens: { type: integer }
+              cache_write_tokens: { type: integer }
+              cost_usd: { type: [number, "null"], description: API list price; null when the model has no public API }
+        strings:
+          type: object
+          properties:
+            total: { type: integer }
+            translated: { type: integer, description: newly translated by a model in this run }
+            tm_hits: { type: integer }
+            previous_version: { type: integer }
+            mod_harvest: { type: integer }
+            manual_edits: { type: integer }
+            skipped: { type: integer }
+            failed: { type: integer }
+            pending: { type: integer }
+            coverage_percent: { type: number }
+        files:
+          type: object
+          properties:
+            count: { type: integer }
+            by_category:
+              type: array
+              items:
+                type: object
+                properties:
+                  category: { type: string, examples: [lang, ftbquests, patchouli, kubejs, quest_json] }
+                  files: { type: integer }
+                  lines: { type: integer }
+            per_mod_packs: { type: integer }
+            overrides_folders: { type: array, items: { type: string }, description: top-level folders of the overrides archive }
+        terms:
+          type: object
+          properties:
+            ledger_versions: { type: integer }
+            decided: { type: integer }
+            from_user: { type: integer }
+            from_community: { type: integer }
+            from_vanilla: { type: integer }
+            from_harvest: { type: integer }
+            new: { type: integer }
+            questions: { type: integer }
+            questions_merged: { type: integer }
+            top_terms:
+              type: array
+              maxItems: 50
+              items:
+                type: object
+                properties:
+                  source: { type: string }
+                  target: { type: string }
+                  uses: { type: integer }
+        review:
+          type: object
+          properties:
+            checks:
+              type: object
+              description: per check (placeholders, format_codes, glossary, length, missing) how many were found and fixed
+              additionalProperties:
+                type: object
+                properties:
+                  found: { type: integer }
+                  fixed: { type: integer }
+            ai_review:
+              type: object
+              properties:
+                requested: { type: boolean }
+                suggested: { type: integer }
+                applied: { type: integer }
+                rejected: { type: integer }
+                by_kind: { type: object, additionalProperties: { type: integer } }
+        run:
+          type: object
+          properties:
+            started_at: { type: string, format: date-time }
+            finished_at: { type: string, format: date-time }
+            phases:
+              type: object
+              description: seconds per phase (scan, terms, translate, review, export, upload)
+              additionalProperties: { type: number }
+            lanes_max: { type: integer }
+            pauses: { type: integer }
+            quota_stops: { type: integer }
+            retries: { type: integer }
+            fallback_switches: { type: integer }
+        cost:
+          type: object
+          properties:
+            total_usd: { type: number, description: API list-price total; stored as the pack's cost }
+            estimate_expected_usd: { type: number }
+            estimate_conservative_usd: { type: number }
+            cache_read_ratio: { type: number, minimum: 0, maximum: 1 }
+    GlossaryProposalBatch:
+      type: object
+      required: [installation_id, target_lang, terms]
+      properties:
+        installation_id:
+          type: string
+          format: uuid
+          description: random id the app makes on first run (never derived from the machine)
+        source_lang: { type: string, default: en_us, description: Minecraft locale of every source term }
+        target_lang: { type: string, example: ko_kr, description: Minecraft locale of every target term }
+        model:
+          type: string
+          maxLength: 100
+          description: maker/model of the term agent, recorded on model suggestions; subscription routes are rewritten to the maker
+        terms:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            type: object
+            required: [source, target, origin]
+            properties:
+              source: { type: string, maxLength: 64 }
+              target:
+                type: string
+                maxLength: 64
+                description: >
+                  Must contain the target language's letters (Hangul for ko,
+                  kana or kanji for ja, Han for zh, Cyrillic for ru ..., a Latin
+                  letter otherwise) and differ from `source`; URLs,
+                  placeholders (%s, {0}, ${...}), § codes and control
+                  characters on either side are refused.
+              key_scope:
+                type: array
+                maxItems: 20
+                items: { type: string }
+                description: dotted lang-key globs as in GlossarySnapshotEntry; empty or absent = every key
+              origin:
+                type: string
+                enum: [model, review]
+                description: model = the term agent judged it important; review = a person fixed it in review
+              evidence:
+                type: object
+                description: where the term was seen; unknown fields are dropped
+                properties:
+                  modpack_curseforge_id: { type: integer }
+                  modpack_version: { type: string, maxLength: 100 }
+                  mod_id: { type: string, maxLength: 100 }
+                  keys: { type: array, maxItems: 5, items: { type: string, maxLength: 200 } }
+    GlossaryProposalResult:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [created, voted, unchanged, rejected]
+          description: >
+            created = new candidate with the caller's vote; voted = vote
+            recorded on an existing candidate (or raised to a heavier one);
+            unchanged = the caller's vote already weighed as much, or the term
+            is vanilla's own translation; rejected = skipped, see `error`.
+        term_id: { type: string }
+        settled: { type: boolean, description: the candidate is its group's winner and ships in the next snapshot }
+        error:
+          type: string
+          enum:
+            - empty
+            - too_long
+            - same_as_source
+            - wrong_script
+            - url
+            - placeholder
+            - format_code
+            - control_chars
+            - invalid_key_scope
+            - invalid_origin
+            - profanity
+            - vanilla_term_exists
+            - term_hidden
+            - conflict
+    AppReport:
+      type: object
+      required: [kind, fingerprint, installation_id, app_version, summary]
+      properties:
+        kind: { type: string, enum: [bug, untranslatable] }
+        fingerprint:
+          type: string
+          pattern: '^[A-Za-z0-9:_.-]{8,128}$'
+          description: the app's dedupe key; the same fingerprint is one row on the site
+        installation_id: { type: string, format: uuid }
+        app_version: { type: string, maxLength: 50 }
+        os: { type: string, maxLength: 100 }
+        phase: { type: string, maxLength: 50, examples: [scan, terms, translate, review, export, upload] }
+        error_code: { type: string, maxLength: 100 }
+        summary: { type: string, minLength: 1, maxLength: 2000 }
+        stack: { type: string, maxLength: 8000, description: shortened stack trace }
+        file: { type: string, maxLength: 500, description: path inside the pack, e.g. mods/create-6.0.4.jar!/assets/create/lang/en_us.json }
+        modpack:
+          type: object
+          properties:
+            curseforge_id: { type: integer, minimum: 1 }
+            version: { type: string, maxLength: 100 }
+            name: { type: string, maxLength: 200 }
+        mod:
+          type: object
+          properties:
+            id: { type: string, maxLength: 100 }
+            version: { type: string, maxLength: 100 }
+        source_lang: { type: string, example: en_us }
+        target_lang: { type: string, example: ko_kr }
+        model: { type: string, maxLength: 100, description: maker/model; subscription routes are rewritten to the maker }
+        untranslatable:
+          type: object
+          description: kind=untranslatable - counts for the mod and a few short source lines
+          properties:
+            hardcoded: { type: integer, minimum: 0, description: strings baked into Java code }
+            unpatchable_books: { type: integer, minimum: 0, description: books inside the jar a resource pack cannot override }
+            broken_lang_files: { type: integer, minimum: 0 }
+            samples: { type: array, maxItems: 10, items: { type: string, maxLength: 300 } }
+    AppReportReceipt:
+      type: object
+      required: [report_id, count, status]
+      properties:
+        report_id: { type: string }
+        count: { type: integer, description: reports of this fingerprint so far }
+        status: { type: string, enum: [new, seen, fixed] }

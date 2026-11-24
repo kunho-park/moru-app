@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
-# Sync desktop/engine versions and cut a release tag.
+# Sync the Rust workspace and app versions and cut a release commit.
 #
 #   scripts/bump-version.sh 0.2.0            # bump + commit
 #   scripts/bump-version.sh 0.2.0 --tag      # bump + commit + tag v0.2.0
-#
-# Release then = `git push origin main v0.2.0` — the tag triggers
-# .github/workflows/release.yml (Windows NSIS + macOS dmg -> GitHub Release).
 set -euo pipefail
 
 VERSION="${1:?usage: bump-version.sh <semver> [--tag]}"
@@ -17,21 +14,19 @@ fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-node -e "
-  const fs = require('fs');
-  const path = 'desktop/package.json';
-  const pkg = JSON.parse(fs.readFileSync(path, 'utf8'));
-  pkg.version = '$VERSION';
-  fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + '\n');
-"
-sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" engine/pyproject.toml
-sed -i.bak "s/^__version__ = \".*\"/__version__ = \"$VERSION\"/" engine/src/moru_engine/__init__.py
-rm -f engine/pyproject.toml.bak engine/src/moru_engine/__init__.py.bak
+# Every crate inherits version.workspace, so [workspace.package] is the one place.
+sed -i.bak '/^\[workspace\.package\]/,/^\[/ s/^version = ".*"/version = "'"$VERSION"'"/' Cargo.toml
+rm -f Cargo.toml.bak
+grep -q "^version = \"$VERSION\"" Cargo.toml || { echo "error: Cargo.toml version not updated" >&2; exit 1; }
 
-# uv.lock records the project version; keep it in sync.
-(cd engine && uv lock --offline >/dev/null 2>&1 || uv lock >/dev/null)
+# Refresh only the workspace crates' entries in Cargo.lock.
+cargo update --workspace --offline >/dev/null 2>&1 || cargo update --workspace >/dev/null
 
-git add desktop/package.json engine/pyproject.toml engine/src/moru_engine/__init__.py engine/uv.lock
+sed -i.bak 's/^  "version": ".*",$/  "version": "'"$VERSION"'",/' app/package.json
+rm -f app/package.json.bak
+grep -q "\"version\": \"$VERSION\"" app/package.json || { echo "error: app/package.json version not updated" >&2; exit 1; }
+
+git add Cargo.toml Cargo.lock app/package.json
 git commit -m "release: v$VERSION"
 
 if [[ "${2:-}" == "--tag" ]]; then

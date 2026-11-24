@@ -1,20 +1,7 @@
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-*.egg-info/
-.pytest_cache/
-.ruff_cache/
+# JS
+node_modules/
 dist/
 build/
-# electron-builder buildResources (icons) — not a build output
-!desktop/build/
-
-# JS / Electron
-node_modules/
-desktop/dist/
-desktop/out/
-desktop/resources/engine/
 
 # Env / secrets — never commit
 .env
@@ -25,22 +12,5 @@ desktop/resources/engine/
 .DS_Store
 Thumbs.db
 
-# scanner extraction caches (created by scan runs on fixtures)
-.mct_cache/
-*.zip_extracted/
-engine/evalset_snapshot.json
-
-# GEPA optimization run outputs (checkpoints, reports) — operator-local
-engine/runs/
-
-# harvested modpack goldsets (community pack text) — operator-local
-engine/goldsets/
-
-# runtime artifacts when running against the repo fixture
-moru_output/
-
-# dev-built vanilla glossaries (runtime gets vanilla terms via server sync)
-engine/src/moru_engine/glossary/vanilla_glossaries/*.json
-
-# Rust (moru-next Cargo workspace)
+# Rust
 target/

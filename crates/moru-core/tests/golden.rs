@@ -1,11 +1,11 @@
-//! Every case in `golden/` must match the Python engine byte for byte.
+//! Every case in `golden/` must still produce its frozen result.
 
 use std::path::Path;
 
 use moru_core::golden;
 
 #[test]
-fn every_golden_case_matches_the_python_engine() {
+fn every_golden_case_matches() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden");
     let reports = golden::check_dir(&dir).expect("golden files load");
     let failures: Vec<&String> = reports.iter().flat_map(|r| &r.failures).collect();

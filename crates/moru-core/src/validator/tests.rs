@@ -1,7 +1,3 @@
-//! Ports of `tests/test_translator_module.py` (`check_protected`,
-//! `strip_invented_formatting`) plus validator cases the pipeline tests
-//! rely on.
-
 use super::*;
 
 fn map(pairs: &[(&str, &str)]) -> IndexMap<String, String> {

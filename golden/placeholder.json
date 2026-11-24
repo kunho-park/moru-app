@@ -1,9 +1,6 @@
 {
   "header": {
-    "engine_version": "1.4.0",
-    "generator": "engine/tools/golden_dump.py",
-    "generator_sha256": "cdcbde1fb29ffa3a2f2d402350ddad7eeb5adb5e8ef0e5c0ce6a82cc42bbd30a",
-    "unicode_version": "15.1.0"
+    "engine_version": "1.4.0"
   },
   "protect": [
     {
@@ -3501,29 +3498,6 @@
     {
       "collapsed_positional_arg": null,
       "count_placeholders": {
-        "xml_tags": 2
-      },
-      "is_only_placeholders": false,
-      "placeholders": [
-        {
-          "kind": "TAG",
-          "original": "</a>",
-          "position": 14,
-          "token": "{{TAG2}}"
-        },
-        {
-          "kind": "TAG",
-          "original": "<a\u001chref=x>",
-          "position": 0,
-          "token": "{{TAG1}}"
-        }
-      ],
-      "protected": "{{TAG1}}link{{TAG2}}",
-      "text": "<a\u001chref=x>link</a>"
-    },
-    {
-      "collapsed_positional_arg": null,
-      "count_placeholders": {
         "xml_tags": 1
       },
       "is_only_placeholders": true,
@@ -3554,31 +3528,6 @@
       ],
       "protected": "{{TAG}}",
       "text": "<a　href=x>"
-    },
-    {
-      "collapsed_positional_arg": null,
-      "count_placeholders": {
-        "xml_tags": 1
-      },
-      "is_only_placeholders": true,
-      "placeholders": [
-        {
-          "kind": "TAG",
-          "original": "<tag² a=b>",
-          "position": 0,
-          "token": "{{TAG}}"
-        }
-      ],
-      "protected": "{{TAG}}",
-      "text": "<tag² a=b>"
-    },
-    {
-      "collapsed_positional_arg": null,
-      "count_placeholders": {},
-      "is_only_placeholders": false,
-      "placeholders": [],
-      "protected": "<éx a=b>",
-      "text": "<éx a=b>"
     },
     {
       "collapsed_positional_arg": null,
@@ -6495,24 +6444,6 @@
     },
     {
       "error": null,
-      "result": "<a\u001chref=x>link</a>",
-      "text": "<a\u001chref=x>link</a>",
-      "translated": "{{TAG1}}link{{TAG2}}"
-    },
-    {
-      "error": "Placeholder validation failed for original text: '<a\u001chref=x>link</a>'",
-      "result": null,
-      "text": "<a\u001chref=x>link</a>",
-      "translated": "link{{TAG2}}"
-    },
-    {
-      "error": "Placeholder validation failed for original text: '<a\u001chref=x>link</a>'",
-      "result": null,
-      "text": "<a\u001chref=x>link</a>",
-      "translated": "{{TAG1}}link{{TAG2}}{{TAG1}}"
-    },
-    {
-      "error": null,
       "result": "<ahref=x>",
       "text": "<ahref=x>",
       "translated": "{{TAG}}"
@@ -6546,30 +6477,6 @@
       "result": null,
       "text": "<a　href=x>",
       "translated": "{{TAG}}{{TAG}}"
-    },
-    {
-      "error": null,
-      "result": "<tag² a=b>",
-      "text": "<tag² a=b>",
-      "translated": "{{TAG}}"
-    },
-    {
-      "error": "Placeholder validation failed for original text: '<tag² a=b>'",
-      "result": null,
-      "text": "<tag² a=b>",
-      "translated": ""
-    },
-    {
-      "error": "Placeholder validation failed for original text: '<tag² a=b>'",
-      "result": null,
-      "text": "<tag² a=b>",
-      "translated": "{{TAG}}{{TAG}}"
-    },
-    {
-      "error": null,
-      "result": "<éx a=b>",
-      "text": "<éx a=b>",
-      "translated": "<éx a=b>"
     },
     {
       "error": null,

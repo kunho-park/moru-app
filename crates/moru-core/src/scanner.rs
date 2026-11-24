@@ -1,34 +1,36 @@
-//! `scanner/modpack_scanner.py`: find every translatable file in a
-//! modpack — loose folders, mod jars, resource/data pack roots — and pair
-//! source-locale files with their target-locale counterparts.
+//! Find every translatable file in a modpack — loose folders, mod jars,
+//! resource and data packs — and pair source-locale files with their
+//! target-locale counterparts.
 //!
-//! Classification covers every v1 handler so the file counts match; the
-//! scan extracts jar members and resource-pack zips into `.mct_cache/`
-//! exactly as v1 does. Not ported: the hardcoded-string report
-//! (`class_strings.py`, which v1 also caches under `.mct_cache/hardcoded/`).
+//! A scan reads; it never writes into the modpack. Archives are read in
+//! memory: the central directory says what is inside, and only the
+//! members a handler claims are decompressed. Archives and loose files are
+//! read in parallel; the result keeps a fixed order.
 
-pub mod extract;
-pub mod glob;
+pub mod cache;
 pub mod overrides;
+pub mod walk;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::io::{Read, Seek};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use indexmap::{IndexMap, IndexSet};
+use rayon::prelude::*;
 use regex::Regex;
+use xxhash_rust::xxh3::xxh3_64;
 
+use crate::archive::{self, Archive};
 use crate::handlers::{self, Handler};
-use crate::parsers::SUPPORTED_EXTENSIONS;
-use crate::pyjson::{self, Json};
-use crate::pypath;
-use crate::pyre;
-use crate::pytext;
-use crate::zipfile::{ZipError, ZipFile};
-use glob::NamePattern;
+use crate::parsers::{Entries, SUPPORTED_EXTENSIONS};
+use crate::text;
+use cache::{ArchiveRecord, MemberRecord, ScanCache, Stamp};
+use walk::NamePattern;
 
-/// The scan stopped with an exception v1 does not catch either.
+/// The scan could not start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanError(pub String);
 
@@ -40,7 +42,7 @@ impl fmt::Display for ScanError {
 
 impl std::error::Error for ScanError {}
 
-/// Directory fragments a jar member must contain to be extracted.
+/// Directory fragments a jar member must contain to be read.
 const DIR_FILTER_WHITELIST: [&str; 6] = [
     "lang/",
     "assets/",
@@ -80,9 +82,7 @@ pub const PACK_ROOTS: [(&str, &str); 6] = [
     ("paxi/datapacks", "datapacks"),
 ];
 
-const MAX_SCAN_FILES: usize = 1_000_000;
-
-/// Whether a file is a source, target or undecided translation file.
+/// Whether a file is a source or target translation file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LangType {
     Source,
@@ -98,9 +98,11 @@ impl LangType {
     }
 }
 
-/// `TranslationFile`.
+/// One file a handler claimed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranslationFile {
+    /// Relative to the modpack, `/`-separated; an archive member is
+    /// `<archive>!/<member>`.
     pub input_path: String,
     pub file_type: &'static str,
     pub lang_type: LangType,
@@ -108,9 +110,13 @@ pub struct TranslationFile {
     pub category: String,
     /// The handler that claimed the file.
     pub handler: Handler,
+    /// xxh3-64 of the file's bytes.
+    pub hash: u64,
+    /// For language files that parse: the entries, with the strings an
+    /// enabled resource pack replaces already replaced.
+    pub entries: Option<Entries>,
 }
 
-/// `LanguageFilePair`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanguageFilePair {
     pub source_path: String,
@@ -133,7 +139,6 @@ pub struct SourceOverride {
     pub keys: usize,
 }
 
-/// `ScanResult`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanResult {
     pub modpack_path: String,
@@ -151,92 +156,83 @@ pub struct ScanResult {
 }
 
 impl ScanResult {
-    fn empty(modpack_path: &str, source_locale: &str, target_locale: &str) -> Self {
-        ScanResult {
-            modpack_path: modpack_path.to_owned(),
-            source_locale: source_locale.to_owned(),
-            target_locale: target_locale.to_owned(),
-            paired_files: Vec::new(),
-            source_only_files: Vec::new(),
-            target_only_files: Vec::new(),
-            translation_files: Vec::new(),
-            excluded_mods: Vec::new(),
-            source_overrides: Vec::new(),
-            total_source_files: 0,
-            total_target_files: 0,
-            total_paired: 0,
-        }
-    }
-
-    /// `all_translation_pairs`: paired first, then source-only.
+    /// Paired first, then source-only.
     pub fn all_translation_pairs(&self) -> impl Iterator<Item = &LanguageFilePair> {
         self.paired_files.iter().chain(&self.source_only_files)
     }
+
+    /// The scanned file at `path`.
+    pub fn file(&self, path: &str) -> Option<&TranslationFile> {
+        self.translation_files
+            .iter()
+            .find(|file| file.input_path == path)
+    }
 }
 
-/// `normalize_mod_id`: lowercase, alphanumerics only.
+/// Where the time of one scan went.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanTimings {
+    pub cache_load: Duration,
+    /// Listing folders.
+    pub walk: Duration,
+    /// Reading archives and loose files, decompressing and parsing.
+    pub read: Duration,
+    pub overrides: Duration,
+    pub pairing: Duration,
+    pub cache_save: Duration,
+    pub total: Duration,
+    pub archives: usize,
+    /// Archives answered from the cache without being opened.
+    pub archives_cached: usize,
+    pub loose_files: usize,
+    /// Archive members decompressed.
+    pub members_read: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScanOptions {
+    /// Keep what was read about each archive here, and reuse it while the
+    /// archive is unchanged.
+    pub cache_dir: Option<PathBuf>,
+}
+
+/// Lowercase, alphanumerics only: `Entity Culling` and `entityculling`
+/// name the same mod.
 pub fn normalize_mod_id(text: &str) -> String {
-    pytext::lower(pyre::strip(text))
+    text.trim()
+        .to_lowercase()
         .chars()
         .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         .collect()
 }
 
-fn json_entry(zip: &ZipFile, name: &str) -> Result<Option<Json>, ScanError> {
-    match zip.read(name) {
-        Ok(bytes) => Ok(pyjson::loads(&pytext::decode_sig_replace(&bytes)).ok()),
-        Err(ZipError::Key(_) | ZipError::Io(_) | ZipError::Value(_) | ZipError::BadZip(_)) => {
-            Ok(None)
-        }
-        Err(error) => Err(ScanError(error.to_string())),
-    }
+fn parse_json(bytes: &[u8]) -> Option<serde_json::Value> {
+    let text = text::decode(bytes);
+    serde_json::from_str(&text).ok()
 }
 
-fn toml_entry(zip: &ZipFile, name: &str) -> Result<toml::Table, ScanError> {
-    match zip.read(name) {
-        Ok(bytes) => Ok(pytext::decode_sig_replace(&bytes)
-            .parse::<toml::Table>()
-            .unwrap_or_default()),
-        Err(ZipError::Key(_) | ZipError::Io(_) | ZipError::Value(_) | ZipError::BadZip(_)) => {
-            Ok(toml::Table::new())
-        }
-        Err(error) => Err(ScanError(error.to_string())),
-    }
-}
-
-fn json_str<'a>(value: &'a Json, key: &str) -> Option<&'a str> {
-    match value {
-        Json::Object(map) => match map.get(key) {
-            Some(Json::Str(text)) => Some(text),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// `declared_mod_ids`: the ids a jar declares in fabric.mod.json,
-/// quilt.mod.json, (neoforge.)mods.toml or mcmod.info.
-pub fn declared_mod_ids(zip: &ZipFile) -> Result<BTreeSet<String>, ScanError> {
-    let names: IndexSet<&str> = zip.namelist().collect();
+/// The ids a jar declares in fabric.mod.json, quilt.mod.json,
+/// (neoforge.)mods.toml or mcmod.info.
+pub fn declared_mod_ids<R: Read + Seek>(zip: &mut Archive<R>) -> BTreeSet<String> {
+    let mut read = |name: &str| zip.read(name).ok().flatten();
     let mut ids = BTreeSet::new();
-    if names.contains("fabric.mod.json")
-        && let Some(fabric) = json_entry(zip, "fabric.mod.json")?
-        && let Some(id) = json_str(&fabric, "id")
+    if let Some(fabric) = read("fabric.mod.json").and_then(|b| parse_json(&b))
+        && let Some(id) = fabric["id"].as_str()
     {
         ids.insert(id.to_owned());
     }
-    if names.contains("quilt.mod.json")
-        && let Some(Json::Object(quilt)) = json_entry(zip, "quilt.mod.json")?
-        && let Some(loader) = quilt.get("quilt_loader")
-        && let Some(id) = json_str(loader, "id")
+    if let Some(quilt) = read("quilt.mod.json").and_then(|b| parse_json(&b))
+        && let Some(id) = quilt["quilt_loader"]["id"].as_str()
     {
         ids.insert(id.to_owned());
     }
     for entry in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
-        if !names.contains(entry) {
+        let Some(bytes) = read(entry) else {
             continue;
-        }
-        let data = toml_entry(zip, entry)?;
+        };
+        let data = text::decode(&bytes)
+            .parse::<toml::Table>()
+            .unwrap_or_default();
         if let Some(toml::Value::String(id)) = data.get("modId") {
             ids.insert(id.clone());
         }
@@ -250,22 +246,21 @@ pub fn declared_mod_ids(zip: &ZipFile) -> Result<BTreeSet<String>, ScanError> {
             }
         }
     }
-    if names.contains("mcmod.info")
-        && let Some(Json::Array(mods)) = json_entry(zip, "mcmod.info")?
-    {
+    if let Some(serde_json::Value::Array(mods)) = read("mcmod.info").and_then(|b| parse_json(&b)) {
         for item in &mods {
-            if let Some(id) = json_str(item, "modid") {
+            if let Some(id) = item["modid"].as_str() {
                 ids.insert(id.to_owned());
             }
         }
     }
-    ids.retain(|id| !pyre::strip(id).is_empty());
-    Ok(ids)
+    ids.retain(|id| !id.trim().is_empty());
+    ids
 }
 
-/// `asset_namespaces`: top-level `assets/<namespace>` names.
-pub fn asset_namespaces(zip: &ZipFile) -> BTreeSet<String> {
-    zip.namelist()
+/// Top-level `assets/<namespace>` names.
+pub fn asset_namespaces(names: &[String]) -> BTreeSet<String> {
+    names
+        .iter()
         .filter_map(|entry| {
             let unified = entry.replace('\\', "/");
             let parts: Vec<&str> = unified.split('/').collect();
@@ -275,54 +270,60 @@ pub fn asset_namespaces(zip: &ZipFile) -> BTreeSet<String> {
         .collect()
 }
 
-/// `_clean_mod_name`: `re.sub(r"[-_](?:forge|fabric|quilt|neoforge|mc|v?\d).*", "", stem, flags=re.I)`.
-///
-/// The letters are spelled out with Python's IGNORECASE equivalents:
-/// `i` also matches `İ` and `ı`.
+fn stem(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => &name[..dot],
+        _ => name,
+    }
+}
+
+/// Loader and version tags trimmed off a jar name.
 static CLEAN_MOD_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    let words = ["forge", "fabric", "quilt", "neoforge", "mc"]
-        .map(|word| {
-            word.chars()
-                .map(|c| match c {
-                    'i' => "[iIİı]".to_owned(),
-                    c => format!("[{c}{}]", c.to_ascii_uppercase()),
-                })
-                .collect::<String>()
-        })
-        .join("|");
-    Regex::new(&format!("[-_](?:{words}|[vV]?{}).*", pyre::digit_class()))
+    Regex::new(r"(?i)[-_](?:forge|fabric|quilt|neoforge|mc|v?\d).*")
         .expect("mod name pattern compiles")
 });
 
+/// A jar's mod name: `Jade-1.20.1-forge-11.6.1.jar` → `Jade`.
 pub fn clean_mod_name(jar_name: &str) -> String {
     CLEAN_MOD_NAME_RE
-        .replace_all(&pypath::stem(jar_name), "")
+        .replace_all(stem(jar_name), "")
         .into_owned()
 }
 
-/// `"Mod: " + Path(jar).stem.split("-")[0].replace("_", " ").title()`.
+/// `Mod: <Name>` from the jar name's first dash-separated word.
 pub fn mod_category(jar_name: &str) -> String {
-    let stem = pypath::stem(jar_name);
-    let head = stem.split('-').next().unwrap_or("");
-    format!("Mod: {}", pytext::title(&head.replace('_', " ")))
-}
-
-/// Python `$` without MULTILINE, after a match ending at `end`.
-fn dollar(text: &str, end: usize) -> bool {
-    end == text.len() || (end + 1 == text.len() && text.as_bytes()[end] == b'\n')
+    let head = stem(jar_name).split('-').next().unwrap_or("");
+    format!("Mod: {}", text::title(&head.replace('_', " ")))
 }
 
 fn locale_at(bytes: &[u8], at: usize) -> bool {
-    at + 5 <= bytes.len()
-        && bytes[at].is_ascii_lowercase()
-        && bytes[at + 1].is_ascii_lowercase()
-        && bytes[at + 2] == b'_'
-        && bytes[at + 3].is_ascii_lowercase()
-        && bytes[at + 4].is_ascii_lowercase()
+    bytes.get(at..at + 5).is_some_and(|chunk| match chunk {
+        [a, b, b'_', c, d] => [a, b, c, d].iter().all(|x| x.is_ascii_lowercase()),
+        _ => false,
+    })
 }
 
-/// `LOCALE_CHUNK_RE.finditer`: `(?<![a-z0-9])[a-z]{2}_[a-z]{2}(?=[/\\.]|$)`
-/// as byte ranges.
+/// Queue the loose files a handler claims.
+fn push_loose(
+    sources: &mut Vec<Source>,
+    paths: Vec<String>,
+    file_type: &'static str,
+    category: &'static str,
+) {
+    for rel in paths {
+        if let Some(handler) = handlers::handler_for(&rel) {
+            sources.push(Source::Loose {
+                rel,
+                handler,
+                file_type,
+                category,
+            });
+        }
+    }
+}
+
+/// Byte ranges of locale-shaped chunks: `xx_yy` not preceded by a letter
+/// or digit and followed by `/`, `\`, `.` or the end.
 fn locale_chunks(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
@@ -333,7 +334,7 @@ fn locale_chunks(text: &str) -> Vec<(usize, usize)> {
         let end = at + 5;
         if boundary
             && locale_at(bytes, at)
-            && (matches!(bytes.get(end), Some(b'/' | b'\\' | b'.')) || dollar(text, end))
+            && matches!(bytes.get(end), None | Some(b'/' | b'\\' | b'.'))
         {
             found.push((at, end));
             at = end;
@@ -344,17 +345,17 @@ fn locale_chunks(text: &str) -> Vec<(usize, usize)> {
     found
 }
 
-/// `ModpackScanner._path_has_locale`.
+/// Whether the lowercased path holds `locale` as a standalone chunk.
 pub fn path_has_locale(path_lower: &str, locale: &str) -> bool {
     locale_chunks(path_lower)
         .into_iter()
         .any(|(start, end)| &path_lower[start..end] == locale)
 }
 
-/// `ModpackScanner._get_base_path`: lowercased, `/`-separated, locale
-/// chunks replaced by `LOCALE`.
+/// The path lowercased, `/`-separated, locale chunks replaced by
+/// `LOCALE`: a source file and its translation share it.
 pub fn base_path(file_path: &str) -> String {
-    let normalized = pytext::lower(&file_path.replace('\\', "/"));
+    let normalized = file_path.replace('\\', "/").to_lowercase();
     let mut out = String::with_capacity(normalized.len());
     let mut last = 0;
     for (start, end) in locale_chunks(&normalized) {
@@ -366,8 +367,8 @@ pub fn base_path(file_path: &str) -> String {
     out
 }
 
-/// `locale_pattern.findall`: `[/\\]([a-z]{2}_[a-z]{2})(?:[/\\.]|$)`, the
-/// separator after a locale consumed.
+/// Locale folder or file names: `/xx_yy` followed by `/`, `\`, `.` or the
+/// end.
 fn detected_locales(path_lower: &str) -> Vec<&str> {
     let bytes = path_lower.as_bytes();
     let mut found = Vec::new();
@@ -375,15 +376,17 @@ fn detected_locales(path_lower: &str) -> Vec<&str> {
     while at < bytes.len() {
         if matches!(bytes[at], b'/' | b'\\') && locale_at(bytes, at + 1) {
             let end = at + 6;
-            if matches!(bytes.get(end), Some(b'/' | b'\\' | b'.')) {
-                found.push(&path_lower[at + 1..end]);
-                at = end + 1;
-                continue;
-            }
-            if dollar(path_lower, end) {
-                found.push(&path_lower[at + 1..end]);
-                at = end;
-                continue;
+            match bytes.get(end) {
+                Some(b'/' | b'\\' | b'.') => {
+                    found.push(&path_lower[at + 1..end]);
+                    at = end + 1;
+                    continue;
+                }
+                None => {
+                    found.push(&path_lower[at + 1..end]);
+                    break;
+                }
+                _ => {}
             }
         }
         at += 1;
@@ -391,7 +394,72 @@ fn detected_locales(path_lower: &str) -> Vec<&str> {
     found
 }
 
-/// `ModpackScanner` with its settings.
+/// Whether a jar member is worth reading: a supported extension, inside a
+/// folder that can hold text, outside the data folders that never do.
+fn should_read_from_jar(entry: &str) -> bool {
+    let lowered = entry.to_lowercase();
+    if !SUPPORTED_EXTENSIONS.contains(&handlers::suffix(entry).as_str()) {
+        return false;
+    }
+    if EXCLUDED_JAR_DIRS.iter().any(|dir| lowered.contains(dir)) {
+        return false;
+    }
+    DIR_FILTER_WHITELIST.iter().any(|dir| lowered.contains(dir))
+}
+
+/// Whether a resource-pack zip member counts, as a file in an unpacked
+/// pack folder would: no hidden folder or file, a dot in the name.
+fn should_read_from_pack(entry: &str) -> bool {
+    let mut parts = entry.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if walk::is_hidden(part) {
+            return false;
+        }
+        if parts.peek().is_none() {
+            return part.contains('.');
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveKind {
+    ModJar,
+    ResourcePack,
+}
+
+/// Something the scan reads, in result order.
+enum Source {
+    Loose {
+        rel: String,
+        handler: Handler,
+        file_type: &'static str,
+        category: &'static str,
+    },
+    Archive {
+        rel: String,
+        kind: ArchiveKind,
+    },
+}
+
+/// What reading one source produced.
+#[derive(Default)]
+struct Outcome {
+    files: Vec<TranslationFile>,
+    excluded: Option<ExcludedMod>,
+    /// The cache file the archive's record lives in.
+    cache_key: Option<String>,
+    cached: bool,
+    members_read: usize,
+}
+
+fn entries_for(handler: Handler, name: &str, bytes: &[u8]) -> Option<Entries> {
+    (handler == Handler::Language)
+        .then(|| handlers::extract_language_text(name, &text::decode(bytes)).ok())
+        .flatten()
+}
+
+/// The settings a scan runs with.
 pub struct Scanner {
     source_locale: String,
     target_locale: String,
@@ -401,324 +469,335 @@ pub struct Scanner {
 impl Scanner {
     pub fn new(source_locale: &str, target_locale: &str, mod_blacklist: &[String]) -> Self {
         Scanner {
-            source_locale: pytext::lower(source_locale),
-            target_locale: pytext::lower(target_locale),
+            source_locale: source_locale.to_lowercase(),
+            target_locale: target_locale.to_lowercase(),
             mod_blacklist: mod_blacklist
                 .iter()
-                .filter(|entry| !pyre::strip(entry).is_empty())
+                .filter(|entry| !entry.trim().is_empty())
                 .map(|entry| normalize_mod_id(entry))
                 .collect(),
         }
     }
 
-    /// `ModpackScanner.scan`. `modpack_path` is used as given, the way
-    /// `Path(modpack_path)` renders it.
-    pub fn scan(&self, modpack_path: &str) -> Result<ScanResult, ScanError> {
-        let root = pypath::normalize(modpack_path);
-        if !Path::new(&root).exists() {
-            return Ok(ScanResult::empty(&root, "en_us", "ko_kr"));
+    pub fn scan(&self, modpack: &Path) -> Result<ScanResult, ScanError> {
+        self.scan_with(modpack, &ScanOptions::default())
+            .map(|(result, _)| result)
+    }
+
+    pub fn scan_with(
+        &self,
+        modpack: &Path,
+        options: &ScanOptions,
+    ) -> Result<(ScanResult, ScanTimings), ScanError> {
+        let started = Instant::now();
+        if !modpack.is_dir() {
+            return Err(ScanError(format!(
+                "modpack folder not found: {}",
+                modpack.display()
+            )));
         }
-        let mut result = ScanResult::empty(&root, &self.source_locale, &self.target_locale);
-        self.extract_resource_pack_zips(&root)?;
-        self.load_config_files(&root, &mut result);
-        self.load_folder(
-            &pypath::join(&root, "config/the_vault/quest"),
-            NamePattern::EndsWith(".json"),
-            "the_vault_quest",
-            "The Vault Quests",
-            true,
-            &mut result,
-        );
-        self.load_ftbquests_files(&root, &mut result);
-        self.load_folder(
-            &pypath::join(&root, "kubejs"),
-            NamePattern::AnyDotted,
-            "kubejs",
-            "KubeJS",
-            false,
-            &mut result,
-        );
-        self.load_folder(
-            &pypath::join(&root, "patchouli_books"),
-            NamePattern::AnyDotted,
-            "patchouli",
-            "Patchouli Books",
-            false,
-            &mut result,
-        );
-        self.load_resourcepack_files(&root, &mut result);
-        self.load_folder(
-            &pypath::join(&root, "resources"),
-            NamePattern::AnyDotted,
-            "resources",
-            "Resources Overlay",
-            true,
-            &mut result,
-        );
-        self.load_mod_files(&root, &mut result)?;
-        self.apply_source_overrides(&root, &mut result)?;
-        self.build_file_pairs(&mut result);
-        Ok(result)
-    }
-
-    fn push(
-        result: &mut ScanResult,
-        path: String,
-        file_type: &'static str,
-        category: String,
-        jar_name: Option<String>,
-    ) -> bool {
-        let Some(handler) = handlers::handler_for(&path) else {
-            return false;
+        let mut timings = ScanTimings::default();
+        let mut result = ScanResult {
+            modpack_path: modpack.to_string_lossy().into_owned(),
+            source_locale: self.source_locale.clone(),
+            target_locale: self.target_locale.clone(),
+            paired_files: Vec::new(),
+            source_only_files: Vec::new(),
+            target_only_files: Vec::new(),
+            translation_files: Vec::new(),
+            excluded_mods: Vec::new(),
+            source_overrides: Vec::new(),
+            total_source_files: 0,
+            total_target_files: 0,
+            total_paired: 0,
         };
-        result.translation_files.push(TranslationFile {
-            input_path: path,
-            file_type,
-            lang_type: LangType::Source,
-            jar_name,
-            category,
-            handler,
-        });
-        true
+
+        let mark = Instant::now();
+        let cache = match &options.cache_dir {
+            Some(dir) => ScanCache::open(dir, modpack)
+                .map_err(|error| ScanError(format!("opening the scan cache: {error}")))?,
+            None => ScanCache::disabled(),
+        };
+        timings.cache_load = mark.elapsed();
+
+        let mark = Instant::now();
+        let sources = Self::sources(modpack);
+        timings.walk = mark.elapsed();
+
+        let mark = Instant::now();
+        let reads: Vec<Outcome> = sources
+            .par_iter()
+            .map(|source| self.read_source(modpack, source, &cache))
+            .collect();
+        timings.read = mark.elapsed();
+
+        let mut keep = HashSet::new();
+        for (source, read) in sources.iter().zip(reads) {
+            match source {
+                Source::Loose { .. } => timings.loose_files += read.files.len(),
+                Source::Archive { .. } => timings.archives += 1,
+            }
+            timings.archives_cached += usize::from(read.cached);
+            timings.members_read += read.members_read;
+            result.translation_files.extend(read.files);
+            result.excluded_mods.extend(read.excluded);
+            keep.extend(read.cache_key);
+        }
+
+        let mark = Instant::now();
+        self.apply_source_overrides(modpack, &mut result);
+        timings.overrides = mark.elapsed();
+
+        let mark = Instant::now();
+        self.build_file_pairs(&mut result);
+        timings.pairing = mark.elapsed();
+
+        let mark = Instant::now();
+        cache
+            .prune(&keep)
+            .map_err(|error| ScanError(format!("tidying the scan cache: {error}")))?;
+        timings.cache_save = mark.elapsed();
+        timings.total = started.elapsed();
+        Ok((result, timings))
     }
 
-    /// `_extract_resource_pack_zips`: unpack each resource-pack root's
-    /// zips into `.mct_cache/resourcepacks/<root-slug>/<zip name>/`, once.
-    fn extract_resource_pack_zips(&self, root: &str) -> Result<(), ScanError> {
-        let cache_root = pypath::join(root, ".mct_cache/resourcepacks");
+    /// Everything to read, in result order: config, quest books, KubeJS,
+    /// Patchouli, loose packs, zipped resource packs, the resources
+    /// overlay, then mod jars.
+    fn sources(root: &Path) -> Vec<Source> {
+        let mut sources = Vec::new();
+        let config: Vec<String> = walk::files_below(root, "config", NamePattern::AnyDotted)
+            .into_iter()
+            .filter(|path| {
+                let lowered = path.to_lowercase();
+                !(lowered.contains("ftbquests")
+                    || lowered.contains("the_vault/quest")
+                    || lowered.contains("the_vault\\quest"))
+            })
+            .collect();
+        push_loose(&mut sources, config, "config", "Configuration");
+        let vault = walk::files_below(
+            root,
+            "config/the_vault/quest",
+            NamePattern::EndsWith(".json"),
+        );
+        push_loose(&mut sources, vault, "the_vault_quest", "The Vault Quests");
+        let quests = walk::files_below(root, "config/ftbquests", NamePattern::AnyDotted)
+            .into_iter()
+            .filter(|path| matches!(handlers::suffix(path).as_str(), ".snbt" | ".nbt" | ".json5"))
+            .collect();
+        push_loose(&mut sources, quests, "ftbquests", "FTB Quests");
+        let kubejs = walk::files_below(root, "kubejs", NamePattern::AnyDotted);
+        push_loose(&mut sources, kubejs, "kubejs", "KubeJS");
+        let books = walk::files_below(root, "patchouli_books", NamePattern::AnyDotted);
+        push_loose(&mut sources, books, "patchouli", "Patchouli Books");
+        for (rel_root, file_type) in PACK_ROOTS {
+            let files = walk::files_below(root, rel_root, NamePattern::AnyDotted);
+            push_loose(&mut sources, files, file_type, "Resource/Data Packs");
+        }
         for (rel_root, file_type) in PACK_ROOTS {
             if file_type != "resourcepacks" {
                 continue;
             }
-            let slug = rel_root.replace('/', "_");
-            for zip_path in
-                glob::glob_in_dir(&pypath::join(root, rel_root), NamePattern::EndsWith(".zip"))
-            {
-                let extract_dir = pypath::join(
-                    &pypath::join(&cache_root, &slug),
-                    pypath::basename(&zip_path),
-                );
-                if Path::new(&extract_dir).exists() {
-                    continue;
-                }
-                match extract::unpack_resource_pack(&zip_path, &extract_dir) {
-                    Ok(()) | Err(ZipError::BadZip(_) | ZipError::Io(_)) => {}
-                    Err(error) => return Err(ScanError(error.to_string())),
-                }
+            for rel in walk::files_in(root, rel_root, NamePattern::EndsWith(".zip")) {
+                sources.push(Source::Archive {
+                    rel,
+                    kind: ArchiveKind::ResourcePack,
+                });
             }
         }
-        Ok(())
+        let overlay = walk::files_below(root, "resources", NamePattern::AnyDotted);
+        push_loose(&mut sources, overlay, "resources", "Resources Overlay");
+        for rel in walk::files_in(root, "mods", NamePattern::EndsWith(".jar")) {
+            sources.push(Source::Archive {
+                rel,
+                kind: ArchiveKind::ModJar,
+            });
+        }
+        sources
     }
 
-    fn full(result: &ScanResult) -> bool {
-        result.translation_files.len() >= MAX_SCAN_FILES
-    }
-
-    /// `_load_config_files`: `config/**/*.*` minus FTB Quests and The Vault
-    /// quests, which have their own passes.
-    fn load_config_files(&self, root: &str, result: &mut ScanResult) {
-        for path in glob::glob_recursive(&pypath::join(root, "config"), NamePattern::AnyDotted) {
-            if Self::full(result) {
-                break;
-            }
-            let lowered = pytext::lower(&path);
-            if lowered.contains("ftbquests")
-                || lowered.contains("the_vault/quest")
-                || lowered.contains("the_vault\\quest")
-            {
-                continue;
-            }
-            Self::push(result, path, "config", "Configuration".to_owned(), None);
-        }
-    }
-
-    /// The single-root passes: `<dir>/**/<pattern>` with one file type.
-    fn load_folder(
-        &self,
-        dir: &str,
-        pattern: NamePattern,
-        file_type: &'static str,
-        category: &str,
-        require_dir: bool,
-        result: &mut ScanResult,
-    ) {
-        if require_dir && !Path::new(dir).is_dir() {
-            return;
-        }
-        for path in glob::glob_recursive(dir, pattern) {
-            if Self::full(result) {
-                break;
-            }
-            Self::push(result, path, file_type, category.to_owned(), None);
-        }
-    }
-
-    /// `_load_ftbquests_files`: quest-book formats under `config/ftbquests`.
-    fn load_ftbquests_files(&self, root: &str, result: &mut ScanResult) {
-        let dir = pypath::join(root, "config/ftbquests");
-        if !Path::new(&dir).is_dir() {
-            return;
-        }
-        for path in glob::glob_recursive(&dir, NamePattern::AnyDotted) {
-            if Self::full(result) {
-                break;
-            }
-            let ext = pytext::lower(pypath::splitext_ext(&path));
-            if matches!(ext.as_str(), ".snbt" | ".nbt" | ".json5") {
-                Self::push(result, path, "ftbquests", "FTB Quests".to_owned(), None);
-            }
-        }
-    }
-
-    /// `_load_resourcepack_files`: loose packs in every pack root, then the
-    /// extracted zips under `.mct_cache`.
-    fn load_resourcepack_files(&self, root: &str, result: &mut ScanResult) {
-        let mut targets: Vec<(&'static str, String)> = PACK_ROOTS
-            .iter()
-            .map(|&(rel_root, file_type)| (file_type, pypath::join(root, rel_root)))
-            .collect();
-        for file_type in ["resourcepacks", "datapacks"] {
-            targets.push((
+    fn read_source(&self, root: &Path, source: &Source, cache: &ScanCache) -> Outcome {
+        match source {
+            Source::Loose {
+                rel,
+                handler,
                 file_type,
-                pypath::join(&pypath::join(root, ".mct_cache"), file_type),
-            ));
-        }
-        for (file_type, dir) in targets {
-            for path in glob::glob_recursive(&dir, NamePattern::AnyDotted) {
-                if Self::full(result) {
-                    break;
+                category,
+            } => {
+                let Ok(bytes) = std::fs::read(root.join(rel)) else {
+                    return Outcome::default();
+                };
+                Outcome {
+                    files: vec![TranslationFile {
+                        input_path: rel.clone(),
+                        file_type,
+                        lang_type: LangType::Source,
+                        jar_name: None,
+                        category: (*category).to_owned(),
+                        handler: *handler,
+                        hash: xxh3_64(&bytes),
+                        entries: entries_for(*handler, rel, &bytes),
+                    }],
+                    ..Outcome::default()
                 }
-                Self::push(
-                    result,
-                    path,
-                    file_type,
-                    "Resource/Data Packs".to_owned(),
-                    None,
-                );
             }
+            Source::Archive { rel, kind } => self.read_archive(root, rel, *kind, cache),
         }
     }
 
-    /// `_load_mod_files`: every `mods/*.jar`. A jar that is not a zip or
-    /// cannot be read is skipped; a `ValueError` ends the jar pass, as
-    /// v1's outer handler does.
-    fn load_mod_files(&self, root: &str, result: &mut ScanResult) -> Result<(), ScanError> {
-        for jar_path in
-            glob::glob_in_dir(&pypath::join(root, "mods"), NamePattern::EndsWith(".jar"))
-        {
-            match self.extract_from_jar(root, &jar_path, result) {
-                Ok(()) | Err(ZipError::BadZip(_) | ZipError::Io(_)) => {}
-                Err(ZipError::Value(_) | ZipError::Key(_)) => break,
-                Err(ZipError::Fatal(message)) => return Err(ScanError(message)),
-            }
-        }
-        Ok(())
-    }
-
-    fn blacklisted_id(&self, zip: &ZipFile) -> Result<Option<String>, ZipError> {
+    /// The blacklisted id a jar answers to: its declared ids, or its asset
+    /// namespaces when it declares none.
+    fn blacklisted_id(&self, record: &ArchiveRecord) -> Option<String> {
         if self.mod_blacklist.is_empty() {
-            return Ok(None);
+            return None;
         }
-        let declared = declared_mod_ids(zip).map_err(|error| ZipError::Fatal(error.0))?;
-        let candidates = if declared.is_empty() {
-            asset_namespaces(zip)
+        let candidates = if record.mod_ids.is_empty() {
+            &record.namespaces
         } else {
-            declared
+            &record.mod_ids
         };
-        Ok(candidates
-            .into_iter()
-            .find(|candidate| self.mod_blacklist.contains(&normalize_mod_id(candidate))))
+        candidates
+            .iter()
+            .find(|candidate| self.mod_blacklist.contains(&normalize_mod_id(candidate)))
+            .cloned()
     }
 
-    /// `_should_extract_from_jar`.
-    fn should_extract_from_jar(entry: &str) -> bool {
-        let lowered = pytext::lower(entry);
-        let ext = pytext::lower(pypath::splitext_ext(entry));
-        if !SUPPORTED_EXTENSIONS.contains(&ext.as_str()) {
-            return false;
-        }
-        if EXCLUDED_JAR_DIRS.iter().any(|dir| lowered.contains(dir)) {
-            return false;
-        }
-        DIR_FILTER_WHITELIST.iter().any(|dir| lowered.contains(dir))
-    }
-
-    /// `_extract_from_jar_sync`: blacklist check, then extract every
-    /// candidate member into `.mct_cache/extracted/<jar>/` and keep the
-    /// ones a handler claims. Duplicate member names are extracted (from
-    /// the last record) and recorded once per occurrence, as v1 does.
-    fn extract_from_jar(
+    fn read_archive(
         &self,
-        root: &str,
-        jar_path: &str,
-        result: &mut ScanResult,
-    ) -> Result<(), ZipError> {
-        let jar_name = pypath::basename(jar_path).to_owned();
-        let category = mod_category(&jar_name);
-        let zip = ZipFile::open(Path::new(jar_path))?;
-        if let Some(mod_id) = self.blacklisted_id(&zip)? {
-            result.excluded_mods.push(ExcludedMod { mod_id, jar_name });
-            return Ok(());
+        root: &Path,
+        rel: &str,
+        kind: ArchiveKind,
+        cache: &ScanCache,
+    ) -> Outcome {
+        let path = root.join(rel);
+        let Some(stamp) = Stamp::of(&path) else {
+            return Outcome::default();
+        };
+        let jar_name = handlers::file_name(rel).to_owned();
+        let mut read = Outcome::default();
+        let blacklisted = |record: &ArchiveRecord| match kind {
+            ArchiveKind::ModJar => self.blacklisted_id(record),
+            ArchiveKind::ResourcePack => None,
+        };
+
+        let cached = cache
+            .get(rel, stamp)
+            .filter(|record| record.members.is_some() || blacklisted(record).is_some());
+        let record = match cached {
+            Some(record) => {
+                read.cached = true;
+                record
+            }
+            None => {
+                let Ok(mut zip) = Archive::open(&path) else {
+                    return read;
+                };
+                let members = zip.members();
+                let names: Vec<String> = members.iter().map(|m| m.name.clone()).collect();
+                let mut record = ArchiveRecord {
+                    path: rel.to_owned(),
+                    stamp,
+                    mod_ids: Vec::new(),
+                    namespaces: Vec::new(),
+                    members: None,
+                };
+                if kind == ArchiveKind::ModJar {
+                    record.mod_ids = declared_mod_ids(&mut zip).into_iter().collect();
+                    record.namespaces = asset_namespaces(&names).into_iter().collect();
+                }
+                if blacklisted(&record).is_none() {
+                    let mut claimed = Vec::new();
+                    for member in members.iter().filter(|m| !m.is_dir) {
+                        let wanted = match kind {
+                            ArchiveKind::ModJar => should_read_from_jar(&member.name),
+                            ArchiveKind::ResourcePack => should_read_from_pack(&member.name),
+                        };
+                        let full = archive::member_path(rel, &member.name);
+                        let Some(handler) = wanted.then(|| handlers::handler_for(&full)).flatten()
+                        else {
+                            continue;
+                        };
+                        let Ok(bytes) = zip.read_index(member.index) else {
+                            continue;
+                        };
+                        read.members_read += 1;
+                        claimed.push(MemberRecord {
+                            name: member.name.clone(),
+                            hash: xxh3_64(&bytes),
+                            entries: entries_for(handler, &member.name, &bytes),
+                        });
+                    }
+                    record.members = Some(claimed);
+                }
+                cache.put(&record);
+                record
+            }
+        };
+        read.cache_key = Some(ScanCache::key(rel, stamp));
+
+        if let Some(mod_id) = blacklisted(&record) {
+            read.excluded = Some(ExcludedMod { mod_id, jar_name });
+            return read;
         }
-        let extract_dir = extract::jar_cache_dir(root, &jar_name)?;
-        let entries: Vec<String> = zip.namelist().map(str::to_owned).collect();
-        for entry in entries {
-            if !Self::should_extract_from_jar(&entry) {
+        let (file_type, category, jar) = match kind {
+            ArchiveKind::ModJar => ("mod", mod_category(&jar_name), Some(jar_name)),
+            ArchiveKind::ResourcePack => ("resourcepacks", "Resource/Data Packs".to_owned(), None),
+        };
+        for member in record.members.into_iter().flatten() {
+            let input_path = archive::member_path(rel, &member.name);
+            let Some(handler) = handlers::handler_for(&input_path) else {
                 continue;
-            }
-            let extracted = match extract::extract_jar_member(&zip, &entry, &extract_dir) {
-                Ok(extracted) => extracted,
-                Err(ZipError::BadZip(_) | ZipError::Io(_) | ZipError::Key(_)) => continue,
-                Err(error) => return Err(error),
             };
-            if let Some(extracted) = extracted {
-                Self::push(
-                    result,
-                    extracted,
-                    "mod",
-                    category.clone(),
-                    Some(jar_name.clone()),
-                );
-            }
+            read.files.push(TranslationFile {
+                input_path,
+                file_type,
+                lang_type: LangType::Source,
+                jar_name: jar.clone(),
+                category: category.clone(),
+                handler,
+                hash: member.hash,
+                entries: member.entries,
+            });
         }
-        Ok(())
+        read
     }
 
-    /// `_lang_namespace`: `<ns>` of an `assets/<ns>/lang/<source>.*` file.
+    /// `<ns>` of an `assets/<ns>/lang/<source locale>.*` file.
     fn lang_namespace(&self, path: &str) -> Option<String> {
-        let parts = pypath::parts(path);
+        let parts: Vec<&str> = path.split('/').collect();
         let n = parts.len();
         if n < 4 || parts[n - 2] != "lang" {
             return None;
         }
-        if pytext::lower(&pypath::stem(path)) != self.source_locale {
+        if stem(parts[n - 1]).to_lowercase() != self.source_locale {
             return None;
         }
-        (parts[n - 4] == "assets").then(|| parts[n - 3].clone())
+        (parts[n - 4] == "assets").then(|| parts[n - 3].to_owned())
     }
 
-    /// `_apply_source_overrides`: enabled packs' strings replace the
-    /// values of the extracted mod lang files.
-    fn apply_source_overrides(&self, root: &str, result: &mut ScanResult) -> Result<(), ScanError> {
-        let (overrides, packs) = overrides::collect_overrides(root, &self.source_locale)?;
+    /// Strings from the packs `options.txt` enables replace the values of
+    /// the mods' own lang files.
+    fn apply_source_overrides(&self, root: &Path, result: &mut ScanResult) {
+        let (overrides, packs) = overrides::collect_overrides(root, &self.source_locale);
         if overrides.is_empty() {
-            return Ok(());
+            return;
         }
         let mut applied: IndexMap<String, usize> = IndexMap::new();
-        for file in &result.translation_files {
+        for file in &mut result.translation_files {
             if file.file_type != "mod" {
                 continue;
             }
-            let Some(entries) = self
+            let Some(namespace_overrides) = self
                 .lang_namespace(&file.input_path)
                 .and_then(|ns| overrides.get(&ns))
             else {
                 continue;
             };
-            if entries.is_empty() {
+            let Some(entries) = &mut file.entries else {
                 continue;
-            }
-            for (pack, count) in overrides::apply_overrides(&file.input_path, entries) {
+            };
+            for (pack, count) in overrides::apply_overrides(entries, namespace_overrides) {
                 *applied.entry(pack).or_default() += count;
             }
         }
@@ -729,14 +808,14 @@ impl Scanner {
                 (keys > 0).then_some(SourceOverride { pack, keys })
             })
             .collect();
-        Ok(())
     }
 
-    /// `_build_file_pairs`.
+    /// Mark each file source or target and pair them by base path. Files
+    /// in a third locale are neither.
     fn build_file_pairs(&self, result: &mut ScanResult) {
         let mut detected: BTreeSet<String> = BTreeSet::new();
         for file in &result.translation_files {
-            let lowered = pytext::lower(&file.input_path.replace('\\', "/"));
+            let lowered = file.input_path.replace('\\', "/").to_lowercase();
             detected.extend(detected_locales(&lowered).into_iter().map(str::to_owned));
         }
         detected.remove(&self.source_locale);
@@ -746,7 +825,7 @@ impl Scanner {
         let mut target_files: IndexMap<String, usize> = IndexMap::new();
         for (index, file) in result.translation_files.iter_mut().enumerate() {
             let base = base_path(&file.input_path);
-            let lowered = pytext::lower(&file.input_path.replace('\\', "/"));
+            let lowered = file.input_path.replace('\\', "/").to_lowercase();
             if detected
                 .iter()
                 .any(|locale| path_has_locale(&lowered, locale))
@@ -775,8 +854,8 @@ impl Scanner {
                 result.translation_files[target].input_path.clone()
             });
             let pair = LanguageFilePair {
-                source_path: pypath::normalize(&file.input_path),
-                target_path: target_path.map(|path| pypath::normalize(&path)),
+                source_path: file.input_path.clone(),
+                target_path,
                 namespace,
                 mod_id,
             };
@@ -790,33 +869,33 @@ impl Scanner {
         for (base, &index) in &target_files {
             if !matched.contains(base) {
                 let path = &result.translation_files[index].input_path;
-                result.target_only_files.push(pypath::normalize(path));
+                result.target_only_files.push(path.clone());
             }
         }
     }
 }
 
-/// `_extract_namespace`: `(namespace, mod_id)` from the path's `assets/`
-/// (or overlay `resources/`) segment, the jar name, or the file type.
+/// `(namespace, mod_id)` from the path's `assets/` (or overlay
+/// `resources/`) segment, the jar name, or the file type.
 fn extract_namespace(file: &TranslationFile) -> (String, String) {
-    let parts = pypath::parts(&file.input_path);
+    let parts: Vec<&str> = file.input_path.split('/').collect();
     let mod_name = match (&file.jar_name, file.file_type) {
         (Some(jar), "mod") => Some(clean_mod_name(jar)).filter(|name| !name.is_empty()),
         _ => None,
     };
-    if let Some(index) = parts.iter().position(|part| part == "assets")
-        && let Some(namespace) = parts.get(index + 1)
+    if let Some(index) = parts.iter().position(|&part| part == "assets")
+        && let Some(&namespace) = parts.get(index + 1)
     {
         return (
-            namespace.clone(),
-            mod_name.unwrap_or_else(|| namespace.clone()),
+            namespace.to_owned(),
+            mod_name.unwrap_or_else(|| namespace.to_owned()),
         );
     }
     if file.file_type == "resources"
-        && let Some(index) = parts.iter().position(|part| part == "resources")
-        && let Some(namespace) = parts.get(index + 1)
+        && let Some(index) = parts.iter().position(|&part| part == "resources")
+        && let Some(&namespace) = parts.get(index + 1)
     {
-        return (namespace.clone(), namespace.clone());
+        return (namespace.to_owned(), namespace.to_owned());
     }
     if let Some(name) = mod_name {
         return (name.clone(), name);
@@ -824,14 +903,14 @@ fn extract_namespace(file: &TranslationFile) -> (String, String) {
     (file.file_type.to_owned(), file.file_type.to_owned())
 }
 
-/// `scan_modpack`.
+/// Scan with these settings and no cache.
 pub fn scan_modpack(
-    modpack_path: &str,
+    modpack: &Path,
     source_locale: &str,
     target_locale: &str,
     mod_blacklist: &[String],
 ) -> Result<ScanResult, ScanError> {
-    Scanner::new(source_locale, target_locale, mod_blacklist).scan(modpack_path)
+    Scanner::new(source_locale, target_locale, mod_blacklist).scan(modpack)
 }
 
 #[cfg(test)]

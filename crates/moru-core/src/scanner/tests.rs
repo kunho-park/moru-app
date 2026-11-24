@@ -1,13 +1,9 @@
-//! Ports of `tests/test_scanner_pack_roots.py`,
-//! `test_scanner_locale_boundaries.py`, `test_scanner_mod_blacklist.py`
-//! and `test_scanner_resource_overrides.py`.
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use super::*;
-use crate::zipfile::{NewMember, STORED, write_archive};
+use crate::archive::{NewMember, write_zip};
 
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -19,17 +15,17 @@ fn zip(path: &Path, members: &[(&str, &str)]) {
         .iter()
         .map(|(name, data)| NewMember {
             name,
-            method: STORED,
             data: data.as_bytes(),
+            deflate: false,
         })
         .collect();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, write_archive(&members).unwrap()).unwrap();
+    fs::write(path, write_zip(&members).unwrap()).unwrap();
 }
 
 fn scan(modpack: &Path, blacklist: &[&str]) -> ScanResult {
     let blacklist: Vec<String> = blacklist.iter().map(|s| (*s).to_owned()).collect();
-    scan_modpack(modpack.to_str().unwrap(), "en_us", "ko_kr", &blacklist).unwrap()
+    scan_modpack(modpack, "en_us", "ko_kr", &blacklist).unwrap()
 }
 
 fn namespaces(result: &ScanResult, mods_only: bool) -> BTreeSet<String> {
@@ -38,15 +34,19 @@ fn namespaces(result: &ScanResult, mods_only: bool) -> BTreeSet<String> {
         .iter()
         .filter(|file| !mods_only || file.file_type == "mod")
         .filter_map(|file| {
-            let parts = pypath::parts(&file.input_path);
-            let index = parts.iter().position(|part| part == "assets")?;
-            parts.get(index + 1).cloned()
+            let parts: Vec<&str> = file.input_path.split('/').collect();
+            let index = parts.iter().position(|&part| part == "assets")?;
+            parts.get(index + 1).map(|&ns| ns.to_owned())
         })
         .collect()
 }
 
 fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn name(path: &str) -> &str {
+    handlers::file_name(path)
 }
 
 const LANG: &str = r#"{"smoke.key": "Hello"}"#;
@@ -73,22 +73,36 @@ fn loose_packs_found_in_every_pack_root() {
 }
 
 #[test]
-fn zipped_pack_roots_are_extracted_once_per_root() {
+fn zipped_packs_are_read_in_place() {
     let tmp = tempfile::tempdir().unwrap();
     let modpack = tmp.path().join("modpack");
     zip(
         &modpack.join("openloader/resources/Pack.zip"),
-        &[("assets/fromopenloader/lang/en_us.json", LANG)],
+        &[
+            ("assets/fromopenloader/lang/en_us.json", LANG),
+            (".hidden/assets/x/lang/en_us.json", LANG),
+        ],
     );
     zip(
         &modpack.join("paxi/resourcepacks/Pack.zip"),
         &[("assets/frompaxi/lang/en_us.json", LANG)],
     );
     let result = scan(&modpack, &[]);
-    assert!(set(&["fromopenloader", "frompaxi"]).is_subset(&namespaces(&result, false)));
-    assert!(modpack.join(".mct_cache/resourcepacks").is_dir());
+    let paths: Vec<&str> = result
+        .translation_files
+        .iter()
+        .map(|f| f.input_path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "openloader/resources/Pack.zip!/assets/fromopenloader/lang/en_us.json",
+            "paxi/resourcepacks/Pack.zip!/assets/frompaxi/lang/en_us.json",
+        ]
+    );
     for file in &result.translation_files {
         assert_eq!(file.file_type, "resourcepacks");
+        assert_eq!(file.entries.as_ref().unwrap()["smoke.key"], "Hello");
     }
 }
 
@@ -97,20 +111,23 @@ fn roman_numeral_chapters_all_survive_pairing() {
     let tmp = tempfile::tempdir().unwrap();
     let modpack = tmp.path().join("modpack");
     let names = ["act_0", "act_i", "act_ii", "act_iii", "act_iv", "act_v"];
-    for name in names {
+    for chapter in names {
         write(
-            &modpack.join(format!("config/ftbquests/quests/chapters/{name}.snbt")),
-            &format!("{{\n\tfilename: \"{name}\"\n}}\n"),
+            &modpack.join(format!("config/ftbquests/quests/chapters/{chapter}.snbt")),
+            &format!("{{\n\tfilename: \"{chapter}\"\n}}\n"),
         );
     }
     let result = scan(&modpack, &[]);
     let found: BTreeSet<String> = result
         .all_translation_pairs()
-        .map(|pair| pypath::name(&pair.source_path))
+        .map(|pair| name(&pair.source_path).to_owned())
         .collect();
     assert_eq!(
         found,
-        names.iter().map(|name| format!("{name}.snbt")).collect()
+        names
+            .iter()
+            .map(|chapter| format!("{chapter}.snbt"))
+            .collect()
     );
 }
 
@@ -153,15 +170,24 @@ fn lang_pairing_still_works_end_to_end() {
     let result = scan(&modpack, &[]);
     assert_eq!(result.total_paired, 1);
     let pair = &result.paired_files[0];
-    assert_eq!(pypath::name(&pair.source_path), "en_us.json");
+    assert_eq!(pair.source_path, "kubejs/assets/testmod/lang/en_us.json");
     assert_eq!(
-        pypath::name(pair.target_path.as_deref().unwrap()),
-        "ko_kr.json"
+        pair.target_path.as_deref(),
+        Some("kubejs/assets/testmod/lang/ko_kr.json")
     );
     assert_eq!(
         (pair.namespace.as_str(), pair.mod_id.as_str()),
         ("testmod", "testmod")
     );
+}
+
+#[test]
+fn file_hashes_cover_the_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path().join("modpack");
+    write(&modpack.join("kubejs/assets/a/lang/en_us.json"), LANG);
+    let result = scan(&modpack, &[]);
+    assert_eq!(result.translation_files[0].hash, xxh3_64(LANG.as_bytes()));
 }
 
 fn mod_jar(path: &Path, mod_id: Option<&str>, metadata: &str, namespace: Option<&str>) {
@@ -219,6 +245,11 @@ fn no_blacklist_scans_every_mod() {
     let result = scan(&modpack, &[]);
     assert_eq!(namespaces(&result, true), set(&["jade", "contentmod"]));
     assert!(result.excluded_mods.is_empty());
+    assert!(
+        result
+            .file("mods/content-mod.jar!/assets/contentmod/lang/en_us.json")
+            .is_some()
+    );
 }
 
 #[test]
@@ -245,11 +276,6 @@ fn blacklisted_mod_contributes_no_files() {
             mod_id: "jade".to_owned(),
             jar_name: "jade-1.20.1-forge-11.6.1.jar".to_owned()
         }]
-    );
-    assert!(
-        !modpack
-            .join(".mct_cache/extracted/jade-1.20.1-forge-11.6.1.jar")
-            .exists()
     );
 }
 
@@ -369,19 +395,21 @@ fn normalize_keeps_distinct_ids_distinct() {
 }
 
 #[test]
-fn mod_names_follow_v1() {
+fn mod_names_drop_loader_and_version_tags() {
     assert_eq!(clean_mod_name("Jade-1.20.1-forge-11.6.1.jar"), "Jade");
     assert_eq!(clean_mod_name("jade_1.20.1.jar"), "jade");
     assert_eq!(
         clean_mod_name("archers-expansion-1.2.3-forge.jar"),
         "archers-expansion"
     );
-    assert_eq!(clean_mod_name("x-qu\u{130}lt.jar"), "x");
+    assert_eq!(clean_mod_name("x-QUILT.jar"), "x");
     assert_eq!(mod_category("my_cool-mod-1.0.jar"), "Mod: My Cool");
 }
 
 const KEY: &str = "item.archers_expansion.deadeye_spell_book";
 const JAR: &str = "archers-expansion-1.2.3-forge.jar";
+const JAR_LANG: &str =
+    "mods/archers-expansion-1.2.3-forge.jar!/assets/archers_expansion/lang/en_us.json";
 
 fn overrides_mod(modpack: &Path, extra: &str) {
     let lang = format!("{{\n  \"{KEY}\": \"Bounty List\"{extra}\n}}");
@@ -411,7 +439,7 @@ fn pack_zip(path: &Path, value: &str, namespace: &str) {
 fn options(path: &Path, enabled: &[&str]) {
     let list = enabled
         .iter()
-        .map(|name| format!("\"{name}\""))
+        .map(|pack| format!("\"{pack}\""))
         .collect::<Vec<_>>()
         .join(", ");
     write(
@@ -422,15 +450,9 @@ fn options(path: &Path, enabled: &[&str]) {
     );
 }
 
-fn extracted_source(modpack: &Path) -> Entries {
-    let path = modpack
-        .join(".mct_cache/extracted")
-        .join(JAR)
-        .join("assets/archers_expansion/lang/en_us.json");
-    crate::parsers::json::parse_file(&path).unwrap()
+fn source_entries<'a>(result: &'a ScanResult, path: &str) -> &'a Entries {
+    result.file(path).unwrap().entries.as_ref().unwrap()
 }
-
-use crate::parsers::Entries;
 
 fn overrides_summary(result: &ScanResult) -> Vec<(&str, usize)> {
     result
@@ -451,7 +473,7 @@ fn without_options_txt_the_source_text_is_the_mods_own() {
         "archers_expansion",
     );
     let result = scan(&modpack, &[]);
-    assert_eq!(extracted_source(&modpack)[KEY], "Bounty List");
+    assert_eq!(source_entries(&result, JAR_LANG)[KEY], "Bounty List");
     assert!(result.source_overrides.is_empty());
 }
 
@@ -484,7 +506,7 @@ fn enabled_pack_replaces_the_source_string_and_later_packs_win() {
         ],
     );
     let result = scan(&modpack, &[]);
-    let source = extracted_source(&modpack);
+    let source = source_entries(&result, JAR_LANG);
     assert_eq!(source[KEY], "Alnilam's Sight");
     assert_eq!(source["item.archers_expansion.plain"], "Plain Bow");
     assert_eq!(overrides_summary(&result), [("High.zip", 1)]);
@@ -504,7 +526,7 @@ fn unpacked_pack_directory_and_shipped_defaults_are_read() {
         &["file/Loose"],
     );
     let result = scan(&modpack, &[]);
-    assert_eq!(extracted_source(&modpack)[KEY], "Alnilam's Sight");
+    assert_eq!(source_entries(&result, JAR_LANG)[KEY], "Alnilam's Sight");
     assert_eq!(overrides_summary(&result), [("Loose", 1)]);
 }
 
@@ -520,7 +542,7 @@ fn pack_entry_for_another_namespace_is_not_applied() {
     );
     options(&modpack.join("options.txt"), &["file/Other.zip"]);
     let result = scan(&modpack, &[]);
-    assert_eq!(extracted_source(&modpack)[KEY], "Bounty List");
+    assert_eq!(source_entries(&result, JAR_LANG)[KEY], "Bounty List");
     assert!(result.source_overrides.is_empty());
 }
 
@@ -547,11 +569,117 @@ fn legacy_lang_pack_overrides_a_legacy_lang_mod() {
     );
     options(&modpack.join("options.txt"), &["file/Legacy.zip"]);
     let result = scan(&modpack, &[]);
-    let extracted = fs::read_to_string(
-        modpack.join(".mct_cache/extracted/legacy-mod.jar/assets/legacymod/lang/en_us.lang"),
-    )
-    .unwrap();
-    assert!(extracted.contains("item.legacymod.wand.name=Brass Wand"));
-    assert!(extracted.contains("item.legacymod.rod.name=Rod"));
+    let source = source_entries(
+        &result,
+        "mods/legacy-mod.jar!/assets/legacymod/lang/en_us.lang",
+    );
+    assert_eq!(
+        source.iter().collect::<Vec<_>>(),
+        [
+            (
+                &"item.legacymod.wand.name".to_owned(),
+                &"Brass Wand".to_owned()
+            ),
+            (&"item.legacymod.rod.name".to_owned(), &"Rod".to_owned()),
+        ]
+    );
     assert_eq!(overrides_summary(&result), [("Legacy.zip", 1)]);
+}
+
+fn fixture() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/modpack")
+}
+
+#[test]
+fn the_fixture_modpack_scans_as_expected() {
+    let result = scan(&fixture(), &[]);
+    let paths: Vec<&str> = result
+        .translation_files
+        .iter()
+        .map(|f| f.input_path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "config/ftbquests/quests/chapters/welcome.snbt",
+            "kubejs/assets/test/lang/en_us.json",
+            "kubejs/assets/test/lang/ko_kr.json",
+            "patchouli_books/testbook/en_us/entries/basics/intro.json",
+            "mods/testmod-1.0.0.jar!/assets/testmod/lang/en_us.json",
+        ]
+    );
+    assert_eq!(result.total_paired, 1);
+}
+
+#[test]
+fn a_cached_scan_matches_a_cold_one() {
+    let cache = tempfile::tempdir().unwrap();
+    let options = ScanOptions {
+        cache_dir: Some(cache.path().to_path_buf()),
+    };
+    let scanner = Scanner::new("en_us", "ko_kr", &[]);
+    let (cold, cold_timings) = scanner.scan_with(&fixture(), &options).unwrap();
+    let (warm, warm_timings) = scanner.scan_with(&fixture(), &options).unwrap();
+    assert_eq!(cold, warm);
+    assert_eq!(cold_timings.archives_cached, 0);
+    assert_eq!(warm_timings.archives_cached, 1);
+    assert_eq!(warm_timings.members_read, 0);
+    assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 1);
+
+    // A blacklist the cache was not built with still applies.
+    let blocked = Scanner::new("en_us", "ko_kr", &["testmod".to_owned()])
+        .scan_with(&fixture(), &options)
+        .unwrap()
+        .0;
+    assert_eq!(blocked.excluded_mods.len(), 1);
+}
+
+#[test]
+fn a_changed_jar_is_read_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let modpack = tmp.path().join("modpack");
+    let options = ScanOptions {
+        cache_dir: Some(cache.path().to_path_buf()),
+    };
+    let scanner = Scanner::new("en_us", "ko_kr", &[]);
+    mod_jar(&modpack.join("mods/a.jar"), Some("a"), "fabric", None);
+    scanner.scan_with(&modpack, &options).unwrap();
+    zip(
+        &modpack.join("mods/a.jar"),
+        &[("assets/a/lang/en_us.json", r#"{"k": "changed text"}"#)],
+    );
+    let (result, timings) = scanner.scan_with(&modpack, &options).unwrap();
+    assert_eq!(timings.archives_cached, 0);
+    assert_eq!(
+        source_entries(&result, "mods/a.jar!/assets/a/lang/en_us.json")["k"],
+        "changed text"
+    );
+}
+
+#[test]
+fn a_scan_leaves_the_modpack_byte_identical() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path().join("modpack");
+    overrides_mod(&modpack, "");
+    pack_zip(
+        &modpack.join("resourcepacks/High.zip"),
+        "Alnilam's Sight",
+        "archers_expansion",
+    );
+    options(&modpack.join("options.txt"), &["file/High.zip"]);
+    write(&modpack.join("kubejs/assets/a/lang/en_us.json"), LANG);
+    for root in [modpack.clone(), fixture()] {
+        let before = crate::golden::tree_bytes(&root).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        Scanner::new("en_us", "ko_kr", &[])
+            .scan_with(
+                &root,
+                &ScanOptions {
+                    cache_dir: Some(cache.path().to_path_buf()),
+                },
+            )
+            .unwrap();
+        assert_eq!(crate::golden::tree_bytes(&root).unwrap(), before);
+    }
 }

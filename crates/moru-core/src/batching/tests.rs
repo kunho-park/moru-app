@@ -1,6 +1,3 @@
-//! Ports of `engine/tests/test_batching.py` and
-//! `engine/tests/test_batching_dedup.py`.
-
 use super::*;
 use crate::placeholder::protect;
 
@@ -87,9 +84,9 @@ fn different_stems_do_not_merge() {
 }
 
 #[test]
-fn ordinals_compare_by_python_int_value() {
-    // Unicode digits, leading zeros (ties fall back to the key) and
-    // ordinals beyond u64 all order as Python's int() does.
+fn ordinals_compare_by_value() {
+    // Digits of any script, leading zeros (ties fall back to the key) and
+    // ordinals beyond u64 all order by value.
     assert_eq!(
         groups(&["tip\u{664}", "tip3", "tip\u{663}"]),
         [["tip3", "tip\u{663}", "tip\u{664}"]]
@@ -99,12 +96,6 @@ fn ordinals_compare_by_python_int_value() {
         groups(&["a99999999999999999999999", "a1", "a100000000000000000000"]),
         [["a1", "a100000000000000000000", "a99999999999999999999999"]]
     );
-}
-
-#[test]
-fn a_trailing_newline_still_ends_a_numbered_key() {
-    // Python's `$` also matches before a final newline.
-    assert_eq!(groups(&["line2\n", "line1"]), [["line1", "line2\n"]]);
 }
 
 // --- packing -------------------------------------------------------------------

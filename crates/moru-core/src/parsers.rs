@@ -1,5 +1,5 @@
-//! Language-file parsers (`engine/src/moru_engine/parsers`): lang JSON and
-//! legacy `.lang`, read into flat `key → text` maps and written back.
+//! Language-file parsers: lang JSON and legacy `.lang`, read into flat
+//! `key → text` maps and written back.
 
 pub mod json;
 pub mod lang;
@@ -13,19 +13,16 @@ use indexmap::IndexMap;
 /// Flat translatable strings in file order.
 pub type Entries = IndexMap<String, String>;
 
-/// `parsers.base.is_metadata_key`: any dot segment starting with `_` is a
-/// note to the pack author (`"_comment"`, `"tooltips._comment"`), never
-/// text.
+/// Any dot segment starting with `_` is a note to the pack author
+/// (`"_comment"`, `"tooltips._comment"`), never text.
 pub fn is_metadata_key(key: &str) -> bool {
     key.split('.').any(|segment| segment.starts_with('_'))
 }
 
-/// `ParseError` / `DumpError`: the message after Python's
-/// `"Failed to parse {path}: "` / `"Failed to dump to {path}: "` prefix.
 #[derive(Debug)]
 pub enum ParserError {
     Read(io::Error),
-    /// Content that no recovery step makes valid; the message is Python's.
+    /// Content that no recovery step makes valid.
     Syntax(String),
     Write(io::Error),
 }
@@ -42,7 +39,7 @@ impl fmt::Display for ParserError {
 
 impl std::error::Error for ParserError {}
 
-/// Which parser `BaseParser.create_parser` picks for a file, by suffix.
+/// Which parser reads a file, by suffix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Json,
@@ -50,21 +47,20 @@ pub enum Format {
 }
 
 impl Format {
-    /// The lang formats among the parser registry's suffixes.
-    pub fn for_path(path: &Path) -> Option<Format> {
-        Format::for_suffix(&crate::pypath::suffix(&path.to_string_lossy()))
-    }
-
-    pub fn for_suffix(suffix: &str) -> Option<Format> {
-        match crate::pytext::lower(suffix).as_str() {
-            ".json" => Some(Format::Json),
-            ".lang" => Some(Format::Lang),
-            _ => None,
+    /// The format a file name's extension selects, in any case.
+    pub fn for_path(path: impl AsRef<Path>) -> Option<Format> {
+        let extension = path.as_ref().extension()?.to_str()?;
+        if extension.eq_ignore_ascii_case("json") {
+            Some(Format::Json)
+        } else if extension.eq_ignore_ascii_case("lang") {
+            Some(Format::Lang)
+        } else {
+            None
         }
     }
 
-    /// `parse_text`: entries from contents already in memory (JSON
-    /// recovery and comment keys included, `#PARSE_ESCAPES` honoured).
+    /// Entries from contents already in memory (JSON recovery and comment
+    /// keys included, `#PARSE_ESCAPES` honoured).
     pub fn parse_text(self, text: &str) -> Result<Entries, ParserError> {
         match self {
             Format::Json => json::parse_text(text),
@@ -72,30 +68,28 @@ impl Format {
         }
     }
 
-    /// `parser.parse()`.
     pub fn parse(self, path: &Path) -> Result<Entries, ParserError> {
+        let bytes = std::fs::read(path).map_err(ParserError::Read)?;
+        self.parse_text(&crate::text::decode(&bytes))
+    }
+
+    /// The text of `data` in this format, shaped after `original` (the
+    /// source file's text: its JSON structure, its `.lang` escape
+    /// directive).
+    pub fn dump_text(self, original: &str, data: &Entries) -> String {
         match self {
-            Format::Json => json::parse_file(path),
-            Format::Lang => lang::parse_file(path),
+            Format::Json => json::dump_text(original, data),
+            Format::Lang => lang::dump_text(data, lang::has_parse_escapes_directive(original)),
         }
     }
 
-    /// `parser.dump(data)` with `original_path` as the template.
-    pub fn dump(
-        self,
-        path: &Path,
-        original_path: Option<&Path>,
-        data: &Entries,
-    ) -> Result<(), ParserError> {
-        match self {
-            Format::Json => json::dump_file(path, original_path, data),
-            Format::Lang => lang::dump_file(path, original_path, data),
-        }
+    /// [`Format::dump_text`] written to `path`.
+    pub fn dump(self, path: &Path, original: &str, data: &Entries) -> Result<(), ParserError> {
+        std::fs::write(path, self.dump_text(original, data)).map_err(ParserError::Write)
     }
 }
 
-/// Every suffix `BaseParser.get_supported_extensions()` lists, in
-/// registration order (`parsers/__init__.py` import order).
+/// Every extension some content handler reads.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     ".js", ".ts", ".json5", ".json", ".lang", ".nbt", ".dat", ".snbt", ".txt", ".xml",
 ];

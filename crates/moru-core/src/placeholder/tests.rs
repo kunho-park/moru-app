@@ -1,6 +1,3 @@
-//! Ports of `engine/tests/test_placeholder_roundtrip.py` and
-//! `engine/tests/test_patchouli_placeholders.py`.
-
 use super::*;
 
 fn tokens_by_literal(protected: &ProtectedText) -> Vec<(&str, &str)> {
@@ -237,15 +234,6 @@ fn valueless_words_after_tag_name_read_as_prose() {
     );
 }
 
-#[test]
-fn python_whitespace_and_word_classes_shape_tags() {
-    // U+001C is whitespace to Python, so this is an attribute tag.
-    assert_eq!(protect("<a\x1Chref=x>").protected, "{{TAG}}");
-    // SUPERSCRIPT TWO is \w to Python; a combining mark is not.
-    assert_eq!(protect("<tag\u{B2} a=b>").protected, "{{TAG}}");
-    assert!(protect("<e\u{301}x a=b>").placeholders.is_empty());
-}
-
 // --- collapsed positional arguments ------------------------------------------
 
 #[test]
@@ -343,7 +331,7 @@ fn percent_literal_is_not_a_positional_argument() {
 }
 
 #[test]
-fn unicode_digits_count_as_python_digits() {
+fn digits_of_any_script_count() {
     // "%١$s" is an indexed specifier and "{{ARG١}}" is token-shaped.
     assert_eq!(protect("%\u{661}$s").placeholders[0].original, "%\u{661}$s");
     assert!(protect("%s").restore("{{ARG}} {{ARG\u{661}}}").is_err());

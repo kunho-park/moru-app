@@ -1,24 +1,23 @@
-//! Golden parity with the Python engine.
-//!
-//! `engine/tools/golden_dump.py` writes v1's results to `golden/*.json`;
-//! this module recomputes every case with the Rust port and compares. The
-//! `*_case` builders produce the dump's exact JSON shapes, so the CLI's
-//! ad-hoc output diffs directly against Python's.
+//! Golden cases: frozen expected results in `golden/*.json`, recomputed
+//! and compared. They pin what users see — classification, pairing,
+//! extracted text, validation verdicts, placeholders, batches and the
+//! exported files — not how it is computed. The `*_case` builders produce
+//! the files' JSON shapes, so the CLI's ad-hoc output diffs against them.
 
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
-use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::batching::{self, Entries};
 use crate::placeholder;
-use crate::pyre;
 
 mod m2;
 mod tree;
+
+pub use tree::tree_bytes;
 
 /// Pass/fail counts for one section of one golden file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,10 +252,6 @@ pub fn pack_run(entries: &Entries, batch_size: usize, max_batch_chars: usize) ->
 pub fn check_dir(dir: &Path) -> Result<Vec<SectionReport>, GoldenError> {
     let mut reports = check_placeholder(&GoldenFile::load(dir, "placeholder.json")?)?;
     reports.extend(check_batching(&GoldenFile::load(dir, "batching.json")?)?);
-    reports.push(check_unicode(&GoldenFile::load(
-        dir,
-        "unicode_classes.json",
-    )?)?);
     reports.extend(m2::check_lang(&GoldenFile::load(dir, "lang.json")?)?);
     reports.extend(m2::check_scan(&GoldenFile::load(dir, "scan.json")?)?);
     reports.extend(m2::check_validate(&GoldenFile::load(
@@ -320,54 +315,4 @@ fn check_batching(file: &GoldenFile) -> Result<Vec<SectionReport>, GoldenError> 
         }
     }
     Ok(vec![groups, dedup, expand, pack])
-}
-
-/// Every Unicode scalar value, in order.
-fn all_scalars() -> String {
-    (0..=0x10FFFF).filter_map(char::from_u32).collect()
-}
-
-fn ranges_of(chars: impl Iterator<Item = char>) -> Value {
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    for c in chars {
-        let code = u32::from(c);
-        match ranges.last_mut() {
-            Some((_, end)) if *end + 1 == code => *end = code,
-            _ => ranges.push((code, code)),
-        }
-    }
-    json!(
-        ranges
-            .iter()
-            .map(|&(a, b)| json!([a, b]))
-            .collect::<Vec<_>>()
-    )
-}
-
-fn check_unicode(file: &GoldenFile) -> Result<SectionReport, GoldenError> {
-    let mut report = SectionReport::new("unicode", "classes");
-    let header = file.root["header"]["unicode_version"]
-        .as_str()
-        .unwrap_or("");
-    let expected_version = json!(pyre::PYTHON_UNICODE_VERSION);
-    let actual_version = json!(header.strip_suffix(".0").unwrap_or(header));
-    report.record(0, &expected_version, &actual_version);
-
-    let classes = &file.root["classes"];
-    let scalars = all_scalars();
-    let fragments = [
-        ("digit", pyre::digit_class()),
-        ("space", format!("[{}]", pyre::SPACE)),
-        ("word", pyre::WORD.to_owned()),
-        ("mc_color_ignorecase", pyre::MC_COLOR_CODE.to_owned()),
-    ];
-    for (index, (name, fragment)) in fragments.into_iter().enumerate() {
-        let class = Regex::new(&format!("(?:{fragment})+"))
-            .map_err(|error| file.error(format!("class `{name}`: {error}")))?;
-        let actual = ranges_of(class.find_iter(&scalars).flat_map(|m| m.as_str().chars()));
-        report.record(index + 1, &classes[name], &actual);
-    }
-    let strip_set = ranges_of(scalars.chars().filter(|&c| pyre::is_space(c)));
-    report.record(5, &classes["space"], &strip_set);
-    Ok(report)
 }

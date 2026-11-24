@@ -1,21 +1,19 @@
-//! Translation checks: `validator/translation_validator.py` (after
-//! restore) and `dspy_modules/translator.py` `check_protected` /
-//! `strip_invented_formatting` (on protected text, before restore).
+//! Translation checks: the validator run after restore, and
+//! [`check_protected`] / [`strip_invented_formatting`] on protected text
+//! before restore.
 
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use regex::Regex;
 
-use crate::placeholder;
-use crate::pyre;
-use crate::pytext;
+use crate::placeholder::{self, MC_COLOR_CODE};
 
 const MAX_LENGTH_RATIO: f64 = 3.0;
 const MIN_LENGTH_RATIO: f64 = 0.2;
 
 fn compile(pattern: &str) -> Regex {
-    Regex::new(&pattern.replace(r"\d", &pyre::digit_class())).expect("validator pattern compiles")
+    Regex::new(pattern).expect("validator pattern compiles")
 }
 
 static UNRESTORED_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| compile(r"\{\{[A-Z]+\d*\}\}"));
@@ -23,12 +21,9 @@ static JAVA_FORMAT_RE: LazyLock<Regex> =
     LazyLock::new(|| compile(r"%(?:\d+\$)?[sdifxXobeEgGaAcChHnp]"));
 static NUMBERED_FORMAT_RE: LazyLock<Regex> =
     LazyLock::new(|| compile(r"%(\d+)\$[sdifxXobeEgGaAcChHnp]"));
-static SECTION_COLOR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!("§{}", pyre::MC_COLOR_CODE)).expect("colour pattern compiles")
-});
-static AMPERSAND_COLOR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!("&{}", pyre::MC_COLOR_CODE)).expect("colour pattern compiles")
-});
+static SECTION_COLOR_RE: LazyLock<Regex> = LazyLock::new(|| compile(&format!("§{MC_COLOR_CODE}")));
+static AMPERSAND_COLOR_RE: LazyLock<Regex> =
+    LazyLock::new(|| compile(&format!("&{MC_COLOR_CODE}")));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -139,7 +134,7 @@ fn is_word_byte(c: char) -> bool {
 /// `(?<![a-z0-9_])<alias>(?![a-z0-9_])` searched in `haystack`: the alias
 /// must not sit inside a longer ASCII word. Hangul next to it is fine.
 fn alias_found(haystack: &str, alias: &str) -> bool {
-    let alias = pytext::lower(alias);
+    let alias = alias.to_lowercase();
     (0..=haystack.len())
         .filter(|&at| haystack.is_char_boundary(at))
         .any(|at| {
@@ -216,7 +211,7 @@ impl Validator {
                 ));
                 continue;
             };
-            if pyre::strip(out).is_empty() {
+            if out.trim().is_empty() {
                 issues.push(issue(
                     IssueType::EmptyTranslation,
                     Severity::Error,
@@ -376,7 +371,7 @@ fn check_length_ratio(issues: &mut Vec<Issue>, key: &str, src: &str, out: &str) 
 }
 
 fn check_glossary(issues: &mut Vec<Issue>, glossary: &Glossary, key: &str, src: &str, out: &str) {
-    let source_lower = pytext::lower(src);
+    let source_lower = src.to_lowercase();
     for term in &glossary.term_rules {
         if let Some(alias) = term
             .aliases
@@ -421,9 +416,9 @@ fn check_glossary(issues: &mut Vec<Issue>, glossary: &Glossary, key: &str, src: 
     }
 }
 
-/// `_looks_like_text`: at least three letters.
+/// At least three letters.
 pub fn looks_like_text(text: &str) -> bool {
-    text.chars().filter(|&c| pytext::is_alpha(c)).count() >= 3
+    text.chars().filter(|&c| c.is_alphabetic()).count() >= 3
 }
 
 /// Counts of each protected token, in first-seen order.
@@ -451,7 +446,7 @@ pub fn check_protected(source: &str, translated: Option<&str>) -> Vec<String> {
     let Some(translated) = translated else {
         return vec!["missing translation for this key".to_owned()];
     };
-    if pyre::strip(translated).is_empty() {
+    if translated.trim().is_empty() {
         return vec!["translation is empty".to_owned()];
     }
     let src = token_counts(source);
@@ -473,7 +468,6 @@ pub fn check_protected(source: &str, translated: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// Python's `str.replace(old, new, count)`.
 fn replace_n(text: &str, old: &str, new: &str, count: usize) -> String {
     text.replacen(old, new, count)
 }

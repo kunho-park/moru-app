@@ -1,15 +1,28 @@
-//! Ports of `tests/test_output_generator.py` and the routing half of
-//! `tests/test_jar_data_loss.py`.
-
 use std::fs;
 use std::path::Path;
 
 use super::*;
+use crate::archive::Archive;
 
 fn write(path: &Path, text: &str) -> String {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
     path.to_string_lossy().into_owned()
+}
+
+/// A jar at `modpack/mods/<name>` holding `members`.
+fn jar(tmp: &Path, name: &str, members: &[(&str, &str)]) {
+    let members: Vec<NewMember<'_>> = members
+        .iter()
+        .map(|(name, data)| NewMember {
+            name,
+            data: data.as_bytes(),
+            deflate: true,
+        })
+        .collect();
+    let path = tmp.join("modpack/mods").join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, archive::write_zip(&members).unwrap()).unwrap();
 }
 
 fn entries(pairs: &[(&str, &str)]) -> Entries {
@@ -41,49 +54,45 @@ fn config(tmp: &Path) -> OutputConfig {
 }
 
 fn read_json(path: &str) -> Entries {
-    parsers::json::parse_file(Path::new(path)).unwrap()
+    Format::Json.parse(Path::new(path)).unwrap()
 }
 
 #[test]
-fn routes_follow_v1() {
+fn routes_by_where_the_file_lives() {
     for (path, expected) in [
-        ("mp/kubejs/assets/test/lang/en_us.json", Route::Override),
+        ("kubejs/assets/test/lang/en_us.json", Route::Override),
         (
-            "mp/config/ftbquests/quests/chapters/intro.snbt",
+            "config/ftbquests/quests/chapters/intro.snbt",
             Route::Override,
         ),
+        ("patchouli_books/book/en_us/entries/a.json", Route::Override),
+        ("mods/m.jar!/assets/m/lang/en_us.json", Route::ResourcePack),
         (
-            "mp/patchouli_books/book/en_us/entries/a.json",
-            Route::Override,
-        ),
-        (
-            "mp/.mct_cache/extracted/m.jar/assets/m/lang/en_us.json",
+            "resourcepacks/pack/assets/m/lang/en_us.json",
             Route::ResourcePack,
         ),
         (
-            "mp/resourcepacks/pack/assets/m/lang/en_us.json",
+            "resourcepacks/pack.zip!/assets/m/lang/en_us.json",
             Route::ResourcePack,
         ),
         (
-            "mp/.mct_cache/extracted/m.jar/data/m/patchouli_books/b/en_us/x.json",
+            "mods/m.jar!/data/m/patchouli_books/b/en_us/x.json",
             Route::SkipJarData,
         ),
         (
-            "mp/.mct_cache/extracted/m.jar/config/something/en_us.json",
+            "mods/m.jar!/config/something/en_us.json",
             Route::SkipExtracted,
         ),
         (
-            "mp/.mct_cache/extracted/m.jar/assets/m/patchouli_books/b/en_us/x.json",
+            "mods/m.jar!/assets/m/patchouli_books/b/en_us/x.json",
             Route::ResourcePack,
         ),
+        ("config/extracted/en_us.json", Route::Override),
     ] {
         assert_eq!(route_for(path), expected, "{path}");
     }
-    assert_eq!(
-        jar_name_for("mp/.mct_cache/extracted/m.jar/data/x.json"),
-        "m.jar"
-    );
-    assert_eq!(jar_name_for("mp/config/x.json"), "");
+    assert_eq!(jar_name_for("mods/m.jar!/data/x.json"), "m.jar");
+    assert_eq!(jar_name_for("config/x.json"), "");
 }
 
 #[test]
@@ -141,28 +150,35 @@ fn locale_replacement_keeps_case_style() {
         replace_locale_in_path("a/xen_us/en_usx/EN_US", "en_us", "ko_kr", true),
         "a/xen_us/en_usx/KO_KR"
     );
+    assert_eq!(
+        replace_locale_in_path("en_usen_us/en_us", "en_us", "ko_kr", true),
+        "en_usen_us/ko_kr"
+    );
 }
 
 #[test]
 fn resourcepack_lang_is_fresh_only_with_mcmeta() {
     let tmp = tempfile::tempdir().unwrap();
-    let source = write(
-        &tmp.path()
-            .join("modpack/.mct_cache/extracted/m.jar/assets/m/lang/en_us.json"),
-        r#"{"a": "Alpha", "b": "Beta", "c": "Gamma"}"#,
+    jar(
+        tmp.path(),
+        "m.jar",
+        &[(
+            "assets/m/lang/en_us.json",
+            r#"{"a": "Alpha", "b": "Beta", "c": "Gamma"}"#,
+        )],
     );
     let config = config(tmp.path());
     let result = generate(
         &config,
         &[file(
-            &source,
+            "mods/m.jar!/assets/m/lang/en_us.json",
             &[("a", "알파"), ("c", "감마")],
             &[("a", "알파"), ("b", "베타"), ("c", "감마")],
             "m",
         )],
     )
     .unwrap();
-    let out = pypath::join(&config.output_dir, "resourcepack/assets/m/lang/ko_kr.json");
+    let out = join(&config.output_dir, "resourcepack/assets/m/lang/ko_kr.json");
     assert_eq!(result.resourcepack_files, std::slice::from_ref(&out));
     assert_eq!(read_json(&out), entries(&[("a", "알파"), ("c", "감마")]));
     let mcmeta = fs::read_to_string(result.pack_mcmeta.unwrap()).unwrap();
@@ -184,12 +200,12 @@ fn mcmeta_switches_to_min_max_format_at_65() {
 #[test]
 fn same_namespace_sources_merge_into_one_lang_file() {
     let tmp = tempfile::tempdir().unwrap();
-    let jar = write(
-        &tmp.path()
-            .join("modpack/.mct_cache/extracted/m.jar/assets/m/lang/en_us.json"),
-        r#"{"a": "Alpha"}"#,
+    jar(
+        tmp.path(),
+        "m.jar",
+        &[("assets/m/lang/en_us.json", r#"{"a": "Alpha"}"#)],
     );
-    let overlay = write(
+    write(
         &tmp.path()
             .join("modpack/resourcepacks/pack/assets/m/lang/en_us.json"),
         r#"{"b": "Beta"}"#,
@@ -197,8 +213,18 @@ fn same_namespace_sources_merge_into_one_lang_file() {
     let result = generate(
         &config(tmp.path()),
         &[
-            file(&jar, &[("a", "알파")], &[("a", "알파")], "m"),
-            file(&overlay, &[("b", "베타")], &[("b", "베타")], "m"),
+            file(
+                "mods/m.jar!/assets/m/lang/en_us.json",
+                &[("a", "알파")],
+                &[("a", "알파")],
+                "m",
+            ),
+            file(
+                "resourcepacks/pack/assets/m/lang/en_us.json",
+                &[("b", "베타")],
+                &[("b", "베타")],
+                "m",
+            ),
         ],
     )
     .unwrap();
@@ -212,41 +238,71 @@ fn same_namespace_sources_merge_into_one_lang_file() {
 #[test]
 fn format_three_lang_file_is_lowercase_and_loadable() {
     let tmp = tempfile::tempdir().unwrap();
-    let source = write(
-        &tmp.path()
-            .join("modpack/.mct_cache/extracted/m.jar/assets/m/lang/en_US.lang"),
-        "a=Alpha\n",
+    jar(
+        tmp.path(),
+        "m.jar",
+        &[("assets/m/lang/en_US.lang", "a=Alpha\n")],
     );
     let mut config = config(tmp.path());
     config.pack_format = 3;
     let result = generate(
         &config,
-        &[file(&source, &[("a", "알파")], &[("a", "알파")], "m")],
+        &[file(
+            "mods/m.jar!/assets/m/lang/en_US.lang",
+            &[("a", "알파")],
+            &[("a", "알파")],
+            "m",
+        )],
     )
     .unwrap();
-    let out = pypath::join(&config.output_dir, "resourcepack/assets/m/lang/ko_kr.lang");
+    let out = join(&config.output_dir, "resourcepack/assets/m/lang/ko_kr.lang");
     assert_eq!(result.resourcepack_files, std::slice::from_ref(&out));
     assert_eq!(fs::read_to_string(out).unwrap(), "a=알파");
 }
 
 #[test]
+fn jar_lang_keeps_its_escape_directive() {
+    let tmp = tempfile::tempdir().unwrap();
+    jar(
+        tmp.path(),
+        "m.jar",
+        &[("assets/m/lang/en_us.lang", "#PARSE_ESCAPES\na=A\\nB\n")],
+    );
+    let config = config(tmp.path());
+    let result = generate(
+        &config,
+        &[file(
+            "mods/m.jar!/assets/m/lang/en_us.lang",
+            &[("a", "가\n나")],
+            &[("a", "가\n나")],
+            "m",
+        )],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&result.resourcepack_files[0]).unwrap(),
+        "#PARSE_ESCAPES\n\na=가\\n나"
+    );
+}
+
+#[test]
 fn skips_pretranslated_and_jar_data_files() {
     let tmp = tempfile::tempdir().unwrap();
-    let source = write(
-        &tmp.path()
-            .join("modpack/.mct_cache/extracted/m.jar/assets/m/lang/en_us.json"),
-        r#"{"a": "Alpha"}"#,
-    );
-    let data = write(
-        &tmp.path()
-            .join("modpack/.mct_cache/extracted/m.jar/data/m/quests/chapter.json"),
-        r#"{"q": "Quest"}"#,
-    );
     let result = generate(
         &config(tmp.path()),
         &[
-            file(&source, &[], &[("a", "알파")], "m"),
-            file(&data, &[("q", "퀘스트")], &[("q", "퀘스트")], ""),
+            file(
+                "mods/m.jar!/assets/m/lang/en_us.json",
+                &[],
+                &[("a", "알파")],
+                "m",
+            ),
+            file(
+                "mods/m.jar!/data/m/quests/chapter.json",
+                &[("q", "퀘스트")],
+                &[("q", "퀘스트")],
+                "",
+            ),
         ],
     )
     .unwrap();
@@ -265,23 +321,25 @@ fn override_carries_full_merged_state() {
         r#"{"a": "Alpha", "b": "Beta"}"#,
     );
     let config = config(tmp.path());
-    let result = generate(
-        &config,
-        &[file(
-            &source,
-            &[("a", "알파")],
-            &[("a", "알파"), ("b", "베타")],
-            "",
-        )],
-    )
-    .unwrap();
-    let out = pypath::join(
-        &config.output_dir,
-        "overrides/kubejs/assets/test/lang/ko_kr.json",
-    );
-    assert_eq!(result.override_files, std::slice::from_ref(&out));
-    assert_eq!(read_json(&out), entries(&[("a", "알파"), ("b", "베타")]));
-    assert!(result.pack_mcmeta.is_none());
+    for source in [source.as_str(), "kubejs/assets/test/lang/en_us.json"] {
+        let result = generate(
+            &config,
+            &[file(
+                source,
+                &[("a", "알파")],
+                &[("a", "알파"), ("b", "베타")],
+                "",
+            )],
+        )
+        .unwrap();
+        let out = join(
+            &config.output_dir,
+            "overrides/kubejs/assets/test/lang/ko_kr.json",
+        );
+        assert_eq!(result.override_files, std::slice::from_ref(&out));
+        assert_eq!(read_json(&out), entries(&[("a", "알파"), ("b", "베타")]));
+        assert!(result.pack_mcmeta.is_none());
+    }
 }
 
 #[test]
@@ -301,7 +359,7 @@ fn stale_output_trees_are_wiped() {
 #[test]
 fn files_of_other_handlers_are_refused_untouched() {
     let tmp = tempfile::tempdir().unwrap();
-    let book = write(
+    write(
         &tmp.path().join("modpack/patchouli_books/b/en_us/e.json"),
         r#"{"name": "Book"}"#,
     );
@@ -309,7 +367,12 @@ fn files_of_other_handlers_are_refused_untouched() {
     write(&stale, "");
     let error = generate(
         &config(tmp.path()),
-        &[file(&book, &[("name", "책")], &[("name", "책")], "")],
+        &[file(
+            "patchouli_books/b/en_us/e.json",
+            &[("name", "책")],
+            &[("name", "책")],
+            "",
+        )],
     )
     .unwrap_err();
     assert!(matches!(
@@ -329,9 +392,9 @@ fn zips_hold_the_tree_sorted_by_components() {
     write(&tree.join("a-b"), "1");
     write(&tree.join("a/b"), "2");
     fs::create_dir_all(tree.join("empty")).unwrap();
-    let archive = tmp.path().join("out.zip");
-    create_zip_from_directory(&tree, &archive).unwrap();
-    let zip = crate::zipfile::ZipFile::open(&archive).unwrap();
-    assert_eq!(zip.namelist().collect::<Vec<_>>(), ["a/b", "a-b"]);
-    assert_eq!(zip.read("a-b").unwrap(), b"1");
+    let path = tmp.path().join("out.zip");
+    create_zip_from_directory(&tree, &path).unwrap();
+    let mut zip = Archive::open(&path).unwrap();
+    assert_eq!(zip.names(), ["a/b", "a-b"]);
+    assert_eq!(zip.read("a-b").unwrap().unwrap(), b"1");
 }

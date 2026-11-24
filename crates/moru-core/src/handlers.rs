@@ -1,19 +1,13 @@
-//! Content-handler routing (`handlers/base.py` `create_default_registry`).
+//! Content-handler routing: which handler owns a file, by its path.
 //!
-//! The scanner keeps a file only when some handler claims it, so every
-//! handler's `can_handle` is reproduced here to classify files the way v1
-//! does. Extraction is ported for the language handler (lang JSON and
-//! `.lang`); the quest/book/script handlers (FTB Quests, Patchouli, KubeJS,
-//! quest JSON) are classified only.
-
-use std::path::Path;
+//! The scanner keeps a file only when some handler claims it. Extraction
+//! exists for the language handler (lang JSON and `.lang`); the quest,
+//! book and script handlers (FTB Quests, Patchouli, KubeJS, quest JSON)
+//! are classified only.
 
 use crate::parsers::{Entries, Format, ParserError};
-use crate::pypath;
-use crate::pytext;
 
-/// One registered handler, in registry order (priority, then
-/// registration).
+/// One handler, in priority order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Handler {
     FtbQuests,
@@ -28,9 +22,23 @@ pub enum Handler {
     Language,
 }
 
+/// The last path component.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The lowercased extension with its dot (`.json`), or empty.
+pub fn suffix(path: &str) -> String {
+    let name = file_name(path);
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < name.len() => name[dot..].to_lowercase(),
+        _ => String::new(),
+    }
+}
+
 impl Handler {
-    /// `create_default_registry().handlers`, highest priority first; equal
-    /// priorities keep registration order (`list.sort` is stable).
+    /// Highest priority first: the first handler that claims a path owns
+    /// it.
     pub const REGISTRY: [Handler; 10] = [
         Handler::FtbQuests,
         Handler::KubeJsDisplayName,
@@ -44,7 +52,6 @@ impl Handler {
         Handler::Language,
     ];
 
-    /// `ContentHandler.name`.
     pub fn name(self) -> &'static str {
         match self {
             Handler::FtbQuests => "ftbquests",
@@ -60,46 +67,50 @@ impl Handler {
         }
     }
 
-    /// `handler.can_handle(Path(path))`.
+    /// Whether the handler reads the file at `path`, a scan path
+    /// (`config/x.json`, `mods/a.jar!/assets/…`) or an absolute one.
     pub fn can_handle(self, path: &str) -> bool {
-        let path = pypath::normalize(path);
-        let lowered = || pytext::lower(&path.replace('\\', "/"));
-        let suffix = || pytext::lower(&pypath::suffix(&path));
+        // Patterns are written for a path below some folder (`/config/…`),
+        // so a modpack-relative path gets a leading slash.
+        let rooted;
+        let path = if path.starts_with('/') {
+            path
+        } else {
+            rooted = format!("/{path}");
+            &rooted
+        };
+        let lowered = || path.replace('\\', "/").to_lowercase();
         let any_in = |patterns: &[&str]| {
             let lowered = lowered();
             patterns.iter().any(|pattern| lowered.contains(pattern))
         };
+        let suffix = || suffix(path);
+        let name = file_name(path);
         match self {
             Handler::FtbQuests => {
                 matches!(suffix().as_str(), ".snbt" | ".nbt" | ".json5")
                     && any_in(&["/ftbquests/", "/config/ftbquests/"])
             }
             Handler::KubeJsDisplayName => {
-                // `path.as_posix()` keeps backslashes on POSIX.
-                let normalized = pytext::lower(&path);
-                let in_kubejs =
-                    normalized.starts_with("kubejs/") || normalized.contains("/kubejs/");
-                in_kubejs && matches!(suffix().as_str(), ".js" | ".ts")
+                path.to_lowercase().contains("/kubejs/")
+                    && matches!(suffix().as_str(), ".js" | ".ts")
             }
-            Handler::Patchouli => any_in(&["/patchouli_books/"]) && patchouli_language_ok(&path),
+            Handler::Patchouli => any_in(&["/patchouli_books/"]) && patchouli_language_ok(path),
             Handler::Origins => any_in(&["/origins/", "/powers/", "/origin_layers/"]),
             Handler::PuffishSkills => {
                 any_in(&["/puffish_skills/categories/"])
-                    && matches!(
-                        pypath::name(&path).as_str(),
-                        "definitions.json" | "category.json"
-                    )
+                    && matches!(name, "definitions.json" | "category.json")
             }
             Handler::TConstruct => any_in(&["/tconstruct/book/"]),
             Handler::TheVaultQuest => suffix() == ".json" && any_in(&["/config/the_vault/quest/"]),
             Handler::BetterQuesting => {
                 suffix() == ".json"
-                    && (pytext::lower(&pypath::name(&path)) == "defaultquests.json"
+                    && (name.to_lowercase() == "defaultquests.json"
                         || any_in(&["/betterquesting/"]))
             }
             Handler::Heracles => suffix() == ".json" && any_in(&["/heracles/quests/"]),
             Handler::Language => {
-                let name = pytext::lower(&pypath::name(&path));
+                let name = name.to_lowercase();
                 match suffix().as_str() {
                     ".json" => is_locale_basename(&name),
                     ".lang" => is_locale_basename(&name) || lowered().contains("/lang/"),
@@ -110,20 +121,16 @@ impl Handler {
     }
 }
 
-/// `HandlerRegistry.get_handler`: the first handler claiming the path.
+/// The first handler claiming the path.
 pub fn handler_for(path: &str) -> Option<Handler> {
     Handler::REGISTRY
         .into_iter()
         .find(|handler| handler.can_handle(path))
 }
 
-/// Python `$` without MULTILINE: the end, or just before a final `\n`.
-fn at_end(rest: &str) -> bool {
-    rest.is_empty() || rest == "\n"
-}
-
-fn is_locale_chunk(text: &str) -> bool {
-    let bytes = text.as_bytes();
+/// `xx_yy`: two lowercase ASCII letters, `_`, two more.
+pub fn is_locale_part(part: &str) -> bool {
+    let bytes = part.as_bytes();
     bytes.len() == 5
         && bytes[0].is_ascii_lowercase()
         && bytes[1].is_ascii_lowercase()
@@ -132,24 +139,14 @@ fn is_locale_chunk(text: &str) -> bool {
         && bytes[4].is_ascii_lowercase()
 }
 
-/// `^[a-z]{2}_[a-z]{2}$`.
-pub fn is_locale_part(part: &str) -> bool {
-    part.len() >= 5 && part.is_char_boundary(5) && is_locale_chunk(&part[..5]) && at_end(&part[5..])
-}
-
-/// `LanguageHandler._LOCALE_BASENAME_RE`: `^[a-z]{2}_[a-z]{2}\.(?:json|lang)$`.
+/// `xx_yy.json` or `xx_yy.lang`.
 fn is_locale_basename(name: &str) -> bool {
-    if name.len() < 5 || !name.is_char_boundary(5) || !is_locale_chunk(&name[..5]) {
-        return false;
-    }
-    let rest = &name[5..];
-    [".json", ".lang"]
-        .iter()
-        .any(|ext| rest.strip_prefix(ext).is_some_and(at_end))
+    name.split_at_checked(5)
+        .is_some_and(|(locale, rest)| is_locale_part(locale) && matches!(rest, ".json" | ".lang"))
 }
 
-/// `PatchouliHandler.can_handle` past the path pattern: the first locale
-/// folder after `patchouli_books` must be `en_us`; no locale folder is fine.
+/// Past the path pattern, a Patchouli book file counts when the first
+/// locale folder after `patchouli_books` is `en_us`, or there is none.
 fn patchouli_language_ok(path: &str) -> bool {
     let unified = path.replace('\\', "/");
     let parts: Vec<&str> = unified.split('/').collect();
@@ -162,28 +159,17 @@ fn patchouli_language_ok(path: &str) -> bool {
     }
 }
 
-/// `LanguageHandler.extract`: the parser picked by suffix; a file that
-/// does not parse yields nothing (v1 logs the error and moves on).
-pub fn extract_language(path: &Path) -> Result<Entries, ParserError> {
-    match Format::for_path(path) {
-        Some(format) => format.parse(path),
-        None => Ok(Entries::new()),
-    }
-}
-
-/// [`extract_language`] for contents already read: `name` only picks the
-/// parser. Pass text decoded the way v1 reads files — lossy UTF-8 with
-/// universal newlines ([`pytext::universal_newlines`]) for files on disk,
-/// lossy UTF-8 alone for zip members.
+/// The language handler's entries for a file's text; `name` picks the
+/// parser. A file no lang parser reads yields nothing.
 pub fn extract_language_text(name: &str, text: &str) -> Result<Entries, ParserError> {
-    match Format::for_suffix(&pypath::suffix(name)) {
+    match Format::for_path(file_name(name)) {
         Some(format) => format.parse_text(text),
         None => Ok(Entries::new()),
     }
 }
 
 #[cfg(test)]
-mod text_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -203,43 +189,50 @@ mod text_tests {
                 .is_empty()
         );
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn registry_order_decides_overlaps() {
         assert_eq!(
-            handler_for("/p/kubejs/assets/a/lang/en_us.json"),
+            handler_for("kubejs/assets/a/lang/en_us.json"),
             Some(Handler::Language)
         );
         assert_eq!(
-            handler_for("/p/config/ftbquests/quests/c.snbt"),
+            handler_for("config/ftbquests/quests/c.snbt"),
             Some(Handler::FtbQuests)
         );
         assert_eq!(
-            handler_for("/p/kubejs/server_scripts/x.js"),
+            handler_for("kubejs/server_scripts/x.js"),
             Some(Handler::KubeJsDisplayName)
         );
         assert_eq!(
-            handler_for("/p/data/x/origins/a.png"),
+            handler_for("mods/a.jar!/data/x/origins/a.png"),
             Some(Handler::Origins)
         );
-        assert_eq!(handler_for("/p/patchouli_books/b/ko_kr/e.json"), None);
+        assert_eq!(handler_for("patchouli_books/b/ko_kr/e.json"), None);
         assert_eq!(
-            handler_for("/p/patchouli_books/b/en_us/e.json"),
+            handler_for("patchouli_books/b/en_us/e.json"),
             Some(Handler::Patchouli)
         );
-        assert_eq!(handler_for("/p/config/foo.json"), None);
+        assert_eq!(handler_for("config/foo.json"), None);
         assert_eq!(
-            handler_for("/p/resources/bq/lang/en_US.lang"),
+            handler_for("resources/bq/lang/en_US.lang"),
             Some(Handler::Language)
         );
         assert_eq!(
-            handler_for("/p/x/defaultquests.json"),
+            handler_for("x/defaultquests.json"),
             Some(Handler::BetterQuesting)
         );
+        assert_eq!(
+            handler_for("config/the_vault/quest/a.json"),
+            Some(Handler::TheVaultQuest)
+        );
+    }
+
+    #[test]
+    fn suffixes_and_names() {
+        assert_eq!(suffix("a/b.JSON"), ".json");
+        assert_eq!(suffix("a/.json"), "");
+        assert_eq!(suffix("a/b."), "");
+        assert_eq!(file_name("mods/a.jar!/x/y.json"), "y.json");
     }
 }

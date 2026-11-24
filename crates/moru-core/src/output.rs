@@ -1,11 +1,10 @@
-//! Installable output (`output/generator.py`) for language files: the
-//! resource pack (`pack.mcmeta`, `pack.png`, `assets/<ns>/lang/*` with
-//! fresh entries only), override copies of loose lang files, and the zips.
+//! Installable output for language files: the resource pack
+//! (`pack.mcmeta`, `pack.png`, `assets/<ns>/lang/*` with fresh entries
+//! only), override copies of loose lang files, and the zips.
 //!
 //! Files another handler owns (Patchouli books, FTB Quests, KubeJS
 //! scripts, quest JSON) are refused with [`OutputError::Unsupported`]
-//! rather than written differently from v1. The bilingual variant
-//! (`output/bilingual.py`) is not ported.
+//! rather than written wrong.
 
 pub mod mcmeta;
 
@@ -17,14 +16,12 @@ use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use regex::Regex;
+use serde_json::{Value, json};
 
+use crate::archive::{self, NewMember};
 use crate::handlers::{self, Handler};
-use crate::parsers::{self, Entries, Format};
-use crate::pyjson::{self, Json};
-use crate::pypath;
-use crate::pyre;
-use crate::pytext;
-use crate::zipfile::{self, NewMember};
+use crate::parsers::{self, Entries, Format, ParserError, json::to_pretty};
+use crate::text;
 
 pub const DEFAULT_PACK_FORMAT: u32 = 15;
 /// From this format `pack.mcmeta` takes `min_format`/`max_format`
@@ -66,67 +63,45 @@ const RESOURCE_PACK_FORMATS: &[(&[u32], u32)] = &[
     (&[1, 6, 1], 1),
 ];
 
+/// A whole version string: `1.20.1`, `v26.1`.
 static RELEASE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    let d = pyre::digit_class();
-    Regex::new(&format!(r"\Av?({d}{{1,4}}(?:\.{d}+){{0,3}})(?:\n)?\z"))
-        .expect("release pattern compiles")
+    Regex::new(r"\Av?(\d{1,4}(?:\.\d+){0,3})\z").expect("release pattern compiles")
 });
 
-fn digit_run(chars: &[char], start: usize) -> usize {
-    chars[start.min(chars.len())..]
-        .iter()
-        .take_while(|&&c| pyre::digit_value(c).is_some())
-        .count()
-}
+/// A `1.x(.y)` release inside a longer string (`Minecraft 1.11.2 Forge`),
+/// not glued to other digits; the greedy runs never stop before a digit.
+static EMBEDDED_RELEASE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\A|\D)(1\.\d+(?:\.\d+)?)").expect("release pattern compiles"));
 
-/// `re.search(r"(?<!\d)(1\.\d+(?:\.\d+)?)(?!\d)")`. Greedy digit runs never
-/// end before a digit, so the first start that fits is the match.
-fn embedded_release(text: &str) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
-    for at in 0..chars.len() {
-        if chars[at] != '1' || chars.get(at + 1) != Some(&'.') {
-            continue;
-        }
-        if at > 0 && pyre::digit_value(chars[at - 1]).is_some() {
-            continue;
-        }
-        let minor = digit_run(&chars, at + 2);
-        if minor == 0 {
-            continue;
-        }
-        let mut end = at + 2 + minor;
-        if chars.get(end) == Some(&'.') {
-            let patch = digit_run(&chars, end + 1);
-            if patch > 0 {
-                end += 1 + patch;
-            }
-        }
-        return Some(chars[at..end].iter().collect());
-    }
-    None
+fn embedded_release(text: &str) -> Option<&str> {
+    EMBEDDED_RELEASE_RE
+        .captures(text)
+        .and_then(|captures| captures.get(1))
+        .map(|found| found.as_str())
 }
 
 fn release_tuple(mc_version: &str) -> Option<Vec<u64>> {
-    let stripped = pyre::strip(mc_version);
-    let release = match RELEASE_RE.captures(stripped) {
-        Some(captures) => captures.get(1).expect("group 1").as_str().to_owned(),
-        None => embedded_release(stripped)?,
+    let trimmed = mc_version.trim();
+    let release = match RELEASE_RE.captures(trimmed) {
+        Some(captures) => captures.get(1).expect("group 1").as_str(),
+        None => embedded_release(trimmed)?,
     };
-    // Saturating keeps Python's order: no real version part comes close.
+    // Saturating keeps the order: no real version part comes close.
     release
         .split('.')
         .map(|part| {
             part.chars().try_fold(0u64, |acc, c| {
                 Some(
                     acc.saturating_mul(10)
-                        .saturating_add(u64::from(pyre::digit_value(c)?)),
+                        .saturating_add(u64::from(text::digit_value(c)?)),
                 )
             })
         })
         .collect()
 }
 
-/// `pack_format_for_minecraft_version`.
+/// The resource-pack format of a Minecraft version, or `fallback` when the
+/// version is unknown or older than resource packs.
 pub fn pack_format_for_minecraft_version(mc_version: Option<&str>, fallback: u32) -> u32 {
     let Some(release) = mc_version.and_then(release_tuple) else {
         return fallback;
@@ -150,7 +125,7 @@ pub enum Route {
     Override,
     /// A jar's own `data/` tree: no channel can deliver it.
     SkipJarData,
-    /// An override-type file inside an extracted archive.
+    /// An override-type file inside an archive.
     SkipExtracted,
 }
 
@@ -172,17 +147,18 @@ const OVERRIDE_MARKERS: [&str; 5] = [
     "/ftbquests/",
     "patchouli_books/",
 ];
-const EXTRACTED_MARKERS: [&str; 2] = [".mct_cache", "extracted"];
 
-/// `route_for`.
+/// Where a scanned file's translation is delivered. Loose files in folders
+/// the game reads directly become overrides; everything else, including
+/// lang files inside jars and zipped packs, goes into the resource pack.
 pub fn route_for(source_path: &str) -> Route {
-    let norm = pytext::lower(&source_path.replace('\\', "/"));
-    let extracted = EXTRACTED_MARKERS.iter().any(|marker| norm.contains(marker));
-    if extracted && norm.contains("/data/") {
+    let norm = source_path.replace('\\', "/").to_lowercase();
+    let in_archive = norm.contains(archive::MEMBER_SEPARATOR);
+    if in_archive && norm.contains("/data/") {
         return Route::SkipJarData;
     }
     if OVERRIDE_MARKERS.iter().any(|marker| norm.contains(marker)) {
-        if !extracted {
+        if !in_archive {
             return Route::Override;
         }
         if norm.contains("patchouli_books/") && norm.contains("/assets/") {
@@ -193,50 +169,25 @@ pub fn route_for(source_path: &str) -> Route {
     Route::ResourcePack
 }
 
-/// `jar_name_for`: the path segment after `extracted`.
+/// The archive's file name for a member path (`mods/m.jar!/…` → `m.jar`),
+/// empty for a loose file.
 pub fn jar_name_for(source_path: &str) -> String {
-    let unified = source_path.replace('\\', "/");
-    let parts: Vec<&str> = unified.split('/').collect();
-    parts
-        .iter()
-        .position(|part| pytext::lower(part) == "extracted")
-        .and_then(|index| parts.get(index + 1))
-        .map_or_else(String::new, |&jar| jar.to_owned())
-}
-
-/// `[A-Za-z0-9]` under Python's IGNORECASE, which adds `İ`, `ı`, `ſ` and
-/// the Kelvin sign.
-fn ascii_alnum_ignorecase(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '\u{130}' | '\u{131}' | '\u{17F}' | '\u{212A}')
-}
-
-/// Python IGNORECASE equality of one pattern character against one text
-/// character.
-fn ignorecase_eq(pattern: char, text: char) -> bool {
-    let fold = |c: char| -> String {
-        match c {
-            '\u{130}' | '\u{131}' => "i".to_owned(),
-            '\u{17F}' => "s".to_owned(),
-            '\u{212A}' => "k".to_owned(),
-            c => pytext::lower(c.encode_utf8(&mut [0u8; 4])),
-        }
-    };
-    pattern == text || fold(pattern) == fold(text)
+    archive::split_member(source_path)
+        .map(|(archive, _)| handlers::file_name(&archive.replace('\\', "/")).to_owned())
+        .unwrap_or_default()
 }
 
 fn locale_case_style(token: &str) -> &'static str {
-    if pytext::is_lower_str(token) {
+    if text::is_lower(token) {
         return "lower";
     }
-    if pytext::is_upper_str(token) {
+    if text::is_upper(token) {
         return "upper";
     }
     let parts: Vec<&str> = token.split('_').collect();
-    if parts.len() == 2
-        && !parts[0].is_empty()
-        && !parts[1].is_empty()
-        && pytext::is_lower_str(parts[0])
-        && pytext::is_upper_str(parts[1])
+    if let [lang, region] = parts.as_slice()
+        && text::is_lower(lang)
+        && text::is_upper(region)
     {
         return "pascal_locale";
     }
@@ -244,12 +195,12 @@ fn locale_case_style(token: &str) -> &'static str {
 }
 
 fn apply_case_style(target_locale: &str, style: &str) -> String {
-    let lowered = pytext::lower(target_locale);
+    let lowered = target_locale.to_lowercase();
     match style {
-        "upper" => pytext::upper(&lowered),
+        "upper" => lowered.to_uppercase(),
         "pascal_locale" => match lowered.split_once('_') {
             Some((lang, region)) if !region.contains('_') => {
-                format!("{lang}_{}", pytext::upper(region))
+                format!("{lang}_{}", region.to_uppercase())
             }
             _ => lowered,
         },
@@ -257,50 +208,61 @@ fn apply_case_style(target_locale: &str, style: &str) -> String {
     }
 }
 
-/// `utils/locale_helper.replace_locale_in_path`: every standalone,
-/// case-insensitive occurrence of the source locale becomes the target,
-/// in the same case style when `preserve_case`.
+static ALNUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\A[a-z0-9]\z").expect("alnum pattern compiles"));
+
+fn is_alnum(c: Option<char>) -> bool {
+    c.is_some_and(|c| ALNUM_RE.is_match(c.encode_utf8(&mut [0u8; 4])))
+}
+
+/// Every standalone, case-insensitive occurrence of the source locale
+/// becomes the target, in the same case style when `preserve_case`.
 pub fn replace_locale_in_path(
     path: &str,
     source_locale: &str,
     target_locale: &str,
     preserve_case: bool,
 ) -> String {
-    let source: Vec<char> = pytext::lower(source_locale).chars().collect();
-    if source.is_empty() {
+    if source_locale.is_empty() {
         return path.to_owned();
     }
-    let chars: Vec<char> = path.chars().collect();
+    let pattern = Regex::new(&format!("(?i){}", regex::escape(source_locale)))
+        .expect("an escaped locale compiles");
     let mut out = String::with_capacity(path.len());
+    let mut last = 0;
     let mut at = 0;
-    while at < chars.len() {
-        let end = at + source.len();
-        let hit = end <= chars.len()
-            && (at == 0 || !ascii_alnum_ignorecase(chars[at - 1]))
-            && chars[at..end]
-                .iter()
-                .zip(&source)
-                .all(|(&t, &p)| ignorecase_eq(p, t))
-            && chars.get(end).is_none_or(|&c| !ascii_alnum_ignorecase(c));
-        if hit {
-            let token: String = chars[at..end].iter().collect();
-            if preserve_case {
-                out.push_str(&apply_case_style(target_locale, locale_case_style(&token)));
-            } else {
-                out.push_str(&pytext::lower(target_locale));
-            }
-            at = end;
-        } else {
-            out.push(chars[at]);
-            at += 1;
+    while let Some(found) = pattern.find_at(path, at) {
+        let standalone = !is_alnum(path[..found.start()].chars().next_back())
+            && !is_alnum(path[found.end()..].chars().next());
+        if !standalone {
+            at = found.start()
+                + path[found.start()..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+            continue;
         }
+        out.push_str(&path[last..found.start()]);
+        if preserve_case {
+            out.push_str(&apply_case_style(
+                target_locale,
+                locale_case_style(found.as_str()),
+            ));
+        } else {
+            out.push_str(&target_locale.to_lowercase());
+        }
+        last = found.end();
+        at = found.end();
     }
+    out.push_str(&path[last..]);
     out
 }
 
 /// One source file's translations, ready to route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileOutput {
+    /// A scan path, relative to the modpack root (`mods/m.jar!/…` for an
+    /// archive member), or an absolute path to a loose file.
     pub source_path: String,
     /// Entries this run produced.
     pub fresh: Entries,
@@ -319,11 +281,15 @@ pub struct OutputConfig {
     pub description: String,
 }
 
+fn join(base: &str, rel: &str) -> String {
+    Path::new(base).join(rel).to_string_lossy().into_owned()
+}
+
 impl OutputConfig {
     pub fn new(modpack_root: &str, output_dir: &str) -> Self {
         OutputConfig {
-            modpack_root: pypath::normalize(modpack_root),
-            output_dir: pypath::normalize(output_dir),
+            modpack_root: modpack_root.to_owned(),
+            output_dir: output_dir.to_owned(),
             source_locale: "en_us".to_owned(),
             target_locale: "ko_kr".to_owned(),
             pack_format: DEFAULT_PACK_FORMAT,
@@ -332,11 +298,18 @@ impl OutputConfig {
     }
 
     pub fn resourcepack_dir(&self) -> String {
-        pypath::join(&self.output_dir, RESOURCEPACK_DIRNAME)
+        join(&self.output_dir, RESOURCEPACK_DIRNAME)
     }
 
     pub fn overrides_dir(&self) -> String {
-        pypath::join(&self.output_dir, OVERRIDES_DIRNAME)
+        join(&self.output_dir, OVERRIDES_DIRNAME)
+    }
+
+    /// The source file's text, read from the modpack or the archive it
+    /// sits in.
+    fn source_text(&self, source_path: &str) -> io::Result<String> {
+        archive::read_path(Path::new(&self.modpack_root), source_path)
+            .map(|bytes| text::decode(&bytes))
     }
 }
 
@@ -361,7 +334,7 @@ pub struct GenerationResult {
 
 #[derive(Debug)]
 pub enum OutputError {
-    /// A file v1 writes through a handler this port does not have yet.
+    /// A file whose handler has no writer yet.
     Unsupported {
         source_path: String,
         handler: &'static str,
@@ -376,7 +349,10 @@ impl fmt::Display for OutputError {
                 source_path,
                 handler,
             } => {
-                write!(f, "{source_path}: the {handler} output is not ported yet")
+                write!(
+                    f,
+                    "{source_path}: the {handler} output is not supported yet"
+                )
             }
             OutputError::Io(error) => write!(f, "{error}"),
         }
@@ -396,7 +372,7 @@ enum Plan {
     /// Merged into a resource-pack lang file.
     Lang,
     /// Copied to the overrides tree through the lang parser its output
-    /// name selects; `None` when v1 finds no parser and skips it.
+    /// name selects; `None` when no parser takes it and it is skipped.
     Override(Option<Format>),
 }
 
@@ -414,14 +390,14 @@ fn plan_for(config: &OutputConfig, file: &FileOutput, route: Route) -> Result<Pl
         return Ok(Plan::Lang);
     }
     let output = override_output_path(config, file);
-    match Format::for_path(Path::new(&output)) {
+    match Format::for_path(&output) {
         Some(format) => Ok(Plan::Override(Some(format))),
         None if parser_exists(&output) => Err(unsupported("parser")),
         None => Ok(Plan::Override(None)),
     }
 }
 
-/// `OutputGenerator.generate` with `bilingual_names=False`. Every file is
+/// Write the resource pack and overrides for `files`. Every file is
 /// checked before anything is written, so an unsupported file leaves the
 /// output untouched.
 pub fn generate(
@@ -491,7 +467,7 @@ pub fn generate(
         }
     }
     for (output, (source, data)) in buckets {
-        match write_lang_file(&output, &source, &data) {
+        match write_lang_file(config, &output, &source, &data) {
             Ok(()) => result.resourcepack_files.push(output),
             Err(error) => result
                 .errors
@@ -500,36 +476,40 @@ pub fn generate(
     }
     if !result.resourcepack_files.is_empty() {
         result.pack_mcmeta = Some(write_pack_mcmeta(config)?);
-        let icon = pypath::join(&config.resourcepack_dir(), "pack.png");
+        let icon = join(&config.resourcepack_dir(), "pack.png");
         fs::write(&icon, PACK_ICON)?;
         result.pack_icon = Some(icon);
     }
     Ok(result)
 }
 
-/// `BaseParser.create_parser` would find a parser this port lacks.
+/// Some handler reads this extension, but no lang parser does.
 fn parser_exists(path: &str) -> bool {
-    let suffix = pytext::lower(&pypath::suffix(path));
-    parsers::SUPPORTED_EXTENSIONS.contains(&suffix.as_str())
+    parsers::SUPPORTED_EXTENSIONS.contains(&handlers::suffix(path).as_str())
 }
 
-/// `_asset_relative`: the path below `/assets/` or `/resources/`, locale
-/// swapped. The marker is found in the lowercased path and its index used
-/// on the original, as v1 does.
+/// The extension as written, dot included.
+fn suffix_as_written(path: &str) -> &str {
+    let name = handlers::file_name(path);
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < name.len() => &name[dot..],
+        _ => "",
+    }
+}
+
+/// The path below `/assets/` or `/resources/`, locale swapped. A
+/// modpack-relative path counts as rooted, so `assets/…` at the top
+/// matches too.
 fn asset_relative(config: &OutputConfig, source_path: &str) -> Option<String> {
-    let source: Vec<char> = source_path.replace('\\', "/").chars().collect();
-    let lower: Vec<char> = pytext::lower(&source.iter().collect::<String>())
-        .chars()
-        .collect();
+    let source = format!("/{}", source_path.replace('\\', "/"));
     for marker in ["/assets/", "/resources/"] {
-        let marker: Vec<char> = marker.chars().collect();
-        if let Some(index) = lower
+        let found = source
+            .as_bytes()
             .windows(marker.len())
-            .position(|window| window == marker.as_slice())
-        {
-            let rel: String = source.iter().skip(index + marker.len()).collect();
+            .position(|window| window.eq_ignore_ascii_case(marker.as_bytes()));
+        if let Some(index) = found {
             return Some(replace_locale_in_path(
-                &rel,
+                &source[index + marker.len()..],
                 &config.source_locale,
                 &config.target_locale,
                 config.pack_format < 3,
@@ -540,47 +520,52 @@ fn asset_relative(config: &OutputConfig, source_path: &str) -> Option<String> {
 }
 
 fn lang_output_path(config: &OutputConfig, file: &FileOutput) -> String {
-    let assets = pypath::join(&config.resourcepack_dir(), "assets");
+    let assets = join(&config.resourcepack_dir(), "assets");
     if let Some(rel) = asset_relative(config, &file.source_path) {
-        return pypath::join(&assets, &rel);
+        return join(&assets, &rel);
     }
     let namespace = if file.namespace.is_empty() {
         "minecraft"
     } else {
         &file.namespace
     };
-    let suffix = pypath::suffix(&file.source_path);
-    let suffix = if suffix.is_empty() {
-        ".json".to_owned()
-    } else {
-        suffix
+    let suffix = match suffix_as_written(&file.source_path) {
+        "" => ".json",
+        suffix => suffix,
     };
-    pypath::join(
-        &pypath::join(&pypath::join(&assets, namespace), "lang"),
+    join(
+        &join(&join(&assets, namespace), "lang"),
         &format!("{}{suffix}", config.target_locale),
     )
 }
 
-/// `_write_lang_file`: `.lang` through its parser (sorted, directive kept),
-/// everything else as a flat sorted JSON object.
-fn write_lang_file(output: &str, source: &str, data: &Entries) -> Result<(), String> {
+/// `.lang` through its parser (sorted, the source's escape directive
+/// kept), everything else as a flat sorted JSON object.
+fn write_lang_file(
+    config: &OutputConfig,
+    output: &str,
+    source: &str,
+    data: &Entries,
+) -> Result<(), String> {
     let path = Path::new(output);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    if pytext::lower(&pypath::suffix(output)) == ".lang" {
-        return parsers::lang::dump_file(path, Some(Path::new(source)), data)
+    if handlers::suffix(output) == ".lang" {
+        let original = config.source_text(source).unwrap_or_default();
+        return Format::Lang
+            .dump(path, &original, data)
             .map_err(|error| error.to_string());
     }
     let mut sorted: Vec<(&String, &String)> = data.iter().collect();
     sorted.sort();
-    let payload = pyjson::dumps_indent(&pyjson::object_of(sorted), 2);
-    pytext::write_text(path, &payload).map_err(|error| error.to_string())
+    let payload = to_pretty(&parsers::json::object_of(sorted), 2);
+    fs::write(path, payload).map_err(|error| error.to_string())
 }
 
 fn write_pack_mcmeta(config: &OutputConfig) -> io::Result<String> {
-    let format = Json::Int(config.pack_format.to_string());
-    let mut pack = IndexMap::new();
+    let format = json!(config.pack_format);
+    let mut pack = serde_json::Map::new();
     if config.pack_format >= MINOR_VERSION_ERA_FORMAT {
         pack.insert("min_format".to_owned(), format.clone());
         pack.insert("max_format".to_owned(), format);
@@ -589,29 +574,41 @@ fn write_pack_mcmeta(config: &OutputConfig) -> io::Result<String> {
     }
     pack.insert(
         "description".to_owned(),
-        Json::Str(mcmeta::fit_description(&config.description)),
+        Value::String(mcmeta::fit_description(&config.description)),
     );
-    let mcmeta = Json::Object(IndexMap::from([("pack".to_owned(), Json::Object(pack))]));
-    let path = pypath::join(&config.resourcepack_dir(), "pack.mcmeta");
+    let path = join(&config.resourcepack_dir(), "pack.mcmeta");
     fs::create_dir_all(config.resourcepack_dir())?;
-    pytext::write_text(Path::new(&path), &pyjson::dumps_indent(&mcmeta, 2))?;
+    fs::write(&path, to_pretty(&json!({"pack": pack}), 2))?;
     Ok(path)
 }
 
-fn override_output_path(config: &OutputConfig, file: &FileOutput) -> String {
-    let resolve = |path: &str| {
-        fs::canonicalize(path)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| pypath::normalize(path))
-    };
-    let rel = pypath::relative_to(&resolve(&file.source_path), &resolve(&config.modpack_root))
-        .unwrap_or_else(|| pypath::name(&file.source_path));
-    let rel = replace_locale_in_path(&rel, &config.source_locale, &config.target_locale, true);
-    pypath::join(&config.overrides_dir(), &rel)
+/// The source's path below the modpack root: a scan path as it is, an
+/// absolute path made relative (its file name when it lies elsewhere).
+fn modpack_relative(config: &OutputConfig, source_path: &str) -> String {
+    let source = Path::new(source_path);
+    if source.is_relative() {
+        return source_path.replace('\\', "/");
+    }
+    let resolve = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let root: PathBuf = resolve(Path::new(&config.modpack_root));
+    match resolve(source).strip_prefix(&root) {
+        Ok(rel) => rel.to_string_lossy().into_owned(),
+        Err(_) => handlers::file_name(source_path).to_owned(),
+    }
 }
 
-/// `_write_override`: the full merged file at its modpack-relative path.
-/// The folder is created even when no parser takes the file, as in v1.
+fn override_output_path(config: &OutputConfig, file: &FileOutput) -> String {
+    let rel = replace_locale_in_path(
+        &modpack_relative(config, &file.source_path),
+        &config.source_locale,
+        &config.target_locale,
+        true,
+    );
+    join(&config.overrides_dir(), &rel)
+}
+
+/// The full merged file at its modpack-relative path. The folder is
+/// created even when no parser takes the file.
 fn write_override(
     config: &OutputConfig,
     file: &FileOutput,
@@ -625,14 +622,17 @@ fn write_override(
     let Some(format) = format else {
         return Ok(None);
     };
+    let original = config
+        .source_text(&file.source_path)
+        .map_err(|error| ParserError::Read(error).to_string())?;
     format
-        .dump(path, Some(Path::new(&file.source_path)), &file.full)
+        .dump(path, &original, &file.full)
         .map_err(|error| error.to_string())?;
     Ok(Some(output))
 }
 
-/// `create_zip_from_directory`: every file below `source_dir`, sorted by
-/// path components, under its relative name, deflated.
+/// Every file below `source_dir`, sorted by path components, under its
+/// relative name, deflated.
 pub fn create_zip_from_directory(source_dir: &Path, zip_path: &Path) -> io::Result<()> {
     let mut files: Vec<(Vec<String>, PathBuf)> = Vec::new();
     collect_files(source_dir, &mut Vec::new(), &mut files)?;
@@ -645,14 +645,14 @@ pub fn create_zip_from_directory(source_dir: &Path, zip_path: &Path) -> io::Resu
         .iter()
         .map(|(name, data)| NewMember {
             name,
-            method: zipfile::DEFLATED,
             data,
+            deflate: true,
         })
         .collect();
     if let Some(parent) = zip_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(zip_path, zipfile::write_archive(&members)?)
+    fs::write(zip_path, archive::write_zip(&members)?)
 }
 
 fn collect_files(

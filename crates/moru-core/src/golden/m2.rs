@@ -1,77 +1,54 @@
-//! Golden checks for the lang-file slice: parsers (`lang.json`), the
-//! modpack scan (`scan.json`), validation (`validate.json`) and the
-//! resource-pack export (`export.json`). Tree-based cases are replayed on
-//! a fresh copy under a temporary root, as the dump replays them.
+//! Golden checks for lang files (`lang.json`), the modpack scan
+//! (`scan.json`), validation (`validate.json`) and the resource-pack
+//! export (`export.json`). Tree-based cases are replayed on a fresh copy
+//! under a temporary root.
 
 use std::fs;
 use std::path::Path;
 
 use indexmap::IndexMap;
-use regex::Regex;
 use serde_json::{Value, json};
 
-use super::tree::{self, blob, case_root, materialize, snapshot, zip_members};
-use super::{GoldenError, GoldenFile, SectionReport, all_scalars, pairs_value, ranges_of};
+use super::tree::{self, blob, case_root, materialize, snapshot, tree_bytes, zip_members};
+use super::{GoldenError, GoldenFile, SectionReport, pairs_value};
 use crate::handlers::{self, Handler};
-use crate::output::{self, FileOutput, OutputConfig, OutputError, mcmeta};
-use crate::parsers;
-use crate::pypath;
-use crate::pytext;
+use crate::output::{self, FileOutput, OutputConfig, OutputError, PACK_ICON, mcmeta};
+use crate::parsers::Format;
 use crate::scanner::{self, ScanResult};
+use crate::text;
 use crate::validator::{self, Glossary, ProperNounRule, TermRule, Validator};
 
 fn io_error(file: &GoldenFile, error: std::io::Error) -> GoldenError {
     file.error(format!("replaying a case: {error}"))
 }
 
-fn opt_str(value: &Value) -> Option<&str> {
-    value.as_str()
-}
-
 // --- lang.json ------------------------------------------------------------------
 
 pub(super) fn check_lang(file: &GoldenFile) -> Result<Vec<SectionReport>, GoldenError> {
     let mut reports = Vec::new();
-    for (section, suffix) in [("json_parse", ".json"), ("lang_parse", ".lang")] {
+    for (section, format) in [("json_parse", Format::Json), ("lang_parse", Format::Lang)] {
         let mut report = SectionReport::new("lang", section);
         for (index, case) in file.cases(section)?.iter().enumerate() {
-            let root = case_root().map_err(|e| io_error(file, e))?;
-            let path = root.path().join(format!("en_us{suffix}"));
-            fs::write(&path, tree::blob_bytes(&case["input"])).map_err(|e| io_error(file, e))?;
-            let parsed = if suffix == ".json" {
-                parsers::json::parse_file(&path)
-            } else {
-                parsers::lang::parse_file(&path)
-            };
-            let (result, error) = match parsed {
-                Ok(entries) => (pairs_value(&entries), Value::Null),
-                Err(error) => (Value::Null, json!(error.to_string())),
+            let input = text::decode(&tree::blob_bytes(&case["input"]));
+            let (result, error) = match format.parse_text(&input) {
+                Ok(entries) => (pairs_value(&entries), false),
+                Err(_) => (Value::Null, true),
             };
             let actual = json!({"input": case["input"], "result": result, "error": error});
             report.record(index, case, &actual);
         }
         reports.push(report);
     }
-    for (section, suffix) in [("json_dump", ".json"), ("lang_dump", ".lang")] {
+    for (section, format) in [("json_dump", Format::Json), ("lang_dump", Format::Lang)] {
         let mut report = SectionReport::new("lang", section);
         for (index, case) in file.cases(section)?.iter().enumerate() {
-            let root = case_root().map_err(|e| io_error(file, e))?;
-            let source = root.path().join(format!("en_us{suffix}"));
-            if !case["original"].is_null() {
-                fs::write(&source, tree::blob_bytes(&case["original"]))
-                    .map_err(|e| io_error(file, e))?;
-            }
-            let out = root.path().join(format!("ko_kr{suffix}"));
-            let data = file.string_pairs(&case["data"])?;
-            let written = if suffix == ".json" {
-                parsers::json::dump_file(&out, Some(&source), &data)
+            let original = if case["original"].is_null() {
+                String::new()
             } else {
-                parsers::lang::dump_file(&out, Some(&source), &data)
+                text::decode(&tree::blob_bytes(&case["original"]))
             };
-            let output = match written {
-                Ok(()) => blob(&fs::read(&out).map_err(|e| io_error(file, e))?),
-                Err(error) => json!({"error": error.to_string()}),
-            };
+            let data = file.string_pairs(&case["data"])?;
+            let output = blob(format.dump_text(&original, &data).as_bytes());
             let actual =
                 json!({"original": case["original"], "data": case["data"], "output": output});
             report.record(index, case, &actual);
@@ -83,85 +60,80 @@ pub(super) fn check_lang(file: &GoldenFile) -> Result<Vec<SectionReport>, Golden
 
 // --- scan.json ------------------------------------------------------------------
 
-fn rel(path: &str, root: &str) -> String {
-    pypath::relative_to(path, root).unwrap_or_else(|| pypath::normalize(path))
-}
-
-/// The dump's scan report: sorted, root-relative, plus the extracted
-/// entries of every language file and the tree the scan leaves behind.
-fn scan_report(result: &ScanResult, root: &str) -> std::io::Result<Value> {
-    let mut paired: Vec<(String, String, String, String)> = result
+/// The scan report the golden file stores: sorted, plus the extracted
+/// entries of every language file.
+fn scan_report(result: &ScanResult) -> Value {
+    let mut paired: Vec<(&str, &str, &str, &str)> = result
         .paired_files
         .iter()
         .map(|p| {
             (
-                rel(&p.source_path, root),
-                rel(p.target_path.as_deref().unwrap_or_default(), root),
-                p.namespace.clone(),
-                p.mod_id.clone(),
+                p.source_path.as_str(),
+                p.target_path.as_deref().unwrap_or_default(),
+                p.namespace.as_str(),
+                p.mod_id.as_str(),
             )
         })
         .collect();
     paired.sort();
     paired.dedup();
-    let mut source_only: Vec<(String, String, String)> = result
+    let mut source_only: Vec<(&str, &str, &str)> = result
         .source_only_files
         .iter()
         .map(|p| {
             (
-                rel(&p.source_path, root),
-                p.namespace.clone(),
-                p.mod_id.clone(),
+                p.source_path.as_str(),
+                p.namespace.as_str(),
+                p.mod_id.as_str(),
             )
         })
         .collect();
     source_only.sort();
     source_only.dedup();
-    let mut target_only: Vec<String> = result
+    let mut target_only: Vec<&str> = result
         .target_only_files
         .iter()
-        .map(|p| rel(p, root))
+        .map(String::as_str)
         .collect();
     target_only.sort();
     target_only.dedup();
-    let mut files: Vec<(String, &str, &str, String, &str, String)> = result
+    let mut files: Vec<(&str, &str, &str, &str, &str, &str)> = result
         .translation_files
         .iter()
         .map(|f| {
             (
-                rel(&f.input_path, root),
+                f.input_path.as_str(),
                 f.file_type,
                 f.lang_type.as_str(),
-                f.category.clone(),
+                f.category.as_str(),
                 f.handler.name(),
-                f.jar_name.clone().unwrap_or_default(),
+                f.jar_name.as_deref().unwrap_or_default(),
             )
         })
         .collect();
     files.sort();
     files.dedup();
-    let mut language: Vec<&str> = result
+    let mut language: Vec<_> = result
         .translation_files
         .iter()
         .filter(|f| f.handler == Handler::Language)
-        .map(|f| f.input_path.as_str())
         .collect();
-    language.sort();
-    language.dedup();
+    language.sort_by(|a, b| a.input_path.cmp(&b.input_path));
+    language.dedup_by(|a, b| a.input_path == b.input_path);
     let entries: Vec<Value> = language
         .into_iter()
-        .map(|path| {
-            let extracted = handlers::extract_language(Path::new(path)).unwrap_or_default();
-            json!({"path": rel(path, root), "entries": pairs_value(&extracted)})
+        .map(|f| {
+            let extracted = f.entries.clone().unwrap_or_default();
+            json!({"path": f.input_path, "entries": pairs_value(&extracted)})
         })
         .collect();
-    let mut excluded: Vec<[String; 2]> = result
+    let mut excluded: Vec<[&str; 2]> = result
         .excluded_mods
         .iter()
-        .map(|m| [m.mod_id.clone(), m.jar_name.clone()])
+        .map(|m| [m.mod_id.as_str(), m.jar_name.as_str()])
         .collect();
     excluded.sort();
-    Ok(json!({
+    json!({
         "totals": {
             "source_files": result.total_source_files,
             "target_files": result.total_target_files,
@@ -176,10 +148,11 @@ fn scan_report(result: &ScanResult, root: &str) -> std::io::Result<Value> {
         "excluded_mods": excluded,
         "source_overrides": result.source_overrides.iter().map(|o| json!([o.pack, o.keys])).collect::<Vec<_>>(),
         "entries": entries,
-        "tree_after": snapshot(Path::new(root), &[".mct_cache/hardcoded"])?,
-    }))
+    })
 }
 
+/// Replay one scan case. A scan that writes anything into the modpack
+/// fails the case.
 fn replay_scan(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> {
     let root_dir = case_root().map_err(|e| io_error(file, e))?;
     let root = root_dir.path().join("modpack");
@@ -187,7 +160,7 @@ fn replay_scan(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> {
         .as_array()
         .ok_or_else(|| file.error("scan case without tree"))?;
     materialize(entries, &root).map_err(|e| io_error(file, e))?;
-    let root = root.to_string_lossy().into_owned();
+    let before = tree_bytes(&root).map_err(|e| io_error(file, e))?;
     let blacklist = file.strings(&case["mod_blacklist"])?;
     let result = match scanner::scan_modpack(
         &root,
@@ -195,11 +168,16 @@ fn replay_scan(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> {
         file.str(case, "target_locale")?,
         &blacklist,
     ) {
-        Ok(result) => scan_report(&result, &root).map_err(|e| io_error(file, e))?,
+        Ok(result) => scan_report(&result),
         Err(_) => Value::Null,
     };
+    let after = tree_bytes(&root).map_err(|e| io_error(file, e))?;
     let mut actual = case.clone();
-    actual["result"] = result;
+    actual["result"] = if before == after {
+        result
+    } else {
+        json!("the scan changed the modpack folder")
+    };
     Ok(actual)
 }
 
@@ -252,116 +230,7 @@ pub(super) fn check_scan(file: &GoldenFile) -> Result<Vec<SectionReport>, Golden
         );
     }
 
-    Ok(vec![
-        scans,
-        classify,
-        base,
-        locale,
-        names,
-        ids,
-        check_case_maps(file)?,
-        check_classes(file)?,
-    ])
-}
-
-fn single(f: fn(&str) -> String, c: char) -> String {
-    f(c.encode_utf8(&mut [0u8; 4]))
-}
-
-fn check_case_maps(file: &GoldenFile) -> Result<SectionReport, GoldenError> {
-    let mut report = SectionReport::new("scan", "case_maps");
-    let rows = file.cases("case_maps")?;
-    let mut listed = std::collections::HashSet::new();
-    for (index, row) in rows.iter().enumerate() {
-        let c = row[0]
-            .as_u64()
-            .and_then(|code| char::from_u32(code as u32))
-            .ok_or_else(|| file.error("case_maps row without a code point"))?;
-        listed.insert(c);
-        let actual = json!([
-            u32::from(c),
-            single(pytext::lower, c),
-            single(pytext::upper, c),
-            single(pytext::title, c)
-        ]);
-        report.record(index, row, &actual);
-    }
-    // Every other code point maps to itself in all three.
-    let unexpected: Vec<u32> = (0..=0x10FFFF)
-        .filter_map(char::from_u32)
-        .filter(|c| !listed.contains(c))
-        .filter(|&c| {
-            let quick = c.to_lowercase().eq([c]) && c.to_uppercase().eq([c]);
-            let me = c.to_string();
-            !(quick && single(pytext::title, c) == me)
-                && (single(pytext::lower, c) != me
-                    || single(pytext::upper, c) != me
-                    || single(pytext::title, c) != me)
-        })
-        .map(u32::from)
-        .collect();
-    report.record(rows.len(), &json!([]), &json!(unexpected));
-    Ok(report)
-}
-
-fn predicate(name: &str) -> Option<fn(char) -> bool> {
-    Some(match name {
-        "alpha" => pytext::is_alpha,
-        "cased" => pytext::is_cased,
-        "case_ignorable" => pytext::is_case_ignorable,
-        "lowercase" => pytext::is_lowercase,
-        "uppercase" => pytext::is_uppercase,
-        "titlecase" => pytext::is_titlecase,
-        _ => return None,
-    })
-}
-
-/// Python's code points for each property class, against the class body
-/// (all scalars) and the predicate's ASCII fast path.
-fn check_class_ranges(
-    file: &GoldenFile,
-    report: &mut SectionReport,
-    index: &mut usize,
-    name: &str,
-    expected: &Value,
-) -> Result<(), GoldenError> {
-    let body = pytext::CLASSES
-        .iter()
-        .find(|(class, _)| *class == name)
-        .map(|(_, body)| *body)
-        .ok_or_else(|| file.error(format!("unknown class `{name}`")))?;
-    let regex = Regex::new(&format!("{}+", pytext::unicode_class(body)))
-        .map_err(|error| file.error(format!("class `{name}`: {error}")))?;
-    let scalars = all_scalars();
-    let actual = ranges_of(regex.find_iter(&scalars).flat_map(|m| m.as_str().chars()));
-    report.record(*index, expected, &actual);
-    *index += 1;
-    let test = predicate(name).ok_or_else(|| file.error(format!("no predicate for `{name}`")))?;
-    let ascii: Vec<u32> = (0u8..128)
-        .map(char::from)
-        .filter(|&c| test(c))
-        .map(u32::from)
-        .collect();
-    let expected_ascii: Vec<u32> = (0u8..128)
-        .map(char::from)
-        .filter(|&c| regex.is_match(c.encode_utf8(&mut [0u8; 4])))
-        .map(u32::from)
-        .collect();
-    report.record(*index, &json!(expected_ascii), &json!(ascii));
-    *index += 1;
-    Ok(())
-}
-
-fn check_classes(file: &GoldenFile) -> Result<SectionReport, GoldenError> {
-    let mut report = SectionReport::new("scan", "classes");
-    let classes = file.root["classes"]
-        .as_object()
-        .ok_or_else(|| file.error("missing object `classes`"))?;
-    let mut index = 0;
-    for (name, expected) in classes {
-        check_class_ranges(file, &mut report, &mut index, name, expected)?;
-    }
-    Ok(report)
+    Ok(vec![scans, classify, base, locale, names, ids])
 }
 
 // --- validate.json -----------------------------------------------------------------
@@ -420,7 +289,7 @@ pub(super) fn check_validate(file: &GoldenFile) -> Result<Vec<SectionReport>, Go
     let mut checks = SectionReport::new("validate", "check_protected");
     for (index, case) in file.cases("check_protected")?.iter().enumerate() {
         let source = file.str(case, "source")?;
-        let translated = opt_str(&case["translated"]);
+        let translated = case["translated"].as_str();
         let actual = json!({"source": source, "translated": translated, "errors": validator::check_protected(source, translated)});
         checks.record(index, case, &actual);
     }
@@ -431,14 +300,24 @@ pub(super) fn check_validate(file: &GoldenFile) -> Result<Vec<SectionReport>, Go
         let actual = json!({"source": source, "translated": translated, "result": validator::strip_invented_formatting(source, translated)});
         strips.record(index, case, &actual);
     }
-
-    let mut alpha = SectionReport::new("validate", "alpha");
-    let mut index = 0;
-    check_class_ranges(file, &mut alpha, &mut index, "alpha", &file.root["alpha"])?;
-    Ok(vec![validate, checks, strips, alpha])
+    Ok(vec![validate, checks, strips])
 }
 
 // --- export.json -------------------------------------------------------------------
+
+/// The bundled icon stands in as `{"icon": true}`: the export must ship
+/// it, but which picture it is belongs to the asset, not the export.
+fn mark_icon(entry: &mut Value, name_key: &str) {
+    let is_icon = entry[name_key]
+        .as_str()
+        .is_some_and(|name| handlers::file_name(name) == "pack.png")
+        && tree::blob_bytes(entry) == PACK_ICON;
+    if is_icon && let Value::Object(fields) = entry {
+        fields.remove("text");
+        fields.remove("base64");
+        fields.insert("icon".to_owned(), json!(true));
+    }
+}
 
 fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> {
     let root_dir = case_root().map_err(|e| io_error(file, e))?;
@@ -448,7 +327,7 @@ fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> 
         .ok_or_else(|| file.error("export case without tree"))?;
     materialize(entries, root).map_err(|e| io_error(file, e))?;
     let root_str = root.to_string_lossy().into_owned();
-    let under = |rel: &str| pypath::join(&root_str, rel);
+    let under = |rel: &str| root.join(rel).to_string_lossy().into_owned();
     let cfg = &case["config"];
     let mut config = OutputConfig::new(
         &under(file.str(cfg, "modpack_root")?),
@@ -464,7 +343,7 @@ fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> 
         .ok_or_else(|| file.error("export case without files"))?
     {
         files.push(FileOutput {
-            source_path: under(file.str(item, "source_path")?),
+            source_path: file.str(item, "source_path")?.to_owned(),
             fresh: file.string_pairs(&item["fresh"])?,
             full: file.string_pairs(&item["full"])?,
             namespace: file.str(item, "namespace")?.to_owned(),
@@ -491,21 +370,34 @@ fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> 
                     output::create_zip_from_directory(tree_dir, &archive)
                         .map_err(|e| io_error(file, e))?;
                     let bytes = fs::read(&archive).map_err(|e| io_error(file, e))?;
-                    zips.insert(name.to_owned(), json!(zip_members(&bytes)));
+                    let mut members = zip_members(&bytes).unwrap_or_default();
+                    members.iter_mut().for_each(|m| mark_icon(m, "name"));
+                    zips.insert(name.to_owned(), json!(members));
                     fs::remove_file(&archive).map_err(|e| io_error(file, e))?;
                 }
             }
-            let rel_root = |path: &str| rel(path, &root_str);
+            let rel_root = |path: &str| {
+                Path::new(path)
+                    .strip_prefix(root)
+                    .map(|rel| rel.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.to_owned())
+            };
             let output_dir = Path::new(&config.output_dir);
+            let mut output = if output_dir.is_dir() {
+                snapshot(output_dir, &[]).map_err(|e| io_error(file, e))?
+            } else {
+                Vec::new()
+            };
+            output.iter_mut().for_each(|e| mark_icon(e, "path"));
             json!({
                 "resourcepack_files": result.resourcepack_files.iter().map(|p| rel_root(p)).collect::<Vec<_>>(),
                 "override_files": result.override_files.iter().map(|p| rel_root(p)).collect::<Vec<_>>(),
                 "pack_mcmeta": result.pack_mcmeta.as_deref().map(rel_root),
                 "pack_icon": result.pack_icon.as_deref().map(rel_root),
                 "skipped_existing": result.skipped_existing,
-                "jar_data_losses": result.jar_data_losses.iter().map(|loss| json!([rel_root(&loss.source_path), loss.r#mod, loss.entry_count])).collect::<Vec<_>>(),
+                "jar_data_losses": result.jar_data_losses.iter().map(|loss| json!([loss.source_path, loss.r#mod, loss.entry_count])).collect::<Vec<_>>(),
                 "errors": result.errors.iter().map(|message| message.replace(&root_str, "<root>")).collect::<Vec<_>>(),
-                "output": if output_dir.is_dir() { json!(snapshot(output_dir, &[]).map_err(|e| io_error(file, e))?) } else { json!([]) },
+                "output": output,
                 "zips": zips,
             })
         }
@@ -525,7 +417,7 @@ pub(super) fn check_export(file: &GoldenFile) -> Result<Vec<SectionReport>, Gold
 
     let mut formats = SectionReport::new("export", "pack_format");
     for (index, case) in file.cases("pack_format")?.iter().enumerate() {
-        let version = opt_str(&case["mc_version"]);
+        let version = case["mc_version"].as_str();
         let format =
             output::pack_format_for_minecraft_version(version, output::DEFAULT_PACK_FORMAT);
         formats.record(

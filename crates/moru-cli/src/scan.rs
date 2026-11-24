@@ -1,214 +1,172 @@
-//! `moru scan`: the report `python -m moru_engine.cli scan` prints, in the
-//! same text and `--json` forms.
+//! `moru scan`: what a modpack holds to translate, as text or `--json`.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
-use indexmap::IndexMap;
-use moru_core::pyjson::{self, Json};
-use moru_core::pypath;
-use moru_core::scanner::{self, ScanResult};
+use moru_core::scanner::{ScanOptions, ScanResult, ScanTimings, Scanner};
+use serde_json::{Value, json};
 
-/// `_relative`: the path below the modpack root when it is one, both
-/// resolved first.
-fn relative(path: &str, root: &str) -> String {
-    let resolve = |p: &str| {
-        fs::canonicalize(p)
-            .map(|resolved| resolved.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| pypath::normalize(p))
-    };
-    pypath::relative_to(&resolve(path), &resolve(root)).unwrap_or_else(|| pypath::normalize(path))
+pub struct Args {
+    pub modpack: PathBuf,
+    pub source: String,
+    pub target: String,
+    pub json: bool,
+    pub cache_dir: Option<PathBuf>,
+    pub timings: bool,
 }
 
-fn object(fields: Vec<(&str, Json)>) -> Json {
-    Json::Object(
-        fields
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value))
-            .collect::<IndexMap<_, _>>(),
-    )
-}
-
-fn string(text: &str) -> Json {
-    Json::Str(text.to_owned())
-}
-
-fn count(n: usize) -> Json {
-    Json::Int(n.to_string())
-}
-
-/// `_scan_report`.
-fn report(result: &ScanResult) -> Json {
-    let root = &result.modpack_path;
-    let paired: BTreeSet<(String, Option<String>)> = result
+/// The report, sorted so the same modpack always prints the same.
+fn report(result: &ScanResult) -> Value {
+    let paired: BTreeSet<(&str, Option<&str>)> = result
         .paired_files
         .iter()
-        .map(|p| {
-            (
-                relative(&p.source_path, root),
-                p.target_path.as_deref().map(|t| relative(t, root)),
-            )
-        })
+        .map(|p| (p.source_path.as_str(), p.target_path.as_deref()))
         .collect();
-    let source_only: BTreeSet<String> = result
+    let source_only: BTreeSet<&str> = result
         .source_only_files
         .iter()
-        .map(|p| relative(&p.source_path, root))
+        .map(|p| p.source_path.as_str())
         .collect();
-    let target_only: BTreeSet<String> = result
+    let target_only: BTreeSet<&str> = result
         .target_only_files
         .iter()
-        .map(|p| relative(p, root))
+        .map(String::as_str)
         .collect();
-    let files: BTreeSet<(String, &str, &str, &str)> = result
+    let files: BTreeSet<(&str, &str, &str, &str)> = result
         .translation_files
         .iter()
         .map(|f| {
             (
-                relative(&f.input_path, root),
+                f.input_path.as_str(),
                 f.file_type,
                 f.lang_type.as_str(),
                 f.category.as_str(),
             )
         })
         .collect();
-    object(vec![
-        ("modpack_path", string(root)),
-        ("source_locale", string(&result.source_locale)),
-        ("target_locale", string(&result.target_locale)),
-        (
-            "totals",
-            object(vec![
-                ("source_files", count(result.total_source_files)),
-                ("target_files", count(result.total_target_files)),
-                ("paired", count(result.total_paired)),
-            ]),
-        ),
-        (
-            "paired",
-            Json::Array(
-                paired
-                    .iter()
-                    .map(|(source, target)| {
-                        object(vec![
-                            ("source", string(source)),
-                            ("target", target.as_deref().map_or(Json::Null, string)),
-                        ])
-                    })
-                    .collect(),
-            ),
-        ),
-        (
-            "source_only",
-            Json::Array(source_only.iter().map(|p| string(p)).collect()),
-        ),
-        (
-            "target_only",
-            Json::Array(target_only.iter().map(|p| string(p)).collect()),
-        ),
-        (
-            "files",
-            Json::Array(
-                files
-                    .iter()
-                    .map(|(path, file_type, lang_type, category)| {
-                        object(vec![
-                            ("path", string(path)),
-                            ("file_type", string(file_type)),
-                            ("lang_type", string(lang_type)),
-                            ("category", string(category)),
-                        ])
-                    })
-                    .collect(),
-            ),
-        ),
-    ])
+    json!({
+        "modpack_path": result.modpack_path,
+        "source_locale": result.source_locale,
+        "target_locale": result.target_locale,
+        "totals": {
+            "source_files": result.total_source_files,
+            "target_files": result.total_target_files,
+            "paired": result.total_paired,
+        },
+        "paired": paired.iter().map(|(s, t)| json!({"source": s, "target": t})).collect::<Vec<_>>(),
+        "source_only": source_only,
+        "target_only": target_only,
+        "files": files.iter().map(|(path, file_type, lang_type, category)| json!({
+            "path": path,
+            "file_type": file_type,
+            "lang_type": lang_type,
+            "category": category,
+        })).collect::<Vec<_>>(),
+    })
 }
 
-fn field<'a>(report: &'a Json, key: &str) -> &'a Json {
-    match report {
-        Json::Object(map) => &map[key],
-        _ => &Json::Null,
-    }
-}
-
-fn text(value: &Json) -> String {
+fn text(value: &Value) -> String {
     match value {
-        Json::Str(text) => text.clone(),
-        Json::Int(digits) => digits.clone(),
-        Json::Null => "-".to_owned(),
-        _ => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Null => "-".to_owned(),
+        other => other.to_string(),
     }
 }
 
-fn items(value: &Json) -> &[Json] {
-    match value {
-        Json::Array(items) => items,
-        _ => &[],
-    }
+fn items(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
 }
 
-/// `_print_report`.
-fn print_report(report: &Json) {
-    let totals = field(report, "totals");
-    println!("Modpack: {}", text(field(report, "modpack_path")));
+fn print_report(report: &Value) {
+    let totals = &report["totals"];
+    println!("Modpack: {}", text(&report["modpack_path"]));
     println!(
         "Locales: {} -> {}",
-        text(field(report, "source_locale")),
-        text(field(report, "target_locale"))
+        text(&report["source_locale"]),
+        text(&report["target_locale"])
     );
     println!(
         "Totals: source={} target={} paired={}",
-        text(field(totals, "source_files")),
-        text(field(totals, "target_files")),
-        text(field(totals, "paired"))
+        text(&totals["source_files"]),
+        text(&totals["target_files"]),
+        text(&totals["paired"])
     );
-    let paired = items(field(report, "paired"));
+    let paired = items(&report["paired"]);
     println!("[paired] ({})", paired.len());
     for pair in paired {
-        println!(
-            "  {} -> {}",
-            text(field(pair, "source")),
-            text(field(pair, "target"))
-        );
+        println!("  {} -> {}", text(&pair["source"]), text(&pair["target"]));
     }
     for (label, key) in [
         ("source-only", "source_only"),
         ("target-only", "target_only"),
     ] {
-        let paths = items(field(report, key));
+        let paths = items(&report[key]);
         println!("[{label}] ({})", paths.len());
         for path in paths {
             println!("  {}", text(path));
         }
     }
-    let files = items(field(report, "files"));
+    let files = items(&report["files"]);
     println!("[files] ({})", files.len());
     for file in files {
         println!(
             "  {} type={} lang={} category={}",
-            text(field(file, "path")),
-            text(field(file, "file_type")),
-            text(field(file, "lang_type")),
-            text(field(file, "category"))
+            text(&file["path"]),
+            text(&file["file_type"]),
+            text(&file["lang_type"]),
+            text(&file["category"])
         );
     }
 }
 
-pub fn run(modpack_path: &str, source: &str, target: &str, json: bool) -> Result<ExitCode, String> {
-    if !Path::new(modpack_path).exists() {
-        eprintln!("moru: modpack path does not exist: {modpack_path}");
+fn ms(duration: Duration) -> String {
+    format!("{:>9.1} ms", duration.as_secs_f64() * 1000.0)
+}
+
+fn print_timings(timings: &ScanTimings) {
+    eprintln!("cache load {}", ms(timings.cache_load));
+    eprintln!("walk       {}", ms(timings.walk));
+    eprintln!(
+        "read       {}  ({} archives, {} from cache, {} members, {} loose files)",
+        ms(timings.read),
+        timings.archives,
+        timings.archives_cached,
+        timings.members_read,
+        timings.loose_files
+    );
+    eprintln!("overrides  {}", ms(timings.overrides));
+    eprintln!("pairing    {}", ms(timings.pairing));
+    eprintln!("cache save {}", ms(timings.cache_save));
+    eprintln!("total      {}", ms(timings.total));
+}
+
+pub fn run(args: &Args) -> Result<ExitCode, String> {
+    if !args.modpack.is_dir() {
+        eprintln!(
+            "moru: modpack folder does not exist: {}",
+            args.modpack.display()
+        );
         return Ok(ExitCode::from(1));
     }
-    let result = scanner::scan_modpack(modpack_path, source, target, &[])
+    let options = ScanOptions {
+        cache_dir: args.cache_dir.clone(),
+    };
+    let (result, timings) = Scanner::new(&args.source, &args.target, &[])
+        .scan_with(&args.modpack, &options)
         .map_err(|error| format!("scan failed: {error}"))?;
     let report = report(&result);
-    if json {
-        println!("{}", pyjson::dumps_indent(&report, 2));
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("a Value always serializes")
+        );
     } else {
         print_report(&report);
+    }
+    if args.timings {
+        print_timings(&timings);
     }
     Ok(ExitCode::SUCCESS)
 }

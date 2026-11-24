@@ -1,5 +1,4 @@
-//! Placeholder protection for translation — port of
-//! `engine/src/moru_engine/placeholder.py`.
+//! Placeholder protection for translation.
 //!
 //! [`protect`] replaces every format code, colour code, tag, macro and
 //! escape in a source string with a semantic token (`{{COLOR1}}`, `{{ARG}}`,
@@ -7,15 +6,15 @@
 //! [`ProtectedText::restore`] puts the literals back after translation with
 //! a strict per-token count check.
 //!
-//! Positions are reported in Unicode scalar values (Python string indices),
-//! never bytes, so results compare one to one with the Python engine.
+//! Positions are reported in Unicode scalar values, never bytes.
 
 use std::fmt;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::pyre;
+/// Minecraft colour and format codes after `§` or `&`, in either case.
+pub const MC_COLOR_CODE: &str = r"(?i:[0-9a-fk-or])";
 
 /// The protection patterns, in overlap-priority order: when two patterns
 /// match overlapping spans, the earlier one keeps its match.
@@ -56,7 +55,7 @@ impl Pattern {
         Pattern::SpecialChars,
     ];
 
-    /// The engine's name for the pattern (`PATTERNS` key).
+    /// The pattern's name in reports and prompts.
     pub fn name(self) -> &'static str {
         match self {
             Pattern::PatchouliMacro => "patchouli_macro",
@@ -76,9 +75,8 @@ impl Pattern {
 }
 
 static PATTERN_REGEXES: LazyLock<[Regex; 8]> = LazyLock::new(|| {
-    let digit = pyre::digit_class();
-    let space = pyre::SPACE;
-    let word = pyre::WORD;
+    let space = r"\s";
+    let word = r"\w";
     let tag_name = format!(r"[A-Za-z][{word}:.\-]*");
     let xml_tags = [
         // whitespace-free tags: <b>, </b>, <color=red>, <#FF0000>, <br/>
@@ -93,9 +91,9 @@ static PATTERN_REGEXES: LazyLock<[Regex; 8]> = LazyLock::new(|| {
     let sources = [
         r"\$\([^)]*\)".to_owned(),
         r"\$\{[^{}]*\}".to_owned(),
-        format!(r"%(?:{digit}+\$)?[sdifxXobeEgGaAcChHnp%]"),
-        format!("§{}", pyre::MC_COLOR_CODE),
-        format!("&{}", pyre::MC_COLOR_CODE),
+        r"%(?:\d+\$)?[sdifxXobeEgGaAcChHnp%]".to_owned(),
+        format!("§{MC_COLOR_CODE}"),
+        format!("&{MC_COLOR_CODE}"),
         r"\{[^}]+\}".to_owned(),
         format!("{}|<{}|<{}", xml_tags[0], xml_tags[1], xml_tags[2]),
         r"\\[nrt]".to_owned(),
@@ -104,10 +102,8 @@ static PATTERN_REGEXES: LazyLock<[Regex; 8]> = LazyLock::new(|| {
 });
 
 /// Any protected token: `{{COLOR}}`, `{{RESET}}`, `{{ARG1}}`, `{{VAR2}}`.
-static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"\{{\{{[A-Z]+{}*\}}\}}", pyre::digit_class()))
-        .expect("token pattern compiles")
-});
+static TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{\{[A-Z]+\d*\}\}").expect("token pattern compiles"));
 
 /// Every protected token in `text`, in order (`TOKEN_RE.findall`).
 pub fn tokens(text: &str) -> impl Iterator<Item = &str> {
@@ -116,8 +112,7 @@ pub fn tokens(text: &str) -> impl Iterator<Item = &str> {
 
 /// Patchouli macro bodies rendered as a line break or list bullet.
 static PATCHOULI_BREAK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"\A(?:br2?|2br|p|li{}?)\z", pyre::digit_class()))
-        .expect("patchouli break pattern compiles")
+    Regex::new(r"\A(?:br2?|2br|p|li\d?)\z").expect("patchouli break pattern compiles")
 });
 
 /// Semantic token kinds, so the model knows WHAT each token is.
@@ -221,8 +216,7 @@ impl std::error::Error for PlaceholderError {}
 pub struct ProtectedText {
     pub original: String,
     pub protected: String,
-    /// Placeholders from the LAST position to the first, as the engine
-    /// keeps them.
+    /// Placeholders from the LAST position to the first.
     pub placeholders: Vec<Placeholder>,
 }
 
@@ -311,7 +305,7 @@ impl ProtectedText {
         }
 
         // Longest token first so a numbered form is never corrupted by
-        // replacing a shorter one (stable, like Python's sort).
+        // replacing a shorter one; equal lengths keep their order.
         tokens.sort_by_key(|(token, _, _)| std::cmp::Reverse(token.chars().count()));
         let mut has_issues = false;
         for (token, literal, expected) in tokens {
@@ -339,7 +333,7 @@ impl ProtectedText {
         for placeholder in &self.placeholders {
             rest = rest.replace(&placeholder.token, "");
         }
-        pyre::strip(&rest).is_empty()
+        rest.trim().is_empty()
     }
 }
 

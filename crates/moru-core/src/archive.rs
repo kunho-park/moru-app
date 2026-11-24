@@ -1,0 +1,219 @@
+//! Jars and resource-pack zips, read in memory.
+//!
+//! A file inside an archive is named `<archive>!/<member>`, the archive
+//! relative to the modpack (`mods/create-6.0.4.jar!/assets/create/lang/en_us.json`).
+//! Nothing is ever unpacked to disk: the central directory says what is
+//! inside, and only the members someone asks for are decompressed.
+
+use std::fs::File;
+use std::io::{self, BufReader, Cursor, Read, Seek, Write};
+use std::path::Path;
+
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+/// Between the archive path and the member path.
+pub const MEMBER_SEPARATOR: &str = "!/";
+
+/// `(archive, member)` for a path naming an archive member.
+pub fn split_member(path: &str) -> Option<(&str, &str)> {
+    path.split_once(MEMBER_SEPARATOR)
+}
+
+/// `<archive>!/<member>`.
+pub fn member_path(archive: &str, member: &str) -> String {
+    format!("{archive}{MEMBER_SEPARATOR}{member}")
+}
+
+/// A member name that stays inside the archive: no absolute path, no `..`.
+/// Anything else could escape the output folder once the name becomes a
+/// path on export, so such members are never offered.
+pub fn is_safe_name(name: &str) -> bool {
+    !name.starts_with('/')
+        && !name.contains('\0')
+        && !name.split(['/', '\\']).any(|part| part == "..")
+}
+
+/// One open archive.
+pub struct Archive<R> {
+    zip: ZipArchive<R>,
+}
+
+/// One central-directory record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberInfo {
+    pub index: usize,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+impl Archive<BufReader<File>> {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Archive::new(BufReader::new(File::open(path)?))
+    }
+}
+
+impl Archive<Cursor<Vec<u8>>> {
+    pub fn from_bytes(data: Vec<u8>) -> io::Result<Self> {
+        Archive::new(Cursor::new(data))
+    }
+}
+
+impl<R: Read + Seek> Archive<R> {
+    fn new(reader: R) -> io::Result<Self> {
+        Ok(Archive {
+            zip: ZipArchive::new(reader)?,
+        })
+    }
+
+    /// Every record with a readable, safe name, in central-directory
+    /// order. A name repeated in the directory is listed once.
+    pub fn members(&self) -> Vec<MemberInfo> {
+        (0..self.zip.len())
+            .filter_map(|index| {
+                let name = self.zip.name_for_index(index)?.ok()?;
+                is_safe_name(&name).then(|| MemberInfo {
+                    index,
+                    is_dir: name.ends_with('/'),
+                    name: name.into_owned(),
+                })
+            })
+            .collect()
+    }
+
+    /// The names of [`Archive::members`].
+    pub fn names(&self) -> Vec<String> {
+        self.members()
+            .into_iter()
+            .map(|member| member.name)
+            .collect()
+    }
+
+    pub fn read_index(&mut self, index: usize) -> io::Result<Vec<u8>> {
+        let mut file = self.zip.by_index(index)?;
+        let mut data = Vec::with_capacity(usize::try_from(file.size()).unwrap_or(0).min(1 << 24));
+        file.read_to_end(&mut data)?;
+        Ok(data)
+    }
+
+    /// The member's bytes, or None when the archive has no such member.
+    pub fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        match self.zip.index_for_name(name) {
+            Some(index) => self.read_index(index).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// `(name, deflated, bytes)` for every file record, in order; directory
+    /// records are skipped. Stored and deflated members are all an archive
+    /// written by moru holds; any other method is an error.
+    pub fn files(&mut self) -> io::Result<Vec<(String, bool, Vec<u8>)>> {
+        let mut out = Vec::new();
+        for member in self.members() {
+            if member.is_dir {
+                continue;
+            }
+            let deflated = match self.zip.by_index_raw(member.index)?.compression() {
+                CompressionMethod::Stored => false,
+                CompressionMethod::Deflated => true,
+                other => {
+                    return Err(io::Error::other(format!(
+                        "{}: unexpected compression {other}",
+                        member.name
+                    )));
+                }
+            };
+            out.push((member.name, deflated, self.read_index(member.index)?));
+        }
+        Ok(out)
+    }
+}
+
+/// The bytes behind a scan path: a file below `root`, or a member of an
+/// archive below `root`. Absolute paths are taken as they are.
+pub fn read_path(root: &Path, path: &str) -> io::Result<Vec<u8>> {
+    match split_member(path) {
+        Some((archive, member)) => Archive::open(&root.join(archive))?
+            .read(member)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{archive} has no member {member}"),
+                )
+            }),
+        None => std::fs::read(root.join(path)),
+    }
+}
+
+/// A file to put in a new archive.
+pub struct NewMember<'a> {
+    pub name: &'a str,
+    pub data: &'a [u8],
+    pub deflate: bool,
+}
+
+/// A zip holding `members` in the order given, with fixed timestamps so
+/// the same input always gives the same bytes.
+pub fn write_zip(members: &[NewMember<'_>]) -> io::Result<Vec<u8>> {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for member in members {
+        let method = if member.deflate {
+            CompressionMethod::Deflated
+        } else {
+            CompressionMethod::Stored
+        };
+        writer.start_file(
+            member.name,
+            SimpleFileOptions::default().compression_method(method),
+        )?;
+        writer.write_all(member.data)?;
+    }
+    Ok(writer.finish()?.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn written_archives_read_back() {
+        let data = write_zip(&[
+            NewMember {
+                name: "assets/a/lang/en_us.json",
+                data: b"{}",
+                deflate: true,
+            },
+            NewMember {
+                name: "dir/",
+                data: b"",
+                deflate: false,
+            },
+            NewMember {
+                name: "../escape.json",
+                data: b"x",
+                deflate: false,
+            },
+        ])
+        .unwrap();
+        let mut archive = Archive::from_bytes(data).unwrap();
+        assert_eq!(archive.names(), ["assets/a/lang/en_us.json", "dir/"]);
+        assert_eq!(
+            archive.read("assets/a/lang/en_us.json").unwrap().unwrap(),
+            b"{}"
+        );
+        assert!(archive.read("missing").unwrap().is_none());
+        let files = archive.files().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].1);
+    }
+
+    #[test]
+    fn member_paths_split_at_the_first_separator() {
+        assert_eq!(
+            split_member("mods/a.jar!/assets/a/lang/en_us.json"),
+            Some(("mods/a.jar", "assets/a/lang/en_us.json"))
+        );
+        assert_eq!(split_member("config/a.json"), None);
+        assert_eq!(member_path("mods/a.jar", "x/y"), "mods/a.jar!/x/y");
+    }
+}

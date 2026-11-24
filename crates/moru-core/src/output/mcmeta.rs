@@ -1,4 +1,4 @@
-//! `output/mcmeta_text.py`: fit the `pack.mcmeta` description into the
+//! Fit the `pack.mcmeta` description into the
 //! two visual lines the resource-pack screen shows. The screen drops the
 //! overflow from the end, where the moru.gg link sits, so the description
 //! is trimmed from the front instead.
@@ -135,7 +135,6 @@ pub fn fit_description(text: &str) -> String {
 mod tests {
     use super::*;
 
-    // tests/test_mcmeta_text.py
     #[test]
     fn widths() {
         assert_eq!(text_width("모루"), 16);

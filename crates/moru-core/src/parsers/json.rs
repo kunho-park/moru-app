@@ -1,69 +1,56 @@
-//! `parsers/json_parser.py`: lang JSON with error recovery (trailing
-//! commas, `//` comments), flattened to dotted keys; write-back fills the
-//! original structure.
+//! Lang JSON, flattened to dotted keys; write-back fills the original
+//! structure.
+//!
+//! Mod authors ship hand-edited JSON, so reading is lenient in the ways
+//! real files need: a byte-order mark is ignored, tabs read as spaces (a
+//! raw tab inside a string would otherwise reject the file), and when the
+//! text does not parse, trailing commas and then `//` comments are removed
+//! before trying again. A key given twice keeps its first position and its
+//! last value, as Minecraft's own loader ends up with the last value.
 
-use std::path::Path;
 use std::sync::LazyLock;
 
-use indexmap::IndexMap;
 use regex::Regex;
+use serde_json::{Map, Value};
 
 use super::{Entries, ParserError, is_metadata_key};
-use crate::pyjson::{self, Json, LoadError};
-use crate::pyre;
-use crate::pytext;
 
-/// `re.sub(r'("(?:\\?.)*?")|,\s*([]}])', r"\1\2", content)`.
+/// A string (kept) or a comma right before `]`/`}` (dropped).
 static TRAILING_COMMA_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r#"("(?:\\?.)*?")|,[{}]*([\]}}])"#, pyre::SPACE))
-        .expect("trailing comma pattern compiles")
+    Regex::new(r#"("(?:\\?.)*?")|,\s*([\]}])"#).expect("trailing comma pattern compiles")
 });
 
-/// `COMMENT_PATTERN = re.compile(r"^\s*//.*$|//.*$", re.MULTILINE)`.
-static COMMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"(?m)^[{}]*//.*$|//.*$", pyre::SPACE)).expect("comment pattern compiles")
-});
+static COMMENT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*//.*$|//.*$").expect("comment pattern compiles"));
 
-fn as_object(value: Json) -> IndexMap<String, Json> {
+pub type Object = Map<String, Value>;
+
+fn as_object(value: Value) -> Object {
     match value {
-        Json::Object(map) => map,
-        other => IndexMap::from([("_root".to_owned(), other)]),
+        Value::Object(map) => map,
+        other => Object::from_iter([("_root".to_owned(), other)]),
     }
 }
 
-/// `JSONParser._load_json_content`: as-is, then without trailing commas,
-/// then without `//` comments. A non-object root is wrapped as `_root`.
-///
-/// Only decode errors move on to the next attempt; the integer-size
-/// `ValueError` escapes at once, as in Python.
-pub fn load_json_content(content: &str) -> Result<IndexMap<String, Json>, LoadError> {
+/// The document as an object: as written, then without trailing commas,
+/// then without `//` comments. A non-object root sits under `_root`, a
+/// metadata key, so it yields no entries.
+pub fn load_json_content(content: &str) -> Result<Object, serde_json::Error> {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let content = content.replace('\t', " ");
-    match pyjson::loads(&content) {
-        Ok(value) => return Ok(as_object(value)),
-        Err(error) if !error.is_decode() => return Err(error),
-        Err(_) => {}
+    if let Ok(value) = serde_json::from_str(&content) {
+        return Ok(as_object(value));
     }
     let fixed = TRAILING_COMMA_RE.replace_all(&content, "${1}${2}");
-    match pyjson::loads(&fixed) {
-        Ok(value) => return Ok(as_object(value)),
-        Err(error) if !error.is_decode() => return Err(error),
-        Err(_) => {}
+    if let Ok(value) = serde_json::from_str(&fixed) {
+        return Ok(as_object(value));
     }
     let cleaned = COMMENT_RE.replace_all(&content, "");
-    pyjson::loads(&cleaned).map(as_object)
+    serde_json::from_str(&cleaned).map(as_object)
 }
 
-/// The `ValueError` message `load_data` wraps in a `ParseError`.
-fn syntax_error(error: LoadError) -> ParserError {
-    match error {
-        LoadError::Decode { .. } => ParserError::Syntax(format!("Invalid JSON syntax: {error}")),
-        LoadError::IntDigits(_) => ParserError::Syntax(error.to_string()),
-    }
-}
-
-/// `JSONParser._flatten_json`: string leaves under dotted / indexed keys,
-/// metadata subtrees pruned.
-pub fn flatten(data: &IndexMap<String, Json>) -> Entries {
+/// String leaves under dotted / indexed keys, metadata subtrees pruned.
+pub fn flatten(data: &Object) -> Entries {
     let mut result = Entries::new();
     flatten_object(data, "", &mut result);
     result
@@ -81,7 +68,7 @@ fn index_key(prefix: &str, index: usize) -> String {
     format!("{prefix}[{index}]")
 }
 
-fn flatten_object(data: &IndexMap<String, Json>, prefix: &str, result: &mut Entries) {
+fn flatten_object(data: &Object, prefix: &str, result: &mut Entries) {
     for (key, value) in data {
         if is_metadata_key(key) {
             continue;
@@ -90,13 +77,13 @@ fn flatten_object(data: &IndexMap<String, Json>, prefix: &str, result: &mut Entr
     }
 }
 
-fn flatten_value(value: &Json, key: String, result: &mut Entries) {
+fn flatten_value(value: &Value, key: String, result: &mut Entries) {
     match value {
-        Json::Str(text) => {
+        Value::String(text) => {
             result.insert(key, text.clone());
         }
-        Json::Object(map) => flatten_object(map, &key, result),
-        Json::Array(items) => {
+        Value::Object(map) => flatten_object(map, &key, result),
+        Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
                 flatten_value(item, index_key(&key, index), result);
             }
@@ -105,30 +92,23 @@ fn flatten_value(value: &Json, key: String, result: &mut Entries) {
     }
 }
 
-/// `JSONParser.parse_text`: flattened strings from raw JSON text.
+/// Flattened strings from raw JSON text.
 pub fn parse_text(content: &str) -> Result<Entries, ParserError> {
     load_json_content(content)
         .map(|data| flatten(&data))
-        .map_err(syntax_error)
+        .map_err(|error| ParserError::Syntax(format!("Invalid JSON syntax: {error}")))
 }
 
-/// `JSONParser(path).parse()`.
-pub fn parse_file(path: &Path) -> Result<Entries, ParserError> {
-    let content = pytext::read_text(path).map_err(ParserError::Read)?;
-    parse_text(&content)
-}
-
-/// `JSONParser._update_nested_values`: replace string leaves whose
-/// flattened key has a translation (metadata keys included).
-fn update_nested(value: &mut Json, flat: &Entries, prefix: &str) {
+/// Replace string leaves whose flattened key has a translation (metadata
+/// keys included).
+fn update_nested(value: &mut Value, flat: &Entries, prefix: &str) {
     match value {
-        Json::Object(map) => {
+        Value::Object(map) => {
             for (key, item) in map.iter_mut() {
-                let new_key = child_key(prefix, key);
-                update_leaf(item, flat, new_key);
+                update_leaf(item, flat, child_key(prefix, key));
             }
         }
-        Json::Array(items) => {
+        Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
                 update_leaf(item, flat, index_key(prefix, index));
             }
@@ -137,39 +117,50 @@ fn update_nested(value: &mut Json, flat: &Entries, prefix: &str) {
     }
 }
 
-fn update_leaf(item: &mut Json, flat: &Entries, key: String) {
+fn update_leaf(item: &mut Value, flat: &Entries, key: String) {
     match item {
-        Json::Str(text) => {
+        Value::String(text) => {
             if let Some(translated) = flat.get(&key) {
                 text.clone_from(translated);
             }
         }
-        Json::Object(_) | Json::Array(_) => update_nested(item, flat, &key),
+        Value::Object(_) | Value::Array(_) => update_nested(item, flat, &key),
         _ => {}
     }
 }
 
-/// The text `JSONParser.dump` writes: the original structure (or the flat
-/// data, when the original does not load) with translated leaves, indented
-/// by four.
-pub fn dump_text(original_content: &str, data: &Entries) -> String {
-    let mut structure = match load_json_content(original_content) {
-        Ok(map) => Json::Object(map),
-        Err(_) => pyjson::object_of(data),
-    };
-    update_nested(&mut structure, data, "");
-    pyjson::dumps_indent(&structure, 4)
+/// Pretty JSON with the given indent; non-ASCII text is written as is.
+pub fn to_pretty(value: &Value, indent: usize) -> String {
+    use serde::Serialize;
+    let indent = " ".repeat(indent);
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
+    let mut out = Vec::new();
+    let mut serializer = serde_json::Serializer::with_formatter(&mut out, formatter);
+    value
+        .serialize(&mut serializer)
+        .expect("a Value always serializes");
+    String::from_utf8(out).expect("serde_json writes UTF-8")
 }
 
-/// `JSONParser(path, original_path).dump(data)`.
-pub fn dump_file(
-    path: &Path,
-    original_path: Option<&Path>,
-    data: &Entries,
-) -> Result<(), ParserError> {
-    let source = original_path.unwrap_or(path);
-    let original = pytext::read_text(source).map_err(ParserError::Read)?;
-    pytext::write_text(path, &dump_text(&original, data)).map_err(ParserError::Write)
+/// A flat string mapping as a JSON object, in order.
+pub fn object_of<'a>(entries: impl IntoIterator<Item = (&'a String, &'a String)>) -> Value {
+    Value::Object(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+            .collect(),
+    )
+}
+
+/// The original structure (or the flat data, when the original does not
+/// load) with translated leaves, indented by four.
+pub fn dump_text(original_content: &str, data: &Entries) -> String {
+    let mut structure = match load_json_content(original_content) {
+        Ok(map) => Value::Object(map),
+        Err(_) => object_of(data),
+    };
+    update_nested(&mut structure, data, "");
+    to_pretty(&structure, 4)
 }
 
 #[cfg(test)]
@@ -197,6 +188,22 @@ mod tests {
             parse_text("{\"a\": }"),
             Err(ParserError::Syntax(_))
         ));
+    }
+
+    #[test]
+    fn bom_tabs_and_duplicate_keys() {
+        assert_eq!(
+            parse_text("\u{FEFF}{\"a\": \"x\"}").unwrap(),
+            entries(&[("a", "x")])
+        );
+        assert_eq!(
+            parse_text("{\"a\": \"x\ty\"}").unwrap(),
+            entries(&[("a", "x y")])
+        );
+        assert_eq!(
+            parse_text(r#"{"a": "1", "b": "2", "a": "3"}"#).unwrap(),
+            entries(&[("a", "3"), ("b", "2")])
+        );
     }
 
     #[test]

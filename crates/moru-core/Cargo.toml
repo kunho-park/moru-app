@@ -1,6 +1,6 @@
 [package]
 name = "moru-core"
-description = "moru's translation core, ported from the Python engine with golden parity"
+description = "moru's translation core: modpack scan, lang files, placeholders, batching, validation, export"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,13 +10,15 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
-crc32fast.workspace = true
-flate2.workspace = true
 indexmap.workspace = true
+rayon.workspace = true
 regex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 toml.workspace = true
+xxhash-rust.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true

@@ -1,4 +1,4 @@
-//! Prompt-batch packing — port of `engine/src/moru_engine/batching.py`.
+//! Prompt-batch packing.
 //!
 //! [`pack_batches`] packs entries greedily in input order (30 entries /
 //! 8,000 characters by default) while keeping numbered sibling runs
@@ -8,9 +8,8 @@
 //! and the result is handed back to every occurrence. Continuation-run
 //! members are never merged.
 //!
-//! Entry maps are [`IndexMap`]s: like Python dicts they keep insertion
-//! order, and that order decides packing. Character limits count Unicode
-//! scalar values, as Python's `len()` does.
+//! Entry maps keep insertion order, and that order decides packing.
+//! Character limits count Unicode scalar values.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -19,36 +18,32 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use regex::Regex;
 
-use crate::pyre;
+use crate::text;
 
 pub const DEFAULT_BATCH_SIZE: usize = 30;
 pub const DEFAULT_MAX_BATCH_CHARS: usize = 8000;
 
-/// Ordered `key -> text` entries, like the engine's `dict[str, str]`.
+/// Ordered `key -> text` entries.
 pub type Entries = IndexMap<String, String>;
 
 /// A key whose tail is an ordinal: `...tooltip2`, `...desc.3`,
 /// `...description[4]`. The stem keeps the separator, so `tooltip2` and
-/// `tooltip.2` never join the same run. `\n?\z` reproduces Python's `$`,
-/// which also matches before a final newline.
+/// `tooltip.2` never join the same run.
 static NUMBERED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    let digit = pyre::digit_class();
-    Regex::new(&format!(
-        r"\A(?P<stem>.*?)(?:\[(?P<braced>{digit}+)\]|(?P<bare>{digit}+))\n?\z"
-    ))
-    .expect("numbered key pattern compiles")
+    Regex::new(r"\A(?P<stem>.*?)(?:\[(?P<braced>\d+)\]|(?P<bare>\d+))\z")
+        .expect("numbered key pattern compiles")
 });
 
-/// A trailing ordinal compared by value like Python's `int()`, at any
-/// length and in any `Nd` script.
+/// A trailing ordinal compared by value, at any length and in any digit
+/// script.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Ordinal(Vec<u8>);
+struct Ordinal(Vec<u32>);
 
 impl Ordinal {
     fn parse(digits: &str) -> Ordinal {
-        let values: Vec<u8> = digits
+        let values: Vec<u32> = digits
             .chars()
-            .map(|c| pyre::digit_value(c).expect("matched a Python digit"))
+            .map(|c| text::digit_value(c).expect("matched a decimal digit"))
             .skip_while(|&value| value == 0)
             .collect();
         Ordinal(values)

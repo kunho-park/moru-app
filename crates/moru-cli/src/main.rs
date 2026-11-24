@@ -1,6 +1,8 @@
 //! `moru`: the headless command line.
 
+mod bench;
 mod export;
+mod lock;
 mod scan;
 
 use std::io::{self, Read};
@@ -26,7 +28,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Parity checks against the Python engine's golden files.
+    /// Recompute the frozen cases in `golden/`.
     Golden {
         #[command(subcommand)]
         command: GoldenCommand,
@@ -46,9 +48,10 @@ enum Command {
         #[arg(long)]
         no_dedup: bool,
     },
-    /// Scan a modpack for translatable files (like `moru_engine.cli scan`).
+    /// Scan a modpack for translatable files. Reads only; nothing is
+    /// written into the modpack.
     Scan {
-        modpack_path: String,
+        modpack_path: PathBuf,
         /// Source locale (xx_yy).
         #[arg(long, default_value = "en_us")]
         source: String,
@@ -58,6 +61,13 @@ enum Command {
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
+        /// Remember what each archive holds here, and skip archives that
+        /// did not change on the next scan.
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Print where the time went, on stderr.
+        #[arg(long)]
+        timings: bool,
     },
     /// Write the resource pack (and lang overrides) for translated entries.
     Export {
@@ -73,6 +83,16 @@ enum Command {
         /// `<stem>_overrides.zip` next to it for the overrides.
         #[arg(long)]
         zip: Option<PathBuf>,
+    },
+    /// Inspect, plan against and merge `moru.lock` files.
+    Lock {
+        #[command(subcommand)]
+        command: lock::LockCommand,
+    },
+    /// Benchmark helpers.
+    Bench {
+        #[command(subcommand)]
+        command: bench::BenchCommand,
     },
 }
 
@@ -122,8 +142,19 @@ fn main() -> ExitCode {
             source,
             target,
             json,
-        } => scan::run(&modpack_path, &source, &target, json),
+            cache_dir,
+            timings,
+        } => scan::run(&scan::Args {
+            modpack: modpack_path,
+            source,
+            target,
+            json,
+            cache_dir,
+            timings,
+        }),
         Command::Export { entries, out, zip } => export::run(&entries, &out, zip.as_deref()),
+        Command::Lock { command } => lock::run(command),
+        Command::Bench { command } => bench::run(command),
     };
     outcome.unwrap_or_else(|message| {
         eprintln!("moru: {message}");

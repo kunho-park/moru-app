@@ -1,18 +1,16 @@
-//! moru's translation core, ported module by module from the Python engine
-//! (`engine/src/moru_engine`) with golden parity: `engine/tools/golden_dump.py`
-//! records v1's results in `golden/`, and [`golden::check_dir`] proves the
-//! port reproduces them exactly.
+//! moru's translation core: scanning a modpack, reading and writing lang
+//! files, protecting placeholders, batching, validation and the resource
+//! pack export. `golden/` holds frozen expected results; [`golden::check_dir`]
+//! recomputes them.
 
+pub mod archive;
 pub mod batching;
 pub mod golden;
 pub mod handlers;
+pub mod lock;
 pub mod output;
 pub mod parsers;
 pub mod placeholder;
-pub mod pyjson;
-pub mod pypath;
-pub mod pyre;
-pub mod pytext;
 pub mod scanner;
+pub mod text;
 pub mod validator;
-pub mod zipfile;

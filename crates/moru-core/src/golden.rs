@@ -1,4 +1,4 @@
-//! Golden parity with the Python engine (moru-next APP.md A3).
+//! Golden parity with the Python engine.
 //!
 //! `engine/tools/golden_dump.py` writes v1's results to `golden/*.json`;
 //! this module recomputes every case with the Rust port and compares. The
@@ -16,6 +16,9 @@ use serde_json::{Value, json};
 use crate::batching::{self, Entries};
 use crate::placeholder;
 use crate::pyre;
+
+mod m2;
+mod tree;
 
 /// Pass/fail counts for one section of one golden file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +257,13 @@ pub fn check_dir(dir: &Path) -> Result<Vec<SectionReport>, GoldenError> {
         dir,
         "unicode_classes.json",
     )?)?);
+    reports.extend(m2::check_lang(&GoldenFile::load(dir, "lang.json")?)?);
+    reports.extend(m2::check_scan(&GoldenFile::load(dir, "scan.json")?)?);
+    reports.extend(m2::check_validate(&GoldenFile::load(
+        dir,
+        "validate.json",
+    )?)?);
+    reports.extend(m2::check_export(&GoldenFile::load(dir, "export.json")?)?);
     Ok(reports)
 }
 

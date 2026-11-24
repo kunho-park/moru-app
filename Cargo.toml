@@ -12,10 +12,16 @@ publish = false
 
 [workspace.dependencies]
 moru-core = { path = "crates/moru-core" }
+base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+flate2 = "1"
 indexmap = { version = "2", features = ["serde"] }
 regex = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+# TOML 1.0, the spec Python's tomllib reads (toml 1.x reads TOML 1.1).
+toml = "0.8"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

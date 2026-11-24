@@ -109,6 +109,11 @@ static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("token pattern compiles")
 });
 
+/// Every protected token in `text`, in order (`TOKEN_RE.findall`).
+pub fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    TOKEN_RE.find_iter(text).map(|m| m.as_str())
+}
+
 /// Patchouli macro bodies rendered as a line break or list bullet.
 static PATCHOULI_BREAK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"\A(?:br2?|2br|p|li{}?)\z", pyre::digit_class()))

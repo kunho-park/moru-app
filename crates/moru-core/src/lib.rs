@@ -5,5 +5,14 @@
 
 pub mod batching;
 pub mod golden;
+pub mod handlers;
+pub mod output;
+pub mod parsers;
 pub mod placeholder;
+pub mod pyjson;
+pub mod pypath;
 pub mod pyre;
+pub mod pytext;
+pub mod scanner;
+pub mod validator;
+pub mod zipfile;

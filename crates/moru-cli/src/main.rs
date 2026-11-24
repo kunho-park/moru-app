@@ -1,4 +1,7 @@
-//! `moru` — the headless command line of moru-next.
+//! `moru`: the headless command line.
+
+mod export;
+mod scan;
 
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -43,6 +46,34 @@ enum Command {
         #[arg(long)]
         no_dedup: bool,
     },
+    /// Scan a modpack for translatable files (like `moru_engine.cli scan`).
+    Scan {
+        modpack_path: String,
+        /// Source locale (xx_yy).
+        #[arg(long, default_value = "en_us")]
+        source: String,
+        /// Target locale (xx_yy).
+        #[arg(long, default_value = "ko_kr")]
+        target: String,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write the resource pack (and lang overrides) for translated entries.
+    Export {
+        /// JSON file: `{"modpack_root", "files": [{"source_path", "fresh",
+        /// "full", "namespace"}]}`, optionally with `source_locale`,
+        /// `target_locale`, `pack_format` (or `mc_version`) and `description`.
+        #[arg(long)]
+        entries: PathBuf,
+        /// Output directory; `resourcepack/` and `overrides/` go below it.
+        #[arg(long)]
+        out: PathBuf,
+        /// Also zip the trees: this path for the resource pack,
+        /// `<stem>_overrides.zip` next to it for the overrides.
+        #[arg(long)]
+        zip: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -86,6 +117,13 @@ fn main() -> ExitCode {
             print_json(&batch(&input, batch_size, max_batch_chars, no_dedup)?);
             Ok(ExitCode::SUCCESS)
         }),
+        Command::Scan {
+            modpack_path,
+            source,
+            target,
+            json,
+        } => scan::run(&modpack_path, &source, &target, json),
+        Command::Export { entries, out, zip } => export::run(&entries, &out, zip.as_deref()),
     };
     outcome.unwrap_or_else(|message| {
         eprintln!("moru: {message}");
@@ -99,7 +137,7 @@ fn golden_check(dir: &std::path::Path) -> Result<ExitCode, String> {
     for report in &reports {
         let failed = report.failures.len();
         println!(
-            "{:<12} {:<20} {:>5}/{:<5} {}",
+            "{:<12} {:<26} {:>5}/{:<5} {}",
             report.module,
             report.section,
             report.passed,

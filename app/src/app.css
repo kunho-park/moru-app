@@ -1,4 +1,5 @@
 @import 'tailwindcss';
+@import '../../design/fonts.css';
 @import '../../design/tokens.css';
 
 /* Utilities point at the tokens (`bg-surface` → var(--surface)). Tailwind's own palette and scales are cleared so a

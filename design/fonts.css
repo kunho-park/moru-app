@@ -1,0 +1,8 @@
+/* The app bundles the full variable font. moru.gg loads Pretendard's dynamic subsets instead, under the same family name,
+   so tokens.css stays font-agnostic and identical in both places. */
+@font-face {
+  font-family: 'Pretendard Variable';
+  src: url('fonts/PretendardVariable.woff2') format('woff2-variations'); /* Pretendard 1.3.9, OFL-1.1: fonts/Pretendard-LICENSE.txt */
+  font-weight: 45 920;
+  font-display: swap;
+}

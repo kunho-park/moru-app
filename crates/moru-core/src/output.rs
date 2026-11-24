@@ -1,6 +1,7 @@
 //! Installable output for language files: the resource pack
 //! (`pack.mcmeta`, `pack.png`, `assets/<ns>/lang/*` with fresh entries
-//! only), override copies of loose lang files, and the zips.
+//! only, and `moru.lock` when the source text is known), override copies of
+//! loose lang files, and the zips.
 //!
 //! Files another handler owns (Patchouli books, FTB Quests, KubeJS
 //! scripts, quest JSON) are refused with [`OutputError::Unsupported`]
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::archive::{self, NewMember};
 use crate::handlers::{self, Handler};
+use crate::lock::{self, Lock, LockEntry, Modpack, Origin};
 use crate::parsers::{self, Entries, Format, ParserError, json::to_pretty};
 use crate::text;
 
@@ -29,7 +31,6 @@ pub const DEFAULT_PACK_FORMAT: u32 = 15;
 pub const MINOR_VERSION_ERA_FORMAT: u32 = 65;
 pub const RESOURCEPACK_DIRNAME: &str = "resourcepack";
 pub const OVERRIDES_DIRNAME: &str = "overrides";
-pub const DEFAULT_DESCRIPTION: &str = "§a모루§7로 번역됨 — §amoru.gg";
 
 /// The bundled anvil icon, shipped as `pack.png`.
 pub const PACK_ICON: &[u8] = include_bytes!("../assets/pack.png");
@@ -259,7 +260,7 @@ pub fn replace_locale_in_path(
 }
 
 /// One source file's translations, ready to route.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileOutput {
     /// A scan path, relative to the modpack root (`mods/m.jar!/…` for an
     /// archive member), or an absolute path to a loose file.
@@ -269,6 +270,12 @@ pub struct FileOutput {
     /// `fresh` plus the translations the modpack already had.
     pub full: Entries,
     pub namespace: String,
+    /// The source text of each key. Only keys found here go into
+    /// `moru.lock`; with no source text anywhere, no lock is written.
+    pub source: Entries,
+    /// Who translated a key, and with which model. Keys not listed count
+    /// as [`Origin::Model`] with [`OutputConfig::model`].
+    pub origins: IndexMap<String, (Origin, Option<String>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,7 +285,14 @@ pub struct OutputConfig {
     pub source_locale: String,
     pub target_locale: String,
     pub pack_format: u32,
-    pub description: String,
+    /// `None` for [`mcmeta::default_description`] in the target language.
+    pub description: Option<String>,
+    /// The release being translated, recorded in `moru.lock`; its version
+    /// also goes into the default description.
+    pub modpack: Option<Modpack>,
+    pub glossary: Option<String>,
+    /// The model behind entries without an origin of their own.
+    pub model: Option<String>,
 }
 
 fn join(base: &str, rel: &str) -> String {
@@ -293,8 +307,18 @@ impl OutputConfig {
             source_locale: "en_us".to_owned(),
             target_locale: "ko_kr".to_owned(),
             pack_format: DEFAULT_PACK_FORMAT,
-            description: DEFAULT_DESCRIPTION.to_owned(),
+            description: None,
+            modpack: None,
+            glossary: None,
+            model: None,
         }
+    }
+
+    pub fn description(&self) -> String {
+        self.description.clone().unwrap_or_else(|| {
+            let version = self.modpack.as_ref().and_then(|m| m.version.as_deref());
+            mcmeta::default_description(&self.target_locale, version)
+        })
     }
 
     pub fn resourcepack_dir(&self) -> String {
@@ -330,6 +354,16 @@ pub struct GenerationResult {
     pub skipped_existing: usize,
     pub jar_data_losses: Vec<JarDataLoss>,
     pub errors: Vec<String>,
+    /// What this export translated, whenever some file came with its
+    /// source text: the app keeps it with the job and sends it to moru.gg.
+    pub lock: Option<Lock>,
+    /// Where the lock was written: the resource pack's root, when there is
+    /// a resource pack. An export without one never makes a pack just to
+    /// carry the lock, since moru.gg would list it as a download that does
+    /// nothing.
+    pub lock_path: Option<String>,
+    /// Translated keys left out of the lock for want of their source text.
+    pub lock_skipped: usize,
 }
 
 #[derive(Debug)]
@@ -480,7 +514,95 @@ pub fn generate(
         fs::write(&icon, PACK_ICON)?;
         result.pack_icon = Some(icon);
     }
+    result.lock = build_lock(config, files, &mut result);
+    if let Some(lock) = result
+        .lock
+        .as_ref()
+        .filter(|_| result.pack_mcmeta.is_some())
+    {
+        let path = join(&config.resourcepack_dir(), lock::FILE_NAME);
+        fs::write(&path, lock.to_string())?;
+        result.lock_path = Some(path);
+    }
     Ok(result)
+}
+
+/// The name `moru.lock` gives a translated file: where it lands in the
+/// export, `resourcepack/<path in the pack>` or `overrides/<path in the
+/// modpack>`. `None` for files no channel delivers.
+pub fn file_id(config: &OutputConfig, source_path: &str, namespace: &str) -> Option<String> {
+    let id = match route_for(source_path) {
+        Route::ResourcePack => format!(
+            "{RESOURCEPACK_DIRNAME}/{}",
+            lang_pack_path(config, source_path, namespace)
+        ),
+        Route::Override => format!(
+            "{OVERRIDES_DIRNAME}/{}",
+            override_pack_path(config, source_path)
+        ),
+        Route::SkipJarData | Route::SkipExtracted => return None,
+    };
+    Some(id.replace('\\', "/"))
+}
+
+/// What `files` translated, as `moru.lock` records it; `None` when no file
+/// came with its source text.
+fn build_lock(
+    config: &OutputConfig,
+    files: &[FileOutput],
+    result: &mut GenerationResult,
+) -> Option<Lock> {
+    if files.iter().all(|file| file.source.is_empty()) {
+        return None;
+    }
+    let mut lock = Lock::new(&config.source_locale, &config.target_locale);
+    lock.modpack.clone_from(&config.modpack);
+    lock.glossary.clone_from(&config.glossary);
+    let skipped = &mut result.lock_skipped;
+    for file in files {
+        let Some(id) = file_id(config, &file.source_path, &file.namespace) else {
+            continue;
+        };
+        let mut entries = Vec::with_capacity(file.full.len());
+        for (key, translation) in &file.full {
+            let Some(source) = file.source.get(key) else {
+                *skipped += 1;
+                continue;
+            };
+            let (origin, model) = file
+                .origins
+                .get(key)
+                .map_or((Origin::Model, None), |(origin, model)| {
+                    (*origin, model.as_deref())
+                });
+            let model = model.or(config.model.as_deref());
+            entries.push((
+                key.clone(),
+                LockEntry::new(source, translation, origin, model),
+            ));
+        }
+        if entries.is_empty() {
+            continue;
+        }
+        // Two sources merged into one output file (the same lang path in
+        // two jars) can't share one source hash; the first one is kept.
+        if lock.files().contains_key(&id) {
+            *skipped += entries.len();
+            continue;
+        }
+        match archive::read_path(Path::new(&config.modpack_root), &file.source_path) {
+            Ok(bytes) => lock.insert_file(id, &bytes, entries),
+            Err(error) => {
+                *skipped += entries.len();
+                result.errors.push(format!(
+                    "Failed to read {} for {}: {error}",
+                    file.source_path,
+                    lock::FILE_NAME
+                ));
+            }
+        }
+    }
+    Some(lock)
 }
 
 /// Some handler reads this extension, but no lang parser does.
@@ -519,23 +641,27 @@ fn asset_relative(config: &OutputConfig, source_path: &str) -> Option<String> {
     None
 }
 
-fn lang_output_path(config: &OutputConfig, file: &FileOutput) -> String {
-    let assets = join(&config.resourcepack_dir(), "assets");
-    if let Some(rel) = asset_relative(config, &file.source_path) {
-        return join(&assets, &rel);
+/// The lang file's path inside the resource pack.
+fn lang_pack_path(config: &OutputConfig, source_path: &str, namespace: &str) -> String {
+    if let Some(rel) = asset_relative(config, source_path) {
+        return format!("assets/{rel}");
     }
-    let namespace = if file.namespace.is_empty() {
+    let namespace = if namespace.is_empty() {
         "minecraft"
     } else {
-        &file.namespace
+        namespace
     };
-    let suffix = match suffix_as_written(&file.source_path) {
+    let suffix = match suffix_as_written(source_path) {
         "" => ".json",
         suffix => suffix,
     };
+    format!("assets/{namespace}/lang/{}{suffix}", config.target_locale)
+}
+
+fn lang_output_path(config: &OutputConfig, file: &FileOutput) -> String {
     join(
-        &join(&join(&assets, namespace), "lang"),
-        &format!("{}{suffix}", config.target_locale),
+        &config.resourcepack_dir(),
+        &lang_pack_path(config, &file.source_path, &file.namespace),
     )
 }
 
@@ -574,7 +700,7 @@ fn write_pack_mcmeta(config: &OutputConfig) -> io::Result<String> {
     }
     pack.insert(
         "description".to_owned(),
-        Value::String(mcmeta::fit_description(&config.description)),
+        Value::String(mcmeta::fit_description(&config.description())),
     );
     let path = join(&config.resourcepack_dir(), "pack.mcmeta");
     fs::create_dir_all(config.resourcepack_dir())?;
@@ -597,14 +723,21 @@ fn modpack_relative(config: &OutputConfig, source_path: &str) -> String {
     }
 }
 
-fn override_output_path(config: &OutputConfig, file: &FileOutput) -> String {
-    let rel = replace_locale_in_path(
-        &modpack_relative(config, &file.source_path),
+/// The override's path below the modpack root, locale swapped.
+fn override_pack_path(config: &OutputConfig, source_path: &str) -> String {
+    replace_locale_in_path(
+        &modpack_relative(config, source_path),
         &config.source_locale,
         &config.target_locale,
         true,
-    );
-    join(&config.overrides_dir(), &rel)
+    )
+}
+
+fn override_output_path(config: &OutputConfig, file: &FileOutput) -> String {
+    join(
+        &config.overrides_dir(),
+        &override_pack_path(config, &file.source_path),
+    )
 }
 
 /// The full merged file at its modpack-relative path. The folder is

@@ -314,6 +314,7 @@ dependencies = [
  "indexmap",
  "moru-core",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

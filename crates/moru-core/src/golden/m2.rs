@@ -336,7 +336,7 @@ fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> 
     config.source_locale = file.str(cfg, "source_locale")?.to_owned();
     config.target_locale = file.str(cfg, "target_locale")?.to_owned();
     config.pack_format = file.usize(cfg, "pack_format")? as u32;
-    config.description = file.str(cfg, "description")?.to_owned();
+    config.description = Some(file.str(cfg, "description")?.to_owned());
     let mut files = Vec::new();
     for item in case["files"]
         .as_array()
@@ -347,6 +347,7 @@ fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> 
             fresh: file.string_pairs(&item["fresh"])?,
             full: file.string_pairs(&item["full"])?,
             namespace: file.str(item, "namespace")?.to_owned(),
+            ..FileOutput::default()
         });
     }
     let mut actual = case.clone();

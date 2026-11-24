@@ -6,7 +6,8 @@ to know which lines were translated from which English text, and which were chec
 project uses.
 
 moru keeps `moru.lock` with each translation job and puts a copy at the root of every resource pack
-it exports. It never writes into the modpack folder.
+it exports. A translation without a resource pack keeps its lock with the job and on moru.gg. moru
+never writes it into the modpack folder.
 
 ## What it is for
 

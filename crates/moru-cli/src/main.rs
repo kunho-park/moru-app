@@ -74,6 +74,10 @@ enum Command {
         /// JSON file: `{"modpack_root", "files": [{"source_path", "fresh",
         /// "full", "namespace"}]}`, optionally with `source_locale`,
         /// `target_locale`, `pack_format` (or `mc_version`) and `description`.
+        /// With per-file `source` (key -> source text) the export also
+        /// writes `moru.lock`; per-file `origin` (key -> `"review"` or
+        /// `["model", "<maker>/<model>"]`) and top-level `model`, `modpack`
+        /// (`curseforge`, `version`, `name`) and `glossary` go into it.
         #[arg(long)]
         entries: PathBuf,
         /// Output directory; `resourcepack/` and `overrides/` go below it.

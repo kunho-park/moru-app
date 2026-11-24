@@ -43,6 +43,7 @@ fn file(
         fresh: entries(fresh),
         full: entries(full),
         namespace: namespace.to_owned(),
+        ..FileOutput::default()
     }
 }
 
@@ -397,4 +398,241 @@ fn zips_hold_the_tree_sorted_by_components() {
     let mut zip = Archive::open(&path).unwrap();
     assert_eq!(zip.names(), ["a/b", "a-b"]);
     assert_eq!(zip.read("a-b").unwrap().unwrap(), b"1");
+}
+
+#[test]
+fn file_ids_name_where_the_file_lands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = config(tmp.path());
+    let id = |config: &OutputConfig, path: &str, namespace: &str| file_id(config, path, namespace);
+    assert_eq!(
+        id(
+            &config,
+            "mods/create-6.0.4.jar!/assets/create/lang/en_us.json",
+            "create"
+        )
+        .as_deref(),
+        Some("resourcepack/assets/create/lang/ko_kr.json")
+    );
+    assert_eq!(
+        id(&config, "kubejs/assets/test/lang/en_us.json", "test").as_deref(),
+        Some("overrides/kubejs/assets/test/lang/ko_kr.json")
+    );
+    assert_eq!(
+        id(&config, "config/demo/en_us.json", "").as_deref(),
+        Some("overrides/config/demo/ko_kr.json")
+    );
+    assert_eq!(id(&config, "mods/x.jar!/data/x/recipes/a.json", "x"), None);
+    // Old packs keep the locale's case in the file name, and so does the id.
+    config.pack_format = 1;
+    assert_eq!(
+        id(&config, "mods/old.jar!/assets/old/lang/en_US.lang", "old").as_deref(),
+        Some("resourcepack/assets/old/lang/ko_KR.lang")
+    );
+}
+
+const JAR_LANG: &str = r#"{"a": "Alpha", "b": "Beta", "c": "Gamma"}"#;
+
+fn locked_file(
+    source: &str,
+    fresh: &[(&str, &str)],
+    texts: &[(&str, &str)],
+    namespace: &str,
+) -> FileOutput {
+    FileOutput {
+        source: entries(texts),
+        ..file(source, fresh, fresh, namespace)
+    }
+}
+
+#[test]
+fn export_with_source_text_writes_a_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    jar(
+        tmp.path(),
+        "m.jar",
+        &[("assets/m/lang/en_us.json", JAR_LANG)],
+    );
+    let override_text = r#"{"x": "Ex"}"#;
+    write(
+        &tmp.path().join("modpack/config/m/en_us.json"),
+        override_text,
+    );
+    let mut config = config(tmp.path());
+    config.model = Some("codex/gpt-5.6".to_owned());
+    config.glossary = Some("3".to_owned());
+    config.modpack = Some(Modpack {
+        curseforge: Some(42),
+        version: Some("2.0".to_owned()),
+        name: Some("Demo".to_owned()),
+    });
+    let mut jar_file = locked_file(
+        "mods/m.jar!/assets/m/lang/en_us.json",
+        &[("a", "알파"), ("b", "베타"), ("c", "감마")],
+        // `c` has no source text: translated, but left out of the lock.
+        &[("a", "Alpha"), ("b", "Beta")],
+        "m",
+    );
+    jar_file
+        .origins
+        .insert("b".to_owned(), (Origin::Review, None));
+    let files = [
+        jar_file,
+        locked_file("config/m/en_us.json", &[("x", "엑스")], &[("x", "Ex")], ""),
+    ];
+    let result = generate(&config, &files).unwrap();
+
+    let path = result.lock_path.unwrap();
+    assert_eq!(path, join(&config.resourcepack_dir(), "moru.lock"));
+    let lock = Lock::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(result.lock.as_ref(), Some(&lock));
+    assert_eq!(
+        (lock.files().len(), lock.entry_count(), result.lock_skipped),
+        (2, 3, 1)
+    );
+    assert_eq!(
+        (lock.source.as_str(), lock.target.as_str()),
+        ("en_us", "ko_kr")
+    );
+    assert_eq!(lock.modpack, config.modpack);
+    assert_eq!(lock.glossary.as_deref(), Some("3"));
+
+    let jar_lock = &lock.files()["resourcepack/assets/m/lang/ko_kr.json"];
+    // The member's own bytes, as the scan hashes them, not the jar's.
+    assert_eq!(jar_lock.source_hash(), lock::hash(JAR_LANG.as_bytes()));
+    let a = &jar_lock.entries()["a"];
+    assert_eq!(
+        (a.translation(), a.origin(), a.model()),
+        ("알파", Origin::Model, Some("openai/gpt-5.6"))
+    );
+    assert_eq!(a.source_hash(), lock::hash(b"Alpha"));
+    let b = &jar_lock.entries()["b"];
+    assert_eq!((b.origin(), b.model()), (Origin::Review, None));
+    assert!(!jar_lock.entries().contains_key("c"));
+
+    let override_lock = &lock.files()["overrides/config/m/ko_kr.json"];
+    assert_eq!(
+        override_lock.source_hash(),
+        lock::hash(override_text.as_bytes())
+    );
+}
+
+#[test]
+fn export_without_source_text_writes_no_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    jar(
+        tmp.path(),
+        "m.jar",
+        &[("assets/m/lang/en_us.json", JAR_LANG)],
+    );
+    let config = config(tmp.path());
+    let result = generate(
+        &config,
+        &[file(
+            "mods/m.jar!/assets/m/lang/en_us.json",
+            &[("a", "알파")],
+            &[("a", "알파")],
+            "m",
+        )],
+    )
+    .unwrap();
+    assert_eq!((result.lock, result.lock_path), (None, None));
+    assert!(
+        !Path::new(&config.resourcepack_dir())
+            .join("moru.lock")
+            .exists()
+    );
+}
+
+#[test]
+fn overrides_only_export_returns_the_lock_without_a_pack() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        &tmp.path().join("modpack/config/m/en_us.json"),
+        r#"{"x": "Ex"}"#,
+    );
+    let config = config(tmp.path());
+    let result = generate(
+        &config,
+        &[locked_file(
+            "config/m/en_us.json",
+            &[("x", "엑스")],
+            &[("x", "Ex")],
+            "",
+        )],
+    )
+    .unwrap();
+    assert!(result.resourcepack_files.is_empty());
+    let lock = result.lock.unwrap();
+    assert_eq!(lock.files().len(), 1);
+    assert!(lock.files().contains_key("overrides/config/m/ko_kr.json"));
+    // No pack exists only to carry the lock, and the overrides don't take it
+    // into the player's modpack either.
+    assert_eq!(result.lock_path, None);
+    assert_eq!((result.pack_mcmeta, result.pack_icon), (None, None));
+    assert!(!Path::new(&config.resourcepack_dir()).exists());
+    assert!(
+        !Path::new(&config.overrides_dir())
+            .join("moru.lock")
+            .exists()
+    );
+}
+
+#[test]
+fn a_lang_path_shared_by_two_sources_locks_the_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    jar(
+        tmp.path(),
+        "m.jar",
+        &[("assets/m/lang/en_us.json", JAR_LANG)],
+    );
+    jar(
+        tmp.path(),
+        "n.jar",
+        &[("assets/m/lang/en_us.json", r#"{"z": "Zeta"}"#)],
+    );
+    let result = generate(
+        &config(tmp.path()),
+        &[
+            locked_file(
+                "mods/m.jar!/assets/m/lang/en_us.json",
+                &[("a", "알파")],
+                &[("a", "Alpha")],
+                "m",
+            ),
+            locked_file(
+                "mods/n.jar!/assets/m/lang/en_us.json",
+                &[("z", "제타")],
+                &[("z", "Zeta")],
+                "m",
+            ),
+        ],
+    )
+    .unwrap();
+    let lock = result.lock.unwrap();
+    assert_eq!(
+        (lock.files().len(), lock.entry_count(), result.lock_skipped),
+        (1, 1, 1)
+    );
+    let only = &lock.files()["resourcepack/assets/m/lang/ko_kr.json"];
+    assert_eq!(only.source_hash(), lock::hash(JAR_LANG.as_bytes()));
+}
+
+#[test]
+fn description_defaults_to_the_target_language() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = config(tmp.path());
+    config.target_locale = "de_de".to_owned();
+    config.modpack = Some(Modpack {
+        version: Some("1.4".to_owned()),
+        ..Modpack::default()
+    });
+    let mcmeta = fs::read_to_string(write_pack_mcmeta(&config).unwrap()).unwrap();
+    let description: Value = serde_json::from_str(&mcmeta).unwrap();
+    assert_eq!(
+        description["pack"]["description"],
+        "§fDeutsch §7· §f1.4\n§7Neueste Version auf §amoru.gg"
+    );
+    config.description = Some("custom §amoru.gg".to_owned());
+    assert_eq!(config.description(), "custom §amoru.gg");
 }

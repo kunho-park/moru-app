@@ -6,6 +6,8 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+use indexmap::IndexMap;
+use moru_core::lock::{self, Modpack, Origin};
 use moru_core::output::{self, FileOutput, OutputConfig};
 use moru_core::parsers::Entries;
 use serde_json::{Value, json};
@@ -42,9 +44,10 @@ fn config_of(input: &Value, out: &Path) -> Result<OutputConfig, String> {
     if let Some(locale) = string_field(input, "target_locale")? {
         config.target_locale = locale.to_owned();
     }
-    if let Some(description) = string_field(input, "description")? {
-        config.description = description.to_owned();
-    }
+    config.description = string_field(input, "description")?.map(str::to_owned);
+    config.model = string_field(input, "model")?.map(str::to_owned);
+    config.glossary = string_field(input, "glossary")?.map(str::to_owned);
+    config.modpack = modpack_of(&input["modpack"])?;
     config.pack_format = match (&input["pack_format"], string_field(input, "mc_version")?) {
         (Value::Number(n), _) => n
             .as_u64()
@@ -56,6 +59,70 @@ fn config_of(input: &Value, out: &Path) -> Result<OutputConfig, String> {
         _ => return Err("`pack_format` must be a number".to_owned()),
     };
     Ok(config)
+}
+
+fn modpack_of(value: &Value) -> Result<Option<Modpack>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    if !value.is_object() {
+        return Err("`modpack` must be an object".to_owned());
+    }
+    let curseforge = match &value["curseforge"] {
+        Value::Null => None,
+        id => Some(
+            id.as_u64()
+                .ok_or("`modpack.curseforge` must be a project id")?,
+        ),
+    };
+    let text = |key: &str| {
+        string_field(value, key)
+            .map(|text| text.map(str::to_owned))
+            .map_err(|_| format!("`modpack.{key}` must be a string"))
+    };
+    Ok(Some(Modpack {
+        curseforge,
+        version: text("version")?,
+        name: text("name")?,
+    }))
+}
+
+/// `{key: "review"}` or `{key: ["model", "<maker>/<model>"]}`.
+fn origins_of(
+    value: &Value,
+    what: &str,
+) -> Result<IndexMap<String, (Origin, Option<String>)>, String> {
+    let Some(map) = value.as_object() else {
+        return match value {
+            Value::Null => Ok(IndexMap::new()),
+            _ => Err(format!("{what} must be an object")),
+        };
+    };
+    map.iter()
+        .map(|(key, origin)| {
+            let bad = || {
+                format!(
+                    "{what}.{key} must be \"model\", \"tm\", \"hand\", \"review\" or [\"model\", \"<model>\"]"
+                )
+            };
+            let (name, model) = match origin {
+                Value::String(name) => (name.as_str(), None),
+                Value::Array(items) => match items.as_slice() {
+                    [Value::String(name)] => (name.as_str(), None),
+                    [Value::String(name), Value::String(model)] => {
+                        (name.as_str(), Some(model.clone()))
+                    }
+                    _ => return Err(bad()),
+                },
+                _ => return Err(bad()),
+            };
+            let origin = Origin::parse(name).ok_or_else(bad)?;
+            if model.is_some() && origin != Origin::Model {
+                return Err(format!("{what}.{key}: only a \"model\" origin names a model"));
+            }
+            Ok((key.clone(), (origin, model)))
+        })
+        .collect()
 }
 
 fn files_of(input: &Value) -> Result<Vec<FileOutput>, String> {
@@ -73,6 +140,8 @@ fn files_of(input: &Value) -> Result<Vec<FileOutput>, String> {
                 namespace: string_field(file, "namespace")?
                     .unwrap_or_default()
                     .to_owned(),
+                source: entries_of(&file["source"], &format!("files[{index}].source"))?,
+                origins: origins_of(&file["origin"], &format!("files[{index}].origin"))?,
             })
         })
         .collect()
@@ -94,6 +163,19 @@ pub fn run(entries: &Path, out: &Path, zip: Option<&Path>) -> Result<ExitCode, S
     let config = config_of(&input, out)?;
     let files = files_of(&input)?;
     let result = output::generate(&config, &files).map_err(|error| error.to_string())?;
+
+    // Without a resource pack the lock stays beside the export, never in
+    // the modpack.
+    let lock_path = match (&result.lock, &result.lock_path) {
+        (Some(lock), None) => {
+            let path = out.join(lock::FILE_NAME);
+            fs::create_dir_all(out)
+                .and_then(|()| fs::write(&path, lock.to_string()))
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            Some(path.to_string_lossy().into_owned())
+        }
+        (_, path) => path.clone(),
+    };
 
     let mut archives = serde_json::Map::new();
     if let Some(zip) = zip {
@@ -131,6 +213,12 @@ pub fn run(entries: &Path, out: &Path, zip: Option<&Path>) -> Result<ExitCode, S
         })).collect::<Vec<_>>(),
         "errors": result.errors,
         "archives": archives,
+        "lock": result.lock.as_ref().map(|lock| json!({
+            "path": lock_path,
+            "files": lock.files().len(),
+            "entries": lock.entry_count(),
+            "skipped": result.lock_skipped,
+        })),
     });
     println!(
         "{}",

@@ -20,7 +20,6 @@ use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
-use crate::output::{self, Route};
 use crate::parsers::Entries;
 
 /// The format this moru reads and writes.
@@ -91,38 +90,6 @@ fn parse_hex(text: &str) -> Option<u64> {
     canonical
         .then(|| u64::from_str_radix(text, 16).ok())
         .flatten()
-}
-
-/// The lock's name for a translated file: where it lands in the export,
-/// `resourcepack/<path in the pack>` or `overrides/<path in the modpack>`,
-/// with the target locale in place of the source one. `source_path` is
-/// relative to the modpack, archive members written `<archive>!/<member>`.
-/// `None` for files neither channel delivers.
-///
-/// Resource pack ids always spell the locale in lower case, so an old
-/// `en_US.lang` and a modern `en_us.json` of the same mod share one id.
-pub fn file_id(source_path: &str, source: &str, target: &str) -> Option<String> {
-    let path = source_path.replace('\\', "/");
-    match output::route_for(&path) {
-        Route::ResourcePack => {
-            let inner = path
-                .rsplit_once("!/")
-                .map_or(path.as_str(), |(_, member)| member);
-            let lower = inner.to_ascii_lowercase();
-            let at = if lower.starts_with("assets/") {
-                0
-            } else {
-                lower.find("/assets/")? + 1
-            };
-            let rel = output::replace_locale_in_path(&inner[at..], source, target, false);
-            Some(format!("{}/{rel}", output::RESOURCEPACK_DIRNAME))
-        }
-        Route::Override if !path.contains("!/") => {
-            let rel = output::replace_locale_in_path(&path, source, target, true);
-            Some(format!("{}/{rel}", output::OVERRIDES_DIRNAME))
-        }
-        _ => None,
-    }
 }
 
 #[derive(Debug)]
@@ -272,7 +239,8 @@ impl Lock {
         }
     }
 
-    /// Records (or replaces) one file. `id` comes from [`file_id`];
+    /// Records (or replaces) one file. `id` comes from
+    /// [`output::file_id`](crate::output::file_id);
     /// `source_bytes` is the untranslated file as the modpack ships it.
     pub fn insert_file(
         &mut self,
@@ -580,6 +548,14 @@ impl SourceFile {
     pub fn new(bytes: &[u8], entries: Entries) -> Self {
         SourceFile {
             hash: Some(hash(bytes)),
+            entries,
+        }
+    }
+
+    /// The hash a scan already took of the file's bytes.
+    pub fn with_hash(hash: u64, entries: Entries) -> Self {
+        SourceFile {
+            hash: Some(hash),
             entries,
         }
     }
@@ -977,31 +953,6 @@ mod tests {
         // Only model output names a model.
         let entry = LockEntry::new("a", "가", Origin::Review, Some("codex/gpt-5"));
         assert_eq!(entry.model(), None);
-    }
-
-    #[test]
-    fn names_files_by_where_they_land() {
-        assert_eq!(
-            file_id(
-                "mods/create-6.0.4.jar!/assets/create/lang/en_us.json",
-                "en_us",
-                "ko_kr"
-            )
-            .as_deref(),
-            Some("resourcepack/assets/create/lang/ko_kr.json")
-        );
-        assert_eq!(
-            file_id("mods/old.jar!/assets/old/lang/en_US.lang", "en_us", "ko_kr").as_deref(),
-            Some("resourcepack/assets/old/lang/ko_kr.lang")
-        );
-        assert_eq!(
-            file_id("config/demo/en_us.json", "en_us", "ko_kr").as_deref(),
-            Some("overrides/config/demo/ko_kr.json")
-        );
-        assert_eq!(
-            file_id("mods/x.jar!/data/x/recipes/a.json", "en_us", "ko_kr"),
-            None
-        );
     }
 
     fn scan_of_sample() -> BTreeMap<String, SourceFile> {

@@ -1,7 +1,8 @@
-//! Fit the `pack.mcmeta` description into the
-//! two visual lines the resource-pack screen shows. The screen drops the
-//! overflow from the end, where the moru.gg link sits, so the description
-//! is trimmed from the front instead.
+//! The `pack.mcmeta` description: the default one, in the language the
+//! pack translates into, and fitting any description into the two visual
+//! lines the resource-pack screen shows. The screen drops the overflow from
+//! the end, where the moru.gg link sits, so the description is trimmed from
+//! the front instead.
 
 /// The client's wrap width.
 pub const LINE_WIDTH: usize = 157;
@@ -9,6 +10,55 @@ pub const LINE_WIDTH: usize = 157;
 pub const SAFE_LINE_WIDTH: usize = 151;
 pub const MAX_LINES: usize = 2;
 const SECTION: char = '§';
+
+/// Each language's own name and its "latest version at" label, the same
+/// wording moru.gg uses for the packs it builds.
+const LANGUAGES: [(&str, &str, &str); 18] = [
+    ("en_us", "English", "Latest version at"),
+    ("ko_kr", "한국어", "최신 버전은"),
+    ("ja_jp", "日本語", "最新版は"),
+    ("zh_cn", "简体中文", "最新版本见"),
+    ("zh_tw", "繁體中文", "最新版本請見"),
+    ("de_de", "Deutsch", "Neueste Version auf"),
+    ("fr_fr", "Français", "Mises à jour sur"),
+    ("es_es", "Español", "Última versión en"),
+    ("pt_br", "Português", "Mais recente em"),
+    ("it_it", "Italiano", "Ultima versione su"),
+    ("ru_ru", "Русский", "Новые версии на"),
+    ("uk_ua", "Українська", "Нові версії на"),
+    ("pl_pl", "Polski", "Aktualizacje na"),
+    ("tr_tr", "Türkçe", "En son sürüm:"),
+    ("vi_vn", "Tiếng Việt", "Bản mới nhất tại"),
+    ("th_th", "ไทย", "เวอร์ชันล่าสุดที่"),
+    ("id_id", "Bahasa Indonesia", "Versi terbaru di"),
+    ("nl_nl", "Nederlands", "Nieuwste versie op"),
+];
+
+/// The description moru gives a pack: the target language's name (and the
+/// modpack version when known), then where to find newer translations.
+/// Another variant of a listed language (`es_mx`) borrows its wording; any
+/// other locale gets the English label under its own code.
+pub fn default_description(target_locale: &str, version: Option<&str>) -> String {
+    let locale = target_locale.to_lowercase();
+    let language = locale.split('_').next().unwrap_or_default();
+    let (name, latest) = LANGUAGES
+        .iter()
+        .find(|(code, ..)| *code == locale)
+        .or_else(|| {
+            LANGUAGES
+                .iter()
+                .find(|(code, ..)| code.split('_').next() == Some(language))
+        })
+        .map_or((locale.as_str(), LANGUAGES[0].2), |(_, name, latest)| {
+            (*name, *latest)
+        });
+    let mut text = format!("§f{name}");
+    if let Some(version) = version.map(str::trim).filter(|v| !v.is_empty()) {
+        text.push_str(&format!(" §7· §f{version}"));
+    }
+    text.push_str(&format!("\n§7{latest} §amoru.gg"));
+    text
+}
 
 /// Advance width of one character in the default font, the 1px gap
 /// included.
@@ -170,5 +220,38 @@ mod tests {
         let fitted = fit_description(&long);
         assert!(fitted.ends_with("moru.gg"));
         assert!(fits(&fitted, SAFE_LINE_WIDTH, MAX_LINES));
+    }
+
+    #[test]
+    fn every_link_line_fits_the_narrow_list() {
+        for (code, _, latest) in LANGUAGES {
+            let line = format!("§7{latest} §amoru.gg");
+            let width = text_width(&line);
+            assert!(width <= SAFE_LINE_WIDTH, "{code}: {line:?} is {width}px");
+        }
+    }
+
+    #[test]
+    fn default_description_speaks_the_target_language() {
+        assert_eq!(
+            default_description("ko_kr", Some("1.2.0")),
+            "§f한국어 §7· §f1.2.0\n§7최신 버전은 §amoru.gg"
+        );
+        assert_eq!(
+            default_description("ja_JP", None),
+            "§f日本語\n§7最新版は §amoru.gg"
+        );
+        assert_eq!(
+            default_description("es_mx", Some(" ")),
+            "§fEspañol\n§7Última versión en §amoru.gg"
+        );
+        assert_eq!(
+            default_description("eo_uy", None),
+            "§feo_uy\n§7Latest version at §amoru.gg"
+        );
+        for (code, ..) in LANGUAGES {
+            let text = default_description(code, Some("2.10.3"));
+            assert_eq!(fit_description(&text), text, "{code} needs trimming");
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! `moru translate --mock`: a job that runs out of quota pauses with its
 //! progress kept, `--resume` finishes it without asking twice, and the
-//! export carries a lock whose entries name the model.
+//! export writes a lock beside its pack whose entries name the model.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -107,6 +107,8 @@ fn a_quota_pause_resumes_into_a_locked_export() {
     assert_eq!(done["stats"]["failed_entries"], 0);
 
     let lock_path = done["export"]["lock"].as_str().unwrap();
+    assert_eq!(Path::new(lock_path), out.join("moru.lock"));
+    assert!(!out.join("resourcepack/moru.lock").exists());
     let lock = Lock::read(Path::new(lock_path)).unwrap();
     let entries: Vec<_> = lock
         .files()
@@ -319,9 +321,8 @@ fn unusable_server_members_are_never_requested_and_lang_still_exports() {
             .unwrap();
         assert!(!publication.status.success());
         let error = String::from_utf8_lossy(&publication.stderr);
-        assert!(
-            error.contains("export the supported files for review"),
-            "{error}"
-        );
+        // Unsupported members no longer block publication: it gets as far as
+        // the upload, which the unroutable test origin refuses.
+        assert!(error.contains("upload slots"), "{error}");
     }
 }

@@ -5,26 +5,24 @@
 //! The text is deterministic: fixed key order, files and entries sorted, one
 //! entry per line, so the same translation always writes the same bytes and a
 //! diff reads line by line. Source text is kept only as an xxh3-64 hash; the
-//! lock ships inside public resource packs and the original text is not ours
-//! to redistribute.
+//! lock is published on moru.gg and the original text is not ours to
+//! redistribute.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, Cursor, Read, Seek, Write};
+use std::io;
 use std::path::Path;
 
 use serde_json::{Map, Value};
 use xxhash_rust::xxh3::xxh3_64;
-use zip::result::ZipError;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
 use crate::parsers::Entries;
 
 /// The format this moru reads and writes.
 pub const LOCKFILE_VERSION: u64 = 1;
-/// Name of the lock, in a modpack folder and at a resource pack's root.
+/// The lock's file name: with the job, beside an export's archives, and on
+/// moru.gg. Installable packs never carry one.
 pub const FILE_NAME: &str = "moru.lock";
 const MORU_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -96,7 +94,6 @@ fn parse_hex(text: &str) -> Option<u64> {
 #[derive(Debug)]
 pub enum LockError {
     Io(io::Error),
-    Zip(ZipError),
     /// The text is not a lock this moru understands.
     Invalid(String),
     UnsupportedVersion(u64),
@@ -105,7 +102,7 @@ pub enum LockError {
         lock: (String, String),
         wanted: (String, String),
     },
-    /// A pack or folder without a `moru.lock`.
+    /// A folder without a `moru.lock`.
     Missing(String),
 }
 
@@ -113,7 +110,6 @@ impl fmt::Display for LockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LockError::Io(error) => write!(f, "{error}"),
-            LockError::Zip(error) => write!(f, "{error}"),
             LockError::Invalid(message) => write!(f, "invalid {FILE_NAME}: {message}"),
             LockError::UnsupportedVersion(version) => {
                 write!(
@@ -140,12 +136,6 @@ impl std::error::Error for LockError {}
 impl From<io::Error> for LockError {
     fn from(error: io::Error) -> Self {
         LockError::Io(error)
-    }
-}
-
-impl From<ZipError> for LockError {
-    fn from(error: ZipError) -> Self {
-        LockError::Zip(error)
     }
 }
 
@@ -316,16 +306,23 @@ impl Lock {
         })
     }
 
-    /// Reads a `moru.lock` file, a resource pack zip, or a folder holding
-    /// a `moru.lock`.
+    /// Reads a `moru.lock` file, or a folder holding one.
     pub fn read(path: &Path) -> Result<Lock, LockError> {
-        let missing = || LockError::Missing(path.display().to_string());
-        if path.is_dir() {
-            return read_from_pack(path)?.ok_or_else(missing);
-        }
-        let bytes = fs::read(path)?;
+        let bytes = if path.is_dir() {
+            match fs::read(path.join(FILE_NAME)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(LockError::Missing(path.display().to_string()));
+                }
+                bytes => bytes?,
+            }
+        } else {
+            fs::read(path)?
+        };
+        // Earlier exports zipped a copy into the pack; the lock travels alone now.
         if bytes.starts_with(b"PK") {
-            return lock_in_zip(Cursor::new(bytes))?.ok_or_else(missing);
+            return Err(invalid(
+                "this is a ZIP archive; use the moru.lock exported beside it",
+            ));
         }
         let text = String::from_utf8(bytes).map_err(|_| invalid("not UTF-8 text"))?;
         Lock::parse(&text)
@@ -711,69 +708,6 @@ pub fn merge(base: &Lock, other: &Lock) -> Result<(Lock, Vec<Conflict>), LockErr
     Ok((merged, conflicts))
 }
 
-fn lock_in_zip<R: Read + Seek>(reader: R) -> Result<Option<Lock>, LockError> {
-    let mut archive = ZipArchive::new(reader)?;
-    let Some(index) = archive.index_for_name(FILE_NAME) else {
-        return Ok(None);
-    };
-    let mut text = String::new();
-    archive.by_index(index)?.read_to_string(&mut text)?;
-    Lock::parse(&text).map(Some)
-}
-
-/// The lock at the root of a resource pack, zipped or as a folder. `None`
-/// when the pack has none, as packs made before moru wrote locks don't.
-pub fn read_from_pack(path: &Path) -> Result<Option<Lock>, LockError> {
-    if path.is_dir() {
-        return match fs::read_to_string(path.join(FILE_NAME)) {
-            Ok(text) => Lock::parse(&text).map(Some),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        };
-    }
-    lock_in_zip(fs::File::open(path)?)
-}
-
-/// Puts `lock` at the root of a zipped pack, replacing an older one in
-/// place. Every other member is copied still compressed, so its bytes do
-/// not change. The archive is rewritten next to the original and swapped
-/// in only once complete.
-pub fn embed_in_pack(zip_path: &Path, lock: &Lock) -> Result<(), LockError> {
-    let mut archive = ZipArchive::new(fs::File::open(zip_path)?)?;
-    let dir = zip_path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut writer = ZipWriter::new(tempfile::NamedTempFile::new_in(dir)?);
-    // A fixed timestamp keeps the pack reproducible for the same lock.
-    let options = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .last_modified_time(DateTime::DEFAULT);
-    let text = lock.to_string();
-    let mut written = false;
-    for index in 0..archive.len() {
-        let member = archive.by_index_raw(index)?;
-        if member.name_raw() == FILE_NAME.as_bytes() {
-            if !written {
-                writer.start_file(FILE_NAME, options)?;
-                writer.write_all(text.as_bytes())?;
-                written = true;
-            }
-            continue;
-        }
-        writer.raw_copy_file(member)?;
-    }
-    if !written {
-        writer.start_file(FILE_NAME, options)?;
-        writer.write_all(text.as_bytes())?;
-    }
-    writer.set_raw_comment(archive.comment().into())?;
-    let temp = writer.finish()?;
-    fs::set_permissions(temp.path(), fs::metadata(zip_path)?.permissions())?;
-    temp.persist(zip_path).map_err(|error| error.error)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1142,107 +1076,31 @@ mod tests {
         assert_eq!(merged.files[ID].entries["a"].translation, "돌");
     }
 
-    fn pack(path: &Path, lock: Option<&Lock>) {
-        let mut writer = ZipWriter::new(fs::File::create(path).unwrap());
-        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        writer.start_file("pack.mcmeta", stored).unwrap();
-        writer.write_all(br#"{"pack":{"pack_format":15}}"#).unwrap();
-        if let Some(lock) = lock {
-            writer.start_file(FILE_NAME, deflated).unwrap();
-            writer.write_all(lock.to_string().as_bytes()).unwrap();
-        }
-        writer
-            .start_file("assets/demo/lang/ko_kr.json", deflated)
-            .unwrap();
-        writer
-            .write_all("{\"block.a\": \"돌\"}".repeat(50).as_bytes())
-            .unwrap();
-        writer.set_comment("made by a test").unwrap();
-        writer.finish().unwrap();
-    }
-
-    /// Name, CRC and still-compressed bytes of every member but the lock.
-    fn raw_members(path: &Path) -> Vec<(String, u32, Vec<u8>)> {
-        let mut archive = ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
-        (0..archive.len())
-            .filter_map(|index| {
-                let mut member = archive.by_index_raw(index).unwrap();
-                let name = member.name().unwrap().into_owned();
-                if name == FILE_NAME {
-                    return None;
-                }
-                let crc = member.crc32();
-                let mut raw = Vec::new();
-                member.read_to_end(&mut raw).unwrap();
-                Some((name, crc, raw))
-            })
-            .collect()
-    }
-
-    fn member_names(path: &Path) -> Vec<String> {
-        let archive = ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
-        archive
-            .file_names()
-            .map(|name| name.unwrap().into_owned())
-            .collect()
-    }
-
-    #[test]
-    fn embeds_into_a_pack_and_reads_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let zip = dir.path().join("pack.zip");
-        pack(&zip, None);
-        let before = raw_members(&zip);
-        assert_eq!(read_from_pack(&zip).unwrap(), None);
-
-        let lock = sample();
-        embed_in_pack(&zip, &lock).unwrap();
-        assert_eq!(read_from_pack(&zip).unwrap().as_ref(), Some(&lock));
-        assert_eq!(Lock::read(&zip).unwrap(), lock);
-        assert_eq!(raw_members(&zip), before);
-        assert_eq!(
-            ZipArchive::new(fs::File::open(&zip).unwrap())
-                .unwrap()
-                .comment(),
-            b"made by a test"
-        );
-        let embedded_once = fs::read(&zip).unwrap();
-        embed_in_pack(&zip, &lock).unwrap();
-        assert_eq!(
-            fs::read(&zip).unwrap(),
-            embedded_once,
-            "embedding is reproducible"
-        );
-    }
-
-    #[test]
-    fn embedding_replaces_an_older_lock_in_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let zip = dir.path().join("pack.zip");
-        let old = Lock::new("en_us", "ko_kr");
-        pack(&zip, Some(&old));
-        let before = raw_members(&zip);
-        let names = member_names(&zip);
-
-        let lock = sample();
-        embed_in_pack(&zip, &lock).unwrap();
-        assert_eq!(member_names(&zip), names);
-        assert_eq!(raw_members(&zip), before);
-        assert_eq!(read_from_pack(&zip).unwrap(), Some(lock));
-    }
-
     #[test]
     fn reads_a_lock_from_a_folder_or_a_file() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_from_pack(dir.path()).unwrap(), None);
         assert!(matches!(Lock::read(dir.path()), Err(LockError::Missing(_))));
 
         let lock = sample();
         let path = dir.path().join(FILE_NAME);
         fs::write(&path, lock.to_string()).unwrap();
-        assert_eq!(read_from_pack(dir.path()).unwrap().as_ref(), Some(&lock));
         assert_eq!(Lock::read(dir.path()).unwrap(), lock);
         assert_eq!(Lock::read(&path).unwrap(), lock);
+    }
+
+    #[test]
+    fn an_old_pack_with_a_lock_inside_is_still_not_a_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("pack.zip");
+        let text = sample().to_string();
+        let member = crate::archive::NewMember {
+            name: FILE_NAME,
+            data: text.as_bytes(),
+            deflate: true,
+        };
+        fs::write(&zip, crate::archive::write_zip(&[member]).unwrap()).unwrap();
+        let error = Lock::read(&zip).unwrap_err();
+        assert!(matches!(error, LockError::Invalid(_)));
+        assert!(error.to_string().contains("beside"), "{error}");
     }
 }

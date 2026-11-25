@@ -269,7 +269,7 @@ pub fn file_outputs(entries: &[EntryResult], files: &[LaneFile], model: &str) ->
     outputs.into_values().collect()
 }
 
-/// Write the resource pack (with `moru.lock`) and overrides for a run.
+/// Write the resource pack and overrides for a run, `moru.lock` beside them.
 pub fn export(
     job: &JobRecord,
     out: &str,

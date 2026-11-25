@@ -539,7 +539,13 @@ fn export_with_source_text_writes_a_lock() {
     let result = generate(&config, &files).unwrap();
 
     let path = result.lock_path.unwrap();
-    assert_eq!(path, join(&config.resourcepack_dir(), "moru.lock"));
+    // Beside the trees: a lock inside the pack would ship in every archive.
+    assert_eq!(path, join(&config.output_dir, "moru.lock"));
+    assert!(
+        !Path::new(&config.resourcepack_dir())
+            .join("moru.lock")
+            .exists()
+    );
     let lock = Lock::parse(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(result.lock.as_ref(), Some(&lock));
     assert_eq!(
@@ -582,6 +588,8 @@ fn export_without_source_text_writes_no_lock() {
         &[("assets/m/lang/en_us.json", JAR_LANG)],
     );
     let config = config(tmp.path());
+    // An earlier export's lock no longer describes the regenerated trees.
+    let stale = write(&Path::new(&config.output_dir).join("moru.lock"), "{}");
     let result = generate(
         &config,
         &[file(
@@ -593,6 +601,7 @@ fn export_without_source_text_writes_no_lock() {
     )
     .unwrap();
     assert_eq!((result.lock, result.lock_path), (None, None));
+    assert!(!Path::new(&stale).exists());
     assert!(
         !Path::new(&config.resourcepack_dir())
             .join("moru.lock")
@@ -601,7 +610,7 @@ fn export_without_source_text_writes_no_lock() {
 }
 
 #[test]
-fn overrides_only_export_returns_the_lock_without_a_pack() {
+fn overrides_only_export_writes_the_lock_without_a_pack() {
     let tmp = tempfile::tempdir().unwrap();
     write(
         &tmp.path().join("modpack/config/m/en_us.json"),
@@ -624,7 +633,10 @@ fn overrides_only_export_returns_the_lock_without_a_pack() {
     assert!(lock.files().contains_key("overrides/config/m/ko_kr.json"));
     // No pack exists only to carry the lock, and the overrides don't take it
     // into the player's modpack either.
-    assert_eq!(result.lock_path, None);
+    assert_eq!(
+        result.lock_path,
+        Some(join(&config.output_dir, "moru.lock"))
+    );
     assert_eq!((result.pack_mcmeta, result.pack_icon), (None, None));
     assert!(!Path::new(&config.resourcepack_dir()).exists());
     assert!(

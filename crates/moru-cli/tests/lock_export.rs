@@ -1,10 +1,12 @@
-//! A scanned modpack, exported with its source text, carries a `moru.lock`
-//! that a later scan can plan against: the path a pack update takes.
+//! A scanned modpack, exported with its source text, writes a `moru.lock`
+//! beside its archives, never inside one, that a later scan can plan
+//! against: the path a pack update takes.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use moru_core::archive::Archive;
 use moru_core::handlers::{self, Handler};
 use moru_core::lock::Lock;
 use moru_core::output::{self, OutputConfig};
@@ -32,7 +34,7 @@ fn moru(args: &[&str]) -> String {
 }
 
 #[test]
-fn exported_pack_carries_a_lock_a_later_scan_plans_against() {
+fn exported_lock_sits_beside_the_pack_and_a_later_scan_plans_against_it() {
     let modpack = fixture();
     let scan = Scanner::new("en_us", "ko_kr", &[]).scan(&modpack).unwrap();
     let config = OutputConfig::new(&modpack.to_string_lossy(), "");
@@ -97,14 +99,35 @@ fn exported_pack_carries_a_lock_a_later_scan_plans_against() {
     assert_eq!(summary["lock"]["entries"], json!(total));
     assert_eq!(summary["lock"]["skipped"], json!(0));
 
-    let lock = Lock::read(&zip).unwrap();
+    // The archives install into the game; the lock stays with the export.
+    let lock_path = out.join("moru.lock");
+    assert!(lock_path.is_file());
+    assert!(!out.join("resourcepack/moru.lock").exists());
+    let sidecar = out.join("pack_overrides.zip");
+    for archive in [&zip, &sidecar].into_iter().filter(|path| path.exists()) {
+        let names = Archive::open(archive).unwrap().names();
+        assert!(!names.is_empty());
+        assert!(
+            !names.iter().any(|name| name.ends_with("moru.lock")),
+            "{names:?}"
+        );
+    }
+
+    let lock = Lock::read(&out).unwrap();
     for (id, hash) in &hashes {
         assert_eq!(lock.files()[id].source_hash(), *hash, "{id}");
     }
 
-    let shown = moru(&["lock", "show", zip.to_str().unwrap()]);
+    let shown = moru(&["lock", "show", lock_path.to_str().unwrap()]);
     assert!(shown.contains(&format!("entries  {total}\n")), "{shown}");
     assert!(shown.contains("anthropic/claude-sonnet-4-6"), "{shown}");
+    let refused = Command::new(env!("CARGO_BIN_EXE_moru"))
+        .args(["lock", "show", zip.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains("beside"), "{error}");
 
     // One source text changes, as in the modpack's next release.
     let keys = current.values_mut().next().unwrap();
@@ -116,7 +139,7 @@ fn exported_pack_carries_a_lock_a_later_scan_plans_against() {
         "lock",
         "plan",
         "--lock",
-        zip.to_str().unwrap(),
+        lock_path.to_str().unwrap(),
         "--entries",
         changed.to_str().unwrap(),
     ]);

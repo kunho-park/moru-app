@@ -1,7 +1,7 @@
 //! Installable output for language files: the resource pack
 //! (`pack.mcmeta`, `pack.png`, `assets/<ns>/lang/*` with fresh entries
-//! only, and `moru.lock` when the source text is known), override copies of
-//! loose lang files, and the zips.
+//! only), override copies of loose lang files, and the zips. `moru.lock`,
+//! when the source text is known, sits beside the trees, never inside one.
 //!
 //! Structured handlers edit only the translated slots of original game files.
 //! Archived server functions and advancements ship in a separate installable datapack.
@@ -391,10 +391,8 @@ pub struct GenerationResult {
     /// What this export translated, whenever some file came with its
     /// source text: the app keeps it with the job and sends it to moru.gg.
     pub lock: Option<Lock>,
-    /// Where the lock was written: the resource pack's root, when there is
-    /// a resource pack. An export without one never makes a pack just to
-    /// carry the lock, since moru.gg would list it as a download that does
-    /// nothing.
+    /// Where the lock was written: `moru.lock` in the output folder, beside
+    /// `resourcepack/` and `overrides/`, so no archive of either carries it.
     pub lock_path: Option<String>,
     /// Translated keys left out of the lock for want of their source text.
     pub lock_skipped: usize,
@@ -482,29 +480,37 @@ fn plan_for(config: &OutputConfig, file: &FileOutput, route: Route) -> Result<Pl
     }
 }
 
-/// Write the resource pack and overrides for `files`. Every file is
-/// checked before anything is written, so an unsupported file leaves the
-/// output untouched.
+/// Write the resource pack and overrides for `files`, and `moru.lock`
+/// beside them. Every file is checked before anything is written, so an
+/// unsupported file leaves the output untouched.
 pub fn generate(
     config: &OutputConfig,
     files: &[FileOutput],
 ) -> Result<GenerationResult, OutputError> {
     let mut result = generate_trees(config, files)?;
     result.lock = build_lock(config, files, &mut result);
-    if let Some(lock) = result
-        .lock
-        .as_ref()
-        .filter(|_| result.pack_mcmeta.is_some())
-    {
-        let path = join(&config.resourcepack_dir(), lock::FILE_NAME);
-        fs::write(&path, lock.to_string())?;
-        result.lock_path = Some(path);
+    let path = join(&config.output_dir, lock::FILE_NAME);
+    match &result.lock {
+        Some(lock) => {
+            fs::create_dir_all(&config.output_dir)?;
+            fs::write(&path, lock.to_string())?;
+            result.lock_path = Some(path);
+        }
+        // The trees were just replaced; an earlier export's lock would
+        // describe what is no longer there.
+        None => {
+            if let Err(error) = fs::remove_file(&path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(error.into());
+            }
+        }
     }
     Ok(result)
 }
 
-/// Installable files without a new lock. A bilingual sibling carries the
-/// canonical lock, not a second set of translations with parentheticals.
+/// The installable trees alone. The bilingual sibling is rendered with
+/// this, so its parenthetical translations never reach a lock.
 pub fn generate_trees(
     config: &OutputConfig,
     files: &[FileOutput],

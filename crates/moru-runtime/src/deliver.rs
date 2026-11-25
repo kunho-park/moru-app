@@ -210,13 +210,6 @@ fn prepare(
         if !sibling.errors.is_empty() {
             return Err(sibling.errors.join("\n"));
         }
-        if resource {
-            fs::copy(
-                &lock_path,
-                Path::new(&config.resourcepack_dir()).join(lock::FILE_NAME),
-            )
-            .map_err(err)?;
-        }
         let resource_pack_bilingual = zip(
             resource,
             config.resourcepack_dir(),
@@ -785,7 +778,6 @@ mod tests {
                     &[
                         "pack.mcmeta",
                         "pack.png",
-                        "moru.lock",
                         "assets/alpha/lang/ko_kr.json",
                         "assets/beta/lang/ko_kr.json",
                     ]
@@ -795,9 +787,6 @@ mod tests {
                 assert_eq!(names, expected.iter().map(|s| s.to_string()).collect());
                 for name in names {
                     let bytes = zip.read(&name).unwrap().unwrap();
-                    if name == "moru.lock" {
-                        assert_eq!(bytes, lock.as_bytes());
-                    }
                     for needle in forbidden {
                         assert!(
                             !bytes
@@ -931,5 +920,51 @@ mod tests {
             assert!(!PublishError::Upload(error).may_have_registered());
         }
         assert!(!PublishError::Prepare("invalid export".into()).may_have_registered());
+    }
+
+    #[test]
+    fn no_installable_archive_carries_the_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let job = installable_job(&temp, false);
+        let out = temp.path().join("exports");
+        fs::create_dir(&out).unwrap();
+        let every_variant = ManualExportOptions {
+            bilingual: true,
+            per_mod: true,
+        };
+        let exported = export_job_with_options(&job, &out, every_variant).unwrap();
+        let lock_beside = exported[0].parent().unwrap().join(lock::FILE_NAME);
+        assert!(exported.contains(&lock_beside) && lock_beside.is_file());
+
+        let stage = tempfile::tempdir().unwrap();
+        let mut metadata = PackMetadata {
+            modpack_name: "Fixture".into(),
+            ..Default::default()
+        };
+        let upload = prepare(&job, stage.path(), Some(&mut metadata), Default::default())
+            .unwrap()
+            .files;
+        // The upload sends the lock as its own file, never inside an archive.
+        let uploaded_lock = upload.moru_lock.clone().unwrap();
+        assert_eq!(uploaded_lock, stage.path().join(lock::FILE_NAME));
+        assert_eq!(lock::Lock::read(&uploaded_lock).unwrap().entry_count(), 3);
+
+        let archives: Vec<PathBuf> = exported
+            .into_iter()
+            .filter(|path| path.extension().is_some_and(|ext| ext == "zip"))
+            .chain(output_paths(upload).filter(|path| *path != uploaded_lock))
+            .collect();
+        // Primary, bilingual and two per-mod packs, both overrides, then the
+        // four archives the upload carries.
+        assert_eq!(archives.len(), 10);
+        for archive in &archives {
+            let names = Archive::open(archive).unwrap().names();
+            assert!(names.iter().any(|name| name.ends_with("/ko_kr.json")));
+            assert!(
+                !names.iter().any(|name| name.ends_with(lock::FILE_NAME)),
+                "{}: {names:?}",
+                archive.display()
+            );
+        }
     }
 }

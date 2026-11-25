@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -392,19 +392,6 @@ fn run_manifest(
         .to_owned();
     let mut result = output::generate(&config, &files).map_err(|error| error.to_string())?;
 
-    // Without a resource pack the lock stays beside the export, never in
-    // the modpack.
-    let mut lock_path = match (&result.lock, result.lock_path.take()) {
-        (Some(lock), None) => {
-            let path = work.join(lock::FILE_NAME);
-            fs::File::create_new(&path)
-                .and_then(|mut file| file.write_all(lock.to_string().as_bytes()))
-                .map_err(|error| format!("{}: {error}", path.display()))?;
-            Some(path.to_string_lossy().into_owned())
-        }
-        (_, path) => path,
-    };
-
     let mut archives = serde_json::Map::new();
     if let Some([zip, sidecar]) = zips {
         for (key, tree, archive) in [
@@ -431,7 +418,7 @@ fn run_manifest(
             .chain(&mut result.override_files)
             .chain(&mut result.pack_mcmeta)
             .chain(&mut result.pack_icon)
-            .chain(&mut lock_path)
+            .chain(&mut result.lock_path)
             .chain(&mut result.errors)
         {
             *path = path.replace(&config.output_dir, out_text);
@@ -452,7 +439,7 @@ fn run_manifest(
         "errors": result.errors,
         "archives": archives,
         "lock": result.lock.as_ref().map(|lock| json!({
-            "path": lock_path,
+            "path": result.lock_path,
             "files": lock.files().len(),
             "entries": lock.entry_count(),
             "skipped": result.lock_skipped,

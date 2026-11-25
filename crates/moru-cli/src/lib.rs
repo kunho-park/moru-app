@@ -81,12 +81,14 @@ enum Command {
         /// "full", "namespace"}]}`, optionally with `source_locale`,
         /// `target_locale`, `pack_format` (or `mc_version`) and `description`.
         /// With per-file `source` (key -> source text) the export also
-        /// writes `moru.lock`; per-file `origin` (key -> `"review"` or
+        /// writes `moru.lock` beside the trees, never into either;
+        /// per-file `origin` (key -> `"review"` or
         /// `["model", "<maker>/<model>"]`) and top-level `model`, `modpack`
         /// (`curseforge`, `version`, `name`) and `glossary` go into it.
         #[arg(long)]
         entries: PathBuf,
-        /// New or empty output directory; `resourcepack/` and `overrides/` go below it.
+        /// New or empty output directory; `resourcepack/`, `overrides/` and
+        /// `moru.lock` go below it.
         #[arg(long)]
         out: PathBuf,
         /// Also zip the trees: this path for the resource pack,
@@ -131,7 +133,7 @@ enum Command {
         command: tm::TmCommand,
     },
     /// Translate a modpack's language files as a resumable job, then export
-    /// the resource pack with moru.lock.
+    /// the resource pack and overrides with moru.lock beside them.
     Translate(translate::TranslateArgs),
     /// Preview, validate, apply or undo edits to a saved translation.
     Review(review::ReviewArgs),

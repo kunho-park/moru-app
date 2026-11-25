@@ -1,5 +1,5 @@
 //! `moru translate`: translate a modpack's language files as a durable job,
-//! then export the resource pack with `moru.lock`.
+//! then export the resource pack and overrides with `moru.lock` beside them.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

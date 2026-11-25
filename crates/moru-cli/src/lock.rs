@@ -12,11 +12,11 @@ use serde_json::Value;
 
 #[derive(Subcommand)]
 pub enum LockCommand {
-    /// Summarise a lock: a `moru.lock`, a resource pack zip or a pack folder.
+    /// Summarise a lock: a `moru.lock` or a folder holding one.
     Show { path: PathBuf },
     /// Count what a scan would reuse from a lock.
     Plan {
-        /// A `moru.lock`, a resource pack zip or a pack folder.
+        /// A `moru.lock` or a folder holding one.
         #[arg(long)]
         lock: PathBuf,
         /// JSON file: `{file id: {key: source text}}`.

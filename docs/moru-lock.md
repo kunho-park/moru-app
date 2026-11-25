@@ -5,8 +5,9 @@ to know which lines were translated from which English text, and which were chec
 `moru.lock` keeps exactly that, the way `Cargo.lock` or `bun.lock` keeps exactly which packages a
 project uses.
 
-moru keeps `moru.lock` with each translation job and puts a copy at the root of every resource pack
-it exports. A translation without a resource pack keeps its lock with the job and on moru.gg. moru
+moru keeps `moru.lock` with each translation job and writes it beside the packs it exports. A
+published translation sends it to moru.gg as a file of its own, served at `/api/packs/{id}/lock`.
+It never goes inside a resource pack or overrides archive, where it would only add size, and moru
 never writes it into the modpack folder.
 
 ## What it is for
@@ -15,8 +16,8 @@ never writes it into the modpack folder.
   with the lock. Lines whose English didn't change keep their translation; changed lines are
   translated again, with the old translation offered as a hint; only new lines cost anything. The old
   modpack doesn't need to be on your disk any more.
-- **Continuing someone else's pack.** Every pack on moru.gg carries its lock, so you can download a
-  translation, point moru at the matching modpack and pick up where its author stopped.
+- **Continuing someone else's pack.** A translation published from moru keeps its lock on moru.gg,
+  so you can fetch it, point moru at the matching modpack and pick up where its author stopped.
 - **Working together.** Two people translating the same pack can merge their locks. Lines a person
   reviewed or wrote by hand beat translation memory, which beats a model's first try. When both
   people worked from different releases of the same file, moru keeps the first lock's version and
@@ -51,7 +52,7 @@ each line the fingerprint of its English text, the translation, and where the tr
   resource pack, `overrides/…` for files copied over the modpack (configs, KubeJS, quests), always
   with the target language in the name.
 - **Fingerprints** are 64-bit xxHash3 values in hex. The English text itself is never stored: the
-  lock travels inside public packs, and the original text belongs to the mod authors.
+  lock is public on moru.gg, and the original text belongs to the mod authors.
 - **Where a line came from** is one of `model` (machine translation, with the model's maker and name),
   `tm` (reused from translation memory), `hand` (typed by a person) and `review` (checked by a
   reviewer).
@@ -68,7 +69,7 @@ moru to read it.
 ## Commands
 
 ```sh
-moru lock show pack.zip                    # what a lock (or a pack's lock) contains
+moru lock show moru.lock                   # what a lock (or a folder holding one) contains
 moru lock plan --lock moru.lock --entries scan.json   # how much a new scan can reuse
 moru lock merge mine.lock theirs.lock -o moru.lock    # combine two people's work
 ```

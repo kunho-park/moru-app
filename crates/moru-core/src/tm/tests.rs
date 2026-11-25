@@ -377,7 +377,14 @@ fn a_pre_gate_poisoned_row_is_never_served_and_purge_reclaims_it() {
         3,
         "opening never scans or deletes"
     );
+    assert_eq!(memory.degenerate_count().unwrap(), 2);
+    assert_eq!(
+        memory.stats().unwrap().total_entries,
+        3,
+        "counting deletes nothing"
+    );
     assert_eq!(memory.purge_degenerate().unwrap(), 2);
+    assert_eq!(memory.degenerate_count().unwrap(), 0);
     assert_eq!(memory.purge_degenerate().unwrap(), 0);
     assert_eq!(
         memory.exact(&en_ko(), "Iron Ingot", "g").as_deref(),

@@ -34,14 +34,11 @@ const LANGUAGES: [(&str, &str, &str); 18] = [
     ("nl_nl", "Nederlands", "Nieuwste versie op"),
 ];
 
-/// The description moru gives a pack: the target language's name (and the
-/// modpack version when known), then where to find newer translations.
-/// Another variant of a listed language (`es_mx`) borrows its wording; any
-/// other locale gets the English label under its own code.
-pub fn default_description(target_locale: &str, version: Option<&str>) -> String {
-    let locale = target_locale.to_lowercase();
+/// A listed language's own name and "latest version at" label. Another
+/// variant of a listed language (`es_mx`) borrows its wording.
+fn wording(locale: &str) -> Option<(&'static str, &'static str)> {
     let language = locale.split('_').next().unwrap_or_default();
-    let (name, latest) = LANGUAGES
+    LANGUAGES
         .iter()
         .find(|(code, ..)| *code == locale)
         .or_else(|| {
@@ -49,9 +46,21 @@ pub fn default_description(target_locale: &str, version: Option<&str>) -> String
                 .iter()
                 .find(|(code, ..)| code.split('_').next() == Some(language))
         })
-        .map_or((locale.as_str(), LANGUAGES[0].2), |(_, name, latest)| {
-            (*name, *latest)
-        });
+        .map(|(_, name, latest)| (*name, *latest))
+}
+
+/// The target language's own name (`日本語` for `ja_jp`); `None` for a
+/// locale moru has no wording for.
+pub fn language_name(target_locale: &str) -> Option<&'static str> {
+    wording(&target_locale.to_lowercase()).map(|(name, _)| name)
+}
+
+/// The description moru gives a pack: the target language's name (and the
+/// modpack version when known), then where to find newer translations.
+/// Any locale without wording gets the English label under its own code.
+pub fn default_description(target_locale: &str, version: Option<&str>) -> String {
+    let locale = target_locale.to_lowercase();
+    let (name, latest) = wording(&locale).unwrap_or((locale.as_str(), LANGUAGES[0].2));
     let mut text = format!("§f{name}");
     if let Some(version) = version.map(str::trim).filter(|v| !v.is_empty()) {
         text.push_str(&format!(" §7· §f{version}"));

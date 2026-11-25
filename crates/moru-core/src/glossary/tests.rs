@@ -1110,17 +1110,16 @@ fn store_identity_is_source_plus_scope_and_reset_keeps_server_rows() {
     rows.push(TermRule::new("Stone", "돌", TermOrigin::Community));
     store.save(&pair, &rows).unwrap();
     assert_eq!(store.load(&pair)[0].target, "위더!");
-    assert!(
-        store
-            .remove(&pair, "Wither", &["effect.*".to_owned()])
-            .unwrap()
-    );
-    assert!(
-        !store
-            .remove(&pair, "Wither", &["effect.*".to_owned()])
-            .unwrap()
-    );
+    let scope = ["effect.*".to_owned()];
+    assert_eq!(store.remove_count(&pair, "Wither", &scope), 1);
+    assert_eq!(store.remove_count(&pair, "Wither", &[]), 1);
+    assert_eq!(store.load(&pair).len(), 4, "counting deletes nothing");
+    assert!(store.remove(&pair, "Wither", &scope).unwrap());
+    assert_eq!(store.remove_count(&pair, "Wither", &scope), 0);
+    assert!(!store.remove(&pair, "Wither", &scope).unwrap());
+    assert_eq!(store.reset_count(&pair), 2);
     assert_eq!(store.reset(&pair).unwrap(), 2);
+    assert_eq!(store.reset_count(&pair), 0);
     assert_eq!(
         store.load(&pair),
         [TermRule::new("Stone", "돌", TermOrigin::Community)]

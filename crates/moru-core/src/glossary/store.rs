@@ -250,6 +250,16 @@ impl GlossaryStore {
         Ok(true)
     }
 
+    /// Rows [`Self::remove`] would drop, counted first so a caller can ask
+    /// before any of them is gone.
+    pub fn remove_count(&self, pair: &LangPair, source: &str, key_scope: &[String]) -> usize {
+        let scope = normalize_key_scope(key_scope);
+        self.load(pair)
+            .iter()
+            .filter(|term| term.source == source && term.key_scope == scope)
+            .count()
+    }
+
     /// Drop the user's rows (manual and extracted), keeping what the sync
     /// owns; the number removed.
     pub fn reset(&self, pair: &LangPair) -> Result<usize, StoreError> {
@@ -261,6 +271,15 @@ impl GlossaryStore {
             self.save(pair, &terms)?;
         }
         Ok(removed)
+    }
+
+    /// Rows [`Self::reset`] would drop, counted first so a caller can ask
+    /// before any of them is gone.
+    pub fn reset_count(&self, pair: &LangPair) -> usize {
+        self.load(pair)
+            .iter()
+            .filter(|term| !term.origin.is_server_owned())
+            .count()
     }
 
     /// Append pipeline-extracted `(source, target)` pairs as `extracted`

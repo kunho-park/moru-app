@@ -303,7 +303,7 @@ fn unusable_server_members_are_never_requested_and_lang_still_exports() {
         ]);
         assert!(local.as_array().unwrap().iter().any(|file| {
             let file = Path::new(file.as_str().unwrap());
-            file.ends_with("resource_pack.zip") && file.is_file()
+            file.ends_with("pack 한글패치.zip") && file.is_file()
         }));
 
         let publication = Command::new(env!("CARGO_BIN_EXE_moru"))

@@ -137,6 +137,35 @@ fn is_cacheable_pair(target_locale: &str, source: &str, translated: &str) -> boo
         && placeholder::tokens(translated).next().is_none()
 }
 
+/// Pair, source and glossary version of every row [`is_cacheable_pair`]
+/// rejects.
+fn degenerate_keys(conn: &Connection) -> rusqlite::Result<Vec<(String, String, String, String)>> {
+    let mut select = conn.prepare(
+        "SELECT source_lang, target_lang, source_text, glossary_version, translated_text
+         FROM tm_entries",
+    )?;
+    select
+        .query_map([], |row| {
+            Ok((
+                (
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ),
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .filter_map(|row| match row {
+            Ok((key, translated)) if !is_cacheable_pair(&key.1, &key.2, &translated) => {
+                Some(Ok(key))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
+}
+
 fn encode_scope<S: AsRef<str>>(scope: &[S]) -> String {
     normalize_key_scope(scope).join(&SCOPE_SEPARATOR.to_string())
 }
@@ -434,37 +463,18 @@ impl Tm {
         Ok(rows.len())
     }
 
+    /// The rows [`Self::purge_degenerate`] would delete, counted first so a
+    /// caller can ask before any of them is gone.
+    pub fn degenerate_count(&self) -> Result<usize, TmError> {
+        Ok(degenerate_keys(&self.conn())?.len())
+    }
+
     /// Delete rows [`is_cacheable_pair`] rejects. They are never served
     /// anyway; this only reclaims space. Returns rows removed.
     pub fn purge_degenerate(&self) -> Result<usize, TmError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let doomed: Vec<(String, String, String, String)> = {
-            let mut select = tx.prepare(
-                "SELECT source_lang, target_lang, source_text, glossary_version, translated_text
-                 FROM tm_entries",
-            )?;
-            select
-                .query_map([], |row| {
-                    Ok((
-                        (
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                        ),
-                        row.get::<_, String>(4)?,
-                    ))
-                })?
-                .filter_map(|row| match row {
-                    Ok((key, translated)) if !is_cacheable_pair(&key.1, &key.2, &translated) => {
-                        Some(Ok(key))
-                    }
-                    Ok(_) => None,
-                    Err(error) => Some(Err(error)),
-                })
-                .collect::<Result<_, _>>()?
-        };
+        let doomed = degenerate_keys(&tx)?;
         {
             let mut delete = tx.prepare(
                 "DELETE FROM tm_entries WHERE source_lang = ?1 AND target_lang = ?2

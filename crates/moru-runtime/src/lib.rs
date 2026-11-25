@@ -11,8 +11,8 @@ use moru_core::tm::Tm;
 use moru_translate::JobDir;
 
 pub use deliver::{
-    JobPublication, ManualExportOptions, PublishError, export_job, export_job_with_options,
-    publish_job,
+    ExportKind, JobPublication, ManualExportOptions, PackName, PublishError, export_job,
+    export_job_with_options, publish_job,
 };
 
 pub fn default_data_dir() -> Result<PathBuf, String> {

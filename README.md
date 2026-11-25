@@ -90,6 +90,8 @@ To bring over 1.4.0's memory, run `moru tm import-v1` (or pass the path to `tm.s
 and keeps existing entries in the new `memory.sqlite3`. The old file is under `%LOCALAPPDATA%\moru\moru` on Windows or
 `~/Library/Application Support/moru` on macOS.
 
+`moru review JOB list --filter failed` shows the lines that need work. `replace` and `edit` print a preview; `apply` saves the selected changes and `undo` reverts a batch. `moru review JOB export OUTPUT` writes installable archives, including a bilingual variant for short names. `moru publish JOB --name "Pack name"` uploads the reviewed files; failed or pending entries block publication.
+
 ## Bugs and pull requests
 
 Open an [issue](https://github.com/kunho-park/moru-app/issues) or ask on [Discord](https://discord.gg/UBkvjNgvYX). The raw

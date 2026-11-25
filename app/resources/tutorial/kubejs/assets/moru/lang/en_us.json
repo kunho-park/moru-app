@@ -1,0 +1,6 @@
+{
+  "item.moru.copper_hammer": "Copper Hammer",
+  "block.moru.translation_desk": "Translation Desk",
+  "tooltip.moru.repair": "Place %s on the anvil to repair it.",
+  "gui.moru.finished": "§aTranslation complete!§r"
+}

@@ -8,7 +8,7 @@ use clap::Subcommand;
 use moru_core::tm::{SHARED_VERSION, v1};
 use serde_json::{Value, json};
 
-use crate::glossary::{PairArgs, open_memory};
+use crate::glossary::PairArgs;
 use crate::print_json;
 
 #[derive(Subcommand)]
@@ -124,7 +124,8 @@ pub fn run(command: TmCommand) -> Result<ExitCode, String> {
             let path = file
                 .or_else(v1::default_path)
                 .ok_or("pass the path to v1's tm.sqlite3")?;
-            let report = v1::import(&open_memory(data_dir.as_deref())?, &path).map_err(failed)?;
+            let dest = crate::glossary::data_dir(data_dir.as_deref())?;
+            let report = v1::import(&moru_runtime::open_memory(&dest)?, &path).map_err(failed)?;
             print_json(&json!(report));
         }
         TmCommand::Purge { pair } => {

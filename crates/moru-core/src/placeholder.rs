@@ -412,6 +412,12 @@ pub fn protect(text: &str) -> ProtectedText {
     }
 }
 
+pub fn has_placeholder(text: &str) -> bool {
+    Pattern::ALL
+        .iter()
+        .any(|pattern| pattern.regex().is_match(text))
+}
+
 /// Count every pattern's matches on its own (no overlap removal), in
 /// pattern order, leaving out patterns with no match.
 pub fn count_placeholders(text: &str) -> Vec<(Pattern, usize)> {

@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use clap::Args;
 use moru_core::glossary::LangPair;
-use moru_core::glossary::store::{RunGlossary, is_locale};
+use moru_core::glossary::store::is_locale;
 use moru_core::scanner::{Scanner, minecraft_version};
 use moru_translate::job::now_ms;
 use moru_translate::prompt::{SpeechLevel, TermStyle};
@@ -16,8 +16,6 @@ use moru_translate::{
     ScriptedModel, Stop, TmMemory, TranslationModel, TransportPolicy,
 };
 use serde_json::json;
-
-use crate::glossary::PairArgs;
 
 #[derive(Args)]
 pub struct TranslateArgs {
@@ -69,15 +67,6 @@ pub struct TranslateArgs {
     /// Progress as JSON lines on stdout instead of text on stderr.
     #[arg(long)]
     json: bool,
-}
-
-/// The data directory the glossary and memory commands use, for `pair`.
-fn data(args: &TranslateArgs, pair: &LangPair) -> PairArgs {
-    PairArgs {
-        source: pair.source.clone(),
-        target: pair.target.clone(),
-        data_dir: args.data_dir.clone(),
-    }
 }
 
 fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
@@ -189,17 +178,6 @@ fn model_for(args: &TranslateArgs, id: &str) -> Result<Box<dyn TranslationModel>
     Ok(Box::new(builder.build().map_err(|e| e.to_string())?))
 }
 
-fn glossary_for(job: &JobDir, data: &PairArgs, offline: bool) -> Result<RunGlossary, String> {
-    if let Some(terms) = job.load_glossary(&data.pair()).map_err(|e| e.to_string())? {
-        return Ok(terms);
-    }
-    let (terms, version) =
-        data.run_glossary(job.record.options.minecraft_version.as_deref(), offline)?;
-    job.save_glossary(&terms.rules, version.as_deref())
-        .map_err(|e| e.to_string())?;
-    Ok(terms)
-}
-
 fn print_event(event: &LaneEvent, json_lines: bool) {
     if json_lines {
         let line = serde_json::to_string(event).expect("an event serializes");
@@ -222,7 +200,8 @@ fn print_event(event: &LaneEvent, json_lines: bool) {
 }
 
 pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
-    let root = crate::glossary::data_dir(args.data_dir.as_deref())?.join("jobs");
+    let data = crate::glossary::data_dir(args.data_dir.as_deref())?;
+    let root = data.join("jobs");
     let mut job = match &args.resume {
         Some(id) => resumed_job(&args, &root, id)?,
         None => new_job(&args, &root)?,
@@ -237,12 +216,14 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         .map_err(|e| e.to_string())?;
     let (files, unsupported) = moru_translate::lane_files(&scan);
     let model = model_for(&args, &record.model)?;
-    let data = data(&args, &pair);
-    let terms = glossary_for(&job, &data, args.offline || args.mock.is_some())?;
+    let terms = moru_runtime::job_glossary(&data, &job, args.offline || args.mock.is_some())?;
     let memory = if record.options.no_tm {
         None
     } else {
-        Some(TmMemory::new(data.tm()?, &terms.rules))
+        Some(TmMemory::new(
+            moru_runtime::open_memory(&data)?,
+            &terms.rules,
+        ))
     };
     let control = JobControl::new();
     let json_lines = args.json;
@@ -296,9 +277,11 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         "{}",
         serde_json::to_string_pretty(&summary).expect("a summary serializes")
     );
-    Ok(if generated.errors.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    Ok(
+        if generated.errors.is_empty() && outcome.stats.failed_entries == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        },
+    )
 }

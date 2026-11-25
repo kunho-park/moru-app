@@ -12,7 +12,7 @@ use sha1_smol::Sha1;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use super::*;
-use crate::glossary::PairArgs;
+use moru_core::glossary::GlossaryStore;
 
 const OLD: &str = "1.20.1";
 const LATEST: &str = "1.21.6";
@@ -470,12 +470,7 @@ fn rejects_network_data_over_size_limits() {
 fn resolved_vanilla_and_stored_origins_keep_precedence() {
     let data = tempfile::tempdir().unwrap();
     let server = Server::fixture(|_| {});
-    let args = PairArgs {
-        source: "de_de".to_owned(),
-        target: "fr_fr".to_owned(),
-        data_dir: Some(data.path().to_owned()),
-    };
-    let pair = args.pair();
+    let pair = LangPair::new("de_de", "fr_fr");
     let rows = [
         TermRule::new("Stein", "Pierre", TermOrigin::Manual),
         TermRule::new("Kohleblock", "Stale coal", TermOrigin::Vanilla),
@@ -484,12 +479,14 @@ fn resolved_vanilla_and_stored_origins_keep_precedence() {
         TermRule::new("Zink", "Mined zinc", TermOrigin::Extracted),
         TermRule::new("Kupfer", "Cuivre", TermOrigin::Extracted),
     ];
-    args.store().unwrap().save(&pair, &rows).unwrap();
-    let (without, version) = args.run_glossary(Some(OLD), true).unwrap();
+    GlossaryStore::new(data.path().join("glossaries"))
+        .save(&pair, &rows)
+        .unwrap();
+    let (without, version) = crate::run_glossary(data.path(), &pair, Some(OLD), true).unwrap();
     assert!(version.is_none());
     assert_eq!(without.rules.len(), rows.len() - 1);
     server.lookup(data.path(), &pair, Some(OLD), false).unwrap();
-    let (run, version) = args.run_glossary(Some(OLD), true).unwrap();
+    let (run, version) = crate::run_glossary(data.path(), &pair, Some(OLD), true).unwrap();
     assert_eq!(version.as_deref(), Some(OLD));
     assert!(run.rules.iter().all(|rule| rule.target != "Stale coal"));
     let terms = run.terms_for(

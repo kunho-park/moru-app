@@ -1,0 +1,443 @@
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::job::{JOB_FILE, JobDir, JobError, JobRecord, RESULT_FILE, source_digest};
+use crate::lane::{EntryResult, EntryStatus};
+
+use super::{ReviewBatch, ReviewError, RowId};
+
+const REVIEW_FILE: &str = "review.json";
+const REVIEW_VERSION: u32 = 1;
+
+// Keep the lock file at a stable path; closing the handle, including on
+// process exit, releases the OS lock. Never replace or unlink the lock file.
+pub(crate) fn lock_job(job: &JobDir) -> Result<File, JobError> {
+    let path = job.dir.join("review.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| JobError::Io(path.clone(), error))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(JobError::Io(
+            path,
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the job is in use; wait for the translation or review action to finish",
+            ),
+        )),
+        Err(TryLockError::Error(error)) => Err(JobError::Io(path, error)),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct JobStamp {
+    id: String,
+    created_ms: u64,
+    modpack: String,
+    source: String,
+    target: String,
+    model: String,
+}
+
+impl JobStamp {
+    pub(super) fn of(record: &JobRecord) -> Self {
+        Self {
+            id: record.id.clone(),
+            created_ms: record.created_ms,
+            modpack: record.modpack.clone(),
+            source: record.source.clone(),
+            target: record.target.clone(),
+            model: record.model.clone(),
+        }
+    }
+
+    pub(super) fn matches(&self, record: &JobRecord) -> bool {
+        self.id == record.id
+            && self.created_ms == record.created_ms
+            && self.modpack == record.modpack
+            && self.source == record.source
+            && self.target == record.target
+            && self.model == record.model
+    }
+}
+
+fn read<T: DeserializeOwned>(file: File, path: &Path) -> Result<T, JobError> {
+    serde_json::from_reader(BufReader::new(file))
+        .map_err(|error| JobError::Corrupt(path.to_owned(), error.to_string()))
+}
+
+pub(super) fn load_record(job: &JobDir) -> Result<JobRecord, JobError> {
+    let path = job.dir.join(JOB_FILE);
+    let file = File::open(&path).map_err(|error| JobError::Io(path.clone(), error))?;
+    let record = read(file, &path)?;
+    if !JobStamp::of(&job.record).matches(&record) {
+        return Err(JobError::Mismatch(format!(
+            "job {} was replaced; reopen it before reviewing",
+            job.record.id
+        )));
+    }
+    Ok(record)
+}
+
+#[derive(Deserialize)]
+struct ResultFile {
+    job: String,
+    entries: Vec<EntryResult>,
+}
+
+pub(super) type BaseFiles = IndexMap<String, IndexMap<String, BaseRow>>;
+
+pub(super) struct BaseRow {
+    pub source: String,
+    pub translated: Option<String>,
+    pub status: EntryStatus,
+    pub errors: Vec<String>,
+}
+
+impl BaseRow {
+    pub fn id(&self, file: &str, key: &str) -> RowId {
+        RowId {
+            file: file.to_owned(),
+            key: key.to_owned(),
+            source_digest: source_digest(&self.source),
+        }
+    }
+
+    pub fn matches_source(&self, id: &RowId) -> bool {
+        source_digest(&self.source) == id.source_digest
+    }
+}
+
+pub(super) struct Snapshot {
+    pub record: JobRecord,
+    pub files: BaseFiles,
+    pub journal: Journal,
+}
+
+impl Snapshot {
+    // Call under the job lock so the result and job metadata are coherent.
+    pub fn load(job: &JobDir) -> Result<Self, ReviewError> {
+        let record = load_record(job)?;
+        let path = job.dir.join(RESULT_FILE);
+        let file = File::open(&path).map_err(|error| JobError::Io(path.clone(), error))?;
+        let raw: ResultFile = read(file, &path)?;
+        if raw.job != record.id {
+            return Err(JobError::Corrupt(path, "result belongs to another job".to_owned()).into());
+        }
+
+        let mut files = BaseFiles::new();
+        for entry in raw.entries {
+            let keys = files.entry(entry.file).or_default();
+            let row = BaseRow {
+                source: entry.source_text,
+                translated: entry.translated_text,
+                status: entry.status,
+                errors: entry.errors,
+            };
+            if keys.insert(entry.key, row).is_some() {
+                return Err(JobError::Corrupt(path, "duplicate result file/key".to_owned()).into());
+            }
+        }
+        let journal = Journal::load(job, &record)?;
+        Ok(Self {
+            record,
+            files,
+            journal,
+        })
+    }
+}
+
+/// The part of a lane row that can change even when its source does not:
+/// e.g. resuming a job can turn a pending row into a different translation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Baseline {
+    status: EntryStatus,
+    text_digest: Option<String>,
+}
+
+impl Baseline {
+    pub fn of(row: &BaseRow) -> Self {
+        Self {
+            status: row.status,
+            text_digest: row.translated.as_deref().map(source_digest),
+        }
+    }
+
+    pub fn matches(&self, row: &BaseRow) -> bool {
+        self.status == row.status
+            && self.text_digest == row.translated.as_deref().map(source_digest)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Edit {
+    pub id: RowId,
+    pub baseline: Baseline,
+    pub text: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum Event {
+    Commit { edits: Vec<Edit> },
+    Undo { batch_id: u64 },
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedJournal {
+    version: u32,
+    job: JobStamp,
+    events: Vec<Event>,
+}
+
+pub(super) struct Journal {
+    path: PathBuf,
+    saved: SavedJournal,
+}
+
+#[derive(Default)]
+struct RowHistory<'a> {
+    revision: u64,
+    edits: Vec<(u64, &'a Edit)>,
+}
+
+#[derive(Default)]
+pub(super) struct State<'a> {
+    files: IndexMap<&'a str, IndexMap<&'a str, RowHistory<'a>>>,
+    undone: HashSet<u64>,
+}
+
+pub(super) struct Current<'a> {
+    pub translated: Option<&'a str>,
+    pub status: EntryStatus,
+    pub errors: &'a [String],
+    pub revision: u64,
+    pub reviewed: bool,
+}
+
+impl State<'_> {
+    fn row(&self, file: &str, key: &str) -> Option<&RowHistory<'_>> {
+        self.files.get(file)?.get(key)
+    }
+
+    pub fn reviewed(&self, file: &str, key: &str) -> bool {
+        self.row(file, key).is_some_and(|row| !row.edits.is_empty())
+    }
+
+    pub fn current<'a>(&'a self, file: &str, key: &str, base: &'a BaseRow) -> Current<'a> {
+        let history = self.row(file, key);
+        let revision = history.map_or(0, |row| row.revision);
+        if let Some((_, edit)) = history.and_then(|row| row.edits.last()) {
+            return Current {
+                translated: Some(&edit.text),
+                status: if edit.warnings.is_empty() {
+                    EntryStatus::Passed
+                } else {
+                    EntryStatus::Warning
+                },
+                errors: &edit.warnings,
+                revision,
+                reviewed: true,
+            };
+        }
+        Current {
+            translated: base.translated.as_deref(),
+            status: base.status,
+            errors: &base.errors,
+            revision,
+            reviewed: false,
+        }
+    }
+
+    pub fn check_bases(&self, base: &BaseFiles) -> Result<(), ReviewError> {
+        for (&file, keys) in &self.files {
+            for (&key, history) in keys {
+                let Some((_, edit)) = history.edits.last() else {
+                    continue;
+                };
+                if !base
+                    .get(file)
+                    .and_then(|rows| rows.get(key))
+                    .is_some_and(|row| row.matches_source(&edit.id) && edit.baseline.matches(row))
+                {
+                    return Err(ReviewError::Conflict {
+                        id: edit.id.clone(),
+                        reason: "the translation run changed after review; undo the conflicting batch before reviewing this result",
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Journal {
+    pub fn load(job: &JobDir, record: &JobRecord) -> Result<Self, ReviewError> {
+        let path = job.dir.join(REVIEW_FILE);
+        let saved: SavedJournal = match File::open(&path) {
+            Ok(file) => read(file, &path)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => SavedJournal {
+                version: REVIEW_VERSION,
+                job: JobStamp::of(record),
+                events: Vec::new(),
+            },
+            Err(error) => return Err(JobError::Io(path, error).into()),
+        };
+        if saved.version != REVIEW_VERSION || !saved.job.matches(record) {
+            return Err(JobError::Corrupt(
+                path,
+                "review history is for a different job or version".to_owned(),
+            )
+            .into());
+        }
+        Ok(Self { path, saved })
+    }
+
+    fn batch(&self, id: u64) -> Option<&[Edit]> {
+        let index = usize::try_from(id.checked_sub(1)?).ok()?;
+        match self.saved.events.get(index)? {
+            Event::Commit { edits } => Some(edits),
+            Event::Undo { .. } => None,
+        }
+    }
+
+    fn corrupt(&self) -> ReviewError {
+        JobError::Corrupt(self.path.clone(), "invalid review history".to_owned()).into()
+    }
+
+    pub fn replay(&self) -> Result<State<'_>, ReviewError> {
+        let mut state = State::default();
+        for (index, event) in self.saved.events.iter().enumerate() {
+            let revision = index as u64 + 1;
+            match event {
+                Event::Commit { edits } if !edits.is_empty() => {
+                    for edit in edits {
+                        let row = state
+                            .files
+                            .entry(&edit.id.file)
+                            .or_default()
+                            .entry(&edit.id.key)
+                            .or_default();
+                        if row.revision == revision {
+                            return Err(self.corrupt());
+                        }
+                        row.edits.push((revision, edit));
+                        row.revision = revision;
+                    }
+                }
+                Event::Undo { batch_id } if *batch_id < revision => {
+                    let edits = self.batch(*batch_id).ok_or_else(|| self.corrupt())?;
+                    for edit in edits {
+                        let row = state
+                            .files
+                            .get_mut(edit.id.file.as_str())
+                            .and_then(|rows| rows.get_mut(edit.id.key.as_str()))
+                            .ok_or_else(|| self.corrupt())?;
+                        if row.edits.pop().map(|(id, _)| id) != Some(*batch_id) {
+                            return Err(self.corrupt());
+                        }
+                        row.revision = revision;
+                    }
+                    state.undone.insert(*batch_id);
+                }
+                _ => return Err(self.corrupt()),
+            }
+        }
+        Ok(state)
+    }
+
+    pub fn batches(&self) -> Result<Vec<ReviewBatch>, ReviewError> {
+        let state = self.replay()?;
+        Ok(self
+            .saved
+            .events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| match event {
+                Event::Commit { edits } => {
+                    let id = index as u64 + 1;
+                    Some(ReviewBatch {
+                        id,
+                        rows: edits.len(),
+                        undone: state.undone.contains(&id),
+                    })
+                }
+                Event::Undo { .. } => None,
+            })
+            .collect())
+    }
+
+    pub fn commit(&mut self, edits: Vec<Edit>) -> Result<ReviewBatch, ReviewError> {
+        let id = self.saved.events.len() as u64 + 1;
+        let rows = edits.len();
+        self.append(Event::Commit { edits })?;
+        Ok(ReviewBatch {
+            id,
+            rows,
+            undone: false,
+        })
+    }
+
+    pub fn undo(&mut self, batch_id: u64) -> Result<ReviewBatch, ReviewError> {
+        let edits = self
+            .batch(batch_id)
+            .ok_or(ReviewError::UnknownBatch(batch_id))?;
+        let state = self.replay()?;
+        if state.undone.contains(&batch_id) {
+            return Err(ReviewError::AlreadyUndone(batch_id));
+        }
+        for edit in edits {
+            let last = state
+                .row(&edit.id.file, &edit.id.key)
+                .and_then(|row| row.edits.last())
+                .map(|(id, _)| *id);
+            if last != Some(batch_id) {
+                return Err(ReviewError::Conflict {
+                    id: edit.id.clone(),
+                    reason: "a later review batch changed the row",
+                });
+            }
+        }
+        let rows = edits.len();
+        self.append(Event::Undo { batch_id })?;
+        Ok(ReviewBatch {
+            id: batch_id,
+            rows,
+            undone: true,
+        })
+    }
+
+    fn append(&mut self, event: Event) -> Result<(), ReviewError> {
+        self.saved.events.push(event);
+        let tmp = self.path.with_extension("tmp");
+        let result = (|| -> io::Result<()> {
+            let mut writer = BufWriter::new(File::create(&tmp)?);
+            serde_json::to_writer(&mut writer, &self.saved).map_err(io::Error::other)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            drop(writer);
+            fs::rename(&tmp, &self.path)?;
+            #[cfg(unix)]
+            if let Some(parent) = self.path.parent() {
+                File::open(parent)?.sync_all()?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.saved.events.pop();
+            let _ = fs::remove_file(tmp);
+            return Err(JobError::Io(self.path.clone(), error).into());
+        }
+        Ok(())
+    }
+}

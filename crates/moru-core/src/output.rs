@@ -7,6 +7,7 @@
 //! scripts, quest JSON) are refused with [`OutputError::Unsupported`]
 //! rather than written wrong.
 
+pub mod bilingual;
 pub mod mcmeta;
 
 use std::fmt;
@@ -19,7 +20,7 @@ use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::archive::{self, NewMember};
+use crate::archive;
 use crate::handlers::{self, Handler};
 use crate::lock::{self, Lock, LockEntry, Modpack, Origin};
 use crate::parsers::{self, Entries, Format, ParserError, json::to_pretty};
@@ -450,6 +451,26 @@ pub fn generate(
     config: &OutputConfig,
     files: &[FileOutput],
 ) -> Result<GenerationResult, OutputError> {
+    let mut result = generate_trees(config, files)?;
+    result.lock = build_lock(config, files, &mut result);
+    if let Some(lock) = result
+        .lock
+        .as_ref()
+        .filter(|_| result.pack_mcmeta.is_some())
+    {
+        let path = join(&config.resourcepack_dir(), lock::FILE_NAME);
+        fs::write(&path, lock.to_string())?;
+        result.lock_path = Some(path);
+    }
+    Ok(result)
+}
+
+/// Installable files without a new lock. A bilingual sibling carries the
+/// canonical lock, not a second set of translations with parentheticals.
+pub fn generate_trees(
+    config: &OutputConfig,
+    files: &[FileOutput],
+) -> Result<GenerationResult, OutputError> {
     let routes: Vec<Route> = files
         .iter()
         .map(|file| route_for(&file.source_path))
@@ -525,16 +546,6 @@ pub fn generate(
         let icon = join(&config.resourcepack_dir(), "pack.png");
         fs::write(&icon, PACK_ICON)?;
         result.pack_icon = Some(icon);
-    }
-    result.lock = build_lock(config, files, &mut result);
-    if let Some(lock) = result
-        .lock
-        .as_ref()
-        .filter(|_| result.pack_mcmeta.is_some())
-    {
-        let path = join(&config.resourcepack_dir(), lock::FILE_NAME);
-        fs::write(&path, lock.to_string())?;
-        result.lock_path = Some(path);
     }
     Ok(result)
 }
@@ -779,42 +790,36 @@ fn write_override(
 /// Every file below `source_dir`, sorted by path components, under its
 /// relative name, deflated.
 pub fn create_zip_from_directory(source_dir: &Path, zip_path: &Path) -> io::Result<()> {
-    let mut files: Vec<(Vec<String>, PathBuf)> = Vec::new();
-    collect_files(source_dir, &mut Vec::new(), &mut files)?;
-    files.sort();
-    let contents: Vec<(String, Vec<u8>)> = files
-        .into_iter()
-        .map(|(parts, path)| Ok((parts.join("/"), fs::read(path)?)))
-        .collect::<io::Result<_>>()?;
-    let members: Vec<NewMember<'_>> = contents
-        .iter()
-        .map(|(name, data)| NewMember {
-            name,
-            data,
-            deflate: true,
-        })
-        .collect();
+    let mut files = Vec::new();
+    collect_files(source_dir, &mut files)?;
+    files.sort_unstable();
     if let Some(parent) = zip_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(zip_path, archive::write_zip(&members)?)
+    let mut writer = zip::ZipWriter::new(fs::File::create(zip_path)?);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for path in files {
+        let name = path
+            .strip_prefix(source_dir)
+            .expect("collected below source directory");
+        writer.start_file_from_path(name, options)?;
+        io::copy(&mut fs::File::open(path)?, &mut writer)?;
+    }
+    writer.finish()?;
+    Ok(())
 }
 
-fn collect_files(
-    dir: &Path,
-    prefix: &mut Vec<String>,
-    out: &mut Vec<(Vec<String>, PathBuf)>,
-) -> io::Result<()> {
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        prefix.push(entry.file_name().to_string_lossy().into_owned());
-        if entry.file_type()?.is_dir() {
-            collect_files(&path, prefix, out)?;
-        } else if path.is_file() {
-            out.push((prefix.clone(), path));
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            collect_files(&path, out)?;
+        } else if kind.is_file() {
+            out.push(path);
         }
-        prefix.pop();
     }
     Ok(())
 }

@@ -17,6 +17,8 @@ moru-core.workspace = true
 moru-llm.workspace = true
 moru-agent.workspace = true
 moru-translate.workspace = true
+moru-runtime.workspace = true
+moru-web-client.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 clap.workspace = true
@@ -24,9 +26,9 @@ indexmap.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 schemars.workspace = true
-sha1_smol.workspace = true
+
+[dev-dependencies]
 tempfile.workspace = true
-zip.workspace = true
 
 [lints]
 workspace = true

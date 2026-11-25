@@ -86,6 +86,8 @@ contracts/          web-api.yaml, 앱과 moru.gg 사이의 API
 원본은 그대로 두고 새 `memory.sqlite3`에 없는 번역만 넣어요. 원본은 Windows에서 `%LOCALAPPDATA%\moru\moru`,
 macOS에서 `~/Library/Application Support/moru`에 있어요.
 
+`moru review 작업ID list --filter failed`로 실패한 줄을 봐요. `replace`와 `edit`는 바꾸기 전후를 보여주고, `apply`로 적용한 묶음은 `undo`로 되돌릴 수 있어요. `moru review 작업ID export 폴더`는 게임에 넣을 압축 파일과 짧은 이름에 원문을 병기한 버전을 만들어요. `moru publish 작업ID --name "모드팩 이름"`으로 검수한 파일을 올려요. 실패하거나 끝나지 않은 줄이 남아 있으면 올리지 않아요.
+
 ## 버그 · PR
 
 [Issues](https://github.com/kunho-park/moru-app/issues)나 [디스코드](https://discord.gg/UBkvjNgvYX)에 남겨 주세요. 오류 원문 메시지와 모드팩

@@ -23,7 +23,7 @@ use moru_core::glossary::{LangPair, TermRule, select_terms};
 use moru_core::placeholder::{self, ProtectedText};
 use moru_core::validator::{self, Severity, Validator};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::graph::{GraphFile, SIBLING_CONTEXT_HEADER, TranslationGraph, is_name_entry};
 use crate::job::{
@@ -79,7 +79,7 @@ impl Default for TransportPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryStatus {
     Passed,
@@ -91,7 +91,7 @@ pub enum EntryStatus {
     Pending,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryResult {
     pub file: String,
     pub key: String,
@@ -101,7 +101,7 @@ pub struct EntryResult {
     pub errors: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Stats {
     pub total_files: usize,
     pub total_entries: usize,

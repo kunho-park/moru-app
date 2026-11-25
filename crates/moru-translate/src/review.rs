@@ -1,0 +1,470 @@
+//! Review a persisted translation job without rewriting the lane's results.
+//! Each commit stores one atomic batch of overlays on exact source rows;
+//! export applies those overlays and gives only approved rows review origin.
+
+mod materialize;
+mod retranslate;
+mod storage;
+mod validate;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use moru_core::glossary::{LangPair, store::RunGlossary};
+use moru_core::output::{FileOutput, GenerationResult, OutputConfig, OutputError};
+use serde::{Deserialize, Serialize};
+
+use crate::job::{JobDir, JobError, JobRecord, source_digest};
+use crate::lane::{EntryStatus, LaneFile};
+use crate::model::TranslationModel;
+
+pub(crate) use storage::lock_job;
+use storage::{BaseFiles, BaseRow, Baseline, Current, Edit, JobStamp, Journal, Snapshot};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RowId {
+    pub file: String,
+    pub key: String,
+    pub source_digest: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewFilter {
+    #[default]
+    All,
+    Failed,
+    Warning,
+    Pending,
+}
+
+impl ReviewFilter {
+    fn includes(self, status: EntryStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Failed => status == EntryStatus::Failed,
+            Self::Warning => status == EntryStatus::Warning,
+            Self::Pending => status == EntryStatus::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRow {
+    pub id: RowId,
+    pub source_text: String,
+    pub translated_text: Option<String>,
+    pub status: EntryStatus,
+    pub errors: Vec<String>,
+    pub revision: u64,
+    pub reviewed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualEdit {
+    pub id: RowId,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewIssue {
+    pub code: String,
+    pub message: String,
+    pub blocking: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewChange {
+    pub id: RowId,
+    pub before: Option<String>,
+    pub after: String,
+    pub revision: u64,
+    pub issues: Vec<ReviewIssue>,
+    baseline: Baseline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetranslateFailure {
+    pub id: RowId,
+    pub errors: Vec<String>,
+}
+
+/// A preview can round-trip through JSON in a separate CLI invocation or a
+/// desktop request. Commit still checks the job, text, revision and rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewPreview {
+    job: JobStamp,
+    pub changes: Vec<PreviewChange>,
+    pub failures: Vec<RetranslateFailure>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewBatch {
+    pub id: u64,
+    pub rows: usize,
+    pub undone: bool,
+}
+
+#[derive(Debug)]
+pub enum ReviewError {
+    Job(JobError),
+    WrongJob,
+    InvalidSelection(&'static str),
+    NotPublishable(&'static str),
+    Conflict { id: RowId, reason: &'static str },
+    InvalidEdit { id: RowId, issues: Vec<ReviewIssue> },
+    UnknownBatch(u64),
+    AlreadyUndone(u64),
+    Output(OutputError),
+}
+
+impl fmt::Display for ReviewError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Job(error) => write!(f, "{error}"),
+            Self::WrongJob => {
+                f.write_str("the preview or export configuration belongs to a different job")
+            }
+            Self::InvalidSelection(reason) | Self::NotPublishable(reason) => f.write_str(reason),
+            Self::Conflict { id, reason } => write!(f, "{} / {}: {reason}", id.file, id.key),
+            Self::InvalidEdit { id, issues } => {
+                write!(f, "{} / {}: invalid review edit", id.file, id.key)?;
+                for issue in issues.iter().filter(|issue| issue.blocking) {
+                    write!(f, "; {}", issue.message)?;
+                }
+                Ok(())
+            }
+            Self::UnknownBatch(id) => write!(f, "review batch {id} does not exist"),
+            Self::AlreadyUndone(id) => write!(f, "review batch {id} is already undone"),
+            Self::Output(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ReviewError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Job(error) => Some(error),
+            Self::Output(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<JobError> for ReviewError {
+    fn from(error: JobError) -> Self {
+        Self::Job(error)
+    }
+}
+
+/// A handle for an existing job, safe to use from separate invocations.
+/// Mutations re-read state under the same cross-process lock as translation.
+#[derive(Debug)]
+pub struct Review<'a> {
+    job: &'a JobDir,
+}
+
+impl<'a> Review<'a> {
+    pub const fn new(job: &'a JobDir) -> Self {
+        Self { job }
+    }
+
+    pub fn list(&self, filter: ReviewFilter) -> Result<Vec<ReviewRow>, ReviewError> {
+        let Snapshot { files, journal, .. } = self.snapshot()?;
+        let state = journal.replay()?;
+        state.check_bases(&files)?;
+        let mut rows = Vec::new();
+        for (file, entries) in files {
+            for (key, base) in entries {
+                let Current {
+                    translated,
+                    status,
+                    errors,
+                    revision,
+                    reviewed,
+                } = state.current(&file, &key, &base);
+                if !filter.includes(status) {
+                    continue;
+                }
+                let (text, errors) = if reviewed {
+                    (translated.map(str::to_owned), errors.to_vec())
+                } else {
+                    (base.translated, base.errors)
+                };
+                rows.push(ReviewRow {
+                    id: RowId {
+                        file: file.clone(),
+                        key,
+                        source_digest: source_digest(&base.source),
+                    },
+                    source_text: base.source,
+                    translated_text: text,
+                    status,
+                    errors,
+                    revision,
+                    reviewed,
+                });
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Literal, case-sensitive replacement in current text only. A pending
+    /// or failed row with no text is never filled from its source.
+    pub fn propose_replace(
+        &self,
+        filter: ReviewFilter,
+        find: &str,
+        replacement: &str,
+    ) -> Result<ReviewPreview, ReviewError> {
+        if find.is_empty() {
+            return Err(ReviewError::InvalidSelection("find text must not be empty"));
+        }
+        let Snapshot {
+            record,
+            files,
+            journal,
+        } = self.snapshot()?;
+        let state = journal.replay()?;
+        state.check_bases(&files)?;
+        let mut preview = ReviewPreview::new(&record);
+        if find == replacement {
+            return Ok(preview);
+        }
+        let glossary = self.glossary(&record)?;
+        for (file, entries) in &files {
+            for (key, base) in entries {
+                let current = state.current(file, key, base);
+                if filter.includes(current.status)
+                    && let Some(before) = current.translated.filter(|text| text.contains(find))
+                {
+                    preview.changes.push(change(
+                        base.id(file, key),
+                        base,
+                        &current,
+                        before.replace(find, replacement),
+                        &glossary,
+                    ));
+                }
+            }
+        }
+        Ok(preview)
+    }
+
+    pub fn propose_manual(&self, edits: &[ManualEdit]) -> Result<ReviewPreview, ReviewError> {
+        let Snapshot {
+            record,
+            files,
+            journal,
+        } = self.snapshot()?;
+        let state = journal.replay()?;
+        state.check_bases(&files)?;
+        let glossary = self.glossary(&record)?;
+        let mut preview = ReviewPreview::new(&record);
+        unique(edits.iter().map(|edit| &edit.id))?;
+        for edit in edits {
+            let base = matching_row(&files, &edit.id)?;
+            let current = state.current(&edit.id.file, &edit.id.key, base);
+            preview.changes.push(change(
+                edit.id.clone(),
+                base,
+                &current,
+                edit.text.clone(),
+                &glossary,
+            ));
+        }
+        Ok(preview)
+    }
+
+    /// Use the lane's batch prompts and protection with a caller-supplied
+    /// model. A model answer only becomes reviewed after explicit commit.
+    pub async fn retranslate(
+        &self,
+        selected: &[RowId],
+        model: &dyn TranslationModel,
+    ) -> Result<ReviewPreview, ReviewError> {
+        if selected.is_empty() {
+            return Err(ReviewError::InvalidSelection(
+                "select at least one row to retranslate",
+            ));
+        }
+        unique(selected.iter())?;
+        let snapshot = self.snapshot()?;
+        let glossary = self.glossary(&snapshot.record)?;
+        retranslate::preview(snapshot, &glossary, selected, model).await
+    }
+
+    /// Commit exactly these preview rows together. A conflict or blocking
+    /// validation issue leaves every row unchanged.
+    pub fn commit(
+        &self,
+        preview: &ReviewPreview,
+        selected: &[RowId],
+    ) -> Result<ReviewBatch, ReviewError> {
+        if selected.is_empty() {
+            return Err(ReviewError::InvalidSelection(
+                "select at least one preview row to commit",
+            ));
+        }
+        unique(selected.iter())?;
+        let _lock = lock_job(self.job)?;
+        let Snapshot {
+            record,
+            files,
+            mut journal,
+        } = Snapshot::load(self.job)?;
+        if !preview.job.matches(&record) {
+            return Err(ReviewError::WrongJob);
+        }
+        let state = journal.replay()?;
+        state.check_bases(&files)?;
+        let glossary = self.glossary(&record)?;
+        let mut by_id = HashMap::with_capacity(preview.changes.len());
+        for change in &preview.changes {
+            if by_id.insert(&change.id, change).is_some() {
+                return Err(ReviewError::InvalidSelection(
+                    "the preview contains duplicate rows",
+                ));
+            }
+        }
+        let mut saved = Vec::with_capacity(selected.len());
+        for id in selected {
+            let change = by_id.get(id).ok_or(ReviewError::InvalidSelection(
+                "a selected row is missing from the preview",
+            ))?;
+            let base = matching_row(&files, id)?;
+            let current = state.current(&id.file, &id.key, base);
+            if current.revision != change.revision
+                || current.translated != change.before.as_deref()
+                || !change.baseline.matches(base)
+            {
+                return Err(ReviewError::Conflict {
+                    id: id.clone(),
+                    reason: "the row changed after preview; generate a new preview",
+                });
+            }
+            let issues = validate::candidate(&glossary, &id.key, &base.source, &change.after);
+            if issues.iter().any(|issue| issue.blocking) {
+                return Err(ReviewError::InvalidEdit {
+                    id: id.clone(),
+                    issues,
+                });
+            }
+            saved.push(Edit {
+                id: id.clone(),
+                baseline: change.baseline.clone(),
+                text: change.after.clone(),
+                warnings: issues.into_iter().map(|issue| issue.message).collect(),
+            });
+        }
+        journal.commit(saved)
+    }
+
+    pub fn batches(&self) -> Result<Vec<ReviewBatch>, ReviewError> {
+        let _lock = lock_job(self.job)?;
+        let record = storage::load_record(self.job)?;
+        Journal::load(self.job, &record)?.batches()
+    }
+
+    /// Undo only if this batch is still the last active change to each of
+    /// its rows. Lane results and later changes to other rows are untouched.
+    pub fn undo(&self, batch_id: u64) -> Result<ReviewBatch, ReviewError> {
+        let _lock = lock_job(self.job)?;
+        let record = storage::load_record(self.job)?;
+        Journal::load(self.job, &record)?.undo(batch_id)
+    }
+
+    /// Use the current source scan for routing; reject changed export rows
+    /// instead of locking translations against a different source.
+    pub fn file_outputs(&self, files: &[LaneFile]) -> Result<Vec<FileOutput>, ReviewError> {
+        materialize::outputs(self.snapshot()?, files, materialize::Purpose::Export)
+    }
+
+    /// Freeze a complete, publishable result under the job lock. Unlike
+    /// local exports, public artifacts cannot omit failed or pending rows.
+    pub fn publication_outputs(&self, files: &[LaneFile]) -> Result<Vec<FileOutput>, ReviewError> {
+        let _lock = lock_job(self.job)?;
+        materialize::outputs(
+            Snapshot::load(self.job)?,
+            files,
+            materialize::Purpose::Publish,
+        )
+    }
+
+    /// Rebuild both resource-pack and override outputs with the core writer.
+    pub fn materialize(
+        &self,
+        config: &OutputConfig,
+        files: &[LaneFile],
+    ) -> Result<GenerationResult, ReviewError> {
+        let _lock = lock_job(self.job)?;
+        materialize::generate(Snapshot::load(self.job)?, config, files)
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, ReviewError> {
+        let _lock = lock_job(self.job)?;
+        Snapshot::load(self.job)
+    }
+
+    fn glossary(&self, record: &JobRecord) -> Result<RunGlossary, ReviewError> {
+        let pair = LangPair::new(&record.source, &record.target);
+        Ok(self
+            .job
+            .load_glossary(&pair)?
+            .unwrap_or_else(|| RunGlossary::new(pair, Vec::new())))
+    }
+}
+
+impl ReviewPreview {
+    fn new(record: &JobRecord) -> Self {
+        Self {
+            job: JobStamp::of(record),
+            changes: Vec::new(),
+            failures: Vec::new(),
+        }
+    }
+}
+
+fn matching_row<'a>(files: &'a BaseFiles, id: &RowId) -> Result<&'a BaseRow, ReviewError> {
+    files
+        .get(&id.file)
+        .and_then(|rows| rows.get(&id.key))
+        .filter(|row| row.matches_source(id))
+        .ok_or_else(|| ReviewError::Conflict {
+            id: id.clone(),
+            reason: "the source row is missing or has changed",
+        })
+}
+
+fn unique<'a>(ids: impl IntoIterator<Item = &'a RowId>) -> Result<(), ReviewError> {
+    let mut seen = HashSet::new();
+    for id in ids {
+        if !seen.insert(id) {
+            return Err(ReviewError::InvalidSelection(
+                "the selection contains duplicate rows",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn change(
+    id: RowId,
+    base: &BaseRow,
+    current: &Current<'_>,
+    after: String,
+    glossary: &RunGlossary,
+) -> PreviewChange {
+    let issues = validate::candidate(glossary, &id.key, &base.source, &after);
+    PreviewChange {
+        id,
+        before: current.translated.map(str::to_owned),
+        after,
+        revision: current.revision,
+        issues,
+        baseline: Baseline::of(base),
+    }
+}
+
+#[cfg(test)]
+mod tests;

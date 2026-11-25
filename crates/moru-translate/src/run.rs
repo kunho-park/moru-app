@@ -60,6 +60,7 @@ pub struct JobRun<'a> {
 /// Run (or resume) `job`. A job with a checkpoint resumes: what it already
 /// paid for is settled from the journal and never sent again.
 pub async fn run_job(job: &mut JobDir, run: JobRun<'_>) -> Result<LaneOutcome, JobError> {
+    let _guard = crate::review::lock_job(job)?;
     let record = job.record.clone();
     if run.model.id() != record.model {
         return Err(JobError::Mismatch(format!(
@@ -134,7 +135,6 @@ pub async fn run_job(job: &mut JobDir, run: JobRun<'_>) -> Result<LaneOutcome, J
     };
     job.record.usage = job.checkpoint.load().map(|s| s.usage).unwrap_or_default();
     job.record.updated_ms = crate::job::now_ms();
-    job.save()?;
     job.write_result(&json!({
         "job": job.record.id,
         "artifact": lane.artifact(),
@@ -142,6 +142,7 @@ pub async fn run_job(job: &mut JobDir, run: JobRun<'_>) -> Result<LaneOutcome, J
         "stats": outcome.stats,
         "entries": outcome.entries,
     }))?;
+    job.save()?;
     Ok(outcome)
 }
 

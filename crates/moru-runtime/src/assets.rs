@@ -19,14 +19,14 @@ const MAX_LOCALE_LENGTH: usize = 32;
 type Language = IndexMap<String, String>;
 
 #[derive(Debug)]
-pub(super) struct ResolvedVanilla {
-    pub(super) version: String,
-    pub(super) rules: Arc<Vec<TermRule>>,
-    pub(super) notice: Option<String>,
+pub struct ResolvedVanilla {
+    pub version: String,
+    pub rules: Arc<Vec<TermRule>>,
+    pub notice: Option<String>,
 }
 
 #[derive(Debug)]
-pub(super) enum LookupError {
+pub enum LookupError {
     InvalidInput(String),
     Unavailable(String),
 }
@@ -39,7 +39,7 @@ impl fmt::Display for LookupError {
     }
 }
 
-pub(super) fn resolve(
+pub fn resolve(
     data_dir: &Path,
     pair: &LangPair,
     version: Option<&str>,

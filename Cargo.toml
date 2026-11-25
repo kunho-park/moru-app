@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/moru-core", "crates/moru-llm", "crates/moru-agent", "crates/moru-translate", "crates/moru-cli"]
+members = ["crates/moru-core", "crates/moru-llm", "crates/moru-agent", "crates/moru-translate", "crates/moru-web-client", "crates/moru-runtime", "crates/moru-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,8 @@ moru-core = { path = "crates/moru-core" }
 moru-llm = { path = "crates/moru-llm" }
 moru-agent = { path = "crates/moru-agent" }
 moru-translate = { path = "crates/moru-translate" }
+moru-web-client = { path = "crates/moru-web-client" }
+moru-runtime = { path = "crates/moru-runtime" }
 base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 form_urlencoded = "1"

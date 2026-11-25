@@ -7,6 +7,8 @@ mod export;
 mod glossary;
 mod llm;
 mod lock;
+mod publish;
+mod review;
 mod scan;
 mod tm;
 mod translate;
@@ -129,6 +131,10 @@ enum Command {
     /// Translate a modpack's language files as a resumable job, then export
     /// the resource pack with moru.lock.
     Translate(translate::TranslateArgs),
+    /// Preview, validate, apply or undo edits to a saved translation.
+    Review(review::ReviewArgs),
+    /// Publish a completed job's validated, reviewed translation to moru.gg.
+    Publish(publish::PublishArgs),
 }
 
 #[derive(Subcommand)]
@@ -196,6 +202,8 @@ fn main() -> ExitCode {
         Command::Glossary { command } => glossary::run(command),
         Command::Tm { command } => tm::run(command),
         Command::Translate(args) => translate::run(args),
+        Command::Review(args) => review::run(args),
+        Command::Publish(args) => publish::run(args),
     };
     outcome.unwrap_or_else(|message| {
         eprintln!("moru: {message}");

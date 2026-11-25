@@ -1443,15 +1443,15 @@ dependencies = [
  "moru-agent",
  "moru-core",
  "moru-llm",
+ "moru-runtime",
  "moru-translate",
+ "moru-web-client",
  "reqwest",
  "schemars",
  "serde",
  "serde_json",
- "sha1_smol",
  "tempfile",
  "tokio",
- "zip",
 ]
 
 [[package]]
@@ -1495,6 +1495,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "moru-runtime"
+version = "0.1.0"
+dependencies = [
+ "indexmap",
+ "moru-core",
+ "moru-llm",
+ "moru-translate",
+ "moru-web-client",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1_smol",
+ "tempfile",
+ "tokio",
+ "zip",
+]
+
+[[package]]
 name = "moru-translate"
 version = "0.1.0"
 dependencies = [
@@ -1503,6 +1521,26 @@ dependencies = [
  "moru-core",
  "moru-llm",
  "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "moru-web-client"
+version = "0.1.0"
+dependencies = [
+ "form_urlencoded",
+ "futures-util",
+ "httparse",
+ "httpdate",
+ "moru-core",
+ "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -2496,6 +2534,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

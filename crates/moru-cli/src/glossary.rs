@@ -1,9 +1,6 @@
 //! `moru glossary`: the per-pair user glossary, versioned vanilla rules,
 //! term harvesting and mining, and the moru.gg snapshot sync.
 
-mod assets;
-mod mojang;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,14 +11,12 @@ use moru_core::glossary::community::{self, HttpReply, MAX_SNAPSHOT_BYTES, Snapsh
 use moru_core::glossary::filter::render_terms;
 use moru_core::glossary::harvest::{build_term_rules, collect_translated_terms};
 use moru_core::glossary::miner::{DEFAULT_MAX_TERMS, DEFAULT_MIN_COUNT, mine_candidates};
-use moru_core::glossary::store::RunGlossary;
 use moru_core::glossary::{GlossaryStore, LangPair, TermOrigin, TermRule};
 use moru_core::tm::{self, Tm};
 use serde_json::json;
 
 use crate::print_json;
 
-const DATA_DIR_ENV: &str = "MORU_DATA_DIR";
 const DEFAULT_WEB: &str = "https://moru.gg";
 
 /// The language pair and where moru keeps its per-user data.
@@ -39,36 +34,8 @@ pub struct PairArgs {
     pub data_dir: Option<PathBuf>,
 }
 
-pub(crate) fn data_dir(override_dir: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(dir) = override_dir {
-        return Ok(dir.to_owned());
-    }
-    let env = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-    };
-    if let Some(dir) = env(DATA_DIR_ENV) {
-        return Ok(PathBuf::from(dir));
-    }
-    let home = env("HOME")
-        .or_else(|| env("USERPROFILE"))
-        .map(PathBuf::from);
-    let dir = if cfg!(windows) {
-        env("APPDATA").map(|dir| PathBuf::from(dir).join("moru"))
-    } else if cfg!(target_os = "macos") {
-        home.map(|home| home.join("Library/Application Support/moru"))
-    } else {
-        env("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home.map(|home| home.join(".local/share")))
-            .map(|dir| dir.join("moru"))
-    };
-    dir.ok_or_else(|| format!("no data directory: pass --data-dir or set ${DATA_DIR_ENV}"))
-}
-
-pub(crate) fn open_memory(dir: Option<&Path>) -> Result<Tm, String> {
-    Tm::open(data_dir(dir)?.join("memory.sqlite3")).map_err(|error| error.to_string())
+pub(crate) fn data_dir(path: Option<&Path>) -> Result<PathBuf, String> {
+    path.map_or_else(moru_runtime::default_data_dir, |p| Ok(p.to_owned()))
 }
 
 impl PairArgs {
@@ -84,36 +51,8 @@ impl PairArgs {
         Ok(GlossaryStore::new(self.data_dir()?.join("glossaries")))
     }
 
-    /// Load one run's glossary and the actual Minecraft version used.
-    /// Missing vanilla assets leave the user's other rules usable.
-    pub fn run_glossary(
-        &self,
-        minecraft_version: Option<&str>,
-        offline: bool,
-    ) -> Result<(RunGlossary, Option<String>), String> {
-        let data_dir = self.data_dir()?;
-        let pair = self.pair();
-        let store = GlossaryStore::new(data_dir.join("glossaries"));
-        match assets::resolve(&data_dir, &pair, minecraft_version, offline) {
-            Ok(resolved) => {
-                if let Some(notice) = resolved.notice {
-                    eprintln!("warning: {notice}");
-                }
-                Ok((
-                    store.run_glossary_with_vanilla(&pair, resolved.rules),
-                    Some(resolved.version),
-                ))
-            }
-            Err(assets::LookupError::Unavailable(reason)) => {
-                eprintln!("warning: {reason}; continuing without vanilla terms");
-                Ok((store.run_glossary(&pair, false), None))
-            }
-            Err(assets::LookupError::InvalidInput(reason)) => Err(reason),
-        }
-    }
-
     pub fn tm(&self) -> Result<Tm, String> {
-        open_memory(self.data_dir.as_deref())
+        moru_runtime::open_memory(&self.data_dir()?)
     }
 }
 
@@ -378,8 +317,13 @@ fn select(
 ) -> Result<ExitCode, String> {
     let entries = read_entries(entries)?;
     let run = if with_vanilla {
-        args.run_glossary(vanilla.minecraft_version.as_deref(), vanilla.offline)?
-            .0
+        moru_runtime::run_glossary(
+            &args.data_dir()?,
+            &args.pair(),
+            vanilla.minecraft_version.as_deref(),
+            vanilla.offline,
+        )?
+        .0
     } else {
         args.store()?.run_glossary(&args.pair(), false)
     };
@@ -394,7 +338,7 @@ fn select(
 
 fn vanilla_rules(args: &PairArgs, vanilla: &VanillaArgs, json: bool) -> Result<ExitCode, String> {
     let pair = args.pair();
-    let resolved = assets::resolve(
+    let resolved = moru_runtime::assets::resolve(
         &args.data_dir()?,
         &pair,
         vanilla.minecraft_version.as_deref(),

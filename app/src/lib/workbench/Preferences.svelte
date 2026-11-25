@@ -3,11 +3,14 @@
   import { tick, untrack } from 'svelte';
   import { ChatGptConnection } from './chatgpt.svelte';
   import { locales, roles } from './copy';
-  import { errorDetail, type Locale, type Model, type ModelRole, type Settings } from './ipc';
+  import { errorDetail, type ModelRole, type Settings } from './ipc';
+  import ModelEfforts from './ModelEfforts.svelte';
+  import { effortPatch, selectedEfforts, unavailableEffort, type EffortChoice, type EffortDrafts } from './modelEfforts';
   import Participation from './Participation.svelte';
   import Provider from './Provider.svelte';
   import ProviderAccounts from './ProviderAccounts.svelte';
   import { canAssignModel, chatgptProvider, claudeApiProvider, localProviders, publicProviders } from './providers';
+  import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { settingsCopy } from './settingsCopy';
   import type { WorkbenchState } from './state.svelte';
 
@@ -21,11 +24,13 @@
     done?: () => void;
   } = $props();
   let edits = $state<Partial<Record<ModelRole, string>>>({});
+  let effortEdits = $state<EffortDrafts>({});
   let provider = $state(untrack(() => initialProvider || settings.translate_model.split('/')[0] || 'ollama'));
   let role = $state<ModelRole>('translate_model');
   let picking = $state(untrack(() => first));
   let busy = $state(false);
-  let pendingLocale = $state<Locale | null>(null);
+  type GeneralPatch = Partial<Pick<Settings, 'ui_locale' | 'compact_short_batches'>>;
+  let pendingGeneral = $state.raw<GeneralPatch | null>(null);
   let saved = $state(false);
   let problem = $state<string | null>(null);
   const id = $props.id();
@@ -47,24 +52,31 @@
   };
   let columns = $derived(headings[wb.locale]);
   let usd = $derived(new Intl.NumberFormat(wb.locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }));
-  let facts = $state.raw<readonly Model[]>([]);
-  $effect(() => {
-    if (first || mode !== 'models') return;
-    const ids = [...new Set(allRoles.map(model).filter(Boolean))];
-    let active = true;
-    if (ids.length) void wb.client.call('model_facts', { ids }).then(
-      (result) => { if (active) facts = result; },
-      () => { if (active) facts = []; },
-    );
-    return () => { active = false; };
-  });
-  let dirty = $derived(visibleRoles.some((key) => edits[key] !== undefined && model(key).trim() !== settings[key]));
+  let selectedIds = $derived(visibleRoles.map(key => model(key).trim()));
+  const facts = selectedModelFacts(untrack(() => wb.client), () => mode === 'models' ? selectedIds : []);
+  const managed = (id: string) => id.startsWith(`${chatgptProvider}/`);
+  const factFor = (id: string) => managed(id) ? chatgpt.models?.find(item => item.id === id) : facts.find(id);
+  const lookingUp = (id: string) => managed(id) ? chatgpt.catalog.state === 'loading' : facts.loading;
+  let effortRows = $derived(selectedEfforts(selectedIds, settings.model_efforts, effortEdits, id => factFor(id)?.efforts));
+  let effortChanges = $derived(effortPatch(settings.model_efforts, effortRows));
+  let dirty = $derived(!!effortChanges?.model_efforts || effortChanges === null || visibleRoles.some((key) => edits[key] !== undefined && model(key).trim() !== settings[key]));
   let invalid = $derived(visibleRoles.some((key) => model(key).trim() && !/^[^/\s]+\/\S+$/.test(model(key).trim())));
   let blockedModel = $derived(visibleRoles.some((key) => {
     const value = model(key).trim();
     return (first || value !== settings[key]) && !canAssignModel(value, chatgpt.models);
   }));
-  let cannotSave = $derived(busy || invalid || blockedModel || (first ? !model('translate_model').trim() : !dirty));
+  let newlyAssignedStale = $derived(visibleRoles.some(key => {
+    const value = model(key).trim();
+    return (first || value !== settings[key]) && effortRows.some(row => row.id === value && unavailableEffort(row));
+  }));
+  let cannotSave = $derived(busy || wb.savingSettings || invalid || blockedModel || newlyAssignedStale || effortChanges === null || (first ? !model('translate_model').trim() : !dirty));
+
+  function editEffort(id: string, value: EffortChoice) {
+    if (value === (settings.model_efforts[id] ?? '')) delete effortEdits[id];
+    else effortEdits[id] = value;
+    saved = false;
+    problem = null;
+  }
 
   function editModel(value: string) {
     if (busy) return;
@@ -97,8 +109,8 @@
   }
 
   async function save() {
-    if (cannotSave) return;
-    const patch: Partial<Settings> = {};
+    if (cannotSave || !effortChanges) return;
+    const patch: Partial<Settings> = { ...effortChanges };
     for (const key of visibleRoles) {
       const value = edits[key]?.trim();
       if (value !== undefined && value !== settings[key]) patch[key] = value;
@@ -108,21 +120,22 @@
     try {
       if (Object.keys(patch).length) await wb.saveSettingsPatch(patch);
       edits = {};
+      effortEdits = {};
       saved = true;
       done?.();
     } catch (error) { problem = errorDetail(error); }
     finally { busy = false; }
   }
 
-  async function changeLanguage(locale: Locale) {
-    if (busy || locale === settings.ui_locale) return;
-    pendingLocale = locale;
+  async function changeGeneral(patch: GeneralPatch) {
+    if (busy) return;
+    pendingGeneral = patch;
     busy = true;
     saved = false;
     problem = null;
-    try { await wb.saveSettingsPatch({ ui_locale: locale }); saved = true; }
+    try { await wb.saveSettingsPatch(patch); saved = true; }
     catch (error) { problem = errorDetail(error); }
-    finally { busy = false; pendingLocale = null; }
+    finally { busy = false; pendingGeneral = null; }
   }
 </script>
 
@@ -145,7 +158,7 @@
             {#each visibleRoles as key (key)}
               {@const value = model(key).trim()}
               {@const split = value.indexOf('/')}
-              {@const fact = facts.find((item) => item.id === value)}
+              {@const fact = factFor(value)}
               <tr class:active={picking && role === key}>
                 <th scope="row">{wb.text[roles[key]]}{#if key === 'terms_model' || key === 'review_merge_model'}<small>{copy.storedOnly}</small>{/if}</th>
                 <td>{split > 0 ? names.get(value.slice(0, split)) ?? value.slice(0, split) : '—'}</td>
@@ -189,6 +202,7 @@
           </section>
         {/if}
       </div>
+      <ModelEfforts {wb} rows={effortRows} loading={lookingUp} disabled={busy || wb.savingSettings} choose={editEffort} />
       {#if invalid}<p role="status" class="danger-text">{wb.text.invalidModel}</p>{/if}
       {#if blockedModel}<p role="status" class="danger-text">{wb.text.chatGptChooseListed}</p>{/if}
       {#if first && !model('translate_model').trim()}<p class="factline">{wb.text.translateModel} · {wb.text.noModel}</p>{/if}
@@ -218,11 +232,17 @@
         <span class="feedback" role="status">{busy ? wb.text.saving : saved ? wb.text.saved : ''}</span>
       </div>
       <label class="general-row"><span>{wb.text.language}</span>
-        <select class="field" value={pendingLocale ?? settings.ui_locale} disabled={busy}
-          onchange={(event) => changeLanguage(event.currentTarget.value as Locale)}>
+        <select class="field" value={pendingGeneral?.ui_locale ?? settings.ui_locale} disabled={busy}
+          onchange={(event) => changeGeneral({ ui_locale: event.currentTarget.value as Settings['ui_locale'] })}>
           {#each Object.entries(locales) as [code, label] (code)}<option value={code}>{label}</option>{/each}
         </select>
       </label>
+      <div class="general-row">
+        <label for={`${id}-compact`}>{copy.compact}<small id={`${id}-compact-detail`}>{copy.compactDetail}</small></label>
+        <button id={`${id}-compact`} type="button" class="batch-switch" role="switch" aria-label={copy.compact}
+          aria-describedby={`${id}-compact-detail`} aria-checked={pendingGeneral?.compact_short_batches ?? settings.compact_short_batches}
+          disabled={busy} onclick={() => changeGeneral({ compact_short_batches: !settings.compact_short_batches })}></button>
+      </div>
       <div class="general-row">
         <span>moru.gg · {wb.text.discord}<small>{wb.account?.name || wb.text.signedOut}</small></span>
         <button class="control quiet" type="button" disabled={busy} onclick={() => wb.open('account')}>{copy.manage}<ChevronRight size={14} aria-hidden="true" /></button>
@@ -274,6 +294,12 @@
   .general-row > span { min-width: 0; overflow-wrap: anywhere; }
   .general-row select { width: auto; min-width: 110px; }
   .general-row small { display: block; }
+  .batch-switch { width: 34px; height: 32px; flex: none; display: grid; align-items: center; }
+  .batch-switch::after { content: ''; width: 29px; height: 17px; border-radius: 99px; background: var(--bg-deep); border: 1px solid var(--line-strong); grid-area: 1/1; }
+  .batch-switch::before { content: ''; width: 11px; height: 11px; border-radius: 50%; background: var(--fg-muted); grid-area: 1/1; z-index: 1; margin-inline-start: 3px; }
+  .batch-switch[aria-checked='true']::after { background: var(--sage); border-color: var(--sage); }
+  .batch-switch[aria-checked='true']::before { background: var(--on-sage); margin-inline-start: 15px; }
+  @media (forced-colors: active) { .batch-switch::before { background: ButtonText; forced-color-adjust: none; } }
   @container (min-width: 560px) {
     .picking { grid-template-columns: minmax(0, .86fr) minmax(0, 1fr); }
     .picker { border-top: none; border-inline-start: 1px solid var(--line); }

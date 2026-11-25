@@ -46,6 +46,8 @@ pub struct ExportResult {
     pub(crate) directory: String,
     pub(crate) files: Vec<String>,
     pub(crate) sizes: std::collections::BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) open_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -269,6 +271,7 @@ impl Workbench {
         pair: &LangPair,
         folder: &Path,
         model: &moru_llm::Model,
+        effort: Option<moru_llm::Effort>,
         scan: &Scan,
         upload: bool,
         settings: &Settings,
@@ -294,14 +297,14 @@ impl Workbench {
         } else {
             String::new()
         };
-        let estimate = scan
-            .estimate(model)
-            .map(|(expected, conservative)| {
-                format!(
-                    "\n스캔 기준 약 ${expected:.4} · 재번역까지 약 ${conservative:.4} (상한 아님)"
-                )
-            })
-            .unwrap_or_default();
+        // The scan's output estimate doesn't include reasoning tokens.
+        let estimate = if let Some(level) = effort {
+            format!("\n추론 강도: {level}")
+        } else {
+            scan.estimate(model).map(|(expected, conservative)| {
+                format!("\n스캔 기준 약 ${expected:.4} · 재번역까지 약 ${conservative:.4} (상한 아님)")
+            }).unwrap_or_default()
+        };
         let title = if resume {
             "이어서 번역"
         } else {
@@ -484,7 +487,7 @@ impl Workbench {
             Some(opts) => moru_runtime::export_job_with_options(job, root.checked()?, opts)?,
             None => moru_runtime::export_job(job, root.checked()?)?,
         };
-        self.record_export(job, &root, files, options.is_some())
+        self.finish_export(job, &root, files, options.is_some())
     }
 
     pub(crate) fn check_job_source(&self, job: &JobDir) -> Result<(), String> {

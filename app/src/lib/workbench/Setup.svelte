@@ -2,9 +2,12 @@
   import { ArrowLeft, ArrowRight, Check, Plus, RefreshCw } from '@lucide/svelte';
   import { onMount, tick, untrack } from 'svelte';
   import { ChatGptConnection } from './chatgpt.svelte';
-  import { errorDetail } from './ipc';
+  import { errorDetail, type Settings } from './ipc';
+  import ModelEfforts from './ModelEfforts.svelte';
+  import { effortPatch, selectedEfforts, unavailableEffort, type EffortChoice, type EffortDrafts } from './modelEfforts';
   import Notice from './Notice.svelte';
-  import { canAssignModel, chatgptProvider, localProviders } from './providers';
+  import { canAssignModel, chatgptProvider, isLocalProvider, localProviders } from './providers';
+  import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { providerNames, SetupCatalog } from './setupCatalog.svelte';
   import SetupConnections from './SetupConnections.svelte';
   import { setupCopy } from './setupCopy';
@@ -24,6 +27,7 @@
   let scroll = $state<HTMLDivElement>();
   let lead = $state(untrack(() => wb.settings?.lead_model ?? ''));
   let translation = $state(untrack(() => wb.settings?.translate_model ?? ''));
+  let effortEdits = $state<EffortDrafts>({});
   let source = $state<'example' | 'own'>(untrack(() => wb.folder && !wb.example ? 'own' : 'example'));
   let copy = $derived(setupCopy[wb.locale]);
   let labels = $derived([wb.text.connection, copy.login, wb.text.models, wb.text.firstTranslation]);
@@ -39,7 +43,25 @@
   let name = $derived(providerNames.get(provider) ?? provider);
   let title = $derived(step === 1 && provider === chatgptProvider ? `ChatGPT · ${copy.login}` : step === 1 && !localProviders.some(([id]) => id === provider) ? `${name} · ${wb.text.apiKey}` : labels[step]);
   let refreshing = $derived(localProviders.some(([id]) => catalog.states.get(id)?.state === 'checking') || (!chatgpt.account && !chatgpt.accountError));
-  let canSave = $derived(!!translation && canAssignModel(translation, chatgpt.models) && canAssignModel(lead, chatgpt.models));
+  let selectedIds = $derived([translation, lead]);
+  function listedLevels(id: string) {
+    const source = id.split('/', 1)[0]!;
+    if (source === chatgptProvider) return chatgpt.models?.find(item => item.id === id)?.efforts;
+    // Local list endpoints may return names only; exact-model facts contain the runtime capabilities.
+    if (isLocalProvider(source)) return undefined;
+    const probe = catalog.states.get(source);
+    return probe?.state === 'ready' ? probe.models.find(item => item.id === id)?.efforts : undefined;
+  }
+  const facts = selectedModelFacts(untrack(() => wb.client), () => step === 2 ? selectedIds.filter(id => id && !listedLevels(id)) : []);
+  const lookingUp = (id: string) => id.startsWith(`${chatgptProvider}/`) ? chatgpt.catalog.state === 'loading' : !listedLevels(id) && facts.loading;
+  let savedEfforts: Settings['model_efforts'] = $derived(wb.settings?.model_efforts ?? {});
+  let effortRows = $derived(selectedEfforts(selectedIds, savedEfforts, effortEdits, id => listedLevels(id) ?? facts.find(id)?.efforts));
+  let effortChanges = $derived(effortPatch(savedEfforts, effortRows));
+  let canSave = $derived(!!translation && canAssignModel(translation, chatgpt.models) && canAssignModel(lead, chatgpt.models) && !effortRows.some(unavailableEffort));
+  function editEffort(id: string, value: EffortChoice) {
+    if (value === (savedEfforts[id] ?? '')) delete effortEdits[id];
+    else effortEdits[id] = value;
+  }
   let busy = $derived(wb.attaching || wb.scanning || wb.savingSettings);
   let mounted = true;
   onMount(() => {
@@ -69,10 +91,11 @@
     heading?.focus({ preventScroll: true });
   }
   async function saveModels() {
-    if (!canSave || busy || !wb.settings) return;
+    if (!canSave || busy || !wb.settings || !effortChanges) return;
     try {
-      if (lead !== wb.settings.lead_model || translation !== wb.settings.translate_model) {
-        await wb.saveSettingsPatch({ lead_model: lead, translate_model: translation });
+      if (lead !== wb.settings.lead_model || translation !== wb.settings.translate_model || effortChanges.model_efforts) {
+        await wb.saveSettingsPatch({ lead_model: lead, translate_model: translation, ...effortChanges });
+        effortEdits = {};
       }
       if (mounted) await go(3);
     } catch (error) { wb.notice = { title: 'error', detail: errorDetail(error) }; }
@@ -111,6 +134,7 @@
       {:else if step === 1}
         <SetupLogin {wb} {provider} {chatgpt} {catalog} />
       {:else if step === 2}
+        <ModelEfforts {wb} rows={effortRows} loading={lookingUp} disabled={busy} choose={editEffort} />
         <SetupModels {wb} {provider} {chatgpt} {catalog} bind:lead bind:translation disabled={busy} />
       {:else}
         <SetupFirst {wb} bind:source />

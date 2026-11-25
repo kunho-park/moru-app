@@ -40,7 +40,14 @@ impl Workbench {
                     target: pair.target,
                     model: settings.translate_model.clone(),
                     // A crash, pause or closed dialog before approval cannot grant sharing.
-                    options: JobOptions::default(),
+                    options: JobOptions {
+                        reasoning_effort: settings
+                            .model_efforts
+                            .get(&settings.translate_model)
+                            .copied(),
+                        compact_short_batches: settings.compact_short_batches,
+                        ..JobOptions::default()
+                    },
                     // Fail closed until its instance permission and example marker are durable.
                     state: JobState::Cancelled,
                     pause: None,
@@ -317,10 +324,16 @@ impl<'a> Run<'a> {
         let facts = self.wb.resolve_model(&job.record.model)?;
         self.phase("approval");
         if self
-            .interruptible(
-                self.wb
-                    .approve_run(&pair, &folder, &facts, &scan, upload, settings, resume),
-            )?
+            .interruptible(self.wb.approve_run(
+                &pair,
+                &folder,
+                &facts,
+                job.record.options.reasoning_effort,
+                &scan,
+                upload,
+                settings,
+                resume,
+            ))?
             .is_none()
             || stop()
         {
@@ -332,7 +345,11 @@ impl<'a> Run<'a> {
             job.save().map_err(detail)?;
         }
         self.phase("model");
-        let Some(model) = self.interruptible(self.wb.connect_model(facts))? else {
+        let Some(model) = self.interruptible(
+            self.wb
+                .connect_model_with_effort(facts, job.record.options.reasoning_effort),
+        )?
+        else {
             return Ok(None);
         };
         self.phase("glossary");

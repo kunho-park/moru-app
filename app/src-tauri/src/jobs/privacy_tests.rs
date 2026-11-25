@@ -30,6 +30,10 @@ impl Shell for FixtureShell {
     fn open_browser(&self, _: &Url) -> Result<(), String> {
         unreachable!()
     }
+
+    fn open_directory(&self, _: &Path) -> Result<(), String> {
+        panic!("completing a job must not open its automatic export")
+    }
 }
 
 async fn listener() -> (TcpListener, Url) {
@@ -204,7 +208,9 @@ async fn restart_private_job(withdraw_on_resume: bool) {
             done.unsupported_files.len(),
             usize::from(withdraw_on_resume)
         );
-        let files = done.export.expect("completed job exports locally").files;
+        let export = done.export.expect("completed job exports locally");
+        assert!(export.open_error.is_none());
+        let files = export.files;
         assert!(files.iter().any(|file| file.ends_with("resource_pack.zip")));
         assert!(files.iter().all(|file| Path::new(file).is_file()));
         {
@@ -223,6 +229,106 @@ async fn restart_private_job(withdraw_on_resume: bool) {
         () = serve(model, "200 OK", "application/x-ndjson", model_reply) => unreachable!(),
         () = web => unreachable!(),
         result = tokio::time::timeout(Duration::from_secs(30), scenario) => result.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
+    use moru_llm::Effort;
+    for legacy in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let pack = temp.path().canonicalize().unwrap().join("fixture");
+        let lang = pack.join("kubejs/assets/fixture/lang");
+        fs::create_dir_all(&lang).unwrap();
+        fs::write(
+            lang.join("en_us.json"),
+            br#"{"item.fixture.compass":"Trail Compass","gui.fixture.map":"Open the map"}"#,
+        )
+        .unwrap();
+        let (socket, origin) = listener().await;
+        let open = || {
+            Workbench::new(
+                temp.path().join("data"),
+                Environment::Portable {
+                    fixture: pack.clone(),
+                    model_origin: Some(origin.clone()),
+                    web_origin: None,
+                },
+                Arc::new(FixtureShell(pack.clone(), Box::new(|| true))),
+            )
+            .unwrap()
+        };
+        let sent = Mutex::new(Vec::new());
+        let provider = serve(socket, "200 OK", "application/x-ndjson", |path, body| {
+            if path == "POST /api/show HTTP/1.1" {
+                return json!({"thinking":{"values":["low","high"]}}).to_string();
+            }
+            let params: Value = serde_json::from_slice(body).unwrap();
+            lock(&sent).push(params.get("think").cloned());
+            model_reply(path, body)
+        });
+        let scenario = async {
+            let model_id = "ollama/fixture".to_owned();
+            let wb = open();
+            wb.choose_folder().await.unwrap();
+            let chosen = (!legacy).then_some(Effort::Low);
+            let mut settings = Settings {
+                translate_model: model_id.clone(),
+                model_efforts: chosen.map(|e| (model_id.clone(), e)).into_iter().collect(),
+                compact_short_batches: !legacy,
+                ..Settings::default()
+            };
+            wb.save_settings(settings.clone()).await.unwrap();
+            let paused = wb
+                .start_job(
+                    "en_us".into(),
+                    "ko_kr".into(),
+                    false,
+                    pause_on_batch(wb.clone()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(paused.job.state, JobState::Paused);
+            assert_eq!(paused.stats.pending_entries, 1);
+            let id = paused.job.id;
+            if legacy {
+                let job = wb.open_job(&id).unwrap();
+                let mut older = serde_json::to_value(&job.record).unwrap();
+                let options = older["options"].as_object_mut().unwrap();
+                options.remove("reasoning_effort");
+                options.remove("compact_short_batches");
+                crate::write_json(&job.dir.join(moru_translate::job::JOB_FILE), &older).unwrap();
+            }
+            settings.model_efforts.insert(model_id, Effort::High);
+            settings.compact_short_batches = legacy;
+            wb.save_settings(settings).await.unwrap();
+            drop(wb);
+            let reopened = open();
+            let done = reopened
+                .resume_job(id.clone(), false, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(done.job.state, JobState::Completed);
+            assert_eq!(done.job.reasoning_effort, chosen);
+            assert_eq!(
+                done.stats.usage.calls, 1,
+                "resume didn't repay the first call"
+            );
+            assert_eq!(
+                reopened
+                    .open_job(&id)
+                    .unwrap()
+                    .record
+                    .options
+                    .compact_short_batches,
+                !legacy
+            );
+            assert_eq!(*lock(&sent), vec![chosen.map(|e| json!(e)); 2]);
+        };
+        tokio::select! {
+            () = provider => unreachable!(),
+            done = tokio::time::timeout(Duration::from_secs(15),scenario) => done.unwrap(),
+        }
     }
 }
 

@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use moru_core::glossary::{LangPair, TermRule, store::RunGlossary};
+use moru_llm::Effort;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -137,6 +138,12 @@ pub struct JobOptions {
     pub minecraft_version: Option<String>,
     #[serde(default)]
     pub no_tm: bool,
+    /// Freeze the selected provider/model's reasoning level on first approval.
+    /// Older records keep the model's original request defaults on resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<Effort>,
+    #[serde(default)]
+    pub compact_short_batches: bool,
     pub batch_size: usize,
     pub max_batch_chars: usize,
     /// Provider calls at once; the limiter shrinks it under overload.
@@ -155,6 +162,8 @@ impl Default for JobOptions {
             term_style: TermStyle::Auto,
             minecraft_version: None,
             no_tm: false,
+            reasoning_effort: None,
+            compact_short_batches: false,
             batch_size: moru_core::batching::DEFAULT_BATCH_SIZE,
             max_batch_chars: moru_core::batching::DEFAULT_MAX_BATCH_CHARS,
             max_concurrent: 15,

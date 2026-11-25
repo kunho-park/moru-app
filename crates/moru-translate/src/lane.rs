@@ -340,6 +340,13 @@ struct BatchJob {
     stage: WorkerStage,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wave {
+    Names,
+    Main,
+    Unchanged,
+}
+
 pub struct Lane<'a> {
     config: &'a LaneConfig,
     model: &'a dyn TranslationModel,
@@ -811,10 +818,9 @@ impl<'a> Lane<'a> {
     async fn translate_wave(
         &self,
         prepared: &mut Prepared<'_>,
-        names_only: bool,
+        wave: Wave,
         graph: Option<&Mutex<TranslationGraph>>,
         bindings: &IndexedTerms,
-        retry_unchanged: bool,
     ) {
         let mut pending = Entries::new();
         for (i, (key, source)) in prepared.source.iter().enumerate() {
@@ -827,7 +833,7 @@ impl<'a> Lane<'a> {
                 }
             }
             if let Some(text) = prepared.to_translate.get(key)
-                && (!names_only || is_name_entry(key, source))
+                && (wave != Wave::Names || is_name_entry(key, source))
             {
                 pending.insert(key.clone(), text.clone());
             }
@@ -842,6 +848,7 @@ impl<'a> Lane<'a> {
             &pending,
             options.batch_size,
             options.max_batch_chars,
+            options.compact_short_batches.then_some(prepared.source),
             self.probe("batches"),
         ) else {
             return;
@@ -855,7 +862,7 @@ impl<'a> Lane<'a> {
             by_rep.entry(rep).or_default().push(alias);
         }
         let mut base_context = format!("file: {}; handler: {}", prepared.rel, prepared.handler);
-        if retry_unchanged {
+        if wave == Wave::Unchanged {
             base_context.push_str(
                 "; retry: the prior attempt copied the source unchanged; translate user-facing natural language while preserving intentional proper nouns and placeholders",
             );
@@ -896,7 +903,7 @@ impl<'a> Lane<'a> {
                         batch,
                         context,
                         glossary,
-                        stage: if retry_unchanged {
+                        stage: if wave == Wave::Unchanged {
                             WorkerStage::Unchanged
                         } else {
                             WorkerStage::Translate
@@ -956,9 +963,9 @@ impl<'a> Lane<'a> {
             // Durable before it is reported: progress the user saw is
             // progress a resumed run keeps.
             if let Some(checkpoint) = self.checkpoint {
-                let _ = checkpoint.record_batch(&prepared.rel, &settled, retry_unchanged);
+                let _ = checkpoint.record_batch(&prepared.rel, &settled, wave == Wave::Unchanged);
             }
-            if !retry_unchanged {
+            if wave != Wave::Unchanged {
                 self.emit(LaneEvent::Progress {
                     file: prepared.rel.clone(),
                     done: prepared.work_total - prepared.to_translate.len(),
@@ -1017,21 +1024,30 @@ impl<'a> Lane<'a> {
     async fn wave(
         &self,
         prepared: &mut [Prepared<'_>],
-        names_only: bool,
+        wave: Wave,
         graph: Option<&Mutex<TranslationGraph>>,
         bindings: &IndexedTerms,
     ) {
-        self.preparing("batches", None, None);
-        let mut files = prepared
-            .iter_mut()
-            .filter(|p| !p.stopped && !p.to_translate.is_empty());
+        if wave != Wave::Unchanged {
+            self.preparing("batches", None, None);
+        }
+        let mut files = prepared.iter_mut().filter(|file| match wave {
+            Wave::Unchanged => !file.translated.is_empty(),
+            _ => !file.stopped && !file.to_translate.is_empty(),
+        });
         let mut active = FuturesUnordered::new();
         loop {
             while !self.stopping() && active.len() < self.config.options.max_concurrent.max(1) {
                 let Some(file) = files.next() else {
                     break;
                 };
-                active.push(self.translate_wave(file, names_only, graph, bindings, false));
+                active.push(async move {
+                    if wave == Wave::Unchanged {
+                        self.retry_unchanged(file, graph, bindings).await;
+                    } else {
+                        self.translate_wave(file, wave, graph, bindings).await;
+                    }
+                });
             }
             if active.next().await.is_none() {
                 break;
@@ -1122,57 +1138,59 @@ impl<'a> Lane<'a> {
     /// reported if still present, but does not open a new model retry path.
     async fn retry_unchanged(
         &self,
-        prepared: &mut [Prepared<'_>],
+        file: &mut Prepared<'_>,
         graph: Option<&Mutex<TranslationGraph>>,
         bindings: &IndexedTerms,
     ) {
-        // Retries are rare; only admit one file's retry candidates at a time.
-        for file in prepared {
-            let mut stashed = IndexMap::new();
-            for (key, text) in &file.translated {
-                if self.stopping() {
-                    return;
-                }
-                if !file.retried.contains(key)
-                    && translation_filler(&self.pair().target, &file.source[key], text)
-                        == Some(TranslationFiller::BlankOrCopied)
-                {
-                    stashed.insert(key.clone(), text.clone());
-                }
+        // Usually the main wave drained the queue. An aborted reply can
+        // leave unsent keys; stash only the retry candidates appended here.
+        let pending = file.to_translate.len();
+        for (key, text) in &file.translated {
+            if self.stopping() {
+                file.to_translate.truncate(pending);
+                return;
             }
-            if stashed.is_empty() {
-                continue;
-            }
-            for key in stashed.keys() {
-                file.translated.swap_remove(key);
+            if !file.retried.contains(key)
+                && translation_filler(&self.pair().target, &file.source[key], text)
+                    == Some(TranslationFiller::BlankOrCopied)
+            {
                 file.to_translate
                     .insert(key.clone(), file.protected[key].protected.clone());
             }
-            self.translate_wave(file, false, graph, bindings, true)
-                .await;
-            let recovered: IndexMap<String, String> = stashed
-                .iter()
-                .filter(|(key, _)| !file.translated.contains_key(*key))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            if recovered.is_empty() {
-                continue;
-            }
-            // Retries that came back without a usable answer: their one
-            // retry is spent, so a resume must not pay for it again.
-            let spent: Vec<(String, String, String)> = recovered
+        }
+        if file.to_translate.len() == pending {
+            return;
+        }
+        let mut stashed: Entries = file
+            .to_translate
+            .keys()
+            .skip(pending)
+            .map(|key| {
+                file.translated
+                    .swap_remove_entry(key)
+                    .expect("retry candidate")
+            })
+            .collect();
+        self.translate_wave(file, Wave::Unchanged, graph, bindings)
+            .await;
+        stashed.retain(|key, _| !file.translated.contains_key(key));
+        if stashed.is_empty() {
+            return;
+        }
+        // A terminal failure uses up the retry; an unsent key stays eligible.
+        // Either way retain the paid first answer rather than losing the row.
+        if let Some(checkpoint) = self.checkpoint {
+            let spent: Vec<_> = stashed
                 .iter()
                 .filter(|(key, _)| !file.to_translate.contains_key(*key))
                 .map(|(key, text)| (key.clone(), source_digest(&file.source[key]), text.clone()))
                 .collect();
-            file.entries.retain(|e| !recovered.contains_key(&e.key));
-            for (key, text) in recovered {
-                file.to_translate.swap_remove(&key);
-                file.translated.insert(key, text);
-            }
-            if let Some(checkpoint) = self.checkpoint {
-                let _ = checkpoint.record_batch(&file.rel, &spent, true);
-            }
+            let _ = checkpoint.record_batch(&file.rel, &spent, true);
+        }
+        file.entries.retain(|e| !stashed.contains_key(&e.key));
+        for (key, text) in stashed {
+            file.to_translate.swap_remove(&key);
+            file.translated.insert(key, text);
         }
     }
 
@@ -1385,7 +1403,8 @@ impl<'a> Lane<'a> {
         };
         let mut bindings = IndexedTerms::default();
         if let Some(graph) = &graph {
-            self.wave(&mut prepared, true, Some(graph), &bindings).await;
+            self.wave(&mut prepared, Wave::Names, Some(graph), &bindings)
+                .await;
             if !self.stopping() {
                 self.preparing("graph", None, None);
                 tokio::task::yield_now().await;
@@ -1415,7 +1434,7 @@ impl<'a> Lane<'a> {
         }
         if !self.stopping() {
             let before = self.requests.load(Ordering::Relaxed);
-            self.wave(&mut prepared, false, graph.as_ref(), &bindings)
+            self.wave(&mut prepared, Wave::Main, graph.as_ref(), &bindings)
                 .await;
             if self.stopping() && self.requests.load(Ordering::Relaxed) == before {
                 return interrupted();
@@ -1427,7 +1446,7 @@ impl<'a> Lane<'a> {
             if self.stopping() {
                 return interrupted();
             }
-            self.retry_unchanged(&mut prepared, graph.as_ref(), &bindings)
+            self.wave(&mut prepared, Wave::Unchanged, graph.as_ref(), &bindings)
                 .await;
             if !self.stopping() {
                 self.canonicalize_unchanged(&mut prepared, graph.as_ref());

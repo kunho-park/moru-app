@@ -445,6 +445,7 @@ fn export_result(grant: &DirectoryGrant, paths: Vec<PathBuf>) -> Result<ExportRe
         directory,
         files,
         sizes,
+        open_error: None,
     })
 }
 
@@ -556,7 +557,7 @@ impl Workbench {
         export_result(&receipt.grant, paths)
     }
 
-    pub(crate) fn record_export(
+    pub(crate) fn finish_export(
         &self,
         job: &JobDir,
         picked: &DirectoryGrant,
@@ -578,10 +579,17 @@ impl Workbench {
         } else {
             Some(auto_mask(&paths)?)
         };
-        let result = export_result(&grant, paths)?;
+        let mut result = export_result(&grant, paths)?;
         let notes = Notes::new(self, job)?;
         if manual {
-            notes.put("manual", grant)?;
+            notes.put("manual", &grant)?;
+            // A launch failure does not undo a committed export. Never resolve a
+            // previous receipt or dispatch a path supplied by the renderer.
+            result.open_error = picked
+                .checked()
+                .and_then(|_| grant.checked())
+                .and_then(|path| self.0.shell.open_directory(path))
+                .err();
         } else {
             notes.put(
                 "auto",
@@ -815,6 +823,7 @@ mod tests {
         folder: Mutex<Option<PathBuf>>,
         save: Mutex<Option<PathBuf>>,
         opened: Mutex<Vec<PathBuf>>,
+        open_failure: Mutex<Option<String>>,
     }
     impl Shell for Picker {
         fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
@@ -826,7 +835,7 @@ mod tests {
         }
         fn open_directory(&self, path: &Path) -> Result<(), String> {
             lock(&self.opened).push(path.into());
-            Ok(())
+            lock(&self.open_failure).take().map_or(Ok(()), Err)
         }
         fn confirm(&self, _: &str, _: &str) -> Result<bool, String> {
             panic!("opening an approved folder never requires confirmation")
@@ -908,13 +917,14 @@ mod tests {
         fs::write(&auto_bilingual, b"bilingual").unwrap();
         fs::write(&auto_lock, b"lock").unwrap();
         let auto_files = vec![auto_file, auto_bilingual, auto_lock.clone()];
-        wb.record_export(
+        wb.finish_export(
             &job,
             &DirectoryGrant::capture(&auto).unwrap(),
             auto_files.clone(),
             false,
         )
         .unwrap();
+        assert!(lock(&f.shell.opened).is_empty());
         wb.open_export_folder("one".into()).await.unwrap();
 
         let target = out.join("moru-exported");
@@ -922,7 +932,7 @@ mod tests {
         let archive = target.join("resource_pack.zip");
         fs::write(&archive, b"actual bytes").unwrap();
         let result = wb
-            .record_export(&job, &root, vec![archive.clone()], true)
+            .finish_export(&job, &root, vec![archive.clone()], true)
             .unwrap();
         assert_eq!(
             result.directory,
@@ -931,16 +941,21 @@ mod tests {
         let visible = dunce::simplified(&archive).to_str().unwrap();
         assert_eq!(result.files, [visible]);
         assert_eq!(result.sizes[visible], 12);
+        assert!(result.open_error.is_none());
+        assert_eq!(
+            lock(&f.shell.opened).as_slice(),
+            &[auto.join("moru-default"), target.clone()]
+        );
         assert!(wb.export_job("one".into(), None).await.unwrap().is_none());
         *lock(&f.shell.folder) = Some(out.clone());
         // No source translations, so a real export fails and cannot replace the old receipt.
         assert!(wb.export_job("one".into(), None).await.is_err());
-        assert!(wb.record_export(&job, &root, vec![], true).is_err());
+        assert!(wb.finish_export(&job, &root, vec![], true).is_err());
         assert!(
-            wb.record_export(&job, &root, vec![out.join("missing")], true)
+            wb.finish_export(&job, &root, vec![out.join("missing")], true)
                 .is_err()
         );
-        wb.record_export(
+        wb.finish_export(
             &job,
             &DirectoryGrant::capture(&auto).unwrap(),
             auto_files,
@@ -964,10 +979,11 @@ mod tests {
         assert!(wb.export_manifest("two".into()).await.unwrap().is_none());
         fs::remove_file(&auto_lock).unwrap();
         assert!(wb.export_manifest("one".into()).await.unwrap().is_none());
+        assert_eq!(lock(&f.shell.opened).len(), 2);
         wb.open_export_folder("one".into()).await.unwrap();
         assert_eq!(
             *lock(&f.shell.opened),
-            [auto.join("moru-default"), target.clone()]
+            [auto.join("moru-default"), target.clone(), target.clone()]
         );
         assert!(wb.open_export_folder("two".into()).await.is_err());
         let note = Notes::new(&wb, &job).unwrap().path("manual");
@@ -982,7 +998,62 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert_eq!(lock(&f.shell.opened).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn real_manual_export_dispatches_once_per_committed_child_even_if_opener_fails() {
+        let f = Fixture::new();
+        let wb = f.open();
+        let job = f.job(&wb, "manual");
+        let file = "kubejs/assets/pack/lang/en_us.json";
+        fs::create_dir_all(f.pack.join(file).parent().unwrap()).unwrap();
+        fs::write(f.pack.join(file), br#"{"gui.book":"Read the book"}"#).unwrap();
+        job.write_result(&serde_json::json!({
+            "job": "manual",
+            "entries": [{"file":file, "key":"gui.book", "source_text":"Read the book",
+                "translated_text":"책 읽기", "errors":[], "status":"passed"}],
+            "stats": moru_translate::Stats { total_entries: 1, ..Default::default() }
+        }))
+        .unwrap();
+        let out = f.data.join("exports");
+        *lock(&f.shell.folder) = Some(out.clone());
+        let note = Notes::new(&wb, &job).unwrap().path("manual");
+        fs::create_dir_all(&note).unwrap(); // Prevent committing the receipt.
+        assert!(wb.export_job("manual".into(), None).await.is_err());
+        assert!(lock(&f.shell.opened).is_empty());
+        fs::remove_dir(&note).unwrap();
+
+        let first = wb.export_job("manual".into(), None).await.unwrap().unwrap();
+        assert!(first.open_error.is_none());
+        assert_eq!(lock(&f.shell.opened).len(), 1);
+        assert!(dunce::simplified(&lock(&f.shell.opened)[0]) == Path::new(&first.directory));
+
+        *lock(&f.shell.open_failure) = Some("File manager unavailable.".into());
+        let retry = wb.export_job("manual".into(), None).await.unwrap().unwrap();
+        assert_eq!(
+            retry.open_error.as_deref(),
+            Some("File manager unavailable.")
+        );
+        let child = Path::new(&retry.directory);
+        assert!(first.directory != retry.directory);
+        assert!(child.parent() == Some(dunce::simplified(&out)));
+        assert!(!retry.files.is_empty());
+        assert!(retry.files.iter().all(|name| {
+            let path = Path::new(name);
+            path.parent() == Some(child) && path.is_file() && retry.sizes[name] > 0
+        }));
         assert_eq!(lock(&f.shell.opened).len(), 2);
+        assert!(dunce::simplified(&lock(&f.shell.opened)[1]) == child);
+        drop(wb);
+        let wb = f.open();
+        assert!(
+            wb.job_locations(&job).export_directory.as_deref() == Some(retry.directory.as_str())
+        );
+        assert_eq!(lock(&f.shell.opened).len(), 2); // Merely loading a receipt does not retry.
+        wb.open_export_folder("manual".into()).await.unwrap();
+        assert_eq!(lock(&f.shell.opened).len(), 3);
+        assert!(dunce::simplified(&lock(&f.shell.opened)[2]) == child);
     }
 
     #[tokio::test]

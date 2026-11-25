@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "moru-desktop"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -59,6 +59,7 @@ rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
+windows-registry = "0.6.1"
 
 [build-dependencies]
 tauri-build = { version = "2", optional = true }

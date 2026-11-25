@@ -76,6 +76,8 @@ export class WorkbenchState {
   #money = $derived(new Intl.NumberFormat(this.locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 }));
   #date = $derived(new Intl.DateTimeFormat(this.locale, { dateStyle: 'medium', timeStyle: 'short' }));
   #clock = $derived(new Intl.DateTimeFormat(this.locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+  #duration = $derived((['hour', 'minute', 'second'] as const).map(unit =>
+    new Intl.NumberFormat(this.locale, {style:'unit', unit, unitDisplay:'short', maximumFractionDigits:2})));
   version = $state('');
   previewBuild = $state(false);
   webOrigin = $state<string | null>(null);
@@ -135,6 +137,13 @@ export class WorkbenchState {
   money(value: number): string { return this.#money.format(value); }
   date(value: number): string { return this.#date.format(value); }
   time(value: number): string { return this.#clock.format(value); }
+  elapsed(seconds: number): string {
+    if (!Number.isFinite(seconds) || seconds < 0) return '—';
+    if (seconds < 60) return this.#duration[2]!.format(seconds);
+    const whole = Math.floor(seconds);
+    const units = [Math.floor(whole / 3600), Math.floor(whole / 60) % 60, whole % 60];
+    return units.flatMap((n, i) => n ? [this.#duration[i]!.format(n)] : []).join(' ');
+  }
   languageName(code: string): string {
     return Object.hasOwn(gameLocales, code) ? this.#languageNames.of(gameLocales[code]!) ?? code : code;
   }
@@ -257,7 +266,16 @@ export class WorkbenchState {
     return result;
   }
 
-  openExportFolder(id: string): Promise<null> { return this.client.call('open_export_folder', {id}); }
+  async openExportFolder(id: string): Promise<void> {
+    const receipt = this.lastExport(id);
+    let open_error: string | null = null;
+    try { await this.client.call('open_export_folder', {id}); }
+    catch (error) { open_error = errorDetail(error); }
+    // An older retry must not attach its result to a newer export.
+    if (receipt && this.lastExport(id)?.directory === receipt.directory && (receipt.open_error ?? null) !== open_error) {
+      this.#lastExports.set(id, {...receipt, open_error});
+    }
+  }
   async openInstanceFolder(id: string | null): Promise<void> {
     try { await this.client.call('open_instance_folder', {id}); } catch (error) { this.notify('error', error); }
   }

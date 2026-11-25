@@ -240,6 +240,16 @@ async fn read_request(socket: &mut TcpStream) -> (String, Value) {
     )
 }
 
+async fn show_ollama(server: &TcpListener, values: Value) {
+    let (mut socket, _) = server.accept().await.unwrap();
+    let (headers, body) = read_request(&mut socket).await;
+    assert!(headers.starts_with("POST /api/show "));
+    assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+    assert_eq!(body, json!({"model": "fixture"}));
+    let body = json!({"thinking": {"values": values}}).to_string();
+    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+}
+
 #[tokio::test]
 async fn chat_streams_one_loopback_call_and_keeps_rate_limit_details() {
     let fixture = Fixture::new();
@@ -247,7 +257,9 @@ async fn chat_streams_one_loopback_call_and_keeps_rate_limit_details() {
     let endpoint = Url::parse(&format!("http://{}/", server.local_addr().unwrap())).unwrap();
     let wb = fixture.workbench(Some(endpoint));
     let serve = tokio::spawn(async move {
+        show_ollama(&server, json!(["low", "medium"])).await; // settings save
         for error in [false, true] {
+            show_ollama(&server, json!(["low", "medium"])).await; // live connection
             let (mut socket, _) = server.accept().await.unwrap();
             let (headers, body) = read_request(&mut socket).await;
             assert!(headers.starts_with("POST /api/chat "));
@@ -256,7 +268,7 @@ async fn chat_streams_one_loopback_call_and_keeps_rate_limit_details() {
             assert_eq!(body["messages"][0]["content"], "fixture instructions");
             assert_eq!(body["messages"][1]["content"], "fixture prompt");
             assert_eq!(body["options"]["num_predict"], 72);
-            assert_eq!(body["think"], "medium");
+            assert_eq!(body["think"], if error { "medium" } else { "low" });
             let (status, retry, response) = if error {
                 (
                     "429 Too Many Requests",
@@ -281,9 +293,22 @@ async fn chat_streams_one_loopback_call_and_keeps_rate_limit_details() {
             socket.write_all(headers.as_bytes()).await.unwrap();
             socket.write_all(response.as_bytes()).await.unwrap();
         }
+        // After the server changes to a boolean-only control, a frozen choice
+        // fails on metadata alone, without an inference call or model switch.
+        show_ollama(&server, json!([false, true])).await;
     });
-    let args = json!({"provider":"ollama","model":"fixture","prompt":"fixture prompt","system":"fixture instructions","max_tokens":72,"reasoning":"medium"});
+    let mut settings = wb.settings();
+    settings
+        .model_efforts
+        .insert("ollama/fixture".into(), moru_llm::Effort::Low);
+    let mut settings = wb.save_settings(settings).await.unwrap();
+    settings.compact_short_batches = !settings.compact_short_batches;
+    wb.save_settings(settings).await.unwrap(); // unrelated: no capability request
     for error in [false, true] {
+        let mut args = json!({"provider":"ollama","model":"fixture","prompt":"fixture prompt","system":"fixture instructions","max_tokens":72});
+        if error {
+            args["reasoning"] = json!("medium");
+        }
         let out = Mutex::new(String::new());
         let err = Mutex::new(String::new());
         let exit = tokio::time::timeout(
@@ -322,5 +347,11 @@ async fn chat_streams_one_loopback_call_and_keeps_rate_limit_details() {
             assert!(usage["cost_usd"].is_null());
         }
     }
+    let facts = wb.resolve_model("ollama/fixture").unwrap();
+    assert!(
+        wb.connect_model_with_effort(facts, Some(moru_llm::Effort::Low))
+            .await
+            .is_err()
+    );
     serve.await.unwrap();
 }

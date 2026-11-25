@@ -1,3 +1,5 @@
+mod local;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -5,15 +7,15 @@ use futures_util::StreamExt;
 use moru_agent::ModelClient;
 use moru_agent::model::EventBoxStream;
 use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
-use moru_llm::catalog::InputKind;
-use moru_llm::{AssistantMessage, Block, Client, Event, Model, Protocol, Request, catalog};
+use moru_llm::catalog::{InputKind, Thinking};
+use moru_llm::{AssistantMessage, Block, Client, Effort, Event, Model, Protocol, Request, catalog};
 use moru_translate::TranslationModel;
 use moru_translate::model::BoxFuture;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use url::Url;
 
 use crate::chatgpt::ChatGptClient;
-use crate::{Environment, Workbench, blocking, detail, keychain_entry};
+use crate::{Environment, Settings, Workbench, blocking, detail, keychain_entry, lock};
 
 // Catalog entries also include subscription and first-party CLI routes. An
 // explicit public API allowlist prevents them from becoming desktop endpoints.
@@ -71,30 +73,12 @@ pub struct CatalogEntry {
     input_usd_per_m: Option<f64>,
     output_usd_per_m: Option<f64>,
     tool_calls: Option<bool>,
-}
-
-#[derive(Deserialize)]
-struct OllamaCatalog {
-    models: Vec<OllamaName>,
-}
-
-#[derive(Deserialize)]
-struct OllamaName {
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct OpenAiCatalog {
-    data: Vec<OpenAiName>,
-}
-
-#[derive(Deserialize)]
-struct OpenAiName {
-    id: String,
+    efforts: Vec<Effort>,
 }
 
 impl Workbench {
-    /// Read local catalogue facts without contacting a provider or assuming plan prices.
+    /// Bundled public facts and exact selected loopback controls. This never
+    /// opens an account, queries a paid provider, or probes every local model.
     pub async fn model_facts(&self, ids: Vec<String>) -> Result<Vec<CatalogEntry>, String> {
         if ids.len() > 12 {
             return Err("Too many model roles.".into());
@@ -121,6 +105,17 @@ impl Workbench {
                 facts,
             );
         }
+        let local = local::LocalEfforts::default();
+        futures_util::future::join_all(out.iter_mut().filter_map(|row| {
+            let (provider, slug) = row.id.split_once('/')?;
+            let lookup = &local;
+            let efforts = &mut row.efforts;
+            is_local_provider(provider).then_some(async move {
+                // A disconnected local runner must not hide the other roles.
+                *efforts = lookup.get(self, provider, slug).await.unwrap_or_default();
+            })
+        }))
+        .await;
         Ok(out)
     }
 
@@ -136,59 +131,22 @@ impl Workbench {
                 return Err("이 앱에서는 ChatGPT 요금제를 연결할 수 없어요.".into());
             }
             // The signed-in account's catalog is authoritative, including order.
-            for (id, name) in self.0.chatgpt.catalog().await? {
-                push_catalog(&mut result, CHATGPT_PROVIDER, &id, &name, &query, None);
+            for model in self.0.chatgpt.catalog().await? {
+                if let Some(row) = push_catalog(
+                    &mut result,
+                    CHATGPT_PROVIDER,
+                    &model.id,
+                    &model.name,
+                    &query,
+                    None,
+                ) {
+                    row.efforts = model.efforts;
+                }
             }
             return Ok(result);
         }
         if is_local_provider(&provider) {
-            let (origin, protocol) = self.local_route(&provider)?;
-            let url = origin
-                .join(if protocol == Protocol::OllamaChat {
-                    "/api/tags"
-                } else {
-                    "/v1/models"
-                })
-                .map_err(detail)?;
-            let mut response = self
-                .0
-                .model_transport
-                .get(url)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-                .map_err(
-                    |_| "Could not reach the local model server. Models can be entered by name.",
-                )?
-                .error_for_status()
-                .map_err(|_| "The local model server could not list its models.")?;
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| "Could not read the local model list.")?
-            {
-                if bytes.len() + chunk.len() > 1024 * 1024 {
-                    return Err("The local model list is too large.".into());
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            let models = if protocol == Protocol::OllamaChat {
-                let reply: OllamaCatalog =
-                    serde_json::from_slice(&bytes).map_err(|_| "Invalid Ollama model list.")?;
-                reply
-                    .models
-                    .into_iter()
-                    .map(|item| item.name)
-                    .collect::<Vec<_>>()
-            } else {
-                let reply: OpenAiCatalog =
-                    serde_json::from_slice(&bytes).map_err(|_| "Invalid local model list.")?;
-                reply.data.into_iter().map(|item| item.id).collect()
-            };
-            for model in models.into_iter().filter(|model| valid_model_id(model)) {
-                push_catalog(&mut result, &provider, &model, &model, &query, None);
-            }
+            local::list(self, &mut result, &provider, &query).await?;
         } else if !self.0.environment.portable() {
             if !provider.is_empty() && !is_public_provider(&provider) {
                 return Err("Choose a supported public API or local provider.".into());
@@ -213,6 +171,59 @@ impl Workbench {
         result.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         result.dedup_by(|a, b| a.id == b.id);
         Ok(result)
+    }
+
+    /// Only changed explicit choices need validation. Unrelated saves and
+    /// removing a preference work even after a server is offline or signed out.
+    pub(crate) async fn validate_model_efforts(&self, settings: &Settings) -> Result<(), String> {
+        let changed: Vec<_> = {
+            let prefs = lock(&self.0.preferences);
+            settings
+                .model_efforts
+                .iter()
+                .filter(|(id, effort)| prefs.settings.model_efforts.get(*id) != Some(*effort))
+                .collect()
+        };
+        let mut account = None;
+        let local = local::LocalEfforts::default();
+        for (id, &level) in changed {
+            let mut model = self.resolve_model(id)?;
+            if is_chatgpt(&model) {
+                if account.is_none() {
+                    account = Some(self.0.chatgpt.catalog().await?);
+                }
+                if !account.as_ref().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| row.id == model.id && row.efforts.contains(&level))
+                }) {
+                    return Err(unsupported_effort(&model, level));
+                }
+            } else {
+                self.check_http_effort(&mut model, level, &local).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_http_effort(
+        &self,
+        model: &mut Model,
+        level: Effort,
+        local: &local::LocalEfforts,
+    ) -> Result<(), String> {
+        if is_local_provider(&model.provider) {
+            let efforts = local.get(self, &model.provider, &model.id).await?;
+            model.reasoning = !efforts.is_empty();
+            model.thinking = Some(Thinking {
+                efforts,
+                ..Default::default()
+            });
+        }
+        if model.configurable_efforts().any(|e| e == level) {
+            Ok(())
+        } else {
+            Err(unsupported_effort(model, level))
+        }
     }
 
     pub async fn set_provider_key(&self, provider: String, key: String) -> Result<(), String> {
@@ -330,7 +341,13 @@ impl Workbench {
     }
 
     pub(crate) async fn load_model(&self, id: &str) -> Result<ApprovedClient, String> {
-        self.connect_model(self.resolve_model(id)?).await
+        let effort = lock(&self.0.preferences)
+            .settings
+            .model_efforts
+            .get(id)
+            .copied();
+        self.connect_model_with_effort(self.resolve_model(id)?, effort)
+            .await
     }
 
     pub(crate) async fn load_vision_model(&self, id: &str) -> Result<ApprovedClient, String> {
@@ -350,17 +367,37 @@ impl Workbench {
         } else if !model.accepts_images() {
             return Err("Choose a model that accepts images.".into());
         }
-        self.connect_model(model).await
+        // Picture analysis explicitly disables reasoning; a stale text setting
+        // is irrelevant and should not even trigger a capability lookup here.
+        self.connect_model_with_effort(model, None).await
     }
 
     pub(crate) async fn connect_model(&self, model: Model) -> Result<ApprovedClient, String> {
+        let id = format!("{}/{}", model.provider, model.id);
+        let level = lock(&self.0.preferences)
+            .settings
+            .model_efforts
+            .get(&id)
+            .copied();
+        self.connect_model_with_effort(model, level).await
+    }
+
+    pub(crate) async fn connect_model_with_effort(
+        &self,
+        mut model: Model,
+        effort: Option<Effort>,
+    ) -> Result<ApprovedClient, String> {
         if is_chatgpt(&model) {
             return self
                 .0
                 .chatgpt
-                .connect(model)
+                .connect(model, effort)
                 .await
                 .map(ApprovedClient::ChatGpt);
+        }
+        if let Some(level) = effort {
+            self.check_http_effort(&mut model, level, &local::LocalEfforts::default())
+                .await?;
         }
         let key = if is_local_provider(&model.provider) {
             None
@@ -368,7 +405,8 @@ impl Workbench {
             Some(self.provider_key(&model.provider).await?)
         };
         let redact = key.as_deref().map(Arc::<str>::from);
-        let client = Client::with_http_client(model, key, self.0.model_transport.clone());
+        let client = Client::with_http_client(model, key, self.0.model_transport.clone())
+            .with_default_effort(effort);
         Ok(ApprovedClient::Http {
             client: Box::new(client),
             redact,
@@ -402,14 +440,21 @@ impl Workbench {
     }
 }
 
-fn push_catalog(
-    out: &mut Vec<CatalogEntry>,
+fn unsupported_effort(model: &Model, level: Effort) -> String {
+    format!(
+        "{}/{}에서 추론 강도 {level}를 지원하지 않아요. 모델 설정을 확인해 주세요.",
+        model.provider, model.id
+    )
+}
+
+fn push_catalog<'a>(
+    out: &'a mut Vec<CatalogEntry>,
     provider: &str,
     id: &str,
     name: &str,
     query: &str,
     model: Option<&Model>,
-) {
+) -> Option<&'a mut CatalogEntry> {
     let id = format!("{provider}/{id}");
     if query.is_empty() || id.to_lowercase().contains(query) || name.to_lowercase().contains(query)
     {
@@ -426,8 +471,11 @@ fn push_catalog(
             input_usd_per_m: flat.map(|m| m.cost.rates.input),
             output_usd_per_m: flat.map(|m| m.cost.rates.output),
             tool_calls: model.and_then(|m| m.supports_tools),
+            efforts: model.map_or_else(Vec::new, |m| m.configurable_efforts().collect()),
         });
+        return out.last_mut();
     }
+    None
 }
 
 fn public_route(model: &Model) -> bool {

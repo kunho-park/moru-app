@@ -73,6 +73,9 @@ pub struct Request {
     pub tools: Option<Vec<Tool>>,
     pub reasoning: Option<Effort>,
     pub disable_reasoning: bool,
+    /// Translation's Ollama default, applied only in the absence of a model
+    /// preference or explicit call override.
+    pub disable_reasoning_by_default: bool,
     /// Wanted answer length. Reasoning budgets are added on top where the
     /// protocol counts thinking against the same limit.
     pub max_tokens: Option<u64>,

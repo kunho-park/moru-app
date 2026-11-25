@@ -4,7 +4,10 @@ import type { ToolSpec, ToolPickerResult, ToolStream, ToolEvent, ToolResult } fr
 
 export type Locale = 'ko' | 'en' | 'ja' | 'zh-CN';
 export type ModelRole = 'lead_model' | 'translate_model' | 'review_model' | 'terms_model' | 'summarize_model' | 'review_merge_model';
+export type ModelEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type Settings = Record<ModelRole, string> & {
+  model_efforts: Partial<Record<string, ModelEffort>>;
+  compact_short_batches: boolean;
   auto_upload: boolean;
   report_errors: boolean;
   report_untranslatable: boolean;
@@ -30,6 +33,7 @@ export type Job = {
   source: string;
   target: string;
   model: string;
+  reasoning_effort: ModelEffort | null;
   state: 'running' | 'paused' | 'completed' | 'cancelled';
   pause: Pause | null;
   usage: Usage;
@@ -65,9 +69,9 @@ export type Scan = LanguagePair & {
   estimate_expected_usd?: number | null;
   estimate_conservative_usd?: number | null;
 };
-export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null };
+export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; efforts?:readonly ModelEffort[] };
 export type ExportOptions = { bilingual: boolean; per_mod: boolean };
-export type ExportResult = { directory:string; files:string[]; sizes?:Record<string,number> };
+export type ExportResult = { directory:string; files:string[]; sizes?:Record<string,number>; open_error?:string|null };
 export type Publication = { url: string; pack_id: string; excluded_source_files?: number };
 export type Stats = {
   total_files: number;

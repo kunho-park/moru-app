@@ -13,12 +13,13 @@ mod toolbox;
 mod web;
 mod worlds;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use moru_llm::Effort;
 use moru_translate::{JobControl, JobDir, JobRecord, JobState, Pause, UsageTotals};
 use moru_web_client::DesktopToken;
 use serde::de::DeserializeOwned;
@@ -139,6 +140,9 @@ pub struct Settings {
     pub terms_model: String,
     pub summarize_model: String,
     pub review_merge_model: String,
+    /// Explicit choices only, keyed by the full provider/model identifier.
+    pub model_efforts: BTreeMap<String, Effort>,
+    pub compact_short_batches: bool,
     pub auto_upload: bool,
     pub report_errors: bool,
     pub report_untranslatable: bool,
@@ -154,6 +158,8 @@ impl Default for Settings {
             terms_model: String::new(),
             summarize_model: String::new(),
             review_merge_model: String::new(),
+            model_efforts: BTreeMap::new(),
+            compact_short_batches: true,
             auto_upload: true,
             report_errors: true,
             report_untranslatable: true,
@@ -200,6 +206,7 @@ pub struct Job {
     source: String,
     target: String,
     model: String,
+    reasoning_effort: Option<Effort>,
     api_price_known: bool,
     state: JobState,
     pause: Option<Pause>,
@@ -452,6 +459,7 @@ impl Workbench {
                 self.resolve_model(model)?;
             }
         }
+        self.validate_model_efforts(&settings).await?;
         if !matches!(settings.ui_locale.as_str(), "ko" | "en" | "ja" | "zh-CN") {
             return Err("Unsupported app language.".into());
         }
@@ -545,6 +553,7 @@ impl Workbench {
             source: source.clone(),
             target: target.clone(),
             model: model.clone(),
+            reasoning_effort: job.record.options.reasoning_effort,
             state,
             pause: pause.clone(),
             usage: *usage,

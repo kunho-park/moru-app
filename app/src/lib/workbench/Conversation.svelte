@@ -9,6 +9,7 @@
   import AnvilMark from './AnvilMark.svelte';
   import PackMark from './PackMark.svelte';
   import { launcherName } from './launcherCopy';
+  import { settingsCopy } from './settingsCopy';
   import Draft from './Draft.svelte';
   import CompletionShare from './CompletionShare.svelte';
   import StartControls from './StartControls.svelte';
@@ -51,7 +52,7 @@
     if (!run?.started) return null;
     if (!run.ended) clock();
     const s = Math.max(0, Math.floor(((run.ended ?? Date.now()) - run.started)/1000));
-    return Math.floor(s/60) + ':' + String(s%60).padStart(2,'0');
+    return wb.elapsed(s);
   });
   let pause = $derived(run?.pause ?? (job && wb.liveId !== job.id ? job.pause : null));
   let preparing = $derived(run?.ended == null ? run?.preparing : null);
@@ -229,10 +230,10 @@
           {#if wb.reviewDesk?.id === job.id}{#key job.id}<ReviewProposals {wb} {job} />{/key}{/if}
         {:else}
           {#if !attachmentEntry && job.state !== 'completed'}<div class="attachment-only">{@render attachment(job.modpack)}</div>{/if}
-        <div class="byline"><AnvilMark class="h-3.5 w-4 text-cream" /><span>moru</span>{#if job.model}<span>· {job.model}</span>{/if}<span>· {wb.time(run?.started ?? job.created_ms)}</span></div>
+        <div class="byline"><AnvilMark class="h-3.5 w-4 text-cream" /><span>moru</span>{#if job.model}<span>· {job.model}</span>{/if}{#if job.reasoning_effort}<span>· {settingsCopy[wb.locale].effort} {settingsCopy[wb.locale][job.reasoning_effort]}</span>{/if}<span>· {wb.time(run?.started ?? job.created_ms)}</span></div>
         {#if job.state === 'completed'}<details class="prior-steps"><summary>{wb.text.preparing} · {wb.text.plan}</summary>{@render steps()}</details>{:else}{@render steps()}{/if}
         {#if run?.error}<Notice text={wb.text} notice={{ title: 'error', detail: run.error }} />{/if}
-        {#if scan && job.state !== 'completed'}<div class="model-strip"><small>{wb.text.translateModel}</small><b>{job.model}</b>{#if scan.estimate_expected_usd != null}<span>{wb.text.estimate} {wb.money(scan.estimate_expected_usd)}</span>{/if}</div>{/if}
+        {#if scan && job.state !== 'completed'}<div class="model-strip"><small>{wb.text.translateModel}</small><b>{job.model}</b>{#if !job.reasoning_effort && scan.estimate_expected_usd != null}<span>{wb.text.estimate} {wb.money(scan.estimate_expected_usd)}</span>{/if}</div>{/if}
         <div class="run-card">
           {#if job.state === 'running' || wb.liveId === job.id}<svg class="progress-ring" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="11" />{#if progressTotal && progressDone != null}<circle class="ring-value" cx="14" cy="14" r="11" pathLength="100" stroke-dasharray={Math.min(100,100*progressDone/progressTotal)+' 100'} />{/if}</svg>{:else if job.state === 'completed'}<Check class="ok-text" size={18}/>{:else}<Pause size={16}/>{/if}
           <div class="min-w-0 flex-1"><b>{run?.signal === 'cancel' ? words.stopping : run?.signal === 'pause' ? words.pausing : preparing ? words[preparing.phase] : wb.text[wb.jobStatus(job)]}{#if progressTotal != null && progressDone != null} · {wb.number(progressDone)} / {wb.number(progressTotal)}{/if}</b>
@@ -241,7 +242,7 @@
         </div>
         {#if pause && job.state === 'paused' && pause.reason !== 'user'}<p class="factline"><strong>{wb.text[pause.reason]}</strong>{#if pause.resume_at_ms}<span>{wb.text.availableAt} · {wb.date(pause.resume_at_ms)} {wb.time(pause.resume_at_ms)}</span>{/if}</p>{/if}
         {#if job.state === 'completed'}<CompletionShare {wb} {job} />{/if}
-        {#if run?.workers.rows.length}<details class="completed-workers"><summary>{wb.text.workerRecord} · {wb.number(run.workers.rows.length)}</summary><WorkerActivity {wb} /></details>{/if}
+        {#if run?.workers.rows.length}<details class="completed-workers"><summary>{wb.text.workerRecord} · {words.retained} {wb.number(run.workers.rows.length)}</summary><WorkerActivity {wb} /></details>{/if}
         {#if job.is_mock && job.state === 'paused'}
           <div><button type="button" class="control" onclick={() => wb.open('toolbox')}>{wb.text.toolbox}</button></div>
         {:else if wb.canResume(job)}
@@ -250,7 +251,7 @@
         {#if result}
           <div class="result-band stack">
             <dl class="result-figures">
-              {#each [[wb.text.passed,wb.number(result.stats.translated_entries)], [wb.text.tm_hit,wb.number(result.stats.tm_hits)], [wb.text.elapsed,wb.number(result.stats.duration_seconds)+words.seconds], [wb.text.apiCost,job.api_price_known ? wb.money(result.stats.usage.cost) : '—'], [wb.text.failed,wb.number(result.stats.failed_entries)]] as [label,value] (label)}<div><dt>{label}</dt><dd>{value}</dd></div>{/each}
+              {#each [[wb.text.passed,wb.number(result.stats.translated_entries)], [words.memoryHits,wb.number(result.stats.tm_hits)], [words.translationTime,wb.elapsed(result.stats.duration_seconds)], [wb.text.calls,wb.number(result.stats.usage.calls)], [wb.text.apiCost,job.api_price_known ? wb.money(result.stats.usage.cost) : '—'], [wb.text.failed,wb.number(result.stats.failed_entries)]] as [label,value] (label)}<div><dt>{label}</dt><dd>{value}</dd></div>{/each}
             </dl>
             {#if result.stats.pending_entries}<p class="factline">{wb.text.pending} {wb.number(result.stats.pending_entries)}</p>{/if}
             {#if result.unsupported_files.length}

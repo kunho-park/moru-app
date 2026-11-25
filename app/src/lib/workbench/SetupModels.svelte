@@ -63,7 +63,7 @@
     <label class="tools"><input type="checkbox" bind:checked={toolsOnly} />{copy.toolsOnly}</label>
   </div>
   {#if all.length > 12 || query}<label class="search"><Search size={14} aria-hidden="true" /><input type="search" placeholder={wb.text.modelSearch} aria-label={wb.text.modelSearch} bind:value={query} /></label>{/if}
-  <div class="table-wrap">
+  <div class={['table-wrap', { 'long-list': filtered.length > 12 }]}>
     <table aria-label={wb.text.models}>
       <thead><tr><th>{wb.text.models}</th><th>{copy.where}</th><th class="num">{copy.context}</th><th class="num">{copy.price}</th><th>{copy.speed}</th><th>{copy.tools}</th><th class="role">{wb.text.chat}</th><th class="role">{wb.text.target}</th></tr></thead>
       <tbody>
@@ -102,6 +102,8 @@
   .search { display:flex; align-items:center; gap:8px; margin:0 0 8px; padding:6px 10px; width:min(100%,360px); background:var(--surface); border:1px solid var(--line); border-radius:var(--radius-control); color:var(--fg-muted); }
   .search input { min-width:0; flex:1; background:transparent; font-size:var(--text-sm); }
   .table-wrap { overflow:auto; border:1px solid var(--line); border-radius:var(--radius-card); }
+  .table-wrap.long-list { max-height: min(48vh, 32rem); }
+  .long-list thead th { position: sticky; top: 0; z-index: 1; }
   table { width:100%; min-width:665px; border-collapse:collapse; font-size:var(--text-sm); color:var(--fg-2); }
   tbody tr.divider { height:26px; background:var(--bg-deep); color:var(--fg-muted); font-size:var(--text-xs); }
   .divider td { padding-block:4px; }

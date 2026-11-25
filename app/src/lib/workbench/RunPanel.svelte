@@ -38,11 +38,6 @@
   let done = $derived(lanePage(log ? undefined : run?.files.complete, active, donePage));
   let last = $derived(activity.replies);
 
-  function duration(ms: number): string {
-    const seconds = Math.max(0, Math.floor(ms / 1000));
-    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-  }
-
   async function turnPage(complete: boolean, next: number) {
     if (complete) donePage = next;
     else pendingPage = next;
@@ -145,7 +140,7 @@
       <progress class="run-meter" value={mainDone} max={mainTotal} aria-label={prep ? text[prep.phase] : wb.text.settled}></progress>
     {/if}
     <p class="numbers">
-      {#if run.started != null}<span>{wb.text.elapsed} {duration(now - run.started)}</span>{/if}
+      {#if run.started != null}<span>{wb.text.elapsed} {wb.elapsed(Math.max(0, Math.floor((now - run.started) / 1000)))}</span>{/if}
       {#if prep && run.total !== null}<span>{wb.text.settled} {wb.number(run.done)} / {wb.number(run.total)}</span>{/if}
       {#if run.files.size}<span>{lanes.reported} {wb.number(run.files.size)}</span>{/if}
       {#if run.workers.active}<span>{wb.text.activeBatches} {wb.number(run.workers.active)}</span>{/if}
@@ -173,7 +168,7 @@
             {#each requests as row (row.task.request_id)}
               <button type="button" class="request-link" title={lanes.replies} onclick={() => showReply(row.task.request_id)}>
                 <span>{text[row.task.stage]} · {text.request} #{wb.number(row.task.request_id)}</span>
-                <span>{wb.text.elapsed} {duration(now - row.started)} <ChevronRight size={12} /></span>
+                <span>{wb.text.elapsed} {wb.elapsed(Math.max(0, Math.floor((now - row.started) / 1000)))} <ChevronRight size={12} /></span>
               </button>
             {/each}
             {#if previous?.status === 'success' && previous.ended != null && previous.ended - previous.started >= 1000}

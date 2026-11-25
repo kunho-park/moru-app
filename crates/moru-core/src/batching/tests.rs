@@ -217,6 +217,96 @@ fn empty_input_packs_to_nothing() {
     assert!(pack(&Entries::new(), DEFAULT_BATCH_SIZE, DEFAULT_MAX_BATCH_CHARS).is_empty());
 }
 
+fn labels(n: usize) -> Entries {
+    (0..n)
+        .map(|i| (format!("tab.{i}.label"), format!("Item {i}")))
+        .collect()
+}
+
+fn sizes(batches: &[Entries]) -> Vec<usize> {
+    batches.iter().map(Entries::len).collect()
+}
+
+#[test]
+fn compact_labels_double_only_the_count_and_keep_aliases() {
+    let mut input = labels(121);
+    input.insert("alias".into(), "Item 0".into());
+    let plan = |compact| {
+        plan_wave(
+            &input,
+            DEFAULT_BATCH_SIZE,
+            DEFAULT_MAX_BATCH_CHARS,
+            compact,
+            || false,
+        )
+        .unwrap()
+    };
+    let (normal, aliases) = plan(None);
+    let (compact, compact_aliases) = plan(Some(&input));
+    assert_eq!(sizes(&normal), [30, 30, 30, 30, 1]);
+    assert_eq!(sizes(&compact), [60, 60, 1]);
+    assert_eq!(compact_aliases, aliases);
+    assert_eq!(compact_aliases["alias"], "tab.0.label");
+    assert!(compact.iter().flatten().eq(normal.iter().flatten()));
+}
+
+#[test]
+fn long_keys_or_text_never_join_a_widened_batch_even_when_protected() {
+    for (key, raw, protected) in [
+        ("giant".repeat(1000), "Code".into(), "Code".into()),
+        ("escaped".into(), "\u{1}".repeat(12), "\u{1}".repeat(12)),
+        ("\\\"".repeat(25), "Hint".into(), "Hint".into()),
+        (
+            "chapter".into(),
+            "Long text ".repeat(20),
+            "Long text ".repeat(20),
+        ),
+        ("protected".into(), "Command ".repeat(100), "{{CMD}}".into()),
+    ] {
+        for index in [0, 29, 30] {
+            let mut entries = labels(30);
+            entries.shift_insert(index, key.clone(), protected.clone());
+            let mut originals = entries.clone();
+            originals[&key] = raw.clone();
+            let (batches, _) = plan_wave(&entries, 30, 8000, Some(&originals), || false).unwrap();
+            assert_eq!(sizes(&batches), [30, 1], "{key} at {index}");
+        }
+    }
+}
+
+#[test]
+fn compact_budget_counts_json_escapes_and_multibyte_text_and_respects_max_chars() {
+    let input: Entries = (0..90)
+        .map(|i| {
+            (
+                format!("tab.\\{i:02}.label"),
+                format!("雪雪雪雪雪雪\0{i:02}"),
+            )
+        })
+        .collect();
+    let (k, v) = input.first().unwrap();
+    let json_bytes = |s: &str| serde_json::to_string(s).unwrap().len() - 2;
+    let per_row = 8 + json_bytes(k) + 3 * json_bytes(v);
+    let per_batch = COMPACT_BATCH_BYTES / per_row;
+    assert!((31..60).contains(&per_batch));
+    let (batches, _) = plan_wave(&input, 30, 8000, Some(&input), || false).unwrap();
+    assert_eq!(sizes(&batches), [per_batch, per_batch, 90 - 2 * per_batch]);
+    let (small, _) = plan_wave(&input, 30, v.chars().count() * 4, Some(&input), || false).unwrap();
+    assert_eq!(small[0].len(), 4);
+    assert!(small.iter().all(|b| b.len() <= 4));
+}
+
+#[test]
+fn compact_boundaries_keep_continuations_whole_and_in_ordinal_order() {
+    let mut input = labels(58);
+    for n in [3, 1, 2] {
+        input.insert(tip(n), format!("Line {n}"));
+    }
+    let (batches, _) = plan_wave(&input, 30, 8000, Some(&input), || false).unwrap();
+    assert_eq!(sizes(&batches), [58, 3]);
+    assert_eq!(keys(&batches[1]), [tip(1), tip(2), tip(3)]);
+}
+
 // --- dedup ---------------------------------------------------------------------
 
 #[test]

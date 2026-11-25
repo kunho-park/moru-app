@@ -40,6 +40,9 @@ fn think(prepared: &Prepared<'_>) -> Option<Value> {
         return Some(json!(false));
     }
     let effort = prepared.effort?;
+    if model.provider == "ollama" && model.efforts().contains(&effort) {
+        return Some(json!(effort.as_str()));
+    }
     let mapped = if model.provider == "ollama-cloud" {
         model
             .thinking

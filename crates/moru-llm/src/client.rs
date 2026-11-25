@@ -14,8 +14,8 @@ use crate::catalog::{Model, Protocol};
 use crate::cost::now_ms;
 use crate::event::{DoneReason, ErrorReason, Event};
 use crate::http::{Failure, Frame, FrameReader};
-use crate::types::{AssistantMessage, Request, StopReason};
-use crate::wire::{self, Decoder, Prepared, WireRequest};
+use crate::types::{AssistantMessage, Effort, Request, StopReason};
+use crate::wire::{self, Decoder, EffortPolicy, Prepared, WireRequest};
 
 /// Talks to one model with one credential.
 #[derive(Clone)]
@@ -23,6 +23,7 @@ pub struct Client {
     http: reqwest::Client,
     model: Model,
     api_key: Option<String>,
+    effort_policy: EffortPolicy,
     /// A login looked up (and refreshed) before every request.
     source: Option<Arc<dyn CredentialSource>>,
 }
@@ -38,6 +39,7 @@ impl Client {
             http,
             model,
             api_key,
+            effort_policy: EffortPolicy::ProtocolDefault,
             source: None,
         }
     }
@@ -51,6 +53,13 @@ impl Client {
         }
     }
 
+    /// Fall back to this model's verified preference when the caller did not
+    /// explicitly choose an effort or disable reasoning.
+    pub fn with_default_effort(mut self, effort: Option<Effort>) -> Self {
+        self.effort_policy = EffortPolicy::Verified(effort);
+        self
+    }
+
     pub fn model(&self) -> &Model {
         &self.model
     }
@@ -58,7 +67,12 @@ impl Client {
     /// The HTTP request [`Client::stream`] would send (with the fixed key; a
     /// login's token is only looked up when streaming).
     pub fn wire_request(&self, request: &Request) -> Result<WireRequest, Failure> {
-        wire::build(&Prepared::new(&self.model, request, self.api_key.clone()))
+        wire::build(&Prepared::new(
+            &self.model,
+            request,
+            self.api_key.clone(),
+            self.effort_policy,
+        ))
     }
 
     /// Streams one assistant turn. The stream always starts with
@@ -82,7 +96,8 @@ impl Client {
                     match source.credential().await {
                         Ok(credential) => client.start(&request, credential, sender),
                         Err(error) => {
-                            let prepared = Prepared::new(&client.model, &request, None);
+                            let prepared =
+                                Prepared::new(&client.model, &request, None, client.effort_policy);
                             let mut decoder = wire::decoder(&prepared, now_ms());
                             let _ = sender.send(Event::Start);
                             let failure = Failure::new(error.to_string());
@@ -102,7 +117,7 @@ impl Client {
         sender: mpsc::UnboundedSender<Event>,
     ) {
         let key = Some(credential.token).filter(|token| !token.is_empty());
-        let mut prepared = Prepared::new(&self.model, request, key);
+        let mut prepared = Prepared::new(&self.model, request, key, self.effort_policy);
         prepared.account_id = credential.account_id;
         prepared.device_id = credential.device_id;
         let started_ms = now_ms();

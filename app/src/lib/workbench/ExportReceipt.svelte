@@ -1,20 +1,17 @@
 <script lang="ts">
   import { Check, FolderOpen, X } from '@lucide/svelte';
-  import { errorDetail, type Job } from './ipc';
+  import type { Job } from './ipc';
   import { publicationCopy } from './publication';
   import type { WorkbenchState } from './state.svelte';
-  import Notice from './Notice.svelte';
   let {wb,job,dismiss}:{wb:WorkbenchState;job:Job;dismiss?:()=>void} = $props();
   const text = $derived(publicationCopy(wb.locale));
   const receipt = $derived(wb.lastExport(job.id));
   const directory = $derived(receipt?.directory ?? job.export_directory);
   let busy = $state(false);
-  let failure = $state<string|null>(null);
   async function open() {
     if (!directory || busy) return;
-    busy = true; failure = null;
+    busy = true;
     try { await wb.openExportFolder(job.id); }
-    catch(error) { failure = errorDetail(error); }
     finally { busy = false; }
   }
 </script>
@@ -28,7 +25,14 @@
       {#if dismiss}<button type="button" class="icon-control quiet" aria-label={wb.text.close} onclick={dismiss}><X size={14} aria-hidden="true"/></button>{/if}
     </div>
   </section>
-  {#if failure}<Notice text={wb.text} notice={{title:'error',detail:failure}} />{/if}
+  {#if receipt?.open_error != null}
+    <div class="open-warning" role="alert">
+      {text.folderNotOpened}
+      {#if receipt.open_error}
+        <details class="detail-text"><summary>{wb.text.raw}</summary><pre class="raw-error mono">{receipt.open_error}</pre></details>
+      {/if}
+    </div>
+  {/if}
 {/if}
 <style>
   .receipt {display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:8px;align-items:center;padding:9px 12px;border:1px solid var(--line);border-radius:var(--radius-card);}
@@ -36,4 +40,5 @@
   .path:focus-visible {outline:2px solid var(--cream);outline-offset:2px;}
   .buttons {display:flex;gap:4px;align-items:center;}
   small {font-size:var(--text-xs);color:var(--fg-2);}
+  .open-warning {font-size:var(--text-sm);color:var(--fg-2);}
 </style>

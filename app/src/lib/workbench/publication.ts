@@ -31,6 +31,7 @@ const words = {
   noManifest: ['이 작업의 파일 목록을 아직 불러오지 못했어요.', 'The file list for this job is not available yet.', 'この作業のファイル一覧はまだ取得できていません。', '此任务的文件列表暂不可用。'],
   openFolder: ['폴더 열기', 'Open folder', 'フォルダーを開く', '打开文件夹'],
   saved: ['내보내기를 마쳤어요', 'Export complete', '書き出しが完了しました', '导出完成'],
+  folderNotOpened: ['파일은 저장했지만 폴더를 열지 못했어요.', 'The files were saved, but the folder could not be opened.', 'ファイルは保存しましたが、フォルダーを開けませんでした。', '文件已保存，但未能打开文件夹。'],
   outputs: ['결과물', 'Artifacts', '出力内容', '输出文件'],
   readingFiles: ['파일 목록을 읽고 있어요.', 'Reading file list…', 'ファイル一覧を読み込んでいます。', '正在读取文件列表。'],
   required: ['필수', 'Required', '必須', '必需'],

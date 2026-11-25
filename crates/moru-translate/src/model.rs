@@ -67,7 +67,7 @@ pub fn request(model_id: &str, messages: &Messages, session: &str) -> Request {
         session_id: Some(session.to_owned()),
         // Thinking models burn the whole budget on reasoning and return no
         // text when left on locally.
-        disable_reasoning: ollama,
+        disable_reasoning_by_default: ollama,
         num_ctx: ollama.then_some(OLLAMA_NUM_CTX),
         keep_alive: ollama.then(|| OLLAMA_KEEP_ALIVE.to_owned()),
         ..Request::default()

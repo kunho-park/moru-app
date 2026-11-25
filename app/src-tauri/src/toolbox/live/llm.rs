@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use moru_agent::ModelClient;
-use moru_llm::catalog::Thinking;
 use moru_llm::retry;
 use moru_llm::{Client, Effort, Event, Message, Model, Protocol, Request, UserContent};
 use moru_web_client::CancellationToken;
@@ -46,8 +45,8 @@ pub(super) async fn run(
         if alternate.is_some() {
             return Err("ChatGPT 요금제는 OpenAI의 공식 로그인·모델 주소에만 연결돼요.".into());
         }
-        if reasoning.is_some() || requested_tokens.is_some() {
-            return Err("ChatGPT 요금제 연결에서는 추론 강도와 최대 토큰 수를 지정할 수 없어요. 이 옵션은 API 모델이나 로컬 모델에서 사용해요.".into());
+        if requested_tokens.is_some() {
+            return Err("ChatGPT 요금제 연결에서는 최대 토큰 수를 지정할 수 없어요.".into());
         }
     }
 
@@ -96,7 +95,7 @@ pub(super) async fn run(
             .base_url
             .truncate(facts.base_url.trim_end_matches('/').len());
         let redact = key.as_deref().map(Arc::<str>::from);
-        let client = Client::with_http_client(facts, key, http);
+        let client = Client::with_http_client(facts, key, http).with_default_effort(reasoning);
         (
             ApprovedClient::Http {
                 client: Box::new(client),
@@ -109,7 +108,6 @@ pub(super) async fn run(
             return Err("별도 서버 주소를 사용할 때만 일회용 키를 입력해요. 기본 연결은 설정의 계정을 사용해요.".into());
         }
         let facts = wb.resolve_model(&id)?;
-        validate_effort(&facts, reasoning)?;
         let max_tokens = if provider == CHATGPT_PROVIDER {
             None
         } else {
@@ -144,7 +142,12 @@ pub(super) async fn run(
         let model = tokio::select! {
             biased;
             _ = cancel.cancelled() => return cancelled(emit),
-            result = wb.load_model(&id) => result?,
+            result = async {
+                match reasoning {
+                    Some(_) => wb.connect_model_with_effort(facts, reasoning).await,
+                    None => wb.connect_model(facts).await,
+                }
+            } => result?,
         };
         (model, max_tokens)
     };
@@ -184,11 +187,13 @@ fn output_limit_note(limit: Option<u64>) -> String {
 }
 
 fn validate_effort(model: &Model, effort: Option<Effort>) -> Result<(), String> {
-    if effort.is_some() && model.protocol != Protocol::OllamaChat && !model.reasoning {
-        return Err(
-            "이 모델에는 확인된 추론 강도 설정이 없어요. 이 옵션을 비우거나 지원 모델을 선택해요."
-                .into(),
-        );
+    if let Some(level) = effort
+        && !model.configurable_efforts().any(|e| e == level)
+    {
+        return Err(format!(
+            "{}/{}에서 추론 강도 {level}를 지원하는지 확인할 수 없어요.",
+            model.provider, model.id
+        ));
     }
     Ok(())
 }
@@ -206,25 +211,15 @@ fn alternate_model(
         } else {
             Protocol::OpenAiCompletions
         };
-        let mut model = Model::unlisted(provider, name, protocol, url.as_str());
-        // An explicitly selected scale on an otherwise unlisted compatible
-        // server is sent as-is; unsupported models will return their own error.
-        if let Some(effort) = reasoning {
-            model.reasoning = true;
-            model.thinking = Some(Thinking {
-                efforts: vec![effort],
-                ..Default::default()
-            });
-        }
-        model
+        Model::unlisted(provider, name, protocol, url.as_str())
     } else if PUBLIC.contains(&provider) {
         let mut model = wb.resolve_model(&format!("{provider}/{name}"))?;
-        validate_effort(&model, reasoning)?;
         model.base_url = url.as_str().to_owned();
         model
     } else {
         return Err("별도 서버에는 지원되는 API·로컬 제공자 또는 custom을 선택해요.".into());
     };
+    validate_effort(&model, reasoning)?;
     // The alternate endpoint owns its price and identity, even when the wire
     // protocol comes from a known provider. Never carry catalog headers over.
     model.cost = Default::default();

@@ -3,10 +3,12 @@
   import type { Job } from './ipc';
   import { chatgptProvider } from './providers';
   import { estimate, type WorkbenchState } from './state.svelte';
+  import { settingsCopy } from './settingsCopy';
 
   let { wb, job = null }: { wb: WorkbenchState; job?: Job | null } = $props();
   let model = $derived(job ? job.model : wb.settings?.translate_model);
-  let cost = $derived(job ? null : estimate(wb.checked));
+  let effort = $derived(job ? job.reasoning_effort : model && wb.settings?.model_efforts[model]);
+  let cost = $derived(job || effort ? null : estimate(wb.checked));
   let subject = $derived(job?.id ?? wb.checked);
   let quota = $derived(model?.startsWith(`${chatgptProvider}/`) || model?.startsWith('openai-codex/'));
   let hasDestination = $derived(Boolean(wb.webOrigin && !(job ? job.is_example || job.is_mock : wb.example)));
@@ -28,6 +30,7 @@
       {#if job}<span>{wb.languagePair(job)}</span>{/if}
       {#if model}
         <strong class="mono break-all">{model}</strong>
+        {#if effort}<span>{settingsCopy[wb.locale].effort} · {settingsCopy[wb.locale][effort]}</span>{/if}
         {#if quota}<span>{wb.text.planQuota}</span>
         {:else if cost}<span>{wb.text.estimate} <strong>{wb.money(cost.low)}{#if cost.high !== cost.low}–{wb.money(cost.high)}{/if}</strong></span>
         {:else}<span>{wb.text.noEstimate}</span>{/if}

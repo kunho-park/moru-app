@@ -88,6 +88,26 @@ impl Shell for NativeShell {
             .map_err(|error| error.to_string())
     }
 
+    #[cfg(windows)]
+    fn open_directory(&self, path: &Path) -> Result<(), String> {
+        // Open the directory itself, not a selection in its parent. Resolve
+        // Explorer from machine configuration, never PATH, cwd or a user env var.
+        let root = windows_registry::LOCAL_MACHINE
+            .open(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+            .and_then(|key| key.get_string("SystemRoot"))
+            .map(PathBuf::from)
+            .map_err(|error| error.to_string())?;
+        if !root.is_absolute() || !path.is_absolute() {
+            return Err("Expected an absolute folder path.".into());
+        }
+        std::process::Command::new(root.join("explorer.exe"))
+            .arg(dunce::simplified(path))
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(windows))]
     fn open_directory(&self, path: &Path) -> Result<(), String> {
         let path = dunce::simplified(path)
             .to_str()

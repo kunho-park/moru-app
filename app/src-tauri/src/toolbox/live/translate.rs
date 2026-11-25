@@ -92,20 +92,23 @@ pub(super) async fn run(
         scan,
     } = prepared;
     let using_mock = mock.is_some();
-    let (model, mock_digest): (Box<dyn TranslationModel>, _) =
-        if let Some(Mock { script, digest }) = mock {
-            (
-                Box::new(ScriptedModel::from_script(&record.model, script)),
-                Some(digest),
-            )
-        } else {
-            let model = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err("모델 요청 전에 번역을 중단했어요.".into()),
-                result = wb.load_model(&record.model) => result?,
-            };
-            (Box::new(model), None)
+    let (model, mock_digest): (Box<dyn TranslationModel>, _) = if let Some(Mock {
+        script,
+        digest,
+    }) = mock
+    {
+        (
+            Box::new(ScriptedModel::from_script(&record.model, script)),
+            Some(digest),
+        )
+    } else {
+        let model = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("모델 요청 전에 번역을 중단했어요.".into()),
+            result = wb.connect_model_with_effort(wb.resolve_model(&record.model)?, record.options.reasoning_effort) => result?,
         };
+        (Box::new(model), None)
+    };
     check_cancel(cancel)?;
 
     let this = wb.clone();
@@ -439,10 +442,8 @@ impl Input {
     }
 
     fn new_record(&self, wb: &Workbench, source: &Path) -> Result<JobRecord, String> {
-        let model = self
-            .model
-            .clone()
-            .unwrap_or_else(|| wb.settings().translate_model);
+        let settings = wb.settings();
+        let model = self.model.clone().unwrap_or(settings.translate_model);
         let model = if model.is_empty() && self.mock.is_some() {
             "mock/script".to_owned()
         } else {
@@ -453,6 +454,11 @@ impl Input {
         }
         let now = now_ms();
         let defaults = JobOptions::default();
+        let reasoning_effort = settings
+            .model_efforts
+            .get(&model)
+            .copied()
+            .filter(|_| self.mock.is_none());
         Ok(JobRecord {
             id: Uuid::new_v4().simple().to_string(),
             modpack: source
@@ -463,6 +469,8 @@ impl Input {
             target: self.target.clone().ok_or("번역할 언어 코드를 입력해요.")?,
             model,
             options: JobOptions {
+                reasoning_effort,
+                compact_short_batches: settings.compact_short_batches,
                 speech_level: self.speech.unwrap_or(defaults.speech_level),
                 term_style: self.terms.unwrap_or(defaults.term_style),
                 minecraft_version: self.version.clone(),

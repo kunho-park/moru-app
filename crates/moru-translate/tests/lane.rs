@@ -1582,3 +1582,210 @@ async fn pause_keeps_valid_rows_from_a_partial_answer_without_admitting_repairs(
     assert_eq!(second.requests().len(), 1);
     assert_eq!(requested_keys(&user_messages(&second)[0]), ["right"]);
 }
+
+#[tokio::test]
+async fn unusable_compact_reply_splits_without_losing_aliases_or_protected_tokens() {
+    let mut source: IndexMap<_, _> = (0..60)
+        .map(|i| (format!("k.{i}.v"), format!("§6Slot {i}")))
+        .collect();
+    source.insert("alias".into(), "§aSlot 0".into());
+    let file = LaneFile {
+        path: "slots.json".into(),
+        handler: "language".into(),
+        namespace: "fixture".into(),
+        source,
+        existing: IndexMap::new(),
+    };
+    let model = ScriptedModel::new("test/short", |messages| {
+        let fields = user_fields(&messages.user);
+        let mut entries: IndexMap<String, String> =
+            serde_json::from_str(&fields["entries"]).unwrap();
+        if entries.len() > 30 {
+            return Reply::text("no usable answer");
+        }
+        for text in entries.values_mut() {
+            assert!(text.starts_with("{{COLOR}}Slot "));
+            *text = text.replace("Slot", "칸");
+        }
+        Reply::text(json!({"translations": entries}).to_string())
+    });
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "ko_kr"),
+        options: JobOptions {
+            compact_short_batches: true,
+            ..plain_options()
+        },
+        transport: quick_transport(),
+        session: "split-short".into(),
+    };
+    let terms = StaticTerms::default();
+    let control = JobControl::new();
+    let lane = Lane::new(&config, &model, &terms, None, &control, &|_| {}, None, None);
+    let outcome = lane.run(&[file]).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    let sizes: Vec<_> = user_messages(&model)
+        .iter()
+        .map(|u| requested_keys(u).len())
+        .collect();
+    assert_eq!(sizes, [60, 30, 30]);
+    assert_eq!(outcome.entries.len(), 61);
+    for row in &outcome.entries {
+        assert!(matches!(
+            row.status,
+            EntryStatus::Passed | EntryStatus::Warning
+        ));
+        assert_eq!(
+            row.translated_text.as_ref().unwrap(),
+            &row.source_text.replace("Slot", "칸")
+        );
+    }
+}
+
+#[tokio::test]
+async fn unchanged_retries_overlap_across_files_and_pause_spends_only_admitted_retries() {
+    use moru_llm::{AssistantMessage, Request};
+    use moru_translate::TranslationModel;
+    use moru_translate::model::BoxFuture;
+
+    // No timer decides who wins. Neither admitted call can reply until the
+    // second has actually started and closed admission to the third file.
+    struct UntilPause<'a>(&'a ScriptedModel, &'a JobControl);
+    impl TranslationModel for UntilPause<'_> {
+        fn id(&self) -> String {
+            self.0.id()
+        }
+        fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage> {
+            let reply = self.0.complete(request);
+            Box::pin(async move {
+                self.1.stopped().await;
+                reply.await
+            })
+        }
+    }
+
+    const TITLE: &str = "quest.demo.title";
+    const KEY: &str = "quest.demo.description";
+    let temp = tempfile::tempdir().unwrap();
+    let mut job = new_job(
+        temp.path(),
+        "ko_kr",
+        "test/retries",
+        JobOptions {
+            use_graph: true,
+            compact_short_batches: true,
+            ..plain_options()
+        },
+    );
+    // Every first pass was paid for but copied the source. The known title
+    // gives each retry a distinct sibling context despite identical key names.
+    job.checkpoint
+        .start(moru_translate::run::checkpoint_header(&job.record))
+        .unwrap();
+    let files: Vec<_> = (0..3)
+        .map(|i| {
+            let path = format!("file{i}.json");
+            let source = format!("Explore the cave {i}");
+            job.checkpoint
+                .record_batch(
+                    &path,
+                    &[(KEY.to_owned(), source_digest(&source), source.clone())],
+                    false,
+                )
+                .unwrap();
+            LaneFile {
+                path,
+                handler: "language".into(),
+                namespace: "demo".into(),
+                source: IndexMap::from([
+                    (TITLE.into(), format!("Guide {i}")),
+                    (KEY.into(), source),
+                ]),
+                existing: IndexMap::from([(TITLE.into(), format!("길잡이 {i}"))]),
+            }
+        })
+        .collect();
+    let model = ScriptedModel::new("test/retries", |messages| {
+        let fields = user_fields(&messages.user);
+        let ctx = &fields["context"];
+        let i = (0..3)
+            .find(|i| ctx.starts_with(&format!("file: file{i}.json;")))
+            .unwrap();
+        assert!(ctx.contains("; retry:"));
+        assert!(ctx.contains(&format!("- {TITLE}: \"Guide {i}\" => \"길잡이 {i}\"")));
+        assert_eq!(requested_keys(&messages.user), [KEY]);
+        if i == 0 {
+            Reply::text("no usable answer")
+        } else {
+            Reply::text(json!({"translations": {(KEY): format!("동굴 {i} 탐험")}}).to_string())
+        }
+    });
+    let terms = StaticTerms::default();
+    let control = JobControl::new();
+    let starts = Mutex::new(HashSet::new());
+    let events = |event: &LaneEvent| {
+        if let LaneEvent::BatchStarted { file, stage, .. } = event {
+            assert_eq!(*stage, WorkerStage::Unchanged);
+            let mut starts = starts.lock().unwrap();
+            assert!(starts.insert(file.clone()));
+            assert!(starts.len() <= 2);
+            if starts.len() == 2 {
+                control.pause();
+            }
+        }
+    };
+    let paused = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_job(
+            &mut job,
+            JobRun {
+                files: &files,
+                model: &UntilPause(&model, &control),
+                terms: &terms,
+                memory: None,
+                control: &control,
+                events: &events,
+                transport: quick_transport(),
+            },
+        ),
+    )
+    .await
+    .expect("independent retry files must fill both slots")
+    .unwrap();
+    assert!(matches!(paused.stop, Stop::Paused(_)));
+    assert_eq!(model.requests().len(), 2);
+    let journal = job.checkpoint.load().unwrap();
+    for (i, file) in files.iter().enumerate() {
+        let source = &file.source[KEY];
+        let paid = journal
+            .matches(&file.path, KEY, &source_digest(source))
+            .unwrap();
+        assert_eq!(paid.retried, i < 2);
+        let expected = if i == 1 { "동굴 1 탐험" } else { source };
+        assert_eq!(paid.text, expected);
+        assert!(paused.entries.iter().any(|row| {
+            row.file == file.path
+                && row.key == KEY
+                && row.translated_text.as_deref() == Some(expected)
+                && matches!(row.status, EntryStatus::Passed | EntryStatus::Warning)
+        }));
+    }
+
+    let completed = run_job(
+        &mut job,
+        JobRun {
+            files: &files,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &JobControl::new(),
+            events: &|_| {},
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(completed.stop, Stop::Completed);
+    let messages = user_messages(&model);
+    assert_eq!(messages.len(), 3);
+    assert!(user_fields(&messages[2])["context"].starts_with("file: file2.json;"));
+}

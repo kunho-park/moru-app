@@ -28,14 +28,14 @@ use crate::types::{
 
 const API_VERSION: &str = "2023-06-01";
 const UNKNOWN_MODEL_MAX_OUTPUT_TOKENS: u64 = 64_000;
-const OUTPUT_FALLBACK_BUFFER: u64 = 4_000;
+pub(super) const OUTPUT_FALLBACK_BUFFER: u64 = 4_000;
 const OUTPUT_CAP_WHEN_UNKNOWN: u64 = 64_000;
 const MAX_BREAKPOINTS: usize = 4;
 const DECIMATION_INTERVAL: usize = 15;
 const STREAM_ENVELOPE_PREFIX: &str = "Anthropic stream envelope error:";
 
 /// omp `ANTHROPIC_THINKING`: budget per effort.
-fn thinking_budget(effort: Effort) -> u64 {
+pub(super) fn thinking_budget(effort: Effort) -> u64 {
     match effort {
         Effort::Minimal => 1_024,
         Effort::Low => 4_096,

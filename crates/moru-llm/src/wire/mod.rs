@@ -2,6 +2,7 @@
 //! decodes the response frames into [`Event`]s with a [`Decoder`].
 
 pub mod anthropic;
+mod effort;
 pub mod google;
 pub mod ollama;
 pub mod openai_codex;
@@ -53,6 +54,14 @@ pub(crate) trait Decoder: Send {
     fn message(&mut self) -> &mut AssistantMessage;
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum EffortPolicy {
+    /// Existing protocol-specific behavior for callers using the raw client.
+    ProtocolDefault,
+    /// Workbench: refuse an unsupported choice, even on a per-call override.
+    Verified(Option<Effort>),
+}
+
 /// The request after omp's protocol-independent preparation
 /// (`streamSimple`): unverified reasoning dropped, mandatory reasoning
 /// floored, default output cap and session id filled in, history normalized
@@ -62,6 +71,9 @@ pub(crate) struct Prepared<'a> {
     pub request: &'a Request,
     pub effort: Option<Effort>,
     pub disable_reasoning: bool,
+    /// A user-selected model setting (or a caller overriding that setting)
+    /// must not be lowered or dropped by per-turn compatibility rules.
+    required_effort: Option<Effort>,
     /// `request.max_tokens`, else the model's own cap.
     pub max_tokens: Option<u64>,
     pub max_tokens_explicit: bool,
@@ -75,10 +87,22 @@ pub(crate) struct Prepared<'a> {
 }
 
 impl<'a> Prepared<'a> {
-    pub fn new(model: &Model, request: &'a Request, api_key: Option<String>) -> Prepared<'a> {
+    pub fn new(
+        model: &Model,
+        request: &'a Request,
+        api_key: Option<String>,
+        policy: EffortPolicy,
+    ) -> Prepared<'a> {
         let mut model = model.clone();
-        let mut effort = request.reasoning;
-        let mut disable_reasoning = request.disable_reasoning;
+        let default = match policy {
+            EffortPolicy::Verified(default) if !request.disable_reasoning => default,
+            _ => None,
+        };
+        let mut effort = request.reasoning.or(default);
+        let mut disable_reasoning =
+            request.disable_reasoning || (effort.is_none() && request.disable_reasoning_by_default);
+        let required_effort =
+            effort.filter(|_| matches!(policy, EffortPolicy::Verified(_)) && !disable_reasoning);
         let effort_requested = effort.is_some() && !disable_reasoning;
         if !effort_requested && model.thinking.as_ref().is_some_and(|t| t.unverified) {
             model.thinking = None;
@@ -104,6 +128,7 @@ impl<'a> Prepared<'a> {
             model,
             request,
             effort,
+            required_effort,
             disable_reasoning,
             session_id,
             messages,
@@ -259,6 +284,14 @@ pub(crate) fn build(prepared: &Prepared<'_>) -> Result<WireRequest, Failure> {
             "moru does not speak the `{api}` protocol yet"
         ))),
     }?;
+    if let Some(level) = prepared.required_effort
+        && !effort::encoded(&prepared.model, level, &request.body)
+    {
+        return Err(Failure::new(format!(
+            "{}/{}: 이 요청에는 선택한 추론 강도({level})를 적용할 수 없어요.",
+            prepared.model.provider, prepared.model.id,
+        )));
+    }
     for (name, value) in &prepared.model.headers {
         if !request
             .headers

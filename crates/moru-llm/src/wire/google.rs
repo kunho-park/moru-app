@@ -83,7 +83,7 @@ fn headroom(model: &Model, effort: Effort) -> u64 {
 }
 
 /// omp `mapEffortToGoogleThinkingLevel`.
-fn thinking_level(model: &Model, effort: Effort) -> &'static str {
+pub(super) fn thinking_level(model: &Model, effort: Effort) -> &'static str {
     match effort {
         Effort::Minimal => {
             let routing = model

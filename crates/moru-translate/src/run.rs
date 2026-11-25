@@ -1,0 +1,206 @@
+//! A job end to end: scan output in, lane run against the durable record,
+//! results and the resource pack out.
+
+use indexmap::IndexMap;
+use moru_core::glossary::LangPair;
+use moru_core::lock::Origin;
+use moru_core::output::{self, FileOutput, GenerationResult, OutputConfig, OutputError};
+use moru_core::parsers::Entries;
+use moru_core::scanner::ScanResult;
+use serde_json::json;
+
+use crate::job::{JobControl, JobDir, JobError, JobState, identity};
+use crate::lane::{
+    EntryResult, EntryStatus, EventSink, Lane, LaneConfig, LaneFile, LaneOutcome, Stop,
+    TransportPolicy,
+};
+use crate::model::TranslationModel;
+use crate::sources::{MemorySource, TermSource};
+
+/// The scan's language files as lane input, plus the files no extractor
+/// reads yet (quest books, guidebooks, scripts), which stay untranslated.
+pub fn lane_files(scan: &ScanResult) -> (Vec<LaneFile>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut unsupported = Vec::new();
+    for pair in scan.all_translation_pairs() {
+        let Some(file) = scan.file(&pair.source_path) else {
+            continue;
+        };
+        let Some(source) = &file.entries else {
+            unsupported.push(pair.source_path.clone());
+            continue;
+        };
+        let existing = pair
+            .target_path
+            .as_deref()
+            .and_then(|path| scan.file(path))
+            .and_then(|target| target.entries.clone())
+            .unwrap_or_default();
+        files.push(LaneFile {
+            path: pair.source_path.clone(),
+            handler: file.handler.name().to_owned(),
+            namespace: pair.namespace.clone(),
+            source: source.clone(),
+            existing,
+        });
+    }
+    (files, unsupported)
+}
+
+pub struct JobRun<'a> {
+    pub files: &'a [LaneFile],
+    pub model: &'a dyn TranslationModel,
+    pub terms: &'a dyn TermSource,
+    pub memory: Option<&'a dyn MemorySource>,
+    pub control: &'a JobControl,
+    pub events: EventSink<'a>,
+    pub transport: TransportPolicy,
+}
+
+/// Run (or resume) `job`. A job with a checkpoint resumes: what it already
+/// paid for is settled from the journal and never sent again.
+pub async fn run_job(job: &mut JobDir, run: JobRun<'_>) -> Result<LaneOutcome, JobError> {
+    let record = job.record.clone();
+    if run.model.id() != record.model {
+        return Err(JobError::Mismatch(format!(
+            "job {} translates with {}, not {}",
+            record.id,
+            record.model,
+            run.model.id()
+        )));
+    }
+    let modpack = std::path::Path::new(&record.modpack);
+    let job_identity = identity(modpack, &record.source, &record.target);
+    let resume = job.checkpoint.load();
+    if let Some(state) = &resume
+        && state.identity() != Some(job_identity.as_str())
+    {
+        return Err(JobError::Mismatch(format!(
+            "job {}'s checkpoint belongs to another modpack or language pair",
+            record.id
+        )));
+    }
+    let header = json!({
+        "identity": job_identity,
+        "job": record.id,
+        "modpack_path": record.modpack,
+        "source_locale": record.source,
+        "target_locale": record.target,
+        "model": record.model,
+        "params": record.options,
+    });
+    let path = job.checkpoint.path().to_path_buf();
+    match &resume {
+        Some(_) => job.checkpoint.resume(header),
+        None => job.checkpoint.start(header),
+    }
+    .map_err(|e| JobError::Io(path.clone(), e))?;
+
+    job.record.state = JobState::Running;
+    job.record.pause = None;
+    job.record.updated_ms = crate::job::now_ms();
+    job.save()?;
+
+    let config = LaneConfig {
+        pair: LangPair::new(&record.source, &record.target),
+        options: record.options.clone(),
+        transport: run.transport,
+        session: record.id.clone(),
+    };
+    let lane = Lane::new(
+        &config,
+        run.model,
+        run.terms,
+        run.memory,
+        run.control,
+        run.events,
+        Some(&job.checkpoint),
+        resume.as_ref(),
+    );
+    let outcome = lane.run(run.files).await;
+
+    let (state, reason) = match &outcome.stop {
+        Stop::Completed => (JobState::Completed, None),
+        Stop::Paused(pause) => (JobState::Paused, Some(pause.reason.as_str())),
+        Stop::Cancelled => (JobState::Cancelled, None),
+    };
+    job.checkpoint
+        .record_end(state.as_str(), reason, None)
+        .map_err(|e| JobError::Io(path.clone(), e))?;
+    job.record.state = state;
+    job.record.pause = match &outcome.stop {
+        Stop::Paused(pause) => Some(pause.clone()),
+        _ => None,
+    };
+    job.record.usage = job.checkpoint.load().map(|s| s.usage).unwrap_or_default();
+    job.record.updated_ms = crate::job::now_ms();
+    job.save()?;
+    job.write_result(&json!({
+        "job": job.record.id,
+        "artifact": lane.artifact(),
+        "stop": outcome.stop,
+        "stats": outcome.stats,
+        "entries": outcome.entries,
+    }))?;
+    Ok(outcome)
+}
+
+/// The export's view of a run: per file, what this run produced (`fresh`,
+/// with its origin) and everything the pack ends up with (`full`).
+pub fn file_outputs(entries: &[EntryResult], files: &[LaneFile], model: &str) -> Vec<FileOutput> {
+    let mut outputs: IndexMap<&str, FileOutput> = IndexMap::new();
+    let by_path: IndexMap<&str, &LaneFile> = files.iter().map(|f| (f.path.as_str(), f)).collect();
+    for entry in entries {
+        let Some(text) = entry.translated_text.as_deref().filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        if matches!(entry.status, EntryStatus::Failed | EntryStatus::Pending) {
+            continue;
+        }
+        let Some(file) = by_path.get(entry.file.as_str()) else {
+            continue;
+        };
+        let output = outputs
+            .entry(entry.file.as_str())
+            .or_insert_with(|| FileOutput {
+                source_path: file.path.clone(),
+                fresh: Entries::new(),
+                full: Entries::new(),
+                namespace: file.namespace.clone(),
+                source: Entries::new(),
+                origins: IndexMap::new(),
+            });
+        output.full.insert(entry.key.clone(), text.to_owned());
+        let origin = match entry.status {
+            EntryStatus::Passed | EntryStatus::Warning => {
+                Some((Origin::Model, Some(model.to_owned())))
+            }
+            EntryStatus::TmHit => Some((Origin::Tm, None)),
+            _ => None,
+        };
+        if let Some(origin) = origin {
+            output.fresh.insert(entry.key.clone(), text.to_owned());
+            output
+                .source
+                .insert(entry.key.clone(), entry.source_text.clone());
+            output.origins.insert(entry.key.clone(), origin);
+        }
+    }
+    outputs.into_values().collect()
+}
+
+/// Write the resource pack (with `moru.lock`) and overrides for a run.
+pub fn export(
+    modpack: &str,
+    out: &str,
+    pair: &LangPair,
+    model: &str,
+    entries: &[EntryResult],
+    files: &[LaneFile],
+) -> Result<GenerationResult, OutputError> {
+    let mut config = OutputConfig::new(modpack, out);
+    config.source_locale = pair.source.clone();
+    config.target_locale = pair.target.clone();
+    config.model = Some(model.to_owned());
+    output::generate(&config, &file_outputs(entries, files, model))
+}

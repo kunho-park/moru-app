@@ -1,0 +1,1346 @@
+//! Ported from v1's glossary scope, harvester, miner and community tests.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::Write;
+
+use indexmap::IndexMap;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::community::{self, HttpReply, SnapshotHttp, SnapshotKind, manifest_url};
+use super::filter::{render_terms, select_terms};
+use super::harvest::{
+    TranslatedTerm, build_term_rules, collect_translated_terms, is_untranslated_copy,
+};
+use super::miner::{DEFAULT_MAX_TERMS, DEFAULT_MIN_COUNT, mine_candidates, name_key_prefix};
+use super::*;
+use crate::tm::{self, COMMUNITY_ORIGIN, SHARED_VERSION, Tm};
+
+fn term(target: &str, alias: &str, scope: &[&str]) -> TermRule {
+    TermRule::new(alias, target, TermOrigin::Manual).with_scope(scope)
+}
+
+fn targets(rules: &[TermRule], key: &str, text: &str) -> Vec<String> {
+    select_terms(rules, [(key, text)])
+        .into_iter()
+        .map(|rule| rule.target)
+        .collect()
+}
+
+fn map(pairs: &[(&str, &str)]) -> IndexMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+fn en_ko() -> LangPair {
+    LangPair::new("en_us", "ko_kr")
+}
+
+fn de_ko() -> LangPair {
+    LangPair::new("de_de", "ko_kr")
+}
+
+// --- scope matching ---------------------------------------------------------
+
+#[test]
+fn unscoped_rule_applies_to_every_key() {
+    let rule = term("위더", "Wither", &[]);
+    assert_eq!(
+        rule.scope_rank("entity.minecraft.wither"),
+        Some(UNSCOPED_RANK)
+    );
+    assert_eq!(rule.scope_rank(""), Some(UNSCOPED_RANK));
+}
+
+#[test]
+fn trailing_wildcard_absorbs_remaining_segments() {
+    let rule = term("시듦", "Wither", &["effect.*"]);
+    assert_eq!(rule.scope_rank("effect.minecraft.wither"), Some((1, 2)));
+    assert_eq!(
+        rule.scope_rank("effect.somemod.deep.nested.key"),
+        Some((1, 2))
+    );
+    assert_eq!(rule.scope_rank("effect"), Some((1, 2)));
+    assert_eq!(rule.scope_rank("entity.minecraft.wither"), None);
+}
+
+#[test]
+fn exact_and_inner_wildcard_scopes() {
+    let exact = term("시듦", "Wither", &["effect.minecraft.wither"]);
+    assert_eq!(exact.scope_rank("effect.minecraft.wither"), Some((3, 3)));
+    assert_eq!(exact.scope_rank("effect.minecraft.wither_skeleton"), None);
+    assert_eq!(exact.scope_rank("effect.minecraft"), None);
+    assert_eq!(exact.scope_rank("effect.minecraft.wither.extra"), None);
+    let inner = term("위더", "Wither", &["subtitles.*.wither"]);
+    assert_eq!(inner.scope_rank("subtitles.entity.wither"), Some((2, 3)));
+    assert_eq!(inner.scope_rank("subtitles.entity.wither.death"), None);
+    assert_eq!(inner.scope_rank("subtitles.wither"), None);
+}
+
+#[test]
+fn several_patterns_take_the_most_specific_match_and_scope_is_normalized() {
+    let rule = term("위더", "Wither", &["entity.*", "entity.minecraft.wither"]);
+    assert_eq!(rule.scope_rank("entity.minecraft.wither"), Some((3, 3)));
+    assert_eq!(rule.scope_rank("entity.othermod.wither"), Some((1, 2)));
+    let blanks = term("시듦", "Wither", &["  effect.*  ", "", "   ", "effect.*"]);
+    assert_eq!(blanks.key_scope, ["effect.*"]);
+}
+
+#[test]
+fn key_scope_grammar() {
+    for pattern in [
+        "effect.*",
+        "effect.minecraft.wither",
+        "subtitles.*.wither",
+        "*",
+        "itemGroup.coloredBlocks",
+        "some-mod.thing_two.*",
+    ] {
+        assert!(is_key_scope_pattern(pattern), "{pattern}");
+    }
+    for pattern in [
+        "effect.*;status_effect.*",
+        "effect.*, entity.*",
+        "effect..wither",
+        ".effect",
+        "effect.",
+        "",
+    ] {
+        assert!(!is_key_scope_pattern(pattern), "{pattern}");
+    }
+    assert!(key_scope_covers(&[] as &[&str], "anything"));
+    assert!(key_scope_covers(&["effect.*"], "effect.a.b"));
+    assert!(!key_scope_covers(&["effect.*"], "entity.a"));
+}
+
+// --- precedence -------------------------------------------------------------
+
+#[test]
+fn scoped_rule_beats_unscoped_and_unscoped_serves_the_rest() {
+    let rules = [
+        term("시듦", "Wither", &["effect.*"]),
+        term("위더", "Wither", &[]),
+    ];
+    assert_eq!(
+        targets(&rules, "effect.minecraft.wither", "Wither"),
+        ["시듦"]
+    );
+    assert_eq!(
+        targets(&rules, "entity.minecraft.wither", "Wither"),
+        ["위더"]
+    );
+    assert_eq!(
+        targets(
+            &rules,
+            "enhanced_boss_bar.witherstormmod.witherstorm",
+            "Wither Storm"
+        ),
+        ["위더"]
+    );
+}
+
+#[test]
+fn mixed_batch_keeps_both_readings() {
+    let rules = [
+        term("시듦", "Wither", &["effect.*"]),
+        term("위더", "Wither", &[]),
+    ];
+    let picked = select_terms(
+        &rules,
+        [
+            ("effect.minecraft.wither", "Wither"),
+            ("entity.minecraft.wither", "Wither"),
+        ],
+    );
+    let picked: Vec<&str> = picked.iter().map(|rule| rule.target.as_str()).collect();
+    assert_eq!(picked, ["시듦", "위더"]);
+}
+
+#[test]
+fn more_specific_scope_wins_and_ties_go_to_the_first_listed() {
+    let rules = [
+        term("네임스페이스", "Wither", &["effect.*"]),
+        term("정확한 키", "Wither", &["effect.minecraft.wither"]),
+    ];
+    assert_eq!(
+        targets(&rules, "effect.minecraft.wither", "Wither"),
+        ["정확한 키"]
+    );
+    assert_eq!(
+        targets(&rules, "effect.othermod.wither", "Wither"),
+        ["네임스페이스"]
+    );
+    let deeper = [
+        term("얕은 것", "Wither", &["effect.*"]),
+        term("깊은 것", "Wither", &["effect.*.*"]),
+    ];
+    assert_eq!(
+        targets(&deeper, "effect.minecraft.wither", "Wither"),
+        ["깊은 것"]
+    );
+    let tied = [
+        term("먼저", "Wither", &["effect.*.wither"]),
+        term("나중", "Wither", &["*.minecraft.wither"]),
+    ];
+    assert_eq!(
+        targets(&tied, "effect.minecraft.wither", "Wither"),
+        ["먼저"]
+    );
+}
+
+#[test]
+fn scoped_rule_never_reaches_a_key_it_does_not_cover() {
+    let rules = [term("시듦", "Wither", &["effect.*"])];
+    assert!(targets(&rules, "item.minecraft.wither_sword", "Wither Sword").is_empty());
+    assert_eq!(
+        targets(&rules, "effect.minecraft.wither", "Wither"),
+        ["시듦"]
+    );
+    // Per key, not per batch: the covered key does not hold the term.
+    let picked = select_terms(
+        &rules,
+        [
+            ("effect.minecraft.wither", "Decay"),
+            ("item.foo.bar", "Wither Blade"),
+        ],
+    );
+    assert!(picked.is_empty());
+}
+
+#[test]
+fn unrelated_terms_and_uncontested_aliases_survive() {
+    let rules = [
+        term("시듦", "Wither", &["effect.*"]),
+        term("주괴", "Ingot", &[]),
+    ];
+    assert_eq!(
+        targets(&rules, "item.minecraft.iron_ingot", "Iron Ingot"),
+        ["주괴"]
+    );
+    let mut multi = term("위더/네더", "Wither", &[]);
+    multi.aliases = vec!["Nether".to_owned()];
+    let rules = [term("시듦", "Wither", &["effect.*"]), multi];
+    assert_eq!(
+        targets(&rules, "effect.minecraft.wither", "Wither Nether"),
+        ["시듦", "위더/네더"]
+    );
+}
+
+#[test]
+fn aliases_match_whole_words_and_multi_word_phrases() {
+    let mut ingot = term("주괴", "Ingot", &[]);
+    ingot.aliases = vec!["ingots".to_owned()];
+    let rules = [
+        ingot,
+        term("마법 부여대", "Enchanting Table", &[]),
+        term("네더", "Nether", &[]),
+    ];
+    assert_eq!(targets(&rules, "a", "Stack of INGOTS"), ["주괴"]);
+    assert_eq!(
+        targets(&rules, "a", "Place an enchanting table here"),
+        ["마법 부여대"]
+    );
+    // Substrings inside a longer word never match.
+    assert!(
+        targets(
+            &rules,
+            "a",
+            "Netherite Ingotsmith tablecloth enchanting tables"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn origin_precedence_vanilla_community_manual_extracted() {
+    let rule = |target: &str, origin| TermRule::new("Iron Ingot", target, origin);
+    let rules = [
+        rule("철 주괴(추출)", TermOrigin::Extracted),
+        rule("철괴(수동)", TermOrigin::Manual),
+        rule("철 주괴(커뮤니티)", TermOrigin::Community),
+        rule("철 주괴", TermOrigin::Vanilla),
+    ];
+    assert_eq!(targets(&rules, "item.x", "Iron Ingot"), ["철 주괴"]);
+    assert_eq!(
+        targets(&rules[..3], "item.x", "Iron Ingot"),
+        ["철 주괴(커뮤니티)"]
+    );
+    assert_eq!(targets(&rules[..2], "item.x", "Iron Ingot"), ["철괴(수동)"]);
+    // Case-insensitive on the source, and a duplicate reading reaches the
+    // prompt once.
+    let rules = [
+        TermRule::new("iron ingot", "철 주괴", TermOrigin::Vanilla),
+        TermRule::new("Iron Ingot", "철괴", TermOrigin::Manual),
+        TermRule::new("Iron Ingot", "철 주괴", TermOrigin::Vanilla),
+    ];
+    assert_eq!(targets(&rules, "item.x", "Iron Ingot"), ["철 주괴"]);
+}
+
+#[test]
+fn origin_precedence_is_per_key_scope() {
+    // A scoped manual reading is another rule, not a rival of the unscoped
+    // vanilla one.
+    let rules = [
+        TermRule::new("Wither", "위더", TermOrigin::Vanilla),
+        TermRule::new("Wither", "시듦", TermOrigin::Manual).with_scope(["effect.*"]),
+    ];
+    assert_eq!(
+        targets(&rules, "effect.minecraft.wither", "Wither"),
+        ["시듦"]
+    );
+    assert_eq!(
+        targets(&rules, "entity.minecraft.wither", "Wither"),
+        ["위더"]
+    );
+}
+
+// --- rendering --------------------------------------------------------------
+
+#[test]
+fn rendering_matches_v1() {
+    assert_eq!(
+        render_terms(&[term("주괴", "Ingot", &[])]),
+        "## Term Rules (MUST follow these translations)\n- **Ingot** → **주괴** (스타일: 용어 고정) — user glossary (manual)"
+    );
+    let rendered = render_terms(&[
+        term("시듦", "Wither", &["effect.*"]),
+        term("위더", "Wither", &[]),
+    ]);
+    assert!(rendered.contains("(적용 키: effect.*)"));
+    assert!(rendered.contains("적용 키가 붙은 규칙은"));
+    assert!(
+        rendered.contains("- **Wither** → **위더** (스타일: 용어 고정) — user glossary (manual)")
+    );
+    assert_eq!(render_terms(&[]), "");
+}
+
+// --- vanilla builder ---------------------------------------------------------
+
+fn scopes_of(terms: &[vanilla::VanillaTerm]) -> HashMap<(String, String), Vec<String>> {
+    terms
+        .iter()
+        .map(|term| {
+            (
+                (term.source.clone(), term.target.clone()),
+                term.key_scope.clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn vanilla_wither_splits_into_scoped_effect_and_default_entity() {
+    let built = vanilla::build(
+        &map(&[
+            ("effect.minecraft.wither", "Wither"),
+            ("entity.minecraft.wither", "Wither"),
+            ("block.minecraft.wither_rose", "Wither Rose"),
+        ]),
+        &map(&[
+            ("effect.minecraft.wither", "시듦"),
+            ("entity.minecraft.wither", "위더"),
+            ("block.minecraft.wither_rose", "위더 장미"),
+        ]),
+    );
+    let scopes = scopes_of(&built);
+    assert_eq!(scopes[&("Wither".into(), "시듦".into())], ["effect.*"]);
+    assert!(scopes[&("Wither".into(), "위더".into())].is_empty());
+    assert!(scopes[&("Wither Rose".into(), "위더 장미".into())].is_empty());
+}
+
+#[test]
+fn vanilla_same_namespace_conflict_falls_back_to_exact_keys() {
+    let built = vanilla::build(
+        &map(&[
+            ("gui.all", "All"),
+            ("gui.socialInteractions.tab_all", "All"),
+        ]),
+        &map(&[
+            ("gui.all", "모두"),
+            ("gui.socialInteractions.tab_all", "전체"),
+        ]),
+    );
+    let scopes: HashMap<&str, &[String]> = built
+        .iter()
+        .map(|term| (term.target.as_str(), term.key_scope.as_slice()))
+        .collect();
+    assert_eq!(scopes["모두"], ["gui.all"]);
+    assert_eq!(scopes["전체"], ["gui.socialInteractions.tab_all"]);
+}
+
+#[test]
+fn vanilla_conflict_without_an_open_namespace_scopes_every_sense() {
+    let built = vanilla::build(
+        &map(&[
+            ("effect.minecraft.speed", "Speed"),
+            ("attribute.name.generic.movement_speed", "Speed"),
+        ]),
+        &map(&[
+            ("effect.minecraft.speed", "속도 증가"),
+            ("attribute.name.generic.movement_speed", "속도"),
+        ]),
+    );
+    let scopes: HashMap<&str, &[String]> = built
+        .iter()
+        .map(|term| (term.target.as_str(), term.key_scope.as_slice()))
+        .collect();
+    assert_eq!(scopes["속도 증가"], ["effect.*"]);
+    assert_eq!(scopes["속도"], ["attribute.*"]);
+    let rules: Vec<TermRule> = built.iter().map(vanilla::VanillaTerm::to_rule).collect();
+    assert!(targets(&rules, "item.somemod.speed_boots", "Speed Boots").is_empty());
+}
+
+fn digest<'a>(rows: impl Iterator<Item = &'a vanilla::VanillaTerm>) -> String {
+    let canonical = rows
+        .map(|term| {
+            [
+                term.source.as_str(),
+                &term.target,
+                term.category,
+                &term.key_scope.join(","),
+            ]
+            .join("\0")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `(source, target, rules, scoped rules, sequence sha, scoped sha)` of v1's
+/// builder over the bundled lang files, dumped once from the v1 checkout.
+/// en_us → ko_kr is also what moru.gg's vanilla dataset pins.
+const VANILLA_DIGESTS: [(&str, &str, usize, usize, &str, &str); 12] = [
+    (
+        "en_us",
+        "ja_jp",
+        6486,
+        84,
+        "83f218058896fb6d5386779031b1d2e37645ac8d2acf88047f06aef58053364d",
+        "523039bdfea75654e32150b0f78483ca3de8ad997c68f0022d8554ccb2f804fc",
+    ),
+    (
+        "en_us",
+        "ko_kr",
+        6425,
+        38,
+        "0529579a40f96aea9c24931ac5d0ddceb629e5341b859bfdbdf2589090c6fe1a",
+        "d024d3e48cdc986d6d7ea1e9d3434f855633ba5b7499c8703fe2d2bc1fe3b364",
+    ),
+    (
+        "en_us",
+        "zh_cn",
+        6455,
+        38,
+        "4740d408385fbb062564c206313fa8b1e341f7eaaffe7e04ac0ca37fe8430881",
+        "15391bb56db220bd936a77e43f1ba392e3c8575ba124492f67ed10ad4c42c8e0",
+    ),
+    (
+        "ja_jp",
+        "en_us",
+        6511,
+        128,
+        "acfbe42839087a442a6c9ca4967e9e23dfadcb12409fb5b15a58400e2dee824f",
+        "54ab827e8e5e432166c592bad499eeffeeffc0c2144e00470a893c6ef8de2006",
+    ),
+    (
+        "ja_jp",
+        "ko_kr",
+        6457,
+        70,
+        "9ce0d708c012707495000f38f2232204edfa56727e5f07f805ff037da74e849b",
+        "e24fcbc54ae77ba6c0f9cb219c98f089ff53cb85ebb8b85fab5f7d69606fa2cb",
+    ),
+    (
+        "ja_jp",
+        "zh_cn",
+        6413,
+        69,
+        "8f6eb0b40dc1d8ac56e99c865df7475bf369e0eb1c3ba7eb534e3231ae54df05",
+        "363ef2c847ae51ff22f8cce9d592d5775e2ea9ea2a314581051e4c1f346d8a56",
+    ),
+    (
+        "ko_kr",
+        "en_us",
+        6481,
+        135,
+        "5f256c0f2460bfb0664cad6e2ef3eeff6476123c76e52c3ffa744d5e0c66f3a3",
+        "62904b458dbc66022559adfae1b0c3159e2c18e433bf5ebcfbcefd2904e33eb4",
+    ),
+    (
+        "ko_kr",
+        "ja_jp",
+        6489,
+        121,
+        "7cf6fe4ed416f64df456bfc8f86e924c6ccd9800f5060d212386c32cb122e586",
+        "1335934cfbea93ee0db374ae32a53d5a181e3d054d90ea273d9c63d06c4fa9b9",
+    ),
+    (
+        "ko_kr",
+        "zh_cn",
+        6457,
+        70,
+        "337c57594130cb5af985ffce06254367fad30f405050625a3c22cff6db690f8b",
+        "5e6ea999580b9c25bdc5a06f1f3ebb53c6a79a8091f7ee9a1e43645b34fefe07",
+    ),
+    (
+        "zh_cn",
+        "en_us",
+        6499,
+        122,
+        "cd97eab946c311759d7287fa4bb74297975ad502dfcf5604775a742eee6a6ee6",
+        "892198771a94735506a8a130bb19ff586257dab432bab94e070fd90c1986fa5c",
+    ),
+    (
+        "zh_cn",
+        "ja_jp",
+        6434,
+        107,
+        "410ce66490a6eb8eb1c3c69e6bc92078386606ba12a9c533bb8d93240fee26f6",
+        "883605d7a931fb6a5add8a184eb462122301b1a139f49345a8917b61aac2c617",
+    ),
+    (
+        "zh_cn",
+        "ko_kr",
+        6445,
+        53,
+        "54ba7afed32a8d5c22a33d5201af4a713b6aaafdbd33f6a4aac3228850e8001c",
+        "569c68eb6e7ffa6c8dfca5761acb2265974670bb6fc4bf22adc89f40be048131",
+    ),
+];
+
+#[test]
+fn derived_vanilla_datasets_match_v1_for_every_bundled_pair() {
+    for (source, target, total, scoped, sequence_sha, scoped_sha) in VANILLA_DIGESTS {
+        let built = vanilla::build(
+            &vanilla::lang_file(source).unwrap(),
+            &vanilla::lang_file(target).unwrap(),
+        );
+        let label = format!("{source}→{target}");
+        assert_eq!(built.len(), total, "{label}");
+        assert_eq!(
+            built
+                .iter()
+                .filter(|term| !term.key_scope.is_empty())
+                .count(),
+            scoped,
+            "{label}"
+        );
+        assert_eq!(
+            digest(built.iter().filter(|term| !term.key_scope.is_empty())),
+            scoped_sha,
+            "{label}"
+        );
+        assert_eq!(digest(built.iter()), sequence_sha, "{label}");
+        for term in &built {
+            assert!(
+                term.key_scope.iter().all(|p| is_key_scope_pattern(p)),
+                "{label}: {:?}",
+                term.key_scope
+            );
+        }
+    }
+}
+
+#[test]
+fn bundled_vanilla_keeps_both_wither_senses_and_serves_the_right_one() {
+    let rules = vanilla::rules(&en_ko()).unwrap();
+    let wither: Vec<(&str, &[String])> = rules
+        .iter()
+        .filter(|rule| rule.source == "Wither")
+        .map(|rule| (rule.target.as_str(), rule.key_scope.as_slice()))
+        .collect();
+    assert_eq!(wither.len(), 2);
+    assert!(wither.contains(&("시듦", &["effect.*".to_owned()][..])));
+    assert!(wither.contains(&("위더", &[][..])));
+    assert!(rules.iter().all(|rule| rule.origin == TermOrigin::Vanilla));
+    assert_eq!(
+        targets(&rules, "effect.minecraft.wither", "Wither"),
+        ["시듦"]
+    );
+    assert_eq!(
+        targets(
+            &rules,
+            "enhanced_boss_bar.witherstormmod.witherstorm",
+            "Wither Storm"
+        ),
+        ["위더"]
+    );
+    assert!(vanilla::rules(&de_ko()).is_none());
+    assert!(vanilla::rules(&LangPair::new("ko_kr", "ko_kr")).is_none());
+}
+
+// --- harvesting -------------------------------------------------------------
+
+#[test]
+fn name_key_pairs_become_terms() {
+    let terms = collect_translated_terms(
+        &map(&[
+            ("item.testmod.storm_hammer", "Storm Hammer"),
+            ("block.testmod.arcane_stone", "Arcane Stone"),
+            ("gui.testmod.settings", "Settings"),
+        ]),
+        &map(&[
+            ("item.testmod.storm_hammer", "폭풍 망치"),
+            ("block.testmod.arcane_stone", "비전 석재"),
+            ("gui.testmod.settings", "설정"),
+        ]),
+    );
+    let got: Vec<(&str, &str, &str)> = terms
+        .iter()
+        .map(|t| (t.source.as_str(), t.target.as_str(), t.category))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Storm Hammer", "폭풍 망치", "item"),
+            ("Arcane Stone", "비전 석재", "block")
+        ]
+    );
+}
+
+#[test]
+fn harvest_checks_only_the_source_shape_and_skips_copies_and_noise() {
+    let cjk = collect_translated_terms(
+        &map(&[("item.a.b", "Iron Ingot"), ("entity.a.c", "Iron Golem")]),
+        &map(&[("item.a.b", "鉄インゴット"), ("entity.a.c", "철 골렘")]),
+    );
+    assert_eq!(cjk.len(), 2);
+    let copies = collect_translated_terms(
+        &map(&[
+            ("item.a.copied", "Copper Gear"),
+            ("item.a.recolored", "§6Copper Ingot"),
+            ("item.a.translated", "Copper Wand"),
+        ]),
+        &map(&[
+            ("item.a.copied", "Copper Gear"),
+            ("item.a.recolored", "copper ingot"),
+            ("item.a.translated", "구리 지팡이"),
+        ]),
+    );
+    let got: Vec<(&str, &str)> = copies
+        .iter()
+        .map(|t| (t.source.as_str(), t.target.as_str()))
+        .collect();
+    assert_eq!(got, [("Copper Wand", "구리 지팡이")]);
+    let source = map(&[("item.a.b", "Copper Gear"), ("block.a.c", "Arcane Stone")]);
+    assert!(collect_translated_terms(&source, &source).is_empty());
+    let skipped = collect_translated_terms(
+        &map(&[
+            ("item.a.missing", "Void Orb"),
+            ("item.a.placeholder", "%s Press"),
+            ("item.a.tooltip", "Right-click to cast a spell."),
+        ]),
+        &map(&[
+            ("item.a.placeholder", "%s 프레스"),
+            ("item.a.tooltip", "우클릭으로 주문을 시전합니다."),
+        ]),
+    );
+    assert!(skipped.is_empty());
+    let stripped = collect_translated_terms(
+        &map(&[("item.a.b", "§6Storm Hammer§r")]),
+        &map(&[("item.a.b", "§6폭풍 망치§r")]),
+    );
+    assert_eq!(
+        (stripped[0].source.as_str(), stripped[0].target.as_str()),
+        ("Storm Hammer", "폭풍 망치")
+    );
+}
+
+fn translated(source: &str, target: &str, category: &'static str) -> TranslatedTerm {
+    TranslatedTerm {
+        source: source.to_owned(),
+        target: target.to_owned(),
+        category,
+    }
+}
+
+#[test]
+fn harvested_rules_are_unanimous_known_aliases_win_and_order_is_stable() {
+    let rules = build_term_rules(
+        [
+            translated("Storm Hammer", "폭풍 망치", "item"),
+            translated("storm hammer", "폭풍 망치", "item"),
+        ],
+        [],
+    );
+    assert_eq!(
+        rules,
+        [TermRule::new(
+            "Storm Hammer",
+            "폭풍 망치",
+            TermOrigin::Extracted
+        )]
+    );
+    let rules = build_term_rules(
+        [
+            translated("Tank", "탱크", "block"),
+            translated("Tank", "탱크", "block"),
+            translated("Tank", "수조", "block"),
+            translated("Gear", "기어", "item"),
+        ],
+        [],
+    );
+    let sources: Vec<&str> = rules.iter().map(|rule| rule.source.as_str()).collect();
+    assert_eq!(sources, ["Gear"]);
+    assert!(
+        build_term_rules([translated("Iron Ingot", "철괴", "item")], ["iron ingot"]).is_empty()
+    );
+    let terms = vec![
+        translated("Iron Ingot", "철 주괴", "item"),
+        translated("iron ingot", "철 주괴", "item"),
+        translated("Arcane Stone", "비전 석재", "block"),
+    ];
+    let forward = build_term_rules(terms.clone(), []);
+    let reverse = build_term_rules(terms.into_iter().rev(), []);
+    assert_eq!(forward, reverse);
+    let sources: Vec<&str> = forward.iter().map(|rule| rule.source.as_str()).collect();
+    assert_eq!(sources, ["Arcane Stone", "Iron Ingot"]);
+}
+
+#[test]
+fn untranslated_copy_detection() {
+    assert!(is_untranslated_copy("Iron Ingot", "Iron Ingot"));
+    assert!(is_untranslated_copy("Iron Ingot", "iron ingot"));
+    assert!(is_untranslated_copy("Iron Ingot", "§6Iron Ingot§r"));
+    assert!(is_untranslated_copy("Iron Ingot", "   "));
+    assert!(is_untranslated_copy("Iron Ingot", ""));
+    assert!(!is_untranslated_copy("Iron Ingot", "철 주괴"));
+}
+
+// --- mining -----------------------------------------------------------------
+
+fn mine(
+    entries: &[(&str, &str)],
+    existing: &[&str],
+    max: Option<usize>,
+) -> Vec<miner::TermCandidate> {
+    mine_candidates(
+        entries.iter().copied(),
+        existing.iter().copied(),
+        max,
+        DEFAULT_MIN_COUNT,
+    )
+}
+
+#[test]
+fn name_keys_count_once_and_phrases_need_min_count() {
+    let found = mine(
+        &[("item.mymod.storm_hammer", "Storm hammer")],
+        &[],
+        Some(DEFAULT_MAX_TERMS),
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].term, "Storm hammer");
+    assert!(found[0].from_name_key);
+    let found = mine(
+        &[
+            ("quest.1.desc", "Bring the Void Orb to the altar."),
+            ("quest.2.desc", "The Void Orb hums with power."),
+            ("quest.3.desc", "A Lonely Phrase appears only once."),
+        ],
+        &[],
+        Some(DEFAULT_MAX_TERMS),
+    );
+    let void = found.iter().find(|c| c.term == "Void Orb").unwrap();
+    assert_eq!(void.count, 2);
+    assert_eq!(void.contexts.len(), 2);
+    assert!(!found.iter().any(|c| c.term == "Lonely Phrase"));
+}
+
+#[test]
+fn existing_terms_noise_and_sentences_are_excluded() {
+    let found = mine(
+        &[
+            ("item.mymod.table", "Enchanting Table"),
+            ("item.mymod.blade", "§6Frost Blade§r"),
+            ("tooltip.mymod.blade", "The %s Frost Blade cuts {target}."),
+        ],
+        &["enchanting table"],
+        Some(DEFAULT_MAX_TERMS),
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].term.as_str(), found[0].count), ("Frost Blade", 2));
+    assert!(!found[0].contexts[0].contains('§'));
+    assert!(
+        mine(
+            &[("item.mymod.tooltip", "Right-click to cast a spark.")],
+            &[],
+            None
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn ranking_cap_and_determinism() {
+    let entries = [
+        ("item.mymod.a", "Alpha Gem"),
+        (
+            "quest.1",
+            "Use the Beta Core. The Beta Core glows. Beta Core!",
+        ),
+        ("quest.2", "Beta Core again and Gamma Stone here."),
+        ("quest.3", "Gamma Stone there."),
+    ];
+    let terms: Vec<String> = mine(&entries, &[], Some(2))
+        .into_iter()
+        .map(|c| c.term)
+        .collect();
+    assert_eq!(terms, ["Alpha Gem", "Beta Core"]);
+    let names = [
+        ("item.mymod.alpha", "Alpha Gem"),
+        ("item.mymod.beta", "Beta Core"),
+        ("item.mymod.gamma", "Gamma Stone"),
+    ];
+    assert_eq!(mine(&names, &[], None).len(), 3);
+    let entries = [
+        ("quest.a", "Seek the Sunken Shrine."),
+        ("quest.b", "The Sunken Shrine sleeps."),
+        ("item.mymod.orb", "Void Orb"),
+    ];
+    let reversed: Vec<(&str, &str)> = entries.iter().rev().copied().collect();
+    let first: Vec<(String, usize)> = mine(&entries, &[], None)
+        .into_iter()
+        .map(|c| (c.term, c.count))
+        .collect();
+    let second: Vec<(String, usize)> = mine(&reversed, &[], None)
+        .into_iter()
+        .map(|c| (c.term, c.count))
+        .collect();
+    assert_eq!(first, second);
+    assert_eq!(name_key_prefix("item.mymod.orb"), Some("item"));
+    assert_eq!(name_key_prefix("mymod:Blocks/stone"), Some("Block"));
+    assert_eq!(name_key_prefix("gui.mymod.title"), None);
+}
+
+// --- store and CSV ----------------------------------------------------------
+
+fn store() -> (tempfile::TempDir, GlossaryStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = GlossaryStore::new(dir.path().join("glossaries"));
+    (dir, store)
+}
+
+#[test]
+fn merge_extracted_appends_without_shadowing() {
+    let (_dir, store) = store();
+    store
+        .save(
+            &en_ko(),
+            &[TermRule::new("Iron Ingot", "철 주괴", TermOrigin::Vanilla)],
+        )
+        .unwrap();
+    let added = store
+        .merge_extracted(
+            &en_ko(),
+            [
+                ("iron ingot", "철괴"),
+                ("Gear", "기어"),
+                ("gear", "톱니"),
+                (" ", "x"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(added, 1);
+    let rows = store.load(&en_ko());
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[1],
+        TermRule::new("Gear", "기어", TermOrigin::Extracted)
+    );
+    assert!(
+        store.load(&de_ko()).is_empty(),
+        "pairs have their own documents"
+    );
+}
+
+#[test]
+fn store_reads_v1_documents_and_drops_malformed_rows() {
+    let (_dir, store) = store();
+    let path = store.path(&en_ko()).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        json!({"source_lang": "en_us", "target_lang": "ko_kr", "terms": [
+            {"source": "Wither", "target": "위더"},
+            {"source": "Wither", "target": "시듦", "origin": "vanilla", "key_scope": ["effect.*"]},
+            {"source": "Bad", "target": "나쁨", "origin": "alien"},
+            {"target": "no source"},
+            "garbage"
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let rows = store.load(&en_ko());
+    assert_eq!(
+        rows,
+        [
+            TermRule::new("Wither", "위더", TermOrigin::Manual),
+            TermRule::new("Wither", "시듦", TermOrigin::Vanilla).with_scope(["effect.*"]),
+        ]
+    );
+    // A bare list, as documents were before the wrapper.
+    std::fs::write(
+        &path,
+        json!([{"source": "A", "target": "에이", "origin": "manual"}]).to_string(),
+    )
+    .unwrap();
+    assert_eq!(store.load(&en_ko()).len(), 1);
+    std::fs::write(&path, "{not json").unwrap();
+    assert!(store.load(&en_ko()).is_empty());
+    assert_eq!(store.pairs(), [en_ko()]);
+}
+
+#[test]
+fn store_identity_is_source_plus_scope_and_reset_keeps_server_rows() {
+    let (_dir, store) = store();
+    let pair = en_ko();
+    assert!(
+        !store
+            .upsert(&pair, TermRule::new("Wither", "위더", TermOrigin::Manual))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .upsert(
+                &pair,
+                TermRule::new("Wither", "시듦", TermOrigin::Manual).with_scope(["effect.*"])
+            )
+            .unwrap()
+    );
+    assert!(
+        store
+            .upsert(&pair, TermRule::new("Wither", "위더!", TermOrigin::Manual))
+            .unwrap()
+    );
+    store.merge_extracted(&pair, [("Gear", "기어")]).unwrap();
+    let mut rows = store.load(&pair);
+    rows.push(TermRule::new("Stone", "돌", TermOrigin::Community));
+    store.save(&pair, &rows).unwrap();
+    assert_eq!(store.load(&pair)[0].target, "위더!");
+    assert!(
+        store
+            .remove(&pair, "Wither", &["effect.*".to_owned()])
+            .unwrap()
+    );
+    assert!(
+        !store
+            .remove(&pair, "Wither", &["effect.*".to_owned()])
+            .unwrap()
+    );
+    assert_eq!(store.reset(&pair).unwrap(), 2);
+    assert_eq!(
+        store.load(&pair),
+        [TermRule::new("Stone", "돌", TermOrigin::Community)]
+    );
+}
+
+#[test]
+fn store_refuses_dead_scopes_and_bad_locales() {
+    let (_dir, store) = store();
+    let dead = TermRule::new("Wither", "시듦", TermOrigin::Manual)
+        .with_scope(["effect.*;status_effect.*"]);
+    assert!(matches!(
+        store.save(&en_ko(), &[dead]),
+        Err(store::StoreError::InvalidKeyScope(_))
+    ));
+    assert!(store.path(&LangPair::new("../x", "ko_kr")).is_err());
+}
+
+#[test]
+fn csv_round_trip_keeps_origin_and_scope() {
+    let (_dir, store) = store();
+    let pair = en_ko();
+    let rows = vec![
+        TermRule::new("Wither", "시듦", TermOrigin::Vanilla).with_scope(["effect.*", "status.*"]),
+        TermRule::new("Say \"hi\", ok", "안녕", TermOrigin::Community),
+        TermRule::new("Gear", "기어", TermOrigin::Extracted),
+    ];
+    store.save(&pair, &rows).unwrap();
+    let text = store.export_csv(&pair);
+    assert!(text.starts_with("source,target,key_scope,origin\n"));
+    assert!(text.contains("effect.*;status.*"));
+    let (_other_dir, other) = self::store();
+    assert_eq!(other.import_csv(&pair, &text).unwrap(), 3);
+    assert_eq!(other.load(&pair), rows);
+}
+
+#[test]
+fn csv_import_is_lenient_and_upserts_by_identity() {
+    let (_dir, store) = store();
+    let pair = en_ko();
+    store
+        .upsert(&pair, TermRule::new("Gear", "기어", TermOrigin::Manual))
+        .unwrap();
+    // Headerless: source,target only, imported manual and unscoped.
+    assert_eq!(
+        store
+            .import_csv(&pair, "Gear,톱니\r\nStone,돌\n,빈칸\n")
+            .unwrap(),
+        2
+    );
+    assert_eq!(store.load(&pair)[0].target, "톱니");
+    // Old ", "-joined scopes and unknown origins still import.
+    let imported = csv::terms(&csv::parse(
+        "target,source,key_scope,origin\n시듦,Wither,\"effect.*, entity.*\",weird\n",
+    ));
+    assert_eq!(
+        imported,
+        [
+            TermRule::new("Wither", "시듦", TermOrigin::Manual)
+                .with_scope(["effect.*", "entity.*"])
+        ]
+    );
+}
+
+#[test]
+fn run_glossary_falls_back_to_bundled_vanilla_until_a_sync_delivers_it() {
+    let (_dir, store) = store();
+    let pair = en_ko();
+    store
+        .upsert(
+            &pair,
+            TermRule::new("Wither", "위더(수동)", TermOrigin::Manual),
+        )
+        .unwrap();
+    let run = store.run_glossary(&pair, true);
+    assert!(run.rules.len() > 6000);
+    // Vanilla outranks the hand row on the same term.
+    assert_eq!(
+        run.terms_for(&pair, [("entity.minecraft.wither", "Wither")])[0].target,
+        "위더"
+    );
+    assert!(
+        run.terms_for(&de_ko(), [("entity.minecraft.wither", "Wither")])
+            .is_empty()
+    );
+    let without = store.run_glossary(&pair, false);
+    assert_eq!(without.rules.len(), 1);
+    store
+        .replace_server_rows(
+            &pair,
+            vec![TermRule::new("Stone", "돌", TermOrigin::Vanilla)],
+        )
+        .unwrap();
+    assert_eq!(store.run_glossary(&pair, true).rules.len(), 2);
+}
+
+// --- community sync ---------------------------------------------------------
+
+const BASE: &str = "https://moru.test";
+
+#[derive(Default)]
+struct FakeServer {
+    routes: HashMap<String, HttpReply>,
+    calls: RefCell<Vec<String>>,
+}
+
+impl FakeServer {
+    fn publish(&mut self, kind: SnapshotKind, pair: &LangPair, version: &str, body: &Value) {
+        let url = format!(
+            "https://r2.test/{kind:?}/{}/{}/{version}.json.gz",
+            pair.source, pair.target
+        );
+        let count = body
+            .get("entries")
+            .or(Some(body))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let manifest =
+            json!({"version": version, "hash": "h", "size": 1, "url": url, "entry_count": count});
+        self.routes.insert(
+            manifest_url(BASE, kind, pair),
+            HttpReply {
+                status: 200,
+                body: manifest.to_string().into_bytes(),
+            },
+        );
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(body.to_string().as_bytes()).unwrap();
+        self.routes.insert(
+            url,
+            HttpReply {
+                status: 200,
+                body: gz.finish().unwrap(),
+            },
+        );
+    }
+
+    fn snapshot_fetches(&self) -> usize {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|url| url.starts_with("https://r2.test/"))
+            .count()
+    }
+}
+
+impl SnapshotHttp for FakeServer {
+    fn get(&self, url: &str) -> Result<HttpReply, String> {
+        self.calls.borrow_mut().push(url.to_owned());
+        Ok(self.routes.get(url).cloned().unwrap_or(HttpReply {
+            status: 404,
+            body: b"{\"error\":\"none\"}".to_vec(),
+        }))
+    }
+}
+
+fn glossary_body(entries: Value) -> Value {
+    json!({"kind": "glossary", "lang": "ko_kr", "version": "v", "entries": entries})
+}
+
+#[test]
+fn sync_replaces_server_rows_and_keeps_local_ones() {
+    let (_dir, store) = store();
+    let memory = Tm::open_in_memory().unwrap();
+    let pair = en_ko();
+    store
+        .save(
+            &pair,
+            &[
+                TermRule::new("Old", "옛", TermOrigin::Community),
+                TermRule::new("Iron", "쇠", TermOrigin::Manual),
+                TermRule::new("Gear", "기어", TermOrigin::Extracted),
+                TermRule::new("Ancient", "고대", TermOrigin::Vanilla),
+            ],
+        )
+        .unwrap();
+    let mut server = FakeServer::default();
+    server.publish(
+        SnapshotKind::Glossary,
+        &pair,
+        "20261124000000",
+        &glossary_body(json!([
+            {"source": "Wither", "target": "시듦", "scope": "vanilla", "notes": null, "key_scope": ["effect.*"]},
+            {"source": "Stone", "target": "돌", "scope": "global", "notes": "", "key_scope": []},
+            {"source": "Legacy", "target": "레거시", "scope": "mod:jei", "notes": null},
+            {"source": "", "target": "빈", "scope": "global", "notes": null, "key_scope": []}
+        ])),
+    );
+    let report = community::sync(&server, BASE, &pair, &store, &memory).unwrap();
+    let glossary = report.glossary.unwrap();
+    assert!(glossary.updated);
+    assert_eq!(
+        (glossary.version.as_str(), glossary.merged),
+        ("20261124000000", 3)
+    );
+    assert_eq!(report.tm, None, "nothing published is a clean no-op");
+    assert_eq!(
+        store.load(&pair),
+        [
+            TermRule::new("Iron", "쇠", TermOrigin::Manual),
+            TermRule::new("Gear", "기어", TermOrigin::Extracted),
+            TermRule::new("Wither", "시듦", TermOrigin::Vanilla).with_scope(["effect.*"]),
+            TermRule::new("Stone", "돌", TermOrigin::Community),
+            TermRule::new("Legacy", "레거시", TermOrigin::Community),
+        ]
+    );
+}
+
+#[test]
+fn unchanged_version_fetches_only_the_manifest() {
+    let (_dir, store) = store();
+    let memory = Tm::open_in_memory().unwrap();
+    let pair = en_ko();
+    let mut server = FakeServer::default();
+    let body = glossary_body(
+        json!([{"source": "Stone", "target": "돌", "scope": "global", "notes": null, "key_scope": []}]),
+    );
+    server.publish(SnapshotKind::Glossary, &pair, "v1", &body);
+    server.publish(SnapshotKind::Tm, &pair, "t1", &json!([{"entry_key": "block.minecraft.stone", "source": "Stone", "target": "돌", "pack_id": "p"}]));
+    community::sync(&server, BASE, &pair, &store, &memory).unwrap();
+    assert_eq!(server.snapshot_fetches(), 2);
+    store
+        .upsert(&pair, TermRule::new("Mine", "내 것", TermOrigin::Manual))
+        .unwrap();
+    let report = community::sync(&server, BASE, &pair, &store, &memory).unwrap();
+    assert_eq!(
+        server.snapshot_fetches(),
+        2,
+        "no snapshot download for an unchanged version"
+    );
+    assert!(!report.glossary.unwrap().updated);
+    assert!(!report.tm.unwrap().updated);
+    assert_eq!(store.load(&pair).len(), 2);
+    // A new version is fetched again.
+    server.publish(SnapshotKind::Glossary, &pair, "v2", &body);
+    assert!(
+        community::sync(&server, BASE, &pair, &store, &memory)
+            .unwrap()
+            .glossary
+            .unwrap()
+            .updated
+    );
+    assert_eq!(server.snapshot_fetches(), 3);
+}
+
+#[test]
+fn tm_snapshot_lands_as_shared_community_rows() {
+    let (_dir, store) = store();
+    let memory = Tm::open_in_memory().unwrap();
+    let pair = en_ko();
+    let mut server = FakeServer::default();
+    server.publish(
+        SnapshotKind::Tm,
+        &pair,
+        "t1",
+        &json!({"entries": [
+            {"entry_key": "block.minecraft.stone", "source": "Stone", "target": "돌", "pack_id": "p"},
+            {"entry_key": "effect.minecraft.wither", "source": "Wither", "target": "시듦", "pack_id": "p", "key_scope": ["effect.*"]},
+            {"entry_key": "x", "source": "Same", "target": "Same", "pack_id": "p"}
+        ]}),
+    );
+    let report = community::sync(&server, BASE, &pair, &store, &memory).unwrap();
+    assert_eq!(report.tm.unwrap().merged, 2);
+    assert_eq!(
+        memory.exact(&pair, "Stone", "any-fingerprint").as_deref(),
+        Some("돌")
+    );
+    assert_eq!(
+        memory
+            .lookup(&pair, "Wither", "g", "effect.minecraft.wither")
+            .unwrap()
+            .as_deref(),
+        Some("시듦")
+    );
+    assert_eq!(
+        memory
+            .lookup(&pair, "Wither", "g", "entity.minecraft.wither")
+            .unwrap(),
+        None
+    );
+    let rows = memory.export(&pair).unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| row.origin == COMMUNITY_ORIGIN && row.glossary_version == SHARED_VERSION)
+    );
+    assert_eq!(
+        memory
+            .get_meta(&tm::shared_version_meta(&pair))
+            .unwrap()
+            .as_deref(),
+        Some("t1")
+    );
+}
+
+#[test]
+fn sync_keeps_language_pairs_apart() {
+    let (_dir, store) = store();
+    let memory = Tm::open_in_memory().unwrap();
+    let (en, de) = (en_ko(), de_ko());
+    let mut server = FakeServer::default();
+    server.publish(
+        SnapshotKind::Glossary,
+        &en,
+        "same-version",
+        &glossary_body(json!([{"source": "Gift", "target": "선물", "scope": "global", "notes": null, "key_scope": [], "source_lang": "en_us"}])),
+    );
+    server.publish(
+        SnapshotKind::Glossary,
+        &de,
+        "same-version",
+        &glossary_body(json!([
+            {"source": "Gift", "target": "독", "scope": "global", "notes": null, "key_scope": [], "source_lang": "de_de"},
+            // English rules never leak into another source language, nor
+            // do pre-v8 rows without source_lang (they were all English).
+            {"source": "Stone", "target": "돌", "scope": "vanilla", "notes": null, "key_scope": [], "source_lang": "en_us"},
+            {"source": "Iron", "target": "철", "scope": "global", "notes": null, "key_scope": []}
+        ])),
+    );
+    // A TM snapshot under the German pair must never be asked for.
+    server.publish(
+        SnapshotKind::Tm,
+        &de,
+        "t1",
+        &json!([{"entry_key": "k", "source": "Gift", "target": "독", "pack_id": "p"}]),
+    );
+    store
+        .upsert(&en, TermRule::new("Mine", "내 것", TermOrigin::Manual))
+        .unwrap();
+
+    let report = community::sync(&server, BASE, &de, &store, &memory).unwrap();
+    assert_eq!(report.tm, None, "TM snapshots are English-source only");
+    assert!(
+        !server
+            .calls
+            .borrow()
+            .iter()
+            .any(|url| url.contains("/api/tm/"))
+    );
+    assert!(server.calls.borrow()[0].ends_with("/api/glossary/manifest?lang=ko_kr&source=de_de"));
+    assert_eq!(
+        store.load(&de),
+        [TermRule::new("Gift", "독", TermOrigin::Community)]
+    );
+    assert_eq!(
+        store.load(&en),
+        [TermRule::new("Mine", "내 것", TermOrigin::Manual)],
+        "the English pair is untouched"
+    );
+
+    // The same version string under another pair is still fetched.
+    let report = community::sync(&server, BASE, &en, &store, &memory).unwrap();
+    assert!(report.glossary.unwrap().updated);
+    assert_eq!(
+        store.load(&en),
+        [
+            TermRule::new("Mine", "내 것", TermOrigin::Manual),
+            TermRule::new("Gift", "선물", TermOrigin::Community)
+        ]
+    );
+    assert_eq!(
+        store.load(&de),
+        [TermRule::new("Gift", "독", TermOrigin::Community)]
+    );
+    assert_eq!(memory.exact(&de, "Gift", "g"), None);
+}
+
+#[test]
+fn sync_errors_are_reported_not_swallowed() {
+    let (_dir, store) = store();
+    let memory = Tm::open_in_memory().unwrap();
+    let pair = en_ko();
+    let mut server = FakeServer::default();
+    server.routes.insert(
+        manifest_url(BASE, SnapshotKind::Glossary, &pair),
+        HttpReply {
+            status: 500,
+            body: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        community::sync(&server, BASE, &pair, &store, &memory),
+        Err(community::SyncError::Status { status: 500, .. })
+    ));
+    server.publish(
+        SnapshotKind::Glossary,
+        &pair,
+        "v1",
+        &json!({"no": "entries"}),
+    );
+    assert!(matches!(
+        community::sync(&server, BASE, &pair, &store, &memory),
+        Err(community::SyncError::Body { .. })
+    ));
+    assert_eq!(
+        memory.get_meta(&tm::glossary_version_meta(&pair)).unwrap(),
+        None,
+        "a failed merge is retried next time"
+    );
+    assert!(
+        community::sync(
+            &server,
+            BASE,
+            &LangPair::new("EN", "ko_kr"),
+            &store,
+            &memory
+        )
+        .is_err()
+    );
+}

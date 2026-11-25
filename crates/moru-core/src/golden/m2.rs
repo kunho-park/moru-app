@@ -243,14 +243,14 @@ fn glossary_of(file: &GoldenFile, value: &Value) -> Result<Option<Glossary>, Gol
     let mut glossary = Glossary::default();
     for rule in rules("term_rules") {
         glossary.term_rules.push(TermRule {
-            term_ko: file.str(&rule, "term_ko")?.to_owned(),
+            target: file.str(&rule, "term_ko")?.to_owned(),
             aliases: file.strings(&rule["aliases"])?,
         });
     }
     for rule in rules("proper_noun_rules") {
         glossary.proper_noun_rules.push(ProperNounRule {
             source_like: file.str(&rule, "source_like")?.to_owned(),
-            preferred_ko: file.str(&rule, "preferred_ko")?.to_owned(),
+            preferred: file.str(&rule, "preferred_ko")?.to_owned(),
             aliases: file.strings(&rule["aliases"])?,
         });
     }

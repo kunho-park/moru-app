@@ -1,0 +1,32 @@
+//! moru's translation lane, ported from v1's Python engine: the prompts v1
+//! sent ([`prompt`]), batch translation with deterministic checks and
+//! repair ([`translator`]), the run itself with its name-first waves and
+//! adaptive admission ([`lane`]), and the durable job record that makes
+//! pause, quota stops and resume lose nothing ([`job`]).
+//!
+//! The glossary and the translation memory are read through
+//! [`sources::TermSource`] and [`sources::MemorySource`]; the lane never
+//! writes the glossary.
+
+pub mod golden;
+pub mod graph;
+pub mod job;
+mod json_repair;
+pub mod lane;
+pub mod limiter;
+pub mod model;
+pub mod prompt;
+pub mod run;
+pub mod sources;
+pub mod translator;
+
+pub use job::{
+    JobControl, JobDir, JobOptions, JobRecord, JobState, Pause, PauseReason, UsageTotals,
+};
+pub use lane::{
+    EntryResult, EntryStatus, Lane, LaneConfig, LaneEvent, LaneFile, LaneOutcome, Stats, Stop,
+    TransportPolicy,
+};
+pub use model::{MockScript, Reply, ScriptedModel, TranslationModel};
+pub use run::{JobRun, export, file_outputs, lane_files, run_job};
+pub use sources::{BatchEntry, InMemoryMemory, MemorySource, StaticTerms, TermSource};

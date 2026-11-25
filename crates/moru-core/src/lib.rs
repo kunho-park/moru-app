@@ -1,10 +1,11 @@
 //! moru's translation core: scanning a modpack, reading and writing lang
-//! files, protecting placeholders, batching, validation and the resource
-//! pack export. `golden/` holds frozen expected results; [`golden::check_dir`]
-//! recomputes them.
+//! files, protecting placeholders, batching, validation, the glossary and
+//! translation memory, and the resource pack export. `golden/` holds frozen
+//! expected results; [`golden::check_dir`] recomputes them.
 
 pub mod archive;
 pub mod batching;
+pub mod glossary;
 pub mod golden;
 pub mod handlers;
 pub mod lock;
@@ -13,4 +14,5 @@ pub mod parsers;
 pub mod placeholder;
 pub mod scanner;
 pub mod text;
+pub mod tm;
 pub mod validator;

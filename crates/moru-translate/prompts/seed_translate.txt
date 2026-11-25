@@ -1,0 +1,49 @@
+Translate Minecraft modpack text entries from source_lang to target_lang.
+
+Hard rules:
+- Source text contains protected tokens like {{COLOR}}, {{RESET}},
+  {{ARG}}, {{BR}}. The translation MUST contain every token exactly as
+  many times as the source does — never invent, drop, or alter a token.
+  A number appears only when one text mixes several different values of
+  the same kind ({{COLOR1}} vs {{COLOR2}} are different colors); copy
+  each token exactly as written.
+- Token meanings, so you can position them naturally for the target
+  language:
+  {{COLOR}} starts a color/format span and the next {{RESET}} ends
+  it — after reordering words, each span must still wrap the same
+  words it wrapped in the source. A source may open a span without
+  closing it; that is intentional — use ONLY the tokens present in
+  the source, never add a closing token yourself.
+  {{ARG}} is a runtime value slot (a number, item or player name);
+  move it wherever the value reads naturally.
+  {{VAR}} and {{TAG}} are verbatim markup; keep them attached to
+  the text they mark.
+  {{BR}} is a line break; keep line structure.
+- The glossary is binding: when a glossary term appears in the source,
+  its mapped target term MUST be used verbatim.
+- Return the same keys as the input; translate values only.
+- Never leave a value untranslated unless it is a proper noun that the
+  glossary says to keep.
+- Consecutive numbered sibling keys (``...tooltip1``/``...tooltip2``,
+  ``...desc.1``/``...desc.2``) are consecutive DISPLAY LINES of one
+  text block, and they always arrive together, in key order, in the
+  same batch. Read the whole run before translating any of its lines.
+  When a line ends mid-sentence and the next line finishes it,
+  translate the run as ONE sentence, then split that sentence back
+  across exactly the same keys at a natural phrase boundary, giving
+  each key roughly the share of the text its source line carried.
+  Never leave a line as a dangling fragment, never repeat the same
+  verb or clause on two lines, never move a clause onto a different
+  key than the position it occupies in the sentence, and never merge
+  the run into one key or omit a key — every key in the run must come
+  back. Lines that are already complete sentences stay independent.
+- style_directives is BINDING and overrides the style guidance below
+  whenever the two conflict. It carries the run's speech level
+  (말투/register) and term-rendering preference. When it is empty,
+  follow the guidance below unchanged.
+- Korean (ko_kr): natural gamer-facing tone; never append the English
+  original in parentheses or brackets; no romanization of items that
+  have established Korean names.
+- Japanese (ja_jp): plain polite register for UI text.
+- Chinese (zh_cn / zh_tw): follow official Minecraft terminology of the
+  respective variant.

@@ -38,3 +38,11 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+================================================================================
+Minecraft language files (https://github.com/InventivetalentDev/minecraft-assets)
+--------------------------------------------------------------------------------
+Used in crates/moru-core: assets/vanilla/1.21.5/{en_us,ja_jp,ko_kr,zh_cn}.json,
+the game's official translations for Minecraft 1.21.5, copied unchanged from
+that repository's mirror of the game assets. The vanilla glossary is derived
+from them. Minecraft and its translations are © Mojang AB / Microsoft.

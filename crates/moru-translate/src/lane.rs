@@ -1,0 +1,1295 @@
+//! The translation lane (v1's `TranslationPipeline.run`): prepared files →
+//! reuse (existing translations, the checkpoint, the memory) → the
+//! name-first wave → glossary bindings → the main wave → duplicate repair and
+//! the one-shot retry of unchanged copies → validation → results.
+//!
+//! A lane is a deterministic executor, not an agent loop: the model only
+//! ever sees v1's two calls. Pause closes admission and lets calls in flight
+//! finish and be recorded; a provider out of capacity pauses the same way
+//! with the time it says the limit lifts; cancel drops what is in flight.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use indexmap::IndexMap;
+use moru_core::batching::{self, Entries};
+use moru_core::glossary::filter::render_terms_with;
+use moru_core::glossary::harvest::is_untranslated_copy;
+use moru_core::glossary::{LangPair, TermRule, select_terms};
+use moru_core::placeholder::{self, ProtectedText};
+use moru_core::validator::{self, Severity, Validator};
+use regex::Regex;
+use serde::Serialize;
+
+use crate::graph::{GraphFile, SIBLING_CONTEXT_HEADER, TranslationGraph, is_name_entry};
+use crate::job::{
+    Checkpoint, CheckpointState, JobControl, JobOptions, Pause, PauseReason, UsageTotals, now_ms,
+    source_digest,
+};
+use crate::limiter::AdaptiveLimiter;
+use crate::model::{BoxFuture, TranslationModel};
+use crate::prompt::{self, Prompts, Tier};
+use crate::sources::{BatchEntry, MemorySource, TermSource};
+use crate::translator::{BatchAnswer, CallError, Translator};
+
+/// Every Nth fresh translation becomes an `entry_done` ticker event.
+const ENTRY_TICKER_INTERVAL: u64 = 5;
+const TICKER_TEXT_LIMIT: usize = 120;
+
+/// One file ready to translate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneFile {
+    /// Modpack-relative; an archive member is `<archive>!/<member>`.
+    pub path: String,
+    /// The content handler's name, shown to the model as context.
+    pub handler: String,
+    pub namespace: String,
+    pub source: Entries,
+    /// The target-locale entries the pack already ships.
+    pub existing: Entries,
+}
+
+/// How hard to push a provider that cannot keep up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportPolicy {
+    /// Retries of the same batch after a transport failure.
+    pub max_retries: u32,
+    pub backoff_base: Duration,
+    pub backoff_max: Duration,
+    /// How long throttling may refuse every call before the job pauses.
+    pub capacity_give_up: Duration,
+    /// Starting admission for a local runtime, which serves one call at a
+    /// time by default.
+    pub local_start: usize,
+}
+
+impl Default for TransportPolicy {
+    fn default() -> Self {
+        TransportPolicy {
+            max_retries: 2,
+            backoff_base: Duration::from_secs(2),
+            backoff_max: Duration::from_secs(60),
+            capacity_give_up: Duration::from_secs(120),
+            local_start: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryStatus {
+    Passed,
+    Warning,
+    Failed,
+    TmHit,
+    Skipped,
+    /// Never reached the model: the job paused or was cancelled first.
+    Pending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntryResult {
+    pub file: String,
+    pub key: String,
+    pub source_text: String,
+    pub translated_text: Option<String>,
+    pub status: EntryStatus,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Stats {
+    pub total_files: usize,
+    pub total_entries: usize,
+    pub translated_entries: usize,
+    pub failed_entries: usize,
+    pub tm_hits: usize,
+    pub skipped_entries: usize,
+    pub pending_entries: usize,
+    /// This run's model calls.
+    pub usage: UsageTotals,
+    pub duration_seconds: f64,
+    pub coverage_percent: f64,
+    pub quality_score: f64,
+}
+
+impl Stats {
+    fn of(entries: &[EntryResult], files: usize, usage: UsageTotals, started: Instant) -> Stats {
+        let count = |status: EntryStatus| entries.iter().filter(|e| e.status == status).count();
+        let translated = count(EntryStatus::Passed) + count(EntryStatus::Warning);
+        let tm_hits = count(EntryStatus::TmHit);
+        let skipped = count(EntryStatus::Skipped);
+        let failed = count(EntryStatus::Failed);
+        let done = translated + tm_hits;
+        let translatable = entries.len().saturating_sub(skipped).max(1);
+        let checked = done + failed;
+        let round = |value: f64, places: i32| {
+            let scale = 10f64.powi(places);
+            (value * scale).round() / scale
+        };
+        Stats {
+            total_files: files,
+            total_entries: entries.len(),
+            translated_entries: translated,
+            failed_entries: failed,
+            tm_hits,
+            skipped_entries: skipped,
+            pending_entries: count(EntryStatus::Pending),
+            usage,
+            duration_seconds: round(started.elapsed().as_secs_f64(), 2),
+            coverage_percent: round(100.0 * done as f64 / translatable as f64, 2),
+            quality_score: if checked == 0 {
+                0.0
+            } else {
+                round(done as f64 / checked as f64, 4)
+            },
+        }
+    }
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Stop {
+    Completed,
+    Paused(Pause),
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LaneOutcome {
+    pub entries: Vec<EntryResult>,
+    pub stats: Stats,
+    pub stop: Stop,
+}
+
+/// What the UI hears while a lane runs.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum LaneEvent {
+    /// The run's scope: entries needing a translation, and how many were
+    /// settled without the model.
+    Plan {
+        total: usize,
+        settled: usize,
+    },
+    Progress {
+        file: String,
+        done: usize,
+        total: usize,
+    },
+    BatchStarted {
+        request_id: u64,
+        file: String,
+        key: String,
+        entries: usize,
+    },
+    BatchFinished {
+        request_id: u64,
+    },
+    EntryDone {
+        key: String,
+        source: String,
+        translated: String,
+    },
+    EntryFailed {
+        file: String,
+        key: String,
+        errors: Vec<String>,
+    },
+    /// Cumulative usage of this run, after every call.
+    Usage {
+        usage: UsageTotals,
+    },
+    Paused {
+        pause: Pause,
+    },
+}
+
+pub type EventSink<'a> = &'a (dyn Fn(&LaneEvent) + Send + Sync);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneConfig {
+    pub pair: LangPair,
+    pub options: JobOptions,
+    pub transport: TransportPolicy,
+    /// Keeps the job's calls on one provider cache; the job id.
+    pub session: String,
+}
+
+static IDENTIFIER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_./:-]+$").expect("identifier pattern"));
+static DOTTED_VERSION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d+(?:\.\d+)+$").expect("version pattern"));
+static SEGMENT_SPLIT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[./:]+").expect("split pattern"));
+
+/// A lang-key reference or a dotted version: page text that is itself a
+/// lookup must not be translated into prose.
+pub fn looks_like_identifier(text: &str) -> bool {
+    let value = text.trim();
+    if value.is_empty() || !IDENTIFIER_RE.is_match(value) {
+        return false;
+    }
+    if !value.contains('.') && !value.contains(':') {
+        return false;
+    }
+    let has_letter = value.chars().any(|c| c.is_ascii_alphabetic());
+    if !has_letter && !DOTTED_VERSION_RE.is_match(value) {
+        return false;
+    }
+    let segments: Vec<&str> = SEGMENT_SPLIT_RE.split(value).collect();
+    segments.len() >= 2 && segments.iter().all(|s| !s.is_empty())
+}
+
+/// v1's pre-model skip rules: blank, placeholders only, or an identifier.
+pub fn is_translatable_text(text: &str, protected: &ProtectedText) -> bool {
+    !text.trim().is_empty() && !(protected.is_only_placeholders() || looks_like_identifier(text))
+}
+
+/// Per-file state across the phases.
+struct Prepared {
+    rel: String,
+    handler: String,
+    source: Entries,
+    existing_keys: HashSet<String>,
+    work_total: usize,
+    /// Settled output: existing, identity skips, memory hits, then
+    /// validated fresh translations.
+    finals: IndexMap<String, String>,
+    entries: Vec<EntryResult>,
+    protected: HashMap<String, ProtectedText>,
+    /// Keys still waiting for a model outcome, as protected text.
+    to_translate: Entries,
+    /// Real translations known before the waves, for the graph.
+    known: Entries,
+    /// Fresh restored translations.
+    translated: Entries,
+    /// Keys whose one unchanged-copy retry an earlier run already spent.
+    retried: HashSet<String>,
+    stopped: bool,
+}
+
+/// What a batch came back with. `unsent` keys never got an answer because
+/// the job stopped first; they stay pending.
+#[derive(Default)]
+struct BatchResult {
+    translations: IndexMap<String, String>,
+    failed: IndexMap<String, Vec<String>>,
+    unsent: Vec<String>,
+}
+
+impl BatchResult {
+    fn unsent(batch: &Entries) -> BatchResult {
+        BatchResult {
+            unsent: batch.keys().cloned().collect(),
+            ..BatchResult::default()
+        }
+    }
+
+    fn merge(mut self, other: BatchResult) -> BatchResult {
+        self.translations.extend(other.translations);
+        self.failed.extend(other.failed);
+        self.unsent.extend(other.unsent);
+        self
+    }
+}
+
+/// The per-batch prompt inputs, fixed when the wave starts.
+struct BatchJob {
+    batch: Entries,
+    context: String,
+    glossary: String,
+}
+
+pub struct Lane<'a> {
+    config: &'a LaneConfig,
+    model: &'a dyn TranslationModel,
+    model_id: String,
+    terms: &'a dyn TermSource,
+    memory: Option<&'a dyn MemorySource>,
+    control: &'a JobControl,
+    events: EventSink<'a>,
+    checkpoint: Option<&'a Checkpoint>,
+    resume: Option<&'a CheckpointState>,
+    prompts: Prompts,
+    style: String,
+    limiter: AdaptiveLimiter,
+    interruption: Mutex<Option<Pause>>,
+    usage: Mutex<UsageTotals>,
+    requests: AtomicU64,
+    fresh: AtomicU64,
+}
+
+impl<'a> Lane<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: &'a LaneConfig,
+        model: &'a dyn TranslationModel,
+        terms: &'a dyn TermSource,
+        memory: Option<&'a dyn MemorySource>,
+        control: &'a JobControl,
+        events: EventSink<'a>,
+        checkpoint: Option<&'a Checkpoint>,
+        resume: Option<&'a CheckpointState>,
+    ) -> Lane<'a> {
+        let model_id = model.id();
+        let tier = Tier::of_model(&model_id);
+        let options = &config.options;
+        let start = match tier {
+            Tier::Local => config.transport.local_start,
+            Tier::Default => options.max_concurrent,
+        };
+        Lane {
+            prompts: Prompts::new(tier, &config.pair.source, &config.pair.target),
+            style: prompt::style_directives(
+                &config.pair.target,
+                options.speech_level,
+                options.term_style,
+            ),
+            limiter: AdaptiveLimiter::new(
+                start,
+                options.max_concurrent,
+                config.transport.backoff_base,
+                config.transport.backoff_max,
+            ),
+            config,
+            model,
+            model_id,
+            terms,
+            memory,
+            control,
+            events,
+            checkpoint,
+            resume,
+            interruption: Mutex::new(None),
+            usage: Mutex::new(UsageTotals::default()),
+            requests: AtomicU64::new(0),
+            fresh: AtomicU64::new(0),
+        }
+    }
+
+    /// The compiled artifact the prompts come from, `None` for the seed.
+    pub fn artifact(&self) -> Option<&'static str> {
+        self.prompts.artifact()
+    }
+
+    fn emit(&self, event: LaneEvent) {
+        (self.events)(&event);
+    }
+
+    fn stopping(&self) -> bool {
+        self.control.is_paused()
+            || self.control.is_cancelled()
+            || self
+                .interruption
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+    }
+
+    fn interrupt(&self, pause: Pause) {
+        let mut slot = self.interruption.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(pause);
+        }
+    }
+
+    fn record_usage(&self, call: &UsageTotals) {
+        if let Some(checkpoint) = self.checkpoint {
+            // A full disk costs the cost record, never the paid answer.
+            let _ = checkpoint.record_usage(call);
+        }
+        let total = {
+            let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+            usage.add(call);
+            *usage
+        };
+        self.emit(LaneEvent::Usage { usage: total });
+    }
+
+    fn pair(&self) -> &LangPair {
+        &self.config.pair
+    }
+
+    // --- prepare ---------------------------------------------------------------------
+
+    fn prepare(&self, file: &LaneFile) -> Prepared {
+        let existing_keys: HashSet<String> = file
+            .source
+            .iter()
+            .filter(|(key, text)| {
+                !is_untranslated_copy(text, file.existing.get(*key).map_or("", String::as_str))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut prepared = Prepared {
+            rel: file.path.clone(),
+            handler: file.handler.clone(),
+            source: file.source.clone(),
+            work_total: file.source.len() - existing_keys.len(),
+            existing_keys,
+            finals: IndexMap::new(),
+            entries: Vec::new(),
+            protected: HashMap::new(),
+            to_translate: Entries::new(),
+            known: Entries::new(),
+            translated: Entries::new(),
+            retried: HashSet::new(),
+            stopped: false,
+        };
+        for (key, text) in &file.source {
+            if prepared.existing_keys.contains(key) {
+                let existing = file.existing[key].clone();
+                prepared.finals.insert(key.clone(), existing.clone());
+                prepared.known.insert(key.clone(), existing.clone());
+                prepared.entries.push(entry(
+                    &prepared.rel,
+                    key,
+                    text,
+                    Some(existing),
+                    EntryStatus::Skipped,
+                    Vec::new(),
+                ));
+                continue;
+            }
+            let protected = placeholder::protect(text);
+            if !is_translatable_text(text, &protected) {
+                prepared.finals.insert(key.clone(), text.clone());
+                prepared.entries.push(entry(
+                    &prepared.rel,
+                    key,
+                    text,
+                    Some(text.clone()),
+                    EntryStatus::Skipped,
+                    Vec::new(),
+                ));
+                continue;
+            }
+            prepared
+                .to_translate
+                .insert(key.clone(), protected.protected.clone());
+            prepared.protected.insert(key.clone(), protected);
+        }
+
+        // Before the memory: these are this job's own paid translations, and
+        // the uninterrupted run would have kept them.
+        if let Some(state) = self.resume {
+            for key in prepared.to_translate.keys().cloned().collect::<Vec<_>>() {
+                let source = &prepared.source[&key];
+                let Some(hit) = state.matches(&prepared.rel, &key, &source_digest(source)) else {
+                    continue;
+                };
+                prepared.to_translate.shift_remove(&key);
+                prepared.translated.insert(key.clone(), hit.text.clone());
+                prepared.known.insert(key.clone(), hit.text.clone());
+                if hit.retried {
+                    prepared.retried.insert(key);
+                }
+            }
+        }
+
+        if let Some(memory) = self.memory {
+            for key in prepared.to_translate.keys().cloned().collect::<Vec<_>>() {
+                let source = prepared.source[&key].clone();
+                let Some(found) = memory.exact(self.pair(), &source) else {
+                    continue;
+                };
+                prepared.to_translate.shift_remove(&key);
+                prepared.finals.insert(key.clone(), found.clone());
+                prepared.known.insert(key.clone(), found.clone());
+                prepared.entries.push(entry(
+                    &prepared.rel,
+                    &key,
+                    &source,
+                    Some(found),
+                    EntryStatus::TmHit,
+                    Vec::new(),
+                ));
+            }
+        }
+
+        if prepared.work_total > 0 {
+            self.emit(LaneEvent::Progress {
+                file: prepared.rel.clone(),
+                done: prepared.finals.len() - prepared.existing_keys.len()
+                    + prepared.translated.len(),
+                total: prepared.work_total,
+            });
+        }
+        prepared
+    }
+
+    // --- one batch ------------------------------------------------------------------
+
+    fn translator<'t>(
+        &'t self,
+        on_usage: &'t (dyn Fn(&UsageTotals) + Send + Sync),
+    ) -> Translator<'t> {
+        Translator {
+            model: self.model,
+            model_id: &self.model_id,
+            prompts: &self.prompts,
+            source_lang: &self.config.pair.source,
+            target_lang: &self.config.pair.target,
+            style: &self.style,
+            max_refine: self.config.options.max_refine,
+            session: &self.config.session,
+            on_usage,
+        }
+    }
+
+    /// One guarded module call. Output failures split the batch; transport
+    /// failures shrink admission and retry the same batch, since splitting
+    /// would double the load that caused them.
+    fn translate_batch<'b>(
+        &'b self,
+        file: &'b str,
+        job: &'b BatchJob,
+    ) -> BoxFuture<'b, BatchResult> {
+        Box::pin(async move {
+            let batch = &job.batch;
+            let policy = &self.config.transport;
+            let mut transport: Option<(String, bool, Option<u64>)> = None;
+            let mut output: Option<String> = None;
+            for attempt in 0..=policy.max_retries {
+                if self.stopping() {
+                    return BatchResult::unsent(batch);
+                }
+                let permit = tokio::select! {
+                    permit = self.limiter.acquire() => permit,
+                    () = self.control.cancelled() => return BatchResult::unsent(batch),
+                };
+                // Paused while waiting for a slot: nothing new starts.
+                if self.stopping() {
+                    return BatchResult::unsent(batch);
+                }
+                let request_id = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
+                self.emit(LaneEvent::BatchStarted {
+                    request_id,
+                    file: file.to_owned(),
+                    key: batch.keys().next().cloned().unwrap_or_default(),
+                    entries: batch.len(),
+                });
+                let on_usage = |usage: &UsageTotals| self.record_usage(usage);
+                let translator = self.translator(&on_usage);
+                let result: Result<BatchAnswer, CallError> = tokio::select! {
+                    result = translator.run(&job.context, &job.glossary, batch) => result,
+                    () = self.control.cancelled() => Err(CallError::Aborted),
+                };
+                self.emit(LaneEvent::BatchFinished { request_id });
+                drop(permit);
+                match result {
+                    Ok((translations, failed)) => {
+                        self.limiter.record_success();
+                        return BatchResult {
+                            translations,
+                            failed,
+                            unsent: Vec::new(),
+                        };
+                    }
+                    Err(CallError::Quota(pause)) => {
+                        // Every retry and queued batch would be refused alike.
+                        self.interrupt(pause);
+                        return BatchResult::unsent(batch);
+                    }
+                    Err(CallError::Aborted) => return BatchResult::unsent(batch),
+                    Err(CallError::Transport {
+                        message,
+                        rate_limited,
+                        retry_after_ms,
+                    }) => transport = Some((message, rate_limited, retry_after_ms)),
+                    Err(CallError::Output(message)) => {
+                        transport = None;
+                        output = Some(message);
+                    }
+                }
+                let Some((message, rate_limited, retry_after_ms)) = &transport else {
+                    break;
+                };
+                let delay = self.limiter.record_transport_failure();
+                if *rate_limited && self.limiter.failing_for() >= policy.capacity_give_up {
+                    // Throttled with nothing getting through for longer than
+                    // a per-minute window lasts.
+                    let wait = retry_after_ms.unwrap_or(delay.as_millis() as u64);
+                    self.interrupt(Pause {
+                        reason: PauseReason::RateLimit,
+                        resume_at_ms: Some(now_ms() + wait),
+                        detail: message.chars().take(500).collect(),
+                    });
+                    return BatchResult::unsent(batch);
+                }
+                if attempt == policy.max_retries {
+                    break;
+                }
+                // Back off without holding a slot.
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    () = self.control.cancelled() => return BatchResult::unsent(batch),
+                }
+            }
+            if let Some((message, _, _)) = transport {
+                let reason = format!("provider unavailable: {message}");
+                return BatchResult {
+                    failed: batch
+                        .keys()
+                        .map(|key| (key.clone(), vec![reason.clone()]))
+                        .collect(),
+                    ..BatchResult::default()
+                };
+            }
+            let output = output.unwrap_or_default();
+            if batch.len() == 1 {
+                let key = batch.keys().next().cloned().unwrap_or_default();
+                return BatchResult {
+                    failed: IndexMap::from([(key, vec![format!("llm call failed: {output}")])]),
+                    ..BatchResult::default()
+                };
+            }
+            let middle = batch.len() / 2;
+            let half = |range: std::ops::Range<usize>| BatchJob {
+                batch: batch
+                    .get_range(range)
+                    .map(|slice| slice.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                    .unwrap_or_default(),
+                context: job.context.clone(),
+                glossary: job.glossary.clone(),
+            };
+            let (left, right) = (half(0..middle), half(middle..batch.len()));
+            let (left, right) = tokio::join!(
+                self.translate_batch(file, &left),
+                self.translate_batch(file, &right)
+            );
+            left.merge(right)
+        })
+    }
+
+    // --- waves ----------------------------------------------------------------------
+
+    fn glossary_text(
+        &self,
+        rel: &str,
+        prepared_source: &Entries,
+        batch: &Entries,
+        bindings: &[TermRule],
+    ) -> String {
+        let batch_entries: Vec<BatchEntry> = batch
+            .keys()
+            .map(|key| BatchEntry {
+                file: rel.to_owned(),
+                key: key.clone(),
+                source: prepared_source[key].clone(),
+            })
+            .collect();
+        let base = self.terms.terms_for(self.pair(), &batch_entries);
+        let bound = select_terms(
+            bindings,
+            batch_entries
+                .iter()
+                .map(|e| (e.key.as_str(), e.source.as_str())),
+        );
+        // Store rules carry their origin; this run's own bindings carry no
+        // note, as in v1. Bindings never share a surface with the store.
+        let bound_ids: HashSet<(String, String)> = bound
+            .iter()
+            .map(|rule| (rule.source.clone(), rule.target.clone()))
+            .collect();
+        let base_ids: HashSet<(String, String)> = base
+            .iter()
+            .map(|rule| (rule.source.clone(), rule.target.clone()))
+            .collect();
+        let rules: Vec<TermRule> = base.into_iter().chain(bound).collect();
+        render_terms_with(&rules, |rule| {
+            let id = (rule.source.clone(), rule.target.clone());
+            if bound_ids.contains(&id) && !base_ids.contains(&id) {
+                String::new()
+            } else {
+                format!("user glossary ({})", rule.origin)
+            }
+        })
+    }
+
+    /// Translate a subset of one file's pending entries. Every key of a
+    /// completed batch leaves `to_translate` with a terminal outcome, so a
+    /// later wave never sends it again.
+    async fn translate_wave(
+        &self,
+        prepared: &mut Prepared,
+        keys: Vec<String>,
+        graph: Option<&Mutex<TranslationGraph>>,
+        bindings: &[TermRule],
+        retry_unchanged: bool,
+    ) {
+        let pending: Entries = keys
+            .iter()
+            .filter_map(|key| {
+                prepared
+                    .to_translate
+                    .get(key)
+                    .map(|text| (key.clone(), text.clone()))
+            })
+            .collect();
+        if pending.is_empty() || self.stopping() {
+            prepared.stopped |= self.stopping();
+            return;
+        }
+        // Repeated texts within this file's wave share one call.
+        let (unique, aliases) = batching::dedup_entries(&pending);
+        let mut base_context = format!("file: {}; handler: {}", prepared.rel, prepared.handler);
+        if retry_unchanged {
+            base_context.push_str(
+                "; retry: the prior attempt copied the source unchanged; translate user-facing natural language while preserving intentional proper nouns and placeholders",
+            );
+        }
+        let options = &self.config.options;
+        let jobs: Vec<BatchJob> =
+            batching::pack_batches(&unique, options.batch_size, options.max_batch_chars)
+                .into_iter()
+                .map(|batch| {
+                    let mut context = base_context.clone();
+                    if let Some(graph) = graph {
+                        let exclude: HashSet<&str> = batch.keys().map(String::as_str).collect();
+                        let block = graph
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .sibling_context(
+                                &prepared.rel,
+                                batch.keys().map(String::as_str),
+                                &exclude,
+                            );
+                        if !block.is_empty() {
+                            context = format!("{context}\n{SIBLING_CONTEXT_HEADER}\n{block}");
+                        }
+                    }
+                    let glossary =
+                        self.glossary_text(&prepared.rel, &prepared.source, &batch, bindings);
+                    BatchJob {
+                        batch,
+                        context,
+                        glossary,
+                    }
+                })
+                .collect();
+
+        let rel = prepared.rel.clone();
+        let rel = rel.as_str();
+        let mut running: FuturesUnordered<_> = jobs
+            .iter()
+            .map(|job| async move { (job, self.translate_batch(rel, job).await) })
+            .collect();
+        while let Some((job, result)) = running.next().await {
+            let batch = batching::expand_aliases(&job.batch, &aliases);
+            let translations = batching::expand_aliases(&result.translations, &aliases);
+            let failed = batching::expand_aliases(&result.failed, &aliases);
+            let unsent: HashSet<String> = {
+                let base: IndexMap<String, ()> =
+                    result.unsent.iter().map(|k| (k.clone(), ())).collect();
+                batching::expand_aliases(&base, &aliases)
+                    .into_keys()
+                    .collect()
+            };
+            if !unsent.is_empty() {
+                prepared.stopped = true;
+            }
+            let mut settled: Vec<(String, String, String)> = Vec::new();
+            for key in batch.keys() {
+                if unsent.contains(key) {
+                    continue;
+                }
+                prepared.to_translate.shift_remove(key);
+                let source = prepared.source[key].clone();
+                let errors = failed.get(key).cloned().unwrap_or_default();
+                let Some(out) = translations.get(key) else {
+                    let reported = if errors.is_empty() {
+                        vec!["no translation returned".to_owned()]
+                    } else {
+                        errors
+                    };
+                    self.fail(prepared, key, &source, None, reported);
+                    continue;
+                };
+                match prepared.protected[key].restore(out) {
+                    Err(error) => {
+                        let mut errors = errors;
+                        errors.push(error.to_string());
+                        self.fail(prepared, key, &source, Some(out.clone()), errors);
+                    }
+                    Ok(restored) => {
+                        prepared.translated.insert(key.clone(), restored.clone());
+                        settled.push((key.clone(), source_digest(&source), restored.clone()));
+                        if let Some(graph) = graph {
+                            graph
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_translation(&prepared.rel, key, &restored);
+                        }
+                        let count = self.fresh.fetch_add(1, Ordering::SeqCst) + 1;
+                        if count % ENTRY_TICKER_INTERVAL == 1 {
+                            self.emit(LaneEvent::EntryDone {
+                                key: key.clone(),
+                                source: source.chars().take(TICKER_TEXT_LIMIT).collect(),
+                                translated: restored.chars().take(TICKER_TEXT_LIMIT).collect(),
+                            });
+                        }
+                    }
+                }
+            }
+            // Durable before it is reported: progress the user saw is
+            // progress a resumed run keeps.
+            if let Some(checkpoint) = self.checkpoint {
+                let _ = checkpoint.record_batch(&prepared.rel, &settled, retry_unchanged);
+            }
+            if !retry_unchanged {
+                self.emit(LaneEvent::Progress {
+                    file: prepared.rel.clone(),
+                    done: prepared.work_total - prepared.to_translate.len(),
+                    total: prepared.work_total,
+                });
+            }
+        }
+        prepared.stopped |= self.stopping();
+    }
+
+    fn fail(
+        &self,
+        prepared: &mut Prepared,
+        key: &str,
+        source: &str,
+        out: Option<String>,
+        errors: Vec<String>,
+    ) {
+        self.emit(LaneEvent::EntryFailed {
+            file: prepared.rel.clone(),
+            key: key.to_owned(),
+            errors: errors.clone(),
+        });
+        prepared.entries.push(entry(
+            &prepared.rel,
+            key,
+            source,
+            out,
+            EntryStatus::Failed,
+            errors,
+        ));
+    }
+
+    async fn wave(
+        &self,
+        prepared: &mut [Prepared],
+        pick: impl Fn(&Prepared) -> Vec<String>,
+        graph: Option<&Mutex<TranslationGraph>>,
+        bindings: &[TermRule],
+    ) {
+        let waves = prepared.iter_mut().filter(|p| !p.stopped).map(|p| {
+            let keys = pick(p);
+            self.translate_wave(p, keys, graph, bindings, false)
+        });
+        join_all(waves).await;
+    }
+
+    /// Reuse the dominant real translation for an identical source a model
+    /// copied unchanged elsewhere. Majority vote, first seen breaks ties.
+    fn canonicalize_unchanged(
+        prepared: &mut [Prepared],
+        graph: Option<&Mutex<TranslationGraph>>,
+    ) -> usize {
+        let mut votes: IndexMap<String, IndexMap<String, (usize, usize)>> = IndexMap::new();
+        let mut order = 0;
+        for file in prepared.iter() {
+            for (key, translated) in file.finals.iter().chain(&file.translated) {
+                let source = &file.source[key];
+                if is_untranslated_copy(source, translated) {
+                    continue;
+                }
+                let choice = votes
+                    .entry(source.clone())
+                    .or_default()
+                    .entry(translated.clone())
+                    .or_insert((0, order));
+                choice.0 += 1;
+                order += 1;
+            }
+        }
+        let canonical: HashMap<&String, &String> = votes
+            .iter()
+            .filter_map(|(source, choices)| {
+                choices
+                    .iter()
+                    .min_by_key(|(_, (count, first))| (std::cmp::Reverse(*count), *first))
+                    .map(|(translated, _)| (source, translated))
+            })
+            .collect();
+        let mut repaired = 0;
+        for file in prepared.iter_mut() {
+            for (key, translated) in file.translated.iter_mut() {
+                let source = &file.source[key];
+                let Some(replacement) = canonical.get(source) else {
+                    continue;
+                };
+                if !is_untranslated_copy(source, translated) {
+                    continue;
+                }
+                translated.clone_from(replacement);
+                if let Some(graph) = graph {
+                    graph
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_translation(&file.rel, key, replacement);
+                }
+                repaired += 1;
+            }
+        }
+        repaired
+    }
+
+    /// Send fresh values that still equal their source once more, with a
+    /// context line that says so. A retry that produces nothing keeps the
+    /// value it was retrying.
+    async fn retry_unchanged(
+        &self,
+        prepared: &mut [Prepared],
+        graph: Option<&Mutex<TranslationGraph>>,
+        bindings: &[TermRule],
+    ) {
+        let mut stashes: Vec<IndexMap<String, String>> = Vec::with_capacity(prepared.len());
+        for file in prepared.iter_mut() {
+            let stashed: IndexMap<String, String> = if file.stopped {
+                IndexMap::new()
+            } else {
+                file.translated
+                    .iter()
+                    .filter(|(key, translated)| {
+                        !file.retried.contains(*key)
+                            && is_untranslated_copy(&file.source[*key], translated)
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            };
+            for key in stashed.keys() {
+                file.translated.shift_remove(key);
+                let protected = file.protected[key].protected.clone();
+                file.to_translate.insert(key.clone(), protected);
+            }
+            stashes.push(stashed);
+        }
+        if stashes.iter().all(IndexMap::is_empty) {
+            return;
+        }
+        let waves = prepared
+            .iter_mut()
+            .zip(&stashes)
+            .filter(|(_, stashed)| !stashed.is_empty())
+            .map(|(file, stashed)| {
+                let keys = stashed.keys().cloned().collect();
+                self.translate_wave(file, keys, graph, bindings, true)
+            });
+        join_all(waves).await;
+        for (file, stashed) in prepared.iter_mut().zip(&stashes) {
+            let recovered: IndexMap<String, String> = stashed
+                .iter()
+                .filter(|(key, _)| !file.translated.contains_key(*key))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if recovered.is_empty() {
+                continue;
+            }
+            // Retries that came back without a usable answer: their one
+            // retry is spent, so a resume must not pay for it again.
+            let spent: Vec<(String, String, String)> = recovered
+                .iter()
+                .filter(|(key, _)| !file.to_translate.contains_key(*key))
+                .map(|(key, text)| (key.clone(), source_digest(&file.source[key]), text.clone()))
+                .collect();
+            file.entries.retain(|e| !recovered.contains_key(&e.key));
+            for (key, text) in recovered {
+                file.to_translate.shift_remove(&key);
+                file.translated.insert(key, text);
+            }
+            if let Some(checkpoint) = self.checkpoint {
+                let _ = checkpoint.record_batch(&file.rel, &spent, true);
+            }
+        }
+    }
+
+    // --- finalize -------------------------------------------------------------------
+
+    fn validator_for(&self, file: &Prepared, bindings: &[TermRule]) -> Validator {
+        let entries: Vec<BatchEntry> = file
+            .source
+            .iter()
+            .map(|(key, source)| BatchEntry {
+                file: file.rel.clone(),
+                key: key.clone(),
+                source: source.clone(),
+            })
+            .collect();
+        let rules: Vec<validator::TermRule> = self
+            .terms
+            .terms_for(self.pair(), &entries)
+            .iter()
+            .chain(bindings)
+            .map(|rule| {
+                let mut aliases: Vec<String> = std::iter::once(rule.source.clone())
+                    .chain(rule.aliases.iter().cloned())
+                    .collect();
+                aliases.sort();
+                aliases.dedup();
+                validator::TermRule {
+                    target: rule.target.clone(),
+                    aliases,
+                }
+            })
+            .collect();
+        Validator::new((!rules.is_empty()).then(|| validator::Glossary {
+            term_rules: rules,
+            proper_noun_rules: Vec::new(),
+        }))
+    }
+
+    /// Validate fresh translations, order rows like the source, remember
+    /// what passed (finished runs only: a resume stores it once).
+    fn finalize(&self, file: &mut Prepared, bindings: &[TermRule], store: bool) {
+        if !file.translated.is_empty() {
+            let sources: Entries = file
+                .translated
+                .keys()
+                .map(|key| (key.clone(), file.source[key].clone()))
+                .collect();
+            let report = self
+                .validator_for(file, bindings)
+                .validate(&sources, &file.translated);
+            let mut issues: HashMap<&str, Vec<String>> = HashMap::new();
+            let mut errors: HashSet<&str> = HashSet::new();
+            for issue in &report.issues {
+                issues
+                    .entry(&issue.key)
+                    .or_default()
+                    .push(issue.message.clone());
+                if issue.severity == Severity::Error {
+                    errors.insert(&issue.key);
+                }
+            }
+            let mut rows = Vec::new();
+            for (key, translated) in &file.translated {
+                let found = issues.get(key.as_str()).cloned().unwrap_or_default();
+                let source = &file.source[key];
+                if errors.contains(key.as_str()) {
+                    self.emit(LaneEvent::EntryFailed {
+                        file: file.rel.clone(),
+                        key: key.clone(),
+                        errors: found.clone(),
+                    });
+                    rows.push(entry(
+                        &file.rel,
+                        key,
+                        source,
+                        Some(translated.clone()),
+                        EntryStatus::Failed,
+                        found,
+                    ));
+                    continue;
+                }
+                file.finals.insert(key.clone(), translated.clone());
+                let status = if found.is_empty() {
+                    EntryStatus::Passed
+                } else {
+                    EntryStatus::Warning
+                };
+                rows.push(entry(
+                    &file.rel,
+                    key,
+                    source,
+                    Some(translated.clone()),
+                    status,
+                    found,
+                ));
+            }
+            file.entries.extend(rows);
+        }
+        for (key, _) in &file.to_translate {
+            let source = &file.source[key];
+            file.entries.push(entry(
+                &file.rel,
+                key,
+                source,
+                None,
+                EntryStatus::Pending,
+                Vec::new(),
+            ));
+        }
+        let order: HashMap<&str, usize> = file
+            .source
+            .keys()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        file.entries.sort_by_key(|e| order[e.key.as_str()]);
+
+        if store && let Some(memory) = self.memory {
+            for (key, translated) in &file.translated {
+                if file.finals.contains_key(key) {
+                    memory.remember(self.pair(), &file.source[key], translated);
+                }
+            }
+        }
+    }
+
+    // --- run ------------------------------------------------------------------------
+
+    pub async fn run(&self, files: &[LaneFile]) -> LaneOutcome {
+        let started = Instant::now();
+        let mut prepared: Vec<Prepared> = files
+            .iter()
+            .filter(|file| !file.source.is_empty())
+            .map(|file| self.prepare(file))
+            .collect();
+
+        let total: usize = prepared.iter().map(|p| p.work_total).sum();
+        let settled: usize = prepared
+            .iter()
+            .map(|p| p.work_total - p.to_translate.len())
+            .sum();
+        if let Some(checkpoint) = self.checkpoint {
+            let _ = checkpoint.record_plan(total, settled);
+        }
+        self.emit(LaneEvent::Plan { total, settled });
+
+        let graph = self.config.options.use_graph.then(|| {
+            Mutex::new(TranslationGraph::build(prepared.iter().map(|p| {
+                GraphFile {
+                    file: &p.rel,
+                    source: &p.source,
+                    known: &p.known,
+                }
+            })))
+        });
+        let mut bindings: Vec<TermRule> = Vec::new();
+        if let Some(graph) = &graph {
+            // Wave 1: name-defining entries, whose settled translations bind
+            // every later batch.
+            self.wave(
+                &mut prepared,
+                |p| {
+                    p.to_translate
+                        .keys()
+                        .filter(|key| is_name_entry(key, &p.source[*key]))
+                        .cloned()
+                        .collect()
+                },
+                Some(graph),
+                &[],
+            )
+            .await;
+            let all: Vec<BatchEntry> = prepared
+                .iter()
+                .flat_map(|p| {
+                    p.source.iter().map(|(key, source)| BatchEntry {
+                        file: p.rel.clone(),
+                        key: key.clone(),
+                        source: source.clone(),
+                    })
+                })
+                .collect();
+            let known: HashSet<String> = self
+                .terms
+                .terms_for(self.pair(), &all)
+                .iter()
+                .flat_map(|rule| std::iter::once(&rule.source).chain(&rule.aliases))
+                .map(|surface| surface.to_lowercase())
+                .collect();
+            bindings = graph
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bindings(&known);
+        }
+        self.wave(
+            &mut prepared,
+            |p| p.to_translate.keys().cloned().collect(),
+            graph.as_ref(),
+            &bindings,
+        )
+        .await;
+
+        if !self.stopping() {
+            Self::canonicalize_unchanged(&mut prepared, graph.as_ref());
+            self.retry_unchanged(&mut prepared, graph.as_ref(), &bindings)
+                .await;
+            if !self.stopping() {
+                Self::canonicalize_unchanged(&mut prepared, graph.as_ref());
+            }
+        }
+
+        let stop = if self.control.is_cancelled() {
+            Stop::Cancelled
+        } else if let Some(pause) = self
+            .interruption
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            Stop::Paused(pause)
+        } else if self.control.is_paused() {
+            Stop::Paused(Pause {
+                reason: PauseReason::User,
+                resume_at_ms: None,
+                detail: String::new(),
+            })
+        } else {
+            Stop::Completed
+        };
+        let store = stop == Stop::Completed;
+        let mut entries = Vec::new();
+        for file in &mut prepared {
+            self.finalize(file, &bindings, store);
+            entries.append(&mut file.entries);
+        }
+        if let Stop::Paused(pause) = &stop {
+            self.emit(LaneEvent::Paused {
+                pause: pause.clone(),
+            });
+        }
+        let usage = *self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        LaneOutcome {
+            stats: Stats::of(&entries, prepared.len(), usage, started),
+            entries,
+            stop,
+        }
+    }
+}
+
+fn entry(
+    file: &str,
+    key: &str,
+    source: &str,
+    translated: Option<String>,
+    status: EntryStatus,
+    errors: Vec<String>,
+) -> EntryResult {
+    EntryResult {
+        file: file.to_owned(),
+        key: key.to_owned(),
+        source_text: source.to_owned(),
+        translated_text: translated,
+        status,
+        errors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_identifier;
+
+    #[test]
+    fn identifiers_are_not_prose() {
+        assert!(looks_like_identifier("item.minecraft.diamond"));
+        assert!(looks_like_identifier("minecraft:book"));
+        assert!(looks_like_identifier("1.20.1"));
+        assert!(!looks_like_identifier("Diamond"));
+        assert!(!looks_like_identifier("Options..."));
+        assert!(!looks_like_identifier("1"));
+    }
+}

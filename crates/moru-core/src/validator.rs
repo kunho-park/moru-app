@@ -116,14 +116,14 @@ pub struct Glossary {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermRule {
-    pub term_ko: String,
+    pub target: String,
     pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProperNounRule {
     pub source_like: String,
-    pub preferred_ko: String,
+    pub preferred: String,
     pub aliases: Vec<String>,
 }
 
@@ -377,7 +377,7 @@ fn check_glossary(issues: &mut Vec<Issue>, glossary: &Glossary, key: &str, src: 
             .aliases
             .iter()
             .find(|alias| alias_found(&source_lower, alias))
-            && !out.contains(&term.term_ko)
+            && !out.contains(&term.target)
         {
             issues.push(issue(
                 IssueType::GlossaryTermMismatch,
@@ -385,11 +385,11 @@ fn check_glossary(issues: &mut Vec<Issue>, glossary: &Glossary, key: &str, src: 
                 key,
                 format!(
                     "Glossary term mismatch: source has '{alias}' but translation doesn't contain '{}'",
-                    term.term_ko
+                    term.target
                 ),
                 Some(src),
                 Some(out),
-                Some(format!("Use glossary term: '{}'", term.term_ko)),
+                Some(format!("Use glossary term: '{}'", term.target)),
             ));
         }
     }
@@ -398,7 +398,7 @@ fn check_glossary(issues: &mut Vec<Issue>, glossary: &Glossary, key: &str, src: 
         if let Some(name) = candidates
             .into_iter()
             .find(|name| alias_found(&source_lower, name))
-            && !out.contains(&noun.preferred_ko)
+            && !out.contains(&noun.preferred)
         {
             issues.push(issue(
                 IssueType::GlossaryNounMismatch,
@@ -406,11 +406,11 @@ fn check_glossary(issues: &mut Vec<Issue>, glossary: &Glossary, key: &str, src: 
                 key,
                 format!(
                     "Glossary proper noun mismatch: source has '{name}' but translation doesn't contain '{}'",
-                    noun.preferred_ko
+                    noun.preferred
                 ),
                 Some(src),
                 Some(out),
-                Some(format!("Use glossary proper noun: '{}'", noun.preferred_ko)),
+                Some(format!("Use glossary proper noun: '{}'", noun.preferred)),
             ));
         }
     }

@@ -4,9 +4,12 @@ mod agent;
 mod auth;
 mod bench;
 mod export;
+mod glossary;
 mod llm;
 mod lock;
 mod scan;
+mod tm;
+mod translate;
 
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -116,6 +119,20 @@ enum Command {
         #[command(subcommand)]
         command: auth::AuthCommand,
     },
+    /// The per-pair glossary, vanilla rules, term harvesting and the
+    /// moru.gg snapshot sync.
+    Glossary {
+        #[command(subcommand)]
+        command: glossary::GlossaryCommand,
+    },
+    /// The local translation memory.
+    Tm {
+        #[command(subcommand)]
+        command: tm::TmCommand,
+    },
+    /// Translate a modpack's language files as a resumable job, then export
+    /// the resource pack with moru.lock.
+    Translate(translate::TranslateArgs),
 }
 
 #[derive(Subcommand)]
@@ -180,6 +197,9 @@ fn main() -> ExitCode {
         Command::Llm { command } => llm::run(command),
         Command::Agent { command } => agent::run(command),
         Command::Auth { command } => auth::run(command),
+        Command::Glossary { command } => glossary::run(command),
+        Command::Tm { command } => tm::run(command),
+        Command::Translate(args) => translate::run(args),
     };
     outcome.unwrap_or_else(|message| {
         eprintln!("moru: {message}");
@@ -188,7 +208,8 @@ fn main() -> ExitCode {
 }
 
 fn golden_check(dir: &std::path::Path) -> Result<ExitCode, String> {
-    let reports = golden::check_dir(dir).map_err(|error| error.to_string())?;
+    let mut reports = golden::check_dir(dir).map_err(|error| error.to_string())?;
+    reports.extend(moru_translate::golden::check_dir(dir).map_err(|error| error.to_string())?);
     let mut modules: IndexMap<&str, (usize, usize)> = IndexMap::new();
     for report in &reports {
         let failed = report.failures.len();

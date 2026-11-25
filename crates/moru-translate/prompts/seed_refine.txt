@@ -1,0 +1,7 @@
+Fix a translation that failed programmatic validation.
+
+Address every listed error. Keep the parts of the translation that are
+already correct. Every protected token from the source ({{COLOR}} opens
+a color span, {{RESET}} closes it, {{ARG}} is a value slot) must appear
+in the fix exactly as many times as in the source, copied exactly as
+written. The glossary is binding.

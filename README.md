@@ -6,7 +6,7 @@
 
 Translate Minecraft modpacks into any language.
 
-[![Release](https://img.shields.io/github/v/release/kunho-park/moru-app)](https://github.com/kunho-park/moru-app/releases/latest)
+[![Release](https://img.shields.io/github/v/release/kunho-park/moru-app?sort=semver)](https://github.com/kunho-park/moru-app/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/kunho-park/moru-app/total)](https://github.com/kunho-park/moru-app/releases)
 [![License](https://img.shields.io/github/license/kunho-park/moru-app)](LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-moru-5865F2?logo=discord&logoColor=white)](https://discord.gg/UBkvjNgvYX)
@@ -67,11 +67,13 @@ Rust (the version is pinned in `rust-toolchain.toml`) for the core and the `moru
 cargo test
 cargo run -p moru-cli -- golden check                           # compare with 1.4.0's recorded behaviour
 cargo run --release -p moru-cli -- scan path/to/modpack --timings
+cargo run -p moru-cli -- translate path/to/modpack --target ko_kr --model anthropic/claude-sonnet-4-5
 (cd app && bun install && bun run dev)                          # the UI in a browser
 ```
 
 ```
 crates/moru-core/   scanning, parsers, placeholders, batching, validation, export, moru.lock
+crates/moru-translate/  the translation lane: 1.4.0's prompts, retries, pause and resume
 crates/moru-cli/    the moru command
 app/                the UI (Svelte)
 design/             colour and type tokens shared with moru.gg

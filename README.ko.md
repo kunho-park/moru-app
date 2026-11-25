@@ -6,7 +6,7 @@
 
 마인크래프트 모드팩을 원하는 언어로 번역해요.
 
-[![Release](https://img.shields.io/github/v/release/kunho-park/moru-app)](https://github.com/kunho-park/moru-app/releases/latest)
+[![Release](https://img.shields.io/github/v/release/kunho-park/moru-app?sort=semver)](https://github.com/kunho-park/moru-app/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/kunho-park/moru-app/total)](https://github.com/kunho-park/moru-app/releases)
 [![License](https://img.shields.io/github/license/kunho-park/moru-app)](LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-moru-5865F2?logo=discord&logoColor=white)](https://discord.gg/UBkvjNgvYX)
@@ -64,11 +64,13 @@ Origins, Puffish Skills까지 찾아요. 모드가 자바 코드에 직접 넣�
 cargo test
 cargo run -p moru-cli -- golden check                           # 1.4.0이 낸 결과와 비교
 cargo run --release -p moru-cli -- scan 모드팩/폴더 --timings
+cargo run -p moru-cli -- translate 모드팩/폴더 --target ko_kr --model anthropic/claude-sonnet-4-5
 (cd app && bun install && bun run dev)                          # 화면만 브라우저로
 ```
 
 ```
 crates/moru-core/   스캔, 파서, 자리표시자, 배치, 검증, 내보내기, moru.lock
+crates/moru-translate/  번역 레인: 1.4.0의 프롬프트, 재시도, 일시정지와 이어하기
 crates/moru-cli/    moru 명령
 app/                화면(Svelte)
 design/             moru.gg와 같이 쓰는 색 · 글꼴 토큰

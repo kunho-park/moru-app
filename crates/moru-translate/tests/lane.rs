@@ -1,0 +1,720 @@
+//! The lane over the fixture modpack with scripted models: v1's requests
+//! and outcomes, validator repair and give-up, pause, resume, quota stops,
+//! transport retries, the memory and the export.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use indexmap::IndexMap;
+use moru_core::glossary::{LangPair, TermOrigin, TermRule};
+use moru_core::lock::{Lock, Origin};
+use moru_core::scanner::Scanner;
+use moru_translate::job::{JobDir, JobRecord, JobState, PauseReason, now_ms};
+use moru_translate::model::{echo, user_fields};
+use moru_translate::prompt::{Messages, SpeechLevel, TermStyle};
+use moru_translate::{
+    EntryStatus, InMemoryMemory, JobControl, JobOptions, JobRun, Lane, LaneConfig, LaneEvent,
+    LaneFile, MemorySource, Reply, ScriptedModel, StaticTerms, Stop, TransportPolicy, lane_files,
+    run_job,
+};
+use serde_json::Value;
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../moru-core/tests/fixtures/modpack")
+        .canonicalize()
+        .unwrap()
+}
+
+fn files(target: &str) -> Vec<LaneFile> {
+    let scan = Scanner::new("en_us", target, &[]).scan(&fixture()).unwrap();
+    let (files, unsupported) = lane_files(&scan);
+    // Quest books and guidebooks have no extractor yet.
+    assert_eq!(unsupported.len(), 2);
+    files
+}
+
+fn quick_transport() -> TransportPolicy {
+    TransportPolicy {
+        backoff_base: Duration::from_millis(5),
+        backoff_max: Duration::from_millis(20),
+        ..TransportPolicy::default()
+    }
+}
+
+fn user_messages(model: &ScriptedModel) -> Vec<String> {
+    model
+        .requests()
+        .iter()
+        .map(|request| moru_translate::model::messages_of(request).user)
+        .collect()
+}
+
+/// The entry keys a translate request carried.
+fn requested_keys(user: &str) -> Vec<String> {
+    user_fields(user)
+        .get("entries")
+        .and_then(|entries| serde_json::from_str::<IndexMap<String, String>>(entries).ok())
+        .map(|entries| entries.into_keys().collect())
+        .unwrap_or_default()
+}
+
+// --- v1's recorded runs ------------------------------------------------------------
+
+const MISSING_KEY: &str = "block.minecraft.furnace";
+const DROP_TOKEN_KEY: &str = "tooltip.item.durability";
+const GIVE_UP_KEY: &str = "tooltip.item.modded.energy";
+const GARBAGE_KEY: &str = "advancements.end.root.title";
+const COPY_KEY: &str = "item.minecraft.potion";
+
+fn drop_first_token(text: &str) -> String {
+    let token = regex::Regex::new(r"\{\{[A-Z]+\d*\}\}").unwrap();
+    match token.find(text) {
+        Some(found) => format!("{}{}", &text[..found.start()], &text[found.end()..]),
+        None => text.to_owned(),
+    }
+}
+
+/// The fake model v1's prompts were recorded with: per-key faults decided
+/// by how often a key was asked, so request order does not matter.
+fn v1_fake(model: &str) -> ScriptedModel {
+    let seen: Mutex<(HashMap<String, usize>, HashMap<String, String>)> = Mutex::default();
+    ScriptedModel::new(model, move |messages: &Messages| {
+        let fields = user_fields(&messages.user);
+        let target = fields["target_lang"].clone();
+        let mut state = seen.lock().unwrap();
+        if let Some(entries) = fields.get("entries") {
+            let entries: IndexMap<String, String> = serde_json::from_str(entries).unwrap();
+            let mut counts = HashMap::new();
+            for (key, value) in &entries {
+                let count = state.0.entry(key.clone()).or_default();
+                *count += 1;
+                counts.insert(key.clone(), *count);
+                state.1.insert(key.clone(), value.clone());
+            }
+            if counts.get(GARBAGE_KEY) == Some(&1) {
+                return Reply::text("I cannot comply.");
+            }
+            let mut out = serde_json::Map::new();
+            for (key, value) in &entries {
+                let first = counts[key] == 1;
+                let text = match key.as_str() {
+                    MISSING_KEY if first => continue,
+                    COPY_KEY if first => value.clone(),
+                    DROP_TOKEN_KEY if first => format!("{target}: {}", drop_first_token(value)),
+                    GIVE_UP_KEY => format!("{target}: {}", drop_first_token(value)),
+                    _ => format!("{target}: {value}"),
+                };
+                out.insert(key.clone(), Value::String(text));
+            }
+            return Reply::text(serde_json::json!({ "translations": out }).to_string());
+        }
+        let source = fields["source"].clone();
+        let fixed = if state.1.get(GIVE_UP_KEY) == Some(&source) {
+            format!("{target}: {}", drop_first_token(&source))
+        } else {
+            format!("{target}: {source}")
+        };
+        Reply::text(serde_json::json!({ "fixed_translation": fixed }).to_string())
+    })
+}
+
+fn golden() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/prompts/runs.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// v1 extracted jar members into a cache folder; moru-core names the member
+/// inside its jar.
+fn v1_path(text: &str) -> String {
+    text.replace(
+        "mods/testmod-1.0.0.jar!/",
+        ".mct_cache/extracted/testmod-1.0.0.jar/",
+    )
+}
+
+fn store_rules(run: &Value) -> Vec<TermRule> {
+    run["store"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let scope: Vec<String> = row["key_scope"]
+                .as_array()
+                .map(|s| s.iter().map(|v| v.as_str().unwrap().to_owned()).collect())
+                .unwrap_or_default();
+            TermRule::new(
+                row["source"].as_str().unwrap(),
+                row["target"].as_str().unwrap(),
+                TermOrigin::parse_lenient(row["origin"].as_str().unwrap()),
+            )
+            .with_scope(scope)
+        })
+        .collect()
+}
+
+async fn replay(run: &Value, systems: &[Value]) {
+    let name = run["name"].as_str().unwrap();
+    let target = run["target"].as_str().unwrap();
+    let model_id = run["model"].as_str().unwrap();
+    let model = v1_fake(model_id);
+    let terms = StaticTerms::new(store_rules(run));
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", target),
+        options: JobOptions {
+            speech_level: SpeechLevel::parse(run["speech_level"].as_str().unwrap()).unwrap(),
+            term_style: TermStyle::parse(run["term_style"].as_str().unwrap()).unwrap(),
+            max_concurrent: 4,
+            ..JobOptions::default()
+        },
+        transport: quick_transport(),
+        session: "replay".to_owned(),
+    };
+    let control = JobControl::new();
+    let events = |_: &LaneEvent| {};
+    let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
+    let outcome = lane.run(&files(target)).await;
+    assert_eq!(outcome.stop, Stop::Completed, "{name}");
+
+    let mut expected: Vec<(String, String)> = run["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| {
+            let system = systems[call["system"].as_u64().unwrap() as usize]
+                .as_str()
+                .unwrap();
+            (system.to_owned(), call["user"].as_str().unwrap().to_owned())
+        })
+        .collect();
+    let mut actual: Vec<(String, String)> = model
+        .requests()
+        .iter()
+        .map(|request| {
+            let messages = moru_translate::model::messages_of(request);
+            (messages.system, v1_path(&messages.user))
+        })
+        .collect();
+    expected.sort();
+    actual.sort();
+    for (index, (want, got)) in expected.iter().zip(&actual).enumerate() {
+        assert_eq!(want.0, got.0, "{name}: system message {index}");
+        assert_eq!(want.1, got.1, "{name}: user message {index}");
+    }
+    assert_eq!(expected.len(), actual.len(), "{name}: request count");
+
+    let v1_entries: HashMap<(String, String), (String, Option<String>)> = run["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                (
+                    e["file"].as_str().unwrap().to_owned(),
+                    e["key"].as_str().unwrap().to_owned(),
+                ),
+                (
+                    e["status"].as_str().unwrap().to_owned(),
+                    e["translated"].as_str().map(str::to_owned),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(
+        v1_entries.len(),
+        outcome.entries.len(),
+        "{name}: entry count"
+    );
+    for entry in &outcome.entries {
+        let status = serde_json::to_value(entry.status).unwrap();
+        let want = &v1_entries[&(v1_path(&entry.file), entry.key.clone())];
+        assert_eq!(
+            status.as_str().unwrap(),
+            want.0,
+            "{name}: {} status",
+            entry.key
+        );
+        let translated = entry.translated_text.as_deref().map(v1_path);
+        assert_eq!(translated, want.1, "{name}: {} text", entry.key);
+    }
+}
+
+#[tokio::test]
+async fn sends_what_v1_sent_and_settles_what_v1_settled() {
+    let root = golden();
+    let systems = root["systems"].as_array().unwrap();
+    let mut replayed = 0;
+    for run in root["runs"].as_array().unwrap() {
+        if run["full_fixture"].as_bool().unwrap() {
+            // Quest books and guidebooks need extractors moru-core lacks.
+            continue;
+        }
+        replay(run, systems).await;
+        replayed += 1;
+    }
+    assert_eq!(replayed, 3);
+}
+
+#[tokio::test]
+async fn validator_failures_are_retried_then_given_up() {
+    let model = v1_fake("openai/gpt-4.1");
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "de_de"),
+        options: JobOptions::default(),
+        transport: quick_transport(),
+        session: "s".to_owned(),
+    };
+    let control = JobControl::new();
+    let events = |_: &LaneEvent| {};
+    let terms = StaticTerms::default();
+    let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
+    let outcome = lane.run(&files("de_de")).await;
+    let find = |key: &str| outcome.entries.iter().find(|e| e.key == key).unwrap();
+
+    // A dropped placeholder is refined with the checker's error, then passes.
+    let repaired = find(DROP_TOKEN_KEY);
+    assert_eq!(repaired.status, EntryStatus::Passed);
+    assert_eq!(
+        repaired.translated_text.as_deref(),
+        Some("de_de: Durability: %s / %s")
+    );
+    let refines: Vec<String> = user_messages(&model)
+        .into_iter()
+        .filter(|user| user.contains("[[ ## bad_translation ## ]]"))
+        .collect();
+    assert!(
+        refines
+            .iter()
+            .any(|u| u.contains("placeholder {{ARG}} dropped (1x)"))
+    );
+
+    // Still broken after both repair passes: failed, with the reasons.
+    let given_up = find(GIVE_UP_KEY);
+    assert_eq!(given_up.status, EntryStatus::Failed);
+    assert!(
+        given_up
+            .errors
+            .iter()
+            .any(|e| e.contains("{{COLOR1}} dropped"))
+    );
+    assert_eq!(
+        refines.len(),
+        3,
+        "one repair for the first, two for the last"
+    );
+
+    // A missing key is asked again; an unreadable answer splits the batch.
+    assert_eq!(find(MISSING_KEY).status, EntryStatus::Passed);
+    assert_eq!(find(GARBAGE_KEY).status, EntryStatus::Passed);
+    // A copied-unchanged answer gets one more try.
+    assert_eq!(
+        find(COPY_KEY).translated_text.as_deref(),
+        Some("de_de: Potion")
+    );
+    assert!(
+        user_messages(&model)
+            .iter()
+            .any(|u| u.contains("retry: the prior attempt copied the source unchanged"))
+    );
+}
+
+// --- jobs ---------------------------------------------------------------------------
+
+fn new_job(root: &Path, target: &str, model: &str, options: JobOptions) -> JobDir {
+    JobDir::create(
+        root,
+        JobRecord {
+            id: String::new(),
+            modpack: fixture().to_string_lossy().into_owned(),
+            source: "en_us".to_owned(),
+            target: target.to_owned(),
+            model: model.to_owned(),
+            options,
+            state: JobState::Running,
+            pause: None,
+            usage: Default::default(),
+            created_ms: now_ms(),
+            updated_ms: now_ms(),
+        },
+    )
+    .unwrap()
+}
+
+fn plain_options() -> JobOptions {
+    JobOptions {
+        max_concurrent: 2,
+        use_graph: false,
+        ..JobOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn pause_finishes_in_flight_batches_and_resume_sends_nothing_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = new_job(dir.path(), "ja_jp", "test/echo", plain_options());
+    let lane_files = files("ja_jp");
+    let model = Arc::new(ScriptedModel::new("test/echo", |messages: &Messages| {
+        echo(messages)
+            .after(Duration::from_millis(40))
+            .costing(100, 50, 0.01)
+    }));
+    let control = JobControl::new();
+    let log: Mutex<Vec<String>> = Mutex::default();
+    let events = |event: &LaneEvent| match event {
+        LaneEvent::BatchStarted { request_id, .. } => {
+            log.lock().unwrap().push(format!("start {request_id}"));
+            if *request_id == 2 {
+                control.pause();
+                log.lock().unwrap().push("pause".to_owned());
+            }
+        }
+        LaneEvent::BatchFinished { request_id } => {
+            log.lock().unwrap().push(format!("finish {request_id}"))
+        }
+        _ => {}
+    };
+    let terms = StaticTerms::default();
+    let outcome = run_job(
+        &mut job,
+        JobRun {
+            files: &lane_files,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &control,
+            events: &events,
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let Stop::Paused(pause) = &outcome.stop else {
+        panic!("not paused: {:?}", outcome.stop);
+    };
+    assert_eq!(pause.reason, PauseReason::User);
+    // Both batches in flight finished; nothing started after the pause.
+    let log = log.into_inner().unwrap();
+    assert_eq!(log, ["start 1", "start 2", "pause", "finish 1", "finish 2"]);
+    let first_run: Vec<String> = user_messages(&model)
+        .iter()
+        .flat_map(|u| requested_keys(u))
+        .collect();
+    assert_eq!(model.requests().len(), 2);
+    // Echoed "Yes"/"No" run long enough for a length warning.
+    let translated = outcome
+        .entries
+        .iter()
+        .filter(|e| matches!(e.status, EntryStatus::Passed | EntryStatus::Warning))
+        .count();
+    assert_eq!(translated, first_run.len());
+    assert!(
+        outcome
+            .entries
+            .iter()
+            .any(|e| e.status == EntryStatus::Pending)
+    );
+    assert_eq!(
+        outcome.stats.pending_entries,
+        outcome.stats.total_entries - translated
+    );
+
+    // Durable: the record says paused, the journal holds both batches.
+    let reopened = JobDir::open(dir.path(), &job.record.id).unwrap();
+    assert_eq!(reopened.record.state, JobState::Paused);
+    assert_eq!(
+        reopened.checkpoint.load().unwrap().entries.len(),
+        first_run.len()
+    );
+    assert!((reopened.record.usage.cost - 0.02).abs() < 1e-9);
+
+    // Resume in a fresh process: only what is missing reaches the model.
+    let mut job = reopened;
+    let model2 = Arc::new(ScriptedModel::new("test/echo", |messages: &Messages| {
+        echo(messages).costing(100, 50, 0.01)
+    }));
+    let control = JobControl::new();
+    let events = |_: &LaneEvent| {};
+    let outcome = run_job(
+        &mut job,
+        JobRun {
+            files: &lane_files,
+            model: &model2,
+            terms: &terms,
+            memory: None,
+            control: &control,
+            events: &events,
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.stop, Stop::Completed);
+    let second_run: Vec<String> = user_messages(&model2)
+        .iter()
+        .flat_map(|u| requested_keys(u))
+        .collect();
+    let before: HashSet<&String> = first_run.iter().collect();
+    assert!(
+        second_run.iter().all(|key| !before.contains(key)),
+        "a settled entry was sent again"
+    );
+    // Repeated texts in one file go out once (`death.attack.mob`/`player`).
+    let distinct: HashSet<(&str, &str)> = outcome
+        .entries
+        .iter()
+        .filter(|e| e.status != EntryStatus::Skipped)
+        .map(|e| (e.file.as_str(), e.source_text.as_str()))
+        .collect();
+    assert_eq!(first_run.len() + second_run.len(), distinct.len());
+    assert!(outcome.entries.iter().all(|e| matches!(
+        e.status,
+        EntryStatus::Passed | EntryStatus::Warning | EntryStatus::Skipped
+    )));
+    assert_eq!(job.record.state, JobState::Completed);
+    let calls = 2.0 + model2.requests().len() as f64;
+    assert!(
+        (job.record.usage.cost - 0.01 * calls).abs() < 1e-9,
+        "cost spans both runs"
+    );
+}
+
+#[tokio::test]
+async fn quota_errors_pause_with_the_providers_resume_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = JobOptions {
+        max_concurrent: 1,
+        ..plain_options()
+    };
+    let mut job = new_job(dir.path(), "ja_jp", "test/broke", options);
+    let model = Arc::new(ScriptedModel::new("test/broke", |_: &Messages| {
+        Reply::error(
+            Some(429),
+            "insufficient_quota: You exceeded your current quota. Please retry in 37s.",
+        )
+    }));
+    let control = JobControl::new();
+    let events = |_: &LaneEvent| {};
+    let terms = StaticTerms::default();
+    let before = now_ms();
+    let outcome = run_job(
+        &mut job,
+        JobRun {
+            files: &files("ja_jp"),
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &control,
+            events: &events,
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    let Stop::Paused(pause) = &outcome.stop else {
+        panic!("not paused: {:?}", outcome.stop);
+    };
+    assert_eq!(pause.reason, PauseReason::Quota);
+    let resume_at = pause.resume_at_ms.unwrap();
+    assert!(resume_at >= before + 37_000 && resume_at <= now_ms() + 37_000);
+    // The account is out: nothing else was tried, nothing marked failed.
+    assert_eq!(model.requests().len(), 1);
+    assert_eq!(outcome.stats.failed_entries, 0);
+    let record = JobDir::open(dir.path(), &job.record.id).unwrap().record;
+    assert_eq!(record.state, JobState::Paused);
+    assert_eq!(record.pause.unwrap().reason, PauseReason::Quota);
+}
+
+#[tokio::test]
+async fn throttling_that_never_lifts_pauses_resumably() {
+    let model = ScriptedModel::new("test/throttled", |_: &Messages| {
+        Reply::error(Some(429), "Too Many Requests")
+    });
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "ja_jp"),
+        options: JobOptions {
+            max_concurrent: 1,
+            ..plain_options()
+        },
+        // Backoff 5 ms then 10 ms: the third refusal comes after the window.
+        transport: TransportPolicy {
+            capacity_give_up: Duration::from_millis(8),
+            ..quick_transport()
+        },
+        session: "s".to_owned(),
+    };
+    let control = JobControl::new();
+    let events = |_: &LaneEvent| {};
+    let terms = StaticTerms::default();
+    let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
+    // One file, one batch: the slot freed during backoff has no taker.
+    let jar: Vec<LaneFile> = files("ja_jp")
+        .into_iter()
+        .filter(|f| f.path.contains(".jar!"))
+        .collect();
+    let outcome = lane.run(&jar).await;
+    let Stop::Paused(pause) = &outcome.stop else {
+        panic!("not paused: {:?}", outcome.stop);
+    };
+    assert_eq!(pause.reason, PauseReason::RateLimit);
+    assert!(pause.resume_at_ms.is_some());
+    // Retried the same batch with backoff, never split, nothing failed.
+    let users = user_messages(&model);
+    assert!(users.len() >= 2 && users.iter().all(|u| *u == users[0]));
+    assert_eq!(outcome.stats.failed_entries, 0);
+}
+
+#[tokio::test]
+async fn transport_errors_retry_the_same_batch() {
+    let calls = Mutex::new(0);
+    let model = ScriptedModel::new("test/flaky", move |messages: &Messages| {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            Reply::error(Some(503), "server busy, please try again.")
+        } else {
+            echo(messages)
+        }
+    });
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "ko_kr"),
+        options: JobOptions {
+            max_concurrent: 1,
+            ..plain_options()
+        },
+        transport: quick_transport(),
+        session: "s".to_owned(),
+    };
+    let control = JobControl::new();
+    let events = |_: &LaneEvent| {};
+    let terms = StaticTerms::default();
+    let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
+    let lane_files: Vec<LaneFile> = files("ko_kr")
+        .into_iter()
+        .filter(|f| f.path.contains(".jar!"))
+        .collect();
+    let outcome = lane.run(&lane_files).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    let users = user_messages(&model);
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[0], users[1], "retried whole, not split");
+    assert!(
+        outcome
+            .entries
+            .iter()
+            .all(|e| e.status == EntryStatus::Passed)
+    );
+}
+
+#[tokio::test]
+async fn cancel_drops_what_is_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = new_job(dir.path(), "ja_jp", "test/slow", plain_options());
+    let model = Arc::new(ScriptedModel::new("test/slow", |messages: &Messages| {
+        echo(messages).after(Duration::from_secs(30))
+    }));
+    let control = JobControl::new();
+    let events = |event: &LaneEvent| {
+        if matches!(event, LaneEvent::BatchStarted { .. }) {
+            control.cancel();
+        }
+    };
+    let terms = StaticTerms::default();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_job(
+            &mut job,
+            JobRun {
+                files: &files("ja_jp"),
+                model: &model,
+                terms: &terms,
+                memory: None,
+                control: &control,
+                events: &events,
+                transport: quick_transport(),
+            },
+        ),
+    )
+    .await
+    .expect("cancel stops at once")
+    .unwrap();
+    assert_eq!(outcome.stop, Stop::Cancelled);
+    assert_eq!(job.record.state, JobState::Cancelled);
+    assert!(job.checkpoint.load().unwrap().entries.is_empty());
+}
+
+#[tokio::test]
+async fn memory_hits_skip_the_model_and_reach_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let pair = LangPair::new("en_us", "ko_kr");
+    let memory = InMemoryMemory::new();
+    memory.remember(&pair, "Copper Wand", "구리 지팡이");
+    let model = ScriptedModel::new("anthropic/claude-sonnet-4-5", echo);
+    let config = LaneConfig {
+        pair: pair.clone(),
+        options: plain_options(),
+        transport: quick_transport(),
+        session: "s".to_owned(),
+    };
+    let control = JobControl::new();
+    let events = |_: &LaneEvent| {};
+    let terms = StaticTerms::default();
+    let lane = Lane::new(
+        &config,
+        &model,
+        &terms,
+        Some(&memory),
+        &control,
+        &events,
+        None,
+        None,
+    );
+    let lane_files = files("ko_kr");
+    let outcome = lane.run(&lane_files).await;
+
+    let hit = outcome
+        .entries
+        .iter()
+        .find(|e| e.key == "item.testmod.copper_wand")
+        .unwrap();
+    assert_eq!(hit.status, EntryStatus::TmHit);
+    assert_eq!(hit.translated_text.as_deref(), Some("구리 지팡이"));
+    let asked: Vec<String> = user_messages(&model)
+        .iter()
+        .flat_map(|u| requested_keys(u))
+        .collect();
+    assert!(!asked.contains(&"item.testmod.copper_wand".to_owned()));
+    // A finished run remembers what it translated.
+    assert_eq!(
+        memory.exact(&pair, "Arcane Stone").as_deref(),
+        Some("ko_kr: Arcane Stone")
+    );
+
+    let out = dir.path().join("out");
+    let generated = moru_translate::export(
+        &fixture().to_string_lossy(),
+        &out.to_string_lossy(),
+        &pair,
+        "anthropic/claude-sonnet-4-5",
+        &outcome.entries,
+        &lane_files,
+    )
+    .unwrap();
+    assert!(generated.errors.is_empty(), "{:?}", generated.errors);
+    let lock = Lock::read(Path::new(generated.lock_path.as_deref().unwrap())).unwrap();
+    let origins: HashMap<String, Origin> = lock
+        .files()
+        .values()
+        .flat_map(|file| {
+            file.entries()
+                .iter()
+                .map(|(key, entry)| (key.clone(), entry.origin()))
+        })
+        .collect();
+    assert_eq!(origins["item.testmod.copper_wand"], Origin::Tm);
+    assert_eq!(origins["block.testmod.arcane_stone"], Origin::Model);
+    // What the pack already shipped is no translation of ours.
+    assert!(!origins.contains_key("item.minecraft.diamond"));
+}

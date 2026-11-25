@@ -75,7 +75,7 @@ fn colour_and_length_checks() {
 fn glossary_aliases_respect_ascii_word_boundaries() {
     let glossary = Glossary {
         term_rules: vec![TermRule {
-            term_ko: "네더".to_owned(),
+            target: "네더".to_owned(),
             aliases: vec!["Nether".to_owned()],
         }],
         proper_noun_rules: Vec::new(),

@@ -55,7 +55,10 @@ export class JobRun {
       if (previousPhase === message.phase) return;
       const last = this.phases.at(-1);
       if (last && last.ended === null) last.ended = time;
-      if (this.phases.length === 32) this.phases.shift();
+      // Each wave prepares its own batches; one row per step reads better than repeats.
+      const earlier = this.phases.findIndex(stage => stage.phase === message.phase);
+      if (earlier >= 0) this.phases.splice(earlier, 1);
+      else if (this.phases.length === 32) this.phases.shift();
       this.phases.push({phase: message.phase, started: time, ended: null});
     } else if (message.event === 'batch_started') {
       this.preparing = null;

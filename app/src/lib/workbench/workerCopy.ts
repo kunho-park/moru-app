@@ -12,6 +12,7 @@ const words = {
   memory: ['번역 메모리 준비 중', 'Opening translation memory', '翻訳メモリを準備中', '正在准备翻译记忆'],
   classify: ['기존 번역·미번역 문구 분류 중', 'Checking existing and missing translations', '既存の訳と未翻訳文を分類中', '正在分类已有和待译文本'],
   graph: ['이름·퀘스트 연결 확인 중', 'Linking names and related text', '名称と関連文を照合中', '正在关联名称和相关文本'],
+  rules: ['이름 표기 통일', 'Unify recurring names', '名前の表記を統一', '统一名称写法'],
   batches: ['번역 묶음 준비 중', 'Preparing translation batches', '翻訳バッチを準備中', '正在准备翻译批次'],
   validate: ['번역 결과 검증 중', 'Validating translations', '翻訳結果を検証中', '正在校验译文'],
   export: ['번역 파일 저장 중', 'Saving translation files', '翻訳ファイルを保存中', '正在保存译文文件'],

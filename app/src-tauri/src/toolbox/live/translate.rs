@@ -699,6 +699,7 @@ fn lane_event(event: &LaneEvent, json_lines: bool, emit: Emit<'_>) {
             let label = match *phase {
                 "classify" => "번역할 문장을 확인해요",
                 "graph" => "관련 문장과 용어를 찾아요",
+                "rules" => "반복되는 이름 표기를 하나로 정해요",
                 "batches" => "번역할 문장을 묶어요",
                 "validate" => "번역 결과를 검사해요",
                 "memory" => "저장한 번역을 확인해요",

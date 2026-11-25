@@ -96,7 +96,7 @@ export type RunResult = {
   publication_error: string | null;
   report_warning: string | null;
 };
-export type PrepPhase = 'scan' | 'model' | 'approval' | 'glossary' | 'memory' | 'classify' | 'graph' | 'batches' | 'validate' | 'export' | 'publish';
+export type PrepPhase = 'scan' | 'model' | 'approval' | 'glossary' | 'memory' | 'classify' | 'graph' | 'rules' | 'batches' | 'validate' | 'export' | 'publish';
 export type Preparing = { event: 'preparing'; phase: PrepPhase; done?: number | null; total?: number | null };
 export type JobEvent =
   | { event: 'job'; job: Job; control_id: string }
@@ -104,7 +104,7 @@ export type JobEvent =
   | { event: 'plan'; total: number; settled: number }
   | { event: 'progress'; file: string; done: number; total: number }
   | { event: 'batch_started'; request_id: number; file: string; key: string; entries: number;
-      stage: 'translate' | 'missing' | 'refine' | 'unchanged'; samples: {key: string; source: string}[] }
+      stage: 'translate' | 'missing' | 'refine' | 'unchanged' | 'rules'; samples: {key: string; source: string}[] }
   | { event: 'batch_finished'; request_id: number; status: 'success' | 'partial' | 'error' | 'cancelled';
       reason: 'validation' | 'quota' | 'transport' | 'output' | null; samples: {key: string; translated: string | null; errors: string[]}[] }
   | { event: 'entry_done'; key: string; source: string; translated: string }

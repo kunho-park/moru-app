@@ -283,6 +283,12 @@ impl TranslationGraph {
         }
     }
 
+    /// Whether an entry defines `name` in any letter case, so its settled
+    /// translation binds the name for the rest of the run.
+    pub fn defines(&self, name: &str) -> bool {
+        self.defines.contains_key(&clean_text(name).to_lowercase())
+    }
+
     fn node_name(&self, (file, key): NodeId) -> (&str, &str) {
         let (file, entries) = self.files.get_index(file).expect("defining file");
         let (key, _) = entries.get_index(key).expect("defining entry");

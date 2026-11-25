@@ -1,8 +1,9 @@
 //! moru's translation lane, ported from v1's Python engine: the prompts v1
 //! sent ([`prompt`]), batch translation with deterministic checks and
 //! repair ([`translator`]), the run itself with its name-first waves and
-//! adaptive admission ([`lane`]), and the durable job record that makes
-//! pause, quota stops and resume lose nothing ([`job`]).
+//! adaptive admission ([`lane`]), one rendering per recurring label name in
+//! a job ([`rules`]), and the durable job record that makes pause, quota
+//! stops and resume lose nothing ([`job`]).
 //!
 //! The glossary and the translation memory are read through
 //! [`sources::TermSource`] and [`sources::TmMemory`]; the lane never
@@ -17,6 +18,7 @@ pub mod limiter;
 pub mod model;
 pub mod prompt;
 pub mod review;
+pub mod rules;
 pub mod run;
 pub mod sources;
 pub mod translator;

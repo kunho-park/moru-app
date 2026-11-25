@@ -8,7 +8,8 @@
 //!
 //! Records, in order: `begin` (a fresh run replaces the file, a resume
 //! appends another), `plan` (entries needing a translation and how many were
-//! settled without the model), `batch` (`[key, source digest, text]` rows of
+//! settled without the model), `rules` (the label rules the job settled for
+//! its language pair, once), `batch` (`[key, source digest, text]` rows of
 //! one file; `retried` marks the one-shot unchanged-copy retry), `usage` (one
 //! model call's tokens and cost) and `end` (the run stopped).
 
@@ -28,8 +29,11 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::prompt::{SpeechLevel, TermStyle};
+use crate::rules::LabelRule;
 
 pub const CHECKPOINT_VERSION: u64 = 1;
+/// The shape of a `rules` record; another version is settled again.
+pub const LABEL_RULES_VERSION: u64 = 1;
 pub const JOB_FILE: &str = "job.json";
 pub const CHECKPOINT_FILE: &str = "checkpoint.jsonl";
 pub const RESULT_FILE: &str = "result.json";
@@ -524,6 +528,17 @@ pub struct CheckpointState {
     /// `(file, key)` → entry.
     pub entries: HashMap<(String, String), CheckpointEntry>,
     pub usage: UsageTotals,
+    /// The last `rules` record.
+    pub labels: Option<LabelRecord>,
+}
+
+/// A `rules` record: the label rules a job settled for its language pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelRecord {
+    pub version: u64,
+    pub source: String,
+    pub target: String,
+    pub rules: Vec<LabelRule>,
 }
 
 impl CheckpointState {
@@ -537,6 +552,19 @@ impl CheckpointState {
         self.entries
             .get(&(file.to_owned(), key.to_owned()))
             .filter(|entry| entry.src_sha == digest)
+    }
+
+    /// The label rules an earlier run settled for `pair`. A record of another
+    /// shape or pair decides nothing for this run.
+    pub fn label_rules(&self, pair: &LangPair) -> Option<&[LabelRule]> {
+        self.labels
+            .as_ref()
+            .filter(|saved| {
+                saved.version == LABEL_RULES_VERSION
+                    && saved.source.eq_ignore_ascii_case(&pair.source)
+                    && saved.target.eq_ignore_ascii_case(&pair.target)
+            })
+            .map(|saved| saved.rules.as_slice())
     }
 }
 
@@ -630,6 +658,20 @@ impl Checkpoint {
         self.append(Self::record(
             "plan",
             json!({"total": total, "settled": settled}),
+        ))
+    }
+
+    /// The label rules the job settled, as one record: a torn write leaves
+    /// none, and the next run settles them again.
+    pub fn record_label_rules(&self, pair: &LangPair, rules: &[LabelRule]) -> io::Result<()> {
+        self.append(Self::record(
+            "rules",
+            json!({
+                "version": LABEL_RULES_VERSION,
+                "source": pair.source,
+                "target": pair.target,
+                "rules": rules,
+            }),
         ))
     }
 
@@ -765,6 +807,11 @@ impl Checkpoint {
                         );
                     }
                 }
+                Some("rules") => {
+                    if let Ok(saved) = serde_json::from_value(Value::Object(record)) {
+                        state.labels = Some(saved);
+                    }
+                }
                 _ => {}
             }
         };
@@ -782,9 +829,11 @@ impl Checkpoint {
 mod tests {
     use std::io::Write;
 
+    use moru_core::glossary::LangPair;
     use serde_json::json;
 
     use super::{Checkpoint, UsageTotals, source_digest};
+    use crate::rules::LabelRule;
 
     #[test]
     fn replays_batches_and_skips_a_torn_line() {
@@ -853,5 +902,29 @@ mod tests {
             .unwrap();
         checkpoint.start(json!({})).unwrap();
         assert!(checkpoint.load().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn label_rules_replay_for_their_pair_and_a_fresh_start_drops_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(dir.path().join("c.jsonl"));
+        let korean = LangPair::new("en_us", "ko_kr");
+        checkpoint.start(json!({})).unwrap();
+        assert_eq!(checkpoint.load().unwrap().label_rules(&korean), None);
+        let rules = [LabelRule {
+            source: "Better Blockz".into(),
+            target: "베터 블록즈".into(),
+        }];
+        checkpoint.record_label_rules(&korean, &rules).unwrap();
+        checkpoint.resume(json!({})).unwrap();
+        let state = checkpoint.load().unwrap();
+        assert_eq!(state.label_rules(&korean), Some(&rules[..]));
+        assert_eq!(
+            state.label_rules(&LangPair::new("EN_US", "KO_KR")),
+            Some(&rules[..])
+        );
+        assert_eq!(state.label_rules(&LangPair::new("en_us", "ja_jp")), None);
+        checkpoint.start(json!({})).unwrap();
+        assert_eq!(checkpoint.load().unwrap().label_rules(&korean), None);
     }
 }

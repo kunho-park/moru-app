@@ -1,6 +1,6 @@
 //! The lane over the fixture modpack with scripted models: v1's requests
 //! and outcomes, validator repair and give-up, pause, resume, quota stops,
-//! transport retries, the memory and the export.
+//! transport retries, the memory, the export and the job's label rules.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -1788,4 +1788,542 @@ async fn unchanged_retries_overlap_across_files_and_pause_spends_only_admitted_r
     let messages = user_messages(&model);
     assert_eq!(messages.len(), 3);
     assert!(user_fields(&messages[2])["context"].starts_with("file: file2.json;"));
+}
+
+// --- label rules ------------------------------------------------------------------
+
+/// The rules call's answer in most tests below.
+const RULES: &[(&str, &str)] = &[
+    ("label.better_blockz", "베터 블록즈"),
+    ("label.cabletiers", "케이블 티어즈"),
+    ("label.chisel", "치즐"),
+];
+
+/// An excerpt of a real pack's collapsible groups: Better Blockz ×12,
+/// Cabletiers ×6, Chisel ×6, heads used once or twice and two entries
+/// without a label.
+fn collapsible_groups() -> LaneFile {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/collapsible_groups.json");
+    LaneFile {
+        path: "config/collapsiblegroups/lang/en_us.json".into(),
+        handler: "language".into(),
+        namespace: "collapsiblegroups".into(),
+        source: serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap(),
+        existing: IndexMap::new(),
+    }
+}
+
+fn label_options() -> JobOptions {
+    JobOptions {
+        batch_size: 8,
+        max_concurrent: 1,
+        ..JobOptions::default()
+    }
+}
+
+fn label_config(options: JobOptions) -> LaneConfig {
+    LaneConfig {
+        pair: LangPair::new("en_us", "ko_kr"),
+        options,
+        transport: quick_transport(),
+        session: "labels".into(),
+    }
+}
+
+fn rules_request(user: &str) -> bool {
+    user_fields(user)
+        .get("context")
+        .is_some_and(|context| context.starts_with(moru_translate::rules::CONTEXT))
+}
+
+/// Renders a mod name its own way in every batch and never reads the
+/// glossary, as the batches of the reported run did. `rules` answers the
+/// rules call; a key it lacks goes unanswered.
+fn drifting_model(rules: &'static [(&'static str, &'static str)]) -> ScriptedModel {
+    let batches = Mutex::new(0usize);
+    ScriptedModel::new("test/drift", move |messages: &Messages| {
+        let fields = user_fields(&messages.user);
+        let entries: IndexMap<String, String> = serde_json::from_str(&fields["entries"]).unwrap();
+        if rules_request(&messages.user) {
+            let answer: IndexMap<&str, &str> = rules
+                .iter()
+                .filter(|(key, _)| entries.contains_key(*key))
+                .copied()
+                .collect();
+            return Reply::text(json!({ "translations": answer }).to_string());
+        }
+        let batch = {
+            let mut count = batches.lock().unwrap();
+            *count += 1;
+            *count - 1
+        };
+        let answer: IndexMap<String, String> = entries
+            .into_iter()
+            .map(|(key, text)| {
+                let out = match text.split_once(": ") {
+                    Some((head, rest)) => format!("{}: {rest} 묶음", drift(head, batch)),
+                    None => format!("{text} 묶음"),
+                };
+                (key, out)
+            })
+            .collect();
+        Reply::text(json!({ "translations": answer }).to_string())
+    })
+}
+
+fn drift(head: &str, batch: usize) -> &str {
+    let renderings: &[&'static str] = match head {
+        "Better Blockz" => &["베터 블록즈", "Better Blockz", "베터블록즈"],
+        "Cabletiers" => &["Cabletiers", "케이블 티어", "케이블티어즈"],
+        "Chisel" => &["끌", "Chisel", "치즐"],
+        _ => return head,
+    };
+    renderings[batch % renderings.len()]
+}
+
+/// How the translations of `head`'s label entries render the head.
+fn rendered_heads(outcome: &moru_translate::LaneOutcome, head: &str) -> HashSet<String> {
+    let label = format!("{head}: ");
+    outcome
+        .entries
+        .iter()
+        .filter(|entry| entry.source_text.starts_with(&label))
+        .map(|entry| {
+            let text = entry.translated_text.as_deref().unwrap();
+            text.split_once(": ")
+                .map_or(text, |(rendered, _)| rendered)
+                .to_owned()
+        })
+        .collect()
+}
+
+fn heads(rendered: &str) -> HashSet<String> {
+    HashSet::from([rendered.to_owned()])
+}
+
+#[tokio::test]
+async fn one_rules_call_gives_each_recurring_label_one_rendering() {
+    let input = [collapsible_groups()];
+    let terms = StaticTerms::default();
+    // Without the rules the batches disagree, as in the reported run.
+    let model = drifting_model(RULES);
+    let config = label_config(JobOptions {
+        use_graph: false,
+        ..label_options()
+    });
+    let control = JobControl::new();
+    let lane = Lane::new(&config, &model, &terms, None, &control, &|_| {}, None, None);
+    let unruled = lane.run(&input).await;
+    assert_eq!(rendered_heads(&unruled, "Better Blockz").len(), 3);
+    assert_eq!(rendered_heads(&unruled, "Cabletiers").len(), 2);
+
+    let model = drifting_model(RULES);
+    let config = label_config(label_options());
+    let stages = Mutex::new(Vec::new());
+    let phases = Mutex::new(Vec::new());
+    let events = |event: &LaneEvent| match event {
+        LaneEvent::BatchStarted { stage, file, .. } => {
+            stages.lock().unwrap().push((*stage, file.clone()))
+        }
+        LaneEvent::Preparing { phase, .. } => phases.lock().unwrap().push(*phase),
+        _ => {}
+    };
+    let control = JobControl::new();
+    let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
+    let outcome = lane.run(&input).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    let stages = stages.into_inner().unwrap();
+    assert_eq!(
+        stages[0],
+        (WorkerStage::Rules, input[0].path.clone()),
+        "settled before the first wave"
+    );
+    assert_eq!(
+        stages
+            .iter()
+            .filter(|(stage, _)| *stage == WorkerStage::Rules)
+            .count(),
+        1
+    );
+    assert!(phases.into_inner().unwrap().contains(&"rules"));
+    let users = user_messages(&model);
+    let rules_calls: Vec<&String> = users.iter().filter(|user| rules_request(user)).collect();
+    let [rules_call] = rules_calls.as_slice() else {
+        panic!("{} rules calls", rules_calls.len());
+    };
+    assert_eq!(
+        requested_keys(rules_call),
+        ["label.better_blockz", "label.cabletiers", "label.chisel"]
+    );
+    let context = &user_fields(rules_call)["context"];
+    assert!(context.ends_with(
+        "\n- Better Blockz: Amber Core\n- Cabletiers: Creative Autocrafters\n- Chisel: Acacia Planks"
+    ));
+    // Three short names: the call adds little beyond the shared instructions.
+    assert!(rules_call.len() < 2_000, "{}", rules_call.len());
+
+    for (head, target) in [
+        ("Better Blockz", "베터 블록즈"),
+        ("Cabletiers", "케이블 티어즈"),
+        ("Chisel", "치즐"),
+    ] {
+        // The model ignored every rule; the heads were put back.
+        assert_eq!(rendered_heads(&outcome, head), heads(target), "{head}");
+        let rule = format!("- **{head}** → **{target}** (스타일: 용어 고정)");
+        for user in users.iter().filter(|user| !rules_request(user)) {
+            let fields = user_fields(user);
+            let labelled = fields["entries"].contains(&format!("\"{head}: "));
+            assert_eq!(
+                fields["glossary"].contains(&rule),
+                labelled,
+                "{head}: {user}"
+            );
+        }
+    }
+    // Heads used once or twice, and entries without a label, are the model's.
+    assert_eq!(rendered_heads(&outcome, "Animal Pen"), heads("Animal Pen"));
+    let elevators = outcome
+        .entries
+        .iter()
+        .find(|entry| entry.source_text == "Elevators")
+        .unwrap();
+    assert_eq!(elevators.translated_text.as_deref(), Some("Elevators 묶음"));
+    assert!(
+        outcome
+            .entries
+            .iter()
+            .all(|entry| entry.status == EntryStatus::Passed),
+        "{:?}",
+        outcome.entries
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_job_keeps_its_label_rules_without_asking_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = new_job(dir.path(), "ko_kr", "test/drift", label_options());
+    let input = [collapsible_groups()];
+    let terms = StaticTerms::default();
+    let model = drifting_model(RULES);
+    let control = JobControl::new();
+    let events = |event: &LaneEvent| {
+        if let LaneEvent::BatchStarted {
+            stage: WorkerStage::Translate,
+            ..
+        } = event
+        {
+            control.pause();
+        }
+    };
+    let paused = run_job(
+        &mut job,
+        JobRun {
+            files: &input,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &control,
+            events: &events,
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(paused.stop, Stop::Paused(_)));
+    assert_eq!(user_messages(&model).len(), 2);
+    let pair = LangPair::new("en_us", "ko_kr");
+    let journal = JobDir::open(dir.path(), &job.record.id)
+        .unwrap()
+        .checkpoint
+        .load()
+        .unwrap();
+    let saved: Vec<(&str, &str)> = journal
+        .label_rules(&pair)
+        .unwrap()
+        .iter()
+        .map(|rule| (rule.source.as_str(), rule.target.as_str()))
+        .collect();
+    assert_eq!(
+        saved,
+        [
+            ("Better Blockz", "베터 블록즈"),
+            ("Cabletiers", "케이블 티어즈"),
+            ("Chisel", "치즐")
+        ]
+    );
+
+    // Asked again, the model would answer differently; it never is.
+    let other = drifting_model(&[
+        ("label.better_blockz", "더 나은 블록"),
+        ("label.cabletiers", "케이블 등급"),
+        ("label.chisel", "끌"),
+    ]);
+    let resumed = run_job(
+        &mut job,
+        JobRun {
+            files: &input,
+            model: &other,
+            terms: &terms,
+            memory: None,
+            control: &JobControl::new(),
+            events: &|event| {
+                assert!(!matches!(
+                    event,
+                    LaneEvent::BatchStarted {
+                        stage: WorkerStage::Rules,
+                        ..
+                    } | LaneEvent::Preparing { phase: "rules", .. }
+                ));
+            },
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.stop, Stop::Completed);
+    assert!(!user_messages(&other).iter().any(|user| rules_request(user)));
+    assert_eq!(
+        rendered_heads(&resumed, "Better Blockz"),
+        heads("베터 블록즈")
+    );
+    assert_eq!(
+        rendered_heads(&resumed, "Cabletiers"),
+        heads("케이블 티어즈")
+    );
+    assert_eq!(rendered_heads(&resumed, "Chisel"), heads("치즐"));
+}
+
+#[tokio::test]
+async fn label_rules_the_shipped_translations_agree_on_need_no_call() {
+    let shipped = |chisel: &str| {
+        let mut file = collapsible_groups();
+        file.existing = [
+            ("better_blockz_amber_core", "베터 블록즈: 호박 코어"),
+            ("better_blockz_armz", "베터 블록즈: 암즈"),
+            (
+                "cable_tiers_creative_autocrafters",
+                "케이블 티어즈: 크리에이티브 자동 제작기",
+            ),
+            (
+                "cable_tiers_creative_constructors",
+                "케이블 티어즈: 크리에이티브 건설기",
+            ),
+            ("chisel_acacia_planks", "치즐: 아카시아 판자"),
+            ("chisel_aluminum", chisel),
+        ]
+        .map(|(key, text)| (format!("collapsible_groups.group.{key}"), text.to_owned()))
+        .into_iter()
+        .collect();
+        [file]
+    };
+    let terms = StaticTerms::default();
+    let config = label_config(label_options());
+    let control = JobControl::new();
+
+    let model = drifting_model(&[]);
+    let input = shipped("치즐: 알루미늄");
+    let lane = Lane::new(&config, &model, &terms, None, &control, &|_| {}, None, None);
+    let outcome = lane.run(&input).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert!(!user_messages(&model).iter().any(|user| rules_request(user)));
+    assert_eq!(
+        rendered_heads(&outcome, "Better Blockz"),
+        heads("베터 블록즈")
+    );
+    assert_eq!(
+        rendered_heads(&outcome, "Cabletiers"),
+        heads("케이블 티어즈")
+    );
+    assert_eq!(rendered_heads(&outcome, "Chisel"), heads("치즐"));
+
+    // Only a head the shipped translations split on reaches the model.
+    let model = drifting_model(RULES);
+    let input = shipped("끌: 알루미늄");
+    let lane = Lane::new(&config, &model, &terms, None, &control, &|_| {}, None, None);
+    let outcome = lane.run(&input).await;
+    let users = user_messages(&model);
+    let asked: Vec<Vec<String>> = users
+        .iter()
+        .filter(|user| rules_request(user))
+        .map(|user| requested_keys(user))
+        .collect();
+    assert_eq!(asked, [["label.chisel"]]);
+    assert_eq!(
+        rendered_heads(&outcome, "Cabletiers"),
+        heads("케이블 티어즈")
+    );
+}
+
+#[tokio::test]
+async fn heads_the_glossary_or_a_definer_already_binds_get_no_label_rule() {
+    let terms = StaticTerms::new(vec![TermRule::new(
+        "Cabletiers",
+        "케이블티어스",
+        TermOrigin::Manual,
+    )]);
+    let items = LaneFile {
+        path: "assets/chisel/lang/en_us.json".into(),
+        handler: "language".into(),
+        namespace: "chisel".into(),
+        source: IndexMap::from([("item.chisel.chisel".into(), "Chisel".into())]),
+        existing: IndexMap::new(),
+    };
+    let input = [collapsible_groups(), items];
+    let model = drifting_model(RULES);
+    let config = label_config(label_options());
+    let control = JobControl::new();
+    let lane = Lane::new(&config, &model, &terms, None, &control, &|_| {}, None, None);
+    let outcome = lane.run(&input).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    let users = user_messages(&model);
+    let asked: Vec<Vec<String>> = users
+        .iter()
+        .filter(|user| rules_request(user))
+        .map(|user| requested_keys(user))
+        .collect();
+    assert_eq!(asked, [["label.better_blockz"]]);
+    assert!(users.iter().any(|user| {
+        user_fields(user)["glossary"].contains(
+            "- **Cabletiers** → **케이블티어스** (스타일: 용어 고정) — user glossary (manual)",
+        )
+    }));
+}
+
+#[tokio::test]
+async fn the_rules_call_carries_only_the_most_frequent_heads() {
+    let mut source = IndexMap::new();
+    for i in 0..45 {
+        for j in 0..3 {
+            source.insert(format!("group.{i}.{j}"), format!("Pack {i:02}: Item {j}"));
+        }
+    }
+    for j in 0..5 {
+        source.insert(format!("group.top.{j}"), format!("Top Pack: Item {j}"));
+    }
+    let input = [LaneFile {
+        path: "groups.json".into(),
+        handler: "language".into(),
+        namespace: "groups".into(),
+        source,
+        existing: IndexMap::new(),
+    }];
+    let model = ScriptedModel::new("test/cap", echo);
+    let config = label_config(JobOptions::default());
+    let terms = StaticTerms::default();
+    let control = JobControl::new();
+    let lane = Lane::new(&config, &model, &terms, None, &control, &|_| {}, None, None);
+    assert_eq!(lane.run(&input).await.stop, Stop::Completed);
+    let users = user_messages(&model);
+    let asked: Vec<Vec<String>> = users
+        .iter()
+        .filter(|user| rules_request(user))
+        .map(|user| requested_keys(user))
+        .collect();
+    let [keys] = asked.as_slice() else {
+        panic!("{} rules calls", asked.len());
+    };
+    assert_eq!(keys.len(), moru_translate::rules::MAX_RULES);
+    assert_eq!(keys[0], "label.top_pack");
+    assert_eq!(keys[1], "label.pack_00");
+    assert_eq!(keys.last().unwrap(), "label.pack_38");
+}
+
+#[tokio::test]
+async fn stopping_during_the_rules_call_keeps_no_partial_rules_and_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = new_job(dir.path(), "ko_kr", "test/drift", label_options());
+    let input = [collapsible_groups()];
+    let terms = StaticTerms::default();
+    let pair = LangPair::new("en_us", "ko_kr");
+
+    // Cancel drops the call in flight: nothing is settled.
+    let slow = ScriptedModel::new("test/drift", |messages: &Messages| {
+        echo(messages).after(Duration::from_secs(30))
+    });
+    let control = JobControl::new();
+    let events = |event: &LaneEvent| {
+        if let LaneEvent::BatchStarted {
+            stage: WorkerStage::Rules,
+            ..
+        } = event
+        {
+            control.cancel();
+        }
+    };
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_job(
+            &mut job,
+            JobRun {
+                files: &input,
+                model: &slow,
+                terms: &terms,
+                memory: None,
+                control: &control,
+                events: &events,
+                transport: quick_transport(),
+            },
+        ),
+    )
+    .await
+    .expect("cancel drops the rules call")
+    .unwrap();
+    assert_eq!(cancelled.stop, Stop::Cancelled);
+    assert!(!cancelled.has_result());
+    assert_eq!(slow.requests().len(), 1);
+    assert_eq!(job.checkpoint.load().unwrap().label_rules(&pair), None);
+
+    // Pause lets the call in flight finish, and its whole answer is kept.
+    let model = drifting_model(RULES);
+    let control = JobControl::new();
+    let events = |event: &LaneEvent| {
+        if let LaneEvent::BatchStarted {
+            stage: WorkerStage::Rules,
+            ..
+        } = event
+        {
+            control.pause();
+        }
+    };
+    let paused = run_job(
+        &mut job,
+        JobRun {
+            files: &input,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &control,
+            events: &events,
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(paused.stop, Stop::Paused(_)));
+    assert_eq!(user_messages(&model).len(), 1);
+    let journal = job.checkpoint.load().unwrap();
+    assert_eq!(journal.label_rules(&pair).map(<[_]>::len), Some(3));
+
+    let model = drifting_model(RULES);
+    let done = run_job(
+        &mut job,
+        JobRun {
+            files: &input,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &JobControl::new(),
+            events: &|_| {},
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.stop, Stop::Completed);
+    assert!(!user_messages(&model).iter().any(|user| rules_request(user)));
+    assert_eq!(rendered_heads(&done, "Chisel"), heads("치즐"));
+    assert_eq!(
+        job.record.usage.calls,
+        1 + user_messages(&model).len() as u64
+    );
 }

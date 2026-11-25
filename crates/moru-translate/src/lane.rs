@@ -1,7 +1,8 @@
 //! The translation lane (v1's `TranslationPipeline.run`): prepared files →
-//! reuse (existing translations, the checkpoint, the memory) → the
-//! name-first wave → glossary bindings → the main wave → duplicate repair and
-//! the one-shot retry of unchanged copies → validation → results.
+//! reuse (existing translations, the checkpoint, the memory) → the job's
+//! label rules → the name-first wave → glossary bindings → the main wave →
+//! duplicate repair and the one-shot retry of unchanged copies → validation
+//! → results.
 //!
 //! A lane is a deterministic executor, not an agent loop: the model only
 //! ever sees v1's two calls. Pause closes admission and lets calls in flight
@@ -31,6 +32,7 @@ use crate::job::{
 use crate::limiter::AdaptiveLimiter;
 use crate::model::{BoxFuture, TranslationModel};
 use crate::prompt::{self, Prompts, Tier};
+use crate::rules::{self, Candidate, LabelRules};
 use crate::sources::{TermSource, TmMemory};
 use crate::translator::{BatchAnswer, CallError, Translator, WorkerEvents};
 
@@ -182,6 +184,8 @@ pub enum WorkerStage {
     Missing,
     Refine,
     Unchanged,
+    /// The job's label rules, settled before the first wave.
+    Rules,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -338,6 +342,14 @@ struct BatchJob {
     context: String,
     glossary: String,
     stage: WorkerStage,
+}
+
+/// What this run binds beyond the base glossary: the names the graph
+/// settled and the job's label rules.
+#[derive(Default)]
+struct Bindings {
+    names: IndexedTerms,
+    labels: LabelRules,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -786,19 +798,25 @@ impl<'a> Lane<'a> {
         &self,
         prepared_source: &Entries,
         batch: &Entries,
-        bindings: &IndexedTerms,
+        bindings: &Bindings,
     ) -> Option<String> {
         let texts = || batch.keys().map(|key| (key, &prepared_source[key]));
         let base = match self.terms.index(self.pair()) {
             Some(index) => index.select_controlled(texts(), || self.stopping())?,
             None => Vec::new(),
         };
-        let bound = bindings.select_controlled(texts(), || self.stopping())?;
+        let bound = bindings
+            .names
+            .select_controlled(texts(), || self.stopping())?;
+        let labels = bindings
+            .labels
+            .terms(batch.keys().map(|key| prepared_source[key].as_str()));
         // Store rules carry their origin; this run's own bindings carry no
         // note, as in v1. Bindings never share a surface with the store.
         let base_count = base.len();
         let mut rules = base;
         rules.extend(bound);
+        rules.extend(labels);
         let index = std::cell::Cell::new(0usize);
         Some(render_terms_with(&rules, |rule| {
             let pos = index.replace(index.get() + 1);
@@ -820,7 +838,7 @@ impl<'a> Lane<'a> {
         prepared: &mut Prepared<'_>,
         wave: Wave,
         graph: Option<&Mutex<TranslationGraph>>,
-        bindings: &IndexedTerms,
+        bindings: &Bindings,
     ) {
         let mut pending = Entries::new();
         for (i, (key, source)) in prepared.source.iter().enumerate() {
@@ -946,6 +964,20 @@ impl<'a> Lane<'a> {
                             self.fail(prepared, key, source, Some(out.clone()), errors);
                         }
                         Ok(restored) => {
+                            // An answer that kept another rendering of a ruled
+                            // head gets the job's; a copy still gets its retry.
+                            let restored = match bindings.labels.repair(source, &restored) {
+                                Some(fixed)
+                                    if translation_filler(
+                                        &self.pair().target,
+                                        source,
+                                        &restored,
+                                    ) != Some(TranslationFiller::BlankOrCopied) =>
+                                {
+                                    fixed
+                                }
+                                _ => restored,
+                            };
                             prepared.translated.insert(key.clone(), restored.clone());
                             settled.push((key.clone(), source_digest(source), restored.clone()));
                             let count = self.fresh.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1026,7 +1058,7 @@ impl<'a> Lane<'a> {
         prepared: &mut [Prepared<'_>],
         wave: Wave,
         graph: Option<&Mutex<TranslationGraph>>,
-        bindings: &IndexedTerms,
+        bindings: &Bindings,
     ) {
         if wave != Wave::Unchanged {
             self.preparing("batches", None, None);
@@ -1140,7 +1172,7 @@ impl<'a> Lane<'a> {
         &self,
         file: &mut Prepared<'_>,
         graph: Option<&Mutex<TranslationGraph>>,
-        bindings: &IndexedTerms,
+        bindings: &Bindings,
     ) {
         // Usually the main wave drained the queue. An aborted reply can
         // leave unsent keys; stash only the retry candidates appended here.
@@ -1194,19 +1226,162 @@ impl<'a> Lane<'a> {
         }
     }
 
+    // --- label rules ----------------------------------------------------------------
+
+    /// Settle the job's label rules before the first wave: the journal's on
+    /// resume, so a resumed run never decides again; else what the job's
+    /// translations agree on, and one call for the heads they leave open.
+    /// `None` when the job stopped first.
+    async fn label_rules(
+        &self,
+        prepared: &[Prepared<'_>],
+        graph: &Mutex<TranslationGraph>,
+    ) -> Option<LabelRules> {
+        if let Some(saved) = self.resume.and_then(|state| state.label_rules(self.pair())) {
+            return Some(LabelRules::new(saved.to_vec()));
+        }
+        let pending = prepared.iter().flat_map(|file| {
+            file.to_translate
+                .keys()
+                .map(move |key| (file.rel.as_str(), key.as_str(), file.source[key].as_str()))
+        });
+        let found = rules::candidates(pending, || self.stopping())?;
+        if found.is_empty() {
+            return Some(LabelRules::default());
+        }
+        self.preparing("rules", None, None);
+        tokio::task::yield_now().await;
+        // A name the glossary or a definer entry already binds keeps that binding.
+        let base = self.terms.index(self.pair());
+        let mut open = Vec::new();
+        for candidate in found {
+            if open.len() == rules::MAX_RULES {
+                break;
+            }
+            let defined = {
+                let graph = graph.lock().unwrap_or_else(|e| e.into_inner());
+                candidate
+                    .spellings
+                    .iter()
+                    .any(|spelling| graph.defines(spelling))
+            };
+            if defined {
+                continue;
+            }
+            if let Some(base) = base {
+                let texts = candidate
+                    .spellings
+                    .iter()
+                    .map(|spelling| (candidate.key.as_str(), spelling.as_str()));
+                let selected = base.select_controlled(texts, || self.stopping())?;
+                let covered = selected
+                    .iter()
+                    .flat_map(|rule| rule.surfaces())
+                    .any(|surface| {
+                        let surface = surface.to_lowercase();
+                        candidate
+                            .spellings
+                            .iter()
+                            .any(|spelling| spelling.to_lowercase() == surface)
+                    });
+                if covered {
+                    continue;
+                }
+            }
+            open.push(candidate);
+        }
+        if open.is_empty() {
+            return Some(LabelRules::default());
+        }
+        let known = prepared.iter().flat_map(|file| {
+            file.known
+                .iter()
+                .map(move |(key, text)| (file.source[key].as_str(), text.as_str()))
+        });
+        let mut targets = rules::infer(&open, known, || self.stopping())?;
+        let asked: Vec<&Candidate> = open
+            .iter()
+            .zip(&targets)
+            .filter(|(_, target)| target.is_none())
+            .map(|(candidate, _)| candidate)
+            .collect();
+        if !asked.is_empty() {
+            let mut answers = self.ask_label_rules(&asked).await?.into_iter();
+            for target in targets.iter_mut().filter(|target| target.is_none()) {
+                *target = answers.next().flatten();
+            }
+        }
+        let settled: Vec<rules::LabelRule> = open
+            .into_iter()
+            .zip(targets)
+            .filter_map(|(candidate, target)| {
+                Some(rules::LabelRule {
+                    source: candidate.head,
+                    target: target?,
+                })
+            })
+            .collect();
+        if let Some(checkpoint) = self.checkpoint {
+            // A failed write costs a resumed run one more decision, never
+            // this run its rules.
+            let _ = checkpoint.record_label_rules(self.pair(), &settled);
+        }
+        Some(LabelRules::new(settled))
+    }
+
+    /// One call for the heads the job's translations leave open: each head's
+    /// usable rendering, if any, in order. `None` when the job stopped before
+    /// every head had an answer.
+    async fn ask_label_rules(&self, open: &[&Candidate]) -> Option<Vec<Option<String>>> {
+        let batch: Entries = open
+            .iter()
+            .map(|candidate| (rules::batch_key(&candidate.head), candidate.head.clone()))
+            .collect();
+        let glossary = self.glossary_text(&batch, &batch, &Bindings::default())?;
+        // The request shows under the file most of these labels come from.
+        let mut files: IndexMap<&str, usize> = IndexMap::new();
+        for candidate in open {
+            *files.entry(candidate.file.as_str()).or_default() += candidate.count;
+        }
+        files.sort_by(|_, a, _, b| b.cmp(a));
+        let file = files.first().map_or("", |(file, _)| *file);
+        let job = BatchJob {
+            batch,
+            context: rules::context(open.iter().copied()),
+            glossary,
+            stage: WorkerStage::Rules,
+        };
+        let result = self.translate_batch(file, &job, None).await;
+        if !result.unsent.is_empty() {
+            return None;
+        }
+        Some(
+            open.iter()
+                .map(|candidate| {
+                    let key = rules::batch_key(&candidate.head);
+                    result
+                        .translations
+                        .get(&key)
+                        .filter(|_| !result.failed.contains_key(&key))
+                        .and_then(|answer| rules::target(answer))
+                })
+                .collect(),
+        )
+    }
+
     // --- finalize -------------------------------------------------------------------
 
     fn validator_for(
         &self,
         sources: &Entries,
-        bindings: &IndexedTerms,
+        bindings: &Bindings,
         stop: &impl Fn() -> bool,
     ) -> Option<Validator> {
         let base = match self.terms.index(self.pair()) {
             Some(index) => index.select_controlled(sources, stop)?,
             None => Vec::new(),
         };
-        let bound = bindings.select_controlled(sources, stop)?;
+        let bound = bindings.names.select_controlled(sources, stop)?;
         let rules: Vec<validator::TermRule> = base
             .iter()
             .chain(&bound)
@@ -1235,7 +1410,7 @@ impl<'a> Lane<'a> {
     async fn finalize(
         &self,
         file: &mut Prepared<'_>,
-        bindings: &IndexedTerms,
+        bindings: &Bindings,
         store: bool,
         offset: usize,
         total: usize,
@@ -1276,6 +1451,7 @@ impl<'a> Lane<'a> {
             for (key, translated) in part {
                 let mut found = issues.remove(key.as_str()).unwrap_or_default();
                 let source = &file.source[key];
+                found.extend(bindings.labels.mismatch(source, translated));
                 if errors.contains(key.as_str()) {
                     self.emit(LaneEvent::EntryFailed {
                         file: file.rel.clone(),
@@ -1401,8 +1577,12 @@ impl<'a> Lane<'a> {
         } else {
             None
         };
-        let mut bindings = IndexedTerms::default();
+        let mut bindings = Bindings::default();
         if let Some(graph) = &graph {
+            let Some(labels) = self.label_rules(&prepared, graph).await else {
+                return interrupted();
+            };
+            bindings.labels = labels;
             self.wave(&mut prepared, Wave::Names, Some(graph), &bindings)
                 .await;
             if !self.stopping() {
@@ -1429,7 +1609,7 @@ impl<'a> Lane<'a> {
                 let Some(index) = IndexedTerms::new_controlled(rules, self.probe("graph")) else {
                     return interrupted();
                 };
-                bindings = index;
+                bindings.names = index;
             }
         }
         if !self.stopping() {

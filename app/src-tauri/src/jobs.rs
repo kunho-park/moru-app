@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,15 +11,18 @@ use moru_core::scanner::{
 };
 use moru_translate::job::now_ms;
 use moru_translate::review::{
-    ManualEdit, Review, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow, RowId,
+    ManualEdit, RetranslateFailure, Review, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow,
+    RowId,
 };
 use moru_translate::{
     JobControl, JobDir, JobOptions, JobRecord, JobRun, JobState, LaneEvent, LaneFile, Stats,
     TmMemory, TransportPolicy,
 };
 use serde::Serialize;
+use uuid::Uuid;
 
-use crate::models::{charge_note, rated};
+use crate::models::{is_local_provider, rated};
+use crate::prompts::{Lang, count, price, retranslate, usd};
 use crate::{
     FolderPurpose, Job, Lease, Publication, Settings, Workbench, blocking, canonical_dir, detail,
     lock, path_text,
@@ -46,6 +50,10 @@ pub struct ExportResult {
     pub(crate) directory: String,
     pub(crate) files: Vec<String>,
     pub(crate) sizes: std::collections::BTreeMap<String, u64>,
+    /// What each file is, by path: the names are for players.
+    pub(crate) kinds: std::collections::BTreeMap<String, moru_runtime::ExportKind>,
+    /// Saved by the app in the job's own folder, not exported by the person.
+    pub(crate) automatic: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) open_error: Option<String>,
 }
@@ -79,6 +87,15 @@ pub enum JobEvent<'a> {
         total: Option<usize>,
     },
     Lane(&'a LaneEvent),
+}
+
+/// A running retranslation, after its approval: first the id `cancel_job`
+/// takes, then the rows settled so far after each slice.
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum RetranslateEvent {
+    Control { control_id: String },
+    Progress { done: usize, total: usize },
 }
 
 type Emit<'a> = &'a (dyn for<'event> Fn(JobEvent<'event>) + Send + Sync);
@@ -277,53 +294,67 @@ impl Workbench {
         settings: &Settings,
         resume: bool,
     ) -> Result<(), String> {
-        let (_, entries, _) = scan.counts();
-        let destination = if upload {
-            let origin = self
-                .web_origin()
-                .ok_or("No local publishing origin was configured for this host.")?;
-            let reports = if settings.report_errors || settings.report_untranslatable {
-                " 별도 보고에는 익명 설치 ID, 앱 버전, 언어 방향과 오류·미지원 파일 수만 담아요."
-            } else {
-                ""
-            };
-            let excluded = scan.unsupported.len();
-            let exclusions = if excluded > 0 {
-                format!(" 지원하지 않는 원본 파일 {excluded}개는 제외해요.")
-            } else {
-                String::new()
-            };
-            format!("\n검증을 통과한 번역 파일만 {origin}에 공개해요.{exclusions}{reports}")
+        // Only spending or publishing asks: a local model kept private starts at once.
+        if is_local_provider(&model.provider) && !upload {
+            return Ok(());
+        }
+        let origin = if upload {
+            Some(
+                self.web_origin()
+                    .ok_or("No local publishing origin was configured for this host.")?,
+            )
         } else {
-            String::new()
+            None
         };
-        // The scan's output estimate doesn't include reasoning tokens.
-        let estimate = if let Some(level) = effort {
-            format!("\n추론 강도: {level}")
-        } else {
-            scan.estimate(model).map(|(expected, conservative)| {
-                format!("\n스캔 기준 약 ${expected:.4} · 재번역까지 약 ${conservative:.4} (상한 아님)")
-            }).unwrap_or_default()
-        };
+        let (files, entries, _) = scan.counts();
+        let (files, entries) = (count(files), count(entries));
+        let lang = Lang::of(&settings.ui_locale);
         let title = if resume {
-            "이어서 번역"
+            lang.pick([
+                "이어서 번역",
+                "Resume translation",
+                "翻訳を再開",
+                "继续翻译",
+            ])
         } else {
-            "번역 시작"
+            lang.pick(["번역 시작", "Start translation", "翻訳を開始", "开始翻译"])
         };
-        self.approve(
-            title,
-            format!(
-                "{}\n{} → {} · 원문 {}줄\n{}{}{}",
-                folder.display(),
-                pair.source,
-                pair.target,
-                entries,
-                charge_note(model),
-                estimate,
-                destination
-            ),
-        )
-        .await
+        let (name, pair) = (&model.name, format!("{} → {}", pair.source, pair.target));
+        let question = match lang {
+            Lang::Ko => format!("{name} 모델로 {entries}줄을 번역할까요?"),
+            Lang::En => format!("Translate {entries} lines with {name}?"),
+            Lang::Ja => format!("{name} で {entries} 行を翻訳しますか？"),
+            Lang::Zh => format!("使用 {name} 翻译 {entries} 行吗？"),
+        };
+        let place = folder.file_name().map_or_else(
+            || path_text(folder),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let counts = match lang {
+            Lang::Ko => format!("{place} · {pair} · 파일 {files}"),
+            Lang::En => format!("{place} · {pair} · {files} files"),
+            Lang::Ja => format!("{place} · {pair} · ファイル {files}"),
+            Lang::Zh => format!("{place} · {pair} · 文件 {files}"),
+        };
+        // The scan's estimate leaves out reasoning tokens, so a set effort shows list prices.
+        let cost = match (effort, scan.estimate(model)) {
+            (None, Some((expected, conservative))) => {
+                format!("≈ {} – {}", usd(expected), usd(conservative))
+            }
+            _ => price(lang, model),
+        };
+        let publish = match (lang, origin) {
+            (Lang::Ko, Some(origin)) => format!("{origin}에 공개"),
+            (Lang::En, Some(origin)) => format!("Publish to {origin}"),
+            (Lang::Ja, Some(origin)) => format!("{origin} に公開"),
+            (Lang::Zh, Some(origin)) => format!("发布到 {origin}"),
+            (_, None) => lang
+                .pick(["공개 안 함", "Not published", "公開しない", "不发布"])
+                .into(),
+        };
+        let model = format!("{}/{} · {cost}", model.provider, model.id);
+        self.approve(title, format!("{question}\n{counts}\n{model}\n{publish}"))
+            .await
     }
 
     pub(crate) async fn fetch_job(&self, id: String) -> Result<JobDir, String> {
@@ -376,15 +407,29 @@ impl Workbench {
             .await
     }
 
+    /// One approval covers the whole selection, sent a few model batches at
+    /// a time. Each slice has its own deadline and reports progress; a
+    /// cancel keeps the finished slices and sends nothing more.
     pub async fn review_retranslate(
         &self,
         id: String,
         rows: Vec<RowId>,
+        emit: impl Fn(RetranslateEvent) + Send + Sync,
     ) -> Result<ReviewPreview, String> {
+        const TIMED_OUT: &str =
+            "Retranslation timed out. The provider may count calls it already started.";
+        // The same words a cancelled lane call reports.
+        const CANCELLED: &str = "Model request was cancelled";
         if rows.is_empty() {
             return Err("Select at least one row to retranslate.".into());
         }
-        let _lease = self.lease(&id, None)?;
+        let mut seen = HashSet::with_capacity(rows.len());
+        if !rows.iter().all(|row| seen.insert(row)) {
+            return Err("The selection contains duplicate rows.".into());
+        }
+        let control = JobControl::new();
+        let token = Uuid::new_v4();
+        let _lease = self.lease(&id, Some((token, control.clone())))?;
         let job = self.fetch_job(id).await?;
         if self.is_mock(&job) {
             return Err("A scripted test job cannot send review rows to a live model.".into());
@@ -397,23 +442,51 @@ impl Workbench {
                 &chosen
             })
             .await?;
-        self.approve(
-            "고른 줄 다시 번역",
-            format!(
-                "{}줄을 검수 제안으로 다시 번역해요. 적용하기 전에는 저장하지 않아요.\n{}",
-                rows.len(),
-                model.charge_note()
-            ),
-        )
-        .await?;
+        if !is_local_provider(&model.facts().provider) {
+            let lang = Lang::of(&self.settings().ui_locale);
+            let (title, message) = retranslate(lang, model.facts(), rows.len());
+            self.approve(title, message).await?;
+        }
         let review = Review::new(&job);
-        tokio::time::timeout(Duration::from_secs(600), review.retranslate(&rows, &model))
-            .await
-            .map_err(|_| {
-                "Retranslation timed out. The provider may count calls it already started."
-                    .to_owned()
-            })?
-            .map_err(detail)
+        // After approval every outcome is a preview; unsent rows say why.
+        let mut preview = review.empty_preview().map_err(detail)?;
+        let total = rows.len();
+        emit(RetranslateEvent::Control {
+            control_id: format!("{}:{token}", job.record.id),
+        });
+        emit(RetranslateEvent::Progress { done: 0, total });
+        let deadline = Duration::from_secs(600);
+        let mut sent = 0;
+        let mut unsent = None;
+        for part in rows.chunks(job.record.options.batch_size.max(1) * 4) {
+            let answer = tokio::select! {
+                biased;
+                _ = control.stopped() => {
+                    unsent = Some(CANCELLED);
+                    break;
+                }
+                answer = tokio::time::timeout(deadline, review.retranslate(part, &model)) => answer,
+            };
+            let Ok(answer) = answer else {
+                unsent = Some(TIMED_OUT);
+                break;
+            };
+            let answer = answer.map_err(detail)?;
+            preview.changes.extend(answer.changes);
+            preview.failures.extend(answer.failures);
+            sent += part.len();
+            emit(RetranslateEvent::Progress { done: sent, total });
+        }
+        if let Some(reason) = unsent {
+            preview
+                .failures
+                .extend(rows[sent..].iter().map(|id| RetranslateFailure {
+                    id: id.clone(),
+                    errors: vec![reason.to_owned()],
+                }));
+            emit(RetranslateEvent::Progress { done: total, total });
+        }
+        Ok(preview)
     }
 
     pub async fn review_commit(
@@ -462,7 +535,7 @@ impl Workbench {
         .await
     }
 
-    fn export_into(&self, job: &JobDir, out: &Path) -> Result<ExportResult, String> {
+    pub(crate) fn export_into(&self, job: &JobDir, out: &Path) -> Result<ExportResult, String> {
         if out != job.dir.join("exports") {
             return Err("Invalid automatic export destination.".into());
         }
@@ -475,6 +548,19 @@ impl Workbench {
         self.export_to(job, out, None)
     }
 
+    /// Rebuild the automatic export when review moved past it: the new export,
+    /// or `None` when there is none or it is current. The lease keeps review
+    /// changes out while it is built.
+    pub async fn refresh_export(&self, id: String) -> Result<Option<ExportResult>, String> {
+        let this = self.clone();
+        blocking(move || {
+            let _lease = this.lease(&id, None)?;
+            let job = this.open_job(&id)?;
+            this.refresh_auto_export(&job)
+        })
+        .await
+    }
+
     fn export_to(
         &self,
         job: &JobDir,
@@ -483,10 +569,17 @@ impl Workbench {
     ) -> Result<ExportResult, String> {
         let root = crate::locations::DirectoryGrant::capture(out)?;
         self.check_job_source(job)?;
-        let files = match options {
-            Some(opts) => moru_runtime::export_job_with_options(job, root.checked()?, opts)?,
-            None => moru_runtime::export_job(job, root.checked()?)?,
-        };
+        // Automatic exports get the default variants and, like manual ones,
+        // appear as a whole folder or not at all, named for players. A rebuilt
+        // automatic export keeps the folder name people may have opened.
+        let previous = options.is_none().then(|| self.auto_folder(job)).flatten();
+        let files = moru_runtime::export_job_with_options(
+            job,
+            root.checked()?,
+            options.unwrap_or_default(),
+            &self.export_name(job),
+            previous.as_deref(),
+        )?;
         self.finish_export(job, &root, files, options.is_some())
     }
 

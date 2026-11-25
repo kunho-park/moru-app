@@ -1,21 +1,26 @@
 <script lang="ts">
-  import { ArrowRight, ArrowUp, Check, Clock, Cpu, Ellipsis, FileText, Folder, FolderOpen, Paperclip, Pause, Pencil, User, X } from '@lucide/svelte';
+  import { ArrowRight, ArrowUp, Check, Clock, Cpu, Ellipsis, FileText, Folder, FolderOpen, MessageSquare, Paperclip, Pause, Pencil, User, X } from '@lucide/svelte';
   import { createSubscriber } from 'svelte/reactivity';
-  import { workerCopy } from './workerCopy';
+  import { finishedCopy, workerCopy } from './workerCopy';
   import ReviewProposals from './ReviewProposals.svelte';
   import { isReviewRequest, reviewCopy } from './reviewCopy';
-  import { packIntent } from './packIntent';
   import { tick, untrack } from 'svelte';
   import AnvilMark from './AnvilMark.svelte';
   import PackMark from './PackMark.svelte';
-  import { launcherName } from './launcherCopy';
+  import { launcherName, loaderLabel } from './launcherCopy';
   import { settingsCopy } from './settingsCopy';
   import Draft from './Draft.svelte';
   import CompletionShare from './CompletionShare.svelte';
+  import FailedRetry from './FailedRetry.svelte';
   import StartControls from './StartControls.svelte';
   import WorkerActivity from './WorkerActivity.svelte';
   import Notice from './Notice.svelte';
-  import { actions, jobName, toolLabel, type Command, type WorkbenchState } from './state.svelte';
+  import { actions, commandDetail, matchCommands, resolveCommand, shortcuts, type Command } from './commands';
+  import { laneCopy } from './laneCopy';
+  import { isLocalProvider, modelName } from './providers';
+  import { pace, reopens, reviewFigures, roughSeconds } from './runFigures';
+  import { selectedModelFacts } from './selectedModelFacts.svelte';
+  import { jobName, toolLabel, type WorkbenchState } from './state.svelte';
 
   let { wb }: { wb: WorkbenchState } = $props();
   let message = $state('');
@@ -25,8 +30,8 @@
   let scroll: HTMLDivElement;
   let composing = false;
   let compositionEnded = -Infinity;
-  let menu = $derived(!menuClosed && message.startsWith('/') && !/\s/.test(message)
-    ? actions.filter(([id, ko]) => `/${id}`.startsWith(message) || `/${ko}`.startsWith(message)) : []);
+  const byId = new Map(actions.map(action => [action[0], action]));
+  let menu = $derived(menuClosed ? [] : matchCommands(message, wb.commands));
   let job = $derived(wb.job);
   let run = $derived(wb.run);
   let result = $derived(run?.result);
@@ -34,7 +39,10 @@
 
   let instance = $derived(job ? job.instance : wb.selectedInstance);
   let pack = $derived(job ? jobName(job) : instance?.name ?? attached?.name ?? wb.folderName);
+  let loader = $derived(loaderLabel(instance?.loader ?? null, instance?.minecraft_version));
   let words = $derived(workerCopy(wb.locale));
+  let finished = $derived(finishedCopy(wb.locale));
+  let lanes = $derived(laneCopy(wb.locale));
   const menuCopy = {ko:['작업 메뉴','인스턴스 폴더 열기','작업 이름 바꾸기','로그 저장'],en:['Job actions','Open instance folder','Rename job','Save log'],ja:['作業メニュー','インスタンスフォルダーを開く','作業名を変更','ログを保存'],'zh-CN':['任务菜单','打开实例文件夹','重命名任务','保存日志']};
   let labels = $derived(menuCopy[wb.locale]);
   let actionsMenu = $state<HTMLDetailsElement>(null!);
@@ -47,20 +55,33 @@
     renameId = job.id; newName = jobName(job);
     await tick(); renameField?.select();
   }
+  let chatModel = $derived(wb.settings?.lead_model ?? '');
+  let translateModel = $derived(job?.model || wb.settings?.translate_model || '');
+  // Local models go by their installed tag; API models by their catalog name.
+  const facts = selectedModelFacts(untrack(() => wb.client), () => [chatModel, translateModel].filter(id => !isLocalProvider(id.split('/', 1)[0] ?? '')));
+  let local = $derived(isLocalProvider(translateModel.split('/', 1)[0] ?? ''));
   const clock = createSubscriber(update => { const timer = setInterval(update,1000); return () => clearInterval(timer); });
-  let elapsed = $derived.by(() => {
-    if (!run?.started) return null;
-    if (!run.ended) clock();
-    const s = Math.max(0, Math.floor(((run.ended ?? Date.now()) - run.started)/1000));
-    return wb.elapsed(s);
-  });
   let pause = $derived(run?.pause ?? (job && wb.liveId !== job.id ? job.pause : null));
+  // Ticks while the run is live or a provider limit counts down.
+  let now = $derived.by(() => {
+    if ((run?.started != null && run.ended == null) || (pause?.resume_at_ms ?? 0) > Date.now()) clock();
+    return Date.now();
+  });
+  let elapsed = $derived(run?.started == null ? null : wb.elapsed(Math.max(0, Math.floor(((run.ended ?? now) - run.started) / 1000))));
   let preparing = $derived(run?.ended == null ? run?.preparing : null);
   let progressDone = $derived(preparing ? preparing.done : run?.done);
   let progressTotal = $derived(preparing ? preparing.total : run?.total);
+  let figures = $derived(run && run === wb.live && run.ended == null && !run.pause && !preparing ? pace(run.paceFrom, run.done, run.total, now) : null);
+  let rowsLeft = $derived(run && job?.state === 'paused' && run.total != null ? run.total - run.done : 0);
+  let desk = $derived(job && wb.reviewDesk?.id === job.id ? wb.reviewDesk : null);
+  // Review changes after the run count, not the run-end summary.
+  let totals = $derived(desk?.loaded ? reviewFigures(desk.rows) : result
+    ? { translated: result.stats.translated_entries, failed: result.stats.failed_entries, tm_hits: result.stats.tm_hits, pending: result.stats.pending_entries }
+    : null);
+  let failed = $derived(totals?.failed ?? run?.failures ?? 0);
   let reviewing = $derived(wb.pane === 'review' && !wb.inspectorCollapsed);
   let reviewText = $derived(reviewCopy(wb.locale));
-  let attachmentEntry = $derived(wb.thread.entries.find(entry => entry.kind === 'user' && (!job || entry.at <= job.created_ms) && packIntent(entry.text)?.translate)?.id);
+  let shownPack = $derived(Boolean(job && wb.thread.entries.some(entry => entry.kind === 'user' && entry.pack?.path === job.modpack)));
   let requestIndex = $derived.by(() => {
     const entries = wb.thread.entries;
     if (reviewing) for (let i = entries.length - 1; i >= 0; --i) {
@@ -69,7 +90,6 @@
     }
     return -1;
   });
-  let path = $derived(job?.modpack ?? wb.folder);
   let scan = $derived(run && wb.scan?.folder === job?.modpack && wb.scan?.source === job?.source && wb.scan?.target === job?.target ? wb.scan : null);
   $effect(() => {
     const thread = wb.thread;
@@ -108,15 +128,21 @@
       commandIndex = -1;
     } else if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
-      const selected = menu[commandIndex];
-      if (selected) selectCommand(selected[0]);
+      const selected = menu[commandIndex] ?? (menu.length === 1 ? menu[0] : undefined);
+      if (selected) selectCommand(selected);
+      // Several matches and no exact name: point at the first instead of failing.
+      else if (menu.length > 1 && !resolveCommand(message, wb.commands)) commandIndex = 0;
       else send();
     }
   }
 </script>
 
-{#snippet attachment(path: string)}
-  <div class="attached-card" title={path}><Folder size={19} strokeWidth={1.5} /><span><b>{instance?.name ?? pack}</b><small dir="auto">{path}</small></span></div>
+{#snippet attachment(card: { path: string; name: string })}
+  <div class="attached-card" title={card.path}><Folder size={19} strokeWidth={1.5} /><span><b>{card.name}</b><small class="path-tail"><bdi>{card.path}</bdi></small></span></div>
+{/snippet}
+{#snippet reopen(at: number)}
+  {@const when = reopens(at, now, wb.locale)}
+  <time datetime={new Date(at).toISOString()}>{'at' in when ? when.at : when.in ? lanes.in.replace('{time}', wb.elapsed(when.in)) : lanes.now}</time>
 {/snippet}
 {#snippet turns(entries: typeof wb.thread.entries)}
   {#if entries.length}
@@ -129,12 +155,12 @@
                 </button>
               </div>
             {:else}
-              <article class:user-message={entry.kind === 'user'} class="message">
+              <article class={['message', { 'user-message': entry.kind === 'user' }]}>
                 <header>
                   {#if entry.kind === 'assistant'}<AnvilMark class="h-3.5 w-4 text-cream" />moru{:else}{wb.text.me}{/if}
                   <time datetime={new Date(entry.at).toISOString()}>{wb.time(entry.at)}</time>
                 </header>
-                <div class="bubble"><p>{entry.text}</p>{#if path && entry.id === attachmentEntry}{@render attachment(path)}{/if}</div>
+                <div class="bubble"><p>{entry.text}</p>{#if entry.pack}{@render attachment(entry.pack)}{/if}</div>
               </article>
             {/if}
           {/each}
@@ -142,7 +168,7 @@
   {/if}
 {/snippet}
 <svelte:window onpointerdown={e => { if (actionsMenu?.open && e.target instanceof Node && !actionsMenu.contains(e.target)) actionsMenu.open = false; }} onkeydown={e => { if (e.key === 'Escape' && actionsMenu?.open) { actionsMenu.open = false; actionsMenu.querySelector('summary')?.focus(); } }} />
-<main data-chat-state={job ? wb.jobStatus(job) : 'start'} class:reviewing class="conversation flex min-h-0 min-w-0 flex-col" aria-label={wb.text.chat}>
+<main data-chat-state={job ? wb.jobStatus(job) : 'start'} class={['conversation flex min-h-0 min-w-0 flex-col', { reviewing }]} aria-label={wb.text.chat}>
   <header class="pack-header">
     {#if instance?.icon}<img class="header-icon" src={instance.icon} alt="" />{:else}<PackMark name={pack} />{/if}
     <div class="min-w-0 flex-1">
@@ -154,7 +180,7 @@
       {:else}
       <p class="factline truncate">
         {#if attached}<span>{launcherName(attached.launcher)}</span>{/if}
-        {#if instance?.version}<span>{instance.version}</span>{/if}{#if instance?.loader}<span>{instance.loader}</span>{/if}{#if instance?.minecraft_version}<span>MC {instance.minecraft_version}</span>{/if}
+        {#if instance?.version}<span>{instance.version}</span>{/if}{#if loader}<span>{loader}</span>{/if}{#if instance?.minecraft_version}<span>MC {instance.minecraft_version}</span>{/if}
         {#if job}
           <span title={`${job.source} → ${job.target}`}>{wb.languagePair(job)}</span><span>{wb.text[wb.jobStatus(job)]}</span>
           {#if job.is_example}<span class="badge">{wb.text.example}</span>{/if}
@@ -203,7 +229,7 @@
           </div>
         {/if}
         <Draft {wb} />
-        {#if wb.live?.preparing && !wb.liveId}<p class="factline" role="status">{words[wb.live.preparing.phase]}{#if wb.live.preparing.done != null && wb.live.preparing.total != null} · {wb.number(wb.live.preparing.done)} / {wb.number(wb.live.preparing.total)}{/if}</p>{/if}
+        {#if wb.live?.preparing && !wb.liveId}<p class="factline" role="status">{words[wb.live.preparing.phase]}{#if wb.live.preparing.done != null && wb.live.preparing.total != null}{` · ${wb.number(wb.live.preparing.done)} / ${wb.number(wb.live.preparing.total)}`}{/if}</p>{/if}
       {:else}
         {#snippet steps()}
           <div class="timeline">
@@ -211,7 +237,8 @@
             {#if scan}<div><Check /><b>{wb.text.scanned}</b><span>{wb.text.files} {wb.number(scan.files)} · {wb.text.strings} {wb.number(scan.entries)}</span></div>{/if}
             {#if run?.total != null}<div><Check /><b>{wb.text.plan}</b><span>{wb.text.strings} {wb.number(run.total)}</span></div>{/if}
             {#snippet stageRow(stage: NonNullable<typeof run>['phases'][number])}
-              <div class="phase-row">{#if stage.ended != null}<Check />{:else}<Clock />{/if}<b>{words[stage.phase]}</b>{#if stage.ended != null}<small>{wb.number((stage.ended-stage.started)/1000)}{words.seconds}</small>{/if}</div>
+              {@const ms = stage.ended == null ? 0 : stage.ended - stage.started}
+              <div class="phase-row">{#if stage.ended == null}<Clock />{:else if stage.stopped}<Pause />{:else}<Check />{/if}<b>{stage.ended != null && !stage.stopped ? finished[stage.phase] : words[stage.phase]}</b>{#if ms >= 1000}<small>{wb.elapsed(Math.round(ms / 1000))}</small>{/if}</div>
             {/snippet}
             {#if run && run.phases.length > 3}<details class="phase-history"><summary>{words.preflight} · {wb.number(run.phases.length-3)}</summary>{#each run.phases.slice(0,-3) as stage,i (i)}{@render stageRow(stage)}{/each}</details>{/if}
             {#each run?.phases.slice(-3) ?? [] as stage,i (i)}{@render stageRow(stage)}{/each}
@@ -226,21 +253,28 @@
             </div>
           </details>
           {#if requestIndex >= 0}{@render turns(wb.thread.entries.slice(requestIndex))}{/if}
-          <div class="byline review-byline"><AnvilMark class="h-3.5 w-4 text-cream"/><span>moru</span>{#if wb.reviewDesk?.aiModel}<span class="truncate" title={wb.reviewDesk.aiModel}>· {wb.reviewDesk.aiModel}</span>{/if}</div>
+          <div class="byline review-byline"><AnvilMark class="h-3.5 w-4 text-cream"/><span>moru</span>{#if wb.reviewDesk?.aiModel}<span class="truncate" title={wb.reviewDesk.aiModel}>· {modelName(wb.reviewDesk.aiModel)}</span>{/if}</div>
           {#if wb.reviewDesk?.id === job.id}{#key job.id}<ReviewProposals {wb} {job} />{/key}{/if}
         {:else}
-          {#if !attachmentEntry && job.state !== 'completed'}<div class="attachment-only">{@render attachment(job.modpack)}</div>{/if}
-        <div class="byline"><AnvilMark class="h-3.5 w-4 text-cream" /><span>moru</span>{#if job.model}<span>· {job.model}</span>{/if}{#if job.reasoning_effort}<span>· {settingsCopy[wb.locale].effort} {settingsCopy[wb.locale][job.reasoning_effort]}</span>{/if}<span>· {wb.time(run?.started ?? job.created_ms)}</span></div>
+          {#if !shownPack && job.state !== 'completed'}<div class="attachment-only">{@render attachment({ path: job.modpack, name: instance?.name ?? pack })}</div>{/if}
+        <div class="byline"><AnvilMark class="h-3.5 w-4 text-cream" /><span>moru</span>{#if job.model}<span title={job.model}>· {modelName(job.model, facts.find(job.model))}</span>{/if}{#if job.reasoning_effort}<span>· {settingsCopy[wb.locale].effort} {settingsCopy[wb.locale][job.reasoning_effort]}</span>{/if}<span>· {wb.time(run?.started ?? job.created_ms)}</span></div>
         {#if job.state === 'completed'}<details class="prior-steps"><summary>{wb.text.preparing} · {wb.text.plan}</summary>{@render steps()}</details>{:else}{@render steps()}{/if}
         {#if run?.error}<Notice text={wb.text} notice={{ title: 'error', detail: run.error }} />{/if}
-        {#if scan && job.state !== 'completed'}<div class="model-strip"><small>{wb.text.translateModel}</small><b>{job.model}</b>{#if !job.reasoning_effort && scan.estimate_expected_usd != null}<span>{wb.text.estimate} {wb.money(scan.estimate_expected_usd)}</span>{/if}</div>{/if}
+        {#if scan && job.state !== 'completed'}<div class="model-strip"><small>{wb.text.translateModel}</small><b title={job.model}>{modelName(job.model, facts.find(job.model))}</b>{#if local}<span>{wb.text.localCost}</span>{:else if !job.reasoning_effort && scan.estimate_expected_usd != null}<span>{wb.text.estimate} {wb.money(scan.estimate_expected_usd)}</span>{/if}</div>{/if}
         <div class="run-card">
           {#if job.state === 'running' || wb.liveId === job.id}<svg class="progress-ring" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="11" />{#if progressTotal && progressDone != null}<circle class="ring-value" cx="14" cy="14" r="11" pathLength="100" stroke-dasharray={Math.min(100,100*progressDone/progressTotal)+' 100'} />{/if}</svg>{:else if job.state === 'completed'}<Check class="ok-text" size={18}/>{:else}<Pause size={16}/>{/if}
-          <div class="min-w-0 flex-1"><b>{run?.signal === 'cancel' ? words.stopping : run?.signal === 'pause' ? words.pausing : preparing ? words[preparing.phase] : wb.text[wb.jobStatus(job)]}{#if progressTotal != null && progressDone != null} · {wb.number(progressDone)} / {wb.number(progressTotal)}{/if}</b>
-            <p class="factline">{#if elapsed}<span>{wb.text.elapsed} {elapsed}</span>{/if}{#if run?.failures}<span>{wb.text.failed} {wb.number(run.failures)}</span>{/if}{#if !elapsed}<span>{wb.date(job.updated_ms)}</span>{/if}</p></div>
+          <div class="min-w-0 flex-1"><b>{run?.signal === 'cancel' ? words.stopping : run?.signal === 'pause' ? words.pausing : preparing ? words[preparing.phase] : wb.text[wb.jobStatus(job)]}{#if progressTotal != null && progressDone != null}{` · ${wb.number(progressDone)} / ${wb.number(progressTotal)}`}{/if}</b>
+            <p class="factline">
+              {#if elapsed}<span>{wb.text.elapsed} {elapsed}</span>{/if}
+              {#if figures?.left != null}<span>{lanes.remaining.replace('{time}', wb.elapsed(roughSeconds(figures.left)))}</span>{/if}
+              {#if failed}<span>{wb.text.failed} {wb.number(failed)}</span>{/if}
+              {#if !elapsed}<span>{wb.date(job.updated_ms)}</span>{/if}
+            </p></div>
           {#if wb.liveId === job.id && run?.canInterrupt}<button class="control" type="button" disabled={Boolean(run.signal)} onclick={() => wb.signal(job!.id,'pause')}><Pause size={13}/>{wb.text.pause}</button>{/if}
         </div>
-        {#if pause && job.state === 'paused' && pause.reason !== 'user'}<p class="factline"><strong>{wb.text[pause.reason]}</strong>{#if pause.resume_at_ms}<span>{wb.text.availableAt} · {wb.date(pause.resume_at_ms)} {wb.time(pause.resume_at_ms)}</span>{/if}</p>{/if}
+        {#if pause && job.state === 'paused' && pause.reason !== 'user'}
+          <p class="factline"><strong>{wb.text[pause.reason]}</strong>{#if pause.resume_at_ms}<span>{wb.text.availableAt} · {@render reopen(pause.resume_at_ms)}</span>{/if}{#if rowsLeft > 0}<span>{lanes.leftRows.replace('{n}', wb.number(rowsLeft))}</span>{/if}</p>
+        {/if}
         {#if job.state === 'completed'}<CompletionShare {wb} {job} />{/if}
         {#if run?.workers.rows.length}<details class="completed-workers"><summary>{wb.text.workerRecord} · {words.retained} {wb.number(run.workers.rows.length)}</summary><WorkerActivity {wb} /></details>{/if}
         {#if job.is_mock && job.state === 'paused'}
@@ -248,12 +282,13 @@
         {:else if wb.canResume(job)}
           <StartControls {wb} {job} />
         {/if}
-        {#if result}
+        {#if result && totals}
           <div class="result-band stack">
             <dl class="result-figures">
-              {#each [[wb.text.passed,wb.number(result.stats.translated_entries)], [words.memoryHits,wb.number(result.stats.tm_hits)], [words.translationTime,wb.elapsed(result.stats.duration_seconds)], [wb.text.calls,wb.number(result.stats.usage.calls)], [wb.text.apiCost,job.api_price_known ? wb.money(result.stats.usage.cost) : '—'], [wb.text.failed,wb.number(result.stats.failed_entries)]] as [label,value] (label)}<div><dt>{label}</dt><dd>{value}</dd></div>{/each}
+              {#each [[wb.text.passed,wb.number(totals.translated)], [words.memoryHits,wb.number(totals.tm_hits)], [words.translationTime,wb.elapsed(Math.round(result.stats.duration_seconds))], local ? [lanes.cost,wb.text.localCost] : [wb.text.apiCost,job.api_price_known ? wb.money(result.stats.usage.cost) : '—'], [wb.text.failed,wb.number(totals.failed)]] as [label,value] (label)}<div><dt>{label}</dt><dd>{value}</dd></div>{/each}
             </dl>
-            {#if result.stats.pending_entries}<p class="factline">{wb.text.pending} {wb.number(result.stats.pending_entries)}</p>{/if}
+            {#if totals.pending}<p class="factline">{wb.text.pending} {wb.number(totals.pending)}</p>{/if}
+            <FailedRetry {wb} {job} stats={result.stats} />
             {#if result.unsupported_files.length}
               <details class="detail-text">
                 <summary class="warning-text">{wb.text.unsupported} · {wb.number(result.unsupported_files.length)}</summary>
@@ -268,7 +303,7 @@
             <pre class="raw-error mono mt-1">{result.report_warning}</pre>
           </details>
         {/if}
-        {#if job.state !== 'running'}
+        {#if wb.reviewDesk}
           <div class="actions">
             <button type="button" class="control" onclick={() => wb.doCommand('review')}>{wb.text.reviewOpen}</button>
             {#if job.state === 'completed'}
@@ -284,10 +319,16 @@
   <div class="composer-wrap">
     {#if menu.length}
       <div class="slash-menu" role="group" aria-label={wb.text.commandMenu}>
-        <h2 class="p-2 text-xs subtle">{wb.text.commandMenu}</h2>
-        {#each menu as [id, ko, label], index (id)}
-          <button class="side-action" class:highlight={index === commandIndex} type="button" onclick={() => selectCommand(id)}>
-            <span class="mono command-name">/{wb.locale === 'ko' ? ko : id}</span><span class="truncate subtle">{wb.text[label]}</span>
+        <h2 class="menu-title">{wb.text.commandMenu}</h2>
+        {#each menu as id, index (id)}
+          {@const [, ko, label] = byId.get(id)!}
+          {@const name = wb.locale === 'ko' ? ko : id}
+          {@const detail = id === 'account' ? [wb.text.discord, wb.account?.name].filter(Boolean).join(' · ') : commandDetail(name, wb.text[label])}
+          <button class={['side-action command', { highlight: index === commandIndex }]} type="button" onclick={() => selectCommand(id)}>
+            <span class="mono command-name">/{name}</span>
+            <span class="command-detail truncate subtle">{detail ?? ''}</span>
+            {#if id === 'review' && wb.reviewIssues}<span class="command-count">{wb.number(wb.reviewIssues)}</span>{/if}
+            {#if shortcuts[id]}<kbd>Ctrl+{shortcuts[id]}</kbd>{/if}
           </button>
         {/each}
       </div>
@@ -299,20 +340,20 @@
         oncompositionstart={() => (composing = true)}
         oncompositionend={() => { composing = false; compositionEnded = performance.now(); }}></textarea>
       <button type="button" class="icon-control quiet" aria-label={wb.text.attach} title={wb.text.attach}
-        disabled={wb.attaching || wb.scanning} onclick={() => wb.attach()}><Paperclip size={17} strokeWidth={1.5} /></button>
-      <button type="button" class:primary={Boolean(message.trim())} class="control send" aria-label={wb.text.send} title={wb.text.send}
+        disabled={wb.attaching || wb.scanning} onclick={() => wb.choosePack()}><Paperclip size={17} strokeWidth={1.5} /></button>
+      <button type="button" class={['control send', { primary: Boolean(message.trim()) }]} aria-label={wb.text.send} title={wb.text.send}
         disabled={!message.trim() || (wb.thread.inFlight && !message.startsWith('/'))} onclick={send}><ArrowUp size={17} strokeWidth={1.5} /></button>
     </div>
     <div class="context-row">
-      <span class="flex min-w-0 items-center gap-1" title={job?.modpack ?? wb.folder ?? wb.text.noFolder}>
+      <span class="context-folder" title={job?.modpack ?? wb.folder ?? wb.text.noFolder}>
         <Folder size={13} strokeWidth={1.5} class="shrink-0" />
         <span class="truncate">{job ? jobName(job) : wb.folder ? wb.folderName : wb.text.noFolder}</span>
       </span>
-      <button type="button" title={wb.settings?.lead_model || wb.text.direct} onclick={() => wb.open('models')}>
-        <Cpu size={13} strokeWidth={1.5} /><span class="truncate">{wb.text.chatModel} · {wb.settings?.lead_model || wb.text.direct}</span>
+      <button type="button" title={`${wb.text.chatModel} · ${chatModel || wb.text.direct}`} onclick={() => wb.open('models')}>
+        <MessageSquare size={13} strokeWidth={1.5} /><span class="truncate"><span class="prefix">{`${wb.text.chatModel} · `}</span>{chatModel ? modelName(chatModel, facts.find(chatModel)) : wb.text.direct}</span>
       </button>
-      <button type="button" title={job?.model || wb.settings?.translate_model || wb.text.noModel} onclick={() => wb.open('models')}>
-        <Cpu size={13} strokeWidth={1.5} /><span class="truncate">{wb.text.translateModel} · {job?.model || wb.settings?.translate_model || wb.text.noModel}</span>
+      <button type="button" title={`${wb.text.translateModel} · ${translateModel || wb.text.noModel}`} onclick={() => wb.open('models')}>
+        <Cpu size={13} strokeWidth={1.5} /><span class="truncate"><span class="prefix">{`${wb.text.translateModel} · `}</span>{translateModel ? modelName(translateModel, facts.find(translateModel)) : wb.text.noModel}</span>
       </button>
       <button type="button" title={wb.account?.name ?? wb.text.anonymous} onclick={() => wb.open('account')}>
         <User size={13} strokeWidth={1.5} /><span class="truncate">{wb.account?.name ?? wb.text.anonymous}</span>
@@ -345,11 +386,12 @@
   .model-strip { display:flex; flex-wrap:wrap; align-items:center; gap:8px; border:1px solid var(--line); background:var(--surface); border-radius:var(--radius-card); padding:9px 12px; font-size:var(--text-xs); }
   .model-strip b { overflow-wrap:anywhere; }
   .conversation { container-type:inline-size; }
+  @container (max-width:640px) {
+    .context-row .prefix { display:none; }
+  }
   @container (max-width:390px) {
     .conversation-track,.pack-header,.composer-wrap { padding-inline:14px !important; }
-    .context-row { flex-wrap:wrap; }
-    .context-row > :first-child,.context-row > button:nth-child(2) { flex-basis:100%; }
-    .context-row > button:last-child { margin-inline-start:auto; }
+    .context-row > .context-folder { display:none; }
   }
   .message { display: grid; justify-items: start; gap: 4px; min-width: 0; }
   .message header { display: flex; align-items: center; gap: 6px; color: var(--fg-muted); font-size: var(--text-xs); }
@@ -361,7 +403,7 @@
   .attachment-only { align-self: flex-end; max-width: 94%; }
   .attached-card { display:flex; align-items:center; gap:10px; min-width:0; max-width:100%; padding:9px; border:1px solid var(--line); border-radius:var(--radius-control); background:var(--bg-deep); }
   .bubble .attached-card { margin-top:8px; }
-  .attached-card span { min-width:0; } .attached-card b,.attached-card small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .attached-card > span { min-width:0; } .attached-card b { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .attached-card small { color:var(--fg-muted); font-family:var(--font-mono); max-width:32ch; }
   .header-icon { width:36px; height:36px; border-radius:var(--radius-control); object-fit:cover; }
   .byline, .rename-row, .run-card { display:flex; align-items:center; gap:8px; }
@@ -384,23 +426,34 @@
   .job-options { position:absolute; z-index:5; inset:calc(100% + 5px) 0 auto auto; min-width:210px; padding:5px; background:var(--surface-2); border:1px solid var(--line-strong); box-shadow:var(--shadow-pop); border-radius:var(--radius-pop); }
   .job-options button { display:flex; align-items:center; gap:10px; width:100%; min-height:33px; padding:5px 10px; text-align:start; }
   .job-options button:hover { background:var(--surface); }
-  .composer-wrap { position: relative; padding: 12px 22px 8px; border-top: 1px solid var(--line-soft); background: var(--bg); }
+  .composer-wrap { position: relative; padding: 10px 22px 6px; border-top: 1px solid var(--line-soft); background: var(--bg); }
   .composer { display: flex; align-items: flex-end; gap: 4px; min-width: 0; padding: 5px 6px 5px 16px; border: 1px solid var(--line); border-radius: 22px; background: var(--surface); }
   .composer:focus-within { border-color: var(--line-strong); }
   .composer-input { flex: 1; min-width: 0; min-height: 32px; max-height: 126px; padding: 4px 2px; resize: none; border: 0; background: transparent; color: var(--fg); font-size: var(--text-base); line-height: var(--leading-body); }
   .composer-input::placeholder { color: var(--fg-subtle); }
   .send { width: 32px; padding: 0; border-radius: var(--radius-full); }
+  /* One line at every width, so the composer never pushes the start row out of view. */
   .context-row { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 5px; color: var(--fg-muted); font-size: var(--text-xs); }
-  .context-row button { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; padding: 2px; }
-  .context-row > button:last-child { margin-inline-start:auto; flex:none; }
+  .context-row > * { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; }
+  .context-row button { padding: 2px; }
+  .context-row > button:last-child { margin-inline-start:auto; flex:none; max-width:30%; }
   .context-row button:hover { color: var(--fg); }
-  .context-row button :global(svg) { flex: none; }
-  .slash-menu { position: absolute; inset: auto 20px calc(100% - 4px); z-index: 2; max-height: 40vh; overflow: auto; padding: 4px; border: 1px solid var(--line-strong); border-radius: var(--radius-pop); background: var(--bg-deep); box-shadow: var(--shadow-pop); }
+  .context-row :global(svg) { flex: none; }
+  .slash-menu { position: absolute; inset: auto auto calc(100% - 4px) 20px; z-index: 2; width: min(400px, calc(100% - 40px)); max-height: 40vh; overflow: auto; padding: 4px; border: 1px solid var(--line-strong); border-radius: var(--radius-pop); background: var(--bg-deep); box-shadow: var(--shadow-pop); }
+  .menu-title { padding: 6px 8px; color: var(--fg-subtle); font-size: var(--text-xs); }
+  .command { min-height: 40px; }
   .slash-menu button.highlight { background: var(--surface-2); }
-  .command-name { min-width: 88px; }
+  .command-name { flex: none; min-width: 88px; }
+  .command-detail { flex: 1; min-width: 0; }
+  .command-count { flex: none; color: var(--warn); font-variant-numeric: tabular-nums; }
+  kbd { flex: none; padding-inline: 4px; border: 1px solid var(--line); border-radius: var(--radius-control); color: var(--fg-subtle); font: var(--text-2xs)/var(--leading-body) var(--font-en); }
   @media (max-width: 1050px) {
     .pack-header, .conversation-track, .composer-wrap { padding-inline: 12px; }
-    .slash-menu { inset-inline: 12px; }
-    .context-row { flex-wrap: wrap; gap: 2px 8px; }
+    .slash-menu { inset-inline-start: 12px; width: min(400px, calc(100% - 24px)); }
+  }
+  @media (max-height: 640px) {
+    .pack-header { min-height: 52px; padding-block: 6px; }
+    .composer-wrap { padding-block: 8px 4px; }
+    .context-row { margin-top: 3px; }
   }
 </style>

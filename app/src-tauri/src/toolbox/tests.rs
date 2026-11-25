@@ -1,5 +1,7 @@
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use moru_core::glossary::{GlossaryStore, LangPair, TermOrigin, TermRule};
 use moru_translate::{JobDir, JobOptions, JobRecord, JobState};
 use serde_json::json;
 
@@ -327,4 +329,101 @@ fn portable_glossary_sync_never_selects_an_ambient_origin() {
     ] {
         assert!(sync_origin(&wb, Some(origin)).is_err());
     }
+}
+
+/// Gives the set answer to every approval and keeps what it was asked.
+struct Answer(AtomicBool, Mutex<Vec<String>>);
+
+impl Shell for Answer {
+    fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+        panic!("fixture did not invoke a picker");
+    }
+
+    fn pick_tool_path(&self, _: ToolPickKind, _: &str) -> Result<Option<PathBuf>, String> {
+        panic!("fixture did not invoke a picker");
+    }
+
+    fn confirm(&self, title: &str, message: &str) -> Result<bool, String> {
+        lock(&self.1).push(format!("{title}\n{message}"));
+        Ok(self.0.load(Ordering::SeqCst))
+    }
+
+    fn open_browser(&self, _: &Url) -> Result<(), String> {
+        panic!("fixture did not open a browser");
+    }
+}
+
+async fn approve(wb: &Workbench, id: &str, form: Value) -> Result<bool, String> {
+    let input = Input::new(&ToolboxState::default(), tool(id).unwrap(), map(form), None)?;
+    wb.approve_deletion(id, &input, &wb.0.data).await
+}
+
+#[tokio::test]
+async fn deleting_saved_data_asks_with_the_count_and_never_for_nothing() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let shell = Arc::new(Answer(AtomicBool::new(false), Mutex::default()));
+    let wb = Workbench::new(
+        root.join("data"),
+        Environment::Portable {
+            fixture: root.clone(),
+            model_origin: None,
+            web_origin: None,
+        },
+        shell.clone(),
+    )
+    .unwrap();
+    let data = wb.0.data.clone();
+    let pair = LangPair::new("en_us", "ko_kr");
+
+    // Nothing to delete: no question, and the procedure does not run.
+    assert!(!approve(&wb, "tm purge", json!({})).await.unwrap());
+    assert!(
+        !data.join("memory.sqlite3").exists(),
+        "counting made a memory"
+    );
+    let memory = moru_runtime::open_memory(&data).unwrap();
+    assert!(memory.remember(&pair, "Iron Ingot", "철 주괴", "g"));
+    assert!(!approve(&wb, "tm purge", json!({})).await.unwrap());
+    assert!(!approve(&wb, "glossary reset", json!({})).await.unwrap());
+    let store = GlossaryStore::new(data.join("glossaries"));
+    store
+        .upsert(&pair, TermRule::new("Wither", "위더", TermOrigin::Manual))
+        .unwrap();
+    store.merge_extracted(&pair, [("Gear", "기어")]).unwrap();
+    let mut rows = store.load(&pair);
+    rows.push(TermRule::new("Stone", "돌", TermOrigin::Community));
+    store.save(&pair, &rows).unwrap();
+    let creeper = json!({"source_term": "Creeper"});
+    assert!(!approve(&wb, "glossary remove", creeper).await.unwrap());
+    assert!(lock(&shell.1).is_empty());
+
+    // Declined: nothing is deleted.
+    let declined = approve(&wb, "glossary reset", json!({})).await;
+    assert_eq!(declined.unwrap_err(), "Cancelled by the user.");
+    assert_eq!(
+        *lock(&shell.1),
+        ["용어 지우기\n용어 2개를 지울까요?\nen_us → ko_kr"]
+    );
+    assert_eq!(store.load(&pair).len(), 3);
+
+    // Accepted: the procedure runs and deletes what was counted.
+    shell.0.store(true, Ordering::SeqCst);
+    let wither = json!({"source_term": "Wither", "source": "en_us"});
+    assert!(approve(&wb, "glossary remove", wither).await.unwrap());
+    assert_eq!(
+        lock(&shell.1)[1],
+        "용어 지우기\n용어 1개를 지울까요?\n‘Wither’ · en_us → ko_kr"
+    );
+    assert!(store.remove(&pair, "Wither", &[]).unwrap());
+    assert!(approve(&wb, "glossary reset", json!({})).await.unwrap());
+    assert_eq!(
+        lock(&shell.1)[2],
+        "용어 지우기\n용어 1개를 지울까요?\nen_us → ko_kr"
+    );
+    assert_eq!(store.reset(&pair).unwrap(), 1);
+
+    // Other procedures never ask.
+    assert!(approve(&wb, "tm stats", json!({})).await.unwrap());
+    assert_eq!(lock(&shell.1).len(), 3);
 }

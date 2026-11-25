@@ -8,12 +8,13 @@ mod locations;
 mod models;
 mod picture_models;
 mod pictures;
+mod prompts;
 mod review_actions;
 mod toolbox;
 mod web;
 mod worlds;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -66,20 +67,14 @@ pub enum ToolPickKind {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderPage {
-    Claude,
     AnthropicConsole,
-    AnthropicTerms,
     ChatgptUsage,
 }
 
 impl ProviderPage {
     fn url(self) -> &'static str {
         match self {
-            Self::Claude => "https://claude.ai/login",
             Self::AnthropicConsole => "https://platform.claude.com/settings/keys",
-            Self::AnthropicTerms => {
-                "https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use"
-            }
             Self::ChatgptUsage => "https://chatgpt.com/settings/usage",
         }
     }
@@ -142,6 +137,9 @@ pub struct Settings {
     pub review_merge_model: String,
     /// Explicit choices only, keyed by the full provider/model identifier.
     pub model_efforts: BTreeMap<String, Effort>,
+    /// Paid chat models the person allowed once, by provider/model. Only the
+    /// native prompt adds one; settings can only remove them.
+    pub approved_chat_models: BTreeSet<String>,
     pub compact_short_batches: bool,
     pub auto_upload: bool,
     pub report_errors: bool,
@@ -159,6 +157,7 @@ impl Default for Settings {
             summarize_model: String::new(),
             review_merge_model: String::new(),
             model_efforts: BTreeMap::new(),
+            approved_chat_models: BTreeSet::new(),
             compact_short_batches: true,
             auto_upload: true,
             report_errors: true,
@@ -202,6 +201,7 @@ pub struct Job {
     display_name: Option<String>,
     instance: Option<InstanceMetadata>,
     export_directory: Option<String>,
+    export_automatic: bool,
     can_open_instance: bool,
     source: String,
     target: String,
@@ -229,9 +229,10 @@ struct Inner {
     shell: Arc<dyn Shell>,
     preferences: Mutex<Preferences>,
     selected: Mutex<Option<Selection>>,
-    launcher_gate: Mutex<()>,
+    launcher_gate: Mutex<launchers::MetadataCache>,
     world_source: Mutex<Option<worlds::WorldSelection>>,
     pictures: Mutex<pictures::PictureDesk>,
+    review_approvals: review_actions::ReviewApprovals,
     local_account: Mutex<Option<(Account, DesktopToken)>>,
     web_login: web::WebLoginAttempts,
     operations: Mutex<HashMap<String, Option<(Uuid, JobControl)>>>,
@@ -286,9 +287,10 @@ impl Workbench {
             shell,
             preferences: Mutex::new(preferences),
             selected: Mutex::new(None),
-            launcher_gate: Mutex::new(()),
+            launcher_gate: Mutex::new(Default::default()),
             world_source: Mutex::new(None),
             pictures: Mutex::new(Default::default()),
+            review_approvals: Default::default(),
             local_account: Mutex::new(None),
             web_login: Default::default(),
             operations: Mutex::new(HashMap::new()),
@@ -404,11 +406,6 @@ impl Workbench {
     }
 
     pub async fn choose_example(&self) -> Result<String, String> {
-        self.approve(
-            "예제 모드팩",
-            "내 모드팩 대신 모루의 예제 모드팩을 열어요.".into(),
-        )
-        .await?;
         let this = self.clone();
         blocking(move || {
             let example = canonical_dir(this.0.environment.example())?;
@@ -446,7 +443,7 @@ impl Workbench {
             .ok_or_else(|| "Choose a modpack folder first.".into())
     }
 
-    pub async fn save_settings(&self, settings: Settings) -> Result<Settings, String> {
+    pub async fn save_settings(&self, mut settings: Settings) -> Result<Settings, String> {
         for model in [
             &settings.lead_model,
             &settings.translate_model,
@@ -465,16 +462,30 @@ impl Workbench {
         }
         let this = self.clone();
         blocking(move || {
-            let mut current = lock(&this.0.preferences);
-            let next = Preferences {
-                settings,
-                installation_id: current.installation_id,
-            };
-            write_json(&this.0.data.join("workbench.json"), &next)?;
-            *current = next;
-            Ok(current.settings.clone())
+            this.change_settings(|current| {
+                // Revoking is always allowed; granting is the chat prompt's job.
+                let approved = &current.approved_chat_models;
+                settings
+                    .approved_chat_models
+                    .retain(|id| approved.contains(id));
+                *current = settings;
+            })
         })
         .await
+    }
+
+    /// Apply one change to the latest settings and keep it on disk.
+    fn change_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+        let mut current = lock(&self.0.preferences);
+        let mut settings = current.settings.clone();
+        change(&mut settings);
+        let next = Preferences {
+            settings,
+            installation_id: current.installation_id,
+        };
+        write_json(&self.0.data.join("workbench.json"), &next)?;
+        *current = next;
+        Ok(current.settings.clone())
     }
 
     fn settings(&self) -> Settings {
@@ -549,6 +560,7 @@ impl Workbench {
             display_name: location.display_name,
             instance: location.instance,
             export_directory: location.export_directory,
+            export_automatic: location.export_automatic,
             can_open_instance: location.can_open_instance,
             source: source.clone(),
             target: target.clone(),
@@ -594,6 +606,8 @@ impl Workbench {
         }
     }
 
+    /// Native yes/no prompt, only before money is spent or something is
+    /// published: a short question and its numbers, never an explanation.
     async fn approve(&self, title: &'static str, message: String) -> Result<(), String> {
         let gate = self
             .0

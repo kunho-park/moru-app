@@ -3,8 +3,8 @@
   import { untrack } from 'svelte';
   import type { ChatGptConnection } from './chatgpt.svelte';
   import type { Model } from './ipc';
-  import { canAssignModel, chatgptProvider, isLocalProvider } from './providers';
-  import { providerNames, type SetupCatalog } from './setupCatalog.svelte';
+  import { canAssignModel, chatgptProvider, isLocalProvider, providerName } from './providers';
+  import type { SetupCatalog } from './setupCatalog.svelte';
   import { setupCopy } from './setupCopy';
   import type { WorkbenchState } from './state.svelte';
 
@@ -22,6 +22,9 @@
   let manual = $state('');
   let manualModels = $state.raw<Row[]>([]);
   const saved = untrack(() => [wb.settings?.lead_model, wb.settings?.translate_model].filter((s): s is string => !!s));
+  const local = (model: Row) => isLocalProvider(model.id.split('/', 1)[0]!);
+  // Chat runs tools and needs 64K of context; unknown capabilities stay selectable.
+  const canChat = (model: Row) => model.tool_calls !== false && (model.context_tokens == null || model.context_tokens >= 65_536);
   let all = $derived.by(() => {
     const rows = new Map<string, Row>();
     for (const model of chatgpt.models ?? []) rows.set(model.id, model);
@@ -31,9 +34,9 @@
     for (const value of [lead, translation, ...saved]) {
       if (value && !rows.has(value) && value.includes('/') && canAssignModel(value, chatgpt.models)) rows.set(value, { id: value, name: value.slice(value.indexOf('/') + 1) });
     }
-    const remote: Row[] = [], local: Row[] = [];
-    for (const row of rows.values()) (isLocalProvider(row.id.split('/', 1)[0]!) ? local : remote).push(row);
-    return remote.concat(local);
+    const remote: Row[] = [], locals: Row[] = [];
+    for (const row of rows.values()) (local(row) ? locals : remote).push(row);
+    return remote.concat(locals);
   });
   let counts = $derived.by(() => {
     const result = new Map<string, number>();
@@ -44,9 +47,25 @@
     const q = query.trim().toLowerCase();
     return all.filter(m => (!filter || m.id.startsWith(`${filter}/`)) && (!q || `${m.id} ${m.name}`.toLowerCase().includes(q)) && (!toolsOnly || m.tool_calls === true));
   });
+  // A column appears only when some listed model has a value for it.
+  let shown = $derived({
+    context: filtered.some(m => m.context_tokens != null),
+    price: filtered.some(m => local(m) || m.input_usd_per_m != null || m.output_usd_per_m != null),
+    tools: filtered.some(m => m.tool_calls != null),
+  });
+  let width = $derived(4 + Number(shown.context) + Number(shown.price) + Number(shown.tools));
   let manualProvider = $derived(filter || provider);
   let loading = $derived(catalog.states.get(provider)?.state === 'checking' || (provider === chatgptProvider && chatgpt.catalog.state === 'loading'));
   let unknown = $derived(provider === chatgptProvider ? chatgpt.catalog.state === 'error' : catalog.states.get(provider)?.state === 'unknown');
+  // With exactly one usable model there is nothing to choose: take it once.
+  let preselected = false;
+  $effect(() => {
+    if (preselected || loading || all.length !== 1) return;
+    preselected = true;
+    const only = all[0]!;
+    if (!translation) translation = only.id;
+    if (!lead && canChat(only)) lead = only.id;
+  });
   function addLocal() {
     const name = manual.trim();
     if (!name || /\s/.test(name) || !isLocalProvider(manualProvider) || disabled) return;
@@ -55,38 +74,44 @@
     translation = value;
     query = ''; toolsOnly = false; manual = '';
   }
+  function price(model: Row) {
+    if (local(model)) return wb.money(0);
+    const input = model.input_usd_per_m, output = model.output_usd_per_m;
+    return input == null && output == null ? '—' : `${input != null ? wb.money(input) : '—'} / ${output != null ? wb.money(output) : '—'}`;
+  }
 </script>
 
 <div class="model-browser">
   <div class="filters"><button class="chip" type="button" aria-pressed={!filter} onclick={() => { filter = ''; limit = 75; }}>{wb.text.all} <span>{wb.number(all.length)}</span></button>
-    {#each counts as [source, n] (source)}<button class="chip" type="button" aria-pressed={filter === source} onclick={() => { filter = source; limit = 75; }}>{providerNames.get(source) ?? source} <span>{wb.number(n)}</span></button>{/each}
+    {#each counts as [source, n] (source)}<button class="chip" type="button" aria-pressed={filter === source} onclick={() => { filter = source; limit = 75; }}>{providerName(source)} <span>{wb.number(n)}</span></button>{/each}
     <label class="tools"><input type="checkbox" bind:checked={toolsOnly} />{copy.toolsOnly}</label>
   </div>
   {#if all.length > 12 || query}<label class="search"><Search size={14} aria-hidden="true" /><input type="search" placeholder={wb.text.modelSearch} aria-label={wb.text.modelSearch} bind:value={query} /></label>{/if}
   <div class={['table-wrap', { 'long-list': filtered.length > 12 }]}>
     <table aria-label={wb.text.models}>
-      <thead><tr><th>{wb.text.models}</th><th>{copy.where}</th><th class="num">{copy.context}</th><th class="num">{copy.price}</th><th>{copy.speed}</th><th>{copy.tools}</th><th class="role">{wb.text.chat}</th><th class="role">{wb.text.target}</th></tr></thead>
+      <thead><tr><th>{wb.text.models}</th><th>{copy.where}</th>{#if shown.context}<th class="num">{copy.context}</th>{/if}{#if shown.price}<th class="num">{copy.price}</th>{/if}{#if shown.tools}<th>{copy.tools}</th>{/if}<th class="role">{wb.text.chat}</th><th class="role">{wb.text.target}</th></tr></thead>
       <tbody>
         {#each filtered.slice(0,limit) as model, i (model.id)}
           {@const source = model.id.split('/',1)[0]!}
-          {#if isLocalProvider(source) && (!i || !isLocalProvider(filtered[i - 1]!.id.split('/',1)[0]!))}
-            <tr class="divider"><td colspan="8">{wb.text.local}</td></tr>
+          {#if local(model) && (!i || !local(filtered[i - 1]!))}
+            <tr class="divider"><td colspan={width}>{wb.text.local}</td></tr>
           {/if}
           <tr class={{ chosen: lead === model.id || translation === model.id }}>
             <th scope="row"><strong>{model.name}</strong><small>{model.id.slice(source.length + 1)}</small></th>
-            <td>{providerNames.get(source) ?? source}</td><td class="num">{model.context_tokens != null ? wb.number(model.context_tokens) : '—'}</td>
-            <td class="num">{model.input_usd_per_m != null ? wb.money(model.input_usd_per_m) : '—'} / {model.output_usd_per_m != null ? wb.money(model.output_usd_per_m) : '—'}</td>
-            <td title={copy.unavailable}>—</td><td class={{ good: model.tool_calls === true }}>{model.tool_calls == null ? '—' : model.tool_calls ? copy.yes : copy.no}</td>
-            <td class="role"><input type="radio" name={`${id}-lead`} aria-label={`${wb.text.chatModel}: ${model.id}`} checked={lead === model.id} {disabled} onchange={() => (lead = model.id)} /></td>
-            <td class="role"><input type="radio" name={`${id}-translation`} aria-label={`${wb.text.translateModel}: ${model.id}`} checked={translation === model.id} {disabled} onchange={() => (translation = model.id)} /></td>
+            <td>{providerName(source)}</td>
+            {#if shown.context}<td class="num">{model.context_tokens != null ? wb.number(model.context_tokens) : '—'}</td>{/if}
+            {#if shown.price}<td class="num">{price(model)}</td>{/if}
+            {#if shown.tools}<td class={{ good: model.tool_calls === true }}>{model.tool_calls == null ? '—' : model.tool_calls ? copy.yes : copy.no}</td>{/if}
+            <td class="role"><input type="radio" name={`${id}-lead`} aria-label={`${wb.text.chatModel}: ${model.name}`} checked={lead === model.id} {disabled} onchange={() => (lead = model.id)} /></td>
+            <td class="role"><input type="radio" name={`${id}-translation`} aria-label={`${wb.text.translateModel}: ${model.name}`} checked={translation === model.id} {disabled} onchange={() => (translation = model.id)} /></td>
           </tr>
-        {:else}<tr><td colspan="8" class="empty"><span role="status">{loading ? copy.checking : unknown ? copy.unknown : toolsOnly || query.trim() || filter ? wb.text.noMatches : provider === chatgptProvider && !chatgpt.models ? wb.text.chatGptChooseListed : wb.text.noModels}</span></td></tr>{/each}
+        {:else}<tr><td colspan={width} class="empty"><span role="status">{loading ? copy.checking : unknown ? copy.unknown : toolsOnly || query.trim() || filter ? wb.text.noMatches : provider === chatgptProvider && !chatgpt.models ? wb.text.chatGptChooseListed : wb.text.noModels}</span></td></tr>{/each}
       </tbody>
     </table>
   </div>
   {#if filtered.length > limit}<button class="control quiet" type="button" onclick={() => (limit += 75)}>{copy.moreModels} · {wb.number(filtered.length - limit)}</button>{/if}
   {#if lead}<button class="control quiet" type="button" {disabled} onclick={() => (lead = '')}>{wb.text.chatModel} · {wb.text.clear}</button>{/if}
-  {#if isLocalProvider(manualProvider)}<details class="manual" open={!all.length && !loading}><summary>{wb.text.localName} · {providerNames.get(manualProvider)}</summary>
+  {#if isLocalProvider(manualProvider)}<details class="manual" open={!all.length && !loading}><summary>{wb.text.localName} · {providerName(manualProvider)}</summary>
     <form onsubmit={(e) => { e.preventDefault(); void addLocal(); }}><input type="text" class="field mono" aria-label={wb.text.localName} bind:value={manual} spellcheck="false" autocomplete="off" {disabled} />
       <button class="control" type="submit" disabled={disabled || !manual.trim() || /\s/.test(manual.trim())}>{wb.text.useModel}</button></form></details>{/if}
 </div>
@@ -95,7 +120,7 @@
   .model-browser { min-width:0; } .filters { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:12px; }
   .chip { min-height:28px; padding:2px 10px; color:var(--fg-2); background:var(--surface-2); border-radius:var(--radius-control); font-size:var(--text-xs); } .chip span { opacity:.8; }
   .chip[aria-pressed='true'] { color:var(--bg-deep); background:var(--cream); }
-  .tools { margin-inline-start:auto; display:flex; align-items:center; gap:8px; color:var(--fg-muted); font-size:var(--text-xs); cursor:pointer; }
+  .tools { margin-inline-start:auto; display:flex; align-items:center; gap:8px; min-height:44px; color:var(--fg-muted); font-size:var(--text-xs); cursor:pointer; }
   .tools input { appearance:none; width:28px; height:16px; border-radius:12px; background:var(--surface-2); border:1px solid var(--line); cursor:pointer; }
   .tools input::before { content:''; display:block; width:10px; height:10px; margin:2px; background:var(--fg-muted); border-radius:50%; }
   .tools input:checked { background:var(--sage); } .tools input:checked::before { margin-inline-start:14px; background:var(--on-sage); }
@@ -104,7 +129,7 @@
   .table-wrap { overflow:auto; border:1px solid var(--line); border-radius:var(--radius-card); }
   .table-wrap.long-list { max-height: min(48vh, 32rem); }
   .long-list thead th { position: sticky; top: 0; z-index: 1; }
-  table { width:100%; min-width:665px; border-collapse:collapse; font-size:var(--text-sm); color:var(--fg-2); }
+  table { width:100%; min-width:520px; border-collapse:collapse; font-size:var(--text-sm); color:var(--fg-2); }
   tbody tr.divider { height:26px; background:var(--bg-deep); color:var(--fg-muted); font-size:var(--text-xs); }
   .divider td { padding-block:4px; }
   th, td { padding:8px 10px; text-align:start; } th:first-child { min-width:140px; } thead th { background:var(--surface); color:var(--fg-muted); font-size:var(--text-xs); font-weight:500; }
@@ -112,10 +137,7 @@
   tbody th { max-width:230px; overflow-wrap:anywhere; } tbody strong { font-weight:600; color:var(--fg); } small { display:block; color:var(--fg-muted); font:var(--text-xs)/1.45 var(--font-mono); }
   .num { text-align:end; font-variant-numeric:tabular-nums; } .role { text-align:center; } .role input { width:18px; height:18px; margin:0; vertical-align:middle; }
   .good { color:var(--ok); } .empty { color:var(--fg-muted); text-align:center; }
-  .manual { font-size:var(--text-xs); color:var(--fg-muted); padding:8px 0; } .manual summary { width:fit-content; cursor:pointer; }
+  .manual { font-size:var(--text-xs); color:var(--fg-muted); padding:8px 0; } .manual summary { width:fit-content; min-height:44px; display:flex; align-items:center; cursor:pointer; }
   form { max-width:460px; display:flex; align-items:center; gap:8px; margin:8px 0; } form input { min-width:0; }
-  @media (max-width:850px) {
-    table { min-width:500px; } th,td { padding:6px; } th:first-child { min-width:100px; }
-    th:nth-child(5), td:nth-child(5) { display:none; }
-  }
+  @media (max-width:850px) { table { min-width:440px; } th,td { padding:6px; } th:first-child { min-width:100px; } }
 </style>

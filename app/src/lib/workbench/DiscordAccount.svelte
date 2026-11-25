@@ -4,14 +4,15 @@
   import { accountCopy } from './accountCopy';
   import type { WorkbenchState } from './state.svelte';
 
-  let { wb, onConnected }: { wb: WorkbenchState; onConnected?: () => void } = $props();
+  /** `primary` only where signing in is the screen's one action (Settings › 계정). */
+  let { wb, primary = false }: { wb: WorkbenchState; primary?: boolean } = $props();
   type Problem = 'discordSignInError' | 'discordSignOutError' | 'discordCommunityError';
   let problem = $state<Problem | null>(null);
   let attempt = $state<symbol | null>(null);
   let joining = $state(false);
   let copy = $derived(accountCopy(wb.locale));
   let canJoin = $derived(wb.client.kind === 'native' && !!wb.webOrigin);
-  const guidance = $props.id();
+  const status = $props.id();
 
   function cancel() {
     if (!attempt) return;
@@ -26,12 +27,9 @@
     const started = Symbol();
     attempt = started;
     problem = null;
-    let connected = false;
-    try { connected = await wb.signIn(); }
+    try { await wb.signIn(); }
     catch { if (attempt === started) problem = 'discordSignInError'; }
-    if (attempt !== started) return;
-    attempt = null;
-    if (connected) onConnected?.();
+    if (attempt === started) attempt = null;
   }
 
   async function signOut() {
@@ -58,7 +56,7 @@
       <strong>{wb.text.discord}</strong>
       <p class="factline">{copy.communityUse}</p>
     </div>
-    <span class={['badge', { good: wb.account && !wb.signingOut }]} role="status">
+    <span id={status} class={['badge', { good: wb.account && !wb.signingOut }]} role="status">
       {#if wb.signingIn}{wb.text.signInWait}
       {:else if wb.signingOut}{copy.signingOut}
       {:else if wb.account}<Check size={12} strokeWidth={2} />{copy.connected}
@@ -68,7 +66,6 @@
   </div>
 
   {#if wb.account}<p class="account-name"><bdi>{wb.account.name}</bdi></p>{/if}
-  {#if wb.signingIn}<p class="factline" id={guidance}>{copy.discordBrowser}</p>{/if}
   {#if problem}<p class="danger-text" role="alert">{copy[problem]}</p>{/if}
 
   <div class="actions">
@@ -77,9 +74,9 @@
         <LogOut size={15} strokeWidth={1.5} />{wb.text.signOut}
       </button>
     {:else if wb.webOrigin}
-      <button type="button" class={['control', { primary: !wb.signingIn }]}
+      <button type="button" class={['control', { primary: primary && !wb.signingIn }]}
         disabled={wb.signingOut || (wb.signingIn && !attempt)}
-        aria-describedby={wb.signingIn ? guidance : undefined}
+        aria-describedby={wb.signingIn ? status : undefined}
         onclick={() => wb.signingIn ? cancel() : signIn()}>
         {#if wb.signingIn}<X size={15} strokeWidth={1.5} />{copy.discordCancel}
         {:else}<LogIn size={15} strokeWidth={1.5} />{wb.text.signIn}{/if}

@@ -1,27 +1,32 @@
 <script lang="ts">
   import { Check, FolderOpen, X } from '@lucide/svelte';
   import type { Job } from './ipc';
-  import { publicationCopy } from './publication';
+  import { publicationCopy, receiptTitle } from './publication';
   import type { WorkbenchState } from './state.svelte';
   let {wb,job,dismiss}:{wb:WorkbenchState;job:Job;dismiss?:()=>void} = $props();
   const text = $derived(publicationCopy(wb.locale));
   const receipt = $derived(wb.lastExport(job.id));
   const directory = $derived(receipt?.directory ?? job.export_directory);
+  // An export made this session says what it is; otherwise the job does.
+  const automatic = $derived(receipt?.automatic ?? job.export_automatic);
   let busy = $state(false);
+  // While the folder is being rebuilt, opening it would show the old files.
+  const rebuilding = $derived(wb.exporting.has(job.id));
+  const title = $derived(receiptTitle(wb.locale, automatic, rebuilding));
   async function open() {
-    if (!directory || busy) return;
+    if (!directory || busy || rebuilding) return;
     busy = true;
     try { await wb.openExportFolder(job.id); }
     finally { busy = false; }
   }
 </script>
 {#if directory}
-  <section aria-label={text.saved} class="receipt">
+  <section aria-label={title} class="receipt">
     <Check size={16} class="ok-text" aria-hidden="true" />
-    <div><strong role="status">{text.saved}</strong>{#if receipt?.files.length}<small> · {wb.text.files} {wb.number(receipt.files.length)}</small>{/if}
-      <button data-export-path type="button" class="path mono" title={directory} disabled={busy} onclick={open}>{directory}</button>
+    <div><strong role="status">{title}</strong>{#if receipt?.files.length}<small>{` · ${wb.text.files} ${wb.number(receipt.files.length)}`}</small>{/if}
+      <button data-export-path type="button" class="path mono" title={directory} disabled={busy || rebuilding} onclick={open}>{directory}</button>
     </div>
-    <div class="buttons"><button type="button" class="control" disabled={busy} onclick={open}><FolderOpen size={15} aria-hidden="true" />{text.openFolder}</button>
+    <div class="buttons"><button type="button" class="control" disabled={busy || rebuilding} onclick={open}><FolderOpen size={15} aria-hidden="true" />{text.openFolder}</button>
       {#if dismiss}<button type="button" class="icon-control quiet" aria-label={wb.text.close} onclick={dismiss}><X size={14} aria-hidden="true"/></button>{/if}
     </div>
   </section>

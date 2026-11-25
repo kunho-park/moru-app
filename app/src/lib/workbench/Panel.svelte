@@ -1,5 +1,6 @@
 <script lang="ts">
   import { PanelRightClose, PanelRightOpen, TriangleAlert } from '@lucide/svelte';
+  import { tick } from 'svelte';
   import ExportReceipt from './ExportReceipt.svelte';
   import PublicationPanel from './PublicationPanel.svelte';
   import Review from './Review.svelte';
@@ -13,54 +14,81 @@
   const panel = $props.id();
   let labels = $derived(laneCopy(wb.locale));
   let publishing = $state(false);
+  let aside = $state<HTMLElement>();
+  let toggleButton = $state<HTMLButtonElement>();
   let activity = $derived(laneActivity(wb.run?.workers.rows));
   let counts = $derived(wb.reviewDesk?.loaded ? wb.reviewDesk.counts : null);
   let failures = $derived(counts?.failed ?? wb.run?.result?.stats.failed_entries ?? wb.run?.failures ?? null);
-  let issues = $derived(counts ? counts.failed + counts.warning : failures || null);
+  // A narrow window keeps the conversation's width: the open panel floats over it.
+  let drawer = $derived(wb.narrow && !wb.inspectorCollapsed && wb.pane !== 'review');
+  // Review opens on a settled job only; a running one keeps its lanes and pause.
+  let enabled = $derived(panes.filter(pane => pane !== 'review' || wb.reviewDesk));
 
   function activate(pane: Surface) {
-    if (!publishing) wb.pane = pane;
+    if (!publishing && enabled.includes(pane)) wb.pane = pane;
   }
 
   function onkeydown(event: KeyboardEvent) {
-    const index = panes.indexOf(wb.pane);
-    const last = panes.length - 1;
-    const next = event.key === 'ArrowRight' ? (index === last ? 0 : index + 1)
-      : event.key === 'ArrowLeft' ? (index === 0 ? last : index - 1)
+    const index = enabled.indexOf(wb.pane);
+    const last = enabled.length - 1;
+    const next = event.key === 'ArrowRight' ? (index >= last ? 0 : index + 1)
+      : event.key === 'ArrowLeft' ? (index <= 0 ? last : index - 1)
       : event.key === 'Home' ? 0 : event.key === 'End' ? last : null;
     if (next === null || event.isComposing || publishing) return;
     event.preventDefault();
-    activate(panes[next] ?? 'lanes');
+    activate(enabled[next] ?? 'lanes');
     document.getElementById(`${panel}-${wb.pane}`)?.focus();
+  }
+
+  async function toggle() {
+    wb.toggleInspector();
+    if (!drawer) return;
+    await tick();
+    document.getElementById(`${panel}-${wb.pane}`)?.focus();
+  }
+
+  function closeDrawer(event: Event) {
+    if (!drawer || !(event.target instanceof Element) || aside?.contains(event.target) || event.target.closest('dialog')) return;
+    wb.toggleInspector();
+  }
+
+  function escape(event: KeyboardEvent) {
+    if (!drawer || event.key !== 'Escape' || event.defaultPrevented || !aside?.contains(document.activeElement)) return;
+    event.preventDefault();
+    wb.toggleInspector();
+    void tick().then(() => toggleButton?.focus());
   }
 </script>
 
-<aside class="flex min-h-0 min-w-0 flex-col border-l border-line bg-surface" aria-label={wb.text.thisJob}>
+<svelte:window onpointerdown={closeDrawer} onkeydown={escape} />
+
+<aside bind:this={aside} class={['flex min-h-0 min-w-0 flex-col border-l border-line bg-surface', { drawer }]} aria-label={wb.text.thisJob}>
   <header class={['panel-nav', { collapsed: wb.inspectorCollapsed }]}>
     {#if !wb.inspectorCollapsed}
       <div class="links">
         <div class="tabs" role="tablist" aria-label={wb.text.thisJob}>
           {#each panes as pane (pane)}
+            {@const locked = !enabled.includes(pane)}
             <button type="button" role="tab" id={`${panel}-${pane}`} class={{ publish: pane === 'publish' }}
               aria-controls={`${panel}-${pane}-panel`} aria-selected={wb.pane === pane} tabindex={wb.pane === pane ? 0 : -1}
-              disabled={publishing && pane !== 'publish'} onclick={() => activate(pane)} {onkeydown}>
+              disabled={locked || (publishing && pane !== 'publish')} title={locked ? (wb.job ? wb.text[wb.jobStatus(wb.job)] : wb.text.noJob) : undefined}
+              onclick={() => activate(pane)} {onkeydown}>
               {wb.text[pane]}
               {#if pane === 'lanes' && activity.active.size}
                 <span class="tab-count">{wb.number(activity.active.size)}</span>
-              {:else if pane === 'review' && issues !== null}
-                <span class={['tab-count', { 'warning-text': issues > 0 }]} title={counts ? wb.text.review : wb.text.entry_failed}>{wb.number(issues)}</span>
+              {:else if pane === 'review' && wb.reviewIssues !== null}
+                <span class={['tab-count', { 'warning-text': wb.reviewIssues > 0 }]} title={counts ? wb.text.review : wb.text.entry_failed}>{wb.number(wb.reviewIssues)}</span>
               {/if}
             </button>
           {/each}
         </div>
         <button type="button" class="export" aria-haspopup="dialog" disabled={!wb.job || wb.job.state !== 'completed' || publishing}
-          title={wb.job?.state === 'completed' ? wb.text.export : wb.text.completedOnly}
           onclick={() => wb.open('export')}>{wb.text.export}</button>
       </div>
     {/if}
-    <button type="button" class="icon-control quiet toggle" aria-expanded={!wb.inspectorCollapsed} aria-controls={`${panel}-content`}
+    <button type="button" class="icon-control quiet toggle" bind:this={toggleButton} aria-expanded={!wb.inspectorCollapsed} aria-controls={`${panel}-content`}
       aria-label={wb.inspectorCollapsed ? labels.expand : labels.collapse} title={wb.inspectorCollapsed ? labels.expand : labels.collapse}
-      onclick={() => wb.toggleInspector()}>
+      onclick={toggle}>
       {#if wb.inspectorCollapsed}<PanelRightOpen size={16} strokeWidth={1.5} />{:else}<PanelRightClose size={16} strokeWidth={1.5} />{/if}
     </button>
   </header>
@@ -75,11 +103,7 @@
         class={['panel-body pane-scroll', { reviewing: pane === 'review' }]} tabindex={wb.pane === pane ? 0 : -1}>
         {#if wb.pane === pane}
           {#if pane === 'review'}
-            {#if wb.job && wb.liveId !== wb.job.id}
-              {#key wb.job.id}<Review {wb} job={wb.job} />{/key}
-            {:else}
-              <p class="factline empty">{wb.job ? wb.text.reviewDuringRun : wb.text.noJob}</p>
-            {/if}
+            {#if wb.job && wb.reviewDesk}{#key wb.job.id}<Review {wb} job={wb.job} />{/key}{/if}
           {:else if pane === 'publish'}
             <div class="publication">
               {#key wb.jobId}<PublicationPanel {wb} job={wb.job} close={() => activate('lanes')} bind:busy={publishing} />{/key}
@@ -93,7 +117,7 @@
     {#if wb.pane === 'lanes' && (failures || counts?.warning)}
       <div class="findings">
         <TriangleAlert size={14} strokeWidth={1.5} class="warning-text" />
-        {#if wb.job && wb.liveId !== wb.job.id}
+        {#if wb.reviewDesk}
           <button title={wb.text.reviewOpen} type="button" onclick={() => wb.doCommand('review')}>{@render findings()}</button>
         {:else}
           <span>{@render findings()}</span>
@@ -109,6 +133,7 @@
 
 <style>
   aside { container-type: inline-size; }
+  .drawer { position: absolute; z-index: 4; inset-block: 0; inset-inline-end: 0; width: min(var(--app-panel), calc(100% - 64px)); box-shadow: var(--shadow-pop); }
   .panel-nav { display: flex; min-height: 44px; flex: none; align-items: center; gap: 4px; padding-inline: 12px 8px; border-bottom: 1px solid var(--line); }
   .panel-nav.collapsed { justify-content: center; padding: 0; }
   .links { display: flex; flex: 1; align-self: stretch; flex-wrap: wrap; min-width: 0; column-gap: 2px; }
@@ -128,7 +153,6 @@
   .panel-body.reviewing { overflow: hidden; }
   .export-handoff { flex:none; padding:8px 12px; border-bottom:1px solid var(--line-soft); }
   .publication { display: grid; gap: 12px; padding: 14px 16px; }
-  .empty { padding: 14px 16px; }
   .findings { flex: none; display: flex; gap: 8px; align-items: center; border-top: 1px solid var(--line); padding: 8px 16px; }
   .findings button:hover { text-decoration: underline; }
   @container (max-width: 340px) {

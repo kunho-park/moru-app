@@ -6,6 +6,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
+use moru_runtime::JobPublication;
+use moru_translate::review::Review;
 use moru_translate::{JobDir, JobState};
 use moru_web_client::{
     AppReport, CancellationToken, DesktopLogin, DesktopToken, PackMetadata, ReportKind, WebClient,
@@ -16,6 +18,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::jobs::check_source;
+use crate::prompts::Lang;
 use crate::{
     Environment, Settings, VERSION, Workbench, blocking, detail, keychain_entry, lock, read_json,
     safe_id, write_json,
@@ -25,6 +28,8 @@ const SITE: &str = "https://moru.gg";
 const ACCOUNT_CACHE: &str = "account-moru.gg.json";
 const PENDING_RECEIPT: &str = "publication-pending.json";
 const PUBLISH_UNCERTAIN: &str = "Moru may already have registered this pack. Check the site; this job will not be submitted again.";
+const UPDATE_UNCERTAIN: &str =
+    "Moru may already have registered this update. Check the site before sending it again.";
 const DISCORD_INVITE: &str = "https://discord.gg/UBkvjNgvYX";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -158,8 +163,55 @@ fn login_id(value: &str) -> Result<Uuid, String> {
 pub struct Publication {
     url: String,
     pub(crate) pack_id: String,
+    #[serde(flatten)]
+    facts: PublicationFacts,
+    /// Reviewed rows changed after this publication. Computed when the
+    /// receipt is read; a saved receipt never claims it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    changed: bool,
+}
+
+/// What this app knew when it published. None of it is sent to the site.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+pub(crate) struct PublicationFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     excluded_source_files: Option<usize>,
+    /// Rows published in the source language. Older receipts have none:
+    /// publication then required every row to be finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    withheld_rows: Option<usize>,
+    /// The review revision the published files reflect. Without one, a
+    /// receipt cannot tell whether reviewed rows changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_revision: Option<u64>,
+    /// The site lets only the same kind of uploader revise a pack: the
+    /// owning account, or any anonymous upload of the same release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anonymous: Option<bool>,
+}
+
+impl PublicationFacts {
+    pub(crate) fn of(outcome: &JobPublication, web: &WebClient) -> Self {
+        Self {
+            excluded_source_files: Some(outcome.excluded_source_files),
+            withheld_rows: Some(outcome.withheld_rows),
+            review_revision: Some(outcome.review_revision),
+            anonymous: Some(!web.signed_in()),
+        }
+    }
+}
+
+impl Publication {
+    /// How the site lets `web`'s uploader revise this pack: an account
+    /// appends to its own pack by id; an anonymous upload revises the
+    /// anonymous pack of the same release. Any other pairing cannot.
+    fn revision_target(&self, web: &WebClient) -> Option<Option<String>> {
+        match (self.facts.anonymous, web.signed_in()) {
+            (Some(false), true) => Some(Some(self.pack_id.clone())),
+            (Some(true), false) => Some(None),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -266,19 +318,6 @@ impl Workbench {
 
     async fn sign_in(&self, attempt: &LoginAttempt<'_>) -> Result<Option<Account>, String> {
         let web = self.web_client(None)?;
-        if !self
-            .confirm_sign_in(
-                &attempt.cancel,
-                "디스코드 계정으로 로그인",
-                format!(
-                    "브라우저에서 {}의 로그인 페이지를 열어요.",
-                    self.web_origin().unwrap_or_default()
-                ),
-            )
-            .await?
-        {
-            return Ok(None);
-        }
         let Some(login) = self.listen_for_sign_in(&web, attempt).await? else {
             return Ok(None);
         };
@@ -450,8 +489,7 @@ impl Workbench {
 
     pub async fn logout_web(&self) -> Result<(), String> {
         let lease = self.lease("$account", None)?;
-        self.approve("로그아웃", "이 앱에 저장된 모루 로그인을 지워요.".into())
-            .await?;
+        // Signing out spends and publishes nothing, so it never asks.
         let this = self.clone();
         blocking(move || {
             let _lease = lease;
@@ -487,11 +525,6 @@ impl Workbench {
         if self.0.environment.portable() {
             return Err("The fixture QA host cannot open the public Discord invite.".into());
         }
-        self.approve(
-            "디스코드 서버",
-            "브라우저에서 모루의 공식 디스코드 초대를 열어요.".into(),
-        )
-        .await?;
         self.open_browser(Url::parse(DISCORD_INVITE).map_err(detail)?)
             .await
     }
@@ -499,24 +532,15 @@ impl Workbench {
     pub async fn open_pack(&self, id: String) -> Result<(), String> {
         let job = self.fetch_job(id).await?;
         let origin = self.web_origin().ok_or("No web origin is configured.")?;
-        let (title, message, url) = if let Some(publication) = self.receipt(&job)? {
-            (
-                "공개된 번역 열기",
-                format!("브라우저에서 {origin}의 번역 페이지를 열어요."),
-                Url::parse(&publication.url).map_err(detail)?,
-            )
+        let url = if let Some(publication) = self.receipt(&job)? {
+            Url::parse(&publication.url).map_err(detail)?
         } else if self.publication_pending(&job)? {
-            (
-                "공개 여부 확인",
-                format!("브라우저에서 {origin}의 모드팩 목록을 열어요."),
-                Url::parse(origin)
-                    .and_then(|origin| origin.join("/ko/modpacks"))
-                    .map_err(detail)?,
-            )
+            Url::parse(origin)
+                .and_then(|origin| origin.join("/ko/modpacks"))
+                .map_err(detail)?
         } else {
             return Err("This job has no saved publication.".into());
         };
-        self.approve(title, message).await?;
         self.open_site(url).await
     }
 
@@ -542,23 +566,60 @@ impl Workbench {
         blocking(move || shell.open_browser(&url)).await
     }
 
+    /// Publish a completed job, or send reviewed changes made after its
+    /// publication. An unchanged publication is returned as it is.
     pub async fn publish_job(&self, id: String) -> Result<Publication, String> {
         let _lease = self.lease(&id, None)?;
         let job = self.fetch_job(id).await?;
-        if let Some(publication) = self.reusable_publication(&job)? {
-            return Ok(publication);
+        let previous = self.receipt(&job)?;
+        if let Some(receipt) = previous.clone().filter(|receipt| !receipt.changed) {
+            return Ok(receipt);
         }
-        let metadata = self.prepare_publication(&job).await?;
-        self.approve(
-            "번역 공개",
-            format!(
-                "‘{}’에서 지원하는 파일의 검증된 번역만 {}에 공개해요. 다시 번역하지 않으며, 미지원 파일과 원본 모드팩, API 키는 보내지 않아요.",
-                metadata.modpack_name,
-                self.web_origin().unwrap_or_default()
-            ),
-        )
-        .await?;
+        if previous.is_none() && self.pending_for_origin(&job)? {
+            return Err(PUBLISH_UNCERTAIN.into());
+        }
+        let mut metadata = self.prepare_publication(&job).await?;
         let web = self.web_client(self.web_token().await?)?;
+        let origin = self.web_origin().unwrap_or_default();
+        let lang = Lang::of(&self.settings().ui_locale);
+        let target = previous
+            .as_ref()
+            .map(|receipt| receipt.revision_target(&web));
+        if let Some(Some(pack_id)) = &target {
+            metadata.pack_id = pack_id.clone();
+        }
+        let name = &metadata.modpack_name;
+        let (title, place) = match target {
+            None => (
+                lang.pick(["번역 공개", "Publish translation", "翻訳を公開", "发布翻译"]),
+                lang.pick(["새 게시물", "New post", "新しい投稿", "新帖子"]),
+            ),
+            Some(Some(_)) => (
+                lang.pick([
+                    "변경 사항 공개",
+                    "Publish changes",
+                    "変更を公開",
+                    "发布更改",
+                ]),
+                lang.pick([
+                    "같은 게시물 · 새 버전",
+                    "Same post · new version",
+                    "同じ投稿 · 新しいバージョン",
+                    "同一帖子 · 新版本",
+                ]),
+            ),
+            Some(None) => (
+                lang.pick(["번역 공개", "Publish translation", "翻訳を公開", "发布翻译"]),
+                lang.pick(["다른 게시물", "Separate post", "別の投稿", "另一帖子"]),
+            ),
+        };
+        let question = match lang {
+            Lang::Ko => format!("‘{name}’ 번역을 {origin}에 올릴까요?"),
+            Lang::En => format!("Publish ‘{name}’ to {origin}?"),
+            Lang::Ja => format!("‘{name}’ の翻訳を {origin} に公開しますか？"),
+            Lang::Zh => format!("将‘{name}’的翻译发布到 {origin} 吗？"),
+        };
+        self.approve(title, format!("{question}\n{place}")).await?;
         let this = self.clone();
         let job = blocking(move || {
             let current = this.open_job(&job.record.id)?;
@@ -569,7 +630,8 @@ impl Workbench {
             Ok(current)
         })
         .await?;
-        self.publish_new(&job, metadata, &web, &CancellationToken::new())
+        let update = previous.is_some();
+        self.register(&job, metadata, &web, &CancellationToken::new(), update)
             .await
     }
 
@@ -652,6 +714,26 @@ impl Workbench {
         if let Some(publication) = self.reusable_publication(job)? {
             return Ok(publication);
         }
+        self.register(job, metadata, web, cancel, false).await
+    }
+
+    /// Upload and register under an approved lease. An update replaces the
+    /// saved receipt only once the site confirms the new version.
+    async fn register(
+        &self,
+        job: &JobDir,
+        metadata: PackMetadata,
+        web: &WebClient,
+        cancel: &CancellationToken,
+        update: bool,
+    ) -> Result<Publication, String> {
+        // A lost update response can only add a version to the same pack,
+        // so an update may be sent again; a lost first registration may not.
+        let uncertain = if update {
+            UPDATE_UNCERTAIN
+        } else {
+            PUBLISH_UNCERTAIN
+        };
         if job.record.state != JobState::Completed || self.is_example(job) || self.is_mock(job) {
             return Err("Only completed jobs outside tutorials and tests can be published.".into());
         }
@@ -671,20 +753,17 @@ impl Workbench {
         let outcome = match moru_runtime::publish_job(job, metadata, web, cancel).await {
             Ok(outcome) => outcome,
             Err(error) if error.may_have_registered() => {
-                return Err(format!("{PUBLISH_UNCERTAIN} {error}"));
+                return Err(format!("{uncertain} {error}"));
             }
             Err(error) => {
                 blocking(move || remove_if_present(&pending)).await?;
                 return Err(detail(error));
             }
         };
+        let facts = PublicationFacts::of(&outcome, web);
         let publication = self
-            .validate_receipt(
-                outcome.receipt.pack_id,
-                &outcome.receipt.url,
-                Some(outcome.excluded_source_files),
-            )
-            .map_err(|error| format!("{PUBLISH_UNCERTAIN} {error}"))?;
+            .validate_receipt(outcome.receipt.pack_id, &outcome.receipt.url, facts)
+            .map_err(|error| format!("{uncertain} {error}"))?;
         let result = blocking(move || {
             if dir.canonicalize().map_err(detail)? != dir {
                 return Err("The app-owned job directory moved.".into());
@@ -695,7 +774,7 @@ impl Workbench {
             Ok(publication)
         })
         .await;
-        result.map_err(|error| format!("{PUBLISH_UNCERTAIN} Could not save the receipt: {error}"))
+        result.map_err(|error| format!("{uncertain} Could not save the receipt: {error}"))
     }
 
     fn reusable_publication(&self, job: &JobDir) -> Result<Option<Publication>, String> {
@@ -731,15 +810,22 @@ impl Workbench {
         if !self.is_site_url(&url) {
             return Ok(None);
         }
-        self.validate_receipt(receipt.pack_id, &receipt.url, receipt.excluded_source_files)
-            .map(Some)
+        let facts = receipt.facts;
+        let mut publication = self.validate_receipt(receipt.pack_id, &receipt.url, facts)?;
+        // Unreadable review history surfaces where it is used, not in the list.
+        publication.changed = facts.review_revision.is_some_and(|published| {
+            Review::new(job)
+                .revision()
+                .is_ok_and(|current| current != published)
+        });
+        Ok(Some(publication))
     }
 
     pub(crate) fn validate_receipt(
         &self,
         pack_id: String,
         url: &str,
-        excluded_source_files: Option<usize>,
+        facts: PublicationFacts,
     ) -> Result<Publication, String> {
         let mut url = Url::parse(url)
             .map_err(|_| "The publication receipt did not contain a valid pack address.")?;
@@ -784,7 +870,8 @@ impl Workbench {
         Ok(Publication {
             url: url.to_string(),
             pack_id,
-            excluded_source_files,
+            facts,
+            changed: false,
         })
     }
 

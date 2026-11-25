@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { ChevronRight, FolderOpen, Package, RefreshCw } from '@lucide/svelte';
+  import { Check, FolderOpen, RefreshCw } from '@lucide/svelte';
   import { onMount } from 'svelte';
   import type { LauncherId, LauncherList } from './ipc';
-  import { isLauncherId, launcherName, launcherText } from './launcherCopy';
+  import { isLauncherId, launcherName, launcherText, packFacts } from './launcherCopy';
+  import PackMark from './PackMark.svelte';
+  import { instanceFolder } from './packIntent';
   import type { WorkbenchState } from './state.svelte';
 
   let { wb, onSelect, query = '', compact = false }: {
@@ -18,13 +20,9 @@
   let busy = $derived(picking || wb.launcherBusy || wb.attaching || wb.scanning);
   let collator = $derived(new Intl.Collator(wb.locale, { numeric: true, sensitivity: 'base' }));
   let groups = $derived.by(() => {
-    const byLauncher = new Map<string, LauncherList['instances']>();
-    for (const instance of wb.launchers?.instances ?? []) {
-      const group = byLauncher.get(instance.launcher);
-      if (group) group.push(instance);
-      else byLauncher.set(instance.launcher, [instance]);
-    }
-    return Array.from(byLauncher, ([launcher, packs]) => ({
+    const byLauncher: Partial<Record<LauncherId, LauncherList['instances']>> = {};
+    for (const instance of wb.launchers?.instances ?? []) (byLauncher[instance.launcher] ??= []).push(instance);
+    return Object.entries(byLauncher).map(([launcher, packs]) => ({
       launcher,
       name: launcherName(launcher),
       packs: packs.sort((a, b) => collator.compare(a.name, b.name) || collator.compare(a.path, b.path)),
@@ -35,8 +33,8 @@
     if (!value) return groups;
     const terms = value.split(/\s+/u);
     return groups.flatMap((group) => {
-      const packs = group.packs.filter(({ name }) => {
-        const label = normalize(`${name} ${group.name}`);
+      const packs = group.packs.filter(({ name, path }) => {
+        const label = normalize(`${name} ${instanceFolder(path)} ${group.name}`);
         return terms.every((term) => label.includes(term));
       });
       return packs.length ? [{ ...group, packs }] : [];
@@ -49,6 +47,8 @@
       : count || wb.launcherError ? ''
       : groups.length ? wb.text.noMatches : text.empty,
   );
+  // The backend's fixed message for an instance that left the list after it was read.
+  let stale = $derived(wb.launcherError?.startsWith('The launcher instance is no longer available') ?? false);
 
   onMount(() => {
     if (!wb.launchers && !wb.launcherBusy) void wb.loadLaunchers();
@@ -98,7 +98,7 @@
   </p>
   {#if wb.launcherError}
     <div class="picker-error">
-      <p class="danger-text" role="alert">{text.failed}</p>
+      <p class="danger-text" role="alert">{stale ? text.stale : text.failed}</p>
       <details class="detail-text">
         <summary>{wb.text.raw}</summary>
         <pre class="raw-error mono">{wb.launcherError}</pre>
@@ -114,15 +114,18 @@
         <ul class="group-packs" aria-labelledby={launcherLabel}>
           {#each group.packs as pack, i (pack.id)}
             {@const packLabel = `${launcherLabel}-${i}`}
+            {@const facts = packFacts(pack)}
+            {@const current = pack.path === wb.folder}
             <li>
-              <button type="button" class="pack-row" aria-disabled={busy} onclick={() => pick(pack.id)}
-                aria-labelledby={`${packLabel}-name ${launcherLabel}`} aria-describedby={`${packLabel}-path`}>
-                <Package size={17} strokeWidth={1.5} aria-hidden="true" />
+              <button type="button" class="pack-row" aria-disabled={busy} aria-current={current || undefined} onclick={() => pick(pack.id)}
+                aria-labelledby={`${packLabel}-name ${launcherLabel}`} aria-describedby={`${facts ? `${packLabel}-facts ` : ''}${packLabel}-path`}>
+                {#if pack.icon}<img class="pack-icon" src={pack.icon} alt="" />{:else}<PackMark name={pack.name} />{/if}
                 <span class="pack-detail">
-                  <bdi id={`${packLabel}-name`} class="name-original">{pack.name}</bdi>
-                  <span id={`${packLabel}-path`} class="pack-path mono" dir="ltr">{pack.path}</span>
+                  <bdi id={`${packLabel}-name`} class="pack-name name-original">{pack.name}</bdi>
+                  {#if facts}<span id={`${packLabel}-facts`} class="pack-facts">{facts}</span>{/if}
+                  <span id={`${packLabel}-path`} class="row-path mono" title={pack.path}><bdi dir="ltr">{pack.path}</bdi></span>
                 </span>
-                <ChevronRight size={15} strokeWidth={1.5} aria-hidden="true" />
+                {#if current}<Check class="current" size={16} strokeWidth={1.5} aria-hidden="true" />{/if}
               </button>
             </li>
           {/each}
@@ -193,21 +196,30 @@
   .group-packs { display: grid; gap: 4px; }
   .group-packs:not(:last-child) { margin-block-end: 4px; }
   .pack-row {
+    --mark-size: 32px;
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     width: 100%;
     min-block-size: 44px;
     padding: 8px;
     border: 1px solid var(--line);
     border-radius: var(--radius-control);
     background: var(--surface);
-    color: var(--cream);
+    color: var(--fg);
     text-align: start;
   }
   .pack-row:not([aria-disabled='true']):hover { border-color: var(--line-strong); background: var(--surface-2); }
-  .pack-detail { display: grid; gap: 2px; color: var(--fg); font-weight: 600; overflow-wrap: anywhere; }
+  .pack-row[aria-current='true'] { border-color: var(--cream); }
+  .pack-row:focus-visible { outline: 2px solid var(--cream); outline-offset: 2px; }
+  .pack-row :global(.current) { color: var(--ok); }
+  .pack-icon { width: 32px; height: 32px; border-radius: var(--radius-control); object-fit: cover; }
+  .pack-detail { display: grid; gap: 1px; min-width: 0; }
+  .pack-name { font-weight: 600; overflow-wrap: anywhere; }
+  .pack-facts { color: var(--fg-2); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+  /* Long paths lose their start, never the instance folder at the end. */
+  .row-path { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; direction: rtl; text-align: left; color: var(--fg-muted); font-size: var(--text-xs); }
   .pack-path { display: block; font-weight: 400; }
   .picker-tools { display: grid; justify-items: start; gap: 4px; }
   .manual { text-align: start; }

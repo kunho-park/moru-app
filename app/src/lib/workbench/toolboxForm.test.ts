@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import type { Job } from './ipc';
 import { toolboxCopy, toolGroup } from './toolboxCopy';
 import {
-  availableJobs, confirmation, disabledReason, initialDraft, manualSignInLink, prepareNextRun, secretKind, validate,
+  availableJobs, disabledReason, initialDraft, listedTools, manualSignInLink, prepareNextRun, secretKind, validate,
   type ToolContext, type ToolField, type ToolKind, type ToolSpec,
 } from './toolboxForm';
 
@@ -14,7 +14,7 @@ const savedJob: Job = {
   reasoning_effort: null,
   state: 'completed', pause: null, usage: { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 },
   auto_publish: false,
-  display_name: null, instance: null, can_open_instance: false, export_directory: null,
+  display_name: null, instance: null, can_open_instance: false, export_directory: null, export_automatic: false,
   api_price_known: false, is_example: false, is_mock: false, publication: null, publication_pending: false, created_ms: 1, updated_ms: 2,
 };
 const context: ToolContext = {
@@ -61,7 +61,6 @@ test('scripted jobs stay out of publishing and live retranslation; resuming need
   draft.text.resume = scriptedJob.id;
   expect(validate(spec, draft, current).issue).toEqual({ key: 'missing', field: 'mock' });
   draft.paths.mock = picked;
-  expect(confirmation(spec.id, draft, current)).toBe('write');
   expect(validate(spec, draft, current).values).toEqual({ resume: scriptedJob.id, mock: picked.handle });
 });
 
@@ -86,7 +85,6 @@ test('the public ChatGPT plan does not forward API keys, alternate endpoints or 
   draft.stdin = 'unsubmitted input';
   expect(disabledReason(spec.id, 'base_url', draft, context)).toBe('noPlanEndpoint');
   expect(disabledReason(spec.id, 'reasoning', draft, context)).toBe('planParameter');
-  expect(confirmation(spec.id, draft, context)).toBe('send');
   expect(validate(spec, draft, context)).toEqual({
     values: { provider: 'chatgpt', model: 'some-model', prompt: 'Hello' }, stdin: null,
   });
@@ -114,26 +112,21 @@ test('diagnostic JSON is checked against the actual input format', () => {
   for (const locale of ['ko', 'en', 'ja', 'zh-CN'] as const) expect(toolboxCopy(locale).name(spec.id)).not.toBe(spec.id);
 });
 
-test('a completed run preserves JSON for a repeat but always removes private input and prior approval', () => {
+test('a completed run preserves JSON for a repeat but always removes private input', () => {
   for (const stdin of ['json', 'secret'] as const) {
     const spec = tool(stdin === 'json' ? 'placeholder protect' : 'auth login', [], stdin);
     const draft = initialDraft(spec, context);
     draft.stdin = stdin === 'json' ? '  ["keep the formatting"]\n' : 'private input';
-    draft.confirmed = true;
     prepareNextRun(spec, draft);
-    expect(draft.confirmed).toBe(false);
     if (stdin === 'json') expect(validate(spec, draft, context).stdin).toBe('  ["keep the formatting"]\n');
     else expect(draft.stdin).toBe('');
   }
 });
 
-test('only native translation delegates live model approval to the scanned preflight', () => {
-  const spec = tool('translate', [field('model', 'text')]);
-  const draft = initialDraft(spec, context);
-  expect(confirmation(spec.id, draft, context)).toBeNull();
-  expect(confirmation(spec.id, draft, { ...context, native: false })).toBe('send');
-  expect(confirmation('review retranslate', draft, context)).toBe('send');
-  expect(confirmation('publish', draft, context)).toBe('publish');
+test('developer diagnostics are listed only in dev and preview builds', () => {
+  const specs = ['scan', 'agent run', 'placeholder protect', 'glossary list'].map(id => tool(id, []));
+  expect(listedTools(specs, false).map(spec => spec.id)).toEqual(['scan', 'glossary list']);
+  expect(listedTools(specs, true)).toHaveLength(4);
 });
 
 test('native publishing and glossary sync require the exact official site, independent of build channel', () => {

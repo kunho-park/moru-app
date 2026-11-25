@@ -1,9 +1,8 @@
 <script lang="ts">
-  import { ArrowUpRight, Search } from '@lucide/svelte';
-  import { onDestroy } from 'svelte';
+  import { Search } from '@lucide/svelte';
   import type { ChatGptConnection } from './chatgpt.svelte';
-  import { chatgptProvider, isLocalProvider, localProviders, publicProviders } from './providers';
-  import { defaultPorts, providerNames, setupRequest, type SetupCatalog } from './setupCatalog.svelte';
+  import { chatgptProvider, isLocalProvider, localProviders, providerName, publicProviders } from './providers';
+  import { defaultPorts, type SetupCatalog } from './setupCatalog.svelte';
   import { setupCopy } from './setupCopy';
   import type { WorkbenchState } from './state.svelte';
 
@@ -12,12 +11,8 @@
     choose: (id: string) => void; login: () => void;
   } = $props();
   const group = $props.id();
-  const scope = new AbortController();
-  onDestroy(() => scope.abort());
   let query = $state('');
   let expanded = $state(false);
-  let opening = $state(false);
-  let pageError = $state(false);
   let copy = $derived(setupCopy[wb.locale]);
   const featured = ['openrouter', 'deepseek', 'dashscope', 'moonshot', 'zai', 'minimax', 'openai', 'anthropic', 'google', 'xai', 'mistral', 'groq'];
   const providers = [...featured.flatMap(id => publicProviders.filter(([provider]) => provider === id)), ...publicProviders.filter(([id]) => !featured.includes(id))];
@@ -35,19 +30,11 @@
     const probe = catalog.states.get(id);
     return probe?.state === 'ready' ? `${copy.found.replace('{n}', wb.number(probe.models.length))}${probe.models.length ? ` · ${probe.models.slice(0, 3).map(m => m.name).join(' · ')}` : ''}` : '';
   }
-  async function openClaude() {
-    if (opening || wb.client.kind !== 'native') return;
-    opening = true;
-    pageError = false;
-    try { await setupRequest(wb.client.call('open_provider_page', { page: 'claude' }), scope.signal, 8000); }
-    catch { if (!scope.signal.aborted) pageError = true; }
-    finally { opening = false; }
-  }
 </script>
 
 <div class="found">
   <span class="radio-mark" aria-hidden="true"></span>
-  <div><strong>{providerNames.get(provider) ?? provider}</strong>
+  <div><strong>{providerName(provider)}</strong>
     <small>{#if provider === chatgptProvider}{wb.text.chatGptPlan} · {plan}{#if chatgpt.activeProfile} · <bdi>{chatgpt.activeProfile.label}</bdi>{/if}
       {:else if isLocalProvider(provider)}{wb.text.local} · {localStatus(provider)}
       {:else}{wb.text.apiKey} · {copy.keyUnverified}{/if}</small>
@@ -64,12 +51,6 @@
       <input type="radio" name={group} checked={provider === chatgptProvider} onchange={() => choose(chatgptProvider)} />
       <strong>ChatGPT</strong><small>{wb.text.chatGptPlan}</small><span class={['status', { good: chatgpt.account === 'connected' }]}>{plan}</span>
     </label>
-    <div class="row"><span></span><strong>Claude</strong><small>{copy.claudeSite}</small>
-      <button class="control website" type="button" disabled={wb.client.kind !== 'native' || opening} onclick={openClaude}>
-        {wb.text.claudeOfficialSignIn}<ArrowUpRight size={13} aria-hidden="true" />
-      </button>
-    </div>
-    {#if pageError}<p class="danger-text" role="alert">{wb.text.providerPageError}</p>{/if}
   </div>
 </section>
 <section class="group" aria-labelledby={`${group}-api`}>
@@ -106,7 +87,7 @@
   .group { display:grid; grid-template-columns:minmax(120px,196px) minmax(0,1fr); gap:24px; padding:12px 0 16px; }
   .group + .group { border-top:1px solid var(--line-soft); }
   h2 { margin-top:8px; color:var(--fg); font-weight:650; font-size:var(--text-base); }
-  .row { display:grid; grid-template-columns:16px minmax(100px,160px) minmax(0,1fr) minmax(96px,1fr); align-items:center; min-height:38px; gap:12px; padding:2px 8px; font-size:var(--text-sm); border-radius:var(--radius-control); }
+  .row { display:grid; grid-template-columns:16px minmax(100px,160px) minmax(0,1fr) minmax(96px,1fr); align-items:center; min-height:44px; gap:12px; padding:2px 8px; font-size:var(--text-sm); border-radius:var(--radius-control); }
   label.row { cursor:pointer; }
   label.row:hover, label.row:focus-within { background:var(--surface); }
   .row strong { font-weight:600; }
@@ -114,7 +95,6 @@
   .status { display:flex; align-items:center; gap:6px; color:var(--fg-muted); font-size:var(--text-xs); }
   .status::before { content:''; width:7px; height:7px; border-radius:50%; border:1px solid currentColor; flex:none; }
   .good { color:var(--ok); } .good::before { background:currentColor; }
-  .website { justify-self:end; min-height:28px; font-size:var(--text-xs); }
   .model-summary { display:-webkit-box; -webkit-line-clamp:2; line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; }
   .search { display:flex; align-items:center; gap:8px; height:38px; max-width:446px; border:1px solid var(--line); background:var(--surface); border-radius:var(--radius-control); padding:0 12px; color:var(--fg-muted); }
   .search:focus-within { outline:2px solid var(--cream); }

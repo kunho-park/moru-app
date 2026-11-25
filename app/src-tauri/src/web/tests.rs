@@ -192,7 +192,7 @@ async fn approve_in_browser(api: &TcpListener, port: u16, name: &str) {
 }
 
 #[tokio::test]
-async fn cancel_before_ipc_registration_and_dismissal_do_not_open_a_browser() {
+async fn cancel_before_ipc_registration_does_not_open_a_browser() {
     let origin = Url::parse("http://127.0.0.1:9").unwrap();
     let mut fixture = Fixture::new(Some(origin));
     let early = Uuid::new_v4().to_string();
@@ -200,11 +200,6 @@ async fn cancel_before_ipc_registration_and_dismissal_do_not_open_a_browser() {
     assert!(fixture.wb.login_web(early).await.unwrap().is_none());
     assert!(fixture.prompts.try_recv().is_err());
 
-    let dismissed = fixture.begin(Uuid::new_v4());
-    fixture.prompt("디스코드 계정으로 로그인").await;
-    fixture.choices.send(false).unwrap();
-    assert!(resolved(dismissed).await.is_none());
-    assert!(fixture.tabs.try_recv().is_err());
     assert!(fixture.wb.cached_account().unwrap().is_none());
 }
 
@@ -213,7 +208,6 @@ async fn native_sign_in_opens_the_canonical_site_not_a_qa_service() {
     let mut fixture = Fixture::new(None);
     let id = Uuid::new_v4();
     let login = fixture.begin(id);
-    fixture.accept("디스코드 계정으로 로그인").await;
     // The fixture only captures the URL; it never contacts this site.
     let url = fixture.opened().await;
     assert_eq!(url.origin().ascii_serialization(), SITE);
@@ -230,7 +224,6 @@ async fn stale_callback_and_native_confirmation_cannot_affect_the_replacement_at
 
     let old = Uuid::new_v4();
     let waiting = fixture.begin(old);
-    fixture.accept("디스코드 계정으로 로그인").await;
     let url = fixture.opened().await;
     assert_eq!(url.origin(), origin.origin());
     let old_port = browser_port(&url);
@@ -238,7 +231,6 @@ async fn stale_callback_and_native_confirmation_cannot_affect_the_replacement_at
 
     let verifying = Uuid::new_v4();
     let waiting_for_confirmation = fixture.begin(verifying);
-    fixture.accept("디스코드 계정으로 로그인").await;
     let next_port = browser_port(&fixture.opened().await);
     assert!(resolved(waiting).await.is_none());
     assert_ne!(old_port, next_port);
@@ -260,7 +252,6 @@ async fn stale_callback_and_native_confirmation_cannot_affect_the_replacement_at
     // The old blocking platform prompt can still return after this retry starts.
     let replacement = fixture.begin(Uuid::new_v4());
     fixture.choices.send(true).unwrap();
-    fixture.accept("디스코드 계정으로 로그인").await;
     let replacement_port = browser_port(&fixture.opened().await);
     assert!(fixture.wb.cached_account().unwrap().is_none());
     approve_in_browser(&api, replacement_port, "Verified replacement").await;
@@ -277,7 +268,6 @@ async fn stale_callback_and_native_confirmation_cannot_affect_the_replacement_at
 
     let wb = fixture.wb.clone();
     let logout = tokio::spawn(async move { wb.logout_web().await });
-    fixture.accept("로그아웃").await;
     timeout(LIMIT, logout).await.unwrap().unwrap().unwrap();
     assert!(fixture.wb.cached_account().unwrap().is_none());
     assert!(fixture.wb.web_token().await.unwrap().is_none());
@@ -422,34 +412,212 @@ async fn publication_receipts_and_pending_attempts_are_scoped_and_do_not_reuploa
     let wb = fixture.wb.clone();
     let id = job.record.id.clone();
     let check = tokio::spawn(async move { wb.open_pack(id).await });
-    fixture.accept("공개 여부 확인").await;
     assert_eq!(
         fixture.opened().await.as_str(),
         "http://127.0.0.1:9/ko/modpacks"
     );
     check.await.unwrap().unwrap();
 
+    let facts = PublicationFacts {
+        excluded_source_files: Some(16),
+        withheld_rows: Some(3),
+        review_revision: Some(0),
+        anonymous: Some(true),
+    };
     let saved = fixture
         .wb
-        .validate_receipt(
-            "fixture".into(),
-            "https://moru.gg/ko/pack/fixture",
-            Some(16),
-        )
+        .validate_receipt("fixture".into(), "https://moru.gg/ko/pack/fixture", facts)
         .unwrap();
-    // A valid 0.1.3 receipt has no exclusion count. Its presence still
-    // prevents a second registration, including when its marker survived.
+    // A valid 0.1.3 receipt has no local facts. Its presence still prevents
+    // a second registration, including when its marker survived.
     write_json(&receipt, &json!({"pack_id": "fixture", "url": saved.url})).unwrap();
     let legacy = fixture.wb.publish_job(job.record.id.clone()).await.unwrap();
     assert_eq!(legacy.url, saved.url);
-    assert_eq!(legacy.excluded_source_files, None);
+    assert_eq!(legacy.facts.excluded_source_files, None);
+    assert_eq!(legacy.facts.withheld_rows, None);
+    assert!(!legacy.changed);
 
+    // Unchanged since publication: the receipt is reused without a prompt.
     write_json(&receipt, &saved).unwrap();
     assert!(!fixture.wb.publication_pending(&job).unwrap());
     let reopened = fixture.wb.publish_job(job.record.id).await.unwrap();
     assert_eq!(reopened.url, saved.url);
-    assert_eq!(reopened.excluded_source_files, Some(16));
+    assert_eq!(reopened.facts.excluded_source_files, Some(16));
+    assert_eq!(reopened.facts.withheld_rows, Some(3));
+    assert!(!reopened.changed);
     assert!(fixture.prompts.try_recv().is_err());
+}
+
+/// The moru web service as the publication flow sees it: upload slots for
+/// every requested file, accepted PUTs, and registrations answered with
+/// `fixture-pack`. Each registration body is handed to `registrations`.
+async fn serve_site(
+    api: TcpListener,
+    origin: Url,
+    registrations: async_mpsc::UnboundedSender<serde_json::Value>,
+) {
+    loop {
+        let (mut stream, _) = api.accept().await.unwrap();
+        let (request, body) = {
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).await.unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                assert_ne!(reader.read_line(&mut header).await.unwrap(), 0);
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            (request, body)
+        };
+        let (status, reply) = if request.starts_with("POST /api/upload-url ") {
+            let files: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let uploads: Vec<_> = files["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| {
+                    let kind = file["kind"].as_str().unwrap();
+                    let name = if kind == "moru_lock" {
+                        "moru.lock".to_owned()
+                    } else {
+                        format!("{kind}.zip")
+                    };
+                    let key = format!("translations/11111111-1111-4111-8111-111111111111/{name}");
+                    json!({"kind": kind, "url": format!("{origin}fake-r2/{key}"), "object_key": key})
+                })
+                .collect();
+            ("200 OK", json!({ "uploads": uploads }).to_string())
+        } else if request.starts_with("PUT /fake-r2/") {
+            ("200 OK", String::new())
+        } else if request.starts_with("POST /api/translations ") {
+            registrations
+                .send(serde_json::from_slice(&body).unwrap())
+                .unwrap();
+            let receipt =
+                json!({"pack_id": "fixture-pack", "url": format!("{origin}ko/pack/fixture-pack")});
+            ("201 Created", receipt.to_string())
+        } else {
+            panic!("unexpected request: {request}");
+        };
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reviewed_changes_after_publishing_update_the_same_pack_only_when_offered() {
+    use moru_translate::job::source_digest;
+    use moru_translate::review::{ManualEdit, RowId};
+
+    let api = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let origin = Url::parse(&format!("http://{}", api.local_addr().unwrap())).unwrap();
+    let mut fixture = Fixture::new(Some(origin.clone()));
+    let (sent, mut registrations) = async_mpsc::unbounded_channel();
+    let site = tokio::spawn(serve_site(api, origin, sent));
+    let file = "kubejs/assets/fixture/lang/en_us.json";
+    fs::create_dir_all(fixture.pack.join(file).parent().unwrap()).unwrap();
+    fs::write(
+        fixture.pack.join(file),
+        br#"{"gui.fixture.open":"Open the gate","gui.fixture.close":"Close the gate"}"#,
+    )
+    .unwrap();
+    let job = fixture.job();
+    job.write_result(&json!({
+        "job": job.record.id,
+        "entries": [
+            {"file": file, "key": "gui.fixture.open", "source_text": "Open the gate",
+                "translated_text": "문 열기", "errors": [], "status": "passed"},
+            {"file": file, "key": "gui.fixture.close", "source_text": "Close the gate",
+                "translated_text": null, "errors": ["missing translation for this key"], "status": "failed"},
+        ],
+        "stats": moru_translate::Stats { total_entries: 2, failed_entries: 1, ..Default::default() },
+    }))
+    .unwrap();
+    *lock(&fixture.wb.0.local_account) = Some((
+        Account {
+            name: "Fixture".into(),
+        },
+        DesktopToken::new("fixture-bearer").unwrap(),
+    ));
+    let publish = |fixture: &Fixture| {
+        let wb = fixture.wb.clone();
+        let id = job.record.id.clone();
+        tokio::spawn(async move { wb.publish_job(id).await })
+    };
+
+    let first = publish(&fixture);
+    fixture.accept("번역 공개").await;
+    let first = first.await.unwrap().unwrap();
+    let registration = registrations.recv().await.unwrap();
+    assert!(registration.get("pack_id").is_none());
+    assert_eq!(registration["stats"]["failed_entries"], 1);
+    assert_eq!(first.facts.withheld_rows, Some(1));
+    assert_eq!(first.facts.review_revision, Some(0));
+    assert_eq!(first.facts.anonymous, Some(false));
+
+    // Unchanged since publication: the receipt comes back without a prompt or upload.
+    assert!(!first.changed);
+    assert!(!fixture.wb.receipt(&job).unwrap().unwrap().changed);
+    let reused = publish(&fixture).await.unwrap().unwrap();
+    assert_eq!(reused.url, first.url);
+    assert!(fixture.prompts.try_recv().is_err());
+    assert!(registrations.try_recv().is_err());
+
+    // A retried row after publication: the same pack receives a new version.
+    let review = Review::new(&job);
+    let preview = review
+        .propose_manual(&[ManualEdit {
+            id: RowId {
+                file: file.into(),
+                key: "gui.fixture.close".into(),
+                source_digest: source_digest("Close the gate"),
+            },
+            text: "문 닫기".into(),
+        }])
+        .unwrap();
+    let rows: Vec<_> = preview
+        .changes
+        .iter()
+        .map(|change| change.id.clone())
+        .collect();
+    review.commit(&preview, &rows).unwrap();
+    assert!(fixture.wb.receipt(&job).unwrap().unwrap().changed);
+    let update = publish(&fixture);
+    fixture.accept("변경 사항 공개").await;
+    let updated = update.await.unwrap().unwrap();
+    let registration = registrations.recv().await.unwrap();
+    assert_eq!(registration["pack_id"], "fixture-pack");
+    assert_eq!(registration["stats"]["failed_entries"], 0);
+    assert_eq!(updated.pack_id, "fixture-pack");
+    assert_eq!(updated.facts.withheld_rows, Some(0));
+    assert_eq!(updated.facts.review_revision, Some(1));
+    assert!(!fixture.wb.receipt(&job).unwrap().unwrap().changed);
+
+    // Signed out, the account's pack cannot be targeted: the normal path
+    // registers without a pack id under the anonymous uploader.
+    review.undo(1).unwrap();
+    *lock(&fixture.wb.0.local_account) = None;
+    let separate = publish(&fixture);
+    fixture.accept("번역 공개").await;
+    let separate = separate.await.unwrap().unwrap();
+    let registration = registrations.recv().await.unwrap();
+    assert!(registration.get("pack_id").is_none());
+    assert_eq!(separate.facts.anonymous, Some(true));
+    assert_eq!(separate.facts.review_revision, Some(2));
+    site.abort();
 }
 
 #[tokio::test]

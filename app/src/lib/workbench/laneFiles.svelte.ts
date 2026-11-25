@@ -51,16 +51,33 @@ export function lanePage(paths: ReadonlySet<string> | undefined, active: Readonl
   return { count, page, pages, visible };
 }
 
-/** Names are derived from the task's real source path, including archive members. */
+const localeName = /^[a-z]{2,3}_[a-z]{2,4}$/i;
+
+/** `Jade-1.20.1-forge-11.6.1.jar` → `Jade`: the scanner's own trim of versions and loaders. */
+export function modName(jar: string): string {
+  const stem = jar.replace(/\.[^.]+$/, '');
+  return stem.replace(/[-_](?:forge|fabric|quilt|neoforge|mc|v?\d).*/i, '') || stem;
+}
+
+/** A lane is named after what a player knows: the mod's jar, the folder that holds
+ * `lang/`, or the kind of content. Never a bare `en_us.json`. */
 export function laneName(path: string): string {
-  const member = path.replaceAll('\\', '/').split('!/').at(-1) ?? path;
-  const parts = member.split('/');
-  const last = parts.at(-1) || path;
+  const archives = path.replaceAll('\\', '/').split('!/');
+  const parts = (archives.at(-1) ?? '').split('/').filter(Boolean);
+  const file = parts.at(-1) ?? path;
+  const stem = file.replace(/\.[^.]+$/, '');
+  const kind = parts.includes('patchouli_books') ? 'Patchouli' : parts.includes('ftbquests') ? 'FTB Quests' : null;
+  const jar = archives.length > 1 ? archives.at(-2)?.split('/').at(-1) : undefined;
+  if (jar) return kind ? `${modName(jar)} · ${kind}` : modName(jar);
+  if (kind === 'Patchouli') return [kind, parts[parts.indexOf('patchouli_books') + 1]].filter(Boolean).join(' · ');
+  if (kind) return localeName.test(stem) ? kind : `${kind} · ${stem}`;
+  if (parts[0] === 'resourcepacks' && parts.length > 2) return parts[1]!;
+  const lang = parts.lastIndexOf('lang');
+  if (lang > 0) return parts[lang - 1]!;
   const assets = parts.indexOf('assets');
   if (assets !== -1 && parts[assets + 1]) return parts[assets + 1]!;
-  if (parts.includes('ftbquests')) return `FTB Quests · ${last}`;
-  if (parts.includes('patchouli_books')) return `Patchouli · ${last}`;
-  return last;
+  if (parts[0] === 'kubejs') return `KubeJS · ${stem}`;
+  return localeName.test(stem) && parts.length > 1 ? parts.at(-2)! : file;
 }
 
 /** The bounded, request-correlated transcript is the authority on which files are active. */

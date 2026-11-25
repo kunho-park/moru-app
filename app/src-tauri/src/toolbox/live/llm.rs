@@ -14,6 +14,7 @@ use super::{CANCELLED, Emit, Fields, ToolStream, check_cancel, json_line};
 use crate::models::{
     ApprovedClient, CHATGPT_PROVIDER, LOCALS, PUBLIC, rated, valid_key, valid_model_id,
 };
+use crate::prompts::{Lang, price};
 use crate::{Environment, Workbench};
 
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
@@ -62,7 +63,6 @@ pub(super) async fn run(
         }
         let mut facts = alternate_model(wb, provider, name, &url, reasoning)?;
         let max_tokens = output_tokens(&facts, requested_tokens)?;
-        let limit = output_limit_note(max_tokens);
         let key = stdin
             .map(|mut key| {
                 key.truncate(key.trim_end().len());
@@ -74,17 +74,12 @@ pub(super) async fn run(
                 Ok(key)
             })
             .transpose()?;
-        let auth = if key.is_some() {
-            "이 서버 전용으로 입력한 키를 이번 요청에만 사용해요."
-        } else {
-            "API 키 없이 연결해요."
-        };
-        wb.approve(
-            "별도 모델 서버에 연결",
-            format!(
-                "{id}\n{url}\n메시지와 시스템 프롬프트만 한 번 보내요.{limit}\n{auth}\n저장된 API 키나 요금제 로그인은 보내지 않아요. 서버에서 요금을 청구할 수 있어요."
-            ),
-        ).await?;
+        // Plain HTTP is only ever the person's own loopback server.
+        if url.scheme() != "http" {
+            let lang = Lang::of(&wb.settings().ui_locale);
+            let (title, message) = one_call(lang, url.as_str(), id.clone(), max_tokens);
+            wb.approve(title, message).await?;
+        }
         check_cancel(cancel)?;
         let http = tokio::select! {
             biased;
@@ -113,31 +108,12 @@ pub(super) async fn run(
         } else {
             output_tokens(&facts, requested_tokens)?
         };
-        let limit = output_limit_note(max_tokens);
-        let billing = if provider == CHATGPT_PROVIDER {
-            "연결된 ChatGPT 요금제의 사용량이나 크레딧을 사용해요. OpenAI API 결제로 전환하지 않아요.".to_owned()
-        } else if LOCALS.contains(&provider) {
-            "내 컴퓨터의 모델 서버로 보내요. 서버가 외부 API를 쓰면 요금이 생길 수 있어요."
-                .to_owned()
-        } else {
-            let rates = facts.cost.rates;
-            let unit = if rated(&facts) {
-                format!(
-                    " · 100만 토큰당 입력 ${}, 출력 ${}",
-                    rates.input, rates.output
-                )
-            } else {
-                String::new()
-            };
-            format!(
-                "저장한 {provider} API 키로 요청해요. 공급자가 API 사용량을 청구할 수 있어요{unit}."
-            )
-        };
-        wb.approve(
-            "모델에 한 번 보내기",
-            format!("{id}\n메시지와 시스템 프롬프트만 한 번 보내요.{limit}\n{billing}"),
-        )
-        .await?;
+        if !LOCALS.contains(&provider) {
+            let lang = Lang::of(&wb.settings().ui_locale);
+            let cost = format!("{id} · {}", price(lang, &facts));
+            let (title, message) = one_call(lang, &facts.name, cost, max_tokens);
+            wb.approve(title, message).await?;
+        }
         check_cancel(cancel)?;
         let model = tokio::select! {
             biased;
@@ -182,8 +158,31 @@ fn output_tokens(model: &Model, requested: Option<u64>) -> Result<Option<u64>, S
     }
 }
 
-fn output_limit_note(limit: Option<u64>) -> String {
-    limit.map_or_else(String::new, |n| format!(" 최대 출력 {n}토큰을 요청해요."))
+/// The prompt before one paid call: where it goes, then the model, price and output cap.
+fn one_call(lang: Lang, to: &str, facts: String, limit: Option<u64>) -> (&'static str, String) {
+    let title = lang.pick([
+        "모델에 보내기",
+        "Send to a model",
+        "モデルに送信",
+        "发送给模型",
+    ]);
+    let question = match lang {
+        Lang::Ko => format!("{to}에 한 번 보낼까요?"),
+        Lang::En => format!("Send once to {to}?"),
+        Lang::Ja => format!("{to} に 1 回送信しますか？"),
+        Lang::Zh => format!("向 {to} 发送一次吗？"),
+    };
+    let limit = limit.map(|n| match lang {
+        Lang::Ko => format!("출력 최대 {n} 토큰"),
+        Lang::En => format!("Up to {n} output tokens"),
+        Lang::Ja => format!("出力 最大 {n} トークン"),
+        Lang::Zh => format!("输出最多 {n} 词元"),
+    });
+    let numbers = [Some(facts), limit]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    (title, format!("{question}\n{}", numbers.join(" · ")))
 }
 
 fn validate_effort(model: &Model, effort: Option<Effort>) -> Result<(), String> {

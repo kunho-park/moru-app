@@ -211,7 +211,11 @@ async fn restart_private_job(withdraw_on_resume: bool) {
         let export = done.export.expect("completed job exports locally");
         assert!(export.open_error.is_none());
         let files = export.files;
-        assert!(files.iter().any(|file| file.ends_with("resource_pack.zip")));
+        assert!(
+            files
+                .iter()
+                .any(|file| export.kinds[file] == moru_runtime::ExportKind::ResourcePack)
+        );
         assert!(files.iter().all(|file| Path::new(file).is_file()));
         {
             let observed = lock(&calls);
@@ -446,6 +450,7 @@ async fn decline_then_withdraw_and_stop_during_native_approval() {
     let (close, closed) = std::sync::mpsc::channel();
     let closed = Mutex::new(closed);
     let first = AtomicBool::new(true);
+    // A local model asks only before publishing: each prompt here is a run that would publish.
     let wb = preflight_fixture(temp.path(), origin, move || {
         if first.swap(false, Ordering::SeqCst) {
             return false;
@@ -463,24 +468,51 @@ async fn decline_then_withdraw_and_stop_during_native_approval() {
     let declined = jobs.pop().unwrap();
     assert_eq!(declined.state, JobState::Paused);
     assert!(!declined.auto_publish);
+    assert_eq!(declined.usage.calls, 0);
 
-    // Simulate an older resumable job with a real prior sharing grant.
+    // Simulate an older resumable job with a real prior sharing grant. The
+    // withdrawal is on disk before the run's first event.
     let mut prior = wb.open_job(&declined.id).unwrap();
     prior.record.options.auto_publish = true;
     prior.save().unwrap();
-    let token = Arc::new(OnceLock::new());
-    let saved = token.clone();
+    let controls = wb.clone();
+    let id = declined.id.clone();
+    let withdrawn = wb
+        .resume_job(declined.id.clone(), false, move |event| {
+            if let JobEvent::Started {
+                job, control_id, ..
+            } = event
+            {
+                assert!(!job.auto_publish);
+                assert!(!controls.open_job(&id).unwrap().record.options.auto_publish);
+                controls.pause_job(control_id).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(withdrawn.job.state, JobState::Paused);
+    assert_eq!(withdrawn.job.usage.calls, 0);
+    assert!(
+        !wb.open_job(&declined.id)
+            .unwrap()
+            .record
+            .options
+            .auto_publish
+    );
+
+    // Stop a new run that would publish while its native approval is open.
+    let started = Arc::new(OnceLock::new());
+    let saved = started.clone();
     let run = {
         let wb = wb.clone();
-        let id = declined.id.clone();
         tokio::spawn(async move {
-            wb.resume_job(id, false, move |event| {
+            wb.start_job("en_us".into(), "ko_kr".into(), true, move |event| {
                 if let JobEvent::Started {
                     job, control_id, ..
                 } = event
                 {
                     assert!(!job.auto_publish);
-                    saved.set(control_id.to_owned()).unwrap();
+                    saved.set((job.id.clone(), control_id.to_owned())).unwrap();
                 }
             })
             .await
@@ -490,14 +522,9 @@ async fn decline_then_withdraw_and_stop_during_native_approval() {
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        !wb.open_job(&declined.id)
-            .unwrap()
-            .record
-            .options
-            .auto_publish
-    );
-    let control = token.get().unwrap();
+    let (id, control) = started.get().unwrap();
+    // Only the approval itself grants sharing.
+    assert!(!wb.open_job(id).unwrap().record.options.auto_publish);
     wb.pause_job(control).unwrap();
     // If pause has already closed admission, it won; a stale cancel must not
     // target a later run. Otherwise the escalation must win before returning.
@@ -518,6 +545,7 @@ async fn decline_then_withdraw_and_stop_during_native_approval() {
     close.send(()).unwrap();
     assert_eq!(stopped.job.usage.calls, 0);
     assert!(stopped.export.is_none() && stopped.publication.is_none());
+    assert!(!stopped.job.auto_publish);
     assert!(wb.cancel_job(control).is_err());
     assert!(
         tokio::time::timeout(Duration::from_millis(50), model.accept())
@@ -663,4 +691,146 @@ async fn changing_launcher_version_during_approval_never_admits_a_request() {
     assert_eq!(job.state, JobState::Paused);
     assert!(!job.auto_publish);
     assert_eq!(job.usage.calls, 0);
+}
+
+#[tokio::test]
+async fn retrying_failed_rows_asks_once_and_keeps_every_deadline_slice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let temp = tempfile::tempdir().unwrap();
+    let (socket, origin) = listener().await;
+    let approvals = Arc::new(AtomicUsize::new(0));
+    let counted = approvals.clone();
+    let wb = preflight_fixture(temp.path(), origin, move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        true
+    })
+    .await;
+    let job = JobDir::create(
+        &wb.jobs_dir(),
+        JobRecord {
+            id: "retry".into(),
+            modpack: path_text(&temp.path().canonicalize().unwrap().join("pack")),
+            source: "en_us".into(),
+            target: "ko_kr".into(),
+            model: "ollama/fixture".into(),
+            // One row per model batch: six rows need two deadline slices.
+            options: JobOptions {
+                batch_size: 1,
+                max_refine: 0,
+                ..JobOptions::default()
+            },
+            state: JobState::Completed,
+            pause: None,
+            usage: Default::default(),
+            created_ms: 1,
+            updated_ms: 2,
+        },
+    )
+    .unwrap();
+    let entries: Vec<_> = (0..6)
+        .map(|n| {
+            json!({
+                "file": "kubejs/assets/fixture/lang/en_us.json",
+                "key": format!("gui.fixture.door{n}"),
+                "source_text": format!("Open door {n}"),
+                "translated_text": null,
+                "status": "failed",
+                "errors": ["missing translation for this key"],
+            })
+        })
+        .collect();
+    job.write_result(&json!({"job": "retry", "entries": entries}))
+        .unwrap();
+    let calls = Mutex::new(0);
+    let provider = serve(socket, "200 OK", "application/x-ndjson", |path, body| {
+        if path == "POST /api/show HTTP/1.1" {
+            return "{}".into();
+        }
+        assert_eq!(path, "POST /api/chat HTTP/1.1");
+        *lock(&calls) += 1;
+        let request: Value = serde_json::from_slice(body).unwrap();
+        let user = request["messages"][1]["content"].as_str().unwrap();
+        let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
+        let entries: serde_json::Map<String, Value> =
+            serde_json::from_str(entries.lines().next().unwrap()).unwrap();
+        let translations: serde_json::Map<String, Value> = entries
+            .into_iter()
+            .map(|(key, source)| {
+                let door = source.as_str().unwrap().rsplit(' ').next().unwrap();
+                (key, json!(format!("{door}번 문 열기")))
+            })
+            .collect();
+        let content = json!({"translations": translations}).to_string();
+        format!(
+            "{}\n",
+            json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"})
+        )
+    });
+    let scenario = async {
+        let failed = wb
+            .review_rows("retry".into(), ReviewFilter::Failed)
+            .await
+            .unwrap();
+        let ids: Vec<_> = failed.into_iter().map(|row| row.id).collect();
+        assert_eq!(ids.len(), 6);
+        let mut twice = ids.clone();
+        twice.push(ids[0].clone());
+        let refused = wb.review_retranslate("retry".into(), twice, |_| {}).await;
+        assert!(refused.unwrap_err().contains("duplicate"));
+        assert_eq!(approvals.load(Ordering::SeqCst), 0);
+
+        // A cancel after the first slice keeps its answers and sends nothing more.
+        let control = Mutex::new(None::<String>);
+        let progress = Mutex::new(Vec::new());
+        let partial = wb
+            .review_retranslate("retry".into(), ids.clone(), |event| match event {
+                RetranslateEvent::Control { control_id } => *lock(&control) = Some(control_id),
+                RetranslateEvent::Progress { done, total } => {
+                    lock(&progress).push((done, total));
+                    if done == 4 {
+                        wb.cancel_job(lock(&control).as_deref().unwrap()).unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(*lock(&progress), [(0, 6), (4, 6), (6, 6)]);
+        assert_eq!(*lock(&calls), 4);
+        assert_eq!(partial.changes.len(), 4);
+        let unsent: Vec<_> = partial.failures.iter().map(|failure| &failure.id).collect();
+        assert_eq!(unsent, ids[4..].iter().collect::<Vec<_>>());
+        assert!(
+            partial
+                .failures
+                .iter()
+                .all(|failure| failure.errors == ["Model request was cancelled"])
+        );
+
+        let preview = wb
+            .review_retranslate("retry".into(), ids.clone(), |_| {})
+            .await
+            .unwrap();
+        // A local model costs nothing, so neither retry asks.
+        assert_eq!(approvals.load(Ordering::SeqCst), 0);
+        assert_eq!(*lock(&calls), 10);
+        assert!(preview.failures.is_empty(), "{:?}", preview.failures);
+        let answered: Vec<_> = preview.changes.iter().map(|change| &change.id).collect();
+        assert_eq!(answered, ids.iter().collect::<Vec<_>>());
+        assert_eq!(preview.changes[5].after, "5번 문 열기");
+        let saved = wb
+            .review_commit("retry".into(), preview, ids)
+            .await
+            .unwrap();
+        assert_eq!(saved.rows, 6);
+        assert!(
+            wb.review_rows("retry".into(), ReviewFilter::Failed)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    };
+    tokio::select! {
+        () = provider => unreachable!(),
+        done = tokio::time::timeout(Duration::from_secs(15), scenario) => done.unwrap(),
+    }
 }

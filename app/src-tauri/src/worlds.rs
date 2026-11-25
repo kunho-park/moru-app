@@ -12,6 +12,8 @@ use moru_translate::{TranslationModel, model, prompt::Messages};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::models::{is_chatgpt, is_local_provider, rated};
+use crate::prompts::{Lang, count, price, usd};
 use crate::{
     Environment, FolderPurpose, Workbench, blocking, canonical_dir, detail, lock, path_text,
 };
@@ -101,16 +103,10 @@ impl Workbench {
         let resolved = self.resolve_model(&model)?;
         let system = instructions(&source, &target);
         let batches = batches(&scan.fields)?;
-        let (title, message) = consent(
-            &settings.ui_locale,
-            &resolved,
-            &source,
-            &target,
-            &model,
-            &system,
-            &batches,
-        );
-        self.approve(title, message).await?;
+        if !is_local_provider(&resolved.provider) {
+            let (title, message) = consent(&settings.ui_locale, &resolved, &system, &batches);
+            self.approve(title, message).await?;
+        }
         // The exact reviewed source must still be closed and unchanged after
         // the native prompt. Don't hold the source lock during network calls.
         blocking(move || world::verify(&path, &digest)).await?;
@@ -147,74 +143,52 @@ impl Workbench {
 fn consent(
     locale: &str,
     model: &Model,
-    source: &str,
-    target: &str,
-    id: &str,
     system: &str,
     batches: &[Batch<'_>],
 ) -> (&'static str, String) {
-    let (title, disclosure, may_cost, fields, calls, budget) = match locale {
-        "en" => (
-            "Translate world text?",
-            "Only the detected text goes to this model. Save and player files stay on this computer.",
-            "Model calls may incur charges.",
-            "Text fields",
-            "Requests",
-            "Cost estimate from request budgets",
-        ),
-        "ja" => (
-            "ワールドのテキストを翻訳しますか？",
-            "抽出したテキストだけをこのモデルに送ります。セーブとプレイヤーのファイルはこの端末に残ります。",
-            "モデルの利用料金が発生する場合があります。",
-            "文言",
-            "リクエスト",
-            "リクエスト上限に基づく料金の目安",
-        ),
-        "zh-CN" => (
-            "翻译世界文本？",
-            "只将提取到的文本发送给此模型。存档和玩家文件留在本机。",
-            "调用模型可能产生费用。",
-            "文本字段",
-            "请求次数",
-            "按请求预算估算费用",
-        ),
-        _ => (
-            "월드 문구를 번역할까요?",
-            "찾은 문구만 이 모델로 보내요. 월드 파일과 플레이어 파일은 이 컴퓨터에 남아요.",
-            "모델 호출 비용이 들 수 있어요.",
-            "문구",
-            "모델 호출",
-            "요청 상한 기준 예상 비용",
-        ),
+    let lang = Lang::of(locale);
+    let title = lang.pick([
+        "월드 문구 번역",
+        "Translate world text",
+        "ワールドのテキストを翻訳",
+        "翻译世界文本",
+    ]);
+    let fields: usize = batches.iter().map(|batch| batch.fields.len()).sum();
+    let (name, fields, calls) = (&model.name, count(fields), count(batches.len()));
+    let question = match lang {
+        Lang::Ko => format!("{name} 모델로 월드 문구 {fields}개를 번역할까요?"),
+        Lang::En => format!("Translate {fields} world text fields with {name}?"),
+        Lang::Ja => format!("{name} でワールドの文言 {fields} 件を翻訳しますか？"),
+        Lang::Zh => format!("使用 {name} 翻译 {fields} 条世界文本吗？"),
     };
-    let may_cost = if crate::models::is_chatgpt(model) {
-        match locale {
-            "en" => "Uses your ChatGPT plan or available ChatGPT credits, not an API key.",
-            "ja" => {
-                "API キーではなく、ChatGPT プランまたは利用可能な ChatGPT クレジットを使用します。"
-            }
-            "zh-CN" => "使用 ChatGPT 套餐或可用的 ChatGPT 点数，不使用 API 密钥。",
-            _ => "API 키가 아니라 ChatGPT 플랜이나 사용 가능한 ChatGPT 크레딧을 써요.",
-        }
-    } else {
-        may_cost
+    let calls = match lang {
+        Lang::Ko => format!("호출 {calls}회"),
+        Lang::En => format!("{calls} requests"),
+        Lang::Ja => format!("リクエスト {calls} 回"),
+        Lang::Zh => format!("请求 {calls} 次"),
     };
-    let count: usize = batches.iter().map(|batch| batch.fields.len()).sum();
-    let mut message = format!(
-        "{id}\n{source} → {target}\n{fields}: {count} · {calls}: {}\n\n{disclosure}\n{may_cost}",
-        batches.len()
-    );
-    if !crate::models::is_chatgpt(model) && crate::models::rated(model) {
+    // Request budgets bound each reply, so this is an upper estimate.
+    let cost = if !is_chatgpt(model) && rated(model) {
         let input: usize = batches
             .iter()
             .map(|batch| batch.user.len() + system.len() + 256)
             .sum();
         let output: u64 = batches.iter().map(|batch| batch.output_tokens).sum();
         let rates = model.cost.rates;
-        let estimate = (rates.input * input as f64 + rates.output * output as f64) / 1_000_000.0;
-        message.push_str(&format!("\n{budget}: ${estimate:.4}"));
-    }
-    (title, message)
+        format!(
+            "≈ {}",
+            usd((rates.input * input as f64 + rates.output * output as f64) / 1_000_000.0)
+        )
+    } else {
+        price(lang, model)
+    };
+    (
+        title,
+        format!(
+            "{question}\n{}/{} · {calls} · {cost}",
+            model.provider, model.id
+        ),
+    )
 }
 
 fn instructions(source: &str, target: &str) -> String {

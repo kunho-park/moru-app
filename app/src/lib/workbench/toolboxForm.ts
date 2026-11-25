@@ -1,5 +1,6 @@
 import type { Job } from './ipc';
 import { chatgptProvider, isLocalProvider, publicProviders } from './providers';
+import { toolGroup } from './toolboxCopy';
 
 export type ToolKind = 'text' | 'multi_text' | 'number' | 'flag' | 'choice' |
   'file' | 'folder' | 'file_or_folder' | 'save_file' | 'output_folder';
@@ -20,7 +21,6 @@ export type ToolDraft = {
   paths: Record<string, ToolPickerResult>;
   multi: Record<string, MultiRow[]>;
   stdin: string;
-  confirmed: boolean;
 };
 export type ToolContext = {
   native: boolean; webOrigin: string | null; folder: string | null;
@@ -41,7 +41,7 @@ const maxUnsigned = 18_446_744_073_709_551_615n;
 const asLocale = (value: string) => value.trim().toLowerCase().replaceAll('-', '_');
 
 export function initialDraft(spec: ToolSpec | null, context: ToolContext): ToolDraft {
-  const draft: ToolDraft = { text: {}, flags: {}, paths: {}, multi: {}, stdin: '', confirmed: false };
+  const draft: ToolDraft = { text: {}, flags: {}, paths: {}, multi: {}, stdin: '' };
   if (!spec) return draft;
   const { selectedJob, source, target, translateModel, leadModel } = context;
   for (const field of spec.fields) {
@@ -163,8 +163,12 @@ export function manualSignInLink(stdout: string): string | null {
 }
 
 export function prepareNextRun(spec: ToolSpec, draft: ToolDraft) {
-  draft.confirmed = false;
   if (spec.stdin === 'secret') draft.stdin = '';
+}
+
+/** Developer diagnostics, like agent script replay, are for dev and preview QA builds only. */
+export function listedTools(specs: readonly ToolSpec[], developer: boolean): ToolSpec[] {
+  return specs.filter(spec => developer || toolGroup(spec.id) !== 'diagnostics');
 }
 type SecretKind = 'apiKeyInput' | 'runKeyInput' | 'tokenInput';
 export function secretKind(spec: ToolSpec, draft: ToolDraft, context: ToolContext): SecretKind | null {
@@ -176,32 +180,6 @@ export function secretKind(spec: ToolSpec, draft: ToolDraft, context: ToolContex
   return null;
 }
 
-type Consent = 'connect' | 'disconnect' | 'publish' | 'reset' | 'syncGlossary' | 'purge' | 'applyAll' | 'sendLocal' | 'send' | 'sync' | 'write';
-export function confirmation(id: string, draft: ToolDraft, context: ToolContext): Consent | null {
-  // Translation preflight asks for the final, scanned estimate in the installed app.
-  if (id === 'translate' && context.native && !draft.paths.mock) return null;
-  if (id === 'auth login') return 'connect';
-  if (id === 'auth logout') return 'disconnect';
-  if (id === 'publish') return 'publish';
-  if (id === 'glossary reset') return 'reset';
-  if (id === 'glossary sync') return 'syncGlossary';
-  if (id === 'tm purge') return 'purge';
-  if (id === 'review apply' && !draft.paths.rows) return 'applyAll';
-  if (id === 'llm chat' || id === 'review retranslate' || (id === 'translate' && !draft.paths.mock)) {
-    const model = id === 'review retranslate' ? context.reviewModel || chosenJob(id, draft, context)?.model || '' :
-      chosenJob(id, draft, context)?.model ?? (draft.text.model || context.translateModel);
-    const provider = id === 'llm chat' ? draft.text.provider?.trim() ?? '' : modelProvider(model);
-    const base = provider === chatgptProvider ? '' : draft.text.base_url?.trim();
-    const local = base ? isLoopbackUrl(base) : isLocalProvider(provider);
-    return local ? 'sendLocal' : 'send';
-  }
-  if (context.native && (id === 'glossary vanilla' || (id === 'glossary select' && !draft.flags.no_vanilla)) && !draft.flags.offline) return 'sync';
-  if (['export', 'translate', 'lock merge', 'bench make-pack', 'review apply', 'review undo', 'review export',
-       'glossary add', 'glossary remove', 'glossary import', 'tm import', 'tm import-v1'].includes(id) ||
-      draft.paths.data_dir || (id === 'scan' && draft.paths.cache_dir) || (id === 'agent run' && draft.paths.session) ||
-      ((id === 'glossary export' || id === 'tm export') && draft.paths.out) || (id === 'glossary harvest' && draft.flags.save)) return 'write';
-  return null;
-}
 
 export function refreshesJobs(id: string, draft: ToolDraft): boolean {
   return !draft.paths.data_dir && hasJobPicker(id);

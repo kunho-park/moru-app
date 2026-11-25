@@ -27,14 +27,6 @@ pub(super) async fn login(
         if wb.0.environment.portable() {
             return Err("미리보기 도구에서는 ChatGPT 요금제를 연결할 수 없어요.".into());
         }
-        wb.approve(
-            "ChatGPT 요금제 연결",
-            if manual {
-                "OpenAI 공식 로그인 주소를 복사해 같은 컴퓨터에서 열어요. 이 주소는 저장되지 않아요.".into()
-            } else {
-                "브라우저에서 OpenAI 공식 로그인 페이지를 열어요.".into()
-            },
-        ).await?;
         check_cancel(cancel)?;
         let result = if manual {
             manual_login(wb, cancel, emit).await?
@@ -210,11 +202,6 @@ pub(super) async fn logout(
         if wb.0.environment.portable() {
             return Err("미리보기 도구에는 저장된 ChatGPT 연결이 없어요.".into());
         }
-        wb.approve(
-            "ChatGPT 연결 해제",
-            "모루에 연결된 ChatGPT 로그인을 해제해요.".into(),
-        )
-        .await?;
         check_cancel(cancel)?;
         let account = wb.chatgpt_logout().await?;
         emit_plan(emit, account)?;

@@ -1,6 +1,12 @@
 import { expect, test } from 'bun:test';
-import { changedSpan, diagnostic, occurrences } from './reviewText';
+import { changedSpan, diagnostic, issueLines, occurrences, placeholderParts, placeholderTokens, shownText } from './reviewText';
 import { reviewCopy } from './reviewCopy';
+
+// What moru-core's `protect` would send the model, rebuilt from the two exports.
+function protect(text: string) {
+  const token = new Map([...placeholderTokens(text)].map(([name, literal]) => [literal, name]));
+  return placeholderParts(text).map((part, i) => i % 2 ? token.get(part) : part).join('');
+}
 
 test('literal occurrence counts match native non-overlapping replacements', () => {
   expect(occurrences('aaaaa', 'aa')).toBe(2);
@@ -15,9 +21,62 @@ test('inline review highlights preserve surrounding text, Unicode and insertions
   expect(changedSpan('ABAB', 'AB')).toEqual({ prefix:'AB', before:'AB', after:'', suffix:'' });
 });
 
-test('diagnostics localize native evidence but do not guess at provider errors', () => {
+test('protected tokens are numbered exactly as moru-core numbers them', () => {
+  // Cases from moru-core's placeholder tests.
+  expect(protect('§6Gold§r %s / %s\\n§6More§r')).toBe('{{COLOR}}Gold{{RESET}} {{ARG}} / {{ARG}}{{BR}}{{COLOR}}More{{RESET}}');
+  expect(protect('§6a§r §ab§r §6c')).toBe('{{COLOR1}}a{{RESET}} {{COLOR2}}b{{RESET}} {{COLOR1}}c');
+  expect(protect('$(l)Stats$()$(li):coin: 80$(li)🍂 §4Autumn§r$(li)Yield: 1$(li)Grow stages: 8$(br2)$(l)Notes$()$(li)See: $(l:trees/pams/pawpaw)Pawpaw Tree$(/l)'))
+    .toBe('{{COLOR1}}Stats{{RESET1}}{{BR1}}:coin: 80{{BR1}}🍂 {{COLOR2}}Autumn{{RESET2}}{{BR1}}Yield: 1{{BR1}}Grow stages: 8{{BR2}}{{COLOR1}}Notes{{RESET1}}{{BR1}}See: {{TAG1}}Pawpaw Tree{{TAG2}}');
+  expect(protect('<Error occurred, plz report to %s>')).toBe('<Error occurred, plz report to {{ARG}}>');
+  expect(protect('<%s>')).toBe('<{{ARG}}>');
+  expect(protect('<b>bold</b> and <color=red>red')).toBe('{{TAG1}}bold{{TAG2}} and {{TAG3}}red');
+  expect(protect('Hello ${player} and {player}, $(playername)')).toBe('Hello {{VAR1}} and {{VAR2}}, {{VAR3}}');
+  expect(placeholderTokens('Silk Touch: %1$s').get('{{ARG}}')).toBe('%1$s');
+});
+
+test('diagnostics localize native evidence and name the placeholder the source shows', () => {
   const t = reviewCopy('ko');
   expect(diagnostic("Glossary term mismatch: source has 'Wilds' but translation doesn't contain '황야'", t)).toBe('작업 용어집: Wilds → 황야');
+  expect(diagnostic('placeholder {{ARG}} dropped (1x); it must appear exactly as in the source', t, 'Silk Touch: %1$s')).toBe('자리표시자 %1$s · 1× 빠짐');
+  expect(diagnostic('placeholder {{ARG2}} added or duplicated (2x); do not invent tokens', t, 'Deal %s to %d')).toBe('자리표시자 %d · 2× 추가됨');
+  // A token the source never had stays as the model wrote it.
   expect(diagnostic('placeholder {{ARG1}} dropped (1x); it must appear exactly as in the source', t)).toBe('자리표시자 {{ARG1}} · 1× 빠짐');
+  expect(diagnostic('Placeholder count mismatch for java_format: source=2, translated=1', t, 'Deal %s to %d')).toBe('자리표시자 %s %d · 2 → 1');
+  expect(diagnostic('Unrestored placeholder tokens found: {{COLOR}}, {{X}}', t, '§6Gold')).toBe('자리표시자 {{COLOR}} → §6, {{X}}');
+  expect(diagnostic('Translation is much longer than source (ratio: 3.2x)', t)).toBe('원문 대비 길이 · 3.2×');
+  expect(diagnostic('missing translation for this key', t)).toBe('번역문 없음');
+  expect(diagnostic('Translation appears unchanged from source', t)).toBe('원문 그대로');
+  expect(diagnostic('Model request was cancelled', t)).toBe('중지됨');
+  expect(diagnostic('Retranslation timed out. The provider may count calls it already started.', t)).toBe('시간 초과');
+  expect(diagnostic('Model quota exhausted: You exceeded your current quota', t)).toBe('모델 사용량 한도');
+  expect(diagnostic('No review answer for this row.', t)).toBe('모델 답 없음');
+  expect(diagnostic('Another operation is still using this job or session.', t)).toBe('다른 작업 진행 중');
+  expect(diagnostic('mods/a.jar!/assets/a/lang/en_us.json / a.b: the row changed after preview; generate a new preview', t)).toBe('미리보기 뒤에 바뀐 줄');
+  expect(diagnostic('The review response was incomplete (length).', t)).toBe('모델 답 오류');
+  expect(diagnostic('AI review timed out. The provider may count the request.', reviewCopy('zh-CN'))).toBe('超时');
+  expect(diagnostic('Translation missing for key: create.tooltip', reviewCopy('en'))).toBe('Missing translation');
+  expect(diagnostic('missing translation for this key', reviewCopy('ja'))).toBe('訳文なし');
   expect(diagnostic('unknown response from the provider', t)).toBeNull();
+});
+
+test('a row reads as one line per problem, with the raw catch-alls folded away', () => {
+  const t = reviewCopy('ko');
+  // Colour codes are counted by two native checks; the restorer repeats a token count.
+  expect(issueLines([
+    'Placeholder count mismatch for mc_color_section: source=2, translated=1',
+    'Color code count mismatch: source=2, translated=1',
+  ], t, '§6Gold§r', '실패')).toEqual(['서식 코드 §6 §r · 2 → 1']);
+  expect(issueLines([
+    'placeholder {{ARG}} dropped (1x); it must appear exactly as in the source',
+    "Placeholder validation failed for original text: 'Silk Touch: %1$s'",
+  ], t, 'Silk Touch: %1$s', '실패')).toEqual(['자리표시자 %1$s · 1× 빠짐']);
+  expect(issueLines(["Placeholder validation failed for original text: 'Added %s to %s'"], t, 'Added %s to %s', '실패')).toEqual(['자리표시자 · 원문과 다름']);
+  expect(issueLines(['provider says no'], t, '', '실패')).toEqual(['실패']);
+});
+
+test('a failed answer is shown and edited with the source literals', () => {
+  expect(shownText({ status: 'failed', source_text: 'Hold [%1$s] for Controls', translated_text: '[{{ARG}}] 키를 눌러 조작법 보기' })).toBe('[%1$s] 키를 눌러 조작법 보기');
+  expect(shownText({ status: 'failed', source_text: 'Level %s', translated_text: '레벨 {{ARG2}}' })).toBe('레벨 {{ARG2}}');
+  expect(shownText({ status: 'passed', source_text: 'A {{B}}', translated_text: '가 {{B}}' })).toBe('가 {{B}}');
+  expect(shownText({ status: 'failed', source_text: 'Hold', translated_text: null })).toBeNull();
 });

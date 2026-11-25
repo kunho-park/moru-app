@@ -18,6 +18,21 @@ export const publicProviders = [
 ] as const;
 
 export const isLocalProvider = (id: string) => localProviders.some(([provider]) => provider === id);
+export const providerNames = new Map<string, string>([[chatgptProvider, 'ChatGPT'], ...localProviders, ...publicProviders]);
+
+/** Display name of a provider, given its id or a `provider/model` id. */
+export function providerName(id: string): string {
+  const source = id.split('/', 1)[0] ?? '';
+  return providerNames.get(source) ?? source;
+}
+
+/** The catalog's display name, else the model part of a `provider/model` id. */
+export function modelName(id: string, facts?: Pick<Model, 'name'> | null): string {
+  const name = facts?.name?.trim();
+  if (name) return name;
+  const split = id.indexOf('/');
+  return split > 0 ? id.slice(split + 1) : id;
+}
 
 export function canAssignModel(id: string, chatgptModels: readonly Model[] | null): boolean {
   return !id.startsWith(`${chatgptProvider}/`) || (chatgptModels?.some((model) => model.id === id) ?? false);

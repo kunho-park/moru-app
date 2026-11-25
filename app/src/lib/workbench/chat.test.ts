@@ -1,0 +1,77 @@
+import { expect, test } from 'bun:test';
+import { plugin } from 'bun';
+import { compileModule } from 'svelte/compiler';
+import type { ChatEvent, DesktopClient, Settings } from './ipc';
+
+// Compile runes modules (`*.svelte.ts`) so the real workbench state runs here.
+plugin({
+  name: 'svelte-runes',
+  setup(build) {
+    build.onLoad({ filter: /\.svelte\.ts$/ }, async ({ path }) => {
+      const source = new Bun.Transpiler({ loader: 'ts' }).transformSync(await Bun.file(path).text());
+      return { contents: compileModule(source, { filename: path, generate: 'client' }).js.code, loader: 'js' };
+    });
+  },
+});
+const media = { matches: false, addEventListener() {}, removeEventListener() {} };
+Object.assign(globalThis, { window: Object.assign(globalThis.window ?? {}, { matchMedia: () => media }) });
+// Dynamic: the compile plugin above must be registered before the module loads.
+const { WorkbenchState, chatNotice } = await import('./state.svelte');
+
+const settings: Settings = {
+  lead_model: 'anthropic/fixture', translate_model: '', review_model: '', terms_model: '', summarize_model: '', review_merge_model: '',
+  model_efforts: {}, approved_chat_models: [], compact_short_batches: true, auto_upload: true, report_errors: true,
+  report_untranslatable: true, ui_locale: 'ko',
+};
+
+function workbench(reply: (emit: (event: ChatEvent) => void) => Promise<unknown>) {
+  const calls: string[] = [];
+  const client = {
+    kind: 'native',
+    call: (command: string, _args: unknown, onEvent?: (event: ChatEvent) => void) => {
+      calls.push(command);
+      return command === 'chat' ? reply(event => onEvent?.(event)) : Promise.reject(new Error(`unexpected ${command}`));
+    },
+  } as unknown as DesktopClient;
+  const wb = new WorkbenchState(client);
+  wb.connection = 'connected';
+  wb.settings = settings;
+  return { wb, calls };
+}
+
+test('a suggested action stays a button and never runs by itself', async () => {
+  const { wb, calls } = workbench(async emit => {
+    emit({ event: 'text', text: '설정을 열 수 있어요.' });
+    emit({ event: 'action', action: 'settings' });
+    return { id: 'session', usage: [] };
+  });
+  await wb.sendChat('설정 열어줘');
+  expect(calls).toEqual(['chat']);
+  expect(wb.dialog).toBeNull();
+  expect(wb.notice).toBeNull();
+  expect(wb.thread.entries.map(entry => entry.kind)).toEqual(['user', 'assistant', 'action']);
+});
+
+test('a model allowed in the native prompt joins the settings list', async () => {
+  const { wb } = workbench(async emit => {
+    emit({ event: 'allowed', models: ['anthropic/fixture'] });
+    return { id: 'session', usage: [] };
+  });
+  await wb.sendChat('hi');
+  expect(wb.settings?.approved_chat_models).toEqual(['anthropic/fixture']);
+});
+
+test('declining the prompt leaves no message behind and no error', async () => {
+  const { wb } = workbench(() => Promise.reject('Cancelled by the user.'));
+  await wb.sendChat('hi');
+  expect(wb.thread.entries).toEqual([]);
+  expect(wb.notice).toBeNull();
+});
+
+test('chat errors show a localized cause and keep the raw text as detail', async () => {
+  const { wb } = workbench(() => Promise.reject('chat-timeout: Chat timed out.'));
+  await wb.sendChat('hi');
+  expect(wb.notice).toEqual({ title: 'chatTimeout', detail: 'Chat timed out.' });
+  expect(chatNotice('chat-limit: over')).toEqual({ title: 'chatLimit', detail: 'over' });
+  expect(chatNotice('Another operation is still using this job or session.').title).toBe('error');
+});

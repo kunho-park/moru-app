@@ -50,6 +50,7 @@ fn main() {
             "review_ai",
             "export_job",
             "export_manifest",
+            "refresh_export",
             "open_export_folder",
             "open_instance_folder",
             "rename_job",

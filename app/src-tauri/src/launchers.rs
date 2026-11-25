@@ -1,8 +1,9 @@
-//! Launcher discovery reads directory metadata only. The renderer selects an ID
-//! from the current catalogue; it cannot pass a path to the pack scanner.
+//! Launcher discovery reads directories and each instance's own bounded launcher
+//! metadata, cached per instance. The renderer selects an ID from the current
+//! catalogue; it cannot pass a path to the pack scanner.
 
-use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsStr;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -11,10 +12,14 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use moru_cli::desktop_inputs::{directory, regular_file};
 use moru_core::golden::is_link;
-use ring::digest::{Context, Digest, SHA256, SHA256_OUTPUT_LEN};
+use ring::digest::{Context, SHA256, SHA256_OUTPUT_LEN};
 use serde::{Deserialize, Serialize};
 
-use crate::{Environment, FolderPurpose, Workbench, blocking, detail, lock, read_json, write_json};
+use crate::locations::{MetadataStamp, instance_metadata, metadata_stamp};
+use crate::{
+    Environment, FolderPurpose, InstanceMetadata, Workbench, blocking, detail, lock, read_json,
+    write_json,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -73,6 +78,28 @@ pub struct LauncherInstance {
     pub launcher: LauncherId,
     pub name: String,
     pub path: String,
+    pub version: Option<String>,
+    pub minecraft_version: Option<String>,
+    pub loader: Option<String>,
+    pub icon: Option<String>,
+}
+
+type Token = [u8; SHA256_OUTPUT_LEN];
+
+/// Launcher metadata of the instances the last listing found, with the stamp
+/// it was read under, so an unchanged instance is never read twice.
+#[derive(Default)]
+pub(crate) struct MetadataCache(HashMap<Token, (MetadataStamp, InstanceMetadata)>);
+
+impl MetadataCache {
+    fn facts(&mut self, token: Token, home: &Path) -> &InstanceMetadata {
+        // Stamp first: a file that changes during the read is read again next time.
+        let stamp = metadata_stamp(home);
+        if self.0.get(&token).is_none_or(|(seen, _)| *seen != stamp) {
+            self.0.insert(token, (stamp, instance_metadata(home)));
+        }
+        &self.0[&token].1
+    }
 }
 
 const ROOTS_FILE: &str = "launcher-roots.json";
@@ -85,8 +112,8 @@ impl Workbench {
     pub async fn list_launchers(&self) -> Result<LauncherList, String> {
         let this = self.clone();
         blocking(move || {
-            let _guard = lock(&this.0.launcher_gate);
-            Ok(Catalog::new(&this.0.environment, &this.launcher_overrides()?).list())
+            let mut cache = lock(&this.0.launcher_gate);
+            Ok(Catalog::new(&this.0.environment, &this.launcher_overrides()?).list(&mut cache))
         })
         .await
     }
@@ -106,7 +133,7 @@ impl Workbench {
         };
         let this = self.clone();
         blocking(move || {
-            let _guard = lock(&this.0.launcher_gate);
+            let mut cache = lock(&this.0.launcher_gate);
             let mut overrides = this.launcher_overrides()?;
             let changed = if let Some(path) = picked {
                 let path =
@@ -123,7 +150,7 @@ impl Workbench {
             if changed {
                 write_json(&this.0.data.join(ROOTS_FILE), &overrides)?;
             }
-            Ok(Catalog::new(&this.0.environment, &overrides).list())
+            Ok(Catalog::new(&this.0.environment, &overrides).list(&mut cache))
         })
         .await
     }
@@ -134,20 +161,32 @@ impl Workbench {
         if id.len() != 43 {
             return Err(STALE_INSTANCE.into());
         }
-        let mut expected = [0; SHA256_OUTPUT_LEN + 1];
-        if URL_SAFE_NO_PAD.decode_slice(id, &mut expected).ok() != Some(SHA256_OUTPUT_LEN) {
+        let mut token = [0; SHA256_OUTPUT_LEN + 1];
+        if URL_SAFE_NO_PAD.decode_slice(id, &mut token).ok() != Some(SHA256_OUTPUT_LEN) {
             return Err(STALE_INSTANCE.into());
         }
+        let expected: Token = token[..SHA256_OUTPUT_LEN]
+            .try_into()
+            .expect("digest length");
         let this = self.clone();
         blocking(move || {
-            let _guard = lock(&this.0.launcher_gate);
+            let mut cache = lock(&this.0.launcher_gate);
             let overrides = this.launcher_overrides()?;
-            let path = Catalog::new(&this.0.environment, &overrides)
-                .find(&expected[..SHA256_OUTPUT_LEN])
+            let (path, metadata) = Catalog::new(&this.0.environment, &overrides)
+                .find(&expected, &mut cache)
                 .ok_or(STALE_INSTANCE)?;
             let is_example = matches!(&this.0.environment, Environment::Native { example }
                 if example.canonicalize().is_ok_and(|root| path.starts_with(root)));
-            this.select(path, is_example)
+            let visible = this.select(path.clone(), is_example)?;
+            // A nested `.minecraft` alone would be named `.minecraft`; the
+            // listing read the launcher's own instance folder instead.
+            if let Some(selected) = lock(&this.0.selected)
+                .as_mut()
+                .filter(|selected| selected.path == path)
+            {
+                selected.metadata = metadata;
+            }
+            Ok(visible)
         })
         .await
     }
@@ -214,26 +253,31 @@ impl<'a> Catalog<'a> {
         })
     }
 
-    fn list(&self) -> LauncherList {
+    fn list(&self, cache: &mut MetadataCache) -> LauncherList {
         let mut roots = Vec::with_capacity(LauncherId::ALL.len());
         let mut instances = Vec::new();
-        let mut seen = HashSet::<[u8; SHA256_OUTPUT_LEN]>::new();
+        let mut seen = HashSet::<Token>::new();
         for (launcher, candidates, custom) in self.groups() {
             let mut path = None;
             for candidate in candidates {
                 let Ok(root) = checked_root(self.fixture, launcher, custom, candidate) else {
                     continue;
                 };
-                instances.extend(instances_in(&root, launcher).filter_map(|(name, game)| {
-                    let id = game.digest();
-                    if !seen.insert(id.as_ref().try_into().expect("SHA-256 digest size")) {
+                instances.extend(instances_in(&root, launcher).filter_map(|found| {
+                    let token = found.game.token();
+                    if !seen.insert(token) {
                         return None;
                     }
+                    let facts = cache.facts(token, found.home());
                     Some(LauncherInstance {
-                        id: URL_SAFE_NO_PAD.encode(id),
+                        id: URL_SAFE_NO_PAD.encode(token),
                         launcher,
-                        name: name.into_string().ok()?,
-                        path: game.path.into_os_string().into_string().ok()?,
+                        name: listed_name(facts, found.name)?,
+                        path: found.game.path.into_os_string().into_string().ok()?,
+                        version: facts.version.clone(),
+                        minecraft_version: facts.minecraft_version.clone(),
+                        loader: facts.loader.clone(),
+                        icon: facts.icon.clone(),
                     })
                 }));
                 if path.is_none() {
@@ -252,6 +296,8 @@ impl<'a> Catalog<'a> {
                 custom,
             });
         }
+        // Only instances on disk now stay cached.
+        cache.0.retain(|token, _| seen.contains(token));
         instances.sort_unstable_by(|left, right| {
             left.launcher
                 .cmp(&right.launcher)
@@ -261,7 +307,11 @@ impl<'a> Catalog<'a> {
         LauncherList { roots, instances }
     }
 
-    fn find(&self, expected: &[u8]) -> Option<PathBuf> {
+    fn find(
+        &self,
+        expected: &Token,
+        cache: &mut MetadataCache,
+    ) -> Option<(PathBuf, InstanceMetadata)> {
         // Deduplication keeps the first occurrence of a game directory and both
         // occurrences would have the same token, so no seen-set is needed here.
         for (launcher, candidates, custom) in self.groups() {
@@ -269,15 +319,39 @@ impl<'a> Catalog<'a> {
                 let Ok(root) = checked_root(self.fixture, launcher, custom, candidate) else {
                     continue;
                 };
-                if let Some((_, game)) = instances_in(&root, launcher)
-                    .find(|(_, game)| game.digest().as_ref() == expected)
+                if let Some(found) =
+                    instances_in(&root, launcher).find(|found| found.game.token() == *expected)
                 {
-                    return Some(game.path);
+                    let facts = cache.facts(*expected, found.home());
+                    let metadata = InstanceMetadata {
+                        name: listed_name(facts, found.name),
+                        ..facts.clone()
+                    };
+                    return Some((found.game.path, metadata));
                 }
             }
         }
         None
     }
+}
+
+/// The launcher's own name for the pack, else its folder name; never a path.
+fn listed_name(facts: &InstanceMetadata, folder: OsString) -> Option<String> {
+    facts
+        .name
+        .as_deref()
+        .filter(|name| !path_like(name))
+        .map(str::to_owned)
+        .or_else(|| folder.into_string().ok())
+}
+
+fn path_like(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let drive = bytes.len() > 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\');
+    drive || name.starts_with(['/', '\\']) || name.starts_with("~/") || name.starts_with("~\\")
 }
 
 fn joined(base: Option<&Path>, parts: &[&str]) -> Option<PathBuf> {
@@ -421,10 +495,26 @@ fn component_matches(actual: &OsStr, expected: &OsStr) -> bool {
     actual == expected || cfg!(windows) && actual.eq_ignore_ascii_case(expected)
 }
 
-fn instances_in(
-    root: &Path,
-    launcher: LauncherId,
-) -> impl Iterator<Item = (std::ffi::OsString, Game)> {
+/// An instance folder as the launcher shows it, and the game directory with
+/// `mods` that is either the folder itself or its `.minecraft`.
+struct Found {
+    name: OsString,
+    game: Game,
+    nested: bool,
+}
+
+impl Found {
+    /// Launchers keep their metadata in the instance folder, the parent of a
+    /// nested game directory.
+    fn home(&self) -> &Path {
+        match self.game.path.parent() {
+            Some(parent) if self.nested => parent,
+            _ => &self.game.path,
+        }
+    }
+}
+
+fn instances_in(root: &Path, launcher: LauncherId) -> impl Iterator<Item = Found> {
     fs::read_dir(root)
         .into_iter()
         .flatten()
@@ -442,10 +532,18 @@ fn instances_in(
                 if let Some((game, metadata)) = child_directory(&instance, OsStr::new(subdir))
                     && let Some(game) = Game::new(game, &metadata)
                 {
-                    return Some((name, game));
+                    return Some(Found {
+                        name,
+                        game,
+                        nested: true,
+                    });
                 }
             }
-            Some((name, Game::new(instance, &metadata)?))
+            Some(Found {
+                name,
+                game: Game::new(instance, &metadata)?,
+                nested: false,
+            })
         })
 }
 
@@ -508,7 +606,7 @@ impl Game {
         Some(Self { path, identity })
     }
 
-    fn digest(&self) -> Digest {
+    fn token(&self) -> Token {
         let mut hash = Context::new(&SHA256);
         hash.update(&self.identity.volume.to_le_bytes());
         hash.update(&self.identity.file.to_le_bytes());
@@ -516,6 +614,9 @@ impl Game {
         hash.update(&self.identity.created.subsec_nanos().to_le_bytes());
         hash.update(self.path.as_os_str().as_encoded_bytes());
         hash.finish()
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 digest size")
     }
 }
 

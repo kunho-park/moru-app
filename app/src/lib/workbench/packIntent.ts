@@ -24,10 +24,19 @@ function normalized(name: string): string {
   return name.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
-/** Prefer a whole name; never resolve two launcher instances sharing the same name by accident. */
+/** The launcher's folder of an instance; a nested `.minecraft` names its parent. */
+export function instanceFolder(path: string): string {
+  const parts = path.split(/[\\/]+/u).filter(Boolean);
+  const last = parts.at(-1) ?? '';
+  return parts.length > 1 && /^\.?minecraft$/iu.test(last) ? parts.at(-2)! : last;
+}
+
+/** Prefer a whole name; never resolve two launcher instances sharing the same name by accident.
+ * A pack answers to its launcher name and to its folder name. */
 export function matchingPacks(instances: readonly LauncherInstance[], query: string): LauncherInstance[] {
   const name = normalized(query);
   if (!name) return [];
-  const exact = instances.filter(pack => normalized(pack.name) === name);
-  return exact.length ? exact : instances.filter(pack => normalized(pack.name).includes(name));
+  const named = instances.map(pack => ({ pack, names: [pack.name, instanceFolder(pack.path)].map(normalized) }));
+  const exact = named.filter(({ names }) => names.includes(name));
+  return (exact.length ? exact : named.filter(({ names }) => names.some(candidate => candidate.includes(name)))).map(({ pack }) => pack);
 }

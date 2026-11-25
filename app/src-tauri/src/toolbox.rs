@@ -2,6 +2,7 @@
 //! executable, a worker environment, or the path behind a form field.
 
 mod capture;
+mod deletions;
 mod destinations;
 mod live;
 mod paths;
@@ -466,14 +467,13 @@ impl Workbench {
             input.values.insert("offline".into(), Value::Bool(true));
         }
         desktop::validate_fields(id, &input.values)?;
-        if let Some(message) = local_approval(id, &input, &data) {
-            if cancel.is_cancelled() {
-                return explain(Stop::Cancelled, output);
-            }
-            self.approve("도구 실행 확인", message).await?;
-        }
         if cancel.is_cancelled() {
             return explain(Stop::Cancelled, output);
+        }
+        if !self.approve_deletion(id, &input, &data).await? {
+            output.push(ToolStream::Stderr, "[모루] 지울 항목이 없어요.\n");
+            // As in the CLI, a missing rule fails; an empty reset or purge does not.
+            return Ok(i32::from(id == "glossary remove"));
         }
         let this = self.clone();
         let LocalRun {
@@ -670,13 +670,6 @@ impl Input {
 
     fn path(&self, field: &str) -> Option<&Path> {
         self.text(field).map(Path::new)
-    }
-
-    fn yes(&self, field: &str) -> bool {
-        self.values
-            .get(field)
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
     }
 
     fn data<'a>(&'a self, wb: &'a Workbench) -> &'a Path {
@@ -896,75 +889,6 @@ fn prepare_local(
         stdin: input.stdin,
         destinations,
     })
-}
-
-fn local_approval(id: &str, input: &Input, data: &Path) -> Option<String> {
-    let change = matches!(
-        id,
-        "glossary add"
-            | "glossary remove"
-            | "glossary reset"
-            | "glossary import"
-            | "glossary sync"
-            | "tm import"
-            | "tm import-v1"
-            | "tm purge"
-            | "review apply"
-            | "review undo"
-    ) || (id == "glossary harvest" && input.yes("save"))
-        || input.path("data_dir").is_some();
-    let online = id == "glossary sync"
-        || (id == "glossary vanilla" || (id == "glossary select" && !input.yes("no_vanilla")))
-            && !input.yes("offline");
-    let mut writes = input
-        .paths
-        .iter()
-        .filter(|(_, picked)| {
-            matches!(
-                picked.kind,
-                ToolPickKind::SaveFile | ToolPickKind::OutputFolder
-            )
-        })
-        .peekable();
-    if !change && !online && writes.peek().is_none() {
-        return None;
-    }
-    let mut message = format!("{id} 도구를 실행해요.");
-    if change {
-        message.push_str(&format!(
-            "\n작업 또는 로컬 데이터를 읽고 변경할 수 있어요.\n{}",
-            data.display()
-        ));
-        if let Some(job) = input.text("job").filter(|id| safe_id(id)) {
-            message.push_str(&format!("\n작업 ID: {job}"));
-        }
-    }
-    if online {
-        let origin = input.text("web").unwrap_or("Mojang");
-        message.push_str(&format!("\n{origin}에서 공개 데이터를 다운로드해요."));
-    }
-    for (field, picked) in writes {
-        let intent = if picked.existing_save() {
-            "이 세션에 새 기록을 추가해요"
-        } else if field == "cache_dir" {
-            "이 위치에서 모루 스캔 캐시를 관리해요"
-        } else if picked.kind == ToolPickKind::OutputFolder {
-            "이 폴더 아래 새 폴더에 저장해요"
-        } else {
-            "이 새 파일에 저장해요"
-        };
-        message.push_str(&format!("\n{intent}:\n{}", picked.path.display()));
-        if id == "export"
-            && field == "zip"
-            && let Ok(peer) = overrides_zip(&picked.path)
-        {
-            message.push_str(&format!(
-                "\n별도 오버라이드 ZIP (있는 경우):\n{}",
-                peer.display()
-            ));
-        }
-    }
-    Some(message)
 }
 
 fn sync_origin(wb: &Workbench, selected: Option<&str>) -> Result<String, String> {

@@ -8,19 +8,18 @@
   import Setup from './Setup.svelte';
   import Sidebar from './Sidebar.svelte';
   import TitleBar from './TitleBar.svelte';
-  import type { Command, WorkbenchState } from './state.svelte';
+  import { shortcuts, type Command } from './commands';
+  import type { WorkbenchState } from './state.svelte';
 
   let { wb, interactive }: { wb: WorkbenchState; interactive: boolean } = $props();
   let surface = $derived(wb.dialog?.kind === 'settings' || wb.dialog?.kind === 'models' ? wb.dialog.kind : null);
-  const shortcuts: Record<string, Command> = {
-    '2': 'review', e: 'export', u: 'publish', '.': 'pause', m: 'models', ',': 'settings',
-  };
+  const byKey = Object.fromEntries(Object.entries(shortcuts).map(([command, key]) => [key.toLowerCase(), command])) as Record<string, Command>;
 
   function shortcutsPressed(event: KeyboardEvent) {
     if (!interactive || wb.setup || wb.connection !== 'connected' || wb.dialog || document.querySelector('dialog[open]') ||
       event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 || !(event.ctrlKey || event.metaKey) ||
       event.altKey || event.shiftKey) return;
-    const command = shortcuts[event.key.toLowerCase()];
+    const command = byKey[event.key.toLowerCase()];
     if (!command) return;
     event.preventDefault();
     wb.doCommand(command);

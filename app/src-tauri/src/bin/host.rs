@@ -279,12 +279,17 @@ enum Command {
     ReviewAi {
         id: String,
         rows: Vec<RowId>,
+        queue: Vec<RowId>,
+        approval: Option<Uuid>,
     },
     ExportJob {
         id: String,
         options: Option<moru_runtime::ManualExportOptions>,
     },
     ExportManifest {
+        id: String,
+    },
+    RefreshExport {
         id: String,
     },
     OpenExportFolder {
@@ -505,7 +510,14 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
                 .await,
         ),
         ReviewEdit { id, edits } => reply.finish(backend.review_edit(id, edits).await),
-        ReviewRetranslate { id, rows } => reply.finish(backend.review_retranslate(id, rows).await),
+        ReviewRetranslate { id, rows } => {
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .review_retranslate(id, rows, move |event| events.event(event))
+                    .await,
+            )
+        }
         ReviewCommit { id, preview, rows } => {
             reply.finish(backend.review_commit(id, preview, rows).await)
         }
@@ -518,9 +530,22 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             find,
             rows,
         } => reply.finish(backend.review_term_replace(id, term, find, rows).await),
-        ReviewAi { id, rows } => reply.finish(backend.review_ai(id, rows).await),
+        ReviewAi {
+            id,
+            rows,
+            queue,
+            approval,
+        } => {
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .review_ai(id, rows, queue, approval, move |event| events.event(event))
+                    .await,
+            );
+        }
         ExportJob { id, options } => reply.finish(backend.export_job(id, options).await),
         ExportManifest { id } => reply.finish(backend.export_manifest(id).await),
+        RefreshExport { id } => reply.finish(backend.refresh_export(id).await),
         OpenExportFolder { id } => reply.finish(backend.open_export_folder(id).await),
         OpenInstanceFolder { id } => reply.finish(backend.open_instance_folder(id).await),
         RenameJob { id, name } => reply.finish(backend.rename_job(id, name).await),

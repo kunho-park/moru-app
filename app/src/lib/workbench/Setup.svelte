@@ -6,9 +6,9 @@
   import ModelEfforts from './ModelEfforts.svelte';
   import { effortPatch, selectedEfforts, unavailableEffort, type EffortChoice, type EffortDrafts } from './modelEfforts';
   import Notice from './Notice.svelte';
-  import { canAssignModel, chatgptProvider, isLocalProvider, localProviders } from './providers';
+  import { canAssignModel, chatgptProvider, isLocalProvider, localProviders, modelName, providerName, providerNames } from './providers';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
-  import { providerNames, SetupCatalog } from './setupCatalog.svelte';
+  import { SetupCatalog } from './setupCatalog.svelte';
   import SetupConnections from './SetupConnections.svelte';
   import { setupCopy } from './setupCopy';
   import SetupFirst from './SetupFirst.svelte';
@@ -40,20 +40,27 @@
     }
     return wb.client.kind === 'native' ? chatgptProvider : localProviders[0][0];
   });
-  let name = $derived(providerNames.get(provider) ?? provider);
-  let title = $derived(step === 1 && provider === chatgptProvider ? `ChatGPT · ${copy.login}` : step === 1 && !localProviders.some(([id]) => id === provider) ? `${name} · ${wb.text.apiKey}` : labels[step]);
+  let name = $derived(providerName(provider));
+  // A local runner has nothing to sign in to, so its setup skips the login step.
+  let needsLogin = $derived(!isLocalProvider(provider));
+  let stages = $derived(labels.map((label, index) => ({ label, index })).filter(({ index }) => index !== 1 || needsLogin));
+  let title = $derived(step !== 1 ? labels[step] : provider === chatgptProvider ? `ChatGPT · ${copy.login}` : `${name} · ${wb.text.apiKey}`);
+  // On the ChatGPT login step, its sign-in button is the screen's one primary action.
+  let signInFirst = $derived(step === 1 && provider === chatgptProvider && !chatgpt.action &&
+    (chatgpt.account === 'signed_out' || chatgpt.account === 'needs_consent'));
   let refreshing = $derived(localProviders.some(([id]) => catalog.states.get(id)?.state === 'checking') || (!chatgpt.account && !chatgpt.accountError));
   let selectedIds = $derived([translation, lead]);
-  function listedLevels(id: string) {
+  function listed(id: string) {
     const source = id.split('/', 1)[0]!;
-    if (source === chatgptProvider) return chatgpt.models?.find(item => item.id === id)?.efforts;
-    // Local list endpoints may return names only; exact-model facts contain the runtime capabilities.
-    if (isLocalProvider(source)) return undefined;
+    if (source === chatgptProvider) return chatgpt.models?.find(item => item.id === id);
     const probe = catalog.states.get(source);
-    return probe?.state === 'ready' ? probe.models.find(item => item.id === id)?.efforts : undefined;
+    return probe?.state === 'ready' ? probe.models.find(item => item.id === id) : undefined;
   }
+  // Local list endpoints may return names only; exact-model facts carry the runtime capabilities.
+  const listedLevels = (id: string) => isLocalProvider(id.split('/', 1)[0]!) ? undefined : listed(id)?.efforts;
   const facts = selectedModelFacts(untrack(() => wb.client), () => step === 2 ? selectedIds.filter(id => id && !listedLevels(id)) : []);
   const lookingUp = (id: string) => id.startsWith(`${chatgptProvider}/`) ? chatgpt.catalog.state === 'loading' : !listedLevels(id) && facts.loading;
+  const named = (id: string) => modelName(id, listed(id) ?? facts.find(id));
   let savedEfforts: Settings['model_efforts'] = $derived(wb.settings?.model_efforts ?? {});
   let effortRows = $derived(selectedEfforts(selectedIds, savedEfforts, effortEdits, id => listedLevels(id) ?? facts.find(id)?.efforts));
   let effortChanges = $derived(effortPatch(savedEfforts, effortRows));
@@ -80,7 +87,7 @@
   }
   async function go(next: number) {
     if (busy || step === next) return;
-    if (next === 1) {
+    if (step === 0) {
       selected = provider;
       void catalog.load(provider);
     }
@@ -90,6 +97,8 @@
     if (scroll) scroll.scrollTop = 0;
     heading?.focus({ preventScroll: true });
   }
+  const forward = () => go(step === 0 && !needsLogin ? 2 : step + 1);
+  const back = () => go(step === 2 && !needsLogin ? 0 : step - 1);
   async function saveModels() {
     if (!canSave || busy || !wb.settings || !effortChanges) return;
     try {
@@ -112,13 +121,13 @@
 <div class="setup-grid">
   <aside class="setup-rail" aria-label={wb.text.setup}>
     <ol class="stages" role="list">
-      {#each labels as label, i (i)}
-        <li class={{ complete: i < step }} aria-current={i === step ? 'step' : undefined}>
-          <span class="step-number" aria-hidden="true">{#if i < step}<Check size={12} strokeWidth={2} />{:else}{wb.number(i + 1)}{/if}</span>
+      {#each stages as { label, index }, position (index)}
+        <li class={{ complete: index < step }} aria-current={index === step ? 'step' : undefined}>
+          <span class="step-number" aria-hidden="true">{#if index < step}<Check size={12} strokeWidth={2} />{:else}{wb.number(position + 1)}{/if}</span>
           <span>{label}
-            {#if i < step && i === 0}<small>{name}</small>
-            {:else if i < step && i === 1}<small>{wb.account?.name || wb.text.anonymous}</small>
-            {:else if i < step && i === 2}<small>{translation}</small>{/if}
+            {#if index < step && index === 0}<small>{name}</small>
+            {:else if index < step && index === 1}<small>{wb.account?.name || wb.text.anonymous}</small>
+            {:else if index < step && index === 2}<small title={translation}>{named(translation)}</small>{/if}
           </span>
         </li>
       {/each}
@@ -134,7 +143,7 @@
       {:else if step === 1}
         <SetupLogin {wb} {provider} {chatgpt} {catalog} />
       {:else if step === 2}
-        <ModelEfforts {wb} rows={effortRows} loading={lookingUp} disabled={busy} choose={editEffort} />
+        <ModelEfforts {wb} rows={effortRows} loading={lookingUp} name={named} disabled={busy} choose={editEffort} />
         <SetupModels {wb} {provider} {chatgpt} {catalog} bind:lead bind:translation disabled={busy} />
       {:else}
         <SetupFirst {wb} bind:source />
@@ -142,10 +151,10 @@
     </div>
     <footer>
       {#if !step}<button class="control quiet" type="button" disabled={refreshing} onclick={refresh}><RefreshCw size={15} aria-hidden="true" />{copy.findAgain}</button>
-      {:else}<button class="control quiet" type="button" disabled={busy} onclick={() => go(step - 1)}><ArrowLeft size={15} aria-hidden="true" />{wb.text.previous}</button>{/if}
+      {:else}<button class="control quiet" type="button" disabled={busy} onclick={back}><ArrowLeft size={15} aria-hidden="true" />{wb.text.previous}</button>{/if}
       {#if step === 2}<button class="control quiet add" type="button" disabled={busy} onclick={() => go(0)}><Plus size={14} aria-hidden="true" />{copy.addKey}</button>{/if}
-      {#if step === 0}<button class="control primary advance" type="button" onclick={() => go(1)}>{copy.continueWith.replace('{name}', name)}<ArrowRight size={15} aria-hidden="true" /></button>
-      {:else if step === 1}<button class="control primary advance" type="button" disabled={busy} onclick={() => go(2)}>{wb.account ? wb.text.next : copy.continueWithout}<ArrowRight size={15} aria-hidden="true" /></button>
+      {#if step === 0}<button class="control primary advance" type="button" onclick={forward}>{copy.continueWith.replace('{name}', name)}<ArrowRight size={15} aria-hidden="true" /></button>
+      {:else if step === 1}<button class={['control advance', { primary: !signInFirst }]} type="button" disabled={busy} onclick={forward}>{wb.account ? wb.text.next : copy.continueWithout}<ArrowRight size={15} aria-hidden="true" /></button>
       {:else if step === 2}<button class="control primary advance" type="button" disabled={!canSave || busy} onclick={saveModels}>{busy ? wb.text.saving : copy.useModels}<ArrowRight size={15} aria-hidden="true" /></button>
       {:else}<button class="control primary advance" type="button" disabled={busy || (source === 'own' && (!wb.folder || wb.example))} onclick={checkPack}>{source === 'example' ? wb.text.chooseExample : copy.openSelected}<ArrowRight size={15} aria-hidden="true" /></button>{/if}
     </footer>
@@ -157,13 +166,13 @@
   .setup-rail { display:flex; flex-direction:column; overflow:auto; padding:32px 16px 20px; border-inline-end:1px solid var(--line-soft); background:var(--bg-deep); }
   .stages { display:grid; gap:2px; padding:0; margin:0; list-style:none; }
   .stages li { display:grid; grid-template-columns:22px minmax(0,1fr); align-items:start; gap:12px; padding:8px 12px; min-height:40px; color:var(--fg-muted); font-size:var(--text-sm); line-height:1.5; border-radius:var(--radius-control); }
-  .stages li > span + span { padding-top:1px; }
+  .stages li > span + span { padding-top:1px; min-width:0; }
   .stages [aria-current] { background:var(--surface); color:var(--fg); }
   .step-number { width:24px; height:24px; display:grid; place-items:center; border:1px solid var(--line); border-radius:50%; color:var(--fg-muted); font-size:var(--text-2xs); font-variant-numeric:tabular-nums; }
   .stages [aria-current] .step-number { border-color:var(--cream); color:var(--cream); }
   .complete .step-number { background:var(--sage-soft); color:var(--ok); border-color:transparent; }
-  .stages small { display:block; overflow-wrap:anywhere; font-size:var(--text-xs); color:var(--fg-muted); }
-  .later { margin-top:auto; align-self:start; padding:12px; font-size:var(--text-xs); color:var(--fg-muted); text-decoration:underline; }
+  .stages small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--text-xs); color:var(--fg-muted); }
+  .later { margin-top:auto; align-self:start; min-height:44px; padding:12px; font-size:var(--text-xs); color:var(--fg-muted); text-decoration:underline; }
   .setup-main { --gutter:48px; display:grid; grid-template-rows:minmax(0,1fr) auto; min-width:0; min-height:0; }
   .setup-scroll { overflow:auto; padding:32px var(--gutter) 24px; }
   h1 { margin:0 0 24px; font-size:var(--text-2xl); font-weight:700; line-height:var(--leading-tight); letter-spacing:var(--tracking-display); }
@@ -173,5 +182,5 @@
   .advance { margin-inline-start:auto; } .setup-scroll :global(.notice) { margin-bottom:12px; }
   @media (max-width:1080px) { .setup-grid { grid-template-columns:180px minmax(0,1fr); } .setup-main { --gutter:24px; } }
   @media (max-width:850px) { .setup-grid { grid-template-columns:152px minmax(0,1fr); } .setup-rail { padding-inline:8px; } .setup-main { --gutter:18px; } .setup-scroll { padding-top:22px; } footer { gap:4px; padding-block:10px; } }
-  @media (max-width:640px) { .setup-grid { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } .setup-rail { flex-direction:row; align-items:center; padding:6px; } .stages { flex:1; grid-template-columns:repeat(4,minmax(0,1fr)); } .stages li { padding:4px; gap:3px; grid-template-columns:1fr; justify-items:center; text-align:center; font-size:var(--text-xs); } .stages small, .add { display:none; } .later { padding:4px; margin:0; } }
+  @media (max-width:640px) { .setup-grid { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); } .setup-rail { flex-direction:row; align-items:center; padding:6px; } .stages { flex:1; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr); } .stages li { padding:4px; gap:3px; grid-template-columns:1fr; justify-items:center; text-align:center; font-size:var(--text-xs); } .stages small, .add { display:none; } .later { padding:4px; margin:0; } }
 </style>

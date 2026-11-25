@@ -3,12 +3,15 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use moru_cli::desktop_inputs::{directory, regular_file, save_path};
+use moru_runtime::{ExportKind, PackName};
+use moru_translate::review::Review;
 use moru_translate::{JobDir, job::CHECKPOINT_FILE};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -20,8 +23,17 @@ use crate::{
 
 const REVOKED: &str = "The folder moved or was replaced. Choose the original folder again.";
 const NOTE_LIMIT: usize = 64 * 1024;
-const META_LIMIT: usize = 4 * 1024 * 1024;
+pub(crate) const META_LIMIT: usize = 4 * 1024 * 1024;
 const ICON_LIMIT: usize = 1024 * 1024;
+const META_FILES: [&str; 5] = [
+    "minecraftinstance.json",
+    "instance.json",
+    "manifest.json",
+    "modrinth.index.json",
+    "mmc-pack.json",
+];
+const CONFIG_FILE: &str = "instance.cfg";
+const ICON_FILES: [&str; 2] = ["icon.png", "pack.png"];
 const LOG_TAIL: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,15 +238,25 @@ fn text(v: &Value) -> Option<String> {
     v.as_str().and_then(label).map(str::to_owned)
 }
 
-fn instance_metadata(root: &Path) -> InstanceMetadata {
+/// Size and modification time of every file `instance_metadata` reads. An
+/// equal stamp lets a launcher listing reuse the earlier result unread.
+pub(crate) type MetadataStamp =
+    [Option<(u64, SystemTime)>; META_FILES.len() + 1 + ICON_FILES.len()];
+
+pub(crate) fn metadata_stamp(root: &Path) -> MetadataStamp {
+    let mut files = META_FILES
+        .into_iter()
+        .chain([CONFIG_FILE])
+        .chain(ICON_FILES);
+    std::array::from_fn(|_| {
+        let info = root.join(files.next()?).symlink_metadata().ok()?;
+        Some((info.len(), info.modified().ok()?))
+    })
+}
+
+pub(crate) fn instance_metadata(root: &Path) -> InstanceMetadata {
     let mut out = InstanceMetadata::default();
-    for file in [
-        "minecraftinstance.json",
-        "instance.json",
-        "manifest.json",
-        "modrinth.index.json",
-        "mmc-pack.json",
-    ] {
+    for file in META_FILES {
         let Ok(bytes) = bounded(&root.join(file), META_LIMIT) else {
             continue;
         };
@@ -302,7 +324,7 @@ fn instance_metadata(root: &Path) -> InstanceMetadata {
         }
     }
     if out.name.is_none()
-        && let Ok(bytes) = bounded(&root.join("instance.cfg"), 64 * 1024)
+        && let Ok(bytes) = bounded(&root.join(CONFIG_FILE), 64 * 1024)
         && let Ok(cfg) = std::str::from_utf8(&bytes)
     {
         out.name = cfg
@@ -313,9 +335,7 @@ fn instance_metadata(root: &Path) -> InstanceMetadata {
     out.name = out
         .name
         .or_else(|| label(root.file_name()?.to_str()?).map(str::to_owned));
-    out.icon = ["icon.png", "pack.png"]
-        .iter()
-        .find_map(|file| icon(&root.join(file)));
+    out.icon = ICON_FILES.iter().find_map(|file| icon(&root.join(file)));
     out
 }
 
@@ -324,6 +344,8 @@ pub(crate) struct Presentation {
     pub(crate) display_name: Option<String>,
     pub(crate) instance: Option<InstanceMetadata>,
     pub(crate) export_directory: Option<String>,
+    /// The export folder is the app's own automatic save.
+    pub(crate) export_automatic: bool,
     pub(crate) can_open_instance: bool,
 }
 
@@ -387,12 +409,17 @@ impl Notes {
     }
 }
 
-const AUTO_FILES: [&str; 5] = [
-    "resource_pack.zip",
-    "overrides.zip",
-    "resource_pack_bilingual.zip",
-    "overrides_bilingual.zip",
-    "moru.lock",
+/// The automatic export's kinds in receipt-mask order, with the fixed names
+/// 0.1.5 gave them: its receipts record no names.
+const AUTO_FILES: [(ExportKind, &str); 5] = [
+    (ExportKind::ResourcePack, "resource_pack.zip"),
+    (ExportKind::Overrides, "overrides.zip"),
+    (
+        ExportKind::ResourcePackBilingual,
+        "resource_pack_bilingual.zip",
+    ),
+    (ExportKind::OverridesBilingual, "overrides_bilingual.zip"),
+    (ExportKind::MoruLock, "moru.lock"),
 ];
 
 #[derive(Serialize, Deserialize)]
@@ -400,24 +427,43 @@ struct AutoExportReceipt {
     #[serde(flatten)]
     grant: DirectoryGrant,
     present: Option<u8>,
+    /// Each file's name, which follows the pack; none in 0.1.5 receipts.
+    #[serde(default)]
+    names: Option<BTreeMap<ExportKind, String>>,
+    /// The review revision the files reflect; older receipts have none.
+    #[serde(default)]
+    revision: Option<u64>,
 }
 
-fn auto_mask(paths: &[PathBuf]) -> Result<u8, String> {
+#[derive(Serialize, Deserialize)]
+struct ManualExport {
+    #[serde(flatten)]
+    grant: DirectoryGrant,
+    #[serde(default)]
+    revision: Option<u64>,
+}
+
+fn auto_mask(files: &[(ExportKind, PathBuf)]) -> Result<u8, String> {
     let mut mask = 0;
-    for path in paths {
+    for (kind, _) in files {
         let i = AUTO_FILES
             .iter()
-            .position(|name| Some(*name) == path.file_name().and_then(|n| n.to_str()))
+            .position(|(auto, _)| auto == kind)
             .ok_or("Unexpected automatic export file.")?;
         mask |= 1 << i;
     }
     Ok(mask)
 }
 
-fn export_result(grant: &DirectoryGrant, paths: Vec<PathBuf>) -> Result<ExportResult, String> {
+fn export_result(
+    grant: &DirectoryGrant,
+    exported: Vec<(ExportKind, PathBuf)>,
+    automatic: bool,
+) -> Result<ExportResult, String> {
     let mut sizes = BTreeMap::new();
-    let mut files = Vec::with_capacity(paths.len());
-    for path in paths {
+    let mut kinds = BTreeMap::new();
+    let mut files = Vec::with_capacity(exported.len());
+    for (kind, path) in exported {
         let path = regular_file(&path)?;
         if path.parent() != Some(&grant.path) {
             return Err("Export files have different directories.".into());
@@ -435,6 +481,7 @@ fn export_result(grant: &DirectoryGrant, paths: Vec<PathBuf>) -> Result<ExportRe
             .ok_or("Non-Unicode export file name.")?
             .to_owned();
         sizes.insert(name.clone(), size);
+        kinds.insert(name.clone(), kind);
         files.push(name);
     }
     let directory = dunce::simplified(grant.checked()?)
@@ -445,6 +492,8 @@ fn export_result(grant: &DirectoryGrant, paths: Vec<PathBuf>) -> Result<ExportRe
         directory,
         files,
         sizes,
+        kinds,
+        automatic,
         open_error: None,
     })
 }
@@ -537,52 +586,85 @@ impl Workbench {
     ) -> Result<ExportResult, String> {
         self.check_export(job, &receipt.grant, false)?;
         let root = receipt.grant.checked()?;
-        let mut paths = Vec::with_capacity(AUTO_FILES.len());
-        for (index, name) in AUTO_FILES.iter().enumerate() {
-            // Old receipts stored just the directory identity. Probe only the five fixed names.
-            if receipt.present.is_some_and(|mask| mask & (1 << index) == 0) {
-                continue;
+        let mut files = Vec::with_capacity(AUTO_FILES.len());
+        if let Some(names) = &receipt.names {
+            for (kind, name) in names {
+                let path = root.join(name);
+                path.symlink_metadata().map_err(detail)?;
+                files.push((*kind, path));
             }
-            let path = root.join(name);
-            match path.symlink_metadata() {
-                Err(e) if receipt.present.is_none() && e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(detail(e)),
-                Ok(_) => paths.push(path),
+        } else {
+            for (index, (kind, name)) in AUTO_FILES.iter().enumerate() {
+                // 0.1.5 used the five fixed names; the oldest receipts stored
+                // just the directory identity. Probe only those names.
+                if receipt.present.is_some_and(|mask| mask & (1 << index) == 0) {
+                    continue;
+                }
+                let path = root.join(name);
+                match path.symlink_metadata() {
+                    Err(e) if receipt.present.is_none() && e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(detail(e)),
+                    Ok(_) => files.push((*kind, path)),
+                }
             }
         }
-        let mask = auto_mask(&paths)?;
+        let mask = auto_mask(&files)?;
         if mask & 0b11 == 0 || mask & 0b10000 == 0 || mask & 3 != (mask >> 2) & 3 {
             return Err("Incomplete automatic export.".into());
         }
-        export_result(&receipt.grant, paths)
+        export_result(&receipt.grant, files, true)
     }
 
     pub(crate) fn finish_export(
         &self,
         job: &JobDir,
         picked: &DirectoryGrant,
-        paths: Vec<PathBuf>,
+        files: Vec<(ExportKind, PathBuf)>,
         manual: bool,
     ) -> Result<ExportResult, String> {
         let parent = picked.checked()?;
-        let target = paths
+        let target = files
             .first()
-            .and_then(|p| p.parent())
+            .and_then(|(_, path)| path.parent())
             .ok_or("No files were exported.")?;
         let grant = DirectoryGrant::capture(target)?;
         if grant.path.parent() != Some(parent) {
             return Err("Invalid export directory.".into());
         }
         self.check_export(job, &grant, manual)?;
-        let mask = if manual {
+        // The automatic receipt keeps each file's name: names follow the pack.
+        let auto = if manual {
             None
         } else {
-            Some(auto_mask(&paths)?)
+            let names = files
+                .iter()
+                .map(|(kind, path)| Some((*kind, path.file_name()?.to_str()?.to_owned())))
+                .collect::<Option<BTreeMap<_, _>>>()
+                .ok_or("Non-Unicode export file name.")?;
+            Some((auto_mask(&files)?, names))
         };
-        let mut result = export_result(&grant, paths)?;
+        let mut result = export_result(&grant, files, !manual)?;
         let notes = Notes::new(self, job)?;
-        if manual {
-            notes.put("manual", &grant)?;
+        // The caller holds the job lease, so no review change lands in between.
+        let revision = Some(Review::new(job).revision().map_err(detail)?);
+        if let Some((mask, names)) = auto {
+            notes.put(
+                "auto",
+                AutoExportReceipt {
+                    grant,
+                    present: Some(mask),
+                    names: Some(names),
+                    revision,
+                },
+            )?;
+        } else {
+            notes.put(
+                "manual",
+                ManualExport {
+                    grant: grant.clone(),
+                    revision,
+                },
+            )?;
             // A launch failure does not undo a committed export. Never resolve a
             // previous receipt or dispatch a path supplied by the renderer.
             result.open_error = picked
@@ -590,14 +672,6 @@ impl Workbench {
                 .and_then(|_| grant.checked())
                 .and_then(|path| self.0.shell.open_directory(path))
                 .err();
-        } else {
-            notes.put(
-                "auto",
-                AutoExportReceipt {
-                    grant,
-                    present: mask,
-                },
-            )?;
         }
         Ok(result)
     }
@@ -609,11 +683,7 @@ impl Workbench {
         manual: bool,
     ) -> Result<(), String> {
         let path = grant.checked()?;
-        if !path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|s| s.starts_with("moru-"))
-            || (!manual && path.parent() != Some(job.dir.join("exports").as_path()))
+        if (!manual && path.parent() != Some(job.dir.join("exports").as_path()))
             || (manual
                 && (path.starts_with(&job.record.modpack)
                     || self.0.environment.portable()
@@ -624,18 +694,58 @@ impl Workbench {
         Ok(())
     }
 
-    fn export_for(&self, job: &JobDir, notes: &Notes) -> Result<DirectoryGrant, String> {
-        let (grant, manual) = match notes.get::<DirectoryGrant>("manual")? {
-            Some(grant) => (grant, true),
-            None => (
-                notes
-                    .get::<DirectoryGrant>("auto")?
-                    .ok_or("No exported folder is available for this job.")?,
-                false,
-            ),
+    /// The fresher export folder, and whether it is the automatic one.
+    fn export_for(&self, job: &JobDir, notes: &Notes) -> Result<(DirectoryGrant, bool), String> {
+        let manual = notes.get::<ManualExport>("manual")?;
+        let auto = notes.get::<AutoExportReceipt>("auto")?;
+        // The fresher export wins and the folder the user picked wins a tie;
+        // receipts from before revisions were recorded predate any review.
+        let (grant, manual) = match (manual, auto) {
+            (Some(picked), Some(auto))
+                if auto.revision.unwrap_or(0) > picked.revision.unwrap_or(0) =>
+            {
+                (auto.grant, false)
+            }
+            (Some(picked), _) => (picked.grant, true),
+            (None, Some(auto)) => (auto.grant, false),
+            (None, None) => return Err("No exported folder is available for this job.".into()),
         };
         self.check_export(job, &grant, manual)?;
-        Ok(grant)
+        Ok((grant, !manual))
+    }
+
+    /// Rebuild the automatic export when reviewed rows changed after it and
+    /// return the new one; `None` when there is none or it is current. The
+    /// new folder appears whole and takes the old one's place, or a free name
+    /// beside it when the old folder cannot move; then the receipt follows
+    /// and a leftover old folder is removed. A failure keeps the old export.
+    pub(crate) fn refresh_auto_export(&self, job: &JobDir) -> Result<Option<ExportResult>, String> {
+        let Some(previous) = Notes::new(self, job)?.get::<AutoExportReceipt>("auto")? else {
+            return Ok(None);
+        };
+        // A receipt from before revisions were recorded predates any review.
+        if previous.revision.unwrap_or(0) == Review::new(job).revision().map_err(detail)? {
+            return Ok(None);
+        }
+        let fresh = self.export_into(job, &job.dir.join("exports"))?;
+        // A folder swapped in under the old name fails the old identity check.
+        if self.check_export(job, &previous.grant, false).is_ok()
+            && let Ok(old) = previous.grant.checked()
+        {
+            // Best effort: the receipt already points at the new folder.
+            let _ = fs::remove_dir_all(old);
+        }
+        Ok(Some(fresh))
+    }
+
+    /// The automatic export folder the receipt names, while it is still ours.
+    pub(crate) fn auto_folder(&self, job: &JobDir) -> Option<PathBuf> {
+        let receipt = Notes::new(self, job)
+            .ok()?
+            .get::<AutoExportReceipt>("auto")
+            .ok()??;
+        self.check_export(job, &receipt.grant, false).ok()?;
+        receipt.grant.checked().ok().map(Path::to_owned)
     }
 
     pub(crate) fn job_locations(&self, job: &JobDir) -> Presentation {
@@ -643,18 +753,36 @@ impl Workbench {
             return Presentation::default();
         };
         let instance = self.instance_for(job, &notes).ok().map(|i| i.metadata);
+        let export = self.export_for(job, &notes).ok();
         Presentation {
             display_name: notes
                 .get::<String>("name")
                 .ok()
                 .flatten()
                 .filter(|name| label(name).is_some()),
-            export_directory: self
-                .export_for(job, &notes)
-                .ok()
-                .and_then(|g| dunce::simplified(&g.path).to_str().map(str::to_owned)),
+            export_directory: export
+                .as_ref()
+                .and_then(|(grant, _)| dunce::simplified(&grant.path).to_str().map(str::to_owned)),
+            export_automatic: export.is_some_and(|(_, automatic)| automatic),
             can_open_instance: instance.is_some(),
             instance,
+        }
+    }
+
+    /// The pack's launcher name and version from when the job started, for
+    /// export names; the folder name when the instance is unknown.
+    pub(crate) fn export_name(&self, job: &JobDir) -> PackName {
+        match Notes::new(self, job).and_then(|notes| self.instance_for(job, &notes)) {
+            Ok(Instance {
+                metadata:
+                    InstanceMetadata {
+                        name: Some(name),
+                        version,
+                        ..
+                    },
+                ..
+            }) => PackName { name, version },
+            _ => PackName::folder(job),
         }
     }
 
@@ -662,7 +790,7 @@ impl Workbench {
         let wb = self.clone();
         blocking(move || {
             let job = wb.open_job(&id)?;
-            let grant = wb.export_for(&job, &Notes::new(&wb, &job)?)?;
+            let (grant, _) = wb.export_for(&job, &Notes::new(&wb, &job)?)?;
             wb.0.shell.open_directory(grant.checked()?)
         })
         .await
@@ -879,13 +1007,16 @@ mod tests {
             .unwrap()
         }
         fn job(&self, wb: &Workbench, id: &str) -> JobDir {
+            self.job_in(wb, id, "ko_kr")
+        }
+        fn job_in(&self, wb: &Workbench, id: &str, target: &str) -> JobDir {
             JobDir::create(
                 &wb.jobs_dir(),
                 JobRecord {
                     id: id.into(),
                     modpack: self.pack.to_str().unwrap().into(),
                     source: "en_us".into(),
-                    target: "ko_kr".into(),
+                    target: target.into(),
                     model: "private-model-url".into(),
                     options: Default::default(),
                     state: JobState::Paused,
@@ -916,7 +1047,11 @@ mod tests {
         let auto_lock = auto.join("moru-default/moru.lock");
         fs::write(&auto_bilingual, b"bilingual").unwrap();
         fs::write(&auto_lock, b"lock").unwrap();
-        let auto_files = vec![auto_file, auto_bilingual, auto_lock.clone()];
+        let auto_files = vec![
+            (ExportKind::ResourcePack, auto_file),
+            (ExportKind::ResourcePackBilingual, auto_bilingual),
+            (ExportKind::MoruLock, auto_lock.clone()),
+        ];
         wb.finish_export(
             &job,
             &DirectoryGrant::capture(&auto).unwrap(),
@@ -925,14 +1060,20 @@ mod tests {
         )
         .unwrap();
         assert!(lock(&f.shell.opened).is_empty());
+        assert!(wb.job_locations(&job).export_automatic);
         wb.open_export_folder("one".into()).await.unwrap();
 
-        let target = out.join("moru-exported");
+        let target = out.join("Fixture 한글패치");
         fs::create_dir(&target).unwrap();
-        let archive = target.join("resource_pack.zip");
+        let archive = target.join("Fixture 한글패치.zip");
         fs::write(&archive, b"actual bytes").unwrap();
         let result = wb
-            .finish_export(&job, &root, vec![archive.clone()], true)
+            .finish_export(
+                &job,
+                &root,
+                vec![(ExportKind::ResourcePack, archive.clone())],
+                true,
+            )
             .unwrap();
         assert_eq!(
             result.directory,
@@ -941,7 +1082,10 @@ mod tests {
         let visible = dunce::simplified(&archive).to_str().unwrap();
         assert_eq!(result.files, [visible]);
         assert_eq!(result.sizes[visible], 12);
-        assert!(result.open_error.is_none());
+        assert_eq!(result.kinds[visible], ExportKind::ResourcePack);
+        assert!(result.open_error.is_none() && !result.automatic);
+        // The folder the person chose wins a tie with the automatic save.
+        assert!(!wb.job_locations(&job).export_automatic);
         assert_eq!(
             lock(&f.shell.opened).as_slice(),
             &[auto.join("moru-default"), target.clone()]
@@ -952,8 +1096,13 @@ mod tests {
         assert!(wb.export_job("one".into(), None).await.is_err());
         assert!(wb.finish_export(&job, &root, vec![], true).is_err());
         assert!(
-            wb.finish_export(&job, &root, vec![out.join("missing")], true)
-                .is_err()
+            wb.finish_export(
+                &job,
+                &root,
+                vec![(ExportKind::ResourcePack, out.join("missing"))],
+                true
+            )
+            .is_err()
         );
         wb.finish_export(
             &job,
@@ -972,10 +1121,10 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(manifest.files.len(), 3);
-        assert_eq!(
-            manifest.sizes[dunce::simplified(&auto_lock).to_str().unwrap()],
-            4
-        );
+        let lock_path = dunce::simplified(&auto_lock).to_str().unwrap();
+        assert_eq!(manifest.sizes[lock_path], 4);
+        assert_eq!(manifest.kinds[lock_path], ExportKind::MoruLock);
+        assert!(manifest.automatic);
         assert!(wb.export_manifest("two".into()).await.unwrap().is_none());
         fs::remove_file(&auto_lock).unwrap();
         assert!(wb.export_manifest("one".into()).await.unwrap().is_none());
@@ -1167,5 +1316,223 @@ mod tests {
         let alias = f._tmp.path().join("alias");
         std::os::unix::fs::symlink(&f.pack, &alias).unwrap();
         assert!(DirectoryGrant::capture(&alias).is_err());
+    }
+
+    #[tokio::test]
+    async fn review_changes_rebuild_the_automatic_export_under_its_name_and_keep_it_on_failure() {
+        use moru_core::archive::Archive;
+        use moru_translate::job::source_digest;
+        use moru_translate::review::{ManualEdit, RowId};
+
+        let f = Fixture::new();
+        let wb = f.open();
+        let job = f.job(&wb, "auto");
+        let file = "kubejs/assets/pack/lang/en_us.json";
+        fs::create_dir_all(f.pack.join(file).parent().unwrap()).unwrap();
+        fs::write(
+            f.pack.join(file),
+            br#"{"gui.open":"Open the gate","gui.close":"Close the gate"}"#,
+        )
+        .unwrap();
+        job.write_result(&serde_json::json!({
+            "job": "auto",
+            "entries": [
+                {"file": file, "key": "gui.open", "source_text": "Open the gate",
+                    "translated_text": "문 열기", "errors": [], "status": "passed"},
+                {"file": file, "key": "gui.close", "source_text": "Close the gate",
+                    "translated_text": null, "errors": [], "status": "failed"},
+            ],
+            "stats": moru_translate::Stats { total_entries: 2, ..Default::default() }
+        }))
+        .unwrap();
+        let first = wb.export_into(&job, &job.dir.join("exports")).unwrap();
+        // A job without launcher metadata is named after its folder.
+        assert!(first.directory.ends_with("pack 한글패치"));
+        assert!(wb.refresh_export("auto".into()).await.unwrap().is_none());
+        let read = |export: &ExportResult| -> serde_json::Value {
+            let overrides = export
+                .files
+                .iter()
+                .find(|path| export.kinds[*path] == ExportKind::Overrides)
+                .unwrap();
+            assert!(overrides.ends_with("pack 한글패치 덮어쓰기.zip"));
+            let mut zip = Archive::open(Path::new(overrides)).unwrap();
+            let bytes = zip
+                .read("kubejs/assets/pack/lang/ko_kr.json")
+                .unwrap()
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        assert_eq!(read(&first)["gui.close"], "Close the gate");
+
+        let review = Review::new(&job);
+        let fix = |text: &str| {
+            let preview = review
+                .propose_manual(&[ManualEdit {
+                    id: RowId {
+                        file: file.into(),
+                        key: "gui.close".into(),
+                        source_digest: source_digest("Close the gate"),
+                    },
+                    text: text.into(),
+                }])
+                .unwrap();
+            let rows: Vec<_> = preview
+                .changes
+                .iter()
+                .map(|change| change.id.clone())
+                .collect();
+            review.commit(&preview, &rows).unwrap();
+        };
+        // Two rebuilds in a row keep the folder people opened, and its receipt.
+        let exports = job.dir.join("exports");
+        for text in ["문 닫기", "문을 닫아요"] {
+            fix(text);
+            let fresh = wb.refresh_export("auto".into()).await.unwrap().unwrap();
+            assert_eq!(fresh.directory, first.directory);
+            assert_eq!(read(&fresh)["gui.close"], text);
+            assert_eq!(fs::read_dir(&exports).unwrap().count(), 1);
+            assert_eq!(
+                wb.job_locations(&job).export_directory.as_deref(),
+                Some(first.directory.as_str())
+            );
+            let manifest = wb.export_manifest("auto".into()).await.unwrap().unwrap();
+            assert_eq!(manifest.files, fresh.files);
+            assert!(wb.refresh_export("auto".into()).await.unwrap().is_none());
+        }
+
+        // A rebuild that cannot run leaves the last good export in place.
+        fix("문을 닫기");
+        fs::write(f.pack.join(file), br#"{"gui.open":"Open the door"}"#).unwrap();
+        assert!(wb.refresh_export("auto".into()).await.is_err());
+        assert!(Path::new(&first.directory).is_dir());
+        assert_eq!(
+            wb.job_locations(&job).export_directory.as_deref(),
+            Some(first.directory.as_str())
+        );
+        assert!(wb.export_manifest("auto".into()).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn exports_carry_the_instance_name_and_version_in_the_target_language() {
+        let f = Fixture::new();
+        let wb = f.open();
+        fs::write(
+            f.pack.join("manifest.json"),
+            br#"{"name":"FTB Evolution Lite","version":"1.4.0"}"#,
+        )
+        .unwrap();
+        let file = "kubejs/assets/pack/lang/en_us.json";
+        fs::create_dir_all(f.pack.join(file).parent().unwrap()).unwrap();
+        fs::write(f.pack.join(file), br#"{"gui.book":"Read the book"}"#).unwrap();
+        wb.select(f.pack.clone(), false).unwrap();
+        for (target, base, overrides, bilingual) in [
+            (
+                "ko_kr",
+                "FTB Evolution Lite 한글패치 1.4.0",
+                "덮어쓰기",
+                "원문 병기",
+            ),
+            (
+                "ja_jp",
+                "FTB Evolution Lite 日本語 1.4.0",
+                "上書き",
+                "原文併記",
+            ),
+        ] {
+            let job = f.job_in(&wb, target, target);
+            wb.bind_job_instance(&job, &wb.selection().unwrap())
+                .unwrap();
+            job.write_result(&serde_json::json!({
+                "job": target,
+                "entries": [{"file": file, "key": "gui.book", "source_text": "Read the book",
+                    "translated_text": "本を読む", "errors": [], "status": "passed"}],
+                "stats": moru_translate::Stats { total_entries: 1, ..Default::default() }
+            }))
+            .unwrap();
+            let export = wb.export_into(&job, &job.dir.join("exports")).unwrap();
+            assert_eq!(
+                Path::new(&export.directory),
+                dunce::simplified(&job.dir.join("exports").join(base))
+            );
+            let names: BTreeMap<_, _> = export
+                .files
+                .iter()
+                .map(|path| (export.kinds[path], file_name(path)))
+                .collect();
+            assert_eq!(
+                names,
+                BTreeMap::from([
+                    (ExportKind::Overrides, format!("{base} {overrides}.zip")),
+                    (
+                        ExportKind::OverridesBilingual,
+                        format!("{base} {bilingual} {overrides}.zip")
+                    ),
+                    (ExportKind::MoruLock, "moru.lock".to_owned()),
+                ])
+            );
+            // The receipt finds the named files again.
+            let manifest = wb.export_manifest(target.into()).await.unwrap();
+            assert_eq!(manifest.unwrap().files, export.files);
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_receipts_from_0_1_5_still_resolve_their_fixed_names() {
+        let f = Fixture::new();
+        let wb = f.open();
+        let job = f.job(&wb, "old");
+        let folder = job.dir.join("exports/moru-QfhLLu");
+        fs::create_dir_all(&folder).unwrap();
+        for name in [
+            "resource_pack.zip",
+            "resource_pack_bilingual.zip",
+            "moru.lock",
+        ] {
+            fs::write(folder.join(name), name).unwrap();
+        }
+        let notes = Notes::new(&wb, &job).unwrap();
+        let grant = serde_json::to_value(DirectoryGrant::capture(&folder).unwrap()).unwrap();
+        // 0.1.5 recorded which fixed names exist; older receipts only the folder.
+        for present in [serde_json::json!(0b10101), Value::Null] {
+            let mut receipt = grant.clone();
+            receipt["present"] = present;
+            notes.put("auto", receipt).unwrap();
+            let manifest = wb.export_manifest("old".into()).await.unwrap().unwrap();
+            let kinds: BTreeMap<_, _> = manifest
+                .files
+                .iter()
+                .map(|path| (file_name(path), manifest.kinds[path]))
+                .collect();
+            assert_eq!(
+                kinds,
+                BTreeMap::from([
+                    ("moru.lock".to_owned(), ExportKind::MoruLock),
+                    ("resource_pack.zip".to_owned(), ExportKind::ResourcePack),
+                    (
+                        "resource_pack_bilingual.zip".to_owned(),
+                        ExportKind::ResourcePackBilingual
+                    ),
+                ])
+            );
+            assert!(manifest.automatic);
+            let shown = wb.job_locations(&job);
+            assert_eq!(
+                shown.export_directory.as_deref().map(Path::new),
+                Some(dunce::simplified(&folder))
+            );
+            assert!(shown.export_automatic);
+        }
+        wb.open_export_folder("old".into()).await.unwrap();
+        assert_eq!(*lock(&f.shell.opened), [folder]);
+    }
+
+    fn file_name(path: &str) -> String {
+        Path::new(path)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned()
     }
 }

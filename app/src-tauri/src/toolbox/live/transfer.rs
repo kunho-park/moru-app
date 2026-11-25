@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 use super::super::paths;
 use super::{CANCELLED, Emit, Fields, ToolStream, check_cancel, json_line, read_bounded};
+use crate::models::is_local_provider;
+use crate::prompts::{self, Lang};
 use crate::{Lease, VERSION, Workbench, blocking, detail, write_json};
 
 const MAX_ROWS_BYTES: u64 = 1024 * 1024;
@@ -88,13 +90,14 @@ pub(super) async fn retranslate(
         _ = cancel.cancelled() => return Ok(CANCELLED),
         loaded = wb.load_model(chosen) => loaded?,
     };
-    wb.approve(
-        "고른 줄 다시 번역",
-        format!(
-            "작업 {} · {} → {} · {}줄\n{chosen}\n고른 원문을 검수 제안으로 다시 번역해요. 적용하기 전에는 저장하지 않아요.\n{}",
-            selected.job.record.id, selected.job.record.source, selected.job.record.target, rows.len(), model.charge_note(),
-        ),
-    ).await?;
+    if !is_local_provider(&model.facts().provider) {
+        let (title, message) = prompts::retranslate(
+            Lang::of(&wb.settings().ui_locale),
+            model.facts(),
+            rows.len(),
+        );
+        wb.approve(title, message).await?;
+    }
     check_cancel(cancel)?;
     selected.recheck(wb).await?;
     emit(
@@ -212,11 +215,7 @@ pub(super) async fn publish(
                 .into(),
         );
     }
-    let credentials = if token.is_some() {
-        "입력한 모루 데스크톱 토큰을 이 사이트 API에만 보내요."
-    } else {
-        "계정 토큰 없이 익명으로 올려요."
-    };
+    let signed = token.is_some();
     let web = WebClient::new(origin.as_str(), VERSION, token).map_err(detail)?;
     let metadata = PackMetadata {
         modpack_name: name,
@@ -231,13 +230,26 @@ pub(super) async fn publish(
             .map(|version| vec![version.clone()]),
         ..Default::default()
     };
+    let lang = Lang::of(&wb.settings().ui_locale);
+    let name = &metadata.modpack_name;
+    let site = origin.origin().ascii_serialization();
+    let question = match lang {
+        Lang::Ko => format!("‘{name}’ 번역을 {site}에 올릴까요?"),
+        Lang::En => format!("Publish ‘{name}’ to {site}?"),
+        Lang::Ja => format!("‘{name}’ の翻訳を {site} に公開しますか？"),
+        Lang::Zh => format!("将‘{name}’的翻译发布到 {site} 吗？"),
+    };
+    let who = if signed {
+        lang.pick(["모루 토큰", "moru token", "moru トークン", "moru 令牌"])
+    } else {
+        lang.pick(["익명", "Anonymous", "匿名", "匿名"])
+    };
+    let pair = format!("{} → {}", job.record.source, job.record.target);
     wb.approve(
-        "번역 공개",
-        format!(
-            "‘{}’ · 작업 {} · {} → {}\n{}\n지원하는 파일의 검증된 번역만 공개해요. 다시 번역하지 않으며, 미지원 파일과 원본 모드팩은 보내지 않아요.\n{credentials}",
-            metadata.modpack_name, job.record.id, job.record.source, job.record.target, origin.origin().ascii_serialization(),
-        ),
-    ).await?;
+        lang.pick(["번역 공개", "Publish translation", "翻訳を公開", "发布翻译"]),
+        format!("{question}\n{} · {pair} · {who}", job.record.id),
+    )
+    .await?;
     check_cancel(cancel)?;
     selected.recheck(wb).await?;
     check_cancel(cancel)?;
@@ -276,11 +288,8 @@ async fn update_pack(
     let outcome = moru_runtime::publish_job(job, metadata, web, cancel)
         .await
         .map_err(detail)?;
-    let publication = wb.validate_receipt(
-        outcome.receipt.pack_id,
-        &outcome.receipt.url,
-        Some(outcome.excluded_source_files),
-    )?;
+    let facts = crate::web::PublicationFacts::of(&outcome, web);
+    let publication = wb.validate_receipt(outcome.receipt.pack_id, &outcome.receipt.url, facts)?;
     let this = wb.clone();
     let id = job.record.id.clone();
     let data = selected.data.clone();

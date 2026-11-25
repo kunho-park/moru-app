@@ -1,5 +1,6 @@
 import { LaneFiles } from './laneFiles.svelte';
 import type { JobEvent, Pause, Preparing, PrepPhase, RunResult, Usage } from './ipc';
+import type { PaceStart } from './runFigures';
 import { createWorkerTranscript } from './workerTranscript';
 
 // The diagnostic log carries metadata only. Source and reply previews live in
@@ -35,7 +36,9 @@ export class JobRun {
   signal = $state<'pause' | 'cancel' | null>(null);
   preparing = $state.raw<Preparing | null>(null);
   controlId = $state<string | null>(null);
-  phases = $state<{phase: PrepPhase; started: number; ended: number | null}[]>([]);
+  phases = $state<{phase: PrepPhase; started: number; ended: number | null; stopped?: boolean}[]>([]);
+  /** Pace counts from the first batch, past the lines settled while preparing. */
+  paceFrom = $state.raw<PaceStart | null>(null);
   canInterrupt = $derived(this.ended === null && this.preparing?.phase !== 'export' && this.preparing?.phase !== 'publish');
   readonly files = new LaneFiles();
   readonly workers = $state(createWorkerTranscript());
@@ -56,6 +59,7 @@ export class JobRun {
       this.phases.push({phase: message.phase, started: time, ended: null});
     } else if (message.event === 'batch_started') {
       this.preparing = null;
+      this.paceFrom ??= { time, done: this.done };
       const last = this.phases.at(-1);
       if (last && last.ended === null) last.ended = time;
     } else if (message.event === 'job') {
@@ -100,7 +104,7 @@ export class JobRun {
     this.workers.end(state === 'cancelled' || state === 'paused' ? state : this.pause ? 'paused' : 'interrupted', this.ended);
     this.signal = null;
     const last = this.phases.at(-1);
-    if (last && last.ended === null) last.ended = this.ended;
+    if (last && last.ended === null) Object.assign(last, { ended: this.ended, stopped: state !== 'completed' });
     this.preparing = null;
   }
 }

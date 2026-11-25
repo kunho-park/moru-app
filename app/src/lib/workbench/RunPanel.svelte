@@ -1,9 +1,12 @@
 <script lang="ts">
   import { Check, ChevronRight, Clock3, Pause, Play, Square } from '@lucide/svelte';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { createSubscriber } from 'svelte/reactivity';
   import { laneCopy } from './laneCopy';
   import { type laneActivity, laneName, lanePage } from './laneFiles.svelte';
+  import { isLocalProvider, modelName } from './providers';
+  import { selectedModelFacts } from './selectedModelFacts.svelte';
+  import { pace, reopens, roughSeconds } from './runFigures';
   import type { WorkbenchState } from './state.svelte';
   import { workerCopy } from './workerCopy';
 
@@ -16,6 +19,10 @@
   let text = $derived(workerCopy(wb.locale));
   let run = $derived(wb.run);
   let job = $derived(wb.job);
+  let model = $derived(job?.model ?? wb.settings?.translate_model ?? '');
+  let local = $derived(isLocalProvider(model.split('/', 1)[0] ?? ''));
+  const facts = selectedModelFacts(untrack(() => wb.client), () => model && !local ? [model] : []);
+  let modelLabel = $derived(model ? modelName(model, facts.find(model)) : wb.text.noModel);
   let pause = $derived(run ? run.pause : job?.pause);
   let prep = $derived(run?.preparing);
   let current = $derived(run !== null && run === wb.live && run.ended === null);
@@ -30,27 +37,46 @@
     const timer = setInterval(update, 1000);
     return () => clearInterval(timer);
   });
+  // Ticks while the run is live or a provider limit counts down.
   let now = $derived.by(() => {
-    if (!log && run?.started != null && run.ended === null) clock();
-    return run?.ended ?? Date.now();
+    if (!log && ((current && run?.started != null) || (pause?.resume_at_ms ?? 0) > Date.now())) clock();
+    return Date.now();
   });
+  let figures = $derived(run && current && !pause && !prep ? pace(run.paceFrom, run.done, run.total, now) : null);
+  let rowsLeft = $derived(run && !current && run.total != null && (job?.state === 'paused' || job?.state === 'running') ? run.total - run.done : 0);
   let pending = $derived(lanePage(log ? undefined : run?.files.pending, active, pendingPage));
   let done = $derived(lanePage(log ? undefined : run?.files.complete, active, donePage));
   let last = $derived(activity.replies);
+
+  /** Scroll `target` into view inside its own pane; the window never moves. */
+  function reveal(target: Element, block: 'start' | 'nearest') {
+    const pane = target.closest('.pane-scroll');
+    for (let box = target.parentElement; box; box = box.parentElement) {
+      if (box.scrollHeight > box.clientHeight) {
+        const top = target.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientTop;
+        const below = top + target.getBoundingClientRect().height - box.clientHeight;
+        box.scrollTop += block === 'start' || top < 0 ? top : Math.max(0, below);
+      }
+      if (box === pane) break;
+    }
+  }
 
   async function turnPage(complete: boolean, next: number) {
     if (complete) donePage = next;
     else pendingPage = next;
     await tick();
     const heading = document.getElementById(`${panelId}-${complete ? 'done' : 'pending'}`);
-    heading?.focus({ preventScroll: true });
-    heading?.scrollIntoView({ block: 'start' });
+    if (!heading) return;
+    heading.focus({ preventScroll: true });
+    reveal(heading, 'start');
   }
 
   async function showReply(id: number) {
     const workers = run?.workers;
     if (!workers) return;
     if (workers.selected !== id) workers.select(id);
+    // The reply opens in the conversation; a drawer over it would hide it.
+    if (wb.narrow && !wb.inspectorCollapsed && wb.pane !== 'review') wb.toggleInspector();
     await tick();
     const target = document.querySelector<HTMLButtonElement>(`[data-worker-request="${id}"]`);
     if (!target) return;
@@ -58,15 +84,24 @@
       if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
     }
     target.focus({ preventScroll: true });
-    target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    reveal(target, 'nearest');
   }
 </script>
+
+{#snippet cost(spent: number)}
+  {#if local}<span>{wb.text.localCost}</span>{:else}<span>{wb.text.apiCost} <strong>{job?.api_price_known ? wb.money(spent) : '—'}</strong></span>{/if}
+{/snippet}
+
+{#snippet reopen(at: number)}
+  {@const when = reopens(at, now, wb.locale)}
+  <time datetime={new Date(at).toISOString()}>{'at' in when ? when.at : when.in ? lanes.in.replace('{time}', wb.elapsed(when.in)) : lanes.now}</time>
+{/snippet}
 
 {#snippet pauseDetails()}
   {#if pause && pause.reason !== 'user'}
     <div class="pause">
       <strong>{wb.text[pause.reason]}</strong>
-      {#if pause.resume_at_ms}<p>{wb.text.availableAt} · <time datetime={new Date(pause.resume_at_ms).toISOString()}>{wb.date(pause.resume_at_ms)}</time></p>{/if}
+      {#if pause.resume_at_ms}<p>{wb.text.availableAt} · {@render reopen(pause.resume_at_ms)}</p>{/if}
       {#if job?.model.startsWith('chatgpt/') && pause.reason === 'quota'}
         <button type="button" class="control mt-2" onclick={() => wb.manageChatGptUsage()}>{wb.text.chatGptManage}</button>
       {/if}
@@ -76,28 +111,42 @@
 {/snippet}
 
 {#if log}
-  {#if wb.run?.log.length}
+  {#if run && (run.usage || run.workers.active || run.files.size)}
+    <p class="factline log-figures">
+      {#if run.usage}
+        <span>{wb.text.calls} <strong>{wb.number(run.usage.calls)}</strong></span>
+        <span>{wb.text.tokens} <strong>{wb.number(run.usage.input + run.usage.output)}</strong></span>
+        {@render cost(run.usage.cost)}
+      {/if}
+      {#if run.workers.active}<span>{wb.text.activeBatches} <strong>{wb.number(run.workers.active)}</strong></span>{/if}
+      {#if run.files.size}<span>{lanes.reported} <strong>{wb.number(run.files.size)}</strong></span>{/if}
+    </p>
+  {/if}
+  {#if run?.log.length}
     <ol class="event-list">
-      {#each wb.run.log as { sequence, time, message } (sequence)}
+      {#each run.log as { sequence, time, message } (sequence)}
         <li>
           <time class="mono subtle" datetime={new Date(time).toISOString()}>{wb.time(time)}</time>
           <div class="min-w-0">
-            <strong>{message.event === 'preparing' ? text[message.phase] : wb.text[message.event]}</strong>
             {#if message.event === 'progress'}
-              <p class="mono subtle">{message.file} · {wb.number(message.done)} / {wb.number(message.total)}</p>
-            {:else if message.event === 'preparing' && message.done != null}
+              <strong title={message.file}>{laneName(message.file)}</strong>
+              <p class="mono subtle">{wb.number(message.done)} / {wb.number(message.total)}</p>
+            {:else}
+              <strong>{message.event === 'preparing' ? text[message.phase] : wb.text[message.event]}</strong>
+            {/if}
+            {#if message.event === 'preparing' && message.done != null}
               <p class="mono subtle">{wb.number(message.done)}{message.total != null ? ` / ${wb.number(message.total)}` : ''}</p>
             {:else if message.event === 'plan'}
               <p class="factline">{wb.text.strings} {wb.number(message.total)} · {wb.text.settled} {wb.number(message.settled)}</p>
             {:else if message.event === 'batch_started'}
-              <p class="mono subtle">#{message.request_id} · {message.file} · {wb.number(message.entries)}</p>
+              <p class="mono subtle">#{message.request_id} · {laneName(message.file)} · {wb.number(message.entries)}</p>
             {:else if message.event === 'batch_finished'}
               <p class="mono subtle">#{message.request_id}</p>
             {:else if message.event === 'entry_failed'}
               <p class="mono danger-text">{message.key}</p>
               <p class="mono subtle">{message.file}</p>
             {:else if message.event === 'usage'}
-              <p class="factline">{wb.text.calls} {wb.number(message.usage.calls)} · {wb.text.apiCost} {wb.job?.api_price_known ? wb.money(message.usage.cost) : '—'}</p>
+              <p class="factline"><span>{wb.text.calls} {wb.number(message.usage.calls)}</span>{@render cost(message.usage.cost)}</p>
             {:else if message.event === 'paused' && message.reason !== 'user'}
               <p class="warning-text">{wb.text[message.reason]}</p>
             {/if}
@@ -106,7 +155,7 @@
       {/each}
     </ol>
   {:else}
-    <p class="text-xs subtle">{wb.text.noEvents}</p>
+    <p class="text-xs subtle empty">{wb.text.noEvents}</p>
   {/if}
 {:else if run}
   <section class="summary" aria-label={text.progress}>
@@ -140,21 +189,19 @@
       <progress class="run-meter" value={mainDone} max={mainTotal} aria-label={prep ? text[prep.phase] : wb.text.settled}></progress>
     {/if}
     <p class="numbers">
-      {#if run.started != null}<span>{wb.text.elapsed} {wb.elapsed(Math.max(0, Math.floor((now - run.started) / 1000)))}</span>{/if}
+      {#if run.started != null}<span>{wb.text.elapsed} {wb.elapsed(Math.max(0, Math.floor(((run.ended ?? now) - run.started) / 1000)))}</span>{/if}
       {#if prep && run.total !== null}<span>{wb.text.settled} {wb.number(run.done)} / {wb.number(run.total)}</span>{/if}
-      {#if run.files.size}<span>{lanes.reported} {wb.number(run.files.size)}</span>{/if}
-      {#if run.workers.active}<span>{wb.text.activeBatches} {wb.number(run.workers.active)}</span>{/if}
-      {#if run.usage}
-        <span>{wb.text.calls} {wb.number(run.usage.calls)}</span><span>{wb.text.tokens} {wb.number(run.usage.input + run.usage.output)}</span>
-        <span>{wb.text.apiCost} {job?.api_price_known ? wb.money(run.usage.cost) : '—'}</span>
-      {/if}
+      {#if figures?.left != null}<span>{lanes.remaining.replace('{time}', wb.elapsed(roughSeconds(figures.left)))}</span>{/if}
+      {#if figures}<span>{lanes.perMinute.replace('{n}', wb.number(Math.round(figures.perMinute)))}</span>{/if}
+      {#if current && run.workers.active}<span>{lanes.concurrent.replace('{n}', wb.number(run.workers.active))}</span>{/if}
+      {#if rowsLeft > 0}<span>{lanes.leftRows.replace('{n}', wb.number(rowsLeft))}</span>{/if}
     </p>
     {@render pauseDetails()}
   </section>
   {#if active.size || done.count || pending.count}
     <section aria-label={wb.text.fileProgress}>
       {#if active.size}
-        <h3 class="group-heading"><span>{lanes.working} {wb.number(active.size)}</span><bdi>{job?.model}</bdi></h3>
+        <h3 class="group-heading"><span>{lanes.working} {wb.number(active.size)}</span>{#if job}<span class="min-w-0 truncate" title={job.model}>{modelLabel}</span>{/if}</h3>
         {#each active as [path, requests] (path)}
           {@const file = run.files.get(path)}
           {@const previous = last.get(path)}
@@ -163,8 +210,8 @@
               <i class="dot"></i><strong title={path}>{laneName(path)}</strong>
               {#if file}<span>{wb.number(file.done)} <em>/ {wb.number(file.total)}</em></span>{/if}
             </div>
-            <bdi class="lane-path mono" title={path}>{path}</bdi>
-            {#if file && file.total > 0}<progress class="run-meter" max={file.total} value={file.done} aria-label={path}></progress>{/if}
+            <span class="path-tail lane-path mono" title={path}><bdi>{path}</bdi></span>
+            {#if file && file.total > 0}<progress class="run-meter" max={file.total} value={file.done} aria-label={laneName(path)}></progress>{/if}
             {#each requests as row (row.task.request_id)}
               <button type="button" class="request-link" title={lanes.replies} onclick={() => showReply(row.task.request_id)}>
                 <span>{text[row.task.stage]} · {text.request} #{wb.number(row.task.request_id)}</span>
@@ -172,7 +219,7 @@
               </button>
             {/each}
             {#if previous?.status === 'success' && previous.ended != null && previous.ended - previous.started >= 1000}
-              <small>{lanes.lastRate} · {wb.number(Math.round(previous.task.entries * 60000 / (previous.ended - previous.started)))} {lanes.perMinute}</small>
+              <small>{lanes.perMinute.replace('{n}', wb.number(Math.round(previous.task.entries * 60000 / (previous.ended - previous.started))))}</small>
             {/if}
           </div>
         {/each}
@@ -183,13 +230,13 @@
   {/if}
 {:else if wb.job}
   <div class="stack">
-    <p class="factline"><strong>{wb.text[wb.jobStatus(wb.job)]}</strong> · <time datetime={new Date(wb.job.updated_ms).toISOString()}>{wb.date(wb.job.updated_ms)}</time></p>
-    <p class="mono text-xs subtle">{wb.job.model}</p>
+    <p class="factline"><strong>{wb.text[wb.jobStatus(wb.job)]}</strong><time datetime={new Date(wb.job.updated_ms).toISOString()}>{wb.date(wb.job.updated_ms)}</time></p>
+    <p class="text-xs subtle" title={wb.job.model}>{modelLabel}</p>
     {#if wb.job.usage.calls}
       <p class="factline">
         <span>{wb.text.calls} <strong>{wb.number(wb.job.usage.calls)}</strong></span>
         <span>{wb.text.tokens} <strong>{wb.number(wb.job.usage.input + wb.job.usage.output)}</strong></span>
-        <span>{wb.text.apiCost} <strong>{wb.job.api_price_known ? wb.money(wb.job.usage.cost) : '—'}</strong></span>
+        {@render cost(wb.job.usage.cost)}
       </p>
     {/if}
     {@render pauseDetails()}
@@ -205,7 +252,7 @@
       {#if wb.validPair}
         <div><dt>{wb.text.sourceLocale} → {wb.text.targetLocale}</dt><dd>{wb.languagePair(wb.pair)}</dd></div>
       {/if}
-      <div><dt>{wb.text.translateModel}</dt><dd class="mono">{wb.settings?.translate_model || wb.text.noModel}</dd></div>
+      <div><dt>{wb.text.translateModel}</dt><dd title={model || undefined}>{modelLabel}</dd></div>
     </dl>
     {#if wb.scanning}
       <p class="factline" role="status">{wb.text.scanning}</p>
@@ -218,7 +265,7 @@
     {/if}
   </div>
 {:else}
-  <p class="text-xs subtle">{wb.text.noJob}</p>
+  <p class="text-xs subtle empty">{wb.text.noJob}</p>
 {/if}
 
 {#snippet fileRows(group: ReturnType<typeof lanePage>, complete: boolean)}
@@ -235,7 +282,7 @@
           {:else}
             <span class="file-name" title={path}><bdi>{laneName(path)}</bdi></span>
           {/if}
-          <bdi class="row-path mono" title={path}>{path}</bdi>
+          <span class="path-tail row-path mono" title={path}><bdi>{path}</bdi></span>
           {#if file}<span class="compact-count">{wb.number(file.done)} / {wb.number(file.total)}</span>{/if}
         </li>
       {/each}
@@ -257,7 +304,8 @@
   .scan-counts { padding-top: 12px; border-top: 1px solid var(--line); }
   .event-list { display: grid; gap: 6px; }
   .event-list li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); font-size: var(--text-xs); }
-  .stack, .event-list { padding: 14px 16px; }
+  .stack, .event-list, .empty { padding: 14px 16px; }
+  .log-figures { padding: 12px 16px; border-bottom: 1px solid var(--line); }
   .event-list { overflow-wrap: anywhere; }
   .summary { display: grid; gap: 6px; padding: 12px 16px 14px; border-bottom: 1px solid var(--line); }
   .state { font-weight: 600; color: var(--fg-2); }
@@ -269,14 +317,14 @@
   .run-controls { display: inline-flex; gap: 4px; }
   .summary .control, .paging .control { min-height: 28px; padding: 2px 7px; font-size: var(--text-xs); }
   .run-meter { width: 100%; height: 4px; }
-  .numbers { display: flex; flex-wrap: wrap; gap: 2px 8px; }
+  .numbers { display: flex; flex-wrap: wrap; gap: 2px 8px; font-variant-numeric: tabular-nums; }
   .numbers, .group-heading, .lane small, .request-link, .paging, .metrics dt { color: var(--fg-muted); font-size: var(--text-xs); }
   .numbers span + span::before { content: '·'; margin-inline-end: 6px; }
   .metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(78px,1fr)); gap: 8px; }
   .pause { padding-inline-start: 8px; border-inline-start: 2px solid var(--warn); color: var(--warn); font-size: var(--text-xs); }
   .group-heading { padding: 12px 16px 4px; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-  .group-heading > span { flex: none; }
-  .group-heading bdi, .lane-path, .lane-heading strong, .file-name bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .group-heading > span:first-child { flex: none; }
+  .lane-heading strong, .file-name bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .lane, .compact-row { border-bottom: 1px solid var(--line-soft); }
   .lane { padding: 10px 16px 11px 32px; display: grid; gap: 5px; }
   .lane-heading { margin-inline-start: -16px; }
@@ -292,8 +340,7 @@
   .request-link:hover, button.file-name:hover { color: var(--fg); text-decoration: underline; }
   .compact-row { padding: 7px 16px; color: var(--fg-2); }
   .compact-row :global(svg) { flex: none; }
-  .file-name { text-align: start; gap: 3px; }
-  .row-path { min-width: 0; flex: 1; text-align: end; direction: rtl; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--fg-subtle); font-size: var(--text-2xs); }
-  .file-name { max-width: 50%; }
+  .file-name { text-align: start; gap: 3px; max-width: 50%; }
+  .row-path { flex: 1; color: var(--fg-subtle); font-size: var(--text-2xs); }
   .paging { padding: 4px 12px; justify-content: flex-end; }
 </style>

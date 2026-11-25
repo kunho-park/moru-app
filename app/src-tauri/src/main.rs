@@ -26,7 +26,7 @@ use moru_desktop::{
 use moru_translate::review::{
     AiReview, ManualEdit, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow, ReviewTerm, RowId,
 };
-use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::ipc::{Channel, InvokeResponseBody, JavaScriptChannelId};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Manager, State, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -173,15 +173,14 @@ commands! {
     review_rows(id: String, filter: ReviewFilter) -> Vec<ReviewRow>;
     review_replace(id: String, filter: ReviewFilter, find: String, replacement: String, rows: Option<Vec<RowId>>) -> ReviewPreview;
     review_edit(id: String, edits: Vec<ManualEdit>) -> ReviewPreview;
-    review_retranslate(id: String, rows: Vec<RowId>) -> ReviewPreview;
     review_commit(id: String, preview: ReviewPreview, rows: Vec<RowId>) -> ReviewBatch;
     review_batches(id: String) -> Vec<ReviewBatch>;
     review_undo(id: String, batch: u64) -> ReviewBatch;
     review_terms(id:String,query:String) -> Vec<ReviewTerm>;
     review_term_replace(id:String,term:ReviewTerm,find:String,rows:Option<Vec<RowId>>) -> ReviewPreview;
-    review_ai(id:String,rows:Vec<RowId>) -> AiReview;
     export_job(id: String, options: Option<moru_runtime::ManualExportOptions>) -> Option<ExportResult>;
     export_manifest(id: String) -> Option<ExportResult>;
+    refresh_export(id: String) -> Option<ExportResult>;
     open_export_folder(id:String) -> ();
     open_instance_folder(id:Option<String>) -> ();
     rename_job(id:String,name:String) -> Job;
@@ -258,6 +257,52 @@ fn send_job(channel: &Channel, event: &JobEvent<'_>) {
         // The window may close; don't discard an already paid batch or its checkpoint.
         let _ = channel.send(InvokeResponseBody::Json(body));
     }
+}
+
+/// Events reach a caller that listens; one without a listener gets the result only.
+fn listener<T: serde::Serialize>(
+    webview: tauri::Webview,
+    on_event: Option<JavaScriptChannelId>,
+) -> impl Fn(T) + Send + Sync {
+    let channel: Option<Channel> = on_event.map(|id| id.channel_on(webview));
+    move |event| {
+        if let Some(channel) = &channel
+            && let Ok(body) = serde_json::to_string(&event)
+        {
+            let _ = channel.send(InvokeResponseBody::Json(body));
+        }
+    }
+}
+
+#[tauri::command]
+async fn review_retranslate(
+    backend: State<'_, DesktopState>,
+    webview: tauri::Webview,
+    id: String,
+    rows: Vec<RowId>,
+    on_event: Option<JavaScriptChannelId>,
+) -> Result<ReviewPreview, String> {
+    backend
+        .ready()?
+        .review_retranslate(id, rows, listener(webview, on_event))
+        .await
+}
+
+#[tauri::command]
+async fn review_ai(
+    backend: State<'_, DesktopState>,
+    webview: tauri::Webview,
+    id: String,
+    rows: Vec<RowId>,
+    queue: Vec<RowId>,
+    approval: Option<Uuid>,
+    on_event: Option<JavaScriptChannelId>,
+) -> Result<AiReview, String> {
+    // Without a listener the queue's approval never comes back: each request asks.
+    backend
+        .ready()?
+        .review_ai(id, rows, queue, approval, listener(webview, on_event))
+        .await
 }
 
 #[tauri::command]
@@ -410,6 +455,7 @@ fn main() -> std::process::ExitCode {
             review_ai,
             export_job,
             export_manifest,
+            refresh_export,
             open_export_folder,
             open_instance_folder,
             rename_job,

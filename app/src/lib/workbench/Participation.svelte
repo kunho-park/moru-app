@@ -50,7 +50,10 @@
     </div>
     <details>
       <summary><ChevronDown aria-hidden="true" size={14} />{copy.scope}<span class="site">moru.gg</span></summary>
-      <p>{copy.scopeDetail}</p>
+      <dl>
+        <div><dt>{copy.published}</dt><dd>{copy.publishedItems}</dd></div>
+        <div><dt>{copy.reported}</dt><dd>{copy.reportedItems}</dd></div>
+      </dl>
     </details>
   {:else}
     <p class="factline" role="status">{wb.text.loading}</p>
@@ -68,7 +71,7 @@
   h3 { font-size: var(--text-base); font-weight: 650; }
   .feedback, details { color: var(--fg-muted); font-size: var(--text-xs); }
   .options { border-block: 1px solid var(--line); }
-  .option { width: 100%; min-height: 38px; justify-content: space-between; padding: var(--space-2) var(--space-1); color: var(--fg-2); text-align: start; }
+  .option { width: 100%; min-height: 44px; justify-content: space-between; padding: var(--space-2) var(--space-1); color: var(--fg-2); text-align: start; }
   .option + .option { border-top: 1px solid var(--line-soft); }
   .option:hover { background: var(--surface-2); }
   .option:focus-visible { outline-offset: -2px; }
@@ -77,10 +80,12 @@
   .switch::after { content: ''; width: 11px; height: 11px; border-radius: 50%; background: currentColor; }
   [aria-checked='true'] .switch { justify-content: flex-end; color: var(--on-sage); background: var(--sage); border-color: var(--sage); }
   details { margin-top: var(--space-2); }
-  summary { width: fit-content; min-height: 26px; cursor: pointer; list-style: none; }
+  summary { width: fit-content; min-height: 44px; cursor: pointer; list-style: none; }
   summary::-webkit-details-marker { display: none; }
   details:not([open]) summary :global(svg) { transform: rotate(-90deg); }
   .site { color: var(--fg-subtle); }
-  details p { margin-block-start: var(--space-1); line-height: 1.6; }
+  dl { display: grid; gap: var(--space-1); }
+  dl div { display: flex; gap: var(--space-2); }
+  dt { flex: none; min-width: 3em; color: var(--fg-2); }
   @media (forced-colors: active) { .switch { border-color: ButtonText; } .switch::after { background: ButtonText; } }
 </style>

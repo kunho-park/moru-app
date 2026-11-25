@@ -18,7 +18,7 @@
     "allow-resume-job", "allow-pause-job", "allow-cancel-job", "allow-review-rows", "allow-review-replace",
     "allow-review-edit", "allow-review-retranslate", "allow-review-commit", "allow-review-batches",
     "allow-review-terms", "allow-review-term-replace", "allow-review-ai",
-    "allow-export-manifest", "allow-open-export-folder", "allow-open-instance-folder", "allow-rename-job", "allow-save-job-log",
+    "allow-export-manifest", "allow-refresh-export", "allow-open-export-folder", "allow-open-instance-folder", "allow-rename-job", "allow-save-job-log",
     "allow-review-undo", "allow-export-job", "allow-publish-job", "allow-login-web", "allow-cancel-web-login", "allow-logout-web",
     "allow-join-community", "allow-open-pack", "allow-chat"
   ]

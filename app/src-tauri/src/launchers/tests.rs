@@ -326,7 +326,7 @@ fn shared_roots_keep_one_pack_in_launcher_order() {
         defaults: Default::default(),
         overrides: &overrides,
     };
-    let list = catalog.list();
+    let list = catalog.list(&mut MetadataCache::default());
     let found: Vec<_> = list
         .instances
         .iter()
@@ -339,6 +339,185 @@ fn shared_roots_keep_one_pack_in_launcher_order() {
             (LauncherId::Curseforge, "Zulu")
         ]
     );
+}
+
+fn icon(path: &Path) {
+    let mut bytes = Vec::new();
+    let mut png = png::Encoder::new(&mut bytes, 2, 2);
+    png.set_color(png::ColorType::Rgba);
+    png.write_header()
+        .unwrap()
+        .write_image_data(&[200; 16])
+        .unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+async fn only(workbench: &Workbench) -> LauncherInstance {
+    let mut list = workbench.list_launchers().await.unwrap().instances;
+    assert_eq!(list.len(), 1);
+    list.remove(0)
+}
+
+#[tokio::test]
+async fn listed_instances_carry_launcher_metadata_and_never_a_path_as_name() {
+    let (_temp, fixture, _shell, workbench) = fixture();
+    let cf = fixture_root(&fixture, LauncherId::Curseforge, false);
+    let prism = fixture_root(&fixture, LauncherId::Prism, false);
+    let curse = game(&cf, "FTB Evolution Lite", None);
+    fs::write(
+        curse.join("minecraftinstance.json"),
+        r#"{"name":"FTB Evolution","gameVersion":"1.21.1","installPath":"/home/someone/Instances",
+            "baseModLoader":{"name":"neoforge-21.1.172","minecraftVersion":"1.21.1"},
+            "manifest":{"version":"1.4.0"}}"#,
+    )
+    .unwrap();
+    icon(&curse.join("icon.png"));
+    // Prism keeps its metadata beside the game directory, not in it.
+    let nested = game(&prism, "Prism Folder", Some(".minecraft"));
+    let home = nested.parent().unwrap();
+    fs::write(
+        home.join("instance.cfg"),
+        "InstanceType=OneSix\nname=Prism Evolution\n",
+    )
+    .unwrap();
+    fs::write(
+        home.join("mmc-pack.json"),
+        r#"{"components":[{"uid":"net.minecraft","version":"1.20.1"},
+            {"uid":"net.minecraftforge","version":"47.2.0"}]}"#,
+    )
+    .unwrap();
+    let bare = game(
+        &fixture_root(&fixture, LauncherId::Modrinth, false),
+        "Bare",
+        None,
+    );
+    let unix = game(&cf, "Unix", None);
+    let manifest = serde_json::json!({ "name": unix.to_str().unwrap() });
+    fs::write(unix.join("manifest.json"), manifest.to_string()).unwrap();
+    let drive = game(&cf, "Drive", None);
+    fs::write(
+        drive.join("manifest.json"),
+        r#"{"name":"C:\\Users\\someone\\Pack"}"#,
+    )
+    .unwrap();
+    let spoofed = game(&cf, "Spoofed", None);
+    fs::write(spoofed.join("manifest.json"), "{\"name\":\"\u{202e}kcap\"}").unwrap();
+
+    let list = workbench.list_launchers().await.unwrap();
+    let row = |path: &Path| {
+        list.instances
+            .iter()
+            .find(|row| Path::new(&row.path) == path)
+            .unwrap()
+    };
+    let curse = row(&curse);
+    assert_eq!(
+        (
+            curse.name.as_str(),
+            curse.version.as_deref(),
+            curse.minecraft_version.as_deref(),
+            curse.loader.as_deref()
+        ),
+        (
+            "FTB Evolution",
+            Some("1.4.0"),
+            Some("1.21.1"),
+            Some("neoforge-21.1.172")
+        )
+    );
+    assert!(
+        curse
+            .icon
+            .as_deref()
+            .is_some_and(|icon| icon.starts_with("data:image/png;base64,"))
+    );
+    let prism = row(&nested);
+    assert_eq!(
+        (
+            prism.name.as_str(),
+            prism.minecraft_version.as_deref(),
+            prism.loader.as_deref()
+        ),
+        ("Prism Evolution", Some("1.20.1"), Some("Forge 47.2.0"))
+    );
+    let bare = row(&bare);
+    assert_eq!(bare.name, "Bare");
+    assert!(bare.version.is_none() && bare.loader.is_none() && bare.icon.is_none());
+    assert_eq!(row(&unix).name, "Unix");
+    assert_eq!(row(&drive).name, "Drive");
+    assert_eq!(row(&spoofed).name, "Spoofed");
+    assert!(
+        list.instances
+            .iter()
+            .all(|row| !row.name.contains(['/', '\\']) && row.name != ".minecraft")
+    );
+
+    // Picking the nested game keeps the listed facts, not a `.minecraft` name.
+    workbench
+        .select_launcher_instance(prism.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(workbench.selection().unwrap().path, nested);
+    let selected = workbench.selected_instance().await.unwrap().unwrap();
+    assert_eq!(selected.name.as_deref(), Some("Prism Evolution"));
+    assert_eq!(selected.loader.as_deref(), Some("Forge 47.2.0"));
+}
+
+#[tokio::test]
+async fn listed_metadata_is_bounded_read_once_and_dropped_with_its_instance() {
+    use std::io::Write;
+
+    let (_temp, fixture, _shell, workbench) = fixture();
+    let pack = game(
+        &fixture_root(&fixture, LauncherId::Modrinth, false),
+        "Pack",
+        None,
+    );
+    let manifest = pack.join("manifest.json");
+    fs::write(&manifest, r#"{"name":"First","version":"1.0"}"#).unwrap();
+    assert_eq!(only(&workbench).await.name, "First");
+
+    // Same size and time: the next listing reuses what it read.
+    let modified = fs::metadata(&manifest).unwrap().modified().unwrap();
+    fs::write(&manifest, r#"{"name":"Other","version":"1.0"}"#).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&manifest)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(only(&workbench).await.name, "First");
+
+    fs::write(&manifest, r#"{"name":"Second","version":"2.0"}"#).unwrap();
+    let changed = only(&workbench).await;
+    assert_eq!(
+        (changed.name.as_str(), changed.version.as_deref()),
+        ("Second", Some("2.0"))
+    );
+
+    // A file over the metadata limit is skipped, as for a picked folder.
+    let mut huge = fs::File::create(pack.join("minecraftinstance.json")).unwrap();
+    let pad = "x".repeat(crate::locations::META_LIMIT);
+    write!(huge, r#"{{"name":"Huge","pad":"{pad}"}}"#).unwrap();
+    drop(huge);
+    let long = "L".repeat(81);
+    fs::write(
+        pack.join("instance.json"),
+        format!(r#"{{"name":"{long}"}}"#),
+    )
+    .unwrap();
+    assert_eq!(only(&workbench).await.name, "Second");
+
+    fs::remove_dir_all(&pack).unwrap();
+    assert!(
+        workbench
+            .list_launchers()
+            .await
+            .unwrap()
+            .instances
+            .is_empty()
+    );
+    assert!(lock(&workbench.0.launcher_gate).0.is_empty());
 }
 
 #[cfg(unix)]

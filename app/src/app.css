@@ -71,16 +71,18 @@
   --spacing: 4px;
 }
 
+/* The window itself never scrolls; panes do. */
 html,
 body {
   height: 100%;
   margin: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 body {
   background: var(--bg-deep);
   font-size: var(--text-sm);
   line-height: var(--leading-ui);
-  overflow: hidden;
 }
 button {
   cursor: pointer;
@@ -93,17 +95,24 @@ button:disabled {
   display: grid;
   height: 100vh;
   grid-template-rows: 36px minmax(0, 1fr);
+  overflow: hidden;
+  overflow: clip;
   background: var(--bg);
   color-scheme: dark;
 }
 .workbench-grid {
+  --grid-side: var(--app-sidebar);
+  --grid-panel: min(var(--app-panel), 36vw);
+  position: relative;
   display: grid;
   min-height: 0;
-  grid-template-columns: var(--app-sidebar) minmax(0, 1fr) min(var(--app-panel), 36vw);
+  grid-template-columns: var(--grid-side) minmax(0, 1fr) var(--grid-panel);
+  grid-template-rows: minmax(0, 1fr);
 }
-.workbench-grid.reviewing {
-  grid-template-columns: 56px 352px minmax(0, 1fr);
-}
+.workbench-grid.collapsed { --grid-panel: 42px; }
+.workbench-grid.choosing { grid-template-columns: var(--grid-side) minmax(0, 1fr); }
+.workbench-grid.reviewing:not(.collapsed) { grid-template-columns: 56px 352px minmax(0, 1fr); }
+.workbench-grid.reviewing.collapsed { --grid-side: 56px; }
 .pane-scroll { min-height: 0; overflow: auto; }
 .side-action {
   display: flex;
@@ -207,26 +216,19 @@ input[type='checkbox'], input[type='radio'], progress { accent-color: var(--sage
 .raw-error { max-height: 190px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg-2); }
 
 @media (max-width: 1050px) {
-  .workbench-grid { grid-template-columns: 176px minmax(0, 1fr) min(310px, 34vw); }
-  .workbench-grid.reviewing { grid-template-columns: 48px minmax(0, 1fr) minmax(0, 2fr); }
+  .workbench-grid { --grid-side: 176px; --grid-panel: min(310px, 34vw); }
+  .workbench-grid.reviewing:not(.collapsed) { grid-template-columns: 48px minmax(0, 1fr) minmax(0, 2fr); }
+}
+/* Narrow windows keep the conversation's width: the panel stays a rail and opens as a drawer over it. */
+@media (max-width: 960px) {
+  .workbench-grid { --grid-panel: 42px; }
 }
 @media (max-width: 800px) {
-  .workbench-grid { grid-template-columns: 50px minmax(0, 1fr) min(270px, 38vw); }
-  .workbench-grid.reviewing { grid-template-columns: 50px 250px minmax(0, 1fr); }
+  .workbench-grid { --grid-side: 50px; }
+  .workbench-grid.reviewing:not(.collapsed) { grid-template-columns: 50px 250px minmax(0, 1fr); }
 }
-@media (max-width: 570px) {
-  .workbench-grid { grid-template-columns: 44px minmax(0, 1fr); grid-template-rows: minmax(0, 3fr) minmax(0, 2fr); }
-  .workbench-grid > nav { grid-row: 1 / -1; }
-  .workbench-grid > aside { grid-column: 2; }
-  .workbench-grid.reviewing { grid-template-columns: 44px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
-}
-
-.workbench-grid.choosing { grid-template-columns: var(--app-sidebar) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
-.workbench-grid.collapsed:not(.choosing) { grid-template-columns: var(--app-sidebar) minmax(0, 1fr) 42px; }
-.workbench-grid.reviewing.collapsed { grid-template-columns: 56px minmax(0, 1fr) 42px; }
-@media (max-width:1050px) { .workbench-grid.collapsed:not(.choosing) { grid-template-columns: 176px minmax(0, 1fr) 42px; } }
-@media (max-width:800px) { .workbench-grid.collapsed:not(.choosing) { grid-template-columns: 50px minmax(0, 1fr) 42px; } }
+/* Paths cut at the start, so the file name stays visible. */
+.path-tail { display: block; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; direction: rtl; text-align: left; }
+.path-tail > bdi { direction: ltr; unicode-bidi: isolate; }
 .pane-scroll { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 :is(.control, .side-action, .icon-control, .field):focus-visible { outline: 2px solid var(--cream); outline-offset: 2px; }
-@media (max-width: 1050px) { .workbench-grid.choosing { grid-template-columns: 176px minmax(0, 1fr); } }
-@media (max-width: 800px) { .workbench-grid.choosing { grid-template-columns: 50px minmax(0, 1fr); } }

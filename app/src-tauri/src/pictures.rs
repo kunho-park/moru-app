@@ -12,9 +12,13 @@ use moru_core::{
     raster::{self, Candidate, Rect},
     scanner::minecraft_version,
 };
+use moru_llm::{Model, cost::calculate_usage_cost};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::models::{is_chatgpt, is_local_provider, rated};
+use crate::picture_models::vision_usage;
+use crate::prompts::{Lang, count, price, unpriced, usd};
 use crate::{
     FolderPurpose, Workbench, blocking, canonical_dir, detail, jobs::check_source, lock, path_text,
 };
@@ -77,41 +81,75 @@ struct Original {
     display: Vec<u8>,
 }
 
-fn consent(locale: &str, edit: bool) -> (&'static str, &'static str) {
-    match (locale, edit) {
-        ("en", false) => (
-            "Read text from this image?",
-            "One request sends this image and language pair to the selected model. Charges may apply.",
-        ),
-        ("en", true) => (
-            "Redraw these text regions?",
-            "One image edit sends the image, mask and approved translations. This can cost extra, separately from analysis.",
-        ),
-        ("ja", false) => (
-            "画像の文字を読み取りますか？",
-            "この画像と翻訳言語を選んだモデルに1回送信します。料金が発生する場合があります。",
-        ),
-        ("ja", true) => (
-            "選んだ文字を描き直しますか？",
-            "画像、マスク、確認済みの訳文を1回送信します。解析とは別に編集料金が発生する場合があります。",
-        ),
-        ("zh-CN", false) => (
-            "识别图片中的文字？",
-            "将这张图片和语言对发送给所选模型一次，可能产生费用。",
-        ),
-        ("zh-CN", true) => (
-            "重绘选定文字区域？",
-            "将图片、遮罩和已确认的译文发送一次。编辑费用与识别费用分开计算。",
-        ),
-        (_, false) => (
-            "이미지 글자를 읽을까요?",
-            "선택한 이미지와 언어 쌍을 모델에 1회 보내요. 사용료가 발생할 수 있어요.",
-        ),
-        (_, true) => (
-            "선택한 글자를 다시 그릴까요?",
-            "이미지와 마스크, 확인한 번역을 1회 보내요. 분석과 별도로 이미지 편집 비용이 들 수 있어요.",
-        ),
-    }
+/// Reading the text of one picture with a paid model.
+fn analysis_consent(
+    locale: &str,
+    model: &Model,
+    picture: &Original,
+    source: &str,
+    target: &str,
+) -> (&'static str, String) {
+    let lang = Lang::of(locale);
+    let title = lang.pick([
+        "이미지 글자 읽기",
+        "Read image text",
+        "画像の文字を読み取る",
+        "识别图片文字",
+    ]);
+    let name = &model.name;
+    let question = match lang {
+        Lang::Ko => format!("{name} 모델로 이미지 1장의 글자를 읽을까요?"),
+        Lang::En => format!("Read the text in 1 image with {name}?"),
+        Lang::Ja => format!("{name} で画像 1 枚の文字を読み取りますか？"),
+        Lang::Zh => format!("使用 {name} 识别 1 张图片中的文字吗？"),
+    };
+    // The reply is priced at its token cap, so this is an upper estimate.
+    let cost = if rated(model) {
+        let mut usage = vision_usage(picture.width, picture.height, source, target);
+        format!(
+            "≈ {}",
+            usd(calculate_usage_cost(&model.cost, &mut usage, None).total)
+        )
+    } else {
+        price(lang, model)
+    };
+    let (width, height) = (picture.width, picture.height);
+    let place = format!("{} · {width} × {height} px", picture.candidate.path);
+    let model = format!("{}/{} · {cost}", model.provider, model.id);
+    (
+        title,
+        format!("{question}\n{place} · {source} → {target}\n{model}"),
+    )
+}
+
+/// Redrawing the chosen regions of one picture with the paid image editor.
+fn redraw_consent(
+    locale: &str,
+    model: &str,
+    picture: &Original,
+    regions: usize,
+    target: &str,
+) -> (&'static str, String) {
+    let lang = Lang::of(locale);
+    let title = lang.pick([
+        "이미지 글자 다시 그리기",
+        "Redraw image text",
+        "画像の文字を描き直す",
+        "重绘图片文字",
+    ]);
+    let regions = count(regions);
+    let question = match lang {
+        Lang::Ko => format!("글자 {regions}곳을 다시 그릴까요?"),
+        Lang::En => format!("Redraw {regions} text regions?"),
+        Lang::Ja => format!("文字 {regions} か所を描き直しますか？"),
+        Lang::Zh => format!("重绘 {regions} 处文字吗？"),
+    };
+    let image = lang.pick(["이미지 1장", "1 image", "画像 1 枚", "1 张图片"]);
+    let (width, height) = (picture.width, picture.height);
+    let place = format!("{} · {width} × {height} px", picture.candidate.path);
+    // The catalog lists no price for image edits.
+    let model = format!("{model} · {image} · {}", unpriced(lang));
+    (title, format!("{question}\n{place} · {target}\n{model}"))
 }
 struct Preview {
     token: Uuid,
@@ -215,18 +253,16 @@ impl Workbench {
         if model.len() > 240 {
             return Err("Invalid vision model.".into());
         }
-        if crate::models::is_chatgpt(&self.resolve_model(&model)?) {
+        let facts = self.resolve_model(&model)?;
+        if is_chatgpt(&facts) {
             return Err("Select an image-capable API or local model. Image analysis is not part of this app's ChatGPT connection.".into());
         }
-        let (title, notice) = consent(&self.settings().ui_locale, false);
-        self.approve(
-            title,
-            format!(
-                "{} ({} × {} px)\n{} → {}\n{model}\n\n{notice}",
-                original.candidate.path, original.width, original.height, source, target
-            ),
-        )
-        .await?;
+        // Only spending asks: a local model reads the picture at once.
+        if !is_local_provider(&facts.provider) {
+            let locale = self.settings().ui_locale;
+            let (title, message) = analysis_consent(&locale, &facts, &original, &source, &target);
+            self.approve(title, message).await?;
+        }
         self.current_picture(id)?;
         let result = self
             .inspect_picture(
@@ -279,15 +315,15 @@ impl Workbench {
                 let masks = rects.clone();
                 let (canvas, mask) =
                     blocking(move || raster::edit_canvas(&pic.bytes, &masks)).await?;
-                let (title, notice) = consent(&self.settings().ui_locale, true);
-                self.approve(
-                    title,
-                    format!(
-                        "{} ({} × {} px)\n{model} · {target}\n\n{notice}",
-                        original.candidate.path, original.width, original.height
-                    ),
-                )
-                .await?;
+                if !model
+                    .split_once('/')
+                    .is_some_and(|(provider, _)| is_local_provider(provider))
+                {
+                    let locale = self.settings().ui_locale;
+                    let (title, message) =
+                        redraw_consent(&locale, &model, &original, regions.len(), &target);
+                    self.approve(title, message).await?;
+                }
                 self.current_picture(id)?;
                 let edited = self
                     .redraw_picture(&model, canvas, mask, &regions, &target)
@@ -379,4 +415,58 @@ fn validate_regions(pic: &Original, regions: &[PictureRegion]) -> Result<Vec<Rec
     let rects = regions.iter().map(|r| r.rect).collect::<Vec<_>>();
     raster::validate(pic.width, pic.height, &rects)?;
     Ok(rects)
+}
+
+#[cfg(test)]
+mod tests {
+    use moru_llm::Protocol;
+
+    use super::*;
+
+    fn picture() -> Original {
+        Original {
+            id: Uuid::nil(),
+            root: PathBuf::new(),
+            candidate: Candidate {
+                path: "assets/demo/textures/gui/title.png".into(),
+                asset: "assets/demo/textures/gui/title.png".into(),
+            },
+            width: 1024,
+            height: 512,
+            bytes: Vec::new(),
+            display: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn paid_picture_prompts_are_one_question_and_numbers() {
+        let mut model = Model::unlisted("anthropic", "fixture", Protocol::AnthropicMessages, "");
+        let (title, message) = analysis_consent("ko", &model, &picture(), "en_us", "ko_kr");
+        assert_eq!(title, "이미지 글자 읽기");
+        assert_eq!(
+            message,
+            "fixture 모델로 이미지 1장의 글자를 읽을까요?\n\
+             assets/demo/textures/gui/title.png · 1024 × 512 px · en_us → ko_kr\n\
+             anthropic/fixture · 단가 정보 없음"
+        );
+        model.cost.rates.input = 3.0;
+        model.cost.rates.output = 15.0;
+        let mut usage = vision_usage(1024, 512, "en_us", "ko_kr");
+        // The prompt, at least a token per 400 pixels and the whole reply.
+        assert!(usage.input > 1024 * 512 / 400 && usage.output == 4096);
+        let cost = usd(calculate_usage_cost(&model.cost, &mut usage, None).total);
+        let (_, message) = analysis_consent("en", &model, &picture(), "en_us", "ko_kr");
+        assert!(
+            message.ends_with(&format!("\nanthropic/fixture · ≈ {cost}")),
+            "{message}"
+        );
+        let (title, message) = redraw_consent("en", "openai/gpt-image-1.5", &picture(), 3, "ko_kr");
+        assert_eq!(title, "Redraw image text");
+        assert_eq!(
+            message,
+            "Redraw 3 text regions?\n\
+             assets/demo/textures/gui/title.png · 1024 × 512 px · ko_kr\n\
+             openai/gpt-image-1.5 · 1 image · Price unknown"
+        );
+    }
 }

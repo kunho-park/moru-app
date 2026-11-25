@@ -1,9 +1,8 @@
 import { SvelteMap } from 'svelte/reactivity';
 import type { DesktopClient, Model } from './ipc';
 import { errorDetail } from './ipc';
-import { chatgptProvider, localProviders, publicProviders } from './providers';
+import { chatgptProvider } from './providers';
 
-export const providerNames = new Map<string, string>([[chatgptProvider, 'ChatGPT'], ...localProviders, ...publicProviders]);
 export const defaultPorts: Record<string, number> = { ollama: 11434, 'lm-studio': 1234, vllm: 8000, 'llama.cpp': 8080, litellm: 4000 };
 export type Probe = { state: 'checking' | 'unknown' | 'unreachable' } | { state: 'ready'; models: Model[] };
 

@@ -7,6 +7,8 @@ export type ModelRole = 'lead_model' | 'translate_model' | 'review_model' | 'ter
 export type ModelEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type Settings = Record<ModelRole, string> & {
   model_efforts: Partial<Record<string, ModelEffort>>;
+  /** Paid chat models allowed once in the native prompt; settings may only remove them. */
+  approved_chat_models: string[];
   compact_short_batches: boolean;
   auto_upload: boolean;
   report_errors: boolean;
@@ -16,7 +18,8 @@ export type Settings = Record<ModelRole, string> & {
 export type Account = { name: string };
 export type LauncherId = 'curseforge' | 'modrinth' | 'prism' | 'multimc';
 export type LauncherRoot = { launcher: LauncherId; path: string | null; custom: boolean };
-export type LauncherInstance = { id: string; launcher: LauncherId; name: string; path: string };
+/** `name` is the launcher's own name for the pack, else its folder name. */
+export type LauncherInstance = { id: string; launcher: LauncherId; name: string; path: string } & Omit<InstanceMetadata, 'name'>;
 export type LauncherList = { roots: LauncherRoot[]; instances: LauncherInstance[] };
 export type InstanceMetadata = {name:string|null; version:string|null; minecraft_version:string|null; loader:string|null; icon:string|null};
 export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
@@ -30,6 +33,8 @@ export type Job = {
   instance: InstanceMetadata | null;
   can_open_instance: boolean;
   export_directory: string | null;
+  /** The export folder is the app's own automatic save. */
+  export_automatic: boolean;
   source: string;
   target: string;
   model: string;
@@ -71,8 +76,16 @@ export type Scan = LanguagePair & {
 };
 export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; efforts?:readonly ModelEffort[] };
 export type ExportOptions = { bilingual: boolean; per_mod: boolean };
-export type ExportResult = { directory:string; files:string[]; sizes?:Record<string,number>; open_error?:string|null };
-export type Publication = { url: string; pack_id: string; excluded_source_files?: number };
+export type ExportKind = 'resource_pack' | 'overrides' | 'resource_pack_bilingual' | 'overrides_bilingual' | 'moru_lock' | 'mod_pack';
+/** File names are for players; `kinds` says what each file is. */
+export type ExportResult = { directory:string; files:string[]; sizes?:Record<string,number>; kinds?:Record<string,ExportKind>; automatic?:boolean; open_error?:string|null };
+/** Local facts only. `changed`: reviewed rows changed after this publication. */
+export type Publication = {
+  url: string; pack_id: string; excluded_source_files?: number; withheld_rows?: number;
+  review_revision?: number; anonymous?: boolean; changed?: boolean;
+};
+/** After approval: the id `cancel_job` takes, then rows settled so far. */
+export type RetranslateEvent = { event: 'control'; control_id: string } | { event: 'progress'; done: number; total: number };
 export type Stats = {
   total_files: number;
   total_entries: number;
@@ -112,7 +125,7 @@ export type JobEvent =
   | { event: 'usage'; usage: Usage }
   | { event: 'paused'; pause: Pause };
 export type ChatAction = 'choose_folder' | 'scan' | 'start' | 'pause' | 'resume' | 'review' | 'export' | 'publish' | 'settings' | 'account' | 'pictures' | 'world' | 'toolbox';
-export type ChatEvent = { event: 'text'; text: string } | { event: 'action'; action: ChatAction };
+export type ChatEvent = { event: 'text'; text: string } | { event: 'action'; action: ChatAction } | { event: 'allowed'; models: string[] };
 export type RowId = { file: string; key: string; source_digest: string };
 export type ReviewFilter = 'all' | 'failed' | 'warning' | 'pending';
 export type EntryStatus = 'passed' | 'warning' | 'failed' | 'tm_hit' | 'skipped' | 'pending';
@@ -145,6 +158,8 @@ export type PictureRegion = { rect: { x: number; y: number; width:number; height
 
 export type ReviewTerm = {source:string; target:string; key_scope:string[]};
 export type AiReview = {model:string; preview:ReviewPreview; findings:{id:RowId; category:'format'|'terminology'|'style'|'translation'; changed:boolean}[]};
+/** Sent when the person approves a review queue; the rest of the queue passes it back. */
+export type AiReviewApproval = {approval:string};
 
 type Empty = Record<string, never>;
 type JobArg = { id: string };
@@ -155,7 +170,7 @@ type Commands = {
   chatgpt_login: [{attemptId: string; profile?: string | null; newAccount?: boolean}, ChatGptAccount];
   chatgpt_cancel: [{attemptId: string}, ChatGptAccount];
   chatgpt_logout: [Empty, ChatGptAccount];
-  open_provider_page: [{page:'claude' | 'anthropic_console' | 'anthropic_terms' | 'chatgpt_usage'}, null];
+  open_provider_page: [{page:'anthropic_console' | 'chatgpt_usage'}, null];
   toolbox_catalog: [Empty, ToolSpec[]];
   toolbox_pick: [{id: string; field: string; asFolder?: boolean}, ToolPickerResult | null];
   toolbox_run: [{runId: string; id: string; values: Record<string, unknown>; stdin: string | null}, ToolResult, ToolEvent];
@@ -188,14 +203,15 @@ type Commands = {
   review_rows: [JobArg & { filter: ReviewFilter }, ReviewRow[]];
   review_replace: [JobArg & { filter: ReviewFilter; find: string; replacement: string; rows: RowId[] | null }, ReviewPreview];
   review_edit: [JobArg & { edits: { id: RowId; text: string }[] }, ReviewPreview];
-  review_retranslate: [JobArg & { rows: RowId[] }, ReviewPreview];
+  review_retranslate: [JobArg & { rows: RowId[] }, ReviewPreview, RetranslateEvent];
   review_commit: [JobArg & { preview: ReviewPreview; rows: RowId[] }, ReviewBatch];
   review_batches: [JobArg, ReviewBatch[]];
   review_undo: [JobArg & { batch: number }, ReviewBatch];
   review_terms: [JobArg & {query:string}, ReviewTerm[]];
   review_term_replace: [JobArg & {term:ReviewTerm;find:string;rows:RowId[]|null}, ReviewPreview];
-  review_ai: [JobArg & {rows:RowId[]}, AiReview];
+  review_ai: [JobArg & {rows:RowId[]; queue:RowId[]; approval:string|null}, AiReview, AiReviewApproval];
   export_manifest: [JobArg, ExportResult | null];
+  refresh_export: [JobArg, ExportResult | null];
   export_job: [JobArg & { options?: ExportOptions }, ExportResult | null];
   open_export_folder: [JobArg, null];
   open_instance_folder: [{id:string|null}, null];

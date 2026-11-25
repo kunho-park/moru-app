@@ -19,7 +19,6 @@
         </li>
       {/each}
     </ul>
-    {#if files.some(f => f.kind === 'resource') && files.some(f => f.kind === 'overrides')}<p>{text.paired}</p>{/if}
   {:else}<p>{manifest ? wb.text.exportNoFiles : text.noManifest}</p>{/if}
 </section>
 <style>

@@ -239,16 +239,6 @@ impl Workbench {
         if !key.is_empty() && !valid_key(key) {
             return Err("Enter a provider API key, not a subscription or CLI credential.".into());
         }
-        let action = if key.is_empty() {
-            "삭제해요"
-        } else {
-            "운영체제의 보안 저장소에 저장해요"
-        };
-        self.approve(
-            "API 키",
-            format!("{provider} API 키를 {action}. 앱 설정과 작업 기록에는 저장하지 않아요."),
-        )
-        .await?;
         let entry = provider_entry(&provider);
         let key = key.to_owned();
         blocking(move || {
@@ -557,38 +547,6 @@ impl ApprovedClient {
             Self::ChatGpt(client) => client.model(),
         }
     }
-
-    pub(crate) fn charge_note(&self) -> String {
-        charge_note(self.facts())
-    }
-}
-
-pub(crate) fn charge_note(model: &Model) -> String {
-    if is_chatgpt(model) {
-        return format!(
-            "{} · ChatGPT 요금제\n연결한 계정의 ChatGPT 요금제 사용량 또는 크레딧을 사용해요. OpenAI API 키로 전환하지 않아요.",
-            model.name
-        );
-    }
-    if is_local_provider(&model.provider) {
-        return format!(
-            "{}/{} · 내 컴퓨터의 모델 서버\n서버가 다른 API를 사용하면 요금이 생길 수 있어요.",
-            model.provider, model.id
-        );
-    }
-    let rates = model.cost.rates;
-    let price = if rated(model) {
-        format!(
-            "100만 토큰 기준 입력 ${} · 출력 ${}",
-            rates.input, rates.output
-        )
-    } else {
-        "단가를 확인할 수 없어요".into()
-    };
-    format!(
-        "{}/{} · {price}\n공급자가 API 사용량을 청구할 수 있어요. 재시도에 따라 실제 금액이 달라져요.",
-        model.provider, model.id
-    )
 }
 
 pub(crate) fn rated(model: &Model) -> bool {

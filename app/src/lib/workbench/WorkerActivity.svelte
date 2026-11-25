@@ -1,5 +1,9 @@
 <script lang="ts">
   import { ArrowDownLeft, ArrowUpRight, ChevronDown, GitFork } from '@lucide/svelte';
+  import { untrack } from 'svelte';
+  import { laneName } from './laneFiles.svelte';
+  import { isLocalProvider, modelName } from './providers';
+  import { selectedModelFacts } from './selectedModelFacts.svelte';
   import type { WorkbenchState } from './state.svelte';
   import { workerCopy } from './workerCopy';
 
@@ -10,6 +14,8 @@
   let rows = $derived(workers?.rows.toSorted((a, b) =>
     a.finishOrder && b.finishOrder ? b.finishOrder - a.finishOrder
       : a.finishOrder - b.finishOrder || b.started - a.started) ?? []);
+  let model = $derived(wb.job?.model ?? '');
+  const facts = selectedModelFacts(untrack(() => wb.client), () => model && !isLocalProvider(model.split('/', 1)[0] ?? '') ? [model] : []);
 </script>
 
 {#if wb.run && workers}
@@ -18,7 +24,7 @@
       <GitFork size={16} strokeWidth={1.5} aria-hidden="true" />
       <h2 id="{id}-heading">{text.activity}</h2>
       {#if workers.active}<span class="in-flight">{text.current} {wb.number(workers.active)}</span>{/if}
-      {#if wb.job?.model}<span class="model mono" title={wb.job.model}>{wb.job.model}</span>{/if}
+      {#if model}<span class="model" title={model}>{modelName(model, facts.find(model))}</span>{/if}
     </header>
     {#if rows.length}
       <ol class="requests" aria-label={text.activity}>
@@ -29,7 +35,7 @@
           {@const itemId = `${id}-request-${task.request_id}`}
           <li data-state={row.status}>
             <button class="request" data-worker-request={task.request_id} type="button" aria-expanded={open} aria-controls={open ? itemId : undefined}
-              aria-label={`${text.request} #${task.request_id} · ${text[task.stage]} · ${task.file} · ${text[row.status]}`}
+              aria-label={`${text.request} #${task.request_id} · ${text[task.stage]} · ${laneName(task.file)} · ${text[row.status]}`}
               onclick={() => workers?.select(task.request_id)}>
               <span class="rail" aria-hidden="true"><span></span></span>
               <span class="overview">
@@ -39,7 +45,7 @@
                   {#if !open && task.entries > 1}<span class="ref">{wb.text.strings} {wb.number(task.entries)}</span>{/if}
                   <span class="state">{text[row.status]}</span>
                 </span>
-                <bdi class="path mono" title={task.file}>{task.file}</bdi>
+                <span class="path-tail path mono" title={task.file}><bdi>{task.file}</bdi></span>
                 {#if !open && task.samples[0]}
                   <span class="excerpt"><ArrowUpRight size={13} aria-hidden="true" /><span class="sr-only">{wb.text.source}: </span><bdi>{task.samples[0].source}</bdi></span>
                 {/if}
@@ -57,7 +63,7 @@
                 <div class="factline">
                   <span>{wb.text.strings} <strong>{wb.number(task.entries)}</strong></span>
                   <time datetime={new Date(row.started).toISOString()}>{wb.time(row.started)}</time>
-                  {#if row.ended !== null}<span>{wb.text.elapsed} {wb.number(Math.max(0, (row.ended - row.started) / 1000))}{text.seconds}</span>{/if}
+                  {#if row.ended !== null && row.ended - row.started >= 1000}<span>{wb.text.elapsed} {wb.elapsed(Math.round((row.ended - row.started) / 1000))}</span>{/if}
                 </div>
                 <section class="turn">
                   <h3><ArrowUpRight size={14} aria-hidden="true" />{text.assignments}<small>{wb.number(task.samples.length)} / {wb.number(task.entries)}</small></h3>
@@ -95,8 +101,8 @@
   header, .title, .excerpt, h3 { display: flex; align-items: center; gap: 6px; }
   header { gap: 8px; padding: 12px 4px; color: var(--fg-muted); }
   h2, .title strong { color: var(--fg); font-weight: 650; }
-  .model, .path, .excerpt bdi { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-  .model { margin-inline-start: auto; font-size: var(--text-2xs); }
+  .model, .excerpt bdi { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .model { min-width: 0; margin-inline-start: auto; font-size: var(--text-2xs); }
   .in-flight { flex: none; color: var(--info); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
   .requests { max-height: min(48vh, 30rem); overflow: auto; scrollbar-gutter: stable; }
   .requests li { --marker: var(--fg-subtle); }
@@ -106,7 +112,7 @@
   li[data-state='error'] { --marker: var(--danger); }
   .request { width: 100%; min-height: 44px; display: grid; grid-template-columns: 12px minmax(0, 1fr) 16px; gap: 8px; padding: 0 6px; text-align: start; border-radius: var(--radius-control); }
   .request:hover, .request[aria-expanded='true'] { background: var(--surface); }
-  .request[aria-expanded='true'] .path { white-space: normal; }
+  .request[aria-expanded='true'] .path { white-space: normal; direction: ltr; }
   .request:focus-visible { outline-offset: -2px; }
   .rail { display: flex; justify-content: center; position: relative; align-self: stretch; }
   .rail::before { content: ''; width: 1px; background: var(--line); }

@@ -9,7 +9,7 @@
 <div class="notice record-card" role="alert">
   <CircleAlert class="mt-0.5 shrink-0" size={15} strokeWidth={1.5} />
   <div class="min-w-0 flex-1">
-    {text[notice.title]}
+    {notice.cause ?? text[notice.title]}
     {#if notice.detail}
       <details class="detail-text mt-1">
         <summary>{text.raw}</summary>

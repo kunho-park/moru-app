@@ -1,5 +1,6 @@
 import { tick } from 'svelte';
-import { SvelteMap } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { actions, resolveCommand, type Command } from './commands';
 import { copy, gameLocales, locales, type Key } from './copy';
 import {
   basename, errorDetail,
@@ -7,24 +8,34 @@ import {
   type Locale, type Scan, type Settings, type ExportOptions,
 } from './ipc';
 import { JobRun } from './run.svelte';
+import { passingRows, retriedStats } from './publication';
 import { ReviewDesk } from './ReviewDesk.svelte';
 import { isReviewRequest } from './reviewCopy';
 import { matchingPacks, packIntent, type PackIntent } from './packIntent';
+import type { ToolGroup } from './toolboxCopy';
 
 export type Surface = 'lanes' | 'review' | 'log' | 'publish';
-export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'pause' | 'cancel' | 'chat' | 'pictures' | 'world' | 'toolbox';
-export type DialogRequest = { kind: WindowName; id: string | null; text?: string; translateAfterPick?: boolean; run?: JobRun };
-export type Notice = { title: Key; detail?: string };
-export const actions = [
-  ['translate', '번역', 'start'], ['folder', '폴더', 'chooseFolder'], ['scan', '확인', 'scan'],
-  ['packs', '모드팩', 'installedPacks'],
-  ['pause', '일시정지', 'pause'], ['resume', '이어서', 'resume'], ['review', '검수', 'review'],
-  ['export', '내보내기', 'export'], ['publish', '올리기', 'publish'], ['logs', '로그', 'log'],
-  ['models', '모델', 'models'], ['settings', '설정', 'settings'], ['account', '로그인', 'account'],
-  ['pictures', '이미지', 'pictures'], ['world', '월드', 'world'],
-  ['toolbox', '도구', 'toolbox'],
-] as const satisfies readonly (readonly [string, string, Key])[];
-export type Command = typeof actions[number][0];
+export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'pause' | 'cancel' | 'pictures' | 'world' | 'toolbox';
+export type SettingsPage = 'account' | 'models' | 'settings' | 'export' | 'glossary' | 'shortcuts';
+/** `page` picks a settings page; `tools` a toolbox group. */
+export type DialogRequest = { kind: WindowName; id: string | null; text?: string; run?: JobRun; page?: SettingsPage; tools?: ToolGroup };
+/** `cause`: a localized reason that replaces the generic title; `detail` stays the raw text. */
+export type Notice = { title: Key; cause?: string; detail?: string };
+/** A completed job's one-click retry of its failed rows. Kept per job, so
+ * switching jobs mid-run never drops the progress, outcome or error. */
+export type FailedRetry = {
+  busy: boolean; started: number; done: number; total: number | null; controlId: string | null; cancelled: boolean;
+  outcome: { fixed: number; failed: number } | null; error: string | null;
+};
+/** Native commands that hold a job's lease; one at a time per job. */
+const leased: Record<string, true> = {
+  review_rows: true, review_replace: true, review_edit: true, review_retranslate: true, review_commit: true,
+  review_batches: true, review_undo: true, review_terms: true, review_term_replace: true, review_ai: true,
+};
+function jobArg(args: unknown): string | null {
+  const id = (args as { id?: unknown } | null)?.id;
+  return typeof id === 'string' ? id : null;
+}
 export const toolLabel: Record<ChatAction, Key> = {
   choose_folder: 'chooseFolder', scan: 'scan', start: 'start', pause: 'pause', resume: 'resume',
   review: 'review', export: 'export', publish: 'publish', settings: 'settings', account: 'account',
@@ -32,8 +43,9 @@ export const toolLabel: Record<ChatAction, Key> = {
   toolbox: 'toolbox',
 };
 
+/** A translate request keeps the pack it was answered with, so a later pick never rewrites history. */
 type Entry = { id: number; at: number } & (
-  { kind: 'user' | 'assistant'; text: string } | { kind: 'action'; action: ChatAction }
+  { kind: 'user' | 'assistant'; text: string; pack?: { path: string; name: string } } | { kind: 'action'; action: ChatAction }
 );
 class Thread {
   session: string | null = null;
@@ -41,8 +53,12 @@ class Thread {
   entries = $state<Entry[]>([]);
   #next = 0;
 
-  text(kind: 'user' | 'assistant', text: string): void {
+  text(kind: 'user' | 'assistant', text: string): number {
     this.entries.push({ id: ++this.#next, at: Date.now(), kind, text });
+    return this.#next;
+  }
+  drop(id: number): void {
+    this.entries = this.entries.filter(entry => entry.id !== id);
   }
   append(text: string): void {
     const last = this.entries.at(-1);
@@ -110,27 +126,141 @@ export class WorkbenchState {
     this.scan?.target === this.pair.target ? this.scan : null);
   attaching = $state(false);
   scanning = $state(false);
+  // The check in flight, and the pack, pair and model last checked: a draft checks each combination once by itself.
+  #check: { key: string; done: Promise<boolean> } | null = null;
+  #checkedKey = '';
+  #checkKey = $derived([this.folder, this.pair.source, this.pair.target, this.settings?.translate_model].join('\n'));
+  /** The attached pack waits for a check nobody started for its pair and model. */
+  get checkDue(): boolean { return Boolean(this.folder) && !this.checked && this.#checkKey !== this.#checkedKey; }
   live = $state<JobRun | null>(null);
   liveId = $state<string | null>(null);
   runs = new SvelteMap<string, JobRun>();
+  retries = new SvelteMap<string, FailedRetry>();
+  publishing = new SvelteSet<string>();
+  /** Lease-holding commands queued or running per job. */
+  #work = new SvelteMap<string, number>();
+  #lanes = new Map<string, Promise<void>>();
+  /** Jobs whose automatic export is being rebuilt after review changes. */
+  exporting = new SvelteSet<string>();
+  #refreshing = new Set<string>();
+  #refreshAgain = new Set<string>();
+  #refreshTimers = new Map<string, number>();
+  readonly #jobClient: DesktopClient;
   run = $derived(this.jobId ? this.runs.get(this.jobId) ?? null : this.liveId ? null : this.live);
   pane = $state<Surface>('lanes');
-  inspectorCollapsed = $state(readPreference('moru:inspector') === 'closed');
+  /** Below 960 px the panel is a drawer over the conversation, closed each time
+   * the window narrows; wider windows keep the remembered choice. */
+  #narrow = $state(false);
+  #panelClosed = $state(readPreference('moru:inspector') === 'closed');
+  #drawerOpen = $state(false);
+  get narrow(): boolean { return this.#narrow; }
+  get inspectorCollapsed(): boolean { return this.narrow ? !this.#drawerOpen : this.#panelClosed; }
   #reviewId = $derived(this.job && this.liveId !== this.job.id && this.job.state !== 'running' ? this.job.id : null);
-  reviewDesk = $derived.by(() => this.#reviewId ? new ReviewDesk(this.client, this.#reviewId) : null);
+  /** Only a settled job has a review desk: a running one never swaps the run view away. */
+  reviewDesk = $derived.by(() => this.#reviewId ? new ReviewDesk(this.#jobClient, this.#reviewId) : null);
+  /** Failed and warned rows: the loaded review desk, else this run's failures. */
+  get reviewIssues(): number | null {
+    const counts = this.reviewDesk?.loaded ? this.reviewDesk.counts : null;
+    return counts ? counts.failed + counts.warning : (this.run?.result?.stats.failed_entries ?? this.run?.failures) || null;
+  }
   #lastExports = new SvelteMap<string, ExportResult>();
   exportHandoffId = $state<string | null>(null);
   dialog = $state.raw<DialogRequest | null>(null);
   setup = $state(false);
-  #draft = new Thread();
+  #draft = $state.raw(new Thread());
   #threads = new SvelteMap<string, Thread>();
   thread = $derived(this.jobId ? this.#threads.get(this.jobId) ?? this.#draft : this.#draft);
-  #allowedChat = new Set<string>();
 
   constructor(client: DesktopClient) {
     this.client = client;
+    this.#jobClient = this.#leasedClient(client);
     const stored = readPreference(localeKey);
     if (stored && Object.hasOwn(locales, stored)) this.locale = stored as Locale;
+    // Tests build the state without a window.
+    const narrow = globalThis.matchMedia?.('(max-width: 960px)');
+    this.#narrow = narrow?.matches ?? false;
+    narrow?.addEventListener('change', event => { this.#narrow = event.matches; this.#drawerOpen = false; });
+  }
+
+  /** True while a command holding this job's lease is queued or running;
+   * anything else that needs the lease shows busy instead of failing. */
+  jobBusy(id: string): boolean { return this.#work.has(id); }
+
+  /** Run lease-holding native work for one job in order, so a second command
+   * waits for the first instead of being refused. */
+  serial<T>(id: string, task: () => Promise<T>): Promise<T> {
+    this.#work.set(id, (this.#work.get(id) ?? 0) + 1);
+    const run = (this.#lanes.get(id) ?? Promise.resolve()).then(task);
+    const settled = run.then(() => {}, () => {}).then(() => {
+      const left = (this.#work.get(id) ?? 1) - 1;
+      if (left > 0) this.#work.set(id, left); else this.#work.delete(id);
+      if (this.#lanes.get(id) === settled) this.#lanes.delete(id);
+    });
+    this.#lanes.set(id, settled);
+    return run;
+  }
+
+  /** The review desk's client: its lease-holding calls take their turn, and a
+   * committed change or undo marks the job's publication and export behind. */
+  #leasedClient(client: DesktopClient): DesktopClient {
+    return {
+      kind: client.kind,
+      call: (command, args, onEvent) => {
+        const id = jobArg(args);
+        if (!id || !Object.hasOwn(leased, command)) return client.call(command, args, onEvent);
+        const reply = this.serial(id, () => client.call(command, args, onEvent));
+        if (command === 'review_commit' || command === 'review_undo') void reply.then(() => this.#reviewed(id), () => {});
+        return reply;
+      },
+    };
+  }
+
+  /** Reviewed rows changed: a publication is now behind, and the automatic
+   * export is rebuilt once the changes pause. */
+  #reviewed(id: string): void {
+    const job = this.jobs.find(item => item.id === id);
+    const publication = job?.publication;
+    if (job && publication?.review_revision != null && !publication.changed) {
+      this.#upsert({ ...job, publication: { ...publication, changed: true } });
+    }
+    window.clearTimeout(this.#refreshTimers.get(id));
+    this.#refreshTimers.set(id, window.setTimeout(() => {
+      this.#refreshTimers.delete(id);
+      void this.refreshExport(id);
+    }, 1500));
+  }
+
+  /** Rebuild a job's automatic export if review moved past it. A failure
+   * keeps the old export; a quiet check on opening a job shows neither
+   * progress nor errors. */
+  async refreshExport(id: string, quiet = false): Promise<void> {
+    if (this.#refreshing.has(id)) {
+      // A change may have landed after the running check read the journal.
+      if (!quiet) this.#refreshAgain.add(id);
+      return;
+    }
+    this.#refreshing.add(id);
+    if (!quiet) this.exporting.add(id);
+    try {
+      const rebuilt = await this.serial(id, () => this.client.call('refresh_export', { id }));
+      if (rebuilt) {
+        // The receipt follows the job's own export record from now on.
+        this.#lastExports.delete(id);
+        await this.#reloadJob(id);
+      }
+    } catch (error) {
+      if (!quiet && this.jobId === id) this.notify('error', error);
+    } finally {
+      this.#refreshing.delete(id);
+      this.exporting.delete(id);
+      if (this.#refreshAgain.delete(id)) void this.refreshExport(id);
+    }
+  }
+
+  async #reloadJob(id: string): Promise<void> {
+    const state = await this.client.call('workspace_state', {}).catch(() => null);
+    const latest = state?.jobs.find(item => item.id === id);
+    if (latest) this.#upsert(latest);
   }
 
   number(value: number): string { return this.#number.format(value); }
@@ -223,11 +353,14 @@ export class WorkbenchState {
     this.jobId = id;
     this.pane = 'lanes';
     this.notice = null;
+    // Review changes made before a restart may have left the export behind.
+    if (this.jobs.find(job => job.id === id)?.state === 'completed' && this.liveId !== id) void this.refreshExport(id, true);
   }
 
   toggleInspector(): void {
-    this.inspectorCollapsed = !this.inspectorCollapsed;
-    writePreference('moru:inspector', this.inspectorCollapsed ? 'closed' : 'open');
+    if (this.narrow) { this.#drawerOpen = !this.#drawerOpen; return; }
+    this.#panelClosed = !this.#panelClosed;
+    writePreference('moru:inspector', this.#panelClosed ? 'closed' : 'open');
   }
 
   #showPane(pane: Surface): void {
@@ -248,12 +381,12 @@ export class WorkbenchState {
 
   async exportFiles(id: string, options: ExportOptions): Promise<ExportResult | null> {
     const origin = this.dialog;
-    const result = await this.client.call('export_job', { id, options });
+    const result = await this.serial(id, () => this.client.call('export_job', { id, options }));
     if (result) {
       if (!result.files.length || !result.directory) throw new Error(this.text.exportNoFiles);
       this.#lastExports.set(id, result);
       const job = this.jobs.find(item => item.id === id);
-      if (job) this.#upsert({...job, export_directory: result.directory});
+      if (job) this.#upsert({...job, export_directory: result.directory, export_automatic: false});
       if (origin?.kind === 'export' && origin.id === id && this.dialog === origin) {
         this.close();
         if (this.jobId === id) {
@@ -287,7 +420,18 @@ export class WorkbenchState {
     catch (error) { this.notify('error', error); }
   }
 
+  /** 새 번역: a fresh conversation that starts at the pack picker. */
   newJob(): void {
+    this.#showDraft();
+    this.folder = null;
+    this.selectedInstance = null;
+    this.example = false;
+    this.scan = null;
+    this.#draft = new Thread();
+    this.#focusTranslation();
+  }
+
+  #showDraft(): void {
     this.exportHandoffId = null;
     this.jobId = null;
     this.pane = 'lanes';
@@ -317,7 +461,8 @@ export class WorkbenchState {
     void tick().then(() => {
       const setup = document.querySelector<HTMLElement>('[data-translation-setup]') ??
         document.querySelector<HTMLElement>('[data-translation-draft]');
-      setup?.focus();
+      // The start row is docked in view; focusing must not scroll the shell or the pane.
+      setup?.focus({ preventScroll: true });
     });
   }
 
@@ -358,9 +503,10 @@ export class WorkbenchState {
     try {
       const folder = await pick();
       if (!folder) return false;
-      this.newJob();
+      this.#showDraft();
       this.folder = folder;
       this.selectedInstance = await this.client.call('selected_instance', {}).catch(() => null);
+      this.#bindDraft();
       this.example = example;
       this.scan = null;
       return true;
@@ -373,10 +519,20 @@ export class WorkbenchState {
     }
   }
 
-  async scanSelected(): Promise<boolean> {
-    if (this.connection !== 'connected' || this.attaching || this.scanning) return false;
-    if (!this.folder) { this.notify('noFolder'); return false; }
-    if (!this.validPair) { this.notify('invalidPair'); return false; }
+  /** Check the attached pack; asking again while that same check runs shares its result. */
+  scanSelected(): Promise<boolean> {
+    const key = this.#checkKey;
+    if (this.scanning && this.#check?.key === key) return this.#check.done;
+    if (this.connection !== 'connected' || this.attaching || this.scanning) return Promise.resolve(false);
+    if (!this.folder) { this.notify('noFolder'); return Promise.resolve(false); }
+    if (!this.validPair) { this.notify('invalidPair'); return Promise.resolve(false); }
+    this.#checkedKey = key;
+    const done = this.#scan();
+    this.#check = { key, done };
+    return done;
+  }
+
+  async #scan(): Promise<boolean> {
     const folder = this.folder;
     const pair = this.pair;
     const model = this.settings?.translate_model;
@@ -398,12 +554,24 @@ export class WorkbenchState {
 
   open(kind: WindowName, id = this.jobId): void {
     this.notice = null;
+    if (kind === 'account') { this.openSettings('account'); return; }
     if (kind === 'publish' && id && this.jobs.some(item => item.id === id)) {
       if (this.jobId !== id) this.showJob(id);
       this.close(); this.#showPane('publish'); return;
     }
     const run = (kind === 'pause' || kind === 'cancel') && this.live && this.liveId === id ? this.live : undefined;
     this.dialog = { kind, id, run: run ?? undefined };
+  }
+
+  /** Settings is one surface: 계정 in the sidebar and 설정 › 계정 are the same page. */
+  openSettings(page: SettingsPage): void {
+    this.notice = null;
+    this.dialog = { kind: page === 'models' ? 'models' : 'settings', id: this.jobId, page };
+  }
+
+  openTools(group: ToolGroup): void {
+    this.notice = null;
+    this.dialog = { kind: 'toolbox', id: this.jobId, tools: group };
   }
 
   close(): void { this.dialog = null; }
@@ -428,7 +596,7 @@ export class WorkbenchState {
     if (id) {
       this.#recordRun(id, run);
       this.showJob(id);
-    } else this.newJob();
+    } else this.#showDraft();
     const accept = (message: JobEvent) => {
       if (run.ended !== null) return;
       if (message.event === 'job') {
@@ -547,17 +715,82 @@ export class WorkbenchState {
     catch (error) { this.notify('providerPageError', error); }
   }
 
+  /** Publish a completed job, or send reviewed changes made after it was published. */
   async publish(job: Job): Promise<void> {
-    if (job.is_example || job.is_mock || job.publication || job.publication_pending || job.state !== 'completed') return;
+    if (job.is_example || job.is_mock || job.publication_pending || job.state !== 'completed') return;
+    if (job.publication && !job.publication.changed) return;
+    this.publishing.add(job.id);
     try {
-      const publication = await this.client.call('publish_job', { id: job.id });
-      this.#upsert({ ...job, publication, publication_pending: false });
+      const publication = await this.serial(job.id, () => this.client.call('publish_job', { id: job.id }));
+      const latest = this.jobs.find(item => item.id === job.id) ?? job;
+      this.#upsert({ ...latest, publication, publication_pending: false });
     } catch (error) {
       // Registration may have succeeded even if its response was lost.
-      const state = await this.client.call('workspace_state', {}).catch(() => null);
-      const latest = state?.jobs.find(item => item.id === job.id);
-      if (latest) this.#upsert(latest);
+      await this.#reloadJob(job.id);
       throw error;
+    } finally {
+      this.publishing.delete(job.id);
+    }
+  }
+
+  /** Retranslate a completed job's failed rows under one approval and save
+   * the answers that pass validation; the rest stay failed for another try. */
+  async retryFailed(job: Job): Promise<void> {
+    const id = job.id;
+    if (job.state !== 'completed' || job.is_mock || this.retries.get(id)?.busy) return;
+    const started = Date.now();
+    const update = (patch: Partial<FailedRetry>) => {
+      const current = this.retries.get(id);
+      if (current?.busy) this.retries.set(id, { ...current, ...patch });
+    };
+    this.retries.set(id, { busy: true, started, done: 0, total: null, controlId: null, cancelled: false, outcome: null, error: null });
+    try {
+      // One turn on the job's lease for the whole retry: nothing else lands in between.
+      const { fixed, failed, reason } = await this.serial(id, async () => {
+        const rows = await this.client.call('review_rows', { id, filter: 'failed' });
+        if (!rows.length) return { fixed: 0, failed: 0, reason: null };
+        const preview = await this.client.call('review_retranslate', { id, rows: rows.map(row => row.id) }, event => {
+          if (event.event === 'control') update({ controlId: event.control_id });
+          else update({ done: event.done, total: event.total });
+        });
+        const passing = passingRows(preview);
+        const fixed = passing.length ? (await this.client.call('review_commit', { id, preview, rows: passing })).rows : 0;
+        // No answer at all means the model run itself failed: say why.
+        const reason = preview.changes.length ? null : preview.failures[0]?.errors[0] ?? null;
+        return { fixed, failed: rows.length - fixed, reason };
+      });
+      if (fixed) this.#reviewed(id);
+      const run = this.runs.get(id);
+      if (run?.result) {
+        run.result = { ...run.result, stats: retriedStats(run.result.stats, failed) };
+        run.failures = failed;
+      }
+      const cancelled = this.retries.get(id)?.cancelled ?? false;
+      this.retries.set(id, {
+        busy: false, started, done: 0, total: null, controlId: null, cancelled,
+        outcome: { fixed, failed }, error: cancelled ? null : reason,
+      });
+      const desk = this.reviewDesk;
+      if (desk?.id === id && (desk.loaded || this.pane === 'review')) void desk.reload();
+    } catch (error) {
+      const detail = errorDetail(error);
+      if (detail === 'Cancelled by the user.') this.retries.delete(id);
+      else this.retries.set(id, { busy: false, started, done: 0, total: null, controlId: null, cancelled: false, outcome: null, error: detail });
+    }
+  }
+
+  /** Stop a retry after the slice in flight; answers that finished are kept. */
+  async cancelRetry(id: string): Promise<void> {
+    const retry = this.retries.get(id);
+    if (!retry?.busy || !retry.controlId || retry.cancelled) return;
+    this.retries.set(id, { ...retry, cancelled: true });
+    try {
+      await this.client.call('cancel_job', { id: retry.controlId });
+    } catch (error) {
+      // The retranslation may already have ended; its outcome still arrives.
+      const current = this.retries.get(id);
+      if (current?.busy) this.retries.set(id, { ...current, cancelled: false });
+      this.notify('error', error);
     }
   }
 
@@ -568,13 +801,14 @@ export class WorkbenchState {
   doCommand(command: Command): void {
     switch (command) {
       case 'translate':
-        this.newJob();
+        this.#showDraft();
         this.close();
-        this.#focusTranslation();
+        if (this.folder && !this.checked) void this.checkPack();
+        else this.#focusTranslation();
         break;
-      case 'folder': void this.attach(); break;
+      case 'folder': void this.choosePack(); break;
       case 'packs': this.open('folder'); break;
-      case 'scan': this.newJob(); void this.scanSelected(); break;
+      case 'scan': this.#showDraft(); void this.scanSelected(); break;
       case 'pause':
         if (this.live) void this.signal(this.liveId, 'pause');
         else this.notify('noJob');
@@ -583,7 +817,12 @@ export class WorkbenchState {
         if (this.canResume()) { this.close(); this.#focusTranslation(); }
         else this.notify('noJob');
         break;
-      case 'review': this.#showPane('review'); break;
+      case 'review':
+        // A running job keeps its run view; review opens once it settles.
+        if (this.reviewDesk) this.#showPane('review');
+        else if (this.job) this.#showPane('lanes');
+        else this.notify('noJob');
+        break;
       case 'export': this.open('export'); break;
       case 'publish': this.open('publish'); break;
       case 'logs': this.#showPane('log'); break;
@@ -591,6 +830,34 @@ export class WorkbenchState {
       case 'models': this.open('models'); break;
       case 'settings': this.open('settings'); break;
       case 'account': this.open('account'); break;
+    }
+  }
+
+  /** Slash commands that can do something now. */
+  get commands(): Command[] {
+    const job = this.job;
+    return actions.map(([id]) => id).filter(id => {
+      switch (id) {
+        case 'translate': return !this.live;
+        case 'folder': case 'packs': return !this.attaching && !this.scanning;
+        case 'scan': return Boolean(this.folder) && !this.attaching && !this.scanning;
+        case 'pause': return Boolean(this.live?.canInterrupt && !this.live.signal);
+        case 'resume': return this.canResume();
+        case 'review': return this.reviewDesk !== null;
+        case 'export': return job?.state === 'completed';
+        case 'publish': return job?.state === 'completed' && !job.is_example && !job.is_mock;
+        case 'logs': return Boolean(this.run?.log.length);
+        default: return true;
+      }
+    });
+  }
+
+  /** Pending translate requests in the draft show the pack picked for them; later picks leave them alone. */
+  #bindDraft(): void {
+    const path = this.folder;
+    if (!path) return;
+    for (const entry of this.#draft.entries) {
+      if (entry.kind === 'user' && !entry.pack && packIntent(entry.text)?.translate) entry.pack = { path, name: this.folderName };
     }
   }
 
@@ -610,10 +877,28 @@ export class WorkbenchState {
     }
   }
 
+  /** Attach a pack, from the launcher list or the folder picker, and check it right away. */
+  async choosePack(id?: string): Promise<boolean> {
+    const attached = id === undefined ? await this.attach() : await this.attachLauncher(id);
+    if (attached) await this.checkPack();
+    return attached;
+  }
+
+  /** Check a pack as soon as it is picked, then land on 번역 시작. */
+  async checkPack(): Promise<void> {
+    const folder = this.folder;
+    if (!folder || !this.validPair || !await this.scanSelected()) return;
+    if (this.folder !== folder || this.jobId || this.dialog) return;
+    // Someone typing meanwhile keeps their caret.
+    const active = document.activeElement;
+    if (!(active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)) this.#focusTranslation();
+  }
+
+  /** A pick in the 설치된 모드팩 window closes it and checks the pack. */
   async finishPackPick(request: DialogRequest): Promise<void> {
     if (this.dialog !== request) return;
-    if (!request.translateAfterPick) { this.close(); return; }
-    if (await this.scanSelected() && this.dialog === request) { this.close(); this.#focusTranslation(); }
+    this.close();
+    await this.checkPack();
   }
 
   async #submitPack(intent: PackIntent, text: string): Promise<void> {
@@ -625,13 +910,13 @@ export class WorkbenchState {
     if (!intent.explicit && !matches.length && this.settings?.lead_model) { this.#submitChat(text); return; }
     if (intent.translate) {
       this.#draft.text('user', text);
-      if (!intent.query && this.folder) { this.doCommand('translate'); return; }
+      // Without a name the draft answers: its picker, or the start row of the attached pack.
+      if (!intent.query) { this.#bindDraft(); this.doCommand('translate'); return; }
+      // Duplicate names across launchers always require a choice.
+      if (matches.length === 1 && await this.choosePack(matches[0]!.id)) return;
     }
-    const request: DialogRequest = { kind: 'folder', id: null, text: intent.query, translateAfterPick: intent.translate };
     this.notice = null;
-    this.dialog = request;
-    // Duplicate names across launchers always require a choice.
-    if (intent.translate && matches.length === 1 && await this.attachLauncher(matches[0]!.id)) await this.finishPackPick(request);
+    this.dialog = { kind: 'folder', id: null, text: intent.query };
   }
 
   submit(input: string): void {
@@ -647,8 +932,8 @@ export class WorkbenchState {
     const intent = packIntent(text);
     if (intent) { void this.#submitPack(intent, text); return; }
     if (text.startsWith('/')) {
-      const match = actions.find(([english, korean]) => text === `/${english}` || text === `/${korean}`);
-      if (match) this.doCommand(match[0]);
+      const command = resolveCommand(text, this.commands);
+      if (command) this.doCommand(command);
       else this.notify('unknownCommand');
       return;
     }
@@ -664,37 +949,50 @@ export class WorkbenchState {
       } else this.notify('noChatModel');
       return;
     }
-    if (this.thread.inFlight) return;
-    if (!this.#allowedChat.has(model)) {
-      this.open('chat');
-      this.dialog = { kind: 'chat', id: this.jobId, text };
-    } else void this.sendChat(text);
+    void this.sendChat(text);
   }
 
+  /** One chat message. A paid model asks once in a native prompt; a suggested
+   * action only joins the thread as a button, never runs by itself. */
   async sendChat(text: string): Promise<void> {
-    const model = this.settings?.lead_model;
     const thread = this.thread;
-    if (!model || thread.inFlight) return;
-    this.#allowedChat.add(model);
-    this.close();
+    if (!this.settings?.lead_model || thread.inFlight) return;
     this.notice = null;
-    thread.text('user', text);
+    const sent = thread.text('user', text);
     thread.inFlight = true;
     try {
       const result = await this.client.call('chat', { text, id: thread.session }, (message) => {
         if (message.event === 'text') thread.append(message.text);
-        else {
-          thread.action(message.action);
-          if (!this.dialog && this.thread === thread) this.tool(message.action);
-        }
+        else if (message.event === 'action') thread.action(message.action);
+        else this.#allowChat(message.models);
       });
       thread.session = result.id;
     } catch (error) {
-      if (this.thread === thread) this.notify('error', error);
+      const detail = errorDetail(error);
+      // Declining the prompt sent nothing, so the message never left.
+      if (detail === 'Cancelled by the user.') thread.drop(sent);
+      else if (this.thread === thread) this.notice = chatNotice(detail);
     } finally {
       thread.inFlight = false;
     }
   }
+
+  #allowChat(models: string[]): void {
+    if (!this.settings) return;
+    const approved = new Set([...this.settings.approved_chat_models, ...models]);
+    this.settings = { ...this.settings, approved_chat_models: [...approved].sort() };
+  }
+}
+
+const chatCauses: Record<string, Key> = {
+  'chat-length': 'chatLength', 'chat-model': 'chatUnfit', 'chat-timeout': 'chatTimeout', 'chat-limit': 'chatLimit',
+  'chat-stopped': 'chatStopped', 'chat-empty': 'chatEmpty', 'chat-connect': 'chatConnect',
+};
+/** A chat error as its cause in the person's language; the raw text stays in the details. */
+export function chatNotice(detail: string): Notice {
+  const code = /^(chat-[a-z]+): /.exec(detail)?.[1];
+  if (!code || !Object.hasOwn(chatCauses, code)) return { title: 'error', detail };
+  return { title: chatCauses[code]!, detail: detail.slice(code.length + 2) };
 }
 
 export function jobName(job: Job): string { return job.display_name ?? job.instance?.name ?? basename(job.modpack); }

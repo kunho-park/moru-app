@@ -18,8 +18,9 @@ use uuid::Uuid;
 use super::super::paths;
 use super::{CANCELLED, Emit, Fields, ToolStream, check_cancel, json_line, read_bounded};
 use crate::jobs::Scan;
-use crate::models::{CHATGPT_PROVIDER, LOCALS, valid_model_id};
-use crate::{Environment, Lease, Workbench, blocking, detail, path_text};
+use crate::models::{LOCALS, valid_model_id};
+use crate::prompts::{Lang, count, price, usd};
+use crate::{Environment, Lease, Workbench, blocking, detail};
 
 const MAX_CONCURRENT: usize = 64;
 const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
@@ -76,7 +77,7 @@ pub(super) async fn run(
     let stop_scan = cancel.clone();
     let prepared = blocking(move || input.prepare(&this, &stop_scan)).await?;
     check_cancel(cancel)?;
-    approve(wb, &prepared, offline, json_lines, emit).await?;
+    approve(wb, &prepared, json_lines, emit).await?;
     check_cancel(cancel)?;
 
     let Prepared {
@@ -616,49 +617,25 @@ fn create_job(
     JobDir::create(&root, record).map_err(detail)
 }
 
+/// Reports the preflight facts, then asks before a paid model translates.
+/// Scripted runs and local models start without a prompt.
 async fn approve(
     wb: &Workbench,
     prepared: &Prepared,
-    offline: bool,
     json_lines: bool,
     emit: Emit<'_>,
 ) -> Result<(), String> {
     let record = &prepared.record;
     let mock = prepared.mock.is_some();
     let (files, entries, existing) = prepared.scan.counts();
-    let provider = record
-        .model
-        .split_once('/')
-        .map_or("", |(provider, _)| provider);
-    let (estimate, billing) = if mock {
-        (
-            Some((0., 0.)),
-            "스크립트로만 실행해요. 모델 서버에 보내지 않아요.",
-        )
+    let facts = if mock {
+        None
     } else {
-        let facts = wb.resolve_model(&record.model)?;
-        (
-            prepared.scan.estimate(&facts),
-            if provider == CHATGPT_PROVIDER {
-                "연결된 ChatGPT 요금제의 사용량이나 크레딧을 사용해요. OpenAI API 결제로 전환하지 않아요."
-            } else if LOCALS.contains(&provider) {
-                "내 컴퓨터의 모델 서버로 보내요. 서버가 외부 API를 쓰면 요금이 생길 수 있어요."
-            } else {
-                "이 제공자의 저장된 API 키로 번역해요. 공급자가 API 사용량을 청구할 수 있어요."
-            },
-        )
+        Some(wb.resolve_model(&record.model)?)
     };
-    let quote = estimate.map_or_else(|| "비용을 미리 계산할 수 없어요.".to_owned(), |(expected, conservative)| {
-        format!("스캔 기준 약 ${expected:.4} · 넉넉히 약 ${conservative:.4} (상한 아님, 체크포인트·번역 메모리 적용 전)")
-    });
-    let destination = prepared
-        .out
-        .as_deref()
-        .map_or_else(|| "작업의 export 폴더".to_owned(), path_text);
-    let title = if prepared.resume {
-        "이어서 번역"
-    } else {
-        "번역 시작"
+    let estimate = match &facts {
+        Some(facts) => prepared.scan.estimate(facts),
+        None => Some((0., 0.)),
     };
     if json_lines {
         json_line(
@@ -672,20 +649,50 @@ async fn approve(
             }),
         )?;
     }
-    let vanilla = if offline {
-        "바닐라 용어는 캐시나 내장 용어만 사용해요."
-    } else {
-        "바닐라 용어가 없으면 Mojang에서 내려받아요."
+    let Some(facts) = facts.filter(|facts| !LOCALS.contains(&facts.provider.as_str())) else {
+        return Ok(());
     };
-    let message = format!(
-        "{}\n{} → {} · 원문 {entries}줄 (기존 {existing}줄) · 파일 {files}개\n{} · 동시 호출 {}회\n{billing}\n{quote}\n{vanilla}\n{destination}에 새 폴더를 만들어요. 웹에 공개하지 않아요.",
-        prepared.source.display(),
-        record.source,
-        record.target,
-        record.model,
-        record.options.max_concurrent,
+    let lang = Lang::of(&wb.settings().ui_locale);
+    let title = if prepared.resume {
+        lang.pick([
+            "이어서 번역",
+            "Resume translation",
+            "翻訳を再開",
+            "继续翻译",
+        ])
+    } else {
+        lang.pick(["번역 시작", "Start translation", "翻訳を開始", "开始翻译"])
+    };
+    let (name, pair) = (
+        &facts.name,
+        format!("{} → {}", record.source, record.target),
     );
-    wb.approve(title, message).await
+    let (files, entries, existing) = (count(files), count(entries), count(existing));
+    let (question, counts) = match lang {
+        Lang::Ko => (
+            format!("{name} 모델로 {entries}줄을 번역할까요?"),
+            format!("{pair} · 파일 {files} · 기존 번역 {existing}"),
+        ),
+        Lang::En => (
+            format!("Translate {entries} lines with {name}?"),
+            format!("{pair} · {files} files · {existing} already translated"),
+        ),
+        Lang::Ja => (
+            format!("{name} で {entries} 行を翻訳しますか？"),
+            format!("{pair} · ファイル {files} · 既存の訳 {existing}"),
+        ),
+        Lang::Zh => (
+            format!("使用 {name} 翻译 {entries} 行吗？"),
+            format!("{pair} · 文件 {files} · 已有译文 {existing}"),
+        ),
+    };
+    let cost = estimate.map_or_else(
+        || price(lang, &facts),
+        |(expected, conservative)| format!("≈ {} – {}", usd(expected), usd(conservative)),
+    );
+    let model = format!("{}/{} · {cost}", facts.provider, facts.id);
+    wb.approve(title, format!("{question}\n{counts}\n{model}"))
+        .await
 }
 
 fn lane_event(event: &LaneEvent, json_lines: bool, emit: Emit<'_>) {

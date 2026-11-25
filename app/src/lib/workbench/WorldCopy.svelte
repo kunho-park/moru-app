@@ -2,6 +2,7 @@
   import { Check, Folder, FolderOpen } from '@lucide/svelte';
   import { tick } from 'svelte';
   import { errorDetail, type LanguagePair } from './ipc';
+  import { chatgptProvider, isLocalProvider } from './providers';
   import type { WorkbenchState } from './state.svelte';
   import { maxUnits, worldText, type WorldField, type WorldProposal, type WorldScan } from './worldCopy';
   import Window from './Window.svelte';
@@ -20,6 +21,11 @@
   const pageSize = 20;
   let t = $derived(worldText(wb.locale));
   let model = $derived(wb.settings?.translate_model ?? '');
+  // Free or plan-covered runs say so; a paid model's numbers come with its native prompt.
+  let cost = $derived.by(() => {
+    const provider = model.split('/', 1)[0] ?? '';
+    return isLocalProvider(provider) ? wb.text.localCost : provider === chatgptProvider ? wb.text.planQuota : null;
+  });
   let selected = $derived(rows.filter((row) => row.checked && isEdited(row)));
   let pages = $derived(Math.ceil(rows.length / pageSize));
   let shown = $derived(rows.slice(page * pageSize, (page + 1) * pageSize));
@@ -151,9 +157,10 @@
           <span class="mono" title={wb.text.sourceLocale}>{wb.pair.source}</span><span aria-hidden="true">→</span>
           <span class="mono" title={wb.text.targetLocale}>{wb.pair.target}</span>
           <span class="subtle">·</span><span class="mono" title={wb.text.translateModel}>{model || wb.text.noModel}</span>
+          {#if cost}<span class="subtle">·</span><span>{cost}</span>{/if}
         </div>
         {#if !wb.validPair}<p class="danger-text">{wb.text.invalidPair}</p>{/if}
-        <p class="detail-text">{t.privacy} {wb.text.spendNotice}</p>
+        <p class="detail-text">{t.privacy}</p>
         <div class="actions justify-end">
           <button class="control primary" type="button" disabled={busy !== null} onclick={manualReview}>{t.manual}</button>
           <button class="control" type="button" disabled={busy !== null || !model || !wb.validPair} onclick={translate}>{t.translate}</button>
@@ -171,8 +178,11 @@
           <p class="warning-text" role="status">{t.noProposals}</p>
           {#if !rows.some(isEdited)}
             <div class="stack">
-              <p class="detail-text">{t.privacy} {wb.text.spendNotice}</p>
-              <div><button class="control" type="button" disabled={busy !== null || !model || !wb.validPair} onclick={translate}>{wb.text.retranslate}</button></div>
+              <p class="detail-text">{t.privacy}</p>
+              <div class="actions">
+                <button class="control" type="button" disabled={busy !== null || !model || !wb.validPair} onclick={translate}>{wb.text.retranslate}</button>
+                {#if cost}<span class="factline">{cost}</span>{/if}
+              </div>
             </div>
           {/if}
         {/if}

@@ -1,4 +1,4 @@
-import type { Locale } from './ipc';
+import type { Locale, PrepPhase } from './ipc';
 
 const index = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 } as const;
 const words = {
@@ -46,9 +46,28 @@ const words = {
   translationTime: ['번역 소요 시간', 'Translation time', '翻訳の所要時間', '翻译用时'],
   current: ['작업 중', 'In flight', '実行中', '进行中'],
   request: ['요청', 'Request', 'リクエスト', '请求'],
-  seconds: ['초', 's', '秒', '秒'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 
 export function workerCopy(locale: Locale) {
   return Object.fromEntries(Object.entries(words).map(([key, values]) => [key, values[index[locale]]])) as Record<keyof typeof words, string>;
+}
+
+const finished = {
+  scan: ['모드팩 파일 확인함', 'Read modpack files', 'Modpack ファイルを確認済み', '已检查整合包文件'],
+  model: ['모델 연결 확인함', 'Checked the model connection', 'モデル接続を確認済み', '已检查模型连接'],
+  approval: ['시작 확인됨', 'Confirmed', '開始を確認済み', '已确认开始'],
+  glossary: ['용어집 준비됨', 'Prepared the glossary', '用語集を準備済み', '已准备用语表'],
+  memory: ['번역 메모리 준비됨', 'Opened translation memory', '翻訳メモリを準備済み', '已准备翻译记忆'],
+  classify: ['기존 번역·미번역 문구 분류함', 'Checked existing and missing translations', '既存の訳と未翻訳文を分類済み', '已分类已有和待译文本'],
+  graph: ['이름·퀘스트 연결 확인함', 'Linked names and related text', '名称と関連文を照合済み', '已关联名称和相关文本'],
+  rules: ['이름 표기 통일함', 'Unified recurring names', '名前の表記を統一済み', '已统一名称写法'],
+  batches: ['번역 묶음 준비됨', 'Prepared translation batches', '翻訳バッチを準備済み', '已准备翻译批次'],
+  validate: ['번역 결과 검증함', 'Validated translations', '翻訳結果を検証済み', '已校验译文'],
+  export: ['번역 파일 저장함', 'Saved translation files', '翻訳ファイルを保存済み', '已保存译文文件'],
+  publish: ['모루에 번역 공개함', 'Published to moru', 'moru に翻訳を公開済み', '已发布到 moru'],
+} satisfies Record<PrepPhase, readonly [string, string, string, string]>;
+
+/** Names for preparation steps that are over. */
+export function finishedCopy(locale: Locale) {
+  return Object.fromEntries(Object.entries(finished).map(([phase, values]) => [phase, values[index[locale]]])) as Record<PrepPhase, string>;
 }

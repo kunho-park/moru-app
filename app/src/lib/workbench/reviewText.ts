@@ -1,7 +1,10 @@
-import type { ReviewChange } from './ipc';
+import type { ReviewChange, ReviewRow } from './ipc';
 import type { ReviewCopy } from './reviewCopy';
 
 export const blocked = (change: ReviewChange) => change.issues.some(issue => issue.blocking);
+/** A change's messages, the ones that block it first. */
+export const changeMessages = (change: ReviewChange) =>
+  change.issues.toSorted((a, b) => Number(b.blocking) - Number(a.blocking)).map(issue => issue.message);
 
 /** Same non-overlapping, case-sensitive literal semantics as Rust str::replace. */
 export function occurrences(text: string, find: string): number {
@@ -24,17 +27,150 @@ export function changedSpan(before: string, after: string) {
   return { prefix: a.slice(0, start).join(''), before: a.slice(start, a.length - tail).join(''), after: b.slice(start, b.length - tail).join(''), suffix: a.slice(a.length - tail).join('') };
 }
 
-/** Translate only known persisted validator messages. Unknown provider text stays under details. */
-export function diagnostic(message: string, t: ReviewCopy): string | null {
-  if (/^(?:missing translation for this key|translation is empty|Translation missing for key:.*)$/.test(message)) return t.missing;
-  const term = /^Glossary (?:term|proper noun) mismatch: source has '(.*)' but translation doesn't contain '(.*)'$/.exec(message);
-  if (term) return `${t.glossary}: ${term[1]} → ${term[2]}`;
-  const length = /^Translation is much (?:longer|shorter) than source \(ratio: ([\d.]+)x\)$/.exec(message);
-  if (length) return `${t.length} · ${length[1]}×`;
-  const token = /^placeholder (\S+) (dropped|added or duplicated) \((\d+)x\);/.exec(message);
-  if (token) return `${t.placeholder} ${token[1]} · ${token[3]}× ${token[2] === 'dropped' ? t.dropped : t.extra}`;
-  const fmt = /^(?:Ampersand color code|Color code) count mismatch: source=(\d+), translated=(\d+)$/.exec(message);
-  if (fmt) return `${t.codes} · ${fmt[1]} → ${fmt[2]}`;
-  const count = /^Placeholder count mismatch for (.+): source=(\d+), translated=(\d+)$/.exec(message);
-  return count ? `${t.placeholder} ${count[1]} · ${count[2]} → ${count[3]}` : null;
+// moru-core `placeholder.rs`, in its overlap-priority order. Rust's \w, \s and \d are Unicode classes.
+const space = String.raw`\p{White_Space}`;
+const tag = String.raw`[A-Za-z][\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}:.\-]*`;
+type Kind = 'COLOR' | 'RESET' | 'ARG' | 'VAR' | 'TAG' | 'BR';
+const patterns: [name: string, regex: RegExp, kind: (literal: string) => Kind][] = [
+  ['patchouli_macro', /\$\([^)]*\)/gu, literal => patchouli(literal.slice(2, -1))],
+  ['js_template', /\$\{[^{}]*\}/gu, () => 'VAR'],
+  ['java_format', /%(?:\p{Nd}+\$)?[sdifxXobeEgGaAcChHnp%]/gu, () => 'ARG'],
+  // (?i) also folds k with the Kelvin sign.
+  ['mc_color_section', /§[0-9a-fk-orA-FK-OR\u212A]/gu, color],
+  ['mc_color_ampersand', /&[0-9a-fk-orA-FK-OR\u212A]/gu, color],
+  ['named_placeholder', /\{[^}]+\}/gu, () => 'VAR'],
+  ['xml_tags', new RegExp(`<[^>${space}]+>|<${tag}(?:[${space}]+${tag}[${space}]*=[${space}]*(?:"[^"]*"|'[^']*'|[^${space}>]+))+[${space}]*/?>|<${tag}[${space}]*/>`, 'gu'), () => 'TAG'],
+  ['special_chars', /\\[nrt]/gu, () => 'BR'],
+];
+
+function color(literal: string): Kind {
+  return literal[1]?.toLowerCase() === 'r' ? 'RESET' : 'COLOR';
+}
+
+function patchouli(body: string): Kind {
+  if (['', 'reset', 'clear', 'nocolor'].includes(body)) return 'RESET';
+  if (/^(?:br2?|2br|p|li\p{Nd}?)$/u.test(body)) return 'BR';
+  if (['/l', '/t', '/c'].includes(body)) return 'TAG';
+  const colon = body.indexOf(':');
+  if (colon > 0) return body.slice(0, colon) === 'k' ? 'VAR' : 'TAG';
+  return body === 'playername' ? 'VAR' : 'COLOR';
+}
+
+/** What `placeholder::protect` protects in `text`, in order: earlier patterns win overlaps. */
+function protectedSpans(text: string) {
+  const found: { start: number; literal: string; kind: Kind }[] = [];
+  const claimed: [number, number][] = [];
+  for (const [, regex, kind] of patterns) {
+    for (const match of text.matchAll(regex)) {
+      const start = match.index, end = start + match[0].length;
+      if (claimed.some(([from, to]) => start < to && from < end)) continue;
+      claimed.push([start, end]);
+      found.push({ start, literal: match[0], kind: kind(match[0]) });
+    }
+  }
+  return found.sort((a, b) => a.start - b.start);
+}
+
+/** `text` split around its protected literals: odd indices are literals. */
+export function placeholderParts(text: string): string[] {
+  const parts: string[] = [];
+  let at = 0;
+  for (const { start, literal } of protectedSpans(text)) {
+    parts.push(text.slice(at, start), literal);
+    at = start + literal.length;
+  }
+  parts.push(text.slice(at));
+  return parts;
+}
+
+/** Each token `placeholder::protect` gives `source`, with the literal it stands for. */
+export function placeholderTokens(source: string): Map<string, string> {
+  const found = protectedSpans(source);
+  // A kind is numbered only when it has two or more distinct literals.
+  const distinct = new Map<Kind, string[]>();
+  for (const { literal, kind } of found) {
+    const seen = distinct.get(kind);
+    if (!seen) distinct.set(kind, [literal]);
+    else if (!seen.includes(literal)) seen.push(literal);
+  }
+  const tokens = new Map<string, string>();
+  for (const { literal, kind } of found) {
+    const seen = distinct.get(kind)!;
+    tokens.set(seen.length === 1 ? `{{${kind}}}` : `{{${kind}${seen.indexOf(literal) + 1}}}`, literal);
+  }
+  return tokens;
+}
+
+const token = /\{\{[A-Z]+\d*\}\}/g;
+
+/** A failed answer can keep the model's protected tokens: show and edit the source's literals instead. */
+export function shownText(row: Pick<ReviewRow, 'status' | 'source_text' | 'translated_text'>): string | null {
+  const text = row.translated_text;
+  if (row.status !== 'failed' || !text?.includes('{{')) return text;
+  const tokens = placeholderTokens(row.source_text);
+  return text.replace(token, found => tokens.get(found) ?? found);
+}
+
+/** Distinct literals one validator pattern counts in the source. */
+function literals(source: string, name: string): string[] {
+  const regex = patterns.find(([pattern]) => pattern === name)?.[1];
+  return regex ? [...new Set(source.match(regex) ?? [])] : [];
+}
+
+const counted = (label: string, found: string[], from: string, to: string) => `${[label, ...found].join(' ')} · ${from} → ${to}`;
+
+type Rule = [RegExp, (match: RegExpExecArray, t: ReviewCopy, source: string) => string];
+const rules: Rule[] = [
+  [/^(?:missing translation for this key|translation is empty|Translation is empty|Translation missing for key:.*)$/, (_, t) => t.missing],
+  [/^Translation appears unchanged from source$/, (_, t) => t.sameAsSource],
+  [/^Glossary (?:term|proper noun) mismatch: source has '(.*)' but translation doesn't contain '(.*)'$/, (m, t) => `${t.glossary}: ${m[1]} → ${m[2]}`],
+  [/^Translation is much (?:longer|shorter) than source \(ratio: ([\d.]+)x\)$/, (m, t) => `${t.length} · ${m[1]}×`],
+  [/^placeholder (\S+) (dropped|added or duplicated) \((\d+)x\);/, (m, t, source) =>
+    `${t.placeholder} ${placeholderTokens(source).get(m[1]!) ?? m[1]} · ${m[3]}× ${m[2] === 'dropped' ? t.dropped : t.extra}`],
+  [/^(Ampersand color code|Color code) count mismatch: source=(\d+), translated=(\d+)$/, (m, t, source) =>
+    counted(t.codes, literals(source, m[1] === 'Color code' ? 'mc_color_section' : 'mc_color_ampersand'), m[2]!, m[3]!)],
+  // Colour codes are counted twice natively; the same line lets the duplicate fold away.
+  [/^Placeholder count mismatch for (\w+): source=(\d+), translated=(\d+)$/, (m, t, source) =>
+    counted(m[1]!.startsWith('mc_color') ? t.codes : t.placeholder, literals(source, m[1]!), m[2]!, m[3]!)],
+  [/^Extra \w+ placeholders in translation$/, (_, t) => `${t.placeholder} · ${t.extra}`],
+  [/^Numbered placeholder order changed$/, (_, t) => `${t.placeholder} · ${t.order}`],
+  [/^Unrestored placeholder tokens found: (.+)$/, (m, t, source) => {
+    const tokens = placeholderTokens(source);
+    return `${t.placeholder} ${m[1]!.split(', ').map(found => tokens.has(found) ? `${found} → ${tokens.get(found)}` : found).join(', ')}`;
+  }],
+  [/^(?:Keep the source placeholder values and unnumbered argument order$|The model changed protected placeholders$|Placeholder validation failed for original text: )/, (_, t) => `${t.placeholder} · ${t.differs}`],
+  [/^(?:no usable model answer|no translation returned|The model did not return a translation for this key|No review answer for this row\.)$/, (_, t) => t.noAnswer],
+  [/^(?:provider unavailable after retries$|Model request unavailable: )/, (_, t) => t.unavailable],
+  [/^Model quota exhausted: /, (_, t) => t.quota],
+  [/^(?:Model response could not be read: |Invalid AI review response: |The review response was incomplete |The model returned (?:an unselected|a duplicate) review row\.$)/, (_, t) => t.unreadable],
+  [/^Model request was cancelled$/, (_, t) => t.stopped],
+  [/^(?:Retranslation|AI review) timed out\./, (_, t) => t.timedOut],
+  [/^The source is a literal with no text to translate$/, (_, t) => t.literal],
+  [/^Another operation is still using this job or session\.$/, (_, t) => t.busyJob],
+  [/^The selected review text is too large for one request/, (_, t) => t.tooLarge],
+  [/: the row changed after preview; generate a new preview$/, (_, t) => t.stale],
+  [/: the source row is missing or has changed$/, (_, t) => t.sourceChanged],
+  [/^(?:Select 1–24 failed or warning rows for AI review|Only current failed or warning rows can be sent for AI review)\.$/, (_, t) => t.noEligible],
+];
+
+/** Translate known native messages; `source` maps protected tokens back to its literals. Unknown provider text stays under details. */
+export function diagnostic(message: string, t: ReviewCopy, source = ''): string | null {
+  for (const [pattern, line] of rules) {
+    const match = pattern.exec(message);
+    if (match) return line(match, t, source);
+  }
+  return null;
+}
+
+/** Localized, deduplicated lines for one row's messages, or `fallback` when none is known. */
+export function issueLines(messages: readonly string[], t: ReviewCopy, source: string, fallback: string): string[] {
+  // The restorer's catch-all repeats what a token count already says.
+  const specific = messages.some(m => /^placeholder \S+ (?:dropped|added or duplicated) /.test(m));
+  const lines = new Set<string>();
+  for (const message of messages) {
+    if (specific && message.startsWith('Placeholder validation failed for original text: ')) continue;
+    const line = diagnostic(message, t, source);
+    if (line) lines.add(line);
+  }
+  return lines.size ? [...lines] : [fallback];
 }

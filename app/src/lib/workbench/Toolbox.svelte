@@ -1,21 +1,23 @@
 <script lang="ts">
   import { ArrowUpRight, Check, ChevronRight, Search } from '@lucide/svelte';
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { basename, errorDetail, type Model } from './ipc';
   import { chatgptProvider, localProviders, publicProviders } from './providers';
   import type { WorkbenchState } from './state.svelte';
   import { groups, toolboxCopy, toolGroup } from './toolboxCopy';
   import {
-    availableJobs, chosenJob, cliArgument, cliName, confirmation, disabledReason, initialDraft, isPath, isResuming,
-    jsonShape, manualSignInLink, needsJobSource, numberBounds, patternLimit, prepareNextRun, refreshesJobs, required, secretKind, streams, validate,
+    availableJobs, chosenJob, cliArgument, cliName, disabledReason, initialDraft, isPath, isResuming,
+    jsonShape, listedTools, manualSignInLink, needsJobSource, numberBounds, patternLimit, prepareNextRun, refreshesJobs, required, secretKind, streams, validate,
     type ToolContext, type ToolDraft, type ToolEvent, type ToolField, type ToolResult, type ToolSpec, type ToolStream,
   } from './toolboxForm';
   import Window from './Window.svelte';
 
   let { wb, close }: { wb: WorkbenchState; close: () => void } = $props();
   const uid = $props.id();
-  const categories = ['all', ...groups] as const;
-  type Category = typeof categories[number];
+  // Developer diagnostics are listed only in dev and preview QA builds.
+  let developer = $derived(import.meta.env.DEV || wb.previewBuild);
+  let categories = $derived(['all', ...groups.filter(group => developer || group !== 'diagnostics')] as const);
+  type Category = 'all' | typeof groups[number];
   type PlanModels = { state: 'idle' | 'loading' | 'error' } | { state: 'ready'; items: Model[] };
   type Problem = { title: string; detail?: string };
   const previewLimit = 64 * 1024;
@@ -33,16 +35,15 @@
   let loading = $state(false);
   let catalogueProblem = $state<Problem | null>(null);
   let search = $state('');
-  let category = $state<Category>('all');
+  let category = $state<Category>(untrack(() => wb.dialog?.tools ?? 'all'));
   let composing = false;
   let compositionEnded = -Infinity;
   let focusedId = $state<string | null>(null);
   let selectedId = $state<string | null>(null);
   let selected = $derived(catalogue?.find(({ id }) => id === selectedId) ?? null);
-  let draft: ToolDraft = $state({ text: {}, flags: {}, paths: {}, multi: {}, stdin: '', confirmed: false });
+  let draft: ToolDraft = $state({ text: {}, flags: {}, paths: {}, multi: {}, stdin: '' });
   let rowId = 0;
   let choosing = $state<string | null>(null);
-  let openingClaude = $state(false);
   let planModels = $state.raw<PlanModels>({ state: 'idle' });
   let planRequest = 0;
   let problem = $state<Problem | null>(null);
@@ -57,13 +58,12 @@
   let outputAction = $state<'copy' | 'save' | 'open' | null>(null);
   let savedFile = $state.raw<{ id: string; stream: ToolStream; path: string } | null>(null);
   let outputNote = $state<string | null>(null);
-  let locked = $derived(Boolean(runningId || choosing || openingClaude || outputAction));
+  let locked = $derived(Boolean(runningId || choosing || outputAction));
   let check = $derived(selected ? validate(selected, draft, context) : null);
   let provider = $derived(draft.text.provider?.trim() ?? '');
   let isPlanChat = $derived(selectedId === 'llm chat' && provider === chatgptProvider);
   let issue = $derived(isPlanChat && (planModels.state !== 'ready' || !planModels.items.some(({ id }) => id === draft.text.model))
     ? { key: 'listModel', field: 'model' } as const : check?.issue);
-  let consent = $derived(selected ? confirmation(selected.id, draft, context) : null);
   let secret = $derived(selected ? secretKind(selected, draft, context) : null);
   let job = $derived(selected ? chosenJob(selected.id, draft, context) : null);
   let jobs = $derived(selected ? availableJobs(selected.id, context) : []);
@@ -72,7 +72,6 @@
   let transient = $derived(selectedId === 'auth login');
   let chatGptLogin = $derived(transient && provider === chatgptProvider);
   let loginLink = $derived(chatGptLogin && runningId && !cancelRequested && draft.flags.no_browser ? manualSignInLink(output.stdout) : null);
-  let preflight = $derived(selectedId === 'translate' && context.native && !draft.paths.mock);
   const optionalSettings = new Set(['api_key', 'device', 'timings', 'cache_dir', 'data_dir', 'json', 'offline', 'mock',
     'no_tm', 'minecraft_version', 'term_style', 'speech_level', 'max_concurrent', 'max_tokens', 'reasoning',
     'system', 'no_dedup', 'max_batch_chars', 'no_vanilla', 'force', 'glossary_version', 'session', 'web']);
@@ -130,7 +129,6 @@
       ...localProviders.map(([id, label]) => ({ id, label, disabled: changingAccount })),
     ];
     if (selectedId === 'llm chat') options.push({ id: 'custom', label: t.customProvider, disabled: false });
-    if (selectedId === 'auth status') options.push({ id: 'claude', label: t.claudeWeb, disabled: false });
     if (provider && !options.some(({ id }) => id === provider)) options.push({ id: provider, label: provider, disabled: true });
     return options;
   });
@@ -151,7 +149,7 @@
     loading = true;
     catalogueProblem = null;
     try {
-      catalogue = await wb.client.call('toolbox_catalog', {});
+      catalogue = listedTools(await wb.client.call('toolbox_catalog', {}), developer);
       selectTool(catalogue.find(({ id }) => id === 'scan') ?? catalogue[0] ?? null);
     } catch (error) {
       catalogueProblem = { title: t.loadError, detail: errorDetail(error) };
@@ -180,7 +178,6 @@
   }
 
   function touch() {
-    draft.confirmed = false;
     if (problem) problem = null;
     if (transient && reportId) clearOutput();
   }
@@ -232,15 +229,6 @@
       if (path && id === selectedId) updatePath(field.name, path);
     } catch (error) { problem = { title: t.pathError, detail: errorDetail(error) }; }
     finally { choosing = null; }
-  }
-
-  async function openClaude() {
-    if (!context.native || locked) return;
-    openingClaude = true;
-    problem = null;
-    try { await wb.client.call('open_provider_page', { page: 'claude' }); }
-    catch { problem = { title: wb.text.providerPageError }; }
-    finally { openingClaude = false; }
   }
 
   async function loadPlanModels() {
@@ -307,7 +295,7 @@
   }
 
   async function run() {
-    if (!selected || locked || !check || check.issue || issue || (consent && !draft.confirmed)) return;
+    if (!selected || locked || !check || check.issue || issue) return;
     const { values, stdin } = check;
     const id = selected.id;
     const refresh = refreshesJobs(id, draft);
@@ -323,7 +311,9 @@
     try {
       result = await wb.client.call('toolbox_run', { runId, id, values, stdin }, (event) => append(runId, event));
     } catch (error) {
-      problem = hadSecret ? { title: t.secretError } : transient ? { title: t.runError } : { title: t.runError, detail: errorDetail(error) };
+      const detail = errorDetail(error);
+      // A declined native approval is the person's choice, not an error.
+      if (detail !== 'Cancelled by the user.') problem = hadSecret || transient ? { title: t.runError } : { title: t.runError, detail };
     } finally {
       if (transient) {
         output.stdout = output.stdout.split('\n').filter(line => line.startsWith('{')).join('\n');
@@ -479,28 +469,12 @@
               <label class="field-label" for={`${uid}-stdin`}>
                 <span>{t[secret]} {#if secret !== 'runKeyInput'}<small class="required-mark">{t.required}</small>{/if}</span>
                 <input id={`${uid}-stdin`} class="field" type="password" autocomplete="off" autocapitalize="off" spellcheck={false}
-                  aria-required={secret !== 'runKeyInput'} aria-describedby={`${uid}-secret-hint${issue?.field === 'stdin' && !locked ? ` ${uid}-validation` : ''}`}
+                  aria-required={secret !== 'runKeyInput'} aria-describedby={issue?.field === 'stdin' && !locked ? `${uid}-validation` : undefined}
                   aria-invalid={issue?.field === 'stdin' && issue.key !== 'missing' || undefined}
                   value={draft.stdin} oninput={(event) => { draft.stdin = event.currentTarget.value; touch(); }} />
-                <span class="detail-text" id={`${uid}-secret-hint`}>{secret === 'apiKeyInput' ? t.keychain : t.noSecretSave}</span>
               </label>
             {:else if !selected.fields.length}
               <p class="detail-text">{t.noOptions}</p>
-            {/if}
-            {#if selected.id === 'auth login'}
-              <div class="route">
-                {#if provider === chatgptProvider}<p class="detail-text">{wb.text.chatGptPlanInfo}</p>{/if}
-                {#if provider === 'anthropic'}<p class="detail-text">{wb.text.claudeApiBilling}</p>{/if}
-                <button type="button" class="control quiet" disabled={!context.native} onclick={openClaude}>
-                  {wb.text.claudeOfficialSignIn}<ArrowUpRight size={14} strokeWidth={1.5} />
-                </button>
-                <p class="detail-text">{wb.text.claudeOfficialOnly}</p>
-              </div>
-            {:else if selected.id === 'llm chat'}
-              {#if provider === chatgptProvider}<p class="detail-text">{wb.text.chatGptPlanInfo}</p>
-              {:else if provider === 'anthropic'}<p class="detail-text">{wb.text.claudeApiBilling}</p>{/if}
-            {:else if selected.id === 'publish' && !secret}
-              <p class="detail-text">{t.publishAnonymous}</p>
             {/if}
             {#if resume && job}
               <p class="factline mono">{job.source} → {job.target} · {job.model}{job.is_mock ? ` · ${t.scripted}` : ''}</p>
@@ -520,10 +494,6 @@
             {#if (selected.id === 'publish' || selected.id === 'glossary sync') && context.webOrigin}
               <p class="destination">{culture.field(selected.id, 'web')} <bdi class="mono">{context.webOrigin}</bdi></p>
             {/if}
-            {#if preflight}<p class="preflight detail-text">{t.preflight}</p>{/if}
-            {#if consent}
-              <label class="check-label consent"><input type="checkbox" aria-required="true" bind:checked={draft.confirmed} /><span>{t[consent]}</span></label>
-            {/if}
           </fieldset>
           <div class="run-row">
             {#if issue && !locked}
@@ -534,7 +504,7 @@
             {#if runningId && !result}
               <button id={`${uid}-stop`} type="button" class="control" disabled={cancelRequested} onclick={cancel}>{cancelRequested ? t.stopping : t.stop}</button>
             {:else}
-              <button type="button" class="control primary" disabled={locked || Boolean(issue) || Boolean(consent && !draft.confirmed)} onclick={run}>{preflight ? t.reviewRun : t.run}</button>
+              <button type="button" class="control primary" disabled={locked || Boolean(issue)} onclick={run}>{t.run}</button>
             {/if}
           </div>
           {#if problem}{@render problemDetails(problem)}{/if}
@@ -632,7 +602,7 @@
   {@const pathNote = isPath(field.kind) ? pathHint(field) : null}
   {@const bounds = numberBounds(spec.id, name)}
   {@const hint = disabled ? t[disabled] : pathNote ?? (knownJob && externalJobs ? t.externalJob :
-    name === 'job' && !jobs.length ? t.jobEmpty : name === 'replacement' ? t.removeText : name === 'base_url' ? t.baseUrlHint : null)}
+    name === 'job' && !jobs.length ? t.jobEmpty : name === 'replacement' ? t.removeText : null)}
   {@const description = [hint && `${key}-hint`, issue?.field === name && !locked && `${uid}-validation`].filter(Boolean).join(' ') || undefined}
   {@const invalid = issue?.field === name && issue.key !== 'missing' || undefined}
   {@const value = draft.text[name] ?? ''}
@@ -772,16 +742,14 @@
   .operation-heading { padding-block-end: 16px; margin-block-end: 16px; border-block-end: 1px solid var(--line-soft); }
   .operation h3 { margin: 4px 0 0; font-size: var(--text-lg); line-height: var(--leading-tight); font-weight: 650; }
   .form-fields, .advanced-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 16px 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
-  .form-fields > :is(.field-item, .check-label, .route, p, details), .advanced-fields > .field-item, .field-label:has(textarea), .field-label:has(input[type='password']) { grid-column: 1 / -1; }
+  .form-fields > :is(.field-item, .check-label, p, details), .advanced-fields > .field-item, .field-label:has(textarea), .field-label:has(input[type='password']) { grid-column: 1 / -1; }
   .field-item { display: grid; gap: 4px; min-width: 0; }
   .inline-label { display: block; }
   .required-mark { color: var(--cream); background: var(--cream-soft); border-radius: 3px; padding: 1px 4px; font-size: var(--text-2xs); margin-inline-start: 3px; }
-  .route { display: grid; gap: 4px; justify-items: start; }
   .advanced { border-block: 1px solid var(--line-soft); font-size: var(--text-sm); }
   .advanced summary { padding-block: 10px; color: var(--fg-2); cursor: pointer; }
   .advanced summary span { margin-inline-start: 6px; color: var(--fg-muted); font-size: var(--text-xs); }
   .advanced-fields { padding-block: 4px 16px; }
-  .consent, .preflight { padding: 10px 12px; border-inline-start: 2px solid var(--cream); background: var(--bg); font-size: var(--text-sm); }
   .destination { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--fg-muted); font-size: var(--text-xs); }
   .destination bdi { color: var(--fg); }
   .multi-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }

@@ -61,6 +61,9 @@ pub fn run(args: PublishArgs) -> Result<ExitCode, String> {
             &CancellationToken::new(),
         ))
         .map_err(|error| error.to_string())?;
-    crate::print_json(&serde_json::json!(publication.receipt));
+    // Rows still failed or pending were published in the source language.
+    let mut printed = serde_json::json!(publication.receipt);
+    printed["withheld_rows"] = publication.withheld_rows.into();
+    crate::print_json(&printed);
     Ok(ExitCode::SUCCESS)
 }

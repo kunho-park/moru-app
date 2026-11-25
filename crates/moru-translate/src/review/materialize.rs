@@ -8,7 +8,7 @@ use crate::job::{JobState, source_digest};
 use crate::lane::{EntryResult, EntryStatus, LaneFile};
 
 use super::storage::{Current, Snapshot};
-use super::{ReviewError, RowId};
+use super::{ReviewError, RowId, Withheld};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
@@ -20,7 +20,7 @@ pub(super) fn outputs(
     snapshot: Snapshot,
     scanned: &[LaneFile],
     purpose: Purpose,
-) -> Result<Vec<FileOutput>, ReviewError> {
+) -> Result<(Vec<FileOutput>, Withheld), ReviewError> {
     let Snapshot {
         record,
         files,
@@ -57,6 +57,7 @@ pub(super) fn outputs(
     }
 
     let mut entries = Vec::new();
+    let mut withheld = Withheld::default();
     for (file, rows) in files {
         let current_source = by_path.get(file.as_str()).map(|file| &file.source);
         for (key, base) in rows {
@@ -66,17 +67,11 @@ pub(super) fn outputs(
                 reviewed,
                 ..
             } = state.current(&file, &key, &base);
-            if matches!(status, EntryStatus::Failed | EntryStatus::Pending) {
-                if publishing {
-                    return Err(ReviewError::NotPublishable(
-                        "resolve failed or pending rows before publishing",
-                    ));
-                }
-                continue;
-            }
-            // Skipped rows without output still belong to the approved source
-            // inventory. A newly unsupported or replaced file is not an exclusion.
-            if (publishing || translated.is_some_and(|text| !text.is_empty()))
+            let unfinished = matches!(status, EntryStatus::Failed | EntryStatus::Pending);
+            // A publication checks every saved row against the approved
+            // source inventory, delivered or not; an export checks only what
+            // it writes. A newly unsupported or replaced file is not an exclusion.
+            if (publishing || (!unfinished && translated.is_some_and(|text| !text.is_empty())))
                 && current_source.and_then(|source| source.get(&key)) != Some(&base.source)
             {
                 return Err(ReviewError::Conflict {
@@ -84,11 +79,11 @@ pub(super) fn outputs(
                     reason: "the pack's source changed since translation; translate the current pack before exporting",
                 });
             }
-            if translated.is_none_or(str::is_empty) {
-                if publishing && status != EntryStatus::Skipped {
-                    return Err(ReviewError::NotPublishable(
-                        "the job has a missing translation",
-                    ));
+            if unfinished || translated.is_none_or(str::is_empty) {
+                match status {
+                    EntryStatus::Failed => withheld.failed += 1,
+                    EntryStatus::Skipped => {}
+                    _ => withheld.pending += 1,
                 }
                 continue;
             }
@@ -126,7 +121,7 @@ pub(super) fn outputs(
             ));
         }
     }
-    Ok(result)
+    Ok((result, withheld))
 }
 
 pub(super) fn generate(
@@ -146,7 +141,7 @@ pub(super) fn generate(
     {
         return Err(ReviewError::WrongJob);
     }
-    let files = outputs(snapshot, scanned, Purpose::Export)?;
+    let (files, _) = outputs(snapshot, scanned, Purpose::Export)?;
     check_routes(config, &files, Purpose::Export)?;
     output::generate(config, &files).map_err(ReviewError::Output)
 }

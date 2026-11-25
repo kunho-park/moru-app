@@ -9,7 +9,7 @@ use moru_core::lock::{self, Modpack, Origin};
 use moru_core::output::{self, OutputConfig};
 use moru_core::scanner::{Scanner, minecraft_version};
 use moru_translate::job::RESULT_FILE;
-use moru_translate::review::Review;
+use moru_translate::review::{Review, Withheld};
 use moru_translate::{JobDir, Stats, glossary_version, lane_files};
 use moru_web_client::{
     CancellationToken, CostStats, FileStats, Operation, PackFiles, PackMetadata, PackReceipt,
@@ -49,6 +49,9 @@ struct Prepared {
     files: PackFiles,
     namespace_packs: Vec<PathBuf>,
     excluded_source_files: usize,
+    withheld: Withheld,
+    /// The review revision a publication reflects; 0 for exports.
+    revision: u64,
 }
 
 /// Always render the reviewed rows from the selected job, never zip a modpack folder
@@ -96,12 +99,16 @@ fn prepare(
         .map(|terms| glossary_version(terms.rules()));
     let model = PublicModel::new(&record.model).ok();
     config.model = model.as_ref().map(|m| m.as_str().to_owned());
-    let mut rows = if publish.is_some() {
-        review.publication_outputs(&lanes)
+    let (mut rows, withheld, revision) = if publish.is_some() {
+        // Read before freezing the rows: a change committed in between only
+        // makes the receipt look older, never newer than what was sent.
+        let revision = review.revision().map_err(err)?;
+        let (rows, withheld) = review.publication_outputs(&lanes).map_err(err)?;
+        (rows, withheld, revision)
     } else {
-        review.file_outputs(&lanes)
-    }
-    .map_err(err)?;
+        let rows = review.file_outputs(&lanes).map_err(err)?;
+        (rows, Withheld::default(), 0)
+    };
     if let Some(metadata) = publish.as_deref() {
         // These labels are embedded verbatim in the downloadable lock (and
         // version in pack.mcmeta), outside the client's JSON privacy filter.
@@ -260,7 +267,7 @@ fn prepare(
         metadata.stats = PackStats {
             total_entries: Some(total),
             translated_entries: Some(translated + manual),
-            failed_entries: Some(0),
+            failed_entries: Some(withheld.failed as u64),
             tm_hits: Some(memory),
             coverage_percent: coverage,
             model: model.clone(),
@@ -296,8 +303,8 @@ fn prepare(
                 tm_hits: Some(memory),
                 manual_edits: Some(manual),
                 skipped: Some(skipped),
-                failed: Some(0),
-                pending: Some(0),
+                failed: Some(withheld.failed as u64),
+                pending: Some(withheld.pending as u64),
                 coverage_percent: coverage,
                 ..Default::default()
             }),
@@ -329,6 +336,8 @@ fn prepare(
         },
         namespace_packs,
         excluded_source_files,
+        withheld,
+        revision,
     })
 }
 
@@ -515,6 +524,10 @@ impl From<String> for PublishError {
 pub struct JobPublication {
     pub receipt: PackReceipt,
     pub excluded_source_files: usize,
+    /// Failed, pending or empty rows left in the source language.
+    pub withheld_rows: usize,
+    /// The review revision the published files reflect.
+    pub review_revision: u64,
 }
 
 /// Publish only the immutable, validated review snapshot. The staging directory outlives the PUTs and is removed on every exit path.
@@ -542,22 +555,28 @@ pub async fn publish_job(
             return Err("Tutorial and scripted test jobs cannot be published.".into());
         }
         let dir = TempDir::new().map_err(err)?;
-        let prepared = prepare(
+        let Prepared {
+            files,
+            excluded_source_files,
+            withheld,
+            revision,
+            ..
+        } = prepare(
             &job,
             dir.path(),
             Some(&mut metadata),
             ManualExportOptions::default(),
         )?;
+        let upload = PackUpload { metadata, files };
         Ok((
             dir,
-            PackUpload {
-                metadata,
-                files: prepared.files,
-            },
-            prepared.excluded_source_files,
+            upload,
+            excluded_source_files,
+            withheld.rows(),
+            revision,
         ))
     });
-    let (_dir, upload, excluded_source_files) = tokio::select! {
+    let (_dir, upload, excluded_source_files, withheld_rows, review_revision) = tokio::select! {
         result = staging => result.map_err(err)??,
         () = cancel.cancelled() => return Err("publication cancelled".to_owned().into()),
     };
@@ -568,6 +587,8 @@ pub async fn publish_job(
     Ok(JobPublication {
         receipt,
         excluded_source_files,
+        withheld_rows,
+        review_revision,
     })
 }
 
@@ -851,6 +872,146 @@ mod tests {
         assert!(prepared.excluded_source_files > 0);
         assert_eq!(metadata.description.as_deref(), Some(description.as_str()));
         assert_eq!(metadata.changelog.as_deref(), Some(changelog));
+    }
+
+    #[test]
+    fn publication_leaves_unfinished_rows_in_the_source_language_like_an_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let job = installable_job(&temp, false);
+        let root = Path::new(&job.record.modpack).to_owned();
+        let alpha = "assets/alpha/lang/en_us.json";
+        let beta = "assets/beta/lang/en_us.json";
+        let extra = "kubejs/assets/pack/lang/en_us.json";
+        let sources = [
+            json!({"item.alpha.one": "Read the book", "item.alpha.broken": "Mend the anvil"}),
+            json!({"item.beta.two": "Read the book"}),
+            json!({"gui.pack.extra": "Read the book", "gui.pack.later": "Open the gate"}),
+        ]
+        .map(|table| serde_json::to_vec(&table).unwrap());
+        let members = [(alpha, &sources[0]), (beta, &sources[1])].map(|(name, data)| NewMember {
+            name,
+            data,
+            deflate: false,
+        });
+        fs::write(root.join("mods/both.jar"), write_zip(&members).unwrap()).unwrap();
+        fs::write(root.join(extra), &sources[2]).unwrap();
+        let rows = [
+            (alpha, "item.alpha.one", "Read the book"),
+            (alpha, "item.alpha.broken", "Mend the anvil"),
+            (beta, "item.beta.two", "Read the book"),
+            (extra, "gui.pack.extra", "Read the book"),
+            (extra, "gui.pack.later", "Open the gate"),
+        ];
+        let save = |statuses: [&str; 5]| {
+            let entries: Vec<_> = rows
+                .iter()
+                .zip(statuses)
+                .map(|(&(path, key, source), status)| {
+                    json!({
+                        "file": if path == extra { path.to_owned() } else { format!("mods/both.jar!/{path}") },
+                        "key": key,
+                        "source_text": source,
+                        "translated_text": (status == "passed").then_some("책 읽기"),
+                        "errors": [],
+                        "status": status,
+                    })
+                })
+                .collect();
+            let stats = Stats {
+                total_entries: entries.len(),
+                ..Default::default()
+            };
+            job.write_result(&json!({"job": "export", "entries": entries, "stats": stats}))
+                .unwrap();
+        };
+        save(["passed", "failed", "passed", "passed", "pending"]);
+
+        let published = temp.path().join("published");
+        fs::create_dir(&published).unwrap();
+        let mut metadata = PackMetadata {
+            modpack_name: "Fixture".into(),
+            ..Default::default()
+        };
+        let prepared = prepare(&job, &published, Some(&mut metadata), Default::default()).unwrap();
+        assert_eq!(
+            prepared.withheld,
+            Withheld {
+                failed: 1,
+                pending: 1
+            }
+        );
+        assert_eq!(metadata.stats.failed_entries, Some(1));
+        assert_eq!(metadata.stats.translated_entries, Some(3));
+        assert_eq!(metadata.stats.coverage_percent, Some(60.0));
+        let strings = metadata
+            .stats_v2
+            .as_ref()
+            .and_then(|v2| v2.strings.as_ref())
+            .unwrap();
+        assert_eq!(
+            (strings.total, strings.failed, strings.pending),
+            (Some(5), Some(1), Some(1))
+        );
+        assert_eq!(strings.coverage_percent, Some(60.0));
+        let lock = fs::read_to_string(prepared.files.moru_lock.as_ref().unwrap()).unwrap();
+        assert_eq!(lock::Lock::parse(&lock).unwrap().entry_count(), 3);
+
+        // Players see the source text for withheld rows: absent from the
+        // resource pack, unchanged in the full override file.
+        let read = |zip: &Path, name: &str| -> serde_json::Value {
+            let bytes = Archive::open(zip).unwrap().read(name).unwrap().unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let resource_lang = "assets/alpha/lang/ko_kr.json";
+        let override_lang = "kubejs/assets/pack/lang/ko_kr.json";
+        let pack = prepared.files.resource_pack.as_deref().unwrap();
+        let overrides = prepared.files.overrides.as_deref().unwrap();
+        assert_eq!(
+            read(pack, resource_lang),
+            json!({"item.alpha.one": "책 읽기"})
+        );
+        assert_eq!(
+            read(overrides, override_lang),
+            json!({"gui.pack.extra": "책 읽기", "gui.pack.later": "Open the gate"})
+        );
+        let out = temp.path().join("exports");
+        fs::create_dir(&out).unwrap();
+        let exported = export_job_with_options(
+            &job,
+            &out,
+            ManualExportOptions {
+                bilingual: false,
+                per_mod: false,
+            },
+        )
+        .unwrap();
+        let dir = exported[0].parent().unwrap();
+        assert_eq!(
+            read(&dir.join("resource_pack.zip"), resource_lang),
+            read(pack, resource_lang)
+        );
+        assert_eq!(
+            read(&dir.join("overrides.zip"), override_lang),
+            read(overrides, override_lang)
+        );
+
+        let refusal = |metadata: &mut PackMetadata| {
+            prepare(&job, &published, Some(metadata), Default::default())
+                .err()
+                .unwrap()
+        };
+        save(["failed", "failed", "pending", "failed", "pending"]);
+        assert!(refusal(&mut metadata).contains("no translated rows can be delivered"));
+        save(["passed", "failed", "passed", "passed", "pending"]);
+        fs::write(
+            root.join(extra),
+            serde_json::to_vec(
+                &json!({"gui.pack.extra": "Read the book", "gui.pack.later": "Close the gate"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(refusal(&mut metadata).contains("source changed"));
     }
 
     #[test]

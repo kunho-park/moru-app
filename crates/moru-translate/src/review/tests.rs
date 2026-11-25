@@ -619,7 +619,7 @@ fn materialization_writes_real_pack_and_override_with_accurate_origins() {
 }
 
 #[test]
-fn publication_requires_completed_checked_deliverable_rows() {
+fn publication_withholds_unfinished_rows_exactly_like_an_export() {
     let rows = [
         row("menu.pending", "Erste Option", None, EntryStatus::Pending),
         row("menu.failed", "Zweite Option", None, EntryStatus::Failed),
@@ -629,6 +629,7 @@ fn publication_requires_completed_checked_deliverable_rows() {
             Some("Última opción"),
             EntryStatus::Warning,
         ),
+        row("menu.empty", "Leere Option", Some(""), EntryStatus::Passed),
     ];
     let fixture = Fixture::new(&rows);
     let files = fixture.write_sources(&rows);
@@ -643,13 +644,20 @@ fn publication_requires_completed_checked_deliverable_rows() {
     let mut reopened = fixture.reopen();
     reopened.record.state = JobState::Completed;
     reopened.save().unwrap();
-    assert!(matches!(
-        review.publication_outputs(&files),
-        Err(ReviewError::NotPublishable(
-            "resolve failed or pending rows before publishing"
-        ))
-    ));
-    assert_eq!(review.file_outputs(&files).unwrap()[0].fresh.len(), 1);
+    let (outputs, withheld) = review.publication_outputs(&files).unwrap();
+    assert_eq!(
+        withheld,
+        Withheld {
+            failed: 1,
+            pending: 2
+        }
+    );
+    assert_eq!(withheld.rows(), 3);
+    assert_eq!(
+        outputs[0].fresh.keys().collect::<Vec<_>>(),
+        ["menu.warning"]
+    );
+    assert_eq!(review.file_outputs(&files).unwrap(), outputs);
 
     let preview = review
         .propose_manual(&[
@@ -658,42 +666,56 @@ fn publication_requires_completed_checked_deliverable_rows() {
         ])
         .unwrap();
     let batch = review.commit(&preview, &select(&preview)).unwrap();
-    let outputs = review.publication_outputs(&files).unwrap();
-    assert_eq!(outputs[0].fresh.len(), 3);
-    assert_eq!(outputs[0].origins["menu.pending"], (Origin::Review, None));
+    let (fixed, withheld) = review.publication_outputs(&files).unwrap();
+    assert_eq!(
+        withheld,
+        Withheld {
+            failed: 0,
+            pending: 1
+        }
+    );
+    assert_eq!(fixed[0].fresh.len(), 3);
+    assert_eq!(fixed[0].origins["menu.pending"], (Origin::Review, None));
+    assert_eq!(fixed[0].fresh["menu.pending"], "Primera opción");
     let mut updated = files.clone();
     updated[0]
         .source
         .insert("menu.new".into(), "Neue Option".into());
     assert!(matches!(
         review.publication_outputs(&updated),
-        Err(ReviewError::NotPublishable(_))
-    ));
-    review.undo(batch.id).unwrap();
-    assert!(matches!(
-        review.publication_outputs(&files),
-        Err(ReviewError::NotPublishable(_))
-    ));
-    assert_eq!(outputs[0].fresh["menu.pending"], "Primera opción");
-
-    fixture.write_result(&[row(
-        "menu.skip",
-        "key.name",
-        Some("key.name"),
-        EntryStatus::Skipped,
-    )]);
-    let skipped = fixture.write_sources(&[row(
-        "menu.skip",
-        "key.name",
-        Some("key.name"),
-        EntryStatus::Skipped,
-    )]);
-    assert!(matches!(
-        review.publication_outputs(&skipped),
         Err(ReviewError::NotPublishable(
-            "no translated rows can be delivered"
+            "source files or keys changed; translate the updated pack before publishing"
         ))
     ));
+    review.undo(batch.id).unwrap();
+    assert_eq!(review.publication_outputs(&files).unwrap().1.rows(), 3);
+
+    // A withheld row still belongs to the approved source. An export never
+    // checks the rows it leaves out.
+    let mut changed = files.clone();
+    changed[0].source["menu.failed"] = "Andere Option".into();
+    assert!(matches!(
+        review.publication_outputs(&changed),
+        Err(ReviewError::Conflict { id: stale, .. }) if stale == id(&rows[1])
+    ));
+    assert_eq!(review.file_outputs(&changed).unwrap(), outputs);
+
+    let skipped = [row(
+        "menu.skip",
+        "key.name",
+        Some("key.name"),
+        EntryStatus::Skipped,
+    )];
+    for only in [&rows[..2], &skipped[..]] {
+        fixture.write_result(only);
+        let scan = fixture.write_sources(only);
+        assert!(matches!(
+            review.publication_outputs(&scan),
+            Err(ReviewError::NotPublishable(
+                "no translated rows can be delivered"
+            ))
+        ));
+    }
 }
 
 #[test]

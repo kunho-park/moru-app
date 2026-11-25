@@ -303,6 +303,21 @@ impl Journal {
         Ok(Self { path, saved })
     }
 
+    /// Every commit and undo appends one event, so the count marks any
+    /// review change. The file is replaced atomically: no lock is needed.
+    pub fn revision(job: &JobDir) -> Result<u64, ReviewError> {
+        #[derive(Deserialize)]
+        struct Events {
+            events: Vec<serde::de::IgnoredAny>,
+        }
+        let path = job.dir.join(REVIEW_FILE);
+        match File::open(&path) {
+            Ok(file) => Ok(read::<Events>(file, &path)?.events.len() as u64),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(JobError::Io(path, error).into()),
+        }
+    }
+
     fn batch(&self, id: u64) -> Option<&[Edit]> {
         let index = usize::try_from(id.checked_sub(1)?).ok()?;
         match self.saved.events.get(index)? {

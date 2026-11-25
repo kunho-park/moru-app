@@ -111,6 +111,21 @@ pub struct ReviewBatch {
     pub undone: bool,
 }
 
+/// Rows a publication leaves out, exactly as a local export does: the game
+/// shows their source text. Fixing them in review makes them deliverable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Withheld {
+    pub failed: usize,
+    /// Pending rows and rows that never got a translation.
+    pub pending: usize,
+}
+
+impl Withheld {
+    pub const fn rows(self) -> usize {
+        self.failed + self.pending
+    }
+}
+
 #[derive(Debug)]
 pub enum ReviewError {
     Job(JobError),
@@ -302,6 +317,12 @@ impl<'a> Review<'a> {
         retranslate::preview(snapshot, &glossary, &labels, selected, model).await
     }
 
+    /// A preview with nothing in it yet, for collecting answers that arrive
+    /// in several calls. Commit checks it against the job like any other.
+    pub fn empty_preview(&self) -> Result<ReviewPreview, ReviewError> {
+        Ok(ReviewPreview::new(&storage::load_record(self.job)?))
+    }
+
     /// Commit exactly these preview rows together. A conflict or blocking
     /// validation issue leaves every row unchanged.
     pub fn commit(
@@ -386,17 +407,28 @@ impl<'a> Review<'a> {
     /// instead of locking translations against a different source.
     pub fn file_outputs(&self, files: &[LaneFile]) -> Result<Vec<FileOutput>, ReviewError> {
         materialize::outputs(self.snapshot()?, files, materialize::Purpose::Export)
+            .map(|(outputs, _)| outputs)
     }
 
-    /// Freeze a complete, publishable result under the job lock. Unlike
-    /// local exports, public artifacts cannot omit failed or pending rows.
-    pub fn publication_outputs(&self, files: &[LaneFile]) -> Result<Vec<FileOutput>, ReviewError> {
+    /// Freeze a completed job's deliverable rows under the job lock. Failed,
+    /// pending and empty rows are left out as a local export leaves them out,
+    /// and counted; every saved row must still match the scanned source.
+    pub fn publication_outputs(
+        &self,
+        files: &[LaneFile],
+    ) -> Result<(Vec<FileOutput>, Withheld), ReviewError> {
         let _lock = lock_job(self.job)?;
         materialize::outputs(
             Snapshot::load(self.job)?,
             files,
             materialize::Purpose::Publish,
         )
+    }
+
+    /// Rises with every committed change and undo. Recorded with a
+    /// publication or export, it tells whether reviewed rows moved on since.
+    pub fn revision(&self) -> Result<u64, ReviewError> {
+        Journal::revision(self.job)
     }
 
     /// Rebuild both resource-pack and override outputs with the core writer.

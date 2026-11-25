@@ -209,6 +209,12 @@ impl WebClient {
         self
     }
 
+    /// Registrations without a token are anonymous desktop uploads; the
+    /// site attributes them to no account.
+    pub fn signed_in(&self) -> bool {
+        self.token.is_some()
+    }
+
     pub async fn compatible(
         &self,
         query: &CompatibleQuery,

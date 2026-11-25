@@ -109,9 +109,11 @@ Manual export opens the new directory containing the files in the system file ma
 
 Before the first batch, a name that labels many lines (`Better Blockz: …`) gets one rendering for the whole job (*Unify recurring names*), used by every batch, resumed run and retranslation. For a job translated earlier, *Review → Unify names* picks one rendering per name and applies it without a model call; undo works as usual. A glossary mismatch is kept as a warning and never blocks an edit.
 
-Only Minecraft's own names for blocks, items, mobs, effects, enchantments and biomes reach the model as reference; its menu and option strings don't. Review changes rebuild the automatic export within seconds; a manual export stays as it was.
+Only Minecraft's own names for blocks, items, mobs, effects, enchantments and biomes reach the model as reference; its menu and option strings don't. Review changes rebuild the automatic export within seconds; a manual export stays as it was. Opening a job from 0.1.5 rebuilds its automatic export once, with the new names and no `moru.lock` inside the ZIPs.
 
-A local model that publishes nothing starts translating without a question; otherwise one question shows the model, line count, estimate and where it will be published. A pack picked from the launcher list or named in chat is checked right away, and the list shows each pack's name, version and loader. While a translation runs, lanes are named after their mod or folder, the panel shows the remaining time and lines per minute, and *Review* opens once the run pauses, stops or finishes. Review issues appear in the app's language, with placeholders as the source writes them (`%1$s`).
+Publishing sends the pack's name, version, Minecraft version and loader as the launcher records them (CurseForge, Modrinth, Prism/MultiMC), as 1.4.0 did. A folder with no pack name, such as a plain `.minecraft`, stays private.
+
+A local model that publishes nothing starts translating without a question; otherwise one question shows the model, the lines to send, the estimate and where it will be published. A pack picked from the launcher list or named in chat is checked right away, and the list shows each pack's name, version and loader. While a translation runs, lanes are named after their mod or folder, the panel shows the remaining time and lines per minute, and *Review* opens once the run pauses, stops or finishes. Review issues appear in the app's language, with placeholders as the source writes them (`%1$s`).
 
 `moru translate` reuses validated lines from the same language pair and glossary. `--no-tm` skips the memory.
 To bring over 1.4.0's memory, run `moru tm import-v1` (or pass the path to `tm.sqlite3`). It reads the old file without changing it

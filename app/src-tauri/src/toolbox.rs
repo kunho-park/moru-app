@@ -516,7 +516,7 @@ fn explain(stop: Stop, output: &Capture<'_>) -> Result<i32, String> {
     Ok(stop.code())
 }
 
-fn tool_data_scope(wb: &Workbench, data: &Path) -> Result<Lease, String> {
+pub(crate) fn tool_data_scope(wb: &Workbench, data: &Path) -> Result<Lease, String> {
     wb.lease(&format!("tool-data:{}", paths::path_value(data)?), None)
 }
 
@@ -891,7 +891,7 @@ fn prepare_local(
     })
 }
 
-fn sync_origin(wb: &Workbench, selected: Option<&str>) -> Result<String, String> {
+pub(crate) fn sync_origin(wb: &Workbench, selected: Option<&str>) -> Result<String, String> {
     let configured = wb
         .web_origin()
         .ok_or("Glossary sync is offline without a configured loopback web service.")?;

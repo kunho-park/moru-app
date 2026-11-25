@@ -614,6 +614,162 @@ async fn pause_finishes_in_flight_batches_and_resume_sends_nothing_twice() {
     );
 }
 
+/// One entry per request, four at once, no repairs: enough separate calls
+/// to watch admission change under a moved ceiling.
+fn one_line_options() -> JobOptions {
+    JobOptions {
+        max_concurrent: 4,
+        batch_size: 1,
+        max_refine: 0,
+        ..plain_options()
+    }
+}
+
+fn slow_echo() -> ScriptedModel {
+    ScriptedModel::new("test/echo", |messages: &Messages| {
+        echo(messages).after(Duration::from_millis(20))
+    })
+}
+
+#[tokio::test]
+async fn a_lowered_ceiling_holds_back_new_requests_until_fewer_are_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = new_job(dir.path(), "ja_jp", "test/echo", one_line_options());
+    let lane_files = files("ja_jp");
+    let model = slow_echo();
+    let control = JobControl::new();
+    // In flight now, the most before the change, the most at any request
+    // started after it.
+    let flight = Mutex::new((0usize, 0usize, None::<usize>));
+    let events = |event: &LaneEvent| {
+        let mut flight = flight.lock().unwrap();
+        let (now, before, after) = &mut *flight;
+        match event {
+            LaneEvent::BatchStarted { .. } => {
+                *now += 1;
+                if let Some(most) = after {
+                    *most = (*most).max(*now);
+                } else {
+                    *before = (*before).max(*now);
+                    if *now == 4 {
+                        control.set_concurrency(2);
+                        *after = Some(0);
+                    }
+                }
+            }
+            LaneEvent::BatchFinished { .. } => *now -= 1,
+            _ => {}
+        }
+    };
+    let terms = StaticTerms::default();
+    let outcome = run_job(
+        &mut job,
+        JobRun {
+            files: &lane_files,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &control,
+            events: &events,
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome.stop, Stop::Completed);
+    let (now, before, after) = flight.into_inner().unwrap();
+    assert_eq!((now, before), (0, 4));
+    // Requests kept going, never more than two at once.
+    assert!(matches!(after, Some(1..=2)), "{after:?} in flight");
+    assert_eq!(job.record.options.max_concurrent, 2);
+}
+
+#[tokio::test]
+async fn a_changed_ceiling_is_saved_at_once_and_the_resumed_run_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = new_job(dir.path(), "ja_jp", "test/echo", one_line_options());
+    let id = job.record.id.clone();
+    let lane_files = files("ja_jp");
+    let model = slow_echo();
+    let control = JobControl::new();
+    let in_flight = Mutex::new(0usize);
+    let on_disk = Mutex::new(None);
+    let events = |event: &LaneEvent| match event {
+        LaneEvent::BatchStarted { .. } => {
+            let mut now = in_flight.lock().unwrap();
+            *now += 1;
+            if control.concurrency().is_none() {
+                if *now == 4 {
+                    control.set_concurrency(1);
+                }
+            } else if !control.is_paused() {
+                // The first request under the new ceiling: job.json has it
+                // while the run still goes, so a crash would not lose it.
+                let record = JobDir::open(dir.path(), &id).unwrap().record;
+                *on_disk.lock().unwrap() = Some(record.options.max_concurrent);
+                control.pause();
+            }
+        }
+        LaneEvent::BatchFinished { .. } => *in_flight.lock().unwrap() -= 1,
+        _ => {}
+    };
+    let terms = StaticTerms::default();
+    let outcome = run_job(
+        &mut job,
+        JobRun {
+            files: &lane_files,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &control,
+            events: &events,
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome.stop, Stop::Paused(_)));
+    assert_eq!(on_disk.into_inner().unwrap(), Some(1));
+
+    // Resume in a fresh process: one request at a time.
+    let mut job = JobDir::open(dir.path(), &id).unwrap();
+    assert_eq!(job.record.state, JobState::Paused);
+    assert_eq!(job.record.options.max_concurrent, 1);
+    let model = slow_echo();
+    let control = JobControl::new();
+    let flight = Mutex::new((0usize, 0usize));
+    let events = |event: &LaneEvent| {
+        let mut flight = flight.lock().unwrap();
+        match event {
+            LaneEvent::BatchStarted { .. } => {
+                flight.0 += 1;
+                flight.1 = flight.1.max(flight.0);
+            }
+            LaneEvent::BatchFinished { .. } => flight.0 -= 1,
+            _ => {}
+        }
+    };
+    let outcome = run_job(
+        &mut job,
+        JobRun {
+            files: &lane_files,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &control,
+            events: &events,
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert!(!model.requests().is_empty());
+    assert_eq!(flight.into_inner().unwrap(), (0, 1));
+    assert_eq!(job.record.options.max_concurrent, 1);
+}
+
 #[tokio::test]
 async fn quota_errors_pause_with_the_providers_resume_time() {
     let dir = tempfile::tempdir().unwrap();

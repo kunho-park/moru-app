@@ -12,7 +12,8 @@ use moru_core::raster::Candidate;
 use moru_desktop::Job;
 use moru_desktop::{
     Account, CatalogEntry, ChatEvent, ChatResult, Environment, ExportResult, FolderPurpose,
-    JobEvent, JobResult, Publication, ScanSummary, Settings, Shell, Workbench, WorkspaceState,
+    JobDeletion, JobEvent, JobResult, Publication, ScanSummary, Settings, Shell, Workbench,
+    WorkspaceState,
 };
 use moru_desktop::{
     ChatGptAccount, ChatGptProfile, ProviderPage, ToolEvent, ToolPick, ToolPickKind, ToolResult,
@@ -23,6 +24,7 @@ use moru_desktop::{
     PictureMode, PictureOriginal, PicturePreview, PictureRegion, WorldChange, WorldProposal,
     WorldScan,
 };
+use moru_translate::TermMessage;
 use moru_translate::review::{
     AiReview, ManualEdit, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow, ReviewTerm, RowId,
 };
@@ -175,6 +177,7 @@ commands! {
     review_edit(id: String, edits: Vec<ManualEdit>) -> ReviewPreview;
     review_commit(id: String, preview: ReviewPreview, rows: Vec<RowId>) -> ReviewBatch;
     review_batches(id: String) -> Vec<ReviewBatch>;
+    job_term_messages(id: String) -> Vec<TermMessage>;
     review_undo(id: String, batch: u64) -> ReviewBatch;
     review_terms(id:String,query:String) -> Vec<ReviewTerm>;
     review_term_replace(id:String,term:ReviewTerm,find:String,rows:Option<Vec<RowId>>) -> ReviewPreview;
@@ -184,6 +187,7 @@ commands! {
     open_export_folder(id:String) -> ();
     open_instance_folder(id:Option<String>) -> ();
     rename_job(id:String,name:String) -> Job;
+    delete_jobs(ids:Vec<String>) -> JobDeletion;
     save_job_log(id:String) -> bool;
     publish_job(id: String) -> Publication;
     login_web(attempt_id:String) -> Option<Account>;
@@ -316,6 +320,15 @@ fn cancel_job(backend: State<'_, DesktopState>, id: String) -> Result<(), String
 }
 
 #[tauri::command]
+fn set_job_concurrency(
+    backend: State<'_, DesktopState>,
+    id: String,
+    limit: usize,
+) -> Result<(), String> {
+    backend.ready()?.set_job_concurrency(&id, limit)
+}
+
+#[tauri::command]
 async fn chat(
     backend: State<'_, DesktopState>,
     text: String,
@@ -443,12 +456,14 @@ fn main() -> std::process::ExitCode {
             resume_job,
             pause_job,
             cancel_job,
+            set_job_concurrency,
             review_rows,
             review_replace,
             review_edit,
             review_retranslate,
             review_commit,
             review_batches,
+            job_term_messages,
             review_undo,
             review_terms,
             review_term_replace,
@@ -459,6 +474,7 @@ fn main() -> std::process::ExitCode {
             open_export_folder,
             open_instance_folder,
             rename_job,
+            delete_jobs,
             save_job_log,
             publish_job,
             login_web,

@@ -1,5 +1,5 @@
-//! Words for the native spending prompts, in the app's language: a short
-//! question and the numbers behind it.
+//! Words for the native prompts before money is spent or saved data is
+//! deleted, in the app's language: a short question and the numbers behind it.
 
 use moru_llm::Model;
 
@@ -53,6 +53,66 @@ pub(crate) fn retranslate(lang: Lang, model: &Model, rows: usize) -> (&'static s
         title,
         format!("{question}\n{}/{} · {price}", model.provider, model.id),
     )
+}
+
+/// What a job deletion asks about: the jobs by state, how many of them are
+/// on the site, and their size on disk when it was quick to count.
+pub(crate) struct JobsToDelete<'a> {
+    pub(crate) paused: usize,
+    pub(crate) completed: usize,
+    pub(crate) cancelled: usize,
+    pub(crate) published: usize,
+    pub(crate) site: Option<&'a str>,
+    pub(crate) bytes: Option<u64>,
+}
+
+/// The one prompt before jobs are deleted.
+pub(crate) fn delete_jobs(lang: Lang, jobs: &JobsToDelete<'_>) -> (&'static str, String) {
+    let title = lang.pick(["작업 삭제", "Delete jobs", "作業を削除", "删除任务"]);
+    let total = jobs.paused + jobs.completed + jobs.cancelled;
+    let n = count(total);
+    let mut lines = vec![match lang {
+        Lang::Ko => format!("작업 {n}개를 지울까요?"),
+        Lang::En if total == 1 => "Delete 1 job?".to_owned(),
+        Lang::En => format!("Delete {n} jobs?"),
+        Lang::Ja => format!("作業 {n} 件を削除しますか？"),
+        Lang::Zh => format!("删除 {n} 个任务吗？"),
+    }];
+    let states: Vec<String> = [
+        (jobs.paused, ["일시정지", "paused", "一時停止", "已暂停"]),
+        (jobs.completed, ["완료", "completed", "完了", "已完成"]),
+        (jobs.cancelled, ["중지", "cancelled", "中止", "已取消"]),
+    ]
+    .into_iter()
+    .filter(|(jobs, _)| *jobs > 0)
+    .map(|(jobs, words)| {
+        let (n, word) = (count(jobs), lang.pick(words));
+        match lang {
+            Lang::En => format!("{n} {word}"),
+            _ => format!("{word} {n}"),
+        }
+    })
+    .collect();
+    lines.push(states.join(" · "));
+    if let (1.., Some(site)) = (jobs.published, jobs.site) {
+        let n = count(jobs.published);
+        lines.push(match lang {
+            Lang::Ko => format!("{site}에 올림 {n}"),
+            Lang::En => format!("{n} published to {site}"),
+            Lang::Ja => format!("{site} に公開済み {n}"),
+            Lang::Zh => format!("已发布到 {site} {n}"),
+        });
+    }
+    if let Some(bytes) = jobs.bytes {
+        let size = size(bytes);
+        lines.push(match lang {
+            Lang::Ko => format!("용량 {size}"),
+            Lang::En => format!("{size} on disk"),
+            Lang::Ja => format!("容量 {size}"),
+            Lang::Zh => format!("占用 {size}"),
+        });
+    }
+    (title, lines.join("\n"))
 }
 
 /// What a call to `model` costs: nothing on the person's own machine, the
@@ -110,6 +170,24 @@ pub(crate) fn count(value: usize) -> String {
     out
 }
 
+/// A size in decimal units with at most one decimal: 812 B, 4.2 kB, 12 MB.
+pub(crate) fn size(bytes: u64) -> String {
+    let (mut value, mut unit) = (bytes as f64, "B");
+    for next in ["kB", "MB", "GB", "TB"] {
+        // 999.96 kB would print as 1000 kB.
+        if value < 999.95 {
+            break;
+        }
+        value /= 1000.0;
+        unit = next;
+    }
+    let text = format!("{value:.1}");
+    format!(
+        "{} {unit}",
+        text.trim_end_matches('0').trim_end_matches('.')
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use moru_llm::Protocol;
@@ -136,5 +214,57 @@ mod tests {
             "$3 in · $15 out per 1M tokens"
         );
         assert_eq!(Lang::of("fr"), Lang::Ko);
+    }
+
+    #[test]
+    fn deleting_jobs_asks_with_counts_by_state_the_published_ones_and_the_size() {
+        let jobs = JobsToDelete {
+            paused: 2,
+            completed: 1,
+            cancelled: 0,
+            published: 1,
+            site: Some("moru.gg"),
+            bytes: Some(12_400_000),
+        };
+        assert_eq!(
+            delete_jobs(Lang::Ko, &jobs),
+            (
+                "작업 삭제",
+                "작업 3개를 지울까요?\n일시정지 2 · 완료 1\nmoru.gg에 올림 1\n용량 12.4 MB".into()
+            )
+        );
+        assert_eq!(
+            delete_jobs(Lang::En, &jobs).1,
+            "Delete 3 jobs?\n2 paused · 1 completed\n1 published to moru.gg\n12.4 MB on disk"
+        );
+        assert_eq!(
+            delete_jobs(Lang::Ja, &jobs).1,
+            "作業 3 件を削除しますか？\n一時停止 2 · 完了 1\nmoru.gg に公開済み 1\n容量 12.4 MB"
+        );
+        assert_eq!(
+            delete_jobs(Lang::Zh, &jobs).1,
+            "删除 3 个任务吗？\n已暂停 2 · 已完成 1\n已发布到 moru.gg 1\n占用 12.4 MB"
+        );
+        // Nothing published and a size too slow to count leave their lines out.
+        let one = JobsToDelete {
+            paused: 0,
+            completed: 0,
+            cancelled: 1,
+            published: 0,
+            site: Some("moru.gg"),
+            bytes: None,
+        };
+        assert_eq!(delete_jobs(Lang::En, &one).1, "Delete 1 job?\n1 cancelled");
+        assert_eq!(
+            delete_jobs(Lang::Ko, &one).1,
+            "작업 1개를 지울까요?\n중지 1"
+        );
+        assert_eq!(size(0), "0 B");
+        assert_eq!(size(812), "812 B");
+        assert_eq!(size(1_000), "1 kB");
+        assert_eq!(size(4_210), "4.2 kB");
+        assert_eq!(size(999_960), "1 MB");
+        assert_eq!(size(12_400_000), "12.4 MB");
+        assert_eq!(size(3_060_000_000), "3.1 GB");
     }
 }

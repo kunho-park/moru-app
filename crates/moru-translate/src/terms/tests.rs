@@ -1,0 +1,717 @@
+use std::sync::{Arc, Mutex};
+
+use indexmap::IndexMap;
+use moru_core::batching::Entries;
+use moru_core::glossary::miner::TermCandidate;
+use moru_core::glossary::store::RunGlossary;
+use moru_core::glossary::{GlossaryStore, LangPair, TermOrigin, TermRule};
+use serde_json::json;
+
+use super::curate::{CurateRun, accept, curate_job, mine};
+use super::desk::{Desk, Raised, Row};
+use super::ledger::{Ledger, LedgerView};
+use super::{
+    LedgerEntry, LedgerOrigin, MAX_ANSWER_CALLS, MAX_MESSAGES, MessageKind, QUESTIONS_PER_CALL,
+    Reason, Recipient, Sender, TermLog, TermMessage, read_messages,
+};
+use crate::job::{JobDir, JobOptions, JobRecord, JobState, LedgerCall};
+use crate::lane::{LaneEvent, LaneFile, TransportPolicy};
+use crate::model::{Reply, ScriptedModel, user_fields};
+use crate::prompt::{Messages, parse_term_rules};
+
+fn pair() -> LangPair {
+    LangPair::new("en_us", "ko_kr")
+}
+
+fn job(dir: &std::path::Path) -> JobDir {
+    JobDir::create(
+        dir,
+        JobRecord {
+            id: "terms".into(),
+            modpack: dir.to_string_lossy().into_owned(),
+            source: "en_us".into(),
+            target: "ko_kr".into(),
+            model: "test/curator".into(),
+            options: JobOptions {
+                curate_terms: true,
+                max_concurrent: 2,
+                ..JobOptions::default()
+            },
+            state: JobState::Running,
+            pause: None,
+            usage: Default::default(),
+            created_ms: 0,
+            updated_ms: 0,
+        },
+    )
+    .unwrap()
+}
+
+fn file() -> LaneFile {
+    let mut source = Entries::new();
+    source.insert("item.mod.storm_hammer".into(), "Storm Hammer".into());
+    source.insert("item.mod.void_lantern".into(), "Void Lantern".into());
+    source.insert(
+        "tip.hammer".into(),
+        "Strike twice with the Storm Hammer to call lightning".into(),
+    );
+    source.insert("tip.reactor".into(), "The Ender Reactor needs fuel".into());
+    source.insert("tip.reactor2".into(), "Feed the Ender Reactor".into());
+    LaneFile {
+        path: "assets/mod/lang/en_us.json".into(),
+        handler: "language".into(),
+        namespace: "mod".into(),
+        source,
+        existing: Entries::new(),
+    }
+}
+
+fn candidates(rows: &[(&str, usize)]) -> Vec<TermCandidate> {
+    rows.iter()
+        .map(|(term, count)| TermCandidate {
+            term: (*term).into(),
+            count: *count,
+            from_name_key: true,
+            contexts: Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn mining_skips_what_the_glossary_has() {
+    let file = file();
+    let known = [TermRule::new(
+        "Void Lantern",
+        "공허 랜턴",
+        TermOrigin::Manual,
+    )];
+    let mined = mine(
+        file.source.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        &known,
+        || false,
+    )
+    .unwrap();
+    let terms: Vec<&str> = mined.iter().map(|c| c.term.as_str()).collect();
+    assert!(terms.contains(&"Storm Hammer"));
+    assert!(terms.contains(&"Ender Reactor"));
+    assert!(!terms.contains(&"Void Lantern"));
+}
+
+#[test]
+fn accepted_rules_name_only_what_the_chunk_sent() {
+    let sent = candidates(&[("Storm Hammer", 3), ("Ender Reactor", 2)]);
+    let chunk: Vec<&TermCandidate> = sent.iter().collect();
+    let rules = parse_term_rules(
+        &json!({"term_rules": [
+            {"term_ko": "폭풍 망치", "preferred_style": "한글 표기", "aliases": ["storm hammer"]},
+            {"term_ko": "유령", "preferred_style": "x", "aliases": ["Ghost"]},
+            {"term_ko": "Ender Reactor", "preferred_style": "keep", "aliases": ["Ender Reactor"]},
+            {"term_ko": "두 번째", "preferred_style": "x", "aliases": ["Storm Hammer"]},
+            {"term_ko": "{{ARG}} 망치", "preferred_style": "x", "aliases": ["Storm Hammer"]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let accepted = accept(&chunk, &rules);
+    assert_eq!(accepted.len(), 2);
+    assert_eq!(accepted[0].source, "Storm Hammer");
+    assert_eq!(accepted[0].rendering.as_deref(), Some("폭풍 망치"));
+    // A rendering equal to the term keeps it as it is.
+    assert_eq!(accepted[1].source, "Ender Reactor");
+    assert_eq!(accepted[1].rendering, None);
+}
+
+#[test]
+fn schema_errors_read_like_v1_feedback() {
+    let error = parse_term_rules(
+        &json!({"term_rules": [{"term_ko": "망치", "category": "weapon"}]}).to_string(),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .message
+            .starts_with("2 validation errors for list[TermRule]")
+    );
+    assert!(
+        error
+            .message
+            .contains("0.preferred_style\n  Field required")
+    );
+    assert!(
+        error
+            .message
+            .contains("0.category\n  Input should be 'item'")
+    );
+    assert!(parse_term_rules("I cannot comply.").is_err());
+}
+
+/// The curator a test scripts: per call, what the model answers.
+fn curator(answers: Vec<String>) -> (Arc<ScriptedModel>, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let feedback = seen.clone();
+    let turns = Mutex::new(answers.into_iter());
+    let model = ScriptedModel::new("test/curator", move |messages: &Messages| {
+        let fields = user_fields(&messages.user);
+        feedback
+            .lock()
+            .unwrap()
+            .push(fields.get("feedback").cloned().unwrap_or_default());
+        match turns.lock().unwrap().next() {
+            Some(text) => Reply::text(text).costing(100, 20, 0.01),
+            None => Reply::error(Some(400), "no turn left"),
+        }
+    });
+    (Arc::new(model), seen)
+}
+
+#[tokio::test]
+async fn curation_retries_with_feedback_then_becomes_ledger_version_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = job(dir.path());
+    let store = GlossaryStore::new(dir.path().join("glossaries"));
+    let base = RunGlossary::new(pair(), Vec::new());
+    let (model, feedback) = curator(vec![
+        json!({"term_rules": [{"term_ko": "폭풍 망치", "aliases": ["Storm Hammer"]}]}).to_string(),
+        json!({"term_rules": [
+            {"term_ko": "폭풍 망치", "preferred_style": "한글", "aliases": ["Storm Hammer"]},
+            {"term_ko": "공허", "preferred_style": "x", "aliases": ["Ghost"]}
+        ]})
+        .to_string(),
+    ]);
+    let events = Mutex::new(Vec::new());
+    let sink = |event: &LaneEvent| events.lock().unwrap().push(event.clone());
+    let files = [file()];
+    let control = crate::JobControl::new();
+    let curated = curate_job(
+        &mut job,
+        &base,
+        CurateRun {
+            files: &files,
+            model: model.as_ref(),
+            control: &control,
+            events: &sink,
+            store: Some(&store),
+            transport: TransportPolicy::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // The first answer broke the schema; the retry carried its errors.
+    let feedback = feedback.lock().unwrap().clone();
+    assert_eq!(feedback.len(), 2);
+    assert!(feedback[0].is_empty());
+    assert!(feedback[1].contains("preferred_style"));
+    assert_eq!(curated.usage.calls, 2);
+    assert_eq!(job.record.usage.calls, 2);
+    assert_eq!(curated.entries.len(), 1);
+    assert_eq!(curated.entries[0].rendering.as_deref(), Some("폭풍 망치"));
+    // Journaled as the ledger's version 1, kept as the person's rows.
+    let state = job.checkpoint.terms(&pair()).unwrap();
+    assert!(state.curated);
+    assert_eq!(state.ledger.version(), 1);
+    assert_eq!(
+        store
+            .load(&pair())
+            .iter()
+            .map(|rule| (rule.source.as_str(), rule.origin))
+            .collect::<Vec<_>>(),
+        [("Storm Hammer", TermOrigin::Extracted)]
+    );
+    let progressed = events.lock().unwrap().iter().any(|event| {
+        matches!(
+            event,
+            LaneEvent::Preparing {
+                phase: "terms",
+                done: Some(1),
+                total: Some(1)
+            }
+        )
+    });
+    assert!(progressed);
+    let summary = read_messages(&job.dir).unwrap();
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].kind, MessageKind::Curated);
+    assert_eq!((summary[0].rows, summary[0].ledger), (1, 1));
+    // Resumed: the journal's result, no call.
+    let calls = model.requests().len();
+    let again = curate_job(
+        &mut job,
+        &base,
+        CurateRun {
+            files: &files,
+            model: model.as_ref(),
+            control: &control,
+            events: &sink,
+            store: Some(&store),
+            transport: TransportPolicy::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(again.entries, curated.entries);
+    assert_eq!(model.requests().len(), calls);
+}
+
+#[tokio::test]
+async fn a_chunk_that_never_fits_the_schema_is_skipped_after_two_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = job(dir.path());
+    let (model, _) = curator(vec![
+        "nonsense".into(),
+        "nonsense".into(),
+        "nonsense".into(),
+    ]);
+    let files = [file()];
+    let control = crate::JobControl::new();
+    let curated = curate_job(
+        &mut job,
+        &RunGlossary::new(pair(), Vec::new()),
+        CurateRun {
+            files: &files,
+            model: model.as_ref(),
+            control: &control,
+            events: &|_| {},
+            store: None,
+            transport: TransportPolicy::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(curated.entries.is_empty());
+    assert_eq!(model.requests().len(), 3);
+}
+
+#[test]
+fn ledger_records_replay_and_old_journals_have_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = job(dir.path());
+    job.checkpoint.start(json!({})).unwrap();
+    assert_eq!(job.ledger().unwrap(), Ledger::default());
+    let mut ledger = Ledger::default();
+    let curated = ledger.decide(
+        "Storm Hammer",
+        Some("폭풍 망치".into()),
+        &[],
+        LedgerOrigin::Curated,
+    );
+    job.checkpoint
+        .record_ledger(&pair(), LedgerCall::Curation, &[curated])
+        .unwrap();
+    let answer = ledger.decide(
+        "Storm Hammer",
+        Some("천둥 망치".into()),
+        &[],
+        LedgerOrigin::Answer,
+    );
+    job.checkpoint
+        .record_ledger(&pair(), LedgerCall::Answer, &[answer])
+        .unwrap();
+    job.checkpoint
+        .record_ledger(&pair(), LedgerCall::Answer, &[])
+        .unwrap();
+    let state = job.checkpoint.load().unwrap().terms(&pair());
+    assert_eq!(state.ledger, ledger);
+    assert_eq!(state.answer_calls, 2);
+    assert_eq!(
+        state.ledger.get("storm hammer", &[]).unwrap().target(),
+        "천둥 망치"
+    );
+    assert!(
+        job.checkpoint
+            .terms(&LangPair::new("en_us", "ja_jp"))
+            .unwrap()
+            .ledger
+            .is_empty()
+    );
+}
+
+fn row<'r>(file: &'r str, key: &'r str, source: &'r str, output: &'r str) -> Row<'r> {
+    Row {
+        file,
+        key,
+        source,
+        protected: source,
+        raw: output,
+        output,
+    }
+}
+
+fn observe(desk: &Desk, rows: &[Row<'_>], batch: u64, seen: u64) -> Vec<Raised> {
+    desk.observe(
+        rows,
+        &Sender::Lane {
+            request_id: batch,
+            file: "f".into(),
+        },
+        batch,
+        seen,
+        "ko_kr",
+        &|_, _| None,
+        true,
+    )
+}
+
+fn opened(raised: &[Raised]) -> Vec<(Reason, String)> {
+    raised
+        .iter()
+        .filter_map(|raised| match raised {
+            Raised::Opened(question) => Some((question.reason, question.term.clone())),
+            Raised::Settled(..) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_name_translated_two_ways_is_a_duplicate() {
+    let desk = Desk::default();
+    assert!(
+        observe(
+            &desk,
+            &[row("a", "item.x.hammer", "Storm Hammer", "폭풍 망치")],
+            1,
+            0
+        )
+        .is_empty()
+    );
+    // The same answer again asks nothing.
+    assert!(
+        observe(
+            &desk,
+            &[row("b", "item.y.hammer", "Storm Hammer", "폭풍 망치")],
+            2,
+            0
+        )
+        .is_empty()
+    );
+    let raised = observe(
+        &desk,
+        &[row("c", "block.z.hammer", "Storm Hammer", "스톰 해머")],
+        3,
+        0,
+    );
+    assert_eq!(
+        opened(&raised),
+        [(Reason::Duplicate, "Storm Hammer".to_owned())]
+    );
+    let Raised::Opened(question) = &raised[0] else {
+        unreachable!()
+    };
+    assert_eq!(question.ranked(), ["폭풍 망치", "스톰 해머"]);
+    assert_eq!(question.rows.len(), 3);
+}
+
+#[test]
+fn homographs_under_different_kinds_of_keys_are_no_duplicate() {
+    let desk = Desk::default();
+    observe(
+        &desk,
+        &[row("a", "entity.minecraft.wither", "Wither", "위더")],
+        1,
+        0,
+    );
+    let raised = observe(
+        &desk,
+        &[row("a", "effect.minecraft.wither", "Wither", "시듦")],
+        2,
+        0,
+    );
+    assert!(raised.is_empty());
+}
+
+#[test]
+fn an_undecided_candidate_read_two_ways_across_batches_is_unresolved() {
+    let desk = Desk::default();
+    desk.watch(&candidates(&[("Ender Reactor", 4)]));
+    let first = observe(
+        &desk,
+        &[row(
+            "a",
+            "tip.a",
+            "Ender Reactor: Fuel",
+            "엔더 원자로: 연료",
+        )],
+        1,
+        0,
+    );
+    assert!(first.is_empty());
+    // Two renderings inside one batch are no evidence yet.
+    let same = observe(
+        &desk,
+        &[row("a", "tip.b", "Ender Reactor: Heat", "엔더 반응로: 열")],
+        1,
+        0,
+    );
+    assert!(same.is_empty());
+    let raised = observe(
+        &desk,
+        &[row(
+            "a",
+            "tip.c",
+            "Ender Reactor: Core",
+            "엔더 반응로: 코어",
+        )],
+        2,
+        0,
+    );
+    assert_eq!(
+        opened(&raised),
+        [(Reason::Unresolved, "Ender Reactor".to_owned())]
+    );
+    // A sentence that only mentions the term is never read for a rendering.
+    let other = Desk::default();
+    other.watch(&candidates(&[("Ender Reactor", 4)]));
+    observe(
+        &other,
+        &[row(
+            "a",
+            "tip.d",
+            "Feed the Ender Reactor",
+            "엔더 원자로에 넣어요",
+        )],
+        1,
+        0,
+    );
+    let none = observe(
+        &other,
+        &[row(
+            "a",
+            "tip.e",
+            "Cool the Ender Reactor",
+            "반응로를 식혀요",
+        )],
+        2,
+        0,
+    );
+    assert!(none.is_empty());
+}
+
+#[test]
+fn a_row_that_ignores_a_decision_its_batch_saw_is_a_violation() {
+    let desk = Desk::default();
+    let mut ledger = Ledger::default();
+    ledger.decide(
+        "Storm Hammer",
+        Some("폭풍 망치".into()),
+        &[],
+        LedgerOrigin::Answer,
+    );
+    desk.restore(ledger, 0);
+    let ok = observe(
+        &desk,
+        &[row(
+            "a",
+            "tip.a",
+            "Strike once with the Storm Hammer, then wait.",
+            "폭풍 망치로 한 번 쳐요.",
+        )],
+        1,
+        1,
+    );
+    assert!(ok.is_empty());
+    // Decided after the batch was sent: reconcile fixes it, nobody asks.
+    let late = observe(
+        &desk,
+        &[row(
+            "a",
+            "tip.b",
+            "The Storm Hammer calls lightning, sometimes.",
+            "스톰 해머가 번개를 불러요.",
+        )],
+        2,
+        0,
+    );
+    assert!(late.is_empty());
+    let raised = observe(
+        &desk,
+        &[row(
+            "a",
+            "tip.c",
+            "Swing the Storm Hammer at a mob, carefully.",
+            "스톰 해머를 휘둘러요.",
+        )],
+        3,
+        1,
+    );
+    assert_eq!(
+        opened(&raised),
+        [(Reason::Violation, "Storm Hammer".to_owned())]
+    );
+}
+
+#[test]
+fn the_persons_glossary_settles_a_duplicate_without_a_call() {
+    let desk = Desk::default();
+    let base = |_: &str, term: &str| (term == "Storm Hammer").then(|| "폭풍 망치".to_owned());
+    let lane = Sender::Lane {
+        request_id: 1,
+        file: "f".into(),
+    };
+    desk.observe(
+        &[row("a", "item.a", "Storm Hammer", "폭풍 망치")],
+        &lane,
+        1,
+        0,
+        "ko_kr",
+        &base,
+        true,
+    );
+    let raised = desk.observe(
+        &[row("a", "item.b", "Storm Hammer", "스톰 해머")],
+        &lane,
+        2,
+        0,
+        "ko_kr",
+        &base,
+        true,
+    );
+    let [Raised::Settled(_, entry)] = raised.as_slice() else {
+        panic!("not settled")
+    };
+    assert_eq!(entry.origin, LedgerOrigin::User);
+    assert_eq!(
+        desk.duplicates(),
+        [("Storm Hammer".to_owned(), "폭풍 망치".to_owned())]
+    );
+    assert_eq!(desk.open_count(), 0);
+}
+
+#[test]
+fn twenty_questions_a_call_and_the_cap_leaves_the_rest_for_review() {
+    let desk = Desk::default();
+    for i in 0..25 {
+        let term = format!("Item Number{i}");
+        let a = format!("물건 {i}");
+        let b = format!("아이템 {i}");
+        observe(&desk, &[row("a", &format!("item.a.{i}"), &term, &a)], 1, 0);
+        observe(&desk, &[row("a", &format!("block.b.{i}"), &term, &b)], 2, 0);
+    }
+    assert_eq!(desk.open_count(), 25);
+    let asked = desk.take().unwrap();
+    assert_eq!(asked.len(), QUESTIONS_PER_CALL);
+    let mut answers = IndexMap::new();
+    for (index, question) in asked.iter().enumerate() {
+        let first = question.ranked()[0].clone();
+        // One answer outside the renderings is refused and asked again.
+        let choice = if index == 0 {
+            Some("엉뚱한 답".to_owned())
+        } else {
+            Some(first)
+        };
+        answers.insert(format!("q{}", index + 1), choice);
+    }
+    let settled = desk.answered(asked, Some(&answers));
+    assert_eq!(settled.len(), QUESTIONS_PER_CALL - 1);
+    let versions: Vec<u64> = settled.iter().map(|done| done.entry.version).collect();
+    assert!(versions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(desk.open_count(), 6);
+    // The cap counts every call, answered or not.
+    desk.restore(Ledger::default(), MAX_ANSWER_CALLS);
+    assert!(desk.take().is_none());
+    let notes = desk.leftovers();
+    assert_eq!(notes.values().flatten().count(), 12);
+    assert!(
+        notes
+            .values()
+            .flatten()
+            .all(|note| note.starts_with("Inconsistent term"))
+    );
+}
+
+#[test]
+fn the_view_selects_answers_for_prompts_and_supersedes_saved_curation() {
+    let mut ledger = Ledger::default();
+    ledger.apply([LedgerEntry {
+        source: "Storm Hammer".into(),
+        rendering: Some("폭풍 망치".into()),
+        key_scope: Vec::new(),
+        origin: LedgerOrigin::Curated,
+        version: 1,
+    }]);
+    let view = LedgerView::of(&ledger);
+    let saved = TermRule::new("Storm Hammer", "폭풍 망치", TermOrigin::Extracted);
+    assert!(!view.supersedes(&saved));
+    ledger.decide("Storm Hammer", None, &[], LedgerOrigin::Answer);
+    let view = LedgerView::of(&ledger);
+    assert!(view.supersedes(&saved));
+    let selected = view
+        .select([("tip", "Swing the Storm Hammer")], || false)
+        .unwrap();
+    assert_eq!(selected.len(), 1);
+    assert!(view.prompts(&selected[0]));
+    // Keeping the term: the rule's target is the term itself.
+    assert_eq!(selected[0].target, "Storm Hammer");
+}
+
+#[test]
+fn the_log_keeps_ids_across_reopens_and_bounds_its_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let message = |id| TermMessage {
+        id,
+        at_ms: 0,
+        from: Sender::Checker,
+        to: Recipient::Terms,
+        kind: MessageKind::Question,
+        reason: Some(Reason::Duplicate),
+        term: "Storm Hammer".into(),
+        renderings: Some(vec!["a".into(), "b".into()]),
+        decided: None,
+        rows: 2,
+        ledger: 0,
+    };
+    let log = TermLog::start(dir.path()).unwrap();
+    for id in 1..=(MAX_MESSAGES as u64 + 700) {
+        log.append(&message(id)).unwrap();
+    }
+    // A torn last line is skipped.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(log.path())
+        .and_then(|mut file| std::io::Write::write_all(&mut file, b"{\"id\":9"))
+        .unwrap();
+    let kept = read_messages(dir.path()).unwrap();
+    assert_eq!(kept.len(), MAX_MESSAGES);
+    assert_eq!(kept.last().unwrap().id, MAX_MESSAGES as u64 + 700);
+    assert_eq!(
+        TermLog::open(dir.path()).next_id(),
+        MAX_MESSAGES as u64 + 701
+    );
+    assert!(read_messages(&dir.path().join("none")).unwrap().is_empty());
+}
+
+#[test]
+fn answers_keep_a_null_decision_apart_from_none() {
+    let mut answer = TermMessage {
+        id: 1,
+        at_ms: 0,
+        from: Sender::Terms,
+        to: Recipient::Lane { request_id: 7 },
+        kind: MessageKind::Answer,
+        reason: Some(Reason::Unresolved),
+        term: "Better Blockz".into(),
+        renderings: None,
+        decided: Some(None),
+        rows: 3,
+        ledger: 2,
+    };
+    let text = serde_json::to_value(&answer).unwrap();
+    assert_eq!(text["decided"], serde_json::Value::Null);
+    assert_eq!(text["to"], json!({"kind": "lane", "request_id": 7}));
+    assert!(text.get("renderings").is_none());
+    assert_eq!(serde_json::from_value::<TermMessage>(text).unwrap(), answer);
+    answer.decided = None;
+    let question = serde_json::to_value(&answer).unwrap();
+    assert!(question.get("decided").is_none());
+}
+
+#[test]
+fn old_job_records_have_the_desk_off() {
+    let old: JobOptions = serde_json::from_value(json!({
+        "batch_size": 30, "max_batch_chars": 8000, "max_concurrent": 15,
+        "max_refine": 2, "use_graph": true
+    }))
+    .unwrap();
+    assert!(!old.curate_terms && !old.term_questions && old.terms_model.is_none());
+}

@@ -5,6 +5,8 @@
   import { isLocalProvider, modelName } from './providers';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import type { WorkbenchState } from './state.svelte';
+  import { termCopy } from './termCopy';
+  import { askingLanes } from './termDesk';
   import { workerCopy } from './workerCopy';
 
   let { wb }: { wb: WorkbenchState } = $props();
@@ -16,6 +18,9 @@
       : a.finishOrder - b.finishOrder || b.started - a.started) ?? []);
   let model = $derived(wb.job?.model ?? '');
   const facts = selectedModelFacts(untrack(() => wb.client), () => model && !isLocalProvider(model.split('/', 1)[0] ?? '') ? [model] : []);
+  let termText = $derived(termCopy(wb.locale));
+  // A lane asks only while its run translates; a stopped run's questions stay unanswered.
+  let asking = $derived(wb.run?.ended === null ? askingLanes(wb.run.terms) : null);
 </script>
 
 {#if wb.run && workers}
@@ -33,15 +38,17 @@
           {@const open = workers.selected === task.request_id}
           {@const reply = row.reply}
           {@const itemId = `${id}-request-${task.request_id}`}
+          {@const asks = asking?.has(task.request_id) ?? false}
           <li data-state={row.status}>
             <button class="request" data-worker-request={task.request_id} type="button" aria-expanded={open} aria-controls={open ? itemId : undefined}
-              aria-label={`${text.request} #${task.request_id} · ${text[task.stage]} · ${laneName(task.file)} · ${text[row.status]}`}
+              aria-label={`${text.request} #${task.request_id} · ${text[task.stage]} · ${laneName(task.file)} · ${text[row.status]}${asks ? ` · ${termText.asking}` : ''}`}
               onclick={() => workers?.select(task.request_id)}>
               <span class="rail" aria-hidden="true"><span></span></span>
               <span class="overview">
                 <span class="title">
                   <strong>{text[task.stage]}</strong>
                   <span class="ref mono">#{wb.number(task.request_id)}</span>
+                  {#if asks}<span class="asking">{termText.asking}</span>{/if}
                   {#if !open && task.entries > 1}<span class="ref">{wb.text.strings} {wb.number(task.entries)}</span>{/if}
                   <span class="state">{text[row.status]}</span>
                 </span>
@@ -123,6 +130,7 @@
   .ref, .path, .state, .key, small { font-size: var(--text-2xs); }
   .ref, .path, .key, small, .chevron { color: var(--fg-subtle); }
   .state { color: var(--marker); margin-inline-start: auto; }
+  .asking { padding: 0 5px; border-radius: var(--radius-control); color: var(--info); background: var(--info-soft); font-size: var(--text-2xs); }
   .chevron { margin-top: 11px; }
   .chevron.open { transform: rotate(180deg); align-self: start; }
   .excerpt { color: var(--fg-muted); min-width: 0; font-size: var(--text-xs); }

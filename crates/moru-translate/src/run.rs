@@ -12,13 +12,16 @@ use moru_core::parsers::Entries;
 use moru_core::scanner::ScanResult;
 use serde_json::json;
 
-use crate::job::{JobControl, JobDir, JobError, JobRecord, JobState, identity};
+use crate::job::{
+    JobControl, JobDir, JobError, JobRecord, JobState, UsageTotals, identity, write_record,
+};
 use crate::lane::{
     EntryResult, EntryStatus, EventSink, Lane, LaneConfig, LaneFile, LaneOutcome, Stop,
     TransportPolicy,
 };
 use crate::model::TranslationModel;
 use crate::sources::{TermSource, TmMemory};
+use crate::terms::TermLog;
 
 /// Extracted game text and paths that cannot be parsed or installed.
 pub fn lane_files(
@@ -115,6 +118,16 @@ pub struct JobRun<'a> {
     pub transport: TransportPolicy,
 }
 
+/// The term desk's part of a run.
+#[derive(Clone, Copy, Default)]
+pub struct TermsRun<'a> {
+    /// Answers term questions; `None` asks the translation model.
+    pub model: Option<&'a dyn TranslationModel>,
+    /// What this run spent before the lane, such as its curation: already
+    /// journaled and in the record, shown with the lane's own calls.
+    pub spent: UsageTotals,
+}
+
 /// Immutable identity and translation settings on every fresh/resumed begin.
 pub fn checkpoint_header(record: &JobRecord) -> serde_json::Value {
     json!({
@@ -131,7 +144,21 @@ pub fn checkpoint_header(record: &JobRecord) -> serde_json::Value {
 /// Run (or resume) `job`. A job with a checkpoint resumes: what it already
 /// paid for is settled from the journal and never sent again.
 pub async fn run_job(job: &mut JobDir, run: JobRun<'_>) -> Result<LaneOutcome, JobError> {
+    run_job_with_terms(job, run, TermsRun::default()).await
+}
+
+/// [`run_job`] with the term desk's model and what the run already spent.
+pub async fn run_job_with_terms(
+    job: &mut JobDir,
+    run: JobRun<'_>,
+    terms: TermsRun<'_>,
+) -> Result<LaneOutcome, JobError> {
     let _guard = crate::review::lock_job(job)?;
+    // Subscribed before it is read, so a change in between still arrives.
+    let mut asked = run.control.watch_concurrency();
+    if let Some(limit) = *asked.borrow_and_update() {
+        job.record.options.max_concurrent = limit;
+    }
     let record = job.record.clone();
     if run.model.id() != record.model {
         return Err(JobError::Mismatch(format!(
@@ -163,11 +190,19 @@ pub async fn run_job(job: &mut JobDir, run: JobRun<'_>) -> Result<LaneOutcome, J
         )));
     }
     let path = job.checkpoint.path().to_path_buf();
-    match &resume {
+    let log = match &resume {
         Some(_) => job.checkpoint.resume(header),
         None => job.checkpoint.start(header),
     }
-    .map_err(|e| JobError::Io(path.clone(), e))?;
+    .map_err(|e| JobError::Io(path.clone(), e))
+    .and_then(|()| {
+        // A fresh journal starts the conversation over too.
+        if resume.is_none() {
+            TermLog::start(&job.dir).map_err(|e| JobError::Io(path.clone(), e))
+        } else {
+            Ok(TermLog::open(&job.dir))
+        }
+    })?;
 
     job.record.state = JobState::Running;
     job.record.pause = None;
@@ -189,8 +224,32 @@ pub async fn run_job(job: &mut JobDir, run: JobRun<'_>) -> Result<LaneOutcome, J
         run.events,
         Some(&job.checkpoint),
         resume.as_ref(),
-    );
-    let outcome = lane.run(run.files).await;
+    )
+    .with_terms(terms.model, Some(&log))
+    .with_spent(terms.spent);
+    let outcome = {
+        let (dir, saved, lane) = (&job.dir, &mut job.record, &lane);
+        let follow = async move {
+            while asked.changed().await.is_ok() {
+                let Some(limit) = *asked.borrow_and_update() else {
+                    continue;
+                };
+                lane.set_ceiling(limit);
+                if saved.options.max_concurrent != limit {
+                    saved.options.max_concurrent = limit;
+                    // A failed write loses the preference, never a paid row;
+                    // the record is written again when the run stops.
+                    let _ = write_record(dir, saved);
+                }
+            }
+            // The control outlives its run, so the watch never closes first.
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            outcome = lane.run(run.files) => outcome,
+            () = follow => unreachable!("a pending future never resolves"),
+        }
+    };
 
     let (state, reason) = match &outcome.stop {
         Stop::Completed => (JobState::Completed, None),
@@ -205,12 +264,14 @@ pub async fn run_job(job: &mut JobDir, run: JobRun<'_>) -> Result<LaneOutcome, J
         Stop::Paused(pause) => Some(pause.clone()),
         _ => None,
     };
+    // The journal holds every call this job made, this run's curation
+    // included; without a full replay the record does.
     job.record.usage = if replay_complete {
         resume.as_ref().map(|s| s.usage).unwrap_or_default()
     } else {
         record.usage
     };
-    job.record.usage.add(&outcome.stats.usage);
+    job.record.usage.add(&lane.own_usage());
     job.record.updated_ms = crate::job::now_ms();
     if outcome.has_result() {
         job.write_result(&json!({

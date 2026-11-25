@@ -1,16 +1,19 @@
 <script lang="ts">
   import { PanelRightClose, PanelRightOpen, TriangleAlert } from '@lucide/svelte';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import ExportReceipt from './ExportReceipt.svelte';
   import PublicationPanel from './PublicationPanel.svelte';
   import Review from './Review.svelte';
   import RunPanel from './RunPanel.svelte';
+  import TermDesk from './TermDesk.svelte';
   import type { Surface, WorkbenchState } from './state.svelte';
   import { laneActivity } from './laneFiles.svelte';
   import { laneCopy } from './laneCopy';
+  import { termCopy } from './termCopy';
+  import { TermRecord } from './termRecord.svelte';
 
   let { wb }: { wb: WorkbenchState } = $props();
-  const panes: Surface[] = ['lanes', 'review', 'log', 'publish'];
+  const panes: Surface[] = ['lanes', 'terms', 'review', 'log', 'publish'];
   const panel = $props.id();
   let labels = $derived(laneCopy(wb.locale));
   let publishing = $state(false);
@@ -19,6 +22,14 @@
   let activity = $derived(laneActivity(wb.run?.workers.rows));
   let counts = $derived(wb.reviewDesk?.loaded ? wb.reviewDesk.counts : null);
   let failures = $derived(counts?.failed ?? wb.run?.result?.stats.failed_entries ?? wb.run?.failures ?? null);
+  // The term conversation loads with the job, so its tab can count open questions.
+  let terms = $derived(new TermRecord(wb.client, wb.jobId, wb.run));
+  let termText = $derived(termCopy(wb.locale));
+  let termCount = $derived(terms.live ? terms.waiting.length : terms.unanswered);
+  $effect(() => {
+    const record = terms;
+    untrack(() => void record.load());
+  });
   // A narrow window keeps the conversation's width: the open panel floats over it.
   let drawer = $derived(wb.narrow && !wb.inspectorCollapsed && wb.pane !== 'review');
   // Review opens on a settled job only; a running one keeps its lanes and pause.
@@ -78,6 +89,8 @@
                 <span class="tab-count">{wb.number(activity.active.size)}</span>
               {:else if pane === 'review' && wb.reviewIssues !== null}
                 <span class={['tab-count', { 'warning-text': wb.reviewIssues > 0 }]} title={counts ? wb.text.review : wb.text.entry_failed}>{wb.number(wb.reviewIssues)}</span>
+              {:else if pane === 'terms' && termCount}
+                <span class={['tab-count', { 'warning-text': !terms.live }]} title={terms.live ? termText.waitingQuestions : termText.unansweredQuestions}>{wb.number(termCount)}</span>
               {/if}
             </button>
           {/each}
@@ -108,6 +121,8 @@
             <div class="publication">
               {#key wb.jobId}<PublicationPanel {wb} job={wb.job} close={() => activate('lanes')} bind:busy={publishing} />{/key}
             </div>
+          {:else if pane === 'terms'}
+            {#key terms}<TermDesk {wb} record={terms} />{/key}
           {:else}
             {#key wb.jobId}<RunPanel {wb} {activity} log={pane === 'log'} />{/key}
           {/if}

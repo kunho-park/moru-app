@@ -7,13 +7,16 @@
 //! interruption of any kind loses at most the batches still in flight.
 //!
 //! Records, in order: `begin` (a fresh run replaces the file, a resume
-//! appends another), `plan` (entries needing a translation and how many were
-//! settled without the model), `rules` (the label rules the job settled for
-//! its language pair, once), `batch` (`[key, source digest, text]` rows of
-//! one file; `retried` marks the one-shot unchanged-copy retry), `usage` (one
-//! model call's tokens and cost) and `end` (the run stopped).
+//! appends another), `curated` (one chunk of a glossary curation that has
+//! not finished: the candidates it sent and the rules it kept), `ledger`
+//! (term decisions: curation's version 1, then each answer call's), `plan`
+//! (entries needing a translation and how many were settled without the
+//! model), `rules` (the label rules the job settled for its language pair,
+//! once), `batch` (`[key, source digest, text]` rows of one file; `retried`
+//! marks the one-shot unchanged-copy retry), `usage` (one model call's
+//! tokens and cost) and `end` (the run stopped).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -26,10 +29,12 @@ use moru_llm::Effort;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::prompt::{SpeechLevel, TermStyle};
 use crate::rules::{LabelRule, LabelRules};
+use crate::terms::{Ledger, LedgerEntry};
 
 pub const CHECKPOINT_VERSION: u64 = 1;
 /// The shape of a `rules` record; another version is settled again.
@@ -126,8 +131,10 @@ pub struct Pause {
     pub detail: String,
 }
 
-/// Translation settings are fixed for the life of a job. Its separate sharing
-/// permission may only be withdrawn when the job resumes.
+/// Translation settings are fixed for the life of a job, except how many
+/// calls it makes at once: a running job may change that, and the record
+/// keeps the last value for resume. Its separate sharing permission may
+/// only be withdrawn when the job resumes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobOptions {
     /// Missing in jobs created before desktop 0.1.3; absence is not consent.
@@ -151,11 +158,28 @@ pub struct JobOptions {
     pub batch_size: usize,
     pub max_batch_chars: usize,
     /// Provider calls at once; the limiter shrinks it under overload.
+    /// [`JobControl::set_concurrency`] moves it while the job runs.
     pub max_concurrent: usize,
     /// Repair passes for entries the deterministic checks reject.
     pub max_refine: usize,
     /// Name-first wave, name bindings and sibling context.
     pub use_graph: bool,
+    /// Curate mined term candidates into the glossary before translating
+    /// (v1's `extract_glossary`). Jobs before desktop 0.1.8 never did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub curate_terms: bool,
+    /// Raise term questions while translating and let the term model
+    /// answer them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub term_questions: bool,
+    /// The term model, `provider/model`, when it is not the translation
+    /// model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terms_model: Option<String>,
+    /// The term model's reasoning level, frozen like the translation
+    /// model's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terms_effort: Option<Effort>,
 }
 
 impl Default for JobOptions {
@@ -173,6 +197,10 @@ impl Default for JobOptions {
             max_concurrent: 15,
             max_refine: 2,
             use_graph: true,
+            curate_terms: false,
+            term_questions: false,
+            terms_model: None,
+            terms_effort: None,
         }
     }
 }
@@ -352,6 +380,18 @@ impl JobDir {
         Ok(LabelRules::new(rules.unwrap_or_default()))
     }
 
+    /// The job's term decisions: what its runs curated and answered, with
+    /// its label rules shown among them. Empty before a run decided any.
+    pub fn ledger(&self) -> Result<Ledger, JobError> {
+        let pair = LangPair::new(&self.record.source, &self.record.target);
+        let io = |error| JobError::Io(self.checkpoint.path().to_owned(), error);
+        let mut ledger = self.checkpoint.terms(&pair).map_err(io)?.ledger;
+        if let Some(rules) = self.checkpoint.label_rules(&pair).map_err(io)? {
+            ledger.note_label_rules(&rules);
+        }
+        Ok(ledger)
+    }
+
     pub fn save_glossary(
         &self,
         rules: &[TermRule],
@@ -403,9 +443,7 @@ impl JobDir {
 
     /// Atomically rewrite `job.json`.
     pub fn save(&self) -> Result<(), JobError> {
-        let path = self.dir.join(JOB_FILE);
-        let text = serde_json::to_string_pretty(&self.record).expect("a job record serializes");
-        write_atomic(&path, text.as_bytes()).map_err(|e| JobError::Io(path, e))
+        write_record(&self.dir, &self.record)
     }
 
     pub fn write_result(&self, value: &Value) -> Result<(), JobError> {
@@ -413,6 +451,14 @@ impl JobDir {
         let text = serde_json::to_string_pretty(value).expect("a result serializes");
         write_atomic(&path, text.as_bytes()).map_err(|e| JobError::Io(path, e))
     }
+}
+
+/// [`JobDir::save`] for a caller that holds the record and the directory
+/// apart, such as a run whose checkpoint the lane is still writing.
+pub fn write_record(dir: &Path, record: &JobRecord) -> Result<(), JobError> {
+    let path = dir.join(JOB_FILE);
+    let text = serde_json::to_string_pretty(record).expect("a job record serializes");
+    write_atomic(&path, text.as_bytes()).map_err(|e| JobError::Io(path, e))
 }
 
 /// Serde runs synchronously. Put cancellation below the buffer so even a
@@ -457,7 +503,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 // --- control ----------------------------------------------------------------------
 
 /// Pause and cancel for a running job. Pause closes admission and lets the
-/// calls in flight finish and be recorded; cancel drops them.
+/// calls in flight finish and be recorded; cancel drops them. The job's
+/// ceiling on calls at once can be moved at any time.
 #[derive(Debug, Clone, Default)]
 pub struct JobControl {
     inner: std::sync::Arc<ControlInner>,
@@ -468,6 +515,8 @@ struct ControlInner {
     flags: AtomicU8,
     cancel: CancellationToken,
     stopped: CancellationToken,
+    /// Calls at once asked for during this run; `None` keeps the job's own.
+    concurrency: watch::Sender<Option<usize>>,
 }
 
 impl JobControl {
@@ -518,6 +567,22 @@ impl JobControl {
     pub fn cancelled(&self) -> tokio_util::sync::WaitForCancellationFuture<'_> {
         self.inner.cancel.cancelled()
     }
+
+    /// Ask the run for another ceiling on provider calls at once. The next
+    /// requests follow it, and the job record keeps it for resume.
+    pub fn set_concurrency(&self, limit: usize) {
+        self.inner.concurrency.send_replace(Some(limit.max(1)));
+    }
+
+    /// The ceiling last asked for during this run, if any.
+    pub fn concurrency(&self) -> Option<usize> {
+        *self.inner.concurrency.borrow()
+    }
+
+    /// Sees every [`JobControl::set_concurrency`] after this call.
+    pub fn watch_concurrency(&self) -> watch::Receiver<Option<usize>> {
+        self.inner.concurrency.subscribe()
+    }
 }
 
 // --- checkpoint ---------------------------------------------------------------------
@@ -540,6 +605,107 @@ pub struct CheckpointState {
     pub usage: UsageTotals,
     /// The last `rules` record.
     pub labels: Option<LabelRecord>,
+    /// `curated` and `ledger` records, in journal order.
+    pub terms: Vec<TermsLine>,
+}
+
+/// What made a ledger change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerCall {
+    /// Curation finished: the ledger's version 1.
+    Curation,
+    /// One answer call. It counts toward the job's cap even when it decided
+    /// nothing.
+    Answer,
+    /// Questions the person's own glossary settled, with no call.
+    Settle,
+}
+
+/// A `ledger` record: decisions one change made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerRecord {
+    pub source: String,
+    pub target: String,
+    pub call: LedgerCall,
+    #[serde(default)]
+    pub entries: Vec<LedgerEntry>,
+}
+
+/// A `curated` record: one finished chunk of a curation still under way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CuratedRecord {
+    pub source: String,
+    pub target: String,
+    /// The candidates the chunk sent, lowercased.
+    #[serde(default)]
+    pub terms: Vec<String>,
+    /// What the chunk kept; nothing when it gave up.
+    #[serde(default)]
+    pub entries: Vec<LedgerEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TermsLine {
+    Curated(CuratedRecord),
+    Ledger(LedgerRecord),
+}
+
+impl TermsLine {
+    fn parse(record: Value) -> Option<TermsLine> {
+        match record.get("t").and_then(Value::as_str)? {
+            "curated" => serde_json::from_value(record).ok().map(TermsLine::Curated),
+            "ledger" => serde_json::from_value(record).ok().map(TermsLine::Ledger),
+            _ => None,
+        }
+    }
+}
+
+/// The term desk's part of a journal, for one language pair.
+#[derive(Debug, Clone, Default)]
+pub struct TermsState {
+    pub ledger: Ledger,
+    /// Curation finished; the ledger holds its version 1.
+    pub curated: bool,
+    /// The candidates an unfinished curation already sent, lowercased.
+    pub sent: HashSet<String>,
+    /// What those chunks kept.
+    pub kept: Vec<LedgerEntry>,
+    /// Answer calls the job has made.
+    pub answer_calls: usize,
+}
+
+impl TermsState {
+    pub fn of<'a>(lines: impl IntoIterator<Item = &'a TermsLine>, pair: &LangPair) -> TermsState {
+        let ours = |source: &str, target: &str| {
+            source.eq_ignore_ascii_case(&pair.source) && target.eq_ignore_ascii_case(&pair.target)
+        };
+        let mut state = TermsState::default();
+        for line in lines {
+            match line {
+                TermsLine::Curated(record) if ours(&record.source, &record.target) => {
+                    if !state.curated {
+                        state.sent.extend(record.terms.iter().cloned());
+                        state.kept.extend(record.entries.iter().cloned());
+                    }
+                }
+                TermsLine::Ledger(record) if ours(&record.source, &record.target) => {
+                    match record.call {
+                        LedgerCall::Curation => {
+                            state.curated = true;
+                            state.sent.clear();
+                            state.kept.clear();
+                        }
+                        LedgerCall::Answer => state.answer_calls += 1,
+                        LedgerCall::Settle => {}
+                    }
+                    state.ledger.apply(record.entries.iter().cloned());
+                }
+                _ => {}
+            }
+        }
+        state
+    }
 }
 
 /// A `rules` record: the label rules a job settled for its language pair.
@@ -578,6 +744,11 @@ impl CheckpointState {
     /// The label rules an earlier run settled for `pair`.
     pub fn label_rules(&self, pair: &LangPair) -> Option<&[LabelRule]> {
         self.labels.as_ref()?.rules_for(pair)
+    }
+
+    /// What earlier runs curated and decided for `pair`.
+    pub fn terms(&self, pair: &LangPair) -> TermsState {
+        TermsState::of(&self.terms, pair)
     }
 }
 
@@ -708,6 +879,66 @@ impl Checkpoint {
             }
         }
         Ok(saved.and_then(|record| record.rules_for(pair).map(<[_]>::to_vec)))
+    }
+
+    /// One finished chunk of a curation that may yet be interrupted: a
+    /// resumed curation sends neither its candidates nor pays for them again.
+    pub fn record_curated(
+        &self,
+        pair: &LangPair,
+        terms: &[String],
+        entries: &[LedgerEntry],
+    ) -> io::Result<()> {
+        self.append(Self::record(
+            "curated",
+            json!({
+                "source": pair.source,
+                "target": pair.target,
+                "terms": terms,
+                "entries": entries,
+            }),
+        ))
+    }
+
+    /// Decisions one change of the ledger made, before anyone is told.
+    pub fn record_ledger(
+        &self,
+        pair: &LangPair,
+        call: LedgerCall,
+        entries: &[LedgerEntry],
+    ) -> io::Result<()> {
+        self.append(Self::record(
+            "ledger",
+            json!({
+                "source": pair.source,
+                "target": pair.target,
+                "call": call,
+                "entries": entries,
+            }),
+        ))
+    }
+
+    /// The term desk's records for `pair`, without replaying every batch.
+    pub fn terms(&self, pair: &LangPair) -> io::Result<TermsState> {
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(TermsState::default()),
+            Err(e) => return Err(e),
+        };
+        let mut lines = Vec::new();
+        for line in io::BufReader::new(file).split(b'\n') {
+            let line = line?;
+            // As with `rules`: batch text cannot forge these markers.
+            let marked = line.windows(13).any(|window| window == br#""t":"curated""#)
+                || line.windows(12).any(|window| window == br#""t":"ledger""#);
+            if marked
+                && let Ok(record) = serde_json::from_slice(&line)
+                && let Some(parsed) = TermsLine::parse(record)
+            {
+                lines.push(parsed);
+            }
+        }
+        Ok(TermsState::of(&lines, pair))
     }
 
     /// One completed batch: `(key, source digest, text)` rows of one file.
@@ -846,6 +1077,9 @@ impl Checkpoint {
                     if let Ok(saved) = serde_json::from_value(Value::Object(record)) {
                         state.labels = Some(saved);
                     }
+                }
+                Some("curated" | "ledger") => {
+                    state.terms.extend(TermsLine::parse(Value::Object(record)));
                 }
                 _ => {}
             }

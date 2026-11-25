@@ -11,6 +11,7 @@ mod pictures;
 mod prompts;
 mod review_actions;
 mod toolbox;
+mod translation_defaults;
 mod web;
 mod worlds;
 
@@ -30,12 +31,13 @@ use uuid::Uuid;
 
 pub use chat::{ChatEvent, ChatResult};
 pub use chatgpt::{ChatGptAccount, ChatGptProfile};
-pub use jobs::{ExportResult, JobEvent, JobResult, ScanSummary};
+pub use jobs::{ExportResult, JobDeletion, JobEvent, JobResult, ScanSummary};
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
 pub use models::CatalogEntry;
 pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 pub use toolbox::{ToolEvent, ToolPick, ToolResult, ToolStream};
+pub use translation_defaults::TranslationDefaults;
 pub use web::{Account, Publication};
 pub use worlds::{WorldChange, WorldProposal, WorldScan};
 
@@ -141,6 +143,8 @@ pub struct Settings {
     /// native prompt adds one; settings can only remove them.
     pub approved_chat_models: BTreeSet<String>,
     pub compact_short_batches: bool,
+    /// What new jobs translate with.
+    pub translation: TranslationDefaults,
     pub auto_upload: bool,
     pub report_errors: bool,
     pub report_untranslatable: bool,
@@ -159,6 +163,7 @@ impl Default for Settings {
             model_efforts: BTreeMap::new(),
             approved_chat_models: BTreeSet::new(),
             compact_short_batches: true,
+            translation: TranslationDefaults::default(),
             auto_upload: true,
             report_errors: true,
             report_untranslatable: true,
@@ -207,6 +212,8 @@ pub struct Job {
     target: String,
     model: String,
     reasoning_effort: Option<Effort>,
+    /// The job's ceiling on provider calls at once.
+    max_concurrent: usize,
     api_price_known: bool,
     state: JobState,
     pause: Option<Pause>,
@@ -263,6 +270,7 @@ impl Workbench {
         }
         fs::create_dir_all(data.join("jobs")).map_err(detail)?;
         let data = data.canonicalize().map_err(detail)?;
+        jobs::sweep_deleted(&data.join("jobs"));
         let preferences_path = data.join("workbench.json");
         let preferences = match read_json(&preferences_path)? {
             Some(preferences) => preferences,
@@ -319,7 +327,14 @@ impl Workbench {
                 if entry.file_type().map_err(detail)?.is_dir()
                     && entry.path().join("job.json").is_file()
                 {
-                    jobs.push(this.view(&this.open_job(&id)?, true)?);
+                    match this.open_job(&id) {
+                        Ok(job) => jobs.push(this.view(&job, true)?),
+                        // Deleted while the list was read.
+                        Err(_)
+                            if fs::symlink_metadata(entry.path())
+                                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
             }
             jobs.sort_unstable_by(|a, b| {
@@ -470,6 +485,7 @@ impl Workbench {
         if !matches!(settings.ui_locale.as_str(), "ko" | "en" | "ja" | "zh-CN") {
             return Err("Unsupported app language.".into());
         }
+        settings.translation.validate()?;
         let this = self.clone();
         blocking(move || {
             this.change_settings(|current| {
@@ -576,6 +592,7 @@ impl Workbench {
             target: target.clone(),
             model: model.clone(),
             reasoning_effort: job.record.options.reasoning_effort,
+            max_concurrent: job.record.options.max_concurrent,
             state,
             pause: pause.clone(),
             usage: *usage,
@@ -601,23 +618,48 @@ impl Workbench {
     }
 
     fn lease(&self, key: &str, control: Option<(Uuid, JobControl)>) -> Result<Lease, String> {
+        self.try_lease(key, control, false).map_err(String::from)
+    }
+
+    /// The lease, or who has it. A job's lease also takes the job's lock,
+    /// which every app on the same data honours; see `Lease::hold` for
+    /// `strict`.
+    fn try_lease(
+        &self,
+        key: &str,
+        control: Option<(Uuid, JobControl)>,
+        strict: bool,
+    ) -> Result<Lease, Held> {
         use std::collections::hash_map::Entry;
         match lock(&self.0.operations).entry(key.to_owned()) {
-            Entry::Occupied(_) => {
-                Err("Another operation is still using this job or session.".into())
+            Entry::Occupied(entry) => {
+                return Err(Held::Here {
+                    runs: entry.get().is_some(),
+                });
             }
             Entry::Vacant(entry) => {
                 entry.insert(control);
-                Ok(Lease {
-                    inner: self.0.clone(),
-                    key: key.to_owned(),
-                })
             }
         }
+        let mut lease = Lease {
+            inner: self.0.clone(),
+            key: key.to_owned(),
+            job: None,
+        };
+        // A new job has no folder yet: its run locks the job once it does.
+        let dir = self.jobs_dir().join(key);
+        if safe_id(key)
+            && fs::symlink_metadata(&dir)
+                .is_ok_and(|info| info.is_dir() && !moru_core::golden::is_link(&info))
+        {
+            lease.hold(&self.jobs_dir(), strict)?;
+        }
+        Ok(lease)
     }
 
-    /// Native yes/no prompt, only before money is spent or something is
-    /// published: a short question and its numbers, never an explanation.
+    /// Native yes/no prompt, only before money is spent, something is
+    /// published or saved data is deleted: a short question and its numbers,
+    /// never an explanation.
     async fn approve(&self, title: &'static str, message: String) -> Result<(), String> {
         let gate = self
             .0
@@ -652,9 +694,33 @@ impl Workbench {
     }
 }
 
+/// Who has a lease that could not be taken.
+enum Held {
+    /// Other work in this app; `runs` when it can be paused or stopped: a
+    /// translation or a retranslation.
+    Here { runs: bool },
+    /// Another app on the same data holds the job's lock.
+    Elsewhere,
+    /// The job's lock could not be opened.
+    Failed(String),
+}
+
+impl From<Held> for String {
+    fn from(held: Held) -> Self {
+        match held {
+            Held::Here { .. } | Held::Elsewhere => {
+                "Another operation is still using this job or session.".into()
+            }
+            Held::Failed(error) => error,
+        }
+    }
+}
+
 struct Lease {
     inner: Arc<Inner>,
     key: String,
+    /// The job's lock while the job has a folder.
+    job: Option<jobs::lock::JobLock>,
 }
 
 impl Lease {
@@ -663,10 +729,36 @@ impl Lease {
             *control = next.map(|next| (Uuid::new_v4(), next));
         }
     }
+
+    /// Lock the job, named by this lease, under `jobs`; a new job's run does
+    /// once its folder exists. Unless `strict`, a lock that cannot be opened
+    /// (a read-only folder, a filesystem without locks) leaves the job to
+    /// this app's lease alone; deletion is strict, so it never takes a job it
+    /// could not lock.
+    fn hold(&mut self, jobs: &Path, strict: bool) -> Result<(), Held> {
+        match jobs::lock::JobLock::try_take(jobs, &self.key) {
+            Ok(Some(job)) => {
+                self.job = Some(job);
+                Ok(())
+            }
+            Ok(None) => Err(Held::Elsewhere),
+            Err(_) if !strict => Ok(()),
+            Err(error) => Err(Held::Failed(detail(error))),
+        }
+    }
+
+    /// The job is gone: remove its lock file, still holding it.
+    fn remove_lock(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.remove();
+        }
+    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        // The lock first: whoever takes the lease next can take the lock too.
+        self.job = None;
         lock(&self.inner.operations).remove(&self.key);
     }
 }

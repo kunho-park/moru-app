@@ -1,9 +1,17 @@
-use moru_translate::{Pause, PauseReason};
+use moru_core::glossary::GlossaryStore;
+use moru_runtime::JobGlossary;
+use moru_translate::run::TermsRun;
+use moru_translate::terms::LedgerEntry;
+use moru_translate::terms::curate::{CurateRun, curate_job};
+use moru_translate::{Pause, PauseReason, TranslationModel, UsageTotals};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
 use super::*;
 use crate::locations::identity::pack_identity;
+use crate::translation_defaults::MAX_CONCURRENT;
+
+pub(super) mod community;
 
 /// A lease controls one invocation, not every future resume of the same journal.
 struct Run<'a> {
@@ -28,7 +36,7 @@ impl Workbench {
         let wb = self.clone();
         blocking(move || {
             let id = Uuid::new_v4().simple().to_string();
-            let run = Run::new(&wb, &id, &emit)?;
+            let mut run = Run::new(&wb, &id, &emit)?;
             let settings = wb.settings();
             let upload = allow_upload && settings.auto_upload && !selection.is_example;
             let now = now_ms();
@@ -47,7 +55,11 @@ impl Workbench {
                             .get(&settings.translate_model)
                             .copied(),
                         compact_short_batches: settings.compact_short_batches,
-                        ..JobOptions::default()
+                        // Empty: the translation model curates and answers.
+                        terms_model: (!settings.terms_model.is_empty())
+                            .then(|| settings.terms_model.clone()),
+                        terms_effort: settings.model_efforts.get(&settings.terms_model).copied(),
+                        ..settings.translation.job_options()
                     },
                     // Fail closed until its instance permission and example marker are durable.
                     state: JobState::Cancelled,
@@ -58,6 +70,7 @@ impl Workbench {
                 },
             )
             .map_err(detail)?;
+            run.lease.hold(&wb.jobs_dir(), false)?;
             wb.bind_job_instance(&job, &selection)?;
             if selection.is_example {
                 fs::write(job.dir.join("example"), b"").map_err(detail)?;
@@ -105,7 +118,16 @@ impl Workbench {
         self.signal_run(id, JobControl::cancel)
     }
 
-    fn signal_run(&self, id: &str, signal: fn(&JobControl)) -> Result<(), String> {
+    /// How many provider calls a running job makes at once, from its next
+    /// request on. The job keeps the value for resume.
+    pub fn set_job_concurrency(&self, id: &str, limit: usize) -> Result<(), String> {
+        if !(1..=MAX_CONCURRENT).contains(&limit) {
+            return Err(format!("Choose 1 to {MAX_CONCURRENT} requests at once."));
+        }
+        self.signal_run(id, |control| control.set_concurrency(limit))
+    }
+
+    fn signal_run(&self, id: &str, signal: impl FnOnce(&JobControl)) -> Result<(), String> {
         let inactive = "This run is no longer accepting controls.";
         let (id, token) = id.split_once(':').ok_or(inactive)?;
         let token = Uuid::parse_str(token).map_err(|_| inactive)?;
@@ -208,6 +230,10 @@ impl<'a> Run<'a> {
                     None,
                 )
                 .map_err(detail)?;
+            // A ceiling moved before the lane started still counts for resume.
+            if let Some(limit) = self.control.concurrency() {
+                job.record.options.max_concurrent = limit;
+            }
             job.record.state = state;
             job.record.pause = pause;
             job.record.updated_ms = now_ms();
@@ -336,6 +362,22 @@ impl<'a> Run<'a> {
             .or_else(|| Some(folder.file_name()?.to_str()?.to_owned()))
             .unwrap_or_else(|| path_text(&folder));
         self.phase("approval");
+        // A saved glossary means curation already ran; questions may still come.
+        let options = &job.record.options;
+        let curate = options.curate_terms && !job.dir.join("glossary.json").exists();
+        let Some(mut terms) =
+            TermWork::of(&scan, &pair.target, curate, options.term_questions, stop)
+        else {
+            return Ok(None);
+        };
+        if let Some(id) = options
+            .terms_model
+            .as_ref()
+            .filter(|id| **id != job.record.model)
+        {
+            terms.model = Some(self.wb.resolve_model(id)?);
+            terms.effort = options.terms_effort;
+        }
         if self
             .interruptible(self.wb.approve_run(
                 &pair,
@@ -346,6 +388,7 @@ impl<'a> Run<'a> {
                 upload,
                 settings,
                 resume,
+                &terms,
             ))?
             .is_none()
             || stop()
@@ -365,8 +408,33 @@ impl<'a> Run<'a> {
         else {
             return Ok(None);
         };
+        // The term model only when it is another one; `None` asks the
+        // translation model.
+        let term_model = match job.record.options.terms_model.clone() {
+            Some(id) if id != job.record.model => {
+                let facts = self.wb.resolve_model(&id)?;
+                let Some(client) = self.interruptible(
+                    self.wb
+                        .connect_model_with_effort(facts, job.record.options.terms_effort),
+                )?
+                else {
+                    return Ok(None);
+                };
+                Some(client)
+            }
+            _ => None,
+        };
+        let terms_model: &dyn TranslationModel = match &term_model {
+            Some(client) => client,
+            None => &model,
+        };
         self.phase("glossary");
-        let Some(terms) = moru_runtime::job_glossary_controlled(
+        // The run that builds the job's glossary takes in what moru.gg has
+        // settled since; a saved glossary stays as it was.
+        if !job.dir.join("glossary.json").exists() {
+            community::refresh(self.wb, &pair, &self.control, &self.runtime);
+        }
+        let Some(prepared) = moru_runtime::prepare_job_glossary_controlled(
             &self.wb.0.data,
             job,
             self.wb.0.environment.portable() || cfg!(feature = "preview"),
@@ -375,6 +443,49 @@ impl<'a> Run<'a> {
         )?
         else {
             return Ok(None);
+        };
+        // Curation finishes before the glossary is saved and the memory is
+        // keyed by it; a resumed job keeps what it saved.
+        let mut spent = UsageTotals::default();
+        let terms = match prepared {
+            JobGlossary::Saved(terms) => terms,
+            JobGlossary::Fresh { terms, version } => {
+                let mut curated = Vec::new();
+                if job.record.options.curate_terms {
+                    let store = GlossaryStore::new(self.wb.0.data.join("glossaries"));
+                    let curation = self
+                        .runtime
+                        .block_on(curate_job(
+                            job,
+                            &terms,
+                            CurateRun {
+                                files: &scan.files,
+                                model: terms_model,
+                                control: &self.control,
+                                events: &|event| (self.emit)(JobEvent::Lane(event)),
+                                store: Some(&store),
+                                transport: TransportPolicy::default(),
+                            },
+                        ))
+                        .map_err(detail)?;
+                    let Some(curation) = curation else {
+                        return Ok(None);
+                    };
+                    spent = curation.usage;
+                    curated = curation.entries.iter().map(LedgerEntry::rule).collect();
+                }
+                let Some(terms) = moru_runtime::save_job_glossary_controlled(
+                    job,
+                    terms,
+                    version.as_deref(),
+                    curated,
+                    stop,
+                )?
+                else {
+                    return Ok(None);
+                };
+                terms
+            }
         };
         let memory = if job.record.options.no_tm {
             None
@@ -397,7 +508,7 @@ impl<'a> Run<'a> {
         }
         let outcome = self
             .runtime
-            .block_on(moru_translate::run_job(
+            .block_on(moru_translate::run_job_with_terms(
                 job,
                 JobRun {
                     files: &scan.files,
@@ -407,6 +518,12 @@ impl<'a> Run<'a> {
                     control: &self.control,
                     events: &|event| (self.emit)(JobEvent::Lane(event)),
                     transport: TransportPolicy::default(),
+                },
+                TermsRun {
+                    model: term_model
+                        .as_ref()
+                        .map(|client| client as &dyn TranslationModel),
+                    spent,
                 },
             ))
             .map_err(detail)?;

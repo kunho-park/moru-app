@@ -6,7 +6,7 @@ mod mojang;
 
 use std::path::{Path, PathBuf};
 
-use moru_core::glossary::{GlossaryStore, LangPair, store::RunGlossary};
+use moru_core::glossary::{GlossaryStore, LangPair, TermRule, store::RunGlossary};
 use moru_core::tm::Tm;
 use moru_translate::JobDir;
 
@@ -95,6 +95,35 @@ pub fn job_glossary_controlled(
     files: &[moru_translate::LaneFile],
     stop: impl Fn() -> bool,
 ) -> Result<Option<RunGlossary>, String> {
+    match prepare_job_glossary_controlled(data, job, offline, files, &stop)? {
+        None => Ok(None),
+        Some(JobGlossary::Saved(saved)) => Ok(Some(saved)),
+        Some(JobGlossary::Fresh { terms, version }) => {
+            save_job_glossary_controlled(job, terms, version.as_deref(), Vec::new(), &stop)
+        }
+    }
+}
+
+/// A job's glossary before a run saves it.
+pub enum JobGlossary {
+    /// What an earlier run of the job saved, verbatim: its memory key.
+    Saved(RunGlossary),
+    /// A fresh job's: the person's, the game's and the pack's own terms,
+    /// not saved until its curation adds what it decided.
+    Fresh {
+        terms: RunGlossary,
+        version: Option<String>,
+    },
+}
+
+/// The saved glossary on resume; otherwise the fresh one, unsaved.
+pub fn prepare_job_glossary_controlled(
+    data: &Path,
+    job: &JobDir,
+    offline: bool,
+    files: &[moru_translate::LaneFile],
+    stop: impl Fn() -> bool,
+) -> Result<Option<JobGlossary>, String> {
     if stop() {
         return Ok(None);
     }
@@ -103,7 +132,10 @@ pub fn job_glossary_controlled(
         .load_glossary_controlled(&pair, &stop)
         .map_err(|e| e.to_string())?
     {
-        return Ok(saved.index().prepare(&stop).then_some(saved));
+        return Ok(saved
+            .index()
+            .prepare(&stop)
+            .then_some(JobGlossary::Saved(saved)));
     }
     if stop() {
         return Ok(None);
@@ -125,11 +157,27 @@ pub fn job_glossary_controlled(
         return Ok(None);
     };
     terms.append_harvested(harvested);
+    Ok(terms
+        .index()
+        .prepare(&stop)
+        .then_some(JobGlossary::Fresh { terms, version }))
+}
+
+/// Add what curation decided to a fresh glossary and save it as the job's:
+/// from here on its fingerprint keys the job's memory.
+pub fn save_job_glossary_controlled(
+    job: &JobDir,
+    mut terms: RunGlossary,
+    version: Option<&str>,
+    curated: Vec<TermRule>,
+    stop: impl Fn() -> bool,
+) -> Result<Option<RunGlossary>, String> {
+    terms.append_harvested(curated);
     if !terms.index().prepare(&stop) {
         return Ok(None);
     }
     let saved = job
-        .save_glossary_controlled(terms.rules(), version.as_deref(), &stop)
+        .save_glossary_controlled(terms.rules(), version, &stop)
         .map_err(|e| e.to_string())?;
     Ok(saved.then_some(terms))
 }
@@ -210,5 +258,74 @@ mod tests {
         job.record.options.minecraft_version = Some("../invalid".into());
         let resumed = job_glossary(dir.path(), &job, true, &[]).unwrap();
         assert_eq!(resumed.rules(), ready.rules());
+    }
+
+    /// Curation lands in the glossary before the memory is keyed by it: a
+    /// row stored under the pre-curation fingerprint is no hit for the job,
+    /// and a resumed job keeps the saved glossary and its fingerprint.
+    #[test]
+    fn curated_rules_key_the_memory_and_resume_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = JobDir::create(
+            dir.path(),
+            JobRecord {
+                id: "curated".into(),
+                modpack: "fixture".into(),
+                source: "zz_zz".into(),
+                target: "ko_kr".into(),
+                model: "local/test".into(),
+                options: JobOptions {
+                    curate_terms: true,
+                    ..JobOptions::default()
+                },
+                state: JobState::Running,
+                pause: None,
+                usage: Default::default(),
+                created_ms: 0,
+                updated_ms: 0,
+            },
+        )
+        .unwrap();
+        let pair = LangPair::new("zz_zz", "ko_kr");
+        let Some(JobGlossary::Fresh { terms, version }) =
+            prepare_job_glossary_controlled(dir.path(), &job, true, &[], || false).unwrap()
+        else {
+            panic!("a new job has no saved glossary");
+        };
+        assert!(!job.dir.join("glossary.json").exists());
+        let before = moru_translate::glossary_version(terms.rules());
+        let curated = vec![TermRule::new(
+            "Storm Hammer",
+            "폭풍 망치",
+            TermOrigin::Extracted,
+        )];
+        let saved =
+            save_job_glossary_controlled(&job, terms, version.as_deref(), curated, || false)
+                .unwrap()
+                .unwrap();
+        let after = moru_translate::glossary_version(saved.rules());
+        assert_ne!(before, after);
+        let tm = open_memory(dir.path()).unwrap();
+        tm.store_many(
+            &pair,
+            [("Storm Hammer", "스톰 해머")],
+            &before,
+            moru_core::tm::LOCAL_ORIGIN,
+            &[] as &[&str],
+        )
+        .unwrap();
+        let memory = moru_translate::TmMemory::new(tm, saved.rules());
+        assert_eq!(memory.glossary_version(), after);
+        let hits = memory
+            .tm()
+            .lookup_many(&pair, [("item.x", "Storm Hammer")], &after)
+            .unwrap();
+        assert!(hits.is_empty());
+        let Some(JobGlossary::Saved(resumed)) =
+            prepare_job_glossary_controlled(dir.path(), &job, true, &[], || false).unwrap()
+        else {
+            panic!("a resumed job keeps its saved glossary");
+        };
+        assert_eq!(moru_translate::glossary_version(resumed.rules()), after);
     }
 }

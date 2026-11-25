@@ -134,6 +134,8 @@ pub(crate) struct WorkerEvents<'a> {
     pub file: &'a str,
     pub ids: &'a AtomicU64,
     pub sink: EventSink<'a>,
+    /// The batch's first request, which the term desk names its questions by.
+    pub first: &'a std::sync::OnceLock<u64>,
 }
 
 const SAMPLE_COUNT: usize = 3;
@@ -165,6 +167,7 @@ impl<'a> ActiveCall<'a> {
     ) -> Self {
         let delivery = events.map(|events| {
             let request_id = events.ids.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = events.first.set(request_id);
             let samples: Vec<_> = inputs
                 .take(SAMPLE_COUNT)
                 .map(|(key, source)| RequestSample {

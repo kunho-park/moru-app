@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowRight, ArrowUp, Check, Clock, Cpu, Ellipsis, FileText, Folder, FolderOpen, MessageSquare, Paperclip, Pause, Pencil, User, X } from '@lucide/svelte';
+  import { ArrowRight, ArrowUp, Check, Clock, Cpu, Ellipsis, FileText, Folder, FolderOpen, MessageSquare, Paperclip, Pause, Pencil, Trash, User, X } from '@lucide/svelte';
   import { createSubscriber } from 'svelte/reactivity';
   import { finishedCopy, workerCopy } from './workerCopy';
   import ReviewProposals from './ReviewProposals.svelte';
@@ -204,6 +204,7 @@
           <button onclick={beginRename}><Pencil size={15} />{labels[2]}</button>
           <button onclick={() => { actionsMenu.open = false; wb.saveJobLog(job!); }}><FileText size={15} />{labels[3]}</button>
           {#if wb.liveId === job.id}<button class="danger-text" disabled={!run?.canInterrupt || run.signal === 'cancel'} onclick={() => { actionsMenu.open = false; wb.open('cancel',job!.id); }}><X size={15} />{wb.text.cancelJob}</button>{/if}
+          <button class="danger-text" disabled={wb.jobRunning(job) || wb.deleting} onclick={() => { actionsMenu.open = false; void wb.deleteJobs([job!.id]); }}><Trash size={15} />{wb.text.deleteJob}</button>
         </div>
       </details>
     {/if}
@@ -425,7 +426,8 @@
   .job-menu[open] summary { background:var(--surface-2); }
   .job-options { position:absolute; z-index:5; inset:calc(100% + 5px) 0 auto auto; min-width:210px; padding:5px; background:var(--surface-2); border:1px solid var(--line-strong); box-shadow:var(--shadow-pop); border-radius:var(--radius-pop); }
   .job-options button { display:flex; align-items:center; gap:10px; width:100%; min-height:33px; padding:5px 10px; text-align:start; }
-  .job-options button:hover { background:var(--surface); }
+  .job-options button:hover:not(:disabled) { background:var(--surface); }
+  .job-options button:disabled { opacity:0.65; }
   .composer-wrap { position: relative; padding: 10px 22px 6px; border-top: 1px solid var(--line-soft); background: var(--bg); }
   .composer { display: flex; align-items: flex-end; gap: 4px; min-width: 0; padding: 5px 6px 5px 16px; border: 1px solid var(--line); border-radius: 22px; background: var(--surface); }
   .composer:focus-within { border-color: var(--line-strong); }

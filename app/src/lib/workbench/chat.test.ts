@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
 import type { ChatEvent, DesktopClient, Settings } from './ipc';
+import { translationDefaults } from './translationDefaults';
 
 // Compile runes modules (`*.svelte.ts`) so the real workbench state runs here.
 plugin({
@@ -20,7 +21,7 @@ const { WorkbenchState, chatNotice } = await import('./state.svelte');
 
 const settings: Settings = {
   lead_model: 'anthropic/fixture', translate_model: '', review_model: '', terms_model: '', summarize_model: '', review_merge_model: '',
-  model_efforts: {}, approved_chat_models: [], compact_short_batches: true, auto_upload: true, report_errors: true,
+  model_efforts: {}, approved_chat_models: [], compact_short_batches: true, translation: { ...translationDefaults }, auto_upload: true, report_errors: true,
   report_untranslatable: true, ui_locale: 'ko',
 };
 

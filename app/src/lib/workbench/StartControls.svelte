@@ -1,11 +1,12 @@
 <script lang="ts">
-  import { ArrowRight, Cpu } from '@lucide/svelte';
+  import { ArrowRight, Cpu, SlidersHorizontal } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import type { Job } from './ipc';
   import { chatgptProvider, isLocalProvider, modelName, providerName } from './providers';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { estimate, type WorkbenchState } from './state.svelte';
   import { settingsCopy } from './settingsCopy';
+  import { tuningFacts } from './translationDefaults';
 
   let { wb, job = null }: { wb: WorkbenchState; job?: Job | null } = $props();
   let model = $derived(job ? job.model : wb.settings?.translate_model);
@@ -21,6 +22,8 @@
   // A pack known by no name, such as a vanilla game folder, is never published.
   let unnamed = $derived(!job && !wb.selectedInstance?.name);
   let canPublish = $derived(hasDestination && !unnamed && Boolean(wb.settings?.auto_upload) && (!job || job.auto_publish));
+  // A paused job keeps the options it started with; only a new one takes today's settings.
+  let tuning = $derived(!job && wb.settings ? tuningFacts(wb.settings, wb.locale, value => wb.number(value)) : []);
   let ready = $derived(Boolean(wb.connection === 'connected' && !wb.savingSettings && !wb.live && model && (job ? wb.canResume(job) :
     wb.checked && wb.checked.pending > 0 && !wb.attaching && !wb.scanning)));
 
@@ -46,6 +49,11 @@
           {:else if cost}<span>{wb.text.estimate} <strong>{wb.money(cost.low)}{#if cost.high !== cost.low}–{wb.money(cost.high)}{/if}</strong></span>
           {:else}<span>{wb.text.noEstimate}</span>{/if}
         {:else}<span>{wb.text.noModel}</span>{/if}
+        {#if tuning.length}
+          <button type="button" class="tuning" title={settingsCopy[wb.locale].translation} onclick={() => wb.openSettings('translation')}>
+            <SlidersHorizontal size={13} strokeWidth={1.5} aria-hidden="true" /><span class="sr-only">{settingsCopy[wb.locale].translation} · </span>{tuning.join(' · ')}
+          </button>
+        {/if}
       </p>
       <div class="start-actions">
         {#if hasDestination && model}
@@ -72,6 +80,10 @@
   .start-facts { min-width: 0; }
   .model { min-width: 0; overflow-wrap: anywhere; }
   .model :global(svg) { display: inline; vertical-align: -2px; }
+  .tuning { display: inline-flex; align-items: center; gap: 4px; min-width: 0; min-height: 24px; border-radius: var(--radius-control); color: var(--fg-2); text-align: start; overflow-wrap: anywhere; }
+  .tuning:hover { color: var(--fg); text-decoration: underline; }
+  .tuning:focus-visible { outline: 2px solid var(--cream); outline-offset: 2px; }
+  .tuning :global(svg) { flex: none; }
   .start-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 12px; }
   .publish { align-items: center; min-height: 44px; margin-inline-end: auto; color: var(--fg-2); font-size: var(--text-sm); cursor: pointer; }
   .publish input { margin-top: 0; }

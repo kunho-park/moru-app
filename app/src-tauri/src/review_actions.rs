@@ -59,6 +59,11 @@ impl ReviewApprovals {
             }
         }
     }
+
+    /// A deleted job's queue goes with it.
+    pub(crate) fn forget(&self, job: &str) {
+        lock(&self.0).remove(job);
+    }
 }
 
 impl Workbench {

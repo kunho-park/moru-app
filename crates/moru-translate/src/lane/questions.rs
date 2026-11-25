@@ -1,0 +1,541 @@
+//! The lane's side of the term desk: the questions its batches raise, the
+//! term agent that answers them while the waves run, and the reconcile pass
+//! that brings the rows in line with the final ledger.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use moru_core::batching::Entries;
+use serde_json::{Value, json};
+
+use super::{Bindings, Lane, Prepared, Wave};
+use crate::graph::TranslationGraph;
+use crate::job::{LedgerCall, Pause, UsageTotals, source_digest};
+use crate::model::{self, TranslationModel};
+use crate::prompt::{self, AnswerInputs, Messages};
+use crate::terms::desk::{Question, Raised, Row, Wait};
+use crate::terms::{
+    self, LedgerEntry, MAX_RECONCILE_ROWS, MessageKind, Recipient, Sender, TermLog, TermMessage,
+};
+use crate::translator::{CallError, classify};
+
+impl<'a> Lane<'a> {
+    /// Answer term questions with `model` (the translation model when
+    /// `None`) and keep the conversation in `log`.
+    pub fn with_terms(
+        mut self,
+        model: Option<&'a dyn TranslationModel>,
+        log: Option<&'a TermLog>,
+    ) -> Self {
+        self.term_model = model;
+        self.term_log = log;
+        self.next_message = Mutex::new(log.map_or(1, TermLog::next_id));
+        self
+    }
+
+    fn questions_on(&self) -> bool {
+        self.config.options.term_questions
+    }
+
+    pub(super) fn post(&self, message: TermMessage) -> TermMessage {
+        terms::post(self.term_log, &self.next_message, self.events, message)
+    }
+
+    /// Before the waves: the journal's ledger, and with questions on, the
+    /// candidates they watch and what a resumed run's rows already show.
+    /// `None` when stopped.
+    pub(super) fn prepare_terms(&self, prepared: &[Prepared<'_>]) -> Option<()> {
+        let saved = self
+            .resume
+            .map(|state| state.terms(self.pair()))
+            .unwrap_or_default();
+        self.desk.restore(saved.ledger, saved.answer_calls);
+        if !self.questions_on() {
+            return Some(());
+        }
+        let known = self
+            .terms
+            .known(self.pair())
+            .map_or(&[][..], |index| index.rules());
+        let pending = prepared.iter().flat_map(|file| {
+            file.to_translate
+                .keys()
+                .map(move |key| (key.as_str(), file.source[key].as_str()))
+        });
+        let mined = terms::curate::mine(pending, known, self.probe("graph"))?;
+        self.desk.watch(&mined);
+        for (index, file) in prepared.iter().enumerate() {
+            let rows: Vec<Row<'_>> = file
+                .translated
+                .iter()
+                .map(|(key, text)| {
+                    let protected = &file.protected[key];
+                    Row {
+                        file: &file.rel,
+                        key,
+                        source: &file.source[key],
+                        protected: &protected.protected,
+                        // A journaled row kept no protected answer; one
+                        // without placeholders reads the same either way.
+                        raw: if protected.placeholders.is_empty() {
+                            text.as_str()
+                        } else {
+                            ""
+                        },
+                        output: text,
+                    }
+                })
+                .collect();
+            let batch = u64::MAX - index as u64;
+            self.desk.observe(
+                &rows,
+                &Sender::Checker,
+                batch,
+                0,
+                &self.pair().target,
+                &|key, term| self.base_reading(key, term),
+                false,
+            );
+            if self.stopping() {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// The person's glossary's rendering of `term` as a whole, for `key`.
+    fn base_reading(&self, key: &str, term: &str) -> Option<String> {
+        let index = self.terms.index(self.pair())?;
+        let term = term.to_lowercase();
+        index
+            .select([(key, term.as_str())])
+            .into_iter()
+            .find(|rule| {
+                rule.surfaces()
+                    .iter()
+                    .any(|surface| surface.to_lowercase() == term)
+            })
+            .map(|rule| rule.target)
+    }
+
+    /// Read a finished batch's rows (`key`, the model's protected answer)
+    /// for questions; `seen` is the ledger version its prompt carried.
+    pub(super) fn observe(
+        &self,
+        file: &Prepared<'_>,
+        answered: &[(String, String)],
+        request: Option<u64>,
+        seen: u64,
+    ) {
+        if !self.questions_on() || answered.is_empty() {
+            return;
+        }
+        let rows: Vec<Row<'_>> = answered
+            .iter()
+            .filter_map(|(key, raw)| {
+                Some(Row {
+                    file: &file.rel,
+                    key,
+                    source: &file.source[key],
+                    protected: &file.protected[key].protected,
+                    raw,
+                    output: file.translated.get(key)?,
+                })
+            })
+            .collect();
+        let from = match request {
+            Some(request_id) => Sender::Lane {
+                request_id,
+                file: file.rel.clone(),
+            },
+            None => Sender::Checker,
+        };
+        let raised = self.desk.observe(
+            &rows,
+            &from,
+            request.unwrap_or(0),
+            seen,
+            &self.pair().target,
+            &|key, term| self.base_reading(key, term),
+            true,
+        );
+        self.raise(raised);
+    }
+
+    /// Announce raised questions; journal and answer the ones the person's
+    /// glossary settled.
+    fn raise(&self, raised: Vec<Raised>) {
+        for raised in raised {
+            match raised {
+                Raised::Opened(question) => {
+                    let ledger = self.desk.view().version;
+                    self.post(question_message(&question, ledger));
+                }
+                Raised::Settled(question, entry) => {
+                    if let Some(checkpoint) = self.checkpoint {
+                        let _ = checkpoint.record_ledger(
+                            self.pair(),
+                            LedgerCall::Settle,
+                            std::slice::from_ref(&entry),
+                        );
+                    }
+                    self.post(question_message(&question, entry.version - 1));
+                    self.post(answer_message(&question, &entry));
+                }
+            }
+        }
+        if self.desk.open_count() >= terms::QUESTIONS_PER_CALL {
+            self.desk.wake.notify_one();
+        }
+    }
+
+    /// After the waves: what no question has asked yet.
+    pub(super) fn sweep(&self) {
+        if self.questions_on() {
+            let raised = self.desk.sweep(&|key, term| self.base_reading(key, term));
+            self.raise(raised);
+        }
+    }
+
+    /// Run `wave` with the term agent answering beside it.
+    pub(super) async fn with_desk(&self, wave: impl Future<Output = ()>) {
+        if !self.questions_on() {
+            wave.await;
+            return;
+        }
+        self.desk.open_wave();
+        let wave = async {
+            wave.await;
+            self.desk.close_wave();
+        };
+        tokio::join!(wave, self.term_agent());
+    }
+
+    /// Answer when 20 questions are open or the oldest has waited 30 s.
+    async fn term_agent(&self) {
+        loop {
+            if self.stopping() {
+                return;
+            }
+            match self.desk.wait() {
+                Wait::Closed => return,
+                Wait::Now => {
+                    self.answer_call().await;
+                }
+                Wait::Until(due) => {
+                    tokio::select! {
+                        () = self.desk.wake.notified() => {}
+                        () = tokio::time::sleep_until(due) => {}
+                        () = self.control.stopped() => return,
+                    }
+                }
+                Wait::Idle => {
+                    tokio::select! {
+                        () = self.desk.wake.notified() => {}
+                        () = self.control.stopped() => return,
+                    }
+                }
+            }
+        }
+    }
+
+    /// A wave ended: answer what is open, as far as the calls allow.
+    pub(super) async fn answer_open(&self) {
+        if !self.questions_on() {
+            return;
+        }
+        while !self.stopping() && self.desk.open_count() > 0 {
+            if !self.answer_call().await {
+                break;
+            }
+        }
+    }
+
+    /// One answer call. `false` when no call was made: nothing open, no
+    /// calls left, or the job stopping.
+    async fn answer_call(&self) -> bool {
+        let Some(asked) = self.desk.take() else {
+            return false;
+        };
+        let ledger = self.desk.view();
+        let asked_terms: Entries = asked
+            .iter()
+            .enumerate()
+            .map(|(index, question)| (index.to_string(), question.term.clone()))
+            .collect();
+        let decisions = self
+            .glossary_text(&asked_terms, &asked_terms, &Bindings::default(), &ledger)
+            .unwrap_or_default();
+        let questions = questions_json(&asked);
+        let messages = prompt::answer(&AnswerInputs {
+            questions: &questions,
+            decisions: &decisions,
+            target_lang: &self.pair().target,
+        });
+        let permit = tokio::select! {
+            permit = self.limiter.acquire() => permit,
+            () = self.control.stopped() => {
+                self.desk.put_back(asked);
+                return false;
+            }
+        };
+        if self.stopping() {
+            self.desk.put_back(asked);
+            return false;
+        }
+        let reply = tokio::select! {
+            biased;
+            () = self.control.cancelled() => Err(CallError::Aborted),
+            reply = self.term_call(messages) => reply,
+        };
+        drop(permit);
+        let answers = match reply {
+            Ok(text) => {
+                self.limiter.record_success();
+                prompt::parse_answers(&text).ok()
+            }
+            Err(CallError::Quota(pause)) => {
+                self.interrupt(Pause {
+                    detail: String::new(),
+                    ..pause
+                });
+                self.desk.put_back(asked);
+                return false;
+            }
+            Err(CallError::Aborted) => {
+                self.desk.put_back(asked);
+                return false;
+            }
+            // A failed call still counts toward the cap, so a provider that
+            // keeps failing cannot keep the run asking.
+            Err(CallError::Transport { .. }) => {
+                let delay = self.limiter.record_transport_failure();
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    () = self.control.stopped() => {}
+                }
+                None
+            }
+            Err(CallError::Output(_)) => None,
+        };
+        let settled = self.desk.answered(asked, answers.as_ref());
+        let entries: Vec<LedgerEntry> = settled.iter().map(|done| done.entry.clone()).collect();
+        // Durable before anyone is told.
+        if let Some(checkpoint) = self.checkpoint {
+            let _ = checkpoint.record_ledger(self.pair(), LedgerCall::Answer, &entries);
+        }
+        for done in &settled {
+            self.post(answer_message(&done.question, &done.entry));
+        }
+        !self.stopping()
+    }
+
+    async fn term_call(&self, messages: Messages) -> Result<String, CallError> {
+        let model = self.term_model.unwrap_or(self.model);
+        let request = model::request(&model.id(), &messages, &self.config.session);
+        let message = model.complete(&request).await;
+        self.record_usage(&UsageTotals::of_call(&message.usage));
+        if matches!(
+            message.stop_reason,
+            moru_llm::StopReason::Error | moru_llm::StopReason::Aborted
+        ) {
+            return Err(classify(&message));
+        }
+        Ok(message.text())
+    }
+
+    // --- reconcile ------------------------------------------------------------------
+
+    /// Bring the rows in line with the final ledger, once: every row of a
+    /// decided duplicate gets the decided answer, checked again by the
+    /// validation after; rows whose source holds a decided term and whose
+    /// answer lacks its rendering go back to the model with the decision in
+    /// their glossary, at most [`MAX_RECONCILE_ROWS`] of them.
+    pub(super) async fn reconcile(
+        &self,
+        prepared: &mut [Prepared<'_>],
+        graph: Option<&Mutex<TranslationGraph>>,
+        bindings: &Bindings,
+    ) {
+        let duplicates: HashMap<String, String> = self.desk.duplicates().into_iter().collect();
+        if !duplicates.is_empty() {
+            for file in prepared.iter_mut() {
+                tokio::task::yield_now().await;
+                if self.stopping() {
+                    return;
+                }
+                let Prepared {
+                    rel,
+                    source,
+                    protected,
+                    translated,
+                    ..
+                } = file;
+                let mut changed = Vec::new();
+                for (key, text) in translated.iter_mut() {
+                    let Some(raw) = duplicates.get(&protected[key].protected) else {
+                        continue;
+                    };
+                    let Ok(restored) = protected[key].restore(raw) else {
+                        continue;
+                    };
+                    let restored =
+                        bindings
+                            .labels
+                            .apply(&self.pair().target, &source[key], restored);
+                    if restored != *text {
+                        changed.push((key.clone(), source_digest(&source[key]), restored.clone()));
+                        *text = restored;
+                    }
+                }
+                if let Some(checkpoint) = self.checkpoint {
+                    let _ = checkpoint.record_batch(rel, &changed, false);
+                }
+            }
+        }
+        let ledger = self.desk.view();
+        if ledger.is_empty() {
+            return;
+        }
+        let mut budget = MAX_RECONCILE_ROWS;
+        for file in prepared.iter_mut() {
+            tokio::task::yield_now().await;
+            for (key, text) in &file.translated {
+                if budget == 0 || self.stopping() {
+                    break;
+                }
+                let decided = ledger
+                    .select([(key.as_str(), file.source[key].as_str())], || false)
+                    .unwrap_or_default();
+                if decided.iter().any(|rule| !text.contains(&rule.target)) {
+                    file.recheck.push(key.clone());
+                    budget -= 1;
+                }
+            }
+        }
+        if prepared.iter().any(|file| !file.recheck.is_empty()) {
+            self.wave(prepared, Wave::Reconcile, graph, bindings).await;
+        }
+    }
+
+    /// One file's reconcile rows, sent once. An answer that still lacks a
+    /// decided rendering, or none at all, leaves the row as it was; the
+    /// glossary check reports it.
+    pub(super) async fn recheck(
+        &self,
+        file: &mut Prepared<'_>,
+        graph: Option<&Mutex<TranslationGraph>>,
+        bindings: &Bindings,
+    ) {
+        let mut before = Entries::new();
+        for key in std::mem::take(&mut file.recheck) {
+            if let Some(text) = file.translated.shift_remove(&key) {
+                file.to_translate
+                    .insert(key.clone(), file.protected[&key].protected.clone());
+                before.insert(key, text);
+            }
+        }
+        self.translate_wave(file, Wave::Reconcile, graph, bindings)
+            .await;
+        let ledger = self.desk.view();
+        let mut kept = Vec::new();
+        for (key, text) in before {
+            let source = &file.source[&key];
+            let fixed = file.translated.get(&key).is_some_and(|new| {
+                ledger
+                    .select([(key.as_str(), source.as_str())], || false)
+                    .unwrap_or_default()
+                    .iter()
+                    .all(|rule| new.contains(&rule.target))
+            });
+            if fixed {
+                continue;
+            }
+            // A failed second try is no failure: the row keeps its answer.
+            file.to_translate.shift_remove(&key);
+            file.entries.retain(|entry| entry.key != key);
+            kept.push((key.clone(), source_digest(source), text.clone()));
+            file.translated.insert(key, text);
+        }
+        if let Some(checkpoint) = self.checkpoint {
+            let _ = checkpoint.record_batch(&file.rel, &kept, false);
+        }
+    }
+
+    /// Questions nobody answered become warnings on their rows.
+    pub(super) fn leave_notes(&self, prepared: &mut [Prepared<'_>]) {
+        let mut notes = self.desk.leftovers();
+        if notes.is_empty() {
+            return;
+        }
+        for file in prepared.iter_mut() {
+            let keys: Vec<(String, String)> = notes
+                .keys()
+                .filter(|(rel, _)| *rel == file.rel)
+                .cloned()
+                .collect();
+            for slot in keys {
+                if let Some(list) = notes.remove(&slot) {
+                    file.notes.entry(slot.1).or_default().extend(list);
+                }
+            }
+        }
+    }
+}
+
+fn question_message(question: &Question, ledger: u64) -> TermMessage {
+    TermMessage {
+        id: 0,
+        at_ms: 0,
+        from: question.from.clone(),
+        to: Recipient::Terms,
+        kind: MessageKind::Question,
+        reason: Some(question.reason),
+        term: question.term.clone(),
+        renderings: Some(question.ranked()),
+        decided: None,
+        rows: question.rows.len(),
+        ledger,
+    }
+}
+
+fn answer_message(question: &Question, entry: &LedgerEntry) -> TermMessage {
+    TermMessage {
+        id: 0,
+        at_ms: 0,
+        from: Sender::Terms,
+        to: match &question.from {
+            Sender::Lane { request_id, .. } => Recipient::Lane {
+                request_id: *request_id,
+            },
+            _ => Recipient::Channel,
+        },
+        kind: MessageKind::Answer,
+        reason: Some(question.reason),
+        term: question.term.clone(),
+        renderings: None,
+        decided: Some(entry.rendering.clone()),
+        rows: question.rows.len(),
+        ledger: entry.version,
+    }
+}
+
+/// The questions as the term agent reads them: JSON, so a quote or a line
+/// break in pack text stays data.
+fn questions_json(asked: &[Question]) -> String {
+    let items: Vec<Value> = asked
+        .iter()
+        .enumerate()
+        .map(|(index, question)| {
+            json!({
+                "id": format!("q{}", index + 1),
+                "term": question.term,
+                "reason": question.reason,
+                "renderings": question.ranked(),
+                "lines": question.rows.len(),
+                "examples": question.examples,
+            })
+        })
+        .collect();
+    Value::Array(items).to_string()
+}

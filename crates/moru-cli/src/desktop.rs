@@ -19,6 +19,9 @@ use serde_json::{Map, Value};
 
 use crate::{Cli, Command, dispatch, finish};
 
+/// The app's own glossary sync reads only the snapshot hosts this one does.
+pub use crate::glossary::snapshot_url_allowed;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolKind {

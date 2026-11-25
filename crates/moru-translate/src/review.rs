@@ -318,7 +318,8 @@ impl<'a> Review<'a> {
         let snapshot = self.snapshot()?;
         let glossary = self.glossary(&snapshot.record)?;
         let labels = self.job.label_rules()?;
-        retranslate::preview(snapshot, &glossary, &labels, selected, model).await
+        let ledger = self.job.ledger()?;
+        retranslate::preview(snapshot, &glossary, &labels, &ledger, selected, model).await
     }
 
     /// A preview with nothing in it yet, for collecting answers that arrive

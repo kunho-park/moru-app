@@ -280,7 +280,8 @@ pub(crate) fn run_desktop(command: GlossaryCommand) -> Result<ExitCode, String> 
     }
 }
 
-fn snapshot_url_allowed(origin: &reqwest::Url, requested: &reqwest::Url) -> bool {
+/// Whether a manifest served by `origin` may point a desktop sync at `requested`.
+pub fn snapshot_url_allowed(origin: &reqwest::Url, requested: &reqwest::Url) -> bool {
     requested.username().is_empty()
         && requested.password().is_none()
         && requested.fragment().is_none()

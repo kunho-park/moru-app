@@ -16,7 +16,7 @@ use moru_translate::review::{
 };
 use moru_translate::{
     JobControl, JobDir, JobOptions, JobRecord, JobRun, JobState, LaneEvent, LaneFile, Stats,
-    TmMemory, TransportPolicy,
+    TermMessage, TmMemory, TransportPolicy,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -28,7 +28,12 @@ use crate::{
     lock, path_text,
 };
 
+pub(crate) mod lock;
 mod preparation;
+mod removal;
+
+pub use removal::JobDeletion;
+pub(crate) use removal::sweep_deleted;
 
 #[derive(Serialize)]
 pub struct ScanSummary {
@@ -208,6 +213,79 @@ impl Scan {
     }
 }
 
+/// The term desk's calls a run may make, for its approval.
+#[derive(Default)]
+pub(crate) struct TermWork {
+    /// The term model when it is not the translation model.
+    pub(crate) model: Option<moru_llm::Model>,
+    pub(crate) effort: Option<moru_llm::Effort>,
+    /// Curation calls: chunks of mined candidates.
+    pub(crate) chunks: usize,
+    /// Answer calls at most: the job's cap.
+    pub(crate) answers: usize,
+}
+
+impl TermWork {
+    /// What a fresh curation and the questions may need: `scan`'s lines
+    /// mined without the glossary, which only removes candidates.
+    pub(crate) fn of(
+        scan: &Scan,
+        target: &str,
+        curate: bool,
+        questions: bool,
+        stop: impl FnMut() -> bool,
+    ) -> Option<TermWork> {
+        let chunks = if curate {
+            let pending = scan.files.iter().flat_map(|file| {
+                file.source.iter().filter_map(|(key, text)| {
+                    let existing = file.existing.get(key).map(String::as_str);
+                    (classify_entry(target, key, text, existing) == EntryAction::Translate)
+                        .then_some((key.as_str(), text.as_str()))
+                })
+            });
+            let mined = moru_translate::terms::curate::mine(pending, &[], stop)?;
+            mined
+                .len()
+                .min(moru_translate::terms::MAX_CANDIDATES)
+                .div_ceil(moru_translate::terms::CHUNK_SIZE)
+        } else {
+            0
+        };
+        let answers = if questions {
+            moru_translate::terms::MAX_ANSWER_CALLS
+        } else {
+            0
+        };
+        Some(TermWork {
+            chunks,
+            answers,
+            ..TermWork::default()
+        })
+    }
+
+    /// Expected: one call per chunk. Conservative: every chunk asked three
+    /// times and every answer call made. `None` without flat token rates.
+    pub(crate) fn estimate(&self, model: &moru_llm::Model) -> Option<(f64, f64)> {
+        if self.chunks + self.answers == 0 {
+            return Some((0.0, 0.0));
+        }
+        let price = &model.cost;
+        if !rated(model) || price.long_context.is_some() || price.time_based.is_some() {
+            return None;
+        }
+        // Tokens per call: the schema-heavy curation prompt with 50
+        // candidates and up to 50 rules back; 20 questions and their picks.
+        let cost = |calls: f64, input: f64, output: f64| {
+            calls * (input * price.rates.input + output * price.rates.output) / 1_000_000.0
+        };
+        let chunks = self.chunks as f64;
+        let expected = cost(chunks, 2_600.0, 1_500.0);
+        let conservative =
+            cost(chunks * 3.0, 3_000.0, 2_500.0) + cost(self.answers as f64, 2_500.0, 600.0);
+        Some((expected, conservative))
+    }
+}
+
 impl Workbench {
     pub async fn scan_selected(
         &self,
@@ -300,9 +378,15 @@ impl Workbench {
         upload: bool,
         settings: &Settings,
         resume: bool,
+        terms: &TermWork,
     ) -> Result<(), String> {
-        // Only spending or publishing asks: a local model kept private starts at once.
-        if is_local_provider(&model.provider) && !upload {
+        // Only spending or publishing asks: local models kept private start at once.
+        let term_model = terms.model.as_ref().unwrap_or(model);
+        let calls = terms.chunks + terms.answers;
+        if is_local_provider(&model.provider)
+            && (calls == 0 || is_local_provider(&term_model.provider))
+            && !upload
+        {
             return Ok(());
         }
         let origin = if upload {
@@ -341,7 +425,11 @@ impl Workbench {
             Lang::Zh => format!("{place} · {pair} · 文件 {files}"),
         };
         // The scan's estimate leaves out reasoning tokens, so a set effort shows list prices.
-        let cost = match (effort, scan.estimate(model)) {
+        let estimate = scan.estimate(model).and_then(|(expected, conservative)| {
+            let (more, most) = terms.estimate(term_model)?;
+            Some((expected + more, conservative + most))
+        });
+        let cost = match (effort.or(terms.effort), estimate) {
             (None, Some((expected, conservative))) => {
                 format!("≈ {} – {}", usd(expected), usd(conservative))
             }
@@ -356,7 +444,16 @@ impl Workbench {
                 .pick(["공개 안 함", "Not published", "公開しない", "不发布"])
                 .into(),
         };
-        let model = format!("{}/{} · {cost}", model.provider, model.id);
+        let mut model = format!("{}/{} · {cost}", model.provider, model.id);
+        if let Some(term_model) = &terms.model
+            && calls > 0
+        {
+            let label = lang.pick(["용어", "Terms", "用語", "术语"]);
+            model.push_str(&format!(
+                "\n{label} {}/{}",
+                term_model.provider, term_model.id
+            ));
+        }
         self.approve(title, format!("{question}\n{counts}\n{model}\n{publish}"))
             .await
     }
@@ -511,6 +608,17 @@ impl Workbench {
 
     pub async fn review_batches(&self, id: String) -> Result<Vec<ReviewBatch>, String> {
         self.review(id, |review| review.batches()).await
+    }
+
+    /// The term desk's conversation of a job, oldest first. Read while the
+    /// job runs too: no lease, and a torn last line is skipped.
+    pub async fn job_term_messages(&self, id: String) -> Result<Vec<TermMessage>, String> {
+        let this = self.clone();
+        blocking(move || {
+            let job = this.open_job(&id)?;
+            moru_translate::terms::read_messages(&job.dir).map_err(detail)
+        })
+        .await
     }
 
     pub async fn review_undo(&self, id: String, batch: u64) -> Result<ReviewBatch, String> {

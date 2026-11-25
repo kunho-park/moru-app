@@ -4,10 +4,13 @@
   import { createSubscriber } from 'svelte/reactivity';
   import { laneCopy } from './laneCopy';
   import { type laneActivity, laneName, lanePage } from './laneFiles.svelte';
+  import Notice from './Notice.svelte';
   import { isLocalProvider, modelName } from './providers';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { pace, reopens, roughSeconds } from './runFigures';
   import type { WorkbenchState } from './state.svelte';
+  import Stepper from './Stepper.svelte';
+  import { limits } from './translationDefaults';
   import { workerCopy } from './workerCopy';
 
   let { wb, activity, log = false }: { wb: WorkbenchState; activity: ReturnType<typeof laneActivity>; log?: boolean } = $props();
@@ -44,6 +47,9 @@
   });
   let figures = $derived(run && current && !pause && !prep ? pace(run.paceFrom, run.done, run.total, now) : null);
   let rowsLeft = $derived(run && !current && run.total != null && (job?.state === 'paused' || job?.state === 'running') ? run.total - run.done : 0);
+  // The live run takes a new ceiling; a paused one shows the one its resume uses.
+  let resumable = $derived(!current && (job?.state === 'paused' || job?.state === 'running'));
+  let steerable = $derived(Boolean(current && run?.canInterrupt && run.controlId && !run.signal));
   let pending = $derived(lanePage(log ? undefined : run?.files.pending, active, pendingPage));
   let done = $derived(lanePage(log ? undefined : run?.files.complete, active, donePage));
   let last = $derived(activity.replies);
@@ -193,9 +199,16 @@
       {#if prep && run.total !== null}<span>{wb.text.settled} {wb.number(run.done)} / {wb.number(run.total)}</span>{/if}
       {#if figures?.left != null}<span>{lanes.remaining.replace('{time}', wb.elapsed(roughSeconds(figures.left)))}</span>{/if}
       {#if figures}<span>{lanes.perMinute.replace('{n}', wb.number(Math.round(figures.perMinute)))}</span>{/if}
-      {#if current && run.workers.active}<span>{lanes.concurrent.replace('{n}', wb.number(run.workers.active))}</span>{/if}
+      {#if run.ceiling != null && (current || resumable)}
+        <span class="ceiling">{lanes.concurrent.replace('{n}', wb.number(current ? run.workers.active : 0))}
+          <Stepper value={run.ceiling} min={limits.max_concurrent[0]} max={limits.max_concurrent[1]} label={lanes.ceiling}
+            less={lanes.fewer} more={lanes.more} disabled={!steerable} onchange={(limit) => void run?.setCeiling(wb.client, limit)} /></span>
+      {/if}
       {#if rowsLeft > 0}<span>{lanes.leftRows.replace('{n}', wb.number(rowsLeft))}</span>{/if}
     </p>
+    {#if run.ceilingError}
+      <Notice text={wb.text} notice={{ title: 'error', cause: lanes.ceilingError, detail: run.ceilingError }} dismiss={() => { if (run) run.ceilingError = null; }} />
+    {/if}
     {@render pauseDetails()}
   </section>
   {#if active.size || done.count || pending.count}
@@ -317,7 +330,8 @@
   .run-controls { display: inline-flex; gap: 4px; }
   .summary .control, .paging .control { min-height: 28px; padding: 2px 7px; font-size: var(--text-xs); }
   .run-meter { width: 100%; height: 4px; }
-  .numbers { display: flex; flex-wrap: wrap; gap: 2px 8px; font-variant-numeric: tabular-nums; }
+  .numbers { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; font-variant-numeric: tabular-nums; }
+  .ceiling { display: inline-flex; align-items: center; gap: 6px; }
   .numbers, .group-heading, .lane small, .request-link, .paging, .metrics dt { color: var(--fg-muted); font-size: var(--text-xs); }
   .numbers span + span::before { content: '·'; margin-inline-end: 6px; }
   .metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(78px,1fr)); gap: 8px; }

@@ -156,7 +156,7 @@ pub fn target(answer: &str) -> Option<String> {
 
 /// The byte span of `X` in a translated `X: rest`, trimmed, when `X` could
 /// be a rendering of a head.
-fn translated_head(text: &str) -> Option<(usize, usize)> {
+pub(crate) fn translated_head(text: &str) -> Option<(usize, usize)> {
     let start = text.len() - text.trim_start().len();
     let (at, width) = separator(&text[start..], true)?;
     let at = start + at;
@@ -269,6 +269,10 @@ impl LabelRules {
             by_head.entry(normalize(&rule.source)).or_insert(i);
         }
         LabelRules { rules, by_head }
+    }
+
+    pub fn rules(&self) -> &[LabelRule] {
+        &self.rules
     }
 
     fn find<'s>(&self, source: &'s str) -> Option<(usize, &'s str)> {

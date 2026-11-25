@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { ChevronDown, Cpu, Image, Map, Plus, Search, SlidersHorizontal, User, Wrench, X } from '@lucide/svelte';
+  import { ChevronDown, Cpu, Image, ListChecks, Map, Plus, Search, SlidersHorizontal, Trash, User, Wrench, X } from '@lucide/svelte';
   import { tick } from 'svelte';
+  import { MediaQuery, SvelteSet } from 'svelte/reactivity';
   import type { Job } from './ipc';
   import PackMark from './PackMark.svelte';
   import { jobName, type WorkbenchState } from './state.svelte';
@@ -10,39 +11,107 @@
   let extraTools = $state(false);
   let search = $state('');
   let field = $state<HTMLInputElement>();
+  let nav = $state<HTMLElement>();
+  let selectToggle = $state<HTMLButtonElement>();
   let visible = $derived(wb.jobs.filter((job) => `${jobName(job)} ${job.source} ${job.target} ${job.model}`
     .toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())));
   let current = $derived(visible.filter((job) => job.state === 'running' || job.state === 'paused'));
   let past = $derived(visible.filter((job) => job.state === 'completed' || job.state === 'cancelled'));
+  // The review pane and windows up to 800 px show the sidebar as icons only.
+  const narrow = new MediaQuery('max-width: 800px');
+  let compact = $derived(wb.pane === 'review' && wb.dialog?.kind !== 'models' && wb.dialog?.kind !== 'settings');
+  let selecting = $state(false);
+  const selected = new SvelteSet<string>();
+  let choosing = $derived(selecting && wb.jobs.length > 0 && !compact && !narrow.current);
+  let picked = $derived(wb.jobs.filter((job) => selected.has(job.id) && !wb.jobRunning(job)));
 
   async function toggleSearch() {
     finding = !finding;
     if (finding) { await tick(); field?.focus(); }
     else search = '';
   }
+
+  function choose(jobs: Job[], on: boolean) {
+    for (const job of jobs) {
+      if (on) selected.add(job.id);
+      else selected.delete(job.id);
+    }
+  }
+
+  async function leave() {
+    const inside = Boolean(nav?.contains(document.activeElement));
+    selecting = false;
+    selected.clear();
+    if (inside) { await tick(); selectToggle?.focus(); }
+  }
+
+  async function remove() {
+    await wb.deleteJobs(picked.map((job) => job.id));
+    for (const id of [...selected]) if (!wb.jobs.some((job) => job.id === id)) selected.delete(id);
+    // Jobs the app kept stay chosen for another try.
+    if (!selected.size) await leave();
+  }
+
+  function escape(event: KeyboardEvent) {
+    if (!choosing || event.key !== 'Escape' || event.defaultPrevented || event.isComposing ||
+      document.querySelector('dialog[open]')) return;
+    // Escape elsewhere belongs to what has focus there.
+    const active = document.activeElement;
+    if (active && active !== document.body && !nav?.contains(active)) return;
+    event.preventDefault();
+    void leave();
+  }
 </script>
+
+<svelte:window onkeydown={escape} />
+
+{#snippet face(job: Job)}
+  {#if job.instance?.icon}<img class="job-icon" src={job.instance.icon} alt="" />{:else}<PackMark name={jobName(job)} />{/if}
+  <span class="side-label min-w-0">
+    <strong class="name-original block truncate text-fg">{jobName(job)}</strong>
+    <small class="block truncate subtle">{job.instance?.version ? `${job.instance.version} · ` : ''}{wb.text[wb.jobStatus(job)]}</small>
+  </span>
+{/snippet}
 
 {#snippet jobRows(jobs: Job[], label: string)}
   {#if jobs.length}
-    <h2 class="sidebar-heading"><span>{label}</span><span class="tabular">{wb.number(jobs.length)}</span></h2>
+    {@const open = jobs.filter((job) => !wb.jobRunning(job))}
+    {@const chosen = open.filter((job) => selected.has(job.id)).length}
+    <h2 class="sidebar-heading">
+      {#if choosing}
+        <label class="group-pick">
+          <input type="checkbox" checked={chosen > 0 && chosen === open.length} indeterminate={chosen > 0 && chosen < open.length}
+            disabled={!open.length} aria-label={`${label} · ${wb.text.selectAll}`}
+            onchange={(event) => choose(open, event.currentTarget.checked)} /><span>{label}</span>
+        </label>
+      {:else}
+        <span>{label}</span>
+      {/if}
+      <span class="tabular">{wb.number(jobs.length)}</span>
+    </h2>
     <ul>
       {#each jobs as job (job.id)}
         <li>
-          <button type="button" class="side-action job" aria-current={wb.jobId === job.id ? 'true' : undefined}
-            aria-label={`${jobName(job)} · ${wb.text[wb.jobStatus(job)]}`} title={job.modpack} onclick={() => { wb.close(); wb.showJob(job.id); }}>
-            {#if job.instance?.icon}<img class="job-icon" src={job.instance.icon} alt="" />{:else}<PackMark name={jobName(job)} />{/if}
-            <span class="side-label min-w-0">
-              <strong class="name-original block truncate text-fg">{jobName(job)}</strong>
-              <small class="block truncate subtle">{job.instance?.version ? `${job.instance.version} · ` : ''}{wb.text[wb.jobStatus(job)]}</small>
-            </span>
-          </button>
+          {#if choosing}
+            {@const running = wb.jobRunning(job)}
+            <label class={['side-action job pick', { locked: running }]} title={job.modpack}>
+              <input type="checkbox" checked={!running && selected.has(job.id)} disabled={running}
+                onchange={(event) => choose([job], event.currentTarget.checked)} />
+              {@render face(job)}
+            </label>
+          {:else}
+            <button type="button" class="side-action job" aria-current={wb.jobId === job.id ? 'true' : undefined}
+              aria-label={`${jobName(job)} · ${wb.text[wb.jobStatus(job)]}`} title={job.modpack} onclick={() => { wb.close(); wb.showJob(job.id); }}>
+              {@render face(job)}
+            </button>
+          {/if}
         </li>
       {/each}
     </ul>
   {/if}
 {/snippet}
 
-<nav class={{ compact: wb.pane === 'review' && wb.dialog?.kind !== 'models' && wb.dialog?.kind !== 'settings' }} aria-label={wb.text.workbench}>
+<nav bind:this={nav} class={{ compact }} aria-label={wb.text.workbench}>
   <div class="new-controls">
     <button class="control new-job" type="button" title={wb.text.newJob} aria-label={wb.text.newJob} onclick={() => { wb.close(); wb.newJob(); }}>
       <Plus size={15} strokeWidth={1.5} /><span class="side-label">{wb.text.newJob}</span>
@@ -50,6 +119,10 @@
     {#if wb.jobs.length}
       <button type="button" class="icon-control quiet" title={wb.text.searchJobs} aria-label={wb.text.searchJobs}
         aria-expanded={finding} onclick={toggleSearch}><Search size={16} strokeWidth={1.5} /></button>
+      {#if !compact && !narrow.current}
+        <button type="button" class="icon-control quiet" bind:this={selectToggle} title={wb.text.selectJobs} aria-label={wb.text.selectJobs}
+          aria-pressed={choosing} onclick={() => (choosing ? leave() : (selecting = true))}><ListChecks size={16} strokeWidth={1.5} /></button>
+      {/if}
     {/if}
   </div>
   {#if finding}
@@ -67,6 +140,17 @@
       <p class="sidebar-heading">{search ? wb.text.noMatches : wb.text.noJobs}</p>
     {/if}
   </div>
+  {#if choosing}
+    <div class="select-bar" role="group" aria-label={wb.text.selectJobs}>
+      <span class="tabular" aria-live="polite">{wb.text.selectedJobs.replace('{n}', wb.number(picked.length))}</span>
+      <div class="select-actions">
+        <button type="button" class="control danger-text" disabled={!picked.length || wb.deleting} onclick={remove}>
+          <Trash size={14} strokeWidth={1.5} />{wb.text.deleteSelected}
+        </button>
+        <button type="button" class="control quiet" onclick={leave}>{wb.text.cancel}</button>
+      </div>
+    </div>
+  {/if}
   <div class="sidebar-foot">
     <div class="tool-launch">
       <button type="button" class="side-action" title={wb.text.toolbox} aria-label={wb.text.toolbox}
@@ -94,10 +178,20 @@
 <style>
   nav { position: relative; display: flex; min-height: 0; flex-direction: column; border-right: 1px solid var(--line-soft); background: var(--bg-deep); }
   .new-job { flex: 1; justify-content: start; background: transparent; }
+  .new-job .side-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .new-controls { display: flex; align-items: center; gap: 5px; padding: 12px; }
+  @media (max-width: 1050px) { .new-controls { gap: 4px; padding-inline: 8px; } }
+  .new-controls [aria-pressed='true'] { background: var(--surface-2); color: var(--fg); }
   .sidebar-heading { display: flex; justify-content: space-between; gap: 8px; padding: 12px 8px 4px; color: var(--fg-subtle); font-size: var(--text-xs); }
+  .group-pick { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; }
   .job-icon { width: 34px; height: 34px; object-fit: cover; border-radius: var(--radius-control); }
   .job { margin-block: 2px; min-height: 48px; }
+  .pick { cursor: pointer; }
+  .pick.locked { opacity: 0.65; cursor: default; }
+  input[type='checkbox'] { flex: none; margin: 0; }
+  input[type='checkbox']:focus-visible { outline: 2px solid var(--cream); outline-offset: 2px; }
+  .select-bar { display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 8px; padding: 8px 10px; border-top: 1px solid var(--line-soft); color: var(--fg-2); font-size: var(--text-xs); }
+  .select-actions { display: flex; gap: 4px; margin-inline-start: auto; }
   .tool-launch { display: flex; align-items: center; }
   .tool-launch .more[aria-expanded='true'] :global(svg) { transform: rotate(180deg); }
   .compact .tool-launch { flex-direction: column; }

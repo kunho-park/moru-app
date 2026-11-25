@@ -10,6 +10,8 @@ use crate::lane::glossary_section;
 use crate::model::TranslationModel;
 use crate::prompt::{Prompts, Tier, style_directives};
 use crate::rules::LabelRules;
+use crate::terms::Ledger;
+use crate::terms::ledger::LedgerView;
 use crate::translator::{CallError, Translator};
 
 use super::storage::{BaseRow, Snapshot};
@@ -21,15 +23,18 @@ struct Candidate<'a> {
     protected: ProtectedText,
 }
 
-/// Retranslate the selected rows as the lane would: the job's glossary and
-/// label rules in every prompt, and the label heads put back after.
+/// Retranslate the selected rows as the lane would: the job's glossary,
+/// label rules and term decisions in every prompt, and the label heads put
+/// back after.
 pub(super) async fn preview(
     snapshot: Snapshot,
     glossary: &RunGlossary,
     labels: &LabelRules,
+    ledger: &Ledger,
     selected: &[RowId],
     model: &dyn TranslationModel,
 ) -> Result<ReviewPreview, ReviewError> {
+    let ledger = LedgerView::of(ledger);
     let Snapshot {
         record,
         files,
@@ -95,11 +100,20 @@ pub(super) async fn preview(
                         .keys()
                         .map(|key| rows[key.as_str()].base.source.as_str())
                 };
-                let saved = glossary.terms_for(
+                let mut saved = glossary.terms_for(
                     &glossary.pair,
                     batch.keys().map(String::as_str).zip(sources()),
                 );
-                let section = glossary_section(saved, labels.terms(sources()));
+                saved.retain(|rule| !ledger.supersedes(rule));
+                let mut own = labels.terms(sources());
+                own.extend(
+                    ledger
+                        .select(batch.keys().map(String::as_str).zip(sources()), || false)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|rule| ledger.prompts(rule)),
+                );
+                let section = glossary_section(saved, own);
                 translator
                     .run(&context, &section, &batch)
                     .await

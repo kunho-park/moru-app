@@ -4,7 +4,7 @@ import { actions, resolveCommand, type Command } from './commands';
 import { copy, gameLocales, locales, type Key } from './copy';
 import {
   basename, errorDetail,
-  type Account, type ChatAction, type DesktopClient, type Job, type JobEvent, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
+  type Account, type ChatAction, type DesktopClient, type Job, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
   type Locale, type Scan, type Settings, type ExportOptions,
 } from './ipc';
 import { JobRun } from './run.svelte';
@@ -14,9 +14,9 @@ import { isReviewRequest } from './reviewCopy';
 import { matchingPacks, packIntent, type PackIntent } from './packIntent';
 import type { ToolGroup } from './toolboxCopy';
 
-export type Surface = 'lanes' | 'review' | 'log' | 'publish';
+export type Surface = 'lanes' | 'terms' | 'review' | 'log' | 'publish';
 export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'pause' | 'cancel' | 'pictures' | 'world' | 'toolbox';
-export type SettingsPage = 'account' | 'models' | 'settings' | 'export' | 'glossary' | 'shortcuts';
+export type SettingsPage = 'account' | 'models' | 'translation' | 'settings' | 'export' | 'glossary' | 'shortcuts';
 /** `page` picks a settings page; `tools` a toolbox group. */
 export type DialogRequest = { kind: WindowName; id: string | null; text?: string; run?: JobRun; page?: SettingsPage; tools?: ToolGroup };
 /** `cause`: a localized reason that replaces the generic title; `detail` stays the raw text. */
@@ -36,6 +36,11 @@ function jobArg(args: unknown): string | null {
   const id = (args as { id?: unknown } | null)?.id;
   return typeof id === 'string' ? id : null;
 }
+/** Windows about one job, which close when it is deleted. */
+const jobWindows: Partial<Record<WindowName, true>> = { export: true, publish: true, pause: true, cancel: true };
+const refusalCopy: Record<Exclude<JobRefusal['reason'], 'missing'>, Key> = {
+  running: 'refusedRunning', busy: 'refusedBusy', invalid: 'refusedInvalid', failed: 'refusedFailed',
+};
 export const toolLabel: Record<ChatAction, Key> = {
   choose_folder: 'chooseFolder', scan: 'scan', start: 'start', pause: 'pause', resume: 'resume',
   review: 'review', export: 'export', publish: 'publish', settings: 'settings', account: 'account',
@@ -137,6 +142,8 @@ export class WorkbenchState {
   runs = new SvelteMap<string, JobRun>();
   retries = new SvelteMap<string, FailedRetry>();
   publishing = new SvelteSet<string>();
+  /** A deletion is waiting for its native question or removing folders. */
+  deleting = $state(false);
   /** Lease-holding commands queued or running per job. */
   #work = new SvelteMap<string, number>();
   #lanes = new Map<string, Promise<void>>();
@@ -418,6 +425,74 @@ export class WorkbenchState {
   async saveJobLog(job: Job): Promise<void> {
     try { if (await this.client.call('save_job_log', {id:job.id})) this.notify('saved'); }
     catch (error) { this.notify('error', error); }
+  }
+
+  /** A translation or a retry of its failed rows runs for this job now. */
+  jobRunning(job: Job): boolean {
+    return this.liveId === job.id || Boolean(this.retries.get(job.id)?.busy);
+  }
+
+  /** Delete jobs behind one native question. Declining deletes nothing; jobs
+   * the app kept are counted by cause in one notice. */
+  async deleteJobs(ids: string[]): Promise<void> {
+    if (!ids.length || this.deleting || this.connection !== 'connected') return;
+    this.deleting = true;
+    this.notice = null;
+    try {
+      const { deleted, refused } = await this.client.call('delete_jobs', { ids });
+      // A job that was already gone leaves the list too.
+      this.#forgetJobs(new Set([...deleted, ...refused.flatMap(item => item.reason === 'missing' ? [item.id] : [])]));
+      const notice = this.#refusalNotice(refused);
+      if (notice) this.notice = notice;
+    } catch (error) {
+      if (errorDetail(error) !== 'Cancelled by the user.') this.notify('error', error);
+    } finally {
+      this.deleting = false;
+    }
+  }
+
+  /** Drop what the app kept for deleted jobs; an open one gives way to a new translation. */
+  #forgetJobs(ids: Set<string>): void {
+    if (!ids.size) return;
+    this.jobs = this.jobs.filter(job => !ids.has(job.id));
+    for (const id of ids) {
+      this.runs.delete(id);
+      this.retries.delete(id);
+      this.publishing.delete(id);
+      this.exporting.delete(id);
+      this.#threads.delete(id);
+      this.#lastExports.delete(id);
+      this.#refreshAgain.delete(id);
+      const timer = this.#refreshTimers.get(id);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        this.#refreshTimers.delete(id);
+      }
+    }
+    if (this.exportHandoffId !== null && ids.has(this.exportHandoffId)) this.exportHandoffId = null;
+    if (this.dialog?.id != null && ids.has(this.dialog.id) && jobWindows[this.dialog.kind]) this.close();
+    if (this.jobId !== null && ids.has(this.jobId)) this.newJob();
+  }
+
+  /** The jobs a deletion kept, counted by cause; each raw cause stays in the details. */
+  #refusalNotice(refused: JobRefusal[]): Notice | null {
+    const counts = new Map<Key, number>();
+    const details: string[] = [];
+    for (const { id, reason, detail } of refused) {
+      if (reason === 'missing') continue;
+      const key = refusalCopy[reason];
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      if (detail) {
+        const job = this.jobs.find(item => item.id === id);
+        details.push(`${job ? jobName(job) : id}: ${detail}`);
+      }
+    }
+    let kept = 0;
+    for (const n of counts.values()) kept += n;
+    if (!kept) return null;
+    const cause = [['notDeleted', kept] as const, ...counts]
+      .map(([key, n]) => this.text[key].replace('{n}', this.number(n))).join(' · ');
+    return details.length ? { title: 'error', cause, detail: details.join('\n') } : { title: 'error', cause };
   }
 
   /** 새 번역: a fresh conversation that starts at the pack picker. */

@@ -15,10 +15,10 @@
     "allow-toolbox-catalog", "allow-toolbox-pick", "allow-toolbox-run", "allow-toolbox-cancel", "allow-toolbox-save",
     "allow-open-tool-report-folder", "allow-model-facts",
     "allow-save-settings", "allow-set-provider-key", "allow-model-catalog", "allow-start-job",
-    "allow-resume-job", "allow-pause-job", "allow-cancel-job", "allow-review-rows", "allow-review-replace",
-    "allow-review-edit", "allow-review-retranslate", "allow-review-commit", "allow-review-batches",
+    "allow-resume-job", "allow-pause-job", "allow-cancel-job", "allow-set-job-concurrency", "allow-review-rows", "allow-review-replace",
+    "allow-review-edit", "allow-review-retranslate", "allow-review-commit", "allow-review-batches", "allow-job-term-messages",
     "allow-review-terms", "allow-review-term-replace", "allow-review-ai",
-    "allow-export-manifest", "allow-refresh-export", "allow-open-export-folder", "allow-open-instance-folder", "allow-rename-job", "allow-save-job-log",
+    "allow-export-manifest", "allow-refresh-export", "allow-open-export-folder", "allow-open-instance-folder", "allow-rename-job", "allow-delete-jobs", "allow-save-job-log",
     "allow-review-undo", "allow-export-job", "allow-publish-job", "allow-login-web", "allow-cancel-web-login", "allow-logout-web",
     "allow-join-community", "allow-open-pack", "allow-chat"
   ]

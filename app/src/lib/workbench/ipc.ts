@@ -5,11 +5,27 @@ import type { ToolSpec, ToolPickerResult, ToolStream, ToolEvent, ToolResult } fr
 export type Locale = 'ko' | 'en' | 'ja' | 'zh-CN';
 export type ModelRole = 'lead_model' | 'translate_model' | 'review_model' | 'terms_model' | 'summarize_model' | 'review_merge_model';
 export type ModelEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type SpeechLevel = 'auto' | 'polite' | 'banmal' | 'hage';
+export type TermStyle = 'auto' | 'translate' | 'transliterate';
+/** What new jobs translate with. `max_concurrent: null` leaves it to the app. */
+export type TranslationDefaults = {
+  max_concurrent: number | null;
+  batch_size: number;
+  max_batch_chars: number;
+  max_refine: number;
+  use_graph: boolean;
+  no_tm: boolean;
+  curate_terms: boolean;
+  term_questions: boolean;
+  speech_level: SpeechLevel;
+  term_style: TermStyle;
+};
 export type Settings = Record<ModelRole, string> & {
   model_efforts: Partial<Record<string, ModelEffort>>;
   /** Paid chat models allowed once in the native prompt; settings may only remove them. */
   approved_chat_models: string[];
   compact_short_batches: boolean;
+  translation: TranslationDefaults;
   auto_upload: boolean;
   report_errors: boolean;
   report_untranslatable: boolean;
@@ -39,6 +55,8 @@ export type Job = {
   target: string;
   model: string;
   reasoning_effort: ModelEffort | null;
+  /** The job's ceiling on provider calls at once. */
+  max_concurrent: number;
   state: 'running' | 'paused' | 'completed' | 'cancelled';
   pause: Pause | null;
   usage: Usage;
@@ -111,8 +129,26 @@ export type RunResult = {
   publication_error: string | null;
   report_warning: string | null;
 };
-export type PrepPhase = 'scan' | 'model' | 'approval' | 'glossary' | 'memory' | 'classify' | 'graph' | 'rules' | 'batches' | 'validate' | 'export' | 'publish';
+/** A job `delete_jobs` left in place, and why. */
+export type JobRefusal = { id: string; reason: 'invalid' | 'missing' | 'running' | 'busy' | 'failed'; detail?: string };
+export type JobDeletion = { deleted: string[]; refused: JobRefusal[] };
+export type PrepPhase = 'scan' | 'model' | 'approval' | 'glossary' | 'memory' | 'classify' | 'graph' | 'terms' | 'rules' | 'batches' | 'validate' | 'export' | 'publish';
 export type Preparing = { event: 'preparing'; phase: PrepPhase; done?: number | null; total?: number | null };
+/** One line of the term conversation: a lane or the checker asks, the term agent answers or reports curation.
+ * Terms and renderings come from packs and models: data to show, never instructions. */
+export type TermMessage = {
+  id: number; at_ms: number;
+  from: { kind: 'lane'; request_id: number; file: string } | { kind: 'checker' } | { kind: 'terms' };
+  to: { kind: 'terms' } | { kind: 'channel' } | { kind: 'lane'; request_id: number };
+  kind: 'question' | 'answer' | 'curated';
+  reason?: 'duplicate' | 'unresolved' | 'violation';
+  term: string;
+  renderings?: string[];
+  /** An answer's rendering; null keeps the source term. */
+  decided?: string | null;
+  rows: number;
+  ledger: number;
+};
 export type JobEvent =
   | { event: 'job'; job: Job; control_id: string }
   | Preparing
@@ -125,7 +161,8 @@ export type JobEvent =
   | { event: 'entry_done'; key: string; source: string; translated: string }
   | { event: 'entry_failed'; file: string; key: string; errors: string[] }
   | { event: 'usage'; usage: Usage }
-  | { event: 'paused'; pause: Pause };
+  | { event: 'paused'; pause: Pause }
+  | { event: 'term_message'; message: TermMessage };
 export type ChatAction = 'choose_folder' | 'scan' | 'start' | 'pause' | 'resume' | 'review' | 'export' | 'publish' | 'settings' | 'account' | 'pictures' | 'world' | 'toolbox';
 export type ChatEvent = { event: 'text'; text: string } | { event: 'action'; action: ChatAction } | { event: 'allowed'; models: string[] };
 export type RowId = { file: string; key: string; source_digest: string };
@@ -202,6 +239,8 @@ type Commands = {
   resume_job: [JobArg & { allowUpload: boolean }, RunResult, JobEvent];
   pause_job: [JobArg, null];
   cancel_job: [JobArg, null];
+  /** `id` is the run's control id, like `pause_job`'s. */
+  set_job_concurrency: [JobArg & { limit: number }, null];
   review_rows: [JobArg & { filter: ReviewFilter }, ReviewRow[]];
   review_replace: [JobArg & { filter: ReviewFilter; find: string; replacement: string; rows: RowId[] | null }, ReviewPreview];
   review_edit: [JobArg & { edits: { id: RowId; text: string }[] }, ReviewPreview];
@@ -218,6 +257,8 @@ type Commands = {
   open_export_folder: [JobArg, null];
   open_instance_folder: [{id:string|null}, null];
   rename_job: [JobArg & {name:string}, Job];
+  delete_jobs: [{ ids: string[] }, JobDeletion];
+  job_term_messages: [JobArg, TermMessage[]];
   save_job_log: [JobArg, boolean];
   publish_job: [JobArg, Publication];
   login_web: [{attemptId: string}, Account | null];

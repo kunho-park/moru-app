@@ -117,9 +117,29 @@ where
     K: AsRef<str>,
     V: AsRef<str>,
 {
+    mine_candidates_controlled(entries, existing, max_terms, min_count, || false)
+        .expect("not stopped")
+}
+
+/// [`mine_candidates`] that checks `stop` between entries; `None` when it
+/// said stop.
+pub fn mine_candidates_controlled<'a, K, V>(
+    entries: impl IntoIterator<Item = (K, V)>,
+    existing: impl IntoIterator<Item = &'a str>,
+    max_terms: Option<usize>,
+    min_count: usize,
+    mut stop: impl FnMut() -> bool,
+) -> Option<Vec<TermCandidate>>
+where
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
     let excluded: HashSet<String> = existing.into_iter().map(str::to_lowercase).collect();
     let mut by_term: IndexMap<String, TermCandidate> = IndexMap::new();
-    for (key, raw) in entries {
+    for (index, (key, raw)) in entries.into_iter().enumerate() {
+        if index.is_multiple_of(128) && stop() {
+            return None;
+        }
         let value = clean_text(raw.as_ref());
         if value.is_empty() {
             continue;
@@ -164,6 +184,9 @@ where
             }
         }
     }
+    if stop() {
+        return None;
+    }
     let mut kept: Vec<TermCandidate> = by_term
         .into_values()
         .filter(|candidate| candidate.from_name_key || candidate.count >= min_count)
@@ -183,5 +206,5 @@ where
     if let Some(max) = max_terms {
         kept.truncate(max);
     }
-    kept
+    Some(kept)
 }

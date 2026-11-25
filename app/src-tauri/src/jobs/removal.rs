@@ -1,0 +1,256 @@
+//! Deleting jobs: one native question for the whole request, then each job
+//! folder leaves the list in one step and is removed behind it.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use moru_core::golden::is_link;
+use moru_translate::JobState;
+use serde::Serialize;
+use url::Url;
+use uuid::Uuid;
+
+use crate::locations::Notes;
+use crate::prompts::{self, Lang};
+use crate::{Held, Lease, Workbench, blocking, detail, safe_id};
+
+/// A job folder on its way out. The name fails `safe_id`, so the job list
+/// never shows it.
+const TOMBSTONE: &str = ".deleting-";
+
+#[derive(Debug, Serialize)]
+pub struct JobDeletion {
+    deleted: Vec<String>,
+    refused: Vec<Refusal>,
+}
+
+/// A job left in place, and why.
+#[derive(Debug, Serialize)]
+struct Refusal {
+    id: String,
+    reason: Reason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    /// Not a job folder the app owns: a bad id, a link, a file, a bad record.
+    Invalid,
+    /// Already gone.
+    Missing,
+    /// Translating or retranslating rows, here or in another app on the
+    /// same data.
+    Running,
+    /// Other work in this app holds the job: an export, a publication, a
+    /// review.
+    Busy,
+    /// Reading or moving the folder failed.
+    Failed,
+}
+
+/// A job that may go. Its lease and lock keep every other piece of work off
+/// it, in this app and others, until it is gone or the question is declined.
+struct Deletable {
+    lease: Lease,
+    id: String,
+    dir: PathBuf,
+    state: JobState,
+    published: bool,
+    /// Keyed while the folder is still in place: the key covers its identity.
+    notes: Option<Notes>,
+}
+
+impl Workbench {
+    /// Delete jobs after one native question with their numbers. A job that
+    /// cannot go is refused with a reason and the rest still go; declining
+    /// deletes nothing. The modpack, exports the person saved elsewhere, the
+    /// memory, the glossary and packs on the site stay as they are.
+    pub async fn delete_jobs(&self, ids: Vec<String>) -> Result<JobDeletion, String> {
+        let this = self.clone();
+        let (targets, mut refused, bytes) = blocking(move || {
+            let (targets, refused) = this.deletable(ids);
+            let bytes = disk_size(targets.iter().map(|target| target.dir.as_path()));
+            Ok((targets, refused, bytes))
+        })
+        .await?;
+        if targets.is_empty() {
+            return Ok(JobDeletion {
+                deleted: Vec::new(),
+                refused,
+            });
+        }
+        let jobs = |state| targets.iter().filter(|job| job.state == state).count();
+        let site = self
+            .web_origin()
+            .and_then(|origin| Url::parse(origin).ok())
+            .and_then(|url| {
+                let host = url.host_str()?;
+                Some(
+                    url.port()
+                        .map_or(host.to_owned(), |port| format!("{host}:{port}")),
+                )
+            });
+        let (title, message) = prompts::delete_jobs(
+            Lang::of(&self.settings().ui_locale),
+            &prompts::JobsToDelete {
+                paused: jobs(JobState::Paused),
+                completed: jobs(JobState::Completed),
+                cancelled: jobs(JobState::Cancelled),
+                published: targets.iter().filter(|job| job.published).count(),
+                site: site.as_deref(),
+                bytes,
+            },
+        );
+        self.approve(title, message).await?;
+        let this = self.clone();
+        blocking(move || {
+            let mut deleted = Vec::with_capacity(targets.len());
+            for mut target in targets {
+                match this.bury(&mut target) {
+                    Ok(()) => {
+                        this.0.review_approvals.forget(&target.id);
+                        deleted.push(target.id);
+                    }
+                    Err((reason, detail)) => refused.push(Refusal {
+                        id: target.id,
+                        reason,
+                        detail,
+                    }),
+                }
+            }
+            Ok(JobDeletion { deleted, refused })
+        })
+        .await
+    }
+
+    fn deletable(&self, ids: Vec<String>) -> (Vec<Deletable>, Vec<Refusal>) {
+        let mut seen = HashSet::with_capacity(ids.len());
+        let (mut targets, mut refused) = (Vec::new(), Vec::new());
+        for id in ids {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            match self.deletable_job(&id) {
+                Ok(target) => targets.push(target),
+                Err((reason, detail)) => refused.push(Refusal { id, reason, detail }),
+            }
+        }
+        (targets, refused)
+    }
+
+    fn deletable_job(&self, id: &str) -> Result<Deletable, (Reason, Option<String>)> {
+        if !safe_id(id) {
+            return Err((Reason::Invalid, None));
+        }
+        // The lease runs, exports, publications and reviews take, with the
+        // job's lock that other apps on the same data take too.
+        let lease = self.try_lease(id, None, true).map_err(|held| match held {
+            Held::Here { runs: true } | Held::Elsewhere => (Reason::Running, None),
+            Held::Here { runs: false } => (Reason::Busy, None),
+            Held::Failed(error) => (Reason::Failed, Some(error)),
+        })?;
+        match fs::symlink_metadata(self.jobs_dir().join(id)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err((Reason::Missing, None));
+            }
+            Err(error) => return Err((Reason::Failed, Some(detail(error)))),
+            Ok(info) if !info.is_dir() || is_link(&info) => return Err((Reason::Invalid, None)),
+            Ok(_) => {}
+        }
+        let job = self
+            .open_job(id)
+            .map_err(|error| (Reason::Invalid, Some(error)))?;
+        // Counted, not stored: with the lock here nothing runs the job, so a
+        // stored `Running` is a run that ended with its app.
+        let state = match job.record.state {
+            JobState::Running => JobState::Paused,
+            state => state,
+        };
+        let published = matches!(self.receipt(&job), Ok(Some(_)))
+            || self.publication_pending(&job).unwrap_or(false);
+        Ok(Deletable {
+            lease,
+            id: id.to_owned(),
+            notes: Notes::new(self, &job).ok(),
+            dir: job.dir,
+            state,
+            published,
+        })
+    }
+
+    /// Take the folder out of the list in one step, then remove it, holding
+    /// the job's lock throughout. What cannot be removed now (a file still
+    /// open on Windows) stays hidden and goes at the next start.
+    fn bury(&self, target: &mut Deletable) -> Result<(), (Reason, Option<String>)> {
+        let info =
+            fs::symlink_metadata(&target.dir).map_err(|e| (Reason::Failed, Some(detail(e))))?;
+        if !info.is_dir() || is_link(&info) {
+            return Err((Reason::Invalid, None));
+        }
+        let tombstone = self.jobs_dir().join(format!(
+            "{TOMBSTONE}{}-{}",
+            target.id,
+            Uuid::new_v4().simple()
+        ));
+        fs::rename(&target.dir, &tombstone).map_err(|e| (Reason::Failed, Some(detail(e))))?;
+        // The job is gone either way; a note left behind can never match
+        // another job, whose folder has its own identity.
+        if let Some(notes) = &target.notes {
+            let _ = notes.remove();
+        }
+        let _ = fs::remove_dir_all(&tombstone);
+        target.lease.remove_lock();
+        Ok(())
+    }
+}
+
+/// Remove what earlier deletions left behind. Quiet: a folder still in use
+/// waits for the next start.
+pub(crate) fn sweep_deleted(jobs: &Path) {
+    let Ok(entries) = fs::read_dir(jobs) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(TOMBSTONE))
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Bytes in the folders, without following links; `None` when counting
+/// would keep the question waiting.
+fn disk_size<'a>(dirs: impl Iterator<Item = &'a Path>) -> Option<u64> {
+    const MAX_ENTRIES: usize = 100_000;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut stack: Vec<PathBuf> = dirs.map(Path::to_owned).collect();
+    let (mut entries, mut total) = (0, 0_u64);
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).ok()? {
+            entries += 1;
+            if entries > MAX_ENTRIES || Instant::now() > deadline {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                total = total.saturating_add(entry.metadata().ok()?.len());
+            }
+        }
+    }
+    Some(total)
+}
+
+#[cfg(test)]
+mod tests;

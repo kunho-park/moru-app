@@ -11,7 +11,10 @@ use url::Url;
 use super::*;
 use crate::{Environment, Shell, ToolPickKind};
 
-struct FixtureShell(PathBuf, Box<dyn Fn() -> bool + Send + Sync>);
+pub(super) struct FixtureShell(
+    pub(super) PathBuf,
+    pub(super) Box<dyn Fn() -> bool + Send + Sync>,
+);
 
 impl Shell for FixtureShell {
     fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String> {
@@ -36,13 +39,13 @@ impl Shell for FixtureShell {
     }
 }
 
-async fn listener() -> (TcpListener, Url) {
+pub(super) async fn listener() -> (TcpListener, Url) {
     let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let origin = Url::parse(&format!("http://{}", socket.local_addr().unwrap())).unwrap();
     (socket, origin)
 }
 
-async fn serve(
+pub(super) async fn serve(
     listener: TcpListener,
     status: &str,
     content_type: &str,
@@ -83,6 +86,20 @@ fn model_reply(first: &str, body: &[u8]) -> String {
     let request: Value = serde_json::from_slice(body).unwrap();
     assert_eq!(request["model"], "fixture");
     let user = request["messages"][1]["content"].as_str().unwrap();
+    // New jobs curate terms first and may ask about them; nothing to decide here.
+    let desk = if user.contains("[[ ## candidates ## ]]") {
+        Some(json!({"term_rules": []}))
+    } else if user.contains("[[ ## questions ## ]]") {
+        Some(json!({"answers": {}}))
+    } else {
+        None
+    };
+    if let Some(content) = desk {
+        return format!(
+            "{}\n",
+            json!({"model": "fixture", "message": {"role": "assistant", "content": content.to_string()}, "done": true, "done_reason": "stop"})
+        );
+    }
     let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
     let entries: Value = serde_json::from_str(entries.lines().next().unwrap()).unwrap();
     let translations = if entries == json!({"item.fixture.compass": "Trail Compass"}) {
@@ -217,16 +234,16 @@ async fn restart_private_job(withdraw_on_resume: bool) {
                 .any(|file| export.kinds[file] == moru_runtime::ExportKind::ResourcePack)
         );
         assert!(files.iter().all(|file| Path::new(file).is_file()));
-        {
-            let observed = lock(&calls);
-            assert!(observed.is_empty(), "automatic web calls: {observed:?}");
-        }
+        // Reading moru.gg's public terms is the one call made on its own; it
+        // carries the language pair and nothing about the pack.
+        let terms = "GET /api/glossary/manifest?lang=ko_kr&source=en_us HTTP/1.1";
+        assert_eq!(*lock(&calls), [terms], "automatic web calls");
         assert!(done.publication.is_none() && done.publication_error.is_none());
         assert!(done.report_warning.is_none());
         if !withdraw_on_resume {
             // Same job, same transport. Only the explicit manual action reaches the server.
             assert!(wb.publish_job(id).await.is_err());
-            assert_eq!(*lock(&calls), ["POST /api/upload-url HTTP/1.1"]);
+            assert_eq!(*lock(&calls), [terms, "POST /api/upload-url HTTP/1.1"]);
         }
     };
     tokio::select! {
@@ -327,7 +344,8 @@ async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
                     .compact_short_batches,
                 !legacy
             );
-            assert_eq!(*lock(&sent), vec![chosen.map(|e| json!(e)); 2]);
+            // The first run curates its terms before its batch, at the same effort.
+            assert_eq!(*lock(&sent), vec![chosen.map(|e| json!(e)); 3]);
         };
         tokio::select! {
             () = provider => unreachable!(),
@@ -368,6 +386,8 @@ async fn preflight_fixture_at(
         Arc::new(FixtureShell(pack, Box::new(confirm))),
     )
     .unwrap();
+    // These runs are about something else: their pair counts as just synced.
+    super::preparation::community::mark_synced(&wb, &LangPair::new("en_us", "ko_kr"));
     wb.choose_folder().await.unwrap().unwrap();
     wb.save_settings(Settings {
         translate_model: "ollama/fixture".into(),
@@ -445,6 +465,71 @@ async fn scan_pause_is_resumable_and_stale_control_cannot_stop_the_next_run() {
             assert_eq!(done.job.state, JobState::Completed);
             assert_eq!(done.job.usage.calls, 1);
             assert!(done.export.is_some() && done.publication.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn new_jobs_take_the_translation_settings_and_keep_a_ceiling_moved_mid_run() {
+    use crate::TranslationDefaults;
+    use moru_translate::prompt::SpeechLevel;
+    let temp = tempfile::tempdir().unwrap();
+    let (model, origin) = listener().await;
+    let wb = preflight_fixture(temp.path(), origin, || true).await;
+    let mut settings = wb.settings();
+    settings.translation = TranslationDefaults {
+        max_concurrent: Some(6),
+        speech_level: SpeechLevel::Polite,
+        no_tm: true,
+        ..TranslationDefaults::default()
+    };
+    wb.save_settings(settings.clone()).await.unwrap();
+    settings.translation.max_concurrent = Some(33);
+    assert!(wb.save_settings(settings).await.is_err());
+    assert_eq!(wb.settings().translation.max_concurrent, Some(6));
+
+    let token = Arc::new(OnceLock::new());
+    let saved = token.clone();
+    let controls = wb.clone();
+    let paused = wb
+        .start_job("en_us".into(), "ko_kr".into(), false, move |event| {
+            if let JobEvent::Started {
+                control_id, job, ..
+            } = event
+            {
+                assert_eq!(job.max_concurrent, 6);
+                assert!(controls.set_job_concurrency(control_id, 0).is_err());
+                assert!(controls.set_job_concurrency(control_id, 33).is_err());
+                // Moved before the lane starts, then paused: the job keeps it.
+                controls.set_job_concurrency(control_id, 2).unwrap();
+                controls.pause_job(control_id).unwrap();
+                saved.set(control_id.to_owned()).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(paused.job.state, JobState::Paused);
+    assert_eq!(paused.job.max_concurrent, 2);
+    assert!(wb.set_job_concurrency(token.get().unwrap(), 3).is_err());
+    let options = wb.open_job(&paused.job.id).unwrap().record.options;
+    assert_eq!(
+        (options.max_concurrent, options.speech_level, options.no_tm),
+        (2, SpeechLevel::Polite, true)
+    );
+
+    // Today's settings never reach a paused job.
+    let mut settings = wb.settings();
+    settings.translation = TranslationDefaults::default();
+    wb.save_settings(settings).await.unwrap();
+    let resume = wb.resume_job(paused.job.id, false, |_| {});
+    tokio::select! {
+        () = serve(model, "200 OK", "application/x-ndjson", model_reply) => unreachable!(),
+        result = tokio::time::timeout(Duration::from_secs(15), resume) => {
+            let done = result.unwrap().unwrap();
+            assert_eq!(done.job.state, JobState::Completed);
+            assert_eq!(done.job.max_concurrent, 2);
+            let options = wb.open_job(&done.job.id).unwrap().record.options;
+            assert_eq!((options.speech_level, options.no_tm), (SpeechLevel::Polite, true));
         }
     }
 }

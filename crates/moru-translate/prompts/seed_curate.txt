@@ -1,0 +1,7 @@
+Curate glossary rules from term candidates mined across the whole
+modpack. Each candidate line is "term (xCOUNT) — e.g. context".
+
+Accept candidates that name game content (items, blocks, entities,
+mechanics, dimensions) and give each ONE consistent target-language
+translation. Reject generic vocabulary, sentence fragments, and player
+names. Translations must not conflict with the existing glossary.

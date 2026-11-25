@@ -235,6 +235,10 @@ enum Command {
     CancelJob {
         id: String,
     },
+    SetJobConcurrency {
+        id: String,
+        limit: usize,
+    },
     ReviewRows {
         id: String,
         filter: ReviewFilter,
@@ -260,6 +264,9 @@ enum Command {
         rows: Vec<RowId>,
     },
     ReviewBatches {
+        id: String,
+    },
+    JobTermMessages {
         id: String,
     },
     ReviewUndo {
@@ -301,6 +308,9 @@ enum Command {
     RenameJob {
         id: String,
         name: String,
+    },
+    DeleteJobs {
+        ids: Vec<String>,
     },
     SaveJobLog {
         id: String,
@@ -497,6 +507,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         }
         PauseJob { id } => reply.finish(backend.pause_job(&id)),
         CancelJob { id } => reply.finish(backend.cancel_job(&id)),
+        SetJobConcurrency { id, limit } => reply.finish(backend.set_job_concurrency(&id, limit)),
         ReviewRows { id, filter } => reply.finish(backend.review_rows(id, filter).await),
         ReviewReplace {
             id,
@@ -522,6 +533,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             reply.finish(backend.review_commit(id, preview, rows).await)
         }
         ReviewBatches { id } => reply.finish(backend.review_batches(id).await),
+        JobTermMessages { id } => reply.finish(backend.job_term_messages(id).await),
         ReviewUndo { id, batch } => reply.finish(backend.review_undo(id, batch).await),
         ReviewTerms { id, query } => reply.finish(backend.review_terms(id, query).await),
         ReviewTermReplace {
@@ -549,6 +561,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         OpenExportFolder { id } => reply.finish(backend.open_export_folder(id).await),
         OpenInstanceFolder { id } => reply.finish(backend.open_instance_folder(id).await),
         RenameJob { id, name } => reply.finish(backend.rename_job(id, name).await),
+        DeleteJobs { ids } => reply.finish(backend.delete_jobs(ids).await),
         SaveJobLog { id } => reply.finish(backend.save_job_log(id).await),
         PublishJob { id } => reply.finish(backend.publish_job(id).await),
         LoginWeb { attempt_id } => reply.finish(backend.login_web(attempt_id).await),
@@ -774,6 +787,7 @@ async fn run() -> Result<(), String> {
                 request.command,
                 Command::PauseJob { .. }
                     | Command::CancelJob { .. }
+                    | Command::SetJobConcurrency { .. }
                     | Command::ToolboxCancel { .. }
                     | Command::ChatgptCancel { .. }
                     | Command::CancelWebLogin { .. }

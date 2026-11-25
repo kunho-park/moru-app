@@ -1,18 +1,21 @@
 import { LaneFiles } from './laneFiles.svelte';
-import type { JobEvent, Pause, Preparing, PrepPhase, RunResult, Usage } from './ipc';
+import type { JobEvent, Pause, Preparing, PrepPhase, RunResult, TermMessage, Usage } from './ipc';
+import { errorDetail, type DesktopClient } from './ipc';
 import type { PaceStart } from './runFigures';
+import { termLimit } from './termDesk';
 import { createWorkerTranscript } from './workerTranscript';
 
 // The diagnostic log carries metadata only. Source and reply previews live in
-// the smaller, request-correlated transcript and are evicted together.
-type LogEvent = Exclude<JobEvent, { event: 'job' | 'paused' | 'batch_started' | 'batch_finished' | 'entry_done' | 'entry_failed' }>
+// the smaller, request-correlated transcript and are evicted together; term
+// messages live in their own conversation.
+type LogEvent = Exclude<JobEvent, { event: 'job' | 'paused' | 'batch_started' | 'batch_finished' | 'entry_done' | 'entry_failed' | 'term_message' }>
   | { event: 'job' }
   | { event: 'paused'; reason: Pause['reason'] }
   | { event: 'batch_started'; request_id: number; file: string; entries: number }
   | { event: 'batch_finished'; request_id: number }
   | { event: 'entry_failed'; file: string; key: string };
 
-function metadata(message: Exclude<JobEvent, { event: 'entry_done' }>): LogEvent {
+function metadata(message: Exclude<JobEvent, { event: 'entry_done' | 'term_message' }>): LogEvent {
   switch (message.event) {
     case 'job': return { event: 'job' };
     case 'paused': return { event: 'paused', reason: message.pause.reason };
@@ -36,12 +39,20 @@ export class JobRun {
   signal = $state<'pause' | 'cancel' | null>(null);
   preparing = $state.raw<Preparing | null>(null);
   controlId = $state<string | null>(null);
+  /** The run's ceiling on provider calls at once, and why the last change failed. */
+  ceiling = $state<number | null>(null);
+  ceilingError = $state<string | null>(null);
+  #ceilingSent: Promise<unknown> = Promise.resolve();
+  #ceilingKept: number | null = null;
   phases = $state<{phase: PrepPhase; started: number; ended: number | null; stopped?: boolean}[]>([]);
   /** Pace counts from the first batch, past the lines settled while preparing. */
   paceFrom = $state.raw<PaceStart | null>(null);
   canInterrupt = $derived(this.ended === null && this.preparing?.phase !== 'export' && this.preparing?.phase !== 'publish');
   readonly files = new LaneFiles();
   readonly workers = $state(createWorkerTranscript());
+  /** This run's term conversation, oldest first, and the id it started from. */
+  terms = $state.raw<TermMessage[]>([]);
+  termsFrom = $state<number | null>(null);
   log = $state<{ sequence: number; time: number; message: LogEvent }[]>([]);
   #sequence = 0;
 
@@ -49,6 +60,11 @@ export class JobRun {
     if (message.event === 'entry_done') return;
     const time = Date.now();
     this.started ??= time;
+    if (message.event === 'term_message') {
+      this.termsFrom ??= message.message.id;
+      this.terms = [...this.terms.slice(1 - termLimit), message.message];
+      return;
+    }
     if (message.event === 'preparing') {
       const previousPhase = this.preparing?.phase;
       this.preparing = message;
@@ -67,6 +83,7 @@ export class JobRun {
       if (last && last.ended === null) last.ended = time;
     } else if (message.event === 'job') {
       this.controlId = message.control_id;
+      this.ceiling = this.#ceilingKept = message.job.max_concurrent;
     }
     // A snapshot of the last 200 native events, in arrival order. Per-file
     // progress may precede the plan because the engine prepares each file first.
@@ -101,6 +118,7 @@ export class JobRun {
   finish(result?: RunResult, error?: string): void {
     this.result = result ?? null;
     if (result) this.usage = result.stats.usage;
+    if (result) this.ceiling = this.#ceilingKept = result.job.max_concurrent;
     this.error = error ?? null;
     this.ended = Date.now();
     const state = result?.job.state;
@@ -112,6 +130,24 @@ export class JobRun {
     if (result?.export_error) this.#stop('export');
     if (result?.publication_error) this.#stop('publish');
     this.preparing = null;
+  }
+
+  /** Ask the live run for another ceiling. Changes go out in order, so the
+   * last one wins; a refused one puts back what the run last accepted. */
+  async setCeiling(client: DesktopClient, limit: number): Promise<void> {
+    const id = this.controlId;
+    if (!id || this.ended !== null || limit === this.ceiling) return;
+    this.ceiling = limit;
+    this.ceilingError = null;
+    const sent = this.#ceilingSent.then(() => client.call('set_job_concurrency', { id, limit }));
+    this.#ceilingSent = sent.catch(() => {});
+    try {
+      await sent;
+      this.#ceilingKept = limit;
+    } catch (error) {
+      if (this.ceiling === limit) this.ceiling = this.#ceilingKept;
+      this.ceilingError = errorDetail(error);
+    }
   }
 
   #stop(phase: PrepPhase): void {

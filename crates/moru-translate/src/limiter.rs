@@ -5,6 +5,7 @@
 //! timed-out call becomes more concurrent load. This starts at `start`
 //! permits, halves toward the floor on every transport failure and earns a
 //! permit back per [`GROW_AFTER`] consecutive successes, up to `maximum`.
+//! The person running the job can move `maximum` while calls are in flight.
 
 use std::pin::pin;
 use std::sync::Mutex;
@@ -18,6 +19,7 @@ pub const GROW_AFTER: u32 = 8;
 #[derive(Debug)]
 struct State {
     limit: usize,
+    maximum: usize,
     active: usize,
     successes: u32,
     failures: u32,
@@ -29,7 +31,6 @@ struct State {
 pub struct AdaptiveLimiter {
     state: Mutex<State>,
     notify: Notify,
-    maximum: usize,
     floor: usize,
     backoff_base: Duration,
     backoff_max: Duration,
@@ -59,13 +60,13 @@ impl AdaptiveLimiter {
         AdaptiveLimiter {
             state: Mutex::new(State {
                 limit: start.clamp(floor, maximum),
+                maximum,
                 active: 0,
                 successes: 0,
                 failures: 0,
                 failing_since: None,
             }),
             notify: Notify::new(),
-            maximum,
             floor,
             backoff_base,
             backoff_max,
@@ -78,6 +79,26 @@ impl AdaptiveLimiter {
 
     pub fn limit(&self) -> usize {
         self.lock().limit
+    }
+
+    pub fn maximum(&self) -> usize {
+        self.lock().maximum
+    }
+
+    /// A new ceiling. Lowering it holds back new calls until fewer than
+    /// `maximum` are in flight; the ones already sent finish. Raising it
+    /// lifts the current limit by the same step, so admission that shrank
+    /// under overload stays that much below the ceiling.
+    pub fn set_maximum(&self, maximum: usize) {
+        let maximum = maximum.max(self.floor);
+        let mut state = self.lock();
+        let previous = std::mem::replace(&mut state.maximum, maximum);
+        state.limit = match maximum.checked_sub(previous) {
+            Some(raised) => state.limit.saturating_add(raised).min(maximum),
+            None => state.limit.min(maximum),
+        };
+        drop(state);
+        self.notify.notify_waiters();
     }
 
     /// How long every call has failed in transport; zero after a success.
@@ -106,7 +127,7 @@ impl AdaptiveLimiter {
         let mut state = self.lock();
         state.failures = 0;
         state.failing_since = None;
-        if state.limit >= self.maximum {
+        if state.limit >= state.maximum {
             return;
         }
         state.successes += 1;
@@ -176,5 +197,69 @@ mod tests {
         drop(first);
         let third = tokio::time::timeout(Duration::from_millis(200), limiter.acquire()).await;
         assert!(third.is_ok());
+    }
+
+    #[tokio::test]
+    async fn moving_the_ceiling_while_permits_are_held() {
+        let limiter = AdaptiveLimiter::new(4, 4, Duration::ZERO, Duration::ZERO);
+        let short = Duration::from_millis(20);
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(limiter.acquire().await);
+        }
+        // Lowered under four calls in flight: they finish, and nothing new
+        // starts until fewer than two remain.
+        limiter.set_maximum(2);
+        assert_eq!((limiter.maximum(), limiter.limit()), (2, 2));
+        held.truncate(2);
+        assert!(
+            tokio::time::timeout(short, limiter.acquire())
+                .await
+                .is_err()
+        );
+        held.pop();
+        held.push(
+            tokio::time::timeout(short, limiter.acquire())
+                .await
+                .unwrap(),
+        );
+        assert!(
+            tokio::time::timeout(short, limiter.acquire())
+                .await
+                .is_err()
+        );
+        // Raised with every slot taken: a waiting call starts without any
+        // other call finishing.
+        let (waiter, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(1), limiter.acquire()),
+            async {
+                tokio::time::sleep(short).await;
+                limiter.set_maximum(3);
+            }
+        );
+        held.push(waiter.unwrap());
+        assert_eq!((limiter.maximum(), limiter.limit()), (3, 3));
+        assert!(
+            tokio::time::timeout(short, limiter.acquire())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_raised_ceiling_keeps_the_overload_gap() {
+        let limiter = AdaptiveLimiter::new(8, 8, Duration::from_secs(2), Duration::from_secs(60));
+        limiter.record_transport_failure();
+        assert_eq!(limiter.limit(), 4);
+        limiter.set_maximum(10);
+        assert_eq!(limiter.limit(), 6);
+        limiter.set_maximum(3);
+        assert_eq!(limiter.limit(), 3);
+        for _ in 0..GROW_AFTER {
+            limiter.record_success();
+        }
+        assert_eq!(limiter.limit(), 3);
+        limiter.set_maximum(0);
+        assert_eq!((limiter.maximum(), limiter.limit()), (1, 1));
     }
 }

@@ -2,6 +2,8 @@
 //! fixture modpack with a recording fake model, four runs (Korean, Japanese
 //! and German on hosted models, Korean on a local one). Each call is
 //! re-rendered from its recorded inputs and compared byte for byte.
+//! `golden/prompts/curate.json` holds v1's glossary curation call the same
+//! way: DSPy's own rendering of `CurateGlossaryTerms` for a few inputs.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,10 +15,12 @@ use moru_core::golden::{GoldenError, SectionReport, read_fixture};
 use serde_json::Value;
 
 use crate::prompt::{
-    self, Messages, Prompts, RefineInputs, SpeechLevel, TermStyle, Tier, TranslateInputs,
+    self, CurateInputs, Messages, Prompts, RefineInputs, SpeechLevel, TermStyle, Tier,
+    TranslateInputs,
 };
 
 pub const PROMPTS_FILE: &str = "prompts/runs.json";
+pub const CURATE_FILE: &str = "prompts/curate.json";
 
 /// v1 styled every rule a run could carry this way; the golden holds no
 /// other style.
@@ -132,7 +136,8 @@ fn render(run: &Value, call: &Value, prompts: &Prompts) -> Result<Messages, Stri
     }
 }
 
-/// Re-render every recorded call of `dir/prompts/runs.json`.
+/// Re-render every recorded call of `dir/prompts/runs.json` and
+/// `dir/prompts/curate.json`.
 pub fn check_dir(dir: &Path) -> Result<Vec<SectionReport>, GoldenError> {
     let path = dir.join(PROMPTS_FILE);
     let root: Value = serde_json::from_str(&read_fixture(dir, PROMPTS_FILE)?)
@@ -196,5 +201,46 @@ pub fn check_dir(dir: &Path) -> Result<Vec<SectionReport>, GoldenError> {
             }
         }
     }
-    Ok(vec![translate, refine])
+    Ok(vec![translate, refine, check_curate(dir)?])
+}
+
+fn check_curate(dir: &Path) -> Result<SectionReport, GoldenError> {
+    let path = dir.join(CURATE_FILE);
+    let root: Value = serde_json::from_str(&read_fixture(dir, CURATE_FILE)?)
+        .map_err(|e| error(&path, e.to_string()))?;
+    let calls = root["calls"]
+        .as_array()
+        .ok_or_else(|| error(&path, "missing `calls`"))?;
+    let mut report = SectionReport {
+        module: "prompts",
+        section: "curate",
+        passed: 0,
+        failures: Vec::new(),
+    };
+    for (index, call) in calls.iter().enumerate() {
+        let input = |field: &str| call["inputs"][field].as_str().unwrap_or_default();
+        let messages = prompt::curate(&CurateInputs {
+            candidates: input("candidates"),
+            existing_glossary: input("existing_glossary"),
+            target_lang: input("target_lang"),
+            feedback: input("feedback"),
+        });
+        let label = format!("prompts.curate[{index}]");
+        let system = call["system"].as_str().unwrap_or_default();
+        let user = call["user"].as_str().unwrap_or_default();
+        if messages.system != system {
+            report.failures.push(format!(
+                "{label} system: {}",
+                first_difference(system, &messages.system)
+            ));
+        } else if messages.user != user {
+            report.failures.push(format!(
+                "{label} user: {}",
+                first_difference(user, &messages.user)
+            ));
+        } else {
+            report.passed += 1;
+        }
+    }
+    Ok(report)
 }

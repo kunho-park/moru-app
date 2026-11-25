@@ -3,7 +3,7 @@
   import { tick, untrack } from 'svelte';
   import { ChatGptConnection } from './chatgpt.svelte';
   import { locales, roles } from './copy';
-  import { errorDetail, type ModelRole, type Settings } from './ipc';
+  import { errorDetail, type ModelRole, type Settings, type SpeechLevel, type TermStyle, type TranslationDefaults } from './ipc';
   import ModelEfforts from './ModelEfforts.svelte';
   import { selectedEfforts, type EffortChoice } from './modelEfforts';
   import Participation from './Participation.svelte';
@@ -12,17 +12,25 @@
   import { canAssignModel, chatgptProvider, isLocalProvider, modelName, providerName } from './providers';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { settingsCopy } from './settingsCopy';
+  import Stepper from './Stepper.svelte';
+  import { autoConcurrency, compactDefault, isDefaultTuning, limits, translationDefaults, type Tuning } from './translationDefaults';
   import type { WorkbenchState } from './state.svelte';
 
-  let { wb, settings, mode }: { wb: WorkbenchState; settings: Settings; mode: 'models' | 'settings' } = $props();
-  // 용어 and 검수 정리 stay hidden until a job uses them.
-  const shownRoles: ModelRole[] = ['lead_model', 'translate_model', 'review_model', 'summarize_model'];
+  let { wb, settings, mode }: { wb: WorkbenchState; settings: Settings; mode: 'models' | 'settings' | 'translation' } = $props();
+  // 검수 정리 stays hidden until a job uses it; an empty 용어 model uses the translation model.
+  const shownRoles: ModelRole[] = ['lead_model', 'translate_model', 'terms_model', 'review_model', 'summarize_model'];
   let provider = $state(untrack(() => settings.translate_model.split('/')[0] || 'ollama'));
   let role = $state<ModelRole>('translate_model');
   let picking = $state(false);
   let pending = $state(0);
-  type GeneralPatch = Partial<Pick<Settings, 'ui_locale' | 'compact_short_batches'>>;
+  type GeneralPatch = Partial<Pick<Settings, 'ui_locale'>>;
   let pendingGeneral = $state.raw<GeneralPatch | null>(null);
+  // Translation settings show a change at once and save in order: the last
+  // one wins, and a failed save puts back what is stored.
+  let tuningDraft = $state.raw<Tuning | null>(null);
+  let tuning: Tuning = $derived(tuningDraft ?? { translation: settings.translation, compact_short_batches: settings.compact_short_batches });
+  const speechLevels: SpeechLevel[] = ['auto', 'polite', 'banmal', 'hage'];
+  const termStyles: TermStyle[] = ['auto', 'translate', 'transliterate'];
   let saved = $state(false);
   let problem = $state<string | null>(null);
   const id = $props.id();
@@ -47,6 +55,7 @@
   const lookingUp = (model: string) => managed(model) ? chatgpt.catalog.state === 'loading' : facts.loading;
   const named = (model: string) => modelName(model, factFor(model));
   let effortRows = $derived(selectedEfforts(roleIds, settings.model_efforts, {}, model => factFor(model)?.efforts));
+  let numberRows = $derived([['batch_size', copy.batchSize], ['max_batch_chars', copy.batchChars], ['max_refine', copy.repairs]] as const);
   const watchAccounts = () => untrack(() => chatgpt.mount());
 
   async function save(patch: Partial<Settings>) {
@@ -99,6 +108,13 @@
     await save(patch);
     pendingGeneral = null;
   }
+
+  async function tune(change: Partial<TranslationDefaults>, compact = tuning.compact_short_batches) {
+    const next = { translation: { ...tuning.translation, ...change }, compact_short_batches: compact };
+    tuningDraft = next;
+    await save(next);
+    if (tuningDraft === next) tuningDraft = null;
+  }
 </script>
 
 <svelte:window onkeydown={(event) => {
@@ -126,7 +142,7 @@
               <td>{value ? providerName(value) : ''}</td>
               <td><button class="model-trigger" type="button" id={`${id}-${key}`} aria-expanded={picking && role === key}
                 disabled={busy} onclick={() => picking && role === key ? closePicker() : openPicker(key)}>
-                <span>{value ? named(value) : wb.text.noModel}</span><ChevronRight size={14}/></button></td>
+                <span>{value ? named(value) : key === 'terms_model' ? copy.sameAsTranslate : wb.text.noModel}</span><ChevronRight size={14}/></button></td>
               <td class="numeric" title={value && fact?.context_tokens == null ? columns[2] : undefined}>{!value ? '' : fact?.context_tokens == null ? '—' : wb.number(fact.context_tokens)}</td>
               <td class="numeric" title={value && !local && (fact?.input_usd_per_m == null || fact.output_usd_per_m == null) ? columns[2] : undefined}>
                 {#if !value}{:else if local}{usd.format(0)} · {copy.local}{:else if fact?.input_usd_per_m == null || fact.output_usd_per_m == null}—{:else}{usd.format(fact.input_usd_per_m)} / {usd.format(fact.output_usd_per_m)}{/if}
@@ -142,7 +158,7 @@
             </header>
             <Provider {wb} {chatgpt} bind:provider {columns} disabled={busy} selected={settings[role]} onChoose={chooseModel} />
             {#if settings[role]}
-              <button class="control quiet" type="button" disabled={busy} onclick={() => chooseModel('')}>{wb.text.noModel}</button>
+              <button class="control quiet" type="button" disabled={busy} onclick={() => chooseModel('')}>{role === 'terms_model' ? copy.sameAsTranslate : wb.text.noModel}</button>
             {/if}
           </section>
         {/if}
@@ -171,6 +187,42 @@
         <ProviderAccounts {wb} {chatgpt} active={provider.trim() === chatgptProvider} disabled={busy} onChatGpt={useChatGpt} />
       </div>
     </section>
+  {:else if mode === 'translation'}
+    {@const chosen = tuning.translation}
+    <section aria-labelledby={`${id}-tuning`}>
+      <div class="section-heading">
+        <h3 id={`${id}-tuning`}>{copy.newJobs}</h3>{@render status()}
+        <button class="control quiet" type="button" disabled={isDefaultTuning(tuning)} onclick={() => tune(translationDefaults, compactDefault)}>{copy.reset}</button>
+      </div>
+      <div class="general-row">
+        <span>{copy.concurrency}{@render range('max_concurrent')}</span>
+        <span class="tuning-controls">
+          <label class="check-label"><input type="checkbox" checked={chosen.max_concurrent === null}
+            onchange={(event) => tune({ max_concurrent: event.currentTarget.checked ? null : autoConcurrency })} />{copy.auto}</label>
+          {@render stepper('max_concurrent', copy.concurrency, chosen.max_concurrent ?? autoConcurrency, chosen.max_concurrent === null)}
+        </span>
+      </div>
+      {#each numberRows as [key, label] (key)}
+        <div class="general-row"><span>{label}{@render range(key)}</span>{@render stepper(key, label, chosen[key], false)}</div>
+      {/each}
+      <label class="general-row"><span>{copy.speech}</span>
+        <select class="field" value={chosen.speech_level} onchange={(event) => tune({ speech_level: event.currentTarget.value as SpeechLevel })}>
+          {#each speechLevels as level (level)}<option value={level}>{copy[level]}</option>{/each}
+        </select>
+      </label>
+      <label class="general-row"><span>{copy.termStyle}</span>
+        <select class="field" value={chosen.term_style} onchange={(event) => tune({ term_style: event.currentTarget.value as TermStyle })}>
+          {#each termStyles as style (style)}<option value={style}>{copy[style]}</option>{/each}
+        </select>
+      </label>
+      {@render toggle('names', copy.namesFirst, chosen.use_graph, () => tune({ use_graph: !chosen.use_graph }), null)}
+      {@render toggle('memory', copy.memory, !chosen.no_tm, () => tune({ no_tm: !chosen.no_tm }), null)}
+      {@render toggle('curate', copy.curateTerms, chosen.curate_terms, () => tune({ curate_terms: !chosen.curate_terms }), null)}
+      {@render toggle('questions', copy.termQuestions, chosen.term_questions, () => tune({ term_questions: !chosen.term_questions }), null)}
+      {@render toggle('compact', copy.compact, tuning.compact_short_batches, () => tune({}, !tuning.compact_short_batches),
+        copy.compactFact.replace('{n}', wb.number(2 * chosen.batch_size)))}
+    </section>
+    {@render saveProblem()}
   {:else}
     <section aria-labelledby={`${id}-general`}>
       <div class="section-heading"><h3 id={`${id}-general`}>{copy.general}</h3>{@render status()}</div>
@@ -180,12 +232,6 @@
           {#each Object.entries(locales) as [code, label] (code)}<option value={code}>{label}</option>{/each}
         </select>
       </label>
-      <div class="general-row">
-        <label for={`${id}-compact`}>{copy.compact}<small id={`${id}-compact-detail`}>{copy.compactFact}</small></label>
-        <button id={`${id}-compact`} type="button" class="batch-switch" role="switch" aria-label={copy.compact}
-          aria-describedby={`${id}-compact-detail`} aria-checked={pendingGeneral?.compact_short_batches ?? settings.compact_short_batches}
-          disabled={busy} onclick={() => changeGeneral({ compact_short_batches: !settings.compact_short_batches })}></button>
-      </div>
       <div class="general-row">
         <span>moru.gg · {wb.text.discord}<small>{wb.account?.name || wb.text.signedOut}</small></span>
         <button class="control quiet" type="button" onclick={() => wb.openSettings('account')}>{copy.manage}<ChevronRight size={14} aria-hidden="true" /></button>
@@ -198,6 +244,23 @@
 
 {#snippet status()}
   <span class="feedback" role="status">{#if busy}{wb.text.saving}{:else if saved}<Check size={14} aria-hidden="true" />{wb.text.saved}{/if}</span>
+{/snippet}
+
+{#snippet range(key: keyof typeof limits)}
+  <small>{wb.number(limits[key][0])}–{wb.number(limits[key][1])}</small>
+{/snippet}
+
+{#snippet stepper(key: keyof typeof limits, label: string, value: number, disabled: boolean)}
+  <Stepper {value} {label} {disabled} min={limits[key][0]} max={limits[key][1]} step={limits[key][2]}
+    less={copy.decrease} more={copy.increase} onchange={(next) => tune({ [key]: next })} />
+{/snippet}
+
+{#snippet toggle(name: string, label: string, on: boolean, flip: () => void, detail: string | null)}
+  <div class="general-row">
+    <label for={`${id}-${name}`}>{label}{#if detail}<small id={`${id}-${name}-detail`}>{detail}</small>{/if}</label>
+    <button id={`${id}-${name}`} type="button" class="batch-switch" role="switch" aria-label={label}
+      aria-describedby={detail ? `${id}-${name}-detail` : undefined} aria-checked={on} onclick={flip}></button>
+  </div>
 {/snippet}
 
 {#snippet saveProblem()}
@@ -214,6 +277,10 @@
   .section-heading { margin-bottom: var(--space-2); color: var(--cream); }
   .section-heading h3 { color: var(--fg); font-weight: 650; font-size: var(--text-base); }
   .section-heading .feedback { margin-inline-start: auto; }
+  .section-heading .control { min-height: 28px; padding-block: 2px; font-size: var(--text-xs); }
+  .tuning-controls { display: flex; flex: none; align-items: center; gap: var(--space-3); }
+  .tuning-controls .check-label { align-items: center; min-height: 32px; color: var(--fg-2); cursor: pointer; }
+  .tuning-controls .check-label input { margin-top: 0; }
   .count, .feedback, small { color: var(--fg-muted); font-size: var(--text-xs); }
   .count { font-variant-numeric: tabular-nums; }
   .role-inspector { position: relative; min-width: 0; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--bg); }

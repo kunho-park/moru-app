@@ -250,7 +250,7 @@ pub(crate) struct Presentation {
 
 // Separate from importable job journals. Bind every note to this job's id, creation time,
 // canonical location and directory identity; copying a job or a receipt grants nothing.
-struct Notes {
+pub(crate) struct Notes {
     dir: PathBuf,
     key: String,
 }
@@ -261,7 +261,7 @@ struct Note<T> {
 }
 
 impl Notes {
-    fn new(wb: &Workbench, job: &JobDir) -> Result<Self, String> {
+    pub(crate) fn new(wb: &Workbench, job: &JobDir) -> Result<Self, String> {
         if !crate::safe_id(&job.record.id) || job.dir != wb.jobs_dir().join(&job.record.id) {
             return Err("Invalid job location.".into());
         }
@@ -305,6 +305,28 @@ impl Notes {
                 value,
             },
         )
+    }
+
+    /// Remove every note of the job, whatever its kind.
+    pub(crate) fn remove(&self) -> Result<(), String> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(detail(e)),
+        };
+        let prefix = format!("{}-", self.key);
+        for entry in entries {
+            let entry = entry.map_err(detail)?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json"))
+                && !entry.file_type().map_err(detail)?.is_dir()
+            {
+                fs::remove_file(entry.path()).map_err(detail)?;
+            }
+        }
+        Ok(())
     }
 }
 

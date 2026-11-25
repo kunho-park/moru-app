@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowLeft, BookOpen, Cpu, Globe, Keyboard, Upload, UserRound } from '@lucide/svelte';
+  import { ArrowLeft, BookOpen, Cpu, Globe, Keyboard, Languages, Upload, UserRound } from '@lucide/svelte';
   import DiscordAccount from './DiscordAccount.svelte';
   import GlossaryTerms from './GlossaryTerms.svelte';
   import Preferences from './Preferences.svelte';
@@ -9,14 +9,14 @@
   import { jobName, type DialogRequest, type SettingsPage, type WorkbenchState } from './state.svelte';
 
   let { wb, mode, onclose }: { wb: WorkbenchState; mode: 'models' | 'settings'; onclose: () => void } = $props();
-  const pages = [['account', UserRound], ['models', Cpu], ['settings', Globe], ['export', Upload], ['glossary', BookOpen], ['shortcuts', Keyboard]] as const;
+  const pages = [['account', UserRound], ['models', Cpu], ['translation', Languages], ['settings', Globe], ['export', Upload], ['glossary', BookOpen], ['shortcuts', Keyboard]] as const;
   const shortcuts = [['2','review'], ['E','export'], ['U','publish'], ['.','pause'], ['M','models'], [',','settings']] as const;
   // A new request, like the sidebar's 계정, wins over the page picked here.
   let picked = $state.raw<{ request: DialogRequest | null; page: SettingsPage } | null>(null);
   let page: SettingsPage = $derived(picked && picked.request === wb.dialog ? picked.page : wb.dialog?.page ?? mode);
   let copy = $derived(settingsCopy[wb.locale]);
   let artifacts = $derived(publicationCopy(wb.locale));
-  let labels = $derived({ account: wb.text.account, models: wb.text.models, settings: copy.general,
+  let labels = $derived({ account: wb.text.account, models: wb.text.models, translation: copy.translation, settings: copy.general,
     export: wb.text.export, glossary: toolboxCopy(wb.locale).category('glossary'), shortcuts: copy.shortcuts });
 </script>
 
@@ -30,7 +30,7 @@
   </nav>
   <main>
     <h1>{labels[page]}</h1>
-    {#if page === 'models' || page === 'settings'}
+    {#if page === 'models' || page === 'settings' || page === 'translation'}
       {#if wb.settings}<Preferences {wb} settings={wb.settings} mode={page}/>{/if}
       {#if page === 'settings'}<button class="control setup" type="button" disabled={!!wb.live || wb.attaching || wb.scanning} onclick={() => wb.reopenSetup()}>{wb.text.reopenSetup}</button>{/if}
     {:else if page === 'account'}<DiscordAccount {wb} primary />

@@ -2,8 +2,9 @@
 //! sent ([`prompt`]), batch translation with deterministic checks and
 //! repair ([`translator`]), the run itself with its name-first waves and
 //! adaptive admission ([`lane`]), one rendering per recurring label name in
-//! a job ([`rules`]), and the durable job record that makes pause, quota
-//! stops and resume lose nothing ([`job`]).
+//! a job ([`rules`]), the term desk that curates a job's vocabulary and
+//! settles the questions its lanes raise ([`terms`]), and the durable job
+//! record that makes pause, quota stops and resume lose nothing ([`job`]).
 //!
 //! The glossary and the translation memory are read through
 //! [`sources::TermSource`] and [`sources::TmMemory`]; the lane never
@@ -21,6 +22,7 @@ pub mod review;
 pub mod rules;
 pub mod run;
 pub mod sources;
+pub mod terms;
 pub mod translator;
 
 pub use job::{
@@ -31,5 +33,6 @@ pub use lane::{
     TransportPolicy,
 };
 pub use model::{MockScript, Reply, ScriptedModel, TranslationModel};
-pub use run::{JobRun, export, file_outputs, lane_files, run_job};
+pub use run::{JobRun, export, file_outputs, lane_files, run_job, run_job_with_terms};
 pub use sources::{StaticTerms, TermSource, TmMemory, glossary_version};
+pub use terms::TermMessage;

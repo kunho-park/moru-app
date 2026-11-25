@@ -1,5 +1,5 @@
 use indexmap::IndexMap;
-use moru_core::glossary::{TermRule, store::RunGlossary};
+use moru_core::glossary::{LangPair, TermOrigin, TermRule, store::RunGlossary, vanilla};
 use moru_core::placeholder::{self, Kind, ProtectedText};
 use moru_core::validator::{self, Severity, Validator};
 
@@ -14,15 +14,21 @@ pub(super) fn candidate(
     // Selecting independently for each key is important: e.g. the entity
     // Wither and the effect Wither must not require each other's target.
     let terms = glossary.terms_for(&glossary.pair, [(key, source)]);
-    candidate_with_terms(terms, key, source, after)
+    candidate_with_terms(terms, &glossary.pair, key, source, after)
 }
 
+/// As in the lane, the game's names hold only on the game's own keys: mod
+/// text may say `Stone` its own way without a warning on the row.
 pub(super) fn candidate_with_terms(
-    terms: Vec<TermRule>,
+    mut terms: Vec<TermRule>,
+    pair: &LangPair,
     key: &str,
     source: &str,
     after: &str,
 ) -> Vec<ReviewIssue> {
+    if !vanilla::game(&pair.source).is_some_and(|game| game.defines(key)) {
+        terms.retain(|term| term.origin != TermOrigin::Vanilla);
+    }
     check(&for_terms(terms), key, source, after)
 }
 
@@ -125,4 +131,37 @@ fn preserves_literals(source: &ProtectedText, candidate: &ProtectedText) -> bool
     expected.extend(numbered.iter().map(String::as_str));
     expected.sort_unstable();
     expected == actual
+}
+
+#[cfg(test)]
+mod tests {
+    use moru_core::glossary::{LangPair, TermOrigin, TermRule, store::RunGlossary};
+
+    use super::candidate;
+
+    #[test]
+    fn only_the_games_own_keys_are_held_to_its_names() {
+        let glossary = RunGlossary::new(
+            LangPair::new("en_us", "ko_kr"),
+            vec![
+                TermRule::new("Diamond", "다이아몬드", TermOrigin::Vanilla),
+                TermRule::new("Drill", "드릴", TermOrigin::Manual),
+            ],
+        );
+        let codes = |key, source, after| -> Vec<String> {
+            candidate(&glossary, key, source, after)
+                .into_iter()
+                .map(|issue| issue.code)
+                .collect()
+        };
+        assert!(codes("item.drills.diamond_drill", "Diamond Drill", "다이아 드릴").is_empty());
+        assert_eq!(
+            codes("item.drills.diamond_drill", "Diamond Drill", "다이아 송곳"),
+            ["glossary_term_mismatch"]
+        );
+        assert_eq!(
+            codes("item.minecraft.diamond", "Diamond", "다이아"),
+            ["glossary_term_mismatch"]
+        );
+    }
 }

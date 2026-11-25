@@ -1,13 +1,15 @@
 use indexmap::IndexMap;
 use moru_core::batching::{Entries, pack_batches};
 use moru_core::entry::{EntryAction, classify_entry};
-use moru_core::glossary::{filter::render_terms, store::RunGlossary};
+use moru_core::glossary::store::RunGlossary;
 use moru_core::handlers::{Handler, handler_for};
 use moru_core::placeholder::{self, ProtectedText};
 
 use crate::job::UsageTotals;
+use crate::lane::glossary_section;
 use crate::model::TranslationModel;
 use crate::prompt::{Prompts, Tier, style_directives};
+use crate::rules::LabelRules;
 use crate::translator::{CallError, Translator};
 
 use super::storage::{BaseRow, Snapshot};
@@ -19,9 +21,12 @@ struct Candidate<'a> {
     protected: ProtectedText,
 }
 
+/// Retranslate the selected rows as the lane would: the job's glossary and
+/// label rules in every prompt, and the label heads put back after.
 pub(super) async fn preview(
     snapshot: Snapshot,
     glossary: &RunGlossary,
+    labels: &LabelRules,
     selected: &[RowId],
     model: &dyn TranslationModel,
 ) -> Result<ReviewPreview, ReviewError> {
@@ -85,14 +90,18 @@ pub(super) async fn preview(
             let mut answer = if let Some(error) = &stopped {
                 Err(error.clone())
             } else {
-                let terms = glossary.terms_for(
-                    &glossary.pair,
+                let sources = || {
                     batch
                         .keys()
-                        .map(|key| (key.as_str(), rows[key.as_str()].base.source.as_str())),
+                        .map(|key| rows[key.as_str()].base.source.as_str())
+                };
+                let saved = glossary.terms_for(
+                    &glossary.pair,
+                    batch.keys().map(String::as_str).zip(sources()),
                 );
+                let section = glossary_section(saved, labels.terms(sources()));
                 translator
-                    .run(&context, &render_terms(&terms), &batch)
+                    .run(&context, &section, &batch)
                     .await
                     .map_err(|error| {
                         let hard_stop = !matches!(&error, CallError::Output(_));
@@ -115,9 +124,12 @@ pub(super) async fn preview(
                         if let Some(errors) = failures.swap_remove(key) {
                             Err(errors)
                         } else if let Some(raw) = translations.swap_remove(key) {
-                            protected.restore(&raw).map_err(|_| {
-                                vec!["The model changed protected placeholders".to_owned()]
-                            })
+                            protected
+                                .restore(&raw)
+                                .map(|text| labels.apply(&record.target, &base.source, text))
+                                .map_err(|_| {
+                                    vec!["The model changed protected placeholders".to_owned()]
+                                })
                         } else {
                             Err(vec![
                                 "The model did not return a translation for this key".to_owned(),

@@ -360,10 +360,7 @@ impl GlossaryStore {
         let mut rules = self.run_rules(pair, false, stop)?;
         if let Some(vanilla) = vanilla {
             if rules.is_empty() {
-                return Some(RunGlossary {
-                    pair: pair.clone(),
-                    index: filter::IndexedTerms::from_shared(vanilla),
-                });
+                return Some(RunGlossary::from_shared(pair.clone(), vanilla));
             }
             match Arc::try_unwrap(vanilla) {
                 Ok(vanilla) => rules.extend(vanilla),
@@ -418,28 +415,48 @@ fn pair_from_stem(stem: &str) -> Option<LangPair> {
 #[derive(Debug, Clone)]
 pub struct RunGlossary {
     pub pair: LangPair,
+    /// Every rule, as a job saves it and its memory version counts it.
+    all: filter::IndexedTerms,
+    /// What batches are prompted and checked with: the same rules without
+    /// the game's interface strings.
     index: filter::IndexedTerms,
 }
 
 impl RunGlossary {
     pub fn new(pair: LangPair, rules: Vec<TermRule>) -> Self {
-        RunGlossary {
-            pair,
-            index: filter::IndexedTerms::from_shared(Arc::new(rules)),
-        }
+        Self::from_shared(pair, Arc::new(rules))
+    }
+
+    fn from_shared(pair: LangPair, rules: Arc<Vec<TermRule>>) -> Self {
+        let prompted = prompt_rules(&pair, &rules);
+        let all = filter::IndexedTerms::from_shared(rules);
+        // Nothing left out: one index, compiled once, serves both.
+        let index = prompted.map_or_else(
+            || all.clone(),
+            |rules| filter::IndexedTerms::from_shared(Arc::new(rules)),
+        );
+        RunGlossary { pair, all, index }
     }
 
     pub fn rules(&self) -> &[TermRule] {
-        self.index.rules()
+        self.all.rules()
     }
 
     pub fn index(&self) -> &filter::IndexedTerms {
         &self.index
     }
 
+    /// Every rule, prompted or not. A run's own names never bind a surface
+    /// one of them covers: a mod item called `Upgrade` stays a name, not a
+    /// reading every sentence with the word must use.
+    pub fn known(&self) -> &filter::IndexedTerms {
+        &self.all
+    }
+
     /// Name harvesting changes the vocabulary. A clone retained by another
     /// consumer still refers to its original rules and matching index.
     pub fn append_harvested(&mut self, rules: Vec<TermRule>) {
+        self.all.append(rules.clone());
         self.index.append(rules);
     }
 
@@ -459,4 +476,18 @@ impl RunGlossary {
         }
         self.index.select(texts)
     }
+}
+
+/// The rules a run prompts with: a vanilla row only when it is the game's
+/// name for content. Its interface strings (`Hold` → `홀드`, `Right` →
+/// `오른손`) are words mod text uses in other senses, so binding them
+/// misled the model and flagged good lines. `None` when nothing is left
+/// out, or when no bundled lang file of the source locale can tell.
+fn prompt_rules(pair: &LangPair, rules: &[TermRule]) -> Option<Vec<TermRule>> {
+    let game = vanilla::game(&pair.source)?;
+    let keep = |rule: &TermRule| rule.origin != TermOrigin::Vanilla || game.names(&rule.source);
+    if rules.iter().all(keep) {
+        return None;
+    }
+    Some(rules.iter().filter(|rule| keep(rule)).cloned().collect())
 }

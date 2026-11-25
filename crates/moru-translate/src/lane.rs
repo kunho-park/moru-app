@@ -18,8 +18,8 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 use moru_core::batching::{self, Entries};
 use moru_core::entry::{EntryAction, TranslationFiller, classify_entry, translation_filler};
-use moru_core::glossary::LangPair;
-use moru_core::glossary::filter::{IndexedTerms, render_terms_with};
+use moru_core::glossary::filter::{IndexedTerms, render_terms_with, rule_note};
+use moru_core::glossary::{LangPair, TermOrigin, TermRule, vanilla};
 use moru_core::placeholder::{self, ProtectedText};
 use moru_core::validator::{self, IssueType, Severity, Validator};
 use serde::{Deserialize, Serialize};
@@ -805,29 +805,15 @@ impl<'a> Lane<'a> {
             Some(index) => index.select_controlled(texts(), || self.stopping())?,
             None => Vec::new(),
         };
-        let bound = bindings
+        let mut own = bindings
             .names
             .select_controlled(texts(), || self.stopping())?;
-        let labels = bindings
-            .labels
-            .terms(batch.keys().map(|key| prepared_source[key].as_str()));
-        // Store rules carry their origin; this run's own bindings carry no
-        // note, as in v1. Bindings never share a surface with the store.
-        let base_count = base.len();
-        let mut rules = base;
-        rules.extend(bound);
-        rules.extend(labels);
-        let index = std::cell::Cell::new(0usize);
-        Some(render_terms_with(&rules, |rule| {
-            let pos = index.replace(index.get() + 1);
-            if pos >= base_count {
-                String::new()
-            } else if rule.from_mod {
-                "existing mod translation".to_owned()
-            } else {
-                format!("user glossary ({})", rule.origin)
-            }
-        }))
+        own.extend(
+            bindings
+                .labels
+                .terms(batch.keys().map(|key| prepared_source[key].as_str())),
+        );
+        Some(glossary_section(base, own))
     }
 
     /// Translate a subset of one file's pending entries. Every key of a
@@ -966,18 +952,8 @@ impl<'a> Lane<'a> {
                         Ok(restored) => {
                             // An answer that kept another rendering of a ruled
                             // head gets the job's; a copy still gets its retry.
-                            let restored = match bindings.labels.repair(source, &restored) {
-                                Some(fixed)
-                                    if translation_filler(
-                                        &self.pair().target,
-                                        source,
-                                        &restored,
-                                    ) != Some(TranslationFiller::BlankOrCopied) =>
-                                {
-                                    fixed
-                                }
-                                _ => restored,
-                            };
+                            let restored =
+                                bindings.labels.apply(&self.pair().target, source, restored);
                             prepared.translated.insert(key.clone(), restored.clone());
                             settled.push((key.clone(), source_digest(source), restored.clone()));
                             let count = self.fresh.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1230,8 +1206,9 @@ impl<'a> Lane<'a> {
 
     /// Settle the job's label rules before the first wave: the journal's on
     /// resume, so a resumed run never decides again; else what the job's
-    /// translations agree on, and one call for the heads they leave open.
-    /// `None` when the job stopped first.
+    /// translations agree on, and the model for the heads they leave open.
+    /// `None`, with nothing kept, when the job stopped before every call
+    /// returned.
     async fn label_rules(
         &self,
         prepared: &[Prepared<'_>],
@@ -1329,41 +1306,77 @@ impl<'a> Lane<'a> {
         Some(LabelRules::new(settled))
     }
 
-    /// One call for the heads the job's translations leave open: each head's
-    /// usable rendering, if any, in order. `None` when the job stopped before
-    /// every head had an answer.
+    /// Ask for the heads the job's translations leave open, in batches of
+    /// the job's size: each head's usable rendering, if any, in order.
+    /// `None` when the job stopped before every head had an answer.
     async fn ask_label_rules(&self, open: &[&Candidate]) -> Option<Vec<Option<String>>> {
-        let batch: Entries = open
-            .iter()
-            .map(|candidate| (rules::batch_key(&candidate.head), candidate.head.clone()))
-            .collect();
-        let glossary = self.glossary_text(&batch, &batch, &Bindings::default())?;
-        // The request shows under the file most of these labels come from.
-        let mut files: IndexMap<&str, usize> = IndexMap::new();
-        for candidate in open {
-            *files.entry(candidate.file.as_str()).or_default() += candidate.count;
+        // Heads are independent names: cut them in order at the job's batch
+        // size and character budget, never by the numbered runs that keep
+        // entries together (`Tier 1`…`Tier 9` would make one huge batch).
+        let options = &self.config.options;
+        let mut batches: Vec<Vec<&Candidate>> = Vec::new();
+        let mut chars = 0;
+        for &candidate in open {
+            let size = candidate.head.chars().count();
+            match batches.last_mut() {
+                Some(batch)
+                    if batch.len() < options.batch_size.max(1)
+                        && chars + size <= options.max_batch_chars =>
+                {
+                    batch.push(candidate);
+                    chars += size;
+                }
+                _ => {
+                    batches.push(vec![candidate]);
+                    chars = size;
+                }
+            }
         }
-        files.sort_by(|_, a, _, b| b.cmp(a));
-        let file = files.first().map_or("", |(file, _)| *file);
-        let job = BatchJob {
-            batch,
-            context: rules::context(open.iter().copied()),
-            glossary,
-            stage: WorkerStage::Rules,
-        };
-        let result = self.translate_batch(file, &job, None).await;
-        if !result.unsent.is_empty() {
-            return None;
+        let mut jobs = Vec::with_capacity(batches.len());
+        for asked in batches {
+            let batch: Entries = asked
+                .iter()
+                .map(|candidate| (rules::batch_key(&candidate.head), candidate.head.clone()))
+                .collect();
+            // The request shows under the file most of its labels come from.
+            let mut files: IndexMap<&str, usize> = IndexMap::new();
+            for candidate in &asked {
+                *files.entry(candidate.file.as_str()).or_default() += candidate.count;
+            }
+            files.sort_by(|_, a, _, b| b.cmp(a));
+            let file = files.first().map_or("", |(file, _)| *file);
+            let glossary = self.glossary_text(&batch, &batch, &Bindings::default())?;
+            let job = BatchJob {
+                batch,
+                context: rules::context(asked),
+                glossary,
+                stage: WorkerStage::Rules,
+            };
+            jobs.push((file, job));
+        }
+        // The limiter admits these like any wave; answers are keyed, so the
+        // order they arrive in never changes the rules.
+        let results = futures_util::future::join_all(
+            jobs.iter()
+                .map(|(file, job)| self.translate_batch(file, job, None)),
+        )
+        .await;
+        let mut answers = HashMap::new();
+        for result in results {
+            if !result.unsent.is_empty() {
+                return None;
+            }
+            for (key, answer) in result.translations {
+                if !result.failed.contains_key(&key) {
+                    answers.insert(key, answer);
+                }
+            }
         }
         Some(
             open.iter()
                 .map(|candidate| {
-                    let key = rules::batch_key(&candidate.head);
-                    result
-                        .translations
-                        .get(&key)
-                        .filter(|_| !result.failed.contains_key(&key))
-                        .and_then(|answer| rules::target(answer))
+                    let answer = answers.get(&rules::batch_key(&candidate.head))?;
+                    rules::target(answer)
                 })
                 .collect(),
         )
@@ -1371,10 +1384,14 @@ impl<'a> Lane<'a> {
 
     // --- finalize -------------------------------------------------------------------
 
+    /// A chunk's validator. The game's names hold only on the game's own
+    /// keys: mod text may say `Stone` or `Diamond` its own way, and warning
+    /// on that buried real problems under glossary noise.
     fn validator_for(
         &self,
         sources: &Entries,
         bindings: &Bindings,
+        game_text: bool,
         stop: &impl Fn() -> bool,
     ) -> Option<Validator> {
         let base = match self.terms.index(self.pair()) {
@@ -1384,6 +1401,7 @@ impl<'a> Lane<'a> {
         let bound = bindings.names.select_controlled(sources, stop)?;
         let rules: Vec<validator::TermRule> = base
             .iter()
+            .filter(|rule| game_text || rule.origin != TermOrigin::Vanilla)
             .chain(&bound)
             .map(|rule| {
                 let mut aliases: Vec<String> = std::iter::once(rule.source.clone())
@@ -1416,6 +1434,8 @@ impl<'a> Lane<'a> {
         total: usize,
     ) -> bool {
         let stop = || self.control.is_cancelled() || (store && self.stopping());
+        let game = vanilla::game(&self.pair().source);
+        let game_text = |key: &str| game.as_ref().is_some_and(|game| game.defines(key));
         for start in (0..file.translated.len()).step_by(PREP_CHUNK) {
             self.preparing("validate", Some(offset + start), Some(total));
             tokio::task::yield_now().await;
@@ -1424,18 +1444,33 @@ impl<'a> Lane<'a> {
             }
             let part =
                 &file.translated.as_slice()[start..(start + PREP_CHUNK).min(file.translated.len())];
-            let sources: Entries = part
-                .iter()
-                .map(|(k, _)| (k.clone(), file.source[k].clone()))
-                .collect();
-            let translations = part.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            let Some(validator) = self.validator_for(&sources, bindings, &stop) else {
-                return false;
-            };
-            let report = validator.validate(&sources, &translations);
+            // Each row is checked once, by the validator for its kind of text.
+            let mut reported = Vec::new();
+            for game_keys in [false, true] {
+                let rows: Vec<_> = part
+                    .iter()
+                    .filter(|(key, _)| game_text(key) == game_keys)
+                    .collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                let sources: Entries = rows
+                    .iter()
+                    .map(|(k, _)| ((*k).clone(), file.source[*k].clone()))
+                    .collect();
+                let translations = rows
+                    .iter()
+                    .map(|(k, v)| ((*k).clone(), (*v).clone()))
+                    .collect();
+                let Some(validator) = self.validator_for(&sources, bindings, game_keys, &stop)
+                else {
+                    return false;
+                };
+                reported.extend(validator.validate(&sources, &translations).issues);
+            }
             let mut issues: HashMap<&str, Vec<String>> = HashMap::new();
             let mut errors: HashSet<&str> = HashSet::new();
-            for issue in &report.issues {
+            for issue in &reported {
                 if issue.issue_type == IssueType::Untranslated {
                     continue; // Report this below with the locale-aware rule.
                 }
@@ -1589,7 +1624,9 @@ impl<'a> Lane<'a> {
                 self.preparing("graph", None, None);
                 tokio::task::yield_now().await;
                 let texts = prepared.iter().flat_map(|p| p.source.iter());
-                let known = match self.terms.index(self.pair()) {
+                // Rules kept out of prompts (the game's interface strings)
+                // still keep generic words from binding as the pack's names.
+                let known = match self.terms.known(self.pair()) {
                     Some(index) => {
                         let Some(known) = index.known_for_bindings(texts, self.probe("graph"))
                         else {
@@ -1694,6 +1731,23 @@ impl<'a> Lane<'a> {
             stop,
         }
     }
+}
+
+/// A batch's glossary section: saved rules credited by origin, then this
+/// run's own bindings and label rules, uncredited as v1 left its bindings.
+/// A run's own rules never share a surface with saved ones.
+pub(crate) fn glossary_section(saved: Vec<TermRule>, own: Vec<TermRule>) -> String {
+    let saved_count = saved.len();
+    let mut rules = saved;
+    rules.extend(own);
+    let index = std::cell::Cell::new(0usize);
+    render_terms_with(&rules, |rule| {
+        if index.replace(index.get() + 1) < saved_count {
+            rule_note(rule)
+        } else {
+            String::new()
+        }
+    })
 }
 
 fn entry(

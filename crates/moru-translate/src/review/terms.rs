@@ -20,12 +20,15 @@ impl ReviewTerm {
 }
 
 impl Review<'_> {
+    /// Readings the job's batches were prompted with, never the game's
+    /// interface strings its glossary keeps only for the record.
     pub fn terms(&self, query: &str) -> Result<Vec<ReviewTerm>, ReviewError> {
         let _lock = storage::lock_job(self.job)?;
         let glossary = self.glossary(&storage::load_record(self.job)?)?;
         let query = query.trim().to_lowercase();
         let mut seen = std::collections::HashSet::new();
         Ok(glossary
+            .index()
             .rules()
             .iter()
             .filter(|&r| {
@@ -57,7 +60,7 @@ impl Review<'_> {
         }
         let snapshot = self.snapshot()?;
         let glossary = self.glossary(&snapshot.record)?;
-        if !glossary.rules().iter().any(|r| term.matches(r)) {
+        if !glossary.index().rules().iter().any(|r| term.matches(r)) {
             return Err(ReviewError::InvalidSelection(
                 "select a reading from this job's glossary",
             ));
@@ -80,7 +83,8 @@ impl Review<'_> {
             let Some(after) = repair(before, find, &term.target) else {
                 return;
             };
-            let issues = validate::candidate_with_terms(terms, key, &base.source, &after);
+            let issues =
+                validate::candidate_with_terms(terms, &glossary.pair, key, &base.source, &after);
             preview.changes.push(validated_change(
                 base.id(file, key),
                 base,

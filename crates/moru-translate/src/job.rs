@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::prompt::{SpeechLevel, TermStyle};
-use crate::rules::LabelRule;
+use crate::rules::{LabelRule, LabelRules};
 
 pub const CHECKPOINT_VERSION: u64 = 1;
 /// The shape of a `rules` record; another version is settled again.
@@ -342,6 +342,16 @@ impl JobDir {
         Ok(Some(RunGlossary::new(pair.clone(), saved.rules)))
     }
 
+    /// The label rules the job's runs settled; none before a run did.
+    pub fn label_rules(&self) -> Result<LabelRules, JobError> {
+        let pair = LangPair::new(&self.record.source, &self.record.target);
+        let rules = self
+            .checkpoint
+            .label_rules(&pair)
+            .map_err(|error| JobError::Io(self.checkpoint.path().to_owned(), error))?;
+        Ok(LabelRules::new(rules.unwrap_or_default()))
+    }
+
     pub fn save_glossary(
         &self,
         rules: &[TermRule],
@@ -541,6 +551,17 @@ pub struct LabelRecord {
     pub rules: Vec<LabelRule>,
 }
 
+impl LabelRecord {
+    /// The rules, when this record holds `pair`'s in the current shape: a
+    /// record of another shape or pair decides nothing for this run.
+    pub fn rules_for(&self, pair: &LangPair) -> Option<&[LabelRule]> {
+        (self.version == LABEL_RULES_VERSION
+            && self.source.eq_ignore_ascii_case(&pair.source)
+            && self.target.eq_ignore_ascii_case(&pair.target))
+        .then_some(self.rules.as_slice())
+    }
+}
+
 impl CheckpointState {
     pub fn identity(&self) -> Option<&str> {
         self.header.get("identity").and_then(Value::as_str)
@@ -554,17 +575,9 @@ impl CheckpointState {
             .filter(|entry| entry.src_sha == digest)
     }
 
-    /// The label rules an earlier run settled for `pair`. A record of another
-    /// shape or pair decides nothing for this run.
+    /// The label rules an earlier run settled for `pair`.
     pub fn label_rules(&self, pair: &LangPair) -> Option<&[LabelRule]> {
-        self.labels
-            .as_ref()
-            .filter(|saved| {
-                saved.version == LABEL_RULES_VERSION
-                    && saved.source.eq_ignore_ascii_case(&pair.source)
-                    && saved.target.eq_ignore_ascii_case(&pair.target)
-            })
-            .map(|saved| saved.rules.as_slice())
+        self.labels.as_ref()?.rules_for(pair)
     }
 }
 
@@ -673,6 +686,28 @@ impl Checkpoint {
                 "rules": rules,
             }),
         ))
+    }
+
+    /// The label rules the job settled for `pair`, without replaying every
+    /// batch: only `rules` lines are parsed, and the last one wins.
+    pub fn label_rules(&self, pair: &LangPair) -> io::Result<Option<Vec<LabelRule>>> {
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut saved: Option<LabelRecord> = None;
+        for line in io::BufReader::new(file).split(b'\n') {
+            let line = line?;
+            // Quotes inside a JSON string are escaped, so batch text cannot
+            // forge this marker; a malformed or torn line is skipped.
+            if line.windows(11).any(|window| window == br#""t":"rules""#)
+                && let Ok(record) = serde_json::from_slice(&line)
+            {
+                saved = Some(record);
+            }
+        }
+        Ok(saved.and_then(|record| record.rules_for(pair).map(<[_]>::to_vec)))
     }
 
     /// One completed batch: `(key, source digest, text)` rows of one file.
@@ -916,6 +951,14 @@ mod tests {
             target: "베터 블록즈".into(),
         }];
         checkpoint.record_label_rules(&korean, &rules).unwrap();
+        // Batch text that quotes the record's marker is escaped, not a record.
+        checkpoint
+            .record_batch(
+                "a",
+                &[("k".into(), "d".into(), r#"{"t":"rules","rules":[]}"#.into())],
+                false,
+            )
+            .unwrap();
         checkpoint.resume(json!({})).unwrap();
         let state = checkpoint.load().unwrap();
         assert_eq!(state.label_rules(&korean), Some(&rules[..]));
@@ -924,7 +967,12 @@ mod tests {
             Some(&rules[..])
         );
         assert_eq!(state.label_rules(&LangPair::new("en_us", "ja_jp")), None);
+        assert_eq!(
+            checkpoint.label_rules(&korean).unwrap(),
+            Some(rules.to_vec())
+        );
         checkpoint.start(json!({})).unwrap();
         assert_eq!(checkpoint.load().unwrap().label_rules(&korean), None);
+        assert_eq!(checkpoint.label_rules(&korean).unwrap(), None);
     }
 }

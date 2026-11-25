@@ -5,8 +5,12 @@
 //! pair of them yields a glossary. moru.gg publishes the en_us → ko_kr
 //! result as the vanilla rows of its snapshot, so the derivation has to stay
 //! byte-for-byte what v1's builder produced.
+//!
+//! That derivation keeps every key whose texts differ, interface strings
+//! (`Hold`, `Right`, colours) included. [`Game`] tells the game's content
+//! names from them when a run uses the rules.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use indexmap::IndexMap;
@@ -83,6 +87,68 @@ pub fn locales() -> impl Iterator<Item = &'static str> {
 pub fn lang_file(locale: &str) -> Option<IndexMap<String, String>> {
     let (_, text) = LANG_FILES.iter().find(|(name, _)| *name == locale)?;
     Some(serde_json::from_str(text).expect("bundled vanilla lang files are valid JSON"))
+}
+
+/// Key kinds whose `<kind>.minecraft.<id>` entries name the game's content,
+/// the names a mod's text may borrow. Deeper keys under them are interface
+/// pieces: firework colours (`Red`), bundle states (`Empty`), pattern blurbs.
+const CONTENT_KINDS: [&str; 6] = ["block", "item", "entity", "effect", "enchantment", "biome"];
+
+/// The game's own text in one locale, read from its bundled lang file:
+/// which texts name the game's content and which keys are the game's.
+/// Matching texts rather than derived rules also recognises synced rows,
+/// which carry no key, and rules derived from another game version.
+#[derive(Debug, Default)]
+pub struct Game {
+    names: HashSet<String>,
+    keys: HashSet<String>,
+}
+
+impl Game {
+    fn read(lang: IndexMap<String, String>) -> Self {
+        let mut game = Game::default();
+        for (key, text) in lang {
+            let mut parts = key.split('.');
+            if let (Some(kind), Some("minecraft"), Some(_), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+                && CONTENT_KINDS.contains(&kind)
+            {
+                game.names.insert(text);
+            }
+            game.keys.insert(key);
+        }
+        game
+    }
+
+    /// Whether `text` is the game's name for a block, item, entity, effect,
+    /// enchantment or biome, not an interface string such as `Hold`.
+    pub fn names(&self, text: &str) -> bool {
+        self.names.contains(text)
+    }
+
+    /// Whether `key` is one of the game's own keys rather than a mod's.
+    pub fn defines(&self, key: &str) -> bool {
+        self.keys.contains(key)
+    }
+}
+
+static GAMES: LazyLock<Mutex<HashMap<String, Arc<Game>>>> = LazyLock::new(Mutex::default);
+
+/// The game's own text in `locale`, read once per process; `None` when no
+/// lang file of that locale is bundled.
+pub fn game(locale: &str) -> Option<Arc<Game>> {
+    if let Some(game) = GAMES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(locale)
+    {
+        return Some(Arc::clone(game));
+    }
+    let game = Arc::new(Game::read(lang_file(locale)?));
+    let mut games = GAMES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Some(Arc::clone(games.entry(locale.to_owned()).or_insert(game)))
 }
 
 type Cache = Mutex<HashMap<LangPair, Arc<Vec<TermRule>>>>;

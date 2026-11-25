@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use indexmap::IndexMap;
+use moru_core::glossary::store::RunGlossary;
 use moru_core::glossary::{LangPair, TermOrigin, TermRule};
 use moru_core::lock::{Lock, Origin};
 use moru_core::scanner::Scanner;
@@ -18,6 +19,7 @@ use moru_translate::job::{
 use moru_translate::lane::{WorkerStage, WorkerStatus};
 use moru_translate::model::{echo, user_fields};
 use moru_translate::prompt::{Messages, SpeechLevel, TermStyle};
+use moru_translate::review::{Review, ReviewFilter, RowId};
 use moru_translate::{
     EntryStatus, JobControl, JobOptions, JobRun, Lane, LaneConfig, LaneEvent, LaneFile, Reply,
     ScriptedModel, StaticTerms, Stop, TmMemory, TransportPolicy, lane_files, run_job,
@@ -189,6 +191,8 @@ async fn replay(run: &Value, systems: &[Value]) {
     let outcome = lane.run(&input).await;
     assert_eq!(outcome.stop, Stop::Completed, "{name}");
 
+    // The one intended change from v1's prompts: v1 credited the game's own
+    // rules as `user glossary (vanilla)`; they read as the game's names now.
     let mut expected: Vec<(String, String)> = run["calls"]
         .as_array()
         .unwrap()
@@ -197,7 +201,11 @@ async fn replay(run: &Value, systems: &[Value]) {
             let system = systems[call["system"].as_u64().unwrap() as usize]
                 .as_str()
                 .unwrap();
-            (system.to_owned(), call["user"].as_str().unwrap().to_owned())
+            let user = call["user"]
+                .as_str()
+                .unwrap()
+                .replace(" — user glossary (vanilla)", " — Minecraft's own name");
+            (system.to_owned(), user)
         })
         .collect();
     let mut actual: Vec<(String, String)> = model
@@ -1840,6 +1848,14 @@ fn rules_request(user: &str) -> bool {
 /// glossary, as the batches of the reported run did. `rules` answers the
 /// rules call; a key it lacks goes unanswered.
 fn drifting_model(rules: &'static [(&'static str, &'static str)]) -> ScriptedModel {
+    drifting_model_losing(rules, &[])
+}
+
+/// [`drifting_model`] that never answers the `lost` keys, so they fail.
+fn drifting_model_losing(
+    rules: &'static [(&'static str, &'static str)],
+    lost: &'static [&'static str],
+) -> ScriptedModel {
     let batches = Mutex::new(0usize);
     ScriptedModel::new("test/drift", move |messages: &Messages| {
         let fields = user_fields(&messages.user);
@@ -1859,6 +1875,7 @@ fn drifting_model(rules: &'static [(&'static str, &'static str)]) -> ScriptedMod
         };
         let answer: IndexMap<String, String> = entries
             .into_iter()
+            .filter(|(key, _)| !lost.contains(&key.as_str()))
             .map(|(key, text)| {
                 let out = match text.split_once(": ") {
                     Some((head, rest)) => format!("{}: {rest} 묶음", drift(head, batch)),
@@ -2190,11 +2207,11 @@ async fn heads_the_glossary_or_a_definer_already_binds_get_no_label_rule() {
 }
 
 #[tokio::test]
-async fn the_rules_call_carries_only_the_most_frequent_heads() {
+async fn hundreds_of_heads_go_out_in_job_sized_batches_most_frequent_first() {
     let mut source = IndexMap::new();
-    for i in 0..45 {
+    for i in 0..320 {
         for j in 0..3 {
-            source.insert(format!("group.{i}.{j}"), format!("Pack {i:02}: Item {j}"));
+            source.insert(format!("group.{i}.{j}"), format!("Pack {i:03}: Item {j}"));
         }
     }
     for j in 0..5 {
@@ -2208,7 +2225,9 @@ async fn the_rules_call_carries_only_the_most_frequent_heads() {
         existing: IndexMap::new(),
     }];
     let model = ScriptedModel::new("test/cap", echo);
-    let config = label_config(JobOptions::default());
+    let options = JobOptions::default();
+    let batch_size = options.batch_size;
+    let config = label_config(options);
     let terms = StaticTerms::default();
     let control = JobControl::new();
     let lane = Lane::new(&config, &model, &terms, None, &control, &|_| {}, None, None);
@@ -2219,13 +2238,15 @@ async fn the_rules_call_carries_only_the_most_frequent_heads() {
         .filter(|user| rules_request(user))
         .map(|user| requested_keys(user))
         .collect();
-    let [keys] = asked.as_slice() else {
-        panic!("{} rules calls", asked.len());
-    };
-    assert_eq!(keys.len(), moru_translate::rules::MAX_RULES);
-    assert_eq!(keys[0], "label.top_pack");
-    assert_eq!(keys[1], "label.pack_00");
-    assert_eq!(keys.last().unwrap(), "label.pack_38");
+    let max = moru_translate::rules::MAX_RULES;
+    assert_eq!(asked.len(), max.div_ceil(batch_size));
+    assert!(asked.iter().all(|keys| keys.len() <= batch_size));
+    // The cap keeps the most frequent head, then the first heads seen.
+    let sent: HashSet<String> = asked.into_iter().flatten().collect();
+    let expected: HashSet<String> = std::iter::once("label.top_pack".to_owned())
+        .chain((0..max - 1).map(|i| format!("label.pack_{i:03}")))
+        .collect();
+    assert_eq!(sent, expected);
 }
 
 #[tokio::test]
@@ -2325,5 +2346,319 @@ async fn stopping_during_the_rules_call_keeps_no_partial_rules_and_resumes() {
     assert_eq!(
         job.record.usage.calls,
         1 + user_messages(&model).len() as u64
+    );
+}
+
+#[tokio::test]
+async fn a_pause_between_rules_batches_keeps_no_partial_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = JobOptions {
+        batch_size: 2,
+        ..label_options()
+    };
+    let mut job = new_job(dir.path(), "ko_kr", "test/drift", options);
+    let input = [collapsible_groups()];
+    let terms = StaticTerms::default();
+    let pair = LangPair::new("en_us", "ko_kr");
+    let rules_calls = |model: &ScriptedModel| -> Vec<Vec<String>> {
+        user_messages(model)
+            .iter()
+            .filter(|user| rules_request(user))
+            .map(|user| requested_keys(user))
+            .collect()
+    };
+
+    let model = drifting_model(RULES);
+    let control = JobControl::new();
+    let events = |event: &LaneEvent| {
+        if let LaneEvent::BatchStarted {
+            stage: WorkerStage::Rules,
+            ..
+        } = event
+        {
+            control.pause();
+        }
+    };
+    let paused = run_job(
+        &mut job,
+        JobRun {
+            files: &input,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &control,
+            events: &events,
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(paused.stop, Stop::Paused(_)));
+    // The first batch finished; the second never started, so none is kept.
+    assert_eq!(rules_calls(&model).len(), 1);
+    assert_eq!(job.checkpoint.load().unwrap().label_rules(&pair), None);
+
+    let model = drifting_model(RULES);
+    let done = run_job(
+        &mut job,
+        JobRun {
+            files: &input,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &JobControl::new(),
+            events: &|_| {},
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.stop, Stop::Completed);
+    assert_eq!(
+        rules_calls(&model),
+        [
+            vec!["label.better_blockz", "label.cabletiers"],
+            vec!["label.chisel"]
+        ]
+    );
+    assert_eq!(rendered_heads(&done, "Chisel"), heads("치즐"));
+    assert_eq!(
+        job.checkpoint
+            .load()
+            .unwrap()
+            .label_rules(&pair)
+            .map(<[_]>::len),
+        Some(3)
+    );
+}
+
+#[tokio::test]
+async fn retrying_failed_rows_in_review_keeps_the_jobs_label_rules() {
+    const LOST: &[&str] = &[
+        "collapsible_groups.group.better_blockz_azur",
+        "collapsible_groups.group.better_blockz_bitt",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = new_job(dir.path(), "ko_kr", "test/drift", label_options());
+    let input = [collapsible_groups()];
+    let first = drifting_model_losing(RULES, LOST);
+    let outcome = run_job(
+        &mut job,
+        JobRun {
+            files: &input,
+            model: &first,
+            terms: &StaticTerms::default(),
+            memory: None,
+            control: &JobControl::new(),
+            events: &|_| {},
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.stop, Stop::Completed);
+
+    let review = Review::new(&job);
+    let failed: Vec<RowId> = review
+        .list(ReviewFilter::Failed)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(
+        failed.iter().map(|id| id.key.as_str()).collect::<Vec<_>>(),
+        LOST
+    );
+    // The retry's model keeps the English head and never reads the glossary.
+    let retry = ScriptedModel::new("test/drift", |messages: &Messages| {
+        let fields = user_fields(&messages.user);
+        let entries: IndexMap<String, String> = serde_json::from_str(&fields["entries"]).unwrap();
+        let answer: IndexMap<String, String> = entries
+            .into_iter()
+            .map(|(key, text)| (key, format!("{text} 묶음")))
+            .collect();
+        Reply::text(json!({ "translations": answer }).to_string())
+    });
+    let preview = review.retranslate(&failed, &retry).await.unwrap();
+    assert!(preview.failures.is_empty(), "{:?}", preview.failures);
+    let texts: Vec<&str> = preview
+        .changes
+        .iter()
+        .map(|change| change.after.as_str())
+        .collect();
+    assert_eq!(texts, ["베터 블록즈: Azur 묶음", "베터 블록즈: Bitt 묶음"]);
+    let users = user_messages(&retry);
+    assert_eq!(users.len(), 1);
+    assert!(
+        user_fields(&users[0])["glossary"]
+            .contains("- **Better Blockz** → **베터 블록즈** (스타일: 용어 고정)")
+    );
+}
+
+#[tokio::test]
+async fn the_games_interface_strings_stay_out_of_prompts_and_mod_text_warnings() {
+    let pair = LangPair::new("en_us", "ko_kr");
+    let vanilla = moru_core::glossary::vanilla::rules(&pair).unwrap();
+    let terms = RunGlossary::new(pair, vanilla.to_vec());
+    // Good Korean that words the mod's text its own way, and an off
+    // rendering of one of the game's own keys.
+    let rows = [
+        (
+            "tooltip.drills.drill",
+            "Hold right click to drill through Stone",
+            "우클릭을 누르고 있으면 암석을 뚫어요",
+        ),
+        (
+            "item.drills.red_alloy",
+            "Red Alloy Upgrade",
+            "붉은 합금 강화",
+        ),
+        ("item.drills.diamond_drill", "Diamond Drill", "다이아 드릴"),
+        ("item.minecraft.diamond", "Diamond", "다이아"),
+    ];
+    let file = LaneFile {
+        path: "assets/drills/lang/en_us.json".into(),
+        handler: "language".into(),
+        namespace: "drills".into(),
+        source: rows
+            .iter()
+            .map(|(key, source, _)| ((*key).to_owned(), (*source).to_owned()))
+            .collect(),
+        existing: IndexMap::new(),
+    };
+    let answers: HashMap<String, String> = rows
+        .iter()
+        .map(|(key, _, text)| ((*key).to_owned(), (*text).to_owned()))
+        .collect();
+    let model = ScriptedModel::new("test/vanilla", move |messages: &Messages| {
+        let answer: IndexMap<String, &String> = requested_keys(&messages.user)
+            .into_iter()
+            .map(|key| {
+                let text = &answers[&key];
+                (key, text)
+            })
+            .collect();
+        Reply::text(json!({ "translations": answer }).to_string())
+    });
+    let config = label_config(plain_options());
+    let control = JobControl::new();
+    let lane = Lane::new(&config, &model, &terms, None, &control, &|_| {}, None, None);
+    let outcome = lane.run(&[file]).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    let users = user_messages(&model);
+    assert_eq!(users.len(), 1);
+    let glossary = &user_fields(&users[0])["glossary"];
+    for name in [
+        "- **Diamond** → **다이아몬드** (스타일: 용어 고정) — Minecraft's own name",
+        "- **Stone** → **돌** (스타일: 용어 고정) — Minecraft's own name",
+    ] {
+        assert!(glossary.contains(name), "{glossary}");
+    }
+    for interface in ["**Hold**", "**Right**", "**Red**", "**Upgrade**"] {
+        assert!(!glossary.contains(interface), "{glossary}");
+    }
+    let row = |key: &str| outcome.entries.iter().find(|e| e.key == key).unwrap();
+    for key in [
+        "tooltip.drills.drill",
+        "item.drills.red_alloy",
+        "item.drills.diamond_drill",
+    ] {
+        assert_eq!(row(key).status, EntryStatus::Passed, "{:?}", row(key));
+    }
+    // The game's own key still has to use the game's name.
+    let game = row("item.minecraft.diamond");
+    assert_eq!(game.status, EntryStatus::Warning);
+    assert!(
+        game.errors
+            .iter()
+            .any(|error| error.contains("'다이아몬드'")),
+        "{:?}",
+        game.errors
+    );
+}
+
+#[tokio::test]
+async fn a_mod_name_the_game_uses_as_an_interface_string_never_binds_the_job() {
+    let pair = LangPair::new("en_us", "ko_kr");
+    let vanilla = moru_core::glossary::vanilla::rules(&pair).unwrap();
+    let terms = RunGlossary::new(pair, vanilla.to_vec());
+    let rows = [
+        ("item.gadgets.upgrade", "Upgrade", "강화 부품"),
+        ("block.gadgets.switch_off", "Off", "꺼짐"),
+        ("item.gadgets.mana_drill", "Mana Drill", "마나 드릴"),
+        (
+            "tooltip.gadgets.upgrade",
+            "Install an Upgrade to dig faster",
+            "업그레이드를 끼우면 더 빨리 파요",
+        ),
+        (
+            "tooltip.gadgets.switch",
+            "Turn it off to save power",
+            "꺼 두면 전력을 아껴요",
+        ),
+        (
+            "tooltip.gadgets.mana_drill",
+            "The Mana Drill digs with mana",
+            "마나 드릴은 마나로 파요",
+        ),
+    ];
+    let file = LaneFile {
+        path: "assets/gadgets/lang/en_us.json".into(),
+        handler: "language".into(),
+        namespace: "gadgets".into(),
+        source: rows
+            .iter()
+            .map(|(key, source, _)| ((*key).to_owned(), (*source).to_owned()))
+            .collect(),
+        existing: IndexMap::new(),
+    };
+    let answers: HashMap<String, String> = rows
+        .iter()
+        .map(|(key, _, text)| ((*key).to_owned(), (*text).to_owned()))
+        .collect();
+    let model = ScriptedModel::new("test/bindings", move |messages: &Messages| {
+        let answer: IndexMap<String, &String> = requested_keys(&messages.user)
+            .into_iter()
+            .map(|key| {
+                let text = &answers[&key];
+                (key, text)
+            })
+            .collect();
+        Reply::text(json!({ "translations": answer }).to_string())
+    });
+    let config = label_config(JobOptions {
+        max_concurrent: 1,
+        ..JobOptions::default()
+    });
+    let control = JobControl::new();
+    let lane = Lane::new(&config, &model, &terms, None, &control, &|_| {}, None, None);
+    let outcome = lane.run(&[file]).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    let users = user_messages(&model);
+    let tooltips = users
+        .iter()
+        .find(|user| {
+            requested_keys(user)
+                .iter()
+                .any(|key| key.starts_with("tooltip."))
+        })
+        .unwrap();
+    let glossary = &user_fields(tooltips)["glossary"];
+    // A real name of the pack binds; words the game uses in its interface
+    // stay free, though no prompt carries the game's reading of them.
+    assert!(
+        glossary.contains("- **Mana Drill** → **마나 드릴** (스타일: 용어 고정)"),
+        "{glossary}"
+    );
+    for word in ["**Upgrade**", "**Off**", "**OFF**"] {
+        assert!(!glossary.contains(word), "{glossary}");
+    }
+    assert!(
+        outcome
+            .entries
+            .iter()
+            .all(|entry| entry.status == EntryStatus::Passed),
+        "{:?}",
+        outcome.entries
     );
 }

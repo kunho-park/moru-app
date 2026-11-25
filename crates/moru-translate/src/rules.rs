@@ -5,9 +5,10 @@
 //! those entries apart and, with no definer entry for the graph to bind,
 //! each batch picked its own rendering of the name. The lane settles every
 //! such head once, before the first wave: from the translations the job
-//! already has when they clearly agree, else in one small call. A batch
-//! holding the label is prompted with the rule, and an answer that kept
-//! another rendering of the head gets the rule's back.
+//! already has when they clearly agree, else in a few small calls of the
+//! job's batch size. A batch holding the label is prompted with the rule,
+//! and an answer that kept another rendering of the head gets the rule's
+//! back.
 //!
 //! A rule governs the label position only: a head like `Note` must never
 //! rewrite `Note Block` inside a sentence.
@@ -16,13 +17,16 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use indexmap::IndexMap;
+use moru_core::entry::{TranslationFiller, translation_filler};
 use moru_core::glossary::miner::clean_text;
 use moru_core::glossary::{TermOrigin, TermRule};
 use moru_core::placeholder;
 use serde::{Deserialize, Serialize};
 
-/// Rules one job settles at most, the most frequent heads first.
-pub const MAX_RULES: usize = 40;
+/// Rules one job settles at most, the most frequent heads first. Generic
+/// labels (`Energy:`, `Tier 1:`, `Mode:`) are frequent too, so the cap leaves
+/// room for every mod name a big pack heads its groups with.
+pub const MAX_RULES: usize = 300;
 /// Label entries a head needs across the job to get a rule.
 pub const MIN_LABELS: usize = 3;
 const MAX_HEAD_WORDS: usize = 4;
@@ -321,6 +325,20 @@ impl LabelRules {
             rule.target,
             &translated[end..]
         ))
+    }
+
+    /// A fresh answer with the rule's head put back. A blank or copied
+    /// answer stays as it is, so the unchanged retry still redoes it.
+    pub fn apply(&self, target_locale: &str, source: &str, translated: String) -> String {
+        match self.repair(source, &translated) {
+            Some(fixed)
+                if translation_filler(target_locale, source, &translated)
+                    != Some(TranslationFiller::BlankOrCopied) =>
+            {
+                fixed
+            }
+            _ => translated,
+        }
     }
 
     /// A label entry whose translation lacks the rule's rendering, reported

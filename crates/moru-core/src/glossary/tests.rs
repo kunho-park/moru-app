@@ -308,7 +308,8 @@ fn pack_sized_index_reuses_scoped_readings_in_glossary_order() {
     for i in 0..12_000 {
         let name = format!("Resonant Crystal Variant {i}");
         let target = format!("공명 수정 {i}");
-        rules.push(TermRule::new(&name, target, TermOrigin::Vanilla));
+        // Not the game's own names: a vanilla origin would leave them out.
+        rules.push(TermRule::new(&name, target, TermOrigin::Community));
         rules.push(
             TermRule::new(&name, format!("효과 {i}"), TermOrigin::Manual).with_scope(["effect.*"]),
         );
@@ -402,6 +403,107 @@ fn rendering_matches_v1() {
         rendered.contains("- **Wither** → **위더** (스타일: 용어 고정) — user glossary (manual)")
     );
     assert_eq!(render_terms(&[]), "");
+}
+
+#[test]
+fn the_games_rules_read_as_its_own_names() {
+    let mut harvested = TermRule::new("Ingot", "주괴", TermOrigin::Extracted);
+    harvested.from_mod = true;
+    let rendered = render_terms(&[
+        TermRule::new("Diamond", "다이아몬드", TermOrigin::Vanilla),
+        harvested,
+    ]);
+    assert!(
+        rendered
+            .contains("- **Diamond** → **다이아몬드** (스타일: 용어 고정) — Minecraft's own name")
+    );
+    assert!(rendered.contains("— existing mod translation"));
+}
+
+// --- the game's own names ----------------------------------------------------
+
+#[test]
+fn the_game_names_its_content_not_its_interface() {
+    let game = vanilla::game("en_us").unwrap();
+    for name in [
+        "Diamond",
+        "Stone",
+        "Creeper",
+        "Luck",
+        "The End",
+        "Sharpness",
+    ] {
+        assert!(game.names(name), "{name}");
+    }
+    // Options, colours, menus and pieces under content keys
+    // (`item.minecraft.firework_star.red`, `item.minecraft.bundle.empty`).
+    for text in ["Hold", "Right", "Upgrade", "Red", "Empty", "Thing", "Dyed"] {
+        assert!(!game.names(text), "{text}");
+    }
+    assert!(game.defines("item.minecraft.diamond"));
+    assert!(game.defines("options.key.hold"));
+    assert!(!game.defines("item.drills.diamond_drill"));
+    assert!(vanilla::game("de_de").is_none());
+}
+
+#[test]
+fn runs_prompt_with_the_games_names_and_keep_the_rest_on_record() {
+    let pair = en_ko();
+    let bundled = vanilla::rules(&pair).unwrap();
+    let run = store::RunGlossary::new(pair.clone(), bundled.to_vec());
+    // Saved with the job and counted in its memory version, as before, and
+    // still known when a run decides which of its own names bind.
+    assert_eq!(run.rules().len(), bundled.len());
+    let known = run
+        .known()
+        .known_for_bindings([("item.gadgets.upgrade", "Upgrade")], || false)
+        .unwrap();
+    assert!(known.contains("upgrade") && known.contains("hold"));
+    assert!(run.index().rules().len() < bundled.len());
+    let picked = |run: &store::RunGlossary, text: &str| -> Vec<(String, String)> {
+        run.terms_for(&run.pair, [("tooltip.drills.drill", text)])
+            .into_iter()
+            .map(|rule| (rule.source, rule.target))
+            .collect()
+    };
+    let pick = |text| picked(&run, text);
+    assert_eq!(
+        pick("Hold right click to drill through Stone"),
+        [("Stone".to_owned(), "돌".to_owned())]
+    );
+    assert!(pick("Red Alloy Upgrade").is_empty());
+    assert_eq!(
+        pick("Diamond Drill"),
+        [("Diamond".to_owned(), "다이아몬드".to_owned())]
+    );
+
+    // Synced rows carry no key; their text tells. The user's own rules always
+    // stay, and a reading the game's interface string used to outrank wins.
+    let synced = store::RunGlossary::new(
+        pair.clone(),
+        vec![
+            TermRule::new("Hold", "홀드", TermOrigin::Vanilla),
+            TermRule::new("Right", "오른손", TermOrigin::Vanilla),
+            TermRule::new("Creeper", "크리퍼", TermOrigin::Vanilla),
+            TermRule::new("Hold", "길게 누르기", TermOrigin::Manual),
+            TermRule::new("Right", "오른쪽", TermOrigin::Community),
+        ],
+    );
+    assert_eq!(
+        picked(&synced, "Hold Right near a Creeper"),
+        [
+            ("Creeper".to_owned(), "크리퍼".to_owned()),
+            ("Hold".to_owned(), "길게 누르기".to_owned()),
+            ("Right".to_owned(), "오른쪽".to_owned()),
+        ]
+    );
+
+    // Without a bundled lang file of the source locale, nothing can tell.
+    let other = store::RunGlossary::new(
+        de_ko(),
+        vec![TermRule::new("Halten", "홀드", TermOrigin::Vanilla)],
+    );
+    assert_eq!(picked(&other, "Halten").len(), 1);
 }
 
 // --- vanilla builder ---------------------------------------------------------

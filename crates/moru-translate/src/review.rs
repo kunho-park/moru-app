@@ -298,7 +298,8 @@ impl<'a> Review<'a> {
         unique(selected.iter())?;
         let snapshot = self.snapshot()?;
         let glossary = self.glossary(&snapshot.record)?;
-        retranslate::preview(snapshot, &glossary, selected, model).await
+        let labels = self.job.label_rules()?;
+        retranslate::preview(snapshot, &glossary, &labels, selected, model).await
     }
 
     /// Commit exactly these preview rows together. A conflict or blocking

@@ -59,6 +59,13 @@ pub fn harvested_rules(
 /// The rules a batch is prompted with and validated against.
 pub trait TermSource: Send + Sync {
     fn index(&self, pair: &LangPair) -> Option<&StaticTerms>;
+
+    /// Every rule of the pair, prompted or not: a run's own names never bind
+    /// a surface one of them covers. The prompted rules unless a source
+    /// keeps more.
+    fn known(&self, pair: &LangPair) -> Option<&StaticTerms> {
+        self.index(pair)
+    }
 }
 
 impl TermSource for StaticTerms {
@@ -70,6 +77,10 @@ impl TermSource for StaticTerms {
 impl TermSource for RunGlossary {
     fn index(&self, pair: &LangPair) -> Option<&StaticTerms> {
         (*pair == self.pair).then(|| self.index())
+    }
+
+    fn known(&self, pair: &LangPair) -> Option<&StaticTerms> {
+        (*pair == self.pair).then(|| RunGlossary::known(self))
     }
 }
 

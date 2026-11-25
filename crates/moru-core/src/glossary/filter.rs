@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 
 use indexmap::IndexMap;
 
-use super::TermRule;
+use super::{TermOrigin, TermRule};
 use crate::literal::LiteralMatcher;
 
 /// Immutable vocabulary shared by every worker. The index is built only after
@@ -390,10 +390,23 @@ where
         .expect("not stopped")
 }
 
+/// How a prompt credits a saved rule: the mod's own translation, the game's
+/// own name, or the user's glossary (v1's wording, which v1 also used for
+/// the game's rules).
+pub fn rule_note(rule: &TermRule) -> String {
+    if rule.from_mod {
+        "existing mod translation".to_owned()
+    } else if rule.origin == TermOrigin::Vanilla {
+        "Minecraft's own name".to_owned()
+    } else {
+        format!("user glossary ({})", rule.origin)
+    }
+}
+
 /// The rules as the prompt's glossary section, in v1's wording, each line
-/// noted `user glossary ({origin})` as v1 noted store-loaded rules.
+/// credited by [`rule_note`].
 pub fn render_terms(rules: &[TermRule]) -> String {
-    render_terms_with(rules, |rule| format!("user glossary ({})", rule.origin))
+    render_terms_with(rules, rule_note)
 }
 
 /// [`render_terms`] with a caller-chosen note per rule (v1 noted harvested

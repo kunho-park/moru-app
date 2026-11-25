@@ -6,6 +6,7 @@
   import Notice from './Notice.svelte';
   import Preferences from './Preferences.svelte';
   import PictureReview from './PictureReview.svelte';
+  import Toolbox from './Toolbox.svelte';
   import WorldCopy from './WorldCopy.svelte';
   import { jobName, languagePair, type DialogRequest, type WindowName, type WorkbenchState } from './state.svelte';
   import Window from './Window.svelte';
@@ -14,6 +15,7 @@
   const titles: Record<WindowName, Key> = {
     settings: 'settings', models: 'models', account: 'account', export: 'export', publish: 'publish',
     pictures: 'pictures', world: 'world',
+    toolbox: 'toolbox',
     folder: 'chooseFolder', start: 'start', resume: 'resume', pause: 'pause', cancel: 'cancelJob', chat: 'chat',
   };
   let busy = $state(false);
@@ -44,7 +46,9 @@
   }
 </script>
 
-{#if request.kind === 'pictures'}
+{#if request.kind === 'toolbox'}
+  <Toolbox {wb} {close} />
+{:else if request.kind === 'pictures'}
   <PictureReview {wb} {close} />
 {:else if request.kind === 'world'}
   <WorldCopy {wb} {close} />
@@ -137,6 +141,7 @@
     {:else if request.kind === 'publish'}
       {#if !job}<p class="factline">{wb.text.noJob}</p>
       {:else if job.is_example}<p class="factline">{wb.text.exampleNotPublic}</p>
+      {:else if job.is_mock}<p class="factline">{wb.text.mockNotPublic}</p>
       {:else if job.state !== 'completed'}<p class="factline">{wb.text.completedOnly}</p>
       {:else if !wb.webOrigin}<p class="factline">{wb.text.webUnavailable}</p>
       {:else if job.publication}

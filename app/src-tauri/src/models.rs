@@ -12,11 +12,12 @@ use moru_translate::model::BoxFuture;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::chatgpt::ChatGptClient;
 use crate::{Environment, Workbench, blocking, detail, keychain_entry};
 
 // Catalog entries also include subscription and first-party CLI routes. An
 // explicit public API allowlist prevents them from becoming desktop endpoints.
-const PUBLIC: &[&str] = &[
+pub(crate) const PUBLIC: &[&str] = &[
     "anthropic",
     "openai",
     "google",
@@ -45,8 +46,9 @@ const PUBLIC: &[&str] = &[
     "venice",
     "vercel-ai-gateway",
 ];
-const LOCALS: &[&str] = &["ollama", "lm-studio", "vllm", "llama.cpp", "litellm"];
+pub(crate) const LOCALS: &[&str] = &["ollama", "lm-studio", "vllm", "llama.cpp", "litellm"];
 const DASHSCOPE: &str = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+pub(crate) const CHATGPT_PROVIDER: &str = "chatgpt";
 const QWEN: &[&str] = &["qwen3-max", "qwen-max", "qwen-plus", "qwen-turbo"];
 
 pub(crate) fn transport() -> Result<reqwest::Client, String> {
@@ -95,7 +97,17 @@ impl Workbench {
     ) -> Result<Vec<CatalogEntry>, String> {
         let query = query.trim().to_lowercase();
         let mut result = Vec::new();
-        if LOCALS.contains(&provider.as_str()) {
+        if provider == CHATGPT_PROVIDER {
+            if self.0.environment.portable() || !self.0.chatgpt.configured() {
+                return Err("이 앱에서는 ChatGPT 요금제를 연결할 수 없어요.".into());
+            }
+            // The signed-in account's catalog is authoritative, including order.
+            for (id, name) in self.0.chatgpt.catalog().await? {
+                push_catalog(&mut result, CHATGPT_PROVIDER, &id, &name, &query);
+            }
+            return Ok(result);
+        }
+        if is_local_provider(&provider) {
             let (origin, protocol) = self.local_route(&provider)?;
             let url = origin
                 .join(if protocol == Protocol::OllamaChat {
@@ -144,7 +156,7 @@ impl Workbench {
                 push_catalog(&mut result, &provider, &model, &model, &query);
             }
         } else if !self.0.environment.portable() {
-            if !provider.is_empty() && !PUBLIC.contains(&provider.as_str()) {
+            if !provider.is_empty() && !is_public_provider(&provider) {
                 return Err("Choose a supported public API or local provider.".into());
             }
             for &id in PUBLIC
@@ -175,7 +187,7 @@ impl Workbench {
                 "The portable QA host cannot access the OS keychain. Use a local model.".into(),
             );
         }
-        if !PUBLIC.contains(&provider.as_str()) {
+        if !is_public_provider(&provider) {
             return Err("This provider does not accept a public API key here.".into());
         }
         let key = key.trim();
@@ -212,7 +224,7 @@ impl Workbench {
         if !valid_model_id(name) {
             return Err("Invalid model name.".into());
         }
-        if LOCALS.contains(&provider) {
+        if is_local_provider(provider) {
             let (origin, protocol) = self.local_route(provider)?;
             let base = if protocol == Protocol::OllamaChat {
                 origin
@@ -229,6 +241,22 @@ impl Workbench {
         if self.0.environment.portable() {
             return Err("The QA host only permits a configured loopback model server.".into());
         }
+        if provider == CHATGPT_PROVIDER {
+            if !valid_chatgpt_model_id(name) {
+                return Err("올바른 ChatGPT 모델을 선택해요.".into());
+            }
+            if !self.0.chatgpt.configured() {
+                return Err("이 앱에서는 ChatGPT 요금제를 연결할 수 없어요.".into());
+            }
+            // This is only lexical validation for saved settings/job scans. The
+            // account's live catalog is checked before connecting for inference.
+            return Ok(Model::unlisted(
+                CHATGPT_PROVIDER,
+                name,
+                Protocol::Other("chatgpt-plan-responses".into()),
+                "",
+            ));
+        }
         if provider == "dashscope" && QWEN.contains(&name) {
             return Ok(Model::unlisted(
                 provider,
@@ -237,7 +265,7 @@ impl Workbench {
                 DASHSCOPE,
             ));
         }
-        if PUBLIC.contains(&provider)
+        if is_public_provider(provider)
             && let Some(model) = catalog()
                 .model(provider, name)
                 .filter(|model| public_route(model))
@@ -276,7 +304,12 @@ impl Workbench {
             return Err("Choose lm-studio/<model> for portable picture analysis.".into());
         }
         let mut model = self.resolve_model(id)?;
-        if LOCALS.contains(&model.provider.as_str()) {
+        if is_chatgpt(&model) {
+            return Err(
+                "ChatGPT 요금제 연결은 텍스트만 지원해요. 이미지용 모델을 선택해요.".into(),
+            );
+        }
+        if is_local_provider(&model.provider) {
             // An unlisted loopback model has no capability metadata. Here the
             // user selected it specifically for vision, so send the real image.
             model.input.push(InputKind::Image);
@@ -287,18 +320,41 @@ impl Workbench {
     }
 
     async fn connect_model(&self, model: Model) -> Result<ApprovedClient, String> {
-        let key = if LOCALS.contains(&model.provider.as_str()) {
+        if is_chatgpt(&model) {
+            return self
+                .0
+                .chatgpt
+                .connect(model)
+                .await
+                .map(ApprovedClient::ChatGpt);
+        }
+        let key = if is_local_provider(&model.provider) {
             None
         } else {
             Some(self.provider_key(&model.provider).await?)
         };
         let redact = key.as_deref().map(Arc::<str>::from);
         let client = Client::with_http_client(model, key, self.0.model_transport.clone());
-        Ok(ApprovedClient { client, redact })
+        Ok(ApprovedClient::Http {
+            client: Box::new(client),
+            redact,
+        })
     }
 
     pub(crate) async fn provider_key(&self, provider: &str) -> Result<String, String> {
-        if self.0.environment.portable() || !PUBLIC.contains(&provider) {
+        self.lookup_provider_key(provider)
+            .await?
+            .ok_or_else(|| format!("Save an API key for {provider} in Settings first."))
+    }
+
+    pub(crate) async fn provider_key_ready(&self, provider: &str) -> Result<bool, String> {
+        self.lookup_provider_key(provider)
+            .await
+            .map(|key| key.is_some())
+    }
+
+    async fn lookup_provider_key(&self, provider: &str) -> Result<Option<String>, String> {
+        if self.0.environment.portable() || !is_public_provider(provider) {
             return Err("A public provider API key is not available here.".into());
         }
         let entry = provider_entry(provider);
@@ -308,8 +364,7 @@ impl Workbench {
                 .map_err(|_| "Could not read the OS keychain.".into())
         })
         .await?;
-        key.filter(|key| valid_key(key))
-            .ok_or_else(|| format!("Save an API key for {provider} in Settings first."))
+        Ok(key.filter(|key| valid_key(key)))
     }
 }
 
@@ -357,7 +412,28 @@ pub(super) fn valid_model_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"./_:-+@".contains(&byte))
 }
 
-fn valid_key(key: &str) -> bool {
+pub(crate) fn valid_chatgpt_model_id(id: &str) -> bool {
+    let mut bytes = id.bytes();
+    id.len() <= 200
+        && bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+pub(crate) fn is_chatgpt(model: &Model) -> bool {
+    model.provider == CHATGPT_PROVIDER
+}
+
+pub(crate) fn is_local_provider(provider: &str) -> bool {
+    LOCALS.contains(&provider)
+}
+
+pub(crate) fn is_public_provider(provider: &str) -> bool {
+    PUBLIC.contains(&provider)
+}
+
+pub(crate) fn valid_key(key: &str) -> bool {
     (8..=4096).contains(&key.len())
         && key.bytes().all(|byte| byte.is_ascii_graphic())
         && !moru_llm::auth::claude::is_oauth_token(key)
@@ -371,19 +447,31 @@ fn provider_entry(provider: &str) -> String {
 
 /// Desktop-only wrapper: preserve provider status and retry flags without
 /// letting a provider diagnostic echo the saved credential back over IPC.
-pub(crate) struct ApprovedClient {
-    client: Client,
-    redact: Option<Arc<str>>,
+pub(crate) enum ApprovedClient {
+    Http {
+        client: Box<Client>,
+        redact: Option<Arc<str>>,
+    },
+    ChatGpt(ChatGptClient),
 }
 
 impl ApprovedClient {
     pub(crate) fn facts(&self) -> &Model {
-        self.client.model()
+        match self {
+            Self::Http { client, .. } => client.model(),
+            Self::ChatGpt(client) => client.model(),
+        }
     }
 
     pub(crate) fn charge_note(&self) -> String {
         let model = self.facts();
-        if LOCALS.contains(&model.provider.as_str()) {
+        if is_chatgpt(model) {
+            return format!(
+                "{} · ChatGPT 요금제\n연결한 계정의 ChatGPT 요금제 사용량 또는 크레딧을 사용해요. OpenAI API 키로 전환하지 않아요.",
+                model.name
+            );
+        }
+        if is_local_provider(&model.provider) {
             return format!(
                 "{}/{} · 내 컴퓨터의 모델 서버\n서버가 다른 API를 사용하면 요금이 생길 수 있어요.",
                 model.provider, model.id
@@ -412,6 +500,7 @@ pub(crate) fn rated(model: &Model) -> bool {
 
 pub(crate) fn catalog_price_known(id: &str) -> bool {
     id.split_once('/')
+        .filter(|(provider, _)| *provider != CHATGPT_PROVIDER)
         .and_then(|(provider, model)| catalog().model(provider, model))
         .is_some_and(rated)
 }
@@ -423,11 +512,16 @@ impl TranslationModel for ApprovedClient {
 
     fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage> {
         Box::pin(async move {
-            let mut message = self.client.complete(request).await;
-            if let Some(key) = self.redact.as_deref() {
-                redact_message(&mut message, key);
+            match self {
+                Self::ChatGpt(client) => client.complete(request).await,
+                Self::Http { client, redact } => {
+                    let mut message = client.complete(request).await;
+                    if let Some(key) = redact.as_deref() {
+                        redact_message(&mut message, key);
+                    }
+                    message
+                }
             }
-            message
         })
     }
 }
@@ -438,8 +532,12 @@ impl ModelClient for ApprovedClient {
     }
 
     fn stream(&self, request: &Request) -> EventBoxStream {
-        let stream = self.client.stream(request);
-        let Some(key) = self.redact.clone() else {
+        let (client, redact) = match self {
+            Self::ChatGpt(client) => return client.stream(request),
+            Self::Http { client, redact } => (client, redact),
+        };
+        let stream = client.stream(request);
+        let Some(key) = redact.clone() else {
             return Box::pin(stream);
         };
         Box::pin(stream.map(move |mut event| {

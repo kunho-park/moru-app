@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use moru_desktop::{Environment, FolderPurpose, Settings, Shell, Workbench, loopback_origin};
 use moru_desktop::{PictureMode, PictureRegion, WorldChange};
+use moru_desktop::{ProviderPage, ToolPickKind, ToolStream};
 use moru_translate::review::{ManualEdit, ReviewFilter, ReviewPreview, RowId};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -25,6 +26,7 @@ struct FixtureShell {
     exports: PathBuf,
     web_origin: Option<Url>,
     interactive: bool,
+    tool_files: std::sync::Mutex<std::collections::VecDeque<PathBuf>>,
 }
 
 impl Shell for FixtureShell {
@@ -34,6 +36,19 @@ impl Shell for FixtureShell {
             FolderPurpose::Export => &self.exports,
         };
         Ok(Some(path.clone()))
+    }
+
+    fn pick_tool_path(&self, kind: ToolPickKind, _title: &str) -> Result<Option<PathBuf>, String> {
+        Ok(match kind {
+            ToolPickKind::Folder => Some(self.fixture.clone()),
+            ToolPickKind::OutputFolder => Some(self.exports.clone()),
+            ToolPickKind::File => self
+                .tool_files
+                .lock()
+                .map_err(|_| "File chooser is unavailable.")?
+                .pop_front(),
+            ToolPickKind::SaveFile => Some(self.exports.join(format!("output-{}", Uuid::new_v4()))),
+        })
     }
 
     fn confirm(&self, title: &str, message: &str) -> Result<bool, String> {
@@ -99,6 +114,36 @@ struct Request {
 )]
 enum Command {
     WorkspaceState {},
+    ChatgptAccount {},
+    ChatgptProfiles {},
+    ChatgptLogin {
+        profile: Option<String>,
+        new_account: Option<bool>,
+    },
+    ChatgptCancel {},
+    ChatgptLogout {},
+    OpenProviderPage {
+        page: ProviderPage,
+    },
+    ToolboxCatalog {},
+    ToolboxPick {
+        id: String,
+        field: String,
+        as_folder: Option<bool>,
+    },
+    ToolboxRun {
+        run_id: String,
+        id: String,
+        values: serde_json::Map<String, serde_json::Value>,
+        stdin: Option<String>,
+    },
+    ToolboxCancel {
+        run_id: String,
+    },
+    ToolboxSave {
+        run_id: String,
+        stream: ToolStream,
+    },
     ChooseFolder {},
     ChooseExample {},
     ScanSelected {
@@ -276,6 +321,36 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
     use Command::*;
     match command {
         WorkspaceState {} => reply.finish(backend.workspace_state().await),
+        ChatgptAccount {} => reply.finish(backend.chatgpt_account().await),
+        ChatgptProfiles {} => reply.finish(backend.chatgpt_profiles().await),
+        ChatgptLogin {
+            profile,
+            new_account,
+        } => reply.finish(backend.chatgpt_login(profile, new_account).await),
+        ChatgptCancel {} => reply.finish(backend.chatgpt_cancel().await),
+        ChatgptLogout {} => reply.finish(backend.chatgpt_logout().await),
+        OpenProviderPage { page } => reply.finish(backend.open_provider_page(page).await),
+        ToolboxCatalog {} => reply.finish(Ok(backend.toolbox_catalog())),
+        ToolboxPick {
+            id,
+            field,
+            as_folder,
+        } => reply.finish(backend.toolbox_pick(id, field, as_folder).await),
+        ToolboxRun {
+            run_id,
+            id,
+            values,
+            stdin,
+        } => {
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .toolbox_run(run_id, id, values, stdin, move |event| events.event(event))
+                    .await,
+            );
+        }
+        ToolboxCancel { run_id } => reply.finish(backend.toolbox_cancel(run_id)),
+        ToolboxSave { run_id, stream } => reply.finish(backend.toolbox_save(run_id, stream).await),
         ChooseFolder {} => reply.finish(backend.choose_folder().await),
         ChooseExample {} => reply.finish(backend.choose_example().await),
         ScanSelected { source, target } => {
@@ -368,17 +443,19 @@ struct Options {
     fixture: PathBuf,
     model_origin: Option<Url>,
     web_origin: Option<Url>,
+    tool_files: Vec<PathBuf>,
     interactive: bool,
 }
 
 fn options() -> Result<Options, String> {
-    let usage = "usage: moru-workbench-host <fixture-folder> [--model-origin http://127.0.0.1:PORT] [--web-origin http://127.0.0.1:PORT] [--interactive]";
+    let usage = "usage: moru-workbench-host <fixture-folder> [--model-origin http://127.0.0.1:PORT] [--web-origin http://127.0.0.1:PORT] [--tool-file relative-fixture-file]... [--interactive]";
     let mut args = std::env::args_os().skip(1);
     let fixture = PathBuf::from(args.next().ok_or(usage)?);
     let mut out = Options {
         fixture,
         model_origin: None,
         web_origin: None,
+        tool_files: Vec::new(),
         interactive: false,
     };
     let origin = |arg: Option<OsString>| {
@@ -391,6 +468,16 @@ fn options() -> Result<Options, String> {
             }
             Some("--web-origin") if out.web_origin.is_none() => {
                 out.web_origin = Some(origin(args.next())?)
+            }
+            Some("--tool-file") => {
+                let path = PathBuf::from(args.next().ok_or(usage)?);
+                if path
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                {
+                    return Err("--tool-file must be a relative fixture path.".into());
+                }
+                out.tool_files.push(path);
             }
             Some("--interactive") if !out.interactive => out.interactive = true,
             _ => return Err(usage.to_owned()),
@@ -471,6 +558,17 @@ async fn run() -> Result<(), String> {
     let data = scratch.path().join("data");
     let exports = data.join("exports");
     fs::create_dir_all(&exports).map_err(display)?;
+    let tool_files = opts
+        .tool_files
+        .iter()
+        .map(|relative| {
+            let path = fixture.join(relative).canonicalize().map_err(display)?;
+            if !path.is_file() || !path.starts_with(&fixture) {
+                return Err("Tool input must be a file in the disposable fixture.".to_owned());
+            }
+            Ok(path)
+        })
+        .collect::<Result<std::collections::VecDeque<_>, String>>()?;
     let backend = Workbench::new(
         data.clone(),
         Environment::Portable {
@@ -483,6 +581,7 @@ async fn run() -> Result<(), String> {
             exports,
             web_origin: opts.web_origin,
             interactive: opts.interactive,
+            tool_files: std::sync::Mutex::new(tool_files),
         }),
     )?;
     eprintln!(
@@ -545,7 +644,10 @@ async fn run() -> Result<(), String> {
         if running.len() >= MAX_REQUESTS
             && !matches!(
                 request.command,
-                Command::PauseJob { .. } | Command::CancelJob { .. }
+                Command::PauseJob { .. }
+                    | Command::CancelJob { .. }
+                    | Command::ToolboxCancel { .. }
+                    | Command::ChatgptCancel {}
             )
         {
             reply.finish::<()>(Err("Too many ongoing QA requests.".into()));
@@ -564,9 +666,16 @@ fn display(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    match run().await {
+fn main() -> std::process::ExitCode {
+    if let Some(code) = moru_desktop::worker_entrypoint() {
+        return code;
+    }
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(display)
+        .and_then(|runtime| runtime.block_on(run()));
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

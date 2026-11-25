@@ -61,7 +61,8 @@ impl Origin {
 /// The model name to publish: the company that made the model, not the
 /// subscription CLI that happened to serve it.
 pub fn public_model(model: &str) -> String {
-    const MAKERS: [(&str, &str); 6] = [
+    const MAKERS: [(&str, &str); 7] = [
+        ("chatgpt/", "openai/"),
         ("codex/", "openai/"),
         ("codex@", "openai/"),
         ("claude-code/", "anthropic/"),

@@ -42,7 +42,7 @@
         <button type="button" class="icon-control quiet" aria-label={wb.text.export} title={wb.text.export} onclick={() => wb.open('export')}>
           <FileArchive size={16} strokeWidth={1.5} />
         </button>
-        {#if !wb.job.is_example}
+        {#if !wb.job.is_example && !wb.job.is_mock}
           <button type="button" class="icon-control quiet" aria-label={wb.text.publish} title={wb.text.publish} onclick={() => wb.open('publish')}>
             <Send size={15} strokeWidth={1.5} />
           </button>

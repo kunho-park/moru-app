@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 
 use super::tree::{self, blob, case_root, materialize, snapshot, tree_bytes, zip_members};
-use super::{GoldenError, GoldenFile, SectionReport, pairs_value};
+use super::{GoldenError, GoldenFile, SectionReport, pairs_value, validate_export_paths};
 use crate::handlers::{self, Handler};
 use crate::output::{self, FileOutput, OutputConfig, OutputError, PACK_ICON, mcmeta};
 use crate::parsers::Format;
@@ -321,18 +321,23 @@ fn mark_icon(entry: &mut Value, name_key: &str) {
 
 fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> {
     let root_dir = case_root().map_err(|e| io_error(file, e))?;
-    let root = root_dir.path();
+    let root = root_dir.path().join("fixture");
     let entries = case["tree"]
         .as_array()
         .ok_or_else(|| file.error("export case without tree"))?;
-    materialize(entries, root).map_err(|e| io_error(file, e))?;
-    let root_str = root.to_string_lossy().into_owned();
-    let under = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+    let root_str = root
+        .to_str()
+        .ok_or_else(|| file.error("the scratch root is not UTF-8"))?;
     let cfg = &case["config"];
-    let mut config = OutputConfig::new(
-        &under(file.str(cfg, "modpack_root")?),
-        &under(file.str(cfg, "output_dir")?),
-    );
+    let under = |field| -> Result<String, GoldenError> {
+        let rel = file.str(cfg, field)?;
+        tree::validate_relative_path(rel).map_err(|e| io_error(file, e))?;
+        root.join(rel)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| file.error("the scratch path is not UTF-8"))
+    };
+    let mut config = OutputConfig::new(&under("modpack_root")?, &under("output_dir")?);
     config.source_locale = file.str(cfg, "source_locale")?.to_owned();
     config.target_locale = file.str(cfg, "target_locale")?.to_owned();
     config.pack_format = file.usize(cfg, "pack_format")? as u32;
@@ -350,6 +355,8 @@ fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> 
             ..FileOutput::default()
         });
     }
+    validate_export_paths(&config, &files).map_err(|e| io_error(file, e))?;
+    materialize(entries, &root).map_err(|e| io_error(file, e))?;
     let mut actual = case.clone();
     let result = match output::generate(&config, &files) {
         Err(OutputError::Unsupported { .. }) => Value::Null,
@@ -370,20 +377,19 @@ fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> 
                         .iter()
                         .any(|e| e["dir"].is_null());
                 if has_files {
-                    let archive = root.join(format!("{name}.zip.out"));
+                    let archive = root_dir.path().join(format!("{name}.zip"));
                     output::create_zip_from_directory(tree_dir, &archive)
                         .map_err(|e| io_error(file, e))?;
                     let bytes = fs::read(&archive).map_err(|e| io_error(file, e))?;
                     let mut members = zip_members(&bytes).unwrap_or_default();
                     members.iter_mut().for_each(|m| mark_icon(m, "name"));
                     zips.insert(name.to_owned(), json!(members));
-                    fs::remove_file(&archive).map_err(|e| io_error(file, e))?;
                 }
             }
             let rel_root = |path: &str| {
                 Path::new(path)
-                    .strip_prefix(root)
-                    .map(|rel| rel.to_string_lossy().into_owned())
+                    .strip_prefix(&root)
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_else(|_| path.to_owned())
             };
             let output_dir = Path::new(&config.output_dir);
@@ -400,7 +406,7 @@ fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> 
                 "pack_icon": result.pack_icon.as_deref().map(rel_root),
                 "skipped_existing": result.skipped_existing,
                 "jar_data_losses": result.jar_data_losses.iter().map(|loss| json!([loss.source_path, loss.r#mod, loss.entry_count])).collect::<Vec<_>>(),
-                "errors": result.errors.iter().map(|message| message.replace(&root_str, "<root>")).collect::<Vec<_>>(),
+                "errors": result.errors.iter().map(|message| message.replace(root_str, "<root>")).collect::<Vec<_>>(),
                 "output": output,
                 "zips": zips,
             })
@@ -474,4 +480,59 @@ pub(super) fn check_export(file: &GoldenFile) -> Result<Vec<SectionReport>, Gold
         fits.record(index, case, &actual);
     }
     Ok(vec![generate, formats, routes, locales, widths, fits])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (GoldenFile, Value) {
+        let file = GoldenFile {
+            path: "export.json".into(),
+            root: Value::Null,
+        };
+        let case = json!({
+            "config": {
+                "modpack_root": "fixture-modpack",
+                "output_dir": "out",
+                "source_locale": "en_us",
+                "target_locale": "ko_kr",
+                "pack_format": 15,
+                "description": "sample",
+            },
+            "tree": [],
+            "files": [{
+                "source_path": "config/ftbquests/quests/chapter.snbt",
+                "namespace": "ftbquests",
+                "fresh": [["sample", "translated"]],
+                "full": [["sample", "translated"]]
+            }],
+            "result": null
+        });
+        (file, case)
+    }
+
+    #[test]
+    fn replay_keeps_the_relative_missing_template_case() {
+        let (file, case) = fixture();
+        assert_eq!(replay_export(&file, &case).unwrap(), case);
+    }
+
+    #[test]
+    fn replay_cannot_use_absolute_or_parent_paths_from_its_config() {
+        let (file, case) = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        let tree = outside.path().join("resourcepack");
+        fs::create_dir(&tree).unwrap();
+        let sentinel = tree.join("keep.txt");
+        fs::write(&sentinel, "untouched").unwrap();
+        for field in ["modpack_root", "output_dir"] {
+            for path in ["../unrelated", outside.path().to_str().unwrap()] {
+                let mut input = case.clone();
+                input["config"][field] = json!(path);
+                assert!(replay_export(&file, &input).is_err(), "{field}: {path}");
+            }
+        }
+        assert_eq!(fs::read_to_string(sentinel).unwrap(), "untouched");
+    }
 }

@@ -8,6 +8,8 @@
     "allow-workspace-state", "allow-choose-folder", "allow-choose-example", "allow-scan-selected",
     "allow-picture-list", "allow-picture-open", "allow-picture-analyze", "allow-picture-preview", "allow-picture-save",
     "allow-world-scan", "allow-world-translate", "allow-world-copy",
+    "allow-chatgpt-account", "allow-chatgpt-profiles", "allow-chatgpt-login", "allow-chatgpt-cancel", "allow-chatgpt-logout", "allow-open-provider-page",
+    "allow-toolbox-catalog", "allow-toolbox-pick", "allow-toolbox-run", "allow-toolbox-cancel", "allow-toolbox-save",
     "allow-save-settings", "allow-set-provider-key", "allow-model-catalog", "allow-start-job",
     "allow-resume-job", "allow-pause-job", "allow-cancel-job", "allow-review-rows", "allow-review-replace",
     "allow-review-edit", "allow-review-retranslate", "allow-review-commit", "allow-review-batches",

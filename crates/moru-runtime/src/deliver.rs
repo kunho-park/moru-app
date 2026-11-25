@@ -38,10 +38,10 @@ fn prepare(
     let scan = Scanner::new(&record.source, &record.target, &[])
         .scan(Path::new(&record.modpack))
         .map_err(err)?;
-    let (lanes, unsupported) = lane_files(&scan);
+    let (lanes, unsupported) = lane_files(&scan, record.options.minecraft_version.as_deref());
     if publish.is_some() && !unsupported.is_empty() {
         return Err(format!(
-            "{} source files have no translator; export the supported files for review",
+            "{} source files cannot be translated or installed; export the supported files for review",
             unsupported.len()
         ));
     }
@@ -299,10 +299,19 @@ pub async fn publish_job(
     web: &WebClient,
     cancel: &CancellationToken,
 ) -> Result<PackReceipt, String> {
-    let id = job.record.id.clone();
+    let approved = job.record.clone();
     let root = job.dir.parent().ok_or("invalid job directory")?.to_owned();
     let staging = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let job = JobDir::open(&root, &id).map_err(err)?;
+        let job = JobDir::open(&root, &approved.id).map_err(err)?;
+        let source = Path::new(&approved.modpack);
+        if job.record != approved || source.canonicalize().map_err(err)? != source {
+            return Err("The job or its source changed after publication was approved.".into());
+        }
+        if job.dir.join("toolbox-mock").try_exists().map_err(err)?
+            || job.dir.join("example").try_exists().map_err(err)?
+        {
+            return Err("Tutorial and scripted test jobs cannot be published.".into());
+        }
         let dir = TempDir::new().map_err(err)?;
         let files = prepare(&job, dir.path(), Some(&mut metadata))?;
         Ok((dir, PackUpload { metadata, files }))

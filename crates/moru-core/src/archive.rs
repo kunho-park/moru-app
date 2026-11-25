@@ -25,6 +25,33 @@ pub fn member_path(archive: &str, member: &str) -> String {
     format!("{archive}{MEMBER_SEPARATOR}{member}")
 }
 
+/// A single file name that means the same thing on every supported host.
+pub(crate) fn portable_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with([' ', '.'])
+        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    // Win32 devices retain their special meaning before a file extension.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    !["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+        && !stem.split_at_checked(3).is_some_and(|(prefix, suffix)| {
+            (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                && matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+        })
+}
+
 /// A member name that stays inside the archive: no absolute path, no `..`.
 /// Anything else could escape the output folder once the name becomes a
 /// path on export, so such members are never offered.

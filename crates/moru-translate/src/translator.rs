@@ -79,6 +79,17 @@ pub fn classify(message: &AssistantMessage) -> CallError {
     let lower = text.to_lowercase();
     let status = message.error_status;
     let id = message.error_id.unwrap_or(0);
+    if message.provider == "chatgpt"
+        && text
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')'))
+            .any(|field| field == "code=subscription_sharing_usage_limit_exceeded")
+    {
+        return CallError::Quota(Pause {
+            reason: PauseReason::Quota,
+            resume_at_ms: retry_after_ms(&text).map(|delay| now_ms().saturating_add(delay)),
+            detail: text.chars().take(500).collect(),
+        });
+    }
     let quota = status == Some(402)
         || QUOTA_MARKERS.iter().any(|marker| lower.contains(marker))
         || retry::is_billing_cap_usage_limit(status, Some(&text));
@@ -297,6 +308,17 @@ mod tests {
             classify(&error(Some(402), "Payment Required")),
             CallError::Quota(_)
         ));
+    }
+
+    #[test]
+    fn chatgpt_plan_limits_do_not_invent_a_reset_time() {
+        let mut failure = error(Some(429), "code=subscription_sharing_usage_limit_exceeded");
+        failure.provider = "chatgpt".into();
+        let CallError::Quota(pause) = classify(&failure) else {
+            panic!("a plan limit must pause the job")
+        };
+        assert_eq!(pause.reason, PauseReason::Quota);
+        assert_eq!(pause.resume_at_ms, None);
     }
 
     #[test]

@@ -85,6 +85,10 @@ Every translation keeps a [`moru.lock`](docs/moru-lock.md): which line came from
 translation memory or a person wrote it. It travels inside the exported resource pack, so anyone can continue a pack from
 moru.gg after a modpack update without the old version on disk.
 
+**Connect a model:** Open *Models* in the sidebar or *Connection method* during setup. **Continue with ChatGPT** uses [OpenAI's public sign-in for local apps](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). Grant plan usage, then assign models from the connected account’s own catalog. [Manage usage](https://chatgpt.com/settings/usage); reaching a limit never switches to API-key billing. The official Claude sign-in button opens Claude itself. For automatic translation in moru, connect an Anthropic API key; API usage is billed separately from the Claude subscription. [Anthropic requires prior approval for third-party Claude.ai subscription login.](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) Discord sign-in is for moru.gg, not model access.
+
+**Run CLI operations in the desktop:** Open *Toolbox* or enter `/toolbox`. Its 44 searchable operation forms follow the `moru` command tree, including advanced translation/review, publishing, glossary/TM/lock management, models and diagnostics. Choose files through the system picker; stdout and stderr can be viewed and saved separately. ChatGPT supports opening the official link yourself (`auth login --no-browser`), not device codes or another application’s saved login. Scripted test jobs cannot silently resume on a paid provider or publish. The preview restricts publication to the local test site.
+
 `moru translate` reuses validated lines from the same language pair and glossary. `--no-tm` skips the memory.
 To bring over 1.4.0's memory, run `moru tm import-v1` (or pass the path to `tm.sqlite3`). It reads the old file without changing it
 and keeps existing entries in the new `memory.sqlite3`. The old file is under `%LOCALAPPDATA%\moru\moru` on Windows or

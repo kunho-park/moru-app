@@ -7,10 +7,15 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use moru_cli::desktop::ToolSpec;
 use moru_core::raster::Candidate;
 use moru_desktop::{
     Account, CatalogEntry, ChatEvent, ChatResult, Environment, ExportResult, FolderPurpose,
     JobEvent, JobResult, Publication, ScanSummary, Settings, Shell, Workbench, WorkspaceState,
+};
+use moru_desktop::{
+    ChatGptAccount, ChatGptProfile, ProviderPage, ToolEvent, ToolPick, ToolPickKind, ToolResult,
+    ToolStream,
 };
 use moru_desktop::{
     PictureMode, PictureOriginal, PicturePreview, PictureRegion, WorldChange, WorldProposal,
@@ -42,6 +47,18 @@ impl Shell for NativeShell {
             .set_title(title)
             .blocking_pick_folder()
             .map(|path| path.into_path().map_err(|error| error.to_string()))
+            .transpose()
+    }
+
+    fn pick_tool_path(&self, kind: ToolPickKind, title: &str) -> Result<Option<PathBuf>, String> {
+        let dialog = self.0.dialog().file().set_title(title);
+        let picked = match kind {
+            ToolPickKind::File => dialog.blocking_pick_file(),
+            ToolPickKind::Folder | ToolPickKind::OutputFolder => dialog.blocking_pick_folder(),
+            ToolPickKind::SaveFile => dialog.blocking_save_file(),
+        };
+        picked
+            .map(|p| p.into_path().map_err(|e| e.to_string()))
             .transpose()
     }
 
@@ -101,6 +118,14 @@ commands! {
     world_copy(digest:String,changes:Vec<WorldChange>) -> Option<String>;
     save_settings(settings: Settings) -> Settings;
     set_provider_key(provider: String, key: String) -> ();
+    chatgpt_account() -> ChatGptAccount;
+    chatgpt_profiles() -> Vec<ChatGptProfile>;
+    chatgpt_login(profile:Option<String>,new_account:Option<bool>) -> ChatGptAccount;
+    chatgpt_cancel() -> ChatGptAccount;
+    chatgpt_logout() -> ChatGptAccount;
+    open_provider_page(page:ProviderPage) -> ();
+    toolbox_pick(id:String,field:String,as_folder:Option<bool>) -> Option<ToolPick>;
+    toolbox_save(run_id:String,stream:ToolStream) -> Option<String>;
     model_catalog(provider: String, query: String) -> Vec<CatalogEntry>;
     review_rows(id: String, filter: ReviewFilter) -> Vec<ReviewRow>;
     review_replace(id: String, filter: ReviewFilter, find: String, replacement: String) -> ReviewPreview;
@@ -115,6 +140,31 @@ commands! {
     logout_web() -> ();
     join_community() -> ();
     open_pack(id: String) -> ();
+}
+
+#[tauri::command]
+fn toolbox_catalog(backend: State<'_, DesktopState>) -> Result<&'static [ToolSpec], String> {
+    Ok(backend.ready()?.toolbox_catalog())
+}
+#[tauri::command]
+fn toolbox_cancel(backend: State<'_, DesktopState>, run_id: String) -> Result<(), String> {
+    backend.ready()?.toolbox_cancel(run_id)
+}
+#[tauri::command]
+async fn toolbox_run(
+    backend: State<'_, DesktopState>,
+    run_id: String,
+    id: String,
+    values: serde_json::Map<String, serde_json::Value>,
+    stdin: Option<String>,
+    on_event: Channel<ToolEvent>,
+) -> Result<ToolResult, String> {
+    backend
+        .ready()?
+        .toolbox_run(run_id, id, values, stdin, move |event| {
+            let _ = on_event.send(event);
+        })
+        .await
 }
 
 #[tauri::command]
@@ -190,7 +240,10 @@ fn bundled_url(url: &Url) -> bool {
         )
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    if let Some(code) = moru_desktop::worker_entrypoint() {
+        return code;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -257,6 +310,17 @@ fn main() {
             scan_selected,
             save_settings,
             set_provider_key,
+            chatgpt_account,
+            chatgpt_profiles,
+            chatgpt_login,
+            chatgpt_cancel,
+            chatgpt_logout,
+            open_provider_page,
+            toolbox_catalog,
+            toolbox_pick,
+            toolbox_run,
+            toolbox_cancel,
+            toolbox_save,
             picture_list,
             picture_open,
             picture_analyze,
@@ -287,4 +351,5 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("starting the moru desktop window");
+    std::process::ExitCode::SUCCESS
 }

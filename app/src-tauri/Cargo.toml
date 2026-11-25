@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "moru-desktop"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -31,18 +31,21 @@ required-features = ["portable"]
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 moru-agent = { path = "../../crates/moru-agent" }
+moru-cli = { path = "../../crates/moru-cli" }
 moru-core = { path = "../../crates/moru-core" }
 moru-llm = { path = "../../crates/moru-llm" }
 moru-runtime = { path = "../../crates/moru-runtime" }
 moru-translate = { path = "../../crates/moru-translate" }
 moru-web-client = { path = "../../crates/moru-web-client" }
 open = { version = "5", optional = true }
-reqwest = { version = "0.13", features = ["json", "multipart"] }
+reqwest = { version = "0.13", features = ["json", "multipart", "form"] }
+ring = "0.17.14"
 schemars = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util"] }
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "net", "process"] }
 url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 tauri = { version = "2", optional = true }

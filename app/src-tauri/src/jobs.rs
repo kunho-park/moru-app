@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use moru_core::glossary::{LangPair, store::is_locale};
-use moru_core::scanner::{ScanOptions, Scanner, minecraft_version};
+use moru_core::scanner::{ScanOptions, ScanResult, Scanner, minecraft_version};
 use moru_translate::job::now_ms;
 use moru_translate::review::{
     ManualEdit, Review, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow, RowId,
@@ -61,15 +61,29 @@ pub enum JobEvent<'a> {
 
 type Emit<'a> = &'a (dyn for<'event> Fn(JobEvent<'event>) + Send + Sync);
 
-struct Scan {
-    files: Vec<LaneFile>,
-    unsupported: Vec<String>,
-    manual_review: Vec<String>,
-    version: Option<String>,
+pub(crate) struct Scan {
+    pub(crate) files: Vec<LaneFile>,
+    pub(crate) unsupported: Vec<String>,
+    pub(crate) manual_review: Vec<String>,
+    pub(crate) version: Option<String>,
 }
 
 impl Scan {
-    fn counts(&self) -> (usize, usize, usize) {
+    pub(crate) fn from_result(scan: &ScanResult, version: Option<String>) -> Self {
+        let (files, unsupported) = moru_translate::lane_files(scan, version.as_deref());
+        let manual_review = scan
+            .manual_review()
+            .map(|(path, note)| format!("{path}: {note}"))
+            .collect();
+        Self {
+            files,
+            unsupported,
+            manual_review,
+            version,
+        }
+    }
+
+    pub(crate) fn counts(&self) -> (usize, usize, usize) {
         let (entries, existing) = self.files.iter().fold((0, 0), |(entries, existing), file| {
             (
                 entries + file.source.len(),
@@ -86,7 +100,7 @@ impl Scan {
 
     // A rough quote, not a bill or a cap. Use actual scanned text lengths and
     // catalog rates only; local, unpriced or tier-priced models are unknown.
-    fn estimate(&self, model: &moru_llm::Model) -> Option<(f64, f64)> {
+    pub(crate) fn estimate(&self, model: &moru_llm::Model) -> Option<(f64, f64)> {
         let price = &model.cost;
         if !rated(model) || price.long_context.is_some() || price.time_based.is_some() {
             return None;
@@ -125,7 +139,9 @@ impl Workbench {
     ) -> Result<ScanSummary, String> {
         let pair = pair(source, target)?;
         let selection = self.selection()?;
-        let scan = self.scan(selection.path.clone(), pair.clone()).await?;
+        let scan = self
+            .scan(selection.path.clone(), pair.clone(), None)
+            .await?;
         let (files, entries, existing) = scan.counts();
         let estimates = self
             .resolve_model(&self.settings().translate_model)
@@ -146,7 +162,13 @@ impl Workbench {
         })
     }
 
-    async fn scan(&self, folder: PathBuf, pair: LangPair) -> Result<Scan, String> {
+    async fn scan(
+        &self,
+        folder: PathBuf,
+        pair: LangPair,
+        record: Option<&JobRecord>,
+    ) -> Result<Scan, String> {
+        let recorded_version = record.map(|record| record.options.minecraft_version.clone());
         let this = self.clone();
         blocking(move || {
             check_source(&folder)?;
@@ -157,17 +179,8 @@ impl Workbench {
             let (scan, _) = Scanner::new(&pair.source, &pair.target, &[])
                 .scan_with(&folder, &options)
                 .map_err(detail)?;
-            let (files, unsupported) = moru_translate::lane_files(&scan);
-            let manual_review = scan
-                .manual_review()
-                .map(|(path, note)| format!("{path}: {note}"))
-                .collect();
-            Ok(Scan {
-                files,
-                unsupported,
-                manual_review,
-                version: minecraft_version::detect(&folder),
-            })
+            let version = recorded_version.unwrap_or_else(|| minecraft_version::detect(&folder));
+            Ok(Scan::from_result(&scan, version))
         })
         .await
     }
@@ -183,7 +196,9 @@ impl Workbench {
         let selection = self.selection()?;
         let settings = self.settings();
         let model = self.load_model(&settings.translate_model).await?;
-        let scan = self.scan(selection.path.clone(), pair.clone()).await?;
+        let scan = self
+            .scan(selection.path.clone(), pair.clone(), None)
+            .await?;
         require_files(&scan)?;
         let upload = allow_upload && settings.auto_upload && !selection.is_example;
         self.approve_run(
@@ -234,13 +249,18 @@ impl Workbench {
     ) -> Result<JobResult, String> {
         let lease = self.lease(&id, None)?;
         let job = self.fetch_job(id).await?;
+        if self.is_mock(&job) {
+            return Err("Resume this test job in the toolbox with its original model script; no provider was called.".into());
+        }
         if !matches!(job.record.state, JobState::Paused | JobState::Running) {
             return Err("Only paused or interrupted jobs can be resumed.".into());
         }
         let folder = PathBuf::from(&job.record.modpack);
         let pair = LangPair::new(&job.record.source, &job.record.target);
         let model = self.load_model(&job.record.model).await?;
-        let scan = self.scan(folder.clone(), pair.clone()).await?;
+        let scan = self
+            .scan(folder.clone(), pair.clone(), Some(&job.record))
+            .await?;
         require_files(&scan)?;
         let settings = self.settings();
         let upload = allow_upload && settings.auto_upload && !self.is_example(&job);
@@ -482,6 +502,9 @@ impl Workbench {
         }
         let _lease = self.lease(&id, None)?;
         let job = self.fetch_job(id).await?;
+        if self.is_mock(&job) {
+            return Err("A scripted test job cannot send review rows to a live model.".into());
+        }
         let chosen = self.settings().review_model;
         let model = self
             .load_model(if chosen.is_empty() {

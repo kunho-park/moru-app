@@ -77,6 +77,7 @@
         {#if job}
           <span>{languagePair(job)}</span><span>{wb.text[wb.jobStatus(job)]}</span>
           {#if job.is_example}<span class="badge">{wb.text.example}</span>{/if}
+          {#if job.is_mock}<span class="badge">{wb.text.mockJob}</span>{/if}
         {:else if wb.folder}
           <span>{languagePair(wb.pair)}</span>{#if wb.example}<span class="badge">{wb.text.example}</span>{/if}
         {:else}
@@ -139,6 +140,8 @@
                   <button type="button" class="control quiet" onclick={() => wb.open('cancel', job.id)}>{wb.text.cancelJob}</button>
                 {/if}
               </div>
+            {:else if job.is_mock && job.state === 'paused'}
+              <button type="button" class="control" onclick={() => wb.open('toolbox')}>{wb.text.toolbox}</button>
             {:else if wb.canResume(job)}
               <button type="button" class="control primary" onclick={() => wb.open('resume', job.id)}>
                 <Play size={14} strokeWidth={1.5} />{wb.text.resume}
@@ -149,6 +152,9 @@
           {#if pause && pause.reason !== 'user'}
             <div class="stack gap-1">
               <p class="warning-text">{wb.text[pause.reason]}</p>
+              {#if job.model.startsWith('chatgpt/') && pause.reason === 'quota'}
+                <button type="button" class="control primary" onclick={() => wb.manageChatGptUsage()}>{wb.text.chatGptManage}</button>
+              {/if}
               {#if pause.resume_at_ms}<p class="factline">{wb.text.availableAt} <time>{wb.date(pause.resume_at_ms)}</time></p>{/if}
               {#if pause.detail}
                 <details class="detail-text"><summary>{wb.text.raw}</summary><pre class="raw-error mono">{pause.detail}</pre></details>

@@ -18,7 +18,7 @@ use crate::models::{ApprovedClient, rated};
 use crate::{Workbench, blocking, detail};
 
 const MAX_CHAT_CALLS: u8 = 6;
-const ACTION_TOOL: &str = "workbench_action";
+pub(crate) const ACTION_TOOL: &str = "workbench_action";
 
 #[derive(Clone, Copy, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +33,7 @@ pub enum Action {
     Publish,
     Pictures,
     World,
+    Toolbox,
     Settings,
     Account,
 }

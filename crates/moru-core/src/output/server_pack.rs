@@ -1,10 +1,11 @@
 //! A server function cannot be overridden by a client resource pack. Archive-owned
 //! files ship in a separate vanilla datapack; never modify or redistribute the source jar.
+use std::collections::{HashMap, hash_map::Entry};
 use std::{io, path::Path};
 
+use indexmap::IndexMap;
 use serde_json::{Value, json};
 
-use super::OutputConfig;
 use crate::archive;
 
 pub(super) const ROOT: &str = "moru-world-datapacks";
@@ -25,57 +26,186 @@ pub(super) fn location(path: &str) -> Option<(&str, &str)> {
 
 pub(super) const DIR: &str = "moru-world-datapacks/moru-translation";
 
-pub(super) fn metadata(config: &OutputConfig, origin: &str) -> io::Result<String> {
-    let mut pack = serde_json::Map::new();
-    if let Some((major, minor)) = config
-        .minecraft_version
-        .as_deref()
-        .and_then(format_for_release)
-    {
+type PackFormat = serde_json::Map<String, Value>;
+
+enum Blocked<'a> {
+    Duplicate(&'a str),
+    UnknownFormat,
+    IncompatibleFormats,
+}
+
+#[derive(Default)]
+pub struct ServerPackPreflight<'a> {
+    blocked: IndexMap<&'a str, Blocked<'a>>,
+    format: Option<PackFormat>,
+}
+
+impl<'a> ServerPackPreflight<'a> {
+    pub fn blocked_paths(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.blocked.keys().copied()
+    }
+
+    pub fn blocks(&self, path: &str) -> bool {
+        self.blocked.contains_key(path)
+    }
+
+    pub(super) fn error(&self, path: &str) -> Option<io::Error> {
+        Some(match self.blocked.get(path)? {
+            Blocked::Duplicate(member) => io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Multiple sources define data/{member}; select the active datapack before exporting."
+                ),
+            ),
+            Blocked::UnknownFormat => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{path}: The server datapack format is unknown. Select the Minecraft release instead of reusing a resource pack format."
+                ),
+            ),
+            Blocked::IncompatibleFormats => io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The source datapacks declare different formats. Specify their installed Minecraft release.",
+            ),
+        })
+    }
+
+    pub(super) fn metadata(self, target_locale: &str) -> Option<String> {
+        let mut pack = self.format?;
+        pack.insert(
+            "description".into(),
+            json!(format!("moru · {target_locale} · server text")),
+        );
+        Some(json!({"pack":pack}).to_string())
+    }
+}
+
+/// Check the members that would be installed in the one world datapack. Each
+/// input is `(source_path, has_text_to_deliver)`. A member without text can
+/// still own a conflicting ID, but does not need output metadata of its own.
+pub fn preflight_server_pack<'a>(
+    root: &Path,
+    minecraft_version: Option<&str>,
+    sources: impl IntoIterator<Item = (&'a str, bool)>,
+) -> ServerPackPreflight<'a> {
+    let mut result = ServerPackPreflight::default();
+    let mut ids = HashMap::new();
+    let mut active = Vec::new();
+    for (path, has_text) in sources {
+        let Some((origin, member)) = location(path) else {
+            continue;
+        };
+        let (namespace, tail) = member.split_once('/').expect("datapack namespace");
+        let (registry, name) = tail.split_once('/').expect("datapack registry");
+        // The pre-1.21 plural directory names refer to the same registries.
+        let id = (namespace, registry.trim_end_matches('s'), name);
+        match ids.entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(Some(path));
+            }
+            Entry::Occupied(mut entry) => {
+                if let Some(first) = entry.get_mut().take() {
+                    result.blocked.insert(first, Blocked::Duplicate(member));
+                }
+                result.blocked.insert(path, Blocked::Duplicate(member));
+            }
+        }
+        if has_text {
+            active.push((path, origin));
+        }
+    }
+    active.retain(|(path, _)| !result.blocked.contains_key(*path));
+    if active.is_empty() {
+        return result;
+    }
+
+    if let Some((major, minor)) = minecraft_version.and_then(format_for_release) {
+        let mut pack = PackFormat::new();
         if major >= 88 {
             pack.insert("min_format".into(), json!([major, minor]));
             pack.insert("max_format".into(), json!([major, minor]));
         } else {
             pack.insert("pack_format".into(), json!(major));
         }
-    } else {
-        // A jar's own pack.mcmeta may describe *client* resources. Only inherit from an actual datapack.
-        let name = if origin.is_empty() {
-            Some("pack.mcmeta".into())
-        } else if origin.ends_with(".zip") {
-            Some(archive::member_path(origin, "pack.mcmeta"))
-        } else {
-            None
-        };
-        let data = name
-            .and_then(|name| archive::read_path(Path::new(&config.modpack_root), &name).ok())
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        if let Some(source) = data.as_ref().and_then(|d| d.get("pack")) {
-            for key in [
-                "pack_format",
-                "min_format",
-                "max_format",
-                "supported_formats",
-            ] {
-                if let Some(value) = source.get(key) {
-                    pack.insert(key.to_owned(), value.clone());
-                }
+        result.format = Some(pack);
+        return result;
+    }
+
+    // Read each origin at most once. An unknown origin doesn't stop other
+    // members from using known metadata, and blocked IDs don't vote on it.
+    let mut known = HashMap::new();
+    let mut incompatible = false;
+    active.retain(|&(path, origin)| {
+        let known = *known.entry(origin).or_insert_with(|| {
+            let Some(pack) = inherited_format(root, origin) else {
+                return false;
+            };
+            if let Some(format) = &result.format {
+                incompatible |= format != &pack;
+            } else {
+                result.format = Some(pack);
             }
+            true
+        });
+        if !known {
+            result.blocked.insert(path, Blocked::UnknownFormat);
         }
-        if !pack.get("pack_format").is_some_and(Value::is_u64)
-            && !(pack.contains_key("min_format") && pack.contains_key("max_format"))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "The server datapack format is unknown. Select the Minecraft release instead of reusing a resource pack format.",
-            ));
+        known
+    });
+    if incompatible {
+        result.format = None;
+        for (path, _) in active {
+            result.blocked.insert(path, Blocked::IncompatibleFormats);
         }
     }
-    pack.insert(
-        "description".into(),
-        json!(format!("moru · {} · server text", config.target_locale)),
-    );
-    Ok(json!({"pack":pack}).to_string())
+    result
+}
+
+fn inherited_format(root: &Path, origin: &str) -> Option<PackFormat> {
+    // A jar's own pack.mcmeta may describe *client* resources. Only inherit
+    // from a datapack opened directly or found as a datapack ZIP.
+    let name = if origin.is_empty() {
+        "pack.mcmeta".into()
+    } else if origin.ends_with(".zip") {
+        archive::member_path(origin, "pack.mcmeta")
+    } else {
+        return None;
+    };
+    let mut data: Value = serde_json::from_slice(&archive::read_path(root, &name).ok()?).ok()?;
+    let Value::Object(mut pack) = data.as_object_mut()?.remove("pack")? else {
+        return None;
+    };
+    pack.retain(|field, _| {
+        matches!(
+            field.as_str(),
+            "pack_format" | "min_format" | "max_format" | "supported_formats"
+        )
+    });
+    let legacy = pack.get("pack_format").and_then(format_number);
+    let valid = match (pack.get("min_format"), pack.get("max_format")) {
+        (Some(min), Some(max)) => format_bound(min, 0)
+            .zip(format_bound(max, i32::MAX))
+            .is_some_and(|(min, max)| min <= max),
+        (None, None) => legacy.is_some_and(|format| format > 0),
+        _ => false,
+    };
+    valid.then_some(pack)
+}
+
+fn format_number(value: &Value) -> Option<i32> {
+    i32::try_from(value.as_u64()?).ok()
+}
+
+// In modern metadata an omitted minor version spans all minors of the major.
+// https://www.minecraft.net/en-us/article/minecraft-java-edition-1-21-9
+fn format_bound(value: &Value, default_minor: i32) -> Option<(i32, i32)> {
+    let (major, minor) = match value.as_array().map(Vec::as_slice) {
+        Some([major, minor]) => (format_number(major)?, format_number(minor)?),
+        Some([major]) => (format_number(major)?, default_minor),
+        None => (format_number(value)?, default_minor),
+        _ => return None,
+    };
+    (major > 0).then_some((major, minor))
 }
 
 // Minecraft version.json, pack_version.data (public release history: misode/mcmeta summary/versions/data.json).

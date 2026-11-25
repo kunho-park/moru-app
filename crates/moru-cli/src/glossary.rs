@@ -252,8 +252,43 @@ pub fn run(command: GlossaryCommand) -> Result<ExitCode, String> {
             min_count,
             pair,
         } => mine(&pair, &entries, max, min_count),
-        GlossaryCommand::Sync { web, force, pair } => sync(&pair, &web, force),
+        GlossaryCommand::Sync { web, force, pair } => sync(&pair, &web, force, None),
     }
+}
+
+/// A manifest can point to a second HTTP origin. Only trust moru's public
+/// object store for moru.gg; a local QA manifest may refer only to its own origin.
+pub(crate) fn run_desktop(command: GlossaryCommand) -> Result<ExitCode, String> {
+    match command {
+        GlossaryCommand::Sync { web, force, pair } => {
+            let origin = reqwest::Url::parse(&web).map_err(|_| "Invalid snapshot origin.")?;
+            let local = origin.scheme() == "http"
+                && origin.host_str() == Some("127.0.0.1")
+                && origin.port().is_some();
+            if !(local || origin.as_str() == "https://moru.gg/")
+                || origin.path() != "/"
+                || !origin.username().is_empty()
+                || origin.password().is_some()
+                || origin.query().is_some()
+                || origin.fragment().is_some()
+            {
+                return Err("Select the configured moru snapshot origin.".into());
+            }
+            sync(&pair, &web, force, Some(origin))
+        }
+        other => run(other),
+    }
+}
+
+fn snapshot_url_allowed(origin: &reqwest::Url, requested: &reqwest::Url) -> bool {
+    requested.username().is_empty()
+        && requested.password().is_none()
+        && requested.fragment().is_none()
+        && (requested.origin() == origin.origin()
+            || (origin.as_str() == "https://moru.gg/"
+                && requested.scheme() == "https"
+                && requested.host_str() == Some("db.2odk.com")
+                && requested.port().is_none()))
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
@@ -405,7 +440,12 @@ fn mine(args: &PairArgs, entries: &Path, max: usize, min_count: usize) -> Result
     Ok(ExitCode::SUCCESS)
 }
 
-fn sync(args: &PairArgs, web: &str, force: bool) -> Result<ExitCode, String> {
+fn sync(
+    args: &PairArgs,
+    web: &str,
+    force: bool,
+    origin: Option<reqwest::Url>,
+) -> Result<ExitCode, String> {
     let pair = args.pair();
     let store = args.store()?;
     let memory = args.tm()?;
@@ -417,7 +457,7 @@ fn sync(args: &PairArgs, web: &str, force: bool) -> Result<ExitCode, String> {
             memory.set_meta(&key, "").map_err(|e| e.to_string())?;
         }
     }
-    let http = ReqwestHttp::new()?;
+    let http = ReqwestHttp::new(origin)?;
     let report =
         community::sync(&http, web, &pair, &store, &memory).map_err(|error| error.to_string())?;
     let describe = |name: &str, kind: &Option<community::KindReport>| match kind {
@@ -438,25 +478,40 @@ fn sync(args: &PairArgs, web: &str, force: bool) -> Result<ExitCode, String> {
 struct ReqwestHttp {
     client: reqwest::Client,
     runtime: tokio::runtime::Runtime,
+    origin: Option<reqwest::Url>,
 }
 
 impl ReqwestHttp {
-    fn new() -> Result<Self, String> {
-        let client = reqwest::Client::builder()
+    fn new(origin: Option<reqwest::Url>) -> Result<Self, String> {
+        let mut client = reqwest::Client::builder()
             .user_agent(concat!("moru/", env!("CARGO_PKG_VERSION")))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|error| error.to_string())?;
+            .timeout(std::time::Duration::from_secs(30));
+        if origin.is_some() {
+            client = client
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none());
+        }
+        let client = client.build().map_err(|error| error.to_string())?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| format!("starting the async runtime: {error}"))?;
-        Ok(ReqwestHttp { client, runtime })
+        Ok(ReqwestHttp {
+            client,
+            runtime,
+            origin,
+        })
     }
 }
 
 impl SnapshotHttp for ReqwestHttp {
     fn get(&self, url: &str) -> Result<HttpReply, String> {
+        if let Some(origin) = &self.origin
+            && !reqwest::Url::parse(url)
+                .is_ok_and(|requested| snapshot_url_allowed(origin, &requested))
+        {
+            return Err("The manifest pointed outside the approved snapshot origins.".into());
+        }
         self.runtime.block_on(async {
             let mut response = self
                 .client
@@ -474,5 +529,27 @@ impl SnapshotHttp for ReqwestHttp {
             }
             Ok(HttpReply { status, body })
         })
+    }
+}
+
+#[cfg(test)]
+mod desktop_snapshots {
+    use super::*;
+    #[test]
+    fn a_manifest_cannot_redirect_a_desktop_sync_to_another_service() {
+        let local = reqwest::Url::parse("http://127.0.0.1:4194").unwrap();
+        let public = reqwest::Url::parse(DEFAULT_WEB).unwrap();
+        let allows = |base: &reqwest::Url, url: &str| {
+            snapshot_url_allowed(base, &reqwest::Url::parse(url).unwrap())
+        };
+        assert!(allows(&local, "http://127.0.0.1:4194/data/snapshot.gz"));
+        assert!(!allows(&local, "http://127.0.0.1:5190/data/snapshot.gz"));
+        assert!(!allows(&local, "https://db.2odk.com/data/snapshot.gz"));
+        assert!(allows(&public, "https://db.2odk.com/data/snapshot.gz"));
+        assert!(!allows(&public, "http://db.2odk.com/data/snapshot.gz"));
+        assert!(!allows(
+            &public,
+            "https://login@db.2odk.com/data/snapshot.gz"
+        ));
     }
 }

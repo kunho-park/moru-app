@@ -9,6 +9,7 @@
 pub mod bilingual;
 pub mod mcmeta;
 mod server_pack;
+pub use server_pack::{ServerPackPreflight, preflight_server_pack};
 
 use std::fmt;
 use std::fs;
@@ -500,34 +501,29 @@ pub fn generate_trees(
     config: &OutputConfig,
     files: &[FileOutput],
 ) -> Result<GenerationResult, OutputError> {
+    let server = preflight_server_pack(
+        Path::new(&config.modpack_root),
+        config.minecraft_version.as_deref(),
+        files
+            .iter()
+            .map(|file| (file.source_path.as_str(), !file.fresh.is_empty())),
+    );
     let routes: Vec<Route> = files
         .iter()
         .map(|file| route_for(&file.source_path))
         .collect();
     let mut plans = Vec::with_capacity(files.len());
-    let mut server_packs = std::collections::BTreeMap::new();
-    let mut server_paths = std::collections::HashSet::new();
     for (file, &route) in files.iter().zip(&routes) {
         let deliverable =
             matches!(route, Route::ResourcePack | Route::Override) && !file.fresh.is_empty();
-        if deliverable && let Some((origin, member)) = server_pack::location(&file.source_path) {
-            if !server_paths.insert(member) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Multiple sources define data/{member}; select the active datapack before exporting.")).into());
-            }
-            if let std::collections::btree_map::Entry::Vacant(entry) = server_packs.entry(origin) {
-                entry.insert(server_pack::metadata(config, origin)?);
-            }
+        if deliverable && let Some(error) = server.error(&file.source_path) {
+            return Err(error.into());
         }
         plans.push(if deliverable {
             Some(plan_for(config, file, route)?)
         } else {
             None
         });
-    }
-    let mut metadata = server_packs.into_values();
-    let server_meta = metadata.next();
-    if metadata.any(|other| Some(&other) != server_meta.as_ref()) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData,"The source datapacks declare different formats. Specify their installed Minecraft release.").into());
     }
 
     let mut result = GenerationResult::default();
@@ -588,7 +584,7 @@ pub fn generate_trees(
             }
         }
     }
-    if let Some(metadata) = server_meta {
+    if let Some(metadata) = server.metadata(&config.target_locale) {
         let root = PathBuf::from(config.overrides_dir());
         let dir = root.join(server_pack::DIR);
         fs::create_dir_all(&dir)?;

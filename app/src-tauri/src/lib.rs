@@ -1,10 +1,12 @@
 //! Backend shared by the packaged webview and the fixture-only QA host.
 
 mod chat;
+mod chatgpt;
 mod jobs;
 mod models;
 mod picture_models;
 mod pictures;
+mod toolbox;
 mod web;
 mod worlds;
 
@@ -22,9 +24,11 @@ use url::Url;
 use uuid::Uuid;
 
 pub use chat::{ChatEvent, ChatResult};
+pub use chatgpt::{ChatGptAccount, ChatGptProfile};
 pub use jobs::{ExportResult, JobEvent, JobResult, ScanSummary};
 pub use models::CatalogEntry;
 pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
+pub use toolbox::{ToolEvent, ToolPick, ToolResult, ToolStream};
 pub use web::{Account, Publication};
 pub use worlds::{WorldChange, WorldProposal, WorldScan};
 
@@ -37,9 +41,47 @@ pub enum FolderPurpose {
     Export,
 }
 
+/// The child accepts moru procedures only; no shell or path to an executable comes from IPC.
+pub fn worker_entrypoint() -> Option<std::process::ExitCode> {
+    let mut args = std::env::args_os().skip(1);
+    (args.next().as_deref() == Some(std::ffi::OsStr::new("--moru-tool-worker")))
+        .then(|| moru_cli::desktop::run_worker(args.collect()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolPickKind {
+    File,
+    Folder,
+    OutputFolder,
+    SaveFile,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderPage {
+    Claude,
+    AnthropicConsole,
+    AnthropicTerms,
+    ChatgptUsage,
+}
+
+impl ProviderPage {
+    fn url(self) -> &'static str {
+        match self {
+            Self::Claude => "https://claude.ai/login",
+            Self::AnthropicConsole => "https://platform.claude.com/settings/keys",
+            Self::AnthropicTerms => {
+                "https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use"
+            }
+            Self::ChatgptUsage => "https://chatgpt.com/settings/usage",
+        }
+    }
+}
+
 /// Trusted shell operations, never supplied by command input.
 pub trait Shell: Send + Sync + 'static {
     fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String>;
+    fn pick_tool_path(&self, kind: ToolPickKind, title: &str) -> Result<Option<PathBuf>, String>;
     fn confirm(&self, title: &str, message: &str) -> Result<bool, String>;
     fn open_browser(&self, url: &Url) -> Result<(), String>;
 }
@@ -65,6 +107,16 @@ impl Environment {
         match self {
             Self::Native { example } => example,
             Self::Portable { fixture, .. } => fixture,
+        }
+    }
+
+    fn golden_dir(&self) -> PathBuf {
+        if let Self::Native { example } = self
+            && cfg!(feature = "custom-protocol")
+        {
+            example.with_file_name("golden")
+        } else {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden")
         }
     }
 }
@@ -139,6 +191,7 @@ pub struct Job {
     created_ms: u64,
     updated_ms: u64,
     is_example: bool,
+    is_mock: bool,
     publication: Option<Publication>,
 }
 
@@ -158,6 +211,8 @@ struct Inner {
     scanner: Mutex<()>,
     dialogs: Arc<tokio::sync::Mutex<()>>,
     model_transport: reqwest::Client,
+    chatgpt: chatgpt::ChatGpt,
+    toolbox: toolbox::ToolboxState,
 }
 
 impl Workbench {
@@ -192,6 +247,12 @@ impl Workbench {
                 preferences
             }
         };
+        let model_transport = models::transport()?;
+        let chatgpt = chatgpt::ChatGpt::new(
+            !environment.portable(),
+            data.clone(),
+            model_transport.clone(),
+        );
         Ok(Self(Arc::new(Inner {
             data,
             environment,
@@ -204,7 +265,9 @@ impl Workbench {
             operations: Mutex::new(HashMap::new()),
             scanner: Mutex::new(()),
             dialogs: Arc::new(tokio::sync::Mutex::new(())),
-            model_transport: models::transport()?,
+            model_transport,
+            chatgpt,
+            toolbox: Default::default(),
         })))
     }
 
@@ -246,6 +309,39 @@ impl Workbench {
             })
         })
         .await
+    }
+
+    pub async fn chatgpt_account(&self) -> Result<ChatGptAccount, String> {
+        self.0.chatgpt.account().await
+    }
+
+    pub async fn chatgpt_profiles(&self) -> Result<Vec<ChatGptProfile>, String> {
+        self.0.chatgpt.profiles().await
+    }
+
+    pub async fn chatgpt_login(
+        &self,
+        profile: Option<String>,
+        new_account: Option<bool>,
+    ) -> Result<ChatGptAccount, String> {
+        self.0
+            .chatgpt
+            .login(self.0.shell.clone(), profile, new_account.unwrap_or(false))
+            .await
+    }
+
+    pub async fn chatgpt_cancel(&self) -> Result<ChatGptAccount, String> {
+        self.0.chatgpt.cancel().await
+    }
+
+    pub async fn chatgpt_logout(&self) -> Result<ChatGptAccount, String> {
+        self.0.chatgpt.logout().await
+    }
+
+    pub async fn open_provider_page(&self, page: ProviderPage) -> Result<(), String> {
+        let url = Url::parse(page.url()).expect("fixed provider HTTPS URL");
+        let shell = self.0.shell.clone();
+        blocking(move || shell.open_browser(&url)).await
     }
 
     pub async fn choose_folder(&self) -> Result<Option<String>, String> {
@@ -402,8 +498,13 @@ impl Workbench {
             api_price_known: models::catalog_price_known(model),
             updated_ms: *updated_ms,
             is_example: self.is_example(job),
+            is_mock: self.is_mock(job),
             publication: self.receipt(job)?,
         })
+    }
+
+    fn is_mock(&self, job: &JobDir) -> bool {
+        job.dir.join("toolbox-mock").is_file()
     }
 
     fn is_example(&self, job: &JobDir) -> bool {

@@ -4,13 +4,12 @@
 //! re-rendered from its recorded inputs and compared byte for byte.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 
 use indexmap::IndexMap;
 use moru_core::glossary::filter::render_terms_with;
 use moru_core::glossary::{TermOrigin, TermRule};
-use moru_core::golden::{GoldenError, SectionReport};
+use moru_core::golden::{GoldenError, SectionReport, read_fixture};
 use serde_json::Value;
 
 use crate::prompt::{
@@ -136,8 +135,8 @@ fn render(run: &Value, call: &Value, prompts: &Prompts) -> Result<Messages, Stri
 /// Re-render every recorded call of `dir/prompts/runs.json`.
 pub fn check_dir(dir: &Path) -> Result<Vec<SectionReport>, GoldenError> {
     let path = dir.join(PROMPTS_FILE);
-    let text = fs::read_to_string(&path).map_err(|e| error(&path, e.to_string()))?;
-    let root: Value = serde_json::from_str(&text).map_err(|e| error(&path, e.to_string()))?;
+    let root: Value = serde_json::from_str(&read_fixture(dir, PROMPTS_FILE)?)
+        .map_err(|e| error(&path, e.to_string()))?;
     let systems = root["systems"]
         .as_array()
         .ok_or_else(|| error(&path, "missing `systems`"))?;

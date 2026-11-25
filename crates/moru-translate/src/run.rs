@@ -1,8 +1,11 @@
 //! A job end to end: scan output in, lane run against the durable record,
 //! results and the resource pack out.
 
+use std::path::Path;
+
 use indexmap::IndexMap;
 use moru_core::glossary::LangPair;
+use moru_core::handlers::Handler;
 use moru_core::lock::Origin;
 use moru_core::output::{self, FileOutput, GenerationResult, OutputConfig, OutputError};
 use moru_core::parsers::Entries;
@@ -18,13 +21,35 @@ use crate::model::TranslationModel;
 use crate::sources::{TermSource, TmMemory};
 
 /// Extracted game text and paths that cannot be parsed or installed.
-pub fn lane_files(scan: &ScanResult) -> (Vec<LaneFile>, Vec<String>) {
+pub fn lane_files(
+    scan: &ScanResult,
+    minecraft_version: Option<&str>,
+) -> (Vec<LaneFile>, Vec<String>) {
+    // Use the raw inventory: an otherwise empty member or one hidden by
+    // pairing still owns its server ID and can make an overlay ambiguous.
+    let server = output::preflight_server_pack(
+        Path::new(&scan.modpack_path),
+        minecraft_version,
+        scan.translation_files
+            .iter()
+            .filter(|file| file.handler == Handler::Datapack)
+            .map(|file| {
+                let has_text = file
+                    .entries
+                    .as_ref()
+                    .is_some_and(|entries| !entries.is_empty());
+                (file.input_path.as_str(), has_text)
+            }),
+    );
     let mut files = Vec::new();
-    let mut unsupported = Vec::new();
+    let mut unsupported: Vec<_> = server.blocked_paths().map(str::to_owned).collect();
     for pair in scan.all_translation_pairs() {
         let Some(file) = scan.file(&pair.source_path) else {
             continue;
         };
+        if server.blocks(&file.input_path) {
+            continue;
+        }
         if matches!(
             output::route_for(&file.input_path),
             output::Route::SkipJarData | output::Route::SkipExtracted

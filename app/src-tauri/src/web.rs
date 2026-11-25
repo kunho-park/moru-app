@@ -28,7 +28,7 @@ pub struct Account {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Publication {
     url: String,
-    pack_id: String,
+    pub(crate) pack_id: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -242,8 +242,8 @@ impl Workbench {
     }
 
     async fn prepare_publication(&self, job: &JobDir) -> Result<(PackMetadata, WebClient), String> {
-        if self.is_example(job) {
-            return Err("Tutorial jobs cannot be published.".into());
+        if self.is_example(job) || self.is_mock(job) {
+            return Err("Tutorial and scripted test jobs cannot be published.".into());
         }
         if job.record.state != JobState::Completed {
             return Err("Only completed jobs can be published.".into());
@@ -312,8 +312,8 @@ impl Workbench {
         job: &JobDir,
         prepared: Option<(PackMetadata, WebClient)>,
     ) -> Result<Publication, String> {
-        if self.is_example(job) {
-            return Err("Tutorial jobs cannot be published.".into());
+        if self.is_example(job) || self.is_mock(job) {
+            return Err("Tutorial and scripted test jobs cannot be published.".into());
         }
         let (metadata, web) = match prepared {
             Some(pair) => pair,
@@ -341,7 +341,11 @@ impl Workbench {
             .transpose()
     }
 
-    fn validate_receipt(&self, pack_id: String, url: &str) -> Result<Publication, String> {
+    pub(crate) fn validate_receipt(
+        &self,
+        pack_id: String,
+        url: &str,
+    ) -> Result<Publication, String> {
         let mut url = Url::parse(url)
             .map_err(|_| "The publication receipt did not contain a valid pack address.")?;
         let local = self

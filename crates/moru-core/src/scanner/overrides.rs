@@ -74,11 +74,7 @@ pub fn parse_enabled_packs(text: &str) -> Vec<String> {
 /// would leave the folder, and packs missing from disk.
 fn resolve_pack(root: &Path, name: &str) -> Option<PathBuf> {
     let relative = name.strip_prefix(PACK_FILE_PREFIX).unwrap_or(name);
-    if relative.is_empty()
-        || relative.contains('/')
-        || relative.contains('\\')
-        || relative.starts_with('.')
-    {
+    if relative.starts_with('.') || !crate::archive::portable_component(relative) {
         return None;
     }
     let candidate = root.join(relative);

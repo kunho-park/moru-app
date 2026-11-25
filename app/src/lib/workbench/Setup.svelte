@@ -1,15 +1,33 @@
 <script lang="ts">
   import { ArrowRight, Check, Cpu, FolderOpen, KeyRound, Package } from '@lucide/svelte';
+  import { onMount, untrack } from 'svelte';
+  import { ChatGptConnection } from './chatgpt.svelte';
   import Notice from './Notice.svelte';
   import Preferences from './Preferences.svelte';
   import Provider from './Provider.svelte';
+  import ProviderAccounts from './ProviderAccounts.svelte';
+  import { chatgptProvider, claudeApiProvider } from './providers';
   import type { WorkbenchState } from './state.svelte';
 
   let { wb }: { wb: WorkbenchState } = $props();
   let page = $state(0);
-  let method = $state<'local' | 'api'>('local');
+  let method = $state<'local' | 'api' | 'chatgpt'>('local');
   let provider = $state('ollama');
   const stages = ['connection', 'providerKey', 'models', 'firstTranslation'] as const;
+  const chatgpt = untrack(() => new ChatGptConnection(wb.client));
+  onMount(() => chatgpt.mount());
+  let canAdvance = $derived(!!provider.trim() && (method !== 'chatgpt' || (chatgpt.account === 'connected' && !chatgpt.action)));
+
+  function useChatGpt() {
+    method = 'chatgpt';
+    provider = chatgptProvider;
+  }
+
+  function useClaudeApi() {
+    method = 'api';
+    provider = claudeApiProvider;
+    page = 1;
+  }
 
   async function pick(example: boolean) {
     if (!(await wb.attach(example))) return;
@@ -35,6 +53,7 @@
       {#if wb.notice}<Notice text={wb.text} notice={wb.notice} dismiss={() => (wb.notice = null)} />{/if}
       {#if page === 0}
         <div class="stack">
+          <ProviderAccounts {wb} {chatgpt} active={method === 'chatgpt'} onChatGpt={useChatGpt} onClaudeApi={useClaudeApi} />
           <label class="choice record-card">
             <input type="radio" name="method" value="local" bind:group={method} onchange={() => (provider = 'ollama')} />
             <Cpu size={18} strokeWidth={1.5} />
@@ -47,9 +66,9 @@
           </label>
         </div>
       {:else if page === 1}
-        <div class="record-card"><Provider {wb} bind:provider {method} /></div>
+        <div class="record-card"><Provider {wb} {chatgpt} bind:provider method={method === 'local' ? 'local' : 'api'} /></div>
       {:else if page === 2 && wb.settings}
-        <Preferences {wb} settings={wb.settings} mode="models" initialProvider={provider} first done={() => (page = 3)} />
+        <Preferences {wb} connection={chatgpt} settings={wb.settings} mode="models" initialProvider={provider} first done={() => (page = 3)} />
       {:else if page === 3}
         <div class="stack">
           <div class="choice record-card">
@@ -71,8 +90,8 @@
     <div class="setup-footer actions justify-between">
       <button type="button" class="control quiet" onclick={() => wb.dismissSetup()} disabled={wb.attaching}>{wb.text.later}</button>
       <div class="actions">
-        {#if page > 0}<button type="button" class="control quiet" disabled={wb.attaching} onclick={() => (page -= 1)}>{wb.text.previous}</button>{/if}
-        {#if page < 2}<button type="button" class="control primary" disabled={!provider.trim()} onclick={() => (page += 1)}>{wb.text.next}<ArrowRight size={15} strokeWidth={1.5} /></button>{/if}
+        {#if page > 0}<button type="button" class="control quiet" disabled={wb.attaching} onclick={() => (page = page === 2 && method === 'chatgpt' ? 0 : page - 1)}>{wb.text.previous}</button>{/if}
+        {#if page < 2}<button type="button" class="control primary" disabled={!canAdvance} onclick={() => (page = method === 'chatgpt' ? 2 : page + 1)}>{wb.text.next}<ArrowRight size={15} strokeWidth={1.5} /></button>{/if}
       </div>
     </div>
   </main>

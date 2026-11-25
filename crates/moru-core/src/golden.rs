@@ -6,18 +6,20 @@
 
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
 use crate::batching::{self, Entries};
-use crate::placeholder;
+use crate::output::{self, FileOutput, OutputConfig};
+use crate::{archive, placeholder};
 
 mod m2;
 mod tree;
 
-pub use tree::tree_bytes;
+pub use tree::{confined_file, is_link, tree_bytes, validate_relative_path};
 
 /// Pass/fail counts for one section of one golden file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +82,67 @@ impl fmt::Display for GoldenError {
 
 impl std::error::Error for GoldenError {}
 
+/// Read a named corpus file without following links out of the selected corpus.
+pub fn read_fixture(dir: &Path, name: &str) -> Result<String, GoldenError> {
+    confined_file(dir, name)
+        .and_then(fs::read_to_string)
+        .map_err(|error| GoldenError {
+            path: dir.join(name),
+            message: error.to_string(),
+        })
+}
+
+/// Validate manifest-controlled paths before passing any files to the exporter.
+/// Keep missing templates valid here: individual formats decide whether they
+/// need the original source before they can write a translation.
+pub fn validate_export_paths(config: &OutputConfig, files: &[FileOutput]) -> io::Result<()> {
+    for (field, locale) in [
+        ("source_locale", &config.source_locale),
+        ("target_locale", &config.target_locale),
+    ] {
+        let mut parts = locale.split(['_', '-']);
+        let language = parts.next().unwrap_or_default();
+        if locale.len() > 64
+            || !(2..=8).contains(&language.len())
+            || !language.bytes().all(|c| c.is_ascii_alphabetic())
+            || !parts.all(|part| {
+                (1..=8).contains(&part.len()) && part.bytes().all(|c| c.is_ascii_alphanumeric())
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid {field}: {locale:?}"),
+            ));
+        }
+        validate_relative_path(locale)?;
+    }
+    for file in files {
+        if let Some((archive, member)) = archive::split_member(&file.source_path) {
+            validate_relative_path(archive)?;
+            validate_relative_path(member)?;
+        } else {
+            validate_relative_path(&file.source_path)?;
+        }
+        let namespace = &file.namespace;
+        if !namespace.is_empty() {
+            if !namespace
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid namespace: {namespace:?}"),
+                ));
+            }
+            validate_relative_path(namespace)?;
+        }
+        if let Some(route) = output::file_id(config, &file.source_path, namespace) {
+            validate_relative_path(&route)?;
+        }
+    }
+    Ok(())
+}
+
 struct GoldenFile {
     path: PathBuf,
     root: Value,
@@ -88,14 +151,11 @@ struct GoldenFile {
 impl GoldenFile {
     fn load(dir: &Path, name: &str) -> Result<Self, GoldenError> {
         let path = dir.join(name);
-        let text = fs::read_to_string(&path).map_err(|error| GoldenError {
-            path: path.clone(),
-            message: error.to_string(),
-        })?;
-        let root = serde_json::from_str(&text).map_err(|error| GoldenError {
-            path: path.clone(),
-            message: error.to_string(),
-        })?;
+        let root =
+            serde_json::from_str(&read_fixture(dir, name)?).map_err(|error| GoldenError {
+                path: path.clone(),
+                message: error.to_string(),
+            })?;
         Ok(GoldenFile { path, root })
     }
 

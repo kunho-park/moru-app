@@ -77,8 +77,49 @@ fn print<T: Serialize>(value: &T) -> Result<ExitCode, String> {
 }
 
 pub fn run(args: ReviewArgs) -> Result<ExitCode, String> {
+    run_inner(args, None)
+}
+
+pub(crate) fn run_selected(args: ReviewArgs, modpack_root: &Path) -> Result<ExitCode, String> {
+    if matches!(&args.command, ReviewCommand::Retranslate { .. }) {
+        return Err("Model requests require the desktop connection.".into());
+    }
+    run_inner(args, Some(modpack_root))
+}
+
+fn run_inner(args: ReviewArgs, modpack_root: Option<&Path>) -> Result<ExitCode, String> {
     let root = data_dir(args.data_dir.as_deref())?.join("jobs");
+    if modpack_root.is_some() {
+        if args.job.is_empty()
+            || args.job.len() > 120
+            || !args
+                .job
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("Choose a valid job ID.".into());
+        }
+        let root_path = root.canonicalize().map_err(|e| e.to_string())?;
+        let dir = root_path.join(&args.job);
+        if dir.canonicalize().ok().as_ref() != Some(&dir) {
+            return Err("The job is not inside the selected job store.".into());
+        }
+        for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.canonicalize().ok().as_ref() != Some(&path) {
+                return Err("A job file points outside its reviewed location.".into());
+            }
+        }
+    }
     let job = JobDir::open(&root, &args.job).map_err(|e| e.to_string())?;
+    if let Some(approved) = modpack_root
+        && (job.record.id != args.job
+            || Path::new(&job.record.modpack)
+                != approved.canonicalize().map_err(|e| e.to_string())?)
+    {
+        return Err("This job does not belong to the selected modpack.".into());
+    }
     let review = Review::new(&job);
     let err = |e: moru_translate::review::ReviewError| e.to_string();
     match args.command {

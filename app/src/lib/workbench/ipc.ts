@@ -1,5 +1,6 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import type { WorldChange, WorldProposal, WorldScan } from './worldCopy';
+import type { ToolSpec, ToolPickerResult, ToolStream, ToolEvent, ToolResult } from './toolboxForm';
 
 export type Locale = 'ko' | 'en' | 'ja' | 'zh-CN';
 export type ModelRole = 'lead_model' | 'translate_model' | 'review_model' | 'terms_model' | 'summarize_model' | 'review_merge_model';
@@ -10,6 +11,8 @@ export type Settings = Record<ModelRole, string> & {
   ui_locale: Locale;
 };
 export type Account = { name: string };
+export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
+export type ChatGptProfile = { id: string; label: string; active: boolean };
 export type Usage = { calls: number; input: number; output: number; cache_read: number; cache_write: number; cost: number };
 export type Pause = { reason: 'user' | 'quota' | 'rate_limit'; resume_at_ms: number | null; detail: string };
 export type Job = {
@@ -23,6 +26,7 @@ export type Job = {
   usage: Usage;
   api_price_known: boolean;
   is_example: boolean;
+  is_mock: boolean;
   publication: Publication | null;
   created_ms: number;
   updated_ms: number;
@@ -85,7 +89,7 @@ export type JobEvent =
   | { event: 'entry_failed'; file: string; key: string; errors: string[] }
   | { event: 'usage'; usage: Usage }
   | { event: 'paused'; pause: Pause };
-export type ChatAction = 'choose_folder' | 'scan' | 'start' | 'pause' | 'resume' | 'review' | 'export' | 'publish' | 'settings' | 'account' | 'pictures' | 'world';
+export type ChatAction = 'choose_folder' | 'scan' | 'start' | 'pause' | 'resume' | 'review' | 'export' | 'publish' | 'settings' | 'account' | 'pictures' | 'world' | 'toolbox';
 export type ChatEvent = { event: 'text'; text: string } | { event: 'action'; action: ChatAction };
 export type RowId = { file: string; key: string; source_digest: string };
 export type ReviewFilter = 'all' | 'failed' | 'warning' | 'pending';
@@ -120,6 +124,17 @@ type Empty = Record<string, never>;
 type JobArg = { id: string };
 type Commands = {
   workspace_state: [Empty, Workspace];
+  chatgpt_account: [Empty, ChatGptAccount];
+  chatgpt_profiles: [Empty, ChatGptProfile[]];
+  chatgpt_login: [{profile?: string | null; newAccount?: boolean}, ChatGptAccount];
+  chatgpt_cancel: [Empty, ChatGptAccount];
+  chatgpt_logout: [Empty, ChatGptAccount];
+  open_provider_page: [{page:'claude' | 'anthropic_console' | 'anthropic_terms' | 'chatgpt_usage'}, null];
+  toolbox_catalog: [Empty, ToolSpec[]];
+  toolbox_pick: [{id: string; field: string; asFolder?: boolean}, ToolPickerResult | null];
+  toolbox_run: [{runId: string; id: string; values: Record<string, unknown>; stdin: string | null}, ToolResult, ToolEvent];
+  toolbox_cancel: [{runId:string}, null];
+  toolbox_save: [{runId:string;stream:ToolStream}, string | null];
   choose_folder: [Empty, string | null];
   choose_example: [Empty, string];
   scan_selected: [LanguagePair, Scan];

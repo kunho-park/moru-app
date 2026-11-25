@@ -187,12 +187,24 @@ fn consent(
             "요청 상한 기준 예상 비용",
         ),
     };
+    let may_cost = if crate::models::is_chatgpt(model) {
+        match locale {
+            "en" => "Uses your ChatGPT plan or available ChatGPT credits, not an API key.",
+            "ja" => {
+                "API キーではなく、ChatGPT プランまたは利用可能な ChatGPT クレジットを使用します。"
+            }
+            "zh-CN" => "使用 ChatGPT 套餐或可用的 ChatGPT 点数，不使用 API 密钥。",
+            _ => "API 키가 아니라 ChatGPT 플랜이나 사용 가능한 ChatGPT 크레딧을 써요.",
+        }
+    } else {
+        may_cost
+    };
     let count: usize = batches.iter().map(|batch| batch.fields.len()).sum();
     let mut message = format!(
         "{id}\n{source} → {target}\n{fields}: {count} · {calls}: {}\n\n{disclosure}\n{may_cost}",
         batches.len()
     );
-    if crate::models::rated(model) {
+    if !crate::models::is_chatgpt(model) && crate::models::rated(model) {
         let input: usize = batches
             .iter()
             .map(|batch| batch.user.len() + system.len() + 256)

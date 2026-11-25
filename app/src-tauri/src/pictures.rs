@@ -215,7 +215,9 @@ impl Workbench {
         if model.len() > 240 {
             return Err("Invalid vision model.".into());
         }
-        self.resolve_model(&model)?;
+        if crate::models::is_chatgpt(&self.resolve_model(&model)?) {
+            return Err("Select an image-capable API or local model. Image analysis is not part of this app's ChatGPT connection.".into());
+        }
         let (title, notice) = consent(&self.settings().ui_locale, false);
         self.approve(
             title,

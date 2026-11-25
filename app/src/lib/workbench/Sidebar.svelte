@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Braces, Cpu, FileArchive, Image, Map, MessageSquare, Package, Plus, Search, Send, SlidersHorizontal, User, X } from '@lucide/svelte';
+  import { Braces, Cpu, FileArchive, Image, Map, MessageSquare, Package, Plus, Search, Send, SlidersHorizontal, User, Wrench, X } from '@lucide/svelte';
   import { tick } from 'svelte';
   import type { Job } from './ipc';
   import { jobName, type WorkbenchState } from './state.svelte';
@@ -72,13 +72,15 @@
         onclick={() => wb.doCommand('review')}><Braces size={16} strokeWidth={1.5} /><span class="side-label flex-1">{wb.text.review}</span><kbd class="side-label">Ctrl+2</kbd></button>
       <button type="button" class="side-action" title={`${wb.text.export} · Ctrl+E`} aria-label={wb.text.export}
         onclick={() => wb.open('export')}><FileArchive size={16} strokeWidth={1.5} /><span class="side-label flex-1">{wb.text.export}</span><kbd class="side-label">Ctrl+E</kbd></button>
-      {#if !wb.job.is_example}
+      {#if !wb.job.is_example && !wb.job.is_mock}
         <button type="button" class="side-action" title={`${wb.text.publish} · Ctrl+U`} aria-label={wb.text.publish}
           onclick={() => wb.open('publish')}><Send size={16} strokeWidth={1.5} /><span class="side-label flex-1">{wb.text.publish}</span><kbd class="side-label">Ctrl+U</kbd></button>
       {/if}
     </div>
   {/if}
   <div class="sidebar-foot">
+    <button type="button" class="side-action" title={wb.text.toolbox} aria-label={wb.text.toolbox}
+      onclick={() => wb.open('toolbox')}><Wrench size={16} strokeWidth={1.5} /><span class="side-label">{wb.text.toolbox}</span></button>
     <button type="button" class="side-action" title={wb.text.pictures} aria-label={wb.text.pictures}
       onclick={() => wb.open('pictures')}><Image size={16} strokeWidth={1.5} /><span class="side-label">{wb.text.pictures}</span></button>
     <button type="button" class="side-action" title={wb.text.world} aria-label={wb.text.world}

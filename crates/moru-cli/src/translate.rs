@@ -48,7 +48,7 @@ pub struct TranslateArgs {
     /// Neither read nor fill the translation memory.
     #[arg(long)]
     no_tm: bool,
-    /// Game version for vanilla terms; otherwise use the launcher's version, then the latest release.
+    /// Game release for pack output and vanilla terms; otherwise use the launcher's version.
     #[arg(long)]
     minecraft_version: Option<String>,
     /// Do not fetch vanilla terms. Model calls are unaffected.
@@ -212,7 +212,8 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
     let scan = Scanner::new(&record.source, &record.target, &[])
         .scan(Path::new(&record.modpack))
         .map_err(|e| e.to_string())?;
-    let (files, unsupported) = moru_translate::lane_files(&scan);
+    let (files, unsupported) =
+        moru_translate::lane_files(&scan, record.options.minecraft_version.as_deref());
     let model = model_for(&args, &record.model)?;
     let terms =
         moru_runtime::job_glossary(&data, &job, args.offline || args.mock.is_some(), &files)?;

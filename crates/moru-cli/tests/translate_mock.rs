@@ -6,8 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use moru_core::archive::{NewMember, write_zip};
 use moru_core::lock::{Lock, Origin};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -140,4 +141,166 @@ fn a_quota_pause_resumes_into_a_locked_export() {
     let other = moru(&other.iter().map(String::as_str).collect::<Vec<_>>());
     assert_eq!(other["stats"]["tm_hits"], 0);
     assert!(other["usage"]["calls"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn unusable_server_members_are_never_requested_and_lang_still_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let pack = dir.path().join("pack");
+    let mods = pack.join("mods");
+    fs::create_dir_all(&mods).unwrap();
+    let jar = |name: &str, files: &[(&str, &str)]| {
+        let members: Vec<_> = files
+            .iter()
+            .map(|&(name, text)| NewMember {
+                name,
+                data: text.as_bytes(),
+                deflate: false,
+            })
+            .collect();
+        fs::write(mods.join(name), write_zip(&members).unwrap()).unwrap();
+    };
+    let lang = "assets/trail/lang/en_us.json";
+    let unknown = "data/trail/advancement/unique.json";
+    let duplicate = "data/trail/advancement/duplicate.json";
+    let legacy_duplicate = "data/trail/advancements/duplicate.json";
+    jar(
+        "alpha.jar",
+        &[
+            (lang, r#"{"item.trail.token":"Trail Token"}"#),
+            (
+                unknown,
+                r#"{"display":{"title":"Unique unversioned advancement"}}"#,
+            ),
+            (
+                duplicate,
+                r#"{"display":{"title":"First conflicting advancement"}}"#,
+            ),
+            (
+                "pack.mcmeta",
+                r#"{"pack":{"pack_format":34,"description":"Client resources"}}"#,
+            ),
+        ],
+    );
+    jar(
+        "beta.jar",
+        &[(
+            duplicate,
+            r#"{"display":{"title":"Second conflicting advancement"}}"#,
+        )],
+    );
+    // Even a member with no text owns the same ID as the other two.
+    jar("gamma.jar", &[(legacy_duplicate, r#"{"criteria":{}}"#)]);
+
+    let script = dir.path().join("script.json");
+    for version in [None, Some("1.21.1")] {
+        let mut forbidden = vec![
+            "First conflicting advancement",
+            "Second conflicting advancement",
+        ];
+        if version.is_none() {
+            forbidden.push("Unique unversioned advancement");
+        }
+        let turns: Vec<_> = forbidden
+            .into_iter()
+            .map(|text| {
+                json!({
+                    "match": text,
+                    "error": {"status": 402, "message": "Payment Required: unexpected server request"}
+                })
+            })
+            .collect();
+        fs::write(&script, json!({"turns": turns, "then": "echo"}).to_string()).unwrap();
+        let mut args = vec![
+            "translate",
+            pack.to_str().unwrap(),
+            "--target",
+            "ko_kr",
+            "--model",
+            "anthropic/claude-sonnet-4-5",
+            "--no-tm",
+            "--mock",
+            script.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+        ];
+        if let Some(version) = version {
+            args.extend(["--minecraft-version", version]);
+        }
+        let done = moru(&args);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert_eq!(
+            done["stats"]["total_entries"],
+            if version.is_some() { 2 } else { 1 }
+        );
+        assert_eq!(done["stats"]["failed_entries"], 0);
+        let mut unsupported: Vec<_> = done["unsupported_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| path.as_str().unwrap())
+            .collect();
+        unsupported.sort_unstable();
+        let mut expected = vec![
+            "mods/alpha.jar!/data/trail/advancement/duplicate.json",
+            "mods/beta.jar!/data/trail/advancement/duplicate.json",
+            "mods/gamma.jar!/data/trail/advancements/duplicate.json",
+        ];
+        if version.is_none() {
+            expected.insert(1, "mods/alpha.jar!/data/trail/advancement/unique.json");
+        }
+        assert_eq!(unsupported, expected);
+        let files = done["export"]["resourcepack_files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        let lang: Value =
+            serde_json::from_slice(&fs::read(files[0].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(lang["item.trail.token"], "ko_kr: Trail Token");
+        let overrides = done["export"]["override_files"].as_array().unwrap();
+        if version.is_some() {
+            assert_eq!(overrides.len(), 1);
+            let translated = Path::new(overrides[0].as_str().unwrap());
+            assert!(translated.ends_with(unknown));
+            let display: Value = serde_json::from_slice(&fs::read(translated).unwrap()).unwrap();
+            assert_eq!(
+                display["display"]["title"],
+                "ko_kr: Unique unversioned advancement"
+            );
+        } else {
+            assert!(overrides.is_empty());
+        }
+        let job = done["job"].as_str().unwrap();
+        let local = moru(&[
+            "review",
+            job,
+            "--data-dir",
+            data.to_str().unwrap(),
+            "export",
+            dir.path().join("reviewed").to_str().unwrap(),
+        ]);
+        assert!(local.as_array().unwrap().iter().any(|file| {
+            let file = Path::new(file.as_str().unwrap());
+            file.ends_with("resource_pack.zip") && file.is_file()
+        }));
+
+        let publication = Command::new(env!("CARGO_BIN_EXE_moru"))
+            .args([
+                "publish",
+                job,
+                "--name",
+                "Trail",
+                "--data-dir",
+                data.to_str().unwrap(),
+                "--web",
+                "http://127.0.0.1:0",
+            ])
+            .output()
+            .unwrap();
+        assert!(!publication.status.success());
+        let error = String::from_utf8_lossy(&publication.stderr);
+        assert!(
+            error.contains("export the supported files for review"),
+            "{error}"
+        );
+    }
 }

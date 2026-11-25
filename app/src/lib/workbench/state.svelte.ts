@@ -8,7 +8,7 @@ import {
 import { JobRun } from './run.svelte';
 
 export type Surface = 'lanes' | 'review' | 'log';
-export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'start' | 'resume' | 'pause' | 'cancel' | 'chat' | 'pictures' | 'world';
+export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'start' | 'resume' | 'pause' | 'cancel' | 'chat' | 'pictures' | 'world' | 'toolbox';
 export type DialogRequest = { kind: WindowName; id: string | null; text?: string };
 export type Notice = { title: Key; detail?: string };
 export const actions = [
@@ -17,12 +17,14 @@ export const actions = [
   ['export', '내보내기', 'export'], ['publish', '올리기', 'publish'], ['logs', '로그', 'log'],
   ['models', '모델', 'models'], ['settings', '설정', 'settings'], ['account', '로그인', 'account'],
   ['pictures', '이미지', 'pictures'], ['world', '월드', 'world'],
+  ['toolbox', '도구', 'toolbox'],
 ] as const satisfies readonly (readonly [string, string, Key])[];
 export type Command = typeof actions[number][0];
 export const toolLabel: Record<ChatAction, Key> = {
   choose_folder: 'chooseFolder', scan: 'scan', start: 'start', pause: 'pause', resume: 'resume',
   review: 'review', export: 'export', publish: 'publish', settings: 'settings', account: 'account',
   pictures: 'pictures', world: 'world',
+  toolbox: 'toolbox',
 };
 
 type Entry = { id: number } & (
@@ -184,7 +186,7 @@ export class WorkbenchState {
   }
 
   canResume(job = this.job): boolean {
-    return Boolean(job && !this.live && (job.state === 'paused' || job.state === 'running'));
+    return Boolean(job && !job.is_mock && !this.live && (job.state === 'paused' || job.state === 'running'));
   }
 
   async attach(example = false): Promise<boolean> {
@@ -310,8 +312,13 @@ export class WorkbenchState {
     catch (error) { this.notify('error', error); }
   }
 
+  async manageChatGptUsage(): Promise<void> {
+    try { await this.client.call('open_provider_page', { page: 'chatgpt_usage' }); }
+    catch (error) { this.notify('providerPageError', error); }
+  }
+
   async publish(job: Job): Promise<void> {
-    if (job.is_example || job.state !== 'completed') return;
+    if (job.is_example || job.is_mock || job.state !== 'completed') return;
     const publication = await this.client.call('publish_job', { id: job.id });
     this.#upsert({ ...job, publication });
   }
@@ -337,7 +344,7 @@ export class WorkbenchState {
       case 'export': this.open('export'); break;
       case 'publish': this.open('publish'); break;
       case 'logs': this.pane = 'log'; break;
-      case 'pictures': case 'world': this.open(command); break;
+      case 'pictures': case 'world': case 'toolbox': this.open(command); break;
       case 'models': this.open('models'); break;
       case 'settings': this.open('settings'); break;
       case 'account': this.open('account'); break;
@@ -354,7 +361,7 @@ export class WorkbenchState {
       case 'review': this.doCommand('review'); break;
       case 'export': this.open('export'); break;
       case 'publish': this.open('publish'); break;
-      case 'pictures': case 'world': this.open(action); break;
+      case 'pictures': case 'world': case 'toolbox': this.open(action); break;
       case 'settings': this.open('settings'); break;
       case 'account': this.open('account'); break;
     }

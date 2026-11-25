@@ -29,7 +29,7 @@ fn fixture() -> PathBuf {
 
 fn files(target: &str) -> Vec<LaneFile> {
     let scan = Scanner::new("en_us", target, &[]).scan(&fixture()).unwrap();
-    let (files, unsupported) = lane_files(&scan);
+    let (files, unsupported) = lane_files(&scan, None);
     assert!(unsupported.is_empty(), "{unsupported:?}");
     files
 }

@@ -1,17 +1,21 @@
 <script lang="ts">
   import { ArrowRight, Check } from '@lucide/svelte';
-  import { untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
+  import { ChatGptConnection } from './chatgpt.svelte';
   import { locales, roles } from './copy';
   import { errorDetail, type ModelRole, type Settings } from './ipc';
   import Notice from './Notice.svelte';
   import Provider from './Provider.svelte';
+  import ProviderAccounts from './ProviderAccounts.svelte';
+  import { canAssignModel, chatgptProvider, claudeApiProvider } from './providers';
   import type { WorkbenchState } from './state.svelte';
 
-  let { wb, settings, mode, initialProvider, first = false, done }: {
+  let { wb, settings, mode, initialProvider, connection, first = false, done }: {
     wb: WorkbenchState;
     settings: Settings;
     mode: 'models' | 'settings';
     initialProvider?: string;
+    connection?: ChatGptConnection;
     first?: boolean;
     done?: () => void;
   } = $props();
@@ -21,12 +25,32 @@
   let busy = $state(false);
   let saved = $state(false);
   let problem = $state<string | null>(null);
+  const pickerHeading = $props.id();
+  const chatgpt = untrack(() => connection ?? new ChatGptConnection(wb.client));
+  onMount(() => connection || mode !== 'models' ? undefined : chatgpt.mount());
   const allRoles = Object.keys(roles) as ModelRole[];
   let visibleRoles: ModelRole[] = $derived(first ? ['lead_model', 'translate_model'] : allRoles);
   let invalid = $derived(visibleRoles.some((role) => draft[role].trim() && !/^[^/\s]+\/\S+$/.test(draft[role].trim())));
+  let blockedModel = $derived(mode === 'models' && visibleRoles.some((role) => {
+    const id = draft[role].trim();
+    return (first || id !== settings[role]) && !canAssignModel(id, chatgpt.models);
+  }));
+  let cannotSave = $derived(busy || invalid || blockedModel || (first && !draft.translate_model.trim()));
+
+  function chooseModel(id: string) {
+    if (busy || !canAssignModel(id, chatgpt.models)) return;
+    draft[assignRole] = id;
+    saved = false;
+  }
+
+  async function useClaudeApi() {
+    provider = claudeApiProvider;
+    await tick();
+    document.getElementById(pickerHeading)?.focus();
+  }
 
   async function save() {
-    if (busy || invalid || (first && !draft.translate_model.trim())) return;
+    if (cannotSave) return;
     busy = true;
     saved = false;
     problem = null;
@@ -55,10 +79,15 @@
       {/each}
     </div>
     {#if invalid}<p role="status" class="danger-text">{wb.text.invalidModel}</p>{/if}
+    {#if blockedModel}<p role="status" class="danger-text">{wb.text.chatGptChooseListed}</p>{/if}
     {#if first && !draft.translate_model.trim()}<p class="factline">{wb.text.translateModel} · {wb.text.noModel}</p>{/if}
-    <section class="record-card stack">
-      <h3 class="font-semibold">{wb.text[roles[assignRole]]} · {wb.text.modelList}</h3>
-      <Provider {wb} bind:provider connection={!first} onChoose={(id) => { draft[assignRole] = id; saved = false; }} />
+    {#if !first || provider.trim() === chatgptProvider}
+      <ProviderAccounts {wb} {chatgpt} active={provider.trim() === chatgptProvider} disabled={busy}
+        onChatGpt={() => (provider = chatgptProvider)} onClaudeApi={first ? undefined : useClaudeApi} />
+    {/if}
+    <section class="record-card stack" aria-labelledby={pickerHeading}>
+      <h3 class="font-semibold" id={pickerHeading} tabindex="-1">{wb.text[roles[assignRole]]} · {wb.text.modelList}</h3>
+      <Provider {wb} {chatgpt} bind:provider connection={!first} disabled={busy} onChoose={chooseModel} />
     </section>
   {:else}
     <div class="record-card stack">
@@ -75,7 +104,7 @@
   {#if problem}<Notice text={wb.text} notice={{ title: 'error', detail: problem }} />{/if}
   <div class="actions justify-end">
     {#if saved}<span class="ok-text flex items-center gap-1" role="status"><Check size={14} />{wb.text.saved}</span>{/if}
-    <button class="control primary" type="button" onclick={save} disabled={busy || invalid || (first && !draft.translate_model.trim())}>
+    <button class="control primary" type="button" onclick={save} disabled={cannotSave}>
       {busy ? wb.text.saving : first ? wb.text.next : wb.text.save}{#if first}<ArrowRight size={15} strokeWidth={1.5} />{/if}
     </button>
   </div>

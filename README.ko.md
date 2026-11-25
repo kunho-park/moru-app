@@ -81,6 +81,10 @@ contracts/          web-api.yaml, 앱과 moru.gg 사이의 API
 번역마다 [`moru.lock`](docs/moru-lock.md)이 남아요. 어느 줄이 어떤 원문에서 나왔는지, 모델 · 번역 메모리 · 사람 중 누가 썼는지를 적어 둔
 파일이에요. 내보낸 리소스팩 안에 같이 들어가서, 모드팩이 업데이트돼도 예전 버전 없이 moru.gg에서 받은 팩으로 이어서 번역할 수 있어요.
 
+**모델 연결:** 첫 실행의 *연결 방법* 또는 사이드바의 *모델*에서 **ChatGPT로 계속**을 눌러요. [OpenAI 공식 로그인](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)에서 모루의 플랜 사용을 허용한 뒤, 그 계정에 표시된 모델을 대화·번역 역할에 지정해요. 사용량은 [ChatGPT 설정](https://chatgpt.com/settings/usage)에서 관리하며, 한도가 차도 API 키로 자동 전환하지 않아요. *공식 Claude에서 로그인*은 Claude 사이트만 열어요. 모루 자동 번역에는 **Claude API 키로 연결**을 쓰고, Claude 구독과 별도로 과금돼요. [Anthropic은 사전 승인 없는 제3자 앱의 Claude.ai 구독 로그인을 허용하지 않아요.](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) Discord 로그인은 moru.gg 계정으로, 모델 연결과 별개예요.
+
+**CLI 기능을 앱에서 쓰기:** 사이드바 *도구 모음* 또는 `/도구`에서 작업 이름이나 CLI 명령을 검색해요. 스캔·번역·검수·게시, 용어집·번역 메모리·lock 파일, 모델·인증·개발 진단 등 CLI의 실행 항목 44개를 인수별 폼으로 제공해요. 파일과 폴더는 운영체제 창에서 고르고, 표준 출력과 오류는 나눠 보고 저장할 수 있어요. ChatGPT의 브라우저를 직접 열려면 `auth login`의 `--no-browser`를 쓰세요. 공식 플랜 로그인은 기기 코드를 제공하지 않으며, 다른 프로그램의 로그인 파일을 대신 읽지 않아요. 스크립트로 시험한 작업을 실제 모델로 이어서 호출하거나 공개할 수 없어요. 프리뷰의 웹 등록은 로컬 테스트 사이트로 제한해요.
+
 `moru translate`는 언어 쌍과 용어집이 같으면 검증을 마친 번역을 다시 써요. 메모리를 쓰지 않으려면 `--no-tm`을 붙여요.
 1.4.0의 메모리는 `moru tm import-v1`으로 가져와요. 다른 곳에 복사해 뒀다면 `tm.sqlite3` 경로를 넘겨주세요.
 원본은 그대로 두고 새 `memory.sqlite3`에 없는 번역만 넣어요. 원본은 Windows에서 `%LOCALAPPDATA%\moru\moru`,

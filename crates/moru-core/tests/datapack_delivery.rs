@@ -6,7 +6,7 @@ use moru_core::{
     parsers::Entries,
     scanner::Scanner,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[test]
 fn a_mods_command_stays_in_a_server_pack_with_the_game_data_format() {
@@ -75,4 +75,75 @@ fn a_mods_command_stays_in_a_server_pack_with_the_game_data_format() {
     assert!(overlays.join("INSTALL.txt").is_file());
     assert!(!pack.join("assets").exists());
     assert_eq!(fs::read(&jar_path).unwrap(), jar);
+}
+
+#[test]
+fn unknown_formats_are_local_and_incompatible_formats_have_no_winner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("pack");
+    fs::create_dir_all(source.join("datapacks")).unwrap();
+    for (name, format) in [
+        ("first.zip", json!({"pack_format": 15})),
+        ("second.zip", json!({"pack_format": 26})),
+        (
+            "malformed.zip",
+            json!({"min_format": "bad", "max_format": [88]}),
+        ),
+    ] {
+        let meta = json!({"pack": format}).to_string();
+        let zip = write_zip(&[NewMember {
+            name: "pack.mcmeta",
+            data: meta.as_bytes(),
+            deflate: false,
+        }])
+        .unwrap();
+        fs::write(source.join("datapacks").join(name), zip).unwrap();
+    }
+    let first = "datapacks/first.zip!/data/trail/advancements/first.json";
+    let second = "datapacks/second.zip!/data/trail/advancements/second.json";
+    let malformed = "datapacks/malformed.zip!/data/trail/advancement/invalid.json";
+    let no_version = "mods/trail.jar!/data/trail/advancements/trail.json";
+    let lang = "mods/trail.jar!/assets/trail/lang/en_us.json";
+    let plan = output::preflight_server_pack(
+        &source,
+        None,
+        [
+            (first, true),
+            (no_version, true),
+            (malformed, true),
+            (lang, true),
+        ],
+    );
+    assert_eq!(
+        plan.blocked_paths().collect::<Vec<_>>(),
+        [no_version, malformed]
+    );
+
+    // Both known formats compete for the same overlay metadata. Reversing
+    // the origin order must not keep one of them.
+    for [a, b] in [[first, second], [second, first]] {
+        let paths = [(a, true), (b, true), (lang, true)];
+        let plan = output::preflight_server_pack(&source, None, paths);
+        assert_eq!(plan.blocked_paths().collect::<Vec<_>>(), [a, b]);
+        let explicit = output::preflight_server_pack(&source, Some("1.20.1"), paths);
+        assert_eq!(explicit.blocked_paths().count(), 0);
+    }
+
+    // The low-level writer still rejects an unfiltered export, before
+    // replacing an existing output tree.
+    let out = tmp.path().join("out");
+    let marker = out.join("resourcepack/keep.txt");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, b"original").unwrap();
+    let cfg = OutputConfig::new(source.to_str().unwrap(), out.to_str().unwrap());
+    let existing = [lang, first, second].map(|path| FileOutput {
+        source_path: path.into(),
+        fresh: [("slot".into(), "translated text".into())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    });
+    let error = output::generate(&cfg, &existing).unwrap_err();
+    assert!(error.to_string().contains("different formats"), "{error}");
+    assert_eq!(fs::read(marker).unwrap(), b"original");
 }

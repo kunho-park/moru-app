@@ -234,7 +234,7 @@ pub(super) async fn publish(
     wb.approve(
         "번역 공개",
         format!(
-            "‘{}’ · 작업 {} · {} → {}\n{}\n검수를 반영한 번역 파일을 이 사이트에 공개해요. 원본 모드팩은 보내지 않아요.\n{credentials}",
+            "‘{}’ · 작업 {} · {} → {}\n{}\n지원하는 파일의 검증된 번역만 공개해요. 다시 번역하지 않으며, 미지원 파일과 원본 모드팩은 보내지 않아요.\n{credentials}",
             metadata.modpack_name, job.record.id, job.record.source, job.record.target, origin.origin().ascii_serialization(),
         ),
     ).await?;
@@ -273,10 +273,14 @@ async fn update_pack(
     cancel: &CancellationToken,
 ) -> Result<crate::web::Publication, String> {
     let job = &selected.job;
-    let receipt = moru_runtime::publish_job(job, metadata, web, cancel)
+    let outcome = moru_runtime::publish_job(job, metadata, web, cancel)
         .await
         .map_err(detail)?;
-    let publication = wb.validate_receipt(receipt.pack_id, &receipt.url)?;
+    let publication = wb.validate_receipt(
+        outcome.receipt.pack_id,
+        &outcome.receipt.url,
+        Some(outcome.excluded_source_files),
+    )?;
     let this = wb.clone();
     let id = job.record.id.clone();
     let data = selected.data.clone();

@@ -68,7 +68,7 @@ export type Scan = LanguagePair & {
 export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null };
 export type ExportOptions = { bilingual: boolean; per_mod: boolean };
 export type ExportResult = { directory:string; files:string[]; sizes?:Record<string,number> };
-export type Publication = { url: string; pack_id: string };
+export type Publication = { url: string; pack_id: string; excluded_source_files?: number };
 export type Stats = {
   total_files: number;
   total_entries: number;

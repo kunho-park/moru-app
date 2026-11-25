@@ -3,7 +3,7 @@
   import ArtifactRows from './ArtifactRows.svelte';
   import DiscordAccount from './DiscordAccount.svelte';
   import { errorDetail, type Job } from './ipc';
-  import { publicationCopy, publicationStage } from './publication';
+  import { exclusionNote, publicationCopy, publicationStage } from './publication';
   import { jobName, type WorkbenchState } from './state.svelte';
 
   let { wb, job, close, busy = $bindable(false) }: {
@@ -15,7 +15,9 @@
   let failure = $state<string | null>(null);
   let openFailure = $state<string | null>(null);
   let opening = $state(false);
-  const uploadError = $derived(attempted ? failure : job && wb.runs.get(job.id)?.result?.publication_error);
+  const result = $derived(job && wb.runs.get(job.id)?.result);
+  const exclusions = $derived(exclusionNote(wb.locale, job?.publication, result));
+  const uploadError = $derived(attempted ? failure : result?.publication_error);
   const stage = $derived(job ? publicationStage(job, wb.webOrigin, Boolean(uploadError)) : null);
   const manifest = $derived(job?.state === 'completed' ? wb.exportManifest(job.id) : null);
 
@@ -51,6 +53,7 @@
   <div class="record-card stack" role="status">
     <p class="flex items-center gap-2 ok-text"><Check size={16} strokeWidth={1.5} aria-hidden="true" /><strong>{text.published}</strong></p>
     <p class="mono">{job.publication.url}</p>
+    {#if exclusions}<p class="factline">{exclusions}</p>{/if}
   </div>
   {#if openFailure}{@render problem(wb.text.error, openFailure)}{/if}
   <div class="actions justify-end">
@@ -97,7 +100,10 @@
       <fieldset disabled={busy}><DiscordAccount {wb} /></fieldset>
     </details>
   </div>
-  <p class="consent">{text.consent}</p>
+  <div class="consent">
+    <p>{text.consent}</p>
+    {#if exclusions}<p class="factline">{exclusions}</p>{/if}
+  </div>
   <div class="actions justify-end">
     <button type="button" class="control" disabled={busy} onclick={close}>{wb.text.cancel}</button>
     <button type="button" class="control primary" disabled={busy || accountBusy} onclick={submit}>

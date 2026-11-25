@@ -1,6 +1,6 @@
-import { basename, type ExportResult, type Job, type Locale } from './ipc';
+import { basename, type ExportResult, type Job, type Locale, type Publication, type RunResult } from './ipc';
 
-const index: Record<Locale, number> = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 };
+const index = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 } as const satisfies Record<Locale, number>;
 const words = {
   share: ['번역 공유', 'Share translation', '翻訳を共有', '分享翻译'],
   prepare: ['올리기…', 'Publish…', '公開する…', '发布…'],
@@ -10,7 +10,9 @@ const words = {
   viewReceipt: ['공개 링크 보기', 'View publication link', '公開リンクを見る', '查看发布链接'],
   openPublication: ['브라우저에서 보기', 'Open in browser', 'ブラウザーで見る', '在浏览器中打开'],
   opening: ['브라우저 여는 중', 'Opening browser', 'ブラウザーを開いています', '正在打开浏览器'],
-  consent: ['번역 파일과 모드팩 정보를 이 사이트에 공개해요.', 'Publish the translation files and modpack details to this site.', '翻訳ファイルと Modpack の情報をこのサイトで公開します。', '将翻译文件和整合包信息发布到此网站。'],
+  consent: ['지원하는 파일의 검증된 번역과 모드팩 정보만 공개해요. 다시 번역할 필요는 없어요.', 'Only checked translations of supported files and modpack details are published. No retranslation is needed.', '対応ファイルの検証済み翻訳と Modpack の情報だけを公開します。再翻訳は不要です。', '只发布受支持文件中已验证的翻译和整合包信息，无需重新翻译。'],
+  excludedFiles: ['제외한 미지원 원본 파일: {count}개', 'Unsupported source files excluded: {count}', '除外した非対応の元ファイル：{count} 件', '已排除的不受支持源文件：{count} 个'],
+  exclusionsNotRecorded: ['제외한 파일 수는 기록되지 않았어요.', 'The excluded file count was not recorded.', '除外したファイル数は記録されていません。', '未记录排除的文件数。'],
   account: ['Discord 계정 (선택)', 'Discord account (optional)', 'Discord アカウント（任意）', 'Discord 账号（可选）'],
   submit: ['번역 공개하기', 'Publish translation', '翻訳を公開する', '发布翻译'],
   uploading: ['번역을 올리는 중', 'Publishing translation', '翻訳を公開しています', '正在发布翻译'],
@@ -67,6 +69,12 @@ type PublicationCopy = Record<keyof typeof words, string>;
 export function publicationCopy(locale: Locale): PublicationCopy {
   const column = index[locale];
   return Object.fromEntries(Object.entries(words).map(([key, values]) => [key, values[column]])) as PublicationCopy;
+}
+
+export function exclusionNote(locale: Locale, receipt?: Publication | null, run?: Pick<RunResult, 'unsupported_files'> | null) {
+  const count = receipt ? receipt.excluded_source_files : run?.unsupported_files.length;
+  if (count == null) return receipt ? words.exclusionsNotRecorded[index[locale]] : null;
+  return words.excludedFiles[index[locale]].replace('{count}', count.toLocaleString(locale));
 }
 
 type PublicationJob = Pick<Job, 'state' | 'is_example' | 'is_mock' | 'publication' | 'publication_pending'>;

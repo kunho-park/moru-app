@@ -284,7 +284,13 @@ impl Workbench {
             } else {
                 ""
             };
-            format!("\n검증을 통과한 번역 파일을 {origin}에 공개해요.{reports}")
+            let excluded = scan.unsupported.len();
+            let exclusions = if excluded > 0 {
+                format!(" 지원하지 않는 원본 파일 {excluded}개는 제외해요.")
+            } else {
+                String::new()
+            };
+            format!("\n검증을 통과한 번역 파일만 {origin}에 공개해요.{exclusions}{reports}")
         } else {
             String::new()
         };
@@ -473,13 +479,17 @@ impl Workbench {
         options: Option<moru_runtime::ManualExportOptions>,
     ) -> Result<ExportResult, String> {
         let root = crate::locations::DirectoryGrant::capture(out)?;
-        self.check_bound_instance(job)?;
-        preparation::verify_source(job)?;
+        self.check_job_source(job)?;
         let files = match options {
             Some(opts) => moru_runtime::export_job_with_options(job, root.checked()?, opts)?,
             None => moru_runtime::export_job(job, root.checked()?)?,
         };
         self.record_export(job, &root, files, options.is_some())
+    }
+
+    pub(crate) fn check_job_source(&self, job: &JobDir) -> Result<(), String> {
+        self.check_bound_instance(job)?;
+        preparation::verify_source(job)
     }
 }
 

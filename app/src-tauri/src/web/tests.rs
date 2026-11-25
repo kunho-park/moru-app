@@ -388,10 +388,7 @@ async fn publication_receipts_and_pending_attempts_are_scoped_and_do_not_reuploa
     let receipt = job.dir.join("publication.json");
     write_json(
         &receipt,
-        &Publication {
-            url: "http://127.0.0.1:4194/ko/pack/fixture".into(),
-            pack_id: "fixture".into(),
-        },
+        &json!({"url": "http://127.0.0.1:4194/ko/pack/fixture", "pack_id": "fixture"}),
     )
     .unwrap();
     write_json(&marker, &SITE).unwrap();
@@ -434,13 +431,56 @@ async fn publication_receipts_and_pending_attempts_are_scoped_and_do_not_reuploa
 
     let saved = fixture
         .wb
-        .validate_receipt("fixture".into(), "https://moru.gg/ko/pack/fixture")
+        .validate_receipt(
+            "fixture".into(),
+            "https://moru.gg/ko/pack/fixture",
+            Some(16),
+        )
         .unwrap();
+    // A valid 0.1.3 receipt has no exclusion count. Its presence still
+    // prevents a second registration, including when its marker survived.
+    write_json(&receipt, &json!({"pack_id": "fixture", "url": saved.url})).unwrap();
+    let legacy = fixture.wb.publish_job(job.record.id.clone()).await.unwrap();
+    assert_eq!(legacy.url, saved.url);
+    assert_eq!(legacy.excluded_source_files, None);
+
     write_json(&receipt, &saved).unwrap();
     assert!(!fixture.wb.publication_pending(&job).unwrap());
-    assert_eq!(
-        fixture.wb.publish_job(job.record.id).await.unwrap().url,
-        saved.url
-    );
+    let reopened = fixture.wb.publish_job(job.record.id).await.unwrap();
+    assert_eq!(reopened.url, saved.url);
+    assert_eq!(reopened.excluded_source_files, Some(16));
     assert!(fixture.prompts.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn manual_publish_rechecks_bound_directory_and_version_after_approval() {
+    for replace_directory in [false, true] {
+        let mut fixture = Fixture::new(Some(Url::parse("http://127.0.0.1:9").unwrap()));
+        let launcher = fixture.pack.join("minecraftinstance.json");
+        fs::write(&launcher, br#"{"gameVersion":"1.21"}"#).unwrap();
+        let mut job = fixture.job();
+        job.record.options.minecraft_version = Some("1.21".into());
+        job.save().unwrap();
+        let wb = fixture.wb.clone();
+        wb.select(fixture.pack.clone(), false).unwrap();
+        wb.bind_job_instance(&job, &wb.selection().unwrap())
+            .unwrap();
+        let id = job.record.id.clone();
+        let pending = tokio::spawn(async move { wb.publish_job(id).await });
+        fixture.prompt("번역 공개").await;
+        let expected = if replace_directory {
+            fs::rename(&fixture.pack, fixture.pack.with_extension("old")).unwrap();
+            fs::create_dir(&fixture.pack).unwrap();
+            fs::write(&launcher, br#"{"gameVersion":"1.21"}"#).unwrap();
+            "folder moved or was replaced"
+        } else {
+            fs::remove_file(&launcher).unwrap();
+            "Minecraft version has changed"
+        };
+        fixture.choices.send(true).unwrap();
+        let failure = pending.await.unwrap().err().unwrap();
+        assert!(failure.contains(expected), "{failure}");
+        assert!(!job.dir.join(PENDING_RECEIPT).exists());
+        assert!(!job.dir.join("publication.json").exists());
+    }
 }

@@ -611,6 +611,54 @@ fn publication_requires_completed_checked_deliverable_rows() {
 }
 
 #[test]
+fn publication_validates_even_skipped_rows_that_produce_no_text() {
+    let translated = row("menu.ok", "Fertig", Some("Listo"), EntryStatus::Passed);
+    let mut skipped = row("menu.skip", "{0}", None, EntryStatus::Skipped);
+    skipped.file = OVERRIDE.to_owned();
+    let rows = [translated, skipped];
+    let fixture = Fixture::new(&rows);
+    let mut job = fixture.reopen();
+    job.record.state = JobState::Completed;
+    job.save().unwrap();
+    let review = Review::new(&job);
+    let files = fixture.write_sources(&rows);
+    assert!(review.publication_outputs(&files).is_ok());
+
+    let missing = &files[..1];
+    let mut changed = files.clone();
+    changed[1].source["menu.skip"] = "{1}".into();
+    let mut renamed = files.clone();
+    renamed[1].source.clear();
+    renamed[1].source.insert("menu.other".into(), "{0}".into());
+    for scan in [missing, &changed, &renamed] {
+        assert!(matches!(
+            review.publication_outputs(scan),
+            Err(ReviewError::Conflict { id: stale, .. }) if stale == id(&rows[1])
+        ));
+        assert!(review.file_outputs(scan).is_ok());
+    }
+}
+
+#[test]
+fn publication_rejects_a_nonportable_creator_path_even_if_the_row_matches() {
+    let mut saved = row("menu.ok", "Fertig", Some("Listo"), EntryStatus::Passed);
+    let fixture = Fixture::new(std::slice::from_ref(&saved));
+    let mut files = fixture.write_sources(std::slice::from_ref(&saved));
+    saved.file = "mods/demo.jar!/assets/CON/lang/de_de.json".into();
+    files[0].path.clone_from(&saved.file);
+    fixture.write_result(&[saved]);
+    let mut job = fixture.reopen();
+    job.record.state = JobState::Completed;
+    job.save().unwrap();
+    assert!(matches!(
+        Review::new(&job).publication_outputs(&files),
+        Err(ReviewError::NotPublishable(
+            "a translated file has an unsafe publication path"
+        ))
+    ));
+}
+
+#[test]
 fn contention_returns_busy_and_dropping_the_file_releases_the_lock() {
     let fixture = Fixture::new(&[]);
     let review = Review::new(&fixture.job);

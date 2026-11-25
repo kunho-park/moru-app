@@ -158,6 +158,8 @@ fn login_id(value: &str) -> Result<Uuid, String> {
 pub struct Publication {
     url: String,
     pub(crate) pack_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    excluded_source_files: Option<usize>,
 }
 
 #[derive(Default, Deserialize)]
@@ -550,14 +552,25 @@ impl Workbench {
         self.approve(
             "번역 공개",
             format!(
-                "‘{}’의 검증된 번역 파일을 {}에 공개해요. 원본 모드팩과 API 키는 보내지 않아요.",
+                "‘{}’에서 지원하는 파일의 검증된 번역만 {}에 공개해요. 다시 번역하지 않으며, 미지원 파일과 원본 모드팩, API 키는 보내지 않아요.",
                 metadata.modpack_name,
                 self.web_origin().unwrap_or_default()
             ),
         )
         .await?;
         let web = self.web_client(self.web_token().await?)?;
-        self.publish_approved(&job, Some((metadata, web))).await
+        let this = self.clone();
+        let job = blocking(move || {
+            let current = this.open_job(&job.record.id)?;
+            if current.record != job.record {
+                return Err("The job changed during approval. Check it before publishing.".into());
+            }
+            this.check_job_source(&current)?;
+            Ok(current)
+        })
+        .await?;
+        self.publish_new(&job, metadata, &web, &CancellationToken::new())
+            .await
     }
 
     async fn prepare_publication(&self, job: &JobDir) -> Result<PackMetadata, String> {
@@ -572,7 +585,7 @@ impl Workbench {
         blocking(move || {
             let job = this.open_job(&id)?;
             let path = Path::new(&job.record.modpack);
-            check_source(path)?;
+            this.check_job_source(&job)?;
             let manifest = pack_manifest(path);
             let loader = manifest
                 .minecraft
@@ -618,23 +631,12 @@ impl Workbench {
         .await
     }
 
-    pub(crate) async fn publish_approved(
-        &self,
-        job: &JobDir,
-        prepared: Option<(PackMetadata, WebClient)>,
-    ) -> Result<Publication, String> {
-        let (metadata, web) = match prepared {
-            Some(pair) => pair,
-            None => {
-                if let Some(publication) = self.reusable_publication(job)? {
-                    return Ok(publication);
-                }
-                (
-                    self.prepare_publication(job).await?,
-                    self.web_client(self.web_token().await?)?,
-                )
-            }
-        };
+    pub(crate) async fn publish_approved(&self, job: &JobDir) -> Result<Publication, String> {
+        if let Some(publication) = self.reusable_publication(job)? {
+            return Ok(publication);
+        }
+        let metadata = self.prepare_publication(job).await?;
+        let web = self.web_client(self.web_token().await?)?;
         self.publish_new(job, metadata, &web, &CancellationToken::new())
             .await
     }
@@ -666,8 +668,8 @@ impl Workbench {
             write_json(&marker, &origin)
         })
         .await?;
-        let receipt = match moru_runtime::publish_job(job, metadata, web, cancel).await {
-            Ok(receipt) => receipt,
+        let outcome = match moru_runtime::publish_job(job, metadata, web, cancel).await {
+            Ok(outcome) => outcome,
             Err(error) if error.may_have_registered() => {
                 return Err(format!("{PUBLISH_UNCERTAIN} {error}"));
             }
@@ -677,7 +679,11 @@ impl Workbench {
             }
         };
         let publication = self
-            .validate_receipt(receipt.pack_id, &receipt.url)
+            .validate_receipt(
+                outcome.receipt.pack_id,
+                &outcome.receipt.url,
+                Some(outcome.excluded_source_files),
+            )
             .map_err(|error| format!("{PUBLISH_UNCERTAIN} {error}"))?;
         let result = blocking(move || {
             if dir.canonicalize().map_err(detail)? != dir {
@@ -725,7 +731,7 @@ impl Workbench {
         if !self.is_site_url(&url) {
             return Ok(None);
         }
-        self.validate_receipt(receipt.pack_id, &receipt.url)
+        self.validate_receipt(receipt.pack_id, &receipt.url, receipt.excluded_source_files)
             .map(Some)
     }
 
@@ -733,6 +739,7 @@ impl Workbench {
         &self,
         pack_id: String,
         url: &str,
+        excluded_source_files: Option<usize>,
     ) -> Result<Publication, String> {
         let mut url = Url::parse(url)
             .map_err(|_| "The publication receipt did not contain a valid pack address.")?;
@@ -777,6 +784,7 @@ impl Workbench {
         Ok(Publication {
             url: url.to_string(),
             pack_id,
+            excluded_source_files,
         })
     }
 

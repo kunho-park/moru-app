@@ -74,6 +74,16 @@ pub(super) fn outputs(
                 }
                 continue;
             }
+            // Skipped rows without output still belong to the approved source
+            // inventory. A newly unsupported or replaced file is not an exclusion.
+            if (publishing || translated.is_some_and(|text| !text.is_empty()))
+                && current_source.and_then(|source| source.get(&key)) != Some(&base.source)
+            {
+                return Err(ReviewError::Conflict {
+                    id: base.id(&file, &key),
+                    reason: "the pack's source changed since translation; translate the current pack before exporting",
+                });
+            }
             if translated.is_none_or(str::is_empty) {
                 if publishing && status != EntryStatus::Skipped {
                     return Err(ReviewError::NotPublishable(
@@ -81,12 +91,6 @@ pub(super) fn outputs(
                     ));
                 }
                 continue;
-            }
-            if current_source.and_then(|source| source.get(&key)) != Some(&base.source) {
-                return Err(ReviewError::Conflict {
-                    id: base.id(&file, &key),
-                    reason: "the pack's source changed since translation; translate the current pack before exporting",
-                });
             }
             let translated_text = if reviewed {
                 translated.map(str::to_owned)
@@ -116,7 +120,7 @@ pub(super) fn outputs(
         let mut config = OutputConfig::new(&record.modpack, "");
         config.source_locale = record.source;
         config.target_locale = record.target;
-        if !check_routes(&config, &result)? {
+        if !check_routes(&config, &result, Purpose::Publish)? {
             return Err(ReviewError::NotPublishable(
                 "no translated rows can be delivered",
             ));
@@ -143,7 +147,7 @@ pub(super) fn generate(
         return Err(ReviewError::WrongJob);
     }
     let files = outputs(snapshot, scanned, Purpose::Export)?;
-    check_routes(config, &files)?;
+    check_routes(config, &files, Purpose::Export)?;
     output::generate(config, &files).map_err(ReviewError::Output)
 }
 
@@ -158,7 +162,11 @@ fn route_conflict(file: &FileOutput, key: &str, reason: &'static str) -> ReviewE
     }
 }
 
-fn check_routes(config: &OutputConfig, files: &[FileOutput]) -> Result<bool, ReviewError> {
+fn check_routes(
+    config: &OutputConfig,
+    files: &[FileOutput],
+    purpose: Purpose,
+) -> Result<bool, ReviewError> {
     let mut destinations = HashMap::new();
     for file in files.iter().filter(|file| !file.fresh.is_empty()) {
         let reviewed = file.origins.iter().find_map(|(key, (origin, _))| {
@@ -172,8 +180,23 @@ fn check_routes(config: &OutputConfig, files: &[FileOutput]) -> Result<bool, Rev
                     "the review row has no export route",
                 ));
             }
+            if purpose == Purpose::Publish {
+                return Err(ReviewError::NotPublishable(
+                    "a translated source file has no publication route",
+                ));
+            }
             continue;
         };
+        if purpose == Purpose::Publish {
+            // Creator-chosen paths become archive members on other platforms.
+            // Check before the writer opens any path in the staging directory.
+            let safe = moru_core::golden::validate_relative_path;
+            if safe(&file.source_path).is_err() || safe(&destination).is_err() {
+                return Err(ReviewError::NotPublishable(
+                    "a translated file has an unsafe publication path",
+                ));
+            }
+        }
         #[cfg(windows)]
         let destination = destination.to_lowercase();
         // The core writer keeps only one source hash per destination in the

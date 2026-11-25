@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use moru_core::glossary::LangPair;
 use moru_core::lock::{self, Modpack, Origin};
 use moru_core::output::{self, OutputConfig};
-use moru_core::scanner::Scanner;
+use moru_core::scanner::{Scanner, minecraft_version};
 use moru_translate::job::RESULT_FILE;
 use moru_translate::review::Review;
 use moru_translate::{JobDir, Stats, glossary_version, lane_files};
@@ -45,6 +45,12 @@ impl Default for ManualExportOptions {
     }
 }
 
+struct Prepared {
+    files: PackFiles,
+    namespace_packs: Vec<PathBuf>,
+    excluded_source_files: usize,
+}
+
 /// Always render the reviewed rows from the selected job, never zip a modpack folder
 /// or reuse artifacts left behind by an earlier/unsuccessful export.
 fn prepare(
@@ -52,18 +58,25 @@ fn prepare(
     destination: &Path,
     publish: Option<&mut PackMetadata>,
     options: ManualExportOptions,
-) -> Result<(PackFiles, Vec<PathBuf>), String> {
+) -> Result<Prepared, String> {
     let record = &job.record;
-    let scan = Scanner::new(&record.source, &record.target, &[])
-        .scan(Path::new(&record.modpack))
-        .map_err(err)?;
-    let (lanes, unsupported) = lane_files(&scan, record.options.minecraft_version.as_deref());
-    if publish.is_some() && !unsupported.is_empty() {
-        return Err(format!(
-            "{} source files cannot be translated or installed; export the supported files for review",
-            unsupported.len()
-        ));
+    let root = Path::new(&record.modpack);
+    if publish.is_some()
+        && minecraft_version::detect(root)
+            .is_some_and(|version| Some(&version) != record.options.minecraft_version.as_ref())
+    {
+        return Err(
+            "The Minecraft version has changed. Translate the updated pack before publishing."
+                .into(),
+        );
     }
+    let (lanes, excluded_source_files) = {
+        let scan = Scanner::new(&record.source, &record.target, &[])
+            .scan(root)
+            .map_err(err)?;
+        let (lanes, excluded) = lane_files(&scan, record.options.minecraft_version.as_deref());
+        (lanes, excluded.len())
+    };
     let review = Review::new(job);
     let trees = TempDir::new_in(destination).map_err(err)?;
     let mut config = OutputConfig::new(&record.modpack, &trees.path().to_string_lossy());
@@ -90,6 +103,19 @@ fn prepare(
     }
     .map_err(err)?;
     if let Some(metadata) = publish.as_deref() {
+        // These labels are embedded verbatim in the downloadable lock (and
+        // version in pack.mcmeta), outside the client's JSON privacy filter.
+        if std::iter::once(metadata.modpack_name.as_str())
+            .chain(metadata.modpack_version.as_deref())
+            .map(str::trim)
+            .any(|label| {
+                label.starts_with(['/', '\\'])
+                    || label.starts_with("~/")
+                    || matches!(label.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
+            })
+        {
+            return Err("Use a public pack name and version, not a local path.".into());
+        }
         config.modpack = Some(Modpack {
             name: Some(metadata.modpack_name.clone()),
             version: metadata.modpack_version.clone(),
@@ -230,8 +256,11 @@ fn prepare(
         let total = summary.stats.total_entries as u64;
         let skipped = summary.stats.skipped_entries as u64;
         let covered = translated + memory + manual;
-        let coverage =
-            (covered as f64 * 100.0 / total.saturating_sub(skipped).max(1) as f64).min(100.0);
+        // Unreadable files have no known string count: this denominator is
+        // meaningful for the whole pack only when nothing was excluded.
+        let coverage = (excluded_source_files == 0).then(|| {
+            (covered as f64 * 100.0 / total.saturating_sub(skipped).max(1) as f64).min(100.0)
+        });
         metadata.source_lang.clone_from(&record.source);
         metadata.target_lang.clone_from(&record.target);
         metadata.artifact_id.clone_from(&summary.artifact);
@@ -240,7 +269,7 @@ fn prepare(
             translated_entries: Some(translated + manual),
             failed_entries: Some(0),
             tm_hits: Some(memory),
-            coverage_percent: Some(coverage),
+            coverage_percent: coverage,
             model: model.clone(),
             ..Default::default()
         };
@@ -276,11 +305,12 @@ fn prepare(
                 skipped: Some(skipped),
                 failed: Some(0),
                 pending: Some(0),
-                coverage_percent: Some(coverage),
+                coverage_percent: coverage,
                 ..Default::default()
             }),
             files: Some(FileStats {
                 count: Some((result.resourcepack_files.len() + result.override_files.len()) as u64),
+                supported_files_only: (excluded_source_files > 0).then_some(true),
                 overrides_folders: folders.into_iter().collect(),
                 ..Default::default()
             }),
@@ -296,8 +326,8 @@ fn prepare(
             ..Default::default()
         });
     }
-    Ok((
-        PackFiles {
+    Ok(Prepared {
+        files: PackFiles {
             resource_pack,
             overrides: override_archive,
             resource_pack_bilingual,
@@ -305,7 +335,8 @@ fn prepare(
             moru_lock: Some(lock_path),
         },
         namespace_packs,
-    ))
+        excluded_source_files,
+    })
 }
 
 /// Copy the already-compressed, reviewed primary ZIP members into installable
@@ -391,8 +422,8 @@ pub fn export_job(job: &JobDir, out: &Path) -> Result<Vec<PathBuf>, String> {
         .prefix("moru-")
         .tempdir_in(out)
         .map_err(err)?;
-    let (files, _) = prepare(job, dir.path(), None, ManualExportOptions::default())?;
-    let paths = output_paths(files).collect();
+    let prepared = prepare(job, dir.path(), None, ManualExportOptions::default())?;
+    let paths = output_paths(prepared.files).collect();
     let _ = dir.keep();
     Ok(paths)
 }
@@ -426,9 +457,9 @@ pub fn export_job_with_options(
         .and_then(|s| s.strip_prefix('.'))
         .ok_or("Invalid export staging directory.")?;
     let target = out.join(name);
-    let (files, namespaces) = prepare(job, stage.path(), None, options)?;
-    let paths = output_paths(files)
-        .chain(namespaces)
+    let prepared = prepare(job, stage.path(), None, options)?;
+    let paths = output_paths(prepared.files)
+        .chain(prepared.namespace_packs)
         .map(|path| {
             let name = path.file_name().expect("generated export file");
             target.join(name)
@@ -486,13 +517,20 @@ impl From<String> for PublishError {
     }
 }
 
+/// Local publication outcome. Only the receipt comes from the web service.
+#[derive(Debug)]
+pub struct JobPublication {
+    pub receipt: PackReceipt,
+    pub excluded_source_files: usize,
+}
+
 /// Publish only the immutable, validated review snapshot. The staging directory outlives the PUTs and is removed on every exit path.
 pub async fn publish_job(
     job: &JobDir,
     mut metadata: PackMetadata,
     web: &WebClient,
     cancel: &CancellationToken,
-) -> Result<PackReceipt, PublishError> {
+) -> Result<JobPublication, PublishError> {
     let approved = job.record.clone();
     let root = job
         .dir
@@ -511,38 +549,52 @@ pub async fn publish_job(
             return Err("Tutorial and scripted test jobs cannot be published.".into());
         }
         let dir = TempDir::new().map_err(err)?;
-        let (files, _) = prepare(
+        let prepared = prepare(
             &job,
             dir.path(),
             Some(&mut metadata),
             ManualExportOptions::default(),
         )?;
-        Ok((dir, PackUpload { metadata, files }))
+        Ok((
+            dir,
+            PackUpload {
+                metadata,
+                files: prepared.files,
+            },
+            prepared.excluded_source_files,
+        ))
     });
-    let (_dir, upload) = tokio::select! {
+    let (_dir, upload, excluded_source_files) = tokio::select! {
         result = staging => result.map_err(err)??,
         () = cancel.cancelled() => return Err("publication cancelled".to_owned().into()),
     };
-    web.upload_pack(&upload, cancel)
+    let receipt = web
+        .upload_pack(&upload, cancel)
         .await
-        .map_err(PublishError::Upload)
+        .map_err(PublishError::Upload)?;
+    Ok(JobPublication {
+        receipt,
+        excluded_source_files,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn manual_variants_keep_primary_outputs_and_split_only_reviewed_base_assets() {
-        use moru_core::archive::{Archive, NewMember, write_zip};
-        use moru_translate::{JobRecord, JobState};
-        use serde_json::json;
+    use moru_core::archive::{Archive, NewMember, write_zip};
+    use moru_translate::{JobRecord, JobState};
+    use serde_json::json;
 
-        let temp = tempfile::tempdir().unwrap();
+    const EXCLUDED_BOOK: NewMember<'static> = NewMember {
+        name: "data/alpha/patchouli_books/hidden/en_us/entries/private_book.json",
+        data: br#"{"name":"Read the NEVER_SEND_PRIVATE_BOOK chapter."}"#,
+        deflate: false,
+    };
+
+    fn installable_job(temp: &TempDir, mixed: bool) -> JobDir {
         let pack = temp.path().join("pack");
-        let out = temp.path().join("exports");
         fs::create_dir_all(pack.join("mods")).unwrap();
-        fs::create_dir(&out).unwrap();
         let a = "assets/alpha/lang/en_us.json";
         let b = "assets/beta/lang/en_us.json";
         let extra = "kubejs/assets/pack/lang/en_us.json";
@@ -559,17 +611,18 @@ mod tests {
                 serde_json::to_vec(&json!({(key):"Read the book"})).unwrap(),
             )
         });
-        let zip = write_zip(
-            &data[..2]
-                .iter()
-                .map(|(name, _, bytes)| NewMember {
-                    name,
-                    data: bytes,
-                    deflate: false,
-                })
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
+        let mut members: Vec<_> = data[..2]
+            .iter()
+            .map(|(name, _, bytes)| NewMember {
+                name,
+                data: bytes,
+                deflate: false,
+            })
+            .collect();
+        if mixed {
+            members.push(EXCLUDED_BOOK);
+        }
+        let zip = write_zip(&members).unwrap();
         fs::write(pack.join("mods/both.jar"), zip).unwrap();
         fs::write(pack.join(extra), &data[2].2).unwrap();
         let job = JobDir::create(
@@ -593,8 +646,21 @@ mod tests {
             "file": if path == extra { path.to_owned() } else { format!("mods/both.jar!/{path}") },
             "key":key,"source_text":"Read the book","translated_text":"책 읽기","errors":[],"status":"passed"
         }));
-        job.write_result(&json!({"job":"export","entries":entries}))
+        let stats = Stats {
+            total_entries: entries.len(),
+            ..Default::default()
+        };
+        job.write_result(&json!({"job":"export","entries":entries,"stats":stats}))
             .unwrap();
+        job
+    }
+
+    #[test]
+    fn manual_variants_keep_primary_outputs_and_split_only_reviewed_base_assets() {
+        let temp = tempfile::tempdir().unwrap();
+        let job = installable_job(&temp, false);
+        let out = temp.path().join("exports");
+        fs::create_dir(&out).unwrap();
 
         let files = export_job_with_options(
             &job,
@@ -650,6 +716,152 @@ mod tests {
             ])
         );
         assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn publication_uses_only_supported_members_and_discloses_no_exclusion_details() {
+        for mixed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let job = installable_job(&temp, mixed);
+            let mut metadata = PackMetadata {
+                modpack_name: "Fixture".into(),
+                ..Default::default()
+            };
+            let prepared =
+                prepare(&job, temp.path(), Some(&mut metadata), Default::default()).unwrap();
+            assert_eq!(prepared.excluded_source_files, usize::from(mixed));
+            let public = json!({"metadata": metadata, "v2": metadata.stats_v2});
+            // An omitted author note must stay omitted: the site can match an
+            // existing release even when the client did not send pack_id.
+            assert!(public["metadata"].get("description").is_none());
+            assert!(public["metadata"].get("changelog").is_none());
+            assert_eq!(
+                public["v2"]["files"]
+                    .get("supported_files_only")
+                    .and_then(|v| v.as_bool()),
+                mixed.then_some(true),
+            );
+            for stats in [&public["metadata"]["stats"], &public["v2"]["strings"]] {
+                assert_eq!(
+                    stats
+                        .get("coverage_percent")
+                        .map(|value| value.as_f64().unwrap()),
+                    (!mixed).then_some(100.0),
+                );
+            }
+            let forbidden = [
+                "private_book",
+                "NEVER_SEND_PRIVATE_BOOK",
+                "both.jar",
+                &job.record.modpack,
+            ];
+            let public = public.to_string();
+            assert!(!public.contains("excluded_source_files"));
+            for needle in forbidden {
+                assert!(!public.contains(needle));
+            }
+            let files = prepared.files;
+            let lock = fs::read_to_string(files.moru_lock.unwrap()).unwrap();
+            assert_eq!(lock::Lock::parse(&lock).unwrap().entry_count(), 3);
+            for needle in forbidden {
+                assert!(!lock.contains(needle));
+            }
+            for path in [
+                files.resource_pack,
+                files.resource_pack_bilingual,
+                files.overrides,
+                files.overrides_bilingual,
+            ] {
+                let path = path.unwrap();
+                let resource = path
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("resource_pack");
+                let mut zip = Archive::open(&path).unwrap();
+                let names: BTreeSet<_> = zip.names().into_iter().collect();
+                let expected: &[&str] = if resource {
+                    &[
+                        "pack.mcmeta",
+                        "pack.png",
+                        "moru.lock",
+                        "assets/alpha/lang/ko_kr.json",
+                        "assets/beta/lang/ko_kr.json",
+                    ]
+                } else {
+                    &["kubejs/assets/pack/lang/ko_kr.json"]
+                };
+                assert_eq!(names, expected.iter().map(|s| s.to_string()).collect());
+                for name in names {
+                    let bytes = zip.read(&name).unwrap().unwrap();
+                    if name == "moru.lock" {
+                        assert_eq!(bytes, lock.as_bytes());
+                    }
+                    for needle in forbidden {
+                        assert!(
+                            !bytes
+                                .windows(needle.len())
+                                .any(|window| window == needle.as_bytes())
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn newly_unsupported_saved_rows_and_all_excluded_jobs_cannot_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let job = installable_job(&temp, true);
+        let root = Path::new(&job.record.modpack);
+        let mut metadata = PackMetadata::default();
+        let publish = |metadata: &mut PackMetadata| {
+            prepare(&job, temp.path(), Some(metadata), Default::default())
+                .err()
+                .unwrap()
+        };
+        metadata.modpack_name.clone_from(&job.record.modpack);
+        assert!(publish(&mut metadata).contains("not a local path"));
+        metadata.modpack_name = "Fixture".into();
+        metadata.modpack_version = Some(r"C:\Users\local\instance".into());
+        assert!(publish(&mut metadata).contains("not a local path"));
+        metadata.modpack_version = None;
+        fs::write(
+            root.join("manifest.json"),
+            br#"{"manifestType":"minecraftModpack","minecraft":{"version":"1.21.1"}}"#,
+        )
+        .unwrap();
+        assert!(publish(&mut metadata).contains("Minecraft version has changed"));
+        fs::remove_file(root.join("manifest.json")).unwrap();
+        fs::write(
+            root.join("mods/both.jar"),
+            write_zip(&[EXCLUDED_BOOK]).unwrap(),
+        )
+        .unwrap();
+        assert!(publish(&mut metadata).contains("source changed"));
+        fs::remove_file(root.join("kubejs/assets/pack/lang/en_us.json")).unwrap();
+        job.write_result(&json!({"job":"export","entries":[],"stats":Stats::default()}))
+            .unwrap();
+        assert!(publish(&mut metadata).contains("no translated rows can be delivered"));
+    }
+
+    #[test]
+    fn partial_publication_preserves_caller_supplied_notes_verbatim() {
+        let temp = tempfile::tempdir().unwrap();
+        let job = installable_job(&temp, true);
+        let description = "𠀀".repeat(2500);
+        let changelog = "작성자가 남긴 변경 기록\n두 번째 줄";
+        let mut metadata = PackMetadata {
+            modpack_name: "Fixture".into(),
+            description: Some(description.clone()),
+            changelog: Some(changelog.into()),
+            ..Default::default()
+        };
+        let prepared = prepare(&job, temp.path(), Some(&mut metadata), Default::default()).unwrap();
+        assert!(prepared.excluded_source_files > 0);
+        assert_eq!(metadata.description.as_deref(), Some(description.as_str()));
+        assert_eq!(metadata.changelog.as_deref(), Some(changelog));
     }
 
     #[test]

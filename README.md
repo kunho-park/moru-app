@@ -97,6 +97,8 @@ Manual export keeps the standard resource pack and overrides together whenever b
 
 New installs default to publishing validated translations and contributing supported reports. Turn participation off in settings, or uncheck publication for one job before its single native confirmation. That job stays private after a pause or app restart: neither translations nor reports are sent automatically. Older jobs without recorded consent are private too. Tutorial and scripted jobs never publish; sending images to a model always needs separate consent. Installed previews connect to `https://moru.gg`.
 
+**Preview 0.1.4 — retry a completed job:** If 0.1.3 refused publication with `source files cannot be translated or installed`, keep the original instance folder and saved job, install the update, open the job in history and choose *Publish*. No new model calls are needed. Only verified, installable output is uploaded; the excluded file count stays on the local receipt. Partial patches carry a version-scoped flag instead of a pack-wide coverage percentage. Republishing does not replace the existing author’s description or changelog. Unresolved failures, pending supported rows or a changed source still block publication.
+
 `moru translate` reuses validated lines from the same language pair and glossary. `--no-tm` skips the memory.
 To bring over 1.4.0's memory, run `moru tm import-v1` (or pass the path to `tm.sqlite3`). It reads the old file without changing it
 and keeps existing entries in the new `memory.sqlite3`. The old file is under `%LOCALAPPDATA%\moru\moru` on Windows or

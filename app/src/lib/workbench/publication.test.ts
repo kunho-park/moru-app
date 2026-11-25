@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Locale } from './ipc';
-import { publicationCopy, publicationStage } from './publication';
+import { exclusionNote, publicationCopy, publicationStage } from './publication';
 
 const site = 'https://moru.gg';
 const example = {
@@ -23,6 +23,18 @@ test('a known failure is retryable but an unconfirmed registration is not a rece
   expect(publicationStage(example, site, true)).toBe('failed');
   expect(publicationStage({ ...example, publication_pending: true }, site, true)).toBe('unconfirmed');
   expect(publicationStage({ ...example, publication_pending: true, publication: receipt }, site, true)).toBe('published');
+});
+
+test('exclusions are local counts from this run or from the saved publication', () => {
+  for (const locale of ['ko', 'en', 'ja', 'zh-CN'] as const) {
+    const run = { unsupported_files: ['private-name'] };
+    expect(exclusionNote(locale, null)).toBeNull(); // Completed job reopened before publishing.
+    expect(exclusionNote(locale, null, run)).toContain('1');
+    expect(exclusionNote(locale, null, run)).not.toContain('private-name');
+    expect(exclusionNote(locale, { ...receipt, excluded_source_files: 16 }, run)).toContain('16');
+    expect(exclusionNote(locale, { ...receipt, excluded_source_files: 0 })).toContain('0');
+    expect(exclusionNote(locale, receipt)).toBe(publicationCopy(locale).exclusionsNotRecorded);
+  }
 });
 
 test('every desktop locale has consent, pending, and receipt actions', () => {

@@ -128,6 +128,10 @@ pub struct StringStats {
 pub struct FileStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<u64>,
+    /// True only when an unreadable or un-installable source was excluded.
+    /// Describes this version only; never includes the count, filenames or paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_files_only: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub by_category: Vec<FileCategoryStats>,
     #[serde(skip_serializing_if = "Option::is_none")]

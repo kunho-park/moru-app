@@ -964,6 +964,7 @@ components:
           type: object
           properties:
             count: { type: integer }
+            supported_files_only: { type: boolean, description: 'True when this version contains only the verified installable subset. The excluded count and paths stay local; omit pack-wide coverage and leave author notes untouched.' }
             by_category:
               type: array
               items:

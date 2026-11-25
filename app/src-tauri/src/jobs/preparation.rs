@@ -229,11 +229,7 @@ impl<'a> Run<'a> {
             };
             if sharing_enabled() {
                 self.phase("publish");
-                let published = self
-                    .wb
-                    .check_bound_instance(&job)
-                    .and_then(|()| verify_source(&job))
-                    .and_then(|()| self.runtime.block_on(self.wb.publish_approved(&job, None)));
+                let published = self.runtime.block_on(self.wb.publish_approved(&job));
                 match published {
                     Ok(receipt) => publication = Some(receipt),
                     Err(error) => publication_error = Some(error),
@@ -330,8 +326,7 @@ impl<'a> Run<'a> {
         {
             return Ok(None);
         }
-        self.wb.check_bound_instance(job)?;
-        verify_source(job)?;
+        self.wb.check_job_source(job)?;
         if !resume && upload {
             job.record.options.auto_publish = true;
             job.save().map_err(detail)?;

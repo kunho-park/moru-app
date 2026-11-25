@@ -2,12 +2,14 @@
   import { Check, Send } from '@lucide/svelte';
   import ExportReceipt from './ExportReceipt.svelte';
   import type { Job } from './ipc';
-  import { publicationCopy, publicationStage } from './publication';
+  import { exclusionNote, publicationCopy, publicationStage } from './publication';
   import type { WorkbenchState } from './state.svelte';
 
   let { wb, job }: { wb: WorkbenchState; job: Job } = $props();
   const text = $derived(publicationCopy(wb.locale));
-  const error = $derived(wb.runs.get(job.id)?.result?.publication_error);
+  const result = $derived(wb.runs.get(job.id)?.result);
+  const exclusions = $derived(exclusionNote(wb.locale, job.publication, result));
+  const error = $derived(result?.publication_error);
   const stage = $derived(publicationStage(job, wb.webOrigin, Boolean(error)));
   const readyAction = $derived(wb.webOrigin === 'https://moru.gg' ? text.shareOnMoru : text.prepare);
 </script>
@@ -32,6 +34,10 @@
         <p class="factline mono">{job.publication.url}</p>
       {:else if wb.webOrigin}
         <p class="factline mono">{wb.webOrigin}</p>
+      {/if}
+      {#if stage === 'ready' || stage === 'failed'}<p class="factline">{text.consent}</p>{/if}
+      {#if exclusions && (stage === 'published' || stage === 'ready' || stage === 'failed')}
+        <p class="factline">{exclusions}</p>
       {/if}
     </div>
     {#if stage !== 'unavailable'}

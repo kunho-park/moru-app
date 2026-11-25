@@ -53,7 +53,7 @@ pub fn run(args: PublishArgs) -> Result<ExitCode, String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let receipt = rt
+    let publication = rt
         .block_on(moru_runtime::publish_job(
             &job,
             metadata,
@@ -61,6 +61,6 @@ pub fn run(args: PublishArgs) -> Result<ExitCode, String> {
             &CancellationToken::new(),
         ))
         .map_err(|error| error.to_string())?;
-    crate::print_json(&serde_json::json!(receipt));
+    crate::print_json(&serde_json::json!(publication.receipt));
     Ok(ExitCode::SUCCESS)
 }

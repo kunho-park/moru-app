@@ -53,6 +53,13 @@ info:
     the manifests take an optional `source` (absent = en_us, what v1 apps
     get); POST /api/reports takes the app's bug and untranslatable
     reports. A v7 app that sends none of these keeps working unchanged.
+    Every `source_lang` / `target_lang` / `lang` / `source` locale is one of
+    the locales Minecraft ships (any language to any other; the server keeps
+    the list from the game's pack.mcmeta, currently 145 codes from 26.3,
+    including codes without a region such as `bar`, `tok`, `lzh` and script
+    subtags such as `be_latn`, `zlm_arab`); unknown codes get 400, and the
+    source and target of one translation must differ. Before v8 only ko_kr,
+    ja_jp, zh_cn and zh_tw were accepted as targets.
   version: "0.8.0"
   x-contract-version: 8
 servers:
@@ -1055,9 +1062,12 @@ components:
                 type: string
                 maxLength: 64
                 description: >
-                  Must contain the target language's letters (Hangul for ko,
-                  kana or kanji for ja, Han for zh, Cyrillic for ru ..., a Latin
-                  letter otherwise) and differ from `source`; URLs,
+                  Must contain the target language's letters: a script
+                  subtag in the locale decides (`be_latn` Latin, `zlm_arab`
+                  Arabic), otherwise the language does (Hangul for ko, kana
+                  or kanji for ja, Han for zh, Cyrillic for ru or ba, Tamil
+                  for ta ...); a language the server has no script for
+                  accepts any letter. It must also differ from `source`; URLs,
                   placeholders (%s, {0}, ${...}), § codes and control
                   characters on either side are refused.
               key_scope:

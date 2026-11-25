@@ -1,8 +1,7 @@
 //! Directory walks below the modpack root, in a fixed order so a scan
 //! gives the same result on every filesystem: each folder's matching files
 //! by name, then its subfolders by name. Names starting with `.` are
-//! skipped, the way launchers hide them; symlinked folders are followed
-//! once.
+//! skipped. Links into the selected root may be followed once.
 
 use std::collections::HashSet;
 use std::fs;
@@ -39,7 +38,7 @@ fn join(prefix: &str, name: &str) -> String {
 }
 
 /// `(files, folders)` of one directory, visible names only, sorted.
-fn list(dir: &Path) -> (Vec<String>, Vec<String>) {
+fn list(dir: &Path, root: &Path) -> (Vec<String>, Vec<String>) {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -52,11 +51,21 @@ fn list(dir: &Path) -> (Vec<String>, Vec<String>) {
         if is_hidden(&name) {
             continue;
         }
-        // Follows symlinks, so a linked folder or file counts as one.
-        match fs::metadata(entry.path()) {
-            Ok(meta) if meta.is_dir() => dirs.push(name),
-            Ok(meta) if meta.is_file() => files.push(name),
-            _ => {}
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            dirs.push(name);
+        } else if kind.is_file() {
+            files.push(name);
+        } else if let Ok(link) = entry.path().canonicalize()
+            && link.starts_with(root)
+        {
+            if link.is_dir() {
+                dirs.push(name);
+            } else if link.is_file() {
+                files.push(name);
+            }
         }
     }
     files.sort();
@@ -66,7 +75,16 @@ fn list(dir: &Path) -> (Vec<String>, Vec<String>) {
 
 /// Files directly in `root/rel`, as root-relative paths.
 pub fn files_in(root: &Path, rel: &str, pattern: NamePattern) -> Vec<String> {
-    list(&root.join(rel))
+    let Ok(root) = root.canonicalize() else {
+        return Vec::new();
+    };
+    let Ok(dir) = root.join(rel).canonicalize() else {
+        return Vec::new();
+    };
+    if !dir.starts_with(&root) {
+        return Vec::new();
+    }
+    list(&dir, &root)
         .0
         .into_iter()
         .filter(|name| pattern.matches(name))
@@ -78,7 +96,9 @@ pub fn files_in(root: &Path, rel: &str, pattern: NamePattern) -> Vec<String> {
 pub fn files_below(root: &Path, rel: &str, pattern: NamePattern) -> Vec<String> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    walk(root, rel.to_owned(), pattern, &mut seen, &mut found);
+    if let Ok(root) = root.canonicalize() {
+        walk(&root, rel.to_owned(), pattern, &mut seen, &mut found);
+    }
     found
 }
 
@@ -93,10 +113,10 @@ fn walk(
     let Ok(canonical) = fs::canonicalize(&dir) else {
         return;
     };
-    if !seen.insert(canonical) {
+    if !canonical.starts_with(root) || !seen.insert(canonical) {
         return;
     }
-    let (files, dirs) = list(&dir);
+    let (files, dirs) = list(&dir, root);
     found.extend(
         files
             .into_iter()

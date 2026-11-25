@@ -358,12 +358,8 @@ fn stale_output_trees_are_wiped() {
 }
 
 #[test]
-fn files_of_other_handlers_are_refused_untouched() {
+fn a_missing_structured_template_leaves_the_previous_export_untouched() {
     let tmp = tempfile::tempdir().unwrap();
-    write(
-        &tmp.path().join("modpack/patchouli_books/b/en_us/e.json"),
-        r#"{"name": "Book"}"#,
-    );
     let stale = tmp.path().join("out/resourcepack/x");
     write(&stale, "");
     let error = generate(
@@ -376,13 +372,7 @@ fn files_of_other_handlers_are_refused_untouched() {
         )],
     )
     .unwrap_err();
-    assert!(matches!(
-        error,
-        OutputError::Unsupported {
-            handler: "patchouli",
-            ..
-        }
-    ));
+    assert!(matches!(error, OutputError::Io(e) if e.kind() == io::ErrorKind::NotFound));
     assert!(stale.exists());
 }
 

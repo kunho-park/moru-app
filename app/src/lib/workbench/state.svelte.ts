@@ -1,0 +1,420 @@
+import { SvelteMap } from 'svelte/reactivity';
+import { copy, locales, type Key } from './copy';
+import {
+  basename, errorDetail,
+  type Account, type ChatAction, type DesktopClient, type Job, type JobEvent, type LanguagePair,
+  type Locale, type Scan, type Settings,
+} from './ipc';
+import { JobRun } from './run.svelte';
+
+export type Surface = 'lanes' | 'review' | 'log';
+export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'start' | 'resume' | 'pause' | 'cancel' | 'chat' | 'pictures' | 'world';
+export type DialogRequest = { kind: WindowName; id: string | null; text?: string };
+export type Notice = { title: Key; detail?: string };
+export const actions = [
+  ['translate', '번역', 'start'], ['folder', '폴더', 'chooseFolder'], ['scan', '확인', 'scan'],
+  ['pause', '일시정지', 'pause'], ['resume', '이어서', 'resume'], ['review', '검수', 'review'],
+  ['export', '내보내기', 'export'], ['publish', '올리기', 'publish'], ['logs', '로그', 'log'],
+  ['models', '모델', 'models'], ['settings', '설정', 'settings'], ['account', '로그인', 'account'],
+  ['pictures', '이미지', 'pictures'], ['world', '월드', 'world'],
+] as const satisfies readonly (readonly [string, string, Key])[];
+export type Command = typeof actions[number][0];
+export const toolLabel: Record<ChatAction, Key> = {
+  choose_folder: 'chooseFolder', scan: 'scan', start: 'start', pause: 'pause', resume: 'resume',
+  review: 'review', export: 'export', publish: 'publish', settings: 'settings', account: 'account',
+  pictures: 'pictures', world: 'world',
+};
+
+type Entry = { id: number } & (
+  { kind: 'user' | 'assistant'; text: string } | { kind: 'action'; action: ChatAction }
+);
+class Thread {
+  session: string | null = null;
+  inFlight = $state(false);
+  entries = $state<Entry[]>([]);
+  #next = 0;
+
+  text(kind: 'user' | 'assistant', text: string): void {
+    this.entries.push({ id: ++this.#next, kind, text });
+  }
+  append(text: string): void {
+    const last = this.entries.at(-1);
+    if (last?.kind === 'assistant') last.text += text;
+    else this.text('assistant', text);
+  }
+  action(action: ChatAction): void {
+    this.entries.push({ id: ++this.#next, kind: 'action', action });
+  }
+}
+
+function readPreference(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function writePreference(key: string, value: string): void {
+  try { localStorage.setItem(key, value); } catch { /* UI preferences are optional. */ }
+}
+const localeKey = 'moru:display-language';
+const setupKey = 'moru:first-setup-dismissed';
+const normalizeLocale = (value: string) => value.trim().toLowerCase().replaceAll('-', '_');
+
+export class WorkbenchState {
+  readonly client: DesktopClient;
+  connection = $state<'loading' | 'connected' | 'offline' | 'error'>('loading');
+  bootProblem = $state<string | null>(null);
+  notice = $state.raw<Notice | null>(null);
+  locale = $state<Locale>('ko');
+  text = $derived(copy(this.locale));
+  #number = $derived(new Intl.NumberFormat(this.locale));
+  #money = $derived(new Intl.NumberFormat(this.locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 }));
+  #date = $derived(new Intl.DateTimeFormat(this.locale, { dateStyle: 'medium', timeStyle: 'short' }));
+  #clock = $derived(new Intl.DateTimeFormat(this.locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+  version = $state('');
+  previewBuild = $state(false);
+  webOrigin = $state<string | null>(null);
+  settings = $state.raw<Settings | null>(null);
+  account = $state.raw<Account | null>(null);
+  jobs = $state.raw<Job[]>([]);
+  jobId = $state<string | null>(null);
+  job = $derived(this.jobs.find((job) => job.id === this.jobId) ?? null);
+  folder = $state<string | null>(null);
+  example = $state(false);
+  source = $state('en_us');
+  target = $state('ko_kr');
+  pair = $derived({ source: normalizeLocale(this.source), target: normalizeLocale(this.target) });
+  validPair = $derived(/^[a-z0-9_]+$/.test(this.pair.source) && /^[a-z0-9_]+$/.test(this.pair.target) && this.pair.source !== this.pair.target);
+  scan = $state.raw<Scan | null>(null);
+  checked = $derived(this.scan?.folder === this.folder && this.scan?.source === this.pair.source &&
+    this.scan?.target === this.pair.target ? this.scan : null);
+  attaching = $state(false);
+  scanning = $state(false);
+  live = $state<JobRun | null>(null);
+  liveId = $state<string | null>(null);
+  runs = new SvelteMap<string, JobRun>();
+  run = $derived(this.jobId ? this.runs.get(this.jobId) ?? null : this.liveId ? null : this.live);
+  pane = $state<Surface>('lanes');
+  dialog = $state.raw<DialogRequest | null>(null);
+  setup = $state(false);
+  #draft = new Thread();
+  #threads = new SvelteMap<string, Thread>();
+  thread = $derived(this.jobId ? this.#threads.get(this.jobId) ?? this.#draft : this.#draft);
+  #allowedChat = new Set<string>();
+
+  constructor(client: DesktopClient) {
+    this.client = client;
+    const stored = readPreference(localeKey);
+    if (stored && Object.hasOwn(locales, stored)) this.locale = stored as Locale;
+  }
+
+  number(value: number): string { return this.#number.format(value); }
+  money(value: number): string { return this.#money.format(value); }
+  date(value: number): string { return this.#date.format(value); }
+  time(value: number): string { return this.#clock.format(value); }
+
+  async initialize(): Promise<void> {
+    if (this.client.kind === 'offline') {
+      this.connection = 'offline';
+      return;
+    }
+    this.connection = 'loading';
+    this.bootProblem = null;
+    try {
+      const initial = await this.client.call('workspace_state', {});
+      this.jobs = initial.jobs.toSorted((a, b) => b.updated_ms - a.updated_ms);
+      this.version = initial.version;
+      this.previewBuild = initial.preview;
+      this.webOrigin = initial.web_origin;
+      this.folder = initial.selected_folder;
+      this.example = initial.selected_is_example ?? false;
+      this.settings = initial.settings;
+      this.account = initial.account;
+      this.#setLocale(initial.settings.ui_locale);
+      this.setup = !initial.settings.translate_model && !initial.jobs.length && !readPreference(setupKey);
+      this.connection = 'connected';
+    } catch (problem) {
+      this.bootProblem = errorDetail(problem);
+      this.connection = 'error';
+    }
+  }
+
+  #setLocale(locale: Locale): void {
+    this.locale = Object.hasOwn(locales, locale) ? locale : 'ko';
+    writePreference(localeKey, this.locale);
+  }
+
+  async setLanguage(locale: Locale): Promise<void> {
+    if (this.settings) await this.saveSettings({ ...this.settings, ui_locale: locale });
+    else this.#setLocale(locale);
+  }
+
+  async saveSettings(settings: Settings): Promise<void> {
+    const saved = await this.client.call('save_settings', { settings });
+    if (saved.translate_model !== this.settings?.translate_model) this.scan = null;
+    this.settings = saved;
+    this.#setLocale(saved.ui_locale);
+  }
+
+  dismissSetup(): void {
+    this.setup = false;
+    writePreference(setupKey, '1');
+  }
+
+  #upsert(job: Job): void {
+    const previous = this.jobs.find((candidate) => candidate.id === job.id);
+    const next = { ...previous, ...job };
+    this.jobs = [next, ...this.jobs.filter(({ id }) => id !== job.id)].sort((a, b) => b.updated_ms - a.updated_ms);
+  }
+
+  showJob(id: string): void {
+    if (!this.#threads.has(id)) this.#threads.set(id, new Thread());
+    this.jobId = id;
+    this.pane = 'lanes';
+    this.notice = null;
+  }
+
+  newJob(): void {
+    this.jobId = null;
+    this.pane = 'lanes';
+    this.notice = null;
+  }
+
+  jobStatus(job: Job): Key {
+    if (this.runs.get(job.id)?.error) return 'failed';
+    if (job.state === 'running' && this.liveId !== job.id) return 'interrupted';
+    return job.state;
+  }
+
+  canResume(job = this.job): boolean {
+    return Boolean(job && !this.live && (job.state === 'paused' || job.state === 'running'));
+  }
+
+  async attach(example = false): Promise<boolean> {
+    if (this.connection !== 'connected' || this.attaching || this.scanning) return false;
+    this.notice = null;
+    this.attaching = true;
+    try {
+      const folder = await this.client.call(example ? 'choose_example' : 'choose_folder', {});
+      if (!folder) return false;
+      this.newJob();
+      this.folder = folder;
+      this.example = example;
+      this.scan = null;
+      return true;
+    } catch (error) {
+      this.notify('error', error);
+      return false;
+    } finally {
+      this.attaching = false;
+    }
+  }
+
+  async scanSelected(): Promise<boolean> {
+    if (this.connection !== 'connected' || this.attaching || this.scanning) return false;
+    if (!this.folder) { this.notify('noFolder'); return false; }
+    if (!this.validPair) { this.notify('invalidPair'); return false; }
+    const folder = this.folder;
+    const pair = this.pair;
+    const model = this.settings?.translate_model;
+    this.notice = null;
+    this.scan = null;
+    this.scanning = true;
+    try {
+      const result = await this.client.call('scan_selected', pair);
+      if (folder !== this.folder || model !== this.settings?.translate_model) return false;
+      this.scan = result;
+      return true;
+    } catch (error) {
+      this.notify('error', error);
+      return false;
+    } finally {
+      this.scanning = false;
+    }
+  }
+
+  open(kind: WindowName, id = this.jobId): void {
+    this.notice = null;
+    this.dialog = { kind, id };
+  }
+
+  close(): void { this.dialog = null; }
+
+  notify(title: Key, error?: unknown): void {
+    this.notice = error == null ? { title } : { title, detail: errorDetail(error) };
+  }
+
+  async runTranslation(resumeId: string | null, allowUpload: boolean): Promise<void> {
+    if (this.live || this.connection !== 'connected') return;
+    const resume = resumeId ? this.jobs.find(({ id }) => id === resumeId) : null;
+    if (resumeId ? !resume || !this.canResume(resume) : !this.checked?.entries || !this.settings?.translate_model) return;
+    const example = resume ? resume.is_example : this.example;
+    allowUpload = allowUpload && !example && Boolean(this.settings?.auto_upload && this.webOrigin);
+    const run = new JobRun();
+    const draft = this.#draft;
+    let id = resumeId;
+    this.live = run;
+    this.liveId = id;
+    this.close();
+    this.notice = null;
+    if (id) {
+      this.runs.set(id, run);
+      this.showJob(id);
+    } else this.newJob();
+    const accept = (message: JobEvent) => {
+      if (run.ended !== null) return;
+      if (message.event === 'job') {
+        id = message.job.id;
+        this.liveId = id;
+        this.#upsert(message.job);
+        if (!resumeId) {
+          this.#threads.set(id, draft);
+          this.#draft = new Thread();
+        }
+        this.runs.set(id, run);
+        this.showJob(id);
+      }
+      run.accept(message);
+    };
+    try {
+      const result = resumeId
+        ? await this.client.call('resume_job', { id: resumeId, allowUpload }, accept)
+        : await this.client.call('start_job', { ...this.pair, allowUpload }, accept);
+      run.finish(result);
+      this.#upsert(result.job);
+      if (result.publication) this.#upsert({ ...result.job, publication: result.publication });
+    } catch (error) {
+      run.finish(undefined, errorDetail(error));
+      if (!id) this.notify('error', error);
+    } finally {
+      this.live = null;
+      this.liveId = null;
+    }
+  }
+
+  async signal(id: string | null, mode: 'pause' | 'cancel'): Promise<void> {
+    const run = this.live;
+    if (!run || run.signal || !id || this.liveId !== id) return;
+    this.notice = null;
+    run.signal = mode;
+    try {
+      await this.client.call(mode === 'pause' ? 'pause_job' : 'cancel_job', { id });
+    } catch (error) {
+      run.signal = null;
+      this.notify('error', error);
+    }
+  }
+
+  async signIn(): Promise<void> { this.account = await this.client.call('login_web', {}); }
+  async signOut(): Promise<void> { await this.client.call('logout_web', {}); this.account = null; }
+
+  async joinDiscord(): Promise<void> {
+    try { await this.client.call('join_community', {}); }
+    catch (error) { this.notify('error', error); }
+  }
+
+  async publish(job: Job): Promise<void> {
+    if (job.is_example || job.state !== 'completed') return;
+    const publication = await this.client.call('publish_job', { id: job.id });
+    this.#upsert({ ...job, publication });
+  }
+
+  async openPack(id: string): Promise<void> {
+    await this.client.call('open_pack', { id });
+  }
+
+  doCommand(command: Command): void {
+    switch (command) {
+      case 'translate':
+        this.newJob();
+        this.open('start');
+        break;
+      case 'folder': void this.attach(); break;
+      case 'scan': this.newJob(); void this.scanSelected(); break;
+      case 'pause':
+        if (this.liveId) void this.signal(this.liveId, 'pause');
+        else this.notify('noJob');
+        break;
+      case 'resume': this.open('resume'); break;
+      case 'review': this.pane = 'review'; break;
+      case 'export': this.open('export'); break;
+      case 'publish': this.open('publish'); break;
+      case 'logs': this.pane = 'log'; break;
+      case 'pictures': case 'world': this.open(command); break;
+      case 'models': this.open('models'); break;
+      case 'settings': this.open('settings'); break;
+      case 'account': this.open('account'); break;
+    }
+  }
+
+  tool(action: ChatAction): void {
+    switch (action) {
+      case 'choose_folder': this.open('folder'); break;
+      case 'scan': this.doCommand('scan'); break;
+      case 'start': this.doCommand('translate'); break;
+      case 'pause': this.open('pause', this.liveId); break;
+      case 'resume': this.open('resume'); break;
+      case 'review': this.doCommand('review'); break;
+      case 'export': this.open('export'); break;
+      case 'publish': this.open('publish'); break;
+      case 'pictures': case 'world': this.open(action); break;
+      case 'settings': this.open('settings'); break;
+      case 'account': this.open('account'); break;
+    }
+  }
+
+  submit(input: string): void {
+    const text = input.trim();
+    if (!text || this.connection !== 'connected') return;
+    if (text.startsWith('/')) {
+      const match = actions.find(([english, korean]) => text === `/${english}` || text === `/${korean}`);
+      if (match) this.doCommand(match[0]);
+      else this.notify('unknownCommand');
+      return;
+    }
+    const model = this.settings?.lead_model;
+    if (!model) {
+      if (text.toLocaleLowerCase() === this.text.examplePrompt.toLocaleLowerCase()) {
+        this.#draft.text('user', text);
+        this.doCommand('translate');
+      } else this.notify('noChatModel');
+      return;
+    }
+    if (this.thread.inFlight) return;
+    if (!this.#allowedChat.has(model)) {
+      this.open('chat');
+      this.dialog = { kind: 'chat', id: this.jobId, text };
+    } else void this.sendChat(text);
+  }
+
+  async sendChat(text: string): Promise<void> {
+    const model = this.settings?.lead_model;
+    const thread = this.thread;
+    if (!model || thread.inFlight) return;
+    this.#allowedChat.add(model);
+    this.close();
+    this.notice = null;
+    thread.text('user', text);
+    thread.inFlight = true;
+    try {
+      const result = await this.client.call('chat', { text, id: thread.session }, (message) => {
+        if (message.event === 'text') thread.append(message.text);
+        else {
+          thread.action(message.action);
+          if (!this.dialog && this.thread === thread) this.tool(message.action);
+        }
+      });
+      thread.session = result.id;
+    } catch (error) {
+      if (this.thread === thread) this.notify('error', error);
+    } finally {
+      thread.inFlight = false;
+    }
+  }
+}
+
+export function jobName(job: Job): string { return basename(job.modpack); }
+export function estimate(scan: Scan | null): { low: number; high: number } | null {
+  const low = scan?.estimate_expected_usd;
+  const high = scan?.estimate_conservative_usd;
+  if (low == null && high == null) return null;
+  return { low: low ?? high!, high: high ?? low! };
+}
+export function languagePair(pair: LanguagePair): string { return `${pair.source} → ${pair.target}`; }

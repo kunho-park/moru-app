@@ -20,7 +20,7 @@ use crate::parsers::Entries;
 
 /// Bumped whenever what a record holds, or how members are chosen,
 /// changes.
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 4;
 
 /// Size and modification time: what tells an archive changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,9 +46,13 @@ pub struct MemberRecord {
     pub name: String,
     /// xxh3-64 of the member's bytes.
     pub hash: u64,
-    /// The language handler's entries, before resource-pack overrides.
+    /// Text slots extracted from the unmodified member, before source overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entries: Option<Entries>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_review: Vec<String>,
 }
 
 /// One archive.

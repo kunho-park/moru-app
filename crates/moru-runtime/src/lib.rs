@@ -63,17 +63,23 @@ pub fn run_glossary(
     }
 }
 
-pub fn job_glossary(data: &Path, job: &JobDir, offline: bool) -> Result<RunGlossary, String> {
+pub fn job_glossary(
+    data: &Path,
+    job: &JobDir,
+    offline: bool,
+    files: &[moru_translate::LaneFile],
+) -> Result<RunGlossary, String> {
     let pair = LangPair::new(&job.record.source, &job.record.target);
     if let Some(saved) = job.load_glossary(&pair).map_err(|e| e.to_string())? {
         return Ok(saved);
     }
-    let (terms, version) = run_glossary(
+    let (mut terms, version) = run_glossary(
         data,
         &pair,
         job.record.options.minecraft_version.as_deref(),
         offline,
     )?;
+    moru_translate::sources::harvest_into(std::sync::Arc::make_mut(&mut terms.rules), files);
     job.save_glossary(&terms.rules, version.as_deref())
         .map_err(|e| e.to_string())?;
     Ok(terms)

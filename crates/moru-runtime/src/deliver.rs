@@ -50,6 +50,9 @@ fn prepare(
     let mut config = OutputConfig::new(&record.modpack, &trees.path().to_string_lossy());
     config.source_locale.clone_from(&record.source);
     config.target_locale.clone_from(&record.target);
+    config
+        .minecraft_version
+        .clone_from(&record.options.minecraft_version);
     config.pack_format = output::pack_format_for_minecraft_version(
         record.options.minecraft_version.as_deref(),
         config.pack_format,

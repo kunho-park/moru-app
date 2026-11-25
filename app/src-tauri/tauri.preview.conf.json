@@ -1,0 +1,6 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "moru Preview",
+  "identifier": "gg.moru.desktop.preview",
+  "build": { "features": ["native", "preview"] }
+}

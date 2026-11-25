@@ -1,0 +1,234 @@
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
+import type { WorldChange, WorldProposal, WorldScan } from './worldCopy';
+
+export type Locale = 'ko' | 'en' | 'ja' | 'zh-CN';
+export type ModelRole = 'lead_model' | 'translate_model' | 'review_model' | 'terms_model' | 'summarize_model' | 'review_merge_model';
+export type Settings = Record<ModelRole, string> & {
+  auto_upload: boolean;
+  report_errors: boolean;
+  report_untranslatable: boolean;
+  ui_locale: Locale;
+};
+export type Account = { name: string };
+export type Usage = { calls: number; input: number; output: number; cache_read: number; cache_write: number; cost: number };
+export type Pause = { reason: 'user' | 'quota' | 'rate_limit'; resume_at_ms: number | null; detail: string };
+export type Job = {
+  id: string;
+  modpack: string;
+  source: string;
+  target: string;
+  model: string;
+  state: 'running' | 'paused' | 'completed' | 'cancelled';
+  pause: Pause | null;
+  usage: Usage;
+  api_price_known: boolean;
+  is_example: boolean;
+  publication: Publication | null;
+  created_ms: number;
+  updated_ms: number;
+};
+export type Workspace = {
+  version: string;
+  jobs: Job[];
+  selected_folder: string | null;
+  selected_is_example?: boolean;
+  preview: boolean;
+  web_origin: string | null;
+  settings: Settings;
+  account: Account | null;
+};
+export type LanguagePair = { source: string; target: string };
+export type Scan = LanguagePair & {
+  folder: string;
+  files: number;
+  entries: number;
+  existing: number;
+  unsupported: string[];
+  manual_review: string[];
+  minecraft_version: string | null;
+  estimate_expected_usd?: number | null;
+  estimate_conservative_usd?: number | null;
+};
+export type Model = { id: string; name: string };
+export type ExportResult = { files: string[] };
+export type Publication = { url: string; pack_id: string };
+export type Stats = {
+  total_files: number;
+  total_entries: number;
+  translated_entries: number;
+  failed_entries: number;
+  tm_hits: number;
+  skipped_entries: number;
+  pending_entries: number;
+  usage: Usage;
+  duration_seconds: number;
+  coverage_percent: number;
+  quality_score: number;
+};
+export type RunResult = {
+  job: Job;
+  stats: Stats;
+  unsupported_files: string[];
+  export: ExportResult | null;
+  export_error: string | null;
+  publication: Publication | null;
+  publication_error: string | null;
+  report_warning: string | null;
+};
+export type JobEvent =
+  | { event: 'job'; job: Job }
+  | { event: 'plan'; total: number; settled: number }
+  | { event: 'progress'; file: string; done: number; total: number }
+  | { event: 'batch_started'; request_id: number; file: string; key: string; entries: number }
+  | { event: 'batch_finished'; request_id: number }
+  | { event: 'entry_done'; key: string; source: string; translated: string }
+  | { event: 'entry_failed'; file: string; key: string; errors: string[] }
+  | { event: 'usage'; usage: Usage }
+  | { event: 'paused'; pause: Pause };
+export type ChatAction = 'choose_folder' | 'scan' | 'start' | 'pause' | 'resume' | 'review' | 'export' | 'publish' | 'settings' | 'account' | 'pictures' | 'world';
+export type ChatEvent = { event: 'text'; text: string } | { event: 'action'; action: ChatAction };
+export type RowId = { file: string; key: string; source_digest: string };
+export type ReviewFilter = 'all' | 'failed' | 'warning' | 'pending';
+export type EntryStatus = 'passed' | 'warning' | 'failed' | 'tm_hit' | 'skipped' | 'pending';
+export type ReviewRow = {
+  id: RowId;
+  source_text: string;
+  translated_text: string | null;
+  status: EntryStatus;
+  errors: string[];
+  revision: number;
+  reviewed: boolean;
+};
+export type ReviewChange = {
+  id: RowId;
+  before: string | null;
+  after: string;
+  revision: number;
+  issues: { code: string; message: string; blocking: boolean }[];
+  baseline: unknown;
+};
+/** Native stamps and baselines must round-trip unchanged. */
+export type ReviewPreview = {
+  job: unknown;
+  changes: ReviewChange[];
+  failures: { id: RowId; errors: string[] }[];
+};
+export type ReviewBatch = { id: number; rows: number; undone: boolean };
+export type PictureRegion = { rect: { x: number; y: number; width:number; height:number }; source: string; translation: string };
+
+type Empty = Record<string, never>;
+type JobArg = { id: string };
+type Commands = {
+  workspace_state: [Empty, Workspace];
+  choose_folder: [Empty, string | null];
+  choose_example: [Empty, string];
+  scan_selected: [LanguagePair, Scan];
+  picture_list: [Empty, {path:string; asset:string}[]];
+  picture_open: [{path:string}, {id:string; width:number; height:number; png:string}];
+  picture_analyze: [{id:string; model:string; source:string; target:string}, PictureRegion[]];
+  picture_preview: [{id:string; regions:PictureRegion[]; mode:'box'|'redraw'; model:string; target:string; overlay:string|null},{token:string; png:string}];
+  picture_save: [{id:string; token:string},string|null];
+  world_scan: [Empty, WorldScan|null];
+  world_translate: [{digest:string;source:string;target:string;model:string},WorldProposal];
+  world_copy: [{digest:string;changes:WorldChange[]},string|null];
+  save_settings: [{ settings: Settings }, Settings];
+  set_provider_key: [{ provider: string; key: string }, null];
+  model_catalog: [{ provider: string; query: string }, Model[]];
+  start_job: [LanguagePair & { allowUpload: boolean }, RunResult, JobEvent];
+  resume_job: [JobArg & { allowUpload: boolean }, RunResult, JobEvent];
+  pause_job: [JobArg, null];
+  cancel_job: [JobArg, null];
+  review_rows: [JobArg & { filter: ReviewFilter }, ReviewRow[]];
+  review_replace: [JobArg & { filter: ReviewFilter; find: string; replacement: string }, ReviewPreview];
+  review_edit: [JobArg & { edits: { id: RowId; text: string }[] }, ReviewPreview];
+  review_retranslate: [JobArg & { rows: RowId[] }, ReviewPreview];
+  review_commit: [JobArg & { preview: ReviewPreview; rows: RowId[] }, ReviewBatch];
+  review_batches: [JobArg, ReviewBatch[]];
+  review_undo: [JobArg & { batch: number }, ReviewBatch];
+  export_job: [JobArg, ExportResult | null];
+  publish_job: [JobArg, Publication];
+  login_web: [Empty, Account];
+  logout_web: [Empty, null];
+  join_community: [Empty, null];
+  open_pack: [JobArg, null];
+  chat: [{ text: string; id: string | null }, { id: string; usage: (Omit<Usage, 'cost'> & { role: string; cost: number | null })[] }, ChatEvent];
+};
+
+type Cmd = keyof Commands;
+type EventFor<C extends Cmd> = Commands[C] extends [unknown, unknown, infer Message] ? Message : never;
+export interface DesktopClient {
+  readonly kind: 'native' | 'bridge' | 'offline';
+  call<C extends Cmd>(command: C, args: Commands[C][0], onEvent?: (event: EventFor<C>) => void): Promise<Commands[C][1]>;
+}
+
+const native: DesktopClient = {
+  kind: 'native',
+  call<C extends Cmd>(command: C, args: Commands[C][0], callback?: (event: EventFor<C>) => void) {
+    if (!callback) return invoke<Commands[C][1]>(command, args);
+    const onEvent = new Channel<EventFor<C>>();
+    onEvent.onmessage = callback;
+    return invoke<Commands[C][1]>(command, { ...args, onEvent });
+  },
+};
+
+const bridge: DesktopClient = {
+  kind: 'bridge',
+  call<C extends Cmd>(command: C, args: Commands[C][0], callback?: (event: EventFor<C>) => void) {
+    if (command === 'set_provider_key') return Promise.reject(new Error('Key storage requires the installed app.'));
+    // Keep compatibility with the desktop app's ES2023 WebView target.
+    return new Promise<Commands[C][1]>((resolve, reject) => {
+      const url = new URL('/_moru/ipc', location.href);
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(url);
+      let finished = false;
+      const finish = (record: { result: Commands[C][1] } | { error: unknown }) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(connectTimeout);
+        socket.close();
+        if ('error' in record) reject(record.error);
+        else resolve(record.result);
+      };
+      const connectTimeout = setTimeout(() => finish({ error: new Error('Desktop bridge did not connect.') }), 5_000);
+      socket.onopen = () => {
+        clearTimeout(connectTimeout);
+        socket.send(JSON.stringify({ command, args }));
+      };
+      socket.onmessage = ({ data }) => {
+        try {
+          const record = JSON.parse(data) as { event: EventFor<C> } | { result: Commands[C][1] } | { error: string };
+          if ('event' in record) callback?.(record.event);
+          else if ('result' in record || 'error' in record) finish(record);
+          else finish({ error: new Error('Invalid desktop bridge response.') });
+        } catch (error) {
+          finish({ error });
+        }
+      };
+      socket.onerror = socket.onclose = () => finish({ error: new Error('Desktop bridge disconnected.') });
+    });
+  },
+};
+
+const offline: DesktopClient = {
+  kind: 'offline',
+  call: () => Promise.reject(new Error('Desktop IPC is unavailable in this browser.')),
+};
+
+export function createDesktopClient(): DesktopClient {
+  if (isTauri()) return native;
+  return import.meta.env.DEV && __MORU_DEV_BRIDGE__ ? bridge : offline;
+}
+
+export function errorDetail(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'string') return error;
+  return JSON.stringify(error) ?? String(error);
+}
+
+export function basename(path: string): string {
+  return path.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || path;
+}
+
+export function rowKey(id: RowId): string {
+  return JSON.stringify([id.file, id.key, id.source_digest]);
+}

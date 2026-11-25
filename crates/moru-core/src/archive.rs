@@ -29,9 +29,11 @@ pub fn member_path(archive: &str, member: &str) -> String {
 /// Anything else could escape the output folder once the name becomes a
 /// path on export, so such members are never offered.
 pub fn is_safe_name(name: &str) -> bool {
-    !name.starts_with('/')
-        && !name.contains('\0')
-        && !name.split(['/', '\\']).any(|part| part == "..")
+    !name.starts_with(['/', '\\'])
+        && !name.contains(['\0', ':'])
+        && !name
+            .split(['/', '\\'])
+            .any(|part| part == ".." || part.ends_with([' ', '.']))
 }
 
 /// One open archive.
@@ -129,19 +131,43 @@ impl<R: Read + Seek> Archive<R> {
     }
 }
 
+/// Selecting a pack is not permission to read through links to files outside it.
+pub(crate) fn confined_path(root: &Path, candidate: &Path) -> io::Result<std::path::PathBuf> {
+    let root = root.canonicalize()?;
+    let resolved = candidate.canonicalize()?;
+    if resolved.starts_with(&root) {
+        Ok(resolved)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file is outside the selected modpack",
+        ))
+    }
+}
+
 /// The bytes behind a scan path: a file below `root`, or a member of an
 /// archive below `root`. Absolute paths are taken as they are.
 pub fn read_path(root: &Path, path: &str) -> io::Result<Vec<u8>> {
+    let resolve = |name: &str| {
+        let input = Path::new(name);
+        if input.is_absolute() {
+            Ok(input.to_owned())
+        } else {
+            confined_path(root, &root.join(input))
+        }
+    };
     match split_member(path) {
-        Some((archive, member)) => Archive::open(&root.join(archive))?
-            .read(member)?
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("{archive} has no member {member}"),
-                )
-            }),
-        None => std::fs::read(root.join(path)),
+        Some((archive, member)) => {
+            Archive::open(&resolve(archive)?)?
+                .read(member)?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("{archive} has no member {member}"),
+                    )
+                })
+        }
+        None => std::fs::read(resolve(path)?),
     }
 }
 
@@ -155,7 +181,11 @@ pub struct NewMember<'a> {
 /// A zip holding `members` in the order given, with fixed timestamps so
 /// the same input always gives the same bytes.
 pub fn write_zip(members: &[NewMember<'_>]) -> io::Result<Vec<u8>> {
-    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    Ok(write_zip_to(Cursor::new(Vec::new()), members)?.into_inner())
+}
+
+pub fn write_zip_to<W: io::Write + Seek>(out: W, members: &[NewMember<'_>]) -> io::Result<W> {
+    let mut writer = ZipWriter::new(out);
     for member in members {
         let method = if member.deflate {
             CompressionMethod::Deflated
@@ -168,7 +198,7 @@ pub fn write_zip(members: &[NewMember<'_>]) -> io::Result<Vec<u8>> {
         )?;
         writer.write_all(member.data)?;
     }
-    Ok(writer.finish()?.into_inner())
+    Ok(writer.finish()?)
 }
 
 #[cfg(test)]

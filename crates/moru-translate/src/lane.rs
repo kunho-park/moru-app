@@ -711,6 +711,8 @@ impl<'a> Lane<'a> {
             let id = (rule.source.clone(), rule.target.clone());
             if bound_ids.contains(&id) && !base_ids.contains(&id) {
                 String::new()
+            } else if rule.from_mod {
+                "existing mod translation".to_owned()
             } else {
                 format!("user glossary ({})", rule.origin)
             }

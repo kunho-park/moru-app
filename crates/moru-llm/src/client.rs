@@ -29,8 +29,13 @@ pub struct Client {
 
 impl Client {
     pub fn new(model: Model, api_key: Option<String>) -> Self {
+        Self::with_http_client(model, api_key, reqwest::Client::new())
+    }
+
+    /// Lets an embedding app constrain redirects, proxies and request timeouts.
+    pub fn with_http_client(model: Model, api_key: Option<String>, http: reqwest::Client) -> Self {
         Client {
-            http: reqwest::Client::new(),
+            http,
             model,
             api_key,
             source: None,

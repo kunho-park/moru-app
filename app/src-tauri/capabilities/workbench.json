@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "workbench",
+  "description": "Translation workbench commands for the one bundled local webview. Dialog and opener APIs stay in Rust.",
+  "local": true,
+  "webviews": ["main"],
+  "permissions": [
+    "allow-workspace-state", "allow-choose-folder", "allow-choose-example", "allow-scan-selected",
+    "allow-picture-list", "allow-picture-open", "allow-picture-analyze", "allow-picture-preview", "allow-picture-save",
+    "allow-world-scan", "allow-world-translate", "allow-world-copy",
+    "allow-save-settings", "allow-set-provider-key", "allow-model-catalog", "allow-start-job",
+    "allow-resume-job", "allow-pause-job", "allow-cancel-job", "allow-review-rows", "allow-review-replace",
+    "allow-review-edit", "allow-review-retranslate", "allow-review-commit", "allow-review-batches",
+    "allow-review-undo", "allow-export-job", "allow-publish-job", "allow-login-web", "allow-logout-web",
+    "allow-join-community", "allow-open-pack", "allow-chat"
+  ]
+}

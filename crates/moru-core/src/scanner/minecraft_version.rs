@@ -60,7 +60,10 @@ pub fn detect(root: &Path) -> Option<String> {
         .into_iter()
         .flatten()
         {
-            let Ok(file) = File::open(dir.join(name)) else {
+            let allowed = if Some(dir) == parent { dir } else { root };
+            let Ok(file) =
+                crate::archive::confined_path(allowed, &dir.join(name)).and_then(File::open)
+            else {
                 continue;
             };
             let Ok(meta) =

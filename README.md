@@ -68,14 +68,14 @@ cargo test
 cargo run -p moru-cli -- golden check                           # compare with 1.4.0's recorded behaviour
 cargo run --release -p moru-cli -- scan path/to/modpack --timings
 cargo run -p moru-cli -- translate path/to/modpack --target ko_kr --model anthropic/claude-sonnet-4-5
-(cd app && bun install && bun run dev)                          # the UI in a browser
+(cd app && bun install && bun x tauri dev)                       # native workbench (bun run dev starts only the web UI)
 ```
 
 ```
 crates/moru-core/   scanning, parsers, placeholders, batching, validation, export, moru.lock
 crates/moru-translate/  the translation lane: 1.4.0's prompts, retries, pause and resume
 crates/moru-cli/    the moru command
-app/                the UI (Svelte)
+app/                native Tauri workbench with a Svelte UI
 design/             colour and type tokens shared with moru.gg
 golden/             what 1.4.0 produced for hundreds of inputs; the Rust tests compare against it
 contracts/          web-api.yaml, the API between the app and moru.gg
@@ -91,6 +91,12 @@ and keeps existing entries in the new `memory.sqlite3`. The old file is under `%
 `~/Library/Application Support/moru` on macOS.
 
 `moru review JOB list --filter failed` shows the lines that need work. `replace` and `edit` print a preview; `apply` saves the selected changes and `undo` reverts a batch. `moru review JOB export OUTPUT` writes installable archives, including a bilingual variant for short names. `moru publish JOB --name "Pack name"` uploads the reviewed files; failed or pending entries block publication.
+
+**Game text in main.** FTB Quests covers legacy per-object SNBT/NBT and external text, inline 1.20 chapters and 1.21.1 locale tables. FancyMenu v2/v3 layouts, Darkhax Tips, advancement display text, `tellraw`/titles/bossbars, and documented KubeJS display calls retain their original IDs, commands and actions. Dynamic script expressions stay in the source and appear in the scan’s manual-review list. For server text from a jar/zip, move the `moru-translation` folder from `overrides/moru-world-datapacks/` into the world’s `datapacks/` and enable it after the original.
+
+**Separate, local-only operations:**
+- `/world`: choose a closed Java save or extracted backup. Review sign faces, lectern pages, display entities and framed item names/lore; write only selected changes to a **new** complete save. Unknown/external chunks are reported and copied unchanged.
+- `/pictures` (beta): choose an eligible static PNG. Set text boxes by hand without a model, or approve one vision call. A local text box costs no additional call. Masked redraw is separately opt-in, one image edit per confirmation; it accepts up to 1024 px per side without scaling. Both modes keep the original dimensions and every pixel outside the approved regions. Save a separate ZIP and enable it above the original resource pack. No image or world is published to moru.gg. Use artwork you may modify and, for external models, may send to the selected provider.
 
 ## Bugs and pull requests
 

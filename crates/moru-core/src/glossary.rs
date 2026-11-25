@@ -126,6 +126,9 @@ pub struct TermRule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     pub origin: TermOrigin,
+    /// From the paired language files in this run's modpack, not a saved rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_mod: bool,
     #[serde(default)]
     pub key_scope: Vec<String>,
 }
@@ -142,6 +145,7 @@ impl TermRule {
             target: target.into(),
             aliases: Vec::new(),
             origin,
+            from_mod: false,
             key_scope: Vec::new(),
         }
     }

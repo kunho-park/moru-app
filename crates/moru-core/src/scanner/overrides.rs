@@ -132,7 +132,9 @@ fn read_pack_entries(pack: &Path, source_locale: &str) -> IndexMap<String, Entri
                 let Some((namespace, format)) = lang_member(&member, source_locale) else {
                     continue;
                 };
-                if let Ok(bytes) = fs::read(lang.join(&file)) {
+                if let Ok(bytes) =
+                    crate::archive::confined_path(pack, &lang.join(&file)).and_then(fs::read)
+                {
                     absorb(namespace, format, &bytes);
                 }
             }
@@ -161,14 +163,17 @@ pub fn collect_overrides(modpack: &Path, source_locale: &str) -> (Overrides, Vec
     let Some((options, root)) = find_instance_options(modpack) else {
         return (overrides, packs_read);
     };
-    let Ok(bytes) = fs::read(&options) else {
+    let Ok(bytes) = crate::archive::confined_path(modpack, &options).and_then(fs::read) else {
         return (overrides, packs_read);
     };
     for name in parse_enabled_packs(&text::decode(&bytes)) {
         let Some(pack) = resolve_pack(&root, &name) else {
             continue;
         };
-        let entries = read_pack_entries(&pack, source_locale);
+        let Ok(resolved) = crate::archive::confined_path(modpack, &pack) else {
+            continue;
+        };
+        let entries = read_pack_entries(&resolved, source_locale);
         if entries.is_empty() {
             continue;
         }

@@ -1457,7 +1457,7 @@
       "path": "x/Patchouli_Books/b/en_us/a.json"
     },
     {
-      "base": "x/patchouli_books/b/LOCALE/LOCALE/a.json",
+      "base": "x/patchouli_books/b/LOCALE/en_us/a.json",
       "path": "x/patchouli_books/b/ko_kr/en_us/a.json"
     },
     {
@@ -2755,6 +2755,22 @@
             "path": "patchouli_books/guide/en_us/entries/a.json"
           },
           {
+            "category": "Patchouli Books",
+            "file_type": "patchouli",
+            "handler": "patchouli",
+            "jar_name": "",
+            "lang_type": "target",
+            "path": "patchouli_books/guide/ko_kr/entries/a.json"
+          },
+          {
+            "category": "Patchouli Books",
+            "file_type": "patchouli",
+            "handler": "patchouli",
+            "jar_name": "",
+            "lang_type": "source",
+            "path": "patchouli_books/guide/zh_cn/entries/a.json"
+          },
+          {
             "category": "Resource/Data Packs",
             "file_type": "resourcepacks",
             "handler": "language",
@@ -2833,6 +2849,12 @@
             "namespace": "testmod",
             "source": "mods/testmod-1.0.0-forge.jar!/assets/testmod/lang/en_us.json",
             "target": "mods/testmod-1.0.0-forge.jar!/assets/testmod/lang/ko_kr.json"
+          },
+          {
+            "mod_id": "patchouli",
+            "namespace": "patchouli",
+            "source": "patchouli_books/guide/en_us/entries/a.json",
+            "target": "patchouli_books/guide/ko_kr/entries/a.json"
           },
           {
             "mod_id": "rpz",
@@ -2949,11 +2971,6 @@
             "source": "patchouli_books/guide/book.json"
           },
           {
-            "mod_id": "patchouli",
-            "namespace": "patchouli",
-            "source": "patchouli_books/guide/en_us/entries/a.json"
-          },
-          {
             "mod_id": "rp",
             "namespace": "rp",
             "source": "resourcepacks/Loose/assets/rp/lang/en_us.json"
@@ -2967,9 +2984,9 @@
         "source_overrides": [],
         "target_only": [],
         "totals": {
-          "paired": 7,
+          "paired": 8,
           "source_files": 30,
-          "target_files": 7
+          "target_files": 8
         }
       },
       "source_locale": "en_us",
@@ -3764,6 +3781,22 @@
             "path": "patchouli_books/guide/en_us/entries/a.json"
           },
           {
+            "category": "Patchouli Books",
+            "file_type": "patchouli",
+            "handler": "patchouli",
+            "jar_name": "",
+            "lang_type": "target",
+            "path": "patchouli_books/guide/ko_kr/entries/a.json"
+          },
+          {
+            "category": "Patchouli Books",
+            "file_type": "patchouli",
+            "handler": "patchouli",
+            "jar_name": "",
+            "lang_type": "source",
+            "path": "patchouli_books/guide/zh_cn/entries/a.json"
+          },
+          {
             "category": "Resource/Data Packs",
             "file_type": "resourcepacks",
             "handler": "language",
@@ -3842,6 +3875,12 @@
             "namespace": "testmod",
             "source": "mods/testmod-1.0.0-forge.jar!/assets/testmod/lang/en_us.json",
             "target": "mods/testmod-1.0.0-forge.jar!/assets/testmod/lang/ko_kr.json"
+          },
+          {
+            "mod_id": "patchouli",
+            "namespace": "patchouli",
+            "source": "patchouli_books/guide/en_us/entries/a.json",
+            "target": "patchouli_books/guide/ko_kr/entries/a.json"
           },
           {
             "mod_id": "rpz",
@@ -3943,11 +3982,6 @@
             "source": "patchouli_books/guide/book.json"
           },
           {
-            "mod_id": "patchouli",
-            "namespace": "patchouli",
-            "source": "patchouli_books/guide/en_us/entries/a.json"
-          },
-          {
             "mod_id": "rp",
             "namespace": "rp",
             "source": "resourcepacks/Loose/assets/rp/lang/en_us.json"
@@ -3961,9 +3995,9 @@
         "source_overrides": [],
         "target_only": [],
         "totals": {
-          "paired": 7,
+          "paired": 8,
           "source_files": 27,
-          "target_files": 7
+          "target_files": 8
         }
       },
       "source_locale": "en_us",
@@ -4801,6 +4835,22 @@
             "jar_name": "",
             "lang_type": "source",
             "path": "patchouli_books/guide/en_us/entries/a.json"
+          },
+          {
+            "category": "Patchouli Books",
+            "file_type": "patchouli",
+            "handler": "patchouli",
+            "jar_name": "",
+            "lang_type": "source",
+            "path": "patchouli_books/guide/ko_kr/entries/a.json"
+          },
+          {
+            "category": "Patchouli Books",
+            "file_type": "patchouli",
+            "handler": "patchouli",
+            "jar_name": "",
+            "lang_type": "source",
+            "path": "patchouli_books/guide/zh_cn/entries/a.json"
           },
           {
             "category": "Resource/Data Packs",
@@ -18176,7 +18226,7 @@
     {
       "locale": "en_us",
       "path": "x/patchouli_books/b/ko_kr/en_us/a.json",
-      "result": true
+      "result": false
     },
     {
       "locale": "ko_kr",
@@ -19583,27 +19633,27 @@
       "path": "/srv/modpack/patchouli_books/guide/en_us/entries/a.json"
     },
     {
-      "handler": null,
+      "handler": "patchouli",
       "path": "/srv/modpack/patchouli_books/guide/ko_kr"
     },
     {
-      "handler": null,
+      "handler": "patchouli",
       "path": "/srv/modpack/patchouli_books/guide/ko_kr/entries"
     },
     {
-      "handler": null,
+      "handler": "patchouli",
       "path": "/srv/modpack/patchouli_books/guide/ko_kr/entries/a.json"
     },
     {
-      "handler": null,
+      "handler": "patchouli",
       "path": "/srv/modpack/patchouli_books/guide/zh_cn"
     },
     {
-      "handler": null,
+      "handler": "patchouli",
       "path": "/srv/modpack/patchouli_books/guide/zh_cn/entries"
     },
     {
-      "handler": null,
+      "handler": "patchouli",
       "path": "/srv/modpack/patchouli_books/guide/zh_cn/entries/a.json"
     },
     {
@@ -19815,7 +19865,7 @@
       "path": "/srv/modpack/assets/mod/lang/en_us.json"
     },
     {
-      "handler": null,
+      "handler": "patchouli",
       "path": "/srv/modpack/patchouli_books/almanac/ko_kr/entries/apple.json"
     },
     {
@@ -19855,11 +19905,11 @@
       "path": "/srv/modpack/x/KubeJS/a.JS"
     },
     {
-      "handler": null,
+      "handler": "patchouli",
       "path": "/srv/modpack/x/Patchouli_Books/b/en_us/a.json"
     },
     {
-      "handler": null,
+      "handler": "patchouli",
       "path": "/srv/modpack/x/patchouli_books/b/ko_kr/en_us/a.json"
     },
     {
@@ -19924,7 +19974,8 @@
     }
   ],
   "header": {
-    "engine_version": "1.4.0"
+    "engine_version": "1.4.0",
+    "v2_delta": "Intentional Patchouli deltas from the v1 capture: recognize non-English books and case-insensitive paths, and pair only siblings that differ in the locale directory immediately after the book name. Expectations come from the fixture trees and paths."
   },
   "mod_names": [
     {

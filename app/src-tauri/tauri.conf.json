@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "moru",
+  "version": "0.1.0",
+  "identifier": "gg.moru.desktop",
+  "build": {
+    "beforeDevCommand": "bun run dev",
+    "devUrl": "http://127.0.0.1:5190",
+    "beforeBuildCommand": "bun run build",
+    "frontendDist": "../dist",
+    "features": ["native"]
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "moru",
+      "width": 1280,
+      "height": 800,
+      "minWidth": 800,
+      "minHeight": 560,
+      "center": true,
+      "create": false,
+      "visible": false,
+      "dragDropEnabled": false,
+      "backgroundColor": "#201f1c"
+    }],
+    "security": {
+      "capabilities": ["workbench"],
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; font-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'",
+      "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:5190; img-src 'self' data: blob:; font-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "category": "DeveloperTool",
+    "shortDescription": "Minecraft modpack translation workbench",
+    "icon": ["icons/icon.png", "icons/icon.ico", "icons/icon.icns"],
+    "resources": { "../resources/tutorial/": "tutorial/" }
+  }
+}

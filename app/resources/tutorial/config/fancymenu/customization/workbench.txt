@@ -1,0 +1,15 @@
+type = fancymenu_layout
+
+layout-meta {
+  identifier = net.minecraft.client.gui.screens.TitleScreen
+}
+
+element {
+  element_type = text_v2
+  source = The copper workshop
+  source_mode = direct
+  x = 20
+  y = 14
+  width = 160
+  height = 20
+}

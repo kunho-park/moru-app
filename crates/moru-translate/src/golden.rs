@@ -65,6 +65,7 @@ fn glossary(rules: &[Value]) -> Result<String, String> {
             target,
             aliases: rest.to_vec(),
             origin: TermOrigin::Manual,
+            from_mod: false,
             key_scope: scope,
         });
     }

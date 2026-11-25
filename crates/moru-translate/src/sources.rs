@@ -6,6 +6,24 @@ use moru_core::glossary::{LangPair, TermRule, select_terms};
 use moru_core::tm::{LOCAL_ORIGIN, Tm};
 use sha2::{Digest, Sha256};
 
+/// Only unanimous name translations in the installed pack become bindings.
+/// The user's and the community's glossary aliases have first refusal.
+pub fn harvest_into(rules: &mut Vec<TermRule>, files: &[crate::LaneFile]) {
+    use moru_core::glossary::harvest::{build_term_rules, collect_translated_terms};
+    let pairs = files
+        .iter()
+        .filter(|file| !file.existing.is_empty())
+        .flat_map(|file| collect_translated_terms(&file.source, &file.existing));
+    let known = rules.iter().flat_map(|r| {
+        std::iter::once(r.source.as_str()).chain(r.aliases.iter().map(String::as_str))
+    });
+    let harvested = build_term_rules(pairs, known);
+    rules.extend(harvested.into_iter().map(|mut r| {
+        r.from_mod = true;
+        r
+    }));
+}
+
 /// One entry of a batch, as the glossary filter sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchEntry {

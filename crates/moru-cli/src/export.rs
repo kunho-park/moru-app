@@ -48,7 +48,8 @@ fn config_of(input: &Value, out: &Path) -> Result<OutputConfig, String> {
     config.model = string_field(input, "model")?.map(str::to_owned);
     config.glossary = string_field(input, "glossary")?.map(str::to_owned);
     config.modpack = modpack_of(&input["modpack"])?;
-    config.pack_format = match (&input["pack_format"], string_field(input, "mc_version")?) {
+    config.minecraft_version = string_field(input, "mc_version")?.map(str::to_owned);
+    config.pack_format = match (&input["pack_format"], config.minecraft_version.as_deref()) {
         (Value::Number(n), _) => n
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())

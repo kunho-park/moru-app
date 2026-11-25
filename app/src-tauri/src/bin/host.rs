@@ -1,0 +1,630 @@
+//! One framed JSON request per stdin line. Results and ordered events go to stdout.
+//! The packaged app never exposes this transport.
+
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use moru_desktop::{Environment, FolderPurpose, Settings, Shell, Workbench, loopback_origin};
+use moru_desktop::{PictureMode, PictureRegion, WorldChange};
+use moru_translate::review::{ManualEdit, ReviewFilter, ReviewPreview, RowId};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use url::Url;
+use uuid::Uuid;
+
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REQUESTS: usize = 16;
+
+struct FixtureShell {
+    fixture: PathBuf,
+    exports: PathBuf,
+    web_origin: Option<Url>,
+    interactive: bool,
+}
+
+impl Shell for FixtureShell {
+    fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String> {
+        let path = match purpose {
+            FolderPurpose::Modpack | FolderPurpose::World => &self.fixture,
+            FolderPurpose::Export => &self.exports,
+        };
+        Ok(Some(path.clone()))
+    }
+
+    fn confirm(&self, title: &str, message: &str) -> Result<bool, String> {
+        if !self.interactive {
+            // This mode cannot use cloud models, read host credentials or
+            // open a browser; the operator preauthorizes the selected local services.
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        const TTY: &str = "CONIN$";
+        #[cfg(not(windows))]
+        const TTY: &str = "/dev/tty";
+        let input =
+            File::open(TTY).map_err(|_| "Interactive QA requires a controlling terminal.")?;
+        {
+            let mut stderr = io::stderr().lock();
+            write!(
+                stderr,
+                "\n{title}\n{message}\nApprove this local operation? [y/N] "
+            )
+            .map_err(display)?;
+            stderr.flush().map_err(display)?;
+        }
+        let mut line = String::new();
+        io::BufReader::new(input)
+            .read_line(&mut line)
+            .map_err(display)?;
+        Ok(matches!(line.trim(), "y" | "Y" | "yes" | "YES"))
+    }
+
+    fn open_browser(&self, url: &Url) -> Result<(), String> {
+        if !self.interactive {
+            return Err(
+                "Open-browser commands require starting the QA host with --interactive.".into(),
+            );
+        }
+        if !self
+            .web_origin
+            .as_ref()
+            .is_some_and(|origin| url.origin() == origin.origin())
+        {
+            return Err("The QA host can only open its configured local web site.".into());
+        }
+        open::that_detached(url.as_str()).map_err(display)
+    }
+}
+
+#[derive(Deserialize)]
+struct Request {
+    #[serde(default)]
+    request_id: u64,
+    #[serde(flatten)]
+    command: Command,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "command",
+    content = "args",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Command {
+    WorkspaceState {},
+    ChooseFolder {},
+    ChooseExample {},
+    ScanSelected {
+        source: String,
+        target: String,
+    },
+    PictureList {},
+    PictureOpen {
+        path: String,
+    },
+    PictureAnalyze {
+        id: Uuid,
+        model: String,
+        source: String,
+        target: String,
+    },
+    PicturePreview {
+        id: Uuid,
+        regions: Vec<PictureRegion>,
+        mode: PictureMode,
+        model: String,
+        target: String,
+        overlay: Option<String>,
+    },
+    PictureSave {
+        id: Uuid,
+        token: Uuid,
+    },
+    WorldScan {},
+    WorldTranslate {
+        digest: String,
+        source: String,
+        target: String,
+        model: String,
+    },
+    WorldCopy {
+        digest: String,
+        changes: Vec<WorldChange>,
+    },
+    SaveSettings {
+        settings: Settings,
+    },
+    SetProviderKey {
+        provider: String,
+        key: String,
+    },
+    ModelCatalog {
+        provider: String,
+        query: String,
+    },
+    StartJob {
+        source: String,
+        target: String,
+        #[serde(default)]
+        allow_upload: bool,
+    },
+    ResumeJob {
+        id: String,
+        #[serde(default)]
+        allow_upload: bool,
+    },
+    PauseJob {
+        id: String,
+    },
+    CancelJob {
+        id: String,
+    },
+    ReviewRows {
+        id: String,
+        filter: ReviewFilter,
+    },
+    ReviewReplace {
+        id: String,
+        filter: ReviewFilter,
+        find: String,
+        replacement: String,
+    },
+    ReviewEdit {
+        id: String,
+        edits: Vec<ManualEdit>,
+    },
+    ReviewRetranslate {
+        id: String,
+        rows: Vec<RowId>,
+    },
+    ReviewCommit {
+        id: String,
+        preview: ReviewPreview,
+        rows: Vec<RowId>,
+    },
+    ReviewBatches {
+        id: String,
+    },
+    ReviewUndo {
+        id: String,
+        batch: u64,
+    },
+    ExportJob {
+        id: String,
+    },
+    PublishJob {
+        id: String,
+    },
+    LoginWeb {},
+    LogoutWeb {},
+    JoinCommunity {},
+    OpenPack {
+        id: String,
+    },
+    Chat {
+        text: String,
+        id: Option<String>,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Payload<T> {
+    Event { event: T },
+    Result { result: T },
+    Error { error: String },
+}
+
+#[derive(Serialize)]
+struct Record<T> {
+    request_id: u64,
+    #[serde(flatten)]
+    payload: Payload<T>,
+}
+
+#[derive(Clone)]
+struct Reply {
+    request_id: u64,
+    out: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl Reply {
+    fn send<T: Serialize>(&self, payload: Payload<T>) {
+        let record = Record {
+            request_id: self.request_id,
+            payload,
+        };
+        match serde_json::to_vec(&record) {
+            Ok(mut line) => {
+                line.push(b'\n');
+                let _ = self.out.send(line);
+            }
+            Err(error) => {
+                if let Ok(mut line) = serde_json::to_vec(&Record {
+                    request_id: self.request_id,
+                    payload: Payload::<()>::Error {
+                        error: display(error),
+                    },
+                }) {
+                    line.push(b'\n');
+                    let _ = self.out.send(line);
+                }
+            }
+        }
+    }
+
+    fn event<T: Serialize>(&self, event: T) {
+        self.send(Payload::Event { event });
+    }
+
+    fn finish<T: Serialize>(&self, result: Result<T, String>) {
+        match result {
+            Ok(result) => self.send(Payload::Result { result }),
+            Err(error) => self.send(Payload::<()>::Error { error }),
+        }
+    }
+}
+
+async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
+    use Command::*;
+    match command {
+        WorkspaceState {} => reply.finish(backend.workspace_state().await),
+        ChooseFolder {} => reply.finish(backend.choose_folder().await),
+        ChooseExample {} => reply.finish(backend.choose_example().await),
+        ScanSelected { source, target } => {
+            reply.finish(backend.scan_selected(source, target).await)
+        }
+        PictureList {} => reply.finish(backend.picture_list().await),
+        PictureOpen { path } => reply.finish(backend.picture_open(path).await),
+        PictureAnalyze {
+            id,
+            model,
+            source,
+            target,
+        } => reply.finish(backend.picture_analyze(id, model, source, target).await),
+        PicturePreview {
+            id,
+            regions,
+            mode,
+            model,
+            target,
+            overlay,
+        } => reply.finish(
+            backend
+                .picture_preview(id, regions, mode, model, target, overlay)
+                .await,
+        ),
+        PictureSave { id, token } => reply.finish(backend.picture_save(id, token).await),
+        WorldScan {} => reply.finish(backend.world_scan().await),
+        WorldTranslate {
+            digest,
+            source,
+            target,
+            model,
+        } => reply.finish(backend.world_translate(digest, source, target, model).await),
+        WorldCopy { digest, changes } => reply.finish(backend.world_copy(digest, changes).await),
+        SaveSettings { settings } => reply.finish(backend.save_settings(settings).await),
+        SetProviderKey { provider, key } => {
+            reply.finish(backend.set_provider_key(provider, key).await)
+        }
+        ModelCatalog { provider, query } => {
+            reply.finish(backend.model_catalog(provider, query).await)
+        }
+        StartJob {
+            source,
+            target,
+            allow_upload,
+        } => reply.finish(
+            backend
+                .start_job(source, target, allow_upload, &|event| reply.event(event))
+                .await,
+        ),
+        ResumeJob { id, allow_upload } => reply.finish(
+            backend
+                .resume_job(id, allow_upload, &|event| reply.event(event))
+                .await,
+        ),
+        PauseJob { id } => reply.finish(backend.pause_job(&id)),
+        CancelJob { id } => reply.finish(backend.cancel_job(&id)),
+        ReviewRows { id, filter } => reply.finish(backend.review_rows(id, filter).await),
+        ReviewReplace {
+            id,
+            filter,
+            find,
+            replacement,
+        } => reply.finish(backend.review_replace(id, filter, find, replacement).await),
+        ReviewEdit { id, edits } => reply.finish(backend.review_edit(id, edits).await),
+        ReviewRetranslate { id, rows } => reply.finish(backend.review_retranslate(id, rows).await),
+        ReviewCommit { id, preview, rows } => {
+            reply.finish(backend.review_commit(id, preview, rows).await)
+        }
+        ReviewBatches { id } => reply.finish(backend.review_batches(id).await),
+        ReviewUndo { id, batch } => reply.finish(backend.review_undo(id, batch).await),
+        ExportJob { id } => reply.finish(backend.export_job(id).await),
+        PublishJob { id } => reply.finish(backend.publish_job(id).await),
+        LoginWeb {} => reply.finish(backend.login_web().await),
+        LogoutWeb {} => reply.finish(backend.logout_web().await),
+        JoinCommunity {} => reply.finish(backend.join_community().await),
+        OpenPack { id } => reply.finish(backend.open_pack(id).await),
+        Chat { text, id } => {
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .chat(text, id, move |event| events.event(event))
+                    .await,
+            );
+        }
+    }
+}
+
+struct Options {
+    fixture: PathBuf,
+    model_origin: Option<Url>,
+    web_origin: Option<Url>,
+    interactive: bool,
+}
+
+fn options() -> Result<Options, String> {
+    let usage = "usage: moru-workbench-host <fixture-folder> [--model-origin http://127.0.0.1:PORT] [--web-origin http://127.0.0.1:PORT] [--interactive]";
+    let mut args = std::env::args_os().skip(1);
+    let fixture = PathBuf::from(args.next().ok_or(usage)?);
+    let mut out = Options {
+        fixture,
+        model_origin: None,
+        web_origin: None,
+        interactive: false,
+    };
+    let origin = |arg: Option<OsString>| {
+        loopback_origin(arg.as_ref().and_then(|value| value.to_str()).ok_or(usage)?)
+    };
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--model-origin") if out.model_origin.is_none() => {
+                out.model_origin = Some(origin(args.next())?)
+            }
+            Some("--web-origin") if out.web_origin.is_none() => {
+                out.web_origin = Some(origin(args.next())?)
+            }
+            Some("--interactive") if !out.interactive => out.interactive = true,
+            _ => return Err(usage.to_owned()),
+        }
+    }
+    Ok(out)
+}
+
+/// Copy the operator-owned fixture once before opening the relay. Core scanner
+/// symlink support then cannot walk out of the private copy during IPC calls.
+fn copy_fixture(root: &Path, target: &Path, remaining: &mut u64) -> Result<(), String> {
+    fs::create_dir(target).map_err(display)?;
+    for item in fs::read_dir(root).map_err(display)? {
+        let item = item.map_err(display)?;
+        let src = item.path();
+        let metadata = fs::symlink_metadata(&src).map_err(display)?;
+        if metadata.file_type().is_symlink() || reparse_point(&metadata) {
+            return Err("QA fixtures cannot contain symlinks or reparse points.".into());
+        }
+        let dst = target.join(item.file_name());
+        if metadata.is_dir() {
+            copy_fixture(&src, &dst, remaining)?;
+        } else if metadata.is_file() {
+            use std::io::Read;
+            let mut file = File::open(src)
+                .map_err(display)?
+                .take(remaining.saturating_add(1));
+            let mut output = File::create(dst).map_err(display)?;
+            let copied = io::copy(&mut file, &mut output).map_err(display)?;
+            *remaining = remaining
+                .checked_sub(copied)
+                .ok_or("QA fixture exceeds 4 GiB.")?;
+        } else {
+            return Err("QA fixtures may contain only regular files and directories.".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn reparse_point(_: &fs::Metadata) -> bool {
+    false
+}
+
+async fn run() -> Result<(), String> {
+    let opts = options()?;
+    let original = opts.fixture.canonicalize().map_err(display)?;
+    if !original.is_dir() {
+        return Err("The configured QA fixture is not a directory.".into());
+    }
+    let scratch = tempfile::Builder::new()
+        .prefix("moru-workbench-qa-")
+        .tempdir()
+        .map_err(display)?;
+    if scratch
+        .path()
+        .canonicalize()
+        .map_err(display)?
+        .starts_with(&original)
+    {
+        return Err("The fixture cannot contain the QA host's temporary directory.".into());
+    }
+    let fixture_parent = scratch.path().join("fixture");
+    fs::create_dir(&fixture_parent).map_err(display)?;
+    let fixture = fixture_parent.join(
+        original
+            .file_name()
+            .ok_or("Choose a fixture folder, not a filesystem root.")?,
+    );
+    copy_fixture(&original, &fixture, &mut (4 * 1024 * 1024 * 1024_u64))?;
+    let fixture = fixture.canonicalize().map_err(display)?;
+    let data = scratch.path().join("data");
+    let exports = data.join("exports");
+    fs::create_dir_all(&exports).map_err(display)?;
+    let backend = Workbench::new(
+        data.clone(),
+        Environment::Portable {
+            fixture: fixture.clone(),
+            model_origin: opts.model_origin,
+            web_origin: opts.web_origin.clone(),
+        },
+        Arc::new(FixtureShell {
+            fixture,
+            exports,
+            web_origin: opts.web_origin,
+            interactive: opts.interactive,
+        }),
+    )?;
+    eprintln!(
+        "Fixture-only moru QA host; disposable app data: {}",
+        data.display()
+    );
+
+    let mut input = BufReader::new(tokio::io::stdin());
+    let (out, mut lines) = mpsc::unbounded_channel::<Vec<u8>>();
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(line) = lines.recv().await {
+            stdout.write_all(&line).await?;
+            stdout.flush().await?;
+        }
+        Ok::<(), io::Error>(())
+    });
+    let mut running = JoinSet::new();
+    let mut line = Vec::new();
+    loop {
+        while let Some(result) = running.try_join_next() {
+            result.map_err(display)?;
+        }
+        line.clear();
+        let count = (&mut input)
+            .take((MAX_REQUEST_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(display)?;
+        if count == 0 {
+            break;
+        }
+        if count > MAX_REQUEST_BYTES {
+            return Err("QA IPC request exceeds 16 MiB.".into());
+        }
+        let request: Request = match serde_json::from_slice(&line) {
+            Ok(request) => request,
+            Err(_) => {
+                // Do not echo a request: the invalid frame could contain a key.
+                #[derive(Deserialize)]
+                struct RequestId {
+                    #[serde(default)]
+                    request_id: u64,
+                }
+                let id = serde_json::from_slice::<RequestId>(&line)
+                    .map(|request| request.request_id)
+                    .unwrap_or_default();
+                Reply {
+                    request_id: id,
+                    out: out.clone(),
+                }
+                .finish::<()>(Err("Invalid QA command or arguments.".into()));
+                continue;
+            }
+        };
+        let reply = Reply {
+            request_id: request.request_id,
+            out: out.clone(),
+        };
+        if running.len() >= MAX_REQUESTS
+            && !matches!(
+                request.command,
+                Command::PauseJob { .. } | Command::CancelJob { .. }
+            )
+        {
+            reply.finish::<()>(Err("Too many ongoing QA requests.".into()));
+            continue;
+        }
+        running.spawn(dispatch(backend.clone(), request.command, reply));
+    }
+    while let Some(result) = running.join_next().await {
+        result.map_err(display)?;
+    }
+    drop(out);
+    writer.await.map_err(display)?.map_err(display)
+}
+
+fn display(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_expected_typed_arguments_are_accepted() {
+        let request: Request = serde_json::from_str(r#"{"request_id":5,"command":"start_job","args":{"source":"en_us","target":"ko_kr","allowUpload":true}}"#).unwrap();
+        assert_eq!(request.request_id, 5);
+        assert!(matches!(
+            request.command,
+            Command::StartJob {
+                allow_upload: true,
+                ..
+            }
+        ));
+        assert!(
+            serde_json::from_str::<Request>(r#"{"command":"workspace_state","args":{}}"#).is_ok()
+        );
+        assert!(
+            serde_json::from_str::<Request>(r#"{"command":"choose_folder","args":{"path":"/"}}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<Request>(r#"{"command":"set_provider_key","args":{"provider":"ollama","key":"","baseUrl":"https://example.invalid"}}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"command":"open_url","args":{}}"#).is_err());
+    }
+
+    #[test]
+    fn only_explicit_literal_loopback_origins_are_accepted() {
+        assert!(loopback_origin("http://127.0.0.1:4194").is_ok());
+        for address in [
+            "https://moru.gg",
+            "http://localhost:4194",
+            "http://127.1:4194",
+            "http://127.0.0.1:4194/@anything",
+            "http://127.0.0.1:4194/?other=http://127.0.0.1:4195",
+        ] {
+            assert!(loopback_origin(address).is_err(), "{address}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixture_copy_does_not_follow_links() {
+        let scratch = tempfile::tempdir().unwrap();
+        let fixture = scratch.path().join("original");
+        let dest = scratch.path().join("copy");
+        fs::create_dir(&fixture).unwrap();
+        fs::write(scratch.path().join("outside"), "outside the fixture").unwrap();
+        std::os::unix::fs::symlink(scratch.path().join("outside"), fixture.join("linked")).unwrap();
+        assert!(copy_fixture(&fixture, &dest, &mut 100).is_err());
+        assert!(!dest.join("linked").exists());
+    }
+}

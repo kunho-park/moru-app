@@ -12,7 +12,7 @@ pub mod minecraft_version;
 pub mod overrides;
 pub mod walk;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
@@ -113,9 +113,10 @@ pub struct TranslationFile {
     pub handler: Handler,
     /// xxh3-64 of the file's bytes.
     pub hash: u64,
-    /// For language files that parse: the entries, with the strings an
-    /// enabled resource pack replaces already replaced.
+    /// Data-only text slots; an empty map means the file had no eligible text.
     pub entries: Option<Entries>,
+    pub parse_error: Option<String>,
+    pub manual_review: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +168,15 @@ impl ScanResult {
         self.translation_files
             .iter()
             .find(|file| file.input_path == path)
+    }
+
+    /// Display-only clues for runtime expressions, never model input.
+    pub fn manual_review(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.translation_files.iter().flat_map(|file| {
+            file.manual_review
+                .iter()
+                .map(move |note| (file.input_path.as_str(), note.as_str()))
+        })
     }
 }
 
@@ -313,6 +323,9 @@ fn push_loose(
 ) {
     for rel in paths {
         if let Some(handler) = handlers::handler_for(&rel) {
+            if file_type == "resourcepacks" && handler == Handler::Datapack {
+                continue;
+            }
             sources.push(Source::Loose {
                 rel,
                 handler,
@@ -326,7 +339,7 @@ fn push_loose(
 /// Byte ranges of locale-shaped chunks: `xx_yy` not preceded by a letter
 /// or digit and followed by `/`, `\`, `.` or the end.
 fn locale_chunks(text: &str) -> Vec<(usize, usize)> {
-    if let Some(range) = handlers::lang_filename_locale(text) {
+    if let Some(range) = handlers::path_locale(text) {
         return vec![(range.start, range.end)];
     }
     let bytes = text.as_bytes();
@@ -351,7 +364,7 @@ fn locale_chunks(text: &str) -> Vec<(usize, usize)> {
 
 /// Whether the lowercased path holds `locale` as a standalone chunk.
 pub fn path_has_locale(path_lower: &str, locale: &str) -> bool {
-    if let Some(range) = handlers::lang_filename_locale(path_lower) {
+    if let Some(range) = handlers::path_locale(path_lower) {
         return &path_lower[range] == locale;
     }
     locale_chunks(path_lower)
@@ -377,7 +390,7 @@ pub fn base_path(file_path: &str) -> String {
 /// Locale folder or file names: `/xx_yy` followed by `/`, `\`, `.` or the
 /// end.
 fn detected_locales(path_lower: &str) -> Vec<&str> {
-    if let Some(range) = handlers::lang_filename_locale(path_lower) {
+    if let Some(range) = handlers::path_locale(path_lower) {
         return vec![&path_lower[range]];
     }
     let bytes = path_lower.as_bytes();
@@ -407,6 +420,9 @@ fn detected_locales(path_lower: &str) -> Vec<&str> {
 /// Whether a jar member is worth reading: a supported extension, inside a
 /// folder that can hold text, outside the data folders that never do.
 fn should_read_from_jar(entry: &str) -> bool {
+    if crate::structured::datapack::accepts(entry) {
+        return true;
+    }
     let lowered = entry.to_lowercase();
     if !SUPPORTED_EXTENSIONS.contains(&handlers::suffix(entry).as_str()) {
         return false;
@@ -436,6 +452,7 @@ fn should_read_from_pack(entry: &str) -> bool {
 enum ArchiveKind {
     ModJar,
     ResourcePack,
+    DataPack,
 }
 
 /// Something the scan reads, in result order.
@@ -463,10 +480,26 @@ struct Outcome {
     members_read: usize,
 }
 
-fn entries_for(handler: Handler, name: &str, bytes: &[u8]) -> Option<Entries> {
-    (handler == Handler::Language)
-        .then(|| handlers::extract_language_text(name, &text::decode(bytes)).ok())
-        .flatten()
+fn entries_for(
+    handler: Handler,
+    name: &str,
+    bytes: &[u8],
+) -> (Option<Entries>, Option<String>, Vec<String>) {
+    if handler == Handler::KubeJsDisplayName {
+        return match crate::structured::scan_script(name, bytes) {
+            Ok((entries, notes)) => (Some(entries), None, notes),
+            Err(error) => (None, Some(error), Vec::new()),
+        };
+    }
+    let parsed = if handler == Handler::Language {
+        handlers::extract_language_text(name, &text::decode(bytes)).map_err(|e| e.to_string())
+    } else {
+        crate::structured::extract(handler, name, bytes)
+    };
+    match parsed {
+        Ok(entries) => (Some(entries), None, Vec::new()),
+        Err(error) => (None, Some(error), Vec::new()),
+    }
 }
 
 /// The settings a scan runs with.
@@ -592,27 +625,48 @@ impl Scanner {
             NamePattern::EndsWith(".json"),
         );
         push_loose(&mut sources, vault, "the_vault_quest", "The Vault Quests");
-        let quests = walk::files_below(root, "config/ftbquests", NamePattern::AnyDotted)
-            .into_iter()
-            .filter(|path| matches!(handlers::suffix(path).as_str(), ".snbt" | ".nbt" | ".json5"))
-            .collect();
-        push_loose(&mut sources, quests, "ftbquests", "FTB Quests");
+        sources.extend(
+            walk::files_below(root, "config/ftbquests", NamePattern::AnyDotted)
+                .into_iter()
+                .filter(|rel| Handler::FtbQuests.can_handle(rel))
+                .map(|rel| Source::Loose {
+                    rel,
+                    handler: Handler::FtbQuests,
+                    file_type: "ftbquests",
+                    category: "FTB Quests",
+                }),
+        );
         let kubejs = walk::files_below(root, "kubejs", NamePattern::AnyDotted);
         push_loose(&mut sources, kubejs, "kubejs", "KubeJS");
         let books = walk::files_below(root, "patchouli_books", NamePattern::AnyDotted);
         push_loose(&mut sources, books, "patchouli", "Patchouli Books");
+        for (name, kind) in [("data", "datapacks"), ("assets", "resourcepacks")] {
+            push_loose(
+                &mut sources,
+                walk::files_below(root, name, NamePattern::AnyDotted),
+                kind,
+                "Resource/Data Packs",
+            );
+        }
         for (rel_root, file_type) in PACK_ROOTS {
             let files = walk::files_below(root, rel_root, NamePattern::AnyDotted);
             push_loose(&mut sources, files, file_type, "Resource/Data Packs");
         }
-        for (rel_root, file_type) in PACK_ROOTS {
-            if file_type != "resourcepacks" {
-                continue;
-            }
+        // Unpacked config-mounted files were already visited by the config walk.
+        for (rel_root, file_type) in PACK_ROOTS.into_iter().chain([
+            ("config/openloader/resources", "resourcepacks"),
+            ("config/paxi/resourcepacks", "resourcepacks"),
+            ("config/openloader/data", "datapacks"),
+            ("config/paxi/datapacks", "datapacks"),
+        ]) {
             for rel in walk::files_in(root, rel_root, NamePattern::EndsWith(".zip")) {
                 sources.push(Source::Archive {
                     rel,
-                    kind: ArchiveKind::ResourcePack,
+                    kind: if file_type == "resourcepacks" {
+                        ArchiveKind::ResourcePack
+                    } else {
+                        ArchiveKind::DataPack
+                    },
                 });
             }
         }
@@ -635,9 +689,12 @@ impl Scanner {
                 file_type,
                 category,
             } => {
-                let Ok(bytes) = std::fs::read(root.join(rel)) else {
+                let Ok(bytes) =
+                    archive::confined_path(root, &root.join(rel)).and_then(std::fs::read)
+                else {
                     return Outcome::default();
                 };
+                let (entries, parse_error, manual_review) = entries_for(*handler, rel, &bytes);
                 Outcome {
                     files: vec![TranslationFile {
                         input_path: rel.clone(),
@@ -647,7 +704,9 @@ impl Scanner {
                         category: (*category).to_owned(),
                         handler: *handler,
                         hash: xxh3_64(&bytes),
-                        entries: entries_for(*handler, rel, &bytes),
+                        entries,
+                        parse_error,
+                        manual_review,
                     }],
                     ..Outcome::default()
                 }
@@ -680,7 +739,9 @@ impl Scanner {
         kind: ArchiveKind,
         cache: &ScanCache,
     ) -> Outcome {
-        let path = root.join(rel);
+        let Ok(path) = archive::confined_path(root, &root.join(rel)) else {
+            return Outcome::default();
+        };
         let Some(stamp) = Stamp::of(&path) else {
             return Outcome::default();
         };
@@ -688,7 +749,7 @@ impl Scanner {
         let mut read = Outcome::default();
         let blacklisted = |record: &ArchiveRecord| match kind {
             ArchiveKind::ModJar => self.blacklisted_id(record),
-            ArchiveKind::ResourcePack => None,
+            ArchiveKind::ResourcePack | ArchiveKind::DataPack => None,
         };
 
         let cached = cache
@@ -722,20 +783,31 @@ impl Scanner {
                         let wanted = match kind {
                             ArchiveKind::ModJar => should_read_from_jar(&member.name),
                             ArchiveKind::ResourcePack => should_read_from_pack(&member.name),
+                            ArchiveKind::DataPack => {
+                                should_read_from_pack(&member.name)
+                                    && crate::structured::datapack::accepts(&member.name)
+                            }
                         };
                         let full = archive::member_path(rel, &member.name);
                         let Some(handler) = wanted.then(|| handlers::handler_for(&full)).flatten()
                         else {
                             continue;
                         };
+                        if kind == ArchiveKind::ResourcePack && handler == Handler::Datapack {
+                            continue;
+                        }
                         let Ok(bytes) = zip.read_index(member.index) else {
                             continue;
                         };
                         read.members_read += 1;
+                        let (entries, parse_error, manual_review) =
+                            entries_for(handler, &member.name, &bytes);
                         claimed.push(MemberRecord {
                             name: member.name.clone(),
                             hash: xxh3_64(&bytes),
-                            entries: entries_for(handler, &member.name, &bytes),
+                            entries,
+                            parse_error,
+                            manual_review,
                         });
                     }
                     record.members = Some(claimed);
@@ -753,6 +825,7 @@ impl Scanner {
         let (file_type, category, jar) = match kind {
             ArchiveKind::ModJar => ("mod", mod_category(&jar_name), Some(jar_name)),
             ArchiveKind::ResourcePack => ("resourcepacks", "Resource/Data Packs".to_owned(), None),
+            ArchiveKind::DataPack => ("datapacks", "Resource/Data Packs".to_owned(), None),
         };
         for member in record.members.into_iter().flatten() {
             let input_path = archive::member_path(rel, &member.name);
@@ -768,6 +841,8 @@ impl Scanner {
                 handler,
                 hash: member.hash,
                 entries: member.entries,
+                parse_error: member.parse_error,
+                manual_review: member.manual_review,
             });
         }
         read
@@ -820,6 +895,44 @@ impl Scanner {
             .collect();
     }
 
+    // The 1.12 reader prefers a parseable SNBT file and falls back to the
+    // older binary sibling. A scan must not translate both or delete either.
+    fn choose_ftb_siblings(files: &[TranslationFile]) -> HashSet<usize> {
+        let binaries: HashMap<&str, usize> = files
+            .iter()
+            .enumerate()
+            .filter_map(|(index, file)| {
+                if file.handler != Handler::FtbQuests {
+                    return None;
+                }
+                let (stem, ext) = file.input_path.rsplit_once('.')?;
+                (ext.eq_ignore_ascii_case("nbt")
+                    && crate::structured::legacy_ftb_data(&file.input_path))
+                .then_some((stem, index))
+            })
+            .collect();
+        let mut ignored = HashSet::new();
+        if !binaries.is_empty() {
+            for (index, file) in files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.handler == Handler::FtbQuests)
+            {
+                if let Some((stem, ext)) = file.input_path.rsplit_once('.')
+                    && ext.eq_ignore_ascii_case("snbt")
+                    && let Some(&old) = binaries.get(stem)
+                {
+                    ignored.insert(if file.entries.is_some() || files[old].entries.is_none() {
+                        old
+                    } else {
+                        index
+                    });
+                }
+            }
+        }
+        ignored
+    }
+
     /// Mark each file source or target and pair them by base path. Files
     /// in a third locale are neither.
     fn build_file_pairs(&self, result: &mut ScanResult) {
@@ -833,9 +946,18 @@ impl Scanner {
 
         let mut source_files: IndexMap<String, usize> = IndexMap::new();
         let mut target_files: IndexMap<String, usize> = IndexMap::new();
+        let ignored = Self::choose_ftb_siblings(&result.translation_files);
         for (index, file) in result.translation_files.iter_mut().enumerate() {
+            if ignored.contains(&index) {
+                continue;
+            }
             let lowered = file.input_path.replace('\\', "/").to_lowercase();
-            if let Some(range) = handlers::lang_filename_locale(&lowered) {
+            if matches!(file.handler, Handler::Datapack | Handler::Menu) {
+                // A resource named en_us is still a function/tip ID, not a language slot.
+                source_files.insert(lowered, index);
+                continue;
+            }
+            if let Some(range) = handlers::path_locale(&lowered) {
                 let code = &lowered[range.clone()];
                 let files = if code == self.source_locale {
                     file.lang_type = LangType::Source;

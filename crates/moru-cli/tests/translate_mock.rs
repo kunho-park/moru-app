@@ -72,7 +72,7 @@ fn a_quota_pause_resumes_into_a_locked_export() {
     assert_eq!(paused["pause"]["reason"], "quota");
     assert!(paused["pause"]["resume_at_ms"].as_u64().is_some());
     assert!(paused["stats"]["pending_entries"].as_u64().unwrap() > 0);
-    assert_eq!(paused["unsupported_files"].as_array().unwrap().len(), 2);
+    assert_eq!(paused["unsupported_files"], serde_json::json!([]));
     let job = paused["job"].as_str().unwrap().to_owned();
 
     let mut second = vec!["translate".to_owned(), "--resume".to_owned(), job.clone()];

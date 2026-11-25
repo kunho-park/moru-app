@@ -30,8 +30,7 @@ fn fixture() -> PathBuf {
 fn files(target: &str) -> Vec<LaneFile> {
     let scan = Scanner::new("en_us", target, &[]).scan(&fixture()).unwrap();
     let (files, unsupported) = lane_files(&scan);
-    // Quest books and guidebooks have no extractor yet.
-    assert_eq!(unsupported.len(), 2);
+    assert!(unsupported.is_empty(), "{unsupported:?}");
     files
 }
 
@@ -159,7 +158,16 @@ async fn replay(run: &Value, systems: &[Value]) {
     let target = run["target"].as_str().unwrap();
     let model_id = run["model"].as_str().unwrap();
     let model = v1_fake(model_id);
-    let terms = StaticTerms::new(store_rules(run));
+    let mut input = files(target);
+    if !run["full_fixture"].as_bool().unwrap() {
+        // These three v1 recordings explicitly selected language files only.
+        input.retain(|f| f.handler == "language");
+    }
+    let mut rules = store_rules(run);
+    if run["harvest"].as_bool().unwrap() {
+        moru_translate::sources::harvest_into(&mut rules, &input);
+    }
+    let terms = StaticTerms::new(rules);
     let config = LaneConfig {
         pair: LangPair::new("en_us", target),
         options: JobOptions {
@@ -174,7 +182,7 @@ async fn replay(run: &Value, systems: &[Value]) {
     let control = JobControl::new();
     let events = |_: &LaneEvent| {};
     let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
-    let outcome = lane.run(&files(target)).await;
+    let outcome = lane.run(&input).await;
     assert_eq!(outcome.stop, Stop::Completed, "{name}");
 
     let mut expected: Vec<(String, String)> = run["calls"]
@@ -244,16 +252,9 @@ async fn replay(run: &Value, systems: &[Value]) {
 async fn sends_what_v1_sent_and_settles_what_v1_settled() {
     let root = golden();
     let systems = root["systems"].as_array().unwrap();
-    let mut replayed = 0;
     for run in root["runs"].as_array().unwrap() {
-        if run["full_fixture"].as_bool().unwrap() {
-            // Quest books and guidebooks need extractors moru-core lacks.
-            continue;
-        }
         replay(run, systems).await;
-        replayed += 1;
     }
-    assert_eq!(replayed, 3);
 }
 
 #[tokio::test]
@@ -705,10 +706,15 @@ async fn memory_hits_skip_the_model_and_reach_the_lock() {
 
     let out = dir.path().join("out");
     let generated = moru_translate::export(
-        &fixture().to_string_lossy(),
+        &new_job(
+            dir.path(),
+            "ko_kr",
+            "anthropic/claude-sonnet-4-5",
+            plain_options(),
+        )
+        .record,
         &out.to_string_lossy(),
-        &pair,
-        "anthropic/claude-sonnet-4-5",
+        Some(memory.glossary_version().to_owned()),
         &outcome.entries,
         &lane_files,
     )

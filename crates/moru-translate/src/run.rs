@@ -9,7 +9,7 @@ use moru_core::parsers::Entries;
 use moru_core::scanner::ScanResult;
 use serde_json::json;
 
-use crate::job::{JobControl, JobDir, JobError, JobState, identity};
+use crate::job::{JobControl, JobDir, JobError, JobRecord, JobState, identity};
 use crate::lane::{
     EntryResult, EntryStatus, EventSink, Lane, LaneConfig, LaneFile, LaneOutcome, Stop,
     TransportPolicy,
@@ -17,8 +17,7 @@ use crate::lane::{
 use crate::model::TranslationModel;
 use crate::sources::{TermSource, TmMemory};
 
-/// The scan's language files as lane input, plus the files no extractor
-/// reads yet (quest books, guidebooks, scripts), which stay untranslated.
+/// Extracted game text and paths that cannot be parsed or installed.
 pub fn lane_files(scan: &ScanResult) -> (Vec<LaneFile>, Vec<String>) {
     let mut files = Vec::new();
     let mut unsupported = Vec::new();
@@ -26,6 +25,19 @@ pub fn lane_files(scan: &ScanResult) -> (Vec<LaneFile>, Vec<String>) {
         let Some(file) = scan.file(&pair.source_path) else {
             continue;
         };
+        if matches!(
+            output::route_for(&file.input_path),
+            output::Route::SkipJarData | output::Route::SkipExtracted
+        ) {
+            if file
+                .entries
+                .as_ref()
+                .is_none_or(|entries| !entries.is_empty())
+            {
+                unsupported.push(file.input_path.clone());
+            }
+            continue;
+        }
         let Some(source) = &file.entries else {
             unsupported.push(pair.source_path.clone());
             continue;
@@ -192,16 +204,23 @@ pub fn file_outputs(entries: &[EntryResult], files: &[LaneFile], model: &str) ->
 
 /// Write the resource pack (with `moru.lock`) and overrides for a run.
 pub fn export(
-    modpack: &str,
+    job: &JobRecord,
     out: &str,
-    pair: &LangPair,
-    model: &str,
+    glossary: Option<String>,
     entries: &[EntryResult],
     files: &[LaneFile],
 ) -> Result<GenerationResult, OutputError> {
-    let mut config = OutputConfig::new(modpack, out);
-    config.source_locale = pair.source.clone();
-    config.target_locale = pair.target.clone();
-    config.model = Some(model.to_owned());
-    output::generate(&config, &file_outputs(entries, files, model))
+    let mut config = OutputConfig::new(&job.modpack, out);
+    config.source_locale.clone_from(&job.source);
+    config.target_locale.clone_from(&job.target);
+    config.model = Some(job.model.clone());
+    config.glossary = glossary;
+    config
+        .minecraft_version
+        .clone_from(&job.options.minecraft_version);
+    config.pack_format = output::pack_format_for_minecraft_version(
+        job.options.minecraft_version.as_deref(),
+        config.pack_format,
+    );
+    output::generate(&config, &file_outputs(entries, files, &job.model))
 }

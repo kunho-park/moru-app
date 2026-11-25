@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "moru-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "MIT"
+default-run = "moru"
+
+[features]
+default = []
+native = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-opener"]
+preview = ["native"]
+custom-protocol = ["native", "tauri/custom-protocol"]
+portable = ["dep:open", "tokio/io-std"]
+
+[[bin]]
+name = "moru"
+path = "src/main.rs"
+required-features = ["native"]
+
+[[bin]]
+name = "moru-workbench-host"
+path = "src/bin/host.rs"
+required-features = ["portable"]
+
+[dependencies]
+base64 = "0.23"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+moru-agent = { path = "../../crates/moru-agent" }
+moru-core = { path = "../../crates/moru-core" }
+moru-llm = { path = "../../crates/moru-llm" }
+moru-runtime = { path = "../../crates/moru-runtime" }
+moru-translate = { path = "../../crates/moru-translate" }
+moru-web-client = { path = "../../crates/moru-web-client" }
+open = { version = "5", optional = true }
+reqwest = { version = "0.13", features = ["json", "multipart"] }
+schemars = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util"] }
+url = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+tauri = { version = "2", optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-opener = { version = "2", optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"

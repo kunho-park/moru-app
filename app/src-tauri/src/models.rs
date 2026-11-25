@@ -1,0 +1,475 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use moru_agent::ModelClient;
+use moru_agent::model::EventBoxStream;
+use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
+use moru_llm::catalog::InputKind;
+use moru_llm::{AssistantMessage, Block, Client, Event, Model, Protocol, Request, catalog};
+use moru_translate::TranslationModel;
+use moru_translate::model::BoxFuture;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::{Environment, Workbench, blocking, detail, keychain_entry};
+
+// Catalog entries also include subscription and first-party CLI routes. An
+// explicit public API allowlist prevents them from becoming desktop endpoints.
+const PUBLIC: &[&str] = &[
+    "anthropic",
+    "openai",
+    "google",
+    "deepseek",
+    "dashscope",
+    "moonshot",
+    "zai",
+    "minimax",
+    "minimax-cn",
+    "xai",
+    "mistral",
+    "groq",
+    "cerebras",
+    "openrouter",
+    "together",
+    "fireworks",
+    "huggingface",
+    "deepinfra",
+    "nvidia",
+    "baseten",
+    "novita",
+    "inception",
+    "liquid",
+    "sambanova",
+    "stepfun",
+    "venice",
+    "vercel-ai-gateway",
+];
+const LOCALS: &[&str] = &["ollama", "lm-studio", "vllm", "llama.cpp", "litellm"];
+const DASHSCOPE: &str = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+const QWEN: &[&str] = &["qwen3-max", "qwen-max", "qwen-plus", "qwen-turbo"];
+
+pub(crate) fn transport() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(150))
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(detail)
+}
+
+#[derive(Serialize)]
+pub struct CatalogEntry {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct OllamaCatalog {
+    models: Vec<OllamaName>,
+}
+
+#[derive(Deserialize)]
+struct OllamaName {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct OpenAiCatalog {
+    data: Vec<OpenAiName>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiName {
+    id: String,
+}
+
+impl Workbench {
+    pub async fn model_catalog(
+        &self,
+        provider: String,
+        query: String,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        let query = query.trim().to_lowercase();
+        let mut result = Vec::new();
+        if LOCALS.contains(&provider.as_str()) {
+            let (origin, protocol) = self.local_route(&provider)?;
+            let url = origin
+                .join(if protocol == Protocol::OllamaChat {
+                    "/api/tags"
+                } else {
+                    "/v1/models"
+                })
+                .map_err(detail)?;
+            let mut response = self
+                .0
+                .model_transport
+                .get(url)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .map_err(
+                    |_| "Could not reach the local model server. Models can be entered by name.",
+                )?
+                .error_for_status()
+                .map_err(|_| "The local model server could not list its models.")?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| "Could not read the local model list.")?
+            {
+                if bytes.len() + chunk.len() > 1024 * 1024 {
+                    return Err("The local model list is too large.".into());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let models = if protocol == Protocol::OllamaChat {
+                let reply: OllamaCatalog =
+                    serde_json::from_slice(&bytes).map_err(|_| "Invalid Ollama model list.")?;
+                reply
+                    .models
+                    .into_iter()
+                    .map(|item| item.name)
+                    .collect::<Vec<_>>()
+            } else {
+                let reply: OpenAiCatalog =
+                    serde_json::from_slice(&bytes).map_err(|_| "Invalid local model list.")?;
+                reply.data.into_iter().map(|item| item.id).collect()
+            };
+            for model in models.into_iter().filter(|model| valid_model_id(model)) {
+                push_catalog(&mut result, &provider, &model, &model, &query);
+            }
+        } else if !self.0.environment.portable() {
+            if !provider.is_empty() && !PUBLIC.contains(&provider.as_str()) {
+                return Err("Choose a supported public API or local provider.".into());
+            }
+            for &id in PUBLIC
+                .iter()
+                .filter(|&&id| provider.is_empty() || id == provider)
+            {
+                if id == "dashscope" {
+                    for &name in QWEN {
+                        push_catalog(&mut result, id, name, name, &query);
+                    }
+                } else if let Some(models) = catalog().models(id) {
+                    for model in models.iter().filter(|model| public_route(model)) {
+                        push_catalog(&mut result, id, &model.id, &model.name, &query);
+                    }
+                }
+            }
+        } else if !provider.is_empty() {
+            return Err("The QA host only permits a configured loopback model server.".into());
+        }
+        result.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        result.dedup_by(|a, b| a.id == b.id);
+        Ok(result)
+    }
+
+    pub async fn set_provider_key(&self, provider: String, key: String) -> Result<(), String> {
+        if self.0.environment.portable() {
+            return Err(
+                "The portable QA host cannot access the OS keychain. Use a local model.".into(),
+            );
+        }
+        if !PUBLIC.contains(&provider.as_str()) {
+            return Err("This provider does not accept a public API key here.".into());
+        }
+        let key = key.trim();
+        if !key.is_empty() && !valid_key(key) {
+            return Err("Enter a provider API key, not a subscription or CLI credential.".into());
+        }
+        let action = if key.is_empty() {
+            "삭제해요"
+        } else {
+            "운영체제의 보안 저장소에 저장해요"
+        };
+        self.approve(
+            "API 키",
+            format!("{provider} API 키를 {action}. 앱 설정과 작업 기록에는 저장하지 않아요."),
+        )
+        .await?;
+        let entry = provider_entry(&provider);
+        let key = key.to_owned();
+        blocking(move || {
+            if key.is_empty() {
+                KeyringBackend.delete(&entry)
+            } else {
+                KeyringBackend.set(&entry, &key)
+            }
+            .map_err(|_| "Could not update the OS keychain.".into())
+        })
+        .await
+    }
+
+    pub(crate) fn resolve_model(&self, id: &str) -> Result<Model, String> {
+        let (provider, name) = id
+            .split_once('/')
+            .ok_or("Choose a model in provider/model form.")?;
+        if !valid_model_id(name) {
+            return Err("Invalid model name.".into());
+        }
+        if LOCALS.contains(&provider) {
+            let (origin, protocol) = self.local_route(provider)?;
+            let base = if protocol == Protocol::OllamaChat {
+                origin
+            } else {
+                origin.join("/v1").map_err(detail)?
+            };
+            return Ok(Model::unlisted(
+                provider,
+                name,
+                protocol,
+                base.as_str().trim_end_matches('/'),
+            ));
+        }
+        if self.0.environment.portable() {
+            return Err("The QA host only permits a configured loopback model server.".into());
+        }
+        if provider == "dashscope" && QWEN.contains(&name) {
+            return Ok(Model::unlisted(
+                provider,
+                name,
+                Protocol::OpenAiCompletions,
+                DASHSCOPE,
+            ));
+        }
+        if PUBLIC.contains(&provider)
+            && let Some(model) = catalog()
+                .model(provider, name)
+                .filter(|model| public_route(model))
+        {
+            return Ok(model.clone());
+        }
+        Err("This model is not in the supported public API catalog.".into())
+    }
+
+    fn local_route(&self, provider: &str) -> Result<(Url, Protocol), String> {
+        let (port, protocol) = match provider {
+            "ollama" => (11434, Protocol::OllamaChat),
+            "lm-studio" => (1234, Protocol::OpenAiCompletions),
+            "vllm" => (8000, Protocol::OpenAiCompletions),
+            "llama.cpp" => (8080, Protocol::OpenAiCompletions),
+            "litellm" => (4000, Protocol::OpenAiCompletions),
+            _ => return Err("Unsupported local provider.".into()),
+        };
+        let origin = match &self.0.environment {
+            Environment::Native { .. } => {
+                Url::parse(&format!("http://127.0.0.1:{port}")).map_err(detail)?
+            }
+            Environment::Portable { model_origin, .. } => model_origin
+                .clone()
+                .ok_or("No local model origin was configured for the QA host.")?,
+        };
+        Ok((origin, protocol))
+    }
+
+    pub(crate) async fn load_model(&self, id: &str) -> Result<ApprovedClient, String> {
+        self.connect_model(self.resolve_model(id)?).await
+    }
+
+    pub(crate) async fn load_vision_model(&self, id: &str) -> Result<ApprovedClient, String> {
+        if self.0.environment.portable() && !id.starts_with("lm-studio/") {
+            return Err("Choose lm-studio/<model> for portable picture analysis.".into());
+        }
+        let mut model = self.resolve_model(id)?;
+        if LOCALS.contains(&model.provider.as_str()) {
+            // An unlisted loopback model has no capability metadata. Here the
+            // user selected it specifically for vision, so send the real image.
+            model.input.push(InputKind::Image);
+        } else if !model.accepts_images() {
+            return Err("Choose a model that accepts images.".into());
+        }
+        self.connect_model(model).await
+    }
+
+    async fn connect_model(&self, model: Model) -> Result<ApprovedClient, String> {
+        let key = if LOCALS.contains(&model.provider.as_str()) {
+            None
+        } else {
+            Some(self.provider_key(&model.provider).await?)
+        };
+        let redact = key.as_deref().map(Arc::<str>::from);
+        let client = Client::with_http_client(model, key, self.0.model_transport.clone());
+        Ok(ApprovedClient { client, redact })
+    }
+
+    pub(crate) async fn provider_key(&self, provider: &str) -> Result<String, String> {
+        if self.0.environment.portable() || !PUBLIC.contains(&provider) {
+            return Err("A public provider API key is not available here.".into());
+        }
+        let entry = provider_entry(provider);
+        let key = blocking(move || {
+            KeyringBackend
+                .get(&entry)
+                .map_err(|_| "Could not read the OS keychain.".into())
+        })
+        .await?;
+        key.filter(|key| valid_key(key))
+            .ok_or_else(|| format!("Save an API key for {provider} in Settings first."))
+    }
+}
+
+fn push_catalog(out: &mut Vec<CatalogEntry>, provider: &str, id: &str, name: &str, query: &str) {
+    let id = format!("{provider}/{id}");
+    if query.is_empty() || id.to_lowercase().contains(query) || name.to_lowercase().contains(query)
+    {
+        out.push(CatalogEntry {
+            name: if name.is_empty() {
+                id.clone()
+            } else {
+                name.to_owned()
+            },
+            id,
+        });
+    }
+}
+
+fn public_route(model: &Model) -> bool {
+    model.is_chat()
+        && valid_model_id(&model.id)
+        && matches!(
+            model.protocol,
+            Protocol::OpenAiCompletions
+                | Protocol::OpenRouter
+                | Protocol::OpenAiResponses
+                | Protocol::AnthropicMessages
+                | Protocol::GoogleGenerativeAi
+        )
+        && Url::parse(&model.base_url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.domain().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+}
+
+pub(super) fn valid_model_id(id: &str) -> bool {
+    (1..=200).contains(&id.len())
+        && !id.contains("://")
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"./_:-+@".contains(&byte))
+}
+
+fn valid_key(key: &str) -> bool {
+    (8..=4096).contains(&key.len())
+        && key.bytes().all(|byte| byte.is_ascii_graphic())
+        && !moru_llm::auth::claude::is_oauth_token(key)
+        && !key.starts_with("ya29.")
+        && !key.starts_with("eyJ")
+}
+
+fn provider_entry(provider: &str) -> String {
+    keychain_entry(&format!("api-key:{provider}"))
+}
+
+/// Desktop-only wrapper: preserve provider status and retry flags without
+/// letting a provider diagnostic echo the saved credential back over IPC.
+pub(crate) struct ApprovedClient {
+    client: Client,
+    redact: Option<Arc<str>>,
+}
+
+impl ApprovedClient {
+    pub(crate) fn facts(&self) -> &Model {
+        self.client.model()
+    }
+
+    pub(crate) fn charge_note(&self) -> String {
+        let model = self.facts();
+        if LOCALS.contains(&model.provider.as_str()) {
+            return format!(
+                "{}/{} · 내 컴퓨터의 모델 서버\n서버가 다른 API를 사용하면 요금이 생길 수 있어요.",
+                model.provider, model.id
+            );
+        }
+        let rates = model.cost.rates;
+        let price = if rated(model) {
+            format!(
+                "100만 토큰 기준 입력 ${} · 출력 ${}",
+                rates.input, rates.output
+            )
+        } else {
+            "단가를 확인할 수 없어요".into()
+        };
+        format!(
+            "{}/{} · {price}\n공급자가 API 사용량을 청구할 수 있어요. 재시도에 따라 실제 금액이 달라져요.",
+            model.provider, model.id
+        )
+    }
+}
+
+pub(crate) fn rated(model: &Model) -> bool {
+    let rate = model.cost.rates;
+    rate.input > 0.0 || rate.output > 0.0
+}
+
+pub(crate) fn catalog_price_known(id: &str) -> bool {
+    id.split_once('/')
+        .and_then(|(provider, model)| catalog().model(provider, model))
+        .is_some_and(rated)
+}
+
+impl TranslationModel for ApprovedClient {
+    fn id(&self) -> String {
+        format!("{}/{}", self.facts().provider, self.facts().id)
+    }
+
+    fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage> {
+        Box::pin(async move {
+            let mut message = self.client.complete(request).await;
+            if let Some(key) = self.redact.as_deref() {
+                redact_message(&mut message, key);
+            }
+            message
+        })
+    }
+}
+
+impl ModelClient for ApprovedClient {
+    fn model(&self) -> &Model {
+        self.facts()
+    }
+
+    fn stream(&self, request: &Request) -> EventBoxStream {
+        let stream = self.client.stream(request);
+        let Some(key) = self.redact.clone() else {
+            return Box::pin(stream);
+        };
+        Box::pin(stream.map(move |mut event| {
+            match &mut event {
+                Event::Error { message, .. } | Event::Done { message, .. } => {
+                    redact_message(message, &key)
+                }
+                Event::TextDelta { delta, .. } | Event::TextEnd { content: delta, .. } => {
+                    redact_text(delta, &key)
+                }
+                _ => {}
+            }
+            event
+        }))
+    }
+}
+
+fn redact_text(text: &mut String, key: &str) {
+    if text.contains(key) {
+        *text = text.replace(key, "<redacted>");
+    }
+}
+
+fn redact_message(message: &mut AssistantMessage, key: &str) {
+    if let Some(text) = &mut message.error_message {
+        redact_text(text, key)
+    }
+    for block in &mut message.content {
+        if let Block::Text { text, .. } = block {
+            redact_text(text, key)
+        }
+    }
+}

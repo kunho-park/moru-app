@@ -1,0 +1,318 @@
+use super::{Entries, accepts, apply, extract, tips_relative};
+
+const V2_PATH: &str = "config/fancymenu/customization/legacy.txt";
+const V3_PATH: &str = "config/fancymenu/customization/drippy_loading_overlay_layout.txt";
+const TIPS_PATH: &str = "assets/example_pack/tips/intro/mining.json";
+
+fn edits(items: &[(&str, &str)]) -> Entries {
+    items
+        .iter()
+        .map(|&(key, text)| (key.to_owned(), text.to_owned()))
+        .collect()
+}
+
+fn round_trip(path: &str, original: &str, expected: &[(&str, &str)]) -> Entries {
+    let bytes = original.as_bytes();
+    let entries = extract(path, bytes).unwrap();
+    assert_eq!(entries, edits(expected));
+    assert_eq!(apply(path, bytes, &Entries::new()).unwrap(), bytes);
+    assert_eq!(apply(path, bytes, &entries).unwrap(), bytes);
+    entries
+}
+
+#[test]
+fn claims_only_upstream_layout_and_resource_paths() {
+    for path in [
+        V2_PATH,
+        V3_PATH,
+        TIPS_PATH,
+        "/config/fancymenu/customization/subdir/title.TXT",
+        "mods/example.jar!/assets/example_pack/tips/intro/mining.json",
+    ] {
+        assert!(accepts(path), "{path}");
+    }
+    for path in [
+        "config/fancymenu/customization/.disabled/title.txt",
+        "config/fancymenu/customization/copy.json",
+        "config/fancymenu/assets/license.txt",
+        "config/drippyloadingscreen/options.txt",
+        "config/tips.json",
+        "config/unrelated/tips/intro.json",
+        "data/example_pack/tips/intro/mining.json",
+        "assets/example_pack/lang/tips.json",
+        "notes/pack/assets/example_pack/tips/intro/mining.json",
+        "resourcepacks/pack/random/assets/example_pack/tips/intro/mining.json",
+        "config/resourcepacks/pack/assets/example_pack/tips/intro/mining.json",
+        "datapacks/example.zip!/assets/example_pack/tips/intro/mining.json",
+        "assets/example_pack/tips/../mining.json",
+        "assets/example_pack/tips/intro/mining.JSON",
+        "assets/Example_Pack/tips/intro/mining.json",
+    ] {
+        assert!(!accepts(path), "{path}");
+    }
+}
+
+#[test]
+fn mounted_tip_paths_share_one_exact_pack_member() {
+    let original = r#"{"tip":{"text":"Keep a torch handy."}}"#;
+    let expected = r#"{"tip":{"text":"횃불을 준비해요."}}"#;
+    for path in [
+        TIPS_PATH,
+        "kubejs/assets/example_pack/tips/intro/mining.json",
+        "resources/example_pack/tips/intro/mining.json",
+        "resourcepacks/assets/assets/example_pack/tips/intro/mining.json",
+        "openloader/resources/pack/assets/example_pack/tips/intro/mining.json",
+        "paxi/resourcepacks/pack/assets/example_pack/tips/intro/mining.json",
+        "config/paxi/resourcepacks/pack/assets/example_pack/tips/intro/mining.json",
+        "config/openloader/resources/pack.zip!/assets/example_pack/tips/intro/mining.json",
+        "mods/pack.jar!/assets/example_pack/tips/intro/mining.json",
+    ] {
+        assert_eq!(
+            tips_relative(path),
+            Some("example_pack/tips/intro/mining.json")
+        );
+        round_trip(path, original, &[("tip.text", "Keep a torch handy.")]);
+        let translated = edits(&[("tip.text", "횃불을 준비해요.")]);
+        assert_eq!(
+            apply(path, original.as_bytes(), &translated).unwrap(),
+            expected.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn v2_button_renames_and_direct_text_keep_bom_crlf_and_action_values() {
+    let original = concat!(
+        "\u{feff}type = menu\r\n\r\n",
+        "customization-meta {\r\n  identifier = title_screen\r\n  custom_menu_title = Your journey\r\n}\r\n",
+        "customization {\r\n  label = &6Start game  \r\n  action = addbutton\r\n",
+        "  # label = note for pack author\r\n  hoverlabel = %local:menu.play%\r\n",
+        "  actionid = begin\r\n  buttonaction = sendmessage\r\n  value = /say Keep this\r\n}\r\n",
+        "customization {\r\n  action = setbuttonlabel\r\n  identifier = %id=2%\r\n",
+        "  value = Local multiplayer\r\n}\r\n",
+        "customization {\r\n  action = sethoverlabel\r\n  label = Open a world\r\n}\r\n",
+        "customization {\r\n  action = addtext\r\n  value = Welcome, %playername%!%n%Ready = set\r\n}\r\n",
+        "customization {\r\n  action = custom_layout_element:fancymenu_customization_item_text\r\n",
+        "  source_mode = direct\r\n  source = \"Look around\"\r\n}\r\n",
+        "customization {\r\n  action = custom_layout_element:fancymenu_customization_item_text\r\n",
+        "  source = https://example.org/notes.txt\r\n  source_mode = web\r\n}\r\n",
+        "customization {\r\n  action = loadworld\r\n  value = Main Level\r\n  label = Not a button\r\n}\r\n",
+    );
+    round_trip(
+        V2_PATH,
+        original,
+        &[
+            ("customization-meta[0].custom_menu_title", "Your journey"),
+            ("customization[0].label", "Start game"),
+            ("customization[1].value", "Local multiplayer"),
+            ("customization[2].label", "Open a world"),
+            ("customization[3].value", "Welcome,"),
+            ("customization[3].value.part[1]", "Ready = set"),
+            ("customization[4].source", "Look around"),
+        ],
+    );
+
+    let translated = edits(&[
+        ("customization[0].label", "게임 시작"),
+        ("customization[1].value", "로컬 멀티플레이"),
+        ("customization[3].value.part[1]", "준비 완료"),
+        ("customization[4].source", "둘러보기"),
+        ("customization[0].value", "Must not be used"),
+    ]);
+    let expected = original
+        .replace("&6Start game", "&6게임 시작")
+        .replace("Local multiplayer", "로컬 멀티플레이")
+        .replace("Ready = set", "준비 완료")
+        .replace("\"Look around\"", "\"둘러보기\"");
+    assert_eq!(
+        apply(V2_PATH, original.as_bytes(), &translated).unwrap(),
+        expected.as_bytes()
+    );
+}
+
+#[test]
+fn v3_drippy_layout_keeps_links_nested_placeholders_and_widget_actions() {
+    let original = r#"type = fancymenu_layout
+
+layout-meta {
+  identifier = drippy_loading_overlay
+}
+
+layout_action_executable_blocks {
+  [executable_action_instance:abc][action_type:openlink] = https://example.org/open
+  label = Notes for the pack maker
+}
+
+element {
+  label = {"text":"&eOpen the atlas","clickEvent":{"action":"run_command","value":"/say Leave untouched"}}
+  hoverlabel = Show the atlas
+  instance_identifier = atlas_button
+  element_type = custom_button
+  script {
+    label = Keep nested action value
+    description = Keep nested action description
+  }
+}
+
+element {
+  source = ^^^%n%# Welcome%n%Watch for **danger**%n%{"placeholder":"calc","values":{"expression":"{"placeholder":"maxram"} / 1024"}}%n%[Wiki](https://example.org/Caves_(world))%n%https://example.org/Mines_(deep)%n%/say Do not change this example command%n%Ready with $$pack:rank%n%^^^
+  source_mode = direct
+  parse_markdown = true
+  element_type = text_v2
+  custom_element_layer_name = Internal loading hint
+}
+
+element {
+  source_mode = resource
+  source = [source:local]/config/fancymenu/assets/hint.txt
+  element_type = text_v2
+}
+
+vanilla_button {
+  element_type = vanilla_button
+  instance_identifier = mc_mod_list
+  label = View mods
+}
+"#;
+    round_trip(
+        V3_PATH,
+        original,
+        &[
+            ("element[0].label.text", "Open the atlas"),
+            ("element[0].hoverlabel", "Show the atlas"),
+            ("element[1].source", "Welcome"),
+            ("element[1].source.part[1]", "Watch for"),
+            ("element[1].source.part[2]", "danger"),
+            ("element[1].source.part[3]", "Ready with"),
+            ("vanilla_button[0].label", "View mods"),
+        ],
+    );
+    let translated = edits(&[
+        ("element[0].label.text", "\"지도\" 열기"),
+        ("element[1].source", "환영합니다"),
+        ("element[1].source.part[2]", "위험"),
+        ("element[1].source.part[3]", "준비 완료"),
+        ("vanilla_button[0].label", "모드 보기"),
+    ]);
+    let expected = original
+        .replace("Open the atlas", r#"\"지도\" 열기"#)
+        .replace("# Welcome", "# 환영합니다")
+        .replace("**danger**", "**위험**")
+        .replace("Ready with", "준비 완료")
+        .replace("View mods", "모드 보기");
+    assert_eq!(
+        apply(V3_PATH, original.as_bytes(), &translated).unwrap(),
+        expected.as_bytes()
+    );
+}
+
+#[test]
+fn classic_tips_preserve_json_events_and_escape_spelling() {
+    let original = r#"{
+  "tip" : {
+    "extra": [{ "translate": "mod.tip.anchor", "fallback": "Fallback text", "with": ["Coal", {"keybind":"key.attack"}] }],
+    "te\u0078t": "\uD83D\uDE00\u00a7aOre\u00a7r\nCarry more torches.\u0009",
+    "bold": true,
+    "clickEvent": {"action":"run_command","value":"/say Keep this"},
+    "hoverEvent": {"action":"show_text","contents":{"text":"Nested text"}}
+  },
+  "title": "Mining tips",
+  "cycleTime": 5e3,
+  "conditions": {"text":"Only at night"}
+}"#;
+    round_trip(
+        TIPS_PATH,
+        original,
+        &[
+            ("title", "Mining tips"),
+            ("tip.text", "Ore"),
+            ("tip.text.part[1]", "Carry more torches."),
+            ("tip.extra[0].fallback", "Fallback text"),
+            ("tip.extra[0].with[0]", "Coal"),
+        ],
+    );
+    let translated = edits(&[
+        ("tip.text", "광석"),
+        ("tip.text.part[1]", "횃불을 더 가져가세요."),
+        ("tip.extra[0].with[0]", "석탄"),
+        ("tip.hoverEvent.contents.text", "Do not insert"),
+    ]);
+    let expected = original
+        .replace("Ore", "광석")
+        .replace("Carry more torches.", "횃불을 더 가져가세요.")
+        .replace("Coal", "석탄");
+    assert_eq!(
+        apply(TIPS_PATH, original.as_bytes(), &translated).unwrap(),
+        expected.as_bytes()
+    );
+}
+
+#[test]
+fn latest_simple_tips_rewrite_only_typed_component_text() {
+    let original = r#"{
+  "type": "tipsmod:simple",
+  "text": ["Place a torch.", {"type":"text", "text": "Dig carefully.", "font": "minecraft:uniform"}],
+  "title": {"translate":"pack.tips.mining"},
+  "cycle_time": 5000,
+  "tip": "Not used in this version",
+  "conditions": {"text":"Also not a component"}
+}"#;
+    round_trip(
+        TIPS_PATH,
+        original,
+        &[
+            ("text[0]", "Place a torch."),
+            ("text[1].text", "Dig carefully."),
+        ],
+    );
+    let translated = edits(&[("text[1].text", "조심해서 채굴하세요.")]);
+    let expected = original.replace("Dig carefully.", "조심해서 채굴하세요.");
+    assert_eq!(
+        apply(TIPS_PATH, original.as_bytes(), &translated).unwrap(),
+        expected.as_bytes()
+    );
+}
+
+#[test]
+fn non_layout_notes_and_other_json_schemas_do_not_supply_slots() {
+    for (path, source) in [
+        (
+            V2_PATH,
+            "type = menu\ncustomization {\n  action = addbutton\n  label = No layout metadata\n}\n",
+        ),
+        (
+            V3_PATH,
+            "Documentation for this pack\nelement {\n  element_type = custom_button\n  label = Example\n}\n",
+        ),
+        (
+            TIPS_PATH,
+            r#"{"type":"other:provider","tip":"Not ours","text":"Not ours"}"#,
+        ),
+        (TIPS_PATH, r#"{"title":"Not a tip","text":"Not a tip"}"#),
+        (
+            TIPS_PATH,
+            r#"{"tip":{"notes":"Not display","extra":["Not a component"]}}"#,
+        ),
+    ] {
+        round_trip(path, source, &[]);
+    }
+}
+
+#[test]
+fn refuses_to_introduce_controls_or_link_targets() {
+    let source = b"type = fancymenu_layout\nelement {\nsource = Hello\nelement_type = text_v2\n}\n";
+    for target in [
+        "안녕하세요\ncustomization {",
+        "안녕하세요%n%다음 줄",
+        "안녕하세요 {\"placeholder\":\"playername\"}",
+        "안녕하세요 [Wiki](https://example.org/injected)",
+        "# 안녕하세요",
+        "&e안녕하세요",
+        "안녕하세요 {",
+    ] {
+        assert!(
+            apply(V3_PATH, source, &edits(&[("element[0].source", target)])).is_err(),
+            "{target}"
+        );
+    }
+}

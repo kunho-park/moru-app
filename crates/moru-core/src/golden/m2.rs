@@ -353,6 +353,9 @@ fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> 
     let mut actual = case.clone();
     let result = match output::generate(&config, &files) {
         Err(OutputError::Unsupported { .. }) => Value::Null,
+        // The v1 capture omitted source templates for unported formats.
+        // Refusing an absent template must still leave the output untouched.
+        Err(OutputError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
         Err(OutputError::Io(error)) => return Err(io_error(file, error)),
         Ok(result) => {
             let mut zips = serde_json::Map::new();

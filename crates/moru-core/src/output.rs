@@ -3,12 +3,12 @@
 //! only, and `moru.lock` when the source text is known), override copies of
 //! loose lang files, and the zips.
 //!
-//! Files another handler owns (Patchouli books, FTB Quests, KubeJS
-//! scripts, quest JSON) are refused with [`OutputError::Unsupported`]
-//! rather than written wrong.
+//! Structured handlers edit only the translated slots of original game files.
+//! Archived server functions and advancements ship in a separate installable datapack.
 
 pub mod bilingual;
 pub mod mcmeta;
+mod server_pack;
 
 use std::fmt;
 use std::fs;
@@ -156,6 +156,16 @@ const OVERRIDE_MARKERS: [&str; 5] = [
 pub fn route_for(source_path: &str) -> Route {
     let norm = source_path.replace('\\', "/").to_lowercase();
     let in_archive = norm.contains(archive::MEMBER_SEPARATOR);
+    if crate::structured::menu::tips_relative(&norm).is_some() {
+        return Route::ResourcePack;
+    }
+    if crate::structured::datapack::accepts(&norm) {
+        return if !in_archive || server_pack::location(&norm).is_some() {
+            Route::Override
+        } else {
+            Route::SkipExtracted
+        };
+    }
     if in_archive && norm.contains("/data/") {
         return Route::SkipJarData;
     }
@@ -228,7 +238,7 @@ pub fn replace_locale_in_path(
     if source_locale.is_empty() {
         return path.to_owned();
     }
-    if let Some(range) = handlers::lang_filename_locale(path)
+    if let Some(range) = handlers::path_locale(path)
         && path[range.clone()].eq_ignore_ascii_case(source_locale)
     {
         let replacement = if preserve_case {
@@ -298,6 +308,7 @@ pub struct OutputConfig {
     pub source_locale: String,
     pub target_locale: String,
     pub pack_format: u32,
+    pub minecraft_version: Option<String>,
     /// `None` for [`mcmeta::default_description`] in the target language.
     pub description: Option<String>,
     /// The release being translated, recorded in `moru.lock`; its version
@@ -320,6 +331,7 @@ impl OutputConfig {
             source_locale: "en_us".to_owned(),
             target_locale: "ko_kr".to_owned(),
             pack_format: DEFAULT_PACK_FORMAT,
+            minecraft_version: None,
             description: None,
             modpack: None,
             glossary: None,
@@ -418,6 +430,10 @@ impl From<io::Error> for OutputError {
 enum Plan {
     /// Merged into a resource-pack lang file.
     Lang,
+    Structured {
+        path: String,
+        contents: Vec<u8>,
+    },
     /// Copied to the overrides tree through the lang parser its output
     /// name selects; `None` when no parser takes it and it is skipped.
     Override(Option<Format>),
@@ -431,7 +447,20 @@ fn plan_for(config: &OutputConfig, file: &FileOutput, route: Route) -> Result<Pl
     if let Some(handler) = handlers::handler_for(&file.source_path)
         && handler != Handler::Language
     {
-        return Err(unsupported(handler.name()));
+        let path = match route {
+            Route::ResourcePack => {
+                let Some(rel) = asset_relative(config, &file.source_path) else {
+                    return Ok(Plan::Override(None));
+                };
+                join(&config.resourcepack_dir(), &format!("assets/{rel}"))
+            }
+            Route::Override => override_output_path(config, file),
+            _ => unreachable!("only deliverable routes need a plan"),
+        };
+        let original = archive::read_path(Path::new(&config.modpack_root), &file.source_path)?;
+        let contents = crate::structured::apply(handler, &file.source_path, &original, &file.full)
+            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
+        return Ok(Plan::Structured { path, contents });
     }
     if route != Route::Override {
         return Ok(Plan::Lang);
@@ -476,14 +505,29 @@ pub fn generate_trees(
         .map(|file| route_for(&file.source_path))
         .collect();
     let mut plans = Vec::with_capacity(files.len());
+    let mut server_packs = std::collections::BTreeMap::new();
+    let mut server_paths = std::collections::HashSet::new();
     for (file, &route) in files.iter().zip(&routes) {
         let deliverable =
             matches!(route, Route::ResourcePack | Route::Override) && !file.fresh.is_empty();
+        if deliverable && let Some((origin, member)) = server_pack::location(&file.source_path) {
+            if !server_paths.insert(member) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Multiple sources define data/{member}; select the active datapack before exporting.")).into());
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) = server_packs.entry(origin) {
+                entry.insert(server_pack::metadata(config, origin)?);
+            }
+        }
         plans.push(if deliverable {
             Some(plan_for(config, file, route)?)
         } else {
             None
         });
+    }
+    let mut metadata = server_packs.into_values();
+    let server_meta = metadata.next();
+    if metadata.any(|other| Some(&other) != server_meta.as_ref()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,"The source datapacks declare different formats. Specify their installed Minecraft release.").into());
     }
 
     let mut result = GenerationResult::default();
@@ -514,6 +558,17 @@ pub fn generate_trees(
             continue;
         };
         match plan {
+            Plan::Structured { path, contents } => {
+                if let Some(parent) = Path::new(&path).parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&path, contents)?;
+                if route == Route::Override {
+                    result.override_files.push(path);
+                } else {
+                    result.resourcepack_files.push(path);
+                }
+            }
             Plan::Override(format) => match write_override(config, file, format) {
                 Ok(Some(path)) => result.override_files.push(path),
                 Ok(None) => {}
@@ -532,6 +587,16 @@ pub fn generate_trees(
                     .extend(file.fresh.iter().map(|(k, v)| (k.clone(), v.clone())));
             }
         }
+    }
+    if let Some(metadata) = server_meta {
+        let root = PathBuf::from(config.overrides_dir());
+        let dir = root.join(server_pack::DIR);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("pack.mcmeta"), metadata)?;
+        fs::write(
+            root.join(server_pack::ROOT).join("INSTALL.txt"),
+            server_pack::INSTALL,
+        )?;
     }
     for (output, (source, data)) in buckets {
         match write_lang_file(config, &output, &source, &data) {
@@ -555,6 +620,14 @@ pub fn generate_trees(
 /// modpack>`. `None` for files no channel delivers.
 pub fn file_id(config: &OutputConfig, source_path: &str, namespace: &str) -> Option<String> {
     let id = match route_for(source_path) {
+        Route::ResourcePack
+            if handlers::handler_for(source_path).is_some_and(|h| h != Handler::Language) =>
+        {
+            format!(
+                "{RESOURCEPACK_DIRNAME}/assets/{}",
+                asset_relative(config, source_path)?
+            )
+        }
         Route::ResourcePack => format!(
             "{RESOURCEPACK_DIRNAME}/{}",
             lang_pack_path(config, source_path, namespace)
@@ -646,6 +719,9 @@ fn suffix_as_written(path: &str) -> &str {
 /// modpack-relative path counts as rooted, so `assets/…` at the top
 /// matches too.
 fn asset_relative(config: &OutputConfig, source_path: &str) -> Option<String> {
+    if let Some(rel) = crate::structured::menu::tips_relative(source_path) {
+        return Some(rel.to_owned());
+    }
     let source = format!("/{}", source_path.replace('\\', "/"));
     for marker in ["/assets/", "/resources/"] {
         let found = source
@@ -712,10 +788,10 @@ fn write_lang_file(
     fs::write(path, payload).map_err(|error| error.to_string())
 }
 
-fn write_pack_mcmeta(config: &OutputConfig) -> io::Result<String> {
-    let format = json!(config.pack_format);
+pub fn pack_metadata(pack_format: u32, description: &str) -> String {
+    let format = json!(pack_format);
     let mut pack = serde_json::Map::new();
-    if config.pack_format >= MINOR_VERSION_ERA_FORMAT {
+    if pack_format >= MINOR_VERSION_ERA_FORMAT {
         pack.insert("min_format".to_owned(), format.clone());
         pack.insert("max_format".to_owned(), format);
     } else {
@@ -723,11 +799,18 @@ fn write_pack_mcmeta(config: &OutputConfig) -> io::Result<String> {
     }
     pack.insert(
         "description".to_owned(),
-        Value::String(mcmeta::fit_description(&config.description())),
+        Value::String(mcmeta::fit_description(description)),
     );
+    to_pretty(&json!({"pack": pack}), 2)
+}
+
+fn write_pack_mcmeta(config: &OutputConfig) -> io::Result<String> {
     let path = join(&config.resourcepack_dir(), "pack.mcmeta");
     fs::create_dir_all(config.resourcepack_dir())?;
-    fs::write(&path, to_pretty(&json!({"pack": pack}), 2))?;
+    fs::write(
+        &path,
+        pack_metadata(config.pack_format, &config.description()),
+    )?;
     Ok(path)
 }
 
@@ -748,6 +831,14 @@ fn modpack_relative(config: &OutputConfig, source_path: &str) -> String {
 
 /// The override's path below the modpack root, locale swapped.
 fn override_pack_path(config: &OutputConfig, source_path: &str) -> String {
+    if let Some((_, member)) = server_pack::location(source_path) {
+        return format!("{}/data/{member}", server_pack::DIR);
+    }
+    if crate::structured::datapack::accepts(source_path)
+        || crate::structured::menu::accepts(source_path)
+    {
+        return modpack_relative(config, source_path);
+    }
     replace_locale_in_path(
         &modpack_relative(config, source_path),
         &config.source_locale,

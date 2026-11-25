@@ -58,6 +58,8 @@ fn report(result: &ScanResult) -> Value {
         "paired": paired.iter().map(|(s, t)| json!({"source": s, "target": t})).collect::<Vec<_>>(),
         "source_only": source_only,
         "target_only": target_only,
+        "parse_errors": result.translation_files.iter().filter_map(|f| f.parse_error.as_ref().map(|error| json!({"path":f.input_path,"error":error}))).collect::<Vec<_>>(),
+        "manual_review": result.manual_review().map(|(path,note)| json!({"path":path,"note":note})).collect::<Vec<_>>(),
         "files": files.iter().map(|(path, file_type, lang_type, category)| json!({
             "path": path,
             "file_type": file_type,
@@ -107,6 +109,13 @@ fn print_report(report: &Value) {
         for path in paths {
             println!("  {}", text(path));
         }
+    }
+    for item in items(&report["manual_review"]) {
+        println!(
+            "[manual review] {}: {}",
+            text(&item["path"]),
+            text(&item["note"])
+        );
     }
     let files = items(&report["files"]);
     println!("[files] ({})", files.len());

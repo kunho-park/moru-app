@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Args;
-use moru_core::glossary::LangPair;
 use moru_core::glossary::store::is_locale;
 use moru_core::scanner::{Scanner, minecraft_version};
 use moru_translate::job::now_ms;
@@ -210,13 +209,13 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         job.record.options.no_tm = true;
     }
     let record = job.record.clone();
-    let pair = LangPair::new(&record.source, &record.target);
     let scan = Scanner::new(&record.source, &record.target, &[])
         .scan(Path::new(&record.modpack))
         .map_err(|e| e.to_string())?;
     let (files, unsupported) = moru_translate::lane_files(&scan);
     let model = model_for(&args, &record.model)?;
-    let terms = moru_runtime::job_glossary(&data, &job, args.offline || args.mock.is_some())?;
+    let terms =
+        moru_runtime::job_glossary(&data, &job, args.offline || args.mock.is_some(), &files)?;
     let memory = if record.options.no_tm {
         None
     } else {
@@ -250,10 +249,12 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
 
     let out = args.out.clone().unwrap_or_else(|| job.dir.join("export"));
     let generated = moru_translate::export(
-        &record.modpack,
+        &record,
         &out.to_string_lossy(),
-        &pair,
-        &record.model,
+        Some(memory.as_ref().map_or_else(
+            || moru_translate::glossary_version(&terms.rules),
+            |m| m.glossary_version().to_owned(),
+        )),
         &outcome.entries,
         &files,
     )

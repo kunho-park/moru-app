@@ -1,9 +1,6 @@
 //! Content-handler routing: which handler owns a file, by its path.
 //!
-//! The scanner keeps a file only when some handler claims it. Extraction
-//! exists for the language handler (lang JSON and `.lang`); the quest,
-//! book and script handlers (FTB Quests, Patchouli, KubeJS, quest JSON)
-//! are classified only.
+//! Only claim a path when a template-aware reader and writer can handle it.
 
 use crate::parsers::{Entries, Format, ParserError};
 
@@ -12,6 +9,8 @@ use crate::parsers::{Entries, Format, ParserError};
 pub enum Handler {
     FtbQuests,
     KubeJsDisplayName,
+    Menu,
+    Datapack,
     Patchouli,
     Origins,
     PuffishSkills,
@@ -39,9 +38,11 @@ pub fn suffix(path: &str) -> String {
 impl Handler {
     /// Highest priority first: the first handler that claims a path owns
     /// it.
-    pub const REGISTRY: [Handler; 10] = [
+    pub const REGISTRY: [Handler; 12] = [
         Handler::FtbQuests,
         Handler::KubeJsDisplayName,
+        Handler::Menu,
+        Handler::Datapack,
         Handler::Patchouli,
         Handler::Origins,
         Handler::PuffishSkills,
@@ -56,6 +57,8 @@ impl Handler {
         match self {
             Handler::FtbQuests => "ftbquests",
             Handler::KubeJsDisplayName => "kubejs_display_name",
+            Handler::Menu => "menu",
+            Handler::Datapack => "datapack",
             Handler::Patchouli => "patchouli",
             Handler::Origins => "origins",
             Handler::PuffishSkills => "puffish_skills",
@@ -87,15 +90,18 @@ impl Handler {
         let suffix = || suffix(path);
         let name = file_name(path);
         match self {
+            Handler::Menu => crate::structured::menu::accepts(path),
+            Handler::Datapack => crate::structured::datapack::accepts(path),
             Handler::FtbQuests => {
-                matches!(suffix().as_str(), ".snbt" | ".nbt" | ".json5")
-                    && any_in(&["/ftbquests/", "/config/ftbquests/"])
+                (matches!(suffix().as_str(), ".snbt" | ".nbt" | ".json5")
+                    && any_in(&["/ftbquests/", "/config/ftbquests/"]))
+                    || ftb_object_text_locale(path).is_some()
             }
             Handler::KubeJsDisplayName => {
                 path.to_lowercase().contains("/kubejs/")
                     && matches!(suffix().as_str(), ".js" | ".ts")
             }
-            Handler::Patchouli => any_in(&["/patchouli_books/"]) && patchouli_language_ok(path),
+            Handler::Patchouli => any_in(&["/patchouli_books/"]),
             Handler::Origins => any_in(&["/origins/", "/powers/", "/origin_layers/"]),
             Handler::PuffishSkills => {
                 any_in(&["/puffish_skills/categories/"])
@@ -153,7 +159,16 @@ pub(crate) fn lang_filename_locale(path: &str) -> Option<std::ops::Range<usize>>
         return None;
     }
     let (code, ext) = file.rsplit_once('.')?;
-    if !ext.eq_ignore_ascii_case("json") && !ext.eq_ignore_ascii_case("lang") {
+    let quest_table = (ext.eq_ignore_ascii_case("snbt") || ext.eq_ignore_ascii_case("json5"))
+        && dir
+            .rsplit(['/', '\\'])
+            .nth(1)
+            .is_some_and(|s| s.eq_ignore_ascii_case("quests"))
+        && dir
+            .rsplit(['/', '\\'])
+            .nth(2)
+            .is_some_and(|s| s.eq_ignore_ascii_case("ftbquests"));
+    if !ext.eq_ignore_ascii_case("json") && !ext.eq_ignore_ascii_case("lang") && !quest_table {
         return None;
     }
     let (language, subtag) = code
@@ -171,18 +186,84 @@ pub(crate) fn lang_filename_locale(path: &str) -> Option<std::ops::Range<usize>>
     Some(start..start + code.len())
 }
 
-/// Past the path pattern, a Patchouli book file counts when the first
-/// locale folder after `patchouli_books` is `en_us`, or there is none.
-fn patchouli_language_ok(path: &str) -> bool {
-    let unified = path.replace('\\', "/");
-    let parts: Vec<&str> = unified.split('/').collect();
-    let Some(index) = parts.iter().position(|&part| part == "patchouli_books") else {
-        return false;
-    };
-    match parts[index + 1..].iter().find(|part| is_locale_part(part)) {
-        Some(part) => *part == "en_us",
-        None => true,
+/// Legacy FTB Quests resolves the selected locale by object ID, not chapter name.
+fn ftb_object_text_locale(path: &str) -> Option<std::ops::Range<usize>> {
+    let mut parts = path.rsplit(['/', '\\']);
+    let file = parts.next()?;
+    let (id, ext) = file.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("txt")
+        || id.len() != 8
+        || !id.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
     }
+    let locale = parts.next()?;
+    if !crate::glossary::store::is_locale(locale)
+        || !parts.next()?.eq_ignore_ascii_case("text")
+        || parts.next()?.is_empty()
+        || !parts.next()?.eq_ignore_ascii_case("ftbquests")
+        || !parts.next()?.eq_ignore_ascii_case("config")
+    {
+        return None;
+    }
+    let end = path.len() - file.len() - 1;
+    Some(end - locale.len()..end)
+}
+
+/// Locale slots for pairing and target paths. Bare words such as `bar` or
+/// `tok` must not turn a namespace, mod jar, or item ID into a locale.
+pub(crate) fn path_locale(path: &str) -> Option<std::ops::Range<usize>> {
+    if let Some(range) = lang_filename_locale(path).or_else(|| ftb_object_text_locale(path)) {
+        return Some(range);
+    }
+    let mut at = 0;
+    let mut seen = "";
+    let mut after_book = false;
+    let mut expect_locale = false;
+    for part in path.split(['/', '\\']) {
+        if expect_locale {
+            let lower = part.to_ascii_lowercase();
+            let recognized = if let Some((lang, region)) = lower.split_once('_') {
+                (2..=4).contains(&lang.len())
+                    && (2..=4).contains(&region.len())
+                    && lang
+                        .bytes()
+                        .chain(region.bytes())
+                        .all(|c| c.is_ascii_alphabetic())
+            } else {
+                matches!(
+                    lower.as_str(),
+                    "bar"
+                        | "brb"
+                        | "enp"
+                        | "enws"
+                        | "esan"
+                        | "isv"
+                        | "ksh"
+                        | "lmo"
+                        | "lzh"
+                        | "nah"
+                        | "ovd"
+                        | "pls"
+                        | "qid"
+                        | "rpr"
+                        | "sxu"
+                        | "szl"
+                        | "tok"
+                        | "vro"
+                )
+            };
+            if recognized {
+                return Some(at..at + part.len());
+            }
+        }
+        expect_locale = after_book || part.eq_ignore_ascii_case("lang");
+        after_book = part.eq_ignore_ascii_case("patchouli_books")
+            || (seen.eq_ignore_ascii_case("tconstruct") && part.eq_ignore_ascii_case("book"));
+        at += part.len() + 1;
+        seen = part;
+    }
+    None
 }
 
 /// The language handler's entries for a file's text; `name` picks the
@@ -234,7 +315,10 @@ mod tests {
             handler_for("mods/a.jar!/data/x/origins/a.png"),
             Some(Handler::Origins)
         );
-        assert_eq!(handler_for("patchouli_books/b/ko_kr/e.json"), None);
+        assert_eq!(
+            handler_for("patchouli_books/b/ko_kr/e.json"),
+            Some(Handler::Patchouli)
+        );
         assert_eq!(
             handler_for("patchouli_books/b/en_us/e.json"),
             Some(Handler::Patchouli)

@@ -156,6 +156,7 @@ pub fn build_rules(
             target: term.target,
             aliases: Vec::new(),
             origin: TermOrigin::Vanilla,
+            from_mod: false,
             key_scope: term.key_scope,
         })
         .collect()

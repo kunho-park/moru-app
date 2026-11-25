@@ -157,6 +157,12 @@ const OVERRIDE_MARKERS: [&str; 5] = [
 pub fn route_for(source_path: &str) -> Route {
     let norm = source_path.replace('\\', "/").to_lowercase();
     let in_archive = norm.contains(archive::MEMBER_SEPARATOR);
+    if in_archive
+        && crate::scanner::overrides::is_config_pack_lang_member(&norm)
+        && handlers::handler_for(source_path) == Some(Handler::Language)
+    {
+        return Route::ResourcePack;
+    }
     if crate::structured::menu::tips_relative(&norm).is_some() {
         return Route::ResourcePack;
     }
@@ -857,7 +863,8 @@ fn write_override(
     file: &FileOutput,
     format: Option<Format>,
 ) -> Result<Option<String>, String> {
-    let output = override_output_path(config, file);
+    let relative = override_pack_path(config, &file.source_path);
+    let output = join(&config.overrides_dir(), &relative);
     let path = Path::new(&output);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -868,9 +875,25 @@ fn write_override(
     let original = config
         .source_text(&file.source_path)
         .map_err(|error| ParserError::Read(error).to_string())?;
-    format
-        .dump(path, &original, &file.full)
-        .map_err(|error| error.to_string())?;
+    let target = if file.source_path == relative {
+        None
+    } else {
+        match config.source_text(&relative) {
+            Ok(contents) => Some(contents),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(ParserError::Read(error).to_string()),
+        }
+    };
+    let contents = match (format, target) {
+        (Format::Json, Some(target)) => {
+            parsers::json::dump_preserving_target(&original, &target, &file.full)
+        }
+        (Format::Lang, Some(target)) => {
+            parsers::lang::dump_preserving_target(&original, &target, &file.full)
+        }
+        (_, None) => format.dump_text(&original, &file.full),
+    };
+    fs::write(path, contents).map_err(|error| ParserError::Write(error).to_string())?;
     Ok(Some(output))
 }
 

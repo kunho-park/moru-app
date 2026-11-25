@@ -44,8 +44,12 @@
     box-shadow: var(--shadow-pop);
   }
   dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
-  dialog::backdrop { background: color-mix(in srgb, var(--bg-deep) 74%, transparent); }
-  header { display: flex; align-items: center; gap: 8px; padding: 4px 8px 4px 16px; border-bottom: 1px solid var(--line); background: var(--bg-deep); }
+  dialog::backdrop { background: color-mix(in srgb, var(--bg-deep) 68%, transparent); }
+  header { display: flex; min-height: 44px; align-items: center; gap: 8px; padding: 4px 8px 4px 16px; border-bottom: 1px solid var(--line); background: var(--bg-deep); }
   h2 { flex: none; margin: 0; font-size: var(--text-sm); font-weight: 650; }
   .window-content { padding: 16px; }
+  @media (prefers-reduced-motion: no-preference) and (pointer: fine) {
+    dialog[open] { animation: settle var(--dur-fast) var(--ease-out); }
+    @keyframes settle { from { opacity: .88; transform: translateY(3px); } }
+  }
 </style>

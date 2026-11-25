@@ -125,6 +125,8 @@ pub struct LanguageFilePair {
     pub target_path: Option<String>,
     pub namespace: String,
     pub mod_id: String,
+    source_index: usize,
+    target_index: Option<usize>,
 }
 
 /// A mod jar left out by the blacklist.
@@ -155,6 +157,7 @@ pub struct ScanResult {
     pub total_source_files: usize,
     pub total_target_files: usize,
     pub total_paired: usize,
+    language_resolution: HashMap<usize, overrides::Resolution>,
 }
 
 impl ScanResult {
@@ -170,6 +173,51 @@ impl ScanResult {
             .find(|file| file.input_path == path)
     }
 
+    /// Source entries this pair owns. Multiple inventory files may carry
+    /// the same Minecraft key, but it should be translated at most once.
+    pub fn source_entries(&self, pair: &LanguageFilePair) -> Option<Entries> {
+        let entries = self.translation_files[pair.source_index].entries.as_ref()?;
+        let Some(resolution) = self.language_resolution.get(&pair.source_index) else {
+            return Some(entries.clone());
+        };
+        Some(
+            unshadowed(entries, resolution)
+                .map(|(_, (key, value))| (key.clone(), value.clone()))
+                .collect(),
+        )
+    }
+
+    /// Use the effective target values of enabled language tables, or the
+    /// paired sibling for files that do not participate in that stack.
+    /// Empty or copied values remain entries for the lane to classify.
+    pub fn target_entries(&self, pair: &LanguageFilePair) -> Entries {
+        let paired = pair
+            .target_index
+            .and_then(|index| self.translation_files[index].entries.as_ref());
+        let Some(resolution) = self.language_resolution.get(&pair.source_index) else {
+            return paired.cloned().unwrap_or_default();
+        };
+        let source = self.translation_files[pair.source_index]
+            .entries
+            .as_ref()
+            .unwrap();
+        let mut overlay = resolution.overlay_targets.iter().peekable();
+        unshadowed(source, resolution)
+            .filter_map(|(index, (key, _))| {
+                if overlay.peek().is_some_and(|(source, _)| *source == index) {
+                    let &(_, row) = overlay.next().unwrap();
+                    self.translation_files[row.file]
+                        .entries
+                        .as_ref()?
+                        .get_index(row.entry)
+                } else {
+                    paired?.get_key_value(key)
+                }
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+
     /// Display-only clues for runtime expressions, never model input.
     pub fn manual_review(&self) -> impl Iterator<Item = (&str, &str)> {
         self.translation_files.iter().flat_map(|file| {
@@ -178,6 +226,17 @@ impl ScanResult {
                 .map(move |note| (file.input_path.as_str(), note.as_str()))
         })
     }
+}
+
+fn unshadowed<'a>(
+    entries: &'a Entries,
+    resolution: &'a overrides::Resolution,
+) -> impl Iterator<Item = (usize, (&'a String, &'a String))> {
+    let mut shadowed = resolution.shadowed.iter().copied().peekable();
+    entries
+        .iter()
+        .enumerate()
+        .filter(move |(index, _)| shadowed.next_if_eq(index).is_none())
 }
 
 /// Where the time of one scan went.
@@ -553,6 +612,7 @@ impl Scanner {
             total_source_files: 0,
             total_target_files: 0,
             total_paired: 0,
+            language_resolution: HashMap::new(),
         };
 
         let mark = Instant::now();
@@ -564,7 +624,8 @@ impl Scanner {
         timings.cache_load = mark.elapsed();
 
         let mark = Instant::now();
-        let sources = Self::sources(modpack);
+        let enabled_packs = overrides::enabled_packs(modpack);
+        let sources = Self::sources(modpack, &enabled_packs);
         timings.walk = mark.elapsed();
 
         let mark = Instant::now();
@@ -588,12 +649,18 @@ impl Scanner {
         }
 
         let mark = Instant::now();
-        self.apply_source_overrides(modpack, &mut result);
-        timings.overrides = mark.elapsed();
-
-        let mark = Instant::now();
         self.build_file_pairs(&mut result);
         timings.pairing = mark.elapsed();
+
+        let mark = Instant::now();
+        (result.language_resolution, result.source_overrides) = overrides::resolve(
+            &enabled_packs,
+            &self.source_locale,
+            &self.target_locale,
+            result.paired_files.iter().chain(&result.source_only_files),
+            &mut result.translation_files,
+        );
+        timings.overrides = mark.elapsed();
 
         let mark = Instant::now();
         cache
@@ -607,7 +674,7 @@ impl Scanner {
     /// Everything to read, in result order: config, quest books, KubeJS,
     /// Patchouli, loose packs, zipped resource packs, the resources
     /// overlay, then mod jars.
-    fn sources(root: &Path) -> Vec<Source> {
+    fn sources(root: &Path, enabled_packs: &overrides::EnabledPacks) -> Vec<Source> {
         let mut sources = Vec::new();
         let config: Vec<String> = walk::files_below(root, "config", NamePattern::AnyDotted)
             .into_iter()
@@ -667,6 +734,26 @@ impl Scanner {
                     } else {
                         ArchiveKind::DataPack
                     },
+                });
+            }
+        }
+        // A wrapper can store its options and selected packs under the
+        // launcher directory. Do not walk its unselected folders.
+        for (pack, &folder) in enabled_packs {
+            let already_scanned = pack
+                .rsplit_once('/')
+                .is_some_and(|(parent, _)| overrides::is_pack_root(parent));
+            if folder && !already_scanned {
+                push_loose(
+                    &mut sources,
+                    walk::files_below(root, pack, NamePattern::AnyDotted),
+                    "resourcepacks",
+                    "Resource/Data Packs",
+                );
+            } else if !folder && (!already_scanned || !pack.ends_with(".zip")) {
+                sources.push(Source::Archive {
+                    rel: pack.clone(),
+                    kind: ArchiveKind::ResourcePack,
                 });
             }
         }
@@ -848,53 +935,6 @@ impl Scanner {
         read
     }
 
-    /// `<ns>` of an `assets/<ns>/lang/<source locale>.*` file.
-    fn lang_namespace(&self, path: &str) -> Option<String> {
-        let parts: Vec<&str> = path.split('/').collect();
-        let n = parts.len();
-        if n < 4 || parts[n - 2] != "lang" {
-            return None;
-        }
-        if stem(parts[n - 1]).to_lowercase() != self.source_locale {
-            return None;
-        }
-        (parts[n - 4] == "assets").then(|| parts[n - 3].to_owned())
-    }
-
-    /// Strings from the packs `options.txt` enables replace the values of
-    /// the mods' own lang files.
-    fn apply_source_overrides(&self, root: &Path, result: &mut ScanResult) {
-        let (overrides, packs) = overrides::collect_overrides(root, &self.source_locale);
-        if overrides.is_empty() {
-            return;
-        }
-        let mut applied: IndexMap<String, usize> = IndexMap::new();
-        for file in &mut result.translation_files {
-            if file.file_type != "mod" {
-                continue;
-            }
-            let Some(namespace_overrides) = self
-                .lang_namespace(&file.input_path)
-                .and_then(|ns| overrides.get(&ns))
-            else {
-                continue;
-            };
-            let Some(entries) = &mut file.entries else {
-                continue;
-            };
-            for (pack, count) in overrides::apply_overrides(entries, namespace_overrides) {
-                *applied.entry(pack).or_default() += count;
-            }
-        }
-        result.source_overrides = packs
-            .into_iter()
-            .filter_map(|pack| {
-                let keys = applied.get(&pack).copied().unwrap_or(0);
-                (keys > 0).then_some(SourceOverride { pack, keys })
-            })
-            .collect();
-    }
-
     // The 1.12 reader prefers a parseable SNBT file and falls back to the
     // older binary sibling. A scan must not translate both or delete either.
     fn choose_ftb_siblings(files: &[TranslationFile]) -> HashSet<usize> {
@@ -968,8 +1008,18 @@ impl Scanner {
                 } else {
                     continue;
                 };
-                let mut base = lowered;
-                base.replace_range(range, "LOCALE");
+                let base = if file.handler == Handler::Language
+                    && let Some((mount, namespace, _, format)) =
+                        overrides::asset_language(&file.input_path)
+                {
+                    // Fold the locale spelling, not the identity of its
+                    // containing pack on a case-sensitive filesystem.
+                    format!("{mount}/assets/{namespace}/lang/LOCALE.{format}")
+                } else {
+                    let mut base = lowered;
+                    base.replace_range(range, "LOCALE");
+                    base
+                };
                 files.insert(base, index);
                 continue;
             }
@@ -997,7 +1047,8 @@ impl Scanner {
         for (base, &index) in &source_files {
             let file = &result.translation_files[index];
             let (namespace, mod_id) = extract_namespace(file);
-            let target_path = target_files.get(base).map(|&target| {
+            let target_index = target_files.get(base).copied();
+            let target_path = target_index.map(|target| {
                 matched.insert(base);
                 result.translation_files[target].input_path.clone()
             });
@@ -1006,6 +1057,8 @@ impl Scanner {
                 target_path,
                 namespace,
                 mod_id,
+                source_index: index,
+                target_index,
             };
             if pair.target_path.is_some() {
                 result.total_paired += 1;
@@ -1026,22 +1079,29 @@ impl Scanner {
 /// `(namespace, mod_id)` from the path's `assets/` (or overlay
 /// `resources/`) segment, the jar name, or the file type.
 fn extract_namespace(file: &TranslationFile) -> (String, String) {
-    let parts: Vec<&str> = file.input_path.split('/').collect();
+    let namespace_in = |component: &str| {
+        file.input_path
+            .split('/')
+            .skip_while(|&part| part != component)
+            .nth(1)
+    };
     let mod_name = match (&file.jar_name, file.file_type) {
         (Some(jar), "mod") => Some(clean_mod_name(jar)).filter(|name| !name.is_empty()),
         _ => None,
     };
-    if let Some(index) = parts.iter().position(|&part| part == "assets")
-        && let Some(&namespace) = parts.get(index + 1)
-    {
+    let language_namespace = if file.handler == Handler::Language {
+        overrides::asset_language(&file.input_path).map(|(_, namespace, _, _)| namespace)
+    } else {
+        None
+    };
+    if let Some(namespace) = language_namespace.or_else(|| namespace_in("assets")) {
         return (
             namespace.to_owned(),
             mod_name.unwrap_or_else(|| namespace.to_owned()),
         );
     }
     if file.file_type == "resources"
-        && let Some(index) = parts.iter().position(|&part| part == "resources")
-        && let Some(&namespace) = parts.get(index + 1)
+        && let Some(namespace) = namespace_in("resources")
     {
         return (namespace.to_owned(), namespace.to_owned());
     }

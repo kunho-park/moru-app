@@ -1,11 +1,13 @@
 <script lang="ts">
   import { Check, Folder, FolderOpen } from '@lucide/svelte';
+  import { tick } from 'svelte';
   import { errorDetail, type LanguagePair } from './ipc';
   import type { WorkbenchState } from './state.svelte';
   import { maxUnits, worldText, type WorldField, type WorldProposal, type WorldScan } from './worldCopy';
   import Window from './Window.svelte';
 
   let { wb, close }: { wb: WorkbenchState; close: () => void } = $props();
+  const id = $props.id();
   type Operation = 'scan' | 'translate' | 'copy';
   type Row = { field: WorldField; value: string; hasSuggestion: boolean; checked: boolean };
   let scan = $state.raw<WorldScan | null>(null);
@@ -42,6 +44,11 @@
     } finally { busy = null; }
   }
 
+  async function focusHeading(part: 'world' | 'review' | 'output') {
+    await tick();
+    document.getElementById(`${id}-${part}`)?.focus();
+  }
+
   function chooseWorld() {
     return perform('scan', async () => {
       const picked = await wb.client.call('world_scan', {});
@@ -51,6 +58,7 @@
       rows = [];
       page = 0;
       output = null;
+      void focusHeading('world');
     });
   }
 
@@ -60,6 +68,7 @@
     review = { pair, model, proposal };
     page = 0;
     output = null;
+    void focusHeading('review');
   }
 
   function manualReview() {
@@ -91,17 +100,20 @@
     const changes = selected.map(({ field, value }) => ({ id: field.id, text: value }));
     return perform('copy', async () => {
       const destination = await wb.client.call('world_copy', { digest: world.digest, changes });
-      if (destination) output = destination;
+      if (destination) {
+        output = destination;
+        void focusHeading('output');
+      }
     });
   }
 </script>
 
-<Window title={wb.text.world} closeLabel={wb.text.close} {close} locked={busy !== null} width={780}>
-  <div class="stack">
-    <section class="record-card stack" aria-label={t.choose}>
+<Window title={wb.text.world} closeLabel={wb.text.close} {close} locked={busy !== null} width={920}>
+  <div class="world stack">
+    <section class="world-summary stack" aria-label={t.choose}>
       <div class="actions justify-between">
-        {#if scan}<b class="truncate" title={scan.world}>{scan.world}</b>{:else}<span class="subtle">{wb.text.noFolder}</span>{/if}
-        <button class="control" type="button" disabled={busy !== null} onclick={chooseWorld}><Folder size={16} strokeWidth={1.5} />{t.choose}</button>
+        <h3 id={`${id}-world`} tabindex="-1" class="world-name"><Folder size={18} strokeWidth={1.5} aria-hidden="true" />{scan?.world ?? wb.text.noFolder}</h3>
+        <button class={['control', { primary: !scan }]} type="button" disabled={busy !== null} onclick={chooseWorld}>{t.choose}</button>
       </div>
       {#if scan}
         <p class="factline">{wb.number(scan.regions)} {t.regions} · {wb.number(scan.chunks)} {t.chunks} · {wb.number(scan.fields.length)} {wb.text.strings}</p>
@@ -118,22 +130,23 @@
         {#if !scan.fields.length}<p class="subtle" role="status">{t.empty}</p>{/if}
       {:else}
         <p class="detail-text">{t.closed}</p>
+        <p class="factline">{t.scope}</p>
       {/if}
-      <p class="factline">{t.scope}</p>
     </section>
+    <p class="detail-text">{t.local}</p>
 
     {#if busy}
       <p class="factline" role="status">{busy === 'scan' ? t.scan : busy === 'translate' ? t.translating : t.copying}</p>
     {/if}
     {#if problem}
-      <div class="record-card stack" role="alert">
+      <div class="issue stack" role="alert">
         <p class="danger-text">{errorTitle}</p>
         <details class="detail-text"><summary>{wb.text.raw}</summary><pre class="raw-error mono">{problem}</pre></details>
       </div>
     {/if}
 
     {#if scan?.fields.length && !review}
-      <section class="record-card stack" aria-label={t.translate}>
+      <section class="world-actions stack" aria-label={t.translate}>
         <div class="actions">
           <span class="mono" title={wb.text.sourceLocale}>{wb.pair.source}</span><span aria-hidden="true">→</span>
           <span class="mono" title={wb.text.targetLocale}>{wb.pair.target}</span>
@@ -142,23 +155,25 @@
         {#if !wb.validPair}<p class="danger-text">{wb.text.invalidPair}</p>{/if}
         <p class="detail-text">{t.privacy} {wb.text.spendNotice}</p>
         <div class="actions justify-end">
-          <button class="control" type="button" disabled={busy !== null} onclick={manualReview}>{t.manual}</button>
-          <button class="control primary" type="button" disabled={busy !== null || !model || !wb.validPair} onclick={translate}>{t.translate}</button>
+          <button class="control primary" type="button" disabled={busy !== null} onclick={manualReview}>{t.manual}</button>
+          <button class="control" type="button" disabled={busy !== null || !model || !wb.validPair} onclick={translate}>{t.translate}</button>
         </div>
       </section>
     {/if}
 
     {#if review && !output}
-      <section class="stack" aria-label={wb.text.review} aria-busy={busy !== null}>
+      <section class="inspection stack" aria-label={wb.text.review} aria-busy={busy !== null}>
         <div class="actions justify-between">
-          <h3 class="font-semibold">{wb.text.review}</h3>
+          <h3 id={`${id}-review`} tabindex="-1" class="font-semibold">{wb.text.review} <span class="count">{wb.number(rows.length)}</span></h3>
           <span class="factline mono">{review.pair.source} → {review.pair.target}{#if review.model} · {review.model}{/if}</span>
         </div>
-        <p class="factline">{t.review}</p>
         {#if review.proposal && !review.proposal.changes.length}
           <p class="warning-text" role="status">{t.noProposals}</p>
           {#if !rows.some(isEdited)}
-            <div><button class="control" type="button" disabled={busy !== null || !model || !wb.validPair} onclick={translate}>{wb.text.retranslate}</button></div>
+            <div class="stack">
+              <p class="detail-text">{t.privacy} {wb.text.spendNotice}</p>
+              <div><button class="control" type="button" disabled={busy !== null || !model || !wb.validPair} onclick={translate}>{wb.text.retranslate}</button></div>
+            </div>
           {/if}
         {/if}
         {#if review.proposal?.provider_error}
@@ -167,29 +182,37 @@
             <pre class="raw-error mono">{review.proposal.provider_error}</pre>
           </details>
         {/if}
-        <div class="actions justify-end">
+        <div class="actions justify-between">
+          <p class="factline">{t.review}</p>
           <button class="control quiet" type="button" disabled={busy !== null || !shown.some(isEdited)} onclick={selectPage}>{wb.text.selectShown}</button>
         </div>
-        {#each shown as row (row.field.id)}
-          {@const kind = t[row.field.kind]}
-          <article class="record-card row stack">
-            <div class="actions justify-between">
-              <b>{kind}{#if row.field.part !== null} · {wb.number(row.field.part)}{/if}</b>
-              <label class="check-label">
-                <input type="checkbox" bind:checked={row.checked} disabled={busy !== null || !isEdited(row)} />
-                {wb.text.selected}
-              </label>
-            </div>
-            <p class="factline mono location">{row.field.id.split(':', 1)[0]}</p>
-            <p class="source" lang={review.pair.source.replaceAll('_', '-')}>{row.field.source}</p>
-            <label class="field-label">
-              {wb.text.target}
-              <textarea class="field" maxlength={maxUnits[row.field.kind]} rows={row.field.kind === 'book_page' || row.field.kind === 'display_text' ? 4 : 2}
-                disabled={busy !== null} bind:value={row.value} oninput={() => (row.checked = false)} lang={review.pair.target.replaceAll('_', '-')}></textarea>
-            </label>
-            {#if review.proposal && !row.hasSuggestion}<p class="factline">{t.noProposal}</p>{/if}
-          </article>
-        {/each}
+        <div class="world-table">
+          <div class="compare-head" aria-hidden="true"><span>{wb.text.source} · {review.pair.source}</span><span>{wb.text.target} · {review.pair.target}</span></div>
+          {#each shown as row (row.field.id)}
+            {@const kind = t[row.field.kind]}
+            <article class={['world-row', { selected: row.checked && isEdited(row) }]}>
+              <div class="row-heading">
+                <label class="inline-check">
+                  <input type="checkbox" aria-label={`${wb.text.selected} · ${kind} · ${row.field.id}`}
+                    bind:checked={row.checked} disabled={busy !== null || !isEdited(row)} />
+                  <strong>{kind}{#if row.field.part !== null} · {wb.number(row.field.part)}{/if}</strong>
+                </label>
+                <code class="mono location">{row.field.id}</code>
+              </div>
+              <div class="comparison">
+                <p class="source" lang={review.pair.source.replaceAll('_', '-')} dir="auto"><span class="sr-only">{wb.text.source}: </span>{row.field.source}</p>
+                <div class="stack">
+                  <label class="field-label">
+                    <span class="sr-only">{wb.text.target} · {kind} · {row.field.id}</span>
+                    <textarea class="field" maxlength={maxUnits[row.field.kind]} rows={row.field.kind === 'book_page' || row.field.kind === 'display_text' ? 4 : 2}
+                      disabled={busy !== null} bind:value={row.value} oninput={() => (row.checked = false)} lang={review.pair.target.replaceAll('_', '-')} dir="auto"></textarea>
+                  </label>
+                  {#if review.proposal && !row.hasSuggestion}<p class="factline">{t.noProposal}</p>{/if}
+                </div>
+              </div>
+            </article>
+          {/each}
+        </div>
         {#if pages > 1}
           <nav class="actions justify-end" aria-label={wb.text.review}>
             <button class="control" type="button" disabled={busy !== null || page === 0} onclick={() => (page -= 1)}>{wb.text.previous}</button>
@@ -198,7 +221,7 @@
           </nav>
         {/if}
       </section>
-      <div class="actions justify-end">
+      <div class="actions justify-end copy-bar">
         <span class="factline" role="status">{wb.text.selected} · {wb.number(selected.length)}</span>
         <button class="control primary" type="button" disabled={busy !== null || !selected.length} onclick={writeCopy}>
           <FolderOpen size={16} strokeWidth={1.5} />{t.destination}
@@ -207,17 +230,35 @@
     {/if}
 
     {#if output}
-      <section class="record-card stack" role="status">
-        <h3 class="actions font-semibold ok-text"><Check size={16} />{t.done}</h3>
+      <section class="result stack" role="status">
+        <h3 id={`${id}-output`} tabindex="-1" class="actions font-semibold ok-text"><Check size={16} />{t.done}</h3>
         <code class="location mono">{output}</code>
       </section>
     {/if}
-    <p class="detail-text">{t.local}</p>
   </div>
 </Window>
 
 <style>
+  .world, .world-table, .comparison > * { min-width: 0; }
+  .world :is(button, input, textarea, summary, [tabindex='-1']):focus-visible { outline: 2px solid var(--cream); outline-offset: 1px; }
+  .world-summary { padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+  .world-name { display: flex; gap: 8px; align-items: center; font-size: var(--text-md); font-weight: 650; overflow-wrap: anywhere; }
+  .world-name :global(svg) { flex: none; color: var(--cream); }
+  .world-actions { padding-block: 12px; border-top: 1px solid var(--line-soft); }
+  .issue, .result { padding: 12px; border-inline-start: 2px solid var(--danger); background: var(--danger-soft); }
+  .result { border-color: var(--ok); background: var(--sage-soft); }
+  .count { color: var(--fg-muted); margin-inline-start: 4px; font-variant-numeric: tabular-nums; }
+  .inspection { gap: 8px; }
+  .compare-head, .comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; padding-inline: 12px; }
+  .compare-head { padding-block: 8px; font-size: var(--text-xs); color: var(--fg-muted); background: var(--bg-deep); }
+  .world-row { padding-block: 8px 12px; border-bottom: 1px solid var(--line-soft); }
+  .world-row.selected { background: color-mix(in srgb, var(--cream) 8%, var(--surface)); box-shadow: inset 2px 0 var(--cream); }
+  .row-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 0 12px 8px; }
+  .inline-check { display: inline-flex; gap: 8px; align-items: center; }
+  .inline-check input { accent-color: var(--cream); }
+  .row-heading code { color: var(--fg-muted); font-size: var(--text-xs); }
   .location { overflow-wrap: anywhere; }
-  .source { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg); }
-  .row textarea { resize: vertical; }
+  .source { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg-2); line-height: var(--leading-body); }
+  .comparison textarea { resize: vertical; width: 100%; font-size: var(--text-sm); line-height: var(--leading-body); }
+  .copy-bar { position: sticky; bottom: 0; padding: 8px 0; border-top: 1px solid var(--line); background: var(--surface); }
 </style>

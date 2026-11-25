@@ -23,7 +23,7 @@ export type ToolDraft = {
   confirmed: boolean;
 };
 export type ToolContext = {
-  native: boolean; preview: boolean; webOrigin: string | null; folder: string | null;
+  native: boolean; webOrigin: string | null; folder: string | null;
   source: string; target: string; translateModel: string; leadModel: string; reviewModel: string;
   jobs: readonly Job[]; selectedJob: Job | null; liveId: string | null;
 };
@@ -101,6 +101,8 @@ export function needsJobSource(id: string, draft: ToolDraft, context: ToolContex
 export function required(spec: ToolSpec, field: ToolField, draft: ToolDraft, context: ToolContext): boolean {
   const { id } = spec;
   if (['modpack_root', 'modpack'].includes(field.name) && needsJobSource(id, draft, context)) return true;
+  if (id === 'llm chat' && field.name === 'base_url' && draft.text.provider === 'custom') return true;
+  if (id === 'publish' && field.name === 'token_stdin' && chosenJob(id, draft, context)?.publication) return true;
   if (id !== 'translate') return field.required;
   if (isResuming(id, draft)) return field.required || (field.name === 'mock' && Boolean(chosenJob(id, draft, context)?.is_mock));
   return field.required || field.name === 'target' || (field.name === 'modpack' && !context.folder) ||
@@ -129,17 +131,45 @@ export function disabledReason(id: string, field: string, draft: ToolDraft, cont
   }
   if (field === 'offline' && ((!context.native && (id === 'glossary select' || id === 'glossary vanilla')) ||
       (id === 'translate' && (!context.native || draft.paths.mock)))) return 'portableOffline';
-  if (id === 'publish' && field === 'token_stdin' && !canUseToken(context)) return 'tokenUnavailable';
+  if (id === 'publish' && field === 'token_stdin' && !canUseToken(context, draft.text.web)) return 'tokenUnavailable';
   return null;
 }
 
-function canUseToken(context: ToolContext): boolean {
-  return context.native && !context.preview && context.webOrigin?.replace(/\/$/, '') === 'https://moru.gg';
+function canUseToken(context: ToolContext, requested?: string): boolean {
+  return context.native && context.webOrigin?.replace(/\/$/, '') === 'https://moru.gg' &&
+    (!requested?.trim() || requested.trim().replace(/\/$/, '') === 'https://moru.gg');
+}
+
+function approvedSite(context: ToolContext): boolean {
+  if (context.native) return canUseToken(context);
+  const origin = context.webOrigin;
+  if (!origin || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/?$/.test(origin)) return false;
+  try { return new URL(origin).origin === origin.replace(/\/$/, ''); }
+  catch { return false; }
+}
+
+// The native runner emits the manual OAuth URL on stdout in chunks. It is
+// available for explicit copying, never as a saved or visible transcript.
+export function manualSignInLink(stdout: string): string | null {
+  const end = stdout.indexOf('\n');
+  if (end < 0) return null;
+  const line = stdout.slice(0, end);
+  if (!line.startsWith('https://auth.openai.com/api/accounts/authorize?')) return null;
+  try {
+    const url = new URL(line);
+    if (url.hash || ['access_token', 'refresh_token', 'code', 'id_token_hint', 'login_hint'].some(key => url.searchParams.has(key))) return null;
+    return line;
+  } catch { return null; }
+}
+
+export function prepareNextRun(spec: ToolSpec, draft: ToolDraft) {
+  draft.confirmed = false;
+  if (spec.stdin === 'secret') draft.stdin = '';
 }
 type SecretKind = 'apiKeyInput' | 'runKeyInput' | 'tokenInput';
 export function secretKind(spec: ToolSpec, draft: ToolDraft, context: ToolContext): SecretKind | null {
   if (spec.stdin !== 'secret') return null;
-  if (spec.id === 'publish') return draft.flags.token_stdin && canUseToken(context) ? 'tokenInput' : null;
+  if (spec.id === 'publish') return draft.flags.token_stdin && canUseToken(context, draft.text.web) ? 'tokenInput' : null;
   const provider = draft.text.provider?.trim() ?? '';
   if (spec.id === 'llm chat') return context.native && draft.text.base_url?.trim() && provider !== chatgptProvider ? 'runKeyInput' : null;
   if (spec.id === 'auth login') return context.native && isPublicProvider(provider) ? 'apiKeyInput' : null;
@@ -148,6 +178,8 @@ export function secretKind(spec: ToolSpec, draft: ToolDraft, context: ToolContex
 
 type Consent = 'connect' | 'disconnect' | 'publish' | 'reset' | 'syncGlossary' | 'purge' | 'applyAll' | 'sendLocal' | 'send' | 'sync' | 'write';
 export function confirmation(id: string, draft: ToolDraft, context: ToolContext): Consent | null {
+  // Translation preflight asks for the final, scanned estimate in the installed app.
+  if (id === 'translate' && context.native && !draft.paths.mock) return null;
   if (id === 'auth login') return 'connect';
   if (id === 'auth logout') return 'disconnect';
   if (id === 'publish') return 'publish';
@@ -237,7 +269,7 @@ function allowedEndpoint(raw: string, native: boolean): boolean {
 export type FormIssue = { field?: string; key: 'missing' | 'invalidJob' | 'invalidNumber' | 'invalidOption' | 'invalidLocale' |
   'sameLocale' | 'invalidModel' | 'invalidModelId' | 'invalidProvider' | 'invalidUrl' | 'invalidJson' | 'invalidSecret' |
   'invalidText' | 'inputTooLong' | 'noCredentialRoute' | 'nativeAccountOnly' | 'nativeModelOnly' | 'localCustom' |
-  'publishUnavailable' | 'syncUnavailable' | 'updateToken' | 'sameWeb' };
+  'publishUnavailable' | 'syncUnavailable' | 'updateToken' | 'sameWeb' | 'tokenUnavailable' };
 type Validation = { issue: FormIssue; values?: never; stdin?: never } | { issue?: never; values: ToolValues; stdin: string | null };
 const invalid = (key: FormIssue['key'], field?: string): Validation => ({ issue: { key, field } });
 
@@ -258,8 +290,8 @@ export function validate(spec: ToolSpec, draft: ToolDraft, context: ToolContext)
   const base = draft.text.base_url?.trim() ?? '';
   const job = chosenJob(id, draft, context);
   const values: ToolValues = Object.create(null);
-  if (id === 'publish' && !context.webOrigin) return invalid('publishUnavailable');
-  if (id === 'glossary sync' && !context.webOrigin) return invalid('syncUnavailable');
+  if (id === 'publish' && !approvedSite(context)) return invalid('publishUnavailable');
+  if (id === 'glossary sync' && !approvedSite(context)) return invalid('syncUnavailable');
   let argumentBytes = 0;
   for (const field of spec.fields) {
     const { name, kind } = field;
@@ -324,13 +356,8 @@ export function validate(spec: ToolSpec, draft: ToolDraft, context: ToolContext)
       values[name] = text;
     } else if (name === 'web' || name === 'base_url') {
       if (!safeUrl(text) || (name === 'base_url' && !allowedEndpoint(text, context.native))) return invalid('invalidUrl', name);
-      if (name === 'web' && id === 'publish' && text.replace(/\/$/, '') !== context.webOrigin?.replace(/\/$/, '')) return invalid('sameWeb', name);
-      if (name === 'web' && id === 'glossary sync') {
-        const origin = text.replace(/\/$/, '');
-        if ((!context.native && origin !== context.webOrigin?.replace(/\/$/, '')) ||
-            (context.native && !context.preview && origin !== 'https://moru.gg') ||
-            (context.preview && !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin))) return invalid('sameWeb', name);
-      }
+      if (name === 'web' && (id === 'publish' || id === 'glossary sync') &&
+          text.replace(/\/$/, '') !== context.webOrigin?.replace(/\/$/, '')) return invalid('sameWeb', name);
       values[name] = text;
     } else {
       if (field.choices.length && !field.choices.includes(text)) return invalid('invalidOption', name);
@@ -342,6 +369,7 @@ export function validate(spec: ToolSpec, draft: ToolDraft, context: ToolContext)
     }
   }
   if (argumentBytes > 24 * 1024) return invalid('inputTooLong');
+  if (id === 'publish' && draft.flags.token_stdin && !values.token_stdin) return invalid('tokenUnavailable', 'token_stdin');
   if (id === 'publish' && job?.publication && !values.token_stdin) return invalid('updateToken', 'token_stdin');
   if (id === 'translate' && !isResuming(id, draft) && (values.source || 'en_us') === values.target) return invalid('sameLocale', 'target');
   if (id === 'auth login' || id === 'auth logout') {

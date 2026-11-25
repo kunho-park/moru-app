@@ -42,7 +42,7 @@ pub(super) async fn login(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
-                result = wb.chatgpt_login(None, None) => Some(result?),
+                result = wb.chatgpt_login(uuid::Uuid::new_v4(), None, None) => Some(result?),
             }
         };
         let Some(account) = result else {

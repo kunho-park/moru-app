@@ -8,9 +8,10 @@ mod tests;
 
 pub(crate) use inference::ChatGptClient;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
 use reqwest::{Client, RequestBuilder};
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
-use crate::Shell;
+use crate::{Shell, lock};
 use oauth::{CallbackResult, IdentityError, TokenError, TokenResponse};
 use store::Store;
 
@@ -33,7 +34,9 @@ const ACCOUNT_CHANGED: &str =
     "ChatGPT 연결이 바뀌었어요. 사용할 계정을 확인하고 다시 시도해 주세요.";
 const STORE_FAILED: &str = "ChatGPT 연결 정보를 안전하게 저장하거나 읽을 수 없어요.";
 const SIGNING_OUT: &str = "ChatGPT에서 로그아웃 중이에요.";
+const SIGNING_IN: &str = "ChatGPT 로그인이 진행 중이에요. 먼저 로그인을 끝내거나 취소해 주세요.";
 const MAX_PROFILES: usize = 24;
+const RECENT_CANCELS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,14 +63,35 @@ struct Inner {
     http: Client,
     data: PathBuf,
     secrets: Arc<dyn SecretBackend>,
+    attempts: StdMutex<LoginAttempts>,
     state: Mutex<State>,
 }
 
 #[derive(Default)]
 struct State {
     loaded: Option<Loaded>,
-    login: Option<Arc<Login>>,
     logout: Option<Arc<Completion>>,
+}
+
+#[derive(Default)]
+struct LoginAttempts {
+    active: Option<Arc<Login>>,
+    cancelled: VecDeque<Uuid>,
+}
+
+impl LoginAttempts {
+    fn cancel(&mut self, id: Uuid) -> Option<Arc<Login>> {
+        // Cancel and login are separate IPC requests and can arrive out of order.
+        if !self.cancelled.contains(&id) {
+            if self.cancelled.len() == RECENT_CANCELS {
+                self.cancelled.pop_front();
+            }
+            self.cancelled.push_back(id);
+        }
+        let login = self.active.as_ref().filter(|login| login.id == Some(id))?;
+        login.request_cancel();
+        Some(Arc::clone(login))
+    }
 }
 
 type AccountResult = Result<ChatGptAccount, String>;
@@ -101,14 +125,16 @@ const CANCELLED: u8 = 1;
 const COMPLETING: u8 = 2;
 
 struct Login {
+    id: Option<Uuid>,
     phase: AtomicU8,
     cancel: watch::Sender<bool>,
     completion: Completion,
 }
 
 impl Login {
-    fn new() -> Self {
+    fn new(id: Option<Uuid>) -> Self {
         Self {
+            id,
             phase: AtomicU8::new(PENDING),
             cancel: watch::Sender::new(false),
             completion: Completion::new(),
@@ -422,6 +448,7 @@ impl ChatGpt {
             data,
             http,
             secrets,
+            attempts: StdMutex::new(LoginAttempts::default()),
             state: Mutex::new(State::default()),
         }))
     }
@@ -461,7 +488,7 @@ impl ChatGpt {
             drop(state);
             return logout.wait().await;
         }
-        if state.login.is_some() {
+        if lock(&self.0.attempts).active.is_some() {
             return Ok(ChatGptAccount::SigningIn);
         }
         let loaded = self.loaded(&mut state).await?;
@@ -495,14 +522,15 @@ impl ChatGpt {
     pub(crate) async fn login(
         &self,
         shell: Arc<dyn Shell>,
+        attempt_id: Uuid,
         profile: Option<String>,
         new_account: bool,
     ) -> AccountResult {
         self.start_login(
             move |url| shell.open_browser(&url),
+            Some(attempt_id),
             profile,
             new_account,
-            false,
         )
         .await
     }
@@ -513,15 +541,15 @@ impl ChatGpt {
         profile: Option<String>,
         new_account: bool,
     ) -> AccountResult {
-        self.start_login(launch, profile, new_account, true).await
+        self.start_login(launch, None, profile, new_account).await
     }
 
     async fn start_login(
         &self,
         launch: impl FnOnce(url::Url) -> Result<(), String> + Send + 'static,
+        attempt_id: Option<Uuid>,
         profile: Option<String>,
         new_account: bool,
-        manual: bool,
     ) -> AccountResult {
         if !self.configured() {
             return Ok(ChatGptAccount::Unavailable);
@@ -534,23 +562,30 @@ impl ChatGpt {
         if new_account && profile.is_some() {
             return Err("새 ChatGPT 계정을 추가하려면 기존 계정 선택을 해제해 주세요.".into());
         }
-        let mut state = self.0.state.lock().await;
-        if state.logout.is_some() {
-            return Err(SIGNING_OUT.into());
-        }
-        if state.login.is_some() {
-            return Ok(ChatGptAccount::SigningIn);
-        }
-        let login = Arc::new(Login::new());
-        state.login = Some(Arc::clone(&login));
-        let waiter = CancelOnDrop(login);
-        drop(state);
+        let waiter = {
+            let state = self.0.state.lock().await;
+            if state.logout.is_some() {
+                return Err(SIGNING_OUT.into());
+            }
+            let mut attempts = lock(&self.0.attempts);
+            if attempts.active.is_some() {
+                return Ok(ChatGptAccount::SigningIn);
+            }
+            if attempt_id.is_some_and(|id| attempts.cancelled.contains(&id)) {
+                None
+            } else {
+                let login = Arc::new(Login::new(attempt_id));
+                attempts.active = Some(Arc::clone(&login));
+                Some(CancelOnDrop(login))
+            }
+        };
+        let Some(waiter) = waiter else {
+            return self.account().await;
+        };
         let this = self.clone();
         let attempt = Arc::clone(&waiter.0);
         tokio::spawn(async move {
-            let outcome = this
-                .sign_in(&attempt, launch, profile, new_account, manual)
-                .await;
+            let outcome = this.sign_in(&attempt, launch, profile, new_account).await;
             this.finish_login(&attempt, outcome).await;
         });
         waiter.0.completion.wait().await
@@ -558,11 +593,18 @@ impl ChatGpt {
 
     async fn login_target(
         &self,
+        attempt: &Login,
         profile: Option<Uuid>,
         new_account: bool,
     ) -> Result<LoginTarget, String> {
         let mut state = self.0.state.lock().await;
+        if attempt.cancelled() {
+            return Err(LOGIN_CANCELLED.into());
+        }
         let loaded = self.loaded(&mut state).await?;
+        if attempt.cancelled() {
+            return Err(LOGIN_CANCELLED.into());
+        }
         // Persist the installation-specific host before its first authorization.
         loaded.flush().await?;
         let bundle = &loaded.bundle;
@@ -615,9 +657,8 @@ impl ChatGpt {
         launch: impl FnOnce(url::Url) -> Result<(), String> + Send + 'static,
         profile: Option<Uuid>,
         new_account: bool,
-        manual: bool,
     ) -> LoginResult {
-        let target = match self.login_target(profile, new_account).await {
+        let target = match self.login_target(attempt, profile, new_account).await {
             Ok(target) => target,
             Err(error) => return LoginResult::Failed(error),
         };
@@ -626,7 +667,7 @@ impl ChatGpt {
         }
         // Explicit no-browser callers can display the fresh authorization URL,
         // never an ID token or an email hint from a saved account.
-        let hint = if manual { None } else { target.hint.as_deref() };
+        let hint = attempt.id.and(target.hint.as_deref());
         let auth = match oauth::Authorization::start(
             target.host,
             target.client.as_deref(),
@@ -645,28 +686,30 @@ impl ChatGpt {
             verifier,
             redirect_uri,
         } = auth;
-        {
-            // Serialize opening the browser with cancellation; the URL is
-            // exclusively a fixed official authorization page built above.
-            let _state = self.0.state.lock().await;
-            if attempt.cancelled() {
-                return LoginResult::Cancelled;
+        let launch_attempt = Arc::clone(attempt);
+        let mut opened =
+            tokio::task::spawn_blocking(move || !launch_attempt.cancelled() && launch(url).is_ok());
+        // Listen even if the system opener has not returned. A valid callback
+        // can arrive before it does; cancellation need not wait for either.
+        let result = {
+            let callback = callback.wait();
+            tokio::pin!(callback);
+            let mut opening = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = attempt.wait_for_cancel() => return LoginResult::Cancelled,
+                    result = &mut opened, if opening => {
+                        if !matches!(result, Ok(true)) {
+                            return LoginResult::Failed(
+                                "ChatGPT 로그인 페이지를 브라우저에서 열지 못했어요.".into(),
+                            );
+                        }
+                        opening = false;
+                    }
+                    result = &mut callback => break result,
+                }
             }
-            let launch_attempt = Arc::clone(attempt);
-            let opened = tokio::task::spawn_blocking(move || {
-                !launch_attempt.cancelled() && launch(url).is_ok()
-            })
-            .await;
-            if !matches!(opened, Ok(true)) {
-                return LoginResult::Failed(
-                    "ChatGPT 로그인 페이지를 브라우저에서 열지 못했어요.".into(),
-                );
-            }
-        }
-        let result = tokio::select! {
-            biased;
-            _ = attempt.wait_for_cancel() => return LoginResult::Cancelled,
-            result = callback.wait() => result,
         };
         let (code, client) = match result {
             Ok(CallbackResult::Code { code, client }) => (code, client),
@@ -796,7 +839,7 @@ impl ChatGpt {
                 _ => Err(STORE_FAILED.into()),
             }
         };
-        state.login = None;
+        lock(&self.0.attempts).active = None;
         attempt.completion.finish(result);
     }
 
@@ -834,18 +877,14 @@ impl ChatGpt {
         Ok(loaded.bundle.status())
     }
 
-    pub(crate) async fn cancel(&self) -> AccountResult {
-        let state = self.0.state.lock().await;
-        if let Some(logout) = state.logout.clone() {
-            drop(state);
-            return logout.wait().await;
+    pub(crate) async fn cancel(&self, attempt_id: Uuid) -> AccountResult {
+        if !self.configured() {
+            return Ok(ChatGptAccount::Unavailable);
         }
-        if let Some(login) = state.login.clone() {
-            login.request_cancel();
-            drop(state);
+        let login = lock(&self.0.attempts).cancel(attempt_id);
+        if let Some(login) = login {
             login.completion.wait().await
         } else {
-            drop(state);
             self.account().await
         }
     }
@@ -859,9 +898,8 @@ impl ChatGpt {
             drop(state);
             return logout.wait().await;
         }
-        let login = state.login.clone();
-        if let Some(login) = &login {
-            login.request_cancel();
+        if lock(&self.0.attempts).active.is_some() {
+            return Err(SIGNING_IN.into());
         }
         if let Some(loaded) = &mut state.loaded {
             loaded.admission = None;
@@ -872,9 +910,6 @@ impl ChatGpt {
         let this = self.clone();
         let done = Arc::clone(&logout);
         tokio::spawn(async move {
-            if let Some(login) = login {
-                let _ = login.completion.wait().await;
-            }
             let mut state = this.0.state.lock().await;
             let result = match this.loaded(&mut state).await {
                 Ok(loaded) => this.sign_out(loaded).await,

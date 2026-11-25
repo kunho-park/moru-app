@@ -1,0 +1,33 @@
+import type { LauncherInstance } from './ipc';
+
+export type PackIntent = { translate: boolean; query: string; explicit: boolean };
+
+/** Parse local pack commands before a message is offered to a paid chat model. */
+export function packIntent(text: string): PackIntent | null {
+  const command = /^\/(번역|translate|모드팩|packs)(?:\s+(.+))?$/iu.exec(text);
+  if (command) return { translate: /^(?:번역|translate)$/iu.test(command[1]!), query: (command[2] ?? '').trim(), explicit: true };
+  if (/^(?:(?:내(?:가 설치한)?|설치된|설치한|내 컴퓨터의)\s*)?(?:런처\s*)?(?:모드팩|팩)(?:\s*목록)?\s*(?:을?\s*(?:보여\s*줘|보여\s*주세요|찾아\s*줘)|목록|리스트)[.!?]?$/u.test(text) ||
+    /^(?:(?:show|list|find)\s+(?:my\s+)?(?:installed\s+)?(?:modpacks|packs)|(?:my\s+)?installed (?:modpacks|packs)|インストール済み(?:の)?\s*(?:Modpack|パック)(?:一覧|を表示)|(?:列出|查看)(?:已安装的?)?整合包)[.!?。！]?$/iu.test(text)) {
+    return { translate: false, query: '', explicit: true };
+  }
+  const match = /^(?:translate\s+(.+)|翻译\s*(.+)|(.+?)\s*(?:を翻訳して|번역(?:해(?:\s*줘|\s*주세요)?|해줄래|해봐|하기)))[.!?。！]?$/iu.exec(text);
+  if (!match) return null;
+  let query = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+  const generic = /^(?:이\s*(?:모드팩|팩)|이거|this\s+(?:modpack|pack)|この\s*(?:modpack|パック)|这个整合包)$/iu.test(query);
+  if (generic) return { translate: true, query: '', explicit: true };
+  const explicit = /(?:\s*(?:모드팩|팩)(?:을|를)?$|^(?:the\s+)?(?:modpack|pack)\s+|(?:整合包|パック))/iu.test(query);
+  query = query.replace(/\s+(?:모드팩|팩)(?:을|를)?$|^(?:the\s+)?(?:modpack|pack)\s+|^整合包\s*/iu, '').replace(/(?:을|를)$/u, '').trim();
+  return query ? { translate: true, query, explicit } : null;
+}
+
+function normalized(name: string): string {
+  return name.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+/** Prefer a whole name; never resolve two launcher instances sharing the same name by accident. */
+export function matchingPacks(instances: readonly LauncherInstance[], query: string): LauncherInstance[] {
+  const name = normalized(query);
+  if (!name) return [];
+  const exact = instances.filter(pack => normalized(pack.name) === name);
+  return exact.length ? exact : instances.filter(pack => normalized(pack.name).includes(name));
+}

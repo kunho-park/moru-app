@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -11,8 +12,9 @@ use moru_translate::job::RESULT_FILE;
 use moru_translate::review::Review;
 use moru_translate::{JobDir, Stats, glossary_version, lane_files};
 use moru_web_client::{
-    CancellationToken, CostStats, FileStats, PackFiles, PackMetadata, PackReceipt, PackStats,
-    PackUpload, PublicModel, RoleStats, RunStats, StatsRole, StatsV2, StringStats, WebClient,
+    CancellationToken, CostStats, FileStats, Operation, PackFiles, PackMetadata, PackReceipt,
+    PackStats, PackUpload, PublicModel, RoleStats, RunStats, StatsRole, StatsV2, StringStats,
+    WebClient, WebError,
 };
 use serde::Deserialize;
 use tempfile::{Builder, TempDir};
@@ -292,15 +294,65 @@ pub fn export_job(job: &JobDir, out: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
+#[derive(Debug)]
+pub enum PublishError {
+    Prepare(String),
+    Upload(WebError),
+}
+
+impl PublishError {
+    /// A timed-out or invalid response is not proof that registration failed.
+    pub fn may_have_registered(&self) -> bool {
+        match self {
+            Self::Upload(
+                WebError::Cancelled
+                | WebError::Timeout(Operation::RegisterPack)
+                | WebError::Network(Operation::RegisterPack)
+                | WebError::Protocol {
+                    operation: Operation::RegisterPack,
+                    ..
+                },
+            ) => true,
+            Self::Upload(WebError::Http {
+                operation: Operation::RegisterPack,
+                status,
+                ..
+            }) => !matches!(*status, 400 | 401 | 403 | 429),
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for PublishError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Prepare(error) => f.write_str(error),
+            Self::Upload(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for PublishError {}
+
+impl From<String> for PublishError {
+    fn from(error: String) -> Self {
+        Self::Prepare(error)
+    }
+}
+
 /// Publish only the immutable, validated review snapshot. The staging directory outlives the PUTs and is removed on every exit path.
 pub async fn publish_job(
     job: &JobDir,
     mut metadata: PackMetadata,
     web: &WebClient,
     cancel: &CancellationToken,
-) -> Result<PackReceipt, String> {
+) -> Result<PackReceipt, PublishError> {
     let approved = job.record.clone();
-    let root = job.dir.parent().ok_or("invalid job directory")?.to_owned();
+    let root = job
+        .dir
+        .parent()
+        .ok_or_else(|| "invalid job directory".to_owned())?
+        .to_owned();
     let staging = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let job = JobDir::open(&root, &approved.id).map_err(err)?;
         let source = Path::new(&approved.modpack);
@@ -316,6 +368,51 @@ pub async fn publish_job(
         let files = prepare(&job, dir.path(), Some(&mut metadata))?;
         Ok((dir, PackUpload { metadata, files }))
     });
-    let (_dir, upload) = tokio::select! { result = staging => result.map_err(err)??, () = cancel.cancelled() => return Err("publication cancelled".into()) };
-    web.upload_pack(&upload, cancel).await.map_err(err)
+    let (_dir, upload) = tokio::select! {
+        result = staging => result.map_err(err)??,
+        () = cancel.cancelled() => return Err("publication cancelled".to_owned().into()),
+    };
+    web.upload_pack(&upload, cancel)
+        .await
+        .map_err(PublishError::Upload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_definitive_rejection_makes_registration_safe_to_retry() {
+        let registration_status = |status| {
+            PublishError::Upload(WebError::Http {
+                operation: Operation::RegisterPack,
+                status,
+                retry_after: None,
+            })
+        };
+        for status in [400, 401, 403, 429] {
+            assert!(!registration_status(status).may_have_registered());
+        }
+        for status in [200, 409, 500, 504] {
+            assert!(registration_status(status).may_have_registered());
+        }
+        for error in [
+            WebError::Timeout(Operation::RegisterPack),
+            WebError::Network(Operation::RegisterPack),
+            WebError::Protocol {
+                operation: Operation::RegisterPack,
+                reason: "unexpected JSON response",
+            },
+            WebError::Cancelled,
+        ] {
+            assert!(PublishError::Upload(error).may_have_registered());
+        }
+        for error in [
+            WebError::Network(Operation::UploadSlots),
+            WebError::Timeout(Operation::PutArtifact),
+        ] {
+            assert!(!PublishError::Upload(error).may_have_registered());
+        }
+        assert!(!PublishError::Prepare("invalid export".into()).may_have_registered());
+    }
 }

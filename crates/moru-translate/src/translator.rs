@@ -5,12 +5,17 @@
 //! are refined one by one with the checker's errors, up to `max_refine`
 //! passes. A refine result is kept only when it improves the entry.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use indexmap::IndexMap;
 use moru_core::validator::{check_protected, strip_invented_formatting};
 use moru_llm::retry::{self, Flag};
 use moru_llm::{AssistantMessage, StopReason};
 
 use crate::job::{Pause, PauseReason, UsageTotals, now_ms};
+use crate::lane::{
+    EventSink, LaneEvent, ReplySample, RequestSample, WorkerFailure, WorkerStage, WorkerStatus,
+};
 use crate::model::{self, TranslationModel};
 use crate::prompt::{self, Prompts, RefineInputs, TranslateInputs};
 
@@ -125,6 +130,146 @@ pub fn classify(message: &AssistantMessage) -> CallError {
 /// Translations and the keys still failing, with their errors.
 pub type BatchAnswer = (IndexMap<String, String>, IndexMap<String, Vec<String>>);
 
+pub(crate) struct WorkerEvents<'a> {
+    pub file: &'a str,
+    pub ids: &'a AtomicU64,
+    pub sink: EventSink<'a>,
+}
+
+const SAMPLE_COUNT: usize = 3;
+
+fn preview(text: &str) -> String {
+    match text.char_indices().nth(160) {
+        Some((end, _)) => {
+            let mut out = String::with_capacity(end + '…'.len_utf8());
+            out.push_str(&text[..end]);
+            out.push('…');
+            out
+        }
+        None => text.to_owned(),
+    }
+}
+
+/// One actual model request, not the enclosing batch (which can split or
+/// make repair calls). Dropping its future on cancellation still closes it.
+struct ActiveCall<'a> {
+    delivery: Option<(EventSink<'a>, u64)>,
+}
+
+impl<'a> ActiveCall<'a> {
+    fn start<'s>(
+        events: Option<&WorkerEvents<'a>>,
+        stage: WorkerStage,
+        entries: usize,
+        inputs: impl Iterator<Item = (&'s str, &'s str)>,
+    ) -> Self {
+        let delivery = events.map(|events| {
+            let request_id = events.ids.fetch_add(1, Ordering::Relaxed) + 1;
+            let samples: Vec<_> = inputs
+                .take(SAMPLE_COUNT)
+                .map(|(key, source)| RequestSample {
+                    key: preview(key),
+                    source: preview(source),
+                })
+                .collect();
+            (events.sink)(&LaneEvent::BatchStarted {
+                request_id,
+                file: events.file.to_owned(),
+                key: samples
+                    .first()
+                    .map(|item| item.key.clone())
+                    .unwrap_or_default(),
+                entries,
+                stage,
+                samples,
+            });
+            (events.sink, request_id)
+        });
+        Self { delivery }
+    }
+
+    fn receive<T>(&mut self, result: Result<T, CallError>) -> Result<T, CallError> {
+        result.inspect_err(|error| {
+            let reason = match error {
+                CallError::Quota(_) => WorkerFailure::Quota,
+                CallError::Transport { .. } => WorkerFailure::Transport,
+                CallError::Output(_) => WorkerFailure::Output,
+                CallError::Aborted => return, // Drop emits cancelled.
+            };
+            self.finish(WorkerStatus::Error, Some(reason), Vec::new());
+        })
+    }
+
+    fn replies<'s>(
+        &self,
+        values: impl Iterator<Item = (&'s str, Option<&'s str>)>,
+    ) -> Vec<ReplySample> {
+        if self.delivery.is_none() {
+            return Vec::new();
+        }
+        values
+            .take(SAMPLE_COUNT)
+            .map(|(key, value)| ReplySample {
+                key: preview(key),
+                translated: value.map(preview),
+                errors: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn validated<'s>(
+        mut self,
+        entries: usize,
+        failed: usize,
+        mut samples: Vec<ReplySample>,
+        errors: impl Iterator<Item = Option<&'s Vec<String>>>,
+    ) {
+        for (sample, errors) in samples.iter_mut().zip(errors) {
+            if let Some(errors) = errors {
+                sample.errors = errors
+                    .iter()
+                    .take(SAMPLE_COUNT)
+                    .map(|e| preview(e))
+                    .collect();
+            }
+        }
+        let status = if failed == 0 {
+            WorkerStatus::Success
+        } else if failed == entries {
+            WorkerStatus::Error
+        } else {
+            WorkerStatus::Partial
+        };
+        self.finish(
+            status,
+            (failed != 0).then_some(WorkerFailure::Validation),
+            samples,
+        );
+    }
+
+    fn finish(
+        &mut self,
+        status: WorkerStatus,
+        reason: Option<WorkerFailure>,
+        samples: Vec<ReplySample>,
+    ) {
+        if let Some((sink, request_id)) = self.delivery.take() {
+            sink(&LaneEvent::BatchFinished {
+                request_id,
+                status,
+                reason,
+                samples,
+            });
+        }
+    }
+}
+
+impl Drop for ActiveCall<'_> {
+    fn drop(&mut self) {
+        self.finish(WorkerStatus::Cancelled, None, Vec::new());
+    }
+}
+
 pub struct Translator<'a> {
     pub model: &'a dyn TranslationModel,
     pub model_id: &'a str,
@@ -154,7 +299,9 @@ impl Translator<'_> {
         context: &str,
         glossary: &str,
         entries: &IndexMap<String, String>,
-    ) -> Result<IndexMap<String, String>, CallError> {
+        stage: WorkerStage,
+        events: Option<&WorkerEvents<'_>>,
+    ) -> Result<BatchAnswer, CallError> {
         let messages = self.prompts.translate(&TranslateInputs {
             source_lang: self.source_lang,
             target_lang: self.target_lang,
@@ -163,8 +310,29 @@ impl Translator<'_> {
             style_directives: self.style,
             entries,
         });
-        let answer = self.call(messages).await?;
-        prompt::parse_translations(&answer).map_err(|error| CallError::Output(error.message))
+        let mut call = ActiveCall::start(
+            events,
+            stage,
+            entries.len(),
+            entries.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+        let text = call.receive(self.call(messages).await)?;
+        let answer = call.receive(
+            prompt::parse_translations(&text).map_err(|error| CallError::Output(error.message)),
+        )?;
+        let samples = call.replies(
+            entries
+                .keys()
+                .map(|k| (k.as_str(), answer.get(k).map(String::as_str))),
+        );
+        let (translations, failed) = initial_state(entries, answer);
+        call.validated(
+            entries.len(),
+            failed.len(),
+            samples,
+            entries.keys().map(|k| failed.get(k)),
+        );
+        Ok((translations, failed))
     }
 
     async fn refine(
@@ -193,8 +361,21 @@ impl Translator<'_> {
         glossary: &str,
         entries: &IndexMap<String, String>,
     ) -> Result<BatchAnswer, CallError> {
-        let answer = self.translate(context, glossary, entries).await?;
-        let (mut translations, mut failed) = initial_state(entries, answer);
+        self.run_observed(context, glossary, entries, WorkerStage::Translate, None)
+            .await
+    }
+
+    pub(crate) async fn run_observed(
+        &self,
+        context: &str,
+        glossary: &str,
+        entries: &IndexMap<String, String>,
+        stage: WorkerStage,
+        events: Option<&WorkerEvents<'_>>,
+    ) -> Result<BatchAnswer, CallError> {
+        let (mut translations, mut failed) = self
+            .translate(context, glossary, entries, stage, events)
+            .await?;
         for _ in 0..self.max_refine {
             if failed.is_empty() {
                 break;
@@ -206,16 +387,25 @@ impl Translator<'_> {
                 .map(|key| (key.clone(), entries[key].clone()))
                 .collect();
             if !missing.is_empty() {
-                let answer = self.translate(context, glossary, &missing).await?;
-                let (retried, retry_failed) = initial_state(&missing, answer);
+                let (retried, retry_failed) = self
+                    .translate(context, glossary, &missing, WorkerStage::Missing, events)
+                    .await?;
                 translations.extend(retried);
                 still_failed.extend(retry_failed);
             }
             for (key, errors) in failed.iter().filter(|(key, _)| !missing.contains_key(*key)) {
-                let bad = translations.get(key).cloned().unwrap_or_default();
-                let fixed = self
-                    .refine(&entries[key], &bad, &errors.join("; "), glossary)
-                    .await?;
+                let source = entries[key].as_str();
+                let mut call = ActiveCall::start(
+                    events,
+                    WorkerStage::Refine,
+                    1,
+                    std::iter::once((key.as_str(), source)),
+                );
+                let fixed = call.receive(
+                    self.refine(source, &translations[key], &errors.join("; "), glossary)
+                        .await,
+                )?;
+                let samples = call.replies(std::iter::once((key.as_str(), Some(fixed.as_str()))));
                 apply_fix(
                     entries,
                     &mut translations,
@@ -223,6 +413,13 @@ impl Translator<'_> {
                     key,
                     errors,
                     fixed,
+                );
+                let errors = still_failed.get(key);
+                call.validated(
+                    1,
+                    usize::from(errors.is_some()),
+                    samples,
+                    std::iter::once(errors),
                 );
             }
             failed = still_failed;

@@ -155,12 +155,56 @@ pub fn object_of<'a>(entries: impl IntoIterator<Item = (&'a String, &'a String)>
 /// The original structure (or the flat data, when the original does not
 /// load) with translated leaves, indented by four.
 pub fn dump_text(original_content: &str, data: &Entries) -> String {
+    dump(original_content, data, None)
+}
+
+/// An override replaces the entire locale file, unlike an in-game pack
+/// stack. Keep target-only fields and leave untranslated slots as installed.
+pub(crate) fn dump_preserving_target(original: &str, target: &str, data: &Entries) -> String {
+    dump(original, data, load_json_content(target).ok())
+}
+
+fn dump(original_content: &str, data: &Entries, target: Option<Object>) -> String {
     let mut structure = match load_json_content(original_content) {
         Ok(map) => Value::Object(map),
         Err(_) => object_of(data),
     };
+    if let Some(target) = target {
+        merge_target(&mut structure, Value::Object(target));
+    }
     update_nested(&mut structure, data, "");
     to_pretty(&structure, 4)
+}
+
+fn merge_target(original: &mut Value, target: Value) {
+    match (original, target) {
+        (Value::Object(original), Value::Object(target)) => {
+            for (key, value) in target {
+                if is_metadata_key(&key) {
+                    continue;
+                }
+                match original.entry(key) {
+                    serde_json::map::Entry::Occupied(mut entry) => {
+                        merge_target(entry.get_mut(), value);
+                    }
+                    serde_json::map::Entry::Vacant(entry) => {
+                        entry.insert(value);
+                    }
+                }
+            }
+        }
+        (Value::Array(original), Value::Array(target)) => {
+            for (index, item) in target.into_iter().enumerate() {
+                if let Some(value) = original.get_mut(index) {
+                    merge_target(value, item);
+                } else {
+                    original.push(item);
+                }
+            }
+        }
+        (original @ Value::String(_), target @ Value::String(_)) => *original = target,
+        _ => {}
+    }
 }
 
 #[cfg(test)]

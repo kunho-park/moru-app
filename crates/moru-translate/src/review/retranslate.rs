@@ -1,11 +1,11 @@
 use indexmap::IndexMap;
 use moru_core::batching::{Entries, pack_batches};
+use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::glossary::{filter::render_terms, store::RunGlossary};
 use moru_core::handlers::{Handler, handler_for};
 use moru_core::placeholder::{self, ProtectedText};
 
 use crate::job::UsageTotals;
-use crate::lane::is_translatable_text;
 use crate::model::TranslationModel;
 use crate::prompt::{Prompts, Tier, style_directives};
 use crate::translator::{CallError, Translator};
@@ -36,14 +36,14 @@ pub(super) async fn preview(
     let mut candidates: IndexMap<&str, IndexMap<&str, Candidate<'_>>> = IndexMap::new();
     for id in selected {
         let base = matching_row(&files, id)?;
-        let protected = placeholder::protect(&base.source);
-        if !is_translatable_text(&base.source, &protected) {
+        if classify_entry(&record.target, &id.key, &base.source, None) != EntryAction::Translate {
             preview.failures.push(RetranslateFailure {
                 id: id.clone(),
-                errors: vec!["The source is blank, an identifier or only placeholders".to_owned()],
+                errors: vec!["The source is a literal with no text to translate".to_owned()],
             });
             continue;
         }
+        let protected = placeholder::protect(&base.source);
         candidates.entry(&id.file).or_default().insert(
             &id.key,
             Candidate {

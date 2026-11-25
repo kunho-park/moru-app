@@ -3,7 +3,29 @@ import { chatgptProvider } from './providers';
 
 type Action = 'chatgpt_login' | 'chatgpt_cancel' | 'chatgpt_logout';
 type LoginArgs = { profile?: string; newAccount?: boolean };
+type Attempt = { id: string; owner: symbol };
 type List<T> = { state: 'idle' | 'loading' | 'error' } | { state: 'ready'; items: T[] };
+
+const requestTimeout = 20_000;
+// The native callback waits five minutes, then has bounded exchange and verification.
+const loginTimeout = 6 * 60_000;
+
+function within<T>(request: Promise<T>, signal: AbortSignal, ms = requestTimeout): Promise<T> {
+  let timer: number | undefined;
+  let abandon: (() => void) | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    abandon = () => reject(new Error('Desktop request ended.'));
+    if (signal.aborted) abandon();
+    else {
+      timer = window.setTimeout(abandon, ms);
+      signal.addEventListener('abort', abandon, { once: true });
+    }
+  });
+  return Promise.race([request, deadline]).finally(() => {
+    window.clearTimeout(timer);
+    if (abandon) signal.removeEventListener('abort', abandon);
+  });
+}
 
 export class ChatGptConnection {
   account = $state<ChatGptAccount | null>(null);
@@ -14,8 +36,10 @@ export class ChatGptConnection {
   profiles = $state.raw<List<ChatGptProfile>>({ state: 'idle' });
   activeProfile = $derived(this.profiles.state === 'ready' ? this.profiles.items.find((profile) => profile.active) : undefined);
   models = $derived(this.account === 'connected' && !this.action && this.catalog.state === 'ready' ? this.catalog.items : null);
-  #revision = 0;
+  #attempt = $state.raw<Attempt | null>(null);
+  #scope = new AbortController();
   #poll: number | undefined;
+  #pollUntil = 0;
 
   constructor(private readonly client: DesktopClient) {
     if (client.kind !== 'native') this.account = 'unavailable';
@@ -23,104 +47,163 @@ export class ChatGptConnection {
 
   mount(): () => void {
     void this.refresh();
-    return () => { this.#advance(); };
+    return () => {
+      const attempt = this.#attempt;
+      this.#attempt = null;
+      this.action = null;
+      this.#advance();
+      if (attempt) void this.#cancelNative(attempt).catch(() => {});
+    };
   }
 
   async refresh(): Promise<void> {
     if (this.client.kind !== 'native' || this.action) return;
-    const revision = this.#advance();
+    const signal = this.#advance();
     this.account = null;
     this.accountError = false;
     this.actionError = null;
     this.catalog = { state: 'idle' };
     this.profiles = { state: 'idle' };
-    await this.#read(revision);
+    await this.#read(signal);
   }
 
-  async change(action: Action, args: LoginArgs = {}): Promise<void> {
-    if (action === 'chatgpt_login' && (this.action || (this.account !== 'signed_out' && this.account !== 'needs_consent' &&
-      !(this.account === 'connected' && (args.profile || args.newAccount))))) return;
-    if (action === 'chatgpt_cancel' && (this.account !== 'signing_in' || (this.action && this.action !== 'chatgpt_login'))) return;
-    if (action === 'chatgpt_logout' && (this.action || (this.account !== 'connected' && this.account !== 'needs_consent'))) return;
-    const revision = this.#advance();
+  ownsLogin(owner: symbol): boolean { return this.#attempt?.owner === owner; }
+
+  async login(owner: symbol, args: LoginArgs = {}): Promise<void> {
+    if (this.action || (this.account !== 'signed_out' && this.account !== 'needs_consent' &&
+      !(this.account === 'connected' && (args.profile || args.newAccount)))) return;
+    const attempt = { id: crypto.randomUUID(), owner };
+    const signal = this.#advance();
+    this.#attempt = attempt;
+    this.#begin('chatgpt_login');
+    try {
+      const account = await within(this.client.call('chatgpt_login', { ...args, attemptId: attempt.id }), signal, loginTimeout);
+      if (signal.aborted) return;
+      this.#attempt = null;
+      this.#settled(signal, account);
+    } catch {
+      if (!signal.aborted) await this.#stopLogin(attempt, 'chatgpt_login');
+    }
+  }
+
+  cancelLogin(owner: symbol): void {
+    const attempt = this.#attempt;
+    if (attempt?.owner === owner) void this.#stopLogin(attempt);
+  }
+
+  async #cancelNative(attempt: Attempt): Promise<ChatGptAccount> {
+    return this.client.call('chatgpt_cancel', { attemptId: attempt.id });
+  }
+
+  async #stopLogin(attempt: Attempt, error: Action | null = null): Promise<void> {
+    this.#attempt = null;
+    const signal = this.#advance();
+    this.action = 'chatgpt_cancel';
+    try {
+      const account = await within(this.#cancelNative(attempt), signal);
+      if (signal.aborted) return;
+      this.actionError = error;
+      this.#settled(signal, account);
+    } catch {
+      if (!signal.aborted) await this.#recheck(signal, error ?? 'chatgpt_cancel');
+    }
+  }
+
+  async logout(): Promise<void> {
+    if (this.action || (this.account !== 'connected' && this.account !== 'needs_consent')) return;
+    const signal = this.#advance();
+    this.#begin('chatgpt_logout');
+    try {
+      const account = await within(this.client.call('chatgpt_logout', {}), signal);
+      if (!signal.aborted) this.#settled(signal, account);
+    } catch {
+      if (!signal.aborted) await this.#recheck(signal, 'chatgpt_logout');
+    }
+  }
+
+  #begin(action: Action): void {
     this.action = action;
     this.actionError = null;
     this.accountError = false;
     this.catalog = { state: 'idle' };
     this.profiles = { state: 'idle' };
-    if (action === 'chatgpt_login') this.#schedule(revision);
+  }
 
-    let account: ChatGptAccount | null = null;
-    try {
-      account = action === 'chatgpt_login' ? await this.client.call(action, args) : await this.client.call(action, {});
-    } catch { /* Recheck after failure or timeout. */ }
-    if (revision !== this.#revision) return;
-    const settled = this.#advance();
+  #settled(signal: AbortSignal, account: ChatGptAccount): void {
     this.action = null;
-    if (account) {
-      this.account = account;
-      this.#afterRead(settled);
-    } else {
-      this.account = null;
-      this.actionError = action;
-      await this.#read(settled);
-    }
+    this.account = account;
+    this.#afterRead(signal);
   }
 
-  #advance(): number {
+  async #recheck(signal: AbortSignal, action: Action): Promise<void> {
+    this.action = null;
+    this.account = null;
+    this.actionError = action;
+    await this.#read(signal);
+  }
+
+  #advance(): AbortSignal {
     window.clearTimeout(this.#poll);
-    return ++this.#revision;
+    this.#scope.abort();
+    this.#scope = new AbortController();
+    this.#pollUntil = performance.now() + loginTimeout;
+    return this.#scope.signal;
   }
 
-  #schedule(revision: number): void {
-    this.#poll = window.setTimeout(() => { void this.#read(revision); }, 750);
+  #schedule(signal: AbortSignal): void {
+    this.#poll = window.setTimeout(() => { void this.#read(signal); }, 750);
   }
 
-  async #read(revision: number): Promise<void> {
+  async #read(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return;
     try {
-      const account = await this.client.call('chatgpt_account', {});
-      if (revision !== this.#revision) return;
+      const account = await within(this.client.call('chatgpt_account', {}), signal);
+      if (signal.aborted) return;
       this.account = account;
       this.accountError = false;
       if (account !== 'connected') this.catalog = { state: 'idle' };
     } catch {
-      if (revision !== this.#revision) return;
+      if (signal.aborted) return;
       this.account = null;
       this.accountError = true;
       this.catalog = { state: 'idle' };
     }
-    this.#afterRead(revision);
+    this.#afterRead(signal);
   }
 
-  #afterRead(revision: number): void {
-    if (this.action === 'chatgpt_login' || this.account === 'signing_in') {
-      this.#schedule(revision);
+  #afterRead(signal: AbortSignal): void {
+    if (this.account === 'signing_in') {
+      if (performance.now() < this.#pollUntil) this.#schedule(signal);
+      else {
+        this.account = null;
+        this.accountError = true;
+      }
       return;
     }
     if (this.action || !this.account || this.account === 'unavailable') return;
-    if (this.profiles.state === 'idle') void this.#listProfiles(revision);
-    if (this.account === 'connected' && this.catalog.state === 'idle') void this.#listModels(revision);
+    if (this.profiles.state === 'idle') void this.#listProfiles(signal);
+    if (this.account === 'connected' && this.catalog.state === 'idle') void this.#listModels(signal);
   }
 
-  async #listModels(revision: number): Promise<void> {
+  async #listModels(signal: AbortSignal): Promise<void> {
     this.catalog = { state: 'loading' };
     try {
-      const models = await this.client.call('model_catalog', { provider: chatgptProvider, query: '' });
-      if (revision === this.#revision) this.catalog = { state: 'ready', items: models };
+      const models = await within(this.client.call('model_catalog', { provider: chatgptProvider, query: '' }), signal);
+      if (!signal.aborted) this.catalog = { state: 'ready', items: models };
     } catch {
-      if (revision !== this.#revision) return;
+      if (signal.aborted) return;
       this.catalog = { state: 'error' };
-      await this.#read(revision);
+      await this.#read(signal);
     }
   }
 
-  async #listProfiles(revision: number): Promise<void> {
+  async #listProfiles(signal: AbortSignal): Promise<void> {
     this.profiles = { state: 'loading' };
     try {
-      const profiles = await this.client.call('chatgpt_profiles', {});
-      if (revision === this.#revision) this.profiles = { state: 'ready', items: profiles };
+      const profiles = await within(this.client.call('chatgpt_profiles', {}), signal);
+      if (!signal.aborted) this.profiles = { state: 'ready', items: profiles };
     } catch {
-      if (revision === this.#revision) this.profiles = { state: 'error' };
+      if (!signal.aborted) this.profiles = { state: 'error' };
     }
   }
 }

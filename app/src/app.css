@@ -221,3 +221,9 @@ input[type='checkbox'], input[type='radio'], progress { accent-color: var(--sage
   .workbench-grid > aside { grid-column: 2; }
   .workbench-grid.reviewing { grid-template-columns: 44px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 }
+
+.workbench-grid.choosing { grid-template-columns: var(--app-sidebar) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.pane-scroll { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+:is(.control, .side-action, .icon-control, .field):focus-visible { outline: 2px solid var(--cream); outline-offset: 2px; }
+@media (max-width: 1050px) { .workbench-grid.choosing { grid-template-columns: 176px minmax(0, 1fr); } }
+@media (max-width: 800px) { .workbench-grid.choosing { grid-template-columns: 50px minmax(0, 1fr); } }

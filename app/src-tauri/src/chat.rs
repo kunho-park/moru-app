@@ -78,7 +78,7 @@ impl TypedTool for WorkbenchAction {
     }
 
     fn description(&self) -> &str {
-        "Suggest a single action in the workbench. It only presents the UI to the person, never executes an operation."
+        "Suggest one workbench action. choose_folder shows installed launcher modpacks and a manual picker. You cannot see the person's files or start a job."
     }
 
     fn approval(&self, _params: &Self::Params) -> Approval {

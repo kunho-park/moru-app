@@ -1,11 +1,13 @@
 <script lang="ts">
-  import { Braces, Cpu, FileArchive, Image, Map, MessageSquare, Package, Plus, Search, Send, SlidersHorizontal, User, Wrench, X } from '@lucide/svelte';
+  import { Braces, ChevronDown, Cpu, FileArchive, Image, Map, Plus, Search, Send, SlidersHorizontal, User, Wrench, X } from '@lucide/svelte';
   import { tick } from 'svelte';
   import type { Job } from './ipc';
+  import PackMark from './PackMark.svelte';
   import { jobName, type WorkbenchState } from './state.svelte';
 
   let { wb }: { wb: WorkbenchState } = $props();
   let finding = $state(false);
+  let extraTools = $state(false);
   let search = $state('');
   let field = $state<HTMLInputElement>();
   let visible = $derived(wb.jobs.filter((job) => `${jobName(job)} ${job.source} ${job.target} ${job.model}`
@@ -28,7 +30,7 @@
         <li>
           <button type="button" class="side-action job" aria-current={wb.jobId === job.id ? 'true' : undefined}
             aria-label={`${jobName(job)} · ${wb.text[wb.jobStatus(job)]}`} title={job.modpack} onclick={() => wb.showJob(job.id)}>
-            <span class="job-icon"><Package size={18} strokeWidth={1.5} /></span>
+            <PackMark name={jobName(job)} />
             <span class="side-label min-w-0">
               <strong class="name-original block truncate text-fg">{jobName(job)}</strong>
               <small class="block truncate subtle">{wb.text[wb.jobStatus(job)]} · {job.target}</small>
@@ -79,32 +81,39 @@
     </div>
   {/if}
   <div class="sidebar-foot">
-    <button type="button" class="side-action" title={wb.text.toolbox} aria-label={wb.text.toolbox}
-      onclick={() => wb.open('toolbox')}><Wrench size={16} strokeWidth={1.5} /><span class="side-label">{wb.text.toolbox}</span></button>
+    <div class="tool-launch">
+      <button type="button" class="side-action" title={wb.text.toolbox} aria-label={wb.text.toolbox}
+        onclick={() => wb.open('toolbox')}><Wrench size={16} strokeWidth={1.5} /><span class="side-label">{wb.text.toolbox}</span></button>
+      <button type="button" class="icon-control quiet more" aria-label={`${wb.text.pictures} · ${wb.text.world}`} aria-expanded={extraTools}
+        onclick={() => (extraTools = !extraTools)}><ChevronDown strokeWidth={1.5} size={14} /></button>
+    </div>
+    {#if extraTools}
     <button type="button" class="side-action" title={wb.text.pictures} aria-label={wb.text.pictures}
       onclick={() => wb.open('pictures')}><Image size={16} strokeWidth={1.5} /><span class="side-label">{wb.text.pictures}</span></button>
     <button type="button" class="side-action" title={wb.text.world} aria-label={wb.text.world}
       onclick={() => wb.open('world')}><Map size={16} strokeWidth={1.5} /><span class="side-label">{wb.text.world}</span></button>
+    {/if}
+  </div>
+  <div class="sidebar-foot">
     <button type="button" class="side-action" title={wb.text.account} aria-label={wb.text.account}
       onclick={() => wb.open('account')}><User size={16} strokeWidth={1.5} /><span class="side-label flex-1">{wb.text.account}</span><small class="side-label truncate subtle">{wb.account?.name ?? wb.text.anonymous}</small></button>
     <button type="button" class="side-action" title={`${wb.text.models} · Ctrl+M`} aria-label={wb.text.models}
       onclick={() => wb.open('models')}><Cpu size={16} strokeWidth={1.5} /><span class="side-label flex-1">{wb.text.models}</span><kbd class="side-label">Ctrl+M</kbd></button>
     <button type="button" class="side-action" title={`${wb.text.settings} · Ctrl+,`} aria-label={wb.text.settings}
       onclick={() => wb.open('settings')}><SlidersHorizontal size={16} strokeWidth={1.5} /><span class="side-label flex-1">{wb.text.settings}</span><kbd class="side-label">Ctrl+,</kbd></button>
-    {#if !wb.previewBuild && wb.webOrigin}
-      <button type="button" class="side-action" title={wb.text.joinDiscord} aria-label={wb.text.joinDiscord}
-        onclick={() => wb.joinDiscord()}><MessageSquare size={16} strokeWidth={1.5} /><span class="side-label">{wb.text.discord}</span></button>
-    {/if}
   </div>
 </nav>
 
 <style>
   nav { position: relative; display: flex; min-height: 0; flex-direction: column; border-right: 1px solid var(--line-soft); background: var(--bg-deep); }
-  .new-controls { display: flex; align-items: center; gap: 4px; padding: 12px 8px 4px; }
   .new-job { flex: 1; justify-content: start; background: transparent; }
+  .new-controls { display: flex; align-items: center; gap: 5px; padding: 12px; }
   .sidebar-heading { display: flex; justify-content: space-between; gap: 8px; padding: 12px 8px 4px; color: var(--fg-subtle); font-size: var(--text-xs); }
   .job { margin-block: 2px; min-height: 48px; }
-  .job-icon { display: grid; flex: none; width: 28px; height: 28px; place-items: center; border-radius: var(--radius-control); background: var(--surface-2); color: var(--cream); }
+  .tool-launch { display: flex; align-items: center; }
+  .tool-launch .more[aria-expanded='true'] :global(svg) { transform: rotate(180deg); }
+  .compact .tool-launch { flex-direction: column; }
+  @media (max-width: 800px) { .tool-launch { flex-direction: column; } }
   .sidebar-foot { display: grid; flex: none; padding: 4px 6px; border-top: 1px solid var(--line-soft); }
   .sidebar-foot h2 { padding-top: 4px; }
   .sidebar-foot small { max-width: 75px; }

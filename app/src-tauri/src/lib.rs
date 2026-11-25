@@ -3,6 +3,7 @@
 mod chat;
 mod chatgpt;
 mod jobs;
+mod launchers;
 mod models;
 mod picture_models;
 mod pictures;
@@ -26,6 +27,7 @@ use uuid::Uuid;
 pub use chat::{ChatEvent, ChatResult};
 pub use chatgpt::{ChatGptAccount, ChatGptProfile};
 pub use jobs::{ExportResult, JobEvent, JobResult, ScanSummary};
+pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use models::CatalogEntry;
 pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 pub use toolbox::{ToolEvent, ToolPick, ToolResult, ToolStream};
@@ -39,6 +41,7 @@ pub enum FolderPurpose {
     Modpack,
     World,
     Export,
+    LauncherRoot(LauncherId),
 }
 
 /// The child accepts moru procedures only; no shell or path to an executable comes from IPC.
@@ -193,6 +196,7 @@ pub struct Job {
     is_example: bool,
     is_mock: bool,
     publication: Option<Publication>,
+    publication_pending: bool,
 }
 
 #[derive(Clone)]
@@ -204,9 +208,11 @@ struct Inner {
     shell: Arc<dyn Shell>,
     preferences: Mutex<Preferences>,
     selected: Mutex<Option<Selection>>,
+    launcher_gate: Mutex<()>,
     world_source: Mutex<Option<worlds::WorldSelection>>,
     pictures: Mutex<pictures::PictureDesk>,
     local_account: Mutex<Option<(Account, DesktopToken)>>,
+    web_login: web::WebLoginAttempts,
     operations: Mutex<HashMap<String, Option<JobControl>>>,
     scanner: Mutex<()>,
     dialogs: Arc<tokio::sync::Mutex<()>>,
@@ -259,9 +265,11 @@ impl Workbench {
             shell,
             preferences: Mutex::new(preferences),
             selected: Mutex::new(None),
+            launcher_gate: Mutex::new(()),
             world_source: Mutex::new(None),
             pictures: Mutex::new(Default::default()),
             local_account: Mutex::new(None),
+            web_login: Default::default(),
             operations: Mutex::new(HashMap::new()),
             scanner: Mutex::new(()),
             dialogs: Arc::new(tokio::sync::Mutex::new(())),
@@ -321,17 +329,23 @@ impl Workbench {
 
     pub async fn chatgpt_login(
         &self,
+        attempt_id: Uuid,
         profile: Option<String>,
         new_account: Option<bool>,
     ) -> Result<ChatGptAccount, String> {
         self.0
             .chatgpt
-            .login(self.0.shell.clone(), profile, new_account.unwrap_or(false))
+            .login(
+                self.0.shell.clone(),
+                attempt_id,
+                profile,
+                new_account.unwrap_or(false),
+            )
             .await
     }
 
-    pub async fn chatgpt_cancel(&self) -> Result<ChatGptAccount, String> {
-        self.0.chatgpt.cancel().await
+    pub async fn chatgpt_cancel(&self, attempt_id: Uuid) -> Result<ChatGptAccount, String> {
+        self.0.chatgpt.cancel(attempt_id).await
     }
 
     pub async fn chatgpt_logout(&self) -> Result<ChatGptAccount, String> {
@@ -454,6 +468,7 @@ impl Workbench {
         }
         if let Environment::Portable { fixture, .. } = &self.0.environment
             && Path::new(&job.record.modpack) != fixture
+            && !self.portable_launcher_instance(Path::new(&job.record.modpack))
         {
             return Err("The job did not use the configured QA fixture.".into());
         }
@@ -500,6 +515,7 @@ impl Workbench {
             is_example: self.is_example(job),
             is_mock: self.is_mock(job),
             publication: self.receipt(job)?,
+            publication_pending: self.publication_pending(job)?,
         })
     }
 

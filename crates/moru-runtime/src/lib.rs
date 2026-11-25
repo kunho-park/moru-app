@@ -10,7 +10,7 @@ use moru_core::glossary::{GlossaryStore, LangPair, store::RunGlossary};
 use moru_core::tm::Tm;
 use moru_translate::JobDir;
 
-pub use deliver::{export_job, publish_job};
+pub use deliver::{PublishError, export_job, publish_job};
 
 pub fn default_data_dir() -> Result<PathBuf, String> {
     let env = |name: &str| {
@@ -79,7 +79,11 @@ pub fn job_glossary(
         job.record.options.minecraft_version.as_deref(),
         offline,
     )?;
-    moru_translate::sources::harvest_into(std::sync::Arc::make_mut(&mut terms.rules), files);
+    moru_translate::sources::harvest_into(
+        std::sync::Arc::make_mut(&mut terms.rules),
+        files,
+        &pair.target,
+    );
     job.save_glossary(&terms.rules, version.as_deref())
         .map_err(|e| e.to_string())?;
     Ok(terms)

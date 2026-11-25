@@ -3,11 +3,12 @@
   import Review from './Review.svelte';
   import RunPanel from './RunPanel.svelte';
   import type { Surface, WorkbenchState } from './state.svelte';
+  import { workerCopy } from './workerCopy';
 
   let { wb }: { wb: WorkbenchState } = $props();
   const panes: Surface[] = ['lanes', 'review', 'log'];
-  const tabs: HTMLButtonElement[] = [];
   const panel = $props.id();
+  let labels = $derived(workerCopy(wb.locale));
 
   function onkeydown(event: KeyboardEvent) {
     const index = panes.indexOf(wb.pane);
@@ -18,19 +19,18 @@
     if (next === null || event.isComposing) return;
     event.preventDefault();
     wb.pane = panes[next] ?? 'lanes';
-    tabs[next]?.focus();
+    document.getElementById(`${panel}-${wb.pane}`)?.focus();
   }
 </script>
 
 <aside class="flex min-h-0 min-w-0 flex-col border-l border-line bg-surface" aria-label={wb.text.thisJob}>
   <header class="panel-nav">
     <div class="tabs" role="tablist" aria-label={wb.text.thisJob}>
-      {#each panes as pane, index (pane)}
-        <button bind:this={tabs[index]} type="button" role="tab" id={`${panel}-${pane}`}
+      {#each panes as pane (pane)}
+        <button type="button" role="tab" id={`${panel}-${pane}`}
           aria-controls={`${panel}-${pane}-panel`} aria-selected={wb.pane === pane} tabindex={wb.pane === pane ? 0 : -1}
           onclick={() => (wb.pane = pane)} {onkeydown}>
-          {wb.text[pane]}
-          {#if pane === 'lanes' && wb.run?.batches.size}<span class="tabular subtle">{wb.number(wb.run.batches.size)}</span>{/if}
+          {pane === 'lanes' ? labels.progress : wb.text[pane]}
           {#if pane === 'review' && wb.run?.result?.stats.failed_entries}
             <span class="tabular warning-text">{wb.number(wb.run.result.stats.failed_entries)}</span>
           {/if}

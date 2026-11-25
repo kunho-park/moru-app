@@ -32,10 +32,10 @@
   {#if wb.connection === 'connected' && wb.setup}
     <Setup {wb} />
   {:else if wb.connection === 'connected'}
-    <div class={['workbench-grid', { reviewing: wb.pane === 'review' }]}>
+    <div class={['workbench-grid', { reviewing: wb.pane === 'review', choosing: !wb.job && !wb.folder && !wb.live }]}>
       <Sidebar {wb} />
       <Conversation {wb} />
-      <Panel {wb} />
+      {#if wb.job || wb.folder || wb.live}<Panel {wb} />{/if}
     </div>
     {#if wb.dialog}
       {#key wb.dialog}<Dialogs {wb} request={wb.dialog} />{/key}

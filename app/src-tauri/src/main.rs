@@ -17,6 +17,7 @@ use moru_desktop::{
     ChatGptAccount, ChatGptProfile, ProviderPage, ToolEvent, ToolPick, ToolPickKind, ToolResult,
     ToolStream,
 };
+use moru_desktop::{LauncherId, LauncherList};
 use moru_desktop::{
     PictureMode, PictureOriginal, PicturePreview, PictureRegion, WorldChange, WorldProposal,
     WorldScan,
@@ -40,6 +41,7 @@ impl Shell for NativeShell {
             FolderPurpose::Modpack => "모드팩 폴더 선택",
             FolderPurpose::World => "복사해 번역할 Minecraft 월드 선택",
             FolderPurpose::Export => "내보낼 폴더 선택",
+            FolderPurpose::LauncherRoot(_) => "런처의 인스턴스 폴더 선택",
         };
         self.0
             .dialog()
@@ -107,6 +109,9 @@ commands! {
     workspace_state() -> WorkspaceState;
     choose_folder() -> Option<String>;
     choose_example() -> String;
+    list_launchers() -> LauncherList;
+    choose_launcher_root(launcher: LauncherId, reset: bool) -> LauncherList;
+    select_launcher_instance(id: String) -> String;
     scan_selected(source: String, target: String) -> ScanSummary;
     picture_list() -> Arc<Vec<Candidate>>;
     picture_open(path:String) -> PictureOriginal;
@@ -120,8 +125,8 @@ commands! {
     set_provider_key(provider: String, key: String) -> ();
     chatgpt_account() -> ChatGptAccount;
     chatgpt_profiles() -> Vec<ChatGptProfile>;
-    chatgpt_login(profile:Option<String>,new_account:Option<bool>) -> ChatGptAccount;
-    chatgpt_cancel() -> ChatGptAccount;
+    chatgpt_login(attempt_id:Uuid,profile:Option<String>,new_account:Option<bool>) -> ChatGptAccount;
+    chatgpt_cancel(attempt_id:Uuid) -> ChatGptAccount;
     chatgpt_logout() -> ChatGptAccount;
     open_provider_page(page:ProviderPage) -> ();
     toolbox_pick(id:String,field:String,as_folder:Option<bool>) -> Option<ToolPick>;
@@ -136,7 +141,8 @@ commands! {
     review_undo(id: String, batch: u64) -> ReviewBatch;
     export_job(id: String) -> Option<ExportResult>;
     publish_job(id: String) -> Publication;
-    login_web() -> Account;
+    login_web(attempt_id:String) -> Option<Account>;
+    cancel_web_login(attempt_id:String) -> ();
     logout_web() -> ();
     join_community() -> ();
     open_pack(id: String) -> ();
@@ -307,6 +313,9 @@ fn main() -> std::process::ExitCode {
             workspace_state,
             choose_folder,
             choose_example,
+            list_launchers,
+            choose_launcher_root,
+            select_launcher_instance,
             scan_selected,
             save_settings,
             set_provider_key,
@@ -344,6 +353,7 @@ fn main() -> std::process::ExitCode {
             export_job,
             publish_job,
             login_web,
+            cancel_web_login,
             logout_web,
             join_community,
             open_pack,

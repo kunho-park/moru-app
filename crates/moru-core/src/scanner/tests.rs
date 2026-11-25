@@ -482,6 +482,12 @@ fn source_entries<'a>(result: &'a ScanResult, path: &str) -> &'a Entries {
     result.file(path).unwrap().entries.as_ref().unwrap()
 }
 
+fn pair_for<'a>(scan: &'a ScanResult, path: &str) -> &'a LanguageFilePair {
+    scan.all_translation_pairs()
+        .find(|pair| pair.source_path == path)
+        .unwrap()
+}
+
 fn overrides_summary(result: &ScanResult) -> Vec<(&str, usize)> {
     result
         .source_overrides
@@ -612,6 +618,210 @@ fn legacy_lang_pack_overrides_a_legacy_lang_mod() {
         ]
     );
     assert_eq!(overrides_summary(&result), [("Legacy.zip", 1)]);
+}
+
+#[test]
+fn enabled_target_only_packs_override_jar_korean_per_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path();
+    zip(
+        &modpack.join("mods/demo.jar"),
+        &[
+            (
+                "assets/demo/lang/en_us.json",
+                r#"{"shipped":"Shipped","low":"Low","high":"High","copy":"Copy","blank":"Blank","missing":"Missing"}"#,
+            ),
+            (
+                "assets/demo/lang/ko_kr.json",
+                r#"{"shipped":"제작자 번역","high":"모드 번역","copy":"복사 아님","blank":"빈 값 아님"}"#,
+            ),
+        ],
+    );
+    zip(
+        &modpack.join("resourcepacks/Z-low.zip"),
+        &[
+            (
+                "assets/demo/lang/ko_kr.json",
+                r#"{"low":"낮은 팩","high":"낮은 우선순위","blank":"낮은 팩 번역"}"#,
+            ),
+            (
+                "assets/other/lang/ko_kr.json",
+                r#"{"missing":"다른 네임스페이스"}"#,
+            ),
+        ],
+    );
+    write(
+        &modpack.join("resourcepacks/A-high/assets/demo/lang/ko_kr.json"),
+        r#"{"high":"높은 우선순위","copy":"Copy","blank":""}"#,
+    );
+    write(
+        &modpack.join("resourcepacks/A-high/assets/demo/lang/ko_kr.lang"),
+        "missing=다른 파일 형식\n",
+    );
+    write(
+        &modpack.join("resourcepacks/Disabled/assets/demo/lang/ko_kr.json"),
+        r#"{"high":"꺼진 팩","missing":"꺼진 팩 번역"}"#,
+    );
+    write(
+        &modpack.join("resourcepacks/vanilla/assets/demo/lang/ko_kr.json"),
+        r#"{"missing":"바닐라가 아닌 꺼진 팩"}"#,
+    );
+    write(
+        &modpack.join("config/other/assets/demo/lang/ko_kr.json"),
+        r#"{"missing":"임의 설정 파일"}"#,
+    );
+    options(
+        &modpack.join("options.txt"),
+        &["vanilla", "file/Z-low.zip", "file/A-high"],
+    );
+
+    let before = crate::golden::tree_bytes(modpack).unwrap();
+    let result = scan(modpack, &[]);
+    let pair = pair_for(&result, "mods/demo.jar!/assets/demo/lang/en_us.json");
+    let existing = result.target_entries(pair);
+    assert_eq!(existing["shipped"], "제작자 번역");
+    assert_eq!(existing["low"], "낮은 팩");
+    assert_eq!(existing["high"], "높은 우선순위");
+    assert_eq!(existing["copy"], "Copy");
+    assert_eq!(existing["blank"], "");
+    assert!(!existing.contains_key("missing"));
+    assert_eq!(
+        source_entries(&result, "mods/demo.jar!/assets/demo/lang/ko_kr.json")["high"],
+        "모드 번역"
+    );
+    assert_eq!(crate::golden::tree_bytes(modpack).unwrap(), before);
+}
+
+#[test]
+fn active_layer_owns_duplicate_sources_and_optional_keys_cannot_shadow_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path();
+    zip(
+        &modpack.join("mods/demo.jar"),
+        &[
+            (
+                "assets/demo/lang/en_us.json",
+                r#"{"shared":"Jar name","jar":"Only jar"}"#,
+            ),
+            (
+                "assets/demo/lang/ko_kr.json",
+                r#"{"shared":"사람 번역","target_only":"한국어 전용"}"#,
+            ),
+        ],
+    );
+    write(
+        &modpack.join("resourcepacks/Low/assets/demo/lang/en_us.json"),
+        r#"{"shared":"Low name","low":"Only low"}"#,
+    );
+    write(
+        &modpack.join("resourcepacks/High/assets/demo/lang/en_us.json"),
+        r#"{"shared":"High name","high":"Only high"}"#,
+    );
+    write(
+        &modpack.join("resourcepacks/Unused/assets/demo/lang/en_us.json"),
+        r#"{"shared":"Unused name","target_only":"Potentially destructive","ambiguous":"A","optional":"Optional"}"#,
+    );
+    write(
+        &modpack.join("resourcepacks/Unused/assets/demo/lang/ko_kr.json"),
+        r#"{"shared":"꺼진 번역","optional":"따로 번역된 선택 키"}"#,
+    );
+    write(
+        &modpack.join("resourcepacks/Another/assets/demo/lang/en_us.json"),
+        r#"{"ambiguous":"B"}"#,
+    );
+    options(&modpack.join("options.txt"), &["file/Low", "file/High"]);
+
+    let result = scan(modpack, &[]);
+    let jar_path = "mods/demo.jar!/assets/demo/lang/en_us.json";
+    assert_eq!(source_entries(&result, jar_path)["shared"], "High name");
+    assert_eq!(overrides_summary(&result), [("High", 1)]);
+    let jar_pair = pair_for(&result, jar_path);
+    let low = pair_for(&result, "resourcepacks/Low/assets/demo/lang/en_us.json");
+    let high = pair_for(&result, "resourcepacks/High/assets/demo/lang/en_us.json");
+    let unused = pair_for(&result, "resourcepacks/Unused/assets/demo/lang/en_us.json");
+    let another = pair_for(&result, "resourcepacks/Another/assets/demo/lang/en_us.json");
+    for (pair, key) in [(jar_pair, "jar"), (low, "low"), (unused, "optional")] {
+        let entries = result.source_entries(pair).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains_key(key));
+    }
+    assert!(result.source_entries(another).unwrap().is_empty());
+    assert_eq!(result.source_entries(high).unwrap()["shared"], "High name");
+    assert_eq!(result.target_entries(high)["shared"], "사람 번역");
+    let unused_korean = result.target_entries(unused);
+    assert_eq!(unused_korean.len(), 1);
+    assert_eq!(unused_korean["optional"], "따로 번역된 선택 키");
+}
+
+#[test]
+fn legacy_lang_uses_a_target_only_pack_in_the_launcher_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path();
+    zip(
+        &modpack.join("mods/legacy.jar"),
+        &[
+            ("assets/legacy/lang/en_US.lang", "a=Apple\nb=Book\nc=Club\n"),
+            ("assets/legacy/lang/ko_KR.lang", "a=사과\nb=책\n"),
+        ],
+    );
+    zip(
+        &modpack.join(".minecraft/resourcepacks/Enabled.zip"),
+        &[("assets/legacy/lang/ko_KR.lang", "b=Book\nc=곤봉\n")],
+    );
+    zip(
+        &modpack.join(".minecraft/resourcepacks/Disabled.zip"),
+        &[("assets/legacy/lang/ko_KR.lang", "a=꺼진 번역\n")],
+    );
+    options(
+        &modpack.join(".minecraft/options.txt"),
+        &["file/Enabled.zip"],
+    );
+    let result = scan(modpack, &[]);
+    let pair = pair_for(&result, "mods/legacy.jar!/assets/legacy/lang/en_US.lang");
+    let old_korean = result.target_entries(pair);
+    assert_eq!(old_korean["a"], "사과");
+    assert_eq!(old_korean["b"], "Book");
+    assert_eq!(old_korean["c"], "곤봉");
+    assert!(
+        result
+            .file(".minecraft/resourcepacks/Disabled.zip!/assets/legacy/lang/ko_KR.lang")
+            .is_none()
+    );
+}
+
+#[test]
+fn an_explicit_config_pack_id_does_not_merge_unrelated_config_tables() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path();
+    zip(
+        &modpack.join("mods/demo.jar"),
+        &[("assets/demo/lang/en_us.json", r#"{"a":"Apple","b":"Book"}"#)],
+    );
+    zip(
+        &modpack.join("config/openloader/resources/Korean.zip"),
+        &[("assets/demo/lang/ko_kr.json", r#"{"a":"사과"}"#)],
+    );
+    write(
+        &modpack.join("config/openloader/resources/Unselected/assets/demo/lang/ko_kr.json"),
+        r#"{"b":"꺼진 번역"}"#,
+    );
+    write(
+        &modpack.join("config/demo/lang/en_us.json"),
+        r#"{"a":"Setting"}"#,
+    );
+    write(
+        &modpack.join("config/demo/lang/ko_kr.json"),
+        r#"{"a":"설정"}"#,
+    );
+    options(&modpack.join("options.txt"), &["resources/Korean.zip"]);
+
+    let result = scan(modpack, &[]);
+    let jar = pair_for(&result, "mods/demo.jar!/assets/demo/lang/en_us.json");
+    let config = pair_for(&result, "config/demo/lang/en_us.json");
+    let jar_korean = result.target_entries(jar);
+    assert_eq!(jar_korean.len(), 1);
+    assert_eq!(jar_korean["a"], "사과");
+    assert_eq!(result.target_entries(config)["a"], "설정");
 }
 
 fn fixture() -> std::path::PathBuf {

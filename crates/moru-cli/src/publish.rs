@@ -53,12 +53,14 @@ pub fn run(args: PublishArgs) -> Result<ExitCode, String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let receipt = rt.block_on(moru_runtime::publish_job(
-        &job,
-        metadata,
-        &web,
-        &CancellationToken::new(),
-    ))?;
+    let receipt = rt
+        .block_on(moru_runtime::publish_job(
+            &job,
+            metadata,
+            &web,
+            &CancellationToken::new(),
+        ))
+        .map_err(|error| error.to_string())?;
     crate::print_json(&serde_json::json!(receipt));
     Ok(ExitCode::SUCCESS)
 }

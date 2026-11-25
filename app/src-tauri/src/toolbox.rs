@@ -86,6 +86,7 @@ struct Grant {
 struct State {
     grants: HashMap<Uuid, Grant>,
     active: HashMap<Uuid, CancellationToken>,
+    cancelled_early: VecDeque<Uuid>,
     saved: VecDeque<(Uuid, Arc<SavedStreams>)>,
 }
 
@@ -158,6 +159,14 @@ impl ToolboxState {
 
     fn start(&self, id: Uuid) -> Result<Running<'_>, String> {
         let mut state = lock(&self.0);
+        if let Some(at) = state
+            .cancelled_early
+            .iter()
+            .position(|pending| *pending == id)
+        {
+            state.cancelled_early.remove(at);
+            return Err("The tool was cancelled before it started.".into());
+        }
         if state.active.len() >= MAX_ACTIVE {
             return Err("Another tool is still running. Finish or cancel it first.".into());
         }
@@ -261,8 +270,17 @@ impl Workbench {
     }
 
     pub fn toolbox_cancel(&self, run_id: String) -> Result<(), String> {
-        if let Some(token) = lock(&self.0.toolbox.0).active.get(&uuid(&run_id)?) {
+        let id = uuid(&run_id)?;
+        let mut state = lock(&self.0.toolbox.0);
+        if let Some(token) = state.active.get(&id) {
             token.cancel();
+        } else if !state.saved.iter().any(|(saved, _)| *saved == id)
+            && !state.cancelled_early.contains(&id)
+        {
+            if state.cancelled_early.len() == 64 {
+                state.cancelled_early.pop_front();
+            }
+            state.cancelled_early.push_back(id);
         }
         Ok(())
     }
@@ -926,11 +944,10 @@ fn sync_origin(wb: &Workbench, selected: Option<&str>) -> Result<String, String>
     let entered = selected.unwrap_or(configured);
     let url = Url::parse(entered)
         .map_err(|_| "Enter a valid web origin without a path or credentials.")?;
-    if wb.0.environment.portable() || cfg!(feature = "preview") {
+    if wb.0.environment.portable() {
         if !entered.starts_with("http://127.0.0.1:")
             || !valid_loopback_url(&url)
-            || (wb.0.environment.portable()
-                && url.as_str().trim_end_matches('/') != configured.trim_end_matches('/'))
+            || url.as_str().trim_end_matches('/') != configured.trim_end_matches('/')
         {
             return Err(
                 "Preview glossary sync only supports its authorized literal loopback web origin."

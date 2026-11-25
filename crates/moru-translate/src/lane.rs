@@ -9,20 +9,19 @@
 //! with the time it says the limit lifts; cancel drops what is in flight.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 use moru_core::batching::{self, Entries};
+use moru_core::entry::{EntryAction, TranslationFiller, classify_entry, translation_filler};
 use moru_core::glossary::filter::render_terms_with;
-use moru_core::glossary::harvest::is_untranslated_copy;
 use moru_core::glossary::{LangPair, TermRule, select_terms};
 use moru_core::placeholder::{self, ProtectedText};
-use moru_core::validator::{self, Severity, Validator};
-use regex::Regex;
+use moru_core::validator::{self, IssueType, Severity, Validator};
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{GraphFile, SIBLING_CONTEXT_HEADER, TranslationGraph, is_name_entry};
@@ -34,7 +33,7 @@ use crate::limiter::AdaptiveLimiter;
 use crate::model::{BoxFuture, TranslationModel};
 use crate::prompt::{self, Prompts, Tier};
 use crate::sources::{BatchEntry, TermSource, TmMemory};
-use crate::translator::{BatchAnswer, CallError, Translator};
+use crate::translator::{BatchAnswer, CallError, Translator, WorkerEvents};
 
 /// Every Nth fresh translation becomes an `entry_done` ticker event.
 const ENTRY_TICKER_INTERVAL: u64 = 5;
@@ -167,6 +166,46 @@ pub struct LaneOutcome {
     pub stop: Stop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerStage {
+    Translate,
+    Missing,
+    Refine,
+    Unchanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerStatus {
+    Success,
+    Partial,
+    Error,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerFailure {
+    Validation,
+    Quota,
+    Transport,
+    Output,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RequestSample {
+    pub key: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReplySample {
+    pub key: String,
+    pub translated: Option<String>,
+    pub errors: Vec<String>,
+}
+
 /// What the UI hears while a lane runs.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -182,14 +221,23 @@ pub enum LaneEvent {
         done: usize,
         total: usize,
     },
+    /// One actual model call, including retries and repairs. IDs are local
+    /// to a run; each start has one finish even if its future is cancelled.
     BatchStarted {
         request_id: u64,
         file: String,
         key: String,
         entries: usize,
+        stage: WorkerStage,
+        samples: Vec<RequestSample>,
     },
+    /// Outcome of this call's parsed reply and protected-text checks, not
+    /// the eventual job outcome. Samples follow the start's input order.
     BatchFinished {
         request_id: u64,
+        status: WorkerStatus,
+        reason: Option<WorkerFailure>,
+        samples: Vec<ReplySample>,
     },
     EntryDone {
         key: String,
@@ -221,42 +269,11 @@ pub struct LaneConfig {
     pub session: String,
 }
 
-static IDENTIFIER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_./:-]+$").expect("identifier pattern"));
-static DOTTED_VERSION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d+(?:\.\d+)+$").expect("version pattern"));
-static SEGMENT_SPLIT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[./:]+").expect("split pattern"));
-
-/// A lang-key reference or a dotted version: page text that is itself a
-/// lookup must not be translated into prose.
-pub fn looks_like_identifier(text: &str) -> bool {
-    let value = text.trim();
-    if value.is_empty() || !IDENTIFIER_RE.is_match(value) {
-        return false;
-    }
-    if !value.contains('.') && !value.contains(':') {
-        return false;
-    }
-    let has_letter = value.chars().any(|c| c.is_ascii_alphabetic());
-    if !has_letter && !DOTTED_VERSION_RE.is_match(value) {
-        return false;
-    }
-    let segments: Vec<&str> = SEGMENT_SPLIT_RE.split(value).collect();
-    segments.len() >= 2 && segments.iter().all(|s| !s.is_empty())
-}
-
-/// v1's pre-model skip rules: blank, placeholders only, or an identifier.
-pub fn is_translatable_text(text: &str, protected: &ProtectedText) -> bool {
-    !text.trim().is_empty() && !(protected.is_only_placeholders() || looks_like_identifier(text))
-}
-
 /// Per-file state across the phases.
 struct Prepared {
     rel: String,
     handler: String,
     source: Entries,
-    existing_keys: HashSet<String>,
     work_total: usize,
     /// Settled output: existing, identity skips, memory hits, then
     /// validated fresh translations.
@@ -304,6 +321,7 @@ struct BatchJob {
     batch: Entries,
     context: String,
     glossary: String,
+    stage: WorkerStage,
 }
 
 pub struct Lane<'a> {
@@ -419,20 +437,11 @@ impl<'a> Lane<'a> {
     // --- prepare ---------------------------------------------------------------------
 
     fn prepare(&self, file: &LaneFile) -> Prepared {
-        let existing_keys: HashSet<String> = file
-            .source
-            .iter()
-            .filter(|(key, text)| {
-                !is_untranslated_copy(text, file.existing.get(*key).map_or("", String::as_str))
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
         let mut prepared = Prepared {
             rel: file.path.clone(),
             handler: file.handler.clone(),
             source: file.source.clone(),
-            work_total: file.source.len() - existing_keys.len(),
-            existing_keys,
+            work_total: 0,
             finals: IndexMap::new(),
             entries: Vec::new(),
             protected: HashMap::new(),
@@ -443,38 +452,39 @@ impl<'a> Lane<'a> {
             stopped: false,
         };
         for (key, text) in &file.source {
-            if prepared.existing_keys.contains(key) {
-                let existing = file.existing[key].clone();
-                prepared.finals.insert(key.clone(), existing.clone());
-                prepared.known.insert(key.clone(), existing.clone());
-                prepared.entries.push(entry(
-                    &prepared.rel,
-                    key,
-                    text,
-                    Some(existing),
-                    EntryStatus::Skipped,
-                    Vec::new(),
-                ));
-                continue;
-            }
-            let protected = placeholder::protect(text);
-            if !is_translatable_text(text, &protected) {
-                prepared.finals.insert(key.clone(), text.clone());
-                prepared.entries.push(entry(
-                    &prepared.rel,
-                    key,
-                    text,
-                    Some(text.clone()),
-                    EntryStatus::Skipped,
-                    Vec::new(),
-                ));
-                continue;
-            }
-            prepared
-                .to_translate
-                .insert(key.clone(), protected.protected.clone());
-            prepared.protected.insert(key.clone(), protected);
+            let output = match classify_entry(
+                &self.pair().target,
+                key,
+                text,
+                file.existing.get(key).map(String::as_str),
+            ) {
+                EntryAction::Reuse(existing) => {
+                    if self.config.options.use_graph {
+                        prepared.known.insert(key.clone(), existing.to_owned());
+                    }
+                    existing
+                }
+                EntryAction::Literal(existing) => existing.unwrap_or(text),
+                EntryAction::Translate => {
+                    let protected = placeholder::protect(text);
+                    prepared
+                        .to_translate
+                        .insert(key.clone(), protected.protected.clone());
+                    prepared.protected.insert(key.clone(), protected);
+                    continue;
+                }
+            };
+            prepared.finals.insert(key.clone(), output.to_owned());
+            prepared.entries.push(entry(
+                &prepared.rel,
+                key,
+                text,
+                Some(output.to_owned()),
+                EntryStatus::Skipped,
+                Vec::new(),
+            ));
         }
+        prepared.work_total = prepared.to_translate.len();
 
         // Before the memory: these are this job's own paid translations, and
         // the uninterrupted run would have kept them.
@@ -486,14 +496,20 @@ impl<'a> Lane<'a> {
                 };
                 prepared.to_translate.shift_remove(&key);
                 prepared.translated.insert(key.clone(), hit.text.clone());
-                prepared.known.insert(key.clone(), hit.text.clone());
+                if self.config.options.use_graph
+                    && translation_filler(&self.pair().target, source, &hit.text).is_none()
+                {
+                    prepared.known.insert(key.clone(), hit.text.clone());
+                }
                 if hit.retried {
                     prepared.retried.insert(key);
                 }
             }
         }
 
-        if let Some(memory) = self.memory {
+        if !prepared.to_translate.is_empty()
+            && let Some(memory) = self.memory
+        {
             let pending = prepared
                 .to_translate
                 .keys()
@@ -505,7 +521,9 @@ impl<'a> Lane<'a> {
             for (key, found) in hits {
                 prepared.to_translate.shift_remove(&key);
                 prepared.finals.insert(key.clone(), found.clone());
-                prepared.known.insert(key.clone(), found.clone());
+                if self.config.options.use_graph {
+                    prepared.known.insert(key.clone(), found.clone());
+                }
                 prepared.entries.push(entry(
                     &prepared.rel,
                     &key,
@@ -520,8 +538,7 @@ impl<'a> Lane<'a> {
         if prepared.work_total > 0 {
             self.emit(LaneEvent::Progress {
                 file: prepared.rel.clone(),
-                done: prepared.finals.len() - prepared.existing_keys.len()
-                    + prepared.translated.len(),
+                done: prepared.work_total - prepared.to_translate.len(),
                 total: prepared.work_total,
             });
         }
@@ -558,8 +575,7 @@ impl<'a> Lane<'a> {
         Box::pin(async move {
             let batch = &job.batch;
             let policy = &self.config.transport;
-            let mut transport: Option<(String, bool, Option<u64>)> = None;
-            let mut output: Option<String> = None;
+            let mut transport = None;
             for attempt in 0..=policy.max_retries {
                 if self.stopping() {
                     return BatchResult::unsent(batch);
@@ -572,20 +588,24 @@ impl<'a> Lane<'a> {
                 if self.stopping() {
                     return BatchResult::unsent(batch);
                 }
-                let request_id = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
-                self.emit(LaneEvent::BatchStarted {
-                    request_id,
-                    file: file.to_owned(),
-                    key: batch.keys().next().cloned().unwrap_or_default(),
-                    entries: batch.len(),
-                });
+                let events = WorkerEvents {
+                    file,
+                    ids: &self.requests,
+                    sink: self.events,
+                };
                 let on_usage = |usage: &UsageTotals| self.record_usage(usage);
                 let translator = self.translator(&on_usage);
+                let run = translator.run_observed(
+                    &job.context,
+                    &job.glossary,
+                    batch,
+                    job.stage,
+                    Some(&events),
+                );
                 let result: Result<BatchAnswer, CallError> = tokio::select! {
-                    result = translator.run(&job.context, &job.glossary, batch) => result,
+                    result = run => result,
                     () = self.control.cancelled() => Err(CallError::Aborted),
                 };
-                self.emit(LaneEvent::BatchFinished { request_id });
                 drop(permit);
                 match result {
                     Ok((translations, failed)) => {
@@ -598,32 +618,33 @@ impl<'a> Lane<'a> {
                     }
                     Err(CallError::Quota(pause)) => {
                         // Every retry and queued batch would be refused alike.
-                        self.interrupt(pause);
+                        // The provider's error body isn't part of a public job.
+                        self.interrupt(Pause {
+                            detail: String::new(),
+                            ..pause
+                        });
                         return BatchResult::unsent(batch);
                     }
                     Err(CallError::Aborted) => return BatchResult::unsent(batch),
                     Err(CallError::Transport {
-                        message,
                         rate_limited,
                         retry_after_ms,
-                    }) => transport = Some((message, rate_limited, retry_after_ms)),
-                    Err(CallError::Output(message)) => {
-                        transport = None;
-                        output = Some(message);
-                    }
+                        ..
+                    }) => transport = Some((rate_limited, retry_after_ms)),
+                    Err(CallError::Output(_)) => transport = None,
                 }
-                let Some((message, rate_limited, retry_after_ms)) = &transport else {
+                let Some((rate_limited, retry_after_ms)) = transport else {
                     break;
                 };
                 let delay = self.limiter.record_transport_failure();
-                if *rate_limited && self.limiter.failing_for() >= policy.capacity_give_up {
+                if rate_limited && self.limiter.failing_for() >= policy.capacity_give_up {
                     // Throttled with nothing getting through for longer than
                     // a per-minute window lasts.
                     let wait = retry_after_ms.unwrap_or(delay.as_millis() as u64);
                     self.interrupt(Pause {
                         reason: PauseReason::RateLimit,
                         resume_at_ms: Some(now_ms() + wait),
-                        detail: message.chars().take(500).collect(),
+                        detail: String::new(),
                     });
                     return BatchResult::unsent(batch);
                 }
@@ -636,21 +657,24 @@ impl<'a> Lane<'a> {
                     () = self.control.cancelled() => return BatchResult::unsent(batch),
                 }
             }
-            if let Some((message, _, _)) = transport {
-                let reason = format!("provider unavailable: {message}");
+            if transport.is_some() {
                 return BatchResult {
                     failed: batch
                         .keys()
-                        .map(|key| (key.clone(), vec![reason.clone()]))
+                        .map(|key| {
+                            (
+                                key.clone(),
+                                vec!["provider unavailable after retries".into()],
+                            )
+                        })
                         .collect(),
                     ..BatchResult::default()
                 };
             }
-            let output = output.unwrap_or_default();
             if batch.len() == 1 {
                 let key = batch.keys().next().cloned().unwrap_or_default();
                 return BatchResult {
-                    failed: IndexMap::from([(key, vec![format!("llm call failed: {output}")])]),
+                    failed: IndexMap::from([(key, vec!["no usable model answer".into()])]),
                     ..BatchResult::default()
                 };
             }
@@ -662,6 +686,7 @@ impl<'a> Lane<'a> {
                     .unwrap_or_default(),
                 context: job.context.clone(),
                 glossary: job.glossary.clone(),
+                stage: job.stage,
             };
             let (left, right) = (half(0..middle), half(middle..batch.len()));
             let (left, right) = tokio::join!(
@@ -777,6 +802,11 @@ impl<'a> Lane<'a> {
                         batch,
                         context,
                         glossary,
+                        stage: if retry_unchanged {
+                            WorkerStage::Unchanged
+                        } else {
+                            WorkerStage::Translate
+                        },
                     }
                 })
                 .collect();
@@ -827,7 +857,9 @@ impl<'a> Lane<'a> {
                     Ok(restored) => {
                         prepared.translated.insert(key.clone(), restored.clone());
                         settled.push((key.clone(), source_digest(&source), restored.clone()));
-                        if let Some(graph) = graph {
+                        if let Some(graph) = graph
+                            && translation_filler(&self.pair().target, &source, &restored).is_none()
+                        {
                             graph
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -897,46 +929,64 @@ impl<'a> Lane<'a> {
         join_all(waves).await;
     }
 
-    /// Reuse the dominant real translation for an identical source a model
-    /// copied unchanged elsewhere. Majority vote, first seen breaks ties.
+    /// Reuse the dominant real translation where another copy of the same
+    /// source still has filler. Majority vote, first seen breaks ties.
     fn canonicalize_unchanged(
+        &self,
         prepared: &mut [Prepared],
         graph: Option<&Mutex<TranslationGraph>>,
-    ) -> usize {
-        let mut votes: IndexMap<String, IndexMap<String, (usize, usize)>> = IndexMap::new();
-        let mut order = 0;
-        for file in prepared.iter() {
-            for (key, translated) in file.finals.iter().chain(&file.translated) {
-                let source = &file.source[key];
-                if is_untranslated_copy(source, translated) {
-                    continue;
-                }
-                let choice = votes
-                    .entry(source.clone())
-                    .or_default()
-                    .entry(translated.clone())
-                    .or_insert((0, order));
-                choice.0 += 1;
-                order += 1;
+    ) {
+        let locale = &self.pair().target;
+        let canonical: HashMap<String, String> = {
+            let unresolved: HashSet<&str> = prepared
+                .iter()
+                .flat_map(|file| {
+                    file.translated.iter().filter_map(|(key, translated)| {
+                        let source = file.source[key].as_str();
+                        translation_filler(locale, source, translated)
+                            .is_some()
+                            .then_some(source)
+                    })
+                })
+                .collect();
+            if unresolved.is_empty() {
+                return;
             }
+            let mut votes: HashMap<&str, IndexMap<&str, usize>> = HashMap::new();
+            for file in prepared.iter() {
+                for (key, translated) in file.finals.iter().chain(&file.translated) {
+                    let source = file.source[key].as_str();
+                    if unresolved.contains(source)
+                        && translation_filler(locale, source, translated).is_none()
+                    {
+                        *votes
+                            .entry(source)
+                            .or_default()
+                            .entry(translated)
+                            .or_default() += 1;
+                    }
+                }
+            }
+            votes
+                .into_iter()
+                .filter_map(|(source, choices)| {
+                    choices
+                        .into_iter()
+                        .min_by_key(|&(_, count)| std::cmp::Reverse(count))
+                        .map(|(translated, _)| (source.to_owned(), translated.to_owned()))
+                })
+                .collect()
+        };
+        if canonical.is_empty() {
+            return;
         }
-        let canonical: HashMap<&String, &String> = votes
-            .iter()
-            .filter_map(|(source, choices)| {
-                choices
-                    .iter()
-                    .min_by_key(|(_, (count, first))| (std::cmp::Reverse(*count), *first))
-                    .map(|(translated, _)| (source, translated))
-            })
-            .collect();
-        let mut repaired = 0;
         for file in prepared.iter_mut() {
             for (key, translated) in file.translated.iter_mut() {
                 let source = &file.source[key];
                 let Some(replacement) = canonical.get(source) else {
                     continue;
                 };
-                if !is_untranslated_copy(source, translated) {
+                if translation_filler(locale, source, translated).is_none() {
                     continue;
                 }
                 translated.clone_from(replacement);
@@ -946,15 +996,12 @@ impl<'a> Lane<'a> {
                         .unwrap_or_else(|e| e.into_inner())
                         .record_translation(&file.rel, key, replacement);
                 }
-                repaired += 1;
             }
         }
-        repaired
     }
 
-    /// Send fresh values that still equal their source once more, with a
-    /// context line that says so. A retry that produces nothing keeps the
-    /// value it was retrying.
+    /// Retry blank or copied answers once, as before. Reworded English is
+    /// reported if still present, but does not open a new model retry path.
     async fn retry_unchanged(
         &self,
         prepared: &mut [Prepared],
@@ -970,7 +1017,11 @@ impl<'a> Lane<'a> {
                     .iter()
                     .filter(|(key, translated)| {
                         !file.retried.contains(*key)
-                            && is_untranslated_copy(&file.source[*key], translated)
+                            && translation_filler(
+                                &self.pair().target,
+                                &file.source[*key],
+                                translated,
+                            ) == Some(TranslationFiller::BlankOrCopied)
                     })
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
@@ -1071,6 +1122,9 @@ impl<'a> Lane<'a> {
             let mut issues: HashMap<&str, Vec<String>> = HashMap::new();
             let mut errors: HashSet<&str> = HashSet::new();
             for issue in &report.issues {
+                if issue.issue_type == IssueType::Untranslated {
+                    continue; // Report this below with the locale-aware rule.
+                }
                 issues
                     .entry(&issue.key)
                     .or_default()
@@ -1081,7 +1135,7 @@ impl<'a> Lane<'a> {
             }
             let mut rows = Vec::new();
             for (key, translated) in &file.translated {
-                let found = issues.get(key.as_str()).cloned().unwrap_or_default();
+                let mut found = issues.remove(key.as_str()).unwrap_or_default();
                 let source = &file.source[key];
                 if errors.contains(key.as_str()) {
                     self.emit(LaneEvent::EntryFailed {
@@ -1098,6 +1152,17 @@ impl<'a> Lane<'a> {
                         found,
                     ));
                     continue;
+                }
+                if let Some(filler) = translation_filler(&self.pair().target, source, translated) {
+                    let message = match filler {
+                        TranslationFiller::BlankOrCopied => {
+                            "Translation appears unchanged from source"
+                        }
+                        TranslationFiller::EnglishProse => {
+                            "Translation still appears to be in English"
+                        }
+                    };
+                    found.push(message.to_owned());
                 }
                 file.finals.insert(key.clone(), translated.clone());
                 let status = if found.is_empty() {
@@ -1169,7 +1234,7 @@ impl<'a> Lane<'a> {
         }
         self.emit(LaneEvent::Plan { total, settled });
 
-        let graph = self.config.options.use_graph.then(|| {
+        let graph = (total > 0 && self.config.options.use_graph).then(|| {
             Mutex::new(TranslationGraph::build(prepared.iter().map(|p| {
                 GraphFile {
                     file: &p.rel,
@@ -1226,11 +1291,11 @@ impl<'a> Lane<'a> {
         .await;
 
         if !self.stopping() {
-            Self::canonicalize_unchanged(&mut prepared, graph.as_ref());
+            self.canonicalize_unchanged(&mut prepared, graph.as_ref());
             self.retry_unchanged(&mut prepared, graph.as_ref(), &bindings)
                 .await;
             if !self.stopping() {
-                Self::canonicalize_unchanged(&mut prepared, graph.as_ref());
+                self.canonicalize_unchanged(&mut prepared, graph.as_ref());
             }
         }
 
@@ -1287,20 +1352,5 @@ fn entry(
         translated_text: translated,
         status,
         errors,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::looks_like_identifier;
-
-    #[test]
-    fn identifiers_are_not_prose() {
-        assert!(looks_like_identifier("item.minecraft.diamond"));
-        assert!(looks_like_identifier("minecraft:book"));
-        assert!(looks_like_identifier("1.20.1"));
-        assert!(!looks_like_identifier("Diamond"));
-        assert!(!looks_like_identifier("Options..."));
-        assert!(!looks_like_identifier("1"));
     }
 }

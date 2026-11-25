@@ -6,6 +6,7 @@
   "webviews": ["main"],
   "permissions": [
     "allow-workspace-state", "allow-choose-folder", "allow-choose-example", "allow-scan-selected",
+    "allow-list-launchers", "allow-choose-launcher-root", "allow-select-launcher-instance",
     "allow-picture-list", "allow-picture-open", "allow-picture-analyze", "allow-picture-preview", "allow-picture-save",
     "allow-world-scan", "allow-world-translate", "allow-world-copy",
     "allow-chatgpt-account", "allow-chatgpt-profiles", "allow-chatgpt-login", "allow-chatgpt-cancel", "allow-chatgpt-logout", "allow-open-provider-page",
@@ -13,7 +14,7 @@
     "allow-save-settings", "allow-set-provider-key", "allow-model-catalog", "allow-start-job",
     "allow-resume-job", "allow-pause-job", "allow-cancel-job", "allow-review-rows", "allow-review-replace",
     "allow-review-edit", "allow-review-retranslate", "allow-review-commit", "allow-review-batches",
-    "allow-review-undo", "allow-export-job", "allow-publish-job", "allow-login-web", "allow-logout-web",
+    "allow-review-undo", "allow-export-job", "allow-publish-job", "allow-login-web", "allow-cancel-web-login", "allow-logout-web",
     "allow-join-community", "allow-open-pack", "allow-chat"
   ]
 }

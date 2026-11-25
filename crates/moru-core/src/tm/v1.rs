@@ -129,7 +129,10 @@ pub fn import(memory: &Tm, path: &Path) -> Result<V1Import, TmError> {
         let source = text(4)?;
         let translated = text(5)?;
         report.read += 1;
-        if !is_locale(target) || target == V1_SOURCE || !is_cacheable_pair(source, translated) {
+        if !is_locale(target)
+            || target == V1_SOURCE
+            || !is_cacheable_pair(target, source, translated)
+        {
             continue;
         }
         if insert.execute(params![

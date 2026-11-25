@@ -8,6 +8,7 @@
 //!
 //! Positions are reported in Unicode scalar values, never bytes.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -108,6 +109,20 @@ static TOKEN_RE: LazyLock<Regex> =
 /// Every protected token in `text`, in order (`TOKEN_RE.findall`).
 pub fn tokens(text: &str) -> impl Iterator<Item = &str> {
     TOKEN_RE.find_iter(text).map(|m| m.as_str())
+}
+
+/// An entry's displayed text, ignoring the same control syntax we protect
+/// for the model. Unformatted input is borrowed, not copied.
+pub(crate) fn visible_text(text: &str) -> Cow<'_, str> {
+    static NOISE: LazyLock<Regex> = LazyLock::new(|| {
+        let mut joined = TOKEN_RE.as_str().to_owned();
+        for pattern in Pattern::ALL {
+            joined.push('|');
+            joined.push_str(pattern.regex().as_str());
+        }
+        Regex::new(&joined).expect("visible text pattern compiles")
+    });
+    NOISE.replace_all(text, "")
 }
 
 /// Patchouli macro bodies rendered as a line break or list bullet.

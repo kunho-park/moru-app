@@ -260,6 +260,7 @@ pub(super) fn modpack(wb: &Workbench, root: &Path) -> Result<PathBuf, String> {
     let root = directory(root)?;
     if let Environment::Portable { fixture, .. } = &wb.0.environment
         && root != *fixture
+        && !wb.portable_launcher_instance(&root)
     {
         return Err("The QA host can only use its configured modpack fixture.".into());
     }

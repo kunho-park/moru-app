@@ -17,7 +17,7 @@ fn fixture() -> PathBuf {
         .unwrap()
 }
 
-fn moru(args: &[&str]) -> Value {
+fn moru_output(args: &[&str]) -> Vec<u8> {
     let output = Command::new(env!("CARGO_BIN_EXE_moru"))
         .args(args)
         .output()
@@ -27,7 +27,11 @@ fn moru(args: &[&str]) -> Value {
         "moru {args:?} failed:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    output.stdout
+}
+
+fn moru(args: &[&str]) -> Value {
+    serde_json::from_slice(&moru_output(args)).unwrap()
 }
 
 #[test]
@@ -67,8 +71,25 @@ fn a_quota_pause_resumes_into_a_locked_export() {
         "anthropic/claude-sonnet-4-5".to_owned(),
     ];
     first.extend(common(&broke));
-    let args: Vec<&str> = first.iter().map(String::as_str).collect();
-    let paused = moru(&args);
+    let mut args: Vec<&str> = first.iter().map(String::as_str).collect();
+    args.push("--json");
+    let output = moru_output(&args);
+    let mut stream: Vec<Value> = serde_json::Deserializer::from_slice(&output)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let paused = stream.pop().unwrap();
+    let refusal = stream
+        .iter()
+        .find(|e| e["event"] == "batch_finished" && e["reason"] == "quota")
+        .expect("the refused worker returned an error, not an empty success");
+    assert_eq!(refusal["status"], "error");
+    let request = stream
+        .iter()
+        .find(|e| e["event"] == "batch_started" && e["request_id"] == refusal["request_id"])
+        .unwrap();
+    assert!(request["file"].as_str().unwrap().contains(".jar!"));
+    assert!(request["samples"][0]["source"].is_string());
     assert_eq!(paused["state"], "paused");
     assert_eq!(paused["pause"]["reason"], "quota");
     assert!(paused["pause"]["resume_at_ms"].as_u64().is_some());

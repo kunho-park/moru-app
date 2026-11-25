@@ -29,7 +29,7 @@ const words = {
   translate: ['월드 문구 번역', 'Translate world text', 'ワールドの文言を翻訳', '翻译世界文本'],
   manual: ['직접 고치기', 'Edit without a model', 'モデルを使わず編集', '不使用模型，手动编辑'],
   translating: ['월드 문구 번역 중', 'Translating world text', 'ワールドの文言を翻訳中', '正在翻译世界文本'],
-  privacy: ['찾은 문구만 선택한 모델로 보내요.', 'Only the detected text goes to the selected model.', '検出したテキストだけを選択したモデルに送ります。', '仅将检测到的文本发送给所选模型。'],
+  privacy: ['찾은 문구만 모델로 보내요. 이 문구를 보낼 권한이 있는지 확인해 주세요.', 'Only detected text is sent. Make sure you have permission to send it to this model.', '検出したテキストだけを送信します。このモデルへの送信が許可されていることを確認してください。', '仅发送检测到的文本。请确认你有权将这些文本发送给此模型。'],
   review: ['복사본에 넣을 번역을 골라 주세요.', 'Choose which translations to apply to the copy.', 'コピーに反映する翻訳を選んでください。', '请选择要应用到副本的译文。'],
   noProposal: ['번역 제안 없음 · 직접 입력 가능', 'No suggestion · edit manually', '翻訳候補なし・手動入力可', '无翻译建议 · 可手动输入'],
   noProposals: ['쓸 수 있는 번역 제안이 없어요. 다시 시도하거나 번역문을 직접 넣어 주세요.', 'No usable suggestions. Try again or enter translations manually.', '使える翻訳候補がありません。再試行するか、翻訳を手動で入力してください。', '没有可用的翻译建议。请重试或手动输入译文。'],

@@ -5,8 +5,8 @@
 //! quests, guidebooks and sibling mods reuse them. Safety over coverage: a
 //! source term is promoted only when every occurrence agrees on one target,
 //! and terms already covered by the store are skipped so curation wins.
-//! Only the source side is checked for Latin noun-phrase shape; the target
-//! side is checked script-agnostically.
+//! Only the source side is checked for noun-phrase shape; the target
+//! must pass the same localization test as other installed entries.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
@@ -16,6 +16,7 @@ use regex::Regex;
 
 use super::miner::{clean_text, is_name_value, name_key_prefix};
 use super::{TermOrigin, TermRule};
+use crate::entry::{EntryAction, classify_entry};
 
 /// Parameterised values are not stable names (`%s Ingot`, `{name} Core`).
 static PLACEHOLDER_RE: LazyLock<Regex> =
@@ -33,14 +34,6 @@ pub struct TranslatedTerm {
     pub category: &'static str,
 }
 
-/// A target that is source-locale filler rather than a translation: empty
-/// after cleanup, or equal to the source after formatting-code cleanup and
-/// case folding ("§6Iron Ingot" vs "iron ingot" is still a copy).
-pub fn is_untranslated_copy(source: &str, target: &str) -> bool {
-    let cleaned = clean_text(target);
-    cleaned.is_empty() || cleaned.to_lowercase() == clean_text(source).to_lowercase()
-}
-
 fn category_of(prefix: &str) -> &'static str {
     match prefix.to_ascii_lowercase().as_str() {
         "item" => "item",
@@ -55,6 +48,7 @@ fn category_of(prefix: &str) -> &'static str {
 /// Name-key pairs the mod itself translated. The shared lang key is the
 /// anchor: it names the same game object by construction.
 pub fn collect_translated_terms(
+    target_locale: &str,
     source: &IndexMap<String, String>,
     target: &IndexMap<String, String>,
 ) -> Vec<TranslatedTerm> {
@@ -63,13 +57,15 @@ pub fn collect_translated_terms(
         let Some(prefix) = name_key_prefix(key) else {
             continue;
         };
-        let Some(raw_target) = target.get(key).filter(|value| !value.is_empty()) else {
+        let EntryAction::Reuse(raw_target) = classify_entry(
+            target_locale,
+            key,
+            raw_source,
+            target.get(key).map(String::as_str),
+        ) else {
             continue;
         };
         if PLACEHOLDER_RE.is_match(raw_source) || PLACEHOLDER_RE.is_match(raw_target) {
-            continue;
-        }
-        if is_untranslated_copy(raw_source, raw_target) {
             continue;
         }
         let source_text = clean_text(raw_source);

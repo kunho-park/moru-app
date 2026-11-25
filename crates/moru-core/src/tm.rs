@@ -30,7 +30,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::glossary::harvest::is_untranslated_copy;
+use crate::entry::translation_filler;
 use crate::glossary::{LangPair, key_scope_covers, normalize_key_scope};
 use crate::placeholder;
 
@@ -131,9 +131,9 @@ impl From<rusqlite::Error> for TmError {
 /// rule that rejects copied lang files), or a target still holding
 /// protected tokens. Refused on write and never served on read, so rows
 /// written before the gate are inert without a migration.
-pub fn is_cacheable_pair(source: &str, translated: &str) -> bool {
+fn is_cacheable_pair(target_locale: &str, source: &str, translated: &str) -> bool {
     !source.trim().is_empty()
-        && !is_untranslated_copy(source, translated)
+        && translation_filler(target_locale, source, translated).is_none()
         && placeholder::tokens(translated).next().is_none()
 }
 
@@ -303,7 +303,7 @@ impl Tm {
                 version != SHARED_VERSION || glossary_version == SHARED_VERSION
             });
             for (_, translated, origin, scope) in rows {
-                if !is_cacheable_pair(source, &translated) {
+                if !is_cacheable_pair(&pair.target, source, &translated) {
                     continue;
                 }
                 let rank = origin_rank(&origin);
@@ -404,7 +404,7 @@ impl Tm {
         let mut rows: IndexMap<String, String> = IndexMap::new();
         for (source, translated) in items {
             let (source, translated) = (source.as_ref(), translated.as_ref());
-            if is_cacheable_pair(source, translated) {
+            if is_cacheable_pair(&pair.target, source, translated) {
                 rows.insert(source.to_owned(), translated.to_owned());
             }
         }
@@ -457,7 +457,7 @@ impl Tm {
                     ))
                 })?
                 .filter_map(|row| match row {
-                    Ok((key, translated)) if !is_cacheable_pair(&key.2, &translated) => {
+                    Ok((key, translated)) if !is_cacheable_pair(&key.1, &key.2, &translated) => {
                         Some(Ok(key))
                     }
                     Ok(_) => None,

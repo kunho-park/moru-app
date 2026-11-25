@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { Check, ChevronLeft, ChevronRight, History, Pencil, RefreshCw, Search, Undo2 } from '@lucide/svelte';
-  import { onMount } from 'svelte';
+  import { Check, ChevronLeft, ChevronRight, FileText, History, Pencil, RefreshCw, Search, Undo2 } from '@lucide/svelte';
+  import { onMount, tick } from 'svelte';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import Notice from './Notice.svelte';
   import Window from './Window.svelte';
@@ -10,6 +10,9 @@
   let { wb, job }: { wb: WorkbenchState; job: Job } = $props();
   const filters: (ReviewFilter | 'reviewed')[] = ['all', 'failed', 'warning', 'pending', 'reviewed'];
   const pageSize = 40;
+  const id = $props.id();
+  let showHistory = $state(false);
+  let receipt = $state.raw<ReviewBatch | null>(null);
   let filter = $state<ReviewFilter | 'reviewed'>('all');
   let nativeFilter = $derived(filter === 'reviewed' ? 'all' : filter);
   let query = $state('');
@@ -33,7 +36,15 @@
   const chosen = new SvelteSet<string>();
 
   let needle = $derived(query.trim().toLocaleLowerCase());
-  let filtered = $derived(rows.filter((row) => (filter !== 'reviewed' || row.reviewed) && (!needle ||
+  let counts = $derived.by(() => {
+    const values = { all: rows.length, failed: 0, warning: 0, pending: 0, reviewed: 0 };
+    for (const row of rows) {
+      if (row.reviewed) values.reviewed++;
+      if (row.status === 'failed' || row.status === 'warning' || row.status === 'pending') values[row.status]++;
+    }
+    return values;
+  });
+  let filtered = $derived(rows.filter((row) => (filter === 'all' || (filter === 'reviewed' ? row.reviewed : row.status === filter)) && (!needle ||
     row.id.key.toLocaleLowerCase().includes(needle) || row.id.file.toLocaleLowerCase().includes(needle) ||
     row.source_text.toLocaleLowerCase().includes(needle) || row.translated_text?.toLocaleLowerCase().includes(needle))));
   let pageCount = $derived(Math.max(1, Math.ceil(filtered.length / pageSize)));
@@ -58,7 +69,7 @@
     try {
       const id = job.id;
       // Both commands take an exclusive lease on this job.
-      rows = await wb.client.call('review_rows', { id, filter: nativeFilter });
+      rows = await wb.client.call('review_rows', { id, filter: 'all' });
       batches = await wb.client.call('review_batches', { id });
       page = Math.min(page, Math.max(0, pageCount - 1));
     } catch (error) {
@@ -85,13 +96,13 @@
     editing = null;
     replacing = false;
     clearPreview();
-    void load();
   }
 
   function select(row: ReviewRow, checked: boolean) {
     const key = rowKey(row.id);
     if (checked) selection.set(key, row);
     else selection.delete(key);
+    if (preview) clearPreview();
   }
 
   function compare(next: ReviewPreview, scope: Set<string> | null = null) {
@@ -102,6 +113,12 @@
       const key = rowKey(change.id);
       if ((!scope || scope.has(key)) && !change.issues.some((issue) => issue.blocking)) chosen.add(key);
     }
+    void focusControl('preview');
+  }
+
+  async function focusControl(control: string) {
+    await tick();
+    document.getElementById(`${id}-${control}`)?.focus();
   }
 
   async function change(fn: () => Promise<void>) {
@@ -115,7 +132,7 @@
 
   function replace() {
     const scope = selectionOnly ? new Set(selection.keys())
-      : filter === 'reviewed' ? new Set(rows.filter((row) => row.reviewed).map((row) => rowKey(row.id))) : null;
+      : (filter === 'reviewed' || needle) ? new Set(filtered.map((row) => rowKey(row.id))) : null;
     void change(async () => compare(await wb.client.call('review_replace', { id: job.id, filter: nativeFilter, find, replacement }), scope));
   }
 
@@ -139,21 +156,23 @@
     const rows = changes.filter(({ id }) => chosen.has(rowKey(id))).map(({ id }) => id);
     if (!rows.length) return;
     void change(async () => {
-      await wb.client.call('review_commit', { id: job.id, preview: draft, rows });
+      receipt = await wb.client.call('review_commit', { id: job.id, preview: draft, rows });
       clearPreview();
       selection.clear();
       replacing = false;
       await load();
+      void focusControl('receipt');
     });
   }
 
   function undo(batch: number) {
     void change(async () => {
-      await wb.client.call('review_undo', { id: job.id, batch });
+      receipt = await wb.client.call('review_undo', { id: job.id, batch });
       clearPreview();
       selection.clear();
       editing = null;
       await load();
+      void focusControl('receipt');
     });
   }
 </script>
@@ -162,12 +181,12 @@
   <div class="filters actions">
     {#each filters as key (key)}
       <button type="button" class="control filter" aria-pressed={filter === key} disabled={loading || operation}
-        onclick={() => setFilter(key)}>{wb.text[key]}</button>
+        aria-label={wb.text[key]} onclick={() => setFilter(key)}>{wb.text[key]}{#if !loading}<span class="count">{wb.number(counts[key])}</span>{/if}</button>
     {/each}
     <label class="review-search">
       <Search size={14} strokeWidth={1.5} aria-hidden="true" />
       <input type="search" class="field" aria-label={wb.text.reviewSearch} placeholder={wb.text.reviewSearch}
-        bind:value={query} oninput={() => (page = 0)} />
+        bind:value={query} disabled={operation} oninput={() => { page = 0; editing = null; clearPreview(); }} />
     </label>
     <button type="button" class="icon-control quiet" aria-label={wb.text.refresh} title={wb.text.refresh}
       disabled={loading || operation} onclick={() => { clearPreview(); selection.clear(); editing = null; void load(); }}><RefreshCw size={15} strokeWidth={1.5} /></button>
@@ -178,28 +197,61 @@
   {#if operation && !loading}<p class="factline" role="status">{wb.text.workingChanges}</p>{/if}
 
   {#if !loading}
-    <div class="actions bulk">
-      <span class="factline" role="status">{wb.text.selected} <strong>{wb.number(selection.size)}</strong></span>
-      <button type="button" class="control" aria-expanded={replacing} disabled={operation}
-        onclick={() => { replacing = !replacing; selectionOnly = selection.size > 0; editing = null; clearPreview(); }}>{wb.text.replace}</button>
+    <div class={['actions bulk', { 'has-selection': selection.size > 0 }]}>
+      {#if currentRows.length}
+        <label class="check-label" title={wb.text.selectShown}>
+          <input type="checkbox" aria-label={wb.text.selectShown} checked={currentSelected}
+            indeterminate={!currentSelected && currentRows.some((row) => selection.has(rowKey(row.id)))} disabled={operation}
+            onchange={(event) => { const checked = event.currentTarget.checked; for (const row of currentRows) select(row, checked); }} />
+          <span aria-live="polite">{selection.size ? wb.text.selected : wb.text.strings} <b>{wb.number(selection.size || filtered.length)}</b></span>
+        </label>
+      {:else if selection.size}
+        <span class="factline" role="status">{wb.text.selected} <strong>{wb.number(selection.size)}</strong></span>
+      {/if}
+      <button type="button" class="control" aria-expanded={replacing} disabled={operation || !rows.length}
+        onclick={() => { replacing = !replacing; selectionOnly = selection.size > 0; editing = null; clearPreview(); if (replacing) void focusControl('find'); }}>{wb.text.replace}</button>
       {#if selection.size}
         <button type="button" class="control" disabled={operation} onclick={() => (requestingRetranslate = true)}>{wb.text.retranslate}</button>
         {#if approvable}
           <button type="button" class="control" disabled={operation} onclick={() => manual([...selection.values()].flatMap((row) =>
             row.translated_text === null ? [] : [{ id: row.id, text: row.translated_text }]))}>{wb.text.approve}</button>
         {/if}
-        <button type="button" class="control quiet" disabled={operation} onclick={() => selection.clear()}>{wb.text.clear}</button>
+        <button type="button" class="control quiet" disabled={operation} onclick={() => { selection.clear(); selectionOnly = false; clearPreview(); }}>{wb.text.clear}</button>
       {/if}
+      <button type="button" class="control quiet history-toggle" aria-expanded={showHistory} onclick={() => (showHistory = !showHistory)}>
+        <History size={14} strokeWidth={1.5} />{wb.text.history} <span class="count">{wb.number(batches.length)}</span>
+      </button>
     </div>
+    {#if receipt}
+      <div class="receipt actions">
+        <span id={`${id}-receipt`} tabindex="-1" role="status"><Check size={14} aria-hidden="true" />{receipt.undone ? wb.text.undone : wb.text.saved} · {wb.text.strings} {wb.number(receipt.rows)}</span>
+        {#if !receipt.undone && !showHistory}
+          <button class="control quiet" type="button" disabled={operation} onclick={() => receipt && undo(receipt.id)}><Undo2 size={14} strokeWidth={1.5} />{wb.text.undo}</button>
+        {/if}
+      </div>
+    {/if}
+    {#if showHistory}
+      <div class="history-list detail-text">
+        {#if batches.length}
+          <ul>{#each batches.toReversed() as batch (batch.id)}
+            <li class="actions justify-between">
+              <span class="mono">#{wb.number(batch.id)} · {wb.text.strings} {wb.number(batch.rows)}</span>
+              {#if batch.undone}<span>{wb.text.undone}</span>
+              {:else}<button class="control quiet" type="button" disabled={operation} onclick={() => undo(batch.id)}><Undo2 size={14} strokeWidth={1.5} />{wb.text.undo}</button>{/if}
+            </li>
+          {/each}</ul>
+        {:else}<p>{wb.text.noBatches}</p>{/if}
+      </div>
+    {/if}
     {#if replacing}
-      <div class="record-card stack">
+      <div class="replace-tools">
         <div class="diff-grid">
-          <label class="field-label">{wb.text.find}<input class="field" bind:value={find} disabled={operation} /></label>
-          <label class="field-label">{wb.text.replacement}<input class="field" bind:value={replacement} disabled={operation} /></label>
+          <label class="field-label">{wb.text.find}<input id={`${id}-find`} class="field" bind:value={find} disabled={operation} oninput={clearPreview} /></label>
+          <label class="field-label">{wb.text.replacement}<input class="field" bind:value={replacement} disabled={operation} oninput={clearPreview} /></label>
         </div>
         <div class="actions justify-between">
-          {#if selection.size}
-            <label class="check-label"><input type="checkbox" bind:checked={selectionOnly} disabled={operation} />{wb.text.selectedOnly}</label>
+          {#if selection.size || selectionOnly}
+            <label class="check-label"><input type="checkbox" bind:checked={selectionOnly} disabled={operation} onchange={clearPreview} />{wb.text.selectedOnly}</label>
           {/if}
           <button class="control" type="button" disabled={operation || !find.length || (selectionOnly && !selection.size)} onclick={replace}>{wb.text.preview}</button>
         </div>
@@ -207,9 +259,9 @@
     {/if}
 
     {#if preview}
-      <section class="record-card stack" aria-label={wb.text.preview}>
+      <section class="preview-section stack" aria-label={wb.text.preview}>
         <div class="actions justify-between">
-          <h3 class="font-semibold">{wb.text.preview} · <span class="tabular">{wb.number(changes.length)}</span></h3>
+          <h3 id={`${id}-preview`} tabindex="-1" class="font-semibold">{wb.text.preview} · <span class="tabular">{wb.number(changes.length)}</span></h3>
           <button type="button" class="control quiet" disabled={operation} onclick={clearPreview}>{wb.text.close}</button>
         </div>
         {#if preview.failures.length}
@@ -221,7 +273,7 @@
           </details>
         {/if}
         {#if changes.length}
-          <ul>
+          <ul class="preview-list pane-scroll">
             {#each changes.slice(previewPage * pageSize, (previewPage + 1) * pageSize) as record (rowKey(record.id))}
               {@const key = rowKey(record.id)}
               {@const blocked = record.issues.some((issue) => issue.blocking)}
@@ -257,11 +309,6 @@
     {/if}
 
     {#if currentRows.length}
-      <div class="actions justify-between">
-        <label class="check-label"><input type="checkbox" checked={currentSelected} disabled={operation}
-          onchange={(event) => { const checked = event.currentTarget.checked; for (const row of currentRows) select(row, checked); }} />{wb.text.selectShown}</label>
-        <span class="factline">{wb.text.strings} <strong>{wb.number(filtered.length)}</strong></span>
-      </div>
       <div class="table-scroll">
         <table>
           <thead>
@@ -269,7 +316,9 @@
           </thead>
           {#each groups as [file, items] (file)}
             <tbody>
-              <tr class="group-heading"><th scope="rowgroup" colspan="3" class="mono">{file}</th></tr>
+              <tr class="group-heading"><th scope="rowgroup" colspan="3"><div class="file-heading">
+                <FileText size={14} strokeWidth={1.5} aria-hidden="true" /><span class="mono">{file}</span>
+              </div></th></tr>
               {#each items as row (rowKey(row.id))}
                 {@const key = rowKey(row.id)}
                 <tr class={{ selected: selection.has(key) }}>
@@ -277,13 +326,13 @@
                     checked={selection.has(key)} disabled={operation} onchange={(event) => select(row, event.currentTarget.checked)} /></td>
                   <td>
                     <p class="mono subtle text-xs">{row.id.key}</p>
-                    <p class="row-copy">{row.source_text}</p>
+                    <p class="row-copy" lang={job.source.replaceAll('_', '-')}>{row.source_text}</p>
                   </td>
                   <td>
                     {#if editing === key}
                       <label class="field-label">
                         <span class="sr-only">{wb.text.edit} · {row.id.key}</span>
-                        <textarea class="field w-full" rows="3" bind:value={edited} disabled={operation}></textarea>
+                        <textarea id={`${id}-editing`} class="field w-full" rows="3" bind:value={edited} disabled={operation} lang={job.target.replaceAll('_', '-')}></textarea>
                       </label>
                       <div class="actions mt-2">
                         <button type="button" class="control" disabled={operation} onclick={() => manual([{ id: row.id, text: edited }])}>{wb.text.preview}</button>
@@ -291,10 +340,10 @@
                       </div>
                     {:else}
                       <div class="flex items-start justify-between gap-2">
-                        <p class="row-copy min-w-0">{row.translated_text ?? '—'}</p>
+                        <p class="row-copy min-w-0" lang={job.target.replaceAll('_', '-')}>{row.translated_text ?? '—'}</p>
                         <button class="icon-control quiet edit-control" type="button" title={wb.text.edit}
                           aria-label={`${wb.text.edit} · ${row.id.key}`} disabled={operation}
-                          onclick={() => { editing = key; edited = row.translated_text ?? ''; replacing = false; clearPreview(); }}><Pencil size={14} strokeWidth={1.5} /></button>
+                          onclick={() => { editing = key; edited = row.translated_text ?? ''; replacing = false; clearPreview(); void focusControl('editing'); }}><Pencil size={14} strokeWidth={1.5} /></button>
                       </div>
                     {/if}
                     <div class="actions gap-1 mt-1">
@@ -316,18 +365,6 @@
       <p class="factline">{wb.text.reviewEmpty}</p>
     {/if}
 
-    <details class="change-history detail-text">
-      <summary><History size={14} strokeWidth={1.5} />{wb.text.history} · {wb.number(batches.length)}</summary>
-      {#if batches.length}
-        <ul>{#each batches.toReversed() as batch (batch.id)}
-          <li class="actions justify-between">
-            <span class="mono">#{batch.id} · {wb.text.strings} {wb.number(batch.rows)}</span>
-            {#if batch.undone}<span class="badge">{wb.text.undone}</span>
-            {:else}<button class="control quiet" type="button" disabled={operation} onclick={() => undo(batch.id)}><Undo2 size={14} strokeWidth={1.5} />{wb.text.undo}</button>{/if}
-          </li>
-        {/each}</ul>
-      {:else}<p class="py-2">{wb.text.noBatches}</p>{/if}
-    </details>
   {/if}
 </section>
 
@@ -355,25 +392,47 @@
 {/if}
 
 <style>
-  .review { gap: 8px; }
-  .filters, .bulk { padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .review { gap: 0; min-width: 0; }
+  .review :is(button, input, textarea, summary, [tabindex='-1']):focus-visible { outline: 2px solid var(--cream); outline-offset: 1px; }
+  .filters, .bulk { gap: 4px; padding-block: 6px; border-bottom: 1px solid var(--line); }
+  .filters .control, .bulk .control { min-height: 28px; padding: 3px 7px; font-size: var(--text-xs); }
+  .filter { color: var(--fg-2); background: transparent; }
   .filter[aria-pressed='true'] { background: var(--cream); border-color: var(--cream); color: var(--on-cream); }
-  .review-search { display: flex; align-items: center; gap: 6px; flex: 1 1 160px; min-width: 120px; }
-  .review-search input { width: 100%; }
+  .count { font-size: var(--text-xs); font-variant-numeric: tabular-nums; font-weight: 450; }
+  .bulk .check-label { align-items: center; gap: 6px; padding: 4px 8px; font-size: var(--text-xs); }
+  .bulk .check-label input { margin: 0; }
+  .bulk b { font-variant-numeric: tabular-nums; }
+  .has-selection, tr.selected td { background: color-mix(in srgb, var(--cream) 9%, var(--surface)); }
+  .history-toggle { margin-inline-start: auto; }
+  .receipt { padding: 6px 8px; border-bottom: 1px solid var(--line-soft); font-size: var(--text-xs); }
+  .receipt span { display: inline-flex; align-items: center; gap: 6px; color: var(--ok); }
+  .history-list, .replace-tools, .preview-section { padding: 10px 8px; border-bottom: 1px solid var(--line); }
+  .history-list li + li { border-top: 1px solid var(--line-soft); }
+  .replace-tools { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+  .replace-tools .diff-grid { flex: 1 1 240px; }
+  .replace-tools .field-label, .replace-tools .field { min-width: 0; }
+  .preview-list { max-height: min(40vh, 360px); }
+  .review-search { position: relative; display: flex; align-items: center; flex: 1 1 160px; min-width: 120px; }
+  .review-search :global(svg) { position: absolute; left: 8px; color: var(--fg-muted); pointer-events: none; }
+  .review-search input { width: 100%; min-height: 28px; padding: 3px 8px 3px 28px; font-size: var(--text-xs); }
   .diff-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; }
   .diff { padding: 6px 8px; border-radius: var(--radius-control); white-space: pre-wrap; overflow-wrap: anywhere; }
   .before { background: var(--danger-soft); }
   .after { background: var(--sage-soft); }
   .preview-row { display: grid; gap: 4px; padding-block: 8px; border-top: 1px solid var(--line); }
-  .table-scroll { overflow-x: auto; }
+  .table-scroll { min-width: 0; }
   table { width: 100%; border-collapse: collapse; table-layout: fixed; }
   th, td { padding: 8px; border-bottom: 1px solid var(--line); text-align: start; vertical-align: top; }
   th { font-size: var(--text-xs); color: var(--fg-2); }
-  th:first-child { width: 28px; }
-  .group-heading th { background: var(--bg-deep); }
-  tr.selected td { background: var(--surface-2); }
+  thead th { font-weight: 500; color: var(--fg-muted); }
+  th:first-child { width: 32px; }
+  .group-heading th { background: var(--bg-deep); font-weight: 500; padding-block: 6px; }
+  .file-heading { display: flex; align-items: center; gap: 8px; }
+  .file-heading :global(svg) { flex-shrink: 0; color: var(--fg-subtle); }
+  td { border-color: var(--line-soft); }
+  tr.selected td:first-child { box-shadow: inset 2px 0 var(--cream); }
+  .review input[type='checkbox'] { accent-color: var(--cream); }
   .edit-control { width: 24px; min-height: 24px; }
   .row-copy { white-space: pre-wrap; overflow-wrap: anywhere; line-height: var(--leading-body); }
-  .change-history { padding-top: 4px; border-top: 1px solid var(--line); }
-  .change-history summary :global(svg) { display: inline-block; margin-inline: 4px; vertical-align: text-bottom; }
+  .review > .factline { padding: 12px 4px; }
 </style>

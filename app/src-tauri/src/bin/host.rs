@@ -7,6 +7,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use moru_desktop::LauncherId;
 use moru_desktop::{Environment, FolderPurpose, Settings, Shell, Workbench, loopback_origin};
 use moru_desktop::{PictureMode, PictureRegion, WorldChange};
 use moru_desktop::{ProviderPage, ToolPickKind, ToolStream};
@@ -34,6 +35,10 @@ impl Shell for FixtureShell {
         let path = match purpose {
             FolderPurpose::Modpack | FolderPurpose::World => &self.fixture,
             FolderPurpose::Export => &self.exports,
+            FolderPurpose::LauncherRoot(id) => {
+                let root = self.fixture.join("launchers/custom").join(id.as_str());
+                return Ok(root.is_dir().then_some(root));
+            }
         };
         Ok(Some(path.clone()))
     }
@@ -117,10 +122,13 @@ enum Command {
     ChatgptAccount {},
     ChatgptProfiles {},
     ChatgptLogin {
+        attempt_id: Uuid,
         profile: Option<String>,
         new_account: Option<bool>,
     },
-    ChatgptCancel {},
+    ChatgptCancel {
+        attempt_id: Uuid,
+    },
     ChatgptLogout {},
     OpenProviderPage {
         page: ProviderPage,
@@ -146,6 +154,14 @@ enum Command {
     },
     ChooseFolder {},
     ChooseExample {},
+    ListLaunchers {},
+    ChooseLauncherRoot {
+        launcher: LauncherId,
+        reset: bool,
+    },
+    SelectLauncherInstance {
+        id: String,
+    },
     ScanSelected {
         source: String,
         target: String,
@@ -247,7 +263,12 @@ enum Command {
     PublishJob {
         id: String,
     },
-    LoginWeb {},
+    LoginWeb {
+        attempt_id: String,
+    },
+    CancelWebLogin {
+        attempt_id: String,
+    },
     LogoutWeb {},
     JoinCommunity {},
     OpenPack {
@@ -324,10 +345,15 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ChatgptAccount {} => reply.finish(backend.chatgpt_account().await),
         ChatgptProfiles {} => reply.finish(backend.chatgpt_profiles().await),
         ChatgptLogin {
+            attempt_id,
             profile,
             new_account,
-        } => reply.finish(backend.chatgpt_login(profile, new_account).await),
-        ChatgptCancel {} => reply.finish(backend.chatgpt_cancel().await),
+        } => reply.finish(
+            backend
+                .chatgpt_login(attempt_id, profile, new_account)
+                .await,
+        ),
+        ChatgptCancel { attempt_id } => reply.finish(backend.chatgpt_cancel(attempt_id).await),
         ChatgptLogout {} => reply.finish(backend.chatgpt_logout().await),
         OpenProviderPage { page } => reply.finish(backend.open_provider_page(page).await),
         ToolboxCatalog {} => reply.finish(Ok(backend.toolbox_catalog())),
@@ -353,6 +379,11 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ToolboxSave { run_id, stream } => reply.finish(backend.toolbox_save(run_id, stream).await),
         ChooseFolder {} => reply.finish(backend.choose_folder().await),
         ChooseExample {} => reply.finish(backend.choose_example().await),
+        ListLaunchers {} => reply.finish(backend.list_launchers().await),
+        ChooseLauncherRoot { launcher, reset } => {
+            reply.finish(backend.choose_launcher_root(launcher, reset).await)
+        }
+        SelectLauncherInstance { id } => reply.finish(backend.select_launcher_instance(id).await),
         ScanSelected { source, target } => {
             reply.finish(backend.scan_selected(source, target).await)
         }
@@ -424,7 +455,8 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ReviewUndo { id, batch } => reply.finish(backend.review_undo(id, batch).await),
         ExportJob { id } => reply.finish(backend.export_job(id).await),
         PublishJob { id } => reply.finish(backend.publish_job(id).await),
-        LoginWeb {} => reply.finish(backend.login_web().await),
+        LoginWeb { attempt_id } => reply.finish(backend.login_web(attempt_id).await),
+        CancelWebLogin { attempt_id } => reply.finish(backend.cancel_web_login(attempt_id).await),
         LogoutWeb {} => reply.finish(backend.logout_web().await),
         JoinCommunity {} => reply.finish(backend.join_community().await),
         OpenPack { id } => reply.finish(backend.open_pack(id).await),
@@ -647,7 +679,8 @@ async fn run() -> Result<(), String> {
                 Command::PauseJob { .. }
                     | Command::CancelJob { .. }
                     | Command::ToolboxCancel { .. }
-                    | Command::ChatgptCancel {}
+                    | Command::ChatgptCancel { .. }
+                    | Command::CancelWebLogin { .. }
             )
         {
             reply.finish::<()>(Err("Too many ongoing QA requests.".into()));

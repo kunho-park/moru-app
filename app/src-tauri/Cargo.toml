@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "moru-desktop"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -51,6 +51,9 @@ uuid = { version = "1", features = ["serde", "v4"] }
 tauri = { version = "2", optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
 tauri-plugin-opener = { version = "2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
 
 [build-dependencies]
 tauri-build = { version = "2", optional = true }

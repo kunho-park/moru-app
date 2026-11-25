@@ -299,6 +299,7 @@ fn resyncing_a_row_replaces_its_scope() {
 fn degenerate_pairs_are_rejected() {
     for (source, translated) in [
         ("Right-click to open", "Right-click to open"),
+        ("Open the window", "Click here to open the window"),
         ("Minecraft", "Minecraft"),
         ("100", "100"),
         ("+", "+"),
@@ -312,7 +313,7 @@ fn degenerate_pairs_are_rejected() {
         ("§6Gold§r", "{{COLOR}}금{{RESET}}"),
     ] {
         assert!(
-            !is_cacheable_pair(source, translated),
+            !is_cacheable_pair("ko_kr", source, translated),
             "{source:?} -> {translated:?}"
         );
     }
@@ -324,7 +325,7 @@ fn degenerate_pairs_are_rejected() {
         ("Iron Ingot", "Eisenbarren"),
     ] {
         assert!(
-            is_cacheable_pair(source, translated),
+            is_cacheable_pair("ko_kr", source, translated),
             "{source:?} -> {translated:?}"
         );
     }
@@ -363,17 +364,20 @@ fn a_pre_gate_poisoned_row_is_never_served_and_purge_reclaims_it() {
         &memory,
         &en_ko(),
         "Right-click to open",
-        "Right-click to open",
+        "Click here to open the menu",
         "g",
     );
+    // A bare source copy is still rejected separately.
+    insert_raw(&memory, &en_ko(), "Open this guide", "Open this guide", "g");
     memory.remember(&en_ko(), "Iron Ingot", "철 주괴", "g");
     assert_eq!(memory.exact(&en_ko(), "Right-click to open", "g"), None);
+    assert_eq!(memory.exact(&en_ko(), "Open this guide", "g"), None);
     assert_eq!(
         memory.stats().unwrap().total_entries,
-        2,
+        3,
         "opening never scans or deletes"
     );
-    assert_eq!(memory.purge_degenerate().unwrap(), 1);
+    assert_eq!(memory.purge_degenerate().unwrap(), 2);
     assert_eq!(memory.purge_degenerate().unwrap(), 0);
     assert_eq!(
         memory.exact(&en_ko(), "Iron Ingot", "g").as_deref(),

@@ -63,21 +63,16 @@ pub fn lane_files(
             }
             continue;
         }
-        let Some(source) = &file.entries else {
+        let Some(source) = scan.source_entries(pair) else {
             unsupported.push(pair.source_path.clone());
             continue;
         };
-        let existing = pair
-            .target_path
-            .as_deref()
-            .and_then(|path| scan.file(path))
-            .and_then(|target| target.entries.clone())
-            .unwrap_or_default();
+        let existing = scan.target_entries(pair);
         files.push(LaneFile {
             path: pair.source_path.clone(),
             handler: file.handler.name().to_owned(),
             namespace: pair.namespace.clone(),
-            source: source.clone(),
+            source,
             existing,
         });
     }

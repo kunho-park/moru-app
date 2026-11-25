@@ -187,6 +187,171 @@ async fn complete_pack_uses_v8_kinds_sizes_and_public_stats() {
 }
 
 #[tokio::test]
+async fn v7_lock_rejection_preserves_all_archives_and_registers_once() {
+    let api = Server::bind().await;
+    let object = Server::bind().await;
+    let web = WebClient::new(&api.origin(), VERSION, None).unwrap();
+    let temp = tempdir().unwrap();
+    let mut expected = BTreeMap::new();
+    let mut archive = |kind: &'static str| {
+        let path = temp.path().join(format!("{kind}.zip"));
+        expected.insert(kind, make_zip(&path, kind.as_bytes()));
+        Some(path)
+    };
+    let lock = temp.path().join("moru.lock");
+    std::fs::write(&lock, b"{}").unwrap();
+    let pack = PackUpload {
+        metadata: PackMetadata {
+            source_lang: "ja_jp".into(),
+            target_lang: "ko_kr".into(),
+            stats_v2: Some(StatsV2::default()),
+            ..metadata()
+        },
+        files: PackFiles {
+            resource_pack: archive("resource_pack"),
+            overrides: archive("overrides"),
+            resource_pack_bilingual: archive("resource_pack_bilingual"),
+            overrides_bilingual: archive("overrides_bilingual"),
+            moru_lock: Some(lock),
+        },
+    };
+    let server =
+        async {
+            let first = api.request().await;
+            check_anonymous(&first);
+            assert_eq!(first.target, "/api/upload-url");
+            let first_body = first.content();
+            assert_eq!(first_body["files"].as_array().unwrap().len(), 5);
+            assert_eq!(first_body["files"][4]["kind"], "moru_lock");
+            first
+                .reply(
+                    "400 Bad Request",
+                    json!({"error": "unknown file kind: moru_lock"}),
+                )
+                .await;
+
+            let legacy = api.request().await;
+            check_anonymous(&legacy);
+            assert_eq!(legacy.target, "/api/upload-url");
+            let legacy_body = legacy.content();
+            let files = legacy_body["files"].as_array().unwrap();
+            assert_eq!(files.len(), 4);
+            let mut grants = Vec::with_capacity(4);
+            let mut uploads = BTreeMap::new();
+            let mut registered = BTreeMap::new();
+            for file in files {
+                let kind = file["kind"].as_str().unwrap();
+                assert_eq!(file["sha256"], sha(&expected[kind]));
+                let grant = slot(&object.origin(), SECOND, kind, None);
+                let key = grant["object_key"].as_str().unwrap();
+                assert!(uploads.insert(format!("/fake-r2/{key}"), kind).is_none());
+                registered.insert(kind, key.to_owned());
+                grants.push(grant);
+            }
+            legacy.reply("200 OK", json!({"uploads": grants})).await;
+            for _ in 0..4 {
+                let put = object.request().await;
+                assert_eq!(put.method, "PUT");
+                assert!(put.header("authorization").is_none());
+                assert!(put.header("x-moru-client").is_none());
+                let (path, _) = put.target.split_once('?').unwrap();
+                let kind = uploads.remove(path).unwrap();
+                assert_eq!(put.body, expected[kind]);
+                put.reply_raw("200 OK", &[], b"").await;
+            }
+            let registration = api.request().await;
+            check_anonymous(&registration);
+            assert_eq!(registration.target, "/api/translations");
+            let body = registration.content();
+            assert_eq!(body["source_lang"], "ja_jp");
+            assert_eq!(body["target_lang"], "ko_kr");
+            assert!(body.get("stats_v2").is_none());
+            assert_eq!(body["files"].as_array().unwrap().len(), 4);
+            for file in body["files"].as_array().unwrap() {
+                let kind = file["kind"].as_str().unwrap();
+                assert_eq!(file["object_key"], registered.remove(kind).unwrap());
+                assert!(file.get("size").is_none());
+            }
+            registration.reply("201 Created", json!({
+            "pack_id": "legacy-pack", "url": format!("{}/ko/pack/legacy-pack", api.origin())
+        })).await;
+            tokio::join!(api.assert_idle(), object.assert_idle());
+        };
+    let cancel = CancellationToken::new();
+    let (result, _) = tokio::join!(web.upload_pack(&pack, &cancel), server);
+    assert_eq!(result.unwrap().pack_id, "legacy-pack");
+}
+
+#[tokio::test]
+async fn v7_retry_does_not_ignore_other_failures_or_mislabel_languages() {
+    let api = Server::bind().await;
+    let web = WebClient::new(&api.origin(), VERSION, None).unwrap();
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("resource.zip");
+    make_zip(&path, b"resource");
+    let lock = temp.path().join("moru.lock");
+    std::fs::write(&lock, b"{}").unwrap();
+    let mut pack = PackUpload {
+        metadata: PackMetadata {
+            source_lang: "en_us".into(),
+            target_lang: "ko_kr".into(),
+            ..metadata()
+        },
+        files: PackFiles {
+            resource_pack: Some(path),
+            moru_lock: Some(lock),
+            ..PackFiles::default()
+        },
+    };
+    let cancel = CancellationToken::new();
+    let reject = |status, reason| {
+        let api = &api;
+        async move {
+            let request = api.request().await;
+            assert_eq!(request.target, "/api/upload-url");
+            request.reply(status, json!({"error": reason})).await;
+            api.assert_idle().await;
+        }
+    };
+    let (result, ()) = tokio::join!(
+        web.upload_pack(&pack, &cancel),
+        reject("400 Bad Request", "invalid size for moru_lock"),
+    );
+    assert!(matches!(
+        result,
+        Err(WebError::Http {
+            operation: Operation::UploadSlots,
+            status: 400,
+            ..
+        })
+    ));
+    let (result, ()) = tokio::join!(
+        web.upload_pack(&pack, &cancel),
+        reject("500 Internal Server Error", "unknown file kind: moru_lock"),
+    );
+    assert!(matches!(
+        result,
+        Err(WebError::Http {
+            operation: Operation::UploadSlots,
+            status: 500,
+            ..
+        })
+    ));
+    for (source, target) in [("be_latn", "ko_kr"), ("en_us", "bar")] {
+        pack.metadata.source_lang = source.into();
+        pack.metadata.target_lang = target.into();
+        let (result, ()) = tokio::join!(
+            web.upload_pack(&pack, &cancel),
+            reject("400 Bad Request", "unknown file kind: moru_lock"),
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            WebError::InvalidInput("the site does not yet support publishing this language pair"),
+        );
+    }
+}
+
+#[tokio::test]
 async fn filters_missing_slots_and_empty_zip_without_dropping_a_real_archive() {
     let api = Server::bind().await;
     let object = Server::bind().await;
@@ -690,14 +855,13 @@ async fn desktop_login_ignores_invalid_callbacks_and_verifies_the_account() {
     let web = authenticated(&api);
     let login = web.start_login().await.unwrap();
     let port = callback_port(login.url());
+    assert_eq!(port, login.callback_port());
     let host = format!("127.0.0.1:{port}");
     let cancel = CancellationToken::new();
     let browser = async {
-        assert!(
-            callback(port, &host, "/favicon.ico")
-                .await
-                .starts_with("HTTP/1.1 404")
-        );
+        let favicon = callback(port, &host, "/favicon.ico").await;
+        assert!(favicon.starts_with("HTTP/1.1 404"));
+        assert!(!favicon.contains("<script>"));
         assert!(
             callback(port, "evil.invalid", "/callback?token=bogus")
                 .await
@@ -708,11 +872,10 @@ async fn desktop_login_ignores_invalid_callbacks_and_verifies_the_account() {
                 .await
                 .starts_with("HTTP/1.1 400")
         );
-        assert!(
-            callback(port, &host, "/callback?token=bogus")
-                .await
-                .starts_with("HTTP/1.1 403")
-        );
+        let invalid = callback(port, &host, "/callback?token=bogus").await;
+        assert!(invalid.starts_with("HTTP/1.1 403"));
+        assert!(invalid.contains("history.replaceState"));
+        assert!(!invalid.contains("id=verified"));
         let reply = callback(
             port,
             &host,
@@ -724,6 +887,10 @@ async fn desktop_login_ignores_invalid_callbacks_and_verifies_the_account() {
             reply.contains("Referrer-Policy: no-referrer")
                 && reply.contains("Cache-Control: no-store")
         );
+        assert!(reply.contains("id=verified"));
+        assert!(reply.contains("모루 앱으로 돌아가 로그인을 마쳐 주세요"));
+        assert!(reply.contains("history.replaceState"));
+        assert!(reply.contains("window.close()"));
         assert!(!reply.contains("callback-fixture-token") && !reply.contains("Do not trust me"));
     };
     let server = async {
@@ -751,7 +918,8 @@ async fn desktop_login_ignores_invalid_callbacks_and_verifies_the_account() {
 
 #[tokio::test]
 async fn desktop_login_timeout_and_cancellation_close_the_listener() {
-    let web = WebClient::new("https://moru.gg", VERSION, None).unwrap();
+    let api = Server::bind().await;
+    let web = WebClient::new(&api.origin(), VERSION, None).unwrap();
     let login = web.start_login().await.unwrap();
     let port = callback_port(login.url());
     let cancel = CancellationToken::new();
@@ -772,6 +940,43 @@ async fn desktop_login_timeout_and_cancellation_close_the_listener() {
         login.wait(&cancel).await.err().unwrap(),
         WebError::Cancelled
     );
+    assert!(
+        TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_callback_during_verification_returns_a_sanitized_cancel_page() {
+    let api = Server::bind().await;
+    let web = authenticated(&api);
+    let login = web.start_login().await.unwrap();
+    let port = login.callback_port();
+    let host = format!("127.0.0.1:{port}");
+    let cancel = CancellationToken::new();
+    let browser = callback(
+        port,
+        &host,
+        "/callback?token=cancelled-fixture&name=Ignored",
+    );
+    let server = async {
+        let request = api.request().await;
+        check_token(&request, "cancelled-fixture");
+        assert_eq!(
+            (request.method.as_str(), request.target.as_str()),
+            ("GET", "/api/me")
+        );
+        cancel.cancel();
+        request.await_disconnect().await;
+    };
+    let (result, response, ()) = tokio::join!(login.wait(&cancel), browser, server);
+    assert_eq!(result.err().unwrap(), WebError::Cancelled);
+    assert!(response.starts_with("HTTP/1.1 410"));
+    assert!(response.contains("이 창은 닫아도 돼요"));
+    assert!(response.contains("history.replaceState"));
+    assert!(!response.contains("id=verified"));
+    assert!(!response.contains("cancelled-fixture") && !response.contains("Ignored"));
     assert!(
         TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
             .await

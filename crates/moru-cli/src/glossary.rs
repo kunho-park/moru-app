@@ -404,7 +404,8 @@ fn harvest(args: &PairArgs, source: &Path, target: &Path, save: bool) -> Result<
     let pair = args.pair();
     let store = args.store()?;
     let known: Vec<TermRule> = store.load(&pair);
-    let terms = collect_translated_terms(&read_entries(source)?, &read_entries(target)?);
+    let terms =
+        collect_translated_terms(&pair.target, &read_entries(source)?, &read_entries(target)?);
     let rules = build_term_rules(terms, known.iter().map(|rule| rule.source.as_str()));
     for rule in &rules {
         println!("{}", rule_line(rule));

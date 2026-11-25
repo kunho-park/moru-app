@@ -13,6 +13,7 @@ const words = {
   listing: ['이미지 목록 읽는 중', 'Reading image list', '画像一覧を読み込み中', '正在读取图片列表'],
   opening: ['원본 이미지 읽는 중', 'Opening original image', '元画像を読み込み中', '正在打开原图'],
   original: ['원본', 'Original', '元画像', '原图'],
+  readOnly: ['읽기 전용', 'Read-only', '読み取り専用', '只读'],
   translated: ['번역 미리보기', 'Translation preview', '翻訳プレビュー', '翻译预览'],
   region: ['영역', 'Region', '範囲', '区域'],
   regions: ['번역 영역', 'Text regions', '翻訳範囲', '文字区域'],

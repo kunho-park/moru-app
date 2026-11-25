@@ -2,6 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use moru_core::batching::{DEFAULT_BATCH_SIZE, DEFAULT_MAX_BATCH_CHARS};
+use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::glossary::{LangPair, store::is_locale};
 use moru_core::scanner::{ScanOptions, ScanResult, Scanner, minecraft_version};
 use moru_translate::job::now_ms;
@@ -66,11 +68,51 @@ pub(crate) struct Scan {
     pub(crate) unsupported: Vec<String>,
     pub(crate) manual_review: Vec<String>,
     pub(crate) version: Option<String>,
+    work: ScanWork,
+}
+
+#[derive(Default)]
+struct ScanWork {
+    entries: usize,
+    existing: usize,
+    batches: usize,
+    bytes: usize,
+}
+
+impl ScanWork {
+    fn of(files: &[LaneFile], target_locale: &str) -> Self {
+        let mut work = Self::default();
+        for file in files {
+            work.entries += file.source.len();
+            let (mut count, mut bytes) = (0usize, 0usize);
+            for (key, text) in &file.source {
+                match classify_entry(
+                    target_locale,
+                    key,
+                    text,
+                    file.existing.get(key).map(String::as_str),
+                ) {
+                    EntryAction::Reuse(_) => work.existing += 1,
+                    EntryAction::Translate => {
+                        count += 1;
+                        bytes += key.len() + text.len() + 12;
+                    }
+                    EntryAction::Literal(_) => {}
+                }
+            }
+            work.batches += count
+                .div_ceil(DEFAULT_BATCH_SIZE)
+                .max(bytes.div_ceil(DEFAULT_MAX_BATCH_CHARS));
+            work.bytes += bytes;
+        }
+        work
+    }
 }
 
 impl Scan {
     pub(crate) fn from_result(scan: &ScanResult, version: Option<String>) -> Self {
         let (files, unsupported) = moru_translate::lane_files(scan, version.as_deref());
+        let work = ScanWork::of(&files, &scan.target_locale);
         let manual_review = scan
             .manual_review()
             .map(|(path, note)| format!("{path}: {note}"))
@@ -80,51 +122,31 @@ impl Scan {
             unsupported,
             manual_review,
             version,
+            work,
         }
     }
 
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
-        let (entries, existing) = self.files.iter().fold((0, 0), |(entries, existing), file| {
-            (
-                entries + file.source.len(),
-                existing
-                    + file
-                        .source
-                        .keys()
-                        .filter(|key| file.existing.contains_key(*key))
-                        .count(),
-            )
-        });
-        (self.files.len() + self.unsupported.len(), entries, existing)
+        (
+            self.files.len() + self.unsupported.len(),
+            self.work.entries,
+            self.work.existing,
+        )
     }
 
-    // A rough quote, not a bill or a cap. Use actual scanned text lengths and
-    // catalog rates only; local, unpriced or tier-priced models are unknown.
+    // Quote the eligible entries before checkpoint/TM reuse. No work is a
+    // known zero, but a model without flat token rates has no other quote.
     pub(crate) fn estimate(&self, model: &moru_llm::Model) -> Option<(f64, f64)> {
+        if self.work.batches == 0 {
+            return Some((0.0, 0.0));
+        }
         let price = &model.cost;
         if !rated(model) || price.long_context.is_some() || price.time_based.is_some() {
             return None;
         }
-        let (batch_count, bytes) = self.files.iter().fold((0usize, 0usize), |totals, file| {
-            let mut count = 0usize;
-            let mut bytes = 0usize;
-            for (key, text) in &file.source {
-                if !file.existing.contains_key(key) {
-                    count += 1;
-                    bytes += key.len() + text.len() + 12;
-                }
-            }
-            let batches = count
-                .div_ceil(moru_core::batching::DEFAULT_BATCH_SIZE)
-                .max(bytes.div_ceil(moru_core::batching::DEFAULT_MAX_BATCH_CHARS));
-            (totals.0 + batches, totals.1 + bytes)
-        });
-        if batch_count == 0 {
-            return None;
-        }
         let cost = |overhead, bytes_per_token, refine: f64| {
-            let input = batch_count as f64 * overhead + bytes as f64 / bytes_per_token;
-            let output = bytes as f64 / bytes_per_token;
+            let output = self.work.bytes as f64 / bytes_per_token;
+            let input = self.work.batches as f64 * overhead + output;
             refine * (input * price.rates.input + output * price.rates.output) / 1_000_000.0
         };
         Some((cost(1800., 3.5, 1.0), cost(3200., 1.75, 3.0)))
@@ -607,4 +629,77 @@ pub(crate) fn check_source(path: &Path) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{Scan, Scanner, fs};
+
+    fn scan_lang(source: &Value, target: &Value) -> Scan {
+        let root = tempfile::tempdir().unwrap();
+        let lang = root.path().join("kubejs/assets/example/lang");
+        fs::create_dir_all(&lang).unwrap();
+        fs::write(lang.join("en_us.json"), source.to_string()).unwrap();
+        fs::write(lang.join("ko_kr.json"), target.to_string()).unwrap();
+        let result = Scanner::new("en_us", "ko_kr", &[])
+            .scan(root.path())
+            .unwrap();
+        Scan::from_result(&result, None)
+    }
+
+    #[test]
+    fn scan_counts_real_localizations_and_quotes_only_entries_that_need_translation() {
+        let mut model =
+            moru_llm::Model::unlisted("test", "priced", moru_llm::Protocol::OpenAiCompletions, "");
+        model.cost.rates.input = 1.0;
+        model.cost.rates.output = 2.0;
+
+        let partial = scan_lang(
+            &json!({
+                "gui.keep": "Hold %s to open JEI",
+                "gui.copy": "Read the guide",
+                "gui.reworded": "Open the toolbox",
+                "gui.blank": "Change difficulty",
+                "gui.missing": "Adjust brightness",
+                "gui.format": "Continue the game",
+                "gui.on": "ON",
+                "stat.energy": "32 RF/t",
+                "stat.plugin": "JEI",
+                "stat.number": "14%",
+                "stat.placeholder": "%s",
+            }),
+            &json!({
+                "gui.keep": "§6%s를 눌러 JEI를 열어요§r",
+                "gui.copy": "&AREAD THE GUIDE&R",
+                "gui.reworded": "Use the menu to open it",
+                "gui.blank": " ",
+                "gui.format": "§6%s§r",
+                "gui.on": "on",
+                "stat.plugin": "JEI",
+            }),
+        );
+        assert_eq!(partial.counts(), (1, 11, 1));
+        let untranslated = scan_lang(
+            &json!({
+                "gui.copy": "Read the guide",
+                "gui.reworded": "Open the toolbox",
+                "gui.blank": "Change difficulty",
+                "gui.missing": "Adjust brightness",
+                "gui.format": "Continue the game",
+                "gui.on": "ON",
+            }),
+            &json!({}),
+        );
+        assert!(partial.estimate(&model).unwrap().0 > 0.0);
+        assert_eq!(partial.estimate(&model), untranslated.estimate(&model));
+
+        let translated = scan_lang(
+            &json!({"gui.keep": "Find %s in JEI", "stat.energy": "FE"}),
+            &json!({"gui.keep": "JEI에서 %s를 찾아요"}),
+        );
+        assert_eq!(translated.counts(), (1, 2, 1));
+        assert_eq!(translated.estimate(&model), Some((0.0, 0.0)));
+    }
 }

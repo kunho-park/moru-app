@@ -282,9 +282,18 @@
 
 <Window title={`${t('title')} · ${t('beta')}`} subtitle={wb.folder ?? undefined} closeLabel={wb.text.close}
   {close} width={1120} locked={busy === 'save' || wb.attaching}>
-  <div class="stack">
-    <div class="actions justify-between">
-      <div class="factline"><strong class="mono">{languagePair(wb.pair)}</strong><span>{t('localZip')}</span></div>
+  <div class="picture-inspector stack">
+    <div class="picture-toolbar">
+      {#if wb.connection === 'connected' && wb.folder && !listing && files?.length}
+        <label class="file-picker">
+          <span>{t('image')} <b>{wb.number(files.length)}</b></span>
+          <select class="field mono" aria-label={t('image')} value={path} disabled={blocked} onchange={(event) => openImage(event.currentTarget.value)}>
+            <option value="">{t('selectImage')}</option>
+            {#each files as file (file.path)}<option value={file.path}>{file.asset} · {file.path}</option>{/each}
+          </select>
+        </label>
+      {/if}
+      <span class="factline mono">{languagePair(wb.pair)}</span>
       {#if wb.connection === 'connected'}
         <button type="button" class="control" class:primary={!wb.folder} disabled={blocked || wb.scanning} onclick={chooseFolder}>
           <FolderOpen size={16} strokeWidth={1.5} />{wb.folder ? t('changeFolder') : wb.text.chooseFolder}
@@ -298,15 +307,7 @@
       <p class="subtle">{wb.text.noFolder}</p>
     {:else if listing}
       <p class="factline" role="status">{t('listing')}</p>
-    {:else if files?.length}
-      <label class="field-label">
-        <span>{t('image')}</span>
-        <select class="field mono" value={path} disabled={blocked} onchange={(event) => openImage(event.currentTarget.value)}>
-          <option value="">{t('selectImage')}</option>
-          {#each files as file (file.path)}<option value={file.path}>{file.asset} · {file.path}</option>{/each}
-        </select>
-      </label>
-    {:else if files}
+    {:else if files && !files.length}
       <p class="subtle">{t('noImages')}</p>
     {/if}
 
@@ -321,7 +322,7 @@
     {/if}
 
     {#if problem}
-      <div class="record-card error-card">
+      <div class="error-card">
         <p class="danger-text" role="alert">{@render report(problem)}</p>
         {#if problem.detail}
           <details class="detail-text"><summary>{wb.text.raw}</summary><pre class="raw-error mono">{problem.detail}</pre></details>
@@ -337,9 +338,13 @@
 
     {#if image}
       <div class="picture-workspace">
-        <section class="stack min-w-0" aria-label={t('image')}>
+        <section class="image-inspector stack min-w-0" aria-label={t('image')}>
+          <div class="asset-header">
+            <strong class="asset-name mono">{image.file.asset}</strong>
+            <span class="factline mono">{image.file.path}</span>
+          </div>
           <div class="factline justify-between">
-            <strong>{wb.number(image.width)} × {wb.number(image.height)} px</strong>
+            <span>{wb.number(image.width)} × {wb.number(image.height)} px · {t('localZip')}</span>
             {#if rows.length}
               <label class="inline-check"><input type="checkbox" bind:checked={outlines} />{t('outlines')}</label>
             {/if}
@@ -355,24 +360,26 @@
             <div class="actions">
               <button id={`${id}-analyze`} type="button" class="control" disabled={blocked || !imageReady || !wb.validPair}
                 onclick={() => ask('analyze')}>{t('analyze')}</button>
-              <button type="button" class="control" class:primary={canPreview && !previewReady}
-                disabled={blocked || !canPreview} onclick={makeBox}>{t('previewBox')}</button>
-              <button id={`${id}-redraw`} type="button" class="control" disabled={blocked || !canPreview || !canRedraw}
-                onclick={() => ask('redraw')}>{t('redraw')}</button>
+              {#if selected.length}
+                <button type="button" class="control" class:primary={canPreview && !previewReady}
+                  disabled={blocked || !canPreview} onclick={makeBox}>{t('previewBox')}</button>
+                <button id={`${id}-redraw`} type="button" class="control" disabled={blocked || !canPreview || !canRedraw}
+                  onclick={() => ask('redraw')}>{t('redraw')}</button>
+              {/if}
               {#if previewReady && !saved}
                 <button id={`${id}-save`} type="button" class="control primary" disabled={blocked} onclick={() => ask('save')}>
                   <FileArchive size={16} strokeWidth={1.5} />{t('save')}
                 </button>
               {/if}
             </div>
-            {#if !canRedraw}<p class="factline">{t('redrawLimit')}</p>{/if}
+            {#if selected.length && !canRedraw}<p class="factline">{t('redrawLimit')}</p>{/if}
           {/if}
           {#if saved}
-            <div class="record-card" role="status"><strong class="ok-text">{t('saved')}</strong><p class="mono" dir="auto">{saved}</p></div>
+            <div class="saved-file" role="status"><strong class="ok-text">{t('saved')}</strong><p class="mono" dir="auto">{saved}</p></div>
           {/if}
         </section>
 
-        <section class="stack min-w-0" aria-labelledby={`${id}-regions`}>
+        <section class="regions stack min-w-0" aria-labelledby={`${id}-regions`}>
           <div class="actions justify-between">
             <h3 id={`${id}-regions`} class="region-heading">
               {t('regions')} <span class="subtle tabular">{wb.number(selected.length)} / {wb.number(rows.length)}</span>
@@ -385,10 +392,10 @@
           {#if draftProblem}<p class="warning-text" role="status">{@render report(draftProblem)}</p>{/if}
           {#if rows.length === pictureRegionLimit}<p class="factline">{t('regionLimit')}</p>{/if}
           {#if !rows.length}<p class="subtle" role="status">{t(detectedEmpty ? 'noDetected' : 'noRegions')}</p>{/if}
-          <div class="region-list pane-scroll">
+          <div class="region-list">
             {#each rows as row, index (row.key)}
               {@const name = `${t('region')} ${wb.number(index + 1)}`}
-              <fieldset class="record-card region-card" disabled={blocked}>
+              <fieldset class={['region-card', { included: row.selected }]} disabled={blocked}>
                 <legend>{name}</legend>
                 <div class="actions justify-between">
                   <label class="inline-check">
@@ -435,7 +442,7 @@
 
 {#snippet imageCard(original: Image, view: Image | Preview, label: string, before: boolean)}
   <figure class="image-card">
-    <figcaption>{label}</figcaption>
+    <figcaption><strong>{label}</strong><span>{before ? t('readOnly') : wb.pair.target}</span></figcaption>
     <div class="image-tray">
       <div class="image-frame" style:aspect-ratio={`${original.width} / ${original.height}`}
         style:width={`min(100%, ${original.width * 4}px, ${36 * original.width / original.height}vh, ${340 * original.width / original.height}px)`}>
@@ -462,7 +469,7 @@
 {/snippet}
 
 {#snippet approvalCard(stage: Approval, original: Image)}
-  <section class="record-card approval-card stack" aria-labelledby={`${id}-approval-title`}>
+  <section class="approval-card stack" aria-labelledby={`${id}-approval-title`}>
     <h3 id={`${id}-approval-title`} tabindex="-1">{t(stage === 'save' ? 'saveApproval' : stage === 'analyze' ? 'analyzeApproval' : 'redrawApproval')}</h3>
     {#if stage === 'save'}
       <p>{t('saveLocal')}</p>
@@ -510,11 +517,23 @@
 {/snippet}
 
 <style>
-  .picture-workspace { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 20px; align-items: start; }
-  .images { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 184px), 1fr)); gap: 8px; }
-  .image-card { min-width: 0; margin: 0; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--bg-deep); }
-  figcaption { padding: 6px 10px; border-bottom: 1px solid var(--line); color: var(--fg-2); font-size: var(--text-xs); }
-  .image-tray { display: grid; place-items: center; padding: 8px; }
+  .picture-inspector { min-width: 0; }
+  .picture-inspector :is(button, select, input, textarea, summary, [tabindex='-1']):focus-visible { outline: 2px solid var(--cream); outline-offset: 1px; }
+  .picture-toolbar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+  .picture-toolbar > button { margin-inline-start: auto; }
+  .file-picker { display: flex; align-items: center; gap: 8px; flex: 1 1 300px; min-width: 0; }
+  .file-picker > span { flex: none; color: var(--fg-muted); font-size: var(--text-xs); }
+  .file-picker b { font-variant-numeric: tabular-nums; color: var(--fg-2); }
+  .file-picker select { width: 100%; min-width: 0; }
+  .picture-workspace { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+  .image-inspector, .regions { gap: 8px; }
+  .asset-header { display: grid; gap: 2px; }
+  .asset-name { color: var(--fg); font-size: var(--text-sm); font-weight: 600; }
+  .images { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; gap: 1px; border: 1px solid var(--line); background: var(--line); }
+  .image-card { display: grid; grid-template-rows: auto 1fr; min-width: 0; margin: 0; background: var(--bg-deep); }
+  figcaption { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px; padding: 6px 10px; border-bottom: 1px solid var(--line); color: var(--fg-2); font-size: var(--text-xs); }
+  figcaption span { color: var(--fg-muted); }
+  .image-tray { min-height: 100px; display: grid; place-items: center; padding: 8px; }
   .image-frame { position: relative; overflow: hidden; background: var(--bg); }
   .image-frame img, .outlines { position: absolute; inset: 0; width: 100%; height: 100%; }
   .pixelated { image-rendering: pixelated; }
@@ -525,22 +544,30 @@
   .excluded .outline-index { background: var(--cream); color: var(--on-cream); }
   .inline-check { display: inline-flex; gap: 6px; align-items: center; color: var(--fg-2); }
   .status-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--fg-2); }
-  .error-card { display: grid; justify-items: start; gap: 6px; background: var(--danger-soft); }
+  .error-card, .saved-file { display: grid; justify-items: start; gap: 6px; padding: 10px 12px; border-inline-start: 2px solid var(--danger); background: var(--danger-soft); }
+  .saved-file { border-color: var(--ok); background: var(--sage-soft); }
   .region-heading, .approval-card h3 { font-size: var(--text-sm); font-weight: 650; }
   .region-heading span { margin-inline-start: 4px; font-weight: 500; }
-  .region-list { display: grid; gap: 8px; max-height: min(52vh, 440px); padding-inline: 4px; margin-inline: -4px; }
-  .region-card { display: grid; gap: 8px; min-width: 0; background: var(--bg); }
-  legend { padding: 0 4px; font-size: var(--text-xs); font-weight: 650; color: var(--fg-2); }
+  .region-list { display: grid; gap: 12px; }
+  .region-card { display: grid; gap: 8px; min-width: 0; padding: 4px 10px 12px; border-inline-start: 2px solid var(--line); }
+  .region-card.included { border-color: var(--cream); }
+  legend { padding: 0 8px 0 0; font-size: var(--text-sm); font-weight: 650; color: var(--fg-2); }
+  .region-card input[type='checkbox'] { accent-color: var(--cream); }
   .coordinates, .translations { display: grid; gap: 8px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .coordinates { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .translations textarea { resize: vertical; }
-  .approval-card { gap: 8px; background: var(--bg); }
+  .coordinates label, .translations label { min-width: 0; }
+  .translations textarea { resize: vertical; line-height: var(--leading-body); font-size: var(--text-sm); }
+  .approval-card { gap: 8px; padding: 12px; border-inline-start: 2px solid var(--warn); background: var(--bg); }
   .model-row { display: flex; flex-wrap: wrap; gap: 8px; }
   .model-row input { flex: 1 0 min(100%, 180px); }
   .approval-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; font-size: var(--text-xs); }
   .approval-facts dt { color: var(--fg-muted); }
   .approval-facts dd { overflow-wrap: anywhere; }
-  @media (max-width: 760px) { .picture-workspace { grid-template-columns: minmax(0, 1fr); } }
+  @media (min-width: 961px) and (min-height: 700px) { .image-inspector:not(:has(.approval-card)) { position: sticky; top: 0; } }
+  @media (max-width: 960px) {
+    .picture-workspace { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+    .regions { border-top: 1px solid var(--line); padding-top: 12px; }
+  }
   @media (max-width: 400px) {
     .coordinates { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .translations { grid-template-columns: minmax(0, 1fr); }

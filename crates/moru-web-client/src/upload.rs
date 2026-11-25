@@ -5,10 +5,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 
-use crate::artifact::{self, ArtifactKind, RegisteredFile};
+use crate::artifact::{self, ArtifactKind, RegisteredFile, SlotGrants};
 use crate::{
-    CancellationToken, Operation, PackStats, StatsV2, WebClient, WebError, encode, privacy, run,
-    valid_curseforge_id, validate_languages,
+    CancellationToken, Operation, PackStats, StatsV2, WebClient, WebError, encode, privacy,
+    protocol, run, valid_curseforge_id, validate_languages,
 };
 
 const MAX_STATS_V2: usize = 64 * 1024;
@@ -172,6 +172,21 @@ impl PackMetadata {
         {
             return Err(WebError::InvalidInput(
                 "stats_v2 can contain at most 50 top terms",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_v7_languages(&self) -> Result<(), WebError> {
+        if !matches!(
+            self.target_lang.as_str(),
+            "ko_kr" | "ja_jp" | "zh_cn" | "zh_tw"
+        ) || !matches!(
+            self.source_lang.as_bytes(),
+            [b'a'..=b'z', b'a'..=b'z', b'_', b'a'..=b'z', b'a'..=b'z']
+        ) {
+            return Err(WebError::InvalidInput(
+                "the site does not yet support publishing this language pair",
             ));
         }
         Ok(())
@@ -343,25 +358,6 @@ impl WebClient {
     async fn publish_pack(&self, pack: &PackUpload) -> Result<PackReceipt, WebError> {
         let metadata = &pack.metadata;
         metadata.validate(self.token.is_some())?;
-        let stats_v2 = metadata
-            .stats_v2
-            .as_ref()
-            .map(|summary| {
-                to_raw_value(&PublicStats {
-                    engine_version: &self.engine_version,
-                    source_lang: &metadata.source_lang,
-                    target_lang: &metadata.target_lang,
-                    summary,
-                })
-            })
-            .transpose()
-            .map_err(|_| WebError::InvalidInput("could not encode stats_v2"))?;
-        if stats_v2
-            .as_ref()
-            .is_some_and(|stats| stats.get().len() > MAX_STATS_V2)
-        {
-            return Err(WebError::InvalidInput("stats_v2 exceeds the 64 KiB limit"));
-        }
         let mut scratch = vec![0; artifact::FILE_CHUNK];
         let mut artifacts = Vec::with_capacity(5);
         for (kind, path) in pack.files.archives() {
@@ -393,14 +389,49 @@ impl WebClient {
             artifacts.push(lock);
         }
         drop(scratch);
-        let grants = self.slots(&artifacts).await?;
+        let (grants, legacy) = match self.slots(&artifacts).await? {
+            SlotGrants::Ready(grants) => (grants, false),
+            SlotGrants::Legacy => {
+                // v7 rejects the lock kind before signing any URL. Request
+                // archive slots only, before PUT or a single registration.
+                metadata.validate_v7_languages()?;
+                drop(artifacts.pop());
+                let SlotGrants::Ready(grants) = self.slots(&artifacts).await? else {
+                    return Err(protocol(
+                        Operation::UploadSlots,
+                        "unexpected lock rejection",
+                    ));
+                };
+                (grants, true)
+            }
+        };
+        let stats_v2 = metadata
+            .stats_v2
+            .as_ref()
+            .filter(|_| !legacy)
+            .map(|summary| {
+                to_raw_value(&PublicStats {
+                    engine_version: &self.engine_version,
+                    source_lang: &metadata.source_lang,
+                    target_lang: &metadata.target_lang,
+                    summary,
+                })
+            })
+            .transpose()
+            .map_err(|_| WebError::InvalidInput("could not encode stats_v2"))?;
+        if stats_v2
+            .as_ref()
+            .is_some_and(|stats| stats.get().len() > MAX_STATS_V2)
+        {
+            return Err(WebError::InvalidInput("stats_v2 exceeds the 64 KiB limit"));
+        }
         let body = encode(
             &PackRegistration {
                 metadata,
                 engine_version: &self.engine_version,
                 files: grants
                     .iter()
-                    .map(|grant| grant.registered_file(true))
+                    .map(|grant| grant.registered_file(!legacy))
                     .collect(),
                 stats_v2: stats_v2.as_deref(),
             },
@@ -471,7 +502,12 @@ impl WebClient {
         if mods.is_empty() {
             return Err(WebError::NoArtifacts);
         }
-        let grants = self.slots(&artifacts).await?;
+        let SlotGrants::Ready(grants) = self.slots(&artifacts).await? else {
+            return Err(protocol(
+                Operation::UploadSlots,
+                "unexpected lock rejection",
+            ));
+        };
         let body = encode(
             &BatchRegistration {
                 metadata,

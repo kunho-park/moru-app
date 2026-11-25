@@ -10,9 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::community::{self, HttpReply, SnapshotHttp, SnapshotKind, manifest_url};
 use super::filter::{render_terms, select_terms};
-use super::harvest::{
-    TranslatedTerm, build_term_rules, collect_translated_terms, is_untranslated_copy,
-};
+use super::harvest::{TranslatedTerm, build_term_rules, collect_translated_terms};
 use super::miner::{DEFAULT_MAX_TERMS, DEFAULT_MIN_COUNT, mine_candidates, name_key_prefix};
 use super::*;
 use crate::tm::{self, COMMUNITY_ORIGIN, SHARED_VERSION, Tm};
@@ -586,6 +584,7 @@ fn bundled_vanilla_keeps_both_wither_senses_and_serves_the_right_one() {
 #[test]
 fn name_key_pairs_become_terms() {
     let terms = collect_translated_terms(
+        "ko_kr",
         &map(&[
             ("item.testmod.storm_hammer", "Storm Hammer"),
             ("block.testmod.arcane_stone", "Arcane Stone"),
@@ -611,21 +610,25 @@ fn name_key_pairs_become_terms() {
 }
 
 #[test]
-fn harvest_checks_only_the_source_shape_and_skips_copies_and_noise() {
+fn harvest_keeps_name_readings_but_skips_untranslated_filler() {
     let cjk = collect_translated_terms(
+        "ja_jp",
         &map(&[("item.a.b", "Iron Ingot"), ("entity.a.c", "Iron Golem")]),
         &map(&[("item.a.b", "鉄インゴット"), ("entity.a.c", "철 골렘")]),
     );
     assert_eq!(cjk.len(), 2);
     let copies = collect_translated_terms(
+        "ko_kr",
         &map(&[
             ("item.a.copied", "Copper Gear"),
             ("item.a.recolored", "§6Copper Ingot"),
+            ("item.a.english", "Leather Bag"),
             ("item.a.translated", "Copper Wand"),
         ]),
         &map(&[
             ("item.a.copied", "Copper Gear"),
             ("item.a.recolored", "copper ingot"),
+            ("item.a.english", "Use the bag"),
             ("item.a.translated", "구리 지팡이"),
         ]),
     );
@@ -635,8 +638,9 @@ fn harvest_checks_only_the_source_shape_and_skips_copies_and_noise() {
         .collect();
     assert_eq!(got, [("Copper Wand", "구리 지팡이")]);
     let source = map(&[("item.a.b", "Copper Gear"), ("block.a.c", "Arcane Stone")]);
-    assert!(collect_translated_terms(&source, &source).is_empty());
+    assert!(collect_translated_terms("ko_kr", &source, &source).is_empty());
     let skipped = collect_translated_terms(
+        "ko_kr",
         &map(&[
             ("item.a.missing", "Void Orb"),
             ("item.a.placeholder", "%s Press"),
@@ -649,6 +653,7 @@ fn harvest_checks_only_the_source_shape_and_skips_copies_and_noise() {
     );
     assert!(skipped.is_empty());
     let stripped = collect_translated_terms(
+        "ko_kr",
         &map(&[("item.a.b", "§6Storm Hammer§r")]),
         &map(&[("item.a.b", "§6폭풍 망치§r")]),
     );
@@ -707,16 +712,6 @@ fn harvested_rules_are_unanimous_known_aliases_win_and_order_is_stable() {
     assert_eq!(forward, reverse);
     let sources: Vec<&str> = forward.iter().map(|rule| rule.source.as_str()).collect();
     assert_eq!(sources, ["Arcane Stone", "Iron Ingot"]);
-}
-
-#[test]
-fn untranslated_copy_detection() {
-    assert!(is_untranslated_copy("Iron Ingot", "Iron Ingot"));
-    assert!(is_untranslated_copy("Iron Ingot", "iron ingot"));
-    assert!(is_untranslated_copy("Iron Ingot", "§6Iron Ingot§r"));
-    assert!(is_untranslated_copy("Iron Ingot", "   "));
-    assert!(is_untranslated_copy("Iron Ingot", ""));
-    assert!(!is_untranslated_copy("Iron Ingot", "철 주괴"));
 }
 
 // --- mining -----------------------------------------------------------------

@@ -152,30 +152,45 @@ impl Callback {
             .await
             .ok()
             .flatten();
-            let body = match result {
-                Some(CallbackResult::Code { .. }) => {
-                    "브라우저 인증을 받았어요. 연결 결과는 모루에서 확인해 주세요."
-                }
-                Some(CallbackResult::Denied) => {
-                    "ChatGPT 인증을 완료하지 않았어요. 모루로 돌아가 주세요."
-                }
-                None => "이 요청은 모루 로그인에 사용할 수 없어요.",
-            };
-            let status = if result.is_some() {
-                "200 OK"
-            } else {
-                "400 Bad Request"
-            };
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            let response = callback_response(result.as_ref());
             let _ = timeout(LOCAL_IO_TIME, stream.write_all(response.as_bytes())).await;
             if let Some(result) = result {
                 return Ok(result);
             }
         }
     }
+}
+
+fn callback_response(result: Option<&CallbackResult>) -> String {
+    const TOP: &str = "<!doctype html><html lang=\"ko\"><meta charset=\"utf-8\"><title>ChatGPT · moru</title><main>";
+    const END: &str = "</main></html>";
+    const CLOSE: &str =
+        "<script>history.replaceState(null,'',location.pathname);window.close();</script>";
+    const CLOSE_POLICY: &str = "; script-src 'sha256-WN8TYvVdvOGetyFnBS/jnw6YgOQ2J6QzjkCM0qrsfTI='";
+    let (status, message, script, policy) = match result {
+        Some(CallbackResult::Code { .. }) => (
+            "200 OK",
+            "<p>브라우저 인증을 받았어요. 모루에서 연결 결과를 확인해 주세요.</p><p>이 탭이 닫히지 않으면 직접 닫아 주세요.</p><p lang=\"en\">Browser authorization received. Return to moru to check your connection, and close this tab if it stays open.</p>",
+            CLOSE,
+            CLOSE_POLICY,
+        ),
+        Some(CallbackResult::Denied) => (
+            "200 OK",
+            "<p>ChatGPT 인증을 완료하지 않았어요. 이 탭을 닫고 모루로 돌아가 주세요.</p><p lang=\"en\">Sign-in was not completed. Close this tab and return to moru.</p>",
+            CLOSE,
+            CLOSE_POLICY,
+        ),
+        None => (
+            "400 Bad Request",
+            "<p>이 요청은 모루 로그인에 사용할 수 없어요.</p>",
+            "",
+            "",
+        ),
+    };
+    let size = TOP.len() + message.len() + script.len() + END.len();
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {size}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'{policy}\r\nConnection: close\r\n\r\n{TOP}{message}{script}{END}"
+    )
 }
 
 async fn read_callback(

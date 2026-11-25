@@ -53,12 +53,28 @@ pub fn parse_text(text: &str) -> Entries {
 /// Sorted `key=value` lines, the directive first when the source declared
 /// it.
 pub fn dump_text(data: &Entries, parse_escapes: bool) -> String {
+    dump_entries(data.iter(), parse_escapes)
+}
+
+pub(crate) fn dump_preserving_target(original: &str, target: &str, data: &Entries) -> String {
+    let existing = parse_text(target);
+    dump_entries(
+        data.iter()
+            .chain(existing.iter().filter(|(key, _)| !data.contains_key(*key))),
+        has_parse_escapes_directive(original) || has_parse_escapes_directive(target),
+    )
+}
+
+fn dump_entries<'a>(
+    items: impl Iterator<Item = (&'a String, &'a String)>,
+    parse_escapes: bool,
+) -> String {
     let mut lines: Vec<String> = Vec::new();
     if parse_escapes {
         lines.push(PARSE_ESCAPES_DIRECTIVE.to_owned());
         lines.push(String::new());
     }
-    let mut items: Vec<(&String, &String)> = data.iter().collect();
+    let mut items: Vec<_> = items.collect();
     items.sort();
     for (key, value) in items {
         let escaped = if parse_escapes {

@@ -11,7 +11,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
-use moru_core::glossary::harvest::is_untranslated_copy;
 use moru_core::glossary::miner::{clean_text, is_name_value, name_key_prefix};
 use moru_core::glossary::{TermOrigin, TermRule};
 use regex::Regex;
@@ -117,7 +116,7 @@ pub struct TranslationGraph {
 }
 
 /// One file of the graph: its path, source entries and the real
-/// translations already settled for some keys.
+/// translations already vetted by the lane.
 pub struct GraphFile<'a> {
     pub file: &'a str,
     pub source: &'a IndexMap<String, String>,
@@ -220,7 +219,7 @@ impl TranslationGraph {
         self.mentions = mentions;
     }
 
-    /// Settle a node's translation, freshly produced by this run.
+    /// Settle a node with a usable translation, freshly produced by this run.
     pub fn record_translation(&mut self, file: &str, key: &str, translated: &str) {
         if let Some(node) = self.entries.get_mut(&(file.to_owned(), key.to_owned())) {
             node.translated = Some(translated.to_owned());
@@ -234,9 +233,6 @@ impl TranslationGraph {
             .filter_map(|node| {
                 let entry = &self.entries[node];
                 let translated = entry.translated.as_deref().filter(|t| !t.is_empty())?;
-                if is_untranslated_copy(&entry.source, translated) {
-                    return None;
-                }
                 let target = clean_text(translated);
                 (!target.is_empty() && char_len(&target) <= MAX_TARGET_CHARS)
                     .then(|| (node.clone(), target))

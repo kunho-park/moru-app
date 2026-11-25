@@ -335,6 +335,10 @@ impl WebClient {
         op: Operation,
         statuses: &[u16],
     ) -> Result<T, WebError> {
+        read_json(self.post_request(path, body), op, statuses).await
+    }
+
+    fn post_request(&self, path: &str, body: Vec<u8>) -> RequestBuilder {
         let request = self
             .http
             .post(self.endpoint(path))
@@ -343,11 +347,10 @@ impl WebClient {
             .body(body);
         // Never downgrade an authenticated operation to anonymous if the
         // desktop token expired or was revoked between requests.
-        let request = match &self.token {
+        match &self.token {
             Some(token) => request.header(AUTHORIZATION, token.0.clone()),
             None => request.header(DESKTOP_HEADER, self.marker.clone()),
-        };
-        read_json(request, op, statuses).await
+        }
     }
 
     fn endpoint(&self, path: &str) -> Url {
@@ -514,10 +517,18 @@ async fn read_json<T: DeserializeOwned>(
     operation: Operation,
     statuses: &[u16],
 ) -> Result<T, WebError> {
-    let mut response = request
+    let response = request
         .send()
         .await
         .map_err(|err| network_failure(operation, &err))?;
+    read_response(response, operation, statuses).await
+}
+
+async fn read_response<T: DeserializeOwned>(
+    mut response: Response,
+    operation: Operation,
+    statuses: &[u16],
+) -> Result<T, WebError> {
     if !statuses.contains(&response.status().as_u16()) {
         return Err(status_failure(operation, &response));
     }

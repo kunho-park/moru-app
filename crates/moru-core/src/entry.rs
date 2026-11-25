@@ -1,0 +1,355 @@
+//! Decide whether an installed entry needs machine translation. These are
+//! conservative reuse rules, not a judgment of a translator's wording.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use crate::placeholder::visible_text;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryAction<'a> {
+    /// Genuine installed localization; keep the raw value, not its normalized form.
+    Reuse(&'a str),
+    /// No linguistic work. Keep the installed literal when present, otherwise the source.
+    Literal(Option<&'a str>),
+    Translate,
+}
+
+/// Scan previews and the translation lane use the same per-entry decision.
+pub fn classify_entry<'a>(
+    target_locale: &str,
+    key: &str,
+    source: &str,
+    target: Option<&'a str>,
+) -> EntryAction<'a> {
+    let source = visible_text(source);
+    let target = target.filter(|text| !text.trim().is_empty());
+    let visible_target = target.map(visible_text);
+    if let (Some(raw), Some(visible)) = (target, visible_target.as_deref())
+        && filler(target_locale, &source, visible).is_none()
+    {
+        return EntryAction::Reuse(raw);
+    }
+    if is_literal(key, source.trim()) {
+        // A placeholder-only target may be an intentional formatting change
+        // to a placeholder-only source, not a replacement for visible text.
+        let literal = target.filter(|_| {
+            source.trim().is_empty() || visible_target.is_some_and(|text| !text.trim().is_empty())
+        });
+        return EntryAction::Literal(literal);
+    }
+    EntryAction::Translate
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslationFiller {
+    BlankOrCopied,
+    EnglishProse,
+}
+
+/// Classify restored target text without judging terminology or fluency.
+/// Invariant keys are handled separately by [`classify_entry`].
+pub fn translation_filler(
+    target_locale: &str,
+    source: &str,
+    target: &str,
+) -> Option<TranslationFiller> {
+    filler(target_locale, &visible_text(source), &visible_text(target))
+}
+
+fn filler(target_locale: &str, source: &str, target: &str) -> Option<TranslationFiller> {
+    if target.trim().is_empty() {
+        return Some(TranslationFiller::BlankOrCopied);
+    }
+    let korean = target_locale.eq_ignore_ascii_case("ko_kr");
+    if korean && !target.is_ascii() && HANGUL.is_match(target) {
+        return None;
+    }
+    if same_words(source, target) {
+        return Some(TranslationFiller::BlankOrCopied);
+    }
+    (korean && looks_like_english_prose(target)).then_some(TranslationFiller::EnglishProse)
+}
+
+fn same_words(left: &str, right: &str) -> bool {
+    let mut left = left.split_whitespace();
+    let mut right = right.split_whitespace();
+    loop {
+        match (left.next(), right.next()) {
+            (Some(a), Some(b)) if same_word(a, b) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn same_word(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+        || ((!left.is_ascii() || !right.is_ascii())
+            && left
+                .chars()
+                .flat_map(char::to_lowercase)
+                .eq(right.chars().flat_map(char::to_lowercase)))
+}
+
+static HANGUL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\p{Hangul}").expect("Hangul script pattern"));
+static ALPHANUMERIC_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A[A-Z]{1,4}[-_]?[0-9]+[A-Z0-9]{0,4}\z").expect("alphanumeric code pattern")
+});
+
+fn is_literal(key: &str, text: &str) -> bool {
+    // Credits and fixed labels documented by the translation prompts. Don't
+    // guess whether an arbitrary Title Case phrase is a name or an item label.
+    (key.starts_with("painting.") && key.ends_with(".author"))
+        || key.starts_with("jukebox_song.minecraft.")
+        || key.strip_prefix("key.keyboard.world.").is_some_and(|slot| {
+            !slot.is_empty()
+                && slot.bytes().all(|byte| byte.is_ascii_digit())
+                && text.strip_prefix("World ") == Some(slot)
+        })
+        || looks_like_identifier(text)
+        || ALPHANUMERIC_CODE.is_match(text)
+        || text
+            .split(|c: char| !c.is_alphabetic() && c != '°')
+            .filter(|word| !word.is_empty() && *word != "°")
+            .all(technical_word)
+}
+
+// A lang-key reference or a namespaced ID. The same syntax includes dotted
+// versions, already covered by the nonlinguistic text check above.
+fn looks_like_identifier(text: &str) -> bool {
+    (text.contains('.') || text.contains(':'))
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'/' | b':' | b'-')
+        })
+        && text.split(['.', '/', ':']).all(|part| !part.is_empty())
+}
+
+fn technical_word(word: &str) -> bool {
+    // Known notation, rather than treating all uppercase tokens (ON, OFF,
+    // YES, NO, IRON, …) as acronyms. The same rules cover e.g. "32 RF/t".
+    matches!(
+        word,
+        "AE" | "DPS"
+            | "EMI"
+            | "EU"
+            | "FE"
+            | "FPS"
+            | "GPU"
+            | "HP"
+            | "HUD"
+            | "ID"
+            | "JEI"
+            | "NBT"
+            | "RF"
+            | "REI"
+            | "RGB"
+            | "TPS"
+            | "UI"
+            | "UUID"
+            | "XP"
+            | "kFE"
+            | "kRF"
+            | "mB"
+            | "B"
+            | "KB"
+            | "MB"
+            | "GB"
+            | "TB"
+            | "KiB"
+            | "MiB"
+            | "GiB"
+            | "mm"
+            | "cm"
+            | "m"
+            | "km"
+            | "ft"
+            | "mg"
+            | "g"
+            | "kg"
+            | "mL"
+            | "L"
+            | "ms"
+            | "µs"
+            | "μs"
+            | "ns"
+            | "s"
+            | "min"
+            | "h"
+            | "t"
+            | "px"
+            | "Hz"
+            | "kHz"
+            | "MHz"
+            | "GHz"
+            | "J"
+            | "kJ"
+            | "W"
+            | "kW"
+            | "V"
+            | "mV"
+            | "°C"
+            | "°F"
+    )
+}
+
+fn looks_like_english_prose(text: &str) -> bool {
+    // Use strong language clues, not "no Hangul" or "has Latin letters".
+    // Tentative cases (names, identifier-headed labels and mixed scripts)
+    // stay as written by the translator.
+    let mut words = text
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|word| word.bytes().any(|byte| byte.is_ascii_alphabetic()));
+    let Some(first) = words.next() else {
+        return false;
+    };
+    if !first.bytes().all(|byte| byte.is_ascii_alphabetic())
+        || text.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
+    {
+        return false;
+    }
+    const ACTIONS: &[&str] = &[
+        "click", "collect", "craft", "enable", "equip", "hold", "open", "place", "press", "read",
+        "right", "select", "shift", "use", "welcome",
+    ];
+    const SUBJECTS: &[&str] = &["i", "it", "these", "they", "this", "we", "you"];
+    const CONNECTIVES: &[&str] = &[
+        "a", "an", "and", "are", "by", "can", "for", "from", "has", "if", "is", "of", "on", "that",
+        "the", "this", "to", "was", "when", "will", "with", "you", "your",
+    ];
+    let contains =
+        |set: &[&str], word: &str| set.iter().any(|item| item.eq_ignore_ascii_case(word));
+    let action = contains(ACTIONS, first);
+    let subject = contains(SUBJECTS, first);
+    let mut markers = contains(CONNECTIVES, first) as usize;
+    let mut body_words = 0;
+    let mut lower_content = false;
+    for word in words {
+        body_words += 1;
+        if contains(CONNECTIVES, word) {
+            markers += 1;
+        } else if word.bytes().all(|byte| byte.is_ascii_lowercase()) {
+            lower_content = true;
+        }
+        if lower_content && (action || (body_words >= 2 && (subject || markers >= 2))) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EntryAction, classify_entry};
+
+    #[test]
+    fn recognizes_existing_korean_without_rewriting_control_codes() {
+        for target in [
+            "§6JEI에서 %s를 찾아요§r",
+            "&AKEI 상태&r",
+            "$(l:item)JEI 안내$()",
+        ] {
+            assert_eq!(
+                classify_entry(
+                    "ko_kr",
+                    "guide.instructions",
+                    "Find %s in JEI",
+                    Some(target)
+                ),
+                EntryAction::Reuse(target),
+            );
+        }
+        assert_eq!(
+            classify_entry("ko_kr", "item.example.hybrid", "RF 충전", Some("RF 충전")),
+            EntryAction::Reuse("RF 충전"),
+        );
+    }
+
+    #[test]
+    fn english_fallbacks_are_not_existing_korean_translations() {
+        for fallback in [
+            None,
+            Some("  \t"),
+            Some("§a$(br)\u{a0}%s§r"),
+            Some("&AREAD THE <b>BOOK</b>&R"),
+            Some("Press the key to read it."),
+            Some("You can open the guide here"),
+            Some("Click here"),
+            Some("This machine transfers energy"),
+        ] {
+            assert_eq!(
+                classify_entry("ko_kr", "guide.open", "Read the book", fallback),
+                EntryAction::Translate,
+                "{fallback:?}",
+            );
+        }
+        assert_eq!(
+            classify_entry(
+                "de_de",
+                "guide.open",
+                "Read the book",
+                Some("Lies das Buch")
+            ),
+            EntryAction::Reuse("Lies das Buch"),
+        );
+        assert_eq!(
+            classify_entry(
+                "en_us",
+                "guide.open",
+                "Lies das Buch",
+                Some("You can read the book")
+            ),
+            EntryAction::Reuse("You can read the book"),
+        );
+    }
+
+    #[test]
+    fn skips_only_clear_literals_not_ordinary_uppercase_words() {
+        for literal in [
+            "  ",
+            "§a%s§r",
+            "12,345.6%",
+            "§e32 RF/t§r",
+            "25 °C",
+            "JEI",
+            "C418",
+            "minecraft:book",
+            "1.20.1",
+        ] {
+            assert_eq!(
+                classify_entry("ko_kr", "status", literal, None),
+                EntryAction::Literal(None)
+            );
+        }
+        for label in ["ON", "OFF", "ON/OFF", "IN", "NO", "GOLD", "Options..."] {
+            assert_eq!(
+                classify_entry("ko_kr", "status", label, Some(label)),
+                EntryAction::Translate
+            );
+        }
+        assert_eq!(
+            classify_entry(
+                "ko_kr",
+                "painting.example.moon.author",
+                "Vincent van Gogh",
+                Some("Vincent van Gogh")
+            ),
+            EntryAction::Literal(Some("Vincent van Gogh")),
+        );
+        assert_eq!(
+            classify_entry(
+                "ko_kr",
+                "screen.quest.title",
+                "A Legendary Journey",
+                Some("The Legend of Zelda")
+            ),
+            EntryAction::Reuse("The Legend of Zelda"),
+        );
+        assert_eq!(
+            classify_entry("ko_kr", "format", "%s", Some("§b%s§r")),
+            EntryAction::Literal(Some("§b%s§r")),
+        );
+    }
+}

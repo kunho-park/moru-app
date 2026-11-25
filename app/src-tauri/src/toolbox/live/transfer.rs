@@ -168,13 +168,9 @@ pub(super) async fn publish(
         .ok_or("이 앱에는 연결할 모루 사이트가 없어요.")?;
     let origin = approved_origin(configured, fields.text("web"))?;
     let token = if fields.flag("token_stdin") {
-        if wb.0.environment.portable()
-            || cfg!(feature = "preview")
-            || origin.as_str().trim_end_matches('/') != PUBLIC_SITE
-        {
+        if wb.0.environment.portable() || origin.as_str().trim_end_matches('/') != PUBLIC_SITE {
             return Err(
-                "미리보기에서는 모루 계정 토큰을 사용하지 않아요. 로컬 사이트에 익명으로만 올려요."
-                    .into(),
+                "모루 계정 토큰은 설치된 앱에서 https://moru.gg에 직접 올릴 때만 사용해요.".into(),
             );
         }
         Some(desktop_token(
@@ -204,7 +200,13 @@ pub(super) async fn publish(
     let job = &selected.job;
     require_publishable(wb, job)?;
     let previous = wb.receipt(job)?;
-    if previous.is_some() && token.is_none() {
+    let update = previous.is_some();
+    if wb.publication_pending(job)? {
+        return Err(
+            "이 작업의 공개 결과를 확인하지 못했어요. 사이트에서 등록 여부를 확인해요.".into(),
+        );
+    }
+    if update && token.is_none() {
         return Err(
             "이미 공개한 번역을 갱신하려면 실제 공개 사이트의 모루 데스크톱 토큰이 필요해요."
                 .into(),
@@ -243,7 +245,12 @@ pub(super) async fn publish(
         ToolStream::Stderr,
         "검수 내용을 다시 확인하고 공개 파일을 만들어요.\n",
     );
-    let receipt = match moru_runtime::publish_job(job, metadata, &web, cancel).await {
+    let result = if update {
+        update_pack(wb, &selected, metadata, &web, cancel).await
+    } else {
+        wb.publish_new(job, metadata, &web, cancel).await
+    };
+    let publication = match result {
         Ok(receipt) => receipt,
         Err(_) if cancel.is_cancelled() => {
             emit(
@@ -254,21 +261,32 @@ pub(super) async fn publish(
         }
         Err(error) => return Err(error),
     };
+    json_line(emit, ToolStream::Stdout, &publication)?;
+    Ok(0)
+}
+
+async fn update_pack(
+    wb: &Workbench,
+    selected: &JobSelection,
+    metadata: PackMetadata,
+    web: &WebClient,
+    cancel: &CancellationToken,
+) -> Result<crate::web::Publication, String> {
+    let job = &selected.job;
+    let receipt = moru_runtime::publish_job(job, metadata, web, cancel)
+        .await
+        .map_err(detail)?;
     let publication = wb.validate_receipt(receipt.pack_id, &receipt.url)?;
     let this = wb.clone();
     let id = job.record.id.clone();
     let data = selected.data.clone();
-    let publication = blocking(move || {
+    blocking(move || {
         let job = paths::open_job(&this, &data, &id)?;
         write_json(&job.dir.join("publication.json"), &publication)?;
         Ok(publication)
     })
     .await
-    .map_err(|error| {
-        format!("사이트에 등록됐지만 작업에 공개 결과를 저장하지 못했어요: {error}")
-    })?;
-    json_line(emit, ToolStream::Stdout, &publication)?;
-    Ok(0)
+    .map_err(|error| format!("사이트에 등록됐지만 작업에 공개 결과를 저장하지 못했어요: {error}"))
 }
 
 fn require_publishable(wb: &Workbench, job: &JobDir) -> Result<(), String> {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowUpRight, Search } from '@lucide/svelte';
+  import { ArrowUpRight, Check, ChevronRight, Search } from '@lucide/svelte';
   import { onMount, tick } from 'svelte';
   import { basename, errorDetail, type Model } from './ipc';
   import { chatgptProvider, localProviders, publicProviders } from './providers';
@@ -7,7 +7,7 @@
   import { groups, toolboxCopy, toolGroup } from './toolboxCopy';
   import {
     availableJobs, chosenJob, cliArgument, cliName, confirmation, disabledReason, initialDraft, isPath, isResuming,
-    jsonShape, needsJobSource, numberBounds, patternLimit, refreshesJobs, required, secretKind, streams, validate,
+    jsonShape, manualSignInLink, needsJobSource, numberBounds, patternLimit, prepareNextRun, refreshesJobs, required, secretKind, streams, validate,
     type ToolContext, type ToolDraft, type ToolEvent, type ToolField, type ToolResult, type ToolSpec, type ToolStream,
   } from './toolboxForm';
   import Window from './Window.svelte';
@@ -24,7 +24,7 @@
   let culture = $derived(toolboxCopy(wb.locale));
   let t = $derived(culture.text);
   let context: ToolContext = $derived({
-    native: wb.client.kind === 'native', preview: wb.previewBuild, webOrigin: wb.webOrigin, folder: wb.folder,
+    native: wb.client.kind === 'native', webOrigin: wb.webOrigin, folder: wb.folder,
     source: wb.pair.source, target: wb.pair.target, translateModel: wb.settings?.translate_model ?? '',
     leadModel: wb.settings?.lead_model ?? '', reviewModel: wb.settings?.review_model ?? '',
     jobs: wb.jobs, selectedJob: wb.job, liveId: wb.liveId,
@@ -69,6 +69,20 @@
   let resume = $derived(selected ? isResuming(selected.id, draft) : false);
   let externalJobs = $derived(Boolean(draft.paths.data_dir));
   let transient = $derived(selectedId === 'auth login');
+  let chatGptLogin = $derived(transient && provider === chatgptProvider);
+  let loginLink = $derived(chatGptLogin && runningId && !cancelRequested && draft.flags.no_browser ? manualSignInLink(output.stdout) : null);
+  let preflight = $derived(selectedId === 'translate' && context.native && !draft.paths.mock);
+  const optionalSettings = new Set(['api_key', 'device', 'timings', 'cache_dir', 'data_dir', 'json', 'offline', 'mock',
+    'no_tm', 'minecraft_version', 'term_style', 'speech_level', 'max_concurrent', 'max_tokens', 'reasoning',
+    'system', 'no_dedup', 'max_batch_chars', 'no_vanilla', 'force', 'glossary_version', 'session', 'web']);
+  let fields = $derived.by(() => {
+    const main: ToolField[] = [], advanced: ToolField[] = [];
+    if (selected) for (const field of selected.fields) {
+      const extra = optionalSettings.has(field.name) && !required(selected, field, draft, context);
+      (extra ? advanced : main).push(field);
+    }
+    return { main, advanced };
+  });
   let accountOutcome = $derived.by(() => {
     if (!result || (selectedId !== 'auth login' && selectedId !== 'auth logout')) return null;
     for (const line of output.stdout.split('\n')) {
@@ -123,6 +137,12 @@
   onMount(() => {
     void load();
     void tick().then(() => document.getElementById(`${uid}-search`)?.focus());
+    return () => {
+      const runId = runningId;
+      if (runId && chatGptLogin && !result) void wb.client.call('toolbox_cancel', { runId }).catch(() => {});
+      draft.stdin = '';
+      clearOutput();
+    };
   });
 
   async function load() {
@@ -169,7 +189,7 @@
       planRequest += 1;
       planModels = { state: 'idle' };
     }
-    if ((name === 'provider' || name === 'base_url') && selected?.stdin === 'secret') draft.stdin = '';
+    if ((name === 'provider' || name === 'base_url' || name === 'web') && selected?.stdin === 'secret') draft.stdin = '';
     if (name === 'provider' && value !== chatgptProvider) draft.flags.no_browser = false;
     if (name === 'provider' && (value === chatgptProvider || localProviders.some(([id]) => id === value))) draft.flags.api_key = false;
     if ((name === 'job' || name === 'resume') && draft.text[name] !== value) {
@@ -253,23 +273,11 @@
       event.preventDefault();
       selectTool(first);
       focusTool(first.id);
-    } else if (event.key === 'Escape' && search) {
+    } else if (event.key === 'Escape') {
       event.preventDefault();
-      search = '';
+      if (search) search = '';
+      else close();
     }
-  }
-
-  function categoryKeys(event: KeyboardEvent, index: number) {
-    if (event.isComposing || event.keyCode === 229) return;
-    const length = categories.length;
-    const next = event.key === 'Home' ? 0 : event.key === 'End' ? length - 1 : event.key === 'ArrowRight' ? (index + 1) % length :
-      event.key === 'ArrowLeft' ? (index + length - 1) % length : null;
-    if (next === null) return;
-    event.preventDefault();
-    const value = categories[next];
-    if (!value) return;
-    category = value;
-    document.getElementById(`${uid}-category-${value}`)?.focus();
   }
 
   function toolKeys(event: KeyboardEvent, id: string) {
@@ -308,14 +316,17 @@
     cancelRequested = false;
     refreshFailed = false;
     problem = null;
-    draft.confirmed = false;
-    draft.stdin = '';
+    prepareNextRun(selected, draft);
     void tick().then(() => document.getElementById(`${uid}-stop`)?.focus());
     try {
       result = await wb.client.call('toolbox_run', { runId, id, values, stdin }, (event) => append(runId, event));
     } catch (error) {
-      problem = hadSecret ? { title: t.secretError } : { title: t.runError, detail: errorDetail(error) };
+      problem = hadSecret ? { title: t.secretError } : transient ? { title: t.runError } : { title: t.runError, detail: errorDetail(error) };
     } finally {
+      if (transient) {
+        output.stdout = output.stdout.split('\n').filter(line => line.startsWith('{')).join('\n');
+        output.stderr = '';
+      }
       cancelRequested = false;
       if (refresh) {
         try {
@@ -323,7 +334,9 @@
           wb.jobs = workspace.jobs.toSorted((a, b) => b.updated_ms - a.updated_ms);
         } catch { refreshFailed = true; }
       }
+      const restoreFocus = document.activeElement?.id === `${uid}-stop`;
       runningId = null;
+      if (restoreFocus) void tick().then(() => document.getElementById(`${uid}-output`)?.focus());
     }
   }
 
@@ -335,8 +348,14 @@
     catch (error) {
       if (runningId !== runId || result) return;
       cancelRequested = false;
-      problem = { title: t.cancelError, detail: errorDetail(error) };
+      problem = transient ? { title: t.cancelError } : { title: t.cancelError, detail: errorDetail(error) };
     }
+  }
+
+  async function copyLoginLink() {
+    if (!loginLink) return;
+    try { await navigator.clipboard.writeText(loginLink); outputNote = t.copied; }
+    catch { outputNote = t.linkCopyError; }
   }
 
   async function copyOutput() {
@@ -373,9 +392,9 @@
   }
 </script>
 
-<Window title={wb.text.toolbox} closeLabel={wb.text.close} {close} {locked} width={1000}>
-  <div class="toolbox">
-    <section class="stack browse" aria-label={wb.text.toolbox}>
+<Window title={wb.text.toolbox} closeLabel={wb.text.close} {close} locked={locked && !(runningId && chatGptLogin)} width={1000}>
+  <div class={['toolbox', { unavailable: !catalogue?.length }]}>
+    <section class="browse" aria-label={wb.text.toolbox}>
       <label class="field-label search-label" for={`${uid}-search`}>
         <span class="sr-only">{t.search}</span><Search size={16} strokeWidth={1.5} />
         <input id={`${uid}-search`} class="field" type="search" placeholder={t.search} autocomplete="off" spellcheck={false}
@@ -393,17 +412,12 @@
       {:else if !catalogue.length}
         <p class="detail-text" role="status">{t.empty}</p>
       {:else}
-        <div class="categories" role="group" aria-label={t.filters}>
-          {#each categories as key, index (key)}
-            <button id={`${uid}-category-${key}`} type="button" aria-pressed={category === key} tabindex={category === key ? 0 : -1}
-              disabled={locked} onclick={() => category = key} onkeydown={(event) => categoryKeys(event, index)}>{culture.category(key)}</button>
-          {/each}
+        <div class="filter-row">
+          <select class="category-select" aria-label={t.filters} disabled={locked} bind:value={category}>
+            {#each categories as key (key)}<option value={key}>{culture.category(key)}</option>{/each}
+          </select>
+          <span class="list-count mono" aria-live="polite">{wb.number(matches.length)} / {wb.number(catalogue.length)}</span>
         </div>
-        {#if !matches.length}
-          <p class="detail-text" role="status">{t.noMatches}</p>
-          <button type="button" class="control" disabled={locked}
-            onclick={() => { category = 'all'; search = ''; document.getElementById(`${uid}-search`)?.focus(); }}>{t.clearFilter}</button>
-        {/if}
         <div id={`${uid}-list`} class="tool-list pane-scroll">
           {#each sections as { group, items } (group)}
             {#if items.length}
@@ -414,7 +428,7 @@
                     <li><button id={`${uid}-tool-${spec.id.replaceAll(' ', '-')}`} type="button" tabindex={tabbableId === spec.id ? 0 : -1}
                       aria-pressed={selectedId === spec.id} disabled={locked} onclick={() => selectTool(spec)}
                       onfocus={() => focusedId = spec.id} onkeydown={(event) => toolKeys(event, spec.id)}>
-                      <span>{culture.name(spec.id)}</span><code class="mono subtle">{spec.id}</code>
+                      <span>{culture.name(spec.id)}</span>{#if selectedId === spec.id}<ChevronRight size={14} aria-hidden="true" />{/if}
                     </button></li>
                   {/each}
                 </ul>
@@ -425,15 +439,15 @@
       {/if}
     </section>
 
-    {#if selected}
+    {#if selected && visibleIds.includes(selected.id)}
       {#key selected.id}
-        <section class="stack operation" aria-labelledby={`${uid}-operation`}>
-          <header>
+        <section class="operation pane-scroll" aria-labelledby={`${uid}-operation`}>
+          <header class="operation-heading">
+            <span class="category-name">{culture.category(toolGroup(selected.id))}</span>
             <h3 id={`${uid}-operation`}>{culture.name(selected.id)}</h3>
-            <code class="mono subtle">{cliName(selected.id)}</code>
           </header>
           <fieldset class="form-fields" disabled={locked} aria-labelledby={`${uid}-operation`}>
-            {#each selected.fields as field (field.name)}
+            {#each fields.main as field (field.name)}
               {@render renderField(selected, field)}
             {/each}
             {#if selected.stdin === 'json'}
@@ -477,39 +491,61 @@
             {:else if selected.id === 'review retranslate' && (context.reviewModel || job?.model)}
               <p class="factline">{culture.field(selected.id, 'model')} <code class="mono">{context.reviewModel || job?.model}</code></p>
             {/if}
+            {#if fields.advanced.length}
+              <details class="advanced">
+                <summary>{t.moreOptions}<span class="mono">{wb.number(fields.advanced.length)}</span>
+                  {#if issue?.field && fields.advanced.some(field => field.name === issue?.field)}<span class="warning-text">{culture.field(selected.id, issue.field)}</span>{/if}
+                </summary>
+                <div class="advanced-fields">
+                  {#each fields.advanced as field (field.name)}{@render renderField(selected, field)}{/each}
+                </div>
+              </details>
+            {/if}
+            {#if (selected.id === 'publish' || selected.id === 'glossary sync') && context.webOrigin}
+              <p class="destination">{culture.field(selected.id, 'web')} <bdi class="mono">{context.webOrigin}</bdi></p>
+            {/if}
+            {#if preflight}<p class="preflight detail-text">{t.preflight}</p>{/if}
             {#if consent}
-              <label class="check-label consent"><input type="checkbox" bind:checked={draft.confirmed} /><span>{t[consent]}</span></label>
+              <label class="check-label consent"><input type="checkbox" aria-required="true" bind:checked={draft.confirmed} /><span>{t[consent]}</span></label>
             {/if}
           </fieldset>
           <div class="run-row">
             {#if issue && !locked}
               <p class="detail-text validation" id={`${uid}-validation`}>
-                {#if issue.field}<strong>{issue.field === 'stdin' ? (secret ? t[secret] : t.jsonInput) : culture.field(selected.id, issue.field)}</strong> · {/if}{t[issue.key]}
+                {#if issue.field}<strong>{issue.field === 'stdin' ? (secret ? t[secret] : t.jsonInput) : culture.field(selected.id, issue.field)}</strong> · {/if}{reportId && issue.key === 'missing' && issue.field === 'stdin' && secret ? t.reenterSecret : t[issue.key]}
               </p>
             {/if}
             {#if runningId && !result}
               <button id={`${uid}-stop`} type="button" class="control" disabled={cancelRequested} onclick={cancel}>{cancelRequested ? t.stopping : t.stop}</button>
             {:else}
-              <button type="button" class="control primary" disabled={locked || Boolean(issue) || Boolean(consent && !draft.confirmed)} onclick={run}>{t.run}</button>
+              <button type="button" class="control primary" disabled={locked || Boolean(issue) || Boolean(consent && !draft.confirmed)} onclick={run}>{preflight ? t.reviewRun : t.run}</button>
             {/if}
           </div>
           {#if problem}{@render problemDetails(problem)}{/if}
           {#if refreshFailed}<p class="detail-text warning-text" role="status">{t.refreshError}</p>{/if}
 
           {#if reportId}
-            <section class="stack output" aria-labelledby={`${uid}-output`}>
+            <section class="output" aria-labelledby={`${uid}-output`}>
               <div class="output-header">
-                <h4 id={`${uid}-output`}>{t.output}</h4>
+                <h4 id={`${uid}-output`} tabindex="-1">{t.output}</h4>
                 <div class="factline" role="status">
                   {#if result}
-                    <strong class={{ 'danger-text': result.exit_code !== 0 }}>
-                      {result.exit_code === 0 ? t.finished : result.exit_code === 130 ? t.stopped : result.exit_code === 124 ? t.timedOut : t.failed}
+                    <strong class={{ 'danger-text': result.exit_code !== 0, completed: result.exit_code === 0 }}>
+                      {#if result.exit_code === 0}<Check size={14} aria-hidden="true" />{/if}{result.exit_code === 0 ? t.finished : result.exit_code === 130 ? t.stopped : result.exit_code === 124 ? t.timedOut : t.failed}
                     </strong><span>{t.exit} <code class="mono">{result.exit_code}</code></span>
                   {:else if runningId}<strong>{cancelRequested ? t.stopping : t.running}</strong>{/if}
                 </div>
               </div>
               {#if accountOutcome}<p class="factline" role="status">{accountOutcome}</p>{/if}
               {#if result?.truncated}<p class="detail-text warning-text" role="status">{t.truncated}</p>{/if}
+              {#if transient}
+                {#if chatGptLogin && runningId && !cancelRequested}
+                  <div class="actions">
+                    <p class="detail-text" role="status">{wb.text.signInWait}</p>
+                    {#if loginLink}<button type="button" class="control" onclick={copyLoginLink}>{t.copyLogin}</button>{/if}
+                  </div>
+                {/if}
+              {:else}
               <div class="actions stream-actions" role="group" aria-label={t.output}>
                 {#each streams as choice (choice)}
                   <button type="button" class="control quiet" aria-pressed={stream === choice} disabled={outputAction !== null}
@@ -522,17 +558,16 @@
               {:else}<p class="detail-text">{runningId ? t.noOutput : t.emptyOutput}</p>{/if}
               <div class="actions">
                 <button type="button" class="control" disabled={!output[stream] || outputAction !== null} onclick={copyOutput}>{t.copy}</button>
-                {#if !transient}
-                  <button type="button" class="control" disabled={locked || !output[stream]} onclick={saveOutput}>{t.save}</button>
-                {/if}
+                <button type="button" class="control" disabled={locked || !output[stream]} onclick={saveOutput}>{t.save}</button>
               </div>
-              {#if transient}<p class="detail-text">{t.transient}</p>{/if}
+              {/if}
               {#if outputNote}<p class="detail-text location" role="status">{outputNote}</p>{/if}
             </section>
           {/if}
 
           <details class="detail-text cli">
             <summary>{t.cli}</summary>
+            <code class="mono syntax">{cliName(selected.id)}</code>
             {#if selected.about && !selected.id.startsWith('auth ') && selected.id !== 'llm chat'}<p lang="en">{selected.about}</p>{/if}
             {#if selected.fields.length}
               <dl>
@@ -548,12 +583,20 @@
           </details>
         </section>
       {/key}
+    {:else if catalogue?.length}
+      <div class="pick-empty">
+        <p class="detail-text" role="status">{matches.length ? t.pickTool : t.noMatches}</p>
+        {#if !matches.length}
+          <button type="button" class="control" disabled={locked}
+            onclick={() => { category = 'all'; search = ''; document.getElementById(`${uid}-search`)?.focus(); }}>{t.clearFilter}</button>
+        {/if}
+      </div>
     {/if}
   </div>
 </Window>
 
 {#snippet problemDetails(value: Problem)}
-  <div class="record-card stack" role="alert">
+  <div class="problem" role="alert">
     <strong class="danger-text">{value.title}</strong>
     {#if value.detail}<details class="detail-text"><summary>{wb.text.raw}</summary><pre class="mono raw-error">{value.detail}</pre></details>{/if}
   </div>
@@ -579,7 +622,7 @@
       <label class="check-label" for={key}>
         <input id={key} type="checkbox" checked={disabled === 'portableOffline' || Boolean(draft.flags[name]) && !disabled}
           disabled={Boolean(disabled)} aria-describedby={description}
-          onchange={(event) => changeFlag(name, event.currentTarget.checked)} /><span>{label}</span>
+          aria-required={must} onchange={(event) => changeFlag(name, event.currentTarget.checked)} /><span>{label}{#if must} <small class="required-mark">{t.required}</small>{/if}</span>
       </label>
       {#if hint}<p id={`${key}-hint`} class="detail-text">{hint}</p>{/if}
     </div>
@@ -688,56 +731,71 @@
 {/snippet}
 
 <style>
-  .toolbox { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(0, 2fr); align-items: start; gap: 20px; }
-  .toolbox :is(button, input, textarea, select):focus-visible { outline: 2px solid var(--cream); outline-offset: 2px; }
-  .browse { min-width: 0; }
+  .toolbox { display: grid; grid-template-columns: minmax(204px, 29%) minmax(0, 1fr); height: min(640px, calc(100dvh - 160px)); }
+  .toolbox.unavailable { height: auto; grid-template-columns: 1fr; }
+  .toolbox :is(button, input, textarea, select, summary):focus-visible { outline: 2px solid var(--cream); outline-offset: 2px; }
+  .browse { min-width: 0; min-height: 0; display: flex; flex-direction: column; align-items: stretch; gap: 12px; padding: 2px 16px 2px 2px; }
   .search-label { position: relative; }
   .search-label :global(svg) { position: absolute; inset-inline-start: 9px; top: 11px; pointer-events: none; }
   .search-label input { width: 100%; min-height: 38px; padding-inline-start: 32px; }
-  .categories { display: flex; flex-wrap: wrap; gap: 4px; }
-  .categories button { min-height: 30px; border-radius: var(--radius-control); padding: 4px 8px; color: var(--fg-muted); }
-  .categories button:hover { background: var(--surface-2); color: var(--fg); }
-  .categories button[aria-pressed='true'] { background: var(--cream); color: var(--on-cream); }
-  .tool-list { max-height: min(56vh, 590px); min-width: 0; padding: 2px 6px 2px 2px; }
-  .tool-list section + section { margin-block-start: 12px; }
-  .tool-list h3 { margin: 0; padding: 4px 8px; color: var(--fg-muted); font-size: var(--text-xs); font-weight: 600; }
+  .filter-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .category-select { min-width: 0; max-width: 76%; height: 32px; padding-inline: 8px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface); font-size: var(--text-sm); }
+  .list-count, .category-name { color: var(--fg-muted); font-size: var(--text-xs); }
+  .tool-list { flex: 1; min-width: 0; padding: 2px 4px 4px 2px; scrollbar-gutter: stable; }
+  .tool-list section + section { margin-block-start: 16px; padding-block-start: 12px; border-block-start: 1px solid var(--line-soft); }
+  .tool-list h3 { display: flex; gap: 6px; margin: 0; padding: 4px 8px 6px; color: var(--fg-muted); font-size: var(--text-xs); font-weight: 600; }
   .tool-list ul { margin: 0; padding: 0; list-style: none; }
-  .tool-list button { display: grid; gap: 0; width: 100%; min-height: 42px; padding: 4px 8px; border-radius: var(--radius-control); text-align: start; }
-  .tool-list button:hover, .tool-list button[aria-pressed='true'] { background: var(--surface-2); }
-  .tool-list button[aria-pressed='true'] { box-shadow: inset 2px 0 var(--cream); color: var(--cream); }
-  .tool-list code { font-size: var(--text-2xs); }
-  .operation { min-width: 0; border-inline-start: 1px solid var(--line); padding-inline-start: 20px; gap: 16px; }
-  .operation h3 { margin: 0; font-size: var(--text-md); font-weight: 650; }
-  .operation header code { font-size: var(--text-xs); }
-  .form-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
-  .form-fields > :is(.field-item, .check-label, .route, p), .field-label:has(textarea), .field-label:has(input[type='password']) { grid-column: 1 / -1; }
+  .tool-list button { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 34px; padding: 6px 8px; border-radius: var(--radius-control); text-align: start; font-size: var(--text-sm); color: var(--fg-2); }
+  .tool-list button :global(svg) { flex: none; }
+  .tool-list button:hover { background: var(--surface-2); }
+  .tool-list button[aria-pressed='true'] { background: var(--cream-soft); color: var(--cream-strong); font-weight: 600; }
+  .operation { min-width: 0; padding: 2px 8px 12px 24px; border-inline-start: 1px solid var(--line); scrollbar-gutter: stable; }
+  .operation-heading { padding-block-end: 16px; margin-block-end: 16px; border-block-end: 1px solid var(--line-soft); }
+  .operation h3 { margin: 4px 0 0; font-size: var(--text-lg); line-height: var(--leading-tight); font-weight: 650; }
+  .form-fields, .advanced-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 16px 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
+  .form-fields > :is(.field-item, .check-label, .route, p, details), .advanced-fields > .field-item, .field-label:has(textarea), .field-label:has(input[type='password']) { grid-column: 1 / -1; }
   .field-item { display: grid; gap: 4px; min-width: 0; }
   .inline-label { display: block; }
-  .required-mark { color: var(--fg-muted); font-size: var(--text-2xs); margin-inline-start: 2px; }
-  .route, .consent { padding: 8px; border: 1px solid var(--line); border-radius: var(--radius-control); }
+  .required-mark { color: var(--cream); background: var(--cream-soft); border-radius: 3px; padding: 1px 4px; font-size: var(--text-2xs); margin-inline-start: 3px; }
+  .route { display: grid; gap: 4px; justify-items: start; }
+  .advanced { border-block: 1px solid var(--line-soft); font-size: var(--text-sm); }
+  .advanced summary { padding-block: 10px; color: var(--fg-2); cursor: pointer; }
+  .advanced summary span { margin-inline-start: 6px; color: var(--fg-muted); font-size: var(--text-xs); }
+  .advanced-fields { padding-block: 4px 16px; }
+  .consent, .preflight { padding: 10px 12px; border-inline-start: 2px solid var(--cream); background: var(--bg); font-size: var(--text-sm); }
+  .destination { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--fg-muted); font-size: var(--text-xs); }
+  .destination bdi { color: var(--fg); }
   .multi-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
-  .run-row { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-  .run-row button { flex: none; }
+  .run-row { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-block: 16px; }
+  .run-row button { flex: none; min-width: 80px; }
   .validation { margin-inline-end: auto; }
-  .output { border-block-start: 1px solid var(--line); padding-block-start: 12px; }
+  .output { display: grid; gap: 10px; border-block-start: 1px solid var(--line); padding-block: 16px; }
   .output-header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
-  .output-header h4 { font-size: var(--text-sm); font-weight: 650; }
+  .output-header h4 { margin: 0; font-size: var(--text-base); font-weight: 650; }
+  .output-header strong { display: inline-flex; align-items: center; gap: 4px; }
+  .output-header .completed { color: var(--ok); }
   .output-header .danger-text { color: var(--danger); }
-  .stream-actions button[aria-pressed='true'] { background: var(--surface-2); color: var(--cream); }
+  .stream-actions { border-block-end: 1px solid var(--line-soft); }
+  .stream-actions button { margin-block-end: -1px; border: 0; border-block-end: 2px solid transparent; border-radius: 0; }
+  .stream-actions button[aria-pressed='true'] { border-block-end-color: var(--cream); color: var(--cream); }
   textarea.field { resize: vertical; }
-  .transcript { min-width: 0; width: 100%; min-height: 110px; font-size: var(--text-xs); }
+  .transcript { min-width: 0; width: 100%; min-height: 110px; padding: 12px; background: var(--bg-deep); border-color: var(--line-soft); font-size: var(--text-xs); }
   .location { overflow-wrap: anywhere; }
   .cli { border-block-start: 1px solid var(--line); padding-block-start: 8px; }
+  .syntax { display: block; color: var(--fg); margin-block: 12px 8px; }
   .cli p, .cli dl { margin-block-start: 8px; }
-  .cli dl { display: grid; grid-template-columns: minmax(100px, max-content) minmax(0, 1fr); gap: 4px 12px; }
+  .cli dl { display: grid; grid-template-columns: minmax(100px, 36%) minmax(0, 1fr); gap: 4px 12px; overflow-wrap: anywhere; }
   .cli dt { color: var(--fg-2); }
+  .pick-empty { display: grid; gap: 12px; align-content: center; justify-items: center; border-inline-start: 1px solid var(--line); padding: 16px; }
+  .problem { margin-block: 8px; padding-inline-start: 12px; border-inline-start: 2px solid var(--danger); overflow-wrap: anywhere; }
   @media (max-width: 700px) {
-    .toolbox { grid-template-columns: minmax(0, 1fr); gap: 12px; }
-    .tool-list { max-height: min(28vh, 210px); }
-    .operation { border-inline-start: 0; padding-inline-start: 0; border-block-start: 1px solid var(--line); padding-block-start: 12px; }
+    .toolbox { height: auto; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+    .browse { padding-inline-end: 2px; }
+    .tool-list { flex: auto; max-height: min(24vh, 190px); }
+    .operation { border-inline-start: 0; padding-inline: 2px; border-block-start: 1px solid var(--line); padding-block-start: 16px; }
   }
   @media (max-width: 480px) {
-    .form-fields { grid-template-columns: minmax(0, 1fr); }
+    .form-fields, .advanced-fields { grid-template-columns: minmax(0, 1fr); }
     .cli dl { grid-template-columns: minmax(0, 1fr); gap: 4px; }
     .cli dd { margin-block-end: 8px; }
   }

@@ -11,6 +11,10 @@ export type Settings = Record<ModelRole, string> & {
   ui_locale: Locale;
 };
 export type Account = { name: string };
+export type LauncherId = 'curseforge' | 'modrinth' | 'prism' | 'multimc';
+export type LauncherRoot = { launcher: LauncherId; path: string | null; custom: boolean };
+export type LauncherInstance = { id: string; launcher: LauncherId; name: string; path: string };
+export type LauncherList = { roots: LauncherRoot[]; instances: LauncherInstance[] };
 export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
 export type ChatGptProfile = { id: string; label: string; active: boolean };
 export type Usage = { calls: number; input: number; output: number; cache_read: number; cache_write: number; cost: number };
@@ -28,6 +32,7 @@ export type Job = {
   is_example: boolean;
   is_mock: boolean;
   publication: Publication | null;
+  publication_pending: boolean;
   created_ms: number;
   updated_ms: number;
 };
@@ -83,8 +88,10 @@ export type JobEvent =
   | { event: 'job'; job: Job }
   | { event: 'plan'; total: number; settled: number }
   | { event: 'progress'; file: string; done: number; total: number }
-  | { event: 'batch_started'; request_id: number; file: string; key: string; entries: number }
-  | { event: 'batch_finished'; request_id: number }
+  | { event: 'batch_started'; request_id: number; file: string; key: string; entries: number;
+      stage: 'translate' | 'missing' | 'refine' | 'unchanged'; samples: {key: string; source: string}[] }
+  | { event: 'batch_finished'; request_id: number; status: 'success' | 'partial' | 'error' | 'cancelled';
+      reason: 'validation' | 'quota' | 'transport' | 'output' | null; samples: {key: string; translated: string | null; errors: string[]}[] }
   | { event: 'entry_done'; key: string; source: string; translated: string }
   | { event: 'entry_failed'; file: string; key: string; errors: string[] }
   | { event: 'usage'; usage: Usage }
@@ -126,8 +133,8 @@ type Commands = {
   workspace_state: [Empty, Workspace];
   chatgpt_account: [Empty, ChatGptAccount];
   chatgpt_profiles: [Empty, ChatGptProfile[]];
-  chatgpt_login: [{profile?: string | null; newAccount?: boolean}, ChatGptAccount];
-  chatgpt_cancel: [Empty, ChatGptAccount];
+  chatgpt_login: [{attemptId: string; profile?: string | null; newAccount?: boolean}, ChatGptAccount];
+  chatgpt_cancel: [{attemptId: string}, ChatGptAccount];
   chatgpt_logout: [Empty, ChatGptAccount];
   open_provider_page: [{page:'claude' | 'anthropic_console' | 'anthropic_terms' | 'chatgpt_usage'}, null];
   toolbox_catalog: [Empty, ToolSpec[]];
@@ -137,6 +144,9 @@ type Commands = {
   toolbox_save: [{runId:string;stream:ToolStream}, string | null];
   choose_folder: [Empty, string | null];
   choose_example: [Empty, string];
+  list_launchers: [Empty, LauncherList];
+  choose_launcher_root: [{launcher: LauncherId; reset: boolean}, LauncherList];
+  select_launcher_instance: [{id: string}, string];
   scan_selected: [LanguagePair, Scan];
   picture_list: [Empty, {path:string; asset:string}[]];
   picture_open: [{path:string}, {id:string; width:number; height:number; png:string}];
@@ -162,7 +172,8 @@ type Commands = {
   review_undo: [JobArg & { batch: number }, ReviewBatch];
   export_job: [JobArg, ExportResult | null];
   publish_job: [JobArg, Publication];
-  login_web: [Empty, Account];
+  login_web: [{attemptId: string}, Account | null];
+  cancel_web_login: [{attemptId: string}, null];
   logout_web: [Empty, null];
   join_community: [Empty, null];
   open_pack: [JobArg, null];

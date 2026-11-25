@@ -3,6 +3,7 @@
 //! transport retries, the memory and the export.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,14 +12,17 @@ use indexmap::IndexMap;
 use moru_core::glossary::{LangPair, TermOrigin, TermRule};
 use moru_core::lock::{Lock, Origin};
 use moru_core::scanner::Scanner;
-use moru_translate::job::{JobDir, JobRecord, JobState, PauseReason, now_ms};
+use moru_translate::job::{
+    JobDir, JobRecord, JobState, PauseReason, identity, now_ms, source_digest,
+};
+use moru_translate::lane::{WorkerStage, WorkerStatus};
 use moru_translate::model::{echo, user_fields};
 use moru_translate::prompt::{Messages, SpeechLevel, TermStyle};
 use moru_translate::{
     EntryStatus, JobControl, JobOptions, JobRun, Lane, LaneConfig, LaneEvent, LaneFile, Reply,
     ScriptedModel, StaticTerms, Stop, TmMemory, TransportPolicy, lane_files, run_job,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -165,7 +169,7 @@ async fn replay(run: &Value, systems: &[Value]) {
     }
     let mut rules = store_rules(run);
     if run["harvest"].as_bool().unwrap() {
-        moru_translate::sources::harvest_into(&mut rules, &input);
+        moru_translate::sources::harvest_into(&mut rules, &input, target);
     }
     let terms = StaticTerms::new(rules);
     let config = LaneConfig {
@@ -267,7 +271,15 @@ async fn validator_failures_are_retried_then_given_up() {
         session: "s".to_owned(),
     };
     let control = JobControl::new();
-    let events = |_: &LaneEvent| {};
+    let stages = Mutex::new(Vec::new());
+    let events = |event: &LaneEvent| {
+        if let LaneEvent::BatchStarted { stage, samples, .. } = event {
+            stages
+                .lock()
+                .unwrap()
+                .push((*stage, samples[0].key.clone()));
+        }
+    };
     let terms = StaticTerms::default();
     let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
     let outcome = lane.run(&files("de_de")).await;
@@ -318,6 +330,16 @@ async fn validator_failures_are_retried_then_given_up() {
             .iter()
             .any(|u| u.contains("retry: the prior attempt copied the source unchanged"))
     );
+    let stages = stages.into_inner().unwrap();
+    assert_eq!(stages.len(), model.requests().len());
+    for (stage, key) in [
+        (WorkerStage::Missing, MISSING_KEY),
+        (WorkerStage::Refine, DROP_TOKEN_KEY),
+        (WorkerStage::Refine, GIVE_UP_KEY),
+    ] {
+        assert!(stages.iter().any(|(s, k)| *s == stage && k == key));
+    }
+    assert!(stages.iter().any(|(s, _)| *s == WorkerStage::Unchanged));
 }
 
 // --- jobs ---------------------------------------------------------------------------
@@ -351,6 +373,109 @@ fn plain_options() -> JobOptions {
 }
 
 #[tokio::test]
+async fn worker_replies_follow_the_actual_request_not_the_last_active_file() {
+    let file = |path: &str, source| LaneFile {
+        path: path.into(),
+        handler: "language".into(),
+        namespace: "test".into(),
+        source,
+        existing: IndexMap::new(),
+    };
+    let files = [
+        file(
+            "left.json",
+            IndexMap::from([
+                ("same".into(), "café ".repeat(40)),
+                ("lost".into(), "An open door".into()),
+                ("damage".into(), "Durability: %s".into()),
+                ("fourth".into(), "Hidden chest".into()),
+            ]),
+        ),
+        file(
+            "right.json",
+            IndexMap::from([("same".into(), "A garden gate".into())]),
+        ),
+    ];
+    let model = ScriptedModel::new("test/concurrent", |messages: &Messages| {
+        if user_fields(&messages.user)["context"].contains("right.json") {
+            return Reply::error(Some(402), "private diagnostic fixture marker");
+        }
+        Reply::text(serde_json::json!({
+            "reasoning": "not part of the public reply",
+            "translations": {"same":"왼쪽", "damage":"내구도", "fourth":"상자", "invented":"not asked"}
+        }).to_string()).after(Duration::from_millis(20))
+    });
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "ko_kr"),
+        options: JobOptions {
+            max_refine: 0,
+            ..plain_options()
+        },
+        transport: quick_transport(),
+        session: "worker-ledger".into(),
+    };
+    let log = Mutex::new(Vec::new());
+    let events = |event: &LaneEvent| {
+        let wire = serde_json::to_value(event).unwrap();
+        let text = wire.to_string();
+        for private in [
+            "private diagnostic fixture marker",
+            "not part of the public reply",
+            "not asked",
+        ] {
+            assert!(!text.contains(private));
+        }
+        if matches!(
+            event,
+            LaneEvent::BatchStarted { .. } | LaneEvent::BatchFinished { .. }
+        ) {
+            log.lock().unwrap().push(wire);
+        }
+    };
+    let control = JobControl::new();
+    let terms = StaticTerms::default();
+    let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
+    assert!(matches!(lane.run(&files).await.stop, Stop::Paused(_)));
+    assert_eq!(model.requests().len(), 2);
+    let log = log.into_inner().unwrap();
+    let [left, right, refused, partial] = log.as_slice() else {
+        panic!("unexpected worker exchange: {log:?}");
+    };
+    assert_eq!(left["file"], "left.json");
+    assert_eq!(right["file"], "right.json");
+    assert_ne!(left["request_id"], right["request_id"]);
+    assert_eq!(left["stage"], "translate");
+    assert_eq!(left["entries"], 4);
+    assert_eq!(left["samples"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        left["samples"][0]["source"],
+        format!("{}…", "café ".repeat(32))
+    );
+    assert_eq!(right["samples"][0]["source"], "A garden gate");
+    assert_eq!(refused["request_id"], right["request_id"]);
+    assert_eq!(refused["status"], "error");
+    assert_eq!(refused["reason"], "quota");
+    assert_eq!(refused["samples"], serde_json::json!([]));
+    assert_eq!(partial["request_id"], left["request_id"]);
+    assert_eq!(partial["status"], "partial");
+    assert_eq!(partial["reason"], "validation");
+    let samples = partial["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 3);
+    assert_eq!(samples[0]["key"], "same");
+    assert_eq!(samples[0]["translated"], "왼쪽");
+    assert_eq!(samples[1]["key"], "lost");
+    assert_eq!(samples[1]["translated"], Value::Null);
+    assert_eq!(samples[1]["errors"][0], "missing translation for this key");
+    assert_eq!(samples[2]["translated"], "내구도");
+    assert!(
+        samples[2]["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("dropped")
+    );
+}
+
+#[tokio::test]
 async fn pause_finishes_in_flight_batches_and_resume_sends_nothing_twice() {
     let dir = tempfile::tempdir().unwrap();
     let mut job = new_job(dir.path(), "ja_jp", "test/echo", plain_options());
@@ -370,7 +495,7 @@ async fn pause_finishes_in_flight_batches_and_resume_sends_nothing_twice() {
                 log.lock().unwrap().push("pause".to_owned());
             }
         }
-        LaneEvent::BatchFinished { request_id } => {
+        LaneEvent::BatchFinished { request_id, .. } => {
             log.lock().unwrap().push(format!("finish {request_id}"))
         }
         _ => {}
@@ -616,10 +741,11 @@ async fn cancel_drops_what_is_in_flight() {
         echo(messages).after(Duration::from_secs(30))
     }));
     let control = JobControl::new();
-    let events = |event: &LaneEvent| {
-        if matches!(event, LaneEvent::BatchStarted { .. }) {
-            control.cancel();
-        }
+    let completions = Mutex::new(Vec::new());
+    let events = |event: &LaneEvent| match event {
+        LaneEvent::BatchStarted { .. } => control.cancel(),
+        LaneEvent::BatchFinished { status, .. } => completions.lock().unwrap().push(*status),
+        _ => {}
     };
     let terms = StaticTerms::default();
     let outcome = tokio::time::timeout(
@@ -641,6 +767,7 @@ async fn cancel_drops_what_is_in_flight() {
     .expect("cancel stops at once")
     .unwrap();
     assert_eq!(outcome.stop, Stop::Cancelled);
+    assert_eq!(*completions.lock().unwrap(), [WorkerStatus::Cancelled]);
     assert_eq!(job.record.state, JobState::Cancelled);
     assert!(job.checkpoint.load().unwrap().entries.is_empty());
 }
@@ -801,4 +928,349 @@ async fn a_second_run_is_answered_by_the_translation_memory() {
     let memory = TmMemory::new(moru_core::tm::Tm::open(&path).unwrap(), &changed);
     let (again, _) = run_with(&memory, "ko_kr").await;
     assert_eq!(again.len(), first.len());
+}
+
+fn write_lang(dir: &Path, source: &Value, target: &Value) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("en_us.json"), serde_json::to_vec(source).unwrap()).unwrap();
+    fs::write(dir.join("ko_kr.json"), serde_json::to_vec(target).unwrap()).unwrap();
+}
+
+fn scanned_korean_files(pack: &Path) -> Vec<LaneFile> {
+    let scan = Scanner::new("en_us", "ko_kr", &[]).scan(pack).unwrap();
+    let (files, unsupported) = lane_files(&scan, None);
+    assert!(unsupported.is_empty(), "{unsupported:?}");
+    assert_eq!(files.len(), 1);
+    files
+}
+
+#[tokio::test]
+async fn a_mod_with_complete_korean_localization_never_calls_the_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let pack = temp.path().join("pack");
+    let input = temp.path().join("jar");
+    let human = "§6JEI에서 %s를 찾아요§r";
+    write_lang(
+        &input.join("assets/example/lang"),
+        &json!({
+            "guide.find": "§6Find %s in JEI§r",
+            "gui.done": "Done",
+            "stat.energy": "32 RF/t",
+            "stat.plugin": "JEI",
+            "stat.arg": "%s",
+        }),
+        &json!({"guide.find": human, "gui.done": "완료", "stat.plugin": "JEI"}),
+    );
+    let archive = pack.join("mods/example.jar");
+    moru_core::output::create_zip_from_directory(&input, &archive).unwrap();
+    let original = fs::read(&archive).unwrap();
+    let files = scanned_korean_files(&pack);
+    let model = ScriptedModel::new("test/unexpected", |_: &Messages| {
+        panic!("no entry should have reached the model")
+    });
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "ko_kr"),
+        options: JobOptions::default(),
+        transport: quick_transport(),
+        session: "test".to_owned(),
+    };
+    let terms = StaticTerms::default();
+    let control = JobControl::new();
+    let events = |event: &LaneEvent| {
+        if let LaneEvent::Plan { total, settled } = event {
+            assert_eq!((*total, *settled), (0, 0));
+        }
+    };
+    let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
+    let outcome = lane.run(&files).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert!(model.requests().is_empty());
+    assert_eq!(outcome.stats.usage.calls, 0);
+    assert_eq!(outcome.stats.skipped_entries, 5);
+    let outputs = moru_translate::file_outputs(&outcome.entries, &files, "test/unexpected");
+    assert_eq!(outputs[0].full["guide.find"], human);
+    assert!(outputs[0].fresh.is_empty());
+    assert_eq!(fs::read(archive).unwrap(), original);
+}
+
+#[tokio::test]
+async fn a_partial_korean_pack_only_sends_missing_or_untranslated_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let pack = temp.path().join("pack");
+    let lang = pack.join("kubejs/assets/example/lang");
+    let human = "  §dJEI에서 %1$s를 찾아요§r  ";
+    write_lang(
+        &lang,
+        &json!({
+            "gui.keep": "§6Find %1$s in JEI§r",
+            "gui.copy": "Read the guide",
+            "gui.reworded": "Open the toolbox",
+            "gui.blank": "Change difficulty",
+            "gui.missing": "Adjust brightness",
+            "gui.controls": "§eContinue with %s§r",
+            "gui.on": "ON",
+            "gui.off": "OFF",
+            "stat.energy": "32 RF/t",
+            "stat.plugin": "JEI",
+            "stat.value": "%s / %s",
+            "stat.number": "75%",
+            "painting.example.moon.author": "Vincent van Gogh",
+        }),
+        &json!({
+            "gui.keep": human,
+            "gui.copy": "&AREAD THE <b>GUIDE</b>&R",
+            "gui.reworded": "Click here to open the menu",
+            "gui.blank": " \t",
+            "gui.controls": "§e%s§r",
+            "gui.on": "on",
+            "stat.plugin": "JEI",
+            "painting.example.moon.author": "Vincent van Gogh",
+        }),
+    );
+    let original_source = fs::read(lang.join("en_us.json")).unwrap();
+    let original_target = fs::read(lang.join("ko_kr.json")).unwrap();
+    let files = scanned_korean_files(&pack);
+    let model = ScriptedModel::new("test/korean", |_: &Messages| {
+        Reply::text(
+            json!({"translations": {
+                "gui.copy": "안내서를 읽어요",
+                "gui.reworded": "도구 상자를 열어요",
+                "gui.blank": "난이도를 바꿔요",
+                "gui.missing": "밝기를 조절해요",
+                "gui.controls": "{{COLOR}}{{ARG}}로 계속해요{{RESET}}",
+                "gui.on": "켬",
+                "gui.off": "끔",
+            }})
+            .to_string(),
+        )
+    });
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "ko_kr"),
+        options: plain_options(),
+        transport: quick_transport(),
+        session: "test".to_owned(),
+    };
+    let control = JobControl::new();
+    let terms = StaticTerms::default();
+    let events = |event: &LaneEvent| {
+        if let LaneEvent::Plan { total, settled } = event {
+            assert_eq!((*total, *settled), (7, 0));
+        }
+    };
+    let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
+    let outcome = lane.run(&files).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    let users = user_messages(&model);
+    assert_eq!(users.len(), 1);
+    let sent: IndexMap<String, String> =
+        serde_json::from_str(&user_fields(&users[0])["entries"]).unwrap();
+    assert_eq!(sent.len(), 7);
+    for (key, text) in [
+        ("gui.copy", "Read the guide"),
+        ("gui.reworded", "Open the toolbox"),
+        ("gui.blank", "Change difficulty"),
+        ("gui.missing", "Adjust brightness"),
+        ("gui.controls", "{{COLOR}}Continue with {{ARG}}{{RESET}}"),
+        ("gui.on", "ON"),
+        ("gui.off", "OFF"),
+    ] {
+        assert_eq!(sent.get(key).map(String::as_str), Some(text), "{key}");
+    }
+    assert_eq!(outcome.stats.translated_entries, 7);
+    assert_eq!(outcome.stats.skipped_entries, 6);
+    let outputs = moru_translate::file_outputs(&outcome.entries, &files, "test/korean");
+    assert_eq!(outputs[0].full["gui.keep"], human);
+    assert!(!outputs[0].fresh.contains_key("gui.keep"));
+
+    let out = temp.path().join("exports");
+    let mut record = new_job(temp.path(), "ko_kr", "test/korean", plain_options()).record;
+    record.modpack = pack.to_str().unwrap().to_owned();
+    let generated = moru_translate::export(
+        &record,
+        out.to_str().unwrap(),
+        None,
+        &outcome.entries,
+        &files,
+    )
+    .unwrap();
+    assert!(generated.errors.is_empty(), "{:?}", generated.errors);
+    assert_eq!(generated.override_files.len(), 1);
+    let merged: Value =
+        serde_json::from_slice(&fs::read(&generated.override_files[0]).unwrap()).unwrap();
+    assert_eq!(merged["gui.keep"], human);
+    assert_eq!(merged["gui.controls"], "§e%s로 계속해요§r");
+    assert_eq!(merged["stat.value"], "%s / %s");
+    assert_eq!(fs::read(lang.join("en_us.json")).unwrap(), original_source);
+    assert_eq!(fs::read(lang.join("ko_kr.json")).unwrap(), original_target);
+}
+
+#[tokio::test]
+async fn installed_targets_win_and_resume_reuses_only_matching_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = new_job(dir.path(), "ko_kr", "test/korean", plain_options());
+    let path = "kubejs/assets/example/lang/en_us.json";
+    let installed = "§6JEI 안내§r";
+    let changed = "Open the revised guide";
+    let paid = "Look up recipes";
+    let old = "Read the previous guide";
+    let file = LaneFile {
+        path: path.to_owned(),
+        handler: "language".to_owned(),
+        namespace: "example".to_owned(),
+        source: [
+            ("gui.installed", "Open JEI guide"),
+            ("gui.changed", changed),
+            ("gui.paid", paid),
+        ]
+        .map(|(key, text)| (key.to_owned(), text.to_owned()))
+        .into_iter()
+        .collect(),
+        existing: [
+            ("gui.installed", installed),
+            ("gui.changed", "Use the open button"),
+        ]
+        .map(|(key, text)| (key.to_owned(), text.to_owned()))
+        .into_iter()
+        .collect(),
+    };
+    job.checkpoint
+        .start(json!({"identity": identity(&fixture(), "en_us", "ko_kr")}))
+        .unwrap();
+    job.checkpoint
+        .record_batch(
+            path,
+            &[
+                (
+                    "gui.installed".to_owned(),
+                    source_digest("Open JEI guide"),
+                    "이전 모델의 결과".to_owned(),
+                ),
+                (
+                    "gui.changed".to_owned(),
+                    source_digest(old),
+                    "이전 안내".to_owned(),
+                ),
+                (
+                    "gui.paid".to_owned(),
+                    source_digest(paid),
+                    "조합법 확인".to_owned(),
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+    let tm = moru_core::tm::Tm::open_in_memory().unwrap();
+    let memory = TmMemory::new(tm, &[]);
+    let version = memory.glossary_version();
+    assert!(
+        memory
+            .tm()
+            .remember(&LangPair::new("en_us", "ko_kr"), old, "이전 안내", version)
+    );
+    assert!(memory.tm().remember(
+        &LangPair::new("de_de", "ko_kr"),
+        changed,
+        "다른 언어",
+        version
+    ));
+    let model = ScriptedModel::new("test/korean", |_: &Messages| {
+        Reply::text(json!({"translations":{"gui.changed":"새 안내를 열어요"}}).to_string())
+    });
+    let outcome = run_job(
+        &mut job,
+        JobRun {
+            files: &[file],
+            model: &model,
+            terms: &StaticTerms::default(),
+            memory: Some(&memory),
+            control: &JobControl::new(),
+            events: &|_: &LaneEvent| {},
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.stop, Stop::Completed);
+    let users = user_messages(&model);
+    assert_eq!(users.len(), 1);
+    assert_eq!(requested_keys(&users[0]), ["gui.changed"]);
+    let translated = |key| {
+        outcome
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap()
+            .translated_text
+            .as_deref()
+            .unwrap()
+    };
+    assert_eq!(translated("gui.installed"), installed);
+    assert_eq!(translated("gui.changed"), "새 안내를 열어요");
+    assert_eq!(translated("gui.paid"), "조합법 확인");
+}
+
+#[tokio::test]
+async fn a_reworded_english_model_answer_is_not_graph_context_or_memory() {
+    let temp = tempfile::tempdir().unwrap();
+    write_lang(
+        &temp.path().join("kubejs/assets/example/lang"),
+        &json!({
+            "item.example.wrench": "Wrench",
+            "item.example.wrench.tooltip": "Tighten the assembly with the Wrench.",
+        }),
+        &json!({}),
+    );
+    let files = scanned_korean_files(temp.path());
+    let english = "Click here to open the guide";
+    let model = ScriptedModel::new("test/korean", move |messages: &Messages| {
+        let keys = requested_keys(&messages.user);
+        let text = if keys == ["item.example.wrench"] {
+            json!({"translations": {"item.example.wrench": english}})
+        } else {
+            assert_eq!(keys, ["item.example.wrench.tooltip"]);
+            json!({"translations": {"item.example.wrench.tooltip": "렌치로 조여요."}})
+        };
+        Reply::text(text.to_string())
+    });
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "ko_kr"),
+        options: JobOptions::default(),
+        transport: quick_transport(),
+        session: "test".to_owned(),
+    };
+    let memory = TmMemory::new(moru_core::tm::Tm::open_in_memory().unwrap(), &[]);
+    let control = JobControl::new();
+    let terms = StaticTerms::default();
+    let lane = Lane::new(
+        &config,
+        &model,
+        &terms,
+        Some(&memory),
+        &control,
+        &|_: &LaneEvent| {},
+        None,
+        None,
+    );
+    let outcome = lane.run(&files).await;
+    let users = user_messages(&model);
+    assert_eq!(users.len(), 2, "two waves, no extra retry");
+    assert!(!users.iter().any(|user| user.contains(english)));
+    let invalid = outcome
+        .entries
+        .iter()
+        .find(|entry| entry.key == "item.example.wrench")
+        .unwrap();
+    assert_eq!(invalid.status, EntryStatus::Warning);
+    assert!(
+        invalid
+            .errors
+            .iter()
+            .any(|error| error.contains("still appears to be in English"))
+    );
+    assert_eq!(
+        memory
+            .tm()
+            .exact(&config.pair, "Wrench", memory.glossary_version()),
+        None,
+    );
 }

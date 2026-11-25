@@ -1,5 +1,6 @@
 use super::*;
 use moru_llm::auth::secret::MemoryBackend;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 use tokio::time::{Duration, timeout};
 
@@ -112,6 +113,51 @@ fn callback_requires_exact_state_and_issued_client_without_trusting_granted_scop
     );
 }
 
+#[tokio::test]
+async fn only_a_validated_callback_can_close_its_browser_tab() {
+    async fn request(port: u16, query: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                format!("GET /auth/callback?{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    let auth = oauth::Authorization::start(Uuid::new_v4(), Some(CLIENT), None, false)
+        .await
+        .unwrap();
+    let port = url::Url::parse(&auth.redirect_uri).unwrap().port().unwrap();
+    let state = auth
+        .url
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1;
+    let callback = tokio::spawn(auth.callback.wait());
+    let wrong = request(port, "state=not-fresh&code=fixture-code").await;
+    assert!(wrong.starts_with("HTTP/1.1 400 Bad Request"));
+    assert!(!wrong.contains("window.close"));
+    let right = request(port, &format!("state={state}&code=fixture-code")).await;
+    assert!(right.starts_with("HTTP/1.1 200 OK"));
+    assert!(right.contains("window.close()"));
+    assert!(right.contains("close this tab if it stays open"));
+    assert!(!right.contains("fixture-code") && !right.contains(state.as_ref()));
+    let (headers, body) = right.split_once("\r\n\r\n").unwrap();
+    assert!(headers.contains(&format!("Content-Length: {}\r\n", body.len())));
+    assert!(matches!(
+        callback.await.unwrap().unwrap(),
+        CallbackResult::Code { .. }
+    ));
+}
+
 fn chatgpt(data: &std::path::Path, secrets: MemoryBackend, enabled: bool) -> ChatGpt {
     ChatGpt::with_store(
         enabled,
@@ -207,13 +253,10 @@ async fn profile_selection_is_verified_and_logout_revokes_the_generation_not_oth
 async fn cancellation_discards_a_late_verified_result() {
     let dir = tempfile::tempdir().unwrap();
     let chatgpt = chatgpt(dir.path(), MemoryBackend::new(), true);
-    let login = Arc::new(Login::new());
-    {
-        let mut state = chatgpt.0.state.lock().await;
-        chatgpt.loaded(&mut state).await.unwrap();
-        state.login = Some(Arc::clone(&login));
-        login.request_cancel();
-    }
+    chatgpt.account().await.unwrap();
+    let login = Arc::new(Login::new(None));
+    lock(&chatgpt.0.attempts).active = Some(Arc::clone(&login));
+    login.request_cancel();
     assert_eq!(chatgpt.account().await.unwrap(), ChatGptAccount::SigningIn);
     chatgpt
         .finish_login(
@@ -272,9 +315,11 @@ async fn manual_reauthorization_omits_identity_hints_and_cancels_its_listener() 
     assert_eq!(redirect.host_str(), Some("127.0.0.1"));
     assert_eq!(redirect.path(), "/auth/callback");
     assert_eq!(
-        chatgpt.cancel().await.unwrap(),
-        ChatGptAccount::NeedsConsent
+        chatgpt.cancel(Uuid::new_v4()).await.unwrap(),
+        ChatGptAccount::SigningIn
     );
+    let attempt = lock(&chatgpt.0.attempts).active.clone().unwrap();
+    attempt.request_cancel();
     assert_eq!(login.await.unwrap().unwrap(), ChatGptAccount::NeedsConsent);
     let address = (std::net::Ipv4Addr::LOCALHOST, redirect.port().unwrap());
     assert!(tokio::net::TcpStream::connect(address).await.is_err());
@@ -299,7 +344,7 @@ async fn dropping_a_manual_login_abandons_only_its_attempt() {
         .await
         .unwrap()
         .unwrap();
-    let attempt = chatgpt.0.state.lock().await.login.clone().unwrap();
+    let attempt = lock(&chatgpt.0.attempts).active.clone().unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     assert_eq!(
@@ -310,7 +355,75 @@ async fn dropping_a_manual_login_abandons_only_its_attempt() {
         ChatGptAccount::SignedOut,
     );
     assert!(attempt.cancelled());
-    assert!(chatgpt.0.state.lock().await.login.is_none());
+    assert!(lock(&chatgpt.0.attempts).active.is_none());
+}
+
+#[tokio::test]
+async fn scoped_cancel_prevents_delayed_launch_and_closes_the_pending_callback_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let chatgpt = chatgpt(dir.path(), MemoryBackend::new(), true);
+    let stale = Uuid::new_v4();
+    assert_eq!(
+        chatgpt.cancel(stale).await.unwrap(),
+        ChatGptAccount::SignedOut
+    );
+    assert_eq!(
+        chatgpt
+            .start_login(
+                |_| panic!("cancelled attempt must not launch"),
+                Some(stale),
+                None,
+                false,
+            )
+            .await
+            .unwrap(),
+        ChatGptAccount::SignedOut
+    );
+
+    let id = Uuid::new_v4();
+    let (send, receive) = oneshot::channel();
+    let (release, block) = std::sync::mpsc::channel();
+    let app = chatgpt.clone();
+    let login = tokio::spawn(async move {
+        app.start_login(
+            move |url| {
+                let redirect = url
+                    .query_pairs()
+                    .find(|(name, _)| name == "redirect_uri")
+                    .unwrap()
+                    .1;
+                let port = url::Url::parse(&redirect).unwrap().port().unwrap();
+                send.send(port).unwrap();
+                block
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|error| error.to_string())
+            },
+            Some(id),
+            None,
+            false,
+        )
+        .await
+    });
+    let port = timeout(Duration::from_secs(2), receive)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        chatgpt.cancel(stale).await.unwrap(),
+        ChatGptAccount::SigningIn
+    );
+    assert_eq!(chatgpt.logout().await.unwrap_err(), SIGNING_IN);
+    assert_eq!(
+        timeout(Duration::from_secs(2), chatgpt.cancel(id))
+            .await
+            .unwrap()
+            .unwrap(),
+        ChatGptAccount::SignedOut
+    );
+    let address = (std::net::Ipv4Addr::LOCALHOST, port);
+    assert!(tokio::net::TcpStream::connect(address).await.is_err());
+    release.send(()).unwrap();
+    assert_eq!(login.await.unwrap().unwrap(), ChatGptAccount::SignedOut);
 }
 
 #[test]

@@ -1,18 +1,21 @@
+import { tick } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { copy, locales, type Key } from './copy';
 import {
   basename, errorDetail,
-  type Account, type ChatAction, type DesktopClient, type Job, type JobEvent, type LanguagePair,
+  type Account, type ChatAction, type DesktopClient, type Job, type JobEvent, type LanguagePair, type LauncherId, type LauncherList,
   type Locale, type Scan, type Settings,
 } from './ipc';
 import { JobRun } from './run.svelte';
+import { matchingPacks, packIntent, type PackIntent } from './packIntent';
 
 export type Surface = 'lanes' | 'review' | 'log';
-export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'start' | 'resume' | 'pause' | 'cancel' | 'chat' | 'pictures' | 'world' | 'toolbox';
-export type DialogRequest = { kind: WindowName; id: string | null; text?: string };
+export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'pause' | 'cancel' | 'chat' | 'pictures' | 'world' | 'toolbox';
+export type DialogRequest = { kind: WindowName; id: string | null; text?: string; translateAfterPick?: boolean };
 export type Notice = { title: Key; detail?: string };
 export const actions = [
   ['translate', '번역', 'start'], ['folder', '폴더', 'chooseFolder'], ['scan', '확인', 'scan'],
+  ['packs', '모드팩', 'installedPacks'],
   ['pause', '일시정지', 'pause'], ['resume', '이어서', 'resume'], ['review', '검수', 'review'],
   ['export', '내보내기', 'export'], ['publish', '올리기', 'publish'], ['logs', '로그', 'log'],
   ['models', '모델', 'models'], ['settings', '설정', 'settings'], ['account', '로그인', 'account'],
@@ -27,7 +30,7 @@ export const toolLabel: Record<ChatAction, Key> = {
   toolbox: 'toolbox',
 };
 
-type Entry = { id: number } & (
+type Entry = { id: number; at: number } & (
   { kind: 'user' | 'assistant'; text: string } | { kind: 'action'; action: ChatAction }
 );
 class Thread {
@@ -37,7 +40,7 @@ class Thread {
   #next = 0;
 
   text(kind: 'user' | 'assistant', text: string): void {
-    this.entries.push({ id: ++this.#next, kind, text });
+    this.entries.push({ id: ++this.#next, at: Date.now(), kind, text });
   }
   append(text: string): void {
     const last = this.entries.at(-1);
@@ -45,7 +48,7 @@ class Thread {
     else this.text('assistant', text);
   }
   action(action: ChatAction): void {
-    this.entries.push({ id: ++this.#next, kind: 'action', action });
+    this.entries.push({ id: ++this.#next, at: Date.now(), kind: 'action', action });
   }
 }
 
@@ -75,10 +78,22 @@ export class WorkbenchState {
   webOrigin = $state<string | null>(null);
   settings = $state.raw<Settings | null>(null);
   account = $state.raw<Account | null>(null);
+  signingIn = $state(false);
+  signingOut = $state(false);
+  #lastWebCancel: Promise<void> = Promise.resolve();
+  #settingsWrite: Promise<void> = Promise.resolve();
+  #pendingWrites = $state(0);
+  get savingSettings(): boolean { return this.#pendingWrites !== 0; }
+  #webWait: { id: string; cancel: () => void } | null = null;
   jobs = $state.raw<Job[]>([]);
   jobId = $state<string | null>(null);
   job = $derived(this.jobs.find((job) => job.id === this.jobId) ?? null);
   folder = $state<string | null>(null);
+  launchers = $state.raw<LauncherList | null>(null);
+  launcherBusy = $state(false);
+  launcherError = $state<string | null>(null);
+  #launcherLoad: Promise<void> | null = null;
+  folderName = $derived(this.launchers?.instances.find(pack => pack.path === this.folder)?.name ?? (this.folder ? basename(this.folder) : ''));
   example = $state(false);
   source = $state('en_us');
   target = $state('ko_kr');
@@ -132,6 +147,7 @@ export class WorkbenchState {
       this.#setLocale(initial.settings.ui_locale);
       this.setup = !initial.settings.translate_model && !initial.jobs.length && !readPreference(setupKey);
       this.connection = 'connected';
+      void this.loadLaunchers();
     } catch (problem) {
       this.bootProblem = errorDetail(problem);
       this.connection = 'error';
@@ -144,20 +160,32 @@ export class WorkbenchState {
   }
 
   async setLanguage(locale: Locale): Promise<void> {
-    if (this.settings) await this.saveSettings({ ...this.settings, ui_locale: locale });
+    if (this.settings) await this.saveSettingsPatch({ ui_locale: locale });
     else this.#setLocale(locale);
   }
 
-  async saveSettings(settings: Settings): Promise<void> {
-    const saved = await this.client.call('save_settings', { settings });
-    if (saved.translate_model !== this.settings?.translate_model) this.scan = null;
-    this.settings = saved;
-    this.#setLocale(saved.ui_locale);
+  async saveSettingsPatch(patch: Partial<Settings>): Promise<void> {
+    this.#pendingWrites++;
+    const save = this.#settingsWrite.then(async () => {
+      if (!this.settings) throw new Error(this.text.offline);
+      const saved = await this.client.call('save_settings', { settings: { ...this.settings, ...patch } });
+      if (saved.translate_model !== this.settings.translate_model) this.scan = null;
+      this.settings = saved;
+      this.#setLocale(saved.ui_locale);
+    });
+    this.#settingsWrite = save.catch(() => {});
+    try { await save; } finally { this.#pendingWrites--; }
   }
 
   dismissSetup(): void {
     this.setup = false;
     writePreference(setupKey, '1');
+  }
+
+  reopenSetup(): void {
+    if (this.live || this.attaching || this.scanning) return;
+    this.close();
+    this.setup = true;
   }
 
   #upsert(job: Job): void {
@@ -189,12 +217,59 @@ export class WorkbenchState {
     return Boolean(job && !job.is_mock && !this.live && (job.state === 'paused' || job.state === 'running'));
   }
 
+  #recordRun(id: string, run: JobRun): void {
+    this.runs.delete(id);
+    this.runs.set(id, run);
+    if (this.runs.size > 12) {
+      const oldest = this.runs.keys().next().value;
+      if (oldest !== undefined) this.runs.delete(oldest);
+    }
+  }
+
+  #focusTranslation(): void {
+    void tick().then(() => {
+      const setup = document.querySelector<HTMLElement>('[data-translation-setup]') ??
+        document.querySelector<HTMLElement>('[data-translation-draft]');
+      setup?.focus();
+    });
+  }
+
+  async loadLaunchers(): Promise<void> {
+    if (this.#launcherLoad) return this.#launcherLoad;
+    if (this.launcherBusy || this.connection !== 'connected') return;
+    this.#launcherLoad = this.#readLaunchers(() => this.client.call('list_launchers', {}));
+    try { await this.#launcherLoad; } finally { this.#launcherLoad = null; }
+  }
+
+  async setLauncherRoot(launcher: LauncherId, reset: boolean): Promise<void> {
+    if (!this.launcherBusy && this.connection === 'connected') {
+      await this.#readLaunchers(() => this.client.call('choose_launcher_root', { launcher, reset }));
+    }
+  }
+
+  async #readLaunchers(fetch: () => Promise<LauncherList>): Promise<void> {
+    this.launcherBusy = true;
+    this.launcherError = null;
+    try { this.launchers = await fetch(); }
+    catch (error) { this.launcherError = errorDetail(error); }
+    finally { this.launcherBusy = false; }
+  }
+
   async attach(example = false): Promise<boolean> {
+    return this.#attach(() => this.client.call(example ? 'choose_example' : 'choose_folder', {}), example);
+  }
+
+  async attachLauncher(id: string): Promise<boolean> {
+    this.launcherError = null;
+    return this.#attach(() => this.client.call('select_launcher_instance', { id }), false, true);
+  }
+
+  async #attach(pick: () => Promise<string | null>, example: boolean, detected = false): Promise<boolean> {
     if (this.connection !== 'connected' || this.attaching || this.scanning) return false;
     this.notice = null;
     this.attaching = true;
     try {
-      const folder = await this.client.call(example ? 'choose_example' : 'choose_folder', {});
+      const folder = await pick();
       if (!folder) return false;
       this.newJob();
       this.folder = folder;
@@ -202,7 +277,8 @@ export class WorkbenchState {
       this.scan = null;
       return true;
     } catch (error) {
-      this.notify('error', error);
+      if (detected) this.launcherError = errorDetail(error);
+      else this.notify('error', error);
       return false;
     } finally {
       this.attaching = false;
@@ -257,7 +333,7 @@ export class WorkbenchState {
     this.close();
     this.notice = null;
     if (id) {
-      this.runs.set(id, run);
+      this.#recordRun(id, run);
       this.showJob(id);
     } else this.newJob();
     const accept = (message: JobEvent) => {
@@ -270,7 +346,7 @@ export class WorkbenchState {
           this.#threads.set(id, draft);
           this.#draft = new Thread();
         }
-        this.runs.set(id, run);
+        if (!resumeId) this.#recordRun(id, run);
         this.showJob(id);
       }
       run.accept(message);
@@ -304,8 +380,59 @@ export class WorkbenchState {
     }
   }
 
-  async signIn(): Promise<void> { this.account = await this.client.call('login_web', {}); }
-  async signOut(): Promise<void> { await this.client.call('logout_web', {}); this.account = null; }
+  async signIn(): Promise<boolean> {
+    if (this.#webWait || this.signingOut || !this.webOrigin) return false;
+    const id = crypto.randomUUID();
+    let wake!: () => void;
+    const cancelled = new Promise<null>(resolve => { wake = () => resolve(null); });
+    this.#webWait = { id, cancel: wake };
+    this.signingIn = true;
+    let timer: number | undefined;
+    try {
+      const deadline = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          if (this.#webWait?.id !== id) return;
+          this.#cancelWebAttempt(id);
+          reject(new Error(this.text.signinTimedOut));
+        }, 305_000);
+      });
+      const login = this.#lastWebCancel.then(() => this.#webWait?.id === id
+        ? this.client.call('login_web', { attemptId: id }) : null);
+      const account = await Promise.race([login, cancelled, deadline]);
+      if (this.#webWait?.id !== id || !account) return false;
+      this.account = account;
+      return true;
+    } catch (error) {
+      if (this.#webWait?.id !== id) return false;
+      throw error;
+    } finally {
+      window.clearTimeout(timer);
+      if (this.#webWait?.id === id) { this.#webWait = null; this.signingIn = false; }
+    }
+  }
+
+  cancelSignIn(): void {
+    const wait = this.#webWait;
+    if (!wait) return;
+    this.#webWait = null;
+    this.signingIn = false;
+    wait.cancel();
+    this.#cancelWebAttempt(wait.id);
+  }
+
+  #cancelWebAttempt(id: string): void {
+    const ack = this.client.call('cancel_web_login', { attemptId: id }).catch(error => {
+      if (!this.signingIn) this.notify('error', error);
+    });
+    this.#lastWebCancel = Promise.all([this.#lastWebCancel, ack]).then(() => {});
+  }
+
+  async signOut(): Promise<void> {
+    if (this.signingIn || this.signingOut) return;
+    this.signingOut = true;
+    try { await this.client.call('logout_web', {}); this.account = null; }
+    finally { this.signingOut = false; }
+  }
 
   async joinDiscord(): Promise<void> {
     try { await this.client.call('join_community', {}); }
@@ -318,9 +445,17 @@ export class WorkbenchState {
   }
 
   async publish(job: Job): Promise<void> {
-    if (job.is_example || job.is_mock || job.state !== 'completed') return;
-    const publication = await this.client.call('publish_job', { id: job.id });
-    this.#upsert({ ...job, publication });
+    if (job.is_example || job.is_mock || job.publication || job.publication_pending || job.state !== 'completed') return;
+    try {
+      const publication = await this.client.call('publish_job', { id: job.id });
+      this.#upsert({ ...job, publication, publication_pending: false });
+    } catch (error) {
+      // Registration may have succeeded even if its response was lost.
+      const state = await this.client.call('workspace_state', {}).catch(() => null);
+      const latest = state?.jobs.find(item => item.id === job.id);
+      if (latest) this.#upsert(latest);
+      throw error;
+    }
   }
 
   async openPack(id: string): Promise<void> {
@@ -331,15 +466,20 @@ export class WorkbenchState {
     switch (command) {
       case 'translate':
         this.newJob();
-        this.open('start');
+        this.close();
+        this.#focusTranslation();
         break;
       case 'folder': void this.attach(); break;
+      case 'packs': this.open('folder'); break;
       case 'scan': this.newJob(); void this.scanSelected(); break;
       case 'pause':
         if (this.liveId) void this.signal(this.liveId, 'pause');
         else this.notify('noJob');
         break;
-      case 'resume': this.open('resume'); break;
+      case 'resume':
+        if (this.canResume()) { this.close(); this.#focusTranslation(); }
+        else this.notify('noJob');
+        break;
       case 'review': this.pane = 'review'; break;
       case 'export': this.open('export'); break;
       case 'publish': this.open('publish'); break;
@@ -357,7 +497,7 @@ export class WorkbenchState {
       case 'scan': this.doCommand('scan'); break;
       case 'start': this.doCommand('translate'); break;
       case 'pause': this.open('pause', this.liveId); break;
-      case 'resume': this.open('resume'); break;
+      case 'resume': this.doCommand('resume'); break;
       case 'review': this.doCommand('review'); break;
       case 'export': this.open('export'); break;
       case 'publish': this.open('publish'); break;
@@ -367,15 +507,45 @@ export class WorkbenchState {
     }
   }
 
+  async finishPackPick(request: DialogRequest): Promise<void> {
+    if (this.dialog !== request) return;
+    if (!request.translateAfterPick) { this.close(); return; }
+    if (await this.scanSelected() && this.dialog === request) { this.close(); this.#focusTranslation(); }
+  }
+
+  async #submitPack(intent: PackIntent, text: string): Promise<void> {
+    const previous = this.dialog;
+    const thread = this.thread;
+    if (intent.translate && intent.query && !this.launchers) await this.loadLaunchers();
+    if (previous !== this.dialog || thread !== this.thread || this.attaching || this.scanning) return;
+    const matches = matchingPacks(this.launchers?.instances ?? [], intent.query);
+    if (!intent.explicit && !matches.length && this.settings?.lead_model) { this.#submitChat(text); return; }
+    if (intent.translate) {
+      this.#draft.text('user', text);
+      if (!intent.query && this.folder) { this.doCommand('translate'); return; }
+    }
+    const request: DialogRequest = { kind: 'folder', id: null, text: intent.query, translateAfterPick: intent.translate };
+    this.notice = null;
+    this.dialog = request;
+    // Duplicate names across launchers always require a choice.
+    if (intent.translate && matches.length === 1 && await this.attachLauncher(matches[0]!.id)) await this.finishPackPick(request);
+  }
+
   submit(input: string): void {
     const text = input.trim();
     if (!text || this.connection !== 'connected') return;
+    const intent = packIntent(text);
+    if (intent) { void this.#submitPack(intent, text); return; }
     if (text.startsWith('/')) {
       const match = actions.find(([english, korean]) => text === `/${english}` || text === `/${korean}`);
       if (match) this.doCommand(match[0]);
       else this.notify('unknownCommand');
       return;
     }
+    this.#submitChat(text);
+  }
+
+  #submitChat(text: string): void {
     const model = this.settings?.lead_model;
     if (!model) {
       if (text.toLocaleLowerCase() === this.text.examplePrompt.toLocaleLowerCase()) {

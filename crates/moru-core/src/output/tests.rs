@@ -77,6 +77,10 @@ fn routes_by_where_the_file_lives() {
             Route::ResourcePack,
         ),
         (
+            "config/openloader/resources/pack.zip!/assets/m/lang/en_us.json",
+            Route::ResourcePack,
+        ),
+        (
             "mods/m.jar!/data/m/patchouli_books/b/en_us/x.json",
             Route::SkipJarData,
         ),
@@ -341,6 +345,68 @@ fn override_carries_full_merged_state() {
         assert_eq!(read_json(&out), entries(&[("a", "알파"), ("b", "베타")]));
         assert!(result.pack_mcmeta.is_none());
     }
+}
+
+#[test]
+fn loose_locale_overrides_keep_target_only_entries_and_leave_the_instance_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = config(tmp.path());
+    let root = Path::new(&config.modpack_root);
+    let json_target = r#"{"heading":"기존 제목","retained":"그대로","section":{"existing":"사람 번역","only":"한국어 전용","list":["가","추가"]}}"#;
+    let lang_target = "#PARSE_ESCAPES\nheading=Heading\nexisting=사람 번역\nretained=그대로\nonly=한국어\\n전용\n";
+    write(
+        &root.join("kubejs/assets/test/lang/en_us.json"),
+        r#"{"heading":"Heading","retained":"Retained","section":{"existing":"Existing","list":["A"]}}"#,
+    );
+    write(
+        &root.join("kubejs/assets/test/lang/ko_kr.json"),
+        json_target,
+    );
+    write(
+        &root.join("config/demo/lang/en_us.lang"),
+        "heading=Heading\nexisting=Existing\nretained=Retained\n",
+    );
+    write(&root.join("config/demo/lang/ko_kr.lang"), lang_target);
+    let before = crate::golden::tree_bytes(root).unwrap();
+
+    let result = generate(
+        &config,
+        &[
+            file(
+                "kubejs/assets/test/lang/en_us.json",
+                &[("heading", "새 제목")],
+                &[
+                    ("heading", "새 제목"),
+                    ("section.existing", "사람 번역"),
+                    ("section.list[0]", "가"),
+                ],
+                "test",
+            ),
+            file(
+                "config/demo/lang/en_us.lang",
+                &[("heading", "새 제목")],
+                &[("heading", "새 제목"), ("existing", "사람 번역")],
+                "config",
+            ),
+        ],
+    )
+    .unwrap();
+    assert!(result.errors.is_empty());
+    assert_eq!(result.override_files.len(), 2);
+    let json = read_json(&result.override_files[0]);
+    assert_eq!(json["heading"], "새 제목");
+    assert_eq!(json["retained"], "그대로");
+    assert_eq!(json["section.existing"], "사람 번역");
+    assert_eq!(json["section.only"], "한국어 전용");
+    assert_eq!(json["section.list[1]"], "추가");
+    let legacy = Format::Lang
+        .parse(Path::new(&result.override_files[1]))
+        .unwrap();
+    assert_eq!(legacy["heading"], "새 제목");
+    assert_eq!(legacy["existing"], "사람 번역");
+    assert_eq!(legacy["retained"], "그대로");
+    assert_eq!(legacy["only"], "한국어\n전용");
+    assert_eq!(crate::golden::tree_bytes(root).unwrap(), before);
 }
 
 #[test]

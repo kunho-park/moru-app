@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::{
     Operation, WebClient, WebError, encode, io_failure, is_loopback, network_failure, protocol,
-    safe_url, status_failure,
+    read_response, safe_url, status_failure,
 };
 
 pub(crate) const FILE_CHUNK: usize = 64 * 1024;
@@ -219,6 +219,24 @@ struct SlotsReply {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotRejection {
+    #[serde(rename = "error")]
+    _error: UnsupportedLock,
+}
+
+#[derive(Deserialize)]
+enum UnsupportedLock {
+    #[serde(rename = "unknown file kind: moru_lock")]
+    Legacy,
+}
+
+pub(crate) enum SlotGrants {
+    Ready(Vec<Grant>),
+    Legacy,
+}
+
+#[derive(Deserialize)]
 struct SlotReply {
     kind: ArtifactKind,
     group: Option<String>,
@@ -252,7 +270,7 @@ pub(crate) struct RegisteredFile<'a> {
 }
 
 impl WebClient {
-    pub(crate) async fn slots(&self, artifacts: &[Artifact]) -> Result<Vec<Grant>, WebError> {
+    pub(crate) async fn slots(&self, artifacts: &[Artifact]) -> Result<SlotGrants, WebError> {
         let files = artifacts
             .iter()
             .map(|file| SlotSpec {
@@ -263,9 +281,27 @@ impl WebClient {
             })
             .collect();
         let body = encode(&SlotsRequest { files }, 256 * 1024)?;
-        let reply: SlotsReply = self
-            .post("/api/upload-url", body, Operation::UploadSlots, &[200])
-            .await?;
+        let operation = Operation::UploadSlots;
+        let response = self
+            .post_request("/api/upload-url", body)
+            .send()
+            .await
+            .map_err(|error| network_failure(operation, &error))?;
+        if response.status().as_u16() == 400
+            && artifacts
+                .iter()
+                .any(|file| file.id.kind == ArtifactKind::MoruLock)
+        {
+            let failure = status_failure(operation, &response);
+            if read_response::<SlotRejection>(response, operation, &[400])
+                .await
+                .is_ok()
+            {
+                return Ok(SlotGrants::Legacy);
+            }
+            return Err(failure);
+        }
+        let reply: SlotsReply = read_response(response, operation, &[200]).await?;
         if reply.uploads.len() != artifacts.len() {
             return Err(protocol(
                 Operation::UploadSlots,
@@ -356,7 +392,8 @@ impl WebClient {
             .map(|grant| {
                 grant.ok_or_else(|| protocol(Operation::UploadSlots, "missing upload slot"))
             })
-            .collect()
+            .collect::<Result<_, _>>()
+            .map(SlotGrants::Ready)
     }
 
     pub(crate) async fn put_all(

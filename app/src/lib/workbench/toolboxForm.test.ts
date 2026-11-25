@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import type { Job } from './ipc';
 import { toolboxCopy, toolGroup } from './toolboxCopy';
 import {
-  availableJobs, confirmation, disabledReason, initialDraft, secretKind, validate,
+  availableJobs, confirmation, disabledReason, initialDraft, manualSignInLink, prepareNextRun, secretKind, validate,
   type ToolContext, type ToolField, type ToolKind, type ToolSpec,
 } from './toolboxForm';
 
@@ -12,10 +12,10 @@ const picked = { handle: 'opaque-picker-handle', label: 'Selected path' };
 const savedJob: Job = {
   id: 'job-1', modpack: '/fixtures/sample-pack', source: 'de_de', target: 'ja_jp', model: 'ollama/sample',
   state: 'completed', pause: null, usage: { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 },
-  api_price_known: false, is_example: false, is_mock: false, publication: null, created_ms: 1, updated_ms: 2,
+  api_price_known: false, is_example: false, is_mock: false, publication: null, publication_pending: false, created_ms: 1, updated_ms: 2,
 };
 const context: ToolContext = {
-  native: true, preview: false, webOrigin: 'https://moru.gg', folder: savedJob.modpack,
+  native: true, webOrigin: 'https://moru.gg', folder: savedJob.modpack,
   source: 'en_us', target: 'ko_kr', translateModel: 'openai/sample', leadModel: '', reviewModel: '',
   jobs: [savedJob], selectedJob: savedJob, liveId: null,
 };
@@ -109,4 +109,78 @@ test('diagnostic JSON is checked against the actual input format', () => {
   expect(validate(spec, draft, context).stdin).toBe(draft.stdin);
   expect(toolGroup(spec.id)).toBe('diagnostics');
   for (const locale of ['ko', 'en', 'ja', 'zh-CN'] as const) expect(toolboxCopy(locale).name(spec.id)).not.toBe(spec.id);
+});
+
+test('a completed run preserves JSON for a repeat but always removes private input and prior approval', () => {
+  for (const stdin of ['json', 'secret'] as const) {
+    const spec = tool(stdin === 'json' ? 'placeholder protect' : 'auth login', [], stdin);
+    const draft = initialDraft(spec, context);
+    draft.stdin = stdin === 'json' ? '  ["keep the formatting"]\n' : 'private input';
+    draft.confirmed = true;
+    prepareNextRun(spec, draft);
+    expect(draft.confirmed).toBe(false);
+    if (stdin === 'json') expect(validate(spec, draft, context).stdin).toBe('  ["keep the formatting"]\n');
+    else expect(draft.stdin).toBe('');
+  }
+});
+
+test('only native translation delegates live model approval to the scanned preflight', () => {
+  const spec = tool('translate', [field('model', 'text')]);
+  const draft = initialDraft(spec, context);
+  expect(confirmation(spec.id, draft, context)).toBeNull();
+  expect(confirmation(spec.id, draft, { ...context, native: false })).toBe('send');
+  expect(confirmation('review retranslate', draft, context)).toBe('send');
+  expect(confirmation('publish', draft, context)).toBe('publish');
+});
+
+test('native publishing and glossary sync require the exact official site, independent of build channel', () => {
+  const sync = tool('glossary sync', [field('web', 'text')]);
+  const publish = tool('publish', [field('web', 'text'), field('token_stdin', 'flag')], 'secret');
+  const draft = initialDraft(publish, context);
+  draft.flags.token_stdin = true;
+  draft.stdin = crypto.randomUUID();
+  for (const web of ['', 'https://moru.gg', 'https://moru.gg/']) {
+    draft.text.web = web;
+    expect(validate(sync, draft, context).issue).toBeUndefined();
+    expect(validate(publish, draft, context).stdin).toBe(draft.stdin);
+  }
+  for (const web of ['http://127.0.0.1:8080', 'https://moru.gg.invalid', 'https://moru.gg:8080', 'https://moru.gg/path/..', 'https://moru.gg//']) {
+    draft.text.web = web;
+    expect(secretKind(publish, draft, context)).toBeNull();
+    expect(validate(sync, draft, context).issue?.key).toBe('sameWeb');
+    expect(validate(publish, draft, context).issue?.key).toBe('sameWeb');
+  }
+});
+
+test('portable publishing and sync require the configured loopback port and never accept tokens', () => {
+  const portable = { ...context, native: false, webOrigin: 'http://127.0.0.1:4194/' };
+  const sync = tool('glossary sync', [field('web', 'text')]);
+  const publish = tool('publish', [field('web', 'text'), field('token_stdin', 'flag')], 'secret');
+  const draft = initialDraft(publish, portable);
+  for (const spec of [publish, sync]) {
+    draft.text.web = '';
+    expect(validate(spec, draft, portable).issue).toBeUndefined();
+    draft.text.web = 'http://127.0.0.1:4194';
+    expect(validate(spec, draft, portable).issue).toBeUndefined();
+    draft.text.web = 'http://127.0.0.1:4195';
+    expect(validate(spec, draft, portable).issue?.key).toBe('sameWeb');
+    draft.text.web = '';
+    for (const webOrigin of [null, 'https://moru.gg', 'http://localhost:4194', 'http://127.0.0.1:0']) {
+      expect(validate(spec, draft, { ...portable, webOrigin }).issue?.key)
+        .toBe(spec.id === 'publish' ? 'publishUnavailable' : 'syncUnavailable');
+    }
+  }
+  draft.flags.token_stdin = true;
+  draft.stdin = crypto.randomUUID();
+  expect(secretKind(publish, draft, portable)).toBeNull();
+  expect(validate(publish, draft, portable).issue?.key).toBe('tokenUnavailable');
+});
+
+test('manual sign-in offers only a complete official link for explicit copying', () => {
+  const url = 'https://auth.openai.com/api/accounts/authorize?response_type=code';
+  expect(manualSignInLink(url)).toBeNull();
+  expect(manualSignInLink(`${url}\n`)).toBe(url);
+  for (const value of [`${url}&%63ode=x`, `${url}#fragment`, url.replace('openai.com', 'openai.com.invalid'), 'diagnostic']) {
+    expect(manualSignInLink(`${value}\n`)).toBeNull();
+  }
 });

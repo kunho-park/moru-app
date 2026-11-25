@@ -1,0 +1,58 @@
+import type { Locale } from './ipc';
+
+const accountText = {
+  ko: {
+    communityUse: 'moru.gg에 올린 번역팩에 내 이름 표시',
+    connected: '연결됨',
+    discordBrowser: '브라우저에서 디스코드 로그인을 마친 뒤 모루에서 계정을 확인해 주세요.',
+    discordCancel: '디스코드 로그인 취소',
+    discordSignInError: '디스코드 로그인을 마치지 못했어요. 다시 시도해 주세요.',
+    discordSignOutError: '로그아웃하지 못했어요. 다시 시도해 주세요.',
+    discordCommunityError: '디스코드 서버를 열지 못했어요.',
+    signingOut: '로그아웃 중',
+    chatGptBrowser: '브라우저가 열리면 ChatGPT에서 사용을 허용한 뒤 모루로 돌아와 주세요.',
+    chatGptPending: 'ChatGPT 로그인 진행 중',
+    chatGptCancelling: 'ChatGPT 로그인 취소 중',
+  },
+  en: {
+    communityUse: 'Show your name on packs you publish to moru.gg',
+    connected: 'Connected',
+    discordBrowser: 'Finish signing in with Discord in your browser, then confirm the account in moru.',
+    discordCancel: 'Cancel Discord sign-in',
+    discordSignInError: 'Could not finish signing in with Discord. Try again.',
+    discordSignOutError: 'Could not sign out. Try again.',
+    discordCommunityError: 'Could not open the Discord server.',
+    signingOut: 'Signing out',
+    chatGptBrowser: 'When the browser opens, allow access in ChatGPT, then return to moru.',
+    chatGptPending: 'ChatGPT sign-in in progress',
+    chatGptCancelling: 'Cancelling ChatGPT sign-in',
+  },
+  ja: {
+    communityUse: 'moru.gg で公開した翻訳パックに名前を表示',
+    connected: '接続済み',
+    discordBrowser: 'ブラウザで Discord にログインした後、moru でアカウントを確認してください。',
+    discordCancel: 'Discord のログインを取り消す',
+    discordSignInError: 'Discord のログインを完了できませんでした。もう一度お試しください。',
+    discordSignOutError: 'ログアウトできませんでした。もう一度お試しください。',
+    discordCommunityError: 'Discord サーバーを開けませんでした。',
+    signingOut: 'ログアウト中',
+    chatGptBrowser: 'ブラウザが開いたら ChatGPT で利用を許可し、moru に戻ってください。',
+    chatGptPending: 'ChatGPT にログイン中',
+    chatGptCancelling: 'ChatGPT のログインを取り消し中',
+  },
+  'zh-CN': {
+    communityUse: '在你发布到 moru.gg 的翻译包上显示你的名字',
+    connected: '已连接',
+    discordBrowser: '在浏览器中完成 Discord 登录后，请返回 moru 确认账户。',
+    discordCancel: '取消 Discord 登录',
+    discordSignInError: '未能完成 Discord 登录，请重试。',
+    discordSignOutError: '未能退出登录，请重试。',
+    discordCommunityError: '无法打开 Discord 服务器。',
+    signingOut: '正在退出登录',
+    chatGptBrowser: '浏览器打开后，请在 ChatGPT 中授权，再返回 moru。',
+    chatGptPending: '正在登录 ChatGPT',
+    chatGptCancelling: '正在取消 ChatGPT 登录',
+  },
+} satisfies Record<Locale, Record<string, string>>;
+
+export function accountCopy(locale: Locale) { return accountText[locale]; }

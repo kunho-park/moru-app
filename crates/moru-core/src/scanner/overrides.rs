@@ -8,7 +8,9 @@ use std::path::Path;
 
 use indexmap::IndexMap;
 
-use super::{LanguageFilePair, SourceOverride, TranslationFile};
+use super::{
+    ControlledScanError, LanguageFilePair, Observer, ScanPhase, SourceOverride, TranslationFile,
+};
 use crate::archive;
 use crate::handlers::Handler;
 use crate::text;
@@ -59,20 +61,27 @@ pub fn parse_enabled_packs(text: &str) -> Vec<String> {
     }
 }
 
-pub(super) fn enabled_packs(modpack: &Path) -> EnabledPacks {
+pub(super) fn enabled_packs(
+    modpack: &Path,
+    observer: &impl Observer,
+) -> Result<EnabledPacks, ControlledScanError> {
     let Some((options, game_dir)) = OPTIONS_CANDIDATES.iter().find_map(|&(dir, game)| {
         let path = modpack.join(dir).join(OPTIONS_FILE);
         path.is_file().then_some((path, game))
     }) else {
-        return EnabledPacks::new();
+        return Ok(EnabledPacks::new());
     };
     let Ok(bytes) = archive::confined_path(modpack, &options).and_then(fs::read) else {
-        return EnabledPacks::new();
+        return Ok(EnabledPacks::new());
     };
-    parse_enabled_packs(&text::decode(&bytes))
-        .iter()
-        .filter_map(|id| resolve_pack(modpack, game_dir, id))
-        .collect()
+    let mut packs = EnabledPacks::new();
+    for id in parse_enabled_packs(&text::decode(&bytes)) {
+        observer.check()?;
+        if let Some((path, folder)) = resolve_pack(modpack, game_dir, &id) {
+            packs.insert(path, folder);
+        }
+    }
+    Ok(packs)
 }
 
 fn resolve_pack(modpack: &Path, game_dir: &str, id: &str) -> Option<(String, bool)> {
@@ -211,12 +220,16 @@ pub(super) fn resolve<'a>(
     target_locale: &str,
     pairs: impl Iterator<Item = &'a LanguageFilePair>,
     files: &mut [TranslationFile],
-) -> (HashMap<usize, Resolution>, Vec<SourceOverride>) {
-    let pairs: HashMap<usize, Option<usize>> = pairs
-        .map(|pair| (pair.source_index, pair.target_index))
-        .collect();
+    observer: &impl Observer,
+) -> Result<(HashMap<usize, Resolution>, Vec<SourceOverride>), ControlledScanError> {
+    let mut pair_indices = HashMap::new();
+    for pair in pairs {
+        observer.check()?;
+        pair_indices.insert(pair.source_index, pair.target_index);
+    }
     let mut slots: HashMap<(&str, &str), Slot> = HashMap::new();
     for (index, file) in files.iter().enumerate() {
+        observer.check()?;
         if file.handler != Handler::Language || file.entries.as_ref().is_none_or(|e| e.is_empty()) {
             continue;
         }
@@ -258,26 +271,39 @@ pub(super) fn resolve<'a>(
 
     let mut resolutions = HashMap::<usize, Resolution>::new();
     let mut replacements = Vec::new();
+    observer.begin(ScanPhase::Overlay, Some(slots.len()));
     for slot in slots.values_mut() {
+        observer.check()?;
         if slot.sources.is_empty() {
+            observer.advance();
             continue;
         }
         if let [source] = slot.sources.as_slice()
             && (slot.targets.is_empty()
                 || slot.targets.len() == 1
-                    && pairs.get(&source.file) == Some(&Some(slot.targets[0].file)))
+                    && pair_indices.get(&source.file) == Some(&Some(slot.targets[0].file)))
         {
+            observer.advance();
             continue;
         }
         let order = |layer: &Layer| (layer.priority, layer.file);
         slot.sources.sort_unstable_by_key(order);
         slot.targets.sort_unstable_by_key(order);
-        resolve_slot(slot, &pairs, files, &mut resolutions, &mut replacements);
+        resolve_slot(
+            slot,
+            &pair_indices,
+            files,
+            &mut resolutions,
+            &mut replacements,
+            observer,
+        )?;
+        observer.advance();
     }
     drop(slots);
 
     let mut applied = vec![0; enabled.len()];
     for (source, target, priority) in replacements {
+        observer.check()?;
         let [source_file, target_file] = files
             .get_disjoint_mut([source.file, target.file])
             .expect("a pack overlay and mod file are distinct");
@@ -299,14 +325,13 @@ pub(super) fn resolve<'a>(
     let summary = enabled
         .keys()
         .zip(applied)
-        .filter_map(|(path, keys)| {
-            (keys > 0).then(|| SourceOverride {
-                pack: crate::handlers::file_name(path).to_owned(),
-                keys,
-            })
+        .filter(|(_, keys)| *keys > 0)
+        .map(|(path, keys)| SourceOverride {
+            pack: crate::handlers::file_name(path).to_owned(),
+            keys,
         })
         .collect();
-    (resolutions, summary)
+    Ok((resolutions, summary))
 }
 
 fn resolve_slot(
@@ -315,11 +340,16 @@ fn resolve_slot(
     files: &[TranslationFile],
     resolutions: &mut HashMap<usize, Resolution>,
     replacements: &mut Vec<(Row, Row, usize)>,
-) {
+    observer: &impl Observer,
+) -> Result<(), ControlledScanError> {
     let entries = |file: usize| files[file].entries.as_ref().unwrap();
     let mut targets = HashMap::new();
     for layer in &slot.targets {
+        observer.check()?;
         for (entry, key) in entries(layer.file).keys().enumerate() {
+            if entry.is_multiple_of(128) {
+                observer.check()?;
+            }
             targets.insert(
                 key.as_str(),
                 Row {
@@ -331,10 +361,14 @@ fn resolve_slot(
     }
     let mut owners = HashMap::new();
     for layer in &slot.sources {
+        observer.check()?;
         if !pairs.contains_key(&layer.file) {
             continue;
         }
         for (entry, key) in entries(layer.file).keys().enumerate() {
+            if entry.is_multiple_of(128) {
+                observer.check()?;
+            }
             let row = Row {
                 file: layer.file,
                 entry,
@@ -350,8 +384,12 @@ fn resolve_slot(
         }
     }
     for layer in &slot.sources {
+        observer.check()?;
         let pair = pairs.get(&layer.file);
         for (entry, (key, value)) in entries(layer.file).iter().enumerate() {
+            if entry.is_multiple_of(128) {
+                observer.check()?;
+            }
             let owner = owners.get(key.as_str());
             if layer.priority == Some(0)
                 && let Some(&Owner::Active(row, priority)) = owner
@@ -396,6 +434,7 @@ fn resolve_slot(
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

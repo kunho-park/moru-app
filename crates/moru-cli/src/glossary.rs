@@ -431,7 +431,7 @@ fn mine(args: &PairArgs, entries: &Path, max: usize, min_count: usize) -> Result
     let known = args.store()?.run_glossary(&pair, true);
     let candidates = mine_candidates(
         &read_entries(entries)?,
-        known.rules.iter().map(|rule| rule.source.as_str()),
+        known.rules().iter().map(|rule| rule.source.as_str()),
         Some(max),
         min_count,
     );

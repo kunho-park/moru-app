@@ -30,4 +30,4 @@ pub use lane::{
 };
 pub use model::{MockScript, Reply, ScriptedModel, TranslationModel};
 pub use run::{JobRun, export, file_outputs, lane_files, run_job};
-pub use sources::{BatchEntry, StaticTerms, TermSource, TmMemory, glossary_version};
+pub use sources::{StaticTerms, TermSource, TmMemory, glossary_version};

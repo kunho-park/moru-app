@@ -17,9 +17,11 @@ use std::fmt;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use rayon::prelude::*;
 use regex::Regex;
 use xxhash_rust::xxh3::xxh3_64;
@@ -42,6 +44,112 @@ impl fmt::Display for ScanError {
 }
 
 impl std::error::Error for ScanError {}
+
+/// Desktop scans can end without an inventory. Interruption is not a
+/// malformed pack and must never be reported as a parsing failure.
+#[derive(Debug)]
+pub enum ControlledScanError {
+    Interrupted,
+    Scan(ScanError),
+}
+
+impl fmt::Display for ControlledScanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Interrupted => f.write_str("scan interrupted"),
+            Self::Scan(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ControlledScanError {}
+
+impl From<ScanError> for ControlledScanError {
+    fn from(value: ScanError) -> Self {
+        Self::Scan(value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanPhase {
+    /// Directory entries visited; total is not known before traversal.
+    Walk,
+    /// Loose files and archives read (including validated cache hits).
+    Read,
+    /// Inventory files classified into source/target pairs.
+    Pair,
+    /// Language table groups resolved, one per namespace/format.
+    Overlay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub phase: ScanPhase,
+    pub done: usize,
+    pub total: Option<usize>,
+}
+
+trait Observer: Sync {
+    const PAIR_ONLY: bool;
+    fn check(&self) -> Result<(), ControlledScanError> {
+        Ok(())
+    }
+    fn begin(&self, _phase: ScanPhase, _total: Option<usize>) {}
+    fn advance(&self) {}
+}
+
+struct Inventory;
+impl Observer for Inventory {
+    const PAIR_ONLY: bool = false;
+}
+
+struct Controlled<'a, C, P> {
+    interrupted: &'a C,
+    progress: &'a P,
+    done: AtomicUsize,
+    total: AtomicUsize,
+    last: Mutex<ScanProgress>,
+}
+
+impl<C: Fn() -> bool + Sync, P: Fn(ScanProgress) + Sync> Observer for Controlled<'_, C, P> {
+    const PAIR_ONLY: bool = true;
+    fn check(&self) -> Result<(), ControlledScanError> {
+        if (self.interrupted)() {
+            Err(ControlledScanError::Interrupted)
+        } else {
+            Ok(())
+        }
+    }
+    fn begin(&self, phase: ScanPhase, total: Option<usize>) {
+        let mut last = self.last.lock().unwrap();
+        self.done.store(0, Ordering::Relaxed);
+        self.total
+            .store(total.unwrap_or(usize::MAX), Ordering::Relaxed);
+        *last = ScanProgress {
+            phase,
+            done: 0,
+            total,
+        };
+        (self.progress)(*last);
+    }
+    fn advance(&self) {
+        let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        let total = self.total.load(Ordering::Relaxed);
+        let milestone = if total == usize::MAX {
+            done.is_power_of_two()
+        } else {
+            done == total || done.is_multiple_of(total.div_ceil(100).max(1))
+        };
+        if !milestone {
+            return;
+        }
+        let mut last = self.last.lock().unwrap();
+        if done > last.done {
+            last.done = done;
+            (self.progress)(*last);
+        }
+    }
+}
 
 /// Directory fragments a jar member must contain to be read.
 const DIR_FILTER_WHITELIST: [&str; 6] = [
@@ -173,16 +281,22 @@ impl ScanResult {
             .find(|file| file.input_path == path)
     }
 
+    /// The exact inventory file selected during pairing, without searching
+    /// the entire inventory for its path again.
+    pub fn source_file(&self, pair: &LanguageFilePair) -> &TranslationFile {
+        &self.translation_files[pair.source_index]
+    }
+
     /// Source entries this pair owns. Multiple inventory files may carry
     /// the same Minecraft key, but it should be translated at most once.
     pub fn source_entries(&self, pair: &LanguageFilePair) -> Option<Entries> {
-        let entries = self.translation_files[pair.source_index].entries.as_ref()?;
+        let entries = self.source_file(pair).entries.as_ref()?;
         let Some(resolution) = self.language_resolution.get(&pair.source_index) else {
             return Some(entries.clone());
         };
         Some(
-            unshadowed(entries, resolution)
-                .map(|(_, (key, value))| (key.clone(), value.clone()))
+            owned_rows(entries, resolution)
+                .filter_map(|row| row.map(|(k, v)| (k.clone(), v.clone())))
                 .collect(),
         )
     }
@@ -191,31 +305,90 @@ impl ScanResult {
     /// paired sibling for files that do not participate in that stack.
     /// Empty or copied values remain entries for the lane to classify.
     pub fn target_entries(&self, pair: &LanguageFilePair) -> Entries {
-        let paired = pair
-            .target_index
-            .and_then(|index| self.translation_files[index].entries.as_ref());
+        let paired = self.paired_target(pair);
         let Some(resolution) = self.language_resolution.get(&pair.source_index) else {
             return paired.cloned().unwrap_or_default();
         };
-        let source = self.translation_files[pair.source_index]
-            .entries
-            .as_ref()
-            .unwrap();
-        let mut overlay = resolution.overlay_targets.iter().peekable();
-        unshadowed(source, resolution)
-            .filter_map(|(index, (key, _))| {
-                if overlay.peek().is_some_and(|(source, _)| *source == index) {
-                    let &(_, row) = overlay.next().unwrap();
-                    self.translation_files[row.file]
-                        .entries
-                        .as_ref()?
-                        .get_index(row.entry)
-                } else {
-                    paired?.get_key_value(key)
-                }
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
+        let entries = self.source_file(pair).entries.as_ref().unwrap();
+        self.resolved_rows(pair, entries, resolution)
+            .filter_map(|(_, target)| target.map(|(k, v)| (k.clone(), v.clone())))
             .collect()
+    }
+
+    fn paired_target(&self, pair: &LanguageFilePair) -> Option<&Entries> {
+        pair.target_index
+            .and_then(|index| self.translation_files[index].entries.as_ref())
+    }
+
+    /// Copy both effective maps for the lane in one pass over an overlay.
+    /// An unparseable source has no maps; interruption discards all copies.
+    pub fn lane_entries(
+        &self,
+        pair: &LanguageFilePair,
+        interrupted: &impl Fn() -> bool,
+    ) -> Result<Option<(Entries, Entries)>, ControlledScanError> {
+        let Some(entries) = self.source_file(pair).entries.as_ref() else {
+            return Ok(None);
+        };
+        let Some(resolution) = self.language_resolution.get(&pair.source_index) else {
+            let copy = |entries: &Entries| -> Result<Entries, ControlledScanError> {
+                let mut map = Entries::with_capacity(entries.len());
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i.is_multiple_of(128) && interrupted() {
+                        return Err(ControlledScanError::Interrupted);
+                    }
+                    map.insert(k.clone(), v.clone());
+                }
+                Ok(map)
+            };
+            return Ok(Some((
+                copy(entries)?,
+                self.paired_target(pair)
+                    .map(copy)
+                    .transpose()?
+                    .unwrap_or_default(),
+            )));
+        };
+        let mut source = Entries::with_capacity(entries.len() - resolution.shadowed.len());
+        let mut target = Entries::new();
+        for (i, (src, dst)) in self.resolved_rows(pair, entries, resolution).enumerate() {
+            if i.is_multiple_of(128) && interrupted() {
+                return Err(ControlledScanError::Interrupted);
+            }
+            if let Some((k, v)) = src {
+                source.insert(k.clone(), v.clone());
+            }
+            if let Some((k, v)) = dst {
+                target.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(Some((source, target)))
+    }
+
+    fn resolved_rows<'a>(
+        &'a self,
+        pair: &LanguageFilePair,
+        entries: &'a Entries,
+        resolution: &'a overrides::Resolution,
+    ) -> impl Iterator<Item = (Option<TableRow<'a>>, Option<TableRow<'a>>)> + 'a {
+        let paired = self.paired_target(pair);
+        let mut overlay = resolution.overlay_targets.iter().peekable();
+        owned_rows(entries, resolution)
+            .enumerate()
+            .map(move |(i, row)| {
+                let Some(row) = row else {
+                    return (None, None);
+                };
+                let target = if let Some(&(_, at)) = overlay.next_if(|(source, _)| *source == i) {
+                    self.translation_files[at.file]
+                        .entries
+                        .as_ref()
+                        .and_then(|rows| rows.get_index(at.entry))
+                } else {
+                    paired.and_then(|rows| rows.get_key_value(row.0))
+                };
+                (Some(row), target)
+            })
     }
 
     /// Display-only clues for runtime expressions, never model input.
@@ -228,15 +401,19 @@ impl ScanResult {
     }
 }
 
-fn unshadowed<'a>(
+type TableRow<'a> = (&'a String, &'a String);
+
+/// Preserve inventory indices (including shadowed rows) for the overlay
+/// references and for interrupting even a fully shadowed, very large table.
+fn owned_rows<'a>(
     entries: &'a Entries,
     resolution: &'a overrides::Resolution,
-) -> impl Iterator<Item = (usize, (&'a String, &'a String))> {
+) -> impl Iterator<Item = Option<TableRow<'a>>> {
     let mut shadowed = resolution.shadowed.iter().copied().peekable();
     entries
         .iter()
         .enumerate()
-        .filter(move |(index, _)| shadowed.next_if_eq(index).is_none())
+        .map(move |(i, row)| shadowed.next_if_eq(&i).is_none().then_some(row))
 }
 
 /// Where the time of one scan went.
@@ -252,7 +429,7 @@ pub struct ScanTimings {
     pub cache_save: Duration,
     pub total: Duration,
     pub archives: usize,
-    /// Archives answered from the cache without being opened.
+    /// Archive inventories reused without re-parsing the ZIP or its members.
     pub archives_cached: usize,
     pub loose_files: usize,
     /// Archive members decompressed.
@@ -284,19 +461,29 @@ fn parse_json(bytes: &[u8]) -> Option<serde_json::Value> {
 /// The ids a jar declares in fabric.mod.json, quilt.mod.json,
 /// (neoforge.)mods.toml or mcmod.info.
 pub fn declared_mod_ids<R: Read + Seek>(zip: &mut Archive<R>) -> BTreeSet<String> {
+    declared_mod_ids_with(zip, &Inventory).expect("inventory scans cannot be interrupted")
+}
+
+fn declared_mod_ids_with<R: Read + Seek>(
+    zip: &mut Archive<R>,
+    observer: &impl Observer,
+) -> Result<BTreeSet<String>, ControlledScanError> {
     let mut read = |name: &str| zip.read(name).ok().flatten();
     let mut ids = BTreeSet::new();
+    observer.check()?;
     if let Some(fabric) = read("fabric.mod.json").and_then(|b| parse_json(&b))
         && let Some(id) = fabric["id"].as_str()
     {
         ids.insert(id.to_owned());
     }
+    observer.check()?;
     if let Some(quilt) = read("quilt.mod.json").and_then(|b| parse_json(&b))
         && let Some(id) = quilt["quilt_loader"]["id"].as_str()
     {
         ids.insert(id.to_owned());
     }
     for entry in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
+        observer.check()?;
         let Some(bytes) = read(entry) else {
             continue;
         };
@@ -308,6 +495,7 @@ pub fn declared_mod_ids<R: Read + Seek>(zip: &mut Archive<R>) -> BTreeSet<String
         }
         if let Some(toml::Value::Array(mods)) = data.get("mods") {
             for item in mods {
+                observer.check()?;
                 if let toml::Value::Table(table) = item
                     && let Some(toml::Value::String(id)) = table.get("modId")
                 {
@@ -316,28 +504,34 @@ pub fn declared_mod_ids<R: Read + Seek>(zip: &mut Archive<R>) -> BTreeSet<String
             }
         }
     }
+    observer.check()?;
     if let Some(serde_json::Value::Array(mods)) = read("mcmod.info").and_then(|b| parse_json(&b)) {
         for item in &mods {
+            observer.check()?;
             if let Some(id) = item["modid"].as_str() {
                 ids.insert(id.to_owned());
             }
         }
     }
     ids.retain(|id| !id.trim().is_empty());
-    ids
+    Ok(ids)
 }
 
 /// Top-level `assets/<namespace>` names.
 pub fn asset_namespaces(names: &[String]) -> BTreeSet<String> {
     names
         .iter()
-        .filter_map(|entry| {
-            let unified = entry.replace('\\', "/");
-            let parts: Vec<&str> = unified.split('/').collect();
-            (parts.len() > 2 && parts[0] == "assets" && !parts[1].is_empty())
-                .then(|| parts[1].to_owned())
-        })
+        .filter_map(|name| asset_namespace(name).map(str::to_owned))
         .collect()
+}
+
+fn asset_namespace(path: &str) -> Option<&str> {
+    let mut parts = path.split(['/', '\\']);
+    if parts.next()? != "assets" {
+        return None;
+    }
+    let ns = parts.next()?;
+    (!ns.is_empty() && parts.next().is_some()).then_some(ns)
 }
 
 fn stem(name: &str) -> &str {
@@ -376,11 +570,13 @@ fn locale_at(bytes: &[u8], at: usize) -> bool {
 /// Queue the loose files a handler claims.
 fn push_loose(
     sources: &mut Vec<Source>,
-    paths: Vec<String>,
+    paths: impl IntoIterator<Item = String>,
     file_type: &'static str,
     category: &'static str,
-) {
+    observer: &impl Observer,
+) -> Result<(), ControlledScanError> {
     for rel in paths {
+        observer.check()?;
         if let Some(handler) = handlers::handler_for(&rel) {
             if file_type == "resourcepacks" && handler == Handler::Datapack {
                 continue;
@@ -393,6 +589,7 @@ fn push_loose(
             });
         }
     }
+    Ok(())
 }
 
 /// Byte ranges of locale-shaped chunks: `xx_yy` not preceded by a letter
@@ -482,10 +679,17 @@ fn should_read_from_jar(entry: &str) -> bool {
     if crate::structured::datapack::accepts(entry) {
         return true;
     }
-    let lowered = entry.to_lowercase();
-    if !SUPPORTED_EXTENSIONS.contains(&handlers::suffix(entry).as_str()) {
+    let Some((stem, extension)) = handlers::file_name(entry).rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty()
+        || !SUPPORTED_EXTENSIONS
+            .iter()
+            .any(|ext| extension.eq_ignore_ascii_case(&ext[1..]))
+    {
         return false;
     }
+    let lowered = entry.to_lowercase();
     if EXCLUDED_JAR_DIRS.iter().any(|dir| lowered.contains(dir)) {
         return false;
     }
@@ -591,12 +795,52 @@ impl Scanner {
         modpack: &Path,
         options: &ScanOptions,
     ) -> Result<(ScanResult, ScanTimings), ScanError> {
+        self.scan_inner(modpack, options, &Inventory)
+            .map_err(|error| match error {
+                ControlledScanError::Scan(error) => error,
+                ControlledScanError::Interrupted => {
+                    unreachable!("inventory scans cannot be interrupted")
+                }
+            })
+    }
+
+    /// A translation scan: explicit third-locale language tables still
+    /// participate in path detection, but their unused text is not parsed.
+    /// Progress callbacks are serialized, including during parallel reads.
+    pub fn scan_controlled(
+        &self,
+        modpack: &Path,
+        options: &ScanOptions,
+        interrupted: &(impl Fn() -> bool + Sync),
+        progress: &(impl Fn(ScanProgress) + Sync),
+    ) -> Result<(ScanResult, ScanTimings), ControlledScanError> {
+        let observer = Controlled {
+            interrupted,
+            progress,
+            done: AtomicUsize::new(0),
+            total: AtomicUsize::new(usize::MAX),
+            last: Mutex::new(ScanProgress {
+                phase: ScanPhase::Walk,
+                done: 0,
+                total: None,
+            }),
+        };
+        self.scan_inner(modpack, options, &observer)
+    }
+
+    fn scan_inner<O: Observer>(
+        &self,
+        modpack: &Path,
+        options: &ScanOptions,
+        observer: &O,
+    ) -> Result<(ScanResult, ScanTimings), ControlledScanError> {
+        observer.begin(ScanPhase::Walk, None);
+        observer.check()?;
         let started = Instant::now();
         if !modpack.is_dir() {
-            return Err(ScanError(format!(
-                "modpack folder not found: {}",
-                modpack.display()
-            )));
+            return Err(
+                ScanError(format!("modpack folder not found: {}", modpack.display())).into(),
+            );
         }
         let mut timings = ScanTimings::default();
         let mut result = ScanResult {
@@ -617,6 +861,10 @@ impl Scanner {
 
         let mark = Instant::now();
         let cache = match &options.cache_dir {
+            Some(dir) if O::PAIR_ONLY => {
+                ScanCache::open_pair(dir, modpack, &self.source_locale, &self.target_locale)
+                    .map_err(|error| ScanError(format!("opening the scan cache: {error}")))?
+            }
             Some(dir) => ScanCache::open(dir, modpack)
                 .map_err(|error| ScanError(format!("opening the scan cache: {error}")))?,
             None => ScanCache::disabled(),
@@ -624,19 +872,27 @@ impl Scanner {
         timings.cache_load = mark.elapsed();
 
         let mark = Instant::now();
-        let enabled_packs = overrides::enabled_packs(modpack);
-        let sources = Self::sources(modpack, &enabled_packs);
+        let enabled_packs = overrides::enabled_packs(modpack, observer)?;
+        let sources = Self::sources(modpack, &enabled_packs, observer)?;
         timings.walk = mark.elapsed();
 
         let mark = Instant::now();
-        let reads: Vec<Outcome> = sources
+        observer.begin(ScanPhase::Read, Some(sources.len()));
+        let reads: Result<Vec<_>, _> = sources
             .par_iter()
-            .map(|source| self.read_source(modpack, source, &cache))
+            .map(|source| {
+                observer.check()?;
+                let read = self.read_source(modpack, source, &cache, observer)?;
+                observer.advance();
+                Ok::<_, ControlledScanError>(read)
+            })
             .collect();
+        let reads = reads?;
         timings.read = mark.elapsed();
 
         let mut keep = HashSet::new();
         for (source, read) in sources.iter().zip(reads) {
+            observer.check()?;
             match source {
                 Source::Loose { .. } => timings.loose_files += read.files.len(),
                 Source::Archive { .. } => timings.archives += 1,
@@ -649,23 +905,29 @@ impl Scanner {
         }
 
         let mark = Instant::now();
-        self.build_file_pairs(&mut result);
+        observer.begin(ScanPhase::Pair, Some(result.translation_files.len()));
+        self.build_file_pairs(&mut result, observer)?;
         timings.pairing = mark.elapsed();
 
         let mark = Instant::now();
+        observer.begin(ScanPhase::Overlay, None);
         (result.language_resolution, result.source_overrides) = overrides::resolve(
             &enabled_packs,
             &self.source_locale,
             &self.target_locale,
             result.paired_files.iter().chain(&result.source_only_files),
             &mut result.translation_files,
-        );
+            observer,
+        )?;
         timings.overrides = mark.elapsed();
 
         let mark = Instant::now();
-        cache
-            .prune(&keep)
-            .map_err(|error| ScanError(format!("tidying the scan cache: {error}")))?;
+        if !cache
+            .prune_while(&keep, || observer.check().is_ok())
+            .map_err(|error| ScanError(format!("tidying the scan cache: {error}")))?
+        {
+            return Err(ControlledScanError::Interrupted);
+        }
         timings.cache_save = mark.elapsed();
         timings.total = started.elapsed();
         Ok((result, timings))
@@ -674,50 +936,70 @@ impl Scanner {
     /// Everything to read, in result order: config, quest books, KubeJS,
     /// Patchouli, loose packs, zipped resource packs, the resources
     /// overlay, then mod jars.
-    fn sources(root: &Path, enabled_packs: &overrides::EnabledPacks) -> Vec<Source> {
+    fn sources(
+        root: &Path,
+        enabled_packs: &overrides::EnabledPacks,
+        observer: &impl Observer,
+    ) -> Result<Vec<Source>, ControlledScanError> {
+        let below = |rel: &str, pattern| walk::files_below_with(root, rel, pattern, observer);
+        let immediate = |rel: &str, pattern| walk::files_in_with(root, rel, pattern, observer);
         let mut sources = Vec::new();
-        let config: Vec<String> = walk::files_below(root, "config", NamePattern::AnyDotted)
+        let config = below("config", NamePattern::AnyDotted)?
             .into_iter()
             .filter(|path| {
                 let lowered = path.to_lowercase();
                 !(lowered.contains("ftbquests")
                     || lowered.contains("the_vault/quest")
                     || lowered.contains("the_vault\\quest"))
-            })
-            .collect();
-        push_loose(&mut sources, config, "config", "Configuration");
-        let vault = walk::files_below(
-            root,
-            "config/the_vault/quest",
-            NamePattern::EndsWith(".json"),
-        );
-        push_loose(&mut sources, vault, "the_vault_quest", "The Vault Quests");
-        sources.extend(
-            walk::files_below(root, "config/ftbquests", NamePattern::AnyDotted)
-                .into_iter()
-                .filter(|rel| Handler::FtbQuests.can_handle(rel))
-                .map(|rel| Source::Loose {
+            });
+        push_loose(&mut sources, config, "config", "Configuration", observer)?;
+        let vault = below("config/the_vault/quest", NamePattern::EndsWith(".json"))?;
+        push_loose(
+            &mut sources,
+            vault,
+            "the_vault_quest",
+            "The Vault Quests",
+            observer,
+        )?;
+        for rel in below("config/ftbquests", NamePattern::AnyDotted)? {
+            observer.check()?;
+            if Handler::FtbQuests.can_handle(&rel) {
+                sources.push(Source::Loose {
                     rel,
                     handler: Handler::FtbQuests,
                     file_type: "ftbquests",
                     category: "FTB Quests",
-                }),
-        );
-        let kubejs = walk::files_below(root, "kubejs", NamePattern::AnyDotted);
-        push_loose(&mut sources, kubejs, "kubejs", "KubeJS");
-        let books = walk::files_below(root, "patchouli_books", NamePattern::AnyDotted);
-        push_loose(&mut sources, books, "patchouli", "Patchouli Books");
+                });
+            }
+        }
+        let kubejs = below("kubejs", NamePattern::AnyDotted)?;
+        push_loose(&mut sources, kubejs, "kubejs", "KubeJS", observer)?;
+        let books = below("patchouli_books", NamePattern::AnyDotted)?;
+        push_loose(
+            &mut sources,
+            books,
+            "patchouli",
+            "Patchouli Books",
+            observer,
+        )?;
         for (name, kind) in [("data", "datapacks"), ("assets", "resourcepacks")] {
             push_loose(
                 &mut sources,
-                walk::files_below(root, name, NamePattern::AnyDotted),
+                below(name, NamePattern::AnyDotted)?,
                 kind,
                 "Resource/Data Packs",
-            );
+                observer,
+            )?;
         }
         for (rel_root, file_type) in PACK_ROOTS {
-            let files = walk::files_below(root, rel_root, NamePattern::AnyDotted);
-            push_loose(&mut sources, files, file_type, "Resource/Data Packs");
+            let files = below(rel_root, NamePattern::AnyDotted)?;
+            push_loose(
+                &mut sources,
+                files,
+                file_type,
+                "Resource/Data Packs",
+                observer,
+            )?;
         }
         // Unpacked config-mounted files were already visited by the config walk.
         for (rel_root, file_type) in PACK_ROOTS.into_iter().chain([
@@ -726,7 +1008,8 @@ impl Scanner {
             ("config/openloader/data", "datapacks"),
             ("config/paxi/datapacks", "datapacks"),
         ]) {
-            for rel in walk::files_in(root, rel_root, NamePattern::EndsWith(".zip")) {
+            for rel in immediate(rel_root, NamePattern::EndsWith(".zip"))? {
+                observer.check()?;
                 sources.push(Source::Archive {
                     rel,
                     kind: if file_type == "resourcepacks" {
@@ -740,16 +1023,18 @@ impl Scanner {
         // A wrapper can store its options and selected packs under the
         // launcher directory. Do not walk its unselected folders.
         for (pack, &folder) in enabled_packs {
+            observer.check()?;
             let already_scanned = pack
                 .rsplit_once('/')
                 .is_some_and(|(parent, _)| overrides::is_pack_root(parent));
             if folder && !already_scanned {
                 push_loose(
                     &mut sources,
-                    walk::files_below(root, pack, NamePattern::AnyDotted),
+                    below(pack, NamePattern::AnyDotted)?,
                     "resourcepacks",
                     "Resource/Data Packs",
-                );
+                    observer,
+                )?;
             } else if !folder && (!already_scanned || !pack.ends_with(".zip")) {
                 sources.push(Source::Archive {
                     rel: pack.clone(),
@@ -757,18 +1042,31 @@ impl Scanner {
                 });
             }
         }
-        let overlay = walk::files_below(root, "resources", NamePattern::AnyDotted);
-        push_loose(&mut sources, overlay, "resources", "Resources Overlay");
-        for rel in walk::files_in(root, "mods", NamePattern::EndsWith(".jar")) {
+        let overlay = below("resources", NamePattern::AnyDotted)?;
+        push_loose(
+            &mut sources,
+            overlay,
+            "resources",
+            "Resources Overlay",
+            observer,
+        )?;
+        for rel in immediate("mods", NamePattern::EndsWith(".jar"))? {
+            observer.check()?;
             sources.push(Source::Archive {
                 rel,
                 kind: ArchiveKind::ModJar,
             });
         }
-        sources
+        Ok(sources)
     }
 
-    fn read_source(&self, root: &Path, source: &Source, cache: &ScanCache) -> Outcome {
+    fn read_source<O: Observer>(
+        &self,
+        root: &Path,
+        source: &Source,
+        cache: &ScanCache,
+        observer: &O,
+    ) -> Result<Outcome, ControlledScanError> {
         match source {
             Source::Loose {
                 rel,
@@ -779,10 +1077,12 @@ impl Scanner {
                 let Ok(bytes) =
                     archive::confined_path(root, &root.join(rel)).and_then(std::fs::read)
                 else {
-                    return Outcome::default();
+                    return Ok(Outcome::default());
                 };
-                let (entries, parse_error, manual_review) = entries_for(*handler, rel, &bytes);
-                Outcome {
+                observer.check()?;
+                let (entries, parse_error, manual_review) =
+                    self.parse_member::<O>(*handler, rel, &bytes);
+                Ok(Outcome {
                     files: vec![TranslationFile {
                         input_path: rel.clone(),
                         file_type,
@@ -796,10 +1096,29 @@ impl Scanner {
                         manual_review,
                     }],
                     ..Outcome::default()
-                }
+                })
             }
-            Source::Archive { rel, kind } => self.read_archive(root, rel, *kind, cache),
+            Source::Archive { rel, kind } => self.read_archive(root, rel, *kind, cache, observer),
         }
+    }
+
+    fn parse_member<O: Observer>(
+        &self,
+        handler: Handler,
+        name: &str,
+        bytes: &[u8],
+    ) -> (Option<Entries>, Option<String>, Vec<String>) {
+        if O::PAIR_ONLY
+            && handler == Handler::Language
+            && let Some(range) = handlers::lang_filename_locale(name)
+            && !name[range.clone()].eq_ignore_ascii_case(&self.source_locale)
+            && !name[range].eq_ignore_ascii_case(&self.target_locale)
+        {
+            // Still keep its actual path and hash: detection of legacy
+            // locale-shaped paths elsewhere depends on the inventory.
+            return (None, None, Vec::new());
+        }
+        entries_for(handler, name, bytes)
     }
 
     /// The blacklisted id a jar answers to: its declared ids, or its asset
@@ -819,18 +1138,19 @@ impl Scanner {
             .cloned()
     }
 
-    fn read_archive(
+    fn read_archive<O: Observer>(
         &self,
         root: &Path,
         rel: &str,
         kind: ArchiveKind,
         cache: &ScanCache,
-    ) -> Outcome {
+        observer: &O,
+    ) -> Result<Outcome, ControlledScanError> {
         let Ok(path) = archive::confined_path(root, &root.join(rel)) else {
-            return Outcome::default();
+            return Ok(Outcome::default());
         };
         let Some(stamp) = Stamp::of(&path) else {
-            return Outcome::default();
+            return Ok(Outcome::default());
         };
         let jar_name = handlers::file_name(rel).to_owned();
         let mut read = Outcome::default();
@@ -839,8 +1159,32 @@ impl Scanner {
             ArchiveKind::ResourcePack | ArchiveKind::DataPack => None,
         };
 
+        // Launchers can replace an archive while preserving its size and
+        // timestamp. Validate all bytes before approving paid work. On a
+        // miss parse the same open file, not a subsequently replaced path.
+        let checked = if O::PAIR_ONLY && cache.enabled() {
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                return Ok(read);
+            };
+            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+            let mut buf = [0u8; 65536];
+            let io_error = |error| ScanError(format!("validating {rel}: {error}"));
+            loop {
+                observer.check()?;
+                let n = file.read(&mut buf).map_err(io_error)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            file.rewind().map_err(io_error)?;
+            Some((hasher.digest(), file))
+        } else {
+            None
+        };
+        let fingerprint = checked.as_ref().map(|(digest, _)| *digest);
         let cached = cache
-            .get(rel, stamp)
+            .get_with(rel, stamp, fingerprint, observer)?
             .filter(|record| record.members.is_some() || blacklisted(record).is_some());
         let record = match cached {
             Some(record) => {
@@ -848,11 +1192,13 @@ impl Scanner {
                 record
             }
             None => {
-                let Ok(mut zip) = Archive::open(&path) else {
-                    return read;
+                let opened = match checked {
+                    Some((_, file)) => Archive::new(std::io::BufReader::new(file)),
+                    None => Archive::open(&path),
                 };
-                let members = zip.members();
-                let names: Vec<String> = members.iter().map(|m| m.name.clone()).collect();
+                let Ok(mut zip) = opened else {
+                    return Ok(read);
+                };
                 let mut record = ArchiveRecord {
                     path: rel.to_owned(),
                     stamp,
@@ -861,36 +1207,61 @@ impl Scanner {
                     members: None,
                 };
                 if kind == ArchiveKind::ModJar {
-                    record.mod_ids = declared_mod_ids(&mut zip).into_iter().collect();
-                    record.namespaces = asset_namespaces(&names).into_iter().collect();
+                    record.mod_ids = declared_mod_ids_with(&mut zip, observer)?
+                        .into_iter()
+                        .collect();
+                    if !O::PAIR_ONLY || record.mod_ids.is_empty() {
+                        let mut namespaces = BTreeSet::new();
+                        for index in 0..zip.member_count() {
+                            observer.check()?;
+                            if let Some(name) = zip.member_name(index)
+                                && let Some(ns) = asset_namespace(&name)
+                                && !namespaces.contains(ns)
+                            {
+                                namespaces.insert(ns.to_owned());
+                            }
+                        }
+                        record.namespaces = namespaces.into_iter().collect();
+                    }
                 }
                 if blacklisted(&record).is_none() {
                     let mut claimed = Vec::new();
-                    for member in members.iter().filter(|m| !m.is_dir) {
+                    for index in 0..zip.member_count() {
+                        observer.check()?;
+                        let Some(name) = zip.member_name(index) else {
+                            continue;
+                        };
+                        if name.ends_with('/') {
+                            continue;
+                        }
                         let wanted = match kind {
-                            ArchiveKind::ModJar => should_read_from_jar(&member.name),
-                            ArchiveKind::ResourcePack => should_read_from_pack(&member.name),
+                            ArchiveKind::ModJar => should_read_from_jar(&name),
+                            ArchiveKind::ResourcePack => should_read_from_pack(&name),
                             ArchiveKind::DataPack => {
-                                should_read_from_pack(&member.name)
-                                    && crate::structured::datapack::accepts(&member.name)
+                                should_read_from_pack(&name)
+                                    && crate::structured::datapack::accepts(&name)
                             }
                         };
-                        let full = archive::member_path(rel, &member.name);
-                        let Some(handler) = wanted.then(|| handlers::handler_for(&full)).flatten()
-                        else {
+                        if !wanted {
+                            continue;
+                        }
+                        let full = archive::member_path(rel, &name);
+                        let Some(handler) = handlers::handler_for(&full) else {
                             continue;
                         };
                         if kind == ArchiveKind::ResourcePack && handler == Handler::Datapack {
                             continue;
                         }
-                        let Ok(bytes) = zip.read_index(member.index) else {
+                        let name = name.into_owned();
+                        let Ok(bytes) = zip.read_index(index) else {
                             continue;
                         };
+                        observer.check()?;
                         read.members_read += 1;
                         let (entries, parse_error, manual_review) =
-                            entries_for(handler, &member.name, &bytes);
+                            self.parse_member::<O>(handler, &name, &bytes);
                         claimed.push(MemberRecord {
-                            name: member.name.clone(),
+                            name,
                             hash: xxh3_64(&bytes),
                             entries,
                             parse_error,
@@ -899,15 +1270,18 @@ impl Scanner {
                     }
                     record.members = Some(claimed);
                 }
-                cache.put(&record);
+                observer.check()?;
+                cache.put_with(&record, fingerprint, observer)?;
                 record
             }
         };
-        read.cache_key = Some(ScanCache::key(rel, stamp));
+        if cache.enabled() {
+            read.cache_key = Some(ScanCache::key(rel, stamp));
+        }
 
         if let Some(mod_id) = blacklisted(&record) {
             read.excluded = Some(ExcludedMod { mod_id, jar_name });
-            return read;
+            return Ok(read);
         }
         let (file_type, category, jar) = match kind {
             ArchiveKind::ModJar => ("mod", mod_category(&jar_name), Some(jar_name)),
@@ -915,6 +1289,7 @@ impl Scanner {
             ArchiveKind::DataPack => ("datapacks", "Resource/Data Packs".to_owned(), None),
         };
         for member in record.members.into_iter().flatten() {
+            observer.check()?;
             let input_path = archive::member_path(rel, &member.name);
             let Some(handler) = handlers::handler_for(&input_path) else {
                 continue;
@@ -932,33 +1307,32 @@ impl Scanner {
                 manual_review: member.manual_review,
             });
         }
-        read
+        Ok(read)
     }
 
     // The 1.12 reader prefers a parseable SNBT file and falls back to the
     // older binary sibling. A scan must not translate both or delete either.
-    fn choose_ftb_siblings(files: &[TranslationFile]) -> HashSet<usize> {
-        let binaries: HashMap<&str, usize> = files
-            .iter()
-            .enumerate()
-            .filter_map(|(index, file)| {
-                if file.handler != Handler::FtbQuests {
-                    return None;
-                }
-                let (stem, ext) = file.input_path.rsplit_once('.')?;
-                (ext.eq_ignore_ascii_case("nbt")
-                    && crate::structured::legacy_ftb_data(&file.input_path))
-                .then_some((stem, index))
-            })
-            .collect();
+    fn choose_ftb_siblings(
+        files: &[TranslationFile],
+        observer: &impl Observer,
+    ) -> Result<HashSet<usize>, ControlledScanError> {
+        let mut binaries = HashMap::new();
+        for (index, file) in files.iter().enumerate() {
+            observer.check()?;
+            if file.handler == Handler::FtbQuests
+                && let Some((stem, ext)) = file.input_path.rsplit_once('.')
+                && ext.eq_ignore_ascii_case("nbt")
+                && crate::structured::legacy_ftb_data(&file.input_path)
+            {
+                binaries.insert(stem, index);
+            }
+        }
         let mut ignored = HashSet::new();
         if !binaries.is_empty() {
-            for (index, file) in files
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.handler == Handler::FtbQuests)
-            {
-                if let Some((stem, ext)) = file.input_path.rsplit_once('.')
+            for (index, file) in files.iter().enumerate() {
+                observer.check()?;
+                if file.handler == Handler::FtbQuests
+                    && let Some((stem, ext)) = file.input_path.rsplit_once('.')
                     && ext.eq_ignore_ascii_case("snbt")
                     && let Some(&old) = binaries.get(stem)
                 {
@@ -970,24 +1344,35 @@ impl Scanner {
                 }
             }
         }
-        ignored
+        Ok(ignored)
     }
 
     /// Mark each file source or target and pair them by base path. Files
     /// in a third locale are neither.
-    fn build_file_pairs(&self, result: &mut ScanResult) {
-        let mut detected: BTreeSet<String> = BTreeSet::new();
+    fn build_file_pairs(
+        &self,
+        result: &mut ScanResult,
+        observer: &impl Observer,
+    ) -> Result<(), ControlledScanError> {
+        let mut detected = HashSet::new();
         for file in &result.translation_files {
+            observer.check()?;
             let lowered = file.input_path.replace('\\', "/").to_lowercase();
-            detected.extend(detected_locales(&lowered).into_iter().map(str::to_owned));
+            for locale in detected_locales(&lowered) {
+                if !detected.contains(locale) {
+                    detected.insert(locale.to_owned());
+                }
+            }
         }
         detected.remove(&self.source_locale);
         detected.remove(&self.target_locale);
 
         let mut source_files: IndexMap<String, usize> = IndexMap::new();
         let mut target_files: IndexMap<String, usize> = IndexMap::new();
-        let ignored = Self::choose_ftb_siblings(&result.translation_files);
+        let ignored = Self::choose_ftb_siblings(&result.translation_files, observer)?;
         for (index, file) in result.translation_files.iter_mut().enumerate() {
+            observer.check()?;
+            observer.advance();
             if ignored.contains(&index) {
                 continue;
             }
@@ -1023,16 +1408,24 @@ impl Scanner {
                 files.insert(base, index);
                 continue;
             }
-            if detected
+            let chunks = locale_chunks(&lowered);
+            if chunks
                 .iter()
-                .any(|locale| path_has_locale(&lowered, locale))
+                .any(|&(start, end)| detected.contains(&lowered[start..end]))
             {
                 continue;
             }
-            let base = base_path(&file.input_path);
-            if path_has_locale(&lowered, &self.target_locale)
-                && !path_has_locale(&lowered, &self.source_locale)
-            {
+            let has = |locale: &str| {
+                chunks
+                    .iter()
+                    .any(|&(start, end)| &lowered[start..end] == locale)
+            };
+            let is_target = has(&self.target_locale) && !has(&self.source_locale);
+            let mut base = lowered;
+            for (start, end) in chunks.into_iter().rev() {
+                base.replace_range(start..end, "LOCALE");
+            }
+            if is_target {
                 file.lang_type = LangType::Target;
                 target_files.insert(base, index);
             } else {
@@ -1043,15 +1436,13 @@ impl Scanner {
         result.total_source_files = source_files.len();
         result.total_target_files = target_files.len();
 
-        let mut matched: IndexSet<&String> = IndexSet::new();
         for (base, &index) in &source_files {
+            observer.check()?;
             let file = &result.translation_files[index];
             let (namespace, mod_id) = extract_namespace(file);
             let target_index = target_files.get(base).copied();
-            let target_path = target_index.map(|target| {
-                matched.insert(base);
-                result.translation_files[target].input_path.clone()
-            });
+            let target_path =
+                target_index.map(|target| result.translation_files[target].input_path.clone());
             let pair = LanguageFilePair {
                 source_path: file.input_path.clone(),
                 target_path,
@@ -1068,11 +1459,13 @@ impl Scanner {
             }
         }
         for (base, &index) in &target_files {
-            if !matched.contains(base) {
+            observer.check()?;
+            if !source_files.contains_key(base) {
                 let path = &result.translation_files[index].input_path;
                 result.target_only_files.push(path.clone());
             }
         }
+        Ok(())
     }
 }
 

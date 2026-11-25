@@ -484,15 +484,34 @@ fn resolved_vanilla_and_stored_origins_keep_precedence() {
         .unwrap();
     let (without, version) = crate::run_glossary(data.path(), &pair, Some(OLD), true).unwrap();
     assert!(version.is_none());
-    assert_eq!(without.rules.len(), rows.len() - 1);
+    assert_eq!(without.rules().len(), rows.len() - 1);
     server.lookup(data.path(), &pair, Some(OLD), false).unwrap();
     let (run, version) = crate::run_glossary(data.path(), &pair, Some(OLD), true).unwrap();
     assert_eq!(version.as_deref(), Some(OLD));
-    assert!(run.rules.iter().all(|rule| rule.target != "Stale coal"));
+    assert!(run.rules().iter().all(|rule| rule.target != "Stale coal"));
     let terms = run.terms_for(
         &pair,
         [("block.test.all", "Stein, Kohleblock, Zink, Kupfer")],
     );
     let targets: Vec<_> = terms.iter().map(|term| term.target.as_str()).collect();
     assert_eq!(targets, ["Pierre", "Zinc", "Cuivre", "Bloc de charbon"]);
+}
+
+#[test]
+fn cancellation_does_not_fall_back_or_commit_a_version_cache() {
+    let data = tempfile::tempdir().unwrap();
+    let server = Server::fixture(|_| {});
+    let stop = || !server.seen.lock().unwrap().is_empty();
+    let mut remote = Mojang::fixture(&server.manifest, &server.resources);
+    remote.stop = &stop;
+    let result = resolve_with(
+        data.path(),
+        &LangPair::new("en_us", "ko_kr"),
+        None,
+        false,
+        remote,
+    );
+    assert!(matches!(result, Err(LookupError::Stopped)));
+    assert_eq!(server.requests(), [MANIFEST]);
+    assert!(!data.path().join("vanilla").exists());
 }

@@ -3,7 +3,7 @@ use std::fs;
 use moru_translate::{JobDir, JobOptions, JobRecord, JobState};
 use serde_json::json;
 
-use crate::{Environment, FolderPurpose, Selection, Shell};
+use crate::{Environment, FolderPurpose, Shell};
 
 use super::*;
 
@@ -294,10 +294,7 @@ fn a_saved_job_record_cannot_attach_a_different_modpack() {
     let _lease = paths::job_scope(&wb, data, id).unwrap();
     assert!(paths::job_scope(&wb, data, id).is_err());
     assert!(paths::job_source(&wb, data, &job, None).is_err());
-    *lock(&wb.0.selected) = Some(Selection {
-        path: approved.clone(),
-        is_example: false,
-    });
+    wb.select(approved.clone(), false).unwrap();
     assert!(paths::job_source(&wb, data, &job, None).is_err());
     assert!(paths::job_source(&wb, data, &job, Some(&approved)).is_err());
     assert_eq!(

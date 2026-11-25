@@ -1512,6 +1512,7 @@ dependencies = [
  "png",
  "rayon",
  "regex",
+ "regex-syntax",
  "rusqlite",
  "rustix 1.1.6",
  "serde",

@@ -1,5 +1,5 @@
-import { SvelteMap } from 'svelte/reactivity';
-import type { JobEvent, Pause, RunResult, Usage } from './ipc';
+import { LaneFiles } from './laneFiles.svelte';
+import type { JobEvent, Pause, Preparing, PrepPhase, RunResult, Usage } from './ipc';
 import { createWorkerTranscript } from './workerTranscript';
 
 // The diagnostic log carries metadata only. Source and reply previews live in
@@ -33,7 +33,11 @@ export class JobRun {
   result = $state.raw<RunResult | null>(null);
   error = $state<string | null>(null);
   signal = $state<'pause' | 'cancel' | null>(null);
-  readonly files = new SvelteMap<string, { done: number; total: number }>();
+  preparing = $state.raw<Preparing | null>(null);
+  controlId = $state<string | null>(null);
+  phases = $state<{phase: PrepPhase; started: number; ended: number | null}[]>([]);
+  canInterrupt = $derived(this.ended === null && this.preparing?.phase !== 'export' && this.preparing?.phase !== 'publish');
+  readonly files = new LaneFiles();
   readonly workers = $state(createWorkerTranscript());
   log = $state<{ sequence: number; time: number; message: LogEvent }[]>([]);
   #sequence = 0;
@@ -42,6 +46,21 @@ export class JobRun {
     if (message.event === 'entry_done') return;
     const time = Date.now();
     this.started ??= time;
+    if (message.event === 'preparing') {
+      const previousPhase = this.preparing?.phase;
+      this.preparing = message;
+      if (previousPhase === message.phase) return;
+      const last = this.phases.at(-1);
+      if (last && last.ended === null) last.ended = time;
+      if (this.phases.length === 32) this.phases.shift();
+      this.phases.push({phase: message.phase, started: time, ended: null});
+    } else if (message.event === 'batch_started') {
+      this.preparing = null;
+      const last = this.phases.at(-1);
+      if (last && last.ended === null) last.ended = time;
+    } else if (message.event === 'job') {
+      this.controlId = message.control_id;
+    }
     // A snapshot of the last 200 native events, in arrival order. Per-file
     // progress may precede the plan because the engine prepares each file first.
     this.log.push({ sequence: ++this.#sequence, time, message: metadata(message) });
@@ -80,5 +99,8 @@ export class JobRun {
     const state = result?.job.state;
     this.workers.end(state === 'cancelled' || state === 'paused' ? state : this.pause ? 'paused' : 'interrupted', this.ended);
     this.signal = null;
+    const last = this.phases.at(-1);
+    if (last && last.ended === null) last.ended = this.ended;
+    this.preparing = null;
   }
 }

@@ -5,7 +5,9 @@ use std::time::Duration;
 use moru_core::batching::{DEFAULT_BATCH_SIZE, DEFAULT_MAX_BATCH_CHARS};
 use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::glossary::{LangPair, store::is_locale};
-use moru_core::scanner::{ScanOptions, ScanResult, Scanner, minecraft_version};
+use moru_core::scanner::{
+    ControlledScanError, ScanOptions, ScanProgress, ScanResult, Scanner, minecraft_version,
+};
 use moru_translate::job::now_ms;
 use moru_translate::review::{
     ManualEdit, Review, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow, RowId,
@@ -16,11 +18,13 @@ use moru_translate::{
 };
 use serde::Serialize;
 
-use crate::models::{ApprovedClient, rated};
+use crate::models::{charge_note, rated};
 use crate::{
     FolderPurpose, Job, Lease, Publication, Settings, Workbench, blocking, canonical_dir, detail,
     lock, path_text,
 };
+
+mod preparation;
 
 #[derive(Serialize)]
 pub struct ScanSummary {
@@ -39,7 +43,9 @@ pub struct ScanSummary {
 
 #[derive(Serialize)]
 pub struct ExportResult {
-    files: Vec<String>,
+    pub(crate) directory: String,
+    pub(crate) files: Vec<String>,
+    pub(crate) sizes: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Serialize)]
@@ -57,7 +63,19 @@ pub struct JobResult {
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum JobEvent<'a> {
-    Started { event: &'static str, job: &'a Job },
+    Started {
+        event: &'static str,
+        job: &'a Job,
+        control_id: &'a str,
+    },
+    Preparing {
+        event: &'static str,
+        phase: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        done: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total: Option<usize>,
+    },
     Lane(&'a LaneEvent),
 }
 
@@ -80,12 +98,15 @@ struct ScanWork {
 }
 
 impl ScanWork {
-    fn of(files: &[LaneFile], target_locale: &str) -> Self {
+    fn of(files: &[LaneFile], target_locale: &str, stop: &impl Fn() -> bool) -> Option<Self> {
         let mut work = Self::default();
         for file in files {
             work.entries += file.source.len();
             let (mut count, mut bytes) = (0usize, 0usize);
-            for (key, text) in &file.source {
+            for (index, (key, text)) in file.source.iter().enumerate() {
+                if index % 128 == 0 && stop() {
+                    return None;
+                }
                 match classify_entry(
                     target_locale,
                     key,
@@ -105,25 +126,34 @@ impl ScanWork {
                 .max(bytes.div_ceil(DEFAULT_MAX_BATCH_CHARS));
             work.bytes += bytes;
         }
-        work
+        Some(work)
     }
 }
 
 impl Scan {
     pub(crate) fn from_result(scan: &ScanResult, version: Option<String>) -> Self {
-        let (files, unsupported) = moru_translate::lane_files(scan, version.as_deref());
-        let work = ScanWork::of(&files, &scan.target_locale);
+        Self::from_result_controlled(scan, version, &|| false).expect("uninterrupted scan")
+    }
+
+    fn from_result_controlled(
+        scan: &ScanResult,
+        version: Option<String>,
+        stop: &impl Fn() -> bool,
+    ) -> Option<Self> {
+        let (files, unsupported) =
+            moru_translate::run::lane_files_controlled(scan, version.as_deref(), stop)?;
+        let work = ScanWork::of(&files, &scan.target_locale, stop)?;
         let manual_review = scan
             .manual_review()
             .map(|(path, note)| format!("{path}: {note}"))
             .collect();
-        Self {
+        Some(Self {
             files,
             unsupported,
             manual_review,
             version,
             work,
-        }
+        })
     }
 
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
@@ -161,135 +191,76 @@ impl Workbench {
     ) -> Result<ScanSummary, String> {
         let pair = pair(source, target)?;
         let selection = self.selection()?;
-        let scan = self
-            .scan(selection.path.clone(), pair.clone(), None)
-            .await?;
-        let (files, entries, existing) = scan.counts();
-        let estimates = self
-            .resolve_model(&self.settings().translate_model)
-            .ok()
-            .and_then(|model| scan.estimate(&model));
-        Ok(ScanSummary {
-            folder: path_text(&selection.path),
-            source: pair.source,
-            target: pair.target,
-            files,
-            entries,
-            existing,
-            unsupported: scan.unsupported,
-            minecraft_version: scan.version,
-            manual_review: scan.manual_review,
-            estimate_expected_usd: estimates.map(|pair| pair.0),
-            estimate_conservative_usd: estimates.map(|pair| pair.1),
-        })
-    }
-
-    async fn scan(
-        &self,
-        folder: PathBuf,
-        pair: LangPair,
-        record: Option<&JobRecord>,
-    ) -> Result<Scan, String> {
-        let recorded_version = record.map(|record| record.options.minecraft_version.clone());
         let this = self.clone();
         blocking(move || {
-            check_source(&folder)?;
-            let _guard = lock(&this.0.scanner);
-            let options = ScanOptions {
-                cache_dir: Some(this.0.data.join("scan-cache")),
-            };
-            let (scan, _) = Scanner::new(&pair.source, &pair.target, &[])
-                .scan_with(&folder, &options)
-                .map_err(detail)?;
-            let version = recorded_version.unwrap_or_else(|| minecraft_version::detect(&folder));
-            Ok(Scan::from_result(&scan, version))
+            let scan = this
+                .scan_current(&selection.path, &pair, None, &|_| {})?
+                .expect("uninterrupted scan");
+            let (files, entries, existing) = scan.counts();
+            let estimates = this
+                .resolve_model(&this.settings().translate_model)
+                .ok()
+                .and_then(|model| scan.estimate(&model));
+            Ok(ScanSummary {
+                folder: path_text(&selection.path),
+                source: pair.source,
+                target: pair.target,
+                files,
+                entries,
+                existing,
+                unsupported: scan.unsupported,
+                minecraft_version: scan.version,
+                manual_review: scan.manual_review,
+                estimate_expected_usd: estimates.map(|pair| pair.0),
+                estimate_conservative_usd: estimates.map(|pair| pair.1),
+            })
         })
         .await
     }
 
-    pub async fn start_job(
+    fn scan_current(
         &self,
-        source: String,
-        target: String,
-        allow_upload: bool,
-        emit: Emit<'_>,
-    ) -> Result<JobResult, String> {
-        let pair = pair(source, target)?;
-        let selection = self.selection()?;
-        let settings = self.settings();
-        let model = self.load_model(&settings.translate_model).await?;
-        let scan = self
-            .scan(selection.path.clone(), pair.clone(), None)
-            .await?;
-        require_files(&scan)?;
-        let upload = allow_upload && settings.auto_upload && !selection.is_example;
-        self.approve_run(
-            &pair,
-            &selection.path,
-            &model,
-            &scan,
-            upload,
-            &settings,
-            false,
-        )
-        .await?;
-        let this = self.clone();
-        let record = JobRecord {
-            id: String::new(),
-            modpack: path_text(&selection.path),
-            source: pair.source,
-            target: pair.target,
-            model: settings.translate_model.clone(),
-            options: JobOptions {
-                minecraft_version: scan.version.clone(),
-                ..Default::default()
-            },
-            state: JobState::Running,
-            pause: None,
-            usage: Default::default(),
-            created_ms: now_ms(),
-            updated_ms: now_ms(),
+        folder: &Path,
+        pair: &LangPair,
+        control: Option<&JobControl>,
+        progress: &(impl Fn(ScanProgress) + Sync),
+    ) -> Result<Option<Scan>, String> {
+        // Acquiring the shared archive-cache gate must itself be interruptible:
+        // a preview or toolbox scan can already be processing the same pack.
+        let guard = if let Some(control) = control {
+            let guard = tokio::runtime::Handle::current().block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = control.stopped() => None,
+                    guard = self.0.scanner.lock() => Some(guard),
+                }
+            });
+            let Some(guard) = guard else { return Ok(None) };
+            guard
+        } else {
+            self.0.scanner.blocking_lock()
         };
-        let job = blocking(move || {
-            let job = JobDir::create(&this.jobs_dir(), record).map_err(detail)?;
-            if selection.is_example {
-                fs::write(job.dir.join("example"), b"").map_err(detail)?;
-            }
-            Ok(job)
-        })
-        .await?;
-        let lease = self.lease(&job.record.id, None)?;
-        self.run_lane(job, scan, model, lease, upload, settings, emit)
-            .await
-    }
-
-    pub async fn resume_job(
-        &self,
-        id: String,
-        allow_upload: bool,
-        emit: Emit<'_>,
-    ) -> Result<JobResult, String> {
-        let lease = self.lease(&id, None)?;
-        let job = self.fetch_job(id).await?;
-        if self.is_mock(&job) {
-            return Err("Resume this test job in the toolbox with its original model script; no provider was called.".into());
+        let stop = || control.is_some_and(JobControl::is_stopping);
+        check_source(folder)?;
+        let options = ScanOptions {
+            cache_dir: Some(self.0.data.join("scan-cache")),
+        };
+        let scan = match Scanner::new(&pair.source, &pair.target, &[])
+            .scan_controlled(folder, &options, &stop, progress)
+        {
+            Ok((scan, _)) => scan,
+            Err(ControlledScanError::Interrupted) => return Ok(None),
+            Err(ControlledScanError::Scan(error)) => return Err(detail(error)),
+        };
+        drop(guard);
+        if stop() {
+            return Ok(None);
         }
-        if !matches!(job.record.state, JobState::Paused | JobState::Running) {
-            return Err("Only paused or interrupted jobs can be resumed.".into());
-        }
-        let folder = PathBuf::from(&job.record.modpack);
-        let pair = LangPair::new(&job.record.source, &job.record.target);
-        let model = self.load_model(&job.record.model).await?;
-        let scan = self
-            .scan(folder.clone(), pair.clone(), Some(&job.record))
-            .await?;
-        require_files(&scan)?;
-        let settings = self.settings();
-        let upload = allow_upload && settings.auto_upload && !self.is_example(&job);
-        self.approve_run(&pair, &folder, &model, &scan, upload, &settings, true)
-            .await?;
-        self.run_lane(job, scan, model, lease, upload, settings, emit)
-            .await
+        Ok(Scan::from_result_controlled(
+            &scan,
+            minecraft_version::detect(folder),
+            &stop,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -297,7 +268,7 @@ impl Workbench {
         &self,
         pair: &LangPair,
         folder: &Path,
-        model: &ApprovedClient,
+        model: &moru_llm::Model,
         scan: &Scan,
         upload: bool,
         settings: &Settings,
@@ -318,7 +289,7 @@ impl Workbench {
             String::new()
         };
         let estimate = scan
-            .estimate(model.facts())
+            .estimate(model)
             .map(|(expected, conservative)| {
                 format!(
                     "\n스캔 기준 약 ${expected:.4} · 재번역까지 약 ${conservative:.4} (상한 아님)"
@@ -338,7 +309,7 @@ impl Workbench {
                 pair.source,
                 pair.target,
                 entries,
-                model.charge_note(),
+                charge_note(model),
                 estimate,
                 destination
             ),
@@ -346,131 +317,12 @@ impl Workbench {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn run_lane(
-        &self,
-        mut job: JobDir,
-        scan: Scan,
-        model: ApprovedClient,
-        lease: Lease,
-        upload: bool,
-        settings: Settings,
-        emit: Emit<'_>,
-    ) -> Result<JobResult, String> {
-        let control = JobControl::new();
-        lease.signals(Some(control.clone()));
-        job.record.state = JobState::Running;
-        job.record.pause = None;
-        emit(JobEvent::Started {
-            event: "job",
-            job: &self.view(&job, false)?,
-        });
-        let this = self.clone();
-        let (mut job, scan, terms, memory) = blocking(move || {
-            let terms = moru_runtime::job_glossary(
-                &this.0.data,
-                &job,
-                this.0.environment.portable() || cfg!(feature = "preview"),
-                &scan.files,
-            )?;
-            let memory = if job.record.options.no_tm {
-                None
-            } else {
-                Some(TmMemory::new(
-                    moru_runtime::open_memory(&this.0.data)?,
-                    &terms.rules,
-                ))
-            };
-            Ok((job, scan, terms, memory))
-        })
-        .await?;
-        let outcome = moru_translate::run_job(
-            &mut job,
-            JobRun {
-                files: &scan.files,
-                model: &model,
-                terms: &terms,
-                memory: memory.as_ref(),
-                control: &control,
-                events: &|event| emit(JobEvent::Lane(event)),
-                transport: TransportPolicy::default(),
-            },
-        )
-        .await
-        .map_err(detail)?;
-        lease.signals(None);
-        drop(outcome.entries);
-        drop(scan.files);
-        drop(memory);
-        drop(terms);
-        drop(model);
-
-        let (
-            mut export,
-            mut export_error,
-            mut publication,
-            mut publication_error,
-            mut report_warning,
-        ) = (None, None, None, None, None);
-        if job.record.state == JobState::Completed {
-            let path = job.dir.join("exports");
-            let id = job.record.id.clone();
-            let this = self.clone();
-            match blocking(move || this.export_into(&this.open_job(&id)?, &path)).await {
-                Ok(result) => export = Some(result),
-                Err(error) => export_error = Some(error),
-            }
-            if upload && self.settings().auto_upload {
-                match self.publish_approved(&job, None).await {
-                    Ok(result) => publication = Some(result),
-                    Err(error) => publication_error = Some(error),
-                }
-                report_warning = self
-                    .report_run(
-                        &job,
-                        &settings,
-                        outcome.stats.failed_entries,
-                        scan.unsupported.len(),
-                    )
-                    .await
-                    .err();
-            }
-        }
-        Ok(JobResult {
-            job: self.view(&job, false)?,
-            stats: outcome.stats,
-            unsupported_files: scan.unsupported,
-            export,
-            export_error,
-            publication,
-            publication_error,
-            report_warning,
-        })
-    }
-
-    pub fn pause_job(&self, id: &str) -> Result<(), String> {
-        self.control(id)?.pause();
-        Ok(())
-    }
-
-    pub fn cancel_job(&self, id: &str) -> Result<(), String> {
-        self.control(id)?.cancel();
-        Ok(())
-    }
-
-    fn control(&self, id: &str) -> Result<JobControl, String> {
-        lock(&self.0.operations)
-            .get(id)
-            .and_then(Clone::clone)
-            .ok_or_else(|| "This job is not running.".into())
-    }
-
     pub(crate) async fn fetch_job(&self, id: String) -> Result<JobDir, String> {
         let this = self.clone();
         blocking(move || this.open_job(&id)).await
     }
 
-    async fn review<T: Send + 'static>(
+    pub(super) async fn review<T: Send + 'static>(
         &self,
         id: String,
         call: impl FnOnce(Review<'_>) -> Result<T, moru_translate::review::ReviewError> + Send + 'static,
@@ -498,9 +350,10 @@ impl Workbench {
         filter: ReviewFilter,
         find: String,
         replacement: String,
+        rows: Option<Vec<RowId>>,
     ) -> Result<ReviewPreview, String> {
         self.review(id, move |review| {
-            review.propose_replace(filter, &find, &replacement)
+            review.propose_replace(filter, &find, &replacement, rows.as_deref())
         })
         .await
     }
@@ -572,7 +425,11 @@ impl Workbench {
         self.review(id, move |review| review.undo(batch)).await
     }
 
-    pub async fn export_job(&self, id: String) -> Result<Option<ExportResult>, String> {
+    pub async fn export_job(
+        &self,
+        id: String,
+        options: Option<moru_runtime::ManualExportOptions>,
+    ) -> Result<Option<ExportResult>, String> {
         let lease = self.lease(&id, None)?;
         let job = self.fetch_job(id).await?;
         let Some(out) = self.pick(FolderPurpose::Export).await? else {
@@ -581,7 +438,7 @@ impl Workbench {
         let this = self.clone();
         blocking(move || {
             let _lease = lease;
-            let out = canonical_dir(&out)?;
+            let out = moru_cli::desktop_inputs::directory(&out)?;
             if out.starts_with(Path::new(&job.record.modpack)) {
                 return Err("Choose an output directory outside the source modpack.".into());
             }
@@ -590,18 +447,39 @@ impl Workbench {
                     "The QA host may export only under its disposable data directory.".into(),
                 );
             }
-            this.export_into(&job, &out).map(Some)
+            this.export_to(&job, &out, Some(options.unwrap_or_default()))
+                .map(Some)
         })
         .await
     }
 
     fn export_into(&self, job: &JobDir, out: &Path) -> Result<ExportResult, String> {
-        check_source(Path::new(&job.record.modpack))?;
-        let files = moru_runtime::export_job(job, out)?
-            .into_iter()
-            .map(|path| path_text(&path))
-            .collect();
-        Ok(ExportResult { files })
+        if out != job.dir.join("exports") {
+            return Err("Invalid automatic export destination.".into());
+        }
+        moru_cli::desktop_inputs::directory(&job.dir)?;
+        match fs::create_dir(out) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(detail(e)),
+        }
+        self.export_to(job, out, None)
+    }
+
+    fn export_to(
+        &self,
+        job: &JobDir,
+        out: &Path,
+        options: Option<moru_runtime::ManualExportOptions>,
+    ) -> Result<ExportResult, String> {
+        let root = crate::locations::DirectoryGrant::capture(out)?;
+        self.check_bound_instance(job)?;
+        preparation::verify_source(job)?;
+        let files = match options {
+            Some(opts) => moru_runtime::export_job_with_options(job, root.checked()?, opts)?,
+            None => moru_runtime::export_job(job, root.checked()?)?,
+        };
+        self.record_export(job, &root, files, options.is_some())
     }
 }
 
@@ -703,3 +581,7 @@ mod tests {
         assert_eq!(translated.estimate(&model), Some((0.0, 0.0)));
     }
 }
+
+#[cfg(test)]
+#[path = "jobs/privacy_tests.rs"]
+mod privacy_tests;

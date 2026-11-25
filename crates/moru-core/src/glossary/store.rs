@@ -85,6 +85,23 @@ fn row(value: &Value) -> Option<TermRule> {
     Some(TermRule::new(source, target, origin).with_scope(scope))
 }
 
+/// Check between buffered reads, including inside a single large array.
+pub fn read_document<T: serde::de::DeserializeOwned>(
+    file: fs::File,
+    stop: &dyn Fn() -> bool,
+) -> serde_json::Result<T> {
+    struct Reader<'a>(fs::File, &'a dyn Fn() -> bool);
+    impl io::Read for Reader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if (self.1)() {
+                return Err(io::Error::other("glossary preparation stopped"));
+            }
+            io::Read::read(&mut self.0, buf)
+        }
+    }
+    serde_json::from_reader(io::BufReader::new(Reader(file, stop)))
+}
+
 #[derive(Debug, Clone)]
 pub struct GlossaryStore {
     dir: PathBuf,
@@ -109,14 +126,21 @@ impl GlossaryStore {
     /// The stored rows of `pair`; empty when the document is absent or
     /// unreadable. Malformed rows are dropped, the rest still served.
     pub fn load(&self, pair: &LangPair) -> Vec<TermRule> {
+        self.load_controlled(pair, &|| false).expect("not stopped")
+    }
+
+    fn load_controlled(&self, pair: &LangPair, stop: &dyn Fn() -> bool) -> Option<Vec<TermRule>> {
+        if stop() {
+            return None;
+        }
         let Ok(path) = self.path(pair) else {
-            return Vec::new();
+            return Some(Vec::new());
         };
-        let Ok(text) = fs::read_to_string(path) else {
-            return Vec::new();
+        let Ok(file) = fs::File::open(path) else {
+            return Some(Vec::new());
         };
-        let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-            return Vec::new();
+        let Ok(doc) = read_document::<Value>(file, stop) else {
+            return (!stop()).then(Vec::new);
         };
         // Before the wrapper existed the document was a bare list.
         let rows = match &doc {
@@ -127,7 +151,14 @@ impl GlossaryStore {
                 .map_or(&[][..], Vec::as_slice),
             _ => &[],
         };
-        rows.iter().filter_map(row).collect()
+        let mut rules = Vec::with_capacity(rows.len());
+        for value in rows {
+            if stop() {
+                return None;
+            }
+            rules.extend(row(value));
+        }
+        Some(rules)
     }
 
     /// Replace the document of `pair` atomically.
@@ -304,7 +335,9 @@ impl GlossaryStore {
     /// bundled vanilla rules when no sync has delivered vanilla rows for
     /// this pair yet. `with_vanilla: false` leaves vanilla out entirely.
     pub fn run_glossary(&self, pair: &LangPair, with_vanilla: bool) -> RunGlossary {
-        let mut rules = self.run_rules(pair, with_vanilla);
+        let mut rules = self
+            .run_rules(pair, with_vanilla, &|| false)
+            .expect("not stopped");
         if with_vanilla && !rules.iter().any(|rule| rule.origin == TermOrigin::Vanilla) {
             rules.extend(
                 vanilla::rules(pair)
@@ -318,33 +351,49 @@ impl GlossaryStore {
     /// Use the resolved game's vanilla terms, not the unversioned vanilla
     /// rows a community snapshot may have stored. Selection still applies
     /// the same precedence to manual, vanilla, community and extracted rows.
-    pub fn run_glossary_with_vanilla(
+    pub fn run_with_resolved(
         &self,
         pair: &LangPair,
-        vanilla: Arc<Vec<TermRule>>,
-    ) -> RunGlossary {
-        let mut rules = self.run_rules(pair, false);
-        if rules.is_empty() {
-            return RunGlossary {
-                pair: pair.clone(),
-                rules: vanilla,
-            };
+        vanilla: Option<Arc<Vec<TermRule>>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<RunGlossary> {
+        let mut rules = self.run_rules(pair, false, stop)?;
+        if let Some(vanilla) = vanilla {
+            if rules.is_empty() {
+                return Some(RunGlossary {
+                    pair: pair.clone(),
+                    index: filter::IndexedTerms::from_shared(vanilla),
+                });
+            }
+            match Arc::try_unwrap(vanilla) {
+                Ok(vanilla) => rules.extend(vanilla),
+                Err(vanilla) => {
+                    rules.reserve(vanilla.len());
+                    for chunk in vanilla.chunks(128) {
+                        if stop() {
+                            return None;
+                        }
+                        rules.extend_from_slice(chunk);
+                    }
+                }
+            }
         }
-        match Arc::try_unwrap(vanilla) {
-            Ok(vanilla) => rules.extend(vanilla),
-            Err(vanilla) => rules.extend(vanilla.iter().cloned()),
-        }
-        RunGlossary::new(pair.clone(), rules)
+        Some(RunGlossary::new(pair.clone(), rules))
     }
 
-    fn run_rules(&self, pair: &LangPair, with_stored_vanilla: bool) -> Vec<TermRule> {
-        let mut rules = self.load(pair);
+    fn run_rules(
+        &self,
+        pair: &LangPair,
+        with_stored_vanilla: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Vec<TermRule>> {
+        let mut rules = self.load_controlled(pair, stop)?;
         rules.retain(|rule| {
             (with_stored_vanilla || rule.origin != TermOrigin::Vanilla)
                 && !rule.source.trim().is_empty()
                 && !rule.target.trim().is_empty()
         });
-        rules
+        (!stop()).then_some(rules)
     }
 }
 
@@ -369,15 +418,29 @@ fn pair_from_stem(stem: &str) -> Option<LangPair> {
 #[derive(Debug, Clone)]
 pub struct RunGlossary {
     pub pair: LangPair,
-    pub rules: Arc<Vec<TermRule>>,
+    index: filter::IndexedTerms,
 }
 
 impl RunGlossary {
     pub fn new(pair: LangPair, rules: Vec<TermRule>) -> Self {
         RunGlossary {
             pair,
-            rules: Arc::new(rules),
+            index: filter::IndexedTerms::from_shared(Arc::new(rules)),
         }
+    }
+
+    pub fn rules(&self) -> &[TermRule] {
+        self.index.rules()
+    }
+
+    pub fn index(&self) -> &filter::IndexedTerms {
+        &self.index
+    }
+
+    /// Name harvesting changes the vocabulary. A clone retained by another
+    /// consumer still refers to its original rules and matching index.
+    pub fn append_harvested(&mut self, rules: Vec<TermRule>) {
+        self.index.append(rules);
     }
 
     /// The rules the batch `texts` (`key -> source text`) is prompted with;
@@ -394,6 +457,6 @@ impl RunGlossary {
         if *pair != self.pair {
             return Vec::new();
         }
-        filter::select_terms(&self.rules, texts)
+        self.index.select(texts)
     }
 }

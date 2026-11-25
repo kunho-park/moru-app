@@ -1,0 +1,402 @@
+use moru_translate::{Pause, PauseReason};
+use tokio::runtime::Handle;
+use uuid::Uuid;
+
+use super::*;
+
+/// A lease controls one invocation, not every future resume of the same journal.
+struct Run<'a> {
+    wb: &'a Workbench,
+    lease: Lease,
+    control: JobControl,
+    control_id: String,
+    emit: Emit<'a>,
+    runtime: Handle,
+}
+
+impl Workbench {
+    pub async fn start_job(
+        &self,
+        source: String,
+        target: String,
+        allow_upload: bool,
+        emit: impl for<'e> Fn(JobEvent<'e>) + Send + Sync + 'static,
+    ) -> Result<JobResult, String> {
+        let pair = pair(source, target)?;
+        let selection = self.selection()?;
+        let wb = self.clone();
+        blocking(move || {
+            let id = Uuid::new_v4().simple().to_string();
+            let run = Run::new(&wb, &id, &emit)?;
+            let settings = wb.settings();
+            let upload = allow_upload && settings.auto_upload && !selection.is_example;
+            let now = now_ms();
+            let mut job = JobDir::create(
+                &wb.jobs_dir(),
+                JobRecord {
+                    id,
+                    modpack: path_text(&selection.path),
+                    source: pair.source,
+                    target: pair.target,
+                    model: settings.translate_model.clone(),
+                    // A crash, pause or closed dialog before approval cannot grant sharing.
+                    options: JobOptions::default(),
+                    // Fail closed until its instance permission and example marker are durable.
+                    state: JobState::Cancelled,
+                    pause: None,
+                    usage: Default::default(),
+                    created_ms: now,
+                    updated_ms: now,
+                },
+            )
+            .map_err(detail)?;
+            wb.bind_job_instance(&job, &selection)?;
+            if selection.is_example {
+                fs::write(job.dir.join("example"), b"").map_err(detail)?;
+            }
+            job.record.state = JobState::Running;
+            job.save().map_err(detail)?;
+            run.execute(job, settings, upload, false)
+        })
+        .await
+    }
+
+    pub async fn resume_job(
+        &self,
+        id: String,
+        allow_upload: bool,
+        emit: impl for<'e> Fn(JobEvent<'e>) + Send + Sync + 'static,
+    ) -> Result<JobResult, String> {
+        let wb = self.clone();
+        blocking(move || {
+            let run = Run::new(&wb, &id, &emit)?;
+            let mut job = wb.open_job(&id)?;
+            if wb.is_mock(&job) {
+                return Err("Resume this test job in the toolbox with its original model script; no provider was called.".into());
+            }
+            if !matches!(job.record.state, JobState::Paused | JobState::Running) {
+                return Err("Only paused or interrupted jobs can be resumed.".into());
+            }
+            let settings = wb.settings();
+            let upload = job.record.options.auto_publish && allow_upload && settings.auto_upload && !wb.is_example(&job);
+            // Persist withdrawal before the first event, rescan, dialog, or model lookup.
+            job.record.options.auto_publish = upload;
+            job.record.state = JobState::Running;
+            job.record.pause = None;
+            job.record.updated_ms = now_ms();
+            job.save().map_err(detail)?;
+            run.execute(job, settings, upload, true)
+        }).await
+    }
+
+    pub fn pause_job(&self, id: &str) -> Result<(), String> {
+        self.signal_run(id, JobControl::pause)
+    }
+
+    pub fn cancel_job(&self, id: &str) -> Result<(), String> {
+        self.signal_run(id, JobControl::cancel)
+    }
+
+    fn signal_run(&self, id: &str, signal: fn(&JobControl)) -> Result<(), String> {
+        let inactive = "This run is no longer accepting controls.";
+        let (id, token) = id.split_once(':').ok_or(inactive)?;
+        let token = Uuid::parse_str(token).map_err(|_| inactive)?;
+        let operations = lock(&self.0.operations);
+        let (_, control) = operations
+            .get(id)
+            .and_then(Option::as_ref)
+            .filter(|(active, _)| *active == token)
+            .ok_or(inactive)?;
+        // Hold the lock through the signal: clearing admission is an atomic final cutoff.
+        signal(control);
+        Ok(())
+    }
+}
+
+impl<'a> Run<'a> {
+    fn new(wb: &'a Workbench, id: &str, emit: Emit<'a>) -> Result<Self, String> {
+        let control = JobControl::new();
+        let token = Uuid::new_v4();
+        let lease = wb.lease(id, Some((token, control.clone())))?;
+        Ok(Self {
+            wb,
+            lease,
+            control,
+            control_id: format!("{id}:{token}"),
+            emit,
+            runtime: Handle::current(),
+        })
+    }
+
+    fn stopped(&self) -> bool {
+        self.control.is_stopping()
+    }
+
+    fn phase(&self, phase: &'static str) {
+        (self.emit)(JobEvent::Preparing {
+            event: "preparing",
+            phase,
+            done: None,
+            total: None,
+        });
+    }
+
+    /// Drop an interrupted catalog request or dialog, not a checkpoint/glossary writer.
+    fn interruptible<T>(
+        &self,
+        future: impl Future<Output = Result<T, String>>,
+    ) -> Result<Option<T>, String> {
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.control.stopped() => Ok(None),
+                result = future => result.map(Some),
+            }
+        })
+    }
+
+    fn execute(
+        self,
+        mut job: JobDir,
+        settings: Settings,
+        upload: bool,
+        resume: bool,
+    ) -> Result<JobResult, String> {
+        let outcome = (|| {
+            (self.emit)(JobEvent::Started {
+                event: "job",
+                job: &self.wb.view(&job, false)?,
+                control_id: &self.control_id,
+            });
+            self.translate(&mut job, &settings, upload, resume)
+        })();
+        self.lease.signals(None);
+        let stop = if self.control.is_cancelled() {
+            Some(JobState::Cancelled)
+        } else if self.control.is_paused() || outcome.is_err() {
+            Some(JobState::Paused)
+        } else {
+            None
+        };
+        if let Some(state) = stop
+            && job.record.state != state
+        {
+            let pause = (state == JobState::Paused && self.control.is_paused()).then(|| Pause {
+                reason: PauseReason::User,
+                resume_at_ms: None,
+                detail: String::new(),
+            });
+            // A brand new job has no entries to replay until the lane opens its journal.
+            // Do not overwrite a previous run's result, paid rows, or cumulative usage.
+            if !job.checkpoint.exists() {
+                job.checkpoint
+                    .start(moru_translate::run::checkpoint_header(&job.record))
+                    .map_err(detail)?;
+            }
+            job.checkpoint
+                .record_end(
+                    state.as_str(),
+                    pause.as_ref().map(|p| p.reason.as_str()),
+                    None,
+                )
+                .map_err(detail)?;
+            job.record.state = state;
+            job.record.pause = pause;
+            job.record.updated_ms = now_ms();
+            job.save().map_err(detail)?;
+            if let Some(pause) = &job.record.pause {
+                (self.emit)(JobEvent::Lane(&LaneEvent::Paused {
+                    pause: pause.clone(),
+                }));
+            }
+        }
+        let (stats, unsupported_files) = outcome?.unwrap_or_default();
+        let (
+            mut export,
+            mut export_error,
+            mut publication,
+            mut publication_error,
+            mut report_warning,
+        ) = (None, None, None, None, None);
+        if job.record.state == JobState::Completed {
+            self.phase("export");
+            match self.wb.export_into(&job, &job.dir.join("exports")) {
+                Ok(files) => export = Some(files),
+                Err(error) => export_error = Some(error),
+            }
+            let sharing_enabled = || {
+                job.record.options.auto_publish && lock(&self.wb.0.preferences).settings.auto_upload
+            };
+            if sharing_enabled() {
+                self.phase("publish");
+                let published = self
+                    .wb
+                    .check_bound_instance(&job)
+                    .and_then(|()| verify_source(&job))
+                    .and_then(|()| self.runtime.block_on(self.wb.publish_approved(&job, None)));
+                match published {
+                    Ok(receipt) => publication = Some(receipt),
+                    Err(error) => publication_error = Some(error),
+                }
+                if sharing_enabled() {
+                    report_warning = self
+                        .runtime
+                        .block_on(self.wb.report_run(
+                            &job,
+                            &settings,
+                            stats.failed_entries,
+                            unsupported_files.len(),
+                        ))
+                        .err();
+                }
+            }
+        }
+        Ok(JobResult {
+            job: self.wb.view(&job, false)?,
+            stats,
+            unsupported_files,
+            export,
+            export_error,
+            publication,
+            publication_error,
+            report_warning,
+        })
+    }
+
+    fn translate(
+        &self,
+        job: &mut JobDir,
+        settings: &Settings,
+        upload: bool,
+        resume: bool,
+    ) -> Result<Option<(Stats, Vec<String>)>, String> {
+        self.phase("scan");
+        if self.stopped() {
+            return Ok(None);
+        }
+        self.wb.check_bound_instance(job)?;
+        let folder = PathBuf::from(&job.record.modpack);
+        let pair = LangPair::new(&job.record.source, &job.record.target);
+        let stop = || self.stopped();
+        let Some(scan) =
+            self.wb
+                .scan_current(&folder, &pair, Some(&self.control), &|progress| {
+                    if progress.phase == moru_core::scanner::ScanPhase::Read {
+                        (self.emit)(JobEvent::Preparing {
+                            event: "preparing",
+                            phase: "scan",
+                            done: Some(progress.done),
+                            total: progress.total,
+                        });
+                    } else if progress.done == 0 {
+                        self.phase("scan");
+                    }
+                })?
+        else {
+            return Ok(None);
+        };
+        if stop() {
+            return Ok(None);
+        }
+        if resume
+            && job.record.options.minecraft_version != scan.version
+            && (job.record.options.minecraft_version.is_some()
+                || job.dir.join("glossary.json").exists())
+        {
+            return Err(
+                "The Minecraft version has changed. Start a new translation for this pack version."
+                    .into(),
+            );
+        }
+        require_files(&scan)?;
+        job.record
+            .options
+            .minecraft_version
+            .clone_from(&scan.version);
+        job.save().map_err(detail)?;
+        self.phase("model");
+        if stop() {
+            return Ok(None);
+        }
+        let facts = self.wb.resolve_model(&job.record.model)?;
+        self.phase("approval");
+        if self
+            .interruptible(
+                self.wb
+                    .approve_run(&pair, &folder, &facts, &scan, upload, settings, resume),
+            )?
+            .is_none()
+            || stop()
+        {
+            return Ok(None);
+        }
+        self.wb.check_bound_instance(job)?;
+        verify_source(job)?;
+        if !resume && upload {
+            job.record.options.auto_publish = true;
+            job.save().map_err(detail)?;
+        }
+        self.phase("model");
+        let Some(model) = self.interruptible(self.wb.connect_model(facts))? else {
+            return Ok(None);
+        };
+        self.phase("glossary");
+        let Some(terms) = moru_runtime::job_glossary_controlled(
+            &self.wb.0.data,
+            job,
+            self.wb.0.environment.portable() || cfg!(feature = "preview"),
+            &scan.files,
+            stop,
+        )?
+        else {
+            return Ok(None);
+        };
+        let memory = if job.record.options.no_tm {
+            None
+        } else {
+            self.phase("memory");
+            if stop() {
+                return Ok(None);
+            }
+            let Some(memory) = TmMemory::new_controlled(
+                moru_runtime::open_memory(&self.wb.0.data)?,
+                terms.rules(),
+                stop,
+            ) else {
+                return Ok(None);
+            };
+            Some(memory)
+        };
+        if stop() {
+            return Ok(None);
+        }
+        let outcome = self
+            .runtime
+            .block_on(moru_translate::run_job(
+                job,
+                JobRun {
+                    files: &scan.files,
+                    model: &model,
+                    terms: &terms,
+                    memory: memory.as_ref(),
+                    control: &self.control,
+                    events: &|event| (self.emit)(JobEvent::Lane(event)),
+                    transport: TransportPolicy::default(),
+                },
+            ))
+            .map_err(detail)?;
+        Ok(Some((outcome.stats, scan.unsupported)))
+    }
+}
+
+pub(super) fn verify_source(job: &JobDir) -> Result<(), String> {
+    let path = Path::new(&job.record.modpack);
+    check_source(path)?;
+    if minecraft_version::detect(path) != job.record.options.minecraft_version {
+        return Err(
+            "The Minecraft version has changed. Start a new translation for this pack version."
+                .into(),
+        );
+    }
+    Ok(())
+}

@@ -455,29 +455,6 @@ fn lock_session(_: &File) -> io::Result<()> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn publish(stage: &Path, target: &Path) -> io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    Ok(renameat_with(
-        CWD,
-        stage,
-        CWD,
-        target,
-        RenameFlags::NOREPLACE,
-    )?)
-}
-
-#[cfg(windows)]
-pub(super) fn publish(stage: &Path, target: &Path) -> io::Result<()> {
-    // Unlike std::fs::rename this never uses a replace-existing flag.
-    atomicwrites::move_atomic(stage, target)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub(super) fn publish(_: &Path, _: &Path) -> io::Result<()> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
-}
-
 pub(super) fn expect_digest(found: &str, expected: &str) -> Result<()> {
     if found == expected {
         Ok(())

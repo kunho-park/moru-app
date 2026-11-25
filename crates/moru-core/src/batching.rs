@@ -12,7 +12,7 @@
 //! Character limits count Unicode scalar values.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
@@ -68,8 +68,18 @@ impl PartialOrd for Ordinal {
 /// Numbered sibling runs of two or more keys, each ordered by its trailing
 /// ordinal (ties by key), in order of each run's first key.
 pub fn continuation_groups<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<Vec<String>> {
-    let mut runs: IndexMap<&str, Vec<(Ordinal, &str)>> = IndexMap::new();
-    for key in keys {
+    groups_controlled(keys, &|| false).unwrap_or_default()
+}
+
+fn groups_controlled<'a>(
+    keys: impl IntoIterator<Item = &'a str>,
+    stop: &impl Fn() -> bool,
+) -> Option<Vec<Vec<String>>> {
+    let mut runs: IndexMap<&str, BTreeSet<(Ordinal, &str, usize)>> = IndexMap::new();
+    for (i, key) in keys.into_iter().enumerate() {
+        if stop() {
+            return None;
+        }
         let Some(found) = NUMBERED_KEY_RE.captures(key) else {
             continue;
         };
@@ -80,15 +90,20 @@ pub fn continuation_groups<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<V
         let stem = found.name("stem").expect("stem group").as_str();
         runs.entry(stem)
             .or_default()
-            .push((Ordinal::parse(digits.as_str()), key));
+            .insert((Ordinal::parse(digits.as_str()), key, i));
     }
-    runs.into_values()
-        .filter(|members| members.len() > 1)
-        .map(|mut members| {
-            members.sort();
-            members.into_iter().map(|(_, key)| key.to_owned()).collect()
-        })
-        .collect()
+    let mut groups = Vec::new();
+    for members in runs.into_values().filter(|members| members.len() > 1) {
+        let mut group = Vec::with_capacity(members.len());
+        for (_, key, _) in members {
+            if stop() {
+                return None;
+            }
+            group.push(key.to_owned());
+        }
+        groups.push(group);
+    }
+    Some(groups)
 }
 
 /// Collapse repeated texts onto their first key.
@@ -98,15 +113,30 @@ pub fn continuation_groups<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<V
 /// exactly one context, and continuation-run members are never merged in
 /// either direction.
 pub fn dedup_entries(entries: &Entries) -> (Entries, IndexMap<String, String>) {
-    let grouped: HashSet<String> = continuation_groups(entries.keys().map(String::as_str))
-        .into_iter()
-        .flatten()
-        .collect();
+    let groups = continuation_groups(entries.keys().map(String::as_str));
+    dedup_controlled(entries, &groups, &|| false).unwrap_or_default()
+}
+
+fn dedup_controlled(
+    entries: &Entries,
+    groups: &[Vec<String>],
+    stop: &impl Fn() -> bool,
+) -> Option<(Entries, IndexMap<String, String>)> {
+    let mut grouped = HashSet::new();
+    for key in groups.iter().flatten() {
+        if stop() {
+            return None;
+        }
+        grouped.insert(key.as_str());
+    }
     let mut unique = Entries::new();
     let mut representative: IndexMap<&str, &str> = IndexMap::new();
     let mut aliases = IndexMap::new();
     for (key, text) in entries {
-        if grouped.contains(key) {
+        if stop() {
+            return None;
+        }
+        if grouped.contains(key.as_str()) {
             unique.insert(key.clone(), text.clone());
             continue;
         }
@@ -120,7 +150,7 @@ pub fn dedup_entries(entries: &Entries) -> (Entries, IndexMap<String, String>) {
             }
         }
     }
-    (unique, aliases)
+    Some((unique, aliases))
 }
 
 /// Give every alias the result its representative received; an alias of
@@ -142,34 +172,6 @@ fn char_len(text: &str) -> usize {
     text.chars().count()
 }
 
-/// Split one continuation run into `(keys, chars)` packing units: one unit
-/// when it fits, else key-order chunks so at most one seam falls inside.
-fn chunk_run<'a>(
-    run: &'a [String],
-    entries: &Entries,
-    batch_size: usize,
-    max_batch_chars: usize,
-) -> Vec<(Vec<&'a str>, usize)> {
-    let mut chunks = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
-    let mut current_chars = 0;
-    for key in run {
-        let text_chars = char_len(&entries[key.as_str()]);
-        if !current.is_empty()
-            && (current.len() >= batch_size || current_chars + text_chars > max_batch_chars)
-        {
-            chunks.push((std::mem::take(&mut current), current_chars));
-            current_chars = 0;
-        }
-        current.push(key);
-        current_chars += text_chars;
-    }
-    if !current.is_empty() {
-        chunks.push((current, current_chars));
-    }
-    chunks
-}
-
 /// Greedy in-order packing that keeps continuation runs whole.
 ///
 /// The unit is one entry, or one continuation run emitted at its first
@@ -179,35 +181,52 @@ fn chunk_run<'a>(
 /// exactly one batch.
 pub fn pack_batches(entries: &Entries, batch_size: usize, max_batch_chars: usize) -> Vec<Entries> {
     let runs = continuation_groups(entries.keys().map(String::as_str));
+    pack_controlled(entries, batch_size, max_batch_chars, &runs, &|| false).unwrap_or_default()
+}
+
+/// Plan one file wave. Numbered runs and duplicate aliases are file-wide;
+/// index them once, but do not render a prompt for any queued work.
+pub fn plan_wave(
+    entries: &Entries,
+    batch_size: usize,
+    max_batch_chars: usize,
+    stop: impl Fn() -> bool,
+) -> Option<(Vec<Entries>, IndexMap<String, String>)> {
+    let groups = groups_controlled(entries.keys().map(String::as_str), &stop)?;
+    let (unique, aliases) = dedup_controlled(entries, &groups, &stop)?;
+    Some((
+        pack_controlled(&unique, batch_size, max_batch_chars, &groups, &stop)?,
+        aliases,
+    ))
+}
+
+fn pack_controlled(
+    entries: &Entries,
+    batch_size: usize,
+    max_batch_chars: usize,
+    runs: &[Vec<String>],
+    stop: &impl Fn() -> bool,
+) -> Option<Vec<Entries>> {
     let mut run_of: IndexMap<&str, usize> = IndexMap::new();
     for (index, run) in runs.iter().enumerate() {
         for key in run {
+            if stop() {
+                return None;
+            }
             run_of.insert(key, index);
         }
     }
 
-    let mut units: Vec<(Vec<&str>, usize)> = Vec::new();
-    let mut packed = vec![false; runs.len()];
-    for (key, text) in entries {
-        match run_of.get(key.as_str()) {
-            None => units.push((vec![key.as_str()], char_len(text))),
-            Some(&index) if !packed[index] => {
-                packed[index] = true;
-                units.extend(chunk_run(
-                    &runs[index],
-                    entries,
-                    batch_size,
-                    max_batch_chars,
-                ));
-            }
-            Some(_) => {}
-        }
-    }
+    // Emit each packing unit directly into its batch. Individual entries
+    // and ordinal slices borrow the same key storage; no vector per unit.
 
     let mut batches = Vec::new();
     let mut current = Entries::new();
     let mut current_chars = 0;
-    for (unit_keys, unit_chars) in units {
+    let mut push_unit = |unit_keys: &[String], unit_chars: usize| -> Option<()> {
+        if stop() {
+            return None;
+        }
         if !current.is_empty()
             && (current.len() + unit_keys.len() > batch_size
                 || current_chars + unit_chars > max_batch_chars)
@@ -216,14 +235,47 @@ pub fn pack_batches(entries: &Entries, batch_size: usize, max_batch_chars: usize
             current_chars = 0;
         }
         for key in unit_keys {
-            current.insert(key.to_owned(), entries[key].clone());
+            if stop() {
+                return None;
+            }
+            current.insert(key.clone(), entries[key].clone());
         }
         current_chars += unit_chars;
+        Some(())
+    };
+    let mut packed = vec![false; runs.len()];
+    for (key, text) in entries {
+        if stop() {
+            return None;
+        }
+        let Some(&index) = run_of.get(key.as_str()) else {
+            push_unit(std::slice::from_ref(key), char_len(text))?;
+            continue;
+        };
+        if std::mem::replace(&mut packed[index], true) {
+            continue;
+        }
+        let run = &runs[index];
+        let mut start = 0;
+        let mut chars = 0;
+        for (i, key) in run.iter().enumerate() {
+            if stop() {
+                return None;
+            }
+            let next = char_len(&entries[key]);
+            if i > start && (i - start >= batch_size || chars + next > max_batch_chars) {
+                push_unit(&run[start..i], chars)?;
+                start = i;
+                chars = 0;
+            }
+            chars += next;
+        }
+        push_unit(&run[start..], chars)?;
     }
     if !current.is_empty() {
         batches.push(current);
     }
-    batches
+    Some(batches)
 }
 
 #[cfg(test)]

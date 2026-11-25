@@ -256,7 +256,7 @@ pub fn copy_reviewed(
         return Err("world-no-changes: Select at least one edited field.".into());
     }
     snapshot.verify_inventory()?;
-    snapshot::publish(stage.path(), &destination)
+    crate::output::publish_new_directory(stage.path(), &destination)
         .map_err(|error| format!("world-destination: {error}"))?;
     let _ = stage.keep();
     Ok(destination)

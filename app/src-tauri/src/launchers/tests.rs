@@ -86,7 +86,7 @@ fn native_roots_match_platform_data_directories() {
         &home,
         &["Documents", "curseforge", "minecraft", "Instances"],
     );
-    assert_eq!(curse, [documents.clone()]);
+    assert_eq!(curse.as_slice(), std::slice::from_ref(&documents));
     assert_eq!(modrinth[0], at(&support, &["ModrinthApp", "profiles"]));
     assert_eq!(prism, [at(&support, &["PrismLauncher", "instances"])]);
     assert!(multimc.is_empty());

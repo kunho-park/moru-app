@@ -25,13 +25,29 @@ pub fn lane_files(
     scan: &ScanResult,
     minecraft_version: Option<&str>,
 ) -> (Vec<LaneFile>, Vec<String>) {
+    lane_files_controlled(scan, minecraft_version, &|| false)
+        .expect("uncontrolled lane conversion cannot be interrupted")
+}
+
+/// Prepare lane input on the scan worker. Never hand a partial inventory
+/// to approval or to a job after the caller requests interruption.
+pub fn lane_files_controlled(
+    scan: &ScanResult,
+    minecraft_version: Option<&str>,
+    interrupted: &impl Fn() -> bool,
+) -> Option<(Vec<LaneFile>, Vec<String>)> {
     // Use the raw inventory: an otherwise empty member or one hidden by
     // pairing still owns its server ID and can make an overlay ambiguous.
-    let server = output::preflight_server_pack(
+    let mut interrupted_inventory = false;
+    let server = output::preflight_server_pack_controlled(
         Path::new(&scan.modpack_path),
         minecraft_version,
         scan.translation_files
             .iter()
+            .take_while(|_| {
+                interrupted_inventory = interrupted();
+                !interrupted_inventory
+            })
             .filter(|file| file.handler == Handler::Datapack)
             .map(|file| {
                 let has_text = file
@@ -40,13 +56,24 @@ pub fn lane_files(
                     .is_some_and(|entries| !entries.is_empty());
                 (file.input_path.as_str(), has_text)
             }),
-    );
-    let mut files = Vec::new();
-    let mut unsupported: Vec<_> = server.blocked_paths().map(str::to_owned).collect();
+        interrupted,
+    )?;
+    if interrupted_inventory || interrupted() {
+        return None;
+    }
+    let mut files = Vec::with_capacity(scan.total_source_files);
+    let mut unsupported = Vec::new();
+    for path in server.blocked_paths() {
+        if interrupted() {
+            return None;
+        }
+        unsupported.push(path.to_owned());
+    }
     for pair in scan.all_translation_pairs() {
-        let Some(file) = scan.file(&pair.source_path) else {
-            continue;
-        };
+        if interrupted() {
+            return None;
+        }
+        let file = scan.source_file(pair);
         if server.blocks(&file.input_path) {
             continue;
         }
@@ -63,11 +90,10 @@ pub fn lane_files(
             }
             continue;
         }
-        let Some(source) = scan.source_entries(pair) else {
+        let Some((source, existing)) = scan.lane_entries(pair, interrupted).ok()? else {
             unsupported.push(pair.source_path.clone());
             continue;
         };
-        let existing = scan.target_entries(pair);
         files.push(LaneFile {
             path: pair.source_path.clone(),
             handler: file.handler.name().to_owned(),
@@ -76,7 +102,7 @@ pub fn lane_files(
             existing,
         });
     }
-    (files, unsupported)
+    (!interrupted()).then_some((files, unsupported))
 }
 
 pub struct JobRun<'a> {
@@ -87,6 +113,19 @@ pub struct JobRun<'a> {
     pub control: &'a JobControl,
     pub events: EventSink<'a>,
     pub transport: TransportPolicy,
+}
+
+/// Immutable identity and translation settings on every fresh/resumed begin.
+pub fn checkpoint_header(record: &JobRecord) -> serde_json::Value {
+    json!({
+        "identity": identity(Path::new(&record.modpack), &record.source, &record.target),
+        "job": record.id,
+        "modpack_path": record.modpack,
+        "source_locale": record.source,
+        "target_locale": record.target,
+        "model": record.model,
+        "params": record.options,
+    })
 }
 
 /// Run (or resume) `job`. A job with a checkpoint resumes: what it already
@@ -102,26 +141,27 @@ pub async fn run_job(job: &mut JobDir, run: JobRun<'_>) -> Result<LaneOutcome, J
             run.model.id()
         )));
     }
-    let modpack = std::path::Path::new(&record.modpack);
-    let job_identity = identity(modpack, &record.source, &record.target);
-    let resume = job.checkpoint.load();
+    let header = checkpoint_header(&record);
+    if job.checkpoint.exists() {
+        (run.events)(&crate::LaneEvent::Preparing {
+            phase: "memory",
+            done: None,
+            total: None,
+        });
+        tokio::task::yield_now().await;
+    }
+    let (resume, replay_complete) = job
+        .checkpoint
+        .replay(|| run.control.is_paused() || run.control.is_cancelled())
+        .map_err(|e| JobError::Io(job.checkpoint.path().to_owned(), e))?;
     if let Some(state) = &resume
-        && state.identity() != Some(job_identity.as_str())
+        && state.identity() != header["identity"].as_str()
     {
         return Err(JobError::Mismatch(format!(
             "job {}'s checkpoint belongs to another modpack or language pair",
             record.id
         )));
     }
-    let header = json!({
-        "identity": job_identity,
-        "job": record.id,
-        "modpack_path": record.modpack,
-        "source_locale": record.source,
-        "target_locale": record.target,
-        "model": record.model,
-        "params": record.options,
-    });
     let path = job.checkpoint.path().to_path_buf();
     match &resume {
         Some(_) => job.checkpoint.resume(header),
@@ -165,15 +205,22 @@ pub async fn run_job(job: &mut JobDir, run: JobRun<'_>) -> Result<LaneOutcome, J
         Stop::Paused(pause) => Some(pause.clone()),
         _ => None,
     };
-    job.record.usage = job.checkpoint.load().map(|s| s.usage).unwrap_or_default();
+    job.record.usage = if replay_complete {
+        resume.as_ref().map(|s| s.usage).unwrap_or_default()
+    } else {
+        record.usage
+    };
+    job.record.usage.add(&outcome.stats.usage);
     job.record.updated_ms = crate::job::now_ms();
-    job.write_result(&json!({
-        "job": job.record.id,
-        "artifact": lane.artifact(),
-        "stop": outcome.stop,
-        "stats": outcome.stats,
-        "entries": outcome.entries,
-    }))?;
+    if outcome.has_result() {
+        job.write_result(&json!({
+            "job": job.record.id,
+            "artifact": lane.artifact(),
+            "stop": outcome.stop,
+            "stats": outcome.stats,
+            "entries": outcome.entries,
+        }))?;
+    }
     job.save()?;
     Ok(outcome)
 }

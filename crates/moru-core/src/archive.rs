@@ -89,10 +89,21 @@ impl Archive<Cursor<Vec<u8>>> {
 }
 
 impl<R: Read + Seek> Archive<R> {
-    fn new(reader: R) -> io::Result<Self> {
+    pub(crate) fn new(reader: R) -> io::Result<Self> {
         Ok(Archive {
             zip: ZipArchive::new(reader)?,
         })
+    }
+
+    /// Inspect one central-directory name without first copying every path.
+    /// Shares the exact same safety filter as the public inventory.
+    pub(crate) fn member_name(&self, index: usize) -> Option<std::borrow::Cow<'_, str>> {
+        let name = self.zip.name_for_index(index)?.ok()?;
+        is_safe_name(&name).then_some(name)
+    }
+
+    pub(crate) fn member_count(&self) -> usize {
+        self.zip.len()
     }
 
     /// Every record with a readable, safe name, in central-directory
@@ -100,8 +111,8 @@ impl<R: Read + Seek> Archive<R> {
     pub fn members(&self) -> Vec<MemberInfo> {
         (0..self.zip.len())
             .filter_map(|index| {
-                let name = self.zip.name_for_index(index)?.ok()?;
-                is_safe_name(&name).then(|| MemberInfo {
+                let name = self.member_name(index)?;
+                Some(MemberInfo {
                     index,
                     is_dir: name.ends_with('/'),
                     name: name.into_owned(),

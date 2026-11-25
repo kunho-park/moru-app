@@ -389,8 +389,7 @@ pub(super) fn scan_cache(base: &Path) -> Result<PathBuf, String> {
         Err(error) => return Err(detail(error)),
     }
     let cache = directory(&cache)?;
-    // The CLI prunes every non-record inside `scan-<hash>`. Never let it
-    // operate on arbitrary files or on links placed in an old cache folder.
+    // Constrain the managed tree, including links and any interrupted scanner write.
     let mut remaining = MAX_TREE_ENTRIES;
     for entry in fs::read_dir(&cache).map_err(detail)? {
         remaining = remaining
@@ -414,8 +413,7 @@ pub(super) fn scan_cache(base: &Path) -> Result<PathBuf, String> {
             let name = entry.file_name();
             let valid = name
                 .to_str()
-                .and_then(|name| name.split_once('.'))
-                .is_some_and(|(key, ext)| hex_key(key) && matches!(ext, "json" | "json.partial"));
+                .is_some_and(moru_core::scanner::cache::ScanCache::owns_filename);
             if !valid {
                 return Err(
                     "The managed scan cache contains a file that is not a moru record.".into(),

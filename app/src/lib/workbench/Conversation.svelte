@@ -1,5 +1,10 @@
 <script lang="ts">
-  import { ArrowRight, ArrowUp, Cpu, Folder, Paperclip, User } from '@lucide/svelte';
+  import { ArrowRight, ArrowUp, Check, Clock, Cpu, Ellipsis, FileText, Folder, FolderOpen, Paperclip, Pause, Pencil, User, X } from '@lucide/svelte';
+  import { createSubscriber } from 'svelte/reactivity';
+  import { workerCopy } from './workerCopy';
+  import ReviewProposals from './ReviewProposals.svelte';
+  import { isReviewRequest, reviewCopy } from './reviewCopy';
+  import { packIntent } from './packIntent';
   import { tick, untrack } from 'svelte';
   import AnvilMark from './AnvilMark.svelte';
   import PackMark from './PackMark.svelte';
@@ -9,7 +14,7 @@
   import StartControls from './StartControls.svelte';
   import WorkerActivity from './WorkerActivity.svelte';
   import Notice from './Notice.svelte';
-  import { actions, jobName, languagePair, toolLabel, type Command, type WorkbenchState } from './state.svelte';
+  import { actions, jobName, toolLabel, type Command, type WorkbenchState } from './state.svelte';
 
   let { wb }: { wb: WorkbenchState } = $props();
   let message = $state('');
@@ -26,6 +31,45 @@
   let result = $derived(run?.result);
   let attached = $derived(wb.launchers?.instances.find(pack => pack.path === (job?.modpack ?? wb.folder)));
 
+  let instance = $derived(job ? job.instance : wb.selectedInstance);
+  let pack = $derived(job ? jobName(job) : instance?.name ?? attached?.name ?? wb.folderName);
+  let words = $derived(workerCopy(wb.locale));
+  const menuCopy = {ko:['작업 메뉴','인스턴스 폴더 열기','작업 이름 바꾸기','로그 저장'],en:['Job actions','Open instance folder','Rename job','Save log'],ja:['作業メニュー','インスタンスフォルダーを開く','作業名を変更','ログを保存'],'zh-CN':['任务菜单','打开实例文件夹','重命名任务','保存日志']};
+  let labels = $derived(menuCopy[wb.locale]);
+  let actionsMenu = $state<HTMLDetailsElement>(null!);
+  let renameId = $state<string | null>(null);
+  let newName = $state('');
+  let renameField = $state<HTMLInputElement>();
+  async function beginRename() {
+    if (!job) return;
+    actionsMenu.open = false;
+    renameId = job.id; newName = jobName(job);
+    await tick(); renameField?.select();
+  }
+  const clock = createSubscriber(update => { const timer = setInterval(update,1000); return () => clearInterval(timer); });
+  let elapsed = $derived.by(() => {
+    if (!run?.started) return null;
+    if (!run.ended) clock();
+    const s = Math.max(0, Math.floor(((run.ended ?? Date.now()) - run.started)/1000));
+    return Math.floor(s/60) + ':' + String(s%60).padStart(2,'0');
+  });
+  let pause = $derived(run?.pause ?? (job && wb.liveId !== job.id ? job.pause : null));
+  let preparing = $derived(run?.ended == null ? run?.preparing : null);
+  let progressDone = $derived(preparing ? preparing.done : run?.done);
+  let progressTotal = $derived(preparing ? preparing.total : run?.total);
+  let reviewing = $derived(wb.pane === 'review' && !wb.inspectorCollapsed);
+  let reviewText = $derived(reviewCopy(wb.locale));
+  let attachmentEntry = $derived(wb.thread.entries.find(entry => entry.kind === 'user' && (!job || entry.at <= job.created_ms) && packIntent(entry.text)?.translate)?.id);
+  let requestIndex = $derived.by(() => {
+    const entries = wb.thread.entries;
+    if (reviewing) for (let i = entries.length - 1; i >= 0; --i) {
+      const entry = entries[i];
+      if (entry?.kind === 'user' && isReviewRequest(entry.text)) return i;
+    }
+    return -1;
+  });
+  let path = $derived(job?.modpack ?? wb.folder);
+  let scan = $derived(run && wb.scan?.folder === job?.modpack && wb.scan?.source === job?.source && wb.scan?.target === job?.target ? wb.scan : null);
   $effect(() => {
     const thread = wb.thread;
     const last = thread.entries.at(-1);
@@ -70,36 +114,13 @@
   }
 </script>
 
-<main class="conversation flex min-h-0 min-w-0 flex-col" aria-label={wb.text.chat}>
-  <header class="pack-header">
-    <PackMark name={attached?.name ?? (job ? jobName(job) : wb.folderName)} />
-    <div class="min-w-0 flex-1">
-      <h1 class="truncate name-original" title={job?.modpack ?? wb.folder ?? undefined}>
-        {attached?.name ?? (job ? jobName(job) : wb.folder ? wb.folderName : wb.text.newJob)}
-      </h1>
-      <p class="factline truncate">
-        {#if attached}<span>{launcherName(attached.launcher)}</span>{/if}
-        {#if job}
-          <span>{languagePair(job)}</span><span>{wb.text[wb.jobStatus(job)]}</span>
-          {#if job.is_example}<span class="badge">{wb.text.example}</span>{/if}
-          {#if job.is_mock}<span class="badge">{wb.text.mockJob}</span>{/if}
-        {:else if wb.folder}
-          <span>{languagePair(wb.pair)}</span>{#if wb.example}<span class="badge">{wb.text.example}</span>{/if}
-        {:else}
-          <span>{wb.text.noFolder}</span>
-        {/if}
-      </p>
-    </div>
-    <button class="icon-control quiet" type="button" aria-label={wb.text.installedPacks} title={wb.text.installedPacks}
-      disabled={wb.attaching || wb.scanning} onclick={() => wb.open('folder')}><Folder size={17} strokeWidth={1.5} /></button>
-  </header>
-
-  <div class="pane-scroll flex-1" bind:this={scroll}>
-    <div class="conversation-track stack">
-      {#if wb.notice}<Notice text={wb.text} notice={wb.notice} dismiss={() => (wb.notice = null)} />{/if}
-      {#if wb.thread.entries.length}
-        <section class="stack" role="log" aria-label={wb.text.messages}>
-          {#each wb.thread.entries as entry (entry.id)}
+{#snippet attachment(path: string)}
+  <div class="attached-card" title={path}><Folder size={19} strokeWidth={1.5} /><span><b>{instance?.name ?? pack}</b><small dir="auto">{path}</small></span></div>
+{/snippet}
+{#snippet turns(entries: typeof wb.thread.entries)}
+  {#if entries.length}
+    <section class="stack" role="log" aria-label={wb.text.messages}>
+          {#each entries as entry (entry.id)}
             {#if entry.kind === 'action'}
               <div class="actions">
                 <button class="control" type="button" onclick={() => wb.tool(entry.action)}>
@@ -112,13 +133,66 @@
                   {#if entry.kind === 'assistant'}<AnvilMark class="h-3.5 w-4 text-cream" />moru{:else}{wb.text.me}{/if}
                   <time datetime={new Date(entry.at).toISOString()}>{wb.time(entry.at)}</time>
                 </header>
-                <p>{entry.text}</p>
+                <div class="bubble"><p>{entry.text}</p>{#if path && entry.id === attachmentEntry}{@render attachment(path)}{/if}</div>
               </article>
             {/if}
           {/each}
-          {#if wb.thread.inFlight}<p class="factline" role="status">{wb.text.chatWaiting}</p>{/if}
-        </section>
+    </section>
+  {/if}
+{/snippet}
+<svelte:window onpointerdown={e => { if (actionsMenu?.open && e.target instanceof Node && !actionsMenu.contains(e.target)) actionsMenu.open = false; }} onkeydown={e => { if (e.key === 'Escape' && actionsMenu?.open) { actionsMenu.open = false; actionsMenu.querySelector('summary')?.focus(); } }} />
+<main data-chat-state={job ? wb.jobStatus(job) : 'start'} class:reviewing class="conversation flex min-h-0 min-w-0 flex-col" aria-label={wb.text.chat}>
+  <header class="pack-header">
+    {#if instance?.icon}<img class="header-icon" src={instance.icon} alt="" />{:else}<PackMark name={pack} />{/if}
+    <div class="min-w-0 flex-1">
+      <h1 class="truncate name-original" title={job?.modpack ?? wb.folder ?? undefined}>
+        {job || wb.folder ? pack : wb.text.newJob}
+      </h1>
+      {#if reviewing && job}
+        <p class="review-meta truncate">{[instance?.version, wb.text[wb.jobStatus(job)], reviewText.reviewing].filter(Boolean).join(' · ')}</p>
+      {:else}
+      <p class="factline truncate">
+        {#if attached}<span>{launcherName(attached.launcher)}</span>{/if}
+        {#if instance?.version}<span>{instance.version}</span>{/if}{#if instance?.loader}<span>{instance.loader}</span>{/if}{#if instance?.minecraft_version}<span>MC {instance.minecraft_version}</span>{/if}
+        {#if job}
+          <span title={`${job.source} → ${job.target}`}>{wb.languagePair(job)}</span><span>{wb.text[wb.jobStatus(job)]}</span>
+          {#if job.is_example}<span class="badge">{wb.text.example}</span>{/if}
+          {#if job.is_mock}<span class="badge">{wb.text.mockJob}</span>{/if}
+        {:else if wb.folder}
+          <span title={`${wb.pair.source} → ${wb.pair.target}`}>{wb.languagePair(wb.pair)}</span>{#if wb.example}<span class="badge">{wb.text.example}</span>{/if}
+        {:else}
+          <span>{wb.text.noFolder}</span>
+        {/if}
+      </p>
       {/if}
+    </div>
+    {#if job || wb.folder}
+      <button type="button" class="icon-control quiet" aria-label={labels[1]} title={labels[1]} disabled={job ? !job.can_open_instance : !wb.folder} onclick={() => wb.openInstanceFolder(job?.id ?? null)}><Folder size={16} /></button>
+    {/if}
+    {#if job}
+      <details class="job-menu" bind:this={actionsMenu}>
+        <summary class="icon-control quiet" aria-label={labels[0]} title={labels[0]}><Ellipsis size={17} /></summary>
+        <div class="job-options">
+          <button disabled={!job.can_open_instance} onclick={() => { actionsMenu.open = false; wb.openInstanceFolder(job!.id); }}><FolderOpen size={15} />{labels[1]}</button>
+          <button onclick={beginRename}><Pencil size={15} />{labels[2]}</button>
+          <button onclick={() => { actionsMenu.open = false; wb.saveJobLog(job!); }}><FileText size={15} />{labels[3]}</button>
+          {#if wb.liveId === job.id}<button class="danger-text" disabled={!run?.canInterrupt || run.signal === 'cancel'} onclick={() => { actionsMenu.open = false; wb.open('cancel',job!.id); }}><X size={15} />{wb.text.cancelJob}</button>{/if}
+        </div>
+      </details>
+    {/if}
+  </header>
+
+  {#if job && renameId === job.id}
+    <form class="rename-row" onsubmit={e => { e.preventDefault(); if (job && newName.trim()) { wb.renameJob(job.id,newName.trim()); renameId=null; } }}>
+      <input class="field min-w-0 flex-1" bind:this={renameField} bind:value={newName} aria-label={labels[2]} onkeydown={e => { if (!e.isComposing && e.key === 'Escape') renameId=null; }} />
+      <button class="control" disabled={!newName.trim()}>{wb.text.save}</button><button type="button" class="icon-control quiet" aria-label={wb.text.cancel} onclick={() => renameId=null}><X size={14}/></button>
+    </form>
+  {/if}
+  <div class="pane-scroll flex-1" bind:this={scroll}>
+    <div class="conversation-track stack">
+      {#if wb.notice}<Notice text={wb.text} notice={wb.notice} dismiss={() => (wb.notice = null)} />{/if}
+      {#if !job || !reviewing}{@render turns(wb.thread.entries)}{/if}
+      {#if wb.thread.inFlight}<p class="factline" role="status">{wb.text.chatWaiting}</p>{/if}
       {#if !job}
         {#if !wb.folder && !wb.thread.entries.length}
           <div class="empty-mark">
@@ -128,18 +202,46 @@
           </div>
         {/if}
         <Draft {wb} />
-        {#if wb.live && !wb.liveId}<p class="factline" role="status">{wb.text.starting}</p>{/if}
+        {#if wb.live?.preparing && !wb.liveId}<p class="factline" role="status">{words[wb.live.preparing.phase]}{#if wb.live.preparing.done != null && wb.live.preparing.total != null} · {wb.number(wb.live.preparing.done)} / {wb.number(wb.live.preparing.total)}{/if}</p>{/if}
       {:else}
+        {#snippet steps()}
+          <div class="timeline">
+            <div><Check /><b>{wb.text.folder}</b><span>{instance?.name ?? pack}</span></div>
+            {#if scan}<div><Check /><b>{wb.text.scanned}</b><span>{wb.text.files} {wb.number(scan.files)} · {wb.text.strings} {wb.number(scan.entries)}</span></div>{/if}
+            {#if run?.total != null}<div><Check /><b>{wb.text.plan}</b><span>{wb.text.strings} {wb.number(run.total)}</span></div>{/if}
+            {#snippet stageRow(stage: NonNullable<typeof run>['phases'][number])}
+              <div class="phase-row">{#if stage.ended != null}<Check />{:else}<Clock />{/if}<b>{words[stage.phase]}</b>{#if stage.ended != null}<small>{wb.number((stage.ended-stage.started)/1000)}{words.seconds}</small>{/if}</div>
+            {/snippet}
+            {#if run && run.phases.length > 3}<details class="phase-history"><summary>{words.preflight} · {wb.number(run.phases.length-3)}</summary>{#each run.phases.slice(0,-3) as stage,i (i)}{@render stageRow(stage)}{/each}</details>{/if}
+            {#each run?.phases.slice(-3) ?? [] as stage,i (i)}{@render stageRow(stage)}{/each}
+          </div>
+        {/snippet}
+        {#if reviewing}
+          <details class="prior-steps review-history">
+            <summary>{reviewText.history} · {wb.text.preparing} → {wb.text.review}</summary>
+            <div class="history-body">
+              {@render turns(requestIndex < 0 ? wb.thread.entries : wb.thread.entries.slice(0,requestIndex))}
+              {@render steps()}
+            </div>
+          </details>
+          {#if requestIndex >= 0}{@render turns(wb.thread.entries.slice(requestIndex))}{/if}
+          <div class="byline review-byline"><AnvilMark class="h-3.5 w-4 text-cream"/><span>moru</span>{#if wb.reviewDesk?.aiModel}<span class="truncate" title={wb.reviewDesk.aiModel}>· {wb.reviewDesk.aiModel}</span>{/if}</div>
+          {#if wb.reviewDesk?.id === job.id}{#key job.id}<ReviewProposals {wb} {job} />{/key}{/if}
+        {:else}
+          {#if !attachmentEntry && job.state !== 'completed'}<div class="attachment-only">{@render attachment(job.modpack)}</div>{/if}
+        <div class="byline"><AnvilMark class="h-3.5 w-4 text-cream" /><span>moru</span>{#if job.model}<span>· {job.model}</span>{/if}<span>· {wb.time(run?.started ?? job.created_ms)}</span></div>
+        {#if job.state === 'completed'}<details class="prior-steps"><summary>{wb.text.preparing} · {wb.text.plan}</summary>{@render steps()}</details>{:else}{@render steps()}{/if}
         {#if run?.error}<Notice text={wb.text} notice={{ title: 'error', detail: run.error }} />{/if}
-        {#if job.state === 'completed'}
-          <CompletionShare {wb} {job} />
-          {#if run?.workers.rows.length}
-            <details class="completed-workers">
-              <summary>{wb.text.workerRecord} <span class="mono">{wb.number(run.workers.rows.length)}</span></summary>
-              <WorkerActivity {wb} />
-            </details>
-          {/if}
-        {:else if run}<WorkerActivity {wb} />{/if}
+        {#if scan && job.state !== 'completed'}<div class="model-strip"><small>{wb.text.translateModel}</small><b>{job.model}</b>{#if scan.estimate_expected_usd != null}<span>{wb.text.estimate} {wb.money(scan.estimate_expected_usd)}</span>{/if}</div>{/if}
+        <div class="run-card">
+          {#if job.state === 'running' || wb.liveId === job.id}<svg class="progress-ring" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="11" />{#if progressTotal && progressDone != null}<circle class="ring-value" cx="14" cy="14" r="11" pathLength="100" stroke-dasharray={Math.min(100,100*progressDone/progressTotal)+' 100'} />{/if}</svg>{:else if job.state === 'completed'}<Check class="ok-text" size={18}/>{:else}<Pause size={16}/>{/if}
+          <div class="min-w-0 flex-1"><b>{run?.signal === 'cancel' ? words.stopping : run?.signal === 'pause' ? words.pausing : preparing ? words[preparing.phase] : wb.text[wb.jobStatus(job)]}{#if progressTotal != null && progressDone != null} · {wb.number(progressDone)} / {wb.number(progressTotal)}{/if}</b>
+            <p class="factline">{#if elapsed}<span>{wb.text.elapsed} {elapsed}</span>{/if}{#if run?.failures}<span>{wb.text.failed} {wb.number(run.failures)}</span>{/if}{#if !elapsed}<span>{wb.date(job.updated_ms)}</span>{/if}</p></div>
+          {#if wb.liveId === job.id && run?.canInterrupt}<button class="control" type="button" disabled={Boolean(run.signal)} onclick={() => wb.signal(job!.id,'pause')}><Pause size={13}/>{wb.text.pause}</button>{/if}
+        </div>
+        {#if pause && job.state === 'paused' && pause.reason !== 'user'}<p class="factline"><strong>{wb.text[pause.reason]}</strong>{#if pause.resume_at_ms}<span>{wb.text.availableAt} · {wb.date(pause.resume_at_ms)} {wb.time(pause.resume_at_ms)}</span>{/if}</p>{/if}
+        {#if job.state === 'completed'}<CompletionShare {wb} {job} />{/if}
+        {#if run?.workers.rows.length}<details class="completed-workers"><summary>{wb.text.workerRecord} · {wb.number(run.workers.rows.length)}</summary><WorkerActivity {wb} /></details>{/if}
         {#if job.is_mock && job.state === 'paused'}
           <div><button type="button" class="control" onclick={() => wb.open('toolbox')}>{wb.text.toolbox}</button></div>
         {:else if wb.canResume(job)}
@@ -147,13 +249,10 @@
         {/if}
         {#if result}
           <div class="result-band stack">
-            <p class="factline">
-              <span>{wb.text.files} <strong>{wb.number(result.stats.total_files)}</strong></span>
-              <span>{wb.text.passed} <strong>{wb.number(result.stats.translated_entries)}</strong></span>
-              <span>{wb.text.tm_hit} <strong>{wb.number(result.stats.tm_hits)}</strong></span>
-              <span>{wb.text.failed} <strong>{wb.number(result.stats.failed_entries)}</strong></span>
-              {#if result.stats.pending_entries}<span>{wb.text.pending} <strong>{wb.number(result.stats.pending_entries)}</strong></span>{/if}
-            </p>
+            <dl class="result-figures">
+              {#each [[wb.text.passed,wb.number(result.stats.translated_entries)], [wb.text.tm_hit,wb.number(result.stats.tm_hits)], [wb.text.elapsed,wb.number(result.stats.duration_seconds)+words.seconds], [wb.text.apiCost,job.api_price_known ? wb.money(result.stats.usage.cost) : '—'], [wb.text.failed,wb.number(result.stats.failed_entries)]] as [label,value] (label)}<div><dt>{label}</dt><dd>{value}</dd></div>{/each}
+            </dl>
+            {#if result.stats.pending_entries}<p class="factline">{wb.text.pending} {wb.number(result.stats.pending_entries)}</p>{/if}
             {#if result.unsupported_files.length}
               <details class="detail-text">
                 <summary class="warning-text">{wb.text.unsupported} · {wb.number(result.unsupported_files.length)}</summary>
@@ -175,6 +274,7 @@
               <button type="button" class="control" onclick={() => wb.open('export')}>{wb.text.exportOpen}</button>
             {/if}
           </div>
+        {/if}
         {/if}
       {/if}
     </div>
@@ -223,26 +323,75 @@
 <style>
   .pack-header { display: flex; flex: none; align-items: center; gap: 12px; min-height: 60px; padding: 8px 20px; border-bottom: 1px solid var(--line-soft); }
   .pack-header h1 { margin: 0 0 2px; font-size: var(--text-md); }
-  .conversation-track { display: flex; flex-direction: column; justify-content: flex-end; min-height: 100%; width: min(100%, 810px); margin: 0 auto; padding: 24px; gap: 16px; }
+  .conversation-track { display: flex; flex-direction: column; justify-content: flex-end; min-height: 100%; width: min(100%, 810px); margin: 0 auto; padding: 16px 24px; gap: 12px; }
+  .review-meta { color:var(--fg-muted); font-size:var(--text-xs); }
+  .reviewing .conversation-track { height:100%; justify-content:flex-start; gap:10px; }
+  .reviewing .conversation-track > :first-child { margin-top:auto; }
+  .reviewing .conversation-track > :not(:global([data-review-proposals])) { flex:none; }
+  .review-byline { flex-wrap:nowrap; }
+  .review-history { background:var(--bg-deep); }
+  .history-body { display:grid; padding:8px; gap:8px; max-height:30vh; overflow:auto; }
+
   .empty-mark { display: flex; align-items: center; }
   .prompt-example { display: inline-flex; align-items: center; gap: 8px; padding-block: 4px; text-align: start; color: var(--fg-2); }
   .prompt-example:hover { color: var(--cream-strong); }
   .completed-workers > summary { cursor: pointer; padding-block: 8px; font-size: var(--text-xs); color: var(--fg-muted); }
-  .result-band { padding: 12px 0; border-block: 1px solid var(--line-soft); }
+  .result-figures { display:grid; grid-template-columns:repeat(auto-fit,minmax(74px,1fr)); border:1px solid var(--line); border-radius:var(--radius-card); overflow:hidden; }
+  .result-figures div { padding:8px; background:var(--surface); }
+  .result-figures div + div { border-left:1px solid var(--line-soft); }
+  .result-figures dt,.model-strip small { color:var(--fg-muted); font-size:var(--text-xs); }
+  .result-figures dd { font-size:var(--text-md); font-variant-numeric:tabular-nums; }
+  .model-strip { display:flex; flex-wrap:wrap; align-items:center; gap:8px; border:1px solid var(--line); background:var(--surface); border-radius:var(--radius-card); padding:9px 12px; font-size:var(--text-xs); }
+  .model-strip b { overflow-wrap:anywhere; }
+  .conversation { container-type:inline-size; }
+  @container (max-width:390px) {
+    .conversation-track,.pack-header,.composer-wrap { padding-inline:14px !important; }
+    .context-row { flex-wrap:wrap; }
+    .context-row > :first-child,.context-row > button:nth-child(2) { flex-basis:100%; }
+    .context-row > button:last-child { margin-inline-start:auto; }
+  }
   .message { display: grid; justify-items: start; gap: 4px; min-width: 0; }
   .message header { display: flex; align-items: center; gap: 6px; color: var(--fg-muted); font-size: var(--text-xs); }
   .message time { font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
-  .message p { max-width: 94%; padding-block: 4px; color: var(--fg); font-size: var(--text-base); line-height: var(--leading-body); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .message .bubble { min-width: 0; max-width: 94%; }
+  .message p { color: var(--fg); font-size: var(--text-base); line-height: var(--leading-body); white-space: pre-wrap; overflow-wrap: anywhere; }
   .message.user-message { justify-items: end; }
-  .message.user-message p { padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface); }
+  .message.user-message .bubble, .attachment-only { padding: 9px 12px; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface); }
+  .attachment-only { align-self: flex-end; max-width: 94%; }
+  .attached-card { display:flex; align-items:center; gap:10px; min-width:0; max-width:100%; padding:9px; border:1px solid var(--line); border-radius:var(--radius-control); background:var(--bg-deep); }
+  .bubble .attached-card { margin-top:8px; }
+  .attached-card span { min-width:0; } .attached-card b,.attached-card small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .attached-card small { color:var(--fg-muted); font-family:var(--font-mono); max-width:32ch; }
+  .header-icon { width:36px; height:36px; border-radius:var(--radius-control); object-fit:cover; }
+  .byline, .rename-row, .run-card { display:flex; align-items:center; gap:8px; }
+  .byline { color:var(--fg-2); flex-wrap:wrap; }
+  .timeline,.run-card,.prior-steps { border:1px solid var(--line); border-radius:var(--radius-card); }
+  .phase-history { border-top:1px solid var(--line-soft); } .phase-history summary { padding:6px 12px; cursor:pointer; color:var(--fg-muted); font-size:var(--text-xs); }
+  .timeline > div,.phase-row { display:flex; align-items:center; gap:9px; min-height:34px; padding:5px 12px; font-size:var(--text-xs); }
+  .timeline > div + div { border-top:1px solid var(--line-soft); }
+  .timeline :global(svg) { width:14px; height:14px; color:var(--sage); flex:none; }
+  .timeline span,.timeline small { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; color:var(--fg-muted); }
+  .timeline small { margin-inline-start:auto; flex:none; font-variant-numeric:tabular-nums; }
+  .prior-steps > summary { padding:7px 12px; color:var(--fg-muted); cursor:pointer; }
+  .run-card { gap:12px; padding:10px 13px; background:var(--surface); }
+  .run-card b { font-size:var(--text-sm); } .progress-ring { width:26px; height:26px; flex:none; fill:none; stroke:var(--line-strong); stroke-width:3; transform:rotate(-90deg); }
+  .ring-value { stroke:var(--sage); }
+  .rename-row { padding:8px 12px; }
+  .job-menu { position:relative; flex:none; }
+  .job-menu summary { list-style:none; cursor:pointer; } .job-menu summary::-webkit-details-marker { display:none; }
+  .job-menu[open] summary { background:var(--surface-2); }
+  .job-options { position:absolute; z-index:5; inset:calc(100% + 5px) 0 auto auto; min-width:210px; padding:5px; background:var(--surface-2); border:1px solid var(--line-strong); box-shadow:var(--shadow-pop); border-radius:var(--radius-pop); }
+  .job-options button { display:flex; align-items:center; gap:10px; width:100%; min-height:33px; padding:5px 10px; text-align:start; }
+  .job-options button:hover { background:var(--surface); }
   .composer-wrap { position: relative; padding: 12px 22px 8px; border-top: 1px solid var(--line-soft); background: var(--bg); }
   .composer { display: flex; align-items: flex-end; gap: 4px; min-width: 0; padding: 5px 6px 5px 16px; border: 1px solid var(--line); border-radius: 22px; background: var(--surface); }
   .composer:focus-within { border-color: var(--line-strong); }
-  .composer-input { flex: 1; min-width: 0; min-height: 32px; max-height: 126px; padding: 4px 2px; resize: vertical; border: 0; background: transparent; color: var(--fg); font-size: var(--text-base); line-height: var(--leading-body); }
+  .composer-input { flex: 1; min-width: 0; min-height: 32px; max-height: 126px; padding: 4px 2px; resize: none; border: 0; background: transparent; color: var(--fg); font-size: var(--text-base); line-height: var(--leading-body); }
   .composer-input::placeholder { color: var(--fg-subtle); }
   .send { width: 32px; padding: 0; border-radius: var(--radius-full); }
   .context-row { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 5px; color: var(--fg-muted); font-size: var(--text-xs); }
   .context-row button { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; padding: 2px; }
+  .context-row > button:last-child { margin-inline-start:auto; flex:none; }
   .context-row button:hover { color: var(--fg); }
   .context-row button :global(svg) { flex: none; }
   .slash-menu { position: absolute; inset: auto 20px calc(100% - 4px); z-index: 2; max-height: 40vh; overflow: auto; padding: 4px; border: 1px solid var(--line-strong); border-radius: var(--radius-pop); background: var(--bg-deep); box-shadow: var(--shadow-pop); }

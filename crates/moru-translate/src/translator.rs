@@ -361,8 +361,15 @@ impl Translator<'_> {
         glossary: &str,
         entries: &IndexMap<String, String>,
     ) -> Result<BatchAnswer, CallError> {
-        self.run_observed(context, glossary, entries, WorkerStage::Translate, None)
-            .await
+        self.run_observed(
+            context,
+            glossary,
+            entries,
+            WorkerStage::Translate,
+            None,
+            || false,
+        )
+        .await
     }
 
     pub(crate) async fn run_observed(
@@ -372,12 +379,13 @@ impl Translator<'_> {
         entries: &IndexMap<String, String>,
         stage: WorkerStage,
         events: Option<&WorkerEvents<'_>>,
+        admission_closed: impl Fn() -> bool,
     ) -> Result<BatchAnswer, CallError> {
         let (mut translations, mut failed) = self
             .translate(context, glossary, entries, stage, events)
             .await?;
         for _ in 0..self.max_refine {
-            if failed.is_empty() {
+            if failed.is_empty() || admission_closed() {
                 break;
             }
             let mut still_failed: IndexMap<String, Vec<String>> = IndexMap::new();
@@ -394,6 +402,10 @@ impl Translator<'_> {
                 still_failed.extend(retry_failed);
             }
             for (key, errors) in failed.iter().filter(|(key, _)| !missing.contains_key(*key)) {
+                if admission_closed() {
+                    still_failed.insert(key.clone(), errors.clone());
+                    continue;
+                }
                 let source = entries[key].as_str();
                 let mut call = ActiveCall::start(
                     events,

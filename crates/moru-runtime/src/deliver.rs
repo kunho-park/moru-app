@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::BufReader;
@@ -29,13 +29,30 @@ struct Summary {
     stats: Stats,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManualExportOptions {
+    pub bilingual: bool,
+    pub per_mod: bool,
+}
+
+impl Default for ManualExportOptions {
+    fn default() -> Self {
+        Self {
+            bilingual: true,
+            per_mod: false,
+        }
+    }
+}
+
 /// Always render the reviewed rows from the selected job, never zip a modpack folder
 /// or reuse artifacts left behind by an earlier/unsuccessful export.
 fn prepare(
     job: &JobDir,
     destination: &Path,
     publish: Option<&mut PackMetadata>,
-) -> Result<PackFiles, String> {
+    options: ManualExportOptions,
+) -> Result<(PackFiles, Vec<PathBuf>), String> {
     let record = &job.record;
     let scan = Scanner::new(&record.source, &record.target, &[])
         .scan(Path::new(&record.modpack))
@@ -63,7 +80,7 @@ fn prepare(
     config.glossary = job
         .load_glossary(&pair)
         .map_err(err)?
-        .map(|terms| glossary_version(&terms.rules));
+        .map(|terms| glossary_version(terms.rules()));
     let model = PublicModel::new(&record.model).ok();
     config.model = model.as_ref().map(|m| m.as_str().to_owned());
     let mut rows = if publish.is_some() {
@@ -122,53 +139,69 @@ fn prepare(
         fs::write(&lock_path, lock.to_string()).map_err(err)?;
     }
 
-    let originals: HashMap<_, _> = lanes
-        .iter()
-        .map(|file| (file.path.as_str(), &file.source))
-        .collect();
-    for row in &mut rows {
-        let Some(source) = originals.get(row.source_path.as_str()) else {
-            continue;
-        };
-        for (key, value) in &mut row.full {
-            if let Some(annotated) = source
-                .get(key)
-                .and_then(|text| output::bilingual::annotated(key, text, value))
-            {
-                if let Some(fresh) = row.fresh.get_mut(key) {
-                    fresh.clone_from(&annotated);
+    let namespace_packs = if options.per_mod && resource {
+        namespace_archives(
+            Path::new(&config.resourcepack_dir()),
+            &result.resourcepack_files,
+            resource_pack.as_deref().expect("generated resource pack"),
+            destination,
+        )?
+    } else {
+        Vec::new()
+    };
+    let (resource_pack_bilingual, overrides_bilingual) = if options.bilingual {
+        let originals: HashMap<_, _> = lanes
+            .iter()
+            .map(|file| (file.path.as_str(), &file.source))
+            .collect();
+        for row in &mut rows {
+            let Some(source) = originals.get(row.source_path.as_str()) else {
+                continue;
+            };
+            for (key, value) in &mut row.full {
+                if let Some(annotated) = source
+                    .get(key)
+                    .and_then(|text| output::bilingual::annotated(key, text, value))
+                {
+                    if let Some(fresh) = row.fresh.get_mut(key) {
+                        fresh.clone_from(&annotated);
+                    }
+                    *value = annotated;
                 }
-                *value = annotated;
             }
         }
-    }
-    let description = config.description();
-    let variant = match record.target.split('_').next() {
-        Some("ko") => "원문 병기",
-        Some("ja") => "原文併記",
-        Some("zh") => "双语",
-        _ => "Bilingual",
+        let description = config.description();
+        let variant = match record.target.split('_').next() {
+            Some("ko") => "원문 병기",
+            Some("ja") => "原文併記",
+            Some("zh") => "双语",
+            _ => "Bilingual",
+        };
+        if let Some((first, link)) = description.split_once('\n') {
+            config.description = Some(format!("{first} · {variant}\n{link}"));
+        }
+        let sibling = output::generate_trees(&config, &rows).map_err(err)?;
+        if !sibling.errors.is_empty() {
+            return Err(sibling.errors.join("\n"));
+        }
+        if resource {
+            fs::copy(
+                &lock_path,
+                Path::new(&config.resourcepack_dir()).join(lock::FILE_NAME),
+            )
+            .map_err(err)?;
+        }
+        let resource_pack_bilingual = zip(
+            resource,
+            config.resourcepack_dir(),
+            "resource_pack_bilingual.zip",
+        )?;
+        let overrides_bilingual =
+            zip(overrides, config.overrides_dir(), "overrides_bilingual.zip")?;
+        (resource_pack_bilingual, overrides_bilingual)
+    } else {
+        (None, None)
     };
-    if let Some((first, link)) = description.split_once('\n') {
-        config.description = Some(format!("{first} · {variant}\n{link}"));
-    }
-    let sibling = output::generate_trees(&config, &rows).map_err(err)?;
-    if !sibling.errors.is_empty() {
-        return Err(sibling.errors.join("\n"));
-    }
-    if resource {
-        fs::copy(
-            &lock_path,
-            Path::new(&config.resourcepack_dir()).join(lock::FILE_NAME),
-        )
-        .map_err(err)?;
-    }
-    let resource_pack_bilingual = zip(
-        resource,
-        config.resourcepack_dir(),
-        "resource_pack_bilingual.zip",
-    )?;
-    let overrides_bilingual = zip(overrides, config.overrides_dir(), "overrides_bilingual.zip")?;
 
     if let Some(metadata) = publish {
         let summary: Summary = serde_json::from_reader(BufReader::new(
@@ -263,13 +296,92 @@ fn prepare(
             ..Default::default()
         });
     }
-    Ok(PackFiles {
-        resource_pack,
-        overrides: override_archive,
-        resource_pack_bilingual,
-        overrides_bilingual,
-        moru_lock: Some(lock_path),
-    })
+    Ok((
+        PackFiles {
+            resource_pack,
+            overrides: override_archive,
+            resource_pack_bilingual,
+            overrides_bilingual,
+            moru_lock: Some(lock_path),
+        },
+        namespace_packs,
+    ))
+}
+
+/// Copy the already-compressed, reviewed primary ZIP members into installable
+/// namespace packs, before bilingual rendering changes the staging tree.
+fn namespace_archives(
+    tree: &Path,
+    generated: &[String],
+    primary: &Path,
+    out: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    const MAX_FILES: usize = 100_000;
+    const MAX_NAMESPACES: usize = 4_096;
+    const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+    const MAX_ASSET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    if generated.len() > MAX_FILES {
+        return Err("Too many generated assets to split.".into());
+    }
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut folded = BTreeSet::new();
+    for file in generated {
+        let relative = Path::new(file).strip_prefix(tree).map_err(err)?;
+        let mut name = relative
+            .to_str()
+            .ok_or("Non-Unicode generated asset.")?
+            .to_owned();
+        if cfg!(windows) {
+            name = name.replace('\\', "/");
+        }
+        if name.len() > 4096 || name.split('/').any(|part| part.len() > 255) {
+            return Err("Generated asset path is too long.".into());
+        }
+        moru_core::golden::validate_relative_path(&name).map_err(err)?;
+        let (ns, _) = name
+            .strip_prefix("assets/")
+            .and_then(|s| s.split_once('/'))
+            .ok_or("Expected a generated asset namespace.")?;
+        if ns.len() > 247
+            || !ns
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
+        {
+            return Err("Invalid Minecraft asset namespace.".into());
+        }
+        if !folded.insert(name.to_lowercase()) {
+            return Err("Case-colliding generated assets.".into());
+        }
+        groups.entry(ns.to_owned()).or_default().push(name);
+        if groups.len() > MAX_NAMESPACES {
+            return Err("Too many generated namespaces.".into());
+        }
+    }
+    let mut base =
+        zip::ZipArchive::new(BufReader::new(File::open(primary).map_err(err)?)).map_err(err)?;
+    let mut bytes = 0_u64;
+    let mut paths = Vec::with_capacity(groups.len());
+    for (namespace, mut assets) in groups {
+        assets.sort_unstable();
+        let path = out.join(format!("mod-{namespace}.zip"));
+        let mut zip = zip::ZipWriter::new(File::create_new(&path).map_err(err)?);
+        for name in std::iter::once("pack.mcmeta").chain(assets.iter().map(String::as_str)) {
+            let file = base.by_name(name).map_err(err)?;
+            if !file.is_file() || file.size() > MAX_FILE_BYTES {
+                return Err("Invalid generated asset size.".into());
+            }
+            bytes = bytes
+                .checked_add(file.size())
+                .ok_or("Generated assets are too large.")?;
+            if bytes > MAX_ASSET_BYTES {
+                return Err("Generated assets are too large.".into());
+            }
+            zip.raw_copy_file(file).map_err(err)?;
+        }
+        zip.finish().map_err(err)?;
+        paths.push(path);
+    }
+    Ok(paths)
 }
 
 /// Allocate a new output folder; choosing a directory containing someone else's files never overwrites them.
@@ -279,8 +391,14 @@ pub fn export_job(job: &JobDir, out: &Path) -> Result<Vec<PathBuf>, String> {
         .prefix("moru-")
         .tempdir_in(out)
         .map_err(err)?;
-    let files = prepare(job, dir.path(), None)?;
-    let paths = [
+    let (files, _) = prepare(job, dir.path(), None, ManualExportOptions::default())?;
+    let paths = output_paths(files).collect();
+    let _ = dir.keep();
+    Ok(paths)
+}
+
+fn output_paths(files: PackFiles) -> impl Iterator<Item = PathBuf> {
+    [
         files.resource_pack,
         files.overrides,
         files.resource_pack_bilingual,
@@ -289,8 +407,36 @@ pub fn export_job(job: &JobDir, out: &Path) -> Result<Vec<PathBuf>, String> {
     ]
     .into_iter()
     .flatten()
-    .collect();
-    let _ = dir.keep();
+}
+
+/// Manual exports become visible all at once; failure never publishes a partial folder.
+pub fn export_job_with_options(
+    job: &JobDir,
+    out: &Path,
+    options: ManualExportOptions,
+) -> Result<Vec<PathBuf>, String> {
+    let stage = Builder::new()
+        .prefix(".moru-")
+        .tempdir_in(out)
+        .map_err(err)?;
+    let name = stage
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix('.'))
+        .ok_or("Invalid export staging directory.")?;
+    let target = out.join(name);
+    let (files, namespaces) = prepare(job, stage.path(), None, options)?;
+    let paths = output_paths(files)
+        .chain(namespaces)
+        .map(|path| {
+            let name = path.file_name().expect("generated export file");
+            target.join(name)
+        })
+        .collect();
+    output::publish_new_directory(stage.path(), &target).map_err(err)?;
+    // The rename consumed the old path; do not let TempDir try to remove it.
+    let _ = stage.keep();
     Ok(paths)
 }
 
@@ -365,7 +511,12 @@ pub async fn publish_job(
             return Err("Tutorial and scripted test jobs cannot be published.".into());
         }
         let dir = TempDir::new().map_err(err)?;
-        let files = prepare(&job, dir.path(), Some(&mut metadata))?;
+        let (files, _) = prepare(
+            &job,
+            dir.path(),
+            Some(&mut metadata),
+            ManualExportOptions::default(),
+        )?;
         Ok((dir, PackUpload { metadata, files }))
     });
     let (_dir, upload) = tokio::select! {
@@ -380,6 +531,160 @@ pub async fn publish_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_variants_keep_primary_outputs_and_split_only_reviewed_base_assets() {
+        use moru_core::archive::{Archive, NewMember, write_zip};
+        use moru_translate::{JobRecord, JobState};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let pack = temp.path().join("pack");
+        let out = temp.path().join("exports");
+        fs::create_dir_all(pack.join("mods")).unwrap();
+        fs::create_dir(&out).unwrap();
+        let a = "assets/alpha/lang/en_us.json";
+        let b = "assets/beta/lang/en_us.json";
+        let extra = "kubejs/assets/pack/lang/en_us.json";
+        fs::create_dir_all(pack.join(extra).parent().unwrap()).unwrap();
+        let data = [
+            (a, "item.alpha.one"),
+            (b, "item.beta.two"),
+            (extra, "gui.pack.extra"),
+        ]
+        .map(|(path, key)| {
+            (
+                path,
+                key,
+                serde_json::to_vec(&json!({(key):"Read the book"})).unwrap(),
+            )
+        });
+        let zip = write_zip(
+            &data[..2]
+                .iter()
+                .map(|(name, _, bytes)| NewMember {
+                    name,
+                    data: bytes,
+                    deflate: false,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        fs::write(pack.join("mods/both.jar"), zip).unwrap();
+        fs::write(pack.join(extra), &data[2].2).unwrap();
+        let job = JobDir::create(
+            &temp.path().join("jobs"),
+            JobRecord {
+                id: "export".into(),
+                modpack: pack.to_str().unwrap().into(),
+                source: "en_us".into(),
+                target: "ko_kr".into(),
+                model: "test/model".into(),
+                options: Default::default(),
+                state: JobState::Completed,
+                pause: None,
+                usage: Default::default(),
+                created_ms: 1,
+                updated_ms: 2,
+            },
+        )
+        .unwrap();
+        let entries = data.map(|(path,key,_)| json!({
+            "file": if path == extra { path.to_owned() } else { format!("mods/both.jar!/{path}") },
+            "key":key,"source_text":"Read the book","translated_text":"책 읽기","errors":[],"status":"passed"
+        }));
+        job.write_result(&json!({"job":"export","entries":entries}))
+            .unwrap();
+
+        let files = export_job_with_options(
+            &job,
+            &out,
+            ManualExportOptions {
+                bilingual: false,
+                per_mod: true,
+            },
+        )
+        .unwrap();
+        let dir = files[0].parent().unwrap();
+        assert!(files.iter().all(|p| p.parent() == Some(dir)));
+        assert_eq!(
+            files
+                .iter()
+                .map(|p| p.file_name().unwrap().to_str().unwrap())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "resource_pack.zip",
+                "overrides.zip",
+                "moru.lock",
+                "mod-alpha.zip",
+                "mod-beta.zip"
+            ])
+        );
+        let mut base = Archive::open(&dir.join("resource_pack.zip")).unwrap();
+        for ns in ["alpha", "beta"] {
+            let name = format!("assets/{ns}/lang/ko_kr.json");
+            let mut split = Archive::open(&dir.join(format!("mod-{ns}.zip"))).unwrap();
+            assert_eq!(split.members().len(), 2);
+            assert_eq!(
+                split.read("pack.mcmeta").unwrap().unwrap(),
+                base.read("pack.mcmeta").unwrap().unwrap()
+            );
+            let bytes = split.read(&name).unwrap().unwrap();
+            assert_eq!(bytes, base.read(&name).unwrap().unwrap());
+            let table: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(table.as_object().unwrap().values().any(|v| v == "책 읽기"));
+        }
+        let default = export_job_with_options(&job, &out, Default::default()).unwrap();
+        assert_ne!(default[0].parent(), Some(dir));
+        assert_eq!(
+            default
+                .iter()
+                .map(|p| p.file_name().unwrap().to_str().unwrap())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "resource_pack.zip",
+                "resource_pack_bilingual.zip",
+                "overrides.zip",
+                "overrides_bilingual.zip",
+                "moru.lock"
+            ])
+        );
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn split_rejects_ambiguous_or_nonportable_member_paths_before_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        let primary = temp.path().join("primary.zip");
+        fs::write(&primary, moru_core::archive::write_zip(&[]).unwrap()).unwrap();
+        for (invalid, reason) in [
+            (
+                ["assets/a/lang/X.json", "assets/a/lang/x.json"],
+                "Case-colliding",
+            ),
+            (
+                ["assets/foo/lang/x.json", "assets/Foo/lang/x.json"],
+                "Invalid Minecraft",
+            ),
+            (
+                ["assets/a/lang/x.json", "assets/../wrong.json"],
+                "not a portable",
+            ),
+            (
+                ["assets/a/lang/x.json", "assets/con/lang/x.json"],
+                "not a portable",
+            ),
+        ] {
+            let files = invalid.map(|p| root.join(p).to_str().unwrap().to_owned());
+            assert!(
+                namespace_archives(&root, &files, &primary, temp.path())
+                    .unwrap_err()
+                    .contains(reason)
+            );
+            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        }
+    }
 
     #[test]
     fn only_a_definitive_rejection_makes_registration_safe_to_retry() {

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Check, Send } from '@lucide/svelte';
+  import ExportReceipt from './ExportReceipt.svelte';
   import type { Job } from './ipc';
   import { publicationCopy, publicationStage } from './publication';
   import type { WorkbenchState } from './state.svelte';
@@ -11,6 +12,7 @@
   const readyAction = $derived(wb.webOrigin === 'https://moru.gg' ? text.shareOnMoru : text.prepare);
 </script>
 
+{#key job.id}<ExportReceipt {wb} {job} />{/key}
 {#if stage !== 'ineligible'}
   <section class="record-card share-card" aria-label={text.share}>
     {#if stage === 'published'}
@@ -33,7 +35,7 @@
       {/if}
     </div>
     {#if stage !== 'unavailable'}
-      <button type="button" class="control" class:primary={stage === 'ready' || stage === 'published'} onclick={() => wb.open('publish', job.id)}>
+      <button type="button" class={['control', { primary: stage === 'ready' || stage === 'published' }]} onclick={() => wb.open('publish', job.id)}>
         {stage === 'published' ? text.viewReceipt : stage === 'ready' ? readyAction : text.reviewUpload}
       </button>
     {/if}

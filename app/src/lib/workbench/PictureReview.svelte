@@ -5,7 +5,7 @@
   import { buildPictureOverlay, pictureLanguage, pictureRectsOverlap, pictureRedrawLimit, pictureRegionLimit, withinPicture } from './pictureBox';
   import { pictureCopy, type PictureWord } from './pictureCopy';
   import { localProviders, publicProviders } from './providers';
-  import { languagePair, type WorkbenchState } from './state.svelte';
+  import type { WorkbenchState } from './state.svelte';
   import Window from './Window.svelte';
 
   let { wb, close }: { wb: WorkbenchState; close: () => void } = $props();
@@ -293,7 +293,7 @@
           </select>
         </label>
       {/if}
-      <span class="factline mono">{languagePair(wb.pair)}</span>
+      <span class="factline">{wb.languagePair(wb.pair)}</span>
       {#if wb.connection === 'connected'}
         <button type="button" class="control" class:primary={!wb.folder} disabled={blocked || wb.scanning} onclick={chooseFolder}>
           <FolderOpen size={16} strokeWidth={1.5} />{wb.folder ? t('changeFolder') : wb.text.chooseFolder}

@@ -301,6 +301,89 @@ fn origin_precedence_is_per_key_scope() {
     );
 }
 
+#[test]
+fn pack_sized_index_reuses_scoped_readings_in_glossary_order() {
+    let mut rules = Vec::new();
+    let mut batch = Vec::new();
+    for i in 0..12_000 {
+        let name = format!("Resonant Crystal Variant {i}");
+        let target = format!("공명 수정 {i}");
+        rules.push(TermRule::new(&name, target, TermOrigin::Vanilla));
+        rules.push(
+            TermRule::new(&name, format!("효과 {i}"), TermOrigin::Manual).with_scope(["effect.*"]),
+        );
+        batch.push((format!("effect.evolution.crystal_{i}"), name));
+    }
+    let run = super::store::RunGlossary::new(en_ko(), rules);
+    let scoped = run.terms_for(&run.pair, batch.iter().map(|(k, v)| (k, v)));
+    assert_eq!(scoped.len(), batch.len());
+    assert!(
+        scoped
+            .iter()
+            .enumerate()
+            .all(|(i, r)| r.target == format!("효과 {i}"))
+    );
+    let picked = run.terms_for(
+        &run.pair,
+        [
+            ("item.evolution.crystal", "Resonant Crystal Variant 9876"),
+            ("effect.evolution.crystal", "Resonant Crystal Variant 9876"),
+            ("item.other.copy", "비Resonant Crystal Variant 1234"),
+        ],
+    );
+    assert_eq!(
+        picked.iter().map(|r| &*r.target).collect::<Vec<_>>(),
+        ["공명 수정 9876", "효과 9876"]
+    );
+}
+
+#[test]
+fn harvesting_replaces_the_index_without_mutating_existing_readers() {
+    let mut run = super::store::RunGlossary::new(en_ko(), vec![term("구리", "Copper", &[])]);
+    assert_eq!(run.terms_for(&run.pair, [("", "Copper")]).len(), 1);
+    let old = run.clone();
+    run.append_harvested(vec![term("은", "Silver", &[])]);
+    assert!(old.terms_for(&old.pair, [("", "Silver")]).is_empty());
+    assert_eq!(run.terms_for(&run.pair, [("", "Silver")])[0].target, "은");
+}
+
+#[test]
+fn scope_selection_and_binding_lookup_are_interruptible() {
+    let mut rule = term("시듦", "Withering", &["effect.*"]);
+    rule.aliases.push("Rot".to_owned());
+    let terms = filter::IndexedTerms::new(vec![rule, term("철", "Iron", &[])]);
+    assert!(terms.prepare(|| false));
+    let texts = [("quest.title", "Withering"), ("effect.modrot", "Nothing")];
+    let known = terms.known_for_bindings(texts, || false).unwrap();
+    assert!(known.contains("iron"));
+    assert!(!known.contains("withering"));
+    let known = terms
+        .known_for_bindings([("effect.modrot", "Rot")], || false)
+        .unwrap();
+    assert!(known.contains("withering"));
+    let ticks = std::cell::Cell::new(0);
+    let stop = || {
+        ticks.set(ticks.get() + 1);
+        ticks.get() >= 8
+    };
+    assert!(
+        terms
+            .select_controlled(std::iter::repeat_n(texts[0], 2000), stop)
+            .is_none()
+    );
+    ticks.set(0);
+    assert!(
+        terms
+            .known_for_bindings(std::iter::repeat_n(texts[0], 2000), stop)
+            .is_none()
+    );
+    ticks.set(0);
+    assert!(
+        filter::IndexedTerms::new_controlled(vec![term("구리", "Copper", &[]); 2000], stop)
+            .is_none()
+    );
+}
+
 // --- rendering --------------------------------------------------------------
 
 #[test]
@@ -1011,7 +1094,7 @@ fn run_glossary_falls_back_to_bundled_vanilla_until_a_sync_delivers_it() {
         )
         .unwrap();
     let run = store.run_glossary(&pair, true);
-    assert!(run.rules.len() > 6000);
+    assert!(run.rules().len() > 6000);
     // The hand row outranks vanilla on the same term.
     assert_eq!(
         run.terms_for(&pair, [("entity.minecraft.wither", "Wither")])[0].target,
@@ -1022,14 +1105,14 @@ fn run_glossary_falls_back_to_bundled_vanilla_until_a_sync_delivers_it() {
             .is_empty()
     );
     let without = store.run_glossary(&pair, false);
-    assert_eq!(without.rules.len(), 1);
+    assert_eq!(without.rules().len(), 1);
     store
         .replace_server_rows(
             &pair,
             vec![TermRule::new("Stone", "돌", TermOrigin::Vanilla)],
         )
         .unwrap();
-    assert_eq!(store.run_glossary(&pair, true).rules.len(), 2);
+    assert_eq!(store.run_glossary(&pair, true).rules().len(), 2);
 }
 
 // --- community sync ---------------------------------------------------------

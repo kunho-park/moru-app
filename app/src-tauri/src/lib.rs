@@ -4,9 +4,11 @@ mod chat;
 mod chatgpt;
 mod jobs;
 mod launchers;
+mod locations;
 mod models;
 mod picture_models;
 mod pictures;
+mod review_actions;
 mod toolbox;
 mod web;
 mod worlds;
@@ -28,6 +30,7 @@ pub use chat::{ChatEvent, ChatResult};
 pub use chatgpt::{ChatGptAccount, ChatGptProfile};
 pub use jobs::{ExportResult, JobEvent, JobResult, ScanSummary};
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
+pub use locations::InstanceMetadata;
 pub use models::CatalogEntry;
 pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 pub use toolbox::{ToolEvent, ToolPick, ToolResult, ToolStream};
@@ -87,6 +90,9 @@ pub trait Shell: Send + Sync + 'static {
     fn pick_tool_path(&self, kind: ToolPickKind, title: &str) -> Result<Option<PathBuf>, String>;
     fn confirm(&self, title: &str, message: &str) -> Result<bool, String>;
     fn open_browser(&self, url: &Url) -> Result<(), String>;
+    fn open_directory(&self, _path: &Path) -> Result<(), String> {
+        Err("Opening folders is not available in this host.".into())
+    }
 }
 
 pub enum Environment {
@@ -166,6 +172,8 @@ struct Preferences {
 struct Selection {
     path: PathBuf,
     is_example: bool,
+    grant: locations::DirectoryGrant,
+    metadata: InstanceMetadata,
 }
 
 #[derive(Serialize)]
@@ -175,6 +183,7 @@ pub struct WorkspaceState {
     web_origin: Option<String>,
     jobs: Vec<Job>,
     selected_folder: Option<String>,
+    selected_instance: Option<InstanceMetadata>,
     selected_is_example: bool,
     settings: Settings,
     account: Option<Account>,
@@ -184,6 +193,10 @@ pub struct WorkspaceState {
 pub struct Job {
     id: String,
     modpack: String,
+    display_name: Option<String>,
+    instance: Option<InstanceMetadata>,
+    export_directory: Option<String>,
+    can_open_instance: bool,
     source: String,
     target: String,
     model: String,
@@ -195,6 +208,7 @@ pub struct Job {
     updated_ms: u64,
     is_example: bool,
     is_mock: bool,
+    auto_publish: bool,
     publication: Option<Publication>,
     publication_pending: bool,
 }
@@ -213,8 +227,8 @@ struct Inner {
     pictures: Mutex<pictures::PictureDesk>,
     local_account: Mutex<Option<(Account, DesktopToken)>>,
     web_login: web::WebLoginAttempts,
-    operations: Mutex<HashMap<String, Option<JobControl>>>,
-    scanner: Mutex<()>,
+    operations: Mutex<HashMap<String, Option<(Uuid, JobControl)>>>,
+    scanner: tokio::sync::Mutex<()>,
     dialogs: Arc<tokio::sync::Mutex<()>>,
     model_transport: reqwest::Client,
     chatgpt: chatgpt::ChatGpt,
@@ -271,7 +285,7 @@ impl Workbench {
             local_account: Mutex::new(None),
             web_login: Default::default(),
             operations: Mutex::new(HashMap::new()),
-            scanner: Mutex::new(()),
+            scanner: tokio::sync::Mutex::new(()),
             dialogs: Arc::new(tokio::sync::Mutex::new(())),
             model_transport,
             chatgpt,
@@ -311,6 +325,7 @@ impl Workbench {
                 web_origin: this.web_origin().map(str::to_owned),
                 jobs,
                 selected_folder: selection.as_ref().map(|item| path_text(&item.path)),
+                selected_instance: selection.as_ref().map(|item| item.metadata.clone()),
                 selected_is_example: selection.is_some_and(|item| item.is_example),
                 settings: this.settings(),
                 account: this.cached_account()?,
@@ -364,7 +379,7 @@ impl Workbench {
         };
         let this = self.clone();
         blocking(move || {
-            let path = canonical_dir(&path)?;
+            let path = moru_cli::desktop_inputs::directory(&path)?;
             let is_example = match &this.0.environment {
                 Environment::Native { example } => example
                     .canonicalize()
@@ -400,9 +415,22 @@ impl Workbench {
             .to_str()
             .ok_or("The folder path must be valid Unicode.")?
             .to_owned();
-        *lock(&self.0.selected) = Some(Selection { path, is_example });
+        let grant = locations::DirectoryGrant::capture(&path)?;
+        let metadata = grant.metadata();
+        *lock(&self.0.selected) = Some(Selection {
+            path,
+            is_example,
+            grant,
+            metadata,
+        });
         *lock(&self.0.pictures) = Default::default();
         Ok(visible)
+    }
+
+    pub async fn selected_instance(&self) -> Result<Option<InstanceMetadata>, String> {
+        Ok(lock(&self.0.selected)
+            .as_ref()
+            .map(|item| item.metadata.clone()))
     }
 
     fn selection(&self) -> Result<Selection, String> {
@@ -462,7 +490,13 @@ impl Workbench {
         {
             return Err("The job is not an app-owned directory.".into());
         }
-        let job = JobDir::open(&root, id).map_err(detail)?;
+        let job = JobDir {
+            checkpoint: moru_translate::job::Checkpoint::new(
+                path.join(moru_translate::job::CHECKPOINT_FILE),
+            ),
+            record: locations::read_job_record(&path)?,
+            dir: path,
+        };
         if job.record.id != id {
             return Err("The job record does not match its ID.".into());
         }
@@ -500,9 +534,14 @@ impl Workbench {
         } else {
             *state
         };
+        let location = self.job_locations(job);
         Ok(Job {
             id: id.clone(),
             modpack: modpack.clone(),
+            display_name: location.display_name,
+            instance: location.instance,
+            export_directory: location.export_directory,
+            can_open_instance: location.can_open_instance,
             source: source.clone(),
             target: target.clone(),
             model: model.clone(),
@@ -514,6 +553,7 @@ impl Workbench {
             updated_ms: *updated_ms,
             is_example: self.is_example(job),
             is_mock: self.is_mock(job),
+            auto_publish: job.record.options.auto_publish,
             publication: self.receipt(job)?,
             publication_pending: self.publication_pending(job)?,
         })
@@ -529,7 +569,7 @@ impl Workbench {
             if example.canonicalize().is_ok_and(|root| Path::new(&job.record.modpack).starts_with(root)))
     }
 
-    fn lease(&self, key: &str, control: Option<JobControl>) -> Result<Lease, String> {
+    fn lease(&self, key: &str, control: Option<(Uuid, JobControl)>) -> Result<Lease, String> {
         use std::collections::hash_map::Entry;
         match lock(&self.0.operations).entry(key.to_owned()) {
             Entry::Occupied(_) => {
@@ -587,7 +627,7 @@ struct Lease {
 impl Lease {
     fn signals(&self, next: Option<JobControl>) {
         if let Some(control) = lock(&self.inner.operations).get_mut(&self.key) {
-            *control = next;
+            *control = next.map(|next| (Uuid::new_v4(), next));
         }
     }
 }

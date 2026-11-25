@@ -186,6 +186,14 @@ fn print_event(event: &LaneEvent, json_lines: bool) {
     }
     let mut stderr = std::io::stderr().lock();
     let _ = match event {
+        LaneEvent::Preparing {
+            phase,
+            done: Some(done),
+            total: Some(total),
+        } => {
+            writeln!(stderr, "{phase}: {done}/{total}")
+        }
+        LaneEvent::Preparing { phase, .. } => writeln!(stderr, "{phase}"),
         LaneEvent::Plan { total, settled } => {
             writeln!(stderr, "{settled}/{total} entries already settled")
         }
@@ -222,7 +230,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
     } else {
         Some(TmMemory::new(
             moru_runtime::open_memory(&data)?,
-            &terms.rules,
+            terms.rules(),
         ))
     };
     let control = JobControl::new();
@@ -249,17 +257,22 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         .map_err(|e| e.to_string())?;
 
     let out = args.out.clone().unwrap_or_else(|| job.dir.join("export"));
-    let generated = moru_translate::export(
-        &record,
-        &out.to_string_lossy(),
-        Some(memory.as_ref().map_or_else(
-            || moru_translate::glossary_version(&terms.rules),
-            |m| m.glossary_version().to_owned(),
-        )),
-        &outcome.entries,
-        &files,
-    )
-    .map_err(|e| e.to_string())?;
+    let generated = outcome
+        .has_result()
+        .then(|| {
+            moru_translate::export(
+                &record,
+                &out.to_string_lossy(),
+                Some(memory.as_ref().map_or_else(
+                    || moru_translate::glossary_version(terms.rules()),
+                    |m| m.glossary_version().to_owned(),
+                )),
+                &outcome.entries,
+                &files,
+            )
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?;
 
     let summary = json!({
         "job": job.record.id,
@@ -268,19 +281,19 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         "stats": outcome.stats,
         "usage": job.record.usage,
         "unsupported_files": unsupported,
-        "export": {
+        "export": generated.as_ref().map(|generated| json!({
             "resourcepack_files": generated.resourcepack_files,
             "override_files": generated.override_files,
             "lock": generated.lock_path,
             "errors": generated.errors,
-        },
+        })),
     });
     println!(
         "{}",
         serde_json::to_string_pretty(&summary).expect("a summary serializes")
     );
     Ok(
-        if generated.errors.is_empty() && outcome.stats.failed_entries == 0 {
+        if generated.is_some_and(|g| g.errors.is_empty()) && outcome.stats.failed_entries == 0 {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE

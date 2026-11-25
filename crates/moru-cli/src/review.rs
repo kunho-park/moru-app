@@ -130,7 +130,7 @@ fn run_inner(args: ReviewArgs, modpack_root: Option<&Path>) -> Result<ExitCode, 
             filter,
         } => print(
             &review
-                .propose_replace(filter, &find, &replacement)
+                .propose_replace(filter, &find, &replacement, None)
                 .map_err(err)?,
         ),
         ReviewCommand::Edit { edits } => print(

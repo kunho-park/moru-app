@@ -519,7 +519,8 @@ impl Game {
     }
 }
 
-struct DirectoryIdentity {
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct DirectoryIdentity {
     volume: u64,
     file: u64,
     created: std::time::Duration,
@@ -527,7 +528,7 @@ struct DirectoryIdentity {
 
 impl DirectoryIdentity {
     #[cfg(unix)]
-    fn read(_: &Path, metadata: &Metadata) -> Option<Self> {
+    pub(crate) fn read(_: &Path, metadata: &Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
         let created = metadata
             .created()
@@ -542,7 +543,7 @@ impl DirectoryIdentity {
     }
 
     #[cfg(windows)]
-    fn read(path: &Path, _: &Metadata) -> Option<Self> {
+    pub(crate) fn read(path: &Path, _: &Metadata) -> Option<Self> {
         use std::os::windows::fs::OpenOptionsExt;
         const BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const OPEN_REPARSE_POINT: u32 = 0x0020_0000;

@@ -1,30 +1,38 @@
 <script lang="ts">
   import { Check, KeyRound, Search } from '@lucide/svelte';
+  import { onMount } from 'svelte';
   import type { ChatGptConnection } from './chatgpt.svelte';
   import Notice from './Notice.svelte';
   import { errorDetail, type Model } from './ipc';
   import { chatgptProvider, isLocalProvider, localProviders, publicProviders } from './providers';
   import type { WorkbenchState } from './state.svelte';
 
-  let { wb, chatgpt, provider = $bindable('ollama'), method, onChoose, selected, connection = true, disabled = false }: {
+  let { wb, chatgpt, provider = $bindable('ollama'), method, onChoose, selected, columns, connection = true, disabled = false }: {
     wb: WorkbenchState;
     chatgpt: ChatGptConnection;
     provider?: string;
     method?: 'local' | 'api';
     onChoose?: (id: string) => void;
     selected?: string;
+    columns?: readonly string[];
     connection?: boolean;
     disabled?: boolean;
   } = $props();
   let query = $state('');
+  let usd = $derived(new Intl.NumberFormat(wb.locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }));
   let localDraft = $state.raw<{ provider: string; name: string } | null>(null);
   let keyDraft = $state.raw<{ provider: string; value: string } | null>(null);
   let busy = $state<'key' | 'catalog' | null>(null);
   let keyResult = $state.raw<{ provider: string; saved: boolean } | null>(null);
-  let record = $state.raw<{ provider: string; query: string; models?: Model[]; problem?: string } | null>(null);
+  let record = $state.raw<{ provider: string; models?: Model[]; problem?: string } | null>(null);
   let providerId = $derived(provider.trim());
   let localModel = $derived(localDraft?.provider === providerId ? localDraft.name : '');
-  let current = $derived(record?.provider === providerId && record.query === query.trim() ? record : null);
+  let current = $derived(record?.provider === providerId ? record : null);
+  let matches = $derived.by(() => {
+    const needle = query.trim().toLowerCase();
+    return !needle ? current?.models : current?.models?.filter(({ id, name }) =>
+      id.toLowerCase().includes(needle) || name.toLowerCase().includes(needle));
+  });
   let apiKey = $derived(keyDraft?.provider === providerId ? keyDraft.value : '');
   let local = $derived(isLocalProvider(providerId));
   let managed = $derived(providerId === chatgptProvider);
@@ -36,6 +44,7 @@
     const needle = query.trim().toLowerCase();
     return all.filter(({ id, name }) => id.toLowerCase().includes(needle) || name.toLowerCase().includes(needle));
   });
+  onMount(() => { if (onChoose) void listModels(); });
 
   function setProvider(id: string) {
     provider = id;
@@ -44,6 +53,7 @@
     keyResult = null;
     localDraft = null;
     record = null;
+    if (onChoose) void listModels();
   }
 
   async function listModels() {
@@ -51,9 +61,8 @@
     if (!validProvider || managed || locked) return;
     busy = 'catalog';
     record = null;
-    const search = query.trim();
-    try { record = { provider: id, query: search, models: await wb.client.call('model_catalog', { provider: id, query: search }) }; }
-    catch (error) { record = { provider: id, query: search, problem: errorDetail(error) }; }
+    try { record = { provider: id, models: await wb.client.call('model_catalog', { provider: id, query: '' }) }; }
+    catch (error) { record = { provider: id, problem: errorDetail(error) }; }
     finally { busy = null; }
   }
 
@@ -129,7 +138,7 @@
     </form>
     {#if busy === 'catalog'}<p class="factline" role="status">{wb.text.loading}</p>{/if}
     {#if current?.problem}<Notice text={wb.text} notice={{ title: 'error', detail: current.problem }} />{/if}
-    {#if current?.models}{@render modelList(current.models)}{/if}
+    {#if matches}{@render modelList(matches)}{/if}
     {#if local && onChoose}
       <div class="entry-line">
         <label class="field-label">{wb.text.localName}
@@ -145,13 +154,18 @@
 
 {#snippet modelList(models: readonly Model[])}
   {#if models.length}
-    <ul class="models" aria-label={wb.text.modelList}>
+    {#if columns}<div class="model-head" aria-hidden="true"><span>{wb.text.modelId}</span><span>{columns[0]}</span><span>{columns[1]}</span></div>{/if}
+    <ul class={['models', { inspector: !!columns }]} aria-label={wb.text.modelList}>
       {#each models as model (model.id)}
         <li>
           {#if onChoose}
             <button type="button" class="model-choice" disabled={locked} aria-pressed={selected === model.id} onclick={() => onChoose?.(model.id)}>
               <span class="model-label"><strong>{model.name}</strong>{#if model.id !== model.name}<small>{model.id}</small>{/if}</span>
-              {#if selected === model.id}<Check size={15} aria-hidden="true" />{/if}
+              {#if columns}
+                <small class="numeric">{model.context_tokens == null ? '—' : wb.number(model.context_tokens)}</small>
+                <small class="numeric">{model.input_usd_per_m == null || model.output_usd_per_m == null ? '—' : `${usd.format(model.input_usd_per_m)} / ${usd.format(model.output_usd_per_m)}`}</small>
+              {/if}
+              {#if !columns && selected === model.id}<Check size={15} aria-hidden="true" />{/if}
             </button>
           {:else}
             <span class="model-label"><strong>{model.name}</strong>{#if model.id !== model.name}<small>{model.id}</small>{/if}</span>
@@ -169,6 +183,11 @@
   .field-label, .field { min-width: 0; }
   .entry-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2); align-items: end; }
   .models { max-height: 196px; overflow: auto; border-block: 1px solid var(--line); }
+  .models.inspector {max-height:52vh}
+  .model-head,.inspector .model-choice {display:grid;grid-template-columns:minmax(92px,1fr) minmax(48px,.38fr) minmax(78px,.56fr);gap:5px;align-items:center}
+  .numeric,.model-head {font-size:var(--text-xs);color:var(--fg-muted);font-variant-numeric:tabular-nums}
+  .model-head {padding:6px 0;border-top:1px solid var(--line)} .numeric,.model-head span:not(:first-child) {text-align:end}
+  .inspector .model-choice[aria-pressed=true]{box-shadow:inset 2px 0 var(--cream)}
   .models li + li { border-top: 1px solid var(--line-soft); }
   .model-choice { width: 100%; color: var(--fg-2); display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); text-align: start; }
   .model-choice[aria-pressed='true'], .model-choice:hover { background: var(--surface-2); color: var(--cream); }

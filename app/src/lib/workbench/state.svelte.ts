@@ -1,17 +1,19 @@
 import { tick } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
-import { copy, locales, type Key } from './copy';
+import { copy, gameLocales, locales, type Key } from './copy';
 import {
   basename, errorDetail,
-  type Account, type ChatAction, type DesktopClient, type Job, type JobEvent, type LanguagePair, type LauncherId, type LauncherList,
-  type Locale, type Scan, type Settings,
+  type Account, type ChatAction, type DesktopClient, type Job, type JobEvent, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
+  type Locale, type Scan, type Settings, type ExportOptions,
 } from './ipc';
 import { JobRun } from './run.svelte';
+import { ReviewDesk } from './ReviewDesk.svelte';
+import { isReviewRequest } from './reviewCopy';
 import { matchingPacks, packIntent, type PackIntent } from './packIntent';
 
-export type Surface = 'lanes' | 'review' | 'log';
+export type Surface = 'lanes' | 'review' | 'log' | 'publish';
 export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'pause' | 'cancel' | 'chat' | 'pictures' | 'world' | 'toolbox';
-export type DialogRequest = { kind: WindowName; id: string | null; text?: string; translateAfterPick?: boolean };
+export type DialogRequest = { kind: WindowName; id: string | null; text?: string; translateAfterPick?: boolean; run?: JobRun };
 export type Notice = { title: Key; detail?: string };
 export const actions = [
   ['translate', '번역', 'start'], ['folder', '폴더', 'chooseFolder'], ['scan', '확인', 'scan'],
@@ -70,6 +72,7 @@ export class WorkbenchState {
   locale = $state<Locale>('ko');
   text = $derived(copy(this.locale));
   #number = $derived(new Intl.NumberFormat(this.locale));
+  #languageNames = $derived(new Intl.DisplayNames(this.locale, {type:'language', fallback:'none'}));
   #money = $derived(new Intl.NumberFormat(this.locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 }));
   #date = $derived(new Intl.DateTimeFormat(this.locale, { dateStyle: 'medium', timeStyle: 'short' }));
   #clock = $derived(new Intl.DateTimeFormat(this.locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
@@ -89,11 +92,12 @@ export class WorkbenchState {
   jobId = $state<string | null>(null);
   job = $derived(this.jobs.find((job) => job.id === this.jobId) ?? null);
   folder = $state<string | null>(null);
+  selectedInstance = $state.raw<InstanceMetadata | null>(null);
   launchers = $state.raw<LauncherList | null>(null);
   launcherBusy = $state(false);
   launcherError = $state<string | null>(null);
   #launcherLoad: Promise<void> | null = null;
-  folderName = $derived(this.launchers?.instances.find(pack => pack.path === this.folder)?.name ?? (this.folder ? basename(this.folder) : ''));
+  folderName = $derived(this.selectedInstance?.name ?? this.launchers?.instances.find(pack => pack.path === this.folder)?.name ?? (this.folder ? basename(this.folder) : ''));
   example = $state(false);
   source = $state('en_us');
   target = $state('ko_kr');
@@ -109,6 +113,11 @@ export class WorkbenchState {
   runs = new SvelteMap<string, JobRun>();
   run = $derived(this.jobId ? this.runs.get(this.jobId) ?? null : this.liveId ? null : this.live);
   pane = $state<Surface>('lanes');
+  inspectorCollapsed = $state(readPreference('moru:inspector') === 'closed');
+  #reviewId = $derived(this.job && this.liveId !== this.job.id && this.job.state !== 'running' ? this.job.id : null);
+  reviewDesk = $derived.by(() => this.#reviewId ? new ReviewDesk(this.client, this.#reviewId) : null);
+  #lastExports = new SvelteMap<string, ExportResult>();
+  exportHandoffId = $state<string | null>(null);
   dialog = $state.raw<DialogRequest | null>(null);
   setup = $state(false);
   #draft = new Thread();
@@ -126,6 +135,10 @@ export class WorkbenchState {
   money(value: number): string { return this.#money.format(value); }
   date(value: number): string { return this.#date.format(value); }
   time(value: number): string { return this.#clock.format(value); }
+  languageName(code: string): string {
+    return Object.hasOwn(gameLocales, code) ? this.#languageNames.of(gameLocales[code]!) ?? code : code;
+  }
+  languagePair(pair: LanguagePair): string { return `${this.languageName(pair.source)} → ${this.languageName(pair.target)}`; }
 
   async initialize(): Promise<void> {
     if (this.client.kind === 'offline') {
@@ -141,6 +154,7 @@ export class WorkbenchState {
       this.previewBuild = initial.preview;
       this.webOrigin = initial.web_origin;
       this.folder = initial.selected_folder;
+      this.selectedInstance = initial.selected_instance;
       this.example = initial.selected_is_example ?? false;
       this.settings = initial.settings;
       this.account = initial.account;
@@ -196,12 +210,67 @@ export class WorkbenchState {
 
   showJob(id: string): void {
     if (!this.#threads.has(id)) this.#threads.set(id, new Thread());
+    this.exportHandoffId = null;
     this.jobId = id;
     this.pane = 'lanes';
     this.notice = null;
   }
 
+  toggleInspector(): void {
+    this.inspectorCollapsed = !this.inspectorCollapsed;
+    writePreference('moru:inspector', this.inspectorCollapsed ? 'closed' : 'open');
+  }
+
+  #showPane(pane: Surface): void {
+    this.pane = pane;
+    if (this.inspectorCollapsed) this.toggleInspector();
+  }
+
+  lastExport(id: string): ExportResult | null {
+    const current = this.#lastExports.get(id);
+    if (current) return current;
+    const directory = this.jobs.find(job => job.id === id)?.export_directory;
+    return directory ? {directory, files: []} : null;
+  }
+
+  exportManifest(id: string): Promise<ExportResult | null> {
+    return this.client.call('export_manifest', { id });
+  }
+
+  async exportFiles(id: string, options: ExportOptions): Promise<ExportResult | null> {
+    const origin = this.dialog;
+    const result = await this.client.call('export_job', { id, options });
+    if (result) {
+      if (!result.files.length || !result.directory) throw new Error(this.text.exportNoFiles);
+      this.#lastExports.set(id, result);
+      const job = this.jobs.find(item => item.id === id);
+      if (job) this.#upsert({...job, export_directory: result.directory});
+      if (origin?.kind === 'export' && origin.id === id && this.dialog === origin) {
+        this.close();
+        if (this.jobId === id) {
+          this.exportHandoffId = id;
+          await tick();
+          if (!this.dialog && this.jobId === id) document.querySelector<HTMLButtonElement>('[data-export-path]')?.focus();
+        }
+      }
+    }
+    return result;
+  }
+
+  openExportFolder(id: string): Promise<null> { return this.client.call('open_export_folder', {id}); }
+  async openInstanceFolder(id: string | null): Promise<void> {
+    try { await this.client.call('open_instance_folder', {id}); } catch (error) { this.notify('error', error); }
+  }
+  async renameJob(id: string, name: string): Promise<void> {
+    try { this.#upsert(await this.client.call('rename_job', {id, name})); } catch (error) { this.notify('error', error); }
+  }
+  async saveJobLog(job: Job): Promise<void> {
+    try { if (await this.client.call('save_job_log', {id:job.id})) this.notify('saved'); }
+    catch (error) { this.notify('error', error); }
+  }
+
   newJob(): void {
+    this.exportHandoffId = null;
     this.jobId = null;
     this.pane = 'lanes';
     this.notice = null;
@@ -273,6 +342,7 @@ export class WorkbenchState {
       if (!folder) return false;
       this.newJob();
       this.folder = folder;
+      this.selectedInstance = await this.client.call('selected_instance', {}).catch(() => null);
       this.example = example;
       this.scan = null;
       return true;
@@ -310,7 +380,12 @@ export class WorkbenchState {
 
   open(kind: WindowName, id = this.jobId): void {
     this.notice = null;
-    this.dialog = { kind, id };
+    if (kind === 'publish' && id && this.jobs.some(item => item.id === id)) {
+      if (this.jobId !== id) this.showJob(id);
+      this.close(); this.#showPane('publish'); return;
+    }
+    const run = (kind === 'pause' || kind === 'cancel') && this.live && this.liveId === id ? this.live : undefined;
+    this.dialog = { kind, id, run: run ?? undefined };
   }
 
   close(): void { this.dialog = null; }
@@ -324,7 +399,7 @@ export class WorkbenchState {
     const resume = resumeId ? this.jobs.find(({ id }) => id === resumeId) : null;
     if (resumeId ? !resume || !this.canResume(resume) : !this.checked?.entries || !this.settings?.translate_model) return;
     const example = resume ? resume.is_example : this.example;
-    allowUpload = allowUpload && !example && Boolean(this.settings?.auto_upload && this.webOrigin);
+    allowUpload = allowUpload && !example && (!resume || resume.auto_publish) && Boolean(this.settings?.auto_upload && this.webOrigin);
     const run = new JobRun();
     const draft = this.#draft;
     let id = resumeId;
@@ -350,6 +425,7 @@ export class WorkbenchState {
         this.showJob(id);
       }
       run.accept(message);
+      if (message.event === 'job' && run.signal) void this.#deliverSignal(run, run.signal);
     };
     try {
       const result = resumeId
@@ -362,6 +438,7 @@ export class WorkbenchState {
       run.finish(undefined, errorDetail(error));
       if (!id) this.notify('error', error);
     } finally {
+      if (this.dialog?.run === run) this.close();
       this.live = null;
       this.liveId = null;
     }
@@ -369,14 +446,22 @@ export class WorkbenchState {
 
   async signal(id: string | null, mode: 'pause' | 'cancel'): Promise<void> {
     const run = this.live;
-    if (!run || run.signal || !id || this.liveId !== id) return;
+    if (!run?.canInterrupt || this.liveId !== id || run.signal === 'cancel' || run.signal === mode) return;
     this.notice = null;
     run.signal = mode;
+    if (run.controlId) await this.#deliverSignal(run, mode);
+  }
+
+  async #deliverSignal(run: JobRun, mode: 'pause' | 'cancel'): Promise<void> {
+    const id = run.controlId;
+    if (!id || run.ended !== null) return;
     try {
       await this.client.call(mode === 'pause' ? 'pause_job' : 'cancel_job', { id });
     } catch (error) {
-      run.signal = null;
-      this.notify('error', error);
+      if (this.live === run && run.signal === mode && run.canInterrupt) {
+        run.signal = null;
+        this.notify('error', error);
+      }
     }
   }
 
@@ -473,17 +558,17 @@ export class WorkbenchState {
       case 'packs': this.open('folder'); break;
       case 'scan': this.newJob(); void this.scanSelected(); break;
       case 'pause':
-        if (this.liveId) void this.signal(this.liveId, 'pause');
+        if (this.live) void this.signal(this.liveId, 'pause');
         else this.notify('noJob');
         break;
       case 'resume':
         if (this.canResume()) { this.close(); this.#focusTranslation(); }
         else this.notify('noJob');
         break;
-      case 'review': this.pane = 'review'; break;
+      case 'review': this.#showPane('review'); break;
       case 'export': this.open('export'); break;
       case 'publish': this.open('publish'); break;
-      case 'logs': this.pane = 'log'; break;
+      case 'logs': this.#showPane('log'); break;
       case 'pictures': case 'world': case 'toolbox': this.open(command); break;
       case 'models': this.open('models'); break;
       case 'settings': this.open('settings'); break;
@@ -534,6 +619,13 @@ export class WorkbenchState {
   submit(input: string): void {
     const text = input.trim();
     if (!text || this.connection !== 'connected') return;
+    if (isReviewRequest(text)) {
+      if (!this.reviewDesk) { this.notify('noJob'); return; }
+      this.thread.text('user', text);
+      this.#showPane('review');
+      this.reviewDesk.requestAI();
+      return;
+    }
     const intent = packIntent(text);
     if (intent) { void this.#submitPack(intent, text); return; }
     if (text.startsWith('/')) {
@@ -587,11 +679,10 @@ export class WorkbenchState {
   }
 }
 
-export function jobName(job: Job): string { return basename(job.modpack); }
+export function jobName(job: Job): string { return job.display_name ?? job.instance?.name ?? basename(job.modpack); }
 export function estimate(scan: Scan | null): { low: number; high: number } | null {
   const low = scan?.estimate_expected_usd;
   const high = scan?.estimate_conservative_usd;
   if (low == null && high == null) return null;
   return { low: low ?? high!, high: high ?? low! };
 }
-export function languagePair(pair: LanguagePair): string { return `${pair.source} → ${pair.target}`; }

@@ -4,12 +4,14 @@
   import Dialogs from './Dialogs.svelte';
   import Notice from './Notice.svelte';
   import Panel from './Panel.svelte';
+  import SettingsSurface from './SettingsSurface.svelte';
   import Setup from './Setup.svelte';
   import Sidebar from './Sidebar.svelte';
   import TitleBar from './TitleBar.svelte';
   import type { Command, WorkbenchState } from './state.svelte';
 
   let { wb, interactive }: { wb: WorkbenchState; interactive: boolean } = $props();
+  let surface = $derived(wb.dialog?.kind === 'settings' || wb.dialog?.kind === 'models' ? wb.dialog.kind : null);
   const shortcuts: Record<string, Command> = {
     '2': 'review', e: 'export', u: 'publish', '.': 'pause', m: 'models', ',': 'settings',
   };
@@ -32,12 +34,16 @@
   {#if wb.connection === 'connected' && wb.setup}
     <Setup {wb} />
   {:else if wb.connection === 'connected'}
-    <div class={['workbench-grid', { reviewing: wb.pane === 'review', choosing: !wb.job && !wb.folder && !wb.live }]}>
+    <div class={['workbench-grid', { collapsed: !surface && wb.inspectorCollapsed, reviewing: !surface && wb.pane === 'review', choosing: surface || (!wb.job && !wb.folder && !wb.live) }]}>
       <Sidebar {wb} />
-      <Conversation {wb} />
-      {#if wb.job || wb.folder || wb.live}<Panel {wb} />{/if}
+      {#if surface}
+        {#key surface}<SettingsSurface {wb} mode={surface} onclose={() => wb.close()} />{/key}
+      {:else}
+        <Conversation {wb} />
+        {#if wb.job || wb.folder || wb.live}<Panel {wb} />{/if}
+      {/if}
     </div>
-    {#if wb.dialog}
+    {#if wb.dialog && !surface}
       {#key wb.dialog}<Dialogs {wb} request={wb.dialog} />{/key}
     {/if}
   {:else}

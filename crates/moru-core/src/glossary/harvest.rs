@@ -52,37 +52,39 @@ pub fn collect_translated_terms(
     source: &IndexMap<String, String>,
     target: &IndexMap<String, String>,
 ) -> Vec<TranslatedTerm> {
-    let mut terms = Vec::new();
-    for (key, raw_source) in source {
-        let Some(prefix) = name_key_prefix(key) else {
-            continue;
-        };
-        let EntryAction::Reuse(raw_target) = classify_entry(
-            target_locale,
-            key,
-            raw_source,
-            target.get(key).map(String::as_str),
-        ) else {
-            continue;
-        };
-        if PLACEHOLDER_RE.is_match(raw_source) || PLACEHOLDER_RE.is_match(raw_target) {
-            continue;
-        }
-        let source_text = clean_text(raw_source);
-        if !is_name_value(&source_text) {
-            continue;
-        }
-        let target_text = clean_text(raw_target);
-        if target_text.chars().count() > MAX_TARGET_CHARS {
-            continue;
-        }
-        terms.push(TranslatedTerm {
-            source: source_text,
-            target: target_text,
-            category: category_of(prefix),
-        });
+    source
+        .iter()
+        .filter_map(|(key, source)| {
+            translated_term(target_locale, key, source, target.get(key)?.as_str())
+        })
+        .collect()
+}
+
+pub fn translated_term(
+    target_locale: &str,
+    key: &str,
+    raw_source: &str,
+    raw_target: &str,
+) -> Option<TranslatedTerm> {
+    let prefix = name_key_prefix(key)?;
+    let EntryAction::Reuse(target) =
+        classify_entry(target_locale, key, raw_source, Some(raw_target))
+    else {
+        return None;
+    };
+    if PLACEHOLDER_RE.is_match(raw_source) || PLACEHOLDER_RE.is_match(target) {
+        return None;
     }
-    terms
+    let source = clean_text(raw_source);
+    if !is_name_value(&source) {
+        return None;
+    }
+    let target = clean_text(target);
+    (target.chars().count() <= MAX_TARGET_CHARS).then(|| TranslatedTerm {
+        source,
+        target,
+        category: category_of(prefix),
+    })
 }
 
 /// Fold harvested occurrences into unanimous [`TermOrigin::Extracted`]
@@ -92,43 +94,85 @@ pub fn build_term_rules<'a>(
     terms: impl IntoIterator<Item = TranslatedTerm>,
     known: impl IntoIterator<Item = &'a str>,
 ) -> Vec<TermRule> {
-    let known: HashSet<String> = known.into_iter().map(str::to_lowercase).collect();
-    let mut by_source: IndexMap<String, Vec<TranslatedTerm>> = IndexMap::new();
+    let mut harvest = Harvest::new(known.into_iter().map(str::to_lowercase).collect());
     for term in terms {
-        let folded = term.source.to_lowercase();
-        if !known.contains(&folded) {
-            by_source.entry(folded).or_default().push(term);
-        }
+        harvest.observe(term);
     }
-    let mut rules: Vec<TermRule> = by_source
-        .into_values()
-        .filter(|occurrences| {
-            let first = &occurrences[0].target;
-            occurrences.iter().all(|term| &term.target == first)
-        })
-        .map(|occurrences| {
-            // Ties break by value, not scan order, so the casing (and the
-            // glossary fingerprint downstream) never depends on scan order.
-            let source = most_common(occurrences.iter().map(|term| term.source.as_str()));
-            TermRule::new(source, occurrences[0].target.clone(), TermOrigin::Extracted)
-        })
-        .collect();
-    rules.sort_by_cached_key(|rule| rule.source.to_lowercase());
-    rules
+    harvest.finish(|| false).expect("not stopped")
 }
 
-/// Highest-count value; ties resolved lexicographically.
-fn most_common<'a>(values: impl Iterator<Item = &'a str>) -> &'a str {
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for value in values {
-        *counts.entry(value).or_default() += 1;
-    }
-    let mut best: Option<(&str, usize)> = None;
-    for (value, count) in counts {
-        // BTreeMap iterates ascending, so `>` keeps the smallest on a tie.
-        if best.is_none_or(|(_, top)| count > top) {
-            best = Some((value, count));
+struct Reading {
+    target: String,
+    spelling: String,
+    count: usize,
+    variants: BTreeMap<String, usize>,
+}
+
+/// Count distinct spellings, not every occurrence in every mod. `None` marks
+/// a conflicting translation; further occurrences cannot resolve the conflict.
+pub struct Harvest {
+    known: HashSet<String>,
+    sources: BTreeMap<String, Option<Reading>>,
+}
+
+impl Harvest {
+    pub fn new(known: HashSet<String>) -> Self {
+        Self {
+            known,
+            sources: BTreeMap::new(),
         }
     }
-    best.map_or("", |(value, _)| value)
+
+    pub fn observe(&mut self, term: TranslatedTerm) {
+        let folded = term.source.to_lowercase();
+        if self.known.contains(&folded) {
+            return;
+        }
+        match self.sources.entry(folded) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(Some(Reading {
+                    spelling: term.source,
+                    target: term.target,
+                    count: 1,
+                    variants: BTreeMap::new(),
+                }));
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                if let Some(reading) = slot.get_mut() {
+                    if reading.target != term.target {
+                        slot.insert(None);
+                    } else if reading.spelling == term.source {
+                        reading.count += 1;
+                    } else {
+                        *reading.variants.entry(term.source).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn finish(self, stop: impl Fn() -> bool) -> Option<Vec<TermRule>> {
+        let mut rules = Vec::new();
+        for reading in self.sources.into_values() {
+            if stop() {
+                return None;
+            }
+            if let Some(mut reading) = reading {
+                for (variant, count) in reading.variants {
+                    if count > reading.count
+                        || (count == reading.count && variant < reading.spelling)
+                    {
+                        reading.spelling = variant;
+                        reading.count = count;
+                    }
+                }
+                rules.push(TermRule::new(
+                    reading.spelling,
+                    reading.target,
+                    TermOrigin::Extracted,
+                ));
+            }
+        }
+        Some(rules)
+    }
 }

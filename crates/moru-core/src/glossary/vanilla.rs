@@ -91,21 +91,29 @@ static RULES: LazyLock<Cache> = LazyLock::new(Cache::default);
 /// The vanilla rules of `pair`, built once per process; `None` when either
 /// locale has no bundled lang file.
 pub fn rules(pair: &LangPair) -> Option<Arc<Vec<TermRule>>> {
-    if pair.source == pair.target {
+    rules_controlled(pair, &|| false)
+}
+
+pub fn rules_controlled(pair: &LangPair, stop: &dyn Fn() -> bool) -> Option<Arc<Vec<TermRule>>> {
+    if stop() || pair.source == pair.target {
         return None;
     }
+    if let Some(rules) = RULES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(pair)
+    {
+        return Some(Arc::clone(rules));
+    }
+    let rules = Arc::new(build_rules_controlled(
+        &lang_file(&pair.source)?,
+        &lang_file(&pair.target)?,
+        stop,
+    )?);
     let mut cache = RULES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(rules) = cache.get(pair) {
-        return Some(Arc::clone(rules));
-    }
-    let rules = Arc::new(build_rules(
-        &lang_file(&pair.source)?,
-        &lang_file(&pair.target)?,
-    ));
-    cache.insert(pair.clone(), Arc::clone(&rules));
-    Some(rules)
+    Some(Arc::clone(cache.entry(pair.clone()).or_insert(rules)))
 }
 
 /// Derive rules from a source and target lang file: every key both share
@@ -115,9 +123,20 @@ pub fn build(
     source: &IndexMap<String, String>,
     target: &IndexMap<String, String>,
 ) -> Vec<VanillaTerm> {
+    build_controlled(source, target, &|| false).expect("not stopped")
+}
+
+fn build_controlled(
+    source: &IndexMap<String, String>,
+    target: &IndexMap<String, String>,
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<VanillaTerm>> {
     let mut entries: Vec<VanillaTerm> = Vec::new();
     let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (key, source_text) in source {
+        if stop() {
+            return None;
+        }
         let Some(target_text) = target.get(key) else {
             continue;
         };
@@ -139,9 +158,9 @@ pub fn build(
             key_scope: Vec::new(),
         });
     }
-    scope_ambiguous(&mut entries);
+    scope_ambiguous(&mut entries, stop)?;
     entries.sort_by(|a, b| (a.category, &a.target).cmp(&(b.category, &b.target)));
-    entries
+    (!stop()).then_some(entries)
 }
 
 /// Derive the glossary rules without copying the derived terms' strings.
@@ -149,32 +168,48 @@ pub fn build_rules(
     source: &IndexMap<String, String>,
     target: &IndexMap<String, String>,
 ) -> Vec<TermRule> {
-    build(source, target)
-        .into_iter()
-        .map(|term| TermRule {
-            source: term.source,
-            target: term.target,
-            aliases: Vec::new(),
-            origin: TermOrigin::Vanilla,
-            from_mod: false,
-            key_scope: term.key_scope,
-        })
-        .collect()
+    build_rules_controlled(source, target, &|| false).expect("not stopped")
+}
+
+pub fn build_rules_controlled(
+    source: &IndexMap<String, String>,
+    target: &IndexMap<String, String>,
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<TermRule>> {
+    Some(
+        build_controlled(source, target, stop)?
+            .into_iter()
+            .map(|term| TermRule {
+                source: term.source,
+                target: term.target,
+                aliases: Vec::new(),
+                origin: TermOrigin::Vanilla,
+                from_mod: false,
+                key_scope: term.key_scope,
+            })
+            .collect(),
+    )
 }
 
 /// Scope the members of every homograph group (one source text, several
 /// targets): a sense alone in its key namespace gets `namespace.*`, senses
 /// sharing one get their exact key, and one sense in an open namespace
 /// stays unscoped so keys nobody claims still get it.
-fn scope_ambiguous(entries: &mut [VanillaTerm]) {
+fn scope_ambiguous(entries: &mut [VanillaTerm], stop: &dyn Fn() -> bool) -> Option<()> {
     let mut by_source: IndexMap<String, Vec<usize>> = IndexMap::new();
     for (index, entry) in entries.iter().enumerate() {
+        if stop() {
+            return None;
+        }
         by_source
             .entry(entry.source.to_lowercase())
             .or_default()
             .push(index);
     }
     for members in by_source.into_values().filter(|members| members.len() >= 2) {
+        if stop() {
+            return None;
+        }
         let spaces: Vec<String> = members
             .iter()
             .map(|&i| entries[i].key.split('.').next().unwrap_or("").to_owned())
@@ -198,4 +233,5 @@ fn scope_ambiguous(entries: &mut [VanillaTerm]) {
             }];
         }
     }
+    Some(())
 }

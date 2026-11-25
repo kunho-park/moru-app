@@ -291,13 +291,8 @@ impl Workbench {
         stream: ToolStream,
     ) -> Result<Option<String>, String> {
         let id = uuid(&run_id)?;
-        let saved = lock(&self.0.toolbox.0)
-            .saved
-            .iter()
-            .find(|(key, _)| *key == id)
-            .map(|(_, output)| output.clone())
-            .filter(|output| output.has(stream))
-            .ok_or("No complete saved output is available for this run and stream.")?;
+        let saved = self.tool_report(id, stream)?;
+        lock(&saved.directories)[stream.index()] = None;
         let Some(destination) = self
             .pick_tool(ToolPickKind::SaveFile, "도구 출력 저장".into())
             .await?
@@ -309,13 +304,48 @@ impl Workbench {
             let dest = PickedPath::new(&destination, ToolPickKind::SaveFile, false)?;
             check_pick(&this, "", "", &dest)?;
             paths::protect_destination(&this, &dest.path, None, &this.0.data)?;
+            let directory = if this.0.environment.portable() {
+                None
+            } else {
+                Some(crate::locations::DirectoryGrant::capture(paths::parent(
+                    &dest.path,
+                )?)?)
+            };
             saved.save(stream, &dest)?;
+            lock(&saved.directories)[stream.index()] = directory;
             Ok(Some(paths::path_value(&dest.path)?.to_owned()))
         })
         .await
     }
 
-    async fn pick_tool(
+    fn tool_report(&self, id: Uuid, stream: ToolStream) -> Result<Arc<SavedStreams>, String> {
+        lock(&self.0.toolbox.0)
+            .saved
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map(|(_, output)| output.clone())
+            .filter(|output| output.has(stream))
+            .ok_or_else(|| "No complete saved output is available for this run and stream.".into())
+    }
+
+    pub async fn open_tool_report_folder(
+        &self,
+        report_id: String,
+        stream: ToolStream,
+    ) -> Result<(), String> {
+        let saved = self.tool_report(uuid(&report_id)?, stream)?;
+        let shell = self.0.shell.clone();
+        blocking(move || {
+            let grants = lock(&saved.directories);
+            let directory = grants[stream.index()]
+                .as_ref()
+                .ok_or("No saved report directory.")?;
+            shell.open_directory(directory.checked()?)
+        })
+        .await
+    }
+
+    pub(crate) async fn pick_tool(
         &self,
         kind: ToolPickKind,
         title: String,

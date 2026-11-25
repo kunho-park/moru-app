@@ -2782,6 +2782,7 @@ dependencies = [
  "png",
  "rayon",
  "regex",
+ "regex-syntax",
  "rusqlite",
  "rustix 1.1.6",
  "serde",
@@ -2799,9 +2800,10 @@ dependencies = [
 
 [[package]]
 name = "moru-desktop"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.23.1",
+ "dunce",
  "futures-util",
  "moru-agent",
  "moru-cli",
@@ -2811,8 +2813,10 @@ dependencies = [
  "moru-translate",
  "moru-web-client",
  "open",
+ "png",
  "reqwest",
  "ring",
+ "rustix 1.1.6",
  "schemars 1.2.3",
  "serde",
  "serde_json",

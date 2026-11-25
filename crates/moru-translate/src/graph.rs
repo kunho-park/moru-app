@@ -7,12 +7,14 @@
 //! already-translated lines of its siblings. Rebuilt per run; keeping
 //! translations across runs is the memory's job.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use moru_core::glossary::miner::{clean_text, is_name_value, name_key_prefix};
 use moru_core::glossary::{TermOrigin, TermRule};
+use moru_core::literal::LiteralMatcher;
 use regex::Regex;
 
 /// The line above a sibling-context block in a batch context.
@@ -48,9 +50,6 @@ static JSONSEG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"::jsonseg\[\d+\]$").expect("jsonseg pattern"));
 static TRAILING_INDEX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:\[\d+\])+$").expect("index pattern"));
-static SINGLE_WORD_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\w+$").expect("word pattern"));
-static WORDS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w+").expect("words pattern"));
 
 fn char_len(text: &str) -> usize {
     text.chars().count()
@@ -60,59 +59,72 @@ fn char_len(text: &str) -> usize {
 /// (`item.`, `block.`, …) and a short noun phrase of at least three
 /// characters.
 pub fn is_name_entry(key: &str, source: &str) -> bool {
-    if name_key_prefix(key).is_none() {
-        return false;
-    }
+    name_surface(key, source).is_some()
+}
+
+fn name_surface(key: &str, source: &str) -> Option<String> {
+    name_key_prefix(key)?;
     let cleaned = clean_text(source);
-    char_len(&cleaned) >= MIN_SURFACE_CHARS && is_name_value(&cleaned)
+    (cleaned.chars().take(MIN_SURFACE_CHARS).count() == MIN_SURFACE_CHARS
+        && is_name_value(&cleaned))
+    .then_some(cleaned)
 }
 
 /// The sibling-group stem of a key: the last segment goes when it names a
 /// field of its parent (`title`, `description[2]`, …).
 pub fn stem(key: &str) -> String {
-    let base = JSONSEG_RE.replace(key, "");
+    key_stem(key).to_owned()
+}
+
+fn key_stem(key: &str) -> &str {
+    let base = JSONSEG_RE.find(key).map_or(key, |m| &key[..m.start()]);
     let Some((head, last)) = base.rsplit_once('.') else {
-        return base.into_owned();
+        return base;
     };
-    if head.is_empty() {
-        return base.into_owned();
-    }
-    let field = TRAILING_INDEX_RE.replace(last, "").to_lowercase();
-    if SIBLING_FIELDS.contains(&field.as_str()) {
-        head.to_owned()
+    let field = TRAILING_INDEX_RE
+        .find(last)
+        .map_or(last, |m| &last[..m.start()]);
+    if !head.is_empty()
+        && SIBLING_FIELDS
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(field))
+    {
+        head
     } else {
-        base.into_owned()
+        base
     }
 }
 
 /// Whitespace collapsed, cut to `limit` characters.
 fn flatten(text: &str, limit: usize) -> String {
     text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
         .take(limit)
         .collect()
 }
 
-type NodeId = (String, String);
+/// Stable insertion indices into the nested file and entry maps.
+type NodeId = (usize, usize);
 
 #[derive(Debug, Clone)]
 struct Node {
     source: String,
     translated: Option<String>,
+    definition: Option<usize>,
+    group: Option<usize>,
 }
 
 #[derive(Debug, Default)]
 pub struct TranslationGraph {
-    entries: IndexMap<NodeId, Node>,
-    /// Lowercased surface → defining nodes.
+    /// Only definitions and members of non-singleton sibling groups need to
+    /// survive construction. Borrowed file/key lookups allocate nothing.
+    files: IndexMap<String, IndexMap<String, Node>>,
     defines: IndexMap<String, Vec<NodeId>>,
-    /// Lowercased surface → other nodes mentioning it.
-    mentions: HashMap<String, Vec<NodeId>>,
-    /// `(file, stem)` → members in source order, two or more only.
-    sibling_groups: IndexMap<NodeId, Vec<NodeId>>,
-    group_of: HashMap<NodeId, NodeId>,
+    /// One bit per surface: no per-mention adjacency is ever consumed.
+    mentioned: Vec<bool>,
+    /// Settled members only, in original file order even after later updates.
+    settled_siblings: Vec<BTreeSet<usize>>,
 }
 
 /// One file of the graph: its path, source entries and the real
@@ -125,139 +137,162 @@ pub struct GraphFile<'a> {
 
 impl TranslationGraph {
     pub fn build<'a>(files: impl IntoIterator<Item = GraphFile<'a>>) -> TranslationGraph {
-        let mut graph = TranslationGraph::default();
+        Self::build_controlled(files, || false).expect("uninterrupted graph build")
+    }
+
+    pub fn build_controlled<'a>(
+        files: impl IntoIterator<Item = GraphFile<'a>>,
+        mut should_stop: impl FnMut() -> bool,
+    ) -> Option<Self> {
+        let mut graph = Self::default();
+        // A path normally arrives once: borrow its maps without copying.
+        // If callers supply pieces of the same file, index one logical file
+        // (later values replace earlier ones) so sibling IDs remain stable.
+        let mut inputs = IndexMap::new();
         for file in files {
-            for (key, source) in file.source {
-                let node = (file.file.to_owned(), key.clone());
-                let translated = file.known.get(key).filter(|t| !t.is_empty()).cloned();
-                graph.entries.insert(
-                    node.clone(),
-                    Node {
-                        source: source.clone(),
-                        translated,
-                    },
-                );
-                if is_name_entry(key, source) {
-                    let surface = clean_text(source).to_lowercase();
-                    graph.defines.entry(surface).or_default().push(node);
+            if should_stop() {
+                return None;
+            }
+            match inputs.entry(file.file) {
+                indexmap::map::Entry::Vacant(slot) => {
+                    slot.insert((Cow::Borrowed(file.source), Cow::Borrowed(file.known)));
                 }
-            }
-        }
-        graph.index_siblings();
-        graph.index_mentions();
-        graph
-    }
-
-    fn index_siblings(&mut self) {
-        let mut groups: IndexMap<NodeId, Vec<NodeId>> = IndexMap::new();
-        for (file, key) in self.entries.keys() {
-            groups
-                .entry((file.clone(), stem(key)))
-                .or_default()
-                .push((file.clone(), key.clone()));
-        }
-        for (group, members) in groups {
-            if members.len() < 2 {
-                continue;
-            }
-            for member in &members {
-                self.group_of.insert(member.clone(), group.clone());
-            }
-            self.sibling_groups.insert(group, members);
-        }
-    }
-
-    /// One scan per entry: single-word surfaces by word lookup, multi-word
-    /// ones by a single word-bounded alternation, longest first.
-    fn index_mentions(&mut self) {
-        if self.defines.is_empty() {
-            return;
-        }
-        let mut single: HashSet<&str> = HashSet::new();
-        let mut multi: Vec<&str> = Vec::new();
-        for surface in self.defines.keys() {
-            if SINGLE_WORD_RE.is_match(surface) {
-                single.insert(surface);
-            } else {
-                multi.push(surface);
-            }
-        }
-        multi.sort_by_key(|surface| std::cmp::Reverse(char_len(surface)));
-        let pattern = (!multi.is_empty()).then(|| {
-            let alternatives: Vec<String> = multi.iter().map(|s| regex::escape(s)).collect();
-            Regex::new(&format!(r"\b(?:{})\b", alternatives.join("|"))).expect("surfaces compile")
-        });
-        let mut mentions: HashMap<String, Vec<NodeId>> = HashMap::new();
-        for (node, entry) in &self.entries {
-            let text = clean_text(&entry.source).to_lowercase();
-            if text.is_empty() {
-                continue;
-            }
-            let mut hits: HashSet<&str> = HashSet::new();
-            for word in WORDS_RE.find_iter(&text) {
-                if let Some(surface) = single.get(word.as_str()) {
-                    hits.insert(surface);
-                }
-            }
-            if let Some(pattern) = &pattern {
-                for found in pattern.find_iter(&text) {
-                    if let Some((surface, _)) = self.defines.get_key_value(found.as_str()) {
-                        hits.insert(surface);
+                indexmap::map::Entry::Occupied(mut slot) => {
+                    let (source, known) = slot.get_mut();
+                    let source = source.to_mut();
+                    let known = known.to_mut();
+                    for (i, (key, text)) in file.source.iter().enumerate() {
+                        if i.is_multiple_of(128) && should_stop() {
+                            return None;
+                        }
+                        source.insert(key.clone(), text.clone());
+                        if let Some(value) = file.known.get(key) {
+                            known.insert(key.clone(), value.clone());
+                        } else {
+                            known.swap_remove(key);
+                        }
                     }
                 }
             }
-            for surface in hits {
-                if self.defines[surface].contains(node) {
+        }
+        for (file_id, (&file, (source, known))) in inputs.iter().enumerate() {
+            let mut entries = IndexMap::new();
+            // Stems borrow keys from the source file. Only the second member
+            // creates a group, so ordinary standalone keys own no group data.
+            let mut first = HashMap::new();
+            let mut groups = vec![None; source.len()];
+            for (i, key) in source.keys().enumerate() {
+                if i.is_multiple_of(128) && should_stop() {
+                    return None;
+                }
+                let first = *first.entry(key_stem(key)).or_insert(i);
+                if first != i {
+                    let group = *groups[first].get_or_insert_with(|| {
+                        graph.settled_siblings.push(BTreeSet::new());
+                        graph.settled_siblings.len() - 1
+                    });
+                    groups[i] = Some(group);
+                }
+            }
+            drop(first);
+            for (i, ((key, source), group)) in source.iter().zip(groups).enumerate() {
+                if i.is_multiple_of(128) && should_stop() {
+                    return None;
+                }
+                let node = entries.len();
+                let definition = name_surface(key, source).map(|surface| {
+                    let entry = graph.defines.entry(surface.to_lowercase());
+                    let id = entry.index();
+                    entry.or_default().push((file_id, node));
+                    id
+                });
+                if group.is_none() && definition.is_none() {
                     continue;
                 }
-                mentions
-                    .entry(surface.to_owned())
-                    .or_default()
-                    .push(node.clone());
+                let translated = known.get(key).filter(|t| !t.is_empty()).cloned();
+                if let Some(group) = group
+                    && translated.is_some()
+                {
+                    graph.settled_siblings[group].insert(node);
+                }
+                entries.insert(
+                    key.clone(),
+                    Node {
+                        source: source.clone(),
+                        translated,
+                        definition,
+                        group,
+                    },
+                );
+            }
+            graph.files.insert(file.to_owned(), entries);
+        }
+        graph.mentioned.resize(graph.defines.len(), false);
+        if graph.defines.is_empty() {
+            return (!should_stop()).then_some(graph);
+        }
+        let matcher =
+            LiteralMatcher::build(graph.defines.keys().map(String::as_str), &mut should_stop)?;
+        for (file_id, (source, _)) in inputs.values().enumerate() {
+            for (key, source) in source.iter() {
+                let definition = graph.files[file_id]
+                    .get(key)
+                    .and_then(|node| node.definition);
+                let cleaned;
+                let text = if let Some(id) = definition {
+                    graph
+                        .defines
+                        .get_index(id)
+                        .expect("indexed surface")
+                        .0
+                        .as_str()
+                } else {
+                    cleaned = clean_text(source).to_lowercase();
+                    &cleaned
+                };
+                if !matcher.visit(
+                    text,
+                    |id| {
+                        if Some(id) != definition {
+                            graph.mentioned[id] = true;
+                        }
+                    },
+                    &mut should_stop,
+                ) {
+                    return None;
+                }
             }
         }
-        self.mentions = mentions;
+        Some(graph)
     }
 
     /// Settle a node with a usable translation, freshly produced by this run.
     pub fn record_translation(&mut self, file: &str, key: &str, translated: &str) {
-        if let Some(node) = self.entries.get_mut(&(file.to_owned(), key.to_owned())) {
-            node.translated = Some(translated.to_owned());
+        let Some(entries) = self.files.get_mut(file) else {
+            return;
+        };
+        if let Some((id, _, node)) = entries.get_full_mut(key) {
+            if let Some(group) = node.group {
+                if translated.is_empty() {
+                    self.settled_siblings[group].remove(&id);
+                } else if node.translated.is_none() {
+                    self.settled_siblings[group].insert(id);
+                }
+            }
+            node.translated = (!translated.is_empty()).then(|| translated.to_owned());
         }
     }
 
-    /// `(node, cleaned target)` for definers with a real translation.
-    fn definition_candidates(&self, definers: &[NodeId]) -> Vec<(NodeId, String)> {
-        definers
-            .iter()
-            .filter_map(|node| {
-                let entry = &self.entries[node];
-                let translated = entry.translated.as_deref().filter(|t| !t.is_empty())?;
-                let target = clean_text(translated);
-                (!target.is_empty() && char_len(&target) <= MAX_TARGET_CHARS)
-                    .then(|| (node.clone(), target))
-            })
-            .collect()
+    fn node_name(&self, (file, key): NodeId) -> (&str, &str) {
+        let (file, entries) = self.files.get_index(file).expect("defining file");
+        let (key, _) = entries.get_index(key).expect("defining entry");
+        (file, key)
     }
 
-    /// The most frequent target; a tie goes to the smallest `(file, key)`.
-    fn chosen_target(mut candidates: Vec<(NodeId, String)>) -> String {
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for (_, value) in &candidates {
-            *counts.entry(value).or_default() += 1;
-        }
-        let top = counts.values().copied().max().unwrap_or(0);
-        let tied: HashSet<String> = counts
-            .into_iter()
-            .filter(|(_, count)| *count == top)
-            .map(|(value, _)| value.to_owned())
-            .collect();
-        candidates.sort();
-        candidates
-            .into_iter()
-            .map(|(_, value)| value)
-            .find(|value| tied.contains(value))
-            .unwrap_or_default()
+    fn binding_target(&self, (file, key): NodeId) -> Option<String> {
+        let translated = self.files[file][key].translated.as_deref()?;
+        let target = clean_text(translated);
+        (!target.is_empty() && char_len(&target) <= MAX_TARGET_CHARS).then_some(target)
     }
 
     /// Settled name translations as rules. A surface binds when some
@@ -265,21 +300,67 @@ impl TranslationGraph {
     /// base glossary does not cover it (`known` holds its lowercased
     /// surfaces; explicit rules win).
     pub fn bindings(&self, known: &HashSet<String>) -> Vec<TermRule> {
+        self.bindings_controlled(known, || false)
+            .expect("uninterrupted graph bindings")
+    }
+
+    pub fn bindings_controlled(
+        &self,
+        known: &HashSet<String>,
+        mut should_stop: impl FnMut() -> bool,
+    ) -> Option<Vec<TermRule>> {
         let mut rules = Vec::new();
-        for (surface, definers) in &self.defines {
-            if known.contains(surface) || self.mentions.get(surface).is_none_or(Vec::is_empty) {
+        for (id, (surface, definers)) in self.defines.iter().enumerate() {
+            if id.is_multiple_of(128) && should_stop() {
+                return None;
+            }
+            if !self.mentioned[id] || known.contains(surface) {
                 continue;
             }
-            let candidates = self.definition_candidates(definers);
-            if candidates.is_empty() {
+            if let &[node] = definers.as_slice() {
+                if let Some(target) = self.binding_target(node) {
+                    let display = clean_text(&self.files[node.0][node.1].source);
+                    rules.push(TermRule::new(display, target, TermOrigin::Extracted));
+                }
                 continue;
             }
-            let chosen = Self::chosen_target(candidates);
-            let first = definers.iter().min().expect("a surface has a definer");
-            let display = clean_text(&self.entries[first].source);
-            rules.push(TermRule::new(display, chosen, TermOrigin::Extracted));
+            let mut targets = HashMap::<String, (usize, NodeId)>::new();
+            let mut first = definers[0];
+            for (i, &node) in definers.iter().enumerate() {
+                if i.is_multiple_of(128) && should_stop() {
+                    return None;
+                }
+                let name = self.node_name(node);
+                if name < self.node_name(first) {
+                    first = node;
+                }
+                let Some(target) = self.binding_target(node) else {
+                    continue;
+                };
+                let (count, earliest) = targets.entry(target).or_insert((0, node));
+                *count += 1;
+                if name < self.node_name(*earliest) {
+                    *earliest = node;
+                }
+            }
+            // Most frequent translation wins, then the smallest (file, key)
+            // among its definers. Hash iteration order never breaks a tie.
+            let mut winner = None;
+            for (i, (target, (count, earliest))) in targets.into_iter().enumerate() {
+                if i.is_multiple_of(128) && should_stop() {
+                    return None;
+                }
+                let rank = (count, std::cmp::Reverse(self.node_name(earliest)));
+                if winner.as_ref().is_none_or(|(best, _)| rank > *best) {
+                    winner = Some((rank, target));
+                }
+            }
+            if let Some((_, target)) = winner {
+                let display = clean_text(&self.files[first.0][first.1].source);
+                rules.push(TermRule::new(display, target, TermOrigin::Extracted));
+            }
         }
-        rules
+        (!should_stop()).then_some(rules)
     }
 
     /// Already-settled sibling lines for a batch, or `""`: the batch keys'
@@ -292,28 +373,29 @@ impl TranslationGraph {
         exclude: &HashSet<&str>,
     ) -> String {
         let mut lines: Vec<String> = Vec::new();
-        let mut seen: HashSet<&NodeId> = HashSet::new();
+        let Some(entries) = self.files.get(file) else {
+            return String::new();
+        };
+        let mut seen = HashSet::new();
         let mut total = 0;
         for key in keys {
-            let Some(group) = self.group_of.get(&(file.to_owned(), key.to_owned())) else {
+            let Some(group) = entries.get(key).and_then(|node| node.group) else {
                 continue;
             };
-            for node in &self.sibling_groups[group] {
-                if seen.contains(node) {
-                    continue;
-                }
-                let sibling = &self.entries[node];
-                let Some(translated) = sibling.translated.as_deref().filter(|t| !t.is_empty())
-                else {
+            if !seen.insert(group) {
+                continue;
+            }
+            for &index in &self.settled_siblings[group] {
+                let (key, sibling) = entries.get_index(index).expect("settled sibling");
+                let Some(translated) = sibling.translated.as_deref() else {
                     continue;
                 };
-                if exclude.contains(node.1.as_str()) {
+                if exclude.contains(key.as_str()) {
                     continue;
                 }
-                seen.insert(node);
                 let line = format!(
                     "- {}: \"{}\" => \"{}\"",
-                    node.1,
+                    key,
                     flatten(&sibling.source, SIBLING_FIELD_CHARS),
                     flatten(translated, SIBLING_FIELD_CHARS)
                 );
@@ -398,6 +480,152 @@ mod tests {
         assert_eq!(
             context,
             "- item.mod.storm_hammer: \"Storm Hammer\" => \"폭풍 망치\""
+        );
+    }
+
+    #[test]
+    fn large_distinct_names_bind_even_at_the_end_of_the_dictionary() {
+        // Long divergent literals (rather than an artificial common prefix)
+        // are what made the former alternation exceed the regex program limit.
+        let mut source = IndexMap::new();
+        let mut known = IndexMap::new();
+        let mut expected = Vec::new();
+        for i in 0..18_000u64 {
+            let hash = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let name = format!("Shard{hash:016x} of Realm{:016x}", hash.rotate_left(23));
+            let key = format!("item.pack.shard_{i}");
+            if i == 0 || i == 17_999 {
+                known.insert(key.clone(), format!("조각 {i}"));
+                expected.push(name.clone());
+            }
+            source.insert(key, name);
+        }
+        source.insert(
+            "quest.text".into(),
+            format!("Collect {} and {}.", expected[0], expected[1]),
+        );
+        let graph = TranslationGraph::build([GraphFile {
+            file: "names",
+            source: &source,
+            known: &known,
+        }]);
+        let rules = graph.bindings(&HashSet::new());
+        assert_eq!(
+            rules.iter().map(|r| &r.source).collect::<Vec<_>>(),
+            expected.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(rules.last().unwrap().target, "조각 17999");
+    }
+
+    #[test]
+    fn boundaries_and_leftmost_longest_phrases_keep_independent_words() {
+        let source = entries(&[
+            ("item.0", "Red"),
+            ("item.1", "Red Rune"),
+            ("item.2", "Red Rune Gate"),
+            ("item.3", "Rune Gate"),
+            ("item.4", "Blue Stone"),
+            ("item.5", "Blue Stone Door"),
+            ("item.6", "Glow Rod"),
+            ("item.7", "Arc+"),
+            (
+                "quest",
+                "Red Rune Gate! Blue Stone Doors. πGlow Rod; Glow Rod\u{301}; XGlow Rod; Glow Rod_tail; Arc+charged.",
+            ),
+        ]);
+        let graph = TranslationGraph::build([GraphFile {
+            file: "pack",
+            source: &source,
+            known: &source,
+        }]);
+        let names: Vec<_> = graph
+            .bindings(&HashSet::new())
+            .into_iter()
+            .map(|r| r.source)
+            .collect();
+        assert_eq!(names, ["Red", "Red Rune Gate", "Blue Stone", "Arc+"]);
+    }
+
+    #[test]
+    fn duplicate_names_are_not_external_mentions_and_ties_use_file_then_key() {
+        let source = entries(&[
+            ("item.b", "Storm Bow"),
+            ("item.a", "STORM BOW"),
+            ("item.c", "Other Thing"),
+        ]);
+        let known = entries(&[("item.b", "나"), ("item.a", "가"), ("item.c", "물건")]);
+        let elsewhere = entries(&[("item.b", "Other Thing"), ("quest", "Use the Storm Bow.")]);
+        let graph = TranslationGraph::build([
+            GraphFile {
+                file: "z",
+                source: &elsewhere,
+                known: &known,
+            },
+            GraphFile {
+                file: "a",
+                source: &source,
+                known: &known,
+            },
+        ]);
+        let bound = graph.bindings(&HashSet::new());
+        assert_eq!(bound.len(), 1);
+        assert_eq!((&*bound[0].source, &*bound[0].target), ("STORM BOW", "가"));
+    }
+
+    #[test]
+    fn sparse_sibling_set_follows_source_order_not_settlement_order() {
+        let source: IndexMap<_, _> = (0..4096)
+            .map(|i| (format!("quest.description[{i}]"), i.to_string()))
+            .collect();
+        let mut graph = TranslationGraph::build([GraphFile {
+            file: "quest",
+            source: &source,
+            known: &IndexMap::new(),
+        }]);
+        graph.record_translation("quest", "quest.description[4094]", "끝");
+        graph.record_translation("quest", "quest.description[2]", "처음");
+        graph.record_translation("quest", "quest.description[4]", "제외");
+        let exclude = HashSet::from(["quest.description[4]"]);
+        let keys = source.keys().map(String::as_str);
+        assert_eq!(
+            graph.sibling_context("quest", keys, &exclude),
+            "- quest.description[2]: \"2\" => \"처음\"\n- quest.description[4094]: \"4094\" => \"끝\""
+        );
+        graph.record_translation("quest", "quest.description[2]", "");
+        assert_eq!(
+            graph.sibling_context("quest", ["quest.description[1]"], &exclude),
+            "- quest.description[4094]: \"4094\" => \"끝\""
+        );
+    }
+
+    #[test]
+    fn graph_construction_and_bindings_can_be_interrupted_within_one_large_file() {
+        let source: IndexMap<_, _> = (0..1024)
+            .map(|i| (format!("item.{i}"), format!("Moon Stone {i}")))
+            .collect();
+        let file = || GraphFile {
+            file: "pack",
+            source: &source,
+            known: &source,
+        };
+        let mut polls = 0;
+        assert!(
+            TranslationGraph::build_controlled([file()], || {
+                polls += 1;
+                polls == 4
+            })
+            .is_none()
+        );
+        assert_eq!(polls, 4);
+        let graph = TranslationGraph::build([file()]);
+        let mut polls = 0;
+        assert!(
+            graph
+                .bindings_controlled(&HashSet::new(), || {
+                    polls += 1;
+                    polls == 3
+                })
+                .is_none()
         );
     }
 }

@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "moru-desktop"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -29,6 +29,7 @@ required-features = ["portable"]
 
 [dependencies]
 base64 = "0.23"
+dunce = "1.0.5"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 moru-agent = { path = "../../crates/moru-agent" }
 moru-cli = { path = "../../crates/moru-cli" }
@@ -38,6 +39,7 @@ moru-runtime = { path = "../../crates/moru-runtime" }
 moru-translate = { path = "../../crates/moru-translate" }
 moru-web-client = { path = "../../crates/moru-web-client" }
 open = { version = "5", optional = true }
+png = "0.18.1"
 reqwest = { version = "0.13", features = ["json", "multipart", "form"] }
 ring = "0.17.14"
 schemars = "1"
@@ -51,6 +53,9 @@ uuid = { version = "1", features = ["serde", "v4"] }
 tauri = { version = "2", optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
 tauri-plugin-opener = { version = "2", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"

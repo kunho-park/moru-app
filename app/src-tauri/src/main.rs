@@ -4,11 +4,12 @@
 )]
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use moru_cli::desktop::ToolSpec;
 use moru_core::raster::Candidate;
+use moru_desktop::Job;
 use moru_desktop::{
     Account, CatalogEntry, ChatEvent, ChatResult, Environment, ExportResult, FolderPurpose,
     JobEvent, JobResult, Publication, ScanSummary, Settings, Shell, Workbench, WorkspaceState,
@@ -23,7 +24,7 @@ use moru_desktop::{
     WorldScan,
 };
 use moru_translate::review::{
-    ManualEdit, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow, RowId,
+    AiReview, ManualEdit, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow, ReviewTerm, RowId,
 };
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
@@ -86,6 +87,20 @@ impl Shell for NativeShell {
             .open_url(url.as_str(), None::<&str>)
             .map_err(|error| error.to_string())
     }
+
+    fn open_directory(&self, path: &Path) -> Result<(), String> {
+        let path = dunce::simplified(path)
+            .to_str()
+            .ok_or("The folder name must be Unicode.")?;
+        #[cfg(target_os = "macos")]
+        let application = Some("Finder");
+        #[cfg(not(target_os = "macos"))]
+        let application = None::<&str>;
+        self.0
+            .opener()
+            .open_path(path, application)
+            .map_err(|error| error.to_string())
+    }
 }
 
 struct DesktopState(Result<Workbench, String>);
@@ -131,15 +146,26 @@ commands! {
     open_provider_page(page:ProviderPage) -> ();
     toolbox_pick(id:String,field:String,as_folder:Option<bool>) -> Option<ToolPick>;
     toolbox_save(run_id:String,stream:ToolStream) -> Option<String>;
+    open_tool_report_folder(report_id:String,stream:ToolStream) -> ();
     model_catalog(provider: String, query: String) -> Vec<CatalogEntry>;
+    selected_instance() -> Option<moru_desktop::InstanceMetadata>;
+    model_facts(ids:Vec<String>) -> Vec<CatalogEntry>;
     review_rows(id: String, filter: ReviewFilter) -> Vec<ReviewRow>;
-    review_replace(id: String, filter: ReviewFilter, find: String, replacement: String) -> ReviewPreview;
+    review_replace(id: String, filter: ReviewFilter, find: String, replacement: String, rows: Option<Vec<RowId>>) -> ReviewPreview;
     review_edit(id: String, edits: Vec<ManualEdit>) -> ReviewPreview;
     review_retranslate(id: String, rows: Vec<RowId>) -> ReviewPreview;
     review_commit(id: String, preview: ReviewPreview, rows: Vec<RowId>) -> ReviewBatch;
     review_batches(id: String) -> Vec<ReviewBatch>;
     review_undo(id: String, batch: u64) -> ReviewBatch;
-    export_job(id: String) -> Option<ExportResult>;
+    review_terms(id:String,query:String) -> Vec<ReviewTerm>;
+    review_term_replace(id:String,term:ReviewTerm,find:String,rows:Option<Vec<RowId>>) -> ReviewPreview;
+    review_ai(id:String,rows:Vec<RowId>) -> AiReview;
+    export_job(id: String, options: Option<moru_runtime::ManualExportOptions>) -> Option<ExportResult>;
+    export_manifest(id: String) -> Option<ExportResult>;
+    open_export_folder(id:String) -> ();
+    open_instance_folder(id:Option<String>) -> ();
+    rename_job(id:String,name:String) -> Job;
+    save_job_log(id:String) -> bool;
     publish_job(id: String) -> Publication;
     login_web(attempt_id:String) -> Option<Account>;
     cancel_web_login(attempt_id:String) -> ();
@@ -183,9 +209,12 @@ async fn start_job(
 ) -> Result<JobResult, String> {
     backend
         .ready()?
-        .start_job(source, target, allow_upload.unwrap_or(false), &|event| {
-            send_job(&on_event, &event)
-        })
+        .start_job(
+            source,
+            target,
+            allow_upload.unwrap_or(false),
+            move |event| send_job(&on_event, &event),
+        )
         .await
 }
 
@@ -198,7 +227,7 @@ async fn resume_job(
 ) -> Result<JobResult, String> {
     backend
         .ready()?
-        .resume_job(id, allow_upload.unwrap_or(false), &|event| {
+        .resume_job(id, allow_upload.unwrap_or(false), move |event| {
             send_job(&on_event, &event)
         })
         .await
@@ -291,7 +320,10 @@ fn main() -> std::process::ExitCode {
                 .ok_or_else(|| io::Error::other("Missing workbench window configuration"))?;
             let dev = (!cfg!(feature = "custom-protocol"))
                 .then(|| Url::parse("http://127.0.0.1:5190").expect("fixed dev origin"));
-            WebviewWindowBuilder::from_config(app, config)?
+            let builder = WebviewWindowBuilder::from_config(app, config)?;
+            #[cfg(target_os = "windows")]
+            let builder = builder.decorations(false);
+            builder
                 .title(if preview { "moru Preview" } else { "moru" })
                 .on_navigation(move |url| {
                     bundled_url(url)
@@ -330,6 +362,7 @@ fn main() -> std::process::ExitCode {
             toolbox_run,
             toolbox_cancel,
             toolbox_save,
+            open_tool_report_folder,
             picture_list,
             picture_open,
             picture_analyze,
@@ -339,6 +372,8 @@ fn main() -> std::process::ExitCode {
             world_translate,
             world_copy,
             model_catalog,
+            selected_instance,
+            model_facts,
             start_job,
             resume_job,
             pause_job,
@@ -350,7 +385,15 @@ fn main() -> std::process::ExitCode {
             review_commit,
             review_batches,
             review_undo,
+            review_terms,
+            review_term_replace,
+            review_ai,
             export_job,
+            export_manifest,
+            open_export_folder,
+            open_instance_folder,
+            rename_job,
+            save_job_log,
             publish_job,
             login_web,
             cancel_web_login,

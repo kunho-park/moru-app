@@ -130,16 +130,18 @@ pub(super) struct Mojang<'a> {
     manifest: &'a str,
     resources: &'a str,
     http: Option<(Client, Runtime)>,
+    pub(super) stop: &'a dyn Fn() -> bool,
     #[cfg(test)]
     fixture_origin: Option<reqwest::Url>,
 }
 
-impl Mojang<'_> {
-    pub(super) fn official() -> Self {
+impl<'a> Mojang<'a> {
+    pub(super) fn official(stop: &'a dyn Fn() -> bool) -> Self {
         Self {
             manifest: MANIFEST_URL,
             resources: RESOURCES_URL,
             http: None,
+            stop,
             #[cfg(test)]
             fixture_origin: None,
         }
@@ -234,6 +236,9 @@ impl Mojang<'_> {
         expected_size: Option<u64>,
     ) -> Result<Vec<u8>, String> {
         let error = |message: &str| format!("{label}: {message}");
+        if (self.stop)() {
+            return Err(error("glossary preparation stopped"));
+        }
         let digest = sha1.map(parse_digest).transpose().map_err(error)?;
         if expected_size.is_some_and(|size| size > cap as u64) {
             return Err(error(
@@ -260,7 +265,7 @@ impl Mojang<'_> {
             self.http = Some((client, runtime));
         }
         let (client, runtime) = self.http.as_ref().expect("HTTP is initialized");
-        runtime.block_on(async {
+        let fetch = async {
             let mut response = client
                 .get(url)
                 .send()
@@ -280,6 +285,7 @@ impl Mojang<'_> {
                 return Err(error("response length does not match Mojang's metadata"));
             }
             let mut bytes = Vec::with_capacity(length.or(expected_size).unwrap_or(0) as usize);
+            let mut hasher = digest.map(|_| Sha1::new());
             while let Some(chunk) = response
                 .chunk()
                 .await
@@ -288,15 +294,34 @@ impl Mojang<'_> {
                 if chunk.len() > limit as usize - bytes.len() {
                     return Err(error("response exceeds the expected download size"));
                 }
+                if let Some(hasher) = &mut hasher {
+                    hasher.update(&chunk);
+                }
                 bytes.extend_from_slice(&chunk);
             }
             if expected_size.is_some_and(|size| size != bytes.len() as u64) {
                 return Err(error("download size does not match Mojang's metadata"));
             }
-            if digest.is_some_and(|expected| Sha1::from(&bytes).digest() != expected) {
+            if let Some((expected, hasher)) = digest.zip(hasher)
+                && hasher.digest() != expected
+            {
                 return Err(error("SHA-1 does not match Mojang's metadata"));
             }
             Ok(bytes)
+        };
+        runtime.block_on(async {
+            // Drop the HTTP future (and its connection) even if DNS/TLS or
+            // response headers stall. No detached downloader or later writes.
+            let interrupted = async {
+                while !(self.stop)() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = interrupted => Err(error("glossary preparation stopped")),
+                result = fetch => result,
+            }
         })
     }
 
@@ -334,6 +359,7 @@ impl<'a> Mojang<'a> {
             manifest,
             resources,
             http: None,
+            stop: &|| false,
             fixture_origin: Some(Url::parse(manifest).unwrap()),
         }
     }

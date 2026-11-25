@@ -2,9 +2,11 @@
 //! Each commit stores one atomic batch of overlays on exact source rows;
 //! export applies those overlays and gives only approved rows review origin.
 
+mod ai;
 mod materialize;
 mod retranslate;
 mod storage;
+mod terms;
 mod validate;
 
 use std::collections::{HashMap, HashSet};
@@ -18,8 +20,10 @@ use crate::job::{JobDir, JobError, JobRecord, source_digest};
 use crate::lane::{EntryStatus, LaneFile};
 use crate::model::TranslationModel;
 
+pub use ai::{AI_REVIEW_MAX_ROWS, AiReview, AiReviewPlan, Finding, FindingCategory};
 pub(crate) use storage::lock_job;
 use storage::{BaseFiles, BaseRow, Baseline, Current, Edit, JobStamp, Journal, Snapshot};
+pub use terms::ReviewTerm;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RowId {
@@ -58,6 +62,8 @@ pub struct ReviewRow {
     pub errors: Vec<String>,
     pub revision: u64,
     pub reviewed: bool,
+    /// Current text differs from the original lane result, not merely approved.
+    pub changed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +192,7 @@ impl<'a> Review<'a> {
                 if !filter.includes(status) {
                     continue;
                 }
+                let changed = reviewed && translated != base.translated.as_deref();
                 let (text, errors) = if reviewed {
                     (translated.map(str::to_owned), errors.to_vec())
                 } else {
@@ -203,6 +210,7 @@ impl<'a> Review<'a> {
                     errors,
                     revision,
                     reviewed,
+                    changed,
                 });
             }
         }
@@ -216,6 +224,7 @@ impl<'a> Review<'a> {
         filter: ReviewFilter,
         find: &str,
         replacement: &str,
+        rows: Option<&[RowId]>,
     ) -> Result<ReviewPreview, ReviewError> {
         if find.is_empty() {
             return Err(ReviewError::InvalidSelection("find text must not be empty"));
@@ -232,22 +241,20 @@ impl<'a> Review<'a> {
             return Ok(preview);
         }
         let glossary = self.glossary(&record)?;
-        for (file, entries) in &files {
-            for (key, base) in entries {
-                let current = state.current(file, key, base);
-                if filter.includes(current.status)
-                    && let Some(before) = current.translated.filter(|text| text.contains(find))
-                {
-                    preview.changes.push(change(
-                        base.id(file, key),
-                        base,
-                        &current,
-                        before.replace(find, replacement),
-                        &glossary,
-                    ));
-                }
+        visit_scope(&files, rows, |file, key, base| {
+            let current = state.current(file, key, base);
+            if filter.includes(current.status)
+                && let Some(before) = current.translated.filter(|text| text.contains(find))
+            {
+                preview.changes.push(change(
+                    base.id(file, key),
+                    base,
+                    &current,
+                    before.replace(find, replacement),
+                    &glossary,
+                ));
             }
-        }
+        })?;
         Ok(preview)
     }
 
@@ -436,6 +443,27 @@ fn matching_row<'a>(files: &'a BaseFiles, id: &RowId) -> Result<&'a BaseRow, Rev
         })
 }
 
+/// A selection is authoritative, not a view filter applied after making every change.
+fn visit_scope(
+    files: &BaseFiles,
+    rows: Option<&[RowId]>,
+    mut visit: impl FnMut(&str, &str, &BaseRow),
+) -> Result<(), ReviewError> {
+    if let Some(rows) = rows {
+        unique(rows)?;
+        for id in rows {
+            visit(&id.file, &id.key, matching_row(files, id)?);
+        }
+    } else {
+        for (file, entries) in files {
+            for (key, base) in entries {
+                visit(file, key, base);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn unique<'a>(ids: impl IntoIterator<Item = &'a RowId>) -> Result<(), ReviewError> {
     let mut seen = HashSet::new();
     for id in ids {
@@ -456,6 +484,16 @@ fn change(
     glossary: &RunGlossary,
 ) -> PreviewChange {
     let issues = validate::candidate(glossary, &id.key, &base.source, &after);
+    validated_change(id, base, current, after, issues)
+}
+
+fn validated_change(
+    id: RowId,
+    base: &BaseRow,
+    current: &Current<'_>,
+    after: String,
+    issues: Vec<ReviewIssue>,
+) -> PreviewChange {
     PreviewChange {
         id,
         before: current.translated.map(str::to_owned),

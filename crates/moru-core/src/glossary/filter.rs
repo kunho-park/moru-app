@@ -16,16 +16,363 @@
 //!
 //! [`TermOrigin::precedence`]: super::TermOrigin::precedence
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
-use regex::Regex;
+use indexmap::IndexMap;
 
 use super::TermRule;
+use crate::literal::LiteralMatcher;
 
-static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w+").expect("word pattern"));
-static SINGLE_WORD_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\A\w+\z").expect("single word pattern"));
+/// Immutable vocabulary shared by every worker. The index is built only after
+/// harvesting and belongs to exactly these rows (including their input order).
+#[derive(Clone, Default)]
+pub struct IndexedTerms {
+    rules: Arc<Vec<TermRule>>,
+    compiled: Arc<OnceLock<Compiled>>,
+}
+
+impl std::fmt::Debug for IndexedTerms {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexedTerms")
+            .field("rule_count", &self.rules.len())
+            .finish()
+    }
+}
+
+fn append_lowercase(out: &mut String, text: &str) {
+    if text.is_ascii() {
+        let start = out.len();
+        out.push_str(text);
+        out[start..].make_ascii_lowercase();
+    } else {
+        // str::to_lowercase, unlike per-char folding, handles final sigma.
+        out.push_str(&text.to_lowercase());
+    }
+}
+
+struct Group {
+    first: usize,
+    others: Vec<usize>,
+    scoped: bool,
+}
+
+struct Compiled {
+    matcher: LiteralMatcher,
+    groups: IndexMap<String, Group>,
+    // Vanilla has thousands of unscoped names and few homographs. When
+    // testing keys individually, avoid enumerating unrelated overlaps.
+    scoped: Option<(LiteralMatcher, Vec<usize>)>,
+}
+
+impl IndexedTerms {
+    pub(crate) fn from_shared(rules: Arc<Vec<TermRule>>) -> Self {
+        Self {
+            rules,
+            compiled: Arc::default(),
+        }
+    }
+
+    pub fn new(rules: Vec<TermRule>) -> Self {
+        Self::from_shared(Arc::new(rules))
+    }
+
+    pub fn new_controlled(rules: Vec<TermRule>, stop: impl Fn() -> bool) -> Option<Self> {
+        let terms = Self::from_shared(Arc::new(rules));
+        terms.prepare(stop).then_some(terms)
+    }
+
+    pub fn rules(&self) -> &[TermRule] {
+        &self.rules
+    }
+
+    pub(crate) fn append(&mut self, rules: Vec<TermRule>) {
+        if !rules.is_empty() {
+            self.compiled = Arc::default();
+            Arc::make_mut(&mut self.rules).extend(rules);
+        }
+    }
+
+    pub fn prepare(&self, stop: impl Fn() -> bool) -> bool {
+        self.compiled(&stop).is_some()
+    }
+
+    fn compiled(&self, stop: &impl Fn() -> bool) -> Option<&Compiled> {
+        if stop() {
+            return None;
+        }
+        if self.compiled.get().is_none() {
+            let compiled = Compiled::build(&self.rules, stop)?;
+            let _ = self.compiled.set(compiled);
+        }
+        self.compiled.get()
+    }
+
+    pub fn select<K: AsRef<str>, V: AsRef<str>>(
+        &self,
+        texts: impl IntoIterator<Item = (K, V)>,
+    ) -> Vec<TermRule> {
+        self.select_controlled(texts, || false)
+            .expect("not stopped")
+    }
+
+    pub fn select_controlled<K: AsRef<str>, V: AsRef<str>>(
+        &self,
+        texts: impl IntoIterator<Item = (K, V)>,
+        stop: impl Fn() -> bool,
+    ) -> Option<Vec<TermRule>> {
+        let compiled = self.compiled(&stop)?;
+        compiled.select(&self.rules, texts, &stop)
+    }
+
+    /// A graph binding is a fallback for an installed name. A surface with
+    /// an unscoped reading can veto it directly. For scoped homographs only
+    /// reserve the aliases of rules that actually win for a key in this pack.
+    /// Stream borrowed entries; never construct a whole-pack prompt.
+    pub fn known_for_bindings<K: AsRef<str>, V: AsRef<str>>(
+        &self,
+        texts: impl IntoIterator<Item = (K, V)>,
+        stop: impl Fn() -> bool,
+    ) -> Option<HashSet<String>> {
+        let compiled = self.compiled(&stop)?;
+        let mut known = HashSet::with_capacity(compiled.groups.len());
+        for (surface, group) in &compiled.groups {
+            if stop() {
+                return None;
+            }
+            if group
+                .members()
+                .any(|id| self.rules[id].key_scope.is_empty())
+            {
+                known.insert(surface.clone());
+            }
+        }
+        if known.len() != compiled.groups.len() {
+            let mut winners = HashSet::new();
+            let mut matched = HashSet::new();
+            let mut lowered = String::new();
+            let mut seen = HashSet::new();
+            for (key, text) in texts {
+                if stop() {
+                    return None;
+                }
+                seen.clear();
+                lowered.clear();
+                append_lowercase(&mut lowered, text.as_ref());
+                if !compiled.visit_scoped(
+                    &lowered,
+                    |id| {
+                        let group = &compiled.groups[id];
+                        if group.scoped
+                            && seen.insert(id)
+                            && let Some(winner) = group.pick(&self.rules, key.as_ref())
+                        {
+                            winners.insert((id, winner));
+                        }
+                    },
+                    &stop,
+                ) {
+                    return None;
+                }
+                // A shorter scoped phrase can occur yet never win against
+                // a longer phrase. Only test overlap on entries containing
+                // a scoped surface; collect matches independently of keys.
+                if !seen.is_empty()
+                    && !compiled.matcher.visit(
+                        &lowered,
+                        |id| {
+                            if seen.contains(&id) {
+                                matched.insert(id);
+                            }
+                        },
+                        &stop,
+                    )
+                {
+                    return None;
+                }
+            }
+            for (surface_id, id) in winners {
+                if stop() {
+                    return None;
+                }
+                if !matched.contains(&surface_id) {
+                    continue;
+                }
+                for surface in self.rules[id].surfaces() {
+                    known.insert(surface.to_lowercase());
+                }
+            }
+        }
+        Some(known)
+    }
+}
+
+impl Group {
+    fn members(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(self.first).chain(self.others.iter().copied())
+    }
+
+    fn pick(&self, rules: &[TermRule], key: &str) -> Option<usize> {
+        // Strict > retains the first listed member on a tie.
+        let mut best = None;
+        for id in self.members() {
+            if let Some(rank) = rules[id].scope_rank(key)
+                && best.is_none_or(|(prev, _)| rank > prev)
+            {
+                best = Some((rank, id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+}
+
+impl Compiled {
+    fn build(rules: &[TermRule], stop: &impl Fn() -> bool) -> Option<Self> {
+        // Resolve origins once per run. Within the winning origin distinct
+        // readings survive, but identical readings are not repeated.
+        let mut identities = HashMap::new();
+        for rule in rules {
+            if stop() {
+                return None;
+            }
+            let rank = rule.origin.precedence();
+            identities
+                .entry((rule.source.to_lowercase(), rule.key_scope.as_slice()))
+                .and_modify(|best: &mut u8| *best = (*best).max(rank))
+                .or_insert(rank);
+        }
+        let mut groups = IndexMap::new();
+        let mut readings = HashSet::with_capacity(identities.len());
+        for (id, rule) in rules.iter().enumerate() {
+            if stop() {
+                return None;
+            }
+            let source = rule.source.to_lowercase();
+            let (identity, &best) =
+                identities.get_key_value(&(source, rule.key_scope.as_slice()))?;
+            if best != rule.origin.precedence()
+                || !readings.insert((identity, rule.target.as_str()))
+            {
+                continue;
+            }
+            for surface in std::iter::once(&rule.source).chain(&rule.aliases) {
+                if surface.trim().is_empty() {
+                    continue;
+                }
+                let group = groups
+                    .entry(surface.to_lowercase())
+                    .or_insert_with(|| Group {
+                        first: id,
+                        others: Vec::new(),
+                        scoped: false,
+                    });
+                if id != group.first && group.others.last() != Some(&id) {
+                    group.others.push(id);
+                }
+                group.scoped |= !rule.key_scope.is_empty();
+            }
+        }
+        drop(readings);
+        drop(identities);
+        let matcher = LiteralMatcher::build(groups.keys().map(String::as_str), stop)?;
+        let ids: Vec<_> = groups
+            .values()
+            .enumerate()
+            .filter_map(|(id, group)| group.scoped.then_some(id))
+            .collect();
+        let scoped = if ids.is_empty() || ids.len() == groups.len() {
+            None
+        } else {
+            let patterns = ids
+                .iter()
+                .map(|&id| groups.get_index(id).unwrap().0.as_str());
+            Some((LiteralMatcher::build(patterns, stop)?, ids))
+        };
+        Some(Self {
+            matcher,
+            groups,
+            scoped,
+        })
+    }
+
+    fn visit_scoped(
+        &self,
+        text: &str,
+        mut hit: impl FnMut(usize),
+        stop: &impl Fn() -> bool,
+    ) -> bool {
+        if let Some((matcher, ids)) = &self.scoped {
+            matcher.visit_all(text, |id| hit(ids[id]), stop)
+        } else {
+            self.matcher.visit_all(text, hit, stop)
+        }
+    }
+
+    fn select<K: AsRef<str>, V: AsRef<str>>(
+        &self,
+        rules: &[TermRule],
+        texts: impl IntoIterator<Item = (K, V)>,
+        stop: &impl Fn() -> bool,
+    ) -> Option<Vec<TermRule>> {
+        if self.groups.is_empty() {
+            return Some(Vec::new());
+        }
+        // Preserve v1's space-joined batch matching, including phrases
+        // spanning entry boundaries. Scoped terms still require a real key.
+        let mut combined = String::new();
+        let mut keys = Vec::new();
+        for (key, text) in texts {
+            if stop() {
+                return None;
+            }
+            if !keys.is_empty() {
+                combined.push(' ');
+            }
+            let start = combined.len();
+            append_lowercase(&mut combined, text.as_ref());
+            keys.push((key, start..combined.len()));
+        }
+        let mut hits = HashSet::new();
+        if !self.matcher.visit(
+            &combined,
+            |id| {
+                hits.insert(id);
+            },
+            stop,
+        ) {
+            return None;
+        }
+        let mut selected = BTreeSet::new();
+        hits.retain(|&id| {
+            let group = &self.groups[id];
+            if !group.scoped {
+                selected.extend(group.members());
+            }
+            group.scoped
+        });
+        if !hits.is_empty() {
+            let mut seen = HashSet::new();
+            for (key, range) in keys {
+                seen.clear();
+                if !self.visit_scoped(
+                    &combined[range],
+                    |id| {
+                        if hits.contains(&id)
+                            && seen.insert(id)
+                            && let Some(winner) = self.groups[id].pick(rules, key.as_ref())
+                        {
+                            selected.insert(winner);
+                        }
+                    },
+                    stop,
+                ) {
+                    return None;
+                }
+            }
+        }
+        Some(selected.into_iter().map(|id| rules[id].clone()).collect())
+    }
+}
 
 /// The rules the batch `texts` (`key -> source text`) is prompted with, in
 /// their input order.
@@ -37,155 +384,10 @@ where
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    let texts: Vec<(String, String)> = texts
-        .into_iter()
-        .map(|(key, text)| (key.as_ref().to_owned(), text.as_ref().to_lowercase()))
-        .collect();
-    select_indices(rules, &texts)
-        .into_iter()
-        .map(|index| rules[index].clone())
-        .collect()
-}
-
-fn select_indices(rules: &[TermRule], texts: &[(String, String)]) -> Vec<usize> {
-    if rules.is_empty() || texts.is_empty() {
-        return Vec::new();
-    }
-    let candidates = resolve_origins(rules);
-    let combined = texts
-        .iter()
-        .map(|(_, text)| text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let matched = match_surfaces(rules, &candidates, &combined);
-    resolve_key_scopes(rules, &matched, texts)
-}
-
-/// Indices of the rules left after the origin contest: per (source term,
-/// key scope), the highest-precedence origin's rules. Same-origin rows with
-/// different targets all stay, as two hand rows always did.
-fn resolve_origins(rules: &[TermRule]) -> Vec<usize> {
-    let mut best: HashMap<(String, &[String]), u8> = HashMap::new();
-    for rule in rules {
-        let identity = (rule.source.to_lowercase(), rule.key_scope.as_slice());
-        let rank = rule.origin.precedence();
-        best.entry(identity)
-            .and_modify(|seen| *seen = (*seen).max(rank))
-            .or_insert(rank);
-    }
-    let mut seen_targets: HashSet<(String, &[String], &str)> = HashSet::new();
-    (0..rules.len())
-        .filter(|&index| {
-            let rule = &rules[index];
-            let source = rule.source.to_lowercase();
-            let wins =
-                best[&(source.clone(), rule.key_scope.as_slice())] == rule.origin.precedence();
-            // An identical reading listed twice reaches the prompt once.
-            wins && seen_targets.insert((source, rule.key_scope.as_slice(), rule.target.as_str()))
-        })
-        .collect()
-}
-
-/// Matched rule index -> the lowercased surfaces it matched on.
-fn match_surfaces(
-    rules: &[TermRule],
-    candidates: &[usize],
-    combined: &str,
-) -> BTreeMap<usize, Vec<String>> {
-    let words: HashSet<&str> = WORD_RE.find_iter(combined).map(|m| m.as_str()).collect();
-    let mut matched: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-    let mut multi_word: HashMap<String, Vec<usize>> = HashMap::new();
-    for &index in candidates {
-        for surface in rules[index].surfaces() {
-            let lowered = surface.to_lowercase();
-            if SINGLE_WORD_RE.is_match(&lowered) {
-                if words.contains(lowered.as_str()) {
-                    push_unique(matched.entry(index).or_default(), lowered);
-                }
-            } else if combined.contains(&lowered) {
-                multi_word.entry(lowered).or_default().push(index);
-            }
-        }
-    }
-    if !multi_word.is_empty() {
-        let mut surfaces: Vec<&String> = multi_word.keys().collect();
-        surfaces.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        let alternation = surfaces
-            .iter()
-            .map(|surface| regex::escape(surface))
-            .collect::<Vec<_>>()
-            .join("|");
-        let pattern =
-            Regex::new(&format!(r"\b(?:{alternation})\b")).expect("escaped surfaces compile");
-        for hit in pattern.find_iter(combined) {
-            if let Some(indices) = multi_word.get(hit.as_str()) {
-                for &index in indices {
-                    push_unique(matched.entry(index).or_default(), hit.as_str().to_owned());
-                }
-            }
-        }
-    }
-    matched
-}
-
-fn push_unique(list: &mut Vec<String>, value: String) {
-    if !list.contains(&value) {
-        list.push(value);
-    }
-}
-
-/// Apply per-key scope precedence to the text-matched rules. Rules on no
-/// scoped surface pass untouched, so an unscoped glossary gets exactly the
-/// text match.
-fn resolve_key_scopes(
-    rules: &[TermRule],
-    matched: &BTreeMap<usize, Vec<String>>,
-    texts: &[(String, String)],
-) -> Vec<usize> {
-    // Surface -> rules matched on it, ascending.
-    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (&index, surfaces) in matched {
-        for surface in surfaces {
-            groups.entry(surface.as_str()).or_default().push(index);
-        }
-    }
-    let scoped: BTreeSet<&str> = groups
-        .iter()
-        .filter(|(_, members)| members.iter().any(|&i| !rules[i].key_scope.is_empty()))
-        .map(|(surface, _)| *surface)
-        .collect();
-    if scoped.is_empty() {
-        return matched.keys().copied().collect();
-    }
-    // A rule that matched on an uncontested surface keeps matching on text.
-    let mut survivors: BTreeSet<usize> = matched
-        .iter()
-        .filter(|(_, surfaces)| surfaces.iter().any(|s| !scoped.contains(s.as_str())))
-        .map(|(&index, _)| index)
-        .collect();
-    for surface in scoped {
-        let members = &groups[surface];
-        let surface_re = Regex::new(&format!(r"\b{}\b", regex::escape(surface)))
-            .expect("escaped surface compiles");
-        for (key, text) in texts {
-            if !surface_re.is_match(text) {
-                continue;
-            }
-            let mut best: Option<((usize, usize), usize)> = None;
-            for &index in members {
-                if let Some(rank) = rules[index].scope_rank(key) {
-                    // Strict >: the earlier rule wins a tie.
-                    if best.is_none_or(|(best_rank, _)| rank > best_rank) {
-                        best = Some((rank, index));
-                    }
-                }
-            }
-            if let Some((_, index)) = best {
-                survivors.insert(index);
-            }
-        }
-    }
-    survivors.into_iter().collect()
+    let stop = || false;
+    Compiled::build(rules, &stop)
+        .and_then(|compiled| compiled.select(rules, texts, &stop))
+        .expect("not stopped")
 }
 
 /// The rules as the prompt's glossary section, in v1's wording, each line

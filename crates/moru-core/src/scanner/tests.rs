@@ -921,3 +921,262 @@ fn a_scan_leaves_the_modpack_byte_identical() {
         assert_eq!(crate::golden::tree_bytes(&root).unwrap(), before);
     }
 }
+
+#[test]
+fn controlled_scan_keeps_all_effective_rows_but_not_unrelated_language_payloads() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let jar = root.path().join("mods/lang.jar");
+    zip(
+        &jar,
+        &[
+            ("assets/mod/lang/en_us.json", r#"{"a":"One","b":"Two"}"#),
+            ("assets/mod/lang/ko_kr.json", r#"{"a":"기본"}"#),
+            ("assets/mod/lang/de_de.json", r#"{"a":"Eins"}"#),
+        ],
+    );
+    zip(
+        &root.path().join("resourcepacks/ko.zip"),
+        &[("assets/mod/lang/ko_kr.json", r#"{"b":"덮어쓰기"}"#)],
+    );
+    options(&root.path().join("options.txt"), &["file/ko.zip"]);
+    let full = scan(root.path(), &[]);
+    let options = ScanOptions {
+        cache_dir: Some(cache.path().into()),
+    };
+    let controlled = |source| {
+        Scanner::new(source, "ko_kr", &[])
+            .scan_controlled(root.path(), &options, &|| false, &|_| {})
+            .unwrap()
+    };
+    let (cold, _) = controlled("en_us");
+    let (warm, timing) = controlled("en_us");
+    assert_eq!(timing.archives_cached, 2);
+    assert_eq!(timing.members_read, 0);
+    assert_eq!(cold, warm);
+    let pair = cold.all_translation_pairs().next().unwrap();
+    assert_eq!(full.paired_files, cold.paired_files);
+    assert_eq!(full.source_only_files, cold.source_only_files);
+    assert_eq!(
+        cold.lane_entries(pair, &|| false).unwrap().unwrap(),
+        (
+            full.source_entries(pair).unwrap(),
+            full.target_entries(pair)
+        )
+    );
+    assert_eq!(cold.target_entries(pair)["b"], "덮어쓰기");
+    let third = "mods/lang.jar!/assets/mod/lang/de_de.json";
+    assert!(cold.file(third).unwrap().entries.is_none());
+    assert!(full.file(third).unwrap().entries.is_some());
+    let (german, timing) = controlled("de_de");
+    assert_eq!(timing.archives_cached, 0);
+    assert_eq!(
+        german.file(third).unwrap().entries.as_ref().unwrap()["a"],
+        "Eins"
+    );
+}
+
+#[test]
+fn controlled_cache_rejects_same_stamp_replacement_and_truncated_records() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let jar = root.path().join("mods/a.jar");
+    let pack = |text| zip(&jar, &[("assets/a/lang/en_us.json", text)]);
+    let scanner = Scanner::new("en_us", "ko_kr", &[]);
+    let options = ScanOptions {
+        cache_dir: Some(cache.path().into()),
+    };
+    let scan = || {
+        scanner
+            .scan_controlled(root.path(), &options, &|| false, &|_| {})
+            .unwrap()
+    };
+    pack(r#"{"k":"One"}"#);
+    let modified = fs::metadata(&jar).unwrap().modified().unwrap();
+    scan();
+    let stamp = Stamp::of(&jar).unwrap();
+    pack(r#"{"k":"Two"}"#);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&jar)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(Stamp::of(&jar).unwrap(), stamp);
+    let (changed, timing) = scan();
+    assert_eq!(timing.archives_cached, 0);
+    assert_eq!(
+        changed
+            .source_entries(changed.all_translation_pairs().next().unwrap())
+            .unwrap()["k"],
+        "Two"
+    );
+    assert_eq!(scan().1.archives_cached, 1);
+
+    let record = cache_record(cache.path(), &ScanCache::key("mods/a.jar", stamp));
+    let bytes = fs::read(&record).unwrap();
+    let header_end = bytes.iter().position(|c| *c == b'\n').unwrap() + 1;
+    fs::write(&record, &bytes[..header_end]).unwrap();
+    let (recovered, timing) = scan();
+    assert_eq!(timing.archives_cached, 0);
+    assert_eq!(recovered, changed);
+}
+
+fn cache_record(root: &Path, key: &str) -> std::path::PathBuf {
+    let pair = fs::read_dir(root).unwrap().next().unwrap().unwrap().path();
+    let pack = fs::read_dir(pair).unwrap().next().unwrap().unwrap().path();
+    pack.join(key)
+}
+
+#[test]
+fn controlled_interruption_does_not_publish_partial_members_or_prune_old_records() {
+    use std::sync::atomic::AtomicBool;
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let old = root.path().join("mods/old.jar");
+    zip(&old, &[("assets/old/lang/en_us.json", LANG)]);
+    let old_key = ScanCache::key("mods/old.jar", Stamp::of(&old).unwrap());
+    let scanner = Scanner::new("en_us", "ko_kr", &[]);
+    let options = ScanOptions {
+        cache_dir: Some(cache.path().into()),
+    };
+    scanner
+        .scan_controlled(root.path(), &options, &|| false, &|_| {})
+        .unwrap();
+    let record = cache_record(cache.path(), &old_key);
+    fs::remove_file(old).unwrap();
+    let names: Vec<_> = (0..512)
+        .map(|i| format!("assets/m{i}/lang/en_us.json"))
+        .collect();
+    let mut members: Vec<_> = names.iter().map(|n| (n.as_str(), LANG)).collect();
+    members.push(("fabric.mod.json", r#"{"id":"fixture"}"#));
+    let jar = root.path().join("mods/large.jar");
+    zip(&jar, &members);
+
+    let reading = AtomicBool::new(false);
+    let checks = AtomicUsize::new(0);
+    let stopped = scanner.scan_controlled(
+        root.path(),
+        &options,
+        &|| reading.load(Ordering::Relaxed) && checks.fetch_add(1, Ordering::Relaxed) >= 64,
+        &|p| {
+            if p.phase == ScanPhase::Read {
+                reading.store(true, Ordering::Relaxed);
+            }
+        },
+    );
+    assert!(matches!(stopped, Err(ControlledScanError::Interrupted)));
+    assert!(record.is_file());
+    assert_eq!(fs::read_dir(record.parent().unwrap()).unwrap().count(), 1);
+    let (resumed, timing) = scanner
+        .scan_controlled(root.path(), &options, &|| false, &|_| {})
+        .unwrap();
+    assert!(!record.exists());
+    assert_eq!(timing.archives_cached, 0);
+    assert_eq!(resumed.total_source_files, 512);
+}
+
+#[test]
+fn walk_pair_and_overlay_can_stop_before_they_finish() {
+    use std::sync::atomic::AtomicBool;
+    let root = tempfile::tempdir().unwrap();
+    let entries: Entries = (0..4096)
+        .map(|n| (format!("key{n}"), format!("Value {n}")))
+        .collect();
+    let json = serde_json::to_string(&entries).unwrap();
+    zip(
+        &root.path().join("mods/data.jar"),
+        &[("assets/mod/lang/en_us.json", &json)],
+    );
+    write(
+        &root
+            .path()
+            .join("resourcepacks/ko/assets/mod/lang/ko_kr.json"),
+        &json,
+    );
+    options(&root.path().join("options.txt"), &["file/ko"]);
+    for phase in [ScanPhase::Walk, ScanPhase::Pair, ScanPhase::Overlay] {
+        let active = AtomicBool::new(false);
+        let checks = AtomicUsize::new(0);
+        let interrupted = || {
+            active.load(Ordering::Relaxed)
+                && checks.fetch_add(1, Ordering::Relaxed)
+                    >= if phase == ScanPhase::Overlay { 12 } else { 0 }
+        };
+        let progress = |p: ScanProgress| {
+            if p.phase == phase
+                && match phase {
+                    ScanPhase::Overlay => p.total.is_some(),
+                    _ => p.done > 0,
+                }
+            {
+                active.store(true, Ordering::Relaxed);
+            }
+        };
+        assert!(
+            matches!(
+                Scanner::new("en_us", "ko_kr", &[]).scan_controlled(
+                    root.path(),
+                    &ScanOptions::default(),
+                    &interrupted,
+                    &progress
+                ),
+                Err(ControlledScanError::Interrupted)
+            ),
+            "{phase:?}"
+        );
+    }
+    let result = scan(root.path(), &[]);
+    let pair = result.all_translation_pairs().next().unwrap();
+    let checks = AtomicUsize::new(0);
+    assert!(matches!(
+        result.lane_entries(pair, &|| checks.fetch_add(1, Ordering::Relaxed) >= 4),
+        Err(ControlledScanError::Interrupted)
+    ));
+}
+
+#[test]
+fn read_progress_is_coalesced_monotone_and_reports_the_exact_total() {
+    let root = tempfile::tempdir().unwrap();
+    for i in 0..231 {
+        write(
+            &root.path().join(format!("assets/m{i}/lang/en_us.json")),
+            LANG,
+        );
+    }
+    let counts = Mutex::new(Vec::new());
+    Scanner::new("en_us", "ko_kr", &[])
+        .scan_controlled(root.path(), &ScanOptions::default(), &|| false, &|p| {
+            if p.phase == ScanPhase::Read {
+                counts.lock().unwrap().push((p.done, p.total));
+            }
+        })
+        .unwrap();
+    let counts = counts.into_inner().unwrap();
+    assert_eq!(counts.first(), Some(&(0, Some(231))));
+    assert_eq!(counts.last(), Some(&(231, Some(231))));
+    assert!(counts.len() <= 102);
+    assert!(counts.windows(2).all(|pair| pair[0].0 < pair[1].0));
+}
+
+#[test]
+fn control_is_distinct_from_invalid_input_or_an_unparseable_file() {
+    let root = tempfile::tempdir().unwrap();
+    let scanner = Scanner::new("en_us", "ko_kr", &[]);
+    let options = ScanOptions::default();
+    let missing = root.path().join("missing");
+    assert!(matches!(
+        scanner.scan_controlled(&missing, &options, &|| false, &|_| {}),
+        Err(ControlledScanError::Scan(_))
+    ));
+    assert!(matches!(
+        scanner.scan_controlled(&missing, &options, &|| true, &|_| {}),
+        Err(ControlledScanError::Interrupted)
+    ));
+    let path = "assets/a/lang/en_us.json";
+    write(&root.path().join(path), "{");
+    let (scan, _) = scanner
+        .scan_controlled(root.path(), &options, &|| false, &|_| {})
+        .unwrap();
+    assert!(scan.file(path).unwrap().parse_error.is_some());
+}

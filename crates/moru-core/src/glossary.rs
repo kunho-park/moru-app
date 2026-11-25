@@ -178,10 +178,9 @@ impl TermRule {
         if self.key_scope.is_empty() {
             return Some(UNSCOPED_RANK);
         }
-        let segments: Vec<&str> = key.split('.').collect();
         self.key_scope
             .iter()
-            .filter_map(|pattern| pattern_rank(pattern, &segments))
+            .filter_map(|pattern| pattern_rank(pattern, key))
             .max()
     }
 }
@@ -214,28 +213,26 @@ pub fn is_key_scope_pattern(value: &str) -> bool {
     KEY_SCOPE_PATTERN_RE.is_match(value)
 }
 
-/// `(literal segments, pattern segments)` when `pattern` covers the split
-/// key, else `None`. A trailing `*` absorbs every remaining segment.
-fn pattern_rank(pattern: &str, segments: &[&str]) -> Option<(usize, usize)> {
-    let parts: Vec<&str> = pattern.split('.').collect();
-    if parts.last() == Some(&"*") {
-        if parts.len() - 1 > segments.len() {
-            return None;
-        }
-    } else if parts.len() != segments.len() {
-        return None;
-    }
+/// `(literal segments, pattern segments)` when `pattern` covers the key.
+fn pattern_rank(pattern: &str, key: &str) -> Option<(usize, usize)> {
+    let mut parts = pattern.split('.').peekable();
+    let mut segments = key.split('.');
     let mut literals = 0;
-    for (index, part) in parts.iter().enumerate() {
-        if *part == "*" {
-            continue;
+    let mut depth = 0;
+    while let Some(part) = parts.next() {
+        depth += 1;
+        if part == "*" && parts.peek().is_none() {
+            return Some((literals, depth));
         }
-        if segments.get(index) != Some(part) {
-            return None;
+        let segment = segments.next()?;
+        if part != "*" {
+            if part != segment {
+                return None;
+            }
+            literals += 1;
         }
-        literals += 1;
     }
-    Some((literals, parts.len()))
+    segments.next().is_none().then_some((literals, depth))
 }
 
 /// Whether a `key_scope` list covers `key`; an empty list covers every key.
@@ -243,8 +240,7 @@ pub fn key_scope_covers<S: AsRef<str>>(key_scope: &[S], key: &str) -> bool {
     if key_scope.is_empty() {
         return true;
     }
-    let segments: Vec<&str> = key.split('.').collect();
     key_scope
         .iter()
-        .any(|pattern| pattern_rank(pattern.as_ref(), &segments).is_some())
+        .any(|pattern| pattern_rank(pattern.as_ref(), key).is_some())
 }

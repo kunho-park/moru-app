@@ -1274,3 +1274,311 @@ async fn a_reworded_english_model_answer_is_not_graph_context_or_memory() {
         None,
     );
 }
+
+#[tokio::test]
+async fn large_first_file_can_stop_in_preparation_and_resume_without_losing_paid_rows() {
+    // Thousands of distinct names, one file with an ordinal run, and many
+    // later files. A tutorial-sized input doesn't exercise either boundary.
+    let mut input = vec![LaneFile {
+        path: "assets/factory/lang/en_us.json".into(),
+        handler: "language".into(),
+        namespace: "factory".into(),
+        source: (0..4096)
+            .map(|i| {
+                (
+                    format!("item.factory.press{i}"),
+                    format!("Copper Press {i}"),
+                )
+            })
+            .collect(),
+        existing: IndexMap::new(),
+    }];
+    input.extend((0..128).map(|i| LaneFile {
+        path: format!("quests/chapter{i}.json"),
+        handler: "quests".into(),
+        namespace: "factory".into(),
+        source: IndexMap::from([("title".into(), format!("Find the Copper Press {i}."))]),
+        existing: IndexMap::new(),
+    }));
+    let temp = tempfile::tempdir().unwrap();
+    let mut job = new_job(
+        temp.path(),
+        "ja_jp",
+        "test/large",
+        JobOptions {
+            max_concurrent: 1,
+            batch_size: 12,
+            ..JobOptions::default()
+        },
+    );
+    #[derive(Default)]
+    struct CountLookups {
+        index: StaticTerms,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl moru_translate::TermSource for CountLookups {
+        fn index(&self, _: &LangPair) -> Option<&StaticTerms> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(&self.index)
+        }
+    }
+    let terms = CountLookups::default();
+    let no_call = ScriptedModel::new("test/large", |_: &Messages| {
+        panic!("preparation sent a request")
+    });
+    let control = JobControl::new();
+    let (signal, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let events = |event: &LaneEvent| {
+        assert!(
+            !matches!(event, LaneEvent::Progress { .. } | LaneEvent::Plan { .. }),
+            "pause must take effect inside the large first file"
+        );
+        if let LaneEvent::Preparing {
+            phase: "classify",
+            done: Some(128),
+            total: Some(4224),
+        } = event
+        {
+            signal.send(()).unwrap();
+        }
+    };
+    // Pause from a different future on the SAME executor, in the first file.
+    let (first, _) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            run_job(
+                &mut job,
+                JobRun {
+                    files: &input,
+                    model: &no_call,
+                    terms: &terms,
+                    memory: None,
+                    control: &control,
+                    events: &events,
+                    transport: quick_transport(),
+                }
+            ),
+            async {
+                received.recv().await.unwrap();
+                control.pause();
+            }
+        )
+    })
+    .await
+    .expect("classify must yield to the control task");
+    let first = first.unwrap();
+    assert!(matches!(first.stop, Stop::Paused(_)));
+    assert!(!first.has_result());
+    let result = job.dir.join(moru_translate::job::RESULT_FILE);
+    assert!(!result.exists());
+
+    // Reach an actual scripted provider call, not just Plan/BatchStarted.
+    let control = JobControl::new();
+    let model = ScriptedModel::new("test/large", echo);
+    let events = |event: &LaneEvent| {
+        if let LaneEvent::BatchStarted {
+            samples, entries, ..
+        } = event
+        {
+            assert!(!samples.is_empty() && *entries <= 12);
+            assert_eq!(
+                terms.calls.load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "only this admitted request's glossary was prepared"
+            );
+            control.pause();
+        }
+    };
+    let partial = run_job(
+        &mut job,
+        JobRun {
+            files: &input,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &control,
+            events: &events,
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(partial.stop, Stop::Paused(_)));
+    assert_eq!(model.requests().len(), 1);
+    let paid = job.checkpoint.load().unwrap().entries;
+    assert_eq!(paid.len(), 12);
+    let saved = fs::read(&result).unwrap();
+    let id = job.record.id.clone();
+    for phase in ["memory", "classify", "graph", "batches"] {
+        let control = JobControl::new();
+        let mut job = JobDir::open(temp.path(), &id).unwrap();
+        let stopped = run_job(&mut job, JobRun {
+            files: &input, model: &no_call, terms: &terms, memory: None, control: &control,
+            events: &|event| {
+                if matches!(event, LaneEvent::Preparing { phase: actual, .. } if *actual == phase) {
+                    control.cancel();
+                }
+            }, transport: quick_transport(),
+        }).await.unwrap();
+        assert_eq!(stopped.stop, Stop::Cancelled);
+        assert!(!stopped.has_result());
+        assert_eq!(fs::read(&result).unwrap(), saved);
+        assert_eq!(job.record.state, JobState::Cancelled);
+        assert_eq!(job.record.usage.calls, 1);
+        assert_eq!(job.checkpoint.load().unwrap().entries, paid);
+        let last: Value = serde_json::from_str(
+            fs::read_to_string(job.checkpoint.path())
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(last["t"], "end");
+        assert_eq!(last["status"], "cancelled");
+    }
+    // A second process can resume after even an interrupted replay. Its
+    // next admitted call buys only new rows; usage/journal retain both.
+    let control = JobControl::new();
+    let model = ScriptedModel::new("test/large", echo);
+    let mut job = JobDir::open(temp.path(), &id).unwrap();
+    let resumed = run_job(
+        &mut job,
+        JobRun {
+            files: &input,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &control,
+            events: &|event| {
+                if matches!(event, LaneEvent::BatchStarted { .. }) {
+                    control.pause();
+                }
+            },
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(resumed.stop, Stop::Paused(_)));
+    let users = user_messages(&model);
+    assert_eq!(users.len(), 1);
+    assert!(
+        requested_keys(&users[0])
+            .iter()
+            .all(|key| !paid.contains_key(&(input[0].path.clone(), key.clone())))
+    );
+    assert_eq!(job.record.usage.calls, 2);
+    assert_eq!(job.checkpoint.load().unwrap().entries.len(), 24);
+}
+
+#[tokio::test]
+async fn cancelling_after_pause_interrupts_the_admitted_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = new_job(dir.path(), "ja_jp", "test/hung", plain_options());
+    let model = ScriptedModel::new("test/hung", |m: &Messages| {
+        echo(m).after(Duration::from_secs(60))
+    });
+    let (signal, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let control = JobControl::new();
+    let sink = |event: &LaneEvent| {
+        if matches!(event, LaneEvent::BatchStarted { .. }) {
+            control.pause();
+            signal.send(()).unwrap();
+        }
+    };
+    let input = files("ja_jp");
+    let terms = StaticTerms::default();
+    let (result, _) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            run_job(
+                &mut job,
+                JobRun {
+                    files: &input,
+                    model: &model,
+                    terms: &terms,
+                    memory: None,
+                    control: &control,
+                    events: &sink,
+                    transport: quick_transport(),
+                }
+            ),
+            async {
+                received.recv().await.unwrap();
+                control.cancel();
+            }
+        )
+    })
+    .await
+    .expect("stop after pause must drop the outstanding provider call");
+    assert_eq!(result.unwrap().stop, Stop::Cancelled);
+    assert_eq!(model.requests().len(), 1);
+    assert_eq!(job.record.state, JobState::Cancelled);
+}
+
+#[tokio::test]
+async fn pause_keeps_valid_rows_from_a_partial_answer_without_admitting_repairs() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut job = new_job(temp.path(), "ja_jp", "test/partial", plain_options());
+    let input = [LaneFile {
+        path: "menu.json".into(),
+        handler: "language".into(),
+        namespace: "fixture".into(),
+        source: IndexMap::from([
+            ("left".into(), "Open the door".into()),
+            ("right".into(), "Close the window".into()),
+        ]),
+        existing: IndexMap::new(),
+    }];
+    let model = ScriptedModel::new("test/partial", |_: &Messages| {
+        Reply::text(r#"{"translations":{"left":"ドアを開ける"}}"#)
+    });
+    let control = JobControl::new();
+    let terms = StaticTerms::default();
+    let outcome = run_job(
+        &mut job,
+        JobRun {
+            files: &input,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &control,
+            events: &|event| {
+                if matches!(event, LaneEvent::BatchStarted { .. }) {
+                    control.pause();
+                }
+            },
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(model.requests().len(), 1);
+    assert!(matches!(outcome.stop, Stop::Paused(_)));
+    assert_eq!(outcome.stats.pending_entries, 1);
+    let journal = job.checkpoint.load().unwrap();
+    assert_eq!(journal.entries.len(), 1);
+    assert!(
+        journal
+            .matches("menu.json", "left", &source_digest("Open the door"))
+            .is_some()
+    );
+    let second = ScriptedModel::new("test/partial", echo);
+    let complete = run_job(
+        &mut job,
+        JobRun {
+            files: &input,
+            model: &second,
+            terms: &terms,
+            memory: None,
+            control: &JobControl::new(),
+            events: &|_| {},
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(complete.stop, Stop::Completed);
+    assert_eq!(second.requests().len(), 1);
+    assert_eq!(requested_keys(&user_messages(&second)[0]), ["right"]);
+}

@@ -1,9 +1,10 @@
 <script lang="ts">
   import { Check, CircleAlert, ExternalLink, Send } from '@lucide/svelte';
+  import ArtifactRows from './ArtifactRows.svelte';
   import DiscordAccount from './DiscordAccount.svelte';
   import { errorDetail, type Job } from './ipc';
   import { publicationCopy, publicationStage } from './publication';
-  import type { WorkbenchState } from './state.svelte';
+  import { jobName, type WorkbenchState } from './state.svelte';
 
   let { wb, job, close, busy = $bindable(false) }: {
     wb: WorkbenchState; job: Job | null; close: () => void; busy?: boolean;
@@ -16,6 +17,7 @@
   let opening = $state(false);
   const uploadError = $derived(attempted ? failure : job && wb.runs.get(job.id)?.result?.publication_error);
   const stage = $derived(job ? publicationStage(job, wb.webOrigin, Boolean(uploadError)) : null);
+  const manifest = $derived(job?.state === 'completed' ? wb.exportManifest(job.id) : null);
 
   async function submit() {
     if (!job || busy || accountBusy || (stage !== 'ready' && stage !== 'failed')) return;
@@ -74,16 +76,28 @@
 {:else if stage === 'unavailable'}
   <p class="factline">{wb.text.webUnavailable}</p>
 {:else}
-  <div class="record-card stack">
-    <p>{text.consent}</p>
-    {@render destination()}
-    <p class="factline">{wb.text.publicName} <strong><bdi>{wb.account?.name ?? wb.text.anonymous}</bdi></strong></p>
+  <section class="upload-form" aria-label={text.share}>
+  <div class="upload-target">
+    <span>{wb.text.publishTarget}</span>
+    <strong>{jobName(job)}</strong><span>{wb.languagePair(job)}</span>
+    <small class="mono">{wb.webOrigin}</small>
   </div>
+  {#await manifest}
+    <p class="factline" role="status">{text.readingFiles}</p>
+  {:then files}
+    <ArtifactRows {wb} manifest={files} />
+  {:catch error}
+    {@render problem(text.noManifest, errorDetail(error))}
+  {/await}
   {#if stage === 'failed'}{@render problem(text.failed, uploadError)}{/if}
-  <details class="record-card account-option">
-    <summary>{text.account}</summary>
-    <fieldset class="mt-3" disabled={busy}><DiscordAccount {wb} /></fieldset>
-  </details>
+  <div class="identity">
+    <span>{wb.text.publicName}</span><strong><bdi>{wb.account?.name ?? wb.text.anonymous}</bdi></strong>
+    <details class="account-option">
+      <summary>{text.account}</summary>
+      <fieldset disabled={busy}><DiscordAccount {wb} /></fieldset>
+    </details>
+  </div>
+  <p class="consent">{text.consent}</p>
   <div class="actions justify-end">
     <button type="button" class="control" disabled={busy} onclick={close}>{wb.text.cancel}</button>
     <button type="button" class="control primary" disabled={busy || accountBusy} onclick={submit}>
@@ -91,6 +105,7 @@
       <span aria-live="polite">{busy ? text.uploading : stage === 'failed' ? text.retry : text.submit}</span>
     </button>
   </div>
+  </section>
 {/if}
 
 {#snippet destination()}
@@ -114,6 +129,14 @@
 {/snippet}
 
 <style>
+  .upload-form {display:flex;flex-direction:column;gap:14px;min-height:100%;}
+  .upload-form > .actions {margin-top:auto;padding-top:10px;border-top:1px solid var(--line);}
+  .upload-target, .identity {display:grid;grid-template-columns:1fr auto;align-items:center;gap:6px 10px;}
+  .upload-target > span:first-child, .identity > span, .upload-target small {grid-column:1/-1;color:var(--fg-2);font-size:var(--text-xs);}
+  .upload-target strong, .identity strong {overflow-wrap:anywhere;}
+  .account-option {grid-column:1/-1;}
+  .account-option fieldset {margin-top:8px;}
+  .consent {padding-block:10px;border-block:1px solid var(--line);font-size:var(--text-sm);}
   .account-option > summary { cursor: pointer; color: var(--fg-2); }
   .problem { display: flex; gap: 8px; border-color: var(--danger-soft); color: var(--danger); }
 </style>

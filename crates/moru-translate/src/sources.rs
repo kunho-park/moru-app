@@ -1,72 +1,75 @@
 //! The glossary and persistent translation memory used by one run.
 
 use moru_core::batching::Entries;
+pub use moru_core::glossary::filter::IndexedTerms as StaticTerms;
+use moru_core::glossary::harvest::{Harvest, translated_term};
 use moru_core::glossary::store::RunGlossary;
-use moru_core::glossary::{LangPair, TermRule, select_terms};
+use moru_core::glossary::{LangPair, TermRule};
 use moru_core::tm::{LOCAL_ORIGIN, Tm};
 use sha2::{Digest, Sha256};
 
 /// Only unanimous name translations in the installed pack become bindings.
 /// The user's and the community's glossary aliases have first refusal.
 pub fn harvest_into(rules: &mut Vec<TermRule>, files: &[crate::LaneFile], target_locale: &str) {
-    use moru_core::glossary::harvest::{build_term_rules, collect_translated_terms};
-    let pairs = files
-        .iter()
-        .filter(|file| !file.existing.is_empty())
-        .flat_map(|file| collect_translated_terms(target_locale, &file.source, &file.existing));
-    let known = rules.iter().flat_map(|r| {
-        std::iter::once(r.source.as_str()).chain(r.aliases.iter().map(String::as_str))
-    });
-    let harvested = build_term_rules(pairs, known);
-    rules.extend(harvested.into_iter().map(|mut r| {
-        r.from_mod = true;
-        r
-    }));
+    rules.extend(harvested_rules(rules, files, target_locale, || false).expect("not stopped"));
 }
 
-/// One entry of a batch, as the glossary filter sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchEntry {
-    pub file: String,
-    pub key: String,
-    /// The raw source text (placeholders not protected).
-    pub source: String,
+/// No partial harvest is published on stop. Missing target keys can never
+/// be reusable names, so only iterate installed translations.
+pub fn harvested_rules(
+    rules: &[TermRule],
+    files: &[crate::LaneFile],
+    target_locale: &str,
+    stop: impl Fn() -> bool,
+) -> Option<Vec<TermRule>> {
+    let mut known = std::collections::HashSet::with_capacity(rules.len());
+    for rule in rules {
+        if stop() {
+            return None;
+        }
+        known.extend(
+            std::iter::once(&rule.source)
+                .chain(&rule.aliases)
+                .map(|s| s.to_lowercase()),
+        );
+    }
+    let mut harvest = Harvest::new(known);
+    for file in files {
+        if stop() {
+            return None;
+        }
+        for (key, target) in &file.existing {
+            if stop() {
+                return None;
+            }
+            if let Some(source) = file.source.get(key)
+                && let Some(term) = translated_term(target_locale, key, source, target)
+            {
+                harvest.observe(term);
+            }
+        }
+    }
+    let mut harvested = harvest.finish(&stop)?;
+    for term in &mut harvested {
+        term.from_mod = true;
+    }
+    Some(harvested)
 }
 
 /// The rules a batch is prompted with and validated against.
 pub trait TermSource: Send + Sync {
-    /// The rules relevant to `entries`, in glossary order.
-    fn terms_for(&self, pair: &LangPair, entries: &[BatchEntry]) -> Vec<TermRule>;
-}
-
-/// A fixed rule list, filtered per batch the way v1 filtered its glossary.
-#[derive(Debug, Clone, Default)]
-pub struct StaticTerms {
-    pub rules: Vec<TermRule>,
-}
-
-impl StaticTerms {
-    pub fn new(rules: Vec<TermRule>) -> Self {
-        StaticTerms { rules }
-    }
+    fn index(&self, pair: &LangPair) -> Option<&StaticTerms>;
 }
 
 impl TermSource for StaticTerms {
-    fn terms_for(&self, _pair: &LangPair, entries: &[BatchEntry]) -> Vec<TermRule> {
-        select_terms(
-            &self.rules,
-            entries.iter().map(|e| (e.key.as_str(), e.source.as_str())),
-        )
+    fn index(&self, _: &LangPair) -> Option<&StaticTerms> {
+        Some(self)
     }
 }
 
 impl TermSource for RunGlossary {
-    fn terms_for(&self, pair: &LangPair, entries: &[BatchEntry]) -> Vec<TermRule> {
-        RunGlossary::terms_for(
-            self,
-            pair,
-            entries.iter().map(|e| (e.key.as_str(), e.source.as_str())),
-        )
+    fn index(&self, pair: &LangPair) -> Option<&StaticTerms> {
+        (*pair == self.pair).then(|| self.index())
     }
 }
 
@@ -74,35 +77,43 @@ impl TermSource for RunGlossary {
 /// formula): a glossary change invalidates the machine rows written under
 /// the old one.
 pub fn glossary_version(rules: &[TermRule]) -> String {
-    let mut lines: Vec<String> = rules
-        .iter()
-        .map(|rule| {
-            let mut aliases: Vec<&str> = std::iter::once(rule.source.as_str())
-                .chain(rule.aliases.iter().map(String::as_str))
-                .collect();
-            aliases.sort_unstable();
-            aliases.dedup();
-            let mut line = aliases.join("|");
-            line.push('@');
-            line.push_str(&rule.key_scope.join(","));
-            line.push('=');
-            line.push_str(&rule.target);
-            line
-        })
-        .collect();
+    glossary_version_controlled(rules, || false).expect("not stopped")
+}
+
+fn glossary_version_controlled(rules: &[TermRule], stop: impl Fn() -> bool) -> Option<String> {
+    let mut lines = Vec::with_capacity(rules.len());
+    for rule in rules {
+        if stop() {
+            return None;
+        }
+        let mut aliases: Vec<&str> = std::iter::once(rule.source.as_str())
+            .chain(rule.aliases.iter().map(String::as_str))
+            .collect();
+        aliases.sort_unstable();
+        aliases.dedup();
+        let mut line = aliases.join("|");
+        line.push('@');
+        line.push_str(&rule.key_scope.join(","));
+        line.push('=');
+        line.push_str(&rule.target);
+        lines.push(line);
+    }
     lines.sort_unstable();
     let mut digest = Sha256::new();
     for (i, line) in lines.iter().enumerate() {
+        if stop() {
+            return None;
+        }
         if i != 0 {
             digest.update(b"\x1e");
         }
         digest.update(line);
     }
     let hash = digest.finalize();
-    format!(
+    Some(format!(
         "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         hash[0], hash[1], hash[2], hash[3], hash[4], hash[5]
-    )
+    ))
 }
 
 /// The SQLite translation memory under one run's glossary version.
@@ -115,10 +126,14 @@ pub struct TmMemory {
 impl TmMemory {
     /// `rules`: the run's base glossary, before this run's own bindings.
     pub fn new(tm: Tm, rules: &[TermRule]) -> Self {
-        TmMemory {
+        Self::new_controlled(tm, rules, || false).expect("not stopped")
+    }
+
+    pub fn new_controlled(tm: Tm, rules: &[TermRule], stop: impl Fn() -> bool) -> Option<Self> {
+        Some(TmMemory {
             tm,
-            glossary_version: glossary_version(rules),
-        }
+            glossary_version: glossary_version_controlled(rules, stop)?,
+        })
     }
 
     pub fn glossary_version(&self) -> &str {

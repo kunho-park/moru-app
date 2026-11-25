@@ -193,7 +193,7 @@ fn filters_and_bulk_subset_are_durable_and_do_not_rewrite_lane_results() {
         id(&rows[3])
     );
     let preview = review
-        .propose_replace(ReviewFilter::All, "antigua", "nueva")
+        .propose_replace(ReviewFilter::All, "antigua", "nueva", None)
         .unwrap();
     assert_eq!(preview.changes.len(), 3);
     assert_eq!(
@@ -201,6 +201,11 @@ fn filters_and_bulk_subset_are_durable_and_do_not_rewrite_lane_results() {
         Some("Pantalla antigua")
     );
     assert_eq!(preview.changes[0].after, "Pantalla nueva");
+    let selected = review
+        .propose_replace(ReviewFilter::All, "antigua", "nueva", Some(&[id(&rows[1])]))
+        .unwrap();
+    assert_eq!(select(&selected), [id(&rows[1])]);
+    assert_eq!(selected.changes[0].after, "Ventana nueva");
     assert_eq!(
         text(&review, "menu.one").as_deref(),
         Some("Pantalla antigua")
@@ -250,7 +255,7 @@ fn stale_batch_is_atomic_and_undo_advances_the_row_revision() {
     let fixture = Fixture::new(&rows);
     let review = Review::new(&fixture.job);
     let stale = review
-        .propose_replace(ReviewFilter::All, "Abrir", "Lanzar")
+        .propose_replace(ReviewFilter::All, "Abrir", "Lanzar", None)
         .unwrap();
     let saved = review
         .propose_manual(&[edit(&rows[1], "Mostrar el segundo")])
@@ -666,4 +671,271 @@ async fn retranslation_protects_selected_sources_and_never_fills_missing_answers
     review.commit(&preview, &select(&preview)).unwrap();
     assert_eq!(text(&review, "menu.player").as_deref(), Some("Hola, %s"));
     assert_eq!(text(&review, "menu.clock"), None);
+}
+
+#[test]
+fn term_repair_respects_job_reading_source_alias_scope_and_selected_rows() {
+    let rows = [
+        row(
+            "entity.a",
+            "Wither wartet",
+            Some("Sombra espera"),
+            EntryStatus::Warning,
+        ),
+        row(
+            "entity.b",
+            "Boss espera",
+            Some("Sombra"),
+            EntryStatus::Warning,
+        ),
+        row(
+            "effect.a",
+            "Wither wirkt",
+            Some("Sombra"),
+            EntryStatus::Warning,
+        ),
+        row(
+            "entity.c",
+            "Withering",
+            Some("Sombra"),
+            EntryStatus::Warning,
+        ),
+    ];
+    let fixture = Fixture::new(&rows);
+    let mut boss =
+        TermRule::new("Wither", "Esqueleto", TermOrigin::Manual).with_scope(["entity.*"]);
+    boss.aliases.push("Boss".into());
+    fixture
+        .job
+        .save_glossary(
+            &[
+                boss,
+                TermRule::new("Wither", "Marchitez", TermOrigin::Manual).with_scope(["effect.*"]),
+            ],
+            None,
+        )
+        .unwrap();
+    let review = Review::new(&fixture.job);
+    let terms = review.terms("esque").unwrap();
+    assert_eq!(terms.len(), 1);
+    let term = &terms[0];
+    let all = review.propose_term_replace(term, "Sombra", None).unwrap();
+    assert_eq!(select(&all), [id(&rows[0]), id(&rows[1])]);
+    assert_eq!(all.changes[0].before.as_deref(), Some("Sombra espera"));
+    assert_eq!(all.changes[0].after, "Esqueleto espera");
+    let selected = [id(&rows[1]), id(&rows[2])];
+    let subset = review
+        .propose_term_replace(term, "Sombra", Some(&selected))
+        .unwrap();
+    assert_eq!(select(&subset), [id(&rows[1])]);
+    let mut stale = id(&rows[0]);
+    stale.source_digest = source_digest("changed");
+    assert!(matches!(
+        review.propose_term_replace(term, "Sombra", Some(&[stale])),
+        Err(ReviewError::Conflict { .. })
+    ));
+    let mut fabricated = term.clone();
+    fabricated.target = "Inventado".into();
+    assert!(
+        review
+            .propose_term_replace(&fabricated, "Sombra", None)
+            .is_err()
+    );
+    assert!(review.batches().unwrap().is_empty());
+
+    let batch = review.commit(&all, &[id(&rows[1])]).unwrap();
+    assert_eq!(batch.rows, 1);
+    assert!(matches!(
+        review.commit(&all, &select(&all)),
+        Err(ReviewError::Conflict { .. })
+    ));
+    assert_eq!(text(&review, "entity.a").as_deref(), Some("Sombra espera"));
+    review.undo(batch.id).unwrap();
+    let all = review.propose_term_replace(term, "Sombra", None).unwrap();
+    let batch = review.commit(&all, &select(&all)).unwrap();
+    assert_eq!(batch.rows, 2);
+    assert_eq!(
+        review
+            .list(ReviewFilter::All)
+            .unwrap()
+            .iter()
+            .filter(|r| r.changed)
+            .count(),
+        2
+    );
+    review.undo(batch.id).unwrap();
+    assert!(
+        review
+            .list(ReviewFilter::All)
+            .unwrap()
+            .iter()
+            .all(|r| !r.changed)
+    );
+}
+
+#[test]
+fn approving_existing_text_is_not_a_changed_translation() {
+    let entry = row("menu.a", "Weiter", Some("Siguiente"), EntryStatus::Passed);
+    let fixture = Fixture::new(std::slice::from_ref(&entry));
+    let review = Review::new(&fixture.job);
+    let approval = review.propose_manual(&[edit(&entry, "Siguiente")]).unwrap();
+    review.commit(&approval, &[id(&entry)]).unwrap();
+    let row = review.list(ReviewFilter::All).unwrap().remove(0);
+    assert!(row.reviewed && !row.changed);
+}
+
+#[tokio::test]
+async fn ai_reads_real_issues_once_then_checks_the_captured_revision_on_apply() {
+    let rows = [
+        row("menu.a", "Hallo %s", Some("Hola"), EntryStatus::Failed),
+        row("menu.b", "Tür öffnen", Some("Abre"), EntryStatus::Warning),
+        row(
+            "menu.c",
+            "Tür schließen",
+            Some("Cierra"),
+            EntryStatus::Warning,
+        ),
+        row("menu.d", "Warten", Some("Espera"), EntryStatus::Warning),
+        row(
+            "menu.private",
+            "secret unselected text",
+            None,
+            EntryStatus::Pending,
+        ),
+    ];
+    let fixture = Fixture::new(&rows);
+    let review = Review::new(&fixture.job);
+    let selected: Vec<_> = rows[..4].iter().map(id).collect();
+    assert!(review.plan_ai_review(&[id(&rows[4])]).is_err());
+    let plan = review.plan_ai_review(&selected).unwrap();
+    let model = ScriptedModel::new(MODEL, |messages| {
+        let input: serde_json::Value = serde_json::from_str(&messages.user).unwrap();
+        assert_eq!(input["rows"][0]["current"], "Hola");
+        assert_eq!(input["rows"][0]["source"], "Hallo %s");
+        assert_eq!(input["rows"][0]["status"], "failed");
+        assert_eq!(input["source_language"], "de_de");
+        assert!(!messages.user.contains("secret unselected"));
+        Reply::text(
+            r#"[{"row":1,"category":"style","after":null},{"row":0,"category":"format","after":"Hola %s"},{"row":2,"category":"translation","after":"Cierra"}]"#,
+        )
+    });
+    let manual = review
+        .propose_manual(&[edit(&rows[0], "Saludos %s")])
+        .unwrap();
+    review.commit(&manual, &[id(&rows[0])]).unwrap();
+    let result = plan.run(&model).await.unwrap();
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].tools.is_none());
+    assert_eq!(requests[0].max_tokens, Some(AiReviewPlan::OUTPUT_TOKENS));
+    assert_eq!(result.model, MODEL);
+    assert_eq!(result.findings.len(), 3);
+    assert_eq!(result.findings[0].category, FindingCategory::Format);
+    assert!(result.findings[0].changed);
+    assert!(!result.findings[1].changed && !result.findings[2].changed);
+    assert_eq!(select(&result.preview), [id(&rows[0])]);
+    assert_eq!(result.preview.failures[0].id, id(&rows[3]));
+    assert_eq!(result.preview.changes[0].before.as_deref(), Some("Hola"));
+    assert!(matches!(
+        review.commit(&result.preview, &[id(&rows[0])]),
+        Err(ReviewError::Conflict { .. })
+    ));
+    assert_eq!(text(&review, "menu.a").as_deref(), Some("Saludos %s"));
+    assert_eq!(review.batches().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn invalid_model_edits_cannot_commit_and_malformed_results_never_retry() {
+    let entry = row("menu.a", "Hallo %s", Some("Hola"), EntryStatus::Failed);
+    let fixture = Fixture::new(std::slice::from_ref(&entry));
+    let review = Review::new(&fixture.job);
+    let selected = [id(&entry)];
+    for bad in [
+        "not JSON",
+        r#"[{"row":999,"category":"style","after":"bad"}]"#,
+        r#"[{"row":0,"category":"format"}]"#,
+        r#"[{"row":0,"category":"format","after":null},{"row":0,"category":"style","after":null}]"#,
+    ] {
+        let model = ScriptedModel::new(MODEL, move |_| Reply::text(bad));
+        assert!(
+            review
+                .plan_ai_review(&selected)
+                .unwrap()
+                .run(&model)
+                .await
+                .is_err()
+        );
+        assert_eq!(model.requests().len(), 1);
+    }
+    let model = ScriptedModel::new(MODEL, |_| {
+        Reply::text(r#"[{"row":0,"category":"format","after":"Hola %d"}]"#)
+    });
+    let result = review
+        .plan_ai_review(&selected)
+        .unwrap()
+        .run(&model)
+        .await
+        .unwrap();
+    assert!(result.preview.changes[0].issues.iter().any(|i| i.blocking));
+    assert!(matches!(
+        review.commit(&result.preview, &selected),
+        Err(ReviewError::InvalidEdit { .. })
+    ));
+    assert!(review.batches().unwrap().is_empty());
+    assert!(review.plan_ai_review(&[]).is_err());
+    assert!(
+        review
+            .plan_ai_review(&vec![id(&entry); AI_REVIEW_MAX_ROWS + 1])
+            .is_err()
+    );
+    let large = row("menu.large", &"a".repeat(40_000), None, EntryStatus::Failed);
+    fixture.write_result(std::slice::from_ref(&large));
+    assert!(review.plan_ai_review(&[id(&large)]).is_err());
+}
+
+#[tokio::test]
+async fn applying_chosen_ai_fixes_then_undoing_restores_exact_targets() {
+    let rows = [
+        row("menu.a", "Hallo %s", Some("Hola"), EntryStatus::Failed),
+        row("menu.b", "Warten", None, EntryStatus::Failed),
+    ];
+    let fixture = Fixture::new(&rows);
+    let review = Review::new(&fixture.job);
+    let selected = rows.iter().map(id).collect::<Vec<_>>();
+    let model = ScriptedModel::new(MODEL, |messages| {
+        let input: serde_json::Value = serde_json::from_str(&messages.user).unwrap();
+        assert!(
+            input["rows"][0]["issue_codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "placeholder_count")
+        );
+        assert!(!messages.user.contains("original diagnostic"));
+        Reply::text(
+            r#"[{"row":0,"category":"format","after":"Hola %s"},{"row":1,"category":"translation","after":"Esperar"}]"#,
+        )
+    });
+    for count in [1, 2] {
+        let proposals = review
+            .plan_ai_review(&selected)
+            .unwrap()
+            .run(&model)
+            .await
+            .unwrap();
+        assert_eq!(select(&proposals.preview), selected);
+        assert_eq!(proposals.preview.changes[1].before, None);
+        let batch = review
+            .commit(&proposals.preview, &selected[..count])
+            .unwrap();
+        assert_eq!(batch.rows, count);
+        assert_eq!(text(&review, "menu.a").as_deref(), Some("Hola %s"));
+        assert_eq!(
+            text(&review, "menu.b").as_deref(),
+            (count == 2).then_some("Esperar")
+        );
+        review.undo(batch.id).unwrap();
+        assert_eq!(text(&review, "menu.a").as_deref(), Some("Hola"));
+        assert_eq!(text(&review, "menu.b"), None);
+    }
 }

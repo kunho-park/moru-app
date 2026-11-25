@@ -14,10 +14,10 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use moru_core::glossary::{LangPair, TermRule, store::RunGlossary};
@@ -121,10 +121,13 @@ pub struct Pause {
     pub detail: String,
 }
 
-/// The knobs of a job; fixed for its life, so a resume translates the rest
-/// the way the start translated the first part.
+/// Translation settings are fixed for the life of a job. Its separate sharing
+/// permission may only be withdrawn when the job resumes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobOptions {
+    /// Missing in jobs created before desktop 0.1.3; absence is not consent.
+    #[serde(default)]
+    pub auto_publish: bool,
     #[serde(default)]
     pub speech_level: SpeechLevel,
     #[serde(default)]
@@ -147,6 +150,7 @@ pub struct JobOptions {
 impl Default for JobOptions {
     fn default() -> Self {
         JobOptions {
+            auto_publish: false,
             speech_level: SpeechLevel::Auto,
             term_style: TermStyle::Auto,
             minecraft_version: None,
@@ -299,6 +303,17 @@ impl JobDir {
     /// Keep a paused job's terminology, even if the user changes their glossary
     /// or Mojang publishes another release before it resumes.
     pub fn load_glossary(&self, pair: &LangPair) -> Result<Option<RunGlossary>, JobError> {
+        self.load_glossary_controlled(pair, &|| false)
+    }
+
+    pub fn load_glossary_controlled(
+        &self,
+        pair: &LangPair,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<RunGlossary>, JobError> {
+        if stop() {
+            return Ok(None);
+        }
         let path = self.dir.join("glossary.json");
         let file = match File::open(&path) {
             Ok(file) => file,
@@ -306,8 +321,11 @@ impl JobDir {
             Err(error) => return Err(JobError::Io(path, error)),
         };
         let saved: SavedGlossary<Option<String>, Vec<TermRule>> =
-            serde_json::from_reader(io::BufReader::new(file))
-                .map_err(|e| JobError::Corrupt(path, e.to_string()))?;
+            match moru_core::glossary::store::read_document(file, stop) {
+                Ok(saved) => saved,
+                Err(_) if stop() => return Ok(None),
+                Err(e) => return Err(JobError::Corrupt(path, e.to_string())),
+            };
         Ok(Some(RunGlossary::new(pair.clone(), saved.rules)))
     }
 
@@ -316,13 +334,48 @@ impl JobDir {
         rules: &[TermRule],
         vanilla_version: Option<&str>,
     ) -> Result<(), JobError> {
+        self.save_glossary_controlled(rules, vanilla_version, &|| false)
+            .map(|_| ())
+    }
+
+    pub fn save_glossary_controlled(
+        &self,
+        rules: &[TermRule],
+        vanilla_version: Option<&str>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, JobError> {
+        if stop() {
+            return Ok(false);
+        }
         let path = self.dir.join("glossary.json");
-        let bytes = serde_json::to_vec(&SavedGlossary {
-            vanilla_version,
-            rules,
-        })
-        .expect("term rules serialize");
-        write_atomic(&path, &bytes).map_err(|e| JobError::Io(path, e))
+        let tmp = path.with_extension("tmp");
+        let write = || -> io::Result<bool> {
+            let file = File::create(&tmp)?;
+            let mut out = io::BufWriter::new(GlossaryIo { file, stop });
+            serde_json::to_writer(
+                &mut out,
+                &SavedGlossary {
+                    vanilla_version,
+                    rules,
+                },
+            )?;
+            out.flush()?;
+            out.get_ref().file.sync_all()?;
+            drop(out);
+            if stop() {
+                return Ok(false);
+            }
+            fs::rename(&tmp, &path)?;
+            Ok(true)
+        };
+        let result = write();
+        if !matches!(result, Ok(true)) {
+            let _ = fs::remove_file(&tmp);
+            if stop() {
+                return Ok(false);
+            }
+        }
+        result.map_err(|e| JobError::Io(path, e))
     }
 
     /// Atomically rewrite `job.json`.
@@ -336,6 +389,35 @@ impl JobDir {
         let path = self.dir.join(RESULT_FILE);
         let text = serde_json::to_string_pretty(value).expect("a result serializes");
         write_atomic(&path, text.as_bytes()).map_err(|e| JobError::Io(path, e))
+    }
+}
+
+/// Serde runs synchronously. Put cancellation below the buffer so even a
+/// multi-megabyte saved glossary yields between chunks, not per JSON byte.
+struct GlossaryIo<'a> {
+    file: File,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl GlossaryIo<'_> {
+    fn check(&self) -> io::Result<()> {
+        if (self.stop)() {
+            Err(io::Error::other("glossary preparation stopped"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Write for GlossaryIo<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check()?;
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.check()?;
+        self.file.flush()
     }
 }
 
@@ -360,29 +442,54 @@ pub struct JobControl {
 
 #[derive(Debug, Default)]
 struct ControlInner {
-    paused: AtomicBool,
+    flags: AtomicU8,
     cancel: CancellationToken,
+    stopped: CancellationToken,
 }
 
 impl JobControl {
+    const PAUSE: u8 = 1;
+    const CANCEL: u8 = 2;
+    const PROVIDER_STOP: u8 = 4;
+
     pub fn new() -> Self {
         JobControl::default()
     }
 
     pub fn pause(&self) {
-        self.inner.paused.store(true, Ordering::SeqCst);
+        self.inner.flags.fetch_or(Self::PAUSE, Ordering::Release);
+        self.inner.stopped.cancel();
     }
 
     pub fn cancel(&self) {
+        self.inner.flags.fetch_or(Self::CANCEL, Ordering::Release);
         self.inner.cancel.cancel();
+        self.inner.stopped.cancel();
+    }
+
+    pub(crate) fn stop_for_provider(&self) {
+        self.inner
+            .flags
+            .fetch_or(Self::PROVIDER_STOP, Ordering::Release);
+        self.inner.stopped.cancel();
     }
 
     pub fn is_paused(&self) -> bool {
-        self.inner.paused.load(Ordering::SeqCst)
+        self.inner.flags.load(Ordering::Acquire) & Self::PAUSE != 0
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.inner.cancel.is_cancelled()
+        self.inner.flags.load(Ordering::Acquire) & Self::CANCEL != 0
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.inner.flags.load(Ordering::Acquire) != 0
+    }
+
+    /// User closed admission. Unlike `cancelled`, this also wakes preflight
+    /// and queued/backoff work for a graceful pause.
+    pub fn stopped(&self) -> tokio_util::sync::WaitForCancellationFuture<'_> {
+        self.inner.stopped.cancelled()
     }
 
     pub fn cancelled(&self) -> tokio_util::sync::WaitForCancellationFuture<'_> {
@@ -560,29 +667,38 @@ impl Checkpoint {
         ))
     }
 
-    /// Records in file order; a torn or malformed line is skipped.
-    fn records(&self) -> Vec<Map<String, Value>> {
-        let Ok(bytes) = fs::read(&self.path) else {
-            return Vec::new();
-        };
-        String::from_utf8_lossy(&bytes)
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .filter_map(|line| match serde_json::from_str::<Value>(line) {
-                Ok(Value::Object(record)) if record.get("t").is_some_and(Value::is_string) => {
-                    Some(record)
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Replay the journal; `None` without a `begin` record.
     pub fn load(&self) -> Option<CheckpointState> {
+        self.replay(|| false).ok()?.0
+    }
+
+    /// Read one journal record at a time. On interruption the immutable
+    /// header still identifies this job, but replayed usage is incomplete.
+    pub(crate) fn replay(
+        &self,
+        stop: impl Fn() -> bool,
+    ) -> io::Result<(Option<CheckpointState>, bool)> {
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, true)),
+            Err(e) => return Err(e),
+        };
+        let mut input = io::BufReader::new(file);
+        let mut line = Vec::new();
         let mut state = CheckpointState::default();
         let mut header = None;
-        for record in self.records() {
-            match record["t"].as_str() {
+        let complete = 'records: loop {
+            if header.is_some() && stop() {
+                break false;
+            }
+            line.clear();
+            if input.read_until(b'\n', &mut line)? == 0 {
+                break true;
+            }
+            let Ok(Value::Object(record)) = serde_json::from_slice(&line) else {
+                continue;
+            };
+            match record.get("t").and_then(Value::as_str) {
                 Some("begin") => {
                     if header.is_none() {
                         header = Some(record);
@@ -611,6 +727,9 @@ impl Checkpoint {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     for row in rows {
+                        if header.is_some() && stop() {
+                            break 'records false;
+                        }
                         let Some(
                             [
                                 Value::String(key),
@@ -639,9 +758,14 @@ impl Checkpoint {
                 }
                 _ => {}
             }
-        }
-        state.header = header?;
-        Some(state)
+        };
+        Ok((
+            header.map(|header| {
+                state.header = header;
+                state
+            }),
+            complete,
+        ))
     }
 }
 

@@ -29,12 +29,14 @@ pub struct ResolvedVanilla {
 pub enum LookupError {
     InvalidInput(String),
     Unavailable(String),
+    Stopped,
 }
 
 impl fmt::Display for LookupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidInput(message) | Self::Unavailable(message) => f.write_str(message),
+            Self::Stopped => f.write_str("glossary preparation stopped"),
         }
     }
 }
@@ -45,7 +47,17 @@ pub fn resolve(
     version: Option<&str>,
     offline: bool,
 ) -> Result<ResolvedVanilla, LookupError> {
-    resolve_with(data_dir, pair, version, offline, Mojang::official())
+    resolve_controlled(data_dir, pair, version, offline, &|| false)
+}
+
+pub(super) fn resolve_controlled(
+    data_dir: &Path,
+    pair: &LangPair,
+    version: Option<&str>,
+    offline: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<ResolvedVanilla, LookupError> {
+    resolve_with(data_dir, pair, version, offline, Mojang::official(stop))
 }
 
 fn resolve_with(
@@ -55,6 +67,10 @@ fn resolve_with(
     offline: bool,
     remote: Mojang<'_>,
 ) -> Result<ResolvedVanilla, LookupError> {
+    let stop = remote.stop;
+    if stop() {
+        return Err(LookupError::Stopped);
+    }
     for locale in [&pair.source, &pair.target] {
         if !is_locale(locale) || locale.len() > MAX_LOCALE_LENGTH || reserved_name(locale) {
             return Err(LookupError::InvalidInput(format!(
@@ -83,9 +99,15 @@ fn resolve_with(
         Some(version) => loader.exact(version, None, false),
         None => loader.latest(offline),
     };
+    if stop() {
+        return Err(LookupError::Stopped);
+    }
     result.or_else(|reason| {
         let message = format!("could not load vanilla terms for {pair}: {reason}");
-        let Some(rules) = vanilla::rules(pair) else {
+        let Some(rules) = vanilla::rules_controlled(pair, stop) else {
+            if stop() {
+                return Err(LookupError::Stopped);
+            }
             return Err(LookupError::Unavailable(message));
         };
         let version = vanilla::VANILLA_VERSION;
@@ -113,7 +135,7 @@ impl Loader<'_> {
             let problem = match self.remote.manifest() {
                 Ok(manifest) => match manifest.latest_release().and_then(safe_version) {
                     Ok(version) => {
-                        self.cache.remember_latest(version);
+                        self.cache.remember_latest(version, self.remote.stop);
                         return self.exact(version, Some(&manifest), false);
                     }
                     Err(problem) => problem,
@@ -122,6 +144,9 @@ impl Loader<'_> {
             };
             format!("could not check the latest stable Minecraft release: {problem}")
         };
+        if (self.remote.stop)() {
+            return Err("glossary preparation stopped".into());
+        }
         let version = self
             .cache
             .latest()
@@ -158,7 +183,7 @@ impl Loader<'_> {
         offline: bool,
     ) -> Result<Arc<Vec<TermRule>>, String> {
         if version == vanilla::VANILLA_VERSION
-            && let Some(rules) = vanilla::rules(self.pair)
+            && let Some(rules) = vanilla::rules_controlled(self.pair, self.remote.stop)
         {
             return Ok(rules);
         }
@@ -166,7 +191,7 @@ impl Loader<'_> {
         let [source, target] = locales.map(|locale| self.cache.language(version, locale));
         let (source, target) = match (source, target) {
             (Ok(source), Ok(target)) => {
-                return Ok(Arc::new(vanilla::build_rules(&source, &target)));
+                return self.derive(&source, &target);
             }
             languages => languages,
         };
@@ -187,7 +212,7 @@ impl Loader<'_> {
             None => {
                 fetched = self.remote.manifest()?;
                 if let Ok(latest) = fetched.latest_release().and_then(safe_version) {
-                    self.cache.remember_latest(latest);
+                    self.cache.remember_latest(latest, self.remote.stop);
                 }
                 &fetched
             }
@@ -210,7 +235,13 @@ impl Loader<'_> {
             Some(asset) => self.fetch(version, locales[1], asset)?,
             None => target?,
         };
-        Ok(Arc::new(vanilla::build_rules(&source, &target)))
+        self.derive(&source, &target)
+    }
+
+    fn derive(&self, source: &Language, target: &Language) -> Result<Arc<Vec<TermRule>>, String> {
+        vanilla::build_rules_controlled(source, target, self.remote.stop)
+            .map(Arc::new)
+            .ok_or_else(|| "glossary preparation stopped".into())
     }
 
     fn fetch(
@@ -222,7 +253,11 @@ impl Loader<'_> {
         let bytes = self.remote.download_language(locale, asset)?;
         let language =
             parse_language(&bytes).map_err(|reason| format!("{locale}.json: {reason}"))?;
-        remember(&self.cache.language_path(version, locale), &bytes);
+        remember(
+            &self.cache.language_path(version, locale),
+            &bytes,
+            self.remote.stop,
+        );
         Ok(language)
     }
 }
@@ -257,9 +292,9 @@ impl Cache {
         Ok(version)
     }
 
-    fn remember_latest(&self, version: &str) {
+    fn remember_latest(&self, version: &str, stop: &dyn Fn() -> bool) {
         if self.latest().as_deref() != Ok(version) {
-            remember(&self.0.join("latest-release"), version.as_bytes());
+            remember(&self.0.join("latest-release"), version.as_bytes(), stop);
         }
     }
 }
@@ -287,12 +322,18 @@ fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn remember(path: &Path, bytes: &[u8]) {
+fn remember(path: &Path, bytes: &[u8], stop: &dyn Fn() -> bool) {
+    if stop() {
+        return;
+    }
     let write = || -> io::Result<()> {
         let dir = path.parent().expect("cache files have a parent directory");
         fs::create_dir_all(dir)?;
         let mut temp = NamedTempFile::new_in(dir)?;
         temp.write_all(bytes)?;
+        if stop() {
+            return Ok(());
+        }
         temp.persist(path).map_err(|error| error.error)?;
         Ok(())
     };

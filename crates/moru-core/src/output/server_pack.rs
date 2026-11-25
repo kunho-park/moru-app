@@ -88,10 +88,25 @@ pub fn preflight_server_pack<'a>(
     minecraft_version: Option<&str>,
     sources: impl IntoIterator<Item = (&'a str, bool)>,
 ) -> ServerPackPreflight<'a> {
+    preflight_server_pack_controlled(root, minecraft_version, sources, &|| false)
+        .expect("uncontrolled datapack preflight cannot be interrupted")
+}
+
+/// As above, but stop before inspecting another member or opening another
+/// origin for inherited metadata. Never return a partially checked pack.
+pub fn preflight_server_pack_controlled<'a>(
+    root: &Path,
+    minecraft_version: Option<&str>,
+    sources: impl IntoIterator<Item = (&'a str, bool)>,
+    interrupted: &impl Fn() -> bool,
+) -> Option<ServerPackPreflight<'a>> {
     let mut result = ServerPackPreflight::default();
     let mut ids = HashMap::new();
     let mut active = Vec::new();
     for (path, has_text) in sources {
+        if interrupted() {
+            return None;
+        }
         let Some((origin, member)) = location(path) else {
             continue;
         };
@@ -114,28 +129,36 @@ pub fn preflight_server_pack<'a>(
             active.push((path, origin));
         }
     }
-    active.retain(|(path, _)| !result.blocked.contains_key(*path));
+    if interrupted() {
+        return None;
+    }
     if active.is_empty() {
-        return result;
+        return Some(result);
     }
 
-    if let Some((major, minor)) = minecraft_version.and_then(format_for_release) {
-        let mut pack = PackFormat::new();
-        if major >= 88 {
-            pack.insert("min_format".into(), json!([major, minor]));
-            pack.insert("max_format".into(), json!([major, minor]));
-        } else {
-            pack.insert("pack_format".into(), json!(major));
-        }
-        result.format = Some(pack);
-        return result;
-    }
-
-    // Read each origin at most once. An unknown origin doesn't stop other
-    // members from using known metadata, and blocked IDs don't vote on it.
+    // Read each origin at most once. Unknown origins and duplicates do
+    // not vote on metadata. A known release needs only one active member.
+    let release = minecraft_version.and_then(format_for_release);
     let mut known = HashMap::new();
     let mut incompatible = false;
-    active.retain(|&(path, origin)| {
+    for &(path, origin) in &active {
+        if interrupted() {
+            return None;
+        }
+        if result.blocked.contains_key(path) {
+            continue;
+        }
+        if let Some((major, minor)) = release {
+            let mut pack = PackFormat::new();
+            if major >= 88 {
+                pack.insert("min_format".into(), json!([major, minor]));
+                pack.insert("max_format".into(), json!([major, minor]));
+            } else {
+                pack.insert("pack_format".into(), json!(major));
+            }
+            result.format = Some(pack);
+            return Some(result);
+        }
         let known = *known.entry(origin).or_insert_with(|| {
             let Some(pack) = inherited_format(root, origin) else {
                 return false;
@@ -150,15 +173,21 @@ pub fn preflight_server_pack<'a>(
         if !known {
             result.blocked.insert(path, Blocked::UnknownFormat);
         }
-        known
-    });
+    }
+
     if incompatible {
         result.format = None;
         for (path, _) in active {
-            result.blocked.insert(path, Blocked::IncompatibleFormats);
+            if interrupted() {
+                return None;
+            }
+            result
+                .blocked
+                .entry(path)
+                .or_insert(Blocked::IncompatibleFormats);
         }
     }
-    result
+    (!interrupted()).then_some(result)
 }
 
 fn inherited_format(root: &Path, origin: &str) -> Option<PackFormat> {
@@ -237,4 +266,37 @@ fn format_for_release(release: &str) -> Option<(u32, u32)> {
         "26.3" => (121, 0),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn unknown_release_can_stop_during_origin_preflight_after_inventory_is_consumed() {
+        let root = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..16)
+            .map(|i| format!("datapacks/pack{i}.zip!/data/demo/function/f{i}.mcfunction"))
+            .collect();
+        let mut paths = paths.iter();
+        let listed = Cell::new(false);
+        let sources = std::iter::from_fn(|| {
+            let next = paths.next().map(|path| (path.as_str(), true));
+            if next.is_none() {
+                listed.set(true);
+            }
+            next
+        });
+        let checks = Cell::new(0);
+        let stopped = preflight_server_pack_controlled(root.path(), None, sources, &|| {
+            if !listed.get() {
+                return false;
+            }
+            checks.set(checks.get() + 1);
+            checks.get() == 6
+        });
+        assert!(stopped.is_none());
+        assert_eq!(checks.get(), 6);
+    }
 }

@@ -9,7 +9,9 @@
 pub mod bilingual;
 pub mod mcmeta;
 mod server_pack;
-pub use server_pack::{ServerPackPreflight, preflight_server_pack};
+pub use server_pack::{
+    ServerPackPreflight, preflight_server_pack, preflight_server_pack_controlled,
+};
 
 use std::fmt;
 use std::fs;
@@ -895,6 +897,29 @@ fn write_override(
     };
     fs::write(path, contents).map_err(|error| ParserError::Write(error).to_string())?;
     Ok(Some(output))
+}
+
+/// Publish an entire staged output without ever replacing an existing destination.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn publish_new_directory(stage: &Path, target: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(
+        CWD,
+        stage,
+        CWD,
+        target,
+        RenameFlags::NOREPLACE,
+    )?)
+}
+
+#[cfg(windows)]
+pub fn publish_new_directory(stage: &Path, target: &Path) -> io::Result<()> {
+    atomicwrites::move_atomic(stage, target)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn publish_new_directory(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 /// Every file below `source_dir`, sorted by path components, under its

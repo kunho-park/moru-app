@@ -1,6 +1,6 @@
 //! What a scan learned about each archive, kept between scans in a folder
-//! the caller chooses (never the modpack). An archive whose size and
-//! modification time are unchanged is not opened again.
+//! the caller chooses (never the modpack). Inventory scans validate the
+//! size and mtime; desktop scans also validate the current archive bytes.
 //!
 //! One small file per archive, named after the archive's path, size and
 //! modification time, so records are read and written in parallel with
@@ -9,18 +9,19 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
+use super::{ControlledScanError, Inventory, Observer};
 use crate::parsers::Entries;
 
 /// Bumped whenever what a record holds, or how members are chosen,
 /// changes.
-const SCHEMA: u32 = 4;
+const SCHEMA: u32 = 5;
 
 /// Size and modification time: what tells an archive changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +84,10 @@ impl ScanCache {
         ScanCache::default()
     }
 
+    pub(super) fn enabled(&self) -> bool {
+        self.dir.is_some()
+    }
+
     /// The records for `modpack` below `dir`.
     pub fn open(dir: &Path, modpack: &Path) -> io::Result<Self> {
         let canonical = fs::canonicalize(modpack)?;
@@ -90,6 +95,18 @@ impl ScanCache {
         let dir = dir.join(format!("scan-{key:016x}"));
         fs::create_dir_all(&dir)?;
         Ok(ScanCache { dir: Some(dir) })
+    }
+
+    /// A translation-only inventory has not parsed other locales. Do not
+    /// share or prune records from a full scan or a different language pair.
+    pub(super) fn open_pair(
+        dir: &Path,
+        modpack: &Path,
+        source: &str,
+        target: &str,
+    ) -> io::Result<Self> {
+        let pair = xxh3_64(format!("{source}\0{target}").as_bytes());
+        Self::open(&dir.join(format!("pair-{pair:016x}")), modpack)
     }
 
     /// The record file name for an archive in this state.
@@ -100,44 +117,184 @@ impl ScanCache {
             stamp.size,
             stamp.mtime_ns
         );
-        format!("{:016x}.json", xxh3_64(id.as_bytes()))
+        format!("{:016x}.jsonl", xxh3_64(id.as_bytes()))
+    }
+
+    /// Names the scanner owns inside `scan-<hash>`, including the previous on-disk format.
+    pub fn owns_filename(name: &str) -> bool {
+        if let Some(id) = name.strip_prefix(".moru-write-") {
+            return id.len() == 16 && id.bytes().all(|b| b.is_ascii_alphanumeric());
+        }
+        let Some((hash, extension)) = name.split_once('.') else {
+            return false;
+        };
+        hash.len() == 16
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && matches!(extension, "json" | "jsonl" | "json.partial")
     }
 
     /// The record for `rel` when one was kept for this exact state.
     pub fn get(&self, rel: &str, stamp: Stamp) -> Option<ArchiveRecord> {
-        let path = self.dir.as_ref()?.join(Self::key(rel, stamp));
-        let record: ArchiveRecord = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-        (record.path == rel && record.stamp == stamp).then_some(record)
+        self.get_with(rel, stamp, None, &Inventory)
+            .expect("inventory scans cannot be interrupted")
+    }
+
+    pub(super) fn get_with(
+        &self,
+        rel: &str,
+        stamp: Stamp,
+        fingerprint: Option<u64>,
+        observer: &impl Observer,
+    ) -> Result<Option<ArchiveRecord>, ControlledScanError> {
+        let Some(dir) = &self.dir else {
+            return Ok(None);
+        };
+        let Ok(file) = fs::File::open(dir.join(Self::key(rel, stamp))) else {
+            return Ok(None);
+        };
+        let mut reader = BufReader::new(file);
+        let mut bytes = Vec::new();
+        if reader.read_until(b'\n', &mut bytes).is_err() {
+            return Ok(None);
+        }
+        // Counted JSON lines: a short/corrupt member list is never a cache hit.
+        type Header = (
+            String,
+            Stamp,
+            Option<u64>,
+            Vec<String>,
+            Vec<String>,
+            Option<usize>,
+        );
+        let Ok((path, stored, digest, mod_ids, namespaces, count)) =
+            serde_json::from_slice::<Header>(&bytes)
+        else {
+            return Ok(None);
+        };
+        if path != rel || stored != stamp || digest != fingerprint {
+            return Ok(None);
+        }
+        let members = if let Some(count) = count {
+            let mut members = Vec::new();
+            for _ in 0..count {
+                observer.check()?;
+                bytes.clear();
+                if reader.read_until(b'\n', &mut bytes).is_err() {
+                    return Ok(None);
+                }
+                let Ok(member) = serde_json::from_slice(&bytes) else {
+                    return Ok(None);
+                };
+                members.push(member);
+            }
+            Some(members)
+        } else {
+            None
+        };
+        if !matches!(reader.fill_buf(), Ok([])) {
+            return Ok(None);
+        }
+        Ok(Some(ArchiveRecord {
+            path,
+            stamp,
+            mod_ids,
+            namespaces,
+            members,
+        }))
     }
 
     /// Keep `record`. A record that cannot be written only costs the next
     /// scan a re-read.
     pub fn put(&self, record: &ArchiveRecord) {
+        self.put_with(record, None, &Inventory)
+            .expect("inventory scans cannot be interrupted");
+    }
+
+    pub(super) fn put_with(
+        &self,
+        record: &ArchiveRecord,
+        fingerprint: Option<u64>,
+        observer: &impl Observer,
+    ) -> Result<(), ControlledScanError> {
         let Some(dir) = &self.dir else {
-            return;
+            return Ok(());
         };
         let key = Self::key(&record.path, record.stamp);
-        let Ok(bytes) = serde_json::to_vec(record) else {
-            return;
+        let Ok(mut partial) = tempfile::Builder::new()
+            .prefix(".moru-write-")
+            .rand_bytes(16)
+            .tempfile_in(dir)
+        else {
+            return Ok(());
         };
-        let partial = dir.join(format!("{key}.partial"));
-        if fs::write(&partial, bytes).is_ok() {
-            let _ = fs::rename(&partial, dir.join(key));
+        {
+            let mut writer = BufWriter::new(partial.as_file_mut());
+            let header = (
+                &record.path,
+                record.stamp,
+                fingerprint,
+                &record.mod_ids,
+                &record.namespaces,
+                record.members.as_ref().map(Vec::len),
+            );
+            if !write_line(&mut writer, &header) {
+                return Ok(());
+            }
+            for member in record.members.iter().flatten() {
+                observer.check()?;
+                if !write_line(&mut writer, member) {
+                    return Ok(());
+                }
+            }
+            if writer.flush().is_err() {
+                return Ok(());
+            }
         }
+        observer.check()?;
+        let _ = partial.persist(dir.join(key));
+        Ok(())
     }
 
     /// Remove every record not in `keep`.
     pub fn prune(&self, keep: &HashSet<String>) -> io::Result<()> {
+        self.prune_while(keep, || true).map(|_| ())
+    }
+
+    /// Build the retirement list without touching old records. The final
+    /// check is the commit point of a successful scan; no partial keep-set
+    /// (or interrupted directory listing) can erase a previous inventory.
+    pub(super) fn prune_while(
+        &self,
+        keep: &HashSet<String>,
+        running: impl Fn() -> bool,
+    ) -> io::Result<bool> {
         let Some(dir) = &self.dir else {
-            return Ok(());
+            return Ok(running());
         };
+        let mut obsolete = Vec::new();
         for entry in fs::read_dir(dir)? {
+            if !running() {
+                return Ok(false);
+            }
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !keep.contains(&name) {
-                fs::remove_file(entry.path())?;
+            if (name.ends_with(".json") || name.ends_with(".jsonl"))
+                && Self::owns_filename(&name)
+                && !keep.contains(&name)
+            {
+                obsolete.push(entry.path());
             }
         }
-        Ok(())
+        if !running() {
+            return Ok(false);
+        }
+        for path in obsolete {
+            fs::remove_file(path)?;
+        }
+        Ok(true)
     }
+}
+
+fn write_line(out: &mut impl Write, value: &impl Serialize) -> bool {
+    serde_json::to_writer(&mut *out, value).is_ok() && out.write_all(b"\n").is_ok()
 }

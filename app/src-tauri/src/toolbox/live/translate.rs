@@ -19,7 +19,7 @@ use super::super::paths;
 use super::{CANCELLED, Emit, Fields, ToolStream, check_cancel, json_line, read_bounded};
 use crate::jobs::Scan;
 use crate::models::{CHATGPT_PROVIDER, LOCALS, valid_model_id};
-use crate::{Environment, Lease, Workbench, blocking, detail, lock, path_text};
+use crate::{Environment, Lease, Workbench, blocking, detail, path_text};
 
 const MAX_CONCURRENT: usize = 64;
 const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
@@ -167,7 +167,7 @@ pub(super) async fn run(
             };
             Some(TmMemory::new(
                 moru_runtime::open_memory(data)?,
-                &terms.rules,
+                terms.rules(),
             ))
         };
         Ok(((job, scan, data), terms, memory))
@@ -178,7 +178,7 @@ pub(super) async fn run(
         json_line(
             emit,
             ToolStream::Stdout,
-            &json!({"event":"glossary","rules":terms.rules.len(),"tm":memory.is_some(),"offline":offline}),
+            &json!({"event":"glossary","rules":terms.rules().len(),"tm":memory.is_some(),"offline":offline}),
         )?;
     }
 
@@ -217,61 +217,63 @@ pub(super) async fn run(
     lease.signals(None);
     let stopped_for_user = cancel.is_cancelled() && matches!(&outcome.stop, Stop::Paused(_));
     let glossary = memory.as_ref().map_or_else(
-        || moru_translate::glossary_version(&terms.rules),
+        || moru_translate::glossary_version(terms.rules()),
         |memory| memory.glossary_version().to_owned(),
     );
     drop(memory);
     drop(terms);
     drop(model);
 
+    let has_result = outcome.has_result();
     let moru_translate::LaneOutcome {
         entries,
         stats,
         stop,
     } = outcome;
-    let (export, export_error) = if cancel.is_cancelled() || matches!(&stop, Stop::Cancelled) {
-        (None, None)
-    } else {
-        let this = wb.clone();
-        let result_record = job.record.clone();
-        let export_cancel = cancel.clone();
-        match blocking(move || {
-            check_cancel(&export_cancel)?;
-            // Export can read original override files while rendering. A
-            // later symlink or changed selection cannot widen the earlier grant.
-            paths::modpack(&this, &source)?;
-            let base = if let Some(out) = out {
-                let out = moru_cli::desktop_inputs::directory(&out)?;
-                paths::protect_destination(&this, &out, Some(&source), &data)?;
-                out
-            } else {
-                let current = paths::open_job(&this, &data, &result_record.id)?;
-                let out = current.dir.join("export");
-                fs::create_dir_all(&out).map_err(detail)?;
-                if moru_cli::desktop_inputs::directory(&out)? != out {
-                    return Err("The job export directory moved.".into());
+    let (export, export_error) =
+        if !has_result || cancel.is_cancelled() || matches!(&stop, Stop::Cancelled) {
+            (None, None)
+        } else {
+            let this = wb.clone();
+            let result_record = job.record.clone();
+            let export_cancel = cancel.clone();
+            match blocking(move || {
+                check_cancel(&export_cancel)?;
+                // Export can read original override files while rendering. A
+                // later symlink or changed selection cannot widen the earlier grant.
+                paths::modpack(&this, &source)?;
+                let base = if let Some(out) = out {
+                    let out = moru_cli::desktop_inputs::directory(&out)?;
+                    paths::protect_destination(&this, &out, Some(&source), &data)?;
+                    out
+                } else {
+                    let current = paths::open_job(&this, &data, &result_record.id)?;
+                    let out = current.dir.join("export");
+                    fs::create_dir_all(&out).map_err(detail)?;
+                    if moru_cli::desktop_inputs::directory(&out)? != out {
+                        return Err("The job export directory moved.".into());
+                    }
+                    out
+                };
+                export(
+                    &result_record,
+                    &base,
+                    glossary,
+                    &entries,
+                    &scan.files,
+                    &export_cancel,
+                )
+            })
+            .await
+            {
+                Ok(value) => (Some(value), None),
+                Err(_) if cancel.is_cancelled() => (None, None),
+                Err(error) => {
+                    emit(ToolStream::Stderr, &format!("내보내지 못했어요: {error}\n"));
+                    (None, Some(error))
                 }
-                out
-            };
-            export(
-                &result_record,
-                &base,
-                glossary,
-                &entries,
-                &scan.files,
-                &export_cancel,
-            )
-        })
-        .await
-        {
-            Ok(value) => (Some(value), None),
-            Err(_) if cancel.is_cancelled() => (None, None),
-            Err(error) => {
-                emit(ToolStream::Stderr, &format!("내보내지 못했어요: {error}\n"));
-                (None, Some(error))
             }
-        }
-    };
+        };
     let export_failed = export_error.is_some()
         || export
             .as_ref()
@@ -392,7 +394,7 @@ impl Input {
         }
         check_cancel(cancel)?;
         let scan = {
-            let _guard = lock(&wb.0.scanner);
+            let _guard = wb.0.scanner.blocking_lock();
             check_cancel(cancel)?;
             let options = ScanOptions {
                 cache_dir: Some(paths::scan_cache(&self.data)?),
@@ -685,6 +687,20 @@ fn lane_event(event: &LaneEvent, json_lines: bool, emit: Emit<'_>) {
         return;
     }
     let message = match event {
+        LaneEvent::Preparing { phase, done, total } => {
+            let label = match *phase {
+                "classify" => "번역할 문장을 확인해요",
+                "graph" => "관련 문장과 용어를 찾아요",
+                "batches" => "번역할 문장을 묶어요",
+                "validate" => "번역 결과를 검사해요",
+                "memory" => "저장한 번역을 확인해요",
+                _ => "번역을 준비해요",
+            };
+            match (done, total) {
+                (Some(done), Some(total)) => format!("{label} · {done}/{total}\n"),
+                _ => format!("{label}\n"),
+            }
+        }
         LaneEvent::Plan { total, settled } => format!("{settled}/{total}줄 처리됨\n"),
         LaneEvent::Progress { file, done, total } => format!("{done}/{total} · {file}\n"),
         LaneEvent::EntryFailed { file, key, errors } => {

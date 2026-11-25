@@ -67,6 +67,10 @@ pub(crate) fn transport() -> Result<reqwest::Client, String> {
 pub struct CatalogEntry {
     id: String,
     name: String,
+    context_tokens: Option<u64>,
+    input_usd_per_m: Option<f64>,
+    output_usd_per_m: Option<f64>,
+    tool_calls: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +94,36 @@ struct OpenAiName {
 }
 
 impl Workbench {
+    /// Read local catalogue facts without contacting a provider or assuming plan prices.
+    pub async fn model_facts(&self, ids: Vec<String>) -> Result<Vec<CatalogEntry>, String> {
+        if ids.len() > 12 {
+            return Err("Too many model roles.".into());
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let Some((provider, slug)) = id.split_once('/') else {
+                continue;
+            };
+            if !valid_model_id(slug) || out.iter().any(|item: &CatalogEntry| item.id == *id) {
+                continue;
+            }
+            let facts = if is_public_provider(provider) {
+                catalog().model(provider, slug).filter(|m| public_route(m))
+            } else {
+                None
+            };
+            push_catalog(
+                &mut out,
+                provider,
+                slug,
+                facts.map_or(slug, |m| m.name.as_str()),
+                "",
+                facts,
+            );
+        }
+        Ok(out)
+    }
+
     pub async fn model_catalog(
         &self,
         provider: String,
@@ -103,7 +137,7 @@ impl Workbench {
             }
             // The signed-in account's catalog is authoritative, including order.
             for (id, name) in self.0.chatgpt.catalog().await? {
-                push_catalog(&mut result, CHATGPT_PROVIDER, &id, &name, &query);
+                push_catalog(&mut result, CHATGPT_PROVIDER, &id, &name, &query, None);
             }
             return Ok(result);
         }
@@ -153,7 +187,7 @@ impl Workbench {
                 reply.data.into_iter().map(|item| item.id).collect()
             };
             for model in models.into_iter().filter(|model| valid_model_id(model)) {
-                push_catalog(&mut result, &provider, &model, &model, &query);
+                push_catalog(&mut result, &provider, &model, &model, &query, None);
             }
         } else if !self.0.environment.portable() {
             if !provider.is_empty() && !is_public_provider(&provider) {
@@ -165,11 +199,11 @@ impl Workbench {
             {
                 if id == "dashscope" {
                     for &name in QWEN {
-                        push_catalog(&mut result, id, name, name, &query);
+                        push_catalog(&mut result, id, name, name, &query, None);
                     }
                 } else if let Some(models) = catalog().models(id) {
                     for model in models.iter().filter(|model| public_route(model)) {
-                        push_catalog(&mut result, id, &model.id, &model.name, &query);
+                        push_catalog(&mut result, id, &model.id, &model.name, &query, Some(model));
                     }
                 }
             }
@@ -319,7 +353,7 @@ impl Workbench {
         self.connect_model(model).await
     }
 
-    async fn connect_model(&self, model: Model) -> Result<ApprovedClient, String> {
+    pub(crate) async fn connect_model(&self, model: Model) -> Result<ApprovedClient, String> {
         if is_chatgpt(&model) {
             return self
                 .0
@@ -368,10 +402,19 @@ impl Workbench {
     }
 }
 
-fn push_catalog(out: &mut Vec<CatalogEntry>, provider: &str, id: &str, name: &str, query: &str) {
+fn push_catalog(
+    out: &mut Vec<CatalogEntry>,
+    provider: &str,
+    id: &str,
+    name: &str,
+    query: &str,
+    model: Option<&Model>,
+) {
     let id = format!("{provider}/{id}");
     if query.is_empty() || id.to_lowercase().contains(query) || name.to_lowercase().contains(query)
     {
+        let flat = model
+            .filter(|m| rated(m) && m.cost.time_based.is_none() && m.cost.long_context.is_none());
         out.push(CatalogEntry {
             name: if name.is_empty() {
                 id.clone()
@@ -379,6 +422,10 @@ fn push_catalog(out: &mut Vec<CatalogEntry>, provider: &str, id: &str, name: &st
                 name.to_owned()
             },
             id,
+            context_tokens: model.and_then(|m| m.context_window),
+            input_usd_per_m: flat.map(|m| m.cost.rates.input),
+            output_usd_per_m: flat.map(|m| m.cost.rates.output),
+            tool_calls: model.and_then(|m| m.supports_tools),
         });
     }
 }
@@ -464,33 +511,36 @@ impl ApprovedClient {
     }
 
     pub(crate) fn charge_note(&self) -> String {
-        let model = self.facts();
-        if is_chatgpt(model) {
-            return format!(
-                "{} · ChatGPT 요금제\n연결한 계정의 ChatGPT 요금제 사용량 또는 크레딧을 사용해요. OpenAI API 키로 전환하지 않아요.",
-                model.name
-            );
-        }
-        if is_local_provider(&model.provider) {
-            return format!(
-                "{}/{} · 내 컴퓨터의 모델 서버\n서버가 다른 API를 사용하면 요금이 생길 수 있어요.",
-                model.provider, model.id
-            );
-        }
-        let rates = model.cost.rates;
-        let price = if rated(model) {
-            format!(
-                "100만 토큰 기준 입력 ${} · 출력 ${}",
-                rates.input, rates.output
-            )
-        } else {
-            "단가를 확인할 수 없어요".into()
-        };
-        format!(
-            "{}/{} · {price}\n공급자가 API 사용량을 청구할 수 있어요. 재시도에 따라 실제 금액이 달라져요.",
-            model.provider, model.id
-        )
+        charge_note(self.facts())
     }
+}
+
+pub(crate) fn charge_note(model: &Model) -> String {
+    if is_chatgpt(model) {
+        return format!(
+            "{} · ChatGPT 요금제\n연결한 계정의 ChatGPT 요금제 사용량 또는 크레딧을 사용해요. OpenAI API 키로 전환하지 않아요.",
+            model.name
+        );
+    }
+    if is_local_provider(&model.provider) {
+        return format!(
+            "{}/{} · 내 컴퓨터의 모델 서버\n서버가 다른 API를 사용하면 요금이 생길 수 있어요.",
+            model.provider, model.id
+        );
+    }
+    let rates = model.cost.rates;
+    let price = if rated(model) {
+        format!(
+            "100만 토큰 기준 입력 ${} · 출력 ${}",
+            rates.input, rates.output
+        )
+    } else {
+        "단가를 확인할 수 없어요".into()
+    };
+    format!(
+        "{}/{} · {price}\n공급자가 API 사용량을 청구할 수 있어요. 재시도에 따라 실제 금액이 달라져요.",
+        model.provider, model.id
+    )
 }
 
 pub(crate) fn rated(model: &Model) -> bool {
@@ -500,7 +550,7 @@ pub(crate) fn rated(model: &Model) -> bool {
 
 pub(crate) fn catalog_price_known(id: &str) -> bool {
     id.split_once('/')
-        .filter(|(provider, _)| *provider != CHATGPT_PROVIDER)
+        .filter(|(provider, _)| is_public_provider(provider))
         .and_then(|(provider, model)| catalog().model(provider, model))
         .is_some_and(rated)
 }

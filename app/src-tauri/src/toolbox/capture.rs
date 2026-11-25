@@ -154,22 +154,28 @@ impl<'a> Capture<'a> {
                 .transpose()
         };
         Ok((
-            SavedStreams([finalize(stdout)?, finalize(stderr)?]),
+            SavedStreams {
+                files: [finalize(stdout)?, finalize(stderr)?],
+                directories: Default::default(),
+            },
             truncated,
         ))
     }
 }
 
-pub(super) struct SavedStreams([Option<Mutex<File>>; 2]);
+pub(super) struct SavedStreams {
+    files: [Option<Mutex<File>>; 2],
+    pub(super) directories: Mutex<[Option<crate::locations::DirectoryGrant>; 2]>,
+}
 
 impl SavedStreams {
     pub(super) fn has(&self, stream: ToolStream) -> bool {
-        self.0[stream.index()].is_some()
+        self.files[stream.index()].is_some()
     }
 
     pub(super) fn save(&self, stream: ToolStream, dest: &PickedPath) -> Result<(), String> {
         let mut source = lock(
-            self.0[stream.index()]
+            self.files[stream.index()]
                 .as_ref()
                 .ok_or("No complete output was kept for this stream.")?,
         );

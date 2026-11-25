@@ -28,7 +28,7 @@
           {@const reply = row.reply}
           {@const itemId = `${id}-request-${task.request_id}`}
           <li data-state={row.status}>
-            <button class="request" type="button" aria-expanded={open} aria-controls={open ? itemId : undefined}
+            <button class="request" data-worker-request={task.request_id} type="button" aria-expanded={open} aria-controls={open ? itemId : undefined}
               aria-label={`${text.request} #${task.request_id} · ${text[task.stage]} · ${task.file} · ${text[row.status]}`}
               onclick={() => workers?.select(task.request_id)}>
               <span class="rail" aria-hidden="true"><span></span></span>
@@ -85,7 +85,7 @@
         {#if workers.omitted}<li class="omitted">{text.older} · {wb.number(workers.omitted)}</li>{/if}
       </ol>
     {:else}
-      <p class="empty">{wb.run.ended === null ? text.waiting : text.noRequests}</p>
+      <p class="empty">{wb.run.ended !== null ? text.noRequests : wb.run.preparing ? text[wb.run.preparing.phase] : text.preflight}</p>
     {/if}
   </section>
 {/if}

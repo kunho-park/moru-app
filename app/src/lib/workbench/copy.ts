@@ -1,6 +1,11 @@
 import type { Locale, ModelRole } from './ipc';
 
 export const locales = { ko: '한국어', en: 'English', ja: '日本語', 'zh-CN': '简体中文' } satisfies Record<Locale, string>;
+// Modpacks may define additional locales (including joke languages); retain their exact codes.
+export const gameLocales: Readonly<Record<string, string>> = {
+  en_us:'en', ko_kr:'ko', ja_jp:'ja', zh_cn:'zh-Hans', zh_tw:'zh-Hant',
+  de_de:'de', es_es:'es', fr_fr:'fr', pt_br:'pt-BR', ru_ru:'ru',
+};
 const index = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 } as const;
 
 const words = {
@@ -66,6 +71,8 @@ const words = {
   targetLocale: ['번역 언어', 'Target language', '翻訳先の言語', '目标语言'],
   invalidPair: ['서로 다른 마인크래프트 언어 코드를 입력해 주세요.', 'Enter two different Minecraft language codes.', '異なる Minecraft 言語コードを入力してください。', '请输入两个不同的 Minecraft 语言代码。'],
   scan: ['모드팩 확인', 'Check modpack', 'Modpack を確認', '检查整合包'],
+  preparing: ['작업 준비', 'Preparing job', '作業の準備', '任务准备'],
+  jobPrivate: ['이 작업은 자동으로 공개하지 않아요.', 'This job stays private unless you publish it manually.', 'この作業は自動では公開されません。', '此任务不会自动发布。'],
   scanning: ['모드팩 읽는 중', 'Reading modpack', 'Modpack を読み込み中', '正在读取整合包'],
   scanned: ['모드팩 확인 완료', 'Modpack checked', 'Modpack 確認済み', '整合包已检查'],
   emptyScan: ['이 언어로 읽을 수 있는 문자열이 없어요.', 'No strings found for this source language.', 'この原文言語の文字列が見つかりません。', '未找到此源语言的字符串。'],

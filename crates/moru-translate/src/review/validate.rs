@@ -1,5 +1,5 @@
 use indexmap::IndexMap;
-use moru_core::glossary::store::RunGlossary;
+use moru_core::glossary::{TermRule, store::RunGlossary};
 use moru_core::placeholder::{self, Kind, ProtectedText};
 use moru_core::validator::{self, IssueType, Severity, Validator};
 
@@ -14,6 +14,19 @@ pub(super) fn candidate(
     // Selecting independently for each key is important: e.g. the entity
     // Wither and the effect Wither must not require each other's target.
     let terms = glossary.terms_for(&glossary.pair, [(key, source)]);
+    candidate_with_terms(terms, key, source, after)
+}
+
+pub(super) fn candidate_with_terms(
+    terms: Vec<TermRule>,
+    key: &str,
+    source: &str,
+    after: &str,
+) -> Vec<ReviewIssue> {
+    check(&for_terms(terms), key, source, after)
+}
+
+pub(super) fn for_terms(terms: Vec<TermRule>) -> Validator {
     let glossary = (!terms.is_empty()).then(|| validator::Glossary {
         term_rules: terms
             .into_iter()
@@ -32,7 +45,16 @@ pub(super) fn candidate(
             .collect(),
         proper_noun_rules: Vec::new(),
     });
-    let report = Validator::new(glossary).validate(
+    Validator::new(glossary)
+}
+
+pub(super) fn check(
+    validator: &Validator,
+    key: &str,
+    source: &str,
+    after: &str,
+) -> Vec<ReviewIssue> {
+    let report = validator.validate(
         &IndexMap::from([(key.to_owned(), source.to_owned())]),
         &IndexMap::from([(key.to_owned(), after.to_owned())]),
     );

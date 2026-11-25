@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Braces, ChevronDown, Cpu, FileArchive, Image, Map, Plus, Search, Send, SlidersHorizontal, User, Wrench, X } from '@lucide/svelte';
+  import { ChevronDown, Cpu, Image, Map, Plus, Search, SlidersHorizontal, User, Wrench, X } from '@lucide/svelte';
   import { tick } from 'svelte';
   import type { Job } from './ipc';
   import PackMark from './PackMark.svelte';
@@ -29,11 +29,11 @@
       {#each jobs as job (job.id)}
         <li>
           <button type="button" class="side-action job" aria-current={wb.jobId === job.id ? 'true' : undefined}
-            aria-label={`${jobName(job)} · ${wb.text[wb.jobStatus(job)]}`} title={job.modpack} onclick={() => wb.showJob(job.id)}>
-            <PackMark name={jobName(job)} />
+            aria-label={`${jobName(job)} · ${wb.text[wb.jobStatus(job)]}`} title={job.modpack} onclick={() => { wb.close(); wb.showJob(job.id); }}>
+            {#if job.instance?.icon}<img class="job-icon" src={job.instance.icon} alt="" />{:else}<PackMark name={jobName(job)} />{/if}
             <span class="side-label min-w-0">
               <strong class="name-original block truncate text-fg">{jobName(job)}</strong>
-              <small class="block truncate subtle">{wb.text[wb.jobStatus(job)]} · {job.target}</small>
+              <small class="block truncate subtle">{job.instance?.version ? `${job.instance.version} · ` : ''}{wb.text[wb.jobStatus(job)]}</small>
             </span>
           </button>
         </li>
@@ -42,9 +42,9 @@
   {/if}
 {/snippet}
 
-<nav class={{ compact: wb.pane === 'review' }} aria-label={wb.text.workbench}>
+<nav class={{ compact: wb.pane === 'review' && wb.dialog?.kind !== 'models' && wb.dialog?.kind !== 'settings' }} aria-label={wb.text.workbench}>
   <div class="new-controls">
-    <button class="control new-job" type="button" title={wb.text.newJob} aria-label={wb.text.newJob} onclick={() => wb.newJob()}>
+    <button class="control new-job" type="button" title={wb.text.newJob} aria-label={wb.text.newJob} onclick={() => { wb.close(); wb.newJob(); }}>
       <Plus size={15} strokeWidth={1.5} /><span class="side-label">{wb.text.newJob}</span>
     </button>
     {#if wb.jobs.length}
@@ -67,19 +67,6 @@
       <p class="sidebar-heading">{search ? wb.text.noMatches : wb.text.noJobs}</p>
     {/if}
   </div>
-  {#if wb.job}
-    <div class="sidebar-foot">
-      <h2 class="sidebar-heading">{wb.text.thisJob}</h2>
-      <button type="button" class="side-action" title={`${wb.text.review} · Ctrl+2`} aria-label={wb.text.review}
-        onclick={() => wb.doCommand('review')}><Braces size={16} strokeWidth={1.5} /><span class="side-label flex-1">{wb.text.review}</span><kbd class="side-label">Ctrl+2</kbd></button>
-      <button type="button" class="side-action" title={`${wb.text.export} · Ctrl+E`} aria-label={wb.text.export}
-        onclick={() => wb.open('export')}><FileArchive size={16} strokeWidth={1.5} /><span class="side-label flex-1">{wb.text.export}</span><kbd class="side-label">Ctrl+E</kbd></button>
-      {#if !wb.job.is_example && !wb.job.is_mock}
-        <button type="button" class="side-action" title={`${wb.text.publish} · Ctrl+U`} aria-label={wb.text.publish}
-          onclick={() => wb.open('publish')}><Send size={16} strokeWidth={1.5} /><span class="side-label flex-1">{wb.text.publish}</span><kbd class="side-label">Ctrl+U</kbd></button>
-      {/if}
-    </div>
-  {/if}
   <div class="sidebar-foot">
     <div class="tool-launch">
       <button type="button" class="side-action" title={wb.text.toolbox} aria-label={wb.text.toolbox}
@@ -109,13 +96,13 @@
   .new-job { flex: 1; justify-content: start; background: transparent; }
   .new-controls { display: flex; align-items: center; gap: 5px; padding: 12px; }
   .sidebar-heading { display: flex; justify-content: space-between; gap: 8px; padding: 12px 8px 4px; color: var(--fg-subtle); font-size: var(--text-xs); }
+  .job-icon { width: 34px; height: 34px; object-fit: cover; border-radius: var(--radius-control); }
   .job { margin-block: 2px; min-height: 48px; }
   .tool-launch { display: flex; align-items: center; }
   .tool-launch .more[aria-expanded='true'] :global(svg) { transform: rotate(180deg); }
   .compact .tool-launch { flex-direction: column; }
   @media (max-width: 800px) { .tool-launch { flex-direction: column; } }
   .sidebar-foot { display: grid; flex: none; padding: 4px 6px; border-top: 1px solid var(--line-soft); }
-  .sidebar-foot h2 { padding-top: 4px; }
   .sidebar-foot small { max-width: 75px; }
   .search-box { display: flex; position: relative; gap: 4px; padding: 4px; }
   kbd { border: 1px solid var(--line); border-radius: var(--radius-control); padding-inline: 4px; color: var(--fg-subtle); font: var(--text-2xs)/var(--leading-body) var(--font-en); }

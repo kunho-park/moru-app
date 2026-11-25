@@ -7,6 +7,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::{ControlledScanError, Inventory, Observer};
+
 /// Which file names a walk keeps.
 #[derive(Debug, Clone, Copy)]
 pub enum NamePattern {
@@ -38,13 +40,19 @@ fn join(prefix: &str, name: &str) -> String {
 }
 
 /// `(files, folders)` of one directory, visible names only, sorted.
-fn list(dir: &Path, root: &Path) -> (Vec<String>, Vec<String>) {
+fn list(
+    dir: &Path,
+    root: &Path,
+    observer: &impl Observer,
+) -> Result<(Vec<String>, Vec<String>), ControlledScanError> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
-        return (files, dirs);
+        return Ok((files, dirs));
     };
     for entry in entries.flatten() {
+        observer.advance();
+        observer.check()?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
@@ -68,38 +76,67 @@ fn list(dir: &Path, root: &Path) -> (Vec<String>, Vec<String>) {
             }
         }
     }
-    files.sort();
-    dirs.sort();
-    (files, dirs)
+    files.sort_unstable();
+    dirs.sort_unstable();
+    Ok((files, dirs))
 }
 
 /// Files directly in `root/rel`, as root-relative paths.
 pub fn files_in(root: &Path, rel: &str, pattern: NamePattern) -> Vec<String> {
+    files_in_with(root, rel, pattern, &Inventory).expect("inventory scans cannot be interrupted")
+}
+
+pub(super) fn files_in_with(
+    root: &Path,
+    rel: &str,
+    pattern: NamePattern,
+    observer: &impl Observer,
+) -> Result<Vec<String>, ControlledScanError> {
+    observer.check()?;
     let Ok(root) = root.canonicalize() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Ok(dir) = root.join(rel).canonicalize() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if !dir.starts_with(&root) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    list(&dir, &root)
-        .0
-        .into_iter()
-        .filter(|name| pattern.matches(name))
-        .map(|name| join(rel, &name))
-        .collect()
+    let mut found = Vec::new();
+    collect_files(
+        list(&dir, &root, observer)?.0,
+        rel,
+        pattern,
+        &mut found,
+        observer,
+    )?;
+    Ok(found)
 }
 
 /// Every matching file below `root/rel`, as root-relative paths.
 pub fn files_below(root: &Path, rel: &str, pattern: NamePattern) -> Vec<String> {
+    files_below_with(root, rel, pattern, &Inventory).expect("inventory scans cannot be interrupted")
+}
+
+pub(super) fn files_below_with(
+    root: &Path,
+    rel: &str,
+    pattern: NamePattern,
+    observer: &impl Observer,
+) -> Result<Vec<String>, ControlledScanError> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     if let Ok(root) = root.canonicalize() {
-        walk(&root, rel.to_owned(), pattern, &mut seen, &mut found);
+        walk(
+            &root,
+            rel.to_owned(),
+            pattern,
+            &mut seen,
+            &mut found,
+            observer,
+        )?;
     }
-    found
+    Ok(found)
 }
 
 fn walk(
@@ -108,24 +145,38 @@ fn walk(
     pattern: NamePattern,
     seen: &mut HashSet<PathBuf>,
     found: &mut Vec<String>,
-) {
+    observer: &impl Observer,
+) -> Result<(), ControlledScanError> {
+    observer.check()?;
     let dir = root.join(&rel);
     let Ok(canonical) = fs::canonicalize(&dir) else {
-        return;
+        return Ok(());
     };
     if !canonical.starts_with(root) || !seen.insert(canonical) {
-        return;
+        return Ok(());
     }
-    let (files, dirs) = list(&dir, root);
-    found.extend(
-        files
-            .into_iter()
-            .filter(|name| pattern.matches(name))
-            .map(|name| join(&rel, &name)),
-    );
+    let (files, dirs) = list(&dir, root, observer)?;
+    collect_files(files, &rel, pattern, found, observer)?;
     for name in dirs {
-        walk(root, join(&rel, &name), pattern, seen, found);
+        walk(root, join(&rel, &name), pattern, seen, found, observer)?;
     }
+    Ok(())
+}
+
+fn collect_files(
+    files: Vec<String>,
+    rel: &str,
+    pattern: NamePattern,
+    found: &mut Vec<String>,
+    observer: &impl Observer,
+) -> Result<(), ControlledScanError> {
+    for name in files {
+        observer.check()?;
+        if pattern.matches(&name) {
+            found.push(join(rel, &name));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

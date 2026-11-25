@@ -733,7 +733,7 @@ fn existing_destination_is_never_replaced() {
     );
     assert!(existing.is_dir());
     let scratch = tempfile::tempdir_in(&world.output).unwrap();
-    assert!(snapshot::publish(scratch.path(), &existing).is_err());
+    assert!(crate::output::publish_new_directory(scratch.path(), &existing).is_err());
     assert!(existing.is_dir() && scratch.path().is_dir());
 }
 

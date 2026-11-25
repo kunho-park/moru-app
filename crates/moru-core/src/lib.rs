@@ -9,6 +9,7 @@ pub mod entry;
 pub mod glossary;
 pub mod golden;
 pub mod handlers;
+pub mod literal;
 pub mod lock;
 pub mod output;
 pub mod parsers;

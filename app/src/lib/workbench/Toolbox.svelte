@@ -54,7 +54,8 @@
   let output = $state(freshOutput());
   let streamChoice = $state<ToolStream | null>(null);
   let stream: ToolStream = $derived(streamChoice ?? (!output.stdout && output.stderr ? 'stderr' : 'stdout'));
-  let outputAction = $state<'copy' | 'save' | null>(null);
+  let outputAction = $state<'copy' | 'save' | 'open' | null>(null);
+  let savedFile = $state.raw<{ id: string; stream: ToolStream; path: string } | null>(null);
   let outputNote = $state<string | null>(null);
   let locked = $derived(Boolean(runningId || choosing || openingClaude || outputAction));
   let check = $derived(selected ? validate(selected, draft, context) : null);
@@ -163,6 +164,7 @@
     output = freshOutput();
     streamChoice = null;
     outputNote = null;
+    savedFile = null;
   }
 
   function selectTool(spec: ToolSpec | null) {
@@ -373,10 +375,24 @@
     if (locked || !reportId || transient || !output[stream]) return;
     outputAction = 'save';
     outputNote = null;
+    const id = reportId;
+    const selectedStream = stream;
+    savedFile = null;
     try {
-      const saved = await wb.client.call('toolbox_save', { runId: reportId, stream });
-      if (saved) outputNote = `${t.saved}: ${saved}`;
+      const saved = await wb.client.call('toolbox_save', { runId: id, stream: selectedStream });
+      if (saved) {
+        savedFile = { id, stream: selectedStream, path: saved };
+        outputNote = `${t.saved}: ${saved}`;
+      }
     } catch (error) { problem = { title: t.saveError, detail: errorDetail(error) }; }
+    finally { outputAction = null; }
+  }
+
+  async function openReportFolder() {
+    if (locked || !savedFile || savedFile.id !== reportId || savedFile.stream !== stream) return;
+    outputAction = 'open';
+    try { await wb.client.call('open_tool_report_folder', { reportId: savedFile.id, stream }); }
+    catch (error) { problem = { title: wb.text.error, detail: errorDetail(error) }; }
     finally { outputAction = null; }
   }
 
@@ -559,6 +575,9 @@
               <div class="actions">
                 <button type="button" class="control" disabled={!output[stream] || outputAction !== null} onclick={copyOutput}>{t.copy}</button>
                 <button type="button" class="control" disabled={locked || !output[stream]} onclick={saveOutput}>{t.save}</button>
+                {#if wb.client.kind === 'native' && savedFile && savedFile.id === reportId && savedFile.stream === stream}
+                  <button type="button" class="control" title={savedFile.path} disabled={locked} onclick={openReportFolder}><ArrowUpRight size={14}/>{wb.text.exportLocation}</button>
+                {/if}
               </div>
               {/if}
               {#if outputNote}<p class="detail-text location" role="status">{outputNote}</p>{/if}

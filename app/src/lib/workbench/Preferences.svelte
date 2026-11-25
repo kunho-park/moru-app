@@ -3,7 +3,7 @@
   import { tick, untrack } from 'svelte';
   import { ChatGptConnection } from './chatgpt.svelte';
   import { locales, roles } from './copy';
-  import { errorDetail, type Locale, type ModelRole, type Settings } from './ipc';
+  import { errorDetail, type Locale, type Model, type ModelRole, type Settings } from './ipc';
   import Participation from './Participation.svelte';
   import Provider from './Provider.svelte';
   import ProviderAccounts from './ProviderAccounts.svelte';
@@ -39,6 +39,25 @@
   let copy = $derived(settingsCopy[wb.locale]);
   let visibleRoles: ModelRole[] = $derived(first ? ['lead_model', 'translate_model'] : allRoles);
   const model = (key: ModelRole) => edits[key] ?? settings[key];
+  const headings = {
+    ko: ['컨텍스트', '입력 / 출력 · 100만 토큰당', '정보 없음'],
+    en: ['Context', 'Input / output · per 1M tokens', 'Unavailable'],
+    ja: ['コンテキスト', '入力 / 出力 · 100万トークン当たり', '情報なし'],
+    'zh-CN': ['上下文', '输入 / 输出 · 每百万词元', '暂无信息'],
+  };
+  let columns = $derived(headings[wb.locale]);
+  let usd = $derived(new Intl.NumberFormat(wb.locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }));
+  let facts = $state.raw<readonly Model[]>([]);
+  $effect(() => {
+    if (first || mode !== 'models') return;
+    const ids = [...new Set(allRoles.map(model).filter(Boolean))];
+    let active = true;
+    if (ids.length) void wb.client.call('model_facts', { ids }).then(
+      (result) => { if (active) facts = result; },
+      () => { if (active) facts = []; },
+    );
+    return () => { active = false; };
+  });
   let dirty = $derived(visibleRoles.some((key) => edits[key] !== undefined && model(key).trim() !== settings[key]));
   let invalid = $derived(visibleRoles.some((key) => model(key).trim() && !/^[^/\s]+\/\S+$/.test(model(key).trim())));
   let blockedModel = $derived(visibleRoles.some((key) => {
@@ -107,6 +126,12 @@
   }
 </script>
 
+<svelte:window onkeydown={(event) => {
+  if (!first && picking && event.key === 'Escape' && !event.isComposing && !document.querySelector('dialog[open]')) {
+    event.preventDefault(); void closePicker();
+  }
+}} />
+
 <div class="preferences">
   {#if mode === 'models'}
     <section aria-labelledby={`${id}-roles`} {@attach watchAccounts}>
@@ -114,8 +139,25 @@
         <SlidersHorizontal size={16} strokeWidth={1.5} aria-hidden="true" />
         <h3 id={`${id}-roles`}>{copy.roles}</h3><span class="count">{wb.number(visibleRoles.length)}</span>
       </div>
-      <div class={['role-inspector', { picking }]}>
-        <div class="role-list">
+      <div class={['role-inspector', { picking, desktop: !first }]}>
+        {#if !first}
+          <table><thead><tr><th>{copy.roles}</th><th>{wb.text.provider}</th><th>{copy.model}</th><th class="numeric">{columns[0]}</th><th class="numeric">{columns[1]}</th></tr></thead><tbody>
+            {#each visibleRoles as key (key)}
+              {@const value = model(key).trim()}
+              {@const split = value.indexOf('/')}
+              {@const fact = facts.find((item) => item.id === value)}
+              <tr class:active={picking && role === key}>
+                <th scope="row">{wb.text[roles[key]]}{#if key === 'terms_model' || key === 'review_merge_model'}<small>{copy.storedOnly}</small>{/if}</th>
+                <td>{split > 0 ? names.get(value.slice(0, split)) ?? value.slice(0, split) : '—'}</td>
+                <td><button class="model-trigger" type="button" id={`${id}-${key}`} aria-expanded={picking && role === key}
+                  disabled={busy} onclick={() => picking && role === key ? closePicker() : openPicker(key)}>
+                  <span>{fact?.name || (split < 0 ? value || wb.text.noModel : value.slice(split + 1))}</span><ChevronRight size={14}/></button></td>
+                <td class="numeric" title={fact?.context_tokens == null ? columns[2] : undefined}>{fact?.context_tokens == null ? '—' : wb.number(fact.context_tokens)}</td>
+                <td class="numeric" title={fact?.input_usd_per_m == null || fact.output_usd_per_m == null ? columns[2] : undefined}>{fact?.input_usd_per_m == null || fact.output_usd_per_m == null ? '—' : `${usd.format(fact.input_usd_per_m)} / ${usd.format(fact.output_usd_per_m)}`}</td>
+              </tr>
+            {/each}
+          </tbody></table>
+        {:else}<div class="role-list">
           {#each visibleRoles as key (key)}
             {@const value = model(key).trim()}
             {@const split = value.indexOf('/')}
@@ -132,22 +174,18 @@
               <ChevronRight size={15} strokeWidth={1.5} aria-hidden="true" />
             </button>
           {/each}
-        </div>
+        </div>{/if}
         {#if picking}
           <section class="picker" id={`${id}-inspector`} aria-labelledby={pickerHeading}>
             <header>
               <h4 id={pickerHeading} tabindex="-1">{wb.text[roles[role]]} · {copy.model}</h4>
               <button type="button" class="icon-control quiet" aria-label={wb.text.close} onclick={closePicker}><X size={15} aria-hidden="true" /></button>
             </header>
-            <Provider {wb} {chatgpt} bind:provider connection={!first} disabled={busy} selected={model(role).trim()}
-              onChoose={(value) => { if (canAssignModel(value, chatgpt.models)) editModel(value); }} />
-            <details class="manual">
-              <summary>{copy.manual}</summary>
-              <label class="field-label">{wb.text.modelId}
-                <input class="field mono" type="text" autocomplete="off" spellcheck="false" value={model(role)}
-                  disabled={busy} oninput={(event) => editModel(event.currentTarget.value)} />
-              </label>
-            </details>
+            <Provider {wb} {chatgpt} bind:provider connection={!first} columns={first ? undefined : columns} disabled={busy} selected={model(role).trim()}
+              onChoose={(value) => { if (canAssignModel(value, chatgpt.models)) { editModel(value); if (!first) void closePicker(); } }} />
+            {#if model(role)}
+              <button class="control quiet" type="button" disabled={busy} onclick={() => { editModel(''); if (!first) void closePicker(); }}>{wb.text.noModel}</button>
+            {/if}
           </section>
         {/if}
       </div>
@@ -225,9 +263,6 @@
   .picker { padding: var(--space-3); display: grid; align-content: start; gap: var(--space-3); border-top: 1px solid var(--line); }
   .picker header { justify-content: space-between; }
   h4 { font-size: var(--text-sm); font-weight: 650; }
-  .manual { border-top: 1px solid var(--line-soft); padding-top: var(--space-2); font-size: var(--text-xs); color: var(--fg-2); }
-  .manual summary { cursor: pointer; padding-block: var(--space-1); }
-  .manual label { margin-top: var(--space-1); }
   .save-row { justify-content: flex-end; padding-top: var(--space-3); }
   .account-rows { border-block: 1px solid var(--line); }
   .account-rows :global(section.record-card) { padding: var(--space-3) var(--space-1); margin: 0; border: 0; border-radius: 0; background: transparent; }
@@ -243,4 +278,16 @@
     .picking { grid-template-columns: minmax(0, .86fr) minmax(0, 1fr); }
     .picker { border-top: none; border-inline-start: 1px solid var(--line); }
   }
+  .desktop.role-inspector {display:block}
+  table {width:100%;border-collapse:collapse;table-layout:fixed;font-size:var(--text-sm)}
+  th, td {text-align:start;padding:8px 12px;border-bottom:1px solid var(--line-soft);overflow-wrap:anywhere}
+  thead th {background:var(--surface);font-size:var(--text-xs);font-weight:500;color:var(--fg-muted)}
+  .numeric {text-align:end;font-variant-numeric:tabular-nums;color:var(--fg-muted);font-size:var(--text-xs)}
+  table th:nth-child(3) {width:30%}
+  @container (max-width:565px) {th,td {padding:7px 5px}.numeric {display:none}}
+  tbody tr:last-child > * {border-bottom:0} tr.active {background:var(--surface)}
+  th small {display:block;font-weight:400} .model-trigger {width:100%;display:flex;align-items:center;justify-content:space-between;gap:4px;min-height:30px;border:1px solid var(--line);border-radius:var(--radius-control);padding:3px 8px;background:var(--bg-deep);text-align:start}
+  .model-trigger span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.model-trigger :global(svg){flex:none;transform:rotate(90deg)}
+  .model-trigger[aria-expanded=true]{outline:2px solid var(--cream)}
+  .desktop .picker {position:absolute;inset:0 0 auto auto;min-height:100%;width:min(476px,100%);box-sizing:border-box;padding:16px;background:var(--surface);border-inline-start:1px solid var(--line-strong);box-shadow:var(--shadow-pop);z-index:2}
 </style>

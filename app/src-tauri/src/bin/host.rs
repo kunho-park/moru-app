@@ -11,7 +11,7 @@ use moru_desktop::LauncherId;
 use moru_desktop::{Environment, FolderPurpose, Settings, Shell, Workbench, loopback_origin};
 use moru_desktop::{PictureMode, PictureRegion, WorldChange};
 use moru_desktop::{ProviderPage, ToolPickKind, ToolStream};
-use moru_translate::review::{ManualEdit, ReviewFilter, ReviewPreview, RowId};
+use moru_translate::review::{ManualEdit, ReviewFilter, ReviewPreview, ReviewTerm, RowId};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -152,7 +152,15 @@ enum Command {
         run_id: String,
         stream: ToolStream,
     },
+    OpenToolReportFolder {
+        report_id: String,
+        stream: ToolStream,
+    },
+    ModelFacts {
+        ids: Vec<String>,
+    },
     ChooseFolder {},
+    SelectedInstance {},
     ChooseExample {},
     ListLaunchers {},
     ChooseLauncherRoot {
@@ -236,6 +244,7 @@ enum Command {
         filter: ReviewFilter,
         find: String,
         replacement: String,
+        rows: Option<Vec<RowId>>,
     },
     ReviewEdit {
         id: String,
@@ -257,7 +266,38 @@ enum Command {
         id: String,
         batch: u64,
     },
+    ReviewTerms {
+        id: String,
+        query: String,
+    },
+    ReviewTermReplace {
+        id: String,
+        term: ReviewTerm,
+        find: String,
+        rows: Option<Vec<RowId>>,
+    },
+    ReviewAi {
+        id: String,
+        rows: Vec<RowId>,
+    },
     ExportJob {
+        id: String,
+        options: Option<moru_runtime::ManualExportOptions>,
+    },
+    ExportManifest {
+        id: String,
+    },
+    OpenExportFolder {
+        id: String,
+    },
+    OpenInstanceFolder {
+        id: Option<String>,
+    },
+    RenameJob {
+        id: String,
+        name: String,
+    },
+    SaveJobLog {
         id: String,
     },
     PublishJob {
@@ -378,6 +418,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ToolboxCancel { run_id } => reply.finish(backend.toolbox_cancel(run_id)),
         ToolboxSave { run_id, stream } => reply.finish(backend.toolbox_save(run_id, stream).await),
         ChooseFolder {} => reply.finish(backend.choose_folder().await),
+        SelectedInstance {} => reply.finish(backend.selected_instance().await),
         ChooseExample {} => reply.finish(backend.choose_example().await),
         ListLaunchers {} => reply.finish(backend.list_launchers().await),
         ChooseLauncherRoot { launcher, reset } => {
@@ -423,20 +464,32 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ModelCatalog { provider, query } => {
             reply.finish(backend.model_catalog(provider, query).await)
         }
+        ModelFacts { ids } => reply.finish(backend.model_facts(ids).await),
+        OpenToolReportFolder { report_id, stream } => {
+            reply.finish(backend.open_tool_report_folder(report_id, stream).await)
+        }
         StartJob {
             source,
             target,
             allow_upload,
-        } => reply.finish(
-            backend
-                .start_job(source, target, allow_upload, &|event| reply.event(event))
-                .await,
-        ),
-        ResumeJob { id, allow_upload } => reply.finish(
-            backend
-                .resume_job(id, allow_upload, &|event| reply.event(event))
-                .await,
-        ),
+        } => {
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .start_job(source, target, allow_upload, move |event| {
+                        events.event(event)
+                    })
+                    .await,
+            );
+        }
+        ResumeJob { id, allow_upload } => {
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .resume_job(id, allow_upload, move |event| events.event(event))
+                    .await,
+            );
+        }
         PauseJob { id } => reply.finish(backend.pause_job(&id)),
         CancelJob { id } => reply.finish(backend.cancel_job(&id)),
         ReviewRows { id, filter } => reply.finish(backend.review_rows(id, filter).await),
@@ -445,7 +498,12 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             filter,
             find,
             replacement,
-        } => reply.finish(backend.review_replace(id, filter, find, replacement).await),
+            rows,
+        } => reply.finish(
+            backend
+                .review_replace(id, filter, find, replacement, rows)
+                .await,
+        ),
         ReviewEdit { id, edits } => reply.finish(backend.review_edit(id, edits).await),
         ReviewRetranslate { id, rows } => reply.finish(backend.review_retranslate(id, rows).await),
         ReviewCommit { id, preview, rows } => {
@@ -453,7 +511,20 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         }
         ReviewBatches { id } => reply.finish(backend.review_batches(id).await),
         ReviewUndo { id, batch } => reply.finish(backend.review_undo(id, batch).await),
-        ExportJob { id } => reply.finish(backend.export_job(id).await),
+        ReviewTerms { id, query } => reply.finish(backend.review_terms(id, query).await),
+        ReviewTermReplace {
+            id,
+            term,
+            find,
+            rows,
+        } => reply.finish(backend.review_term_replace(id, term, find, rows).await),
+        ReviewAi { id, rows } => reply.finish(backend.review_ai(id, rows).await),
+        ExportJob { id, options } => reply.finish(backend.export_job(id, options).await),
+        ExportManifest { id } => reply.finish(backend.export_manifest(id).await),
+        OpenExportFolder { id } => reply.finish(backend.open_export_folder(id).await),
+        OpenInstanceFolder { id } => reply.finish(backend.open_instance_folder(id).await),
+        RenameJob { id, name } => reply.finish(backend.rename_job(id, name).await),
+        SaveJobLog { id } => reply.finish(backend.save_job_log(id).await),
         PublishJob { id } => reply.finish(backend.publish_job(id).await),
         LoginWeb { attempt_id } => reply.finish(backend.login_web(attempt_id).await),
         CancelWebLogin { attempt_id } => reply.finish(backend.cancel_web_login(attempt_id).await),

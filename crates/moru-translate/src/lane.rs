@@ -13,13 +13,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 use moru_core::batching::{self, Entries};
 use moru_core::entry::{EntryAction, TranslationFiller, classify_entry, translation_filler};
-use moru_core::glossary::filter::render_terms_with;
-use moru_core::glossary::{LangPair, TermRule, select_terms};
+use moru_core::glossary::LangPair;
+use moru_core::glossary::filter::{IndexedTerms, render_terms_with};
 use moru_core::placeholder::{self, ProtectedText};
 use moru_core::validator::{self, IssueType, Severity, Validator};
 use serde::{Deserialize, Serialize};
@@ -32,12 +31,14 @@ use crate::job::{
 use crate::limiter::AdaptiveLimiter;
 use crate::model::{BoxFuture, TranslationModel};
 use crate::prompt::{self, Prompts, Tier};
-use crate::sources::{BatchEntry, TermSource, TmMemory};
+use crate::sources::{TermSource, TmMemory};
 use crate::translator::{BatchAnswer, CallError, Translator, WorkerEvents};
 
 /// Every Nth fresh translation becomes an `entry_done` ticker event.
 const ENTRY_TICKER_INTERVAL: u64 = 5;
 const TICKER_TEXT_LIMIT: usize = 120;
+/// Upper bound on rows examined between control checks / executor yields.
+const PREP_CHUNK: usize = 128;
 
 /// One file ready to translate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +167,14 @@ pub struct LaneOutcome {
     pub stop: Stop,
 }
 
+impl LaneOutcome {
+    /// An interrupted preflight has no new review/export snapshot. A prior
+    /// result remains valid on disk; all paid answers stay in the journal.
+    pub fn has_result(&self) -> bool {
+        self.stop == Stop::Completed || !self.entries.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerStage {
@@ -210,6 +219,13 @@ pub struct ReplySample {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum LaneEvent {
+    Preparing {
+        phase: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        done: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total: Option<usize>,
+    },
     /// The run's scope: entries needing a translation, and how many were
     /// settled without the model.
     Plan {
@@ -270,10 +286,10 @@ pub struct LaneConfig {
 }
 
 /// Per-file state across the phases.
-struct Prepared {
+struct Prepared<'a> {
     rel: String,
     handler: String,
-    source: Entries,
+    source: &'a Entries,
     work_total: usize,
     /// Settled output: existing, identity skips, memory hits, then
     /// validated fresh translations.
@@ -341,6 +357,7 @@ pub struct Lane<'a> {
     usage: Mutex<UsageTotals>,
     requests: AtomicU64,
     fresh: AtomicU64,
+    last_preparing: Mutex<Option<(&'static str, Instant, Option<usize>)>>,
 }
 
 impl<'a> Lane<'a> {
@@ -388,6 +405,7 @@ impl<'a> Lane<'a> {
             usage: Mutex::new(UsageTotals::default()),
             requests: AtomicU64::new(0),
             fresh: AtomicU64::new(0),
+            last_preparing: Mutex::new(None),
         }
     }
 
@@ -400,20 +418,48 @@ impl<'a> Lane<'a> {
         (self.events)(&event);
     }
 
+    fn preparing(&self, phase: &'static str, done: Option<usize>, total: Option<usize>) {
+        let now = Instant::now();
+        let mut last = self
+            .last_preparing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|(previous, at, last_done)| {
+            phase == previous
+                && now.duration_since(at) < Duration::from_millis(150)
+                && !(total.is_some() && done == total)
+                && !(last_done == Some(0) && done.is_some_and(|n| n > 0))
+        }) {
+            return;
+        }
+        *last = Some((phase, now, done));
+        drop(last);
+        self.emit(LaneEvent::Preparing { phase, done, total });
+    }
+
     fn stopping(&self) -> bool {
-        self.control.is_paused()
-            || self.control.is_cancelled()
-            || self
-                .interruption
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
+        self.control.is_stopping()
+    }
+
+    /// Long synchronous indexers run on the native preparation worker.
+    /// Check its cheap stop flag on every callback, throttle IPC separately.
+    fn probe(&self, phase: &'static str) -> impl Fn() -> bool + '_ {
+        let calls = std::cell::Cell::new(0usize);
+        move || {
+            let n = calls.get();
+            calls.set(n.wrapping_add(1));
+            if n.is_multiple_of(PREP_CHUNK) {
+                self.preparing(phase, None, None);
+            }
+            self.stopping()
+        }
     }
 
     fn interrupt(&self, pause: Pause) {
         let mut slot = self.interruption.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(pause);
+            self.control.stop_for_provider();
         }
     }
 
@@ -436,11 +482,16 @@ impl<'a> Lane<'a> {
 
     // --- prepare ---------------------------------------------------------------------
 
-    fn prepare(&self, file: &LaneFile) -> Prepared {
+    async fn prepare<'f>(
+        &self,
+        file: &'f LaneFile,
+        offset: usize,
+        total: usize,
+    ) -> Option<Prepared<'f>> {
         let mut prepared = Prepared {
             rel: file.path.clone(),
             handler: file.handler.clone(),
-            source: file.source.clone(),
+            source: &file.source,
             work_total: 0,
             finals: IndexMap::new(),
             entries: Vec::new(),
@@ -451,83 +502,94 @@ impl<'a> Lane<'a> {
             retried: HashSet::new(),
             stopped: false,
         };
-        for (key, text) in &file.source {
-            let output = match classify_entry(
-                &self.pair().target,
-                key,
-                text,
-                file.existing.get(key).map(String::as_str),
-            ) {
-                EntryAction::Reuse(existing) => {
-                    if self.config.options.use_graph {
-                        prepared.known.insert(key.clone(), existing.to_owned());
+        for start in (0..file.source.len()).step_by(PREP_CHUNK) {
+            self.preparing("classify", Some(offset + start), Some(total));
+            tokio::task::yield_now().await;
+            if self.stopping() {
+                return None;
+            }
+            let rows = &file.source.as_slice()[start..(start + PREP_CHUNK).min(file.source.len())];
+            let mut pending = Vec::new();
+            for (key, text) in rows {
+                let output = match classify_entry(
+                    &self.pair().target,
+                    key,
+                    text,
+                    file.existing.get(key).map(String::as_str),
+                ) {
+                    EntryAction::Reuse(existing) => {
+                        if self.config.options.use_graph {
+                            prepared.known.insert(key.clone(), existing.to_owned());
+                        }
+                        existing
                     }
-                    existing
-                }
-                EntryAction::Literal(existing) => existing.unwrap_or(text),
-                EntryAction::Translate => {
+                    EntryAction::Literal(existing) => existing.unwrap_or(text),
+                    EntryAction::Translate => {
+                        prepared.work_total += 1;
+                        if let Some(hit) = self
+                            .resume
+                            .filter(|s| !s.entries.is_empty())
+                            .and_then(|state| state.matches(&file.path, key, &source_digest(text)))
+                        {
+                            prepared
+                                .protected
+                                .insert(key.clone(), placeholder::protect(text));
+                            prepared.translated.insert(key.clone(), hit.text.clone());
+                            if self.config.options.use_graph
+                                && translation_filler(&self.pair().target, text, &hit.text)
+                                    .is_none()
+                            {
+                                prepared.known.insert(key.clone(), hit.text.clone());
+                            }
+                            if hit.retried {
+                                prepared.retried.insert(key.clone());
+                            }
+                        } else {
+                            pending.push((key, text));
+                        }
+                        continue;
+                    }
+                };
+                prepared.finals.insert(key.clone(), output.to_owned());
+                prepared.entries.push(entry(
+                    &prepared.rel,
+                    key,
+                    text,
+                    Some(output.to_owned()),
+                    EntryStatus::Skipped,
+                    Vec::new(),
+                ));
+            }
+            let mut hits = self
+                .memory
+                .filter(|_| !pending.is_empty())
+                .and_then(|memory| {
+                    memory
+                        .hits(
+                            self.pair(),
+                            pending.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                        )
+                        .map_err(|e| eprintln!("translation memory lookup: {e}"))
+                        .ok()
+                })
+                .unwrap_or_default();
+            for (key, text) in pending {
+                let Some(found) = hits.swap_remove(key) else {
                     let protected = placeholder::protect(text);
                     prepared
                         .to_translate
                         .insert(key.clone(), protected.protected.clone());
                     prepared.protected.insert(key.clone(), protected);
                     continue;
-                }
-            };
-            prepared.finals.insert(key.clone(), output.to_owned());
-            prepared.entries.push(entry(
-                &prepared.rel,
-                key,
-                text,
-                Some(output.to_owned()),
-                EntryStatus::Skipped,
-                Vec::new(),
-            ));
-        }
-        prepared.work_total = prepared.to_translate.len();
-
-        // Before the memory: these are this job's own paid translations, and
-        // the uninterrupted run would have kept them.
-        if let Some(state) = self.resume {
-            for key in prepared.to_translate.keys().cloned().collect::<Vec<_>>() {
-                let source = &prepared.source[&key];
-                let Some(hit) = state.matches(&prepared.rel, &key, &source_digest(source)) else {
-                    continue;
                 };
-                prepared.to_translate.shift_remove(&key);
-                prepared.translated.insert(key.clone(), hit.text.clone());
-                if self.config.options.use_graph
-                    && translation_filler(&self.pair().target, source, &hit.text).is_none()
-                {
-                    prepared.known.insert(key.clone(), hit.text.clone());
-                }
-                if hit.retried {
-                    prepared.retried.insert(key);
-                }
-            }
-        }
-
-        if !prepared.to_translate.is_empty()
-            && let Some(memory) = self.memory
-        {
-            let pending = prepared
-                .to_translate
-                .keys()
-                .map(|key| (key.as_str(), prepared.source[key].as_str()));
-            let hits = memory.hits(self.pair(), pending).unwrap_or_else(|error| {
-                eprintln!("translation memory lookup: {error}");
-                Entries::new()
-            });
-            for (key, found) in hits {
-                prepared.to_translate.shift_remove(&key);
                 prepared.finals.insert(key.clone(), found.clone());
                 if self.config.options.use_graph {
                     prepared.known.insert(key.clone(), found.clone());
                 }
                 prepared.entries.push(entry(
                     &prepared.rel,
-                    &key,
-                    &prepared.source[&key],
+                    key,
+                    text,
                     Some(found),
                     EntryStatus::TmHit,
                     Vec::new(),
@@ -542,7 +604,7 @@ impl<'a> Lane<'a> {
                 total: prepared.work_total,
             });
         }
-        prepared
+        Some(prepared)
     }
 
     // --- one batch ------------------------------------------------------------------
@@ -571,6 +633,7 @@ impl<'a> Lane<'a> {
         &'b self,
         file: &'b str,
         job: &'b BatchJob,
+        mut first_permit: Option<crate::limiter::Permit<'b>>,
     ) -> BoxFuture<'b, BatchResult> {
         Box::pin(async move {
             let batch = &job.batch;
@@ -580,9 +643,12 @@ impl<'a> Lane<'a> {
                 if self.stopping() {
                     return BatchResult::unsent(batch);
                 }
-                let permit = tokio::select! {
-                    permit = self.limiter.acquire() => permit,
-                    () = self.control.cancelled() => return BatchResult::unsent(batch),
+                let permit = match first_permit.take() {
+                    Some(permit) => permit,
+                    None => tokio::select! {
+                        permit = self.limiter.acquire() => permit,
+                        () = self.control.stopped() => return BatchResult::unsent(batch),
+                    },
                 };
                 // Paused while waiting for a slot: nothing new starts.
                 if self.stopping() {
@@ -601,19 +667,29 @@ impl<'a> Lane<'a> {
                     batch,
                     job.stage,
                     Some(&events),
+                    || self.stopping(),
                 );
                 let result: Result<BatchAnswer, CallError> = tokio::select! {
-                    result = run => result,
+                    biased;
                     () = self.control.cancelled() => Err(CallError::Aborted),
+                    result = run => result,
                 };
                 drop(permit);
                 match result {
                     Ok((translations, failed)) => {
                         self.limiter.record_success();
+                        // Repairs are new requests. If admission closed after
+                        // a partial reply, retain usable paid rows and leave
+                        // only the unfinished keys for a future run.
+                        let unsent = if self.stopping() {
+                            failed.keys().cloned().collect()
+                        } else {
+                            Vec::new()
+                        };
                         return BatchResult {
                             translations,
                             failed,
-                            unsent: Vec::new(),
+                            unsent,
                         };
                     }
                     Err(CallError::Quota(pause)) => {
@@ -654,7 +730,7 @@ impl<'a> Lane<'a> {
                 // Back off without holding a slot.
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
-                    () = self.control.cancelled() => return BatchResult::unsent(batch),
+                    () = self.control.stopped() => return BatchResult::unsent(batch),
                 }
             }
             if transport.is_some() {
@@ -690,8 +766,8 @@ impl<'a> Lane<'a> {
             };
             let (left, right) = (half(0..middle), half(middle..batch.len()));
             let (left, right) = tokio::join!(
-                self.translate_batch(file, &left),
-                self.translate_batch(file, &right)
+                self.translate_batch(file, &left, None),
+                self.translate_batch(file, &right, None)
             );
             left.merge(right)
         })
@@ -701,47 +777,32 @@ impl<'a> Lane<'a> {
 
     fn glossary_text(
         &self,
-        rel: &str,
         prepared_source: &Entries,
         batch: &Entries,
-        bindings: &[TermRule],
-    ) -> String {
-        let batch_entries: Vec<BatchEntry> = batch
-            .keys()
-            .map(|key| BatchEntry {
-                file: rel.to_owned(),
-                key: key.clone(),
-                source: prepared_source[key].clone(),
-            })
-            .collect();
-        let base = self.terms.terms_for(self.pair(), &batch_entries);
-        let bound = select_terms(
-            bindings,
-            batch_entries
-                .iter()
-                .map(|e| (e.key.as_str(), e.source.as_str())),
-        );
+        bindings: &IndexedTerms,
+    ) -> Option<String> {
+        let texts = || batch.keys().map(|key| (key, &prepared_source[key]));
+        let base = match self.terms.index(self.pair()) {
+            Some(index) => index.select_controlled(texts(), || self.stopping())?,
+            None => Vec::new(),
+        };
+        let bound = bindings.select_controlled(texts(), || self.stopping())?;
         // Store rules carry their origin; this run's own bindings carry no
         // note, as in v1. Bindings never share a surface with the store.
-        let bound_ids: HashSet<(String, String)> = bound
-            .iter()
-            .map(|rule| (rule.source.clone(), rule.target.clone()))
-            .collect();
-        let base_ids: HashSet<(String, String)> = base
-            .iter()
-            .map(|rule| (rule.source.clone(), rule.target.clone()))
-            .collect();
-        let rules: Vec<TermRule> = base.into_iter().chain(bound).collect();
-        render_terms_with(&rules, |rule| {
-            let id = (rule.source.clone(), rule.target.clone());
-            if bound_ids.contains(&id) && !base_ids.contains(&id) {
+        let base_count = base.len();
+        let mut rules = base;
+        rules.extend(bound);
+        let index = std::cell::Cell::new(0usize);
+        Some(render_terms_with(&rules, |rule| {
+            let pos = index.replace(index.get() + 1);
+            if pos >= base_count {
                 String::new()
             } else if rule.from_mod {
                 "existing mod translation".to_owned()
             } else {
                 format!("user glossary ({})", rule.origin)
             }
-        })
+        }))
     }
 
     /// Translate a subset of one file's pending entries. Every key of a
@@ -749,56 +810,89 @@ impl<'a> Lane<'a> {
     /// later wave never sends it again.
     async fn translate_wave(
         &self,
-        prepared: &mut Prepared,
-        keys: Vec<String>,
+        prepared: &mut Prepared<'_>,
+        names_only: bool,
         graph: Option<&Mutex<TranslationGraph>>,
-        bindings: &[TermRule],
+        bindings: &IndexedTerms,
         retry_unchanged: bool,
     ) {
-        let pending: Entries = keys
-            .iter()
-            .filter_map(|key| {
-                prepared
-                    .to_translate
-                    .get(key)
-                    .map(|text| (key.clone(), text.clone()))
-            })
-            .collect();
+        let mut pending = Entries::new();
+        for (i, (key, source)) in prepared.source.iter().enumerate() {
+            if i % PREP_CHUNK == 0 {
+                if i > 0 {
+                    tokio::task::yield_now().await;
+                }
+                if self.stopping() {
+                    return;
+                }
+            }
+            if let Some(text) = prepared.to_translate.get(key)
+                && (!names_only || is_name_entry(key, source))
+            {
+                pending.insert(key.clone(), text.clone());
+            }
+        }
         if pending.is_empty() || self.stopping() {
             prepared.stopped |= self.stopping();
             return;
         }
         // Repeated texts within this file's wave share one call.
-        let (unique, aliases) = batching::dedup_entries(&pending);
+        let options = &self.config.options;
+        let Some((batches, aliases)) = batching::plan_wave(
+            &pending,
+            options.batch_size,
+            options.max_batch_chars,
+            self.probe("batches"),
+        ) else {
+            return;
+        };
+        drop(pending);
+        let mut by_rep: HashMap<String, Vec<String>> = HashMap::new();
+        for (alias, rep) in aliases {
+            if self.stopping() {
+                return;
+            }
+            by_rep.entry(rep).or_default().push(alias);
+        }
         let mut base_context = format!("file: {}; handler: {}", prepared.rel, prepared.handler);
         if retry_unchanged {
             base_context.push_str(
                 "; retry: the prior attempt copied the source unchanged; translate user-facing natural language while preserving intentional proper nouns and placeholders",
             );
         }
-        let options = &self.config.options;
-        let jobs: Vec<BatchJob> =
-            batching::pack_batches(&unique, options.batch_size, options.max_batch_chars)
-                .into_iter()
-                .map(|batch| {
-                    let mut context = base_context.clone();
+        let mut batches = batches.into_iter();
+        let rel = prepared.rel.clone();
+        let source_entries = prepared.source;
+        let base = base_context.as_str();
+        let rel = rel.as_str();
+        let mut running = FuturesUnordered::new();
+        let fresh_start = prepared.translated.len();
+        loop {
+            while !self.stopping() && running.len() < options.max_concurrent.max(1) {
+                let Some(batch) = batches.next() else {
+                    break;
+                };
+                running.push(async move {
+                    let permit = tokio::select! {
+                        permit = self.limiter.acquire() => permit,
+                        () = self.control.stopped() => return None,
+                    };
+                    if self.stopping() {
+                        return None;
+                    }
+                    let mut context = base.to_owned();
                     if let Some(graph) = graph {
-                        let exclude: HashSet<&str> = batch.keys().map(String::as_str).collect();
+                        let exclude = batch.keys().map(String::as_str).collect();
                         let block = graph
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .sibling_context(
-                                &prepared.rel,
-                                batch.keys().map(String::as_str),
-                                &exclude,
-                            );
+                            .sibling_context(rel, batch.keys().map(String::as_str), &exclude);
                         if !block.is_empty() {
                             context = format!("{context}\n{SIBLING_CONTEXT_HEADER}\n{block}");
                         }
                     }
-                    let glossary =
-                        self.glossary_text(&prepared.rel, &prepared.source, &batch, bindings);
-                    BatchJob {
+                    let glossary = self.glossary_text(source_entries, &batch, bindings)?;
+                    let job = BatchJob {
                         batch,
                         context,
                         glossary,
@@ -807,71 +901,54 @@ impl<'a> Lane<'a> {
                         } else {
                             WorkerStage::Translate
                         },
-                    }
-                })
-                .collect();
-
-        let rel = prepared.rel.clone();
-        let rel = rel.as_str();
-        let mut running: FuturesUnordered<_> = jobs
-            .iter()
-            .map(|job| async move { (job, self.translate_batch(rel, job).await) })
-            .collect();
-        while let Some((job, result)) = running.next().await {
-            let batch = batching::expand_aliases(&job.batch, &aliases);
-            let translations = batching::expand_aliases(&result.translations, &aliases);
-            let failed = batching::expand_aliases(&result.failed, &aliases);
-            let unsent: HashSet<String> = {
-                let base: IndexMap<String, ()> =
-                    result.unsent.iter().map(|k| (k.clone(), ())).collect();
-                batching::expand_aliases(&base, &aliases)
-                    .into_keys()
-                    .collect()
-            };
-            if !unsent.is_empty() {
-                prepared.stopped = true;
+                    };
+                    let answer = self.translate_batch(rel, &job, Some(permit)).await;
+                    Some((job.batch, answer))
+                });
             }
+            let Some(next) = running.next().await else {
+                break;
+            };
+            let Some((batch, result)) = next else {
+                continue;
+            };
             let mut settled: Vec<(String, String, String)> = Vec::new();
-            for key in batch.keys() {
-                if unsent.contains(key) {
+            for (rep, _) in batch {
+                if result.unsent.contains(&rep) {
+                    prepared.stopped = true;
                     continue;
                 }
-                prepared.to_translate.shift_remove(key);
-                let source = prepared.source[key].clone();
-                let errors = failed.get(key).cloned().unwrap_or_default();
-                let Some(out) = translations.get(key) else {
-                    let reported = if errors.is_empty() {
-                        vec!["no translation returned".to_owned()]
-                    } else {
-                        errors
+                let aliases = by_rep.remove(&rep).unwrap_or_default();
+                for key in std::iter::once(&rep).chain(&aliases) {
+                    prepared.to_translate.swap_remove(key);
+                    let source = &source_entries[key];
+                    let errors = result.failed.get(&rep).cloned().unwrap_or_default();
+                    let Some(out) = result.translations.get(&rep) else {
+                        let reported = if errors.is_empty() {
+                            vec!["no translation returned".to_owned()]
+                        } else {
+                            errors
+                        };
+                        self.fail(prepared, key, source, None, reported);
+                        continue;
                     };
-                    self.fail(prepared, key, &source, None, reported);
-                    continue;
-                };
-                match prepared.protected[key].restore(out) {
-                    Err(error) => {
-                        let mut errors = errors;
-                        errors.push(error.to_string());
-                        self.fail(prepared, key, &source, Some(out.clone()), errors);
-                    }
-                    Ok(restored) => {
-                        prepared.translated.insert(key.clone(), restored.clone());
-                        settled.push((key.clone(), source_digest(&source), restored.clone()));
-                        if let Some(graph) = graph
-                            && translation_filler(&self.pair().target, &source, &restored).is_none()
-                        {
-                            graph
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .record_translation(&prepared.rel, key, &restored);
+                    match prepared.protected[key].restore(out) {
+                        Err(error) => {
+                            let mut errors = errors;
+                            errors.push(error.to_string());
+                            self.fail(prepared, key, source, Some(out.clone()), errors);
                         }
-                        let count = self.fresh.fetch_add(1, Ordering::SeqCst) + 1;
-                        if count % ENTRY_TICKER_INTERVAL == 1 {
-                            self.emit(LaneEvent::EntryDone {
-                                key: key.clone(),
-                                source: source.chars().take(TICKER_TEXT_LIMIT).collect(),
-                                translated: restored.chars().take(TICKER_TEXT_LIMIT).collect(),
-                            });
+                        Ok(restored) => {
+                            prepared.translated.insert(key.clone(), restored.clone());
+                            settled.push((key.clone(), source_digest(source), restored.clone()));
+                            let count = self.fresh.fetch_add(1, Ordering::SeqCst) + 1;
+                            if count % ENTRY_TICKER_INTERVAL == 1 {
+                                self.emit(LaneEvent::EntryDone {
+                                    key: key.clone(),
+                                    source: source.chars().take(TICKER_TEXT_LIMIT).collect(),
+                                    translated: restored.chars().take(TICKER_TEXT_LIMIT).collect(),
+                                });
+                            }
                         }
                     }
                 }
@@ -887,6 +964,28 @@ impl<'a> Lane<'a> {
                     done: prepared.work_total - prepared.to_translate.len(),
                     total: prepared.work_total,
                 });
+            }
+        }
+        // Keep same-wave answers out of later prompts: all batches see the
+        // same sibling context, without rendering it for the whole queue.
+        if !self.stopping()
+            && let Some(graph) = graph
+        {
+            for (i, (key, translated)) in prepared.translated.iter().skip(fresh_start).enumerate() {
+                if i % PREP_CHUNK == 0 {
+                    tokio::task::yield_now().await;
+                    if self.stopping() {
+                        break;
+                    }
+                }
+                if translation_filler(&self.pair().target, &source_entries[key], translated)
+                    .is_none()
+                {
+                    graph
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_translation(rel, key, translated);
+                }
             }
         }
         prepared.stopped |= self.stopping();
@@ -917,16 +1016,28 @@ impl<'a> Lane<'a> {
 
     async fn wave(
         &self,
-        prepared: &mut [Prepared],
-        pick: impl Fn(&Prepared) -> Vec<String>,
+        prepared: &mut [Prepared<'_>],
+        names_only: bool,
         graph: Option<&Mutex<TranslationGraph>>,
-        bindings: &[TermRule],
+        bindings: &IndexedTerms,
     ) {
-        let waves = prepared.iter_mut().filter(|p| !p.stopped).map(|p| {
-            let keys = pick(p);
-            self.translate_wave(p, keys, graph, bindings, false)
-        });
-        join_all(waves).await;
+        self.preparing("batches", None, None);
+        let mut files = prepared
+            .iter_mut()
+            .filter(|p| !p.stopped && !p.to_translate.is_empty());
+        let mut active = FuturesUnordered::new();
+        loop {
+            while !self.stopping() && active.len() < self.config.options.max_concurrent.max(1) {
+                let Some(file) = files.next() else {
+                    break;
+                };
+                active.push(self.translate_wave(file, names_only, graph, bindings, false));
+            }
+            if active.next().await.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
     }
 
     /// Reuse the dominant real translation where another copy of the same
@@ -938,23 +1049,27 @@ impl<'a> Lane<'a> {
     ) {
         let locale = &self.pair().target;
         let canonical: HashMap<String, String> = {
-            let unresolved: HashSet<&str> = prepared
-                .iter()
-                .flat_map(|file| {
-                    file.translated.iter().filter_map(|(key, translated)| {
-                        let source = file.source[key].as_str();
-                        translation_filler(locale, source, translated)
-                            .is_some()
-                            .then_some(source)
-                    })
-                })
-                .collect();
+            let mut unresolved = HashSet::new();
+            for file in prepared.iter() {
+                for (key, translated) in &file.translated {
+                    if self.stopping() {
+                        return;
+                    }
+                    let source = file.source[key].as_str();
+                    if translation_filler(locale, source, translated).is_some() {
+                        unresolved.insert(source);
+                    }
+                }
+            }
             if unresolved.is_empty() {
                 return;
             }
             let mut votes: HashMap<&str, IndexMap<&str, usize>> = HashMap::new();
             for file in prepared.iter() {
                 for (key, translated) in file.finals.iter().chain(&file.translated) {
+                    if self.stopping() {
+                        return;
+                    }
                     let source = file.source[key].as_str();
                     if unresolved.contains(source)
                         && translation_filler(locale, source, translated).is_none()
@@ -982,6 +1097,9 @@ impl<'a> Lane<'a> {
         }
         for file in prepared.iter_mut() {
             for (key, translated) in file.translated.iter_mut() {
+                if self.stopping() {
+                    return;
+                }
                 let source = &file.source[key];
                 let Some(replacement) = canonical.get(source) else {
                     continue;
@@ -1004,48 +1122,34 @@ impl<'a> Lane<'a> {
     /// reported if still present, but does not open a new model retry path.
     async fn retry_unchanged(
         &self,
-        prepared: &mut [Prepared],
+        prepared: &mut [Prepared<'_>],
         graph: Option<&Mutex<TranslationGraph>>,
-        bindings: &[TermRule],
+        bindings: &IndexedTerms,
     ) {
-        let mut stashes: Vec<IndexMap<String, String>> = Vec::with_capacity(prepared.len());
-        for file in prepared.iter_mut() {
-            let stashed: IndexMap<String, String> = if file.stopped {
-                IndexMap::new()
-            } else {
-                file.translated
-                    .iter()
-                    .filter(|(key, translated)| {
-                        !file.retried.contains(*key)
-                            && translation_filler(
-                                &self.pair().target,
-                                &file.source[*key],
-                                translated,
-                            ) == Some(TranslationFiller::BlankOrCopied)
-                    })
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            };
-            for key in stashed.keys() {
-                file.translated.shift_remove(key);
-                let protected = file.protected[key].protected.clone();
-                file.to_translate.insert(key.clone(), protected);
+        // Retries are rare; only admit one file's retry candidates at a time.
+        for file in prepared {
+            let mut stashed = IndexMap::new();
+            for (key, text) in &file.translated {
+                if self.stopping() {
+                    return;
+                }
+                if !file.retried.contains(key)
+                    && translation_filler(&self.pair().target, &file.source[key], text)
+                        == Some(TranslationFiller::BlankOrCopied)
+                {
+                    stashed.insert(key.clone(), text.clone());
+                }
             }
-            stashes.push(stashed);
-        }
-        if stashes.iter().all(IndexMap::is_empty) {
-            return;
-        }
-        let waves = prepared
-            .iter_mut()
-            .zip(&stashes)
-            .filter(|(_, stashed)| !stashed.is_empty())
-            .map(|(file, stashed)| {
-                let keys = stashed.keys().cloned().collect();
-                self.translate_wave(file, keys, graph, bindings, true)
-            });
-        join_all(waves).await;
-        for (file, stashed) in prepared.iter_mut().zip(&stashes) {
+            if stashed.is_empty() {
+                continue;
+            }
+            for key in stashed.keys() {
+                file.translated.swap_remove(key);
+                file.to_translate
+                    .insert(key.clone(), file.protected[key].protected.clone());
+            }
+            self.translate_wave(file, false, graph, bindings, true)
+                .await;
             let recovered: IndexMap<String, String> = stashed
                 .iter()
                 .filter(|(key, _)| !file.translated.contains_key(*key))
@@ -1063,7 +1167,7 @@ impl<'a> Lane<'a> {
                 .collect();
             file.entries.retain(|e| !recovered.contains_key(&e.key));
             for (key, text) in recovered {
-                file.to_translate.shift_remove(&key);
+                file.to_translate.swap_remove(&key);
                 file.translated.insert(key, text);
             }
             if let Some(checkpoint) = self.checkpoint {
@@ -1074,21 +1178,20 @@ impl<'a> Lane<'a> {
 
     // --- finalize -------------------------------------------------------------------
 
-    fn validator_for(&self, file: &Prepared, bindings: &[TermRule]) -> Validator {
-        let entries: Vec<BatchEntry> = file
-            .source
+    fn validator_for(
+        &self,
+        sources: &Entries,
+        bindings: &IndexedTerms,
+        stop: &impl Fn() -> bool,
+    ) -> Option<Validator> {
+        let base = match self.terms.index(self.pair()) {
+            Some(index) => index.select_controlled(sources, stop)?,
+            None => Vec::new(),
+        };
+        let bound = bindings.select_controlled(sources, stop)?;
+        let rules: Vec<validator::TermRule> = base
             .iter()
-            .map(|(key, source)| BatchEntry {
-                file: file.rel.clone(),
-                key: key.clone(),
-                source: source.clone(),
-            })
-            .collect();
-        let rules: Vec<validator::TermRule> = self
-            .terms
-            .terms_for(self.pair(), &entries)
-            .iter()
-            .chain(bindings)
+            .chain(&bound)
             .map(|rule| {
                 let mut aliases: Vec<String> = std::iter::once(rule.source.clone())
                     .chain(rule.aliases.iter().cloned())
@@ -1101,24 +1204,42 @@ impl<'a> Lane<'a> {
                 }
             })
             .collect();
-        Validator::new((!rules.is_empty()).then(|| validator::Glossary {
-            term_rules: rules,
-            proper_noun_rules: Vec::new(),
-        }))
+        Some(Validator::new((!rules.is_empty()).then(|| {
+            validator::Glossary {
+                term_rules: rules,
+                proper_noun_rules: Vec::new(),
+            }
+        })))
     }
 
     /// Validate fresh translations, order rows like the source, remember
     /// what passed (finished runs only: a resume stores it once).
-    fn finalize(&self, file: &mut Prepared, bindings: &[TermRule], store: bool) {
-        if !file.translated.is_empty() {
-            let sources: Entries = file
-                .translated
-                .keys()
-                .map(|key| (key.clone(), file.source[key].clone()))
+    async fn finalize(
+        &self,
+        file: &mut Prepared<'_>,
+        bindings: &IndexedTerms,
+        store: bool,
+        offset: usize,
+        total: usize,
+    ) -> bool {
+        let stop = || self.control.is_cancelled() || (store && self.stopping());
+        for start in (0..file.translated.len()).step_by(PREP_CHUNK) {
+            self.preparing("validate", Some(offset + start), Some(total));
+            tokio::task::yield_now().await;
+            if stop() {
+                return false;
+            }
+            let part =
+                &file.translated.as_slice()[start..(start + PREP_CHUNK).min(file.translated.len())];
+            let sources: Entries = part
+                .iter()
+                .map(|(k, _)| (k.clone(), file.source[k].clone()))
                 .collect();
-            let report = self
-                .validator_for(file, bindings)
-                .validate(&sources, &file.translated);
+            let translations = part.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let Some(validator) = self.validator_for(&sources, bindings, &stop) else {
+                return false;
+            };
+            let report = validator.validate(&sources, &translations);
             let mut issues: HashMap<&str, Vec<String>> = HashMap::new();
             let mut errors: HashSet<&str> = HashSet::new();
             for issue in &report.issues {
@@ -1134,7 +1255,7 @@ impl<'a> Lane<'a> {
                 }
             }
             let mut rows = Vec::new();
-            for (key, translated) in &file.translated {
+            for (key, translated) in part {
                 let mut found = issues.remove(key.as_str()).unwrap_or_default();
                 let source = &file.source[key];
                 if errors.contains(key.as_str()) {
@@ -1180,8 +1301,25 @@ impl<'a> Lane<'a> {
                 ));
             }
             file.entries.extend(rows);
+            if store && let Some(memory) = self.memory {
+                let valid = part
+                    .iter()
+                    .filter(|(key, _)| file.finals.contains_key(*key));
+                if let Err(error) = memory.remember(
+                    self.pair(),
+                    valid.map(|(key, t)| (file.source[key].as_str(), t.as_str())),
+                ) {
+                    eprintln!("saving translation memory: {error}");
+                }
+            }
         }
-        for (key, _) in &file.to_translate {
+        for (i, key) in file.to_translate.keys().enumerate() {
+            if i % PREP_CHUNK == 0 {
+                tokio::task::yield_now().await;
+                if stop() {
+                    return false;
+                }
+            }
             let source = &file.source[key];
             file.entries.push(entry(
                 &file.rel,
@@ -1192,37 +1330,33 @@ impl<'a> Lane<'a> {
                 Vec::new(),
             ));
         }
-        let order: HashMap<&str, usize> = file
-            .source
-            .keys()
-            .enumerate()
-            .map(|(i, k)| (k.as_str(), i))
-            .collect();
-        file.entries.sort_by_key(|e| order[e.key.as_str()]);
-
-        if store && let Some(memory) = self.memory {
-            let valid = file
-                .translated
-                .iter()
-                .filter(|(key, _)| file.finals.contains_key(*key));
-            if let Err(error) = memory.remember(
-                self.pair(),
-                valid.map(|(key, translated)| (file.source[key].as_str(), translated.as_str())),
-            ) {
-                eprintln!("saving translation memory: {error}");
-            }
-        }
+        file.entries
+            .sort_unstable_by_key(|e| file.source.get_index_of(&e.key));
+        !stop()
     }
 
     // --- run ------------------------------------------------------------------------
 
     pub async fn run(&self, files: &[LaneFile]) -> LaneOutcome {
         let started = Instant::now();
-        let mut prepared: Vec<Prepared> = files
-            .iter()
-            .filter(|file| !file.source.is_empty())
-            .map(|file| self.prepare(file))
-            .collect();
+        let file_count = files.iter().filter(|file| !file.source.is_empty()).count();
+        let rows = files.iter().map(|file| file.source.len()).sum();
+        // Without a fully classified input there is no new review snapshot.
+        // The durable journal, not made-up pending rows, drives the next run.
+        let interrupted = || self.outcome(Vec::new(), file_count, rows, started);
+        let mut prepared = Vec::with_capacity(file_count);
+        let mut offset = 0;
+        for file in files.iter().filter(|file| !file.source.is_empty()) {
+            let Some(ready) = self.prepare(file, offset, rows).await else {
+                return interrupted();
+            };
+            offset += file.source.len();
+            prepared.push(ready);
+        }
+        self.preparing("classify", Some(rows), Some(rows));
+        if self.stopping() {
+            return interrupted();
+        }
 
         let total: usize = prepared.iter().map(|p| p.work_total).sum();
         let settled: usize = prepared
@@ -1234,71 +1368,101 @@ impl<'a> Lane<'a> {
         }
         self.emit(LaneEvent::Plan { total, settled });
 
-        let graph = (total > 0 && self.config.options.use_graph).then(|| {
-            Mutex::new(TranslationGraph::build(prepared.iter().map(|p| {
-                GraphFile {
-                    file: &p.rel,
-                    source: &p.source,
-                    known: &p.known,
-                }
-            })))
-        });
-        let mut bindings: Vec<TermRule> = Vec::new();
+        let graph = if total > 0 && self.config.options.use_graph {
+            self.preparing("graph", None, None);
+            tokio::task::yield_now().await;
+            let input = prepared.iter().map(|p| GraphFile {
+                file: &p.rel,
+                source: p.source,
+                known: &p.known,
+            });
+            let Some(graph) = TranslationGraph::build_controlled(input, self.probe("graph")) else {
+                return interrupted();
+            };
+            Some(Mutex::new(graph))
+        } else {
+            None
+        };
+        let mut bindings = IndexedTerms::default();
         if let Some(graph) = &graph {
-            // Wave 1: name-defining entries, whose settled translations bind
-            // every later batch.
-            self.wave(
-                &mut prepared,
-                |p| {
-                    p.to_translate
-                        .keys()
-                        .filter(|key| is_name_entry(key, &p.source[*key]))
-                        .cloned()
-                        .collect()
-                },
-                Some(graph),
-                &[],
-            )
-            .await;
-            let all: Vec<BatchEntry> = prepared
-                .iter()
-                .flat_map(|p| {
-                    p.source.iter().map(|(key, source)| BatchEntry {
-                        file: p.rel.clone(),
-                        key: key.clone(),
-                        source: source.clone(),
-                    })
-                })
-                .collect();
-            let known: HashSet<String> = self
-                .terms
-                .terms_for(self.pair(), &all)
-                .iter()
-                .flat_map(|rule| std::iter::once(&rule.source).chain(&rule.aliases))
-                .map(|surface| surface.to_lowercase())
-                .collect();
-            bindings = graph
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .bindings(&known);
+            self.wave(&mut prepared, true, Some(graph), &bindings).await;
+            if !self.stopping() {
+                self.preparing("graph", None, None);
+                tokio::task::yield_now().await;
+                let texts = prepared.iter().flat_map(|p| p.source.iter());
+                let known = match self.terms.index(self.pair()) {
+                    Some(index) => {
+                        let Some(known) = index.known_for_bindings(texts, self.probe("graph"))
+                        else {
+                            return interrupted();
+                        };
+                        known
+                    }
+                    None => HashSet::new(),
+                };
+                let rules = graph
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .bindings_controlled(&known, self.probe("graph"));
+                let Some(rules) = rules else {
+                    return interrupted();
+                };
+                let Some(index) = IndexedTerms::new_controlled(rules, self.probe("graph")) else {
+                    return interrupted();
+                };
+                bindings = index;
+            }
         }
-        self.wave(
-            &mut prepared,
-            |p| p.to_translate.keys().cloned().collect(),
-            graph.as_ref(),
-            &bindings,
-        )
-        .await;
+        if !self.stopping() {
+            let before = self.requests.load(Ordering::Relaxed);
+            self.wave(&mut prepared, false, graph.as_ref(), &bindings)
+                .await;
+            if self.stopping() && self.requests.load(Ordering::Relaxed) == before {
+                return interrupted();
+            }
+        }
 
         if !self.stopping() {
             self.canonicalize_unchanged(&mut prepared, graph.as_ref());
+            if self.stopping() {
+                return interrupted();
+            }
             self.retry_unchanged(&mut prepared, graph.as_ref(), &bindings)
                 .await;
             if !self.stopping() {
                 self.canonicalize_unchanged(&mut prepared, graph.as_ref());
+                if self.stopping() {
+                    return interrupted();
+                }
             }
         }
 
+        let store = !self.stopping();
+        if !store && (self.control.is_cancelled() || self.fresh.load(Ordering::Relaxed) == 0) {
+            return interrupted();
+        }
+        self.preparing("validate", Some(0), Some(rows));
+        let mut entries = Vec::new();
+        for file in &mut prepared {
+            if !self
+                .finalize(file, &bindings, store, entries.len(), rows)
+                .await
+            {
+                return interrupted();
+            }
+            entries.append(&mut file.entries);
+        }
+        self.preparing("validate", Some(rows), Some(rows));
+        self.outcome(entries, file_count, rows, started)
+    }
+
+    fn outcome(
+        &self,
+        entries: Vec<EntryResult>,
+        files: usize,
+        rows: usize,
+        started: Instant,
+    ) -> LaneOutcome {
         let stop = if self.control.is_cancelled() {
             Stop::Cancelled
         } else if let Some(pause) = self
@@ -1317,20 +1481,16 @@ impl<'a> Lane<'a> {
         } else {
             Stop::Completed
         };
-        let store = stop == Stop::Completed;
-        let mut entries = Vec::new();
-        for file in &mut prepared {
-            self.finalize(file, &bindings, store);
-            entries.append(&mut file.entries);
-        }
         if let Stop::Paused(pause) = &stop {
             self.emit(LaneEvent::Paused {
                 pause: pause.clone(),
             });
         }
         let usage = *self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stats = Stats::of(&entries, files, usage, started);
+        stats.total_entries = rows;
         LaneOutcome {
-            stats: Stats::of(&entries, prepared.len(), usage, started),
+            stats,
             entries,
             stop,
         }

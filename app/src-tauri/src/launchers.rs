@@ -15,6 +15,7 @@ use moru_core::golden::is_link;
 use ring::digest::{Context, SHA256, SHA256_OUTPUT_LEN};
 use serde::{Deserialize, Serialize};
 
+use crate::locations::identity::GAME_DIRS;
 use crate::locations::{MetadataStamp, instance_metadata, metadata_stamp};
 use crate::{
     Environment, FolderPurpose, InstanceMetadata, Workbench, blocking, detail, lock, read_json,
@@ -53,7 +54,7 @@ impl LauncherId {
 
     fn game_subdirs(self) -> &'static [&'static str] {
         match self {
-            Self::Prism | Self::Multimc => &[".minecraft", "minecraft"],
+            Self::Prism | Self::Multimc => &GAME_DIRS,
             Self::Curseforge | Self::Modrinth => &[],
         }
     }
@@ -177,16 +178,8 @@ impl Workbench {
                 .ok_or(STALE_INSTANCE)?;
             let is_example = matches!(&this.0.environment, Environment::Native { example }
                 if example.canonicalize().is_ok_and(|root| path.starts_with(root)));
-            let visible = this.select(path.clone(), is_example)?;
-            // A nested `.minecraft` alone would be named `.minecraft`; the
-            // listing read the launcher's own instance folder instead.
-            if let Some(selected) = lock(&this.0.selected)
-                .as_mut()
-                .filter(|selected| selected.path == path)
-            {
-                selected.metadata = metadata;
-            }
-            Ok(visible)
+            // The listing already read this instance's launcher files.
+            this.select_with(path, is_example, Some(metadata))
         })
         .await
     }

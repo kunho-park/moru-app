@@ -621,8 +621,15 @@ export class WorkbenchState {
       this.#upsert(result.job);
       if (result.publication) this.#upsert({ ...result.job, publication: result.publication });
     } catch (error) {
-      run.finish(undefined, errorDetail(error));
-      if (!id) this.notify('error', error);
+      const detail = errorDetail(error);
+      // Declining the start prompt sent nothing: the job stays as the backend left it.
+      if (detail === 'Cancelled by the user.') {
+        run.finish();
+        if (id) await this.#reloadJob(id);
+      } else {
+        run.finish(undefined, detail);
+        if (!id) this.notify('error', error);
+      }
     } finally {
       if (this.dialog?.run === run) this.close();
       this.live = null;
@@ -905,15 +912,16 @@ export class WorkbenchState {
     const previous = this.dialog;
     const thread = this.thread;
     if (intent.translate && intent.query && !this.launchers) await this.loadLaunchers();
-    if (previous !== this.dialog || thread !== this.thread || this.attaching || this.scanning) return;
+    if (previous !== this.dialog || thread !== this.thread || this.attaching) return;
     const matches = matchingPacks(this.launchers?.instances ?? [], intent.query);
     if (!intent.explicit && !matches.length && this.settings?.lead_model) { this.#submitChat(text); return; }
     if (intent.translate) {
       this.#draft.text('user', text);
       // Without a name the draft answers: its picker, or the start row of the attached pack.
       if (!intent.query) { this.#bindDraft(); this.doCommand('translate'); return; }
-      // Duplicate names across launchers always require a choice.
-      if (matches.length === 1 && await this.choosePack(matches[0]!.id)) return;
+      // Duplicate names across launchers always require a choice, and a check
+      // in flight keeps its pack: the picker opens on the name instead.
+      if (matches.length === 1 && !this.scanning && await this.choosePack(matches[0]!.id)) return;
     }
     this.notice = null;
     this.dialog = { kind: 'folder', id: null, text: intent.query };

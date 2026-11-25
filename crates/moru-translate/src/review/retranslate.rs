@@ -153,6 +153,7 @@ pub(super) async fn preview(
             }
         }
     }
+    preview.stopped = stopped;
     Ok(preview)
 }
 

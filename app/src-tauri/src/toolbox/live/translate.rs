@@ -627,7 +627,7 @@ async fn approve(
 ) -> Result<(), String> {
     let record = &prepared.record;
     let mock = prepared.mock.is_some();
-    let (files, entries, existing) = prepared.scan.counts();
+    let (files, entries, existing, pending) = prepared.scan.counts();
     let facts = if mock {
         None
     } else {
@@ -643,7 +643,7 @@ async fn approve(
             ToolStream::Stdout,
             &json!({
                 "event":"preflight", "model":record.model, "mock":mock, "source":record.source, "target":record.target,
-                "files":files, "entries":entries, "existing":existing, "unsupported_files":prepared.scan.unsupported,
+                "files":files, "entries":entries, "existing":existing, "pending":pending, "unsupported_files":prepared.scan.unsupported,
                 "manual_review":prepared.scan.manual_review, "minecraft_version":prepared.scan.version,
                 "estimate_expected_usd":estimate.map(|value| value.0), "estimate_conservative_usd":estimate.map(|value| value.1),
             }),
@@ -667,22 +667,22 @@ async fn approve(
         &facts.name,
         format!("{} → {}", record.source, record.target),
     );
-    let (files, entries, existing) = (count(files), count(entries), count(existing));
+    let (files, lines, existing) = (count(files), count(pending), count(existing));
     let (question, counts) = match lang {
         Lang::Ko => (
-            format!("{name} 모델로 {entries}줄을 번역할까요?"),
+            format!("{name} 모델로 {lines}줄을 번역할까요?"),
             format!("{pair} · 파일 {files} · 기존 번역 {existing}"),
         ),
         Lang::En => (
-            format!("Translate {entries} lines with {name}?"),
+            format!("Translate {lines} lines with {name}?"),
             format!("{pair} · {files} files · {existing} already translated"),
         ),
         Lang::Ja => (
-            format!("{name} で {entries} 行を翻訳しますか？"),
+            format!("{name} で {lines} 行を翻訳しますか？"),
             format!("{pair} · ファイル {files} · 既存の訳 {existing}"),
         ),
         Lang::Zh => (
-            format!("使用 {name} 翻译 {entries} 行吗？"),
+            format!("使用 {name} 翻译 {lines} 行吗？"),
             format!("{pair} · 文件 {files} · 已有译文 {existing}"),
         ),
     };

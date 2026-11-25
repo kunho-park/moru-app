@@ -22,6 +22,7 @@ const words = {
   versionChanged: ['번역한 뒤 Minecraft 버전이 바뀌었어요.', 'The Minecraft version changed after translation.', '翻訳後に Minecraft のバージョンが変わりました。', '翻译后 Minecraft 版本已更改。'],
   nothingToPublish: ['올릴 수 있는 번역 줄이 없어요.', 'There are no translated rows to publish.', '公開できる翻訳行がありません。', '没有可发布的翻译行。'],
   localPathName: ['모드팩 이름이나 버전이 내 컴퓨터의 경로예요.', 'The modpack name or version is a local path.', 'Modpack の名前かバージョンがローカルのパスです。', '整合包名称或版本是本地路径。'],
+  unnamedPack: ['모드팩 이름을 알 수 없어요.', 'The modpack has no known name.', 'Modpack の名前が分かりません。', '无法确定整合包名称。'],
   retry: ['다시 올리기', 'Retry publishing', 'もう一度公開する', '重试发布'],
   unconfirmed: ['공개 결과를 확인하지 못했어요.', 'Publication could not be confirmed.', '公開結果を確認できませんでした。', '未能确认发布结果。'],
   notOwner: ['이 계정이 올린 게시물이 아니에요.', 'This account did not publish the post.', 'このアカウントが公開した投稿ではありません。', '该帖子不是此账号发布的。'],
@@ -145,6 +146,7 @@ const refusals = [
   [/source files or keys changed|source changed since translation|job or its source changed/, 'sourceChanged'],
   [/no translated rows can be delivered|no installable translations/, 'nothingToPublish'],
   [/not a local path/, 'localPathName'],
+  [/does not have a usable name/, 'unnamedPack'],
   [/register the pack: HTTP 403/, 'notOwner'],
   [/may already have registered this update/, 'unconfirmed'],
 ] as const satisfies readonly (readonly [RegExp, keyof typeof words])[];

@@ -102,6 +102,10 @@ pub struct ReviewPreview {
     job: JobStamp,
     pub changes: Vec<PreviewChange>,
     pub failures: Vec<RetranslateFailure>,
+    /// Why the model stopped answering partway, such as a spent quota or a
+    /// lost connection, so a caller with more rows stops too. Never saved.
+    #[serde(skip)]
+    pub stopped: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,6 +465,7 @@ impl ReviewPreview {
             job: JobStamp::of(record),
             changes: Vec::new(),
             failures: Vec::new(),
+            stopped: None,
         }
     }
 }

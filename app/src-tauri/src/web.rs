@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
+use std::fs;
+use std::io;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::jobs::check_source;
+use crate::locations::identity::pack_identity;
 use crate::prompts::Lang;
 use crate::{
     Environment, Settings, VERSION, Workbench, blocking, detail, keychain_entry, lock, read_json,
@@ -214,31 +215,6 @@ impl Publication {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Manifest {
-    name: String,
-    version: String,
-    #[serde(rename = "projectID", alias = "projectId")]
-    project_id: Option<u32>,
-    #[serde(rename = "fileID", alias = "fileId")]
-    file_id: Option<u32>,
-    minecraft: Minecraft,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct Minecraft {
-    mod_loaders: Vec<ModLoader>,
-}
-
-#[derive(Deserialize)]
-struct ModLoader {
-    id: String,
-    #[serde(default)]
-    primary: bool,
-}
-
 impl Workbench {
     pub(crate) fn web_origin(&self) -> Option<&str> {
         match &self.0.environment {
@@ -345,11 +321,24 @@ impl Workbench {
         // The legacy loopback callback does not return a state nonce. Never
         // accept the browser-supplied name: verify /api/me, then let the person
         // reject an unexpected account before any credential is saved.
+        let lang = Lang::of(&self.settings().ui_locale);
+        let name = &account.name;
+        let question = match lang {
+            Lang::Ko => format!("브라우저에서 로그인한 계정이 ‘{name}’인가요?"),
+            Lang::En => format!("Did you sign in as ‘{name}’ in the browser?"),
+            Lang::Ja => format!("ブラウザーでログインしたアカウントは ‘{name}’ ですか？"),
+            Lang::Zh => format!("你在浏览器中登录的账号是‘{name}’吗？"),
+        };
         if !self
             .confirm_sign_in(
                 &attempt.cancel,
-                "계정 확인",
-                format!("브라우저에서 로그인한 계정이 ‘{}’인가요?", account.name),
+                lang.pick([
+                    "계정 확인",
+                    "Confirm account",
+                    "アカウントの確認",
+                    "确认账号",
+                ]),
+                question,
             )
             .await?
         {
@@ -648,38 +637,26 @@ impl Workbench {
             let job = this.open_job(&id)?;
             let path = Path::new(&job.record.modpack);
             this.check_job_source(&job)?;
-            let manifest = pack_manifest(path);
-            let loader = manifest
-                .minecraft
-                .mod_loaders
-                .iter()
-                .find(|loader| loader.primary)
-                .or_else(|| manifest.minecraft.mod_loaders.first())
-                .and_then(|loader| {
-                    ["neoforge", "forge", "fabric", "quilt"]
-                        .into_iter()
-                        .find(|&prefix| {
-                            loader.id == prefix
-                                || loader
-                                    .id
-                                    .strip_prefix(prefix)
-                                    .is_some_and(|suffix| suffix.starts_with('-'))
-                        })
-                })
-                .map(str::to_owned);
-            let modpack_name = nonempty(&manifest.name, 200)
-                .or_else(|| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .and_then(|name| nonempty(name, 200))
-                })
+            // The same reader as the launcher list and the start prompt.
+            let pack = pack_identity(path);
+            let modpack_name = pack
+                .name
+                .as_deref()
+                .and_then(|name| nonempty(name, 200))
                 .ok_or("The selected modpack does not have a usable name.")?;
             Ok(PackMetadata {
                 modpack_name,
-                modpack_version: nonempty(&manifest.version, 100),
-                curseforge_id: public_project_id(manifest.project_id),
-                curseforge_file_id: public_project_id(manifest.file_id),
-                loader,
+                modpack_version: pack
+                    .version
+                    .as_deref()
+                    .and_then(|version| nonempty(version, 100)),
+                curseforge_id: public_project_id(pack.curseforge_id),
+                curseforge_file_id: public_project_id(pack.curseforge_file_id),
+                loader: pack
+                    .loader
+                    .as_deref()
+                    .and_then(loader_kind)
+                    .map(str::to_owned),
                 game_versions: job
                     .record
                     .options
@@ -963,24 +940,14 @@ fn public_project_id(value: Option<u32>) -> Option<u32> {
     value.filter(|&id| id > 0 && i32::try_from(id).is_ok())
 }
 
-fn pack_manifest(root: &Path) -> Manifest {
-    [
-        "manifest.json",
-        "minecraftinstance.json",
-        "modrinth.index.json",
-    ]
-    .into_iter()
-    .find_map(|name| {
-        let path = root.join(name).canonicalize().ok()?;
-        if !path.starts_with(root) || !path.is_file() {
-            return None;
-        }
-        let file = File::open(path).ok()?;
-        let manifest: Manifest =
-            serde_json::from_reader(BufReader::new(file.take(1024 * 1024))).ok()?;
-        (!manifest.name.trim().is_empty()).then_some(manifest)
+/// The loader as moru.gg files it, from a launcher's `neoforge-21.1.172`,
+/// `Forge 47.2.0` or `fabric-loader-0.16.5`.
+fn loader_kind(loader: &str) -> Option<&'static str> {
+    loader.split(['-', '_', ' ']).find_map(|token| {
+        ["neoforge", "forge", "fabric", "quilt"]
+            .into_iter()
+            .find(|kind| token.eq_ignore_ascii_case(kind))
     })
-    .unwrap_or_default()
 }
 
 #[cfg(test)]

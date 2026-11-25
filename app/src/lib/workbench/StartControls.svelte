@@ -16,11 +16,13 @@
   let cost = $derived(job || effort ? null : estimate(wb.checked));
   let subject = $derived(job?.id ?? wb.checked);
   let quota = $derived(model?.startsWith(`${chatgptProvider}/`) || model?.startsWith('openai-codex/'));
-  let pending = $derived(!job && wb.checked ? wb.checked.entries - wb.checked.existing : null);
+  let pending = $derived(!job && wb.checked ? wb.checked.pending : null);
   let hasDestination = $derived(Boolean(wb.webOrigin && !(job ? job.is_example || job.is_mock : wb.example)));
-  let canPublish = $derived(hasDestination && Boolean(wb.settings?.auto_upload) && (!job || job.auto_publish));
+  // A pack known by no name, such as a vanilla game folder, is never published.
+  let unnamed = $derived(!job && !wb.selectedInstance?.name);
+  let canPublish = $derived(hasDestination && !unnamed && Boolean(wb.settings?.auto_upload) && (!job || job.auto_publish));
   let ready = $derived(Boolean(wb.connection === 'connected' && !wb.savingSettings && !wb.live && model && (job ? wb.canResume(job) :
-    wb.checked && wb.checked.entries > wb.checked.existing && !wb.attaching && !wb.scanning)));
+    wb.checked && wb.checked.pending > 0 && !wb.attaching && !wb.scanning)));
 
   function submit(event: SubmitEvent & { currentTarget: HTMLFormElement }) {
     event.preventDefault();
@@ -49,7 +51,7 @@
         {#if hasDestination && model}
           <label class="check-label publish">
             <input type="checkbox" name="publish" checked={canPublish} disabled={!ready || !canPublish} autocomplete="off" />
-            <span title={wb.webOrigin ?? undefined}>{job && !job.auto_publish ? wb.text.jobPrivate : wb.text.publishAfter.replace('{site}', wb.webOrigin?.replace(/^https?:\/\//, '') ?? '')}{#if canPublish}<span class="subtle">{` · ${wb.account?.name ?? wb.text.anonymous}`}</span>{/if}</span>
+            <span title={wb.webOrigin ?? undefined}>{(job && !job.auto_publish) || unnamed ? wb.text.jobPrivate : wb.text.publishAfter.replace('{site}', wb.webOrigin?.replace(/^https?:\/\//, '') ?? '')}{#if canPublish}<span class="subtle">{` · ${wb.account?.name ?? wb.text.anonymous}`}</span>{/if}</span>
           </label>
         {/if}
         {#if model}

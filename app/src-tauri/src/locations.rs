@@ -14,25 +14,18 @@ use moru_runtime::{ExportKind, PackName};
 use moru_translate::review::Review;
 use moru_translate::{JobDir, job::CHECKPOINT_FILE};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
 
 use crate::{
     Environment, ExportResult, Job, Selection, ToolPickKind, Workbench, blocking, detail,
     launchers::DirectoryIdentity, lock, write_json,
 };
 
+pub(crate) mod identity;
+
 const REVOKED: &str = "The folder moved or was replaced. Choose the original folder again.";
 const NOTE_LIMIT: usize = 64 * 1024;
 pub(crate) const META_LIMIT: usize = 4 * 1024 * 1024;
 const ICON_LIMIT: usize = 1024 * 1024;
-const META_FILES: [&str; 5] = [
-    "minecraftinstance.json",
-    "instance.json",
-    "manifest.json",
-    "modrinth.index.json",
-    "mmc-pack.json",
-];
-const CONFIG_FILE: &str = "instance.cfg";
 const ICON_FILES: [&str; 2] = ["icon.png", "pack.png"];
 const LOG_TAIL: u64 = 256 * 1024;
 
@@ -216,127 +209,33 @@ fn icon(path: &Path) -> Option<String> {
     Some(format!("data:image/png;base64,{}", STANDARD.encode(out)))
 }
 
-// Project only useful fields; ignore potentially enormous installedAddons/files arrays.
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct PackFacts {
-    name: Value,
-    version: Value,
-    version_id: Value,
-    game_version: Value,
-    mc_version: Value,
-    base_mod_loader: Value,
-    mod_loader: Value,
-    installed_modpack: Value,
-    manifest: Value,
-    minecraft: Value,
-    dependencies: Value,
-    components: Vec<Value>,
-}
-
-fn text(v: &Value) -> Option<String> {
-    v.as_str().and_then(label).map(str::to_owned)
-}
-
-/// Size and modification time of every file `instance_metadata` reads. An
+/// Size and modification time of every file `instance_metadata` may read. An
 /// equal stamp lets a launcher listing reuse the earlier result unread.
 pub(crate) type MetadataStamp =
-    [Option<(u64, SystemTime)>; META_FILES.len() + 1 + ICON_FILES.len()];
+    [Option<(u64, SystemTime)>; identity::FOLDERS * identity::FILES.len() + ICON_FILES.len()];
 
 pub(crate) fn metadata_stamp(root: &Path) -> MetadataStamp {
-    let mut files = META_FILES
+    let mut files = identity::folders(root, identity::home)
         .into_iter()
-        .chain([CONFIG_FILE])
-        .chain(ICON_FILES);
+        .flat_map(|folder| identity::FILES.map(|file| Some(folder.as_ref()?.join(file))))
+        .chain(ICON_FILES.map(|file| Some(root.join(file))));
     std::array::from_fn(|_| {
-        let info = root.join(files.next()?).symlink_metadata().ok()?;
+        let info = files.next()??.symlink_metadata().ok()?;
         Some((info.len(), info.modified().ok()?))
     })
 }
 
+/// What the launcher list shows for a pack folder: what its launcher files
+/// say, and its icon.
 pub(crate) fn instance_metadata(root: &Path) -> InstanceMetadata {
-    let mut out = InstanceMetadata::default();
-    for file in META_FILES {
-        let Ok(bytes) = bounded(&root.join(file), META_LIMIT) else {
-            continue;
-        };
-        let Ok(f) = serde_json::from_slice::<PackFacts>(&bytes) else {
-            continue;
-        };
-        out.name = out
-            .name
-            .or_else(|| text(&f.name))
-            .or_else(|| text(&f.manifest["name"]))
-            .or_else(|| text(&f.installed_modpack["name"]));
-        out.version = out
-            .version
-            .or_else(|| text(&f.manifest["version"]))
-            .or_else(|| text(&f.installed_modpack["version"]))
-            .or_else(|| text(&f.version_id))
-            .or_else(|| text(&f.version))
-            .or_else(|| text(&f.version["name"]));
-        out.minecraft_version = out
-            .minecraft_version
-            .or_else(|| text(&f.game_version))
-            .or_else(|| text(&f.mc_version))
-            .or_else(|| text(&f.base_mod_loader["minecraftVersion"]))
-            .or_else(|| text(&f.minecraft["version"]))
-            .or_else(|| text(&f.dependencies["minecraft"]));
-        out.loader = out
-            .loader
-            .or_else(|| text(&f.base_mod_loader["name"]))
-            .or_else(|| text(&f.mod_loader))
-            .or_else(|| text(&f.mod_loader["name"]))
-            .or_else(|| {
-                f.minecraft["modLoaders"]
-                    .as_array()?
-                    .iter()
-                    .find_map(|m| text(&m["id"]))
-            });
-        for (key, name) in [
-            ("fabric-loader", "Fabric"),
-            ("neoforge", "NeoForge"),
-            ("forge", "Forge"),
-            ("quilt-loader", "Quilt"),
-        ] {
-            if out.loader.is_none()
-                && let Some(v) = text(&f.dependencies[key])
-            {
-                out.loader = Some(format!("{name} {v}"));
-            }
-        }
-        for c in f.components {
-            let Some(v) = text(&c["version"]) else {
-                continue;
-            };
-            let loader = match c["uid"].as_str() {
-                Some("net.minecraft") => {
-                    out.minecraft_version.get_or_insert(v);
-                    continue;
-                }
-                Some("net.minecraftforge") => "Forge",
-                Some("net.neoforged") => "NeoForge",
-                Some("net.fabricmc.fabric-loader") => "Fabric",
-                Some("org.quiltmc.quilt-loader") => "Quilt",
-                _ => continue,
-            };
-            out.loader.get_or_insert_with(|| format!("{loader} {v}"));
-        }
+    let pack = identity::pack_identity(root);
+    InstanceMetadata {
+        name: pack.name,
+        version: pack.version,
+        minecraft_version: pack.minecraft_version,
+        loader: pack.loader,
+        icon: ICON_FILES.iter().find_map(|file| icon(&root.join(file))),
     }
-    if out.name.is_none()
-        && let Ok(bytes) = bounded(&root.join(CONFIG_FILE), 64 * 1024)
-        && let Ok(cfg) = std::str::from_utf8(&bytes)
-    {
-        out.name = cfg
-            .lines()
-            .find_map(|l| l.strip_prefix("name=").and_then(label))
-            .map(str::to_owned);
-    }
-    out.name = out
-        .name
-        .or_else(|| label(root.file_name()?.to_str()?).map(str::to_owned));
-    out.icon = ICON_FILES.iter().find_map(|file| icon(&root.join(file)));
-    out
 }
 
 #[derive(Default)]
@@ -714,17 +613,21 @@ impl Workbench {
         Ok((grant, !manual))
     }
 
-    /// Rebuild the automatic export when reviewed rows changed after it and
-    /// return the new one; `None` when there is none or it is current. The
-    /// new folder appears whole and takes the old one's place, or a free name
-    /// beside it when the old folder cannot move; then the receipt follows
-    /// and a leftover old folder is removed. A failure keeps the old export.
+    /// Rebuild the automatic export when reviewed rows changed after it, or
+    /// once when it predates player names (0.1.5: fixed names, the lock
+    /// inside its ZIPs), and return the new one; `None` when there is none or
+    /// it is current. The new folder appears whole and takes the old one's
+    /// place, or a free name beside it when the old folder cannot move; then
+    /// the receipt follows and a leftover old folder is removed. A failure
+    /// keeps the old export and its receipt.
     pub(crate) fn refresh_auto_export(&self, job: &JobDir) -> Result<Option<ExportResult>, String> {
         let Some(previous) = Notes::new(self, job)?.get::<AutoExportReceipt>("auto")? else {
             return Ok(None);
         };
         // A receipt from before revisions were recorded predates any review.
-        if previous.revision.unwrap_or(0) == Review::new(job).revision().map_err(detail)? {
+        if previous.names.is_some()
+            && previous.revision.unwrap_or(0) == Review::new(job).revision().map_err(detail)?
+        {
             return Ok(None);
         }
         let fresh = self.export_into(job, &job.dir.join("exports"))?;
@@ -944,6 +847,7 @@ mod tests {
     use super::*;
     use crate::{FolderPurpose, Shell};
     use moru_translate::{JobRecord, JobState};
+    use serde_json::Value;
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
@@ -1215,7 +1119,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        fs::write(f.pack.join("manifest.json"), br#"{"name":"Local Pack","version":"2.0","minecraft":{"version":"1.21","modLoaders":[{"id":"neoforge-21"}]}}"#).unwrap();
+        fs::write(f.pack.join("manifest.json"), br#"{"manifestType":"minecraftModpack","name":"Local Pack","version":"2.0","minecraft":{"version":"1.21","modLoaders":[{"id":"neoforge-21"}]}}"#).unwrap();
         wb.select(f.pack.clone(), false).unwrap();
         assert_eq!(
             wb.selection().unwrap().metadata.loader.as_deref(),
@@ -1309,9 +1213,13 @@ mod tests {
     fn metadata_does_not_follow_symlinks_or_hardlinks() {
         let f = Fixture::new();
         let outside = f._tmp.path().join("unrelated");
-        fs::write(&outside, b"{\"name\":\"Never read\"}").unwrap();
+        fs::write(
+            &outside,
+            br#"{"manifestType":"minecraftModpack","name":"Never read"}"#,
+        )
+        .unwrap();
         std::os::unix::fs::symlink(&outside, f.pack.join("manifest.json")).unwrap();
-        fs::hard_link(&outside, f.pack.join("instance.json")).unwrap();
+        fs::hard_link(&outside, f.pack.join("minecraftinstance.json")).unwrap();
         assert_eq!(instance_metadata(&f.pack).name.as_deref(), Some("pack"));
         let alias = f._tmp.path().join("alias");
         std::os::unix::fs::symlink(&f.pack, &alias).unwrap();
@@ -1419,7 +1327,7 @@ mod tests {
         let wb = f.open();
         fs::write(
             f.pack.join("manifest.json"),
-            br#"{"name":"FTB Evolution Lite","version":"1.4.0"}"#,
+            br#"{"manifestType":"minecraftModpack","name":"FTB Evolution Lite","version":"1.4.0"}"#,
         )
         .unwrap();
         let file = "kubejs/assets/pack/lang/en_us.json";
@@ -1525,6 +1433,91 @@ mod tests {
         }
         wb.open_export_folder("old".into()).await.unwrap();
         assert_eq!(*lock(&f.shell.opened), [folder]);
+    }
+
+    #[tokio::test]
+    async fn opening_a_0_1_5_job_rebuilds_its_automatic_export_once_and_leaves_manual_ones() {
+        use moru_core::archive::{Archive, NewMember, write_zip};
+
+        let f = Fixture::new();
+        let wb = f.open();
+        let job = f.job(&wb, "legacy");
+        let file = "kubejs/assets/pack/lang/en_us.json";
+        fs::create_dir_all(f.pack.join(file).parent().unwrap()).unwrap();
+        fs::write(f.pack.join(file), br#"{"gui.book":"Read the book"}"#).unwrap();
+        job.write_result(&serde_json::json!({
+            "job": "legacy",
+            "entries": [{"file": file, "key": "gui.book", "source_text": "Read the book",
+                "translated_text": "책 읽기", "errors": [], "status": "passed"}],
+            "stats": moru_translate::Stats { total_entries: 1, ..Default::default() }
+        }))
+        .unwrap();
+        // What 0.1.5 left: fixed names, the lock inside each ZIP, no names in the receipt.
+        let zip = write_zip(&[
+            NewMember {
+                name: "kubejs/assets/pack/lang/ko_kr.json",
+                data: r#"{"gui.book":"책 읽기"}"#.as_bytes(),
+                deflate: false,
+            },
+            NewMember {
+                name: "moru.lock",
+                data: b"{}",
+                deflate: false,
+            },
+        ])
+        .unwrap();
+        let old = job.dir.join("exports/moru-YMCydd");
+        fs::create_dir_all(&old).unwrap();
+        for name in ["overrides.zip", "overrides_bilingual.zip"] {
+            fs::write(old.join(name), &zip).unwrap();
+        }
+        fs::write(old.join("moru.lock"), b"{}").unwrap();
+        let notes = Notes::new(&wb, &job).unwrap();
+        let mut receipt = serde_json::to_value(DirectoryGrant::capture(&old).unwrap()).unwrap();
+        receipt["present"] = serde_json::json!(0b11010);
+        notes.put("auto", receipt).unwrap();
+        // A folder the person exported to is never rebuilt or removed.
+        let picked = f.data.join("exports/moru-manual");
+        fs::create_dir(&picked).unwrap();
+        fs::write(picked.join("overrides.zip"), &zip).unwrap();
+        notes
+            .put("manual", DirectoryGrant::capture(&picked).unwrap())
+            .unwrap();
+
+        let fresh = wb.refresh_export("legacy".into()).await.unwrap().unwrap();
+        assert_eq!(
+            Path::new(&fresh.directory),
+            dunce::simplified(&job.dir.join("exports/pack 한글패치"))
+        );
+        let names: BTreeMap<_, _> = fresh
+            .files
+            .iter()
+            .map(|path| (file_name(path), fresh.kinds[path]))
+            .collect();
+        assert_eq!(
+            names,
+            BTreeMap::from([
+                ("moru.lock".to_owned(), ExportKind::MoruLock),
+                (
+                    "pack 한글패치 덮어쓰기.zip".to_owned(),
+                    ExportKind::Overrides
+                ),
+                (
+                    "pack 한글패치 원문 병기 덮어쓰기.zip".to_owned(),
+                    ExportKind::OverridesBilingual
+                ),
+            ])
+        );
+        for path in fresh.files.iter().filter(|path| path.ends_with(".zip")) {
+            let members = Archive::open(Path::new(path)).unwrap().names();
+            assert!(!members.iter().any(|name| name.ends_with("moru.lock")));
+        }
+        assert!(!old.exists());
+        let manifest = wb.export_manifest("legacy".into()).await.unwrap().unwrap();
+        assert_eq!(manifest.files, fresh.files);
+        assert_eq!(fs::read(picked.join("overrides.zip")).unwrap(), zip);
+        // The receipt is current now: opening the job again rebuilds nothing.
+        assert!(wb.refresh_export("legacy".into()).await.unwrap().is_none());
     }
 
     fn file_name(path: &str) -> String {

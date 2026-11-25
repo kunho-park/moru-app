@@ -652,3 +652,118 @@ async fn manual_publish_rechecks_bound_directory_and_version_after_approval() {
         assert!(!job.dir.join("publication.json").exists());
     }
 }
+
+#[tokio::test]
+async fn publication_carries_the_launcher_name_version_game_and_loader() {
+    let api = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let origin = Url::parse(&format!("http://{}", api.local_addr().unwrap())).unwrap();
+    let mut fixture = Fixture::new(Some(origin.clone()));
+    let (sent, mut registrations) = async_mpsc::unbounded_channel();
+    let site = tokio::spawn(serve_site(api, origin, sent));
+    let file = "kubejs/assets/fixture/lang/en_us.json";
+    fs::create_dir_all(fixture.pack.join(file).parent().unwrap()).unwrap();
+    fs::write(
+        fixture.pack.join(file),
+        br#"{"gui.fixture.open":"Open the gate"}"#,
+    )
+    .unwrap();
+    // A CurseForge app instance as the app writes it: no top-level version.
+    let instance = json!({
+        "baseModLoader": {"name": "neoforge-21.1.172", "minecraftVersion": "1.21.1"},
+        "name": "FTB Evolution",
+        "gameVersion": "1.21.1",
+        "installedModpack": {"addonID": 1107203, "name": "FTB Evolution",
+            "installedFile": {"id": 6372421, "displayName": "FTB Evolution-1.11.0",
+                "fileNameOnDisk": "FTBEvolution-1.11.0.zip"}},
+        "manifest": {"manifestType": "minecraftModpack", "name": "FTB Evolution",
+            "version": "1.11.0", "minecraft": {"version": "1.21.1",
+                "modLoaders": [{"id": "neoforge-21.1.172", "primary": true}]}},
+        "installedAddons": [],
+    });
+    fs::write(
+        fixture.pack.join("minecraftinstance.json"),
+        instance.to_string(),
+    )
+    .unwrap();
+    let mut job = fixture.job();
+    job.record.options.minecraft_version = Some("1.21.1".into());
+    job.save().unwrap();
+    job.write_result(&json!({
+        "job": job.record.id,
+        "entries": [{"file": file, "key": "gui.fixture.open", "source_text": "Open the gate",
+            "translated_text": "문 열기", "errors": [], "status": "passed"}],
+        "stats": moru_translate::Stats { total_entries: 1, ..Default::default() },
+    }))
+    .unwrap();
+    let wb = fixture.wb.clone();
+    let id = job.record.id.clone();
+    let publishing = tokio::spawn(async move { wb.publish_job(id).await });
+    fixture.accept("번역 공개").await;
+    publishing.await.unwrap().unwrap();
+    let registration = registrations.recv().await.unwrap();
+    assert_eq!(registration["modpack_name"], "FTB Evolution");
+    assert_eq!(registration["modpack_version"], "1.11.0");
+    assert_eq!(registration["game_versions"], json!(["1.21.1"]));
+    assert_eq!(registration["loader"], "neoforge");
+    assert_eq!(registration["curseforge_id"], 1107203);
+    assert_eq!(registration["curseforge_file_id"], 6372421);
+    site.abort();
+}
+
+#[test]
+fn every_launcher_loader_form_files_under_its_kind() {
+    for (loader, kind) in [
+        ("neoforge-21.1.172", Some("neoforge")),
+        ("forge-47.2.0", Some("forge")),
+        ("Forge 47.2.0", Some("forge")),
+        ("NeoForge 21.1.172", Some("neoforge")),
+        ("Fabric 0.16.5", Some("fabric")),
+        ("fabric-loader-0.15.11-1.20.1", Some("fabric")),
+        ("1.20.1-forge-47.2.0", Some("forge")),
+        ("quilt_loader 0.26.4", Some("quilt")),
+        ("liteloader-1.12.2", None),
+    ] {
+        assert_eq!(loader_kind(loader), kind, "{loader}");
+    }
+}
+
+#[tokio::test]
+async fn a_vanilla_game_folder_is_never_published() {
+    // The installed app: the QA host only ever opens its own fixture.
+    let mut fixture = Fixture::new(None);
+    let root = fixture.pack.parent().unwrap().to_owned();
+    let games = [
+        "AppData/Roaming/.minecraft",
+        "Library/Application Support/minecraft",
+    ];
+    for (n, game) in games.into_iter().enumerate() {
+        let pack = root.join(game);
+        fs::create_dir_all(pack.join("mods")).unwrap();
+        let job = JobDir::create(
+            &fixture.wb.jobs_dir(),
+            JobRecord {
+                id: format!("vanilla-{n}"),
+                modpack: pack.to_str().unwrap().into(),
+                source: "en_us".into(),
+                target: "ko_kr".into(),
+                model: "mock/fixture".into(),
+                options: Default::default(),
+                state: JobState::Completed,
+                pause: None,
+                usage: Default::default(),
+                created_ms: 0,
+                updated_ms: 0,
+            },
+        )
+        .unwrap();
+        let refused = fixture
+            .wb
+            .publish_job(job.record.id.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(refused.contains("does not have a usable name"), "{refused}");
+    }
+    // Refused before anything is asked or sent.
+    assert!(fixture.prompts.try_recv().is_err());
+}

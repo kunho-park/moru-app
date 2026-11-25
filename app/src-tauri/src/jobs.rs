@@ -38,6 +38,8 @@ pub struct ScanSummary {
     files: usize,
     entries: usize,
     existing: usize,
+    /// Lines a run sends to the model, before memory or an earlier run answers them.
+    pending: usize,
     unsupported: Vec<String>,
     manual_review: Vec<String>,
     minecraft_version: Option<String>,
@@ -112,6 +114,7 @@ pub(crate) struct Scan {
 struct ScanWork {
     entries: usize,
     existing: usize,
+    pending: usize,
     batches: usize,
     bytes: usize,
 }
@@ -140,6 +143,7 @@ impl ScanWork {
                     EntryAction::Literal(_) => {}
                 }
             }
+            work.pending += count;
             work.batches += count
                 .div_ceil(DEFAULT_BATCH_SIZE)
                 .max(bytes.div_ceil(DEFAULT_MAX_BATCH_CHARS));
@@ -175,11 +179,13 @@ impl Scan {
         })
     }
 
-    pub(crate) fn counts(&self) -> (usize, usize, usize) {
+    /// Files, source lines, lines with a real translation, and lines to translate.
+    pub(crate) fn counts(&self) -> (usize, usize, usize, usize) {
         (
             self.files.len() + self.unsupported.len(),
             self.work.entries,
             self.work.existing,
+            self.work.pending,
         )
     }
 
@@ -215,7 +221,7 @@ impl Workbench {
             let scan = this
                 .scan_current(&selection.path, &pair, None, &|_| {})?
                 .expect("uninterrupted scan");
-            let (files, entries, existing) = scan.counts();
+            let (files, entries, existing, pending) = scan.counts();
             let estimates = this
                 .resolve_model(&this.settings().translate_model)
                 .ok()
@@ -227,6 +233,7 @@ impl Workbench {
                 files,
                 entries,
                 existing,
+                pending,
                 unsupported: scan.unsupported,
                 minecraft_version: scan.version,
                 manual_review: scan.manual_review,
@@ -286,7 +293,7 @@ impl Workbench {
     async fn approve_run(
         &self,
         pair: &LangPair,
-        folder: &Path,
+        place: &str,
         model: &moru_llm::Model,
         effort: Option<moru_llm::Effort>,
         scan: &Scan,
@@ -306,8 +313,9 @@ impl Workbench {
         } else {
             None
         };
-        let (files, entries, _) = scan.counts();
-        let (files, entries) = (count(files), count(entries));
+        // The lines the model is sent, as the start row and the estimate count them.
+        let (files, _, _, lines) = scan.counts();
+        let (files, lines) = (count(files), count(lines));
         let lang = Lang::of(&settings.ui_locale);
         let title = if resume {
             lang.pick([
@@ -321,15 +329,11 @@ impl Workbench {
         };
         let (name, pair) = (&model.name, format!("{} → {}", pair.source, pair.target));
         let question = match lang {
-            Lang::Ko => format!("{name} 모델로 {entries}줄을 번역할까요?"),
-            Lang::En => format!("Translate {entries} lines with {name}?"),
-            Lang::Ja => format!("{name} で {entries} 行を翻訳しますか？"),
-            Lang::Zh => format!("使用 {name} 翻译 {entries} 行吗？"),
+            Lang::Ko => format!("{name} 모델로 {lines}줄을 번역할까요?"),
+            Lang::En => format!("Translate {lines} lines with {name}?"),
+            Lang::Ja => format!("{name} で {lines} 行を翻訳しますか？"),
+            Lang::Zh => format!("使用 {name} 翻译 {lines} 行吗？"),
         };
-        let place = folder.file_name().map_or_else(
-            || path_text(folder),
-            |name| name.to_string_lossy().into_owned(),
-        );
         let counts = match lang {
             Lang::Ko => format!("{place} · {pair} · 파일 {files}"),
             Lang::En => format!("{place} · {pair} · {files} files"),
@@ -409,7 +413,8 @@ impl Workbench {
 
     /// One approval covers the whole selection, sent a few model batches at
     /// a time. Each slice has its own deadline and reports progress; a
-    /// cancel keeps the finished slices and sends nothing more.
+    /// cancel, or a provider that stopped answering, keeps the finished
+    /// slices and sends nothing more.
     pub async fn review_retranslate(
         &self,
         id: String,
@@ -457,18 +462,18 @@ impl Workbench {
         emit(RetranslateEvent::Progress { done: 0, total });
         let deadline = Duration::from_secs(600);
         let mut sent = 0;
-        let mut unsent = None;
+        let mut unsent: Option<String> = None;
         for part in rows.chunks(job.record.options.batch_size.max(1) * 4) {
             let answer = tokio::select! {
                 biased;
                 _ = control.stopped() => {
-                    unsent = Some(CANCELLED);
+                    unsent = Some(CANCELLED.into());
                     break;
                 }
                 answer = tokio::time::timeout(deadline, review.retranslate(part, &model)) => answer,
             };
             let Ok(answer) = answer else {
-                unsent = Some(TIMED_OUT);
+                unsent = Some(TIMED_OUT.into());
                 break;
             };
             let answer = answer.map_err(detail)?;
@@ -476,13 +481,18 @@ impl Workbench {
             preview.failures.extend(answer.failures);
             sent += part.len();
             emit(RetranslateEvent::Progress { done: sent, total });
+            // A spent quota or a lost connection fails every later slice too.
+            if answer.stopped.is_some() {
+                unsent = answer.stopped;
+                break;
+            }
         }
         if let Some(reason) = unsent {
             preview
                 .failures
                 .extend(rows[sent..].iter().map(|id| RetranslateFailure {
                     id: id.clone(),
-                    errors: vec![reason.to_owned()],
+                    errors: vec![reason.clone()],
                 }));
             emit(RetranslateEvent::Progress { done: total, total });
         }
@@ -664,7 +674,8 @@ mod tests {
                 "stat.plugin": "JEI",
             }),
         );
-        assert_eq!(partial.counts(), (1, 11, 1));
+        // Four literals and one real translation leave six lines for the model.
+        assert_eq!(partial.counts(), (1, 11, 1, 6));
         let untranslated = scan_lang(
             &json!({
                 "gui.copy": "Read the guide",
@@ -676,6 +687,7 @@ mod tests {
             }),
             &json!({}),
         );
+        assert_eq!(untranslated.counts(), (1, 6, 0, 6));
         assert!(partial.estimate(&model).unwrap().0 > 0.0);
         assert_eq!(partial.estimate(&model), untranslated.estimate(&model));
 
@@ -683,7 +695,7 @@ mod tests {
             &json!({"gui.keep": "Find %s in JEI", "stat.energy": "FE"}),
             &json!({"gui.keep": "JEI에서 %s를 찾아요"}),
         );
-        assert_eq!(translated.counts(), (1, 2, 1));
+        assert_eq!(translated.counts(), (1, 2, 1, 0));
         assert_eq!(translated.estimate(&model), Some((0.0, 0.0)));
     }
 }

@@ -392,16 +392,23 @@ async fn listed_instances_carry_launcher_metadata_and_never_a_path_as_name() {
         None,
     );
     let unix = game(&cf, "Unix", None);
-    let manifest = serde_json::json!({ "name": unix.to_str().unwrap() });
+    let manifest = serde_json::json!({
+        "manifestType": "minecraftModpack",
+        "name": unix.to_str().unwrap(),
+    });
     fs::write(unix.join("manifest.json"), manifest.to_string()).unwrap();
     let drive = game(&cf, "Drive", None);
     fs::write(
         drive.join("manifest.json"),
-        r#"{"name":"C:\\Users\\someone\\Pack"}"#,
+        r#"{"manifestType":"minecraftModpack","name":"C:\\Users\\someone\\Pack"}"#,
     )
     .unwrap();
     let spoofed = game(&cf, "Spoofed", None);
-    fs::write(spoofed.join("manifest.json"), "{\"name\":\"\u{202e}kcap\"}").unwrap();
+    fs::write(
+        spoofed.join("manifest.json"),
+        "{\"manifestType\":\"minecraftModpack\",\"name\":\"\u{202e}kcap\"}",
+    )
+    .unwrap();
 
     let list = workbench.list_launchers().await.unwrap();
     let row = |path: &Path| {
@@ -474,12 +481,15 @@ async fn listed_metadata_is_bounded_read_once_and_dropped_with_its_instance() {
         None,
     );
     let manifest = pack.join("manifest.json");
-    fs::write(&manifest, r#"{"name":"First","version":"1.0"}"#).unwrap();
+    let manifest_with = |name: &str, version: &str| {
+        format!(r#"{{"manifestType":"minecraftModpack","name":"{name}","version":"{version}"}}"#)
+    };
+    fs::write(&manifest, manifest_with("First", "1.0")).unwrap();
     assert_eq!(only(&workbench).await.name, "First");
 
     // Same size and time: the next listing reuses what it read.
     let modified = fs::metadata(&manifest).unwrap().modified().unwrap();
-    fs::write(&manifest, r#"{"name":"Other","version":"1.0"}"#).unwrap();
+    fs::write(&manifest, manifest_with("Other", "1.0")).unwrap();
     fs::File::options()
         .write(true)
         .open(&manifest)
@@ -488,7 +498,7 @@ async fn listed_metadata_is_bounded_read_once_and_dropped_with_its_instance() {
         .unwrap();
     assert_eq!(only(&workbench).await.name, "First");
 
-    fs::write(&manifest, r#"{"name":"Second","version":"2.0"}"#).unwrap();
+    fs::write(&manifest, manifest_with("Second", "2.0")).unwrap();
     let changed = only(&workbench).await;
     assert_eq!(
         (changed.name.as_str(), changed.version.as_deref()),
@@ -500,12 +510,6 @@ async fn listed_metadata_is_bounded_read_once_and_dropped_with_its_instance() {
     let pad = "x".repeat(crate::locations::META_LIMIT);
     write!(huge, r#"{{"name":"Huge","pad":"{pad}"}}"#).unwrap();
     drop(huge);
-    let long = "L".repeat(81);
-    fs::write(
-        pack.join("instance.json"),
-        format!(r#"{{"name":"{long}"}}"#),
-    )
-    .unwrap();
     assert_eq!(only(&workbench).await.name, "Second");
 
     fs::remove_dir_all(&pack).unwrap();

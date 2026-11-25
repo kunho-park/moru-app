@@ -3,6 +3,7 @@ use tokio::runtime::Handle;
 use uuid::Uuid;
 
 use super::*;
+use crate::locations::identity::pack_identity;
 
 /// A lease controls one invocation, not every future resume of the same journal.
 struct Run<'a> {
@@ -322,11 +323,23 @@ impl<'a> Run<'a> {
             return Ok(None);
         }
         let facts = self.wb.resolve_model(&job.record.model)?;
+        // The name the launcher list shows and a publication carries. A pack
+        // without one, such as a vanilla game folder, is never published: its
+        // folders say nothing about it, or name its owner.
+        let name = pack_identity(&folder).name;
+        let upload = upload && name.is_some();
+        if name.is_none() && job.record.options.auto_publish {
+            job.record.options.auto_publish = false;
+            job.save().map_err(detail)?;
+        }
+        let place = name
+            .or_else(|| Some(folder.file_name()?.to_str()?.to_owned()))
+            .unwrap_or_else(|| path_text(&folder));
         self.phase("approval");
         if self
             .interruptible(self.wb.approve_run(
                 &pair,
-                &folder,
+                &place,
                 &facts,
                 job.record.options.reasoning_effort,
                 &scan,

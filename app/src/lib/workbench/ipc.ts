@@ -68,6 +68,8 @@ export type Scan = LanguagePair & {
   files: number;
   entries: number;
   existing: number;
+  /** Lines a run sends to the model, before reuse from memory or an earlier run. */
+  pending: number;
   unsupported: string[];
   manual_review: string[];
   minecraft_version: string | null;

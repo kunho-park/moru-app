@@ -105,6 +105,14 @@ export class JobRun {
     this.signal = null;
     const last = this.phases.at(-1);
     if (last && last.ended === null) Object.assign(last, { ended: this.ended, stopped: state !== 'completed' });
+    // A completed job can still fail to save or publish its files.
+    if (result?.export_error) this.#stop('export');
+    if (result?.publication_error) this.#stop('publish');
     this.preparing = null;
+  }
+
+  #stop(phase: PrepPhase): void {
+    const stage = this.phases.findLast(stage => stage.phase === phase);
+    if (stage) stage.stopped = true;
   }
 }

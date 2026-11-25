@@ -92,6 +92,7 @@ test('known local refusals get a short cause; anything else stays generic', () =
     ['no translated rows can be delivered', 'nothingToPublish'],
     ['no installable translations in this job', 'nothingToPublish'],
     ['Use a public pack name and version, not a local path.', 'localPathName'],
+    ['The selected modpack does not have a usable name.', 'unnamedPack'],
   ] as const;
   for (const locale of locales) {
     const text = publicationCopy(locale);

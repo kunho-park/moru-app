@@ -341,7 +341,16 @@ async fn preflight_fixture(
     origin: Url,
     confirm: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Workbench {
-    let pack = root.canonicalize().unwrap().join("pack");
+    preflight_fixture_at(root, "pack", origin, confirm).await
+}
+
+async fn preflight_fixture_at(
+    root: &Path,
+    folder: &str,
+    origin: Url,
+    confirm: impl Fn() -> bool + Send + Sync + 'static,
+) -> Workbench {
+    let pack = root.canonicalize().unwrap().join(folder);
     let lang = pack.join("kubejs/assets/fixture/lang");
     fs::create_dir_all(&lang).unwrap();
     fs::write(
@@ -832,5 +841,123 @@ async fn retrying_failed_rows_asks_once_and_keeps_every_deadline_slice() {
     tokio::select! {
         () = provider => unreachable!(),
         done = tokio::time::timeout(Duration::from_secs(15), scenario) => done.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn a_spent_quota_sends_no_further_retry_slices() {
+    let temp = tempfile::tempdir().unwrap();
+    let (socket, origin) = listener().await;
+    let wb = preflight_fixture(temp.path(), origin, || true).await;
+    let job = JobDir::create(
+        &wb.jobs_dir(),
+        JobRecord {
+            id: "quota".into(),
+            modpack: path_text(&temp.path().canonicalize().unwrap().join("pack")),
+            source: "en_us".into(),
+            target: "ko_kr".into(),
+            model: "ollama/fixture".into(),
+            // One row per model batch: six rows need two slices.
+            options: JobOptions {
+                batch_size: 1,
+                max_refine: 0,
+                ..JobOptions::default()
+            },
+            state: JobState::Completed,
+            pause: None,
+            usage: Default::default(),
+            created_ms: 1,
+            updated_ms: 2,
+        },
+    )
+    .unwrap();
+    let entries: Vec<_> = (0..6)
+        .map(|n| {
+            json!({
+                "file": "kubejs/assets/fixture/lang/en_us.json",
+                "key": format!("gui.fixture.door{n}"),
+                "source_text": format!("Open door {n}"),
+                "translated_text": null,
+                "status": "failed",
+                "errors": ["missing translation for this key"],
+            })
+        })
+        .collect();
+    job.write_result(&json!({"job": "quota", "entries": entries}))
+        .unwrap();
+    let calls = Mutex::new(0);
+    let provider = serve(socket, "200 OK", "application/x-ndjson", |path, _| {
+        if path == "POST /api/show HTTP/1.1" {
+            return "{}".into();
+        }
+        *lock(&calls) += 1;
+        format!("{}\n", json!({"error": "insufficient_quota"}))
+    });
+    let scenario = async {
+        let ids: Vec<_> = wb
+            .review_rows("quota".into(), ReviewFilter::Failed)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        let progress = Mutex::new(Vec::new());
+        let preview = wb
+            .review_retranslate("quota".into(), ids.clone(), |event| {
+                if let RetranslateEvent::Progress { done, total } = event {
+                    lock(&progress).push((done, total));
+                }
+            })
+            .await
+            .unwrap();
+        // The first slice stops at its first request; the second is never sent.
+        assert_eq!(*lock(&calls), 1);
+        assert_eq!(*lock(&progress), [(0, 6), (4, 6), (6, 6)]);
+        assert!(preview.changes.is_empty());
+        let failed: Vec<_> = preview.failures.iter().map(|failure| &failure.id).collect();
+        assert_eq!(failed, ids.iter().collect::<Vec<_>>());
+        let reason = &preview.failures[0].errors;
+        assert!(reason[0].starts_with("Model quota exhausted"), "{reason:?}");
+        assert!(
+            preview
+                .failures
+                .iter()
+                .all(|failure| &failure.errors == reason)
+        );
+    };
+    tokio::select! {
+        () = provider => unreachable!(),
+        done = tokio::time::timeout(Duration::from_secs(15), scenario) => done.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn a_vanilla_game_folder_runs_private_even_with_publishing_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let (model, origin) = listener().await;
+    // A local model asks only before publishing: a prompt here, declined, fails the run.
+    let wb =
+        preflight_fixture_at(temp.path(), "AppData/Roaming/.minecraft", origin, || false).await;
+    assert!(
+        wb.selected_instance()
+            .await
+            .unwrap()
+            .unwrap()
+            .name
+            .is_none()
+    );
+    let run = wb.start_job("en_us".into(), "ko_kr".into(), true, |event| {
+        if let JobEvent::Started { job, .. } = event {
+            assert!(!job.auto_publish);
+        }
+    });
+    tokio::select! {
+        () = serve(model, "200 OK", "application/x-ndjson", model_reply) => unreachable!(),
+        result = tokio::time::timeout(Duration::from_secs(15), run) => {
+            let done = result.unwrap().unwrap();
+            assert_eq!(done.job.state, JobState::Completed);
+            assert!(!done.job.auto_publish);
+            assert!(done.publication.is_none() && done.publication_error.is_none());
+        }
     }
 }

@@ -75,7 +75,7 @@
           <Check aria-hidden="true" /><b>{wb.text.scanned}</b><span>{wb.text.files} {wb.number(wb.checked.files)} · {wb.text.strings} {wb.number(wb.checked.entries)}</span>
           <button type="button" class="control quiet" disabled={busy} onclick={() => wb.scanSelected()}><RefreshCw size={14} strokeWidth={1.5} aria-hidden="true" />{wb.text.refresh}</button>
         </div>
-        <div class="step"><Check aria-hidden="true" /><b>{wb.text.existing}</b><span>{wb.number(wb.checked.existing)} · {wb.text.pending} {wb.number(wb.checked.entries - wb.checked.existing)}</span></div>
+        <div class="step"><Check aria-hidden="true" /><b>{wb.text.existing}</b><span>{wb.number(wb.checked.existing)} · {wb.text.pending} {wb.number(wb.checked.pending)}</span></div>
       {:else if wb.scanning}
         <div class="step" role="status"><CircleDot class="active" aria-hidden="true" /><b>{wb.text.scanning}</b></div>
       {:else}
@@ -96,7 +96,7 @@
     {#if wb.checked}
       {#if !wb.checked.entries}
         <p class="warning-text" role="status">{wb.text.emptyScan}</p>
-      {:else if wb.checked.existing === wb.checked.entries}
+      {:else if !wb.checked.pending}
         <p class="ok-text" role="status">{wb.text.allTranslated}</p>
       {/if}
       {#if wb.checked.unsupported.length}
@@ -113,7 +113,7 @@
       {/if}
       {#if wb.live && !wb.liveId}
         <p class="factline" role="status">{wb.text.starting}</p>
-      {:else if wb.checked.entries > wb.checked.existing}
+      {:else if wb.checked.pending}
         <StartControls {wb} />
       {/if}
     {/if}

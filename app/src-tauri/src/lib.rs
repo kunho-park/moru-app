@@ -415,12 +415,22 @@ impl Workbench {
     }
 
     fn select(&self, path: PathBuf, is_example: bool) -> Result<String, String> {
+        self.select_with(path, is_example, None)
+    }
+
+    /// `metadata`: what a launcher listing already read for this folder.
+    fn select_with(
+        &self,
+        path: PathBuf,
+        is_example: bool,
+        metadata: Option<InstanceMetadata>,
+    ) -> Result<String, String> {
         let visible = path
             .to_str()
             .ok_or("The folder path must be valid Unicode.")?
             .to_owned();
         let grant = locations::DirectoryGrant::capture(&path)?;
-        let metadata = grant.metadata();
+        let metadata = metadata.unwrap_or_else(|| grant.metadata());
         *lock(&self.0.selected) = Some(Selection {
             path,
             is_example,

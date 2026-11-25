@@ -10,6 +10,8 @@
   import { pace, reopens, roughSeconds } from './runFigures';
   import type { WorkbenchState } from './state.svelte';
   import Stepper from './Stepper.svelte';
+  import { askingFiles } from './termDesk';
+  import { termCopy } from './termCopy';
   import { limits } from './translationDefaults';
   import { workerCopy } from './workerCopy';
 
@@ -53,6 +55,9 @@
   let pending = $derived(lanePage(log ? undefined : run?.files.pending, active, pendingPage));
   let done = $derived(lanePage(log ? undefined : run?.files.complete, active, donePage));
   let last = $derived(activity.replies);
+  // Lanes waiting on the term agent; a question can only be answered while the run goes on.
+  let asking = $derived(current && run ? askingFiles(run.terms) : null);
+  let termText = $derived(termCopy(wb.locale));
 
   /** Scroll `target` into view inside its own pane; the window never moves. */
   function reveal(target: Element, block: 'start' | 'nearest') {
@@ -218,9 +223,11 @@
         {#each active as [path, requests] (path)}
           {@const file = run.files.get(path)}
           {@const previous = last.get(path)}
-          <div class="lane">
+          {@const asks = asking?.has(path) ?? false}
+          <div class="lane" role="group" aria-label={`${laneName(path)}${asks ? ` · ${termText.asking}` : ''}`}>
             <div class="lane-heading">
               <i class="dot"></i><strong title={path}>{laneName(path)}</strong>
+              {#if asks}<span class="asking">{termText.asking}</span>{/if}
               {#if file}<span>{wb.number(file.done)} <em>/ {wb.number(file.total)}</em></span>{/if}
             </div>
             <span class="path-tail lane-path mono" title={path}><bdi>{path}</bdi></span>
@@ -346,6 +353,7 @@
   .lane-heading span, .compact-count { margin-inline-start: auto; flex: none; font-variant-numeric: tabular-nums; }
   .lane-heading em { color: var(--fg-subtle); font-style: normal; }
   .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--tone-1); }
+  .lane-heading .asking { margin-inline-start: 0; padding: 0 5px; border-radius: var(--radius-control); color: var(--info); background: var(--info-soft); font-size: var(--text-2xs); }
   .lane:nth-of-type(3n + 2) .dot { background: var(--tone-2); }
   .lane:nth-of-type(3n) .dot { background: var(--tone-3); }
   .lane-path { color: var(--fg-muted); font-size: var(--text-xs); }

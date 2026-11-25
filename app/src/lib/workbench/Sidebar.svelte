@@ -20,9 +20,12 @@
   // The review pane and windows up to 800 px show the sidebar as icons only.
   const narrow = new MediaQuery('max-width: 800px');
   let compact = $derived(wb.pane === 'review' && wb.dialog?.kind !== 'models' && wb.dialog?.kind !== 'settings');
+  let rail = $derived(compact || narrow.current);
   let selecting = $state(false);
   const selected = new SvelteSet<string>();
-  let choosing = $derived(selecting && wb.jobs.length > 0 && !compact && !narrow.current);
+  let choosing = $derived(selecting && wb.jobs.length > 0);
+  // The icon rail opens as a drawer over the conversation to choose jobs.
+  let drawer = $derived(choosing && rail);
   let picked = $derived(wb.jobs.filter((job) => selected.has(job.id) && !wb.jobRunning(job)));
 
   async function toggleSearch() {
@@ -45,11 +48,25 @@
     if (inside) { await tick(); selectToggle?.focus(); }
   }
 
+  async function startChoosing() {
+    selecting = true;
+    if (!rail) return;
+    await tick();
+    nav?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')?.focus();
+  }
+
   async function remove() {
-    await wb.deleteJobs(picked.map((job) => job.id));
+    const answered = await wb.deleteJobs(picked.map((job) => job.id));
     for (const id of [...selected]) if (!wb.jobs.some((job) => job.id === id)) selected.delete(id);
-    // Jobs the app kept stay chosen for another try.
-    if (!selected.size) await leave();
+    // The wide list keeps jobs the app kept chosen for another try; the drawer
+    // closes once the app answered.
+    if (!selected.size || (drawer && answered)) await leave();
+  }
+
+  function outside(event: PointerEvent) {
+    if (!drawer || wb.deleting || !(event.target instanceof Element) || nav?.contains(event.target) ||
+      event.target.closest('dialog')) return;
+    void leave();
   }
 
   function escape(event: KeyboardEvent) {
@@ -63,7 +80,7 @@
   }
 </script>
 
-<svelte:window onkeydown={escape} />
+<svelte:window onkeydown={escape} onpointerdown={outside} />
 
 {#snippet face(job: Job)}
   {#if job.instance?.icon}<img class="job-icon" src={job.instance.icon} alt="" />{:else}<PackMark name={jobName(job)} />{/if}
@@ -111,7 +128,8 @@
   {/if}
 {/snippet}
 
-<nav bind:this={nav} class={{ compact }} aria-label={wb.text.workbench}>
+{#if drawer}<div class="scrim" aria-hidden="true"></div>{/if}
+<nav bind:this={nav} class={{ compact: compact && !drawer, drawer }} aria-label={wb.text.workbench}>
   <div class="new-controls">
     <button class="control new-job" type="button" title={wb.text.newJob} aria-label={wb.text.newJob} onclick={() => { wb.close(); wb.newJob(); }}>
       <Plus size={15} strokeWidth={1.5} /><span class="side-label">{wb.text.newJob}</span>
@@ -119,10 +137,8 @@
     {#if wb.jobs.length}
       <button type="button" class="icon-control quiet" title={wb.text.searchJobs} aria-label={wb.text.searchJobs}
         aria-expanded={finding} onclick={toggleSearch}><Search size={16} strokeWidth={1.5} /></button>
-      {#if !compact && !narrow.current}
-        <button type="button" class="icon-control quiet" bind:this={selectToggle} title={wb.text.selectJobs} aria-label={wb.text.selectJobs}
-          aria-pressed={choosing} onclick={() => (choosing ? leave() : (selecting = true))}><ListChecks size={16} strokeWidth={1.5} /></button>
-      {/if}
+      <button type="button" class="icon-control quiet" bind:this={selectToggle} title={wb.text.selectJobs} aria-label={wb.text.selectJobs}
+        aria-pressed={choosing} onclick={() => (choosing ? leave() : startChoosing())}><ListChecks size={16} strokeWidth={1.5} /></button>
     {/if}
   </div>
   {#if finding}
@@ -210,4 +226,13 @@
     .new-job, .side-action { justify-content: center; padding-inline: 0; }
     .search-box { position: absolute; z-index: 2; top: 48px; left: 100%; width: 200px; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface); }
   }
+  /* Choosing jobs from the icon rail: the full list floats over the conversation. */
+  .scrim { position: absolute; z-index: 5; inset: 0; background: color-mix(in srgb, var(--bg-deep) 68%, transparent); }
+  .drawer { position: absolute; z-index: 6; inset-block: 0; inset-inline-start: 0; width: min(var(--app-sidebar), calc(100% - 64px)); box-shadow: var(--shadow-pop); }
+  .drawer .side-label { display: inline; }
+  .drawer .sidebar-heading { display: flex; }
+  .drawer .new-controls { flex-direction: row; padding-inline: 12px; }
+  .drawer .new-job, .drawer .side-action { justify-content: start; padding-inline: 8px; }
+  .drawer .tool-launch { flex-direction: row; }
+  .drawer .search-box { position: relative; z-index: auto; top: auto; left: auto; width: auto; border: 0; background: none; }
 </style>

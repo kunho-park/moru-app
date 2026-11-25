@@ -75,6 +75,11 @@ export function askingLanes(messages: readonly TermMessage[]): Set<number> {
   return new Set(termThread(messages).open.flatMap(question => question.from.kind === 'lane' ? [question.from.request_id] : []));
 }
 
+/** Files whose lane has a question still waiting for the term agent. */
+export function askingFiles(messages: readonly TermMessage[]): Set<string> {
+  return new Set(termThread(messages).open.flatMap(question => question.from.kind === 'lane' ? [question.from.file] : []));
+}
+
 /** The newest turns holding at least `limit` messages, and how many older messages stay hidden. */
 export function recentTurns(turns: readonly TermTurn[], limit: number): { shown: TermTurn[]; hidden: number } {
   let count = 0, start = turns.length;

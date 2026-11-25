@@ -433,9 +433,10 @@ export class WorkbenchState {
   }
 
   /** Delete jobs behind one native question. Declining deletes nothing; jobs
-   * the app kept are counted by cause in one notice. */
-  async deleteJobs(ids: string[]): Promise<void> {
-    if (!ids.length || this.deleting || this.connection !== 'connected') return;
+   * the app kept are counted by cause in one notice. True once the app
+   * answered with what it deleted and kept; false when declined or failed. */
+  async deleteJobs(ids: string[]): Promise<boolean> {
+    if (!ids.length || this.deleting || this.connection !== 'connected') return false;
     this.deleting = true;
     this.notice = null;
     try {
@@ -444,8 +445,10 @@ export class WorkbenchState {
       this.#forgetJobs(new Set([...deleted, ...refused.flatMap(item => item.reason === 'missing' ? [item.id] : [])]));
       const notice = this.#refusalNotice(refused);
       if (notice) this.notice = notice;
+      return true;
     } catch (error) {
       if (errorDetail(error) !== 'Cancelled by the user.') this.notify('error', error);
+      return false;
     } finally {
       this.deleting = false;
     }

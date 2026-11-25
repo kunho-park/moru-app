@@ -462,7 +462,7 @@ fn a_duplicate_is_asked_and_decided_per_kind_of_key() {
             .unwrap()
             .is_empty()
     );
-    assert!(desk.sweep(&|_, _| None).is_empty());
+    assert!(desk.sweep().is_empty());
 }
 
 #[test]
@@ -604,14 +604,16 @@ fn a_row_that_ignores_a_decision_its_batch_saw_is_a_violation() {
 }
 
 #[test]
-fn the_persons_glossary_settles_a_duplicate_without_a_call() {
+fn a_row_ignoring_the_persons_rule_is_settled_for_that_rule_only() {
     let desk = Desk::default();
-    let base = |_: &str, term: &str| (term == "Storm Hammer").then(|| "폭풍 망치".to_owned());
+    let base = |_: &str, term: &str| {
+        (term == "Storm Hammer").then(|| ("폭풍 망치".to_owned(), Vec::new()))
+    };
     let lane = Sender::Lane {
         request_id: 1,
         file: "f".into(),
     };
-    desk.observe(
+    let followed = desk.observe(
         &[row("a", "item.a", "Storm Hammer", "폭풍 망치")],
         &lane,
         1,
@@ -620,6 +622,7 @@ fn the_persons_glossary_settles_a_duplicate_without_a_call() {
         &base,
         true,
     );
+    assert!(followed.is_empty());
     let raised = desk.observe(
         &[row("a", "item.b", "Storm Hammer", "스톰 해머")],
         &lane,
@@ -629,19 +632,98 @@ fn the_persons_glossary_settles_a_duplicate_without_a_call() {
         &base,
         true,
     );
-    let [Raised::Settled(_, entry)] = raised.as_slice() else {
+    let [Raised::Settled(question, entry)] = raised.as_slice() else {
         panic!("not settled")
     };
+    assert_eq!(question.reason, Reason::Violation);
+    assert_eq!(question.rows.len(), 1);
     assert_eq!(entry.origin, LedgerOrigin::User);
-    assert_eq!(
-        desk.duplicates(),
-        [(
-            "Storm Hammer".to_owned(),
-            "object".to_owned(),
-            "폭풍 망치".to_owned()
-        )]
-    );
+    assert_eq!(entry.key_scope, Vec::<String>::new());
+    assert!(desk.duplicates().is_empty());
     assert_eq!(desk.open_count(), 0);
+}
+
+/// `Charge` under two scoped rules of the person's: `item.a.*` → 충전 and
+/// `item.b.*` → 돌진.
+fn charge_rules(key: &str, term: &str) -> Option<(String, Vec<String>)> {
+    if term != "Charge" {
+        return None;
+    }
+    if key.starts_with("item.a.") {
+        Some(("충전".to_owned(), vec!["item.a.*".to_owned()]))
+    } else if key.starts_with("item.b.") {
+        Some(("돌진".to_owned(), vec!["item.b.*".to_owned()]))
+    } else {
+        None
+    }
+}
+
+fn observe_charge(desk: &Desk, key: &str, output: &str, batch: u64) -> Vec<Raised> {
+    desk.observe(
+        &[row("f", key, "Charge", output)],
+        &Sender::Lane {
+            request_id: batch,
+            file: "f".into(),
+        },
+        batch,
+        0,
+        "ko_kr",
+        &charge_rules,
+        true,
+    )
+}
+
+#[test]
+fn rows_following_their_own_scoped_rules_are_no_duplicate() {
+    let desk = Desk::default();
+    assert!(observe_charge(&desk, "item.a.charge", "충전", 1).is_empty());
+    assert!(observe_charge(&desk, "item.b.charge", "돌진", 2).is_empty());
+    assert!(desk.sweep().is_empty());
+    assert_eq!(desk.open_count(), 0);
+    assert!(desk.duplicates().is_empty());
+    assert!(desk.leftovers().is_empty());
+}
+
+#[test]
+fn an_unruled_row_is_asked_about_alone() {
+    let desk = Desk::default();
+    observe_charge(&desk, "item.a.charge", "충전", 1);
+    observe_charge(&desk, "item.b.charge", "돌진", 2);
+    let raised = observe_charge(&desk, "item.c.charge", "차지", 3);
+    let [Raised::Opened(question)] = raised.as_slice() else {
+        panic!("one question: {}", raised.len())
+    };
+    assert_eq!(question.reason, Reason::Duplicate);
+    assert_eq!(
+        question.rows.iter().cloned().collect::<Vec<_>>(),
+        [("f".to_owned(), "item.c.charge".to_owned())]
+    );
+    assert_eq!(question.scope, ["item.c.charge"]);
+    assert_eq!(question.renderings.len(), 3);
+    let asked = desk.take().unwrap();
+    let answers = IndexMap::from([("q1".to_owned(), Some("충전".to_owned()))]);
+    let [done] = desk
+        .answered(asked, Some(&answers))
+        .try_into()
+        .ok()
+        .unwrap();
+    assert_eq!(done.entry.key_scope, ["item.c.charge"]);
+    let view = LedgerView::of(&{
+        let mut ledger = Ledger::default();
+        ledger.apply([done.entry.clone()]);
+        ledger
+    });
+    assert!(
+        view.select([("item.b.charge", "Charge")], || false)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        view.select([("item.c.charge", "Charge")], || false)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

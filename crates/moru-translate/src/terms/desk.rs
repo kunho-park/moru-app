@@ -64,6 +64,9 @@ pub(crate) struct Question {
     pub kind: String,
     /// Where the decision holds: the ledger entry's key scope.
     pub scope: Vec<String>,
+    /// Some rows of the name follow the person's own rules: the decision
+    /// holds for exactly the rows asked about.
+    pub ruled: bool,
 }
 
 impl Question {
@@ -80,8 +83,13 @@ impl Question {
             *count = (*count).max(rows);
         }
         self.rows.extend(found.rows);
+        self.ruled |= found.ruled;
         if self.reason == Reason::Duplicate && found.reason == Reason::Duplicate {
-            self.scope = normalize_key_scope(self.scope.iter().chain(&found.scope));
+            self.scope = if self.ruled {
+                normalize_key_scope(self.rows.iter().map(|(_, key)| key.as_str()))
+            } else {
+                normalize_key_scope(self.scope.iter().chain(&found.scope))
+            };
         }
         for (source, answers) in found.sources {
             self.sources.entry(source).or_default().extend(answers);
@@ -126,10 +134,11 @@ struct Detection {
     rows: Vec<(String, String)>,
     sources: HashMap<String, HashMap<String, String>>,
     examples: Vec<String>,
-    /// The row key the finding came from, for the glossary's scopes.
-    at: String,
     kind: String,
     scope: Vec<String>,
+    ruled: bool,
+    /// The person's rule settles it: its rendering.
+    settle: Option<String>,
 }
 
 impl Detection {
@@ -147,6 +156,7 @@ impl Detection {
             examples: self.examples,
             kind: self.kind,
             scope: self.scope,
+            ruled: self.ruled,
         }
     }
 }
@@ -190,31 +200,48 @@ impl Seen {
     }
 }
 
+/// The person's glossary for a row: its key's winning rule for a whole
+/// term, as `(target, key_scope)`, by the selection prompts use.
+pub(crate) type Base<'b> = &'b dyn Fn(&str, &str) -> Option<(String, Vec<String>)>;
+
 /// Every rendering one protected name came back as under one kind of key.
 /// `Wither` the entity and `Wither` the effect are two names: each is
-/// asked about, decided and reconciled apart.
+/// asked about, decided and reconciled apart. Rows that follow the person's
+/// own rule count as evidence only; a question is about the other rows.
 struct Name {
     term: String,
     outputs: IndexMap<String, Seen>,
+    /// Rows following a rule of the person's that covers their key.
+    ruled: HashSet<(String, String)>,
 }
 
 impl Name {
-    fn disagrees(&self) -> bool {
-        self.outputs.len() >= 2
+    fn asked(&self) -> Vec<(String, String)> {
+        self.outputs
+            .values()
+            .flat_map(|seen| seen.rows.iter())
+            .filter(|row| !self.ruled.contains(*row))
+            .cloned()
+            .collect()
     }
 
-    fn detection(&self, source: &str, kind: &str, at: &str) -> Detection {
-        let rows: Vec<(String, String)> = self
-            .outputs
-            .values()
-            .flat_map(|seen| seen.rows.iter().cloned())
-            .collect();
-        let scope = kind_scope(kind, rows.iter());
+    fn disagrees(&self) -> bool {
+        self.outputs.len() >= 2 && !self.asked().is_empty()
+    }
+
+    fn detection(&self, source: &str, kind: &str) -> Detection {
+        let rows = self.asked();
+        let ruled = !self.ruled.is_empty();
+        let scope = if ruled {
+            kind_scope("", rows.iter())
+        } else {
+            kind_scope(kind, rows.iter())
+        };
         // Keys that name nothing merge with the term's other open question.
         let merge = if kind.is_empty() {
             Vec::new()
         } else {
-            scope.clone()
+            kind_scope(kind, rows.iter())
         };
         Detection {
             key: (self.term.to_lowercase(), merge),
@@ -230,9 +257,10 @@ impl Name {
                     .collect(),
             )]),
             examples: Vec::new(),
-            at: at.to_owned(),
             kind: kind.to_owned(),
             scope,
+            ruled,
+            settle: None,
         }
     }
 }
@@ -253,7 +281,7 @@ impl Watch {
         self.renderings.len() >= 2 && batches.len() >= 2
     }
 
-    fn detection(&self, at: &str) -> Detection {
+    fn detection(&self) -> Detection {
         Detection {
             key: (self.term.to_lowercase(), Vec::new()),
             term: self.term.clone(),
@@ -266,9 +294,10 @@ impl Watch {
                 .collect(),
             sources: HashMap::new(),
             examples: Vec::new(),
-            at: at.to_owned(),
             kind: String::new(),
             scope: Vec::new(),
+            ruled: false,
+            settle: None,
         }
     }
 }
@@ -330,12 +359,7 @@ impl State {
     }
 
     /// Make `found` a question, or add it to the one open for its term.
-    fn consider(
-        &mut self,
-        found: Detection,
-        from: &Sender,
-        base: &dyn Fn(&str, &str) -> Option<String>,
-    ) -> Option<Raised> {
+    fn consider(&mut self, found: Detection, from: &Sender) -> Option<Raised> {
         if let Some(open) = self.open.get_mut(&found.key) {
             open.merge(found);
             return None;
@@ -354,20 +378,10 @@ impl State {
         {
             return None;
         }
-        if found.reason == Reason::Duplicate
-            && let Some(target) = base(&found.at, &found.term)
-        {
+        // The person's rule settles a row that ignored it, within that
+        // rule's scope only.
+        if let Some(target) = found.settle.clone() {
             let question = found.into_question(from.clone());
-            let chosen = question
-                .ranked()
-                .into_iter()
-                .find(|rendering| rendering.contains(&target))?;
-            for (source, answers) in &question.sources {
-                if let Some(raw) = answers.get(&chosen) {
-                    self.duplicates
-                        .push((source.clone(), question.kind.clone(), raw.clone()));
-                }
-            }
             let entry = self.ledger.decide(
                 &question.term,
                 Some(target),
@@ -377,6 +391,8 @@ impl State {
             self.refresh();
             return Some(Raised::Settled(question, entry));
         }
+        // Rows under the person's rules never join a question: what is left
+        // is the term agent's to decide.
         let question = found.into_question(from.clone());
         self.open.insert(question.key.clone(), question.clone());
         Some(Raised::Opened(question))
@@ -456,7 +472,7 @@ impl Desk {
         batch: u64,
         seen: u64,
         locale: &str,
-        base: &dyn Fn(&str, &str) -> Option<String>,
+        base: Base<'_>,
         raise: bool,
     ) -> Vec<Raised> {
         let mut guard = self.lock();
@@ -472,21 +488,45 @@ impl Desk {
             let output = clean_text(row.output);
             if source.chars().count() >= 3 && is_name_value(&source) && !output.is_empty() {
                 let kind = kind_of(row.key);
-                let name = state
-                    .names
-                    .entry((row.protected.to_owned(), kind.clone()))
-                    .or_insert_with(|| Name {
+                let covering = base(row.key, &source);
+                if let Some((target, scope)) = &covering
+                    && !row.output.contains(target.as_str())
+                {
+                    // This row alone ignored its rule.
+                    found.push(Detection {
+                        key: (source.to_lowercase(), scope.clone()),
                         term: source.clone(),
-                        outputs: IndexMap::new(),
+                        reason: Reason::Violation,
+                        renderings: IndexMap::from([(target.clone(), 0), (output.clone(), 1)]),
+                        rows: vec![(row.file.to_owned(), row.key.to_owned())],
+                        sources: HashMap::new(),
+                        examples: vec![example(row)],
+                        kind: String::new(),
+                        scope: scope.clone(),
+                        ruled: true,
+                        settle: Some(target.clone()),
                     });
-                name.outputs
-                    .entry(output.clone())
-                    .or_default()
-                    .add(row, batch);
-                if name.disagrees() {
-                    let mut detection = name.detection(row.protected, &kind, row.key);
-                    detection.examples.insert(0, example(row));
-                    found.push(detection);
+                } else {
+                    let name = state
+                        .names
+                        .entry((row.protected.to_owned(), kind.clone()))
+                        .or_insert_with(|| Name {
+                            term: source.clone(),
+                            outputs: IndexMap::new(),
+                            ruled: HashSet::new(),
+                        });
+                    name.outputs
+                        .entry(output.clone())
+                        .or_default()
+                        .add(row, batch);
+                    if covering.is_some() {
+                        name.ruled.insert((row.file.to_owned(), row.key.to_owned()));
+                    }
+                    if name.disagrees() {
+                        let mut detection = name.detection(row.protected, &kind);
+                        detection.examples.insert(0, example(row));
+                        found.push(detection);
+                    }
                 }
             }
             let watched = if state.watched.contains_key(&source.to_lowercase()) {
@@ -505,7 +545,7 @@ impl Desk {
                     .or_default()
                     .add(row, batch);
                 if watch.disagrees() {
-                    let mut detection = watch.detection(row.key);
+                    let mut detection = watch.detection();
                     detection.examples.insert(0, example(row));
                     found.push(detection);
                 }
@@ -535,9 +575,10 @@ impl Desk {
                     rows: vec![(row.file.to_owned(), row.key.to_owned())],
                     sources: HashMap::new(),
                     examples: vec![example(row)],
-                    at: row.key.to_owned(),
                     kind: String::new(),
                     scope: rule.key_scope.clone(),
+                    ruled: false,
+                    settle: None,
                 });
             }
         }
@@ -546,33 +587,29 @@ impl Desk {
         }
         found
             .into_iter()
-            .filter_map(|detection| state.consider(detection, from, base))
+            .filter_map(|detection| state.consider(detection, from))
             .collect()
     }
 
     /// After the waves: what the rows show that no question has asked yet,
     /// such as disagreements between a resumed run's rows and its new ones.
-    pub fn sweep(&self, base: &dyn Fn(&str, &str) -> Option<String>) -> Vec<Raised> {
+    pub fn sweep(&self) -> Vec<Raised> {
         let mut guard = self.lock();
         let state = &mut *guard;
         let mut found = Vec::new();
         for ((source, kind), name) in &state.names {
-            if name.disagrees()
-                && let Some((_, key)) = name.outputs.values().find_map(|seen| seen.rows.first())
-            {
-                found.push(name.detection(source, kind, key));
+            if name.disagrees() {
+                found.push(name.detection(source, kind));
             }
         }
         for watch in state.watched.values() {
-            if watch.disagrees()
-                && let Some((_, key)) = watch.renderings.values().find_map(|seen| seen.rows.first())
-            {
-                found.push(watch.detection(key));
+            if watch.disagrees() {
+                found.push(watch.detection());
             }
         }
         found
             .into_iter()
-            .filter_map(|detection| state.consider(detection, &Sender::Checker, base))
+            .filter_map(|detection| state.consider(detection, &Sender::Checker))
             .collect()
     }
 

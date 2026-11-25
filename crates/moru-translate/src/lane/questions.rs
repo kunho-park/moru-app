@@ -103,8 +103,9 @@ impl<'a> Lane<'a> {
         Some(())
     }
 
-    /// The person's glossary's rendering of `term` as a whole, for `key`.
-    fn base_reading(&self, key: &str, term: &str) -> Option<String> {
+    /// The person's glossary's winning rule for `term` as a whole at `key`,
+    /// as `(target, key_scope)`: the same per-key selection prompts use.
+    fn base_reading(&self, key: &str, term: &str) -> Option<(String, Vec<String>)> {
         let index = self.terms.index(self.pair())?;
         let term = term.to_lowercase();
         index
@@ -115,7 +116,14 @@ impl<'a> Lane<'a> {
                     .iter()
                     .any(|surface| surface.to_lowercase() == term)
             })
-            .map(|rule| rule.target)
+            .map(|rule| (rule.target, rule.key_scope))
+    }
+
+    /// A row the person's own rule covers with another rendering than
+    /// `target` keeps that rule's rendering.
+    fn ruled_otherwise(&self, key: &str, term: &str, target: &str) -> bool {
+        self.base_reading(key, term)
+            .is_some_and(|(ruled, _)| !target.contains(ruled.as_str()))
     }
 
     /// Read a finished batch's rows (`key`, the model's protected answer)
@@ -192,7 +200,7 @@ impl<'a> Lane<'a> {
     /// After the waves: what no question has asked yet.
     pub(super) fn sweep(&self) {
         if self.questions_on() {
-            let raised = self.desk.sweep(&|key, term| self.base_reading(key, term));
+            let raised = self.desk.sweep();
             self.raise(raised);
         }
     }
@@ -391,6 +399,10 @@ impl<'a> Lane<'a> {
                         bindings
                             .labels
                             .apply(&self.pair().target, &source[key], restored);
+                    let term = moru_core::glossary::miner::clean_text(&source[key]);
+                    if self.ruled_otherwise(key, &term, &restored) {
+                        continue;
+                    }
                     if restored != *text {
                         changed.push((key.clone(), source_digest(&source[key]), restored.clone()));
                         *text = restored;
@@ -412,10 +424,14 @@ impl<'a> Lane<'a> {
                 if budget == 0 || self.stopping() {
                     break;
                 }
+                let source = file.source[key].as_str();
                 let decided = ledger
-                    .select([(key.as_str(), file.source[key].as_str())], || false)
+                    .select([(key.as_str(), source)], || false)
                     .unwrap_or_default();
-                if decided.iter().any(|rule| !text.contains(&rule.target)) {
+                if decided.iter().any(|rule| {
+                    !text.contains(&rule.target)
+                        && !self.ruled_otherwise(key, &rule.source, &rule.target)
+                }) {
                     file.recheck.push(key.clone());
                     budget -= 1;
                 }

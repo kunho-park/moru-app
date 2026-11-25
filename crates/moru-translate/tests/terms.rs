@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
 use moru_core::batching::Entries;
-use moru_core::glossary::LangPair;
+use moru_core::glossary::{LangPair, TermOrigin, TermRule};
 use moru_translate::job::{JobDir, JobRecord, JobState};
 use moru_translate::model::user_fields;
 use moru_translate::prompt::{Messages, translations_answer};
@@ -267,4 +267,142 @@ async fn a_decision_for_one_kind_of_key_leaves_the_others_alone() {
         "위더"
     );
     assert!(ledger.get("Wither", &[]).is_none());
+}
+
+/// A run over `Charge` rows with the person's two scoped rules, `item.a.*` →
+/// 충전 and `item.b.*` → 돌진; the lane answers by key, `item.c` with 차지.
+async fn charge_run(
+    dir: &std::path::Path,
+    keys: &[&str],
+) -> (Vec<TermMessage>, IndexMap<String, String>, JobDir) {
+    let mut job = JobDir::create(
+        dir,
+        JobRecord {
+            id: "charge".into(),
+            modpack: dir.to_string_lossy().into_owned(),
+            source: "en_us".into(),
+            target: "ko_kr".into(),
+            model: "test/lane".into(),
+            options: JobOptions {
+                term_questions: true,
+                max_concurrent: 1,
+                max_refine: 0,
+                ..JobOptions::default()
+            },
+            state: JobState::Running,
+            pause: None,
+            usage: Default::default(),
+            created_ms: 0,
+            updated_ms: 0,
+        },
+    )
+    .unwrap();
+    let lane = ScriptedModel::new("test/lane", |messages: &Messages| {
+        let fields = user_fields(&messages.user);
+        let entries: IndexMap<String, String> = serde_json::from_str(&fields["entries"]).unwrap();
+        let out = entries
+            .keys()
+            .map(|key| {
+                let text = match key.as_str() {
+                    "item.a.charge" => "충전",
+                    "item.b.charge" => "돌진",
+                    _ => "차지",
+                };
+                (key.clone(), text.to_owned())
+            })
+            .collect();
+        Reply::text(translations_answer(&out))
+    });
+    let terms_model = ScriptedModel::new("test/terms", |_: &Messages| {
+        Reply::text(json!({"answers": {"q1": "충전"}}).to_string())
+    });
+    let rules = StaticTerms::new(vec![
+        TermRule::new("Charge", "충전", TermOrigin::Manual).with_scope(["item.a.*"]),
+        TermRule::new("Charge", "돌진", TermOrigin::Manual).with_scope(["item.b.*"]),
+    ]);
+    let files: Vec<LaneFile> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let mut file = file(&format!("{i}/lang/en_us.json"), key);
+            file.source = [((*key).to_owned(), "Charge".to_owned())]
+                .into_iter()
+                .collect();
+            file
+        })
+        .collect();
+    let messages = Mutex::new(Vec::<TermMessage>::new());
+    let events = |event: &LaneEvent| {
+        if let LaneEvent::TermMessage { message } = event {
+            messages.lock().unwrap().push(message.clone());
+        }
+    };
+    let control = JobControl::new();
+    let outcome = run_job_with_terms(
+        &mut job,
+        JobRun {
+            files: &files,
+            model: &lane,
+            terms: &rules,
+            memory: None,
+            control: &control,
+            events: &events,
+            transport: TransportPolicy::default(),
+        },
+        TermsRun {
+            model: Some(&terms_model),
+            ..TermsRun::default()
+        },
+    )
+    .await
+    .unwrap();
+    let texts = outcome
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.key.clone(),
+                entry.translated_text.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    (messages.into_inner().unwrap(), texts, job)
+}
+
+#[tokio::test]
+async fn rows_under_the_persons_scoped_rules_keep_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (messages, texts, job) = charge_run(dir.path(), &["item.a.charge", "item.b.charge"]).await;
+    assert!(messages.is_empty(), "{messages:?}");
+    assert!(job.ledger().unwrap().is_empty());
+    assert_eq!(texts["item.a.charge"], "충전");
+    assert_eq!(texts["item.b.charge"], "돌진");
+}
+
+#[tokio::test]
+async fn an_unruled_row_is_settled_without_touching_ruled_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let (messages, texts, job) = charge_run(
+        dir.path(),
+        &["item.a.charge", "item.b.charge", "item.c.charge"],
+    )
+    .await;
+    let questions: Vec<_> = messages
+        .iter()
+        .filter(|message| message.kind == MessageKind::Question)
+        .collect();
+    assert_eq!(questions.len(), 1, "{messages:?}");
+    assert_eq!(questions[0].rows, 1);
+    assert_eq!(texts["item.a.charge"], "충전");
+    assert_eq!(texts["item.b.charge"], "돌진");
+    assert_eq!(texts["item.c.charge"], "충전");
+    let ledger = job.ledger().unwrap();
+    assert_eq!(
+        ledger
+            .get("Charge", &["item.c.charge".to_owned()])
+            .unwrap()
+            .target(),
+        "충전"
+    );
+    assert_eq!(ledger.len(), 1);
 }

@@ -1,7 +1,7 @@
 use indexmap::IndexMap;
 use moru_core::glossary::{TermRule, store::RunGlossary};
 use moru_core::placeholder::{self, Kind, ProtectedText};
-use moru_core::validator::{self, IssueType, Severity, Validator};
+use moru_core::validator::{self, Severity, Validator};
 
 use super::ReviewIssue;
 
@@ -64,13 +64,10 @@ pub(super) fn check(
         .map(|issue| ReviewIssue {
             code: issue.issue_type.as_str().to_owned(),
             message: issue.message,
-            // Terminology is advisory for unattended runs, but a saved
-            // review may not discard the job's explicit per-key terms.
-            blocking: issue.severity == Severity::Error
-                || matches!(
-                    issue.issue_type,
-                    IssueType::GlossaryTermMismatch | IssueType::GlossaryNounMismatch
-                ),
+            // A missed glossary term stays a warning on the row, as in the
+            // lane: bundled terms flag good lines too, and refusing them
+            // would keep a failed row from ever being filled.
+            blocking: issue.severity == Severity::Error,
         })
         .collect();
     if report.errors_count == 0

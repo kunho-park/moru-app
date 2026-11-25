@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { BookOpen, Check, ChevronLeft, ChevronRight, CircleX, History, Pencil, RefreshCw, Search, TriangleAlert, Undo2, X } from '@lucide/svelte';
+  import { BookOpen, Check, ChevronLeft, ChevronRight, CircleX, History, Merge, Pencil, RefreshCw, Search, TriangleAlert, Undo2, X } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import type { WorkbenchState } from './state.svelte';
   import type { Job } from './ipc';
+  import type { ReviewTool } from './ReviewDesk.svelte';
   import { reviewCopy } from './reviewCopy';
   import ReviewTable from './ReviewTable.svelte';
   import ReviewBatchTools from './ReviewBatchTools.svelte';
@@ -13,7 +14,7 @@
   let t = $derived(reviewCopy(wb.locale));
   const filters = ['failed','warning','edited','all'] as const;
   type Filter = typeof filters[number];
-  let mode = $state<'replace' | 'term' | 'retranslate' | null>(null);
+  let mode = $state<ReviewTool | null>(null);
   let history = $state(false);
   let page = $state(0);
   const size = 40;
@@ -74,6 +75,7 @@
         {#if d.selection.size}<b><Check size={14} />{wb.number(d.selection.size)} {t.rows}</b>{/if}
         <button class="control" aria-pressed={mode === 'replace'} disabled={!!d.busy || !d.rows.length} onclick={() => toggle('replace')}><Search size={13} />{wb.text.replace}</button>
         <button class="control" aria-pressed={mode === 'term'} disabled={!!d.busy || !d.rows.length} onclick={() => toggle('term')}><BookOpen size={13} />{t.terms}</button>
+        <button class="control" aria-pressed={mode === 'unify'} disabled={!!d.busy || !d.rows.length} onclick={() => toggle('unify')}><Merge size={13} />{t.unify}{#if d.names.length}<span class="badge">{wb.number(d.names.length)}</span>{/if}</button>
         {#if d.selection.size}
           <button class="control" aria-pressed={mode === 'retranslate'} disabled={!!d.busy || job.is_mock} onclick={() => toggle('retranslate')}><RefreshCw size={13} />{wb.text.retranslate}…</button>
           <button class="control" disabled={!!d.busy || !picked.approvable} onclick={approve}><Check size={13} />{wb.text.approve}</button>

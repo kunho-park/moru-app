@@ -341,7 +341,7 @@ fn undo_keeps_unrelated_batches_and_refuses_to_overwrite_a_later_edit() {
 }
 
 #[test]
-fn invalid_placeholders_and_per_key_terms_block_the_selected_batch() {
+fn invalid_placeholders_block_the_batch_but_per_key_terms_only_warn() {
     let rows = [
         row(
             "menu.player",
@@ -393,12 +393,13 @@ fn invalid_placeholders_and_per_key_terms_block_the_selected_batch() {
             .iter()
             .all(|issue| !issue.blocking)
     );
-    assert!(
-        preview.changes[2]
-            .issues
-            .iter()
-            .any(|issue| issue.blocking && issue.code == "glossary_term_mismatch")
-    );
+    // The effect row misses its own reading, not the entity's: reported, never refused.
+    let term = preview.changes[2]
+        .issues
+        .iter()
+        .find(|issue| issue.code == "glossary_term_mismatch")
+        .unwrap();
+    assert!(!term.blocking && term.message.contains("Marchitez"));
     for change in &mut preview.changes {
         change.issues.clear(); // A caller's serialization cannot bypass validation.
     }
@@ -406,13 +407,98 @@ fn invalid_placeholders_and_per_key_terms_block_the_selected_batch() {
         review.commit(&preview, &[id(&rows[1]), id(&rows[0])]),
         Err(ReviewError::InvalidEdit { .. })
     ));
+    assert!(review.batches().unwrap().is_empty());
+    assert_eq!(text(&review, "entity.demo.wither"), None);
+    review
+        .commit(&preview, &[id(&rows[1]), id(&rows[2])])
+        .unwrap();
+    let effect = review
+        .list(ReviewFilter::All)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id.key == "effect.demo.wither")
+        .unwrap();
+    assert_eq!(effect.translated_text.as_deref(), Some("Esqueleto activo"));
+    assert_eq!(effect.status, EntryStatus::Warning);
+    assert!(
+        effect
+            .errors
+            .iter()
+            .any(|error| error.contains("Marchitez"))
+    );
+}
+
+#[test]
+fn a_missed_glossary_term_never_keeps_a_row_from_being_filled_or_unified() {
+    // A bundled term flags a good fill of a failed row, and a label head is
+    // unified on a row that already missed a term: both land as warnings.
+    let rows = [
+        row(
+            "key.controls",
+            "Halte [%1$s] für Steuerung",
+            None,
+            EntryStatus::Failed,
+        ),
+        row(
+            "group.chisel_planks",
+            "Meißel: Bambusbretter",
+            Some("Meißel: tablas de bambú"),
+            EntryStatus::Warning,
+        ),
+        row(
+            "group.chisel_count",
+            "Meißel: %s Blöcke",
+            Some("Meißel: bloques"),
+            EntryStatus::Failed,
+        ),
+    ];
+    let fixture = Fixture::new(&rows);
+    fixture
+        .job
+        .save_glossary(
+            &[
+                TermRule::new("Halte", "Mantén", TermOrigin::Manual),
+                TermRule::new("Bambusbretter", "Tablones de bambú", TermOrigin::Manual),
+            ],
+            None,
+        )
+        .unwrap();
+    let review = Review::new(&fixture.job);
+    let preview = review
+        .propose_manual(&[
+            edit(&rows[0], "Pulsa [%1$s] para ver los controles"),
+            edit(&rows[1], "Cincel: tablas de bambú"),
+            edit(&rows[2], "Cincel: bloques"),
+        ])
+        .unwrap();
+    for change in &preview.changes[..2] {
+        assert!(
+            change
+                .issues
+                .iter()
+                .any(|issue| issue.code == "glossary_term_mismatch")
+        );
+        assert!(change.issues.iter().all(|issue| !issue.blocking));
+    }
+    // A placeholder the row already dropped still blocks.
+    assert!(preview.changes[2].issues.iter().any(|issue| issue.blocking));
     assert!(matches!(
         review.commit(&preview, &[id(&rows[2])]),
         Err(ReviewError::InvalidEdit { .. })
     ));
-    assert!(review.batches().unwrap().is_empty());
-    assert_eq!(text(&review, "entity.demo.wither"), None);
-    review.commit(&preview, &[id(&rows[1])]).unwrap();
+    review.commit(&preview, &select(&preview)[..2]).unwrap();
+    assert_eq!(
+        text(&review, "key.controls").as_deref(),
+        Some("Pulsa [%1$s] para ver los controles")
+    );
+    assert_eq!(
+        text(&review, "group.chisel_planks").as_deref(),
+        Some("Cincel: tablas de bambú")
+    );
+    assert_eq!(
+        text(&review, "group.chisel_count").as_deref(),
+        Some("Meißel: bloques")
+    );
 }
 
 #[test]

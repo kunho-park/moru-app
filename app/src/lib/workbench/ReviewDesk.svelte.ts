@@ -1,9 +1,11 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { errorDetail, rowKey, type DesktopClient, type ReviewBatch, type ReviewChange, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
 import { blocked } from './reviewText';
+import { nameGroups } from './reviewNames';
 
 export type Category = 'format' | 'terminology' | 'style' | 'translation';
 export type Term = { source: string; target: string; key_scope: string[] };
+export type ReviewTool = 'replace' | 'term' | 'retranslate' | 'unify';
 type AIResult = { model: string; preview: ReviewPreview; findings: {id: RowId; category: Category; changed: boolean}[] };
 type Filter = 'failed' | 'warning' | 'edited';
 export const aiPageSize = 24;
@@ -38,6 +40,7 @@ export class ReviewDesk {
       ((r.status === 'failed' || r.status === 'warning') && this.filters.has(r.status))) &&
       (!needle || [r.id.key, r.id.file, r.source_text, r.translated_text].some(t => t?.toLocaleLowerCase().includes(needle))));
   });
+  names = $derived(nameGroups(this.rows));
   lastBatch = $derived(this.batches.findLast(b => !b.undone));
   aiConsent = $state(false);
   aiPage = $state(0);

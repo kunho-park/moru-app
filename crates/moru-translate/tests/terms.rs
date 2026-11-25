@@ -135,8 +135,10 @@ async fn a_duplicate_is_asked_answered_and_reconciled() {
     assert_eq!(texts, ["폭풍 망치", "폭풍 망치"]);
     let ledger = job.ledger().unwrap();
     assert_eq!(ledger.version(), 1);
+    // An item and its block are one thing: the decision holds for both kinds.
+    let scope = ["block.*".to_owned(), "item.*".to_owned()];
     assert_eq!(
-        ledger.get("Storm Hammer", &[]).unwrap().target(),
+        ledger.get("Storm Hammer", &scope).unwrap().target(),
         "폭풍 망치"
     );
     let state = job.checkpoint.load().unwrap();
@@ -150,4 +152,119 @@ async fn a_duplicate_is_asked_answered_and_reconciled() {
             .values()
             .all(|entry| entry.text == "폭풍 망치")
     );
+}
+
+/// `Wither` as two entities and an effect: the entities' answer reaches the
+/// entity rows only, and the effect keeps its own name.
+#[tokio::test]
+async fn a_decision_for_one_kind_of_key_leaves_the_others_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = JobDir::create(
+        dir.path(),
+        JobRecord {
+            id: "wither".into(),
+            modpack: dir.path().to_string_lossy().into_owned(),
+            source: "en_us".into(),
+            target: "ko_kr".into(),
+            model: "test/lane".into(),
+            options: JobOptions {
+                term_questions: true,
+                max_concurrent: 1,
+                max_refine: 0,
+                ..JobOptions::default()
+            },
+            state: JobState::Running,
+            pause: None,
+            usage: Default::default(),
+            created_ms: 0,
+            updated_ms: 0,
+        },
+    )
+    .unwrap();
+    let lane = ScriptedModel::new("test/lane", |messages: &Messages| {
+        let fields = user_fields(&messages.user);
+        let entries: IndexMap<String, String> = serde_json::from_str(&fields["entries"]).unwrap();
+        let out = entries
+            .keys()
+            .map(|key| {
+                let text = match key.as_str() {
+                    "entity.minecraft.wither" => "위더",
+                    "entity.mymod.wither_boss" => "위더 보스",
+                    _ => "시듦",
+                };
+                (key.clone(), text.to_owned())
+            })
+            .collect();
+        Reply::text(translations_answer(&out))
+    });
+    let terms_model = ScriptedModel::new("test/terms", |_: &Messages| {
+        Reply::text(json!({"answers": {"q1": "위더"}}).to_string())
+    });
+    let mut wither = file("a/lang/en_us.json", "entity.minecraft.wither");
+    wither.source = [("entity.minecraft.wither".to_owned(), "Wither".to_owned())]
+        .into_iter()
+        .collect();
+    let mut boss = file("b/lang/en_us.json", "entity.mymod.wither_boss");
+    boss.source = [("entity.mymod.wither_boss".to_owned(), "Wither".to_owned())]
+        .into_iter()
+        .collect();
+    let mut effect = file("c/lang/en_us.json", "effect.minecraft.wither");
+    effect.source = [("effect.minecraft.wither".to_owned(), "Wither".to_owned())]
+        .into_iter()
+        .collect();
+    let files = [wither, boss, effect];
+    let messages = Mutex::new(Vec::<TermMessage>::new());
+    let events = |event: &LaneEvent| {
+        if let LaneEvent::TermMessage { message } = event {
+            messages.lock().unwrap().push(message.clone());
+        }
+    };
+    let control = JobControl::new();
+    let outcome = run_job_with_terms(
+        &mut job,
+        JobRun {
+            files: &files,
+            model: &lane,
+            terms: &StaticTerms::new(Vec::new()),
+            memory: None,
+            control: &control,
+            events: &events,
+            transport: TransportPolicy::default(),
+        },
+        TermsRun {
+            model: Some(&terms_model),
+            ..TermsRun::default()
+        },
+    )
+    .await
+    .unwrap();
+    let messages = messages.into_inner().unwrap();
+    let questions: Vec<_> = messages
+        .iter()
+        .filter(|message| message.kind == MessageKind::Question)
+        .collect();
+    assert_eq!(questions.len(), 1, "{messages:?}");
+    assert_eq!(questions[0].rows, 2);
+    let texts: IndexMap<_, _> = outcome
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.key.as_str(),
+                entry.translated_text.as_deref().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(texts["entity.minecraft.wither"], "위더");
+    assert_eq!(texts["entity.mymod.wither_boss"], "위더");
+    assert_eq!(texts["effect.minecraft.wither"], "시듦");
+    let ledger = job.ledger().unwrap();
+    assert_eq!(
+        ledger
+            .get("Wither", &["entity.*".to_owned()])
+            .unwrap()
+            .target(),
+        "위더"
+    );
+    assert!(ledger.get("Wither", &[]).is_none());
 }

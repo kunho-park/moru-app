@@ -13,7 +13,7 @@ use crate::graph::TranslationGraph;
 use crate::job::{LedgerCall, Pause, UsageTotals, source_digest};
 use crate::model::{self, TranslationModel};
 use crate::prompt::{self, AnswerInputs, Messages};
-use crate::terms::desk::{Question, Raised, Row, Wait};
+use crate::terms::desk::{Question, Raised, Row, Wait, kind_of};
 use crate::terms::{
     self, LedgerEntry, MAX_RECONCILE_ROWS, MessageKind, Recipient, Sender, TermLog, TermMessage,
 };
@@ -357,7 +357,14 @@ impl<'a> Lane<'a> {
         graph: Option<&Mutex<TranslationGraph>>,
         bindings: &Bindings,
     ) {
-        let duplicates: HashMap<String, String> = self.desk.duplicates().into_iter().collect();
+        // A decision covers its kind of key only: the effect `Wither` keeps
+        // its own answer when the entity's is decided.
+        let duplicates: HashMap<(String, String), String> = self
+            .desk
+            .duplicates()
+            .into_iter()
+            .map(|(source, kind, raw)| ((source, kind), raw))
+            .collect();
         if !duplicates.is_empty() {
             for file in prepared.iter_mut() {
                 tokio::task::yield_now().await;
@@ -373,7 +380,8 @@ impl<'a> Lane<'a> {
                 } = file;
                 let mut changed = Vec::new();
                 for (key, text) in translated.iter_mut() {
-                    let Some(raw) = duplicates.get(&protected[key].protected) else {
+                    let slot = (protected[key].protected.clone(), kind_of(key));
+                    let Some(raw) = duplicates.get(&slot) else {
                         continue;
                     };
                     let Ok(restored) = protected[key].restore(raw) else {

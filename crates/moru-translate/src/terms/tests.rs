@@ -403,6 +403,68 @@ fn a_name_translated_two_ways_is_a_duplicate() {
     assert_eq!(question.rows.len(), 3);
 }
 
+/// Two entity renderings and the effect's own: one question for the
+/// entities, decided for their keys only.
+#[test]
+fn a_duplicate_is_asked_and_decided_per_kind_of_key() {
+    let desk = Desk::default();
+    observe(
+        &desk,
+        &[row("a", "entity.minecraft.wither", "Wither", "위더")],
+        1,
+        0,
+    );
+    observe(
+        &desk,
+        &[row("b", "effect.minecraft.wither", "Wither", "시듦")],
+        2,
+        0,
+    );
+    let raised = observe(
+        &desk,
+        &[row("c", "entity.mymod.wither_boss", "Wither", "위더 보스")],
+        3,
+        0,
+    );
+    let [Raised::Opened(question)] = raised.as_slice() else {
+        panic!("one question: {}", raised.len())
+    };
+    assert_eq!(question.reason, Reason::Duplicate);
+    assert_eq!(question.scope, ["entity.*"]);
+    assert_eq!(question.ranked(), ["위더", "위더 보스"]);
+    assert_eq!(question.rows.len(), 2);
+    let asked = desk.take().unwrap();
+    let answers = IndexMap::from([("q1".to_owned(), Some("위더".to_owned()))]);
+    let [done] = desk
+        .answered(asked, Some(&answers))
+        .try_into()
+        .ok()
+        .unwrap();
+    assert_eq!(done.entry.key_scope, ["entity.*"]);
+    assert_eq!(
+        desk.duplicates(),
+        [("Wither".to_owned(), "entity".to_owned(), "위더".to_owned())]
+    );
+    // The decision holds for entity keys, never for the effect.
+    let view = LedgerView::of(&{
+        let mut ledger = Ledger::default();
+        ledger.apply([done.entry.clone()]);
+        ledger
+    });
+    assert_eq!(
+        view.select([("entity.mymod.wither_boss", "Wither")], || false)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        view.select([("effect.minecraft.wither", "Wither")], || false)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(desk.sweep(&|_, _| None).is_empty());
+}
+
 #[test]
 fn homographs_under_different_kinds_of_keys_are_no_duplicate() {
     let desk = Desk::default();
@@ -573,7 +635,11 @@ fn the_persons_glossary_settles_a_duplicate_without_a_call() {
     assert_eq!(entry.origin, LedgerOrigin::User);
     assert_eq!(
         desk.duplicates(),
-        [("Storm Hammer".to_owned(), "폭풍 망치".to_owned())]
+        [(
+            "Storm Hammer".to_owned(),
+            "object".to_owned(),
+            "폭풍 망치".to_owned()
+        )]
     );
     assert_eq!(desk.open_count(), 0);
 }

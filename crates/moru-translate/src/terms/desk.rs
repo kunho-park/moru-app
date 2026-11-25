@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use indexmap::{IndexMap, IndexSet};
 use moru_core::entry::translation_filler;
 use moru_core::glossary::miner::{TermCandidate, clean_text, is_name_value, name_key_prefix};
+use moru_core::glossary::normalize_key_scope;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -59,6 +60,10 @@ pub(crate) struct Question {
     /// gave every rendering.
     pub sources: HashMap<String, HashMap<String, String>>,
     pub examples: Vec<String>,
+    /// A duplicate's kind of key (`kind_of`); empty for other questions.
+    pub kind: String,
+    /// Where the decision holds: the ledger entry's key scope.
+    pub scope: Vec<String>,
 }
 
 impl Question {
@@ -75,6 +80,9 @@ impl Question {
             *count = (*count).max(rows);
         }
         self.rows.extend(found.rows);
+        if self.reason == Reason::Duplicate && found.reason == Reason::Duplicate {
+            self.scope = normalize_key_scope(self.scope.iter().chain(&found.scope));
+        }
         for (source, answers) in found.sources {
             self.sources.entry(source).or_default().extend(answers);
         }
@@ -120,6 +128,8 @@ struct Detection {
     examples: Vec<String>,
     /// The row key the finding came from, for the glossary's scopes.
     at: String,
+    kind: String,
+    scope: Vec<String>,
 }
 
 impl Detection {
@@ -135,7 +145,29 @@ impl Detection {
             attempts: 0,
             sources: self.sources,
             examples: self.examples,
+            kind: self.kind,
+            scope: self.scope,
         }
+    }
+}
+
+/// The kind of thing a key names: an item and its block are one thing, an
+/// entity and an effect of the same name are not, and keys that name
+/// nothing are a kind of their own, `""`.
+pub(crate) fn kind_of(key: &str) -> String {
+    match name_key_prefix(key).map(str::to_lowercase) {
+        Some(kind) if kind == "item" || kind == "block" => "object".to_owned(),
+        kind => kind.unwrap_or_default(),
+    }
+}
+
+/// Where a duplicate's decision holds: the keys of its kind, or for keys
+/// that name nothing, exactly the rows it was asked about.
+fn kind_scope<'r>(kind: &str, rows: impl Iterator<Item = &'r (String, String)>) -> Vec<String> {
+    match kind {
+        "" => normalize_key_scope(rows.map(|(_, key)| key.as_str())),
+        "object" => vec!["block.*".to_owned(), "item.*".to_owned()],
+        kind => vec![format!("{kind}.*")],
     }
 }
 
@@ -145,8 +177,6 @@ struct Seen {
     /// The first protected answer that gave it.
     raw: String,
     rows: IndexSet<(String, String)>,
-    /// Name-key kinds (`item`, `effect`, …) of its rows; `""` for others.
-    kinds: HashSet<String>,
     batches: HashSet<u64>,
 }
 
@@ -156,52 +186,42 @@ impl Seen {
             row.raw.clone_into(&mut self.raw);
         }
         self.rows.insert((row.file.to_owned(), row.key.to_owned()));
-        // An item and its block are one thing; an entity and an effect of
-        // the same name are not.
-        let kind = match name_key_prefix(row.key).map(str::to_lowercase) {
-            Some(kind) if kind == "item" || kind == "block" => "object".to_owned(),
-            kind => kind.unwrap_or_default(),
-        };
-        self.kinds.insert(kind);
         self.batches.insert(batch);
     }
 }
 
-/// Every rendering one protected name came back as.
+/// Every rendering one protected name came back as under one kind of key.
+/// `Wither` the entity and `Wither` the effect are two names: each is
+/// asked about, decided and reconciled apart.
 struct Name {
     term: String,
     outputs: IndexMap<String, Seen>,
 }
 
 impl Name {
-    /// `Wither` the entity and `Wither` the effect: each rendering belongs to
-    /// one kind of key and no kind has two, so they are two names.
-    fn homographs(&self) -> bool {
-        let mut kinds = HashSet::new();
-        self.outputs.values().all(|seen| {
-            seen.kinds.len() == 1
-                && seen
-                    .kinds
-                    .iter()
-                    .all(|kind| !kind.is_empty() && kinds.insert(kind.clone()))
-        })
-    }
-
     fn disagrees(&self) -> bool {
-        self.outputs.len() >= 2 && !self.homographs()
+        self.outputs.len() >= 2
     }
 
-    fn detection(&self, source: &str, at: &str) -> Detection {
+    fn detection(&self, source: &str, kind: &str, at: &str) -> Detection {
+        let rows: Vec<(String, String)> = self
+            .outputs
+            .values()
+            .flat_map(|seen| seen.rows.iter().cloned())
+            .collect();
+        let scope = kind_scope(kind, rows.iter());
+        // Keys that name nothing merge with the term's other open question.
+        let merge = if kind.is_empty() {
+            Vec::new()
+        } else {
+            scope.clone()
+        };
         Detection {
-            key: (self.term.to_lowercase(), Vec::new()),
+            key: (self.term.to_lowercase(), merge),
             term: self.term.clone(),
             reason: Reason::Duplicate,
             renderings: counts(&self.outputs),
-            rows: self
-                .outputs
-                .values()
-                .flat_map(|seen| seen.rows.iter().cloned())
-                .collect(),
+            rows,
             sources: HashMap::from([(
                 source.to_owned(),
                 self.outputs
@@ -211,6 +231,8 @@ impl Name {
             )]),
             examples: Vec::new(),
             at: at.to_owned(),
+            kind: kind.to_owned(),
+            scope,
         }
     }
 }
@@ -245,6 +267,8 @@ impl Watch {
             sources: HashMap::new(),
             examples: Vec::new(),
             at: at.to_owned(),
+            kind: String::new(),
+            scope: Vec::new(),
         }
     }
 }
@@ -264,10 +288,12 @@ fn example(row: &Row<'_>) -> String {
 }
 
 /// The rendering a row shows for `term` without guessing: the whole row
-/// when the row is the term, the head when the row is `term: …`.
+/// when the row is the term and names nothing (a name is a duplicate's
+/// business, kind by kind), the head when the row is `term: …`.
 fn read_rendering(term: &str, row: &Row<'_>, clean_output: &str) -> Option<String> {
     if clean_text(row.source).to_lowercase() == term.to_lowercase() {
-        return (!clean_output.is_empty()).then(|| clean_output.to_owned());
+        return (name_key_prefix(row.key).is_none() && !clean_output.is_empty())
+            .then(|| clean_output.to_owned());
     }
     let (head, _) = rules::label(row.source)?;
     if rules::normalize(head) != rules::normalize(term) {
@@ -285,11 +311,13 @@ struct State {
     open: IndexMap<TermKey, Question>,
     /// Every question raised in this run, open or not, by term and reason.
     raised: HashSet<(TermKey, Reason)>,
-    /// Duplicates decided: each protected source with its chosen answer.
-    duplicates: Vec<(String, String)>,
+    /// Duplicates decided: each protected source and kind of key with the
+    /// answer its rows get.
+    duplicates: Vec<(String, String, String)>,
     /// Questions no answer settled.
     unanswered: Vec<Question>,
-    names: HashMap<String, Name>,
+    /// By protected source and kind of key.
+    names: HashMap<(String, String), Name>,
     watched: HashMap<String, Watch>,
     /// Normalized label head → watched term.
     heads: HashMap<String, String>,
@@ -334,14 +362,18 @@ impl State {
                 .ranked()
                 .into_iter()
                 .find(|rendering| rendering.contains(&target))?;
-            for answers in question.sources.iter() {
-                if let Some(raw) = answers.1.get(&chosen) {
-                    self.duplicates.push((answers.0.clone(), raw.clone()));
+            for (source, answers) in &question.sources {
+                if let Some(raw) = answers.get(&chosen) {
+                    self.duplicates
+                        .push((source.clone(), question.kind.clone(), raw.clone()));
                 }
             }
-            let entry = self
-                .ledger
-                .decide(&question.term, Some(target), &[], LedgerOrigin::User);
+            let entry = self.ledger.decide(
+                &question.term,
+                Some(target),
+                &question.scope,
+                LedgerOrigin::User,
+            );
             self.refresh();
             return Some(Raised::Settled(question, entry));
         }
@@ -439,9 +471,10 @@ impl Desk {
             let source = clean_text(row.source);
             let output = clean_text(row.output);
             if source.chars().count() >= 3 && is_name_value(&source) && !output.is_empty() {
+                let kind = kind_of(row.key);
                 let name = state
                     .names
-                    .entry(row.protected.to_owned())
+                    .entry((row.protected.to_owned(), kind.clone()))
                     .or_insert_with(|| Name {
                         term: source.clone(),
                         outputs: IndexMap::new(),
@@ -451,7 +484,7 @@ impl Desk {
                     .or_default()
                     .add(row, batch);
                 if name.disagrees() {
-                    let mut detection = name.detection(row.protected, row.key);
+                    let mut detection = name.detection(row.protected, &kind, row.key);
                     detection.examples.insert(0, example(row));
                     found.push(detection);
                 }
@@ -503,6 +536,8 @@ impl Desk {
                     sources: HashMap::new(),
                     examples: vec![example(row)],
                     at: row.key.to_owned(),
+                    kind: String::new(),
+                    scope: rule.key_scope.clone(),
                 });
             }
         }
@@ -521,11 +556,11 @@ impl Desk {
         let mut guard = self.lock();
         let state = &mut *guard;
         let mut found = Vec::new();
-        for (source, name) in &state.names {
+        for ((source, kind), name) in &state.names {
             if name.disagrees()
                 && let Some((_, key)) = name.outputs.values().find_map(|seen| seen.rows.first())
             {
-                found.push(name.detection(source, key));
+                found.push(name.detection(source, kind, key));
             }
         }
         for watch in state.watched.values() {
@@ -632,7 +667,7 @@ impl Desk {
                     let text = text.trim();
                     let ledger = state
                         .ledger
-                        .get(&question.key.0, &question.key.1)
+                        .get(&question.key.0, &question.scope)
                         .map(|entry| entry.target().to_owned());
                     (question.renderings.contains_key(text) || ledger.as_deref() == Some(text))
                         .then(|| Some(text.to_owned()))
@@ -654,13 +689,15 @@ impl Desk {
                     None => Some(source.clone()),
                 };
                 if let Some(raw) = raw {
-                    state.duplicates.push((source.clone(), raw));
+                    state
+                        .duplicates
+                        .push((source.clone(), question.kind.clone(), raw));
                 }
             }
             let entry = state.ledger.decide(
                 &question.term,
                 rendering,
-                &question.key.1,
+                &question.scope,
                 LedgerOrigin::Answer,
             );
             settled.push(Answered { question, entry });
@@ -669,9 +706,9 @@ impl Desk {
         settled
     }
 
-    /// Decided duplicates: each protected source and the answer every row
-    /// with it gets.
-    pub fn duplicates(&self) -> Vec<(String, String)> {
+    /// Decided duplicates: each protected source and kind of key, and the
+    /// answer every such row gets.
+    pub fn duplicates(&self) -> Vec<(String, String, String)> {
         self.lock().duplicates.clone()
     }
 

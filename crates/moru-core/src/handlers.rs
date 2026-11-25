@@ -112,7 +112,7 @@ impl Handler {
             Handler::Language => {
                 let name = name.to_lowercase();
                 match suffix().as_str() {
-                    ".json" => is_locale_basename(&name),
+                    ".json" => is_locale_basename(&name) || lang_filename_locale(path).is_some(),
                     ".lang" => is_locale_basename(&name) || lowered().contains("/lang/"),
                     _ => false,
                 }
@@ -143,6 +143,32 @@ pub fn is_locale_part(part: &str) -> bool {
 fn is_locale_basename(name: &str) -> bool {
     name.split_at_checked(5)
         .is_some_and(|(locale, rest)| is_locale_part(locale) && matches!(rest, ".json" | ".lang"))
+}
+
+/// The locale slot in `lang/<code>.json` or `.lang`. A regionless code like
+/// `bar` is meaningful here, not when it happens to name a mod or a folder.
+pub(crate) fn lang_filename_locale(path: &str) -> Option<std::ops::Range<usize>> {
+    let (dir, file) = path.rsplit_once(['/', '\\'])?;
+    if !dir.rsplit(['/', '\\']).next()?.eq_ignore_ascii_case("lang") {
+        return None;
+    }
+    let (code, ext) = file.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("json") && !ext.eq_ignore_ascii_case("lang") {
+        return None;
+    }
+    let (language, subtag) = code
+        .split_once('_')
+        .map_or((code, None), |(s, t)| (s, Some(t)));
+    if !(2..=4).contains(&language.len())
+        || !language.bytes().all(|c| c.is_ascii_alphabetic())
+        || subtag.is_some_and(|s| {
+            !(2..=4).contains(&s.len()) || !s.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
+    {
+        return None;
+    }
+    let start = dir.len() + 1;
+    Some(start..start + code.len())
 }
 
 /// Past the path pattern, a Patchouli book file counts when the first

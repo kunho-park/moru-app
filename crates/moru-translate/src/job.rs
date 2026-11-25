@@ -20,6 +20,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use moru_core::glossary::{LangPair, TermRule, store::RunGlossary};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -128,6 +129,11 @@ pub struct JobOptions {
     pub speech_level: SpeechLevel,
     #[serde(default)]
     pub term_style: TermStyle,
+    /// Release from the launcher or `--minecraft-version`. Without one the glossary uses the latest release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minecraft_version: Option<String>,
+    #[serde(default)]
+    pub no_tm: bool,
     pub batch_size: usize,
     pub max_batch_chars: usize,
     /// Provider calls at once; the limiter shrinks it under overload.
@@ -143,6 +149,8 @@ impl Default for JobOptions {
         JobOptions {
             speech_level: SpeechLevel::Auto,
             term_style: TermStyle::Auto,
+            minecraft_version: None,
+            no_tm: false,
             batch_size: moru_core::batching::DEFAULT_BATCH_SIZE,
             max_batch_chars: moru_core::batching::DEFAULT_MAX_BATCH_CHARS,
             max_concurrent: 15,
@@ -252,6 +260,12 @@ fn safe_id(id: &str) -> String {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct SavedGlossary<V, R> {
+    vanilla_version: V,
+    rules: R,
+}
+
 impl JobDir {
     /// A new job: a fresh id, `job.json` written, no checkpoint yet.
     pub fn create(root: &Path, mut record: JobRecord) -> Result<JobDir, JobError> {
@@ -280,6 +294,35 @@ impl JobDir {
             dir,
             record,
         })
+    }
+
+    /// Keep a paused job's terminology, even if the user changes their glossary
+    /// or Mojang publishes another release before it resumes.
+    pub fn load_glossary(&self, pair: &LangPair) -> Result<Option<RunGlossary>, JobError> {
+        let path = self.dir.join("glossary.json");
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(JobError::Io(path, error)),
+        };
+        let saved: SavedGlossary<Option<String>, Vec<TermRule>> =
+            serde_json::from_reader(io::BufReader::new(file))
+                .map_err(|e| JobError::Corrupt(path, e.to_string()))?;
+        Ok(Some(RunGlossary::new(pair.clone(), saved.rules)))
+    }
+
+    pub fn save_glossary(
+        &self,
+        rules: &[TermRule],
+        vanilla_version: Option<&str>,
+    ) -> Result<(), JobError> {
+        let path = self.dir.join("glossary.json");
+        let bytes = serde_json::to_vec(&SavedGlossary {
+            vanilla_version,
+            rules,
+        })
+        .expect("term rules serialize");
+        write_atomic(&path, &bytes).map_err(|e| JobError::Io(path, e))
     }
 
     /// Atomically rewrite `job.json`.

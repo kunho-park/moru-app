@@ -255,26 +255,32 @@ fn aliases_match_whole_words_and_multi_word_phrases() {
 }
 
 #[test]
-fn origin_precedence_vanilla_community_manual_extracted() {
+fn origin_precedence_manual_vanilla_community_extracted() {
     let rule = |target: &str, origin| TermRule::new("Iron Ingot", target, origin);
     let rules = [
         rule("철 주괴(추출)", TermOrigin::Extracted),
-        rule("철괴(수동)", TermOrigin::Manual),
         rule("철 주괴(커뮤니티)", TermOrigin::Community),
         rule("철 주괴", TermOrigin::Vanilla),
+        rule("철괴(수동)", TermOrigin::Manual),
     ];
-    assert_eq!(targets(&rules, "item.x", "Iron Ingot"), ["철 주괴"]);
+    // The user's own edit wins in their run, whatever else is listed.
+    assert_eq!(targets(&rules, "item.x", "Iron Ingot"), ["철괴(수동)"]);
+    assert_eq!(targets(&rules[..3], "item.x", "Iron Ingot"), ["철 주괴"]);
     assert_eq!(
-        targets(&rules[..3], "item.x", "Iron Ingot"),
+        targets(&rules[..2], "item.x", "Iron Ingot"),
         ["철 주괴(커뮤니티)"]
     );
-    assert_eq!(targets(&rules[..2], "item.x", "Iron Ingot"), ["철괴(수동)"]);
+    assert_eq!(
+        targets(&rules[..1], "item.x", "Iron Ingot"),
+        ["철 주괴(추출)"]
+    );
     // Case-insensitive on the source, and a duplicate reading reaches the
     // prompt once.
     let rules = [
-        TermRule::new("iron ingot", "철 주괴", TermOrigin::Vanilla),
-        TermRule::new("Iron Ingot", "철괴", TermOrigin::Manual),
-        TermRule::new("Iron Ingot", "철 주괴", TermOrigin::Vanilla),
+        TermRule::new("iron ingot", "철 주괴", TermOrigin::Community),
+        TermRule::new("Iron Ingot", "철괴", TermOrigin::Vanilla),
+        TermRule::new("iron ingot", "철 주괴", TermOrigin::Manual),
+        TermRule::new("Iron Ingot", "철 주괴", TermOrigin::Manual),
     ];
     assert_eq!(targets(&rules, "item.x", "Iron Ingot"), ["철 주괴"]);
 }
@@ -1011,10 +1017,10 @@ fn run_glossary_falls_back_to_bundled_vanilla_until_a_sync_delivers_it() {
         .unwrap();
     let run = store.run_glossary(&pair, true);
     assert!(run.rules.len() > 6000);
-    // Vanilla outranks the hand row on the same term.
+    // The hand row outranks vanilla on the same term.
     assert_eq!(
         run.terms_for(&pair, [("entity.minecraft.wither", "Wither")])[0].target,
-        "위더"
+        "위더(수동)"
     );
     assert!(
         run.terms_for(&de_ko(), [("entity.minecraft.wither", "Wither")])

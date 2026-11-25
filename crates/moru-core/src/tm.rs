@@ -12,9 +12,12 @@
 //! glossary at all. A row is only served to keys its `key_scope` covers, and
 //! a pair that carries no translation is neither stored nor served
 //! ([`is_cacheable_pair`]).
+//!
+//! v1 kept its memory under another schema; [`v1::import`] brings it over.
 
 #[cfg(test)]
 mod tests;
+pub mod v1;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -95,6 +98,8 @@ pub enum TmError {
     },
     /// An import file that is not a TM export or snapshot body.
     Format(String),
+    /// The file is v1's memory, which this schema cannot open in place.
+    V1Database(PathBuf),
 }
 
 impl fmt::Display for TmError {
@@ -103,6 +108,11 @@ impl fmt::Display for TmError {
             TmError::Sqlite(error) => write!(f, "translation memory: {error}"),
             TmError::Io { path, error } => write!(f, "{}: {error}", path.display()),
             TmError::Format(message) => write!(f, "translation memory import: {message}"),
+            TmError::V1Database(path) => write!(
+                f,
+                "{} is a v1 translation memory; import it with `moru tm import-v1` instead",
+                path.display()
+            ),
         }
     }
 }
@@ -216,7 +226,6 @@ impl Tm {
             })?;
         }
         let conn = Connection::open(path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
         Tm::init(conn, Some(path.to_owned()))
     }
 
@@ -225,6 +234,12 @@ impl Tm {
     }
 
     fn init(conn: Connection, path: Option<PathBuf>) -> Result<Tm, TmError> {
+        if v1::is_v1_schema(&conn)? {
+            return Err(TmError::V1Database(path.unwrap_or_default()));
+        }
+        if path.is_some() {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
         conn.execute_batch(SCHEMA)?;
         Ok(Tm {
             conn: Mutex::new(conn),

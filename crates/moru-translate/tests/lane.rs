@@ -15,9 +15,8 @@ use moru_translate::job::{JobDir, JobRecord, JobState, PauseReason, now_ms};
 use moru_translate::model::{echo, user_fields};
 use moru_translate::prompt::{Messages, SpeechLevel, TermStyle};
 use moru_translate::{
-    EntryStatus, InMemoryMemory, JobControl, JobOptions, JobRun, Lane, LaneConfig, LaneEvent,
-    LaneFile, MemorySource, Reply, ScriptedModel, StaticTerms, Stop, TransportPolicy, lane_files,
-    run_job,
+    EntryStatus, JobControl, JobOptions, JobRun, Lane, LaneConfig, LaneEvent, LaneFile, Reply,
+    ScriptedModel, StaticTerms, Stop, TmMemory, TransportPolicy, lane_files, run_job,
 };
 use serde_json::Value;
 
@@ -649,8 +648,17 @@ async fn cancel_drops_what_is_in_flight() {
 async fn memory_hits_skip_the_model_and_reach_the_lock() {
     let dir = tempfile::tempdir().unwrap();
     let pair = LangPair::new("en_us", "ko_kr");
-    let memory = InMemoryMemory::new();
-    memory.remember(&pair, "Copper Wand", "구리 지팡이");
+    let tm = moru_core::tm::Tm::open_in_memory().unwrap();
+    tm.store(
+        &pair,
+        "Copper Wand",
+        "구리 지팡이",
+        moru_core::tm::SHARED_VERSION,
+        moru_core::tm::MANUAL_ORIGIN,
+        &["item.testmod.*"],
+    )
+    .unwrap();
+    let memory = TmMemory::new(tm, &[]);
     let model = ScriptedModel::new("anthropic/claude-sonnet-4-5", echo);
     let config = LaneConfig {
         pair: pair.clone(),
@@ -688,7 +696,10 @@ async fn memory_hits_skip_the_model_and_reach_the_lock() {
     assert!(!asked.contains(&"item.testmod.copper_wand".to_owned()));
     // A finished run remembers what it translated.
     assert_eq!(
-        memory.exact(&pair, "Arcane Stone").as_deref(),
+        memory
+            .tm()
+            .exact(&pair, "Arcane Stone", memory.glossary_version())
+            .as_deref(),
         Some("ko_kr: Arcane Stone")
     );
 
@@ -717,4 +728,71 @@ async fn memory_hits_skip_the_model_and_reach_the_lock() {
     assert_eq!(origins["block.testmod.arcane_stone"], Origin::Model);
     // What the pack already shipped is no translation of ours.
     assert!(!origins.contains_key("item.minecraft.diamond"));
+}
+
+/// One lane run against `memory`; the model's requests and the outcome.
+async fn run_with(memory: &TmMemory, target: &str) -> (Vec<String>, moru_translate::LaneOutcome) {
+    let model = ScriptedModel::new("anthropic/claude-sonnet-4-5", echo);
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", target),
+        options: plain_options(),
+        transport: quick_transport(),
+        session: "s".to_owned(),
+    };
+    let control = JobControl::new();
+    let events = |_: &LaneEvent| {};
+    let terms = StaticTerms::default();
+    let lane = Lane::new(
+        &config,
+        &model,
+        &terms,
+        Some(memory),
+        &control,
+        &events,
+        None,
+        None,
+    );
+    let outcome = lane.run(&files(target)).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    (user_messages(&model), outcome)
+}
+
+#[tokio::test]
+async fn a_second_run_is_answered_by_the_translation_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tm.sqlite3");
+    let rules = vec![TermRule::new("Diamond", "다이아몬드", TermOrigin::Vanilla)];
+
+    let memory = TmMemory::new(moru_core::tm::Tm::open(&path).unwrap(), &rules);
+    let (first, _) = run_with(&memory, "ko_kr").await;
+    assert!(!first.is_empty());
+    drop(memory);
+
+    // Reopened from disk: every finished entry comes back without a call.
+    let memory = TmMemory::new(moru_core::tm::Tm::open(&path).unwrap(), &rules);
+    let (second, outcome) = run_with(&memory, "ko_kr").await;
+    assert!(second.is_empty(), "the model was asked again: {second:?}");
+    let fresh: Vec<_> = outcome
+        .entries
+        .iter()
+        .filter(|e| e.status != EntryStatus::Skipped)
+        .collect();
+    assert!(!fresh.is_empty());
+    assert!(fresh.iter().all(|e| e.status == EntryStatus::TmHit));
+
+    // Another pair shares nothing.
+    let (other, outcome) = run_with(&memory, "ja_jp").await;
+    assert!(!other.is_empty());
+    assert!(
+        outcome
+            .entries
+            .iter()
+            .all(|e| e.status != EntryStatus::TmHit)
+    );
+
+    // A changed glossary invalidates the machine rows written under the old.
+    let changed = vec![TermRule::new("Diamond", "금강석", TermOrigin::Manual)];
+    let memory = TmMemory::new(moru_core::tm::Tm::open(&path).unwrap(), &changed);
+    let (again, _) = run_with(&memory, "ko_kr").await;
+    assert_eq!(again.len(), first.len());
 }

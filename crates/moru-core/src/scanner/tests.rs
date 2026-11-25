@@ -182,6 +182,34 @@ fn lang_pairing_still_works_end_to_end() {
 }
 
 #[test]
+fn language_slots_pair_regionless_and_script_locales_without_renaming_a_namespace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lang = tmp.path().join("kubejs/assets/bar/lang");
+    for locale in ["bar", "be_latn", "tok", "en_us"] {
+        write(&lang.join(format!("{locale}.json")), LANG);
+    }
+    let result = Scanner::new("bar", "be_latn", &[])
+        .scan(tmp.path())
+        .unwrap();
+    assert_eq!(
+        (
+            result.total_source_files,
+            result.total_target_files,
+            result.total_paired
+        ),
+        (1, 1, 1)
+    );
+    let pair = &result.paired_files[0];
+    assert_eq!(pair.source_path, "kubejs/assets/bar/lang/bar.json");
+    let expected = "kubejs/assets/bar/lang/be_latn.json";
+    assert_eq!(pair.target_path.as_deref(), Some(expected));
+    assert_eq!(
+        crate::output::replace_locale_in_path(&pair.source_path, "bar", "be_latn", true),
+        expected
+    );
+}
+
+#[test]
 fn file_hashes_cover_the_bytes() {
     let tmp = tempfile::tempdir().unwrap();
     let modpack = tmp.path().join("modpack");

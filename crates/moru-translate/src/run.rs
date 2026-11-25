@@ -15,7 +15,7 @@ use crate::lane::{
     TransportPolicy,
 };
 use crate::model::TranslationModel;
-use crate::sources::{MemorySource, TermSource};
+use crate::sources::{TermSource, TmMemory};
 
 /// The scan's language files as lane input, plus the files no extractor
 /// reads yet (quest books, guidebooks, scripts), which stay untranslated.
@@ -51,7 +51,7 @@ pub struct JobRun<'a> {
     pub files: &'a [LaneFile],
     pub model: &'a dyn TranslationModel,
     pub terms: &'a dyn TermSource,
-    pub memory: Option<&'a dyn MemorySource>,
+    pub memory: Option<&'a TmMemory>,
     pub control: &'a JobControl,
     pub events: EventSink<'a>,
     pub transport: TransportPolicy,

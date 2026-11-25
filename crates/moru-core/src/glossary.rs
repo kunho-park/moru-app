@@ -97,13 +97,14 @@ impl TermOrigin {
     }
 
     /// Which reading wins when two origins disagree on the same source term
-    /// and key scope: the game's own translation, then what the community
-    /// settled, then the user's hand rows, then mined guesses.
+    /// and key scope: the user's own edit (anything else would silently
+    /// ignore it), then the game's translation, then what the community
+    /// settled, then mined guesses.
     pub fn precedence(self) -> u8 {
         match self {
-            TermOrigin::Vanilla => 3,
-            TermOrigin::Community => 2,
-            TermOrigin::Manual => 1,
+            TermOrigin::Manual => 3,
+            TermOrigin::Vanilla => 2,
+            TermOrigin::Community => 1,
             TermOrigin::Extracted => 0,
         }
     }

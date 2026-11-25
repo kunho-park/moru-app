@@ -8,6 +8,7 @@
 //! read in parallel; the result keeps a fixed order.
 
 pub mod cache;
+pub mod minecraft_version;
 pub mod overrides;
 pub mod walk;
 
@@ -325,6 +326,9 @@ fn push_loose(
 /// Byte ranges of locale-shaped chunks: `xx_yy` not preceded by a letter
 /// or digit and followed by `/`, `\`, `.` or the end.
 fn locale_chunks(text: &str) -> Vec<(usize, usize)> {
+    if let Some(range) = handlers::lang_filename_locale(text) {
+        return vec![(range.start, range.end)];
+    }
     let bytes = text.as_bytes();
     let mut found = Vec::new();
     let mut at = 0;
@@ -347,6 +351,9 @@ fn locale_chunks(text: &str) -> Vec<(usize, usize)> {
 
 /// Whether the lowercased path holds `locale` as a standalone chunk.
 pub fn path_has_locale(path_lower: &str, locale: &str) -> bool {
+    if let Some(range) = handlers::lang_filename_locale(path_lower) {
+        return &path_lower[range] == locale;
+    }
     locale_chunks(path_lower)
         .into_iter()
         .any(|(start, end)| &path_lower[start..end] == locale)
@@ -370,6 +377,9 @@ pub fn base_path(file_path: &str) -> String {
 /// Locale folder or file names: `/xx_yy` followed by `/`, `\`, `.` or the
 /// end.
 fn detected_locales(path_lower: &str) -> Vec<&str> {
+    if let Some(range) = handlers::lang_filename_locale(path_lower) {
+        return vec![&path_lower[range]];
+    }
     let bytes = path_lower.as_bytes();
     let mut found = Vec::new();
     let mut at = 0;
@@ -824,14 +834,30 @@ impl Scanner {
         let mut source_files: IndexMap<String, usize> = IndexMap::new();
         let mut target_files: IndexMap<String, usize> = IndexMap::new();
         for (index, file) in result.translation_files.iter_mut().enumerate() {
-            let base = base_path(&file.input_path);
             let lowered = file.input_path.replace('\\', "/").to_lowercase();
+            if let Some(range) = handlers::lang_filename_locale(&lowered) {
+                let code = &lowered[range.clone()];
+                let files = if code == self.source_locale {
+                    file.lang_type = LangType::Source;
+                    &mut source_files
+                } else if code == self.target_locale {
+                    file.lang_type = LangType::Target;
+                    &mut target_files
+                } else {
+                    continue;
+                };
+                let mut base = lowered;
+                base.replace_range(range, "LOCALE");
+                files.insert(base, index);
+                continue;
+            }
             if detected
                 .iter()
                 .any(|locale| path_has_locale(&lowered, locale))
             {
                 continue;
             }
+            let base = base_path(&file.input_path);
             if path_has_locale(&lowered, &self.target_locale)
                 && !path_has_locale(&lowered, &self.source_locale)
             {

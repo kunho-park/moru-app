@@ -6,7 +6,7 @@
 //!
 //! 1. Origins: when several rules give the same source term (same key
 //!    scope) different readings, only the highest [`TermOrigin::precedence`]
-//!    survives — vanilla, then community, then manual, then extracted; list
+//!    survives — manual, then vanilla, then community, then extracted; list
 //!    order breaks ties.
 //! 2. Key scope, per key: a rule on a surface some scoped rule also claims
 //!    must win the precedence contest of [`TermRule::scope_rank`] for at

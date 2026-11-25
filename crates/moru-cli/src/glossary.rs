@@ -1,5 +1,8 @@
-//! `moru glossary`: the per-pair user glossary, the bundled vanilla rules,
+//! `moru glossary`: the per-pair user glossary, versioned vanilla rules,
 //! term harvesting and mining, and the moru.gg snapshot sync.
+
+mod assets;
+mod mojang;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +14,8 @@ use moru_core::glossary::community::{self, HttpReply, MAX_SNAPSHOT_BYTES, Snapsh
 use moru_core::glossary::filter::render_terms;
 use moru_core::glossary::harvest::{build_term_rules, collect_translated_terms};
 use moru_core::glossary::miner::{DEFAULT_MAX_TERMS, DEFAULT_MIN_COUNT, mine_candidates};
-use moru_core::glossary::{GlossaryStore, LangPair, TermOrigin, TermRule, vanilla};
+use moru_core::glossary::store::RunGlossary;
+use moru_core::glossary::{GlossaryStore, LangPair, TermOrigin, TermRule};
 use moru_core::tm::{self, Tm};
 use serde_json::json;
 
@@ -23,10 +27,10 @@ const DEFAULT_WEB: &str = "https://moru.gg";
 /// The language pair and where moru keeps its per-user data.
 #[derive(Args)]
 pub struct PairArgs {
-    /// Source locale (xx_yy).
+    /// Source Minecraft locale (e.g. en_us or tok).
     #[arg(long, default_value = "en_us")]
     pub source: String,
-    /// Target locale (xx_yy).
+    /// Target Minecraft locale (e.g. ko_kr or tok).
     #[arg(long, default_value = "ko_kr")]
     pub target: String,
     /// moru's data directory; default `$MORU_DATA_DIR`, else the per-user
@@ -35,50 +39,92 @@ pub struct PairArgs {
     pub data_dir: Option<PathBuf>,
 }
 
+pub(crate) fn data_dir(override_dir: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(dir) = override_dir {
+        return Ok(dir.to_owned());
+    }
+    let env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
+    if let Some(dir) = env(DATA_DIR_ENV) {
+        return Ok(PathBuf::from(dir));
+    }
+    let home = env("HOME")
+        .or_else(|| env("USERPROFILE"))
+        .map(PathBuf::from);
+    let dir = if cfg!(windows) {
+        env("APPDATA").map(|dir| PathBuf::from(dir).join("moru"))
+    } else if cfg!(target_os = "macos") {
+        home.map(|home| home.join("Library/Application Support/moru"))
+    } else {
+        env("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.map(|home| home.join(".local/share")))
+            .map(|dir| dir.join("moru"))
+    };
+    dir.ok_or_else(|| format!("no data directory: pass --data-dir or set ${DATA_DIR_ENV}"))
+}
+
+pub(crate) fn open_memory(dir: Option<&Path>) -> Result<Tm, String> {
+    Tm::open(data_dir(dir)?.join("memory.sqlite3")).map_err(|error| error.to_string())
+}
+
 impl PairArgs {
     pub fn pair(&self) -> LangPair {
         LangPair::new(&self.source, &self.target)
     }
 
     pub fn data_dir(&self) -> Result<PathBuf, String> {
-        if let Some(dir) = &self.data_dir {
-            return Ok(dir.clone());
-        }
-        let env = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        };
-        if let Some(dir) = env(DATA_DIR_ENV) {
-            return Ok(PathBuf::from(dir));
-        }
-        let home = env("HOME")
-            .or_else(|| env("USERPROFILE"))
-            .map(PathBuf::from);
-        let dir = if cfg!(windows) {
-            env("APPDATA").map(|dir| PathBuf::from(dir).join("moru"))
-        } else if cfg!(target_os = "macos") {
-            home.map(|home| {
-                home.join("Library")
-                    .join("Application Support")
-                    .join("moru")
-            })
-        } else {
-            env("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .or_else(|| home.map(|home| home.join(".local").join("share")))
-                .map(|dir| dir.join("moru"))
-        };
-        dir.ok_or_else(|| format!("no data directory: pass --data-dir or set ${DATA_DIR_ENV}"))
+        data_dir(self.data_dir.as_deref())
     }
 
     pub fn store(&self) -> Result<GlossaryStore, String> {
         Ok(GlossaryStore::new(self.data_dir()?.join("glossaries")))
     }
 
-    pub fn tm(&self) -> Result<Tm, String> {
-        Tm::open(self.data_dir()?.join("tm.sqlite3")).map_err(|error| error.to_string())
+    /// Load one run's glossary and the actual Minecraft version used.
+    /// Missing vanilla assets leave the user's other rules usable.
+    pub fn run_glossary(
+        &self,
+        minecraft_version: Option<&str>,
+        offline: bool,
+    ) -> Result<(RunGlossary, Option<String>), String> {
+        let data_dir = self.data_dir()?;
+        let pair = self.pair();
+        let store = GlossaryStore::new(data_dir.join("glossaries"));
+        match assets::resolve(&data_dir, &pair, minecraft_version, offline) {
+            Ok(resolved) => {
+                if let Some(notice) = resolved.notice {
+                    eprintln!("warning: {notice}");
+                }
+                Ok((
+                    store.run_glossary_with_vanilla(&pair, resolved.rules),
+                    Some(resolved.version),
+                ))
+            }
+            Err(assets::LookupError::Unavailable(reason)) => {
+                eprintln!("warning: {reason}; continuing without vanilla terms");
+                Ok((store.run_glossary(&pair, false), None))
+            }
+            Err(assets::LookupError::InvalidInput(reason)) => Err(reason),
+        }
     }
+
+    pub fn tm(&self) -> Result<Tm, String> {
+        open_memory(self.data_dir.as_deref())
+    }
+}
+
+#[derive(Args)]
+pub struct VanillaArgs {
+    /// The Minecraft version to use; defaults to Mojang's latest stable release.
+    #[arg(long)]
+    minecraft_version: Option<String>,
+    /// Do not contact Mojang; use the cache or bundled Minecraft 1.21.5 files.
+    #[arg(long)]
+    offline: bool,
 }
 
 #[derive(Subcommand)]
@@ -142,13 +188,17 @@ pub enum GlossaryCommand {
         json: bool,
         #[command(flatten)]
         pair: PairArgs,
+        #[command(flatten)]
+        vanilla: VanillaArgs,
     },
-    /// The vanilla rules derived from the bundled game lang files.
+    /// Derive vanilla rules from the game's language files.
     Vanilla {
         #[arg(long)]
         json: bool,
         #[command(flatten)]
         pair: PairArgs,
+        #[command(flatten)]
+        vanilla: VanillaArgs,
     },
     /// Unanimous name terms from a mod's own source and target lang files
     /// (JSON); with --save they join the store as extracted rows.
@@ -244,8 +294,13 @@ pub fn run(command: GlossaryCommand) -> Result<ExitCode, String> {
             no_vanilla,
             json,
             pair,
-        } => select(&pair, &entries, !no_vanilla, json),
-        GlossaryCommand::Vanilla { json, pair } => vanilla_rules(&pair, json),
+            vanilla,
+        } => select(&pair, &entries, !no_vanilla, &vanilla, json),
+        GlossaryCommand::Vanilla {
+            json,
+            pair,
+            vanilla,
+        } => vanilla_rules(&pair, &vanilla, json),
         GlossaryCommand::Harvest {
             source_file,
             target_file,
@@ -318,14 +373,17 @@ fn select(
     args: &PairArgs,
     entries: &Path,
     with_vanilla: bool,
+    vanilla: &VanillaArgs,
     json: bool,
 ) -> Result<ExitCode, String> {
     let entries = read_entries(entries)?;
-    let pair = args.pair();
-    let picked = args
-        .store()?
-        .run_glossary(&pair, with_vanilla)
-        .terms_for(&pair, &entries);
+    let run = if with_vanilla {
+        args.run_glossary(vanilla.minecraft_version.as_deref(), vanilla.offline)?
+            .0
+    } else {
+        args.store()?.run_glossary(&args.pair(), false)
+    };
+    let picked = run.terms_for(&run.pair, &entries);
     if json {
         print_json(&json!(picked));
     } else {
@@ -334,15 +392,19 @@ fn select(
     Ok(ExitCode::SUCCESS)
 }
 
-fn vanilla_rules(args: &PairArgs, json: bool) -> Result<ExitCode, String> {
+fn vanilla_rules(args: &PairArgs, vanilla: &VanillaArgs, json: bool) -> Result<ExitCode, String> {
     let pair = args.pair();
-    let rules = vanilla::rules(&pair).ok_or_else(|| {
-        let locales: Vec<&str> = vanilla::locales().collect();
-        format!(
-            "no bundled vanilla lang files for {pair} (have {})",
-            locales.join(", ")
-        )
-    })?;
+    let resolved = assets::resolve(
+        &args.data_dir()?,
+        &pair,
+        vanilla.minecraft_version.as_deref(),
+        vanilla.offline,
+    )
+    .map_err(|error| error.to_string())?;
+    if let Some(notice) = resolved.notice {
+        eprintln!("warning: {notice}");
+    }
+    let rules = resolved.rules;
     if json {
         print_json(&json!(*rules));
     } else {
@@ -353,7 +415,7 @@ fn vanilla_rules(args: &PairArgs, json: bool) -> Result<ExitCode, String> {
         println!(
             "{pair}: {} rules ({scoped} key-scoped) from Minecraft {}",
             rules.len(),
-            vanilla::VANILLA_VERSION
+            resolved.version
         );
     }
     Ok(ExitCode::SUCCESS)

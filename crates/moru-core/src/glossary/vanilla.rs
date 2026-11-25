@@ -100,8 +100,10 @@ pub fn rules(pair: &LangPair) -> Option<Arc<Vec<TermRule>>> {
     if let Some(rules) = cache.get(pair) {
         return Some(Arc::clone(rules));
     }
-    let terms = build(&lang_file(&pair.source)?, &lang_file(&pair.target)?);
-    let rules = Arc::new(terms.iter().map(VanillaTerm::to_rule).collect::<Vec<_>>());
+    let rules = Arc::new(build_rules(
+        &lang_file(&pair.source)?,
+        &lang_file(&pair.target)?,
+    ));
     cache.insert(pair.clone(), Arc::clone(&rules));
     Some(rules)
 }
@@ -140,6 +142,23 @@ pub fn build(
     scope_ambiguous(&mut entries);
     entries.sort_by(|a, b| (a.category, &a.target).cmp(&(b.category, &b.target)));
     entries
+}
+
+/// Derive the glossary rules without copying the derived terms' strings.
+pub fn build_rules(
+    source: &IndexMap<String, String>,
+    target: &IndexMap<String, String>,
+) -> Vec<TermRule> {
+    build(source, target)
+        .into_iter()
+        .map(|term| TermRule {
+            source: term.source,
+            target: term.target,
+            aliases: Vec::new(),
+            origin: TermOrigin::Vanilla,
+            key_scope: term.key_scope,
+        })
+        .collect()
 }
 
 /// Scope the members of every homograph group (one source text, several

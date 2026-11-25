@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Subcommand;
-use moru_core::tm::SHARED_VERSION;
+use moru_core::tm::{SHARED_VERSION, v1};
 use serde_json::{Value, json};
 
-use crate::glossary::PairArgs;
+use crate::glossary::{PairArgs, open_memory};
 use crate::print_json;
 
 #[derive(Subcommand)]
@@ -45,6 +45,14 @@ pub enum TmCommand {
         file: PathBuf,
         #[command(flatten)]
         pair: PairArgs,
+    },
+    /// Import v1's English-source memory. Existing translations stay unchanged.
+    ImportV1 {
+        /// Legacy tm.sqlite3; defaults to v1's location for this OS.
+        file: Option<PathBuf>,
+        /// Destination data directory, as for `moru translate`.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
     /// Delete rows that carry no translation; they are never served anyway.
     Purge {
@@ -111,6 +119,13 @@ pub fn run(command: TmCommand) -> Result<ExitCode, String> {
                 .import_json(&pair.pair(), &body)
                 .map_err(failed)?;
             println!("imported {written} rows");
+        }
+        TmCommand::ImportV1 { file, data_dir } => {
+            let path = file
+                .or_else(v1::default_path)
+                .ok_or("pass the path to v1's tm.sqlite3")?;
+            let report = v1::import(&open_memory(data_dir.as_deref())?, &path).map_err(failed)?;
+            print_json(&json!(report));
         }
         TmCommand::Purge { pair } => {
             let removed = pair.tm()?.purge_degenerate().map_err(failed)?;

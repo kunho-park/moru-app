@@ -6,27 +6,29 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Args;
-use moru_core::glossary::store::RunGlossary;
-use moru_core::glossary::{GlossaryStore, LangPair, vanilla};
-use moru_core::scanner::Scanner;
+use moru_core::glossary::LangPair;
+use moru_core::glossary::store::{RunGlossary, is_locale};
+use moru_core::scanner::{Scanner, minecraft_version};
 use moru_translate::job::now_ms;
 use moru_translate::prompt::{SpeechLevel, TermStyle};
 use moru_translate::{
     JobControl, JobDir, JobOptions, JobRecord, JobRun, JobState, LaneEvent, MockScript,
-    ScriptedModel, Stop, TranslationModel, TransportPolicy,
+    ScriptedModel, Stop, TmMemory, TranslationModel, TransportPolicy,
 };
 use serde_json::json;
+
+use crate::glossary::PairArgs;
 
 #[derive(Args)]
 pub struct TranslateArgs {
     /// The modpack folder. Optional with `--resume` (the job knows it).
     modpack: Option<PathBuf>,
-    /// Target locale (xx_yy).
+    /// Target Minecraft locale.
     #[arg(long)]
     target: Option<String>,
-    /// Source locale (xx_yy).
-    #[arg(long, default_value = "en_us")]
-    source: String,
+    /// Source Minecraft locale (default: en_us).
+    #[arg(long)]
+    source: Option<String>,
     /// `provider/model`, e.g. `anthropic/claude-sonnet-4-5`.
     #[arg(long)]
     model: Option<String>,
@@ -38,15 +40,23 @@ pub struct TranslateArgs {
     /// `{"turns": [...], "then": "echo"}`).
     #[arg(long)]
     mock: Option<PathBuf>,
-    /// Where jobs live (default: `<moru data dir>/jobs`).
+    /// moru's data directory: jobs, the glossary store and the translation
+    /// memory live under it (default `$MORU_DATA_DIR`, else the per-user
+    /// data directory).
     #[arg(long)]
-    jobs_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
     /// Export directory (default: the job's `export/`).
     #[arg(long)]
     out: Option<PathBuf>,
-    /// The user glossary store; without it, the game's own terms only.
+    /// Neither read nor fill the translation memory.
     #[arg(long)]
-    glossary_dir: Option<PathBuf>,
+    no_tm: bool,
+    /// Game version for vanilla terms; otherwise use the launcher's version, then the latest release.
+    #[arg(long)]
+    minecraft_version: Option<String>,
+    /// Do not fetch vanilla terms. Model calls are unaffected.
+    #[arg(long)]
+    offline: bool,
     /// Speech level for Korean: auto, polite, banmal, hage.
     #[arg(long, default_value = "auto")]
     speech_level: String,
@@ -61,13 +71,13 @@ pub struct TranslateArgs {
     json: bool,
 }
 
-fn jobs_dir(args: &TranslateArgs) -> Result<PathBuf, String> {
-    if let Some(dir) = &args.jobs_dir {
-        return Ok(dir.clone());
+/// The data directory the glossary and memory commands use, for `pair`.
+fn data(args: &TranslateArgs, pair: &LangPair) -> PairArgs {
+    PairArgs {
+        source: pair.source.clone(),
+        target: pair.target.clone(),
+        data_dir: args.data_dir.clone(),
     }
-    let store =
-        moru_llm::AuthStore::open().map_err(|e| format!("finding the moru data directory: {e}"))?;
-    Ok(store.data_dir().join("jobs"))
 }
 
 fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
@@ -75,7 +85,21 @@ fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
         .modpack
         .as_ref()
         .ok_or("a modpack folder is required")?;
-    let target = args.target.clone().ok_or("--target is required")?;
+    let source = args
+        .source
+        .as_deref()
+        .unwrap_or("en_us")
+        .to_ascii_lowercase();
+    let target = args
+        .target
+        .as_deref()
+        .ok_or("--target is required")?
+        .to_ascii_lowercase();
+    if !is_locale(&source) || !is_locale(&target) || source == target {
+        return Err(format!(
+            "choose two different Minecraft locales: {source} → {target}"
+        ));
+    }
     let model = args.model.clone().ok_or("--model is required")?;
     if !model.contains('/') {
         return Err(format!("--model must be provider/model, not `{model}`"));
@@ -88,14 +112,19 @@ fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
         term_style: TermStyle::parse(&args.term_style)
             .ok_or_else(|| format!("unknown term style `{}`", args.term_style))?,
         max_concurrent: args.max_concurrent.max(1),
+        minecraft_version: args
+            .minecraft_version
+            .clone()
+            .or_else(|| minecraft_version::detect(&modpack)),
+        no_tm: args.no_tm,
         ..JobOptions::default()
     };
     let now = now_ms();
     let record = JobRecord {
         id: String::new(),
         modpack: modpack.to_string_lossy().into_owned(),
-        source: args.source.to_lowercase(),
-        target: target.to_lowercase(),
+        source,
+        target,
         model,
         options,
         state: JobState::Running,
@@ -110,6 +139,20 @@ fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
 fn resumed_job(args: &TranslateArgs, root: &Path, id: &str) -> Result<JobDir, String> {
     let job = JobDir::open(root, id).map_err(|e| e.to_string())?;
     let record = &job.record;
+    if args
+        .source
+        .as_ref()
+        .is_some_and(|source| !source.eq_ignore_ascii_case(&record.source))
+    {
+        return Err(format!("job {id} translates from {}", record.source));
+    }
+    if let Some(version) = &args.minecraft_version
+        && record.options.minecraft_version.as_ref() != Some(version)
+    {
+        return Err(format!(
+            "--minecraft-version cannot change on resume of job {id}"
+        ));
+    }
     if let Some(model) = &args.model
         && *model != record.model
     {
@@ -146,16 +189,15 @@ fn model_for(args: &TranslateArgs, id: &str) -> Result<Box<dyn TranslationModel>
     Ok(Box::new(builder.build().map_err(|e| e.to_string())?))
 }
 
-fn glossary_for(args: &TranslateArgs, pair: &LangPair) -> RunGlossary {
-    match &args.glossary_dir {
-        Some(dir) => GlossaryStore::new(dir).run_glossary(pair, true),
-        None => RunGlossary::new(
-            pair.clone(),
-            vanilla::rules(pair)
-                .map(|rules| rules.to_vec())
-                .unwrap_or_default(),
-        ),
+fn glossary_for(job: &JobDir, data: &PairArgs, offline: bool) -> Result<RunGlossary, String> {
+    if let Some(terms) = job.load_glossary(&data.pair()).map_err(|e| e.to_string())? {
+        return Ok(terms);
     }
+    let (terms, version) =
+        data.run_glossary(job.record.options.minecraft_version.as_deref(), offline)?;
+    job.save_glossary(&terms.rules, version.as_deref())
+        .map_err(|e| e.to_string())?;
+    Ok(terms)
 }
 
 fn print_event(event: &LaneEvent, json_lines: bool) {
@@ -180,11 +222,14 @@ fn print_event(event: &LaneEvent, json_lines: bool) {
 }
 
 pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
-    let root = jobs_dir(&args)?;
+    let root = crate::glossary::data_dir(args.data_dir.as_deref())?.join("jobs");
     let mut job = match &args.resume {
         Some(id) => resumed_job(&args, &root, id)?,
         None => new_job(&args, &root)?,
     };
+    if args.no_tm {
+        job.record.options.no_tm = true;
+    }
     let record = job.record.clone();
     let pair = LangPair::new(&record.source, &record.target);
     let scan = Scanner::new(&record.source, &record.target, &[])
@@ -192,7 +237,13 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         .map_err(|e| e.to_string())?;
     let (files, unsupported) = moru_translate::lane_files(&scan);
     let model = model_for(&args, &record.model)?;
-    let terms = glossary_for(&args, &pair);
+    let data = data(&args, &pair);
+    let terms = glossary_for(&job, &data, args.offline || args.mock.is_some())?;
+    let memory = if record.options.no_tm {
+        None
+    } else {
+        Some(TmMemory::new(data.tm()?, &terms.rules))
+    };
     let control = JobControl::new();
     let json_lines = args.json;
     let events = move |event: &LaneEvent| print_event(event, json_lines);
@@ -208,7 +259,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
                 files: &files,
                 model: model.as_ref(),
                 terms: &terms,
-                memory: None,
+                memory: memory.as_ref(),
                 control: &control,
                 events: &events,
                 transport: TransportPolicy::default(),

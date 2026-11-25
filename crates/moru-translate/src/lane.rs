@@ -33,7 +33,7 @@ use crate::job::{
 use crate::limiter::AdaptiveLimiter;
 use crate::model::{BoxFuture, TranslationModel};
 use crate::prompt::{self, Prompts, Tier};
-use crate::sources::{BatchEntry, MemorySource, TermSource};
+use crate::sources::{BatchEntry, TermSource, TmMemory};
 use crate::translator::{BatchAnswer, CallError, Translator};
 
 /// Every Nth fresh translation becomes an `entry_done` ticker event.
@@ -311,7 +311,7 @@ pub struct Lane<'a> {
     model: &'a dyn TranslationModel,
     model_id: String,
     terms: &'a dyn TermSource,
-    memory: Option<&'a dyn MemorySource>,
+    memory: Option<&'a TmMemory>,
     control: &'a JobControl,
     events: EventSink<'a>,
     checkpoint: Option<&'a Checkpoint>,
@@ -331,7 +331,7 @@ impl<'a> Lane<'a> {
         config: &'a LaneConfig,
         model: &'a dyn TranslationModel,
         terms: &'a dyn TermSource,
-        memory: Option<&'a dyn MemorySource>,
+        memory: Option<&'a TmMemory>,
         control: &'a JobControl,
         events: EventSink<'a>,
         checkpoint: Option<&'a Checkpoint>,
@@ -494,18 +494,22 @@ impl<'a> Lane<'a> {
         }
 
         if let Some(memory) = self.memory {
-            for key in prepared.to_translate.keys().cloned().collect::<Vec<_>>() {
-                let source = prepared.source[&key].clone();
-                let Some(found) = memory.exact(self.pair(), &source) else {
-                    continue;
-                };
+            let pending = prepared
+                .to_translate
+                .keys()
+                .map(|key| (key.as_str(), prepared.source[key].as_str()));
+            let hits = memory.hits(self.pair(), pending).unwrap_or_else(|error| {
+                eprintln!("translation memory lookup: {error}");
+                Entries::new()
+            });
+            for (key, found) in hits {
                 prepared.to_translate.shift_remove(&key);
                 prepared.finals.insert(key.clone(), found.clone());
                 prepared.known.insert(key.clone(), found.clone());
                 prepared.entries.push(entry(
                     &prepared.rel,
                     &key,
-                    &source,
+                    &prepared.source[&key],
                     Some(found),
                     EntryStatus::TmHit,
                     Vec::new(),
@@ -1130,10 +1134,15 @@ impl<'a> Lane<'a> {
         file.entries.sort_by_key(|e| order[e.key.as_str()]);
 
         if store && let Some(memory) = self.memory {
-            for (key, translated) in &file.translated {
-                if file.finals.contains_key(key) {
-                    memory.remember(self.pair(), &file.source[key], translated);
-                }
+            let valid = file
+                .translated
+                .iter()
+                .filter(|(key, _)| file.finals.contains_key(*key));
+            if let Err(error) = memory.remember(
+                self.pair(),
+                valid.map(|(key, translated)| (file.source[key].as_str(), translated.as_str())),
+            ) {
+                eprintln!("saving translation memory: {error}");
             }
         }
     }

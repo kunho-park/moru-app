@@ -32,7 +32,7 @@ fn moru(args: &[&str]) -> Value {
 #[test]
 fn a_quota_pause_resumes_into_a_locked_export() {
     let dir = tempfile::tempdir().unwrap();
-    let jobs = dir.path().join("jobs");
+    let data = dir.path().join("data");
     let out = dir.path().join("out");
     let broke = dir.path().join("broke.json");
     // The jar's batch hits a spent account; everything else echoes.
@@ -48,8 +48,8 @@ fn a_quota_pause_resumes_into_a_locked_export() {
         vec![
             "--mock".to_owned(),
             script.to_string_lossy().into_owned(),
-            "--jobs-dir".to_owned(),
-            jobs.to_string_lossy().into_owned(),
+            "--data-dir".to_owned(),
+            data.to_string_lossy().into_owned(),
             "--out".to_owned(),
             out.to_string_lossy().into_owned(),
             "--max-concurrent".to_owned(),
@@ -100,4 +100,44 @@ fn a_quota_pause_resumes_into_a_locked_export() {
         .find_map(|f| f.entries().get("item.testmod.copper_wand"))
         .unwrap();
     assert_eq!(wand.translation(), "ko_kr: Copper Wand");
+
+    let scoped_pair = moru(&[
+        "tm",
+        "stats",
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(scoped_pair["by_pair"]["en_us→ko_kr"].as_u64().unwrap() > 0);
+
+    // A new job over the same pack: the memory answers every entry the last
+    // one finished, so a model that fails every call is never reached.
+    let never = dir.path().join("never.json");
+    fs::write(&never, r#"{"then": "fail"}"#).unwrap();
+    let mut third = first[..6].to_vec();
+    third.extend(common(&never));
+    let args: Vec<&str> = third.iter().map(String::as_str).collect();
+    let remembered = moru(&args);
+    assert_ne!(remembered["job"], job.as_str());
+    assert_eq!(remembered["state"], "completed");
+    assert_eq!(remembered["stats"]["failed_entries"], 0);
+    assert_eq!(remembered["usage"]["calls"], 0);
+    assert_eq!(
+        remembered["stats"]["tm_hits"],
+        done["stats"]["translated_entries"]
+    );
+    let lock = Lock::read(Path::new(remembered["export"]["lock"].as_str().unwrap())).unwrap();
+    assert!(
+        lock.files()
+            .values()
+            .flat_map(|f| f.entries().values())
+            .all(|entry| entry.origin() == Origin::Tm)
+    );
+    let mut other = third.clone();
+    other[3] = "ja_jp".to_owned();
+    let pos = other.iter().position(|s| s == "--mock").unwrap() + 1;
+    other[pos] = echo.to_string_lossy().into_owned();
+    let other = moru(&other.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(other["stats"]["tm_hits"], 0);
+    assert!(other["usage"]["calls"].as_u64().unwrap() > 0);
 }

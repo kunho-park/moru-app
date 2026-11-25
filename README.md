@@ -85,6 +85,11 @@ Every translation keeps a [`moru.lock`](docs/moru-lock.md): which line came from
 translation memory or a person wrote it. It travels inside the exported resource pack, so anyone can continue a pack from
 moru.gg after a modpack update without the old version on disk.
 
+`moru translate` reuses validated lines from the same language pair and glossary. `--no-tm` skips the memory.
+To bring over 1.4.0's memory, run `moru tm import-v1` (or pass the path to `tm.sqlite3`). It reads the old file without changing it
+and keeps existing entries in the new `memory.sqlite3`. The old file is under `%LOCALAPPDATA%\moru\moru` on Windows or
+`~/Library/Application Support/moru` on macOS.
+
 ## Bugs and pull requests
 
 Open an [issue](https://github.com/kunho-park/moru-app/issues) or ask on [Discord](https://discord.gg/UBkvjNgvYX). The raw

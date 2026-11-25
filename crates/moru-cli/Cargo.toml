@@ -24,9 +24,9 @@ indexmap.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 schemars.workspace = true
-
-[dev-dependencies]
+sha1_smol.workspace = true
 tempfile.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true

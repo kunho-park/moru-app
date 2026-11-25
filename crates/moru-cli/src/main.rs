@@ -22,11 +22,7 @@ use moru_core::golden;
 use serde_json::{Value, json};
 
 #[derive(Parser)]
-#[command(
-    name = "moru",
-    version,
-    about = "moru — Minecraft modpack Korean translation"
-)]
+#[command(name = "moru", version, about = "moru — translate Minecraft modpacks")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

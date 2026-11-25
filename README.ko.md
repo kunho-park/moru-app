@@ -81,6 +81,11 @@ contracts/          web-api.yaml, 앱과 moru.gg 사이의 API
 번역마다 [`moru.lock`](docs/moru-lock.md)이 남아요. 어느 줄이 어떤 원문에서 나왔는지, 모델 · 번역 메모리 · 사람 중 누가 썼는지를 적어 둔
 파일이에요. 내보낸 리소스팩 안에 같이 들어가서, 모드팩이 업데이트돼도 예전 버전 없이 moru.gg에서 받은 팩으로 이어서 번역할 수 있어요.
 
+`moru translate`는 언어 쌍과 용어집이 같으면 검증을 마친 번역을 다시 써요. 메모리를 쓰지 않으려면 `--no-tm`을 붙여요.
+1.4.0의 메모리는 `moru tm import-v1`으로 가져와요. 다른 곳에 복사해 뒀다면 `tm.sqlite3` 경로를 넘겨주세요.
+원본은 그대로 두고 새 `memory.sqlite3`에 없는 번역만 넣어요. 원본은 Windows에서 `%LOCALAPPDATA%\moru\moru`,
+macOS에서 `~/Library/Application Support/moru`에 있어요.
+
 ## 버그 · PR
 
 [Issues](https://github.com/kunho-park/moru-app/issues)나 [디스코드](https://discord.gg/UBkvjNgvYX)에 남겨 주세요. 오류 원문 메시지와 모드팩

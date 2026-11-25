@@ -227,6 +227,18 @@ pub fn replace_locale_in_path(
     if source_locale.is_empty() {
         return path.to_owned();
     }
+    if let Some(range) = handlers::lang_filename_locale(path)
+        && path[range.clone()].eq_ignore_ascii_case(source_locale)
+    {
+        let replacement = if preserve_case {
+            apply_case_style(target_locale, locale_case_style(&path[range.clone()]))
+        } else {
+            target_locale.to_lowercase()
+        };
+        let mut out = path.to_owned();
+        out.replace_range(range, &replacement);
+        return out;
+    }
     let pattern = Regex::new(&format!("(?i){}", regex::escape(source_locale)))
         .expect("an escaped locale compiles");
     let mut out = String::with_capacity(path.len());

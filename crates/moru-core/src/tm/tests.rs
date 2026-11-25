@@ -468,3 +468,205 @@ fn importing_a_snapshot_body_merges_community_rows() {
     assert_eq!(rows[0].glossary_version, SHARED_VERSION);
     assert!(memory.import_json(&en_ko(), &json!("nope")).is_err());
 }
+
+// --- v1 import ----------------------------------------------------------------
+
+/// A memory as v1 wrote it: keyed by target only, English sources.
+fn v1_database(path: &std::path::Path, with_scope: bool) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let scope_column = if with_scope {
+        ", key_scope TEXT NOT NULL DEFAULT ''"
+    } else {
+        ""
+    };
+    conn.execute_batch(&format!(
+        "CREATE TABLE tm_entries (key_hash TEXT PRIMARY KEY, source_text TEXT NOT NULL,
+             target_lang TEXT NOT NULL, glossary_version TEXT NOT NULL, translated_text TEXT NOT NULL,
+             origin TEXT NOT NULL DEFAULT 'local', created_at TEXT NOT NULL, updated_at TEXT NOT NULL{scope_column});
+         CREATE TABLE tm_meta (key TEXT PRIMARY KEY, value TEXT);"
+    ))
+    .unwrap();
+    let rows: &[(&str, &str, &str, &str, &str, &str)] = &[
+        ("Iron Ingot", "ko_kr", "fp1", "철 주괴", "local", ""),
+        (
+            "Wither",
+            "ko_kr",
+            "shared",
+            "시듦",
+            "community",
+            "effect.*\u{1f}status.*",
+        ),
+        ("Stone", "ko_kr", "shared", "돌(사람)", "manual", ""),
+        ("Stone", "ja_jp", "shared", "石", "community", ""),
+        ("Right-click", "ko_kr", "fp1", "Right-click", "local", ""),
+        ("Odd", "EN", "fp1", "이상", "local", ""),
+    ];
+    for (index, (source, target, version, translated, origin, scope)) in rows.iter().enumerate() {
+        if with_scope {
+            conn.execute(
+                "INSERT INTO tm_entries VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'x', 'x', ?7)",
+                params![
+                    index.to_string(),
+                    source,
+                    target,
+                    version,
+                    translated,
+                    origin,
+                    scope
+                ],
+            )
+            .unwrap();
+        } else {
+            conn.execute(
+                "INSERT INTO tm_entries VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'x', 'x')",
+                params![
+                    index.to_string(),
+                    source,
+                    target,
+                    version,
+                    translated,
+                    origin
+                ],
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn v1_memory_imports_under_english_pairs_idempotently() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("tm.sqlite3");
+    v1_database(&old, true);
+    let memory = Tm::open(dir.path().join("memory.sqlite3")).unwrap();
+    let report = v1::import(&memory, &old).unwrap();
+    assert_eq!((report.read, report.imported, report.skipped), (6, 4, 2));
+    assert_eq!(report.by_pair["en_us→ko_kr"], 3);
+    assert_eq!(report.by_pair["en_us→ja_jp"], 1);
+
+    assert_eq!(
+        memory.exact(&en_ko(), "Iron Ingot", "fp1").as_deref(),
+        Some("철 주괴")
+    );
+    assert_eq!(
+        memory.exact(&en_ko(), "Iron Ingot", "other"),
+        None,
+        "the fingerprint is kept"
+    );
+    assert_eq!(
+        memory.exact(&en_ko(), "Stone", "any").as_deref(),
+        Some("돌(사람)")
+    );
+    assert_eq!(
+        memory
+            .lookup(&en_ko(), "Wither", "g", "status.minecraft.x")
+            .unwrap()
+            .as_deref(),
+        Some("시듦"),
+        "the key scope survives"
+    );
+    assert_eq!(
+        memory
+            .lookup(&en_ko(), "Wither", "g", "entity.minecraft.wither")
+            .unwrap(),
+        None
+    );
+    assert_eq!(memory.exact(&de_ko(), "Stone", "any"), None);
+    assert_eq!(
+        memory
+            .exact(&LangPair::new("en_us", "ja_jp"), "Stone", "any")
+            .as_deref(),
+        Some("石")
+    );
+
+    memory
+        .store(
+            &en_ko(),
+            "Iron Ingot",
+            "내 번역",
+            "fp1",
+            MANUAL_ORIGIN,
+            &[] as &[&str],
+        )
+        .unwrap();
+    let before = memory.export(&en_ko()).unwrap();
+    let repeat = v1::import(&memory, &old).unwrap();
+    assert_eq!((repeat.imported, repeat.skipped), (0, 6));
+    assert_eq!(memory.export(&en_ko()).unwrap(), before);
+    assert_eq!(memory.stats().unwrap().total_entries, 4);
+}
+
+#[test]
+fn v1_memory_before_row_scoping_still_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("tm.sqlite3");
+    v1_database(&old, false);
+    let memory = tm();
+    assert_eq!(v1::import(&memory, &old).unwrap().imported, 4);
+    assert_eq!(
+        memory.exact(&en_ko(), "Wither", "g").as_deref(),
+        Some("시듦")
+    );
+}
+
+#[test]
+fn v1_file_is_refused_in_place_and_wrong_files_are_refused_by_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("tm.sqlite3");
+    v1_database(&old, true);
+    let original = std::fs::read(&old).unwrap();
+    assert!(matches!(Tm::open(&old), Err(TmError::V1Database(_))));
+    assert_eq!(std::fs::read(&old).unwrap(), original);
+    let current = dir.path().join("memory.sqlite3");
+    drop(Tm::open(&current).unwrap());
+    assert!(matches!(
+        v1::import(&tm(), &current),
+        Err(TmError::Format(_))
+    ));
+    assert!(matches!(
+        v1::import(&tm(), &dir.path().join("absent.sqlite3")),
+        Err(TmError::Io { .. })
+    ));
+}
+
+#[test]
+fn v1_default_locations() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        }
+    };
+    assert_eq!(
+        v1::default_path_for(
+            "windows",
+            env(&[("LOCALAPPDATA", r"C:\Users\a\AppData\Local")])
+        ),
+        Some(
+            PathBuf::from(r"C:\Users\a\AppData\Local")
+                .join("moru")
+                .join("moru")
+                .join("tm.sqlite3")
+        )
+    );
+    assert_eq!(
+        v1::default_path_for("macos", env(&[("HOME", "/Users/a")])),
+        Some(PathBuf::from(
+            "/Users/a/Library/Application Support/moru/tm.sqlite3"
+        ))
+    );
+    assert_eq!(
+        v1::default_path_for("linux", env(&[("HOME", "/home/a")])),
+        Some(PathBuf::from("/home/a/.local/share/moru/tm.sqlite3"))
+    );
+    assert_eq!(
+        v1::default_path_for(
+            "linux",
+            env(&[("HOME", "/home/a"), ("XDG_DATA_HOME", "/data")])
+        ),
+        Some(PathBuf::from("/data/moru/tm.sqlite3"))
+    );
+    assert_eq!(v1::default_path_for("windows", env(&[])), None);
+}

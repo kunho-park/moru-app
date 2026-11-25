@@ -5,7 +5,7 @@
 //! pause, quota stops and resume lose nothing ([`job`]).
 //!
 //! The glossary and the translation memory are read through
-//! [`sources::TermSource`] and [`sources::MemorySource`]; the lane never
+//! [`sources::TermSource`] and [`sources::TmMemory`]; the lane never
 //! writes the glossary.
 
 pub mod golden;
@@ -29,4 +29,4 @@ pub use lane::{
 };
 pub use model::{MockScript, Reply, ScriptedModel, TranslationModel};
 pub use run::{JobRun, export, file_outputs, lane_files, run_job};
-pub use sources::{BatchEntry, InMemoryMemory, MemorySource, StaticTerms, TermSource};
+pub use sources::{BatchEntry, StaticTerms, TermSource, TmMemory, glossary_version};

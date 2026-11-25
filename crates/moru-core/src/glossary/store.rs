@@ -304,12 +304,7 @@ impl GlossaryStore {
     /// bundled vanilla rules when no sync has delivered vanilla rows for
     /// this pair yet. `with_vanilla: false` leaves vanilla out entirely.
     pub fn run_glossary(&self, pair: &LangPair, with_vanilla: bool) -> RunGlossary {
-        let mut rules: Vec<TermRule> = self
-            .load(pair)
-            .into_iter()
-            .filter(|rule| !rule.source.trim().is_empty() && !rule.target.trim().is_empty())
-            .filter(|rule| with_vanilla || rule.origin != TermOrigin::Vanilla)
-            .collect();
+        let mut rules = self.run_rules(pair, with_vanilla);
         if with_vanilla && !rules.iter().any(|rule| rule.origin == TermOrigin::Vanilla) {
             rules.extend(
                 vanilla::rules(pair)
@@ -317,10 +312,39 @@ impl GlossaryStore {
                     .flat_map(|bundled| bundled.iter().cloned()),
             );
         }
-        RunGlossary {
-            pair: pair.clone(),
-            rules: Arc::new(rules),
+        RunGlossary::new(pair.clone(), rules)
+    }
+
+    /// Use the resolved game's vanilla terms, not the unversioned vanilla
+    /// rows a community snapshot may have stored. Selection still applies
+    /// the same precedence to manual, vanilla, community and extracted rows.
+    pub fn run_glossary_with_vanilla(
+        &self,
+        pair: &LangPair,
+        vanilla: Arc<Vec<TermRule>>,
+    ) -> RunGlossary {
+        let mut rules = self.run_rules(pair, false);
+        if rules.is_empty() {
+            return RunGlossary {
+                pair: pair.clone(),
+                rules: vanilla,
+            };
         }
+        match Arc::try_unwrap(vanilla) {
+            Ok(vanilla) => rules.extend(vanilla),
+            Err(vanilla) => rules.extend(vanilla.iter().cloned()),
+        }
+        RunGlossary::new(pair.clone(), rules)
+    }
+
+    fn run_rules(&self, pair: &LangPair, with_stored_vanilla: bool) -> Vec<TermRule> {
+        let mut rules = self.load(pair);
+        rules.retain(|rule| {
+            (with_stored_vanilla || rule.origin != TermOrigin::Vanilla)
+                && !rule.source.trim().is_empty()
+                && !rule.target.trim().is_empty()
+        });
+        rules
     }
 }
 

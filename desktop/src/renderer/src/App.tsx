@@ -5,6 +5,7 @@ import { api } from "@/lib/api";
 import { WEB_URL } from "@/lib/web";
 import { useSettings } from "@/stores/settings";
 import { EngineGate } from "@/components/EngineGate";
+import { NewVersionCard } from "@/components/NewVersionCard";
 import { UpdateGate } from "@/components/UpdateGate";
 import { Sidebar } from "@/components/Sidebar";
 import { Titlebar } from "@/components/Titlebar";
@@ -120,6 +121,8 @@ export default function App() {
           </EngineGate>
         </UpdateGate>
       </div>
+      {/* Outside both gates: moru 2 is the way on even when this app can't start. */}
+      <NewVersionCard />
     </div>
   );
 }

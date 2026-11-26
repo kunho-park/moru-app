@@ -24,6 +24,11 @@
     "preparing": "Preparing download…",
     "installRestart": "Restart & update"
   },
+  "moru2": {
+    "title": "The new translator, moru 2, is out",
+    "download": "Download",
+    "later": "Later"
+  },
   "account": {
     "connected": "Discord connected",
     "notConnected": "Not signed in",

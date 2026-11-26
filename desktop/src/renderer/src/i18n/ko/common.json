@@ -24,6 +24,11 @@
     "preparing": "다운로드 준비 중…",
     "installRestart": "재시작하고 업데이트"
   },
+  "moru2": {
+    "title": "새 번역기 moru 2가 나왔어요",
+    "download": "다운로드",
+    "later": "나중에"
+  },
   "account": {
     "connected": "Discord 연결됨",
     "notConnected": "로그인 안 됨",

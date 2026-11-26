@@ -104,13 +104,17 @@ impl Fixture {
     }
 
     fn job_in(&self, id: &str, state: JobState) -> JobDir {
+        self.job_with(id, state, "en_us", "ko_kr")
+    }
+
+    fn job_with(&self, id: &str, state: JobState, source: &str, target: &str) -> JobDir {
         let job = JobDir::create(
             &self.wb.jobs_dir(),
             JobRecord {
                 id: id.into(),
                 modpack: self.pack.to_str().unwrap().into(),
-                source: "en_us".into(),
-                target: "ko_kr".into(),
+                source: source.into(),
+                target: target.into(),
                 model: "ollama/translator".into(),
                 options: Default::default(),
                 state,
@@ -643,8 +647,12 @@ fn without_a_loader_or_a_world_the_datapack_waits_for_the_person() {
 type Scanned = (Vec<(String, String, String)>, (usize, usize, usize, usize));
 
 async fn scanned(f: &Fixture, target: &str) -> Scanned {
+    scanned_from(f, "en_us", target).await
+}
+
+async fn scanned_from(f: &Fixture, source: &str, target: &str) -> Scanned {
     let (wb, pack) = (f.wb.clone(), f.pack.clone());
-    let pair = moru_core::glossary::LangPair::new("en_us", target);
+    let pair = moru_core::glossary::LangPair::new(source, target);
     let scan = tokio::task::spawn_blocking(move || wb.scan_current(&pack, &pair, None, &|_| {}))
         .await
         .unwrap()
@@ -733,4 +741,42 @@ async fn an_applied_job_is_kept_until_it_is_undone() {
     // The instance is as it was, and a scan reads it as it is.
     assert!(!f.pack.join("resourcepacks").exists());
     assert_eq!(scanned(&f, "ko_kr").await, before);
+}
+
+#[tokio::test]
+async fn a_translation_from_the_applied_language_reads_the_applied_text() {
+    let f = Fixture::new();
+    f.job("one");
+    let korean = f.job_with("two", JobState::Completed, "ko_kr", "ja_jp");
+    let english = (scanned(&f, "ko_kr").await, scanned(&f, "ja_jp").await);
+    let ko_ja_before = scanned_from(&f, "ko_kr", "ja_jp").await;
+    let pack = f.applied("one").await.resource_pack.unwrap();
+    // From Korean, the chapter rewritten in place and our pack's ko_kr are the
+    // source: the job works from the Korean that is there.
+    let ko_ja = scanned_from(&f, "ko_kr", "ja_jp").await;
+    assert!(chapter_source(&ko_ja).contains("작업대 확인"));
+    let ours = format!("resourcepacks/{pack}!/");
+    assert!(
+        ko_ja
+            .0
+            .iter()
+            .any(|(path, source, _)| path.starts_with(&ours) && source.contains("보석")),
+        "{:?}",
+        ko_ja.0
+    );
+    assert!(
+        ko_ja.1.3 > ko_ja_before.1.3,
+        "{:?} vs {:?}",
+        ko_ja.1,
+        ko_ja_before.1
+    );
+    // From English, the instance still reads as it was before applying.
+    assert_eq!(
+        (scanned(&f, "ko_kr").await, scanned(&f, "ja_jp").await),
+        english
+    );
+    // Exports and publications follow the same rule.
+    assert!(f.wb.lend_originals(&korean).unwrap().is_none());
+    let english_job = f.wb.open_job("one").unwrap();
+    assert!(f.wb.lend_originals(&english_job).unwrap().is_some());
 }

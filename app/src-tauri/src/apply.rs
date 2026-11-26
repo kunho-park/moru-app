@@ -439,27 +439,38 @@ impl Workbench {
         Ok(false)
     }
 
-    /// While a translation is in this job's instance, lend the instance as it
-    /// was before to the job's export or publication (see `originals_of`).
+    /// While a translation from this job's source language is in its
+    /// instance, lend the instance as it was before to the job's export or
+    /// publication (see `originals_of`).
     pub(crate) fn lend_originals(
         &self,
         job: &JobDir,
     ) -> Result<Option<moru_runtime::originals::Lent>, String> {
         let instance = Path::new(&job.record.modpack);
+        let source = &job.record.source;
         Ok(self
-            .originals_of(instance)?
-            .map(|overlay| moru_runtime::originals::lend(instance, overlay)))
+            .originals_of(instance, source)?
+            .map(|overlay| moru_runtime::originals::lend(instance, source, overlay)))
     }
 
-    /// The instance in `folder` as it was before a translation was applied
-    /// there, whichever job applied it: the files it replaced, read from the
-    /// backup and checked against their hashes, and the files it added as
-    /// missing. A file changed since it was written is the instance's own and
-    /// is read as it is. None when no translation is applied there.
-    pub(crate) fn originals_of(&self, folder: &Path) -> Result<Option<Overlay>, String> {
+    /// The instance in `folder` as it was before a translation from `source`
+    /// was applied there, whichever job applied it: the files it replaced,
+    /// read from the backup and checked against their hashes, and the files it
+    /// added as missing. A file changed since it was written is the
+    /// instance's own and is read as it is. None when nothing is applied
+    /// there, or the applied translation read another language: then the
+    /// applied text is what a translation from it reads.
+    pub(crate) fn originals_of(
+        &self,
+        folder: &Path,
+        source: &str,
+    ) -> Result<Option<Overlay>, String> {
         let Some((job, note)) = self.applied_in(folder)? else {
             return Ok(None);
         };
+        if !job.record.source.eq_ignore_ascii_case(source) {
+            return Ok(None);
+        }
         let store = Store::of(&job);
         let receipt = store.receipt(&note.receipt)?;
         let root = open_root(&note.grant)?;

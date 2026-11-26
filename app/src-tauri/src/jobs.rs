@@ -364,9 +364,10 @@ impl Workbench {
         let options = ScanOptions {
             cache_dir: Some(self.0.data.join("scan-cache")),
         };
-        // A translation applied to the instance is read as it was before, so
-        // its own text never becomes a new job's source.
-        let originals = self.originals_of(folder)?;
+        // A translation applied to the instance from this source language is
+        // read as it was before, so its own text never becomes a new job's
+        // source; a translation from another language reads it as it is.
+        let originals = self.originals_of(folder, &pair.source)?;
         let scan = match Scanner::new(&pair.source, &pair.target, &[]).scan_controlled_over(
             folder,
             &options,

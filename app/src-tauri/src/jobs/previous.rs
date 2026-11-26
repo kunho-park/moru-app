@@ -299,7 +299,9 @@ impl Workbench {
         };
         let mut naming = previous::naming(&path_text(&path), pair, old.version.as_deref());
         // Hashes come from the folder as it was before a translation was applied there.
-        naming.overlay = self.originals_of(&path)?.map(std::sync::Arc::new);
+        naming.overlay = self
+            .originals_of(&path, &pair.source)?
+            .map(std::sync::Arc::new);
         let stopped = || control.is_some_and(JobControl::is_stopping);
         let Some(source) = Source::folder(&path, &old.files, &naming, Some(made_for), stopped)
         else {

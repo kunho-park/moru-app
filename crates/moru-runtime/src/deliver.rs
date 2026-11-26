@@ -259,9 +259,9 @@ fn prepare(
                 .into(),
         );
     }
-    // While the app has a translation in this instance, read the instance as
-    // it was before.
-    let overlay = crate::originals::lent(root);
+    // While the app has a translation from this job's source language in the
+    // instance, read the instance as it was before.
+    let overlay = crate::originals::lent(root, &record.source);
     let (lanes, excluded_source_files) = {
         let scanner = Scanner::new(&record.source, &record.target, &[]);
         let scan = match &overlay {

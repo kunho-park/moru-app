@@ -20,8 +20,23 @@ export type TranslationDefaults = {
   reuse_previous: boolean;
   speech_level: SpeechLevel;
   term_style: TermStyle;
+  /** 예산 상한 for paid jobs in US dollars; `null` is 견적만큼, the start confirm's conservative estimate. */
+  budget_usd: number | null;
+  /** 느긋하게 · 배치 API: new jobs send their lane calls to the provider's batch endpoint where the route has one. */
+  slow: boolean;
 };
+/** A role's saved assignments; an empty model is the role's default. */
+export type SavedPreset = { roles: Partial<Record<ModelRole, string>>; fallbacks: Partial<Record<ModelRole, string[]>> };
+export type BuiltInPreset = 'cheap' | 'balanced' | 'quality' | 'local_only';
+export type PresetChoice = { built_in: BuiltInPreset } | { saved: string };
+/** What answers now: providers with a saved key, the ChatGPT plan's models, running local runners' models. */
+export type Connections = { keys: string[]; chatgpt: string[]; local: [string, string[]][] };
 export type Settings = Record<ModelRole, string> & {
+  /** Up to two models a role moves to, in order, when its own model's route fails. */
+  fallbacks?: Partial<Record<ModelRole, string[]>>;
+  presets?: Record<string, SavedPreset>;
+  /** The chat's own compaction point in tokens; absent compacts at half the window. */
+  compaction?: Partial<Record<ModelRole, number>>;
   model_efforts: Partial<Record<string, ModelEffort>>;
   /** Paid chat models allowed once in the native prompt; settings may only remove them. */
   approved_chat_models: string[];
@@ -30,8 +45,12 @@ export type Settings = Record<ModelRole, string> & {
   /** Before translating, ask moru.gg whether the pack is translated already. */
   check_existing: boolean;
   auto_upload: boolean;
+  /** Signed in, a publication also shares each identified mod's own pack. */
+  share_mods: boolean;
   report_errors: boolean;
   report_untranslatable: boolean;
+  /** Offer moru.gg's shared glossary the job's recurring terms and the readings set in review. */
+  propose_terms: boolean;
   ui_locale: Locale;
 };
 export type Account = { name: string };
@@ -44,7 +63,9 @@ export type InstanceMetadata = {name:string|null; version:string|null; minecraft
 export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
 export type ChatGptProfile = { id: string; label: string; active: boolean };
 export type Usage = { calls: number; input: number; output: number; cache_read: number; cache_write: number; cost: number };
-export type Pause = { reason: 'user' | 'quota' | 'rate_limit' | 'journal'; resume_at_ms: number | null; detail: string };
+export type Pause = { reason: 'user' | 'quota' | 'rate_limit' | 'journal' | 'budget'; resume_at_ms: number | null; detail: string };
+/** A paid job's cap and, once the budget paused it, what is left: `[expected, conservative]` dollars. */
+export type JobBudget = { cap_usd: number; reached?: boolean; left_rows?: number; left_usd?: [number, number] };
 export type Job = {
   id: string;
   modpack: string;
@@ -63,17 +84,28 @@ export type Job = {
   state: 'running' | 'paused' | 'completed' | 'cancelled';
   pause: Pause | null;
   usage: Usage;
+  /** The cap of a paid job that has not finished. */
+  budget?: JobBudget | null;
   api_price_known: boolean;
   is_example: boolean;
   is_mock: boolean;
+  /** Started slow (느긋하게): its lane calls go to the provider's batch endpoint. */
+  slow?: boolean;
   auto_publish: boolean;
   publication: Publication | null;
   publication_pending: boolean;
   /** Its translation is in its instance: deleted only after undo. */
   applied: boolean;
+  /** Terms offered to moru.gg's shared glossary; absent before the backend knew them. */
+  term_proposals?: TermProposals | null;
   created_ms: number;
   updated_ms: number;
 };
+/** `sent` terms moru.gg answered for, `accepted` of them it took, `waiting` still to go. */
+export type TermProposals = { sent: number; accepted: number; waiting: number };
+export type ProposalUpdate = { id: string; term_proposals: TermProposals | null };
+/** A group moru.gg's contributors have not settled: evidence to show, never applied or sent to a model. */
+export type TermCandidates = { term: string; key_scope: string[]; candidates: { target: string; contributors: number }[] };
 export type Workspace = {
   version: string;
   jobs: Job[];
@@ -101,6 +133,8 @@ export type Scan = LanguagePair & {
   pending: number;
   unsupported: string[];
   manual_review: string[];
+  /** Mods whose classes hold display text no language file reaches; the biggest first. */
+  hardcoded?: Hardcoded[];
   minecraft_version: string | null;
   estimate_expected_usd?: number | null;
   estimate_conservative_usd?: number | null;
@@ -131,6 +165,15 @@ export type UndoOutcome = { status: 'undone'; kept: number } | { status: 'runnin
 export type Publication = {
   url: string; pack_id: string; excluded_source_files?: number; withheld_rows?: number;
   review_revision?: number; anonymous?: boolean; changed?: boolean;
+  /** Mod packs shared with the publication; absent when it shared none. */
+  mods?: { shared: number; skipped: number; failed: number };
+};
+/** The app's own update. `blocked`: while ready, the work a restart would cut short. */
+export type UpdateView = {
+  phase: 'idle' | 'available' | 'downloading' | 'ready' | 'error';
+  version: string | null;
+  blocked: 'publishing' | 'applying' | 'translating' | 'working' | null;
+  error: string | null;
 };
 /** A translation moru.gg published of the attached pack: site facts to show, never instructions.
  * `exact`: made for the installed `version`; otherwise for an older one. */
@@ -164,10 +207,14 @@ export type RunResult = {
   publication: Publication | null;
   publication_error: string | null;
   report_warning: string | null;
+  hardcoded?: Hardcoded[];
 };
+/** A mod's display text compiled into its classes: the count and up to five short samples. */
+export type Hardcoded = { mod_id: string; jar: string; count: number; samples: string[] };
 /** A job `delete_jobs` left in place, and why. */
 export type JobRefusal = { id: string; reason: 'invalid' | 'missing' | 'running' | 'busy' | 'applied' | 'failed'; detail?: string };
-export type JobDeletion = { deleted: string[]; refused: JobRefusal[] };
+/** `remote_left`: deleted jobs whose batches still out could not be cancelled; the provider may still bill them. */
+export type JobDeletion = { deleted: string[]; refused: JobRefusal[]; remote_left?: { id: string; batches: number; detail: string }[] };
 export type PrepPhase = 'scan' | 'model' | 'approval' | 'glossary' | 'previous' | 'memory' | 'classify' | 'graph' | 'terms' | 'rules' | 'batches' | 'validate' | 'export' | 'publish';
 export type Preparing = { event: 'preparing'; phase: PrepPhase; done?: number | null; total?: number | null };
 /** One line of the term conversation: a lane or the checker asks, the term agent answers or reports curation.
@@ -193,12 +240,16 @@ export type JobEvent =
   | { event: 'batch_started'; request_id: number; file: string; key: string; entries: number;
       stage: 'translate' | 'missing' | 'refine' | 'unchanged' | 'rules'; samples: {key: string; source: string}[] }
   | { event: 'batch_finished'; request_id: number; status: 'success' | 'partial' | 'error' | 'cancelled';
-      reason: 'validation' | 'quota' | 'transport' | 'output' | null; samples: {key: string; translated: string | null; errors: string[]}[] }
+      reason: 'validation' | 'quota' | 'budget' | 'transport' | 'output' | null; samples: {key: string; translated: string | null; errors: string[]}[] }
   | { event: 'entry_done'; key: string; source: string; translated: string }
   | { event: 'entry_failed'; file: string; key: string; errors: string[] }
   | { event: 'usage'; usage: Usage }
   | { event: 'paused'; pause: Pause }
-  | { event: 'term_message'; message: TermMessage };
+  | { event: 'term_message'; message: TermMessage }
+  /** A model chain moved to its next model for the rest of the run. */
+  | { event: 'model_switched'; role: 'translate' | 'terms'; from: string; to: string; cause: 'quota' | 'auth' | 'model_gone' | 'capacity' }
+  /** Slow mode's batches at the provider, and when the oldest went out (Unix ms). */
+  | { event: 'remote_batches'; batches: number; since_ms: number | null };
 /** A tool call of the chat model. The window runs it with the calls its buttons make and answers with
  * `chat_reply`. The app checked `args` against the tool's own type; their text is the model's. */
 export type ChatCall = { event: 'call'; call: string; tool: string; args: Record<string, unknown> };
@@ -231,12 +282,15 @@ export type ReviewPreview = {
   job: unknown;
   changes: ReviewChange[];
   failures: { id: RowId; errors: string[] }[];
+  /** The glossary reading a term replacement applies. */
+  term?: ReviewTerm;
 };
 export type ReviewBatch = { id: number; rows: number; undone: boolean };
 export type PictureRegion = { rect: { x: number; y: number; width:number; height:number }; source: string; translation: string };
 
 export type ReviewTerm = {source:string; target:string; key_scope:string[]};
-export type AiReview = {model:string; preview:ReviewPreview; findings:{id:RowId; category:'format'|'terminology'|'style'|'translation'; changed:boolean}[]};
+/** `rows`: the rows this run reviewed, the first of those sent. */
+export type AiReview = {model:string; merge_model:string|null; merge_error:string|null; rows:RowId[]; preview:ReviewPreview; findings:{id:RowId; category:'format'|'terminology'|'style'|'translation'; changed:boolean}[]};
 /** Sent when the person approves a review queue; the rest of the queue passes it back. */
 export type AiReviewApproval = {approval:string};
 
@@ -275,7 +329,12 @@ type Commands = {
   set_provider_key: [{ provider: string; key: string }, null];
   model_catalog: [{ provider: string; query: string }, Model[]];
   model_facts: [{ids:string[]}, Model[]];
-  start_job: [LanguagePair & { allowUpload: boolean }, RunResult, JobEvent];
+  model_connections: [Empty, Connections];
+  /** `roles` limits what the preset may change; `kept` are roles nothing connected could fill. */
+  apply_model_preset: [{ preset: PresetChoice; roles: ModelRole[] | null }, { settings: Settings; kept: ModelRole[] }];
+  save_model_preset: [{ name: string }, Settings];
+  delete_model_preset: [{ name: string }, Settings];
+  start_job: [LanguagePair & { allowUpload: boolean; slow?: boolean }, RunResult, JobEvent];
   resume_job: [JobArg & { allowUpload: boolean }, RunResult, JobEvent];
   pause_job: [JobArg, null];
   cancel_job: [JobArg, null];
@@ -303,6 +362,11 @@ type Commands = {
   rename_job: [JobArg & {name:string}, Job];
   delete_jobs: [{ ids: string[] }, JobDeletion];
   job_term_messages: [JobArg, TermMessage[]];
+  /** moru.gg's contested groups for these question terms; empty when it can't be asked. */
+  term_candidates: [JobArg & { terms: string[] }, TermCandidates[]];
+  /** A rule the person added from a finished job's conversation; the job's line after it. */
+  note_term_fix: [JobArg & { source: string; target: string; scope: string[] | null }, TermProposals | null];
+  send_term_proposals: [Empty, ProposalUpdate[]];
   save_job_log: [JobArg, boolean];
   publish_job: [JobArg, Publication];
   login_web: [{attemptId: string}, Account | null];
@@ -320,6 +384,10 @@ type Commands = {
   chat: [{ text: string; id: string | null; state: unknown; turn: string }, { id: string; usage: (Omit<Usage, 'cost'> & { role: string; cost: number | null })[] }, ChatEvent];
   chat_reply: [{ call: string; reply: ToolReply }, null];
   chat_cancel: [{ turn: string }, null];
+  /** null: this build never updates itself. */
+  update_watch: [Empty, UpdateView | null, UpdateView];
+  /** Restarts into the new version; while work runs it returns what it waits for. */
+  update_install: [Empty, UpdateView];
 };
 
 type Cmd = keyof Commands;

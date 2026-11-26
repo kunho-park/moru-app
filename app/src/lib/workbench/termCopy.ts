@@ -27,6 +27,11 @@ const words = {
   earlier: ['이전 메시지 더 보기', 'Show earlier messages', '以前のメッセージを表示', '显示更早的消息'],
   loading: ['용어 대화 읽는 중', 'Reading the term conversation', '用語の会話を読み込み中', '正在读取术语对话'],
   error: ['용어 대화를 읽지 못했어요.', 'Could not read the term conversation.', '用語の会話を読み込めませんでした。', '无法读取术语对话。'],
+  candidates: ['moru.gg 후보 {n}개', '{n} moru.gg candidates', 'moru.gg の候補 {n} 件', 'moru.gg 候选 {n} 个'],
+  proposals: ['용어 제안 {n}개', 'Term proposals {n}', '用語の提案 {n} 件', '术语提议 {n} 个'],
+  accepted: ['받아들임 {n}', 'Accepted {n}', '採用 {n}', '已采纳 {n}'],
+  toSend: ['보내기 대기', 'Waiting to send', '送信待ち', '等待发送'],
+  toSendCount: ['대기 {n}', 'Waiting {n}', '送信待ち {n}', '等待 {n}'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 
 export type TermText = Record<keyof typeof words, string>;

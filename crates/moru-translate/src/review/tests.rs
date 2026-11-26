@@ -1,6 +1,9 @@
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use indexmap::IndexMap;
 use moru_core::glossary::{TermOrigin, TermRule};
@@ -9,9 +12,9 @@ use moru_core::output::{self, OutputConfig};
 use serde_json::json;
 use tempfile::TempDir;
 
-use crate::job::{JobOptions, JobState, RESULT_FILE, source_digest};
+use crate::job::{JobOptions, JobState, LedgerCall, RESULT_FILE, source_digest};
 use crate::lane::EntryResult;
-use crate::model::{Reply, ScriptedModel, user_fields};
+use crate::model::{BoxFuture, Reply, ScriptedModel, TranslationModel, user_fields};
 use crate::prompt::translations_answer;
 
 use super::*;
@@ -979,7 +982,7 @@ async fn ai_reads_real_issues_once_then_checks_the_captured_revision_on_apply() 
         .propose_manual(&[edit(&rows[0], "Saludos %s")])
         .unwrap();
     review.commit(&manual, &[id(&rows[0])]).unwrap();
-    let result = plan.run(&model).await.unwrap();
+    let result = plan.run(alone(&model)).await.unwrap();
     let requests = model.requests();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].tools.is_none());
@@ -1017,7 +1020,7 @@ async fn invalid_model_edits_cannot_commit_and_malformed_results_never_retry() {
             review
                 .plan_ai_review(&selected)
                 .unwrap()
-                .run(&model)
+                .run(alone(&model))
                 .await
                 .is_err()
         );
@@ -1029,7 +1032,7 @@ async fn invalid_model_edits_cannot_commit_and_malformed_results_never_retry() {
     let result = review
         .plan_ai_review(&selected)
         .unwrap()
-        .run(&model)
+        .run(alone(&model))
         .await
         .unwrap();
     assert!(result.preview.changes[0].issues.iter().any(|i| i.blocking));
@@ -1076,7 +1079,7 @@ async fn applying_chosen_ai_fixes_then_undoing_restores_exact_targets() {
         let proposals = review
             .plan_ai_review(&selected)
             .unwrap()
-            .run(&model)
+            .run(alone(&model))
             .await
             .unwrap();
         assert_eq!(select(&proposals.preview), selected);
@@ -1094,4 +1097,360 @@ async fn applying_chosen_ai_fixes_then_undoing_restores_exact_targets() {
         assert_eq!(text(&review, "menu.a").as_deref(), Some("Hola"));
         assert_eq!(text(&review, "menu.b"), None);
     }
+}
+
+/// One model reviews and merges, one call at a time.
+fn alone(model: &dyn TranslationModel) -> ReviewModels<'_> {
+    ReviewModels {
+        reviewer: model,
+        merger: model,
+        concurrency: 1,
+        timeout: Duration::from_secs(10),
+    }
+}
+
+/// Counts the calls in flight at once.
+struct Gauge {
+    model: ScriptedModel,
+    now: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl Gauge {
+    fn new(model: ScriptedModel) -> Self {
+        Gauge {
+            model,
+            now: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl TranslationModel for Gauge {
+    fn id(&self) -> String {
+        self.model.id()
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: &'a moru_llm::Request,
+    ) -> BoxFuture<'a, moru_llm::AssistantMessage> {
+        Box::pin(async move {
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let message = self.model.complete(request).await;
+            self.now.fetch_sub(1, Ordering::SeqCst);
+            message
+        })
+    }
+}
+
+/// 30 failed rows naming one mod: two reviewer chunks of 24 and 6.
+fn blockz() -> Vec<EntryResult> {
+    (0..30)
+        .map(|n| {
+            row(
+                &format!("quest.{n:02}"),
+                &format!("Better Blockz: Stufe {n}"),
+                Some(&format!("Better Blockz: Nivel {n}")),
+                EntryStatus::Failed,
+            )
+        })
+        .collect()
+}
+
+/// Each chunk renders the mod's name its own way, as separate calls do.
+fn review_reply(messages: &crate::prompt::Messages) -> Reply {
+    let input: serde_json::Value = serde_json::from_str(&messages.user).unwrap();
+    let rows = input["rows"].as_array().unwrap();
+    let name = if rows.len() == 24 {
+        "Mejores Bloques"
+    } else {
+        "Bloques Mejores"
+    };
+    let answers: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let level = row["source"].as_str().unwrap().rsplit(' ').next().unwrap();
+            json!({"row": index, "category": "terminology", "after": format!("{name}: Nivel {level}")})
+        })
+        .collect();
+    Reply::text(serde_json::to_string(&answers).unwrap())
+}
+
+fn reviewer() -> ScriptedModel {
+    ScriptedModel::new(MODEL, review_reply)
+}
+
+#[tokio::test]
+async fn ai_review_reads_chunks_in_parallel_then_merges_what_they_disagree_on() {
+    let rows = blockz();
+    let fixture = Fixture::new(&rows);
+    let review = Review::new(&fixture.job);
+    let selected: Vec<_> = rows.iter().map(id).collect();
+    let reviewer = Gauge::new(reviewer());
+    let merged = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&merged);
+    let merger = ScriptedModel::new("anthropic/merger", move |messages| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        assert!(messages.system.starts_with("Several reviewers"));
+        let input: serde_json::Value = serde_json::from_str(&messages.user).unwrap();
+        let suggestions = input["rows"].as_array().unwrap();
+        // Every suggestion, from both chunks, with its source.
+        assert_eq!(suggestions.len(), 30);
+        assert_eq!(suggestions[29]["suggestion"], "Bloques Mejores: Nivel 29");
+        assert_eq!(suggestions[29]["source"], "Better Blockz: Stufe 29");
+        assert!(suggestions.iter().all(|row| row.get("current").is_none()));
+        // One rendering for every row, and one suggestion dropped.
+        let mut answers: Vec<_> = (24..29)
+            .map(|row| json!({"row": row, "category": "terminology", "after": format!("Mejores Bloques: Nivel {row}")}))
+            .collect();
+        answers.push(json!({"row": 29, "category": "terminology", "after": null}));
+        Reply::text(serde_json::to_string(&answers).unwrap())
+    });
+    let plan = review.plan_ai_review(&selected).unwrap();
+    let result = plan
+        .run(ReviewModels {
+            reviewer: &reviewer,
+            merger: &merger,
+            concurrency: 4,
+            timeout: Duration::from_secs(10),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reviewer.model.requests().len(), 2);
+    assert_eq!(reviewer.peak.load(Ordering::SeqCst), 2);
+    assert_eq!(merged.load(Ordering::SeqCst), 1);
+    assert_eq!(result.model, MODEL);
+    assert_eq!(result.merge_model.as_deref(), Some("anthropic/merger"));
+    assert_eq!(result.merge_error, None);
+    assert_eq!(result.rows, selected);
+    let texts: Vec<_> = result
+        .preview
+        .changes
+        .iter()
+        .map(|change| change.after.as_str())
+        .collect();
+    assert_eq!(texts.len(), 29);
+    assert!(
+        texts
+            .iter()
+            .all(|text| text.starts_with("Mejores Bloques: "))
+    );
+    assert!(!result.findings[29].changed);
+    // The merged proposals carry their rows' revision and apply like any.
+    let batch = review.commit(&result.preview, &selected[..29]).unwrap();
+    assert_eq!(batch.rows, 29);
+    assert_eq!(
+        text(&review, "quest.28").as_deref(),
+        Some("Mejores Bloques: Nivel 28")
+    );
+}
+
+#[tokio::test]
+async fn a_local_route_reviews_one_chunk_at_a_time_and_one_chunk_needs_no_merge() {
+    let rows = blockz();
+    let fixture = Fixture::new(&rows);
+    let review = Review::new(&fixture.job);
+    let selected: Vec<_> = rows.iter().map(id).collect();
+    let reviewer = Gauge::new(reviewer());
+    let merger = ScriptedModel::new("ollama/merger", |_| Reply::text("[]"));
+    let models = |concurrency| ReviewModels {
+        reviewer: &reviewer,
+        merger: &merger,
+        concurrency,
+        timeout: Duration::from_secs(10),
+    };
+    review
+        .plan_ai_review(&selected)
+        .unwrap()
+        .run(models(1))
+        .await
+        .unwrap();
+    assert_eq!(reviewer.peak.load(Ordering::SeqCst), 1);
+    assert_eq!(merger.requests().len(), 1);
+    // Suggestions from one call were made together: nothing to reconcile.
+    let result = review
+        .plan_ai_review(&selected[..24])
+        .unwrap()
+        .run(models(4))
+        .await
+        .unwrap();
+    assert_eq!(merger.requests().len(), 1);
+    assert_eq!(result.merge_model, None);
+    assert_eq!(result.preview.changes.len(), 24);
+}
+
+#[tokio::test]
+async fn a_failed_chunk_leaves_its_rows_unreviewed_and_a_failed_merge_keeps_the_suggestions() {
+    let rows = blockz();
+    let fixture = Fixture::new(&rows);
+    let review = Review::new(&fixture.job);
+    let selected: Vec<_> = rows.iter().map(id).collect();
+    let flaky = ScriptedModel::new(MODEL, |messages| {
+        if messages.user.contains("quest.29") {
+            Reply::error(Some(500), "Internal server error")
+        } else {
+            review_reply(messages)
+        }
+    });
+    let merger = ScriptedModel::new("anthropic/merger", |_| Reply::text("not JSON"));
+    let result = review
+        .plan_ai_review(&selected)
+        .unwrap()
+        .run(ReviewModels {
+            reviewer: &flaky,
+            merger: &merger,
+            concurrency: 2,
+            timeout: Duration::from_secs(10),
+        })
+        .await
+        .unwrap();
+    // The first chunk's 24 suggestions stand; the second chunk's rows failed.
+    assert_eq!(result.preview.changes.len(), 24);
+    assert_eq!(result.preview.failures.len(), 6);
+    assert_eq!(result.preview.failures[0].errors, ["Internal server error"]);
+    // One chunk's suggestions: no merge was needed.
+    assert!(merger.requests().is_empty());
+
+    let result = review
+        .plan_ai_review(&selected)
+        .unwrap()
+        .run(ReviewModels {
+            reviewer: &reviewer(),
+            merger: &merger,
+            concurrency: 2,
+            timeout: Duration::from_secs(10),
+        })
+        .await
+        .unwrap();
+    assert_eq!(merger.requests().len(), 1);
+    assert!(
+        result
+            .merge_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("Invalid AI review response"))
+    );
+    assert_eq!(result.preview.changes.len(), 30);
+    assert_eq!(
+        result.preview.changes[29].after,
+        "Bloques Mejores: Nivel 29"
+    );
+}
+
+#[tokio::test]
+async fn a_term_decision_after_the_review_makes_its_proposals_stale() {
+    let entry = row("menu.a", "Tür öffnen", Some("Abre"), EntryStatus::Failed);
+    let fixture = Fixture::new(std::slice::from_ref(&entry));
+    let review = Review::new(&fixture.job);
+    let model = ScriptedModel::new(MODEL, |_| {
+        Reply::text(r#"[{"row":0,"category":"translation","after":"Abrir la puerta"}]"#)
+    });
+    let result = review
+        .plan_ai_review(&[id(&entry)])
+        .unwrap()
+        .run(alone(&model))
+        .await
+        .unwrap();
+    let pair = LangPair::new("de_de", "es_mx");
+    fixture
+        .job
+        .checkpoint
+        .record_ledger(
+            &pair,
+            LedgerCall::Answer,
+            &[crate::terms::LedgerEntry {
+                source: "Tür".into(),
+                rendering: Some("Portón".into()),
+                key_scope: Vec::new(),
+                origin: crate::terms::ledger::LedgerOrigin::Answer,
+                version: 1,
+            }],
+        )
+        .unwrap();
+    assert!(matches!(
+        review.commit(&result.preview, &[id(&entry)]),
+        Err(ReviewError::Conflict { reason, .. }) if reason.contains("terms changed")
+    ));
+    // A review planned under the new ledger applies.
+    let fresh = review
+        .plan_ai_review(&[id(&entry)])
+        .unwrap()
+        .run(alone(&model))
+        .await
+        .unwrap();
+    review.commit(&fresh.preview, &[id(&entry)]).unwrap();
+}
+
+#[test]
+fn a_queue_counts_its_reviewer_calls_and_merges_run_by_run() {
+    let mut rows = blockz();
+    rows.extend((30..100).map(|n| {
+        row(
+            &format!("quest.{n:02}"),
+            &format!("Stufe {n}"),
+            Some(&format!("Nivel {n}")),
+            EntryStatus::Warning,
+        )
+    }));
+    rows.push(row("menu.ok", "Ja", Some("Sí"), EntryStatus::Passed));
+    let fixture = Fixture::new(&rows);
+    let review = Review::new(&fixture.job);
+    let queue: Vec<_> = rows.iter().map(id).collect();
+    let calls = review.ai_review_calls(&queue).unwrap();
+    // 100 flagged rows: a run of four calls and a merge, then one call.
+    assert_eq!(calls.rows, 100);
+    assert_eq!(calls.reviews.len(), 5);
+    assert_eq!(calls.merges.len(), 1);
+    assert!(
+        calls
+            .reviews
+            .iter()
+            .all(|&bytes| bytes > 0 && bytes <= 32 * 1024)
+    );
+    // A run takes the selection's first 96 rows and says which.
+    let plan = review.plan_ai_review(&queue[..96]).unwrap();
+    let model = ScriptedModel::new(MODEL, |messages| {
+        let input: serde_json::Value = serde_json::from_str(&messages.user).unwrap();
+        let answers: Vec<_> = (0..input["rows"].as_array().unwrap().len())
+            .map(|row| json!({"row": row, "category": "style", "after": null}))
+            .collect();
+        Reply::text(serde_json::to_string(&answers).unwrap())
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let result = rt.block_on(plan.run(alone(&model))).unwrap();
+    assert_eq!(result.rows, queue[..96]);
+    assert_eq!(model.requests().len(), 4);
+    assert!(review.plan_ai_review(&queue[..97]).is_err());
+}
+
+#[tokio::test]
+async fn a_run_ends_before_a_row_no_request_can_carry() {
+    let mut rows = blockz();
+    rows.truncate(3);
+    rows.insert(
+        2,
+        row(
+            "quest.long",
+            &"Lange Geschichte. ".repeat(2_000),
+            None,
+            EntryStatus::Failed,
+        ),
+    );
+    let fixture = Fixture::new(&rows);
+    let review = Review::new(&fixture.job);
+    let selected: Vec<_> = rows.iter().map(id).collect();
+    let plan = review.plan_ai_review(&selected).unwrap();
+    let result = plan.run(alone(&reviewer())).await.unwrap();
+    assert_eq!(result.rows, selected[..2]);
+    // Next time it leads the selection, and the person can skip it.
+    assert!(matches!(
+        review.plan_ai_review(&selected[2..]),
+        Err(ReviewError::InvalidSelection(reason)) if reason.contains("too large")
+    ));
 }

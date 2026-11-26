@@ -3,7 +3,7 @@
   import { tick, untrack } from 'svelte';
   import { ChatGptConnection } from './chatgpt.svelte';
   import { locales, roles } from './copy';
-  import { errorDetail, type ModelRole, type Settings, type SpeechLevel, type TermStyle, type TranslationDefaults } from './ipc';
+  import { errorDetail, type Connections, type Model, type ModelRole, type PresetChoice, type Settings, type SpeechLevel, type TermStyle, type TranslationDefaults } from './ipc';
   import ModelEfforts from './ModelEfforts.svelte';
   import { selectedEfforts, type EffortChoice } from './modelEfforts';
   import Participation from './Participation.svelte';
@@ -13,16 +13,23 @@
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { settingsCopy } from './settingsCopy';
   import Stepper from './Stepper.svelte';
-  import { autoConcurrency, compactDefault, isDefaultTuning, limits, translationDefaults, type Tuning } from './translationDefaults';
+  import { autoConcurrency, compactDefault, fixedBudget, isDefaultTuning, limits, translationDefaults, type Tuning } from './translationDefaults';
   import type { WorkbenchState } from './state.svelte';
 
   let { wb, settings, mode }: { wb: WorkbenchState; settings: Settings; mode: 'models' | 'settings' | 'translation' } = $props();
-  // 검수 정리 stays hidden until a job uses it; an empty 용어 model uses the translation model.
-  const shownRoles: ModelRole[] = ['lead_model', 'translate_model', 'terms_model', 'review_model', 'summarize_model'];
+  // Every role; an empty one uses its default (용어 → 번역, 검수 정리 → 검수, 요약 → 대화).
+  const shownRoles: ModelRole[] = ['lead_model', 'translate_model', 'terms_model', 'review_model', 'review_merge_model', 'summarize_model'];
+  const builtIns = ['cheap', 'balanced', 'quality', 'local_only'] as const;
   let provider = $state(untrack(() => settings.translate_model.split('/')[0] || 'ollama'));
   let role = $state<ModelRole>('translate_model');
+  /** What the picker sets: the role's own model or one of its fallbacks. */
+  let slot = $state<'model' | 0 | 1>('model');
   let picking = $state(false);
   let pending = $state(0);
+  let connections = $state.raw<Connections | null>(null);
+  let presetName = $state('');
+  let kept = $state<number | null>(null);
+  let compactionDraft = $state('');
   type GeneralPatch = Partial<Pick<Settings, 'ui_locale'>>;
   let pendingGeneral = $state.raw<GeneralPatch | null>(null);
   // Translation settings show a change at once and save in order: the last
@@ -46,7 +53,7 @@
   let columns = $derived(headings[wb.locale]);
   let usd = $derived(new Intl.NumberFormat(wb.locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }));
   let busy = $derived(pending > 0);
-  let roleIds = $derived(shownRoles.map(key => settings[key]));
+  let roleIds = $derived(shownRoles.flatMap(key => [settings[key], ...chain(key)]));
   // model_facts accepts at most 12 ids.
   const facts = selectedModelFacts(untrack(() => wb.client),
     () => mode === 'models' ? [...new Set([...roleIds, ...settings.approved_chat_models])].slice(0, 12) : []);
@@ -67,10 +74,80 @@
     finally { pending--; }
   }
 
+  function chain(key: ModelRole): string[] {
+    return settings.fallbacks?.[key] ?? [];
+  }
+  const local = (model: string) => isLocalProvider(model.split('/', 1)[0]!);
+
+  /** Why the open slot cannot take `model`, as the picker's tag; save checks the same. */
+  function refusal(model: Model): string | null {
+    if (slot !== 'model') {
+      const primary = settings[role];
+      if (model.id === primary || chain(role).some((id, at) => id === model.id && at !== slot)) return copy.chosen;
+      if (primary && local(primary) !== local(model.id)) return local(primary) ? copy.localOnlyTag : copy.cloudOnlyTag;
+    }
+    if (role === 'lead_model' && (model.tool_calls === false || (model.context_tokens != null && model.context_tokens < 65_536))) return copy.chatNeeds;
+    return null;
+  }
+
+  /** Whether a role's model answers now, in the words of its status column. */
+  function routeState(model: string, key: ModelRole): string {
+    if (!model) return '—';
+    const fact = factFor(model);
+    if (key === 'lead_model' && (fact?.tool_calls === false || (fact?.context_tokens != null && fact.context_tokens < 65_536))) return copy.chatNeeds;
+    if (!connections) return '—';
+    const source = model.split('/', 1)[0]!;
+    if (managed(model)) return connections.chatgpt.includes(model) ? copy.connected : copy.needsLogin;
+    if (local(model)) return connections.local.some(([runner]) => runner === source) ? copy.connected : copy.notRunning;
+    return connections.keys.includes(source) ? copy.connected : copy.needsKey;
+  }
+
+  async function loadConnections() {
+    try { connections = await wb.client.call('model_connections', {}); } catch { connections = null; }
+  }
+
   function chooseModel(value: string) {
     if (!canAssignModel(value, chatgpt.models)) return;
     void closePicker();
-    if (value !== settings[role]) void save({ [role]: value });
+    if (slot === 'model') {
+      if (value === settings[role]) return;
+      // Fallbacks stay on the model's side: a new local model drops cloud ones and the other way.
+      const kept = chain(role).filter(id => id !== value && value && local(id) === local(value));
+      void save({ [role]: value, fallbacks: { ...settings.fallbacks, [role]: kept } });
+    } else {
+      const next = [...chain(role)];
+      next[slot] = value;
+      void save({ fallbacks: { ...settings.fallbacks, [role]: [...new Set(next.filter(Boolean))] } });
+    }
+  }
+
+  function removeFallback(key: ModelRole, index: number) {
+    void save({ fallbacks: { ...settings.fallbacks, [key]: chain(key).filter((_, at) => at !== index) } });
+  }
+
+  function setCompaction(tokens: number | null) {
+    const next = { ...settings.compaction };
+    if (tokens === null) delete next.lead_model;
+    else next.lead_model = tokens;
+    void save({ compaction: next });
+  }
+
+  async function command(task: () => Promise<Settings>) {
+    pending++;
+    saved = false;
+    problem = null;
+    try { wb.settings = await task(); saved = true; }
+    catch (error) { problem = errorDetail(error); }
+    finally { pending--; }
+  }
+
+  function applyPreset(preset: PresetChoice) {
+    kept = null;
+    return command(async () => {
+      const result = await wb.client.call('apply_model_preset', { preset, roles: null });
+      kept = result.kept.length || null;
+      return result.settings;
+    });
   }
 
   function chooseEffort(model: string, value: EffortChoice) {
@@ -80,9 +157,12 @@
     void save({ model_efforts: next });
   }
 
-  async function openPicker(next: ModelRole, source?: string) {
+  async function openPicker(next: ModelRole, target: 'model' | 0 | 1 = 'model') {
     role = next;
-    provider = source || (settings[next].includes('/') && settings[next].split('/')[0]) || provider;
+    slot = target;
+    const current = target === 'model' ? settings[next] : chain(next)[target] ?? settings[next];
+    provider = (current.includes('/') && current.split('/')[0]) || provider;
+    compactionDraft = settings.compaction?.lead_model ? String(settings.compaction.lead_model / 1000) : '';
     picking = true;
     await tick();
     document.getElementById(pickerHeading)?.focus();
@@ -134,40 +214,89 @@
 
 <div class="preferences">
   {#if mode === 'models'}
-    <section aria-labelledby={`${id}-roles`} {@attach watchAccounts}>
+    <section aria-labelledby={`${id}-roles`} {@attach watchAccounts} {@attach () => { void loadConnections(); }}>
       <div class="section-heading">
         <SlidersHorizontal size={16} strokeWidth={1.5} aria-hidden="true" />
         <h3 id={`${id}-roles`}>{copy.roles}</h3><span class="count">{wb.number(shownRoles.length)}</span>
         {@render status()}
       </div>
+      <div class="presets" role="group" aria-label={copy.presets}>
+        {#each builtIns as preset (preset)}
+          <button class="chip" type="button" disabled={busy} onclick={() => applyPreset({ built_in: preset })}>
+            {preset === 'cheap' ? copy.cheap : preset === 'balanced' ? copy.balanced : preset === 'quality' ? copy.quality : copy.localOnly}</button>
+        {/each}
+        {#each Object.keys(settings.presets ?? {}) as name (name)}
+          <span class="saved-preset"><button class="chip" type="button" disabled={busy} onclick={() => applyPreset({ saved: name })}>{name}</button>
+            <button class="icon-control quiet" type="button" aria-label={`${copy.deletePreset}: ${name}`} disabled={busy}
+              onclick={() => command(() => wb.client.call('delete_model_preset', { name }))}><X size={13} aria-hidden="true" /></button></span>
+        {/each}
+        <form class="save-preset" onsubmit={(event) => { event.preventDefault(); const name = presetName.trim(); if (name) void command(() => wb.client.call('save_model_preset', { name })).then(() => { presetName = ''; }); }}>
+          <input class="field" aria-label={copy.presetName} placeholder={copy.presetName} maxlength="40" bind:value={presetName} disabled={busy} />
+          <button class="control quiet" type="submit" disabled={busy || !presetName.trim()}>{copy.savePreset}</button>
+        </form>
+        {#if kept}<small role="status">{copy.presetKept.replace('{n}', wb.number(kept))}</small>{/if}
+      </div>
       <div class={['role-inspector', { picking }]}>
-        <table><thead><tr><th>{copy.roles}</th><th>{wb.text.provider}</th><th>{copy.model}</th><th class="numeric">{columns[0]}</th><th class="numeric">{columns[1]}</th></tr></thead><tbody>
+        <table><thead><tr><th>{copy.roles}</th><th>{wb.text.provider}</th><th>{copy.model}</th><th class="numeric">{columns[0]}</th><th class="numeric">{columns[1]}</th><th class="fallbacks">{copy.fallback}</th><th>{copy.status}</th></tr></thead><tbody>
           {#each shownRoles as key (key)}
             {@const value = settings[key]}
             {@const fact = value ? factFor(value) : undefined}
-            {@const local = isLocalProvider(value.split('/', 1)[0]!)}
+            {@const onDevice = local(value)}
+            {@const stand = chain(key)}
             <tr class={{ active: picking && role === key }}>
               <th scope="row">{wb.text[roles[key]]}</th>
               <td>{value ? providerName(value) : ''}</td>
               <td><button class="model-trigger" type="button" id={`${id}-${key}`} aria-expanded={picking && role === key}
                 disabled={busy} onclick={() => picking && role === key ? closePicker() : openPicker(key)}>
-                <span>{value ? named(value) : key === 'terms_model' ? copy.sameAsTranslate : wb.text.noModel}</span><ChevronRight size={14}/></button></td>
+                <span>{value ? named(value) : key === 'terms_model' ? copy.sameAsTranslate : key === 'review_merge_model' ? copy.sameAsReview : key === 'summarize_model' ? copy.sameAsLead : wb.text.noModel}</span><ChevronRight size={14}/></button></td>
               <td class="numeric" title={value && fact?.context_tokens == null ? columns[2] : undefined}>{!value ? '' : fact?.context_tokens == null ? '—' : wb.number(fact.context_tokens)}</td>
-              <td class="numeric" title={value && !local && (fact?.input_usd_per_m == null || fact.output_usd_per_m == null) ? columns[2] : undefined}>
-                {#if !value}{:else if local}{usd.format(0)} · {copy.local}{:else if fact?.input_usd_per_m == null || fact.output_usd_per_m == null}—{:else}{usd.format(fact.input_usd_per_m)} / {usd.format(fact.output_usd_per_m)}{/if}
+              <td class="numeric" title={value && !onDevice && (fact?.input_usd_per_m == null || fact.output_usd_per_m == null) ? columns[2] : undefined}>
+                {#if !value}{:else if onDevice}{usd.format(0)} · {copy.local}{:else if fact?.input_usd_per_m == null || fact.output_usd_per_m == null}—{:else}{usd.format(fact.input_usd_per_m)} / {usd.format(fact.output_usd_per_m)}{/if}
               </td>
+              <td class="fallbacks" title={stand.join('\n') || undefined}>{stand.length ? stand.map(named).join(' · ') : '—'}</td>
+              <td class={['state', { ok: routeState(value, key) === copy.connected }]}>{routeState(value, key)}</td>
             </tr>
           {/each}
         </tbody></table>
         {#if picking}
           <section class="picker" id={`${id}-inspector`} aria-labelledby={pickerHeading}>
             <header>
-              <h4 id={pickerHeading} tabindex="-1">{wb.text[roles[role]]} · {copy.model}</h4>
+              <h4 id={pickerHeading} tabindex="-1">{wb.text[roles[role]]} · {slot === 'model' ? copy.model : copy.fallbackSlot.replace('{n}', wb.number(slot + 1))}</h4>
               <button type="button" class="icon-control quiet" aria-label={wb.text.close} onclick={closePicker}><X size={15} aria-hidden="true" /></button>
             </header>
-            <Provider {wb} {chatgpt} bind:provider {columns} disabled={busy} selected={settings[role]} onChoose={chooseModel} />
             {#if settings[role]}
-              <button class="control quiet" type="button" disabled={busy} onclick={() => chooseModel('')}>{role === 'terms_model' ? copy.sameAsTranslate : wb.text.noModel}</button>
+              <div class="slots" role="group" aria-label={copy.fallback}>
+                <button class="chip" type="button" aria-pressed={slot === 'model'} onclick={() => openPicker(role)}>{copy.model}</button>
+                {#each chain(role) as fallback, index (fallback)}
+                  <span class="saved-preset"><button class="chip" type="button" aria-pressed={slot === index} title={fallback}
+                    onclick={() => openPicker(role, index === 0 ? 0 : 1)}>{copy.fallbackSlot.replace('{n}', wb.number(index + 1))} · {named(fallback)}</button>
+                    <button class="icon-control quiet" type="button" aria-label={`${copy.removeFallback}: ${named(fallback)}`} disabled={busy}
+                      onclick={() => removeFallback(role, index)}><X size={13} aria-hidden="true" /></button></span>
+                {/each}
+                {#if chain(role).length < 2}
+                  <button class="chip" type="button" aria-pressed={slot === chain(role).length}
+                    onclick={() => openPicker(role, chain(role).length === 0 ? 0 : 1)}>{copy.addFallback}</button>
+                {/if}
+              </div>
+            {/if}
+            {#if role === 'lead_model' && slot === 'model'}
+              <div class="general-row compaction">
+                <span>{copy.compaction}</span>
+                <span class="tuning-controls">
+                  <select class="field" value={settings.compaction?.lead_model ? 'tokens' : 'auto'} disabled={busy}
+                    onchange={(event) => setCompaction(event.currentTarget.value === 'auto' ? null : 100_000)}>
+                    <option value="auto">{copy.compactionAuto}</option><option value="tokens">{copy.compactionTokens}</option>
+                  </select>
+                  {#if settings.compaction?.lead_model}
+                    <input class="field tokens" type="number" min="8" max="1000" step="1" aria-label={`${copy.compaction} · ${copy.compactionUnit}`} bind:value={compactionDraft} disabled={busy}
+                      onchange={() => { const k = Math.round(Number(compactionDraft)); if (k >= 8 && k <= 1000) setCompaction(k * 1000); }} /><small>{copy.compactionUnit}</small>
+                  {/if}
+                </span>
+              </div>
+            {/if}
+            <Provider {wb} {chatgpt} bind:provider {columns} disabled={busy} selected={slot === 'model' ? settings[role] : chain(role)[slot]} onChoose={chooseModel} unavailable={refusal} />
+            {#if slot === 'model' && settings[role]}
+              <button class="control quiet" type="button" disabled={busy} onclick={() => chooseModel('')}>{role === 'terms_model' ? copy.sameAsTranslate : role === 'review_merge_model' ? copy.sameAsReview : role === 'summarize_model' ? copy.sameAsLead : wb.text.noModel}</button>
             {/if}
           </section>
         {/if}
@@ -211,6 +340,14 @@
           {@render stepper('max_concurrent', copy.concurrency, chosen.max_concurrent ?? autoConcurrency, chosen.max_concurrent === null)}
         </span>
       </div>
+      <div class="general-row">
+        <span>{copy.budget}<small>${wb.number(limits.budget_usd[0])}–${wb.number(limits.budget_usd[1])}</small></span>
+        <span class="tuning-controls">
+          <label class="check-label"><input type="checkbox" checked={chosen.budget_usd === null}
+            onchange={(event) => tune({ budget_usd: event.currentTarget.checked ? null : fixedBudget })} />{copy.estimateBudget}</label>
+          {@render stepper('budget_usd', copy.budget, chosen.budget_usd ?? fixedBudget, chosen.budget_usd === null)}
+        </span>
+      </div>
       {#each numberRows as [key, label] (key)}
         <div class="general-row"><span>{label}{@render range(key)}</span>{@render stepper(key, label, chosen[key], false)}</div>
       {/each}
@@ -229,6 +366,7 @@
       {@render toggle('curate', copy.curateTerms, chosen.curate_terms, () => tune({ curate_terms: !chosen.curate_terms }), null)}
       {@render toggle('questions', copy.termQuestions, chosen.term_questions, () => tune({ term_questions: !chosen.term_questions }), null)}
       {@render toggle('previous', copy.reusePrevious, chosen.reuse_previous, () => tune({ reuse_previous: !chosen.reuse_previous }), null)}
+      {@render toggle('slow', copy.slow, chosen.slow, () => tune({ slow: !chosen.slow }), copy.slowNote)}
       {@render toggle('compact', copy.compact, tuning.compact_short_batches, () => tune({}, !tuning.compact_short_batches),
         copy.compactFact.replace('{n}', wb.number(2 * chosen.batch_size)))}
     </section>
@@ -307,7 +445,16 @@
   thead th { background: var(--surface); font-size: var(--text-xs); font-weight: 500; color: var(--fg-muted); }
   .numeric { text-align: end; font-variant-numeric: tabular-nums; color: var(--fg-muted); font-size: var(--text-xs); }
   table th:nth-child(3) { width: 30%; }
-  @container (max-width: 565px) { th, td { padding: 7px 5px; } .numeric { display: none; } }
+  @container (max-width: 565px) { th, td { padding: 7px 5px; } .numeric, .fallbacks { display: none; } }
+  .presets, .slots { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: var(--space-2); }
+  .saved-preset { display: inline-flex; align-items: center; }
+  .chip { min-height: 28px; padding: 2px 10px; color: var(--fg-2); background: var(--surface-2); border-radius: var(--radius-control); font-size: var(--text-xs); }
+  .chip[aria-pressed='true'] { color: var(--bg-deep); background: var(--cream); }
+  .save-preset { display: inline-flex; gap: 4px; margin-inline-start: auto; }
+  .save-preset .field { width: 9rem; min-height: 28px; font-size: var(--text-xs); }
+  .fallbacks, .state { color: var(--fg-muted); font-size: var(--text-xs); }
+  .state.ok { color: var(--ok); }
+  .compaction .tokens { width: 5.5rem; }
   tbody tr:last-child > * { border-bottom: 0; }
   tr.active { background: var(--surface); }
   .model-trigger { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 4px; min-height: 36px; border: 1px solid var(--line); border-radius: var(--radius-control); padding: 3px 8px; background: var(--bg-deep); text-align: start; }

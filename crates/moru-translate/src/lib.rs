@@ -4,7 +4,8 @@
 //! adaptive admission ([`lane`]), one rendering per recurring label name in
 //! a job ([`rules`]), the term desk that curates a job's vocabulary and
 //! settles the questions its lanes raise ([`terms`]), the rows a pack update
-//! keeps from the previous version's translation ([`previous`]), and the
+//! keeps from the previous version's translation ([`previous`]), slow
+//! mode's rounds through a provider's batch endpoint ([`slow`]), and the
 //! durable job record that makes pause, quota stops and resume lose nothing
 //! ([`job`]).
 //!
@@ -12,6 +13,7 @@
 //! [`sources::TermSource`] and [`sources::TmMemory`]; the lane never
 //! writes the glossary.
 
+pub mod budget;
 pub mod golden;
 pub mod graph;
 pub mod job;
@@ -24,12 +26,15 @@ pub mod prompt;
 pub mod review;
 pub mod rules;
 pub mod run;
+pub mod slow;
 pub mod sources;
 pub mod terms;
 pub mod translator;
+mod warmup;
 
+pub use budget::{Budget, Meter, Metered};
 pub use job::{
-    JobControl, JobDir, JobOptions, JobRecord, JobState, Pause, PauseReason, UsageTotals,
+    JobBudget, JobControl, JobDir, JobOptions, JobRecord, JobState, Pause, PauseReason, UsageTotals,
 };
 pub use lane::{
     EntryResult, EntryStatus, Lane, LaneConfig, LaneEvent, LaneFile, LaneOutcome, Stats, Stop,
@@ -37,5 +42,6 @@ pub use lane::{
 };
 pub use model::{MockScript, Reply, ScriptedModel, TranslationModel};
 pub use run::{JobRun, export, file_outputs, lane_files, run_job, run_job_with_terms};
+pub use slow::RemoteBatches;
 pub use sources::{StaticTerms, TermSource, TmMemory, glossary_version};
 pub use terms::TermMessage;

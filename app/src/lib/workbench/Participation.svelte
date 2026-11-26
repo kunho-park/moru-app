@@ -6,7 +6,7 @@
   import type { WorkbenchState } from './state.svelte';
 
   let { wb }: { wb: WorkbenchState } = $props();
-  const rows = [['auto_upload', 'share'], ['report_errors', 'errors'], ['report_untranslatable', 'unsupported']] as const;
+  const rows = [['auto_upload', 'share'], ['propose_terms', 'propose'], ['report_errors', 'errors'], ['report_untranslatable', 'unsupported']] as const;
   type Key = typeof rows[number][0];
   const heading = $props.id();
   let copy = $derived(settingsCopy[wb.locale]);
@@ -52,6 +52,7 @@
       <summary><ChevronDown aria-hidden="true" size={14} />{copy.scope}<span class="site">moru.gg</span></summary>
       <dl>
         <div><dt>{copy.published}</dt><dd>{copy.publishedItems}</dd></div>
+        <div><dt>{copy.proposed}</dt><dd>{copy.proposedItems}</dd></div>
         <div><dt>{copy.reported}</dt><dd>{copy.reportedItems}</dd></div>
       </dl>
     </details>

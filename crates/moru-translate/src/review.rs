@@ -21,7 +21,10 @@ use crate::lane::{EntryStatus, LaneFile};
 use crate::model::TranslationModel;
 use crate::previous::Previous;
 
-pub use ai::{AI_REVIEW_MAX_ROWS, AiReview, AiReviewPlan, Finding, FindingCategory};
+pub use ai::{
+    AI_REVIEW_MAX_ROWS, AiReview, AiReviewCalls, AiReviewPlan, Finding, FindingCategory,
+    ReviewModels,
+};
 pub(crate) use storage::lock_job;
 use storage::{BaseFiles, BaseRow, Baseline, Current, Edit, JobStamp, Journal, Snapshot};
 pub use terms::ReviewTerm;
@@ -88,6 +91,10 @@ pub struct PreviewChange {
     pub revision: u64,
     pub issues: Vec<ReviewIssue>,
     baseline: Baseline,
+    /// The job's ledger version a model proposal was made under: a later
+    /// term decision makes it stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ledger: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +114,10 @@ pub struct ReviewPreview {
     /// lost connection, so a caller with more rows stops too. Never saved.
     #[serde(skip)]
     pub stopped: Option<String>,
+    /// The glossary reading a term replacement applies: committing it is
+    /// the person standing behind that reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<ReviewTerm>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,6 +368,17 @@ impl<'a> Review<'a> {
         let state = journal.replay()?;
         state.check_bases(&files)?;
         let glossary = self.glossary(&record)?;
+        if preview.term.as_ref().is_some_and(|term| {
+            !glossary
+                .index()
+                .rules()
+                .iter()
+                .any(|rule| term.matches(rule))
+        }) {
+            return Err(ReviewError::InvalidSelection(
+                "select a reading from this job's glossary",
+            ));
+        }
         let mut by_id = HashMap::with_capacity(preview.changes.len());
         for change in &preview.changes {
             if by_id.insert(&change.id, change).is_some() {
@@ -365,6 +387,7 @@ impl<'a> Review<'a> {
                 ));
             }
         }
+        let mut ledger = None;
         let mut saved = Vec::with_capacity(selected.len());
         for id in selected {
             let change = by_id.get(id).ok_or(ReviewError::InvalidSelection(
@@ -380,6 +403,18 @@ impl<'a> Review<'a> {
                     id: id.clone(),
                     reason: "the row changed after preview; generate a new preview",
                 });
+            }
+            if let Some(version) = change.ledger {
+                let now = match ledger {
+                    Some(now) => now,
+                    None => *ledger.insert(self.job.ledger()?.version()),
+                };
+                if now != version {
+                    return Err(ReviewError::Conflict {
+                        id: id.clone(),
+                        reason: "the job's terms changed after preview; generate a new preview",
+                    });
+                }
             }
             let issues = validate::candidate(&glossary, &id.key, &base.source, &change.after);
             if issues.iter().any(|issue| issue.blocking) {
@@ -480,6 +515,7 @@ impl ReviewPreview {
             changes: Vec::new(),
             failures: Vec::new(),
             stopped: None,
+            term: None,
         }
     }
 }
@@ -553,6 +589,7 @@ fn validated_change(
         revision: current.revision,
         issues,
         baseline: Baseline::of(base),
+        ledger: None,
     }
 }
 

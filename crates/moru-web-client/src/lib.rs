@@ -3,13 +3,14 @@
 
 mod artifact;
 mod community;
+mod curseforge;
 mod login;
 mod pack_lock;
 mod privacy;
 mod stats;
 mod upload;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 pub use artifact::ArtifactKind;
 pub use community::*;
+pub use curseforge::FingerprintMatch;
 pub use login::{DesktopAccount, DesktopLogin};
 pub use privacy::PublicModel;
 pub use stats::*;
@@ -45,6 +47,8 @@ pub enum Operation {
     SubmitTerms,
     ReadProfile,
     DesktopLogin,
+    GlossaryCandidates,
+    Fingerprints,
 }
 
 impl fmt::Display for Operation {
@@ -61,6 +65,8 @@ impl fmt::Display for Operation {
             Self::SubmitTerms => "submit glossary terms",
             Self::ReadProfile => "read the moru profile",
             Self::DesktopLogin => "receive desktop sign-in",
+            Self::GlossaryCandidates => "look up glossary candidates",
+            Self::Fingerprints => "identify mod files on CurseForge",
         })
     }
 }
@@ -318,6 +324,66 @@ impl WebClient {
                 ));
             }
             Ok(result)
+        })
+        .await
+    }
+
+    /// Read-only: the community's candidates and each group's decision.
+    pub async fn glossary_candidates(
+        &self,
+        lookup: &CandidateLookup,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<CandidateGroup>, WebError> {
+        run(cancel, async {
+            lookup.validate()?;
+            let body = encode(lookup, 128 * 1024)?;
+            let reply: community::CandidateReply = self
+                .post(
+                    "/api/glossary/candidates",
+                    body,
+                    Operation::GlossaryCandidates,
+                    &[200],
+                )
+                .await?;
+            Ok(reply.groups)
+        })
+        .await
+    }
+
+    /// Exact CurseForge matches for jar fingerprints; unknown files are absent.
+    pub async fn curseforge_fingerprints(
+        &self,
+        fingerprints: &[u32],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<FingerprintMatch>, WebError> {
+        run(cancel, async {
+            if !(1..=1000).contains(&fingerprints.len()) {
+                return Err(WebError::InvalidInput(
+                    "a fingerprint lookup needs 1-1000 fingerprints",
+                ));
+            }
+            let body = encode(&curseforge::FingerprintRequest { fingerprints }, 32 * 1024)?;
+            let reply: curseforge::FingerprintReply = self
+                .post(
+                    "/api/curseforge/fingerprints",
+                    body,
+                    Operation::Fingerprints,
+                    &[200],
+                )
+                .await?;
+            // A match for a file the caller never sent would name the wrong mod.
+            let asked: HashSet<u32> = fingerprints.iter().copied().collect();
+            if reply
+                .matches
+                .iter()
+                .any(|found| !asked.contains(&found.fingerprint))
+            {
+                return Err(protocol(
+                    Operation::Fingerprints,
+                    "a match for a fingerprint that was not requested",
+                ));
+            }
+            Ok(reply.matches)
         })
         .await
     }

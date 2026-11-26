@@ -1,4 +1,4 @@
-import type { TermMessage } from './ipc';
+import type { TermCandidates, TermMessage, TermProposals } from './ipc';
 import { laneName } from './laneFiles.svelte';
 import type { TermText } from './termCopy';
 
@@ -104,4 +104,45 @@ export function recipient(message: TermMessage, thread: TermThread, text: TermTe
   if (to.kind !== 'lane') return { name: to.kind === 'channel' ? text.channel : text.agent, request: null, file: null };
   const file = thread.lanes.get(message.id) ?? null;
   return { name: file === null ? '' : laneName(file), request: to.request_id, file };
+}
+
+/** Each question's term once, newest first: what moru.gg is asked about. */
+export function questionTerms(messages: readonly TermMessage[]): string[] {
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const message of messages.toReversed()) {
+    const key = message.term.trim().toLowerCase();
+    if (message.kind !== 'question' || !key || seen.has(key)) continue;
+    seen.add(key);
+    terms.push(message.term);
+  }
+  return terms;
+}
+
+/** moru.gg's contested groups by lowercased term. */
+export function candidatesByTerm(groups: readonly TermCandidates[]): Map<string, TermCandidates[]> {
+  const byTerm = new Map<string, TermCandidates[]>();
+  for (const group of groups) {
+    const key = group.term.trim().toLowerCase();
+    byTerm.set(key, [...byTerm.get(key) ?? [], group]);
+  }
+  return byTerm;
+}
+
+/** The readings a question card shows as evidence: each once, most backed first. */
+export function candidateTargets(groups: readonly TermCandidates[] | undefined): string[] {
+  const targets: string[] = [];
+  for (const group of groups ?? []) {
+    for (const { target } of group.candidates) if (!targets.includes(target)) targets.push(target);
+  }
+  return targets;
+}
+
+/** A finished job's line for the terms it offered moru.gg; null when it offered none. */
+export function proposalLine(summary: TermProposals | null | undefined, text: TermText, number: (n: number) => string): string | null {
+  if (!summary || (!summary.sent && !summary.waiting)) return null;
+  if (!summary.sent) return `${text.proposals.replace('{n}', number(summary.waiting))} · ${text.toSend}`;
+  const parts = [text.proposals.replace('{n}', number(summary.sent)), text.accepted.replace('{n}', number(summary.accepted))];
+  if (summary.waiting) parts.push(text.toSendCount.replace('{n}', number(summary.waiting)));
+  return parts.join(' · ');
 }

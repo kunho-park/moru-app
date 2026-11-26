@@ -2,6 +2,7 @@
 
 pub mod assets;
 mod deliver;
+pub mod mods;
 mod mojang;
 pub mod originals;
 
@@ -12,8 +13,8 @@ use moru_core::tm::Tm;
 use moru_translate::JobDir;
 
 pub use deliver::{
-    ExportKind, JobPublication, ManualExportOptions, PackName, PublishError, export_job,
-    export_job_with_options, publish_job,
+    ExportKind, JobPublication, ManualExportOptions, ModShare, ModShareOutcome, PackName,
+    PublishError, export_job, export_job_with_options, publish_job,
 };
 
 pub fn default_data_dir() -> Result<PathBuf, String> {

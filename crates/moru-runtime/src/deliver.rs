@@ -4,21 +4,24 @@ use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
+use moru_core::archive;
 use moru_core::glossary::LangPair;
 use moru_core::golden::validate_relative_path;
 use moru_core::lock::{self, Modpack, Origin};
-use moru_core::output::{self, OutputConfig, mcmeta};
-use moru_core::scanner::{Scanner, minecraft_version};
+use moru_core::output::{self, FileOutput, OutputConfig, mcmeta};
+use moru_core::scanner::{Scanner, minecraft_version, mod_category};
 use moru_translate::job::RESULT_FILE;
 use moru_translate::review::{Review, ReviewFilter, Withheld};
-use moru_translate::{EntryStatus, JobDir, Stats, glossary_version, lane_files};
+use moru_translate::{EntryStatus, JobDir, LaneFile, Stats, glossary_version, lane_files};
 use moru_web_client::{
-    CancellationToken, CostStats, FileStats, Operation, PackFiles, PackMetadata, PackReceipt,
-    PackStats, PackUpload, PublicModel, RoleStats, RunStats, StatsRole, StatsV2, StringStats,
-    WebClient, WebError,
+    CancellationToken, CostStats, FileStats, ModBatchMetadata, ModBatchUpload, ModFiles, ModUpload,
+    Operation, PackFiles, PackMetadata, PackReceipt, PackStats, PackUpload, PublicModel, RoleStats,
+    RunStats, StatsRole, StatsV2, StringStats, WebClient, WebError,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::{Builder, TempDir};
+
+use crate::mods::ModIdentity;
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -237,6 +240,11 @@ struct Prepared {
     withheld: Withheld,
     /// The review revision a publication reflects; 0 for exports.
     revision: u64,
+    /// Per-mod sharing: each identified jar's packs, then the jars skipped
+    /// and the jars whose pack could not be made.
+    mod_packs: Vec<ModUpload>,
+    mods_skipped: usize,
+    mods_failed: usize,
 }
 
 /// Always render the reviewed rows from the selected job, never zip a modpack folder
@@ -247,6 +255,7 @@ fn prepare(
     publish: Option<&mut PackMetadata>,
     options: ManualExportOptions,
     names: &Names,
+    share: Option<&ModShare>,
 ) -> Result<Prepared, String> {
     let record = &job.record;
     let root = Path::new(&record.modpack);
@@ -380,31 +389,23 @@ fn prepare(
     } else {
         Vec::new()
     };
+    // Built before the bilingual rendering below rewrites `rows`.
+    let (mod_packs, mods_skipped, mods_failed) = match share {
+        Some(share) => mod_packs(
+            job,
+            &config,
+            &rows,
+            &lanes,
+            &review,
+            share,
+            destination,
+            names,
+        )?,
+        None => (Vec::new(), 0, 0),
+    };
     let (resource_pack_bilingual, overrides_bilingual) = if options.bilingual {
-        let originals: HashMap<_, _> = lanes
-            .iter()
-            .map(|file| (file.path.as_str(), &file.source))
-            .collect();
-        for row in &mut rows {
-            let Some(source) = originals.get(row.source_path.as_str()) else {
-                continue;
-            };
-            for (key, value) in &mut row.full {
-                if let Some(annotated) = source
-                    .get(key)
-                    .and_then(|text| output::bilingual::annotated(key, text, value))
-                {
-                    if let Some(fresh) = row.fresh.get_mut(key) {
-                        fresh.clone_from(&annotated);
-                    }
-                    *value = annotated;
-                }
-            }
-        }
-        let description = config.description();
-        if let Some((first, link)) = description.split_once('\n') {
-            config.description = Some(format!("{first} · {}\n{link}", names.bilingual));
-        }
+        annotate_bilingual(&mut rows, &lanes);
+        config.description = Some(bilingual_description(&config, names));
         let sibling = output::generate_trees(&config, &rows).map_err(err)?;
         if !sibling.errors.is_empty() {
             return Err(sibling.errors.join("\n"));
@@ -548,8 +549,255 @@ fn prepare(
         excluded_source_files,
         withheld,
         revision,
+        mod_packs,
+        mods_skipped,
+        mods_failed,
     })
 }
+
+/// The rows' translated display names followed by their source text.
+fn annotate_bilingual(rows: &mut [FileOutput], lanes: &[LaneFile]) {
+    let originals: HashMap<_, _> = lanes
+        .iter()
+        .map(|file| (file.path.as_str(), &file.source))
+        .collect();
+    for row in rows {
+        let Some(source) = originals.get(row.source_path.as_str()) else {
+            continue;
+        };
+        for (key, value) in &mut row.full {
+            if let Some(annotated) = source
+                .get(key)
+                .and_then(|text| output::bilingual::annotated(key, text, value))
+            {
+                if let Some(fresh) = row.fresh.get_mut(key) {
+                    fresh.clone_from(&annotated);
+                }
+                *value = annotated;
+            }
+        }
+    }
+}
+
+/// The pack description with the bilingual edition named on its first line.
+fn bilingual_description(config: &OutputConfig, names: &Names) -> String {
+    let description = config.description();
+    match description.split_once('\n') {
+        Some((first, link)) => format!("{first} · {}\n{link}", names.bilingual),
+        None => description,
+    }
+}
+
+/// Per-mod sharing: the jars to share under their CurseForge projects.
+#[derive(Clone, Debug, Default)]
+pub struct ModShare {
+    /// By jar path relative to the pack, as the scan names it.
+    pub identities: BTreeMap<String, ModIdentity>,
+    /// The pack's loader as moru.gg files it.
+    pub loader: Option<String>,
+}
+
+/// What per-mod sharing did, kept with the publication receipt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModShareOutcome {
+    pub shared: usize,
+    /// Jars with translations that no launcher or lookup identified, or
+    /// whose pack had nothing installable.
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+#[derive(Default)]
+struct JarCounts {
+    total: u64,
+    translated: u64,
+    failed: u64,
+    skipped: u64,
+}
+
+/// Review rows by the mod jar they come from.
+fn jar_counts(review: &Review) -> Result<HashMap<String, JarCounts>, String> {
+    let mut counts: HashMap<String, JarCounts> = HashMap::new();
+    for row in review.list(ReviewFilter::All).map_err(err)? {
+        let Some((jar, _)) = archive::split_member(&row.id.file) else {
+            continue;
+        };
+        let count = counts.entry(jar.to_owned()).or_default();
+        count.total += 1;
+        match row.status {
+            EntryStatus::Failed => count.failed += 1,
+            EntryStatus::Skipped => count.skipped += 1,
+            EntryStatus::Pending => {}
+            _ if row.translated_text.is_some() => count.translated += 1,
+            _ => {}
+        }
+    }
+    Ok(counts)
+}
+
+/// `rows` as an installable resource pack zipped at `zip`; `None` when they
+/// hold nothing a resource pack carries.
+fn resource_zip(
+    config: &OutputConfig,
+    rows: &[FileOutput],
+    zip: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let result = output::generate_trees(config, rows).map_err(err)?;
+    if !result.errors.is_empty() {
+        return Err(result.errors.join("\n"));
+    }
+    if result.resourcepack_files.is_empty() {
+        return Ok(None);
+    }
+    output::create_zip_from_directory(Path::new(&config.resourcepack_dir()), zip).map_err(err)?;
+    Ok(Some(zip.to_owned()))
+}
+
+/// One resource pack per identified mod jar, plain and bilingual, from the
+/// rows the whole pack was made of. Returns the uploads, then the jars
+/// skipped and the jars whose pack could not be made.
+#[allow(clippy::too_many_arguments)]
+fn mod_packs(
+    job: &JobDir,
+    config: &OutputConfig,
+    rows: &[FileOutput],
+    lanes: &[LaneFile],
+    review: &Review,
+    share: &ModShare,
+    destination: &Path,
+    names: &Names,
+) -> Result<(Vec<ModUpload>, usize, usize), String> {
+    let mut by_jar: BTreeMap<&str, Vec<FileOutput>> = BTreeMap::new();
+    for row in rows {
+        if let Some((jar, _)) = archive::split_member(&row.source_path)
+            && jar.ends_with(".jar")
+            && !row.fresh.is_empty()
+        {
+            by_jar.entry(jar).or_default().push(row.clone());
+        }
+    }
+    if by_jar.is_empty() {
+        return Ok((Vec::new(), 0, 0));
+    }
+    let counts = jar_counts(review)?;
+    let (mut packs, mut skipped, mut failed) = (Vec::new(), 0, 0);
+    for (index, (jar, mut jar_rows)) in by_jar.into_iter().enumerate() {
+        let Some(identity) = share.identities.get(jar) else {
+            skipped += 1;
+            continue;
+        };
+        let mut game_versions = identity.game_versions.clone();
+        if game_versions.is_empty() {
+            game_versions.extend(job.record.options.minecraft_version.clone());
+        }
+        if game_versions.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let dir = destination.join("mods").join(index.to_string());
+        let mut jar_config = config.clone();
+        jar_config.output_dir = dir.to_string_lossy().into_owned();
+        // A mod's pack names no modpack release.
+        jar_config.modpack = None;
+        jar_config.description = None;
+        let plain = match resource_zip(&jar_config, &jar_rows, &dir.join("resource_pack.zip")) {
+            Ok(Some(plain)) => plain,
+            Ok(None) => {
+                skipped += 1;
+                continue;
+            }
+            Err(_) => {
+                failed += 1;
+                continue;
+            }
+        };
+        annotate_bilingual(&mut jar_rows, lanes);
+        jar_config.description = Some(bilingual_description(&jar_config, names));
+        let bilingual = resource_zip(
+            &jar_config,
+            &jar_rows,
+            &dir.join("resource_pack_bilingual.zip"),
+        );
+        let _ = fs::remove_dir_all(jar_config.resourcepack_dir());
+        let _ = fs::remove_dir_all(jar_config.overrides_dir());
+        let Ok(bilingual) = bilingual else {
+            failed += 1;
+            continue;
+        };
+        let file = jar.rsplit('/').next().unwrap_or(jar);
+        let count = counts.get(jar);
+        let (total, translated, failed_rows, skipped_rows) = count.map_or((0, 0, 0, 0), |c| {
+            (c.total, c.translated, c.failed, c.skipped)
+        });
+        let coverage = (translated as f64 * 100.0
+            / total.saturating_sub(skipped_rows).max(1) as f64)
+            .min(100.0);
+        let name = mod_category(file);
+        let name = name.trim_start_matches("Mod: ").trim();
+        let version = identity
+            .file_name
+            .as_deref()
+            .unwrap_or(file)
+            .trim_end_matches(".jar");
+        packs.push(ModUpload {
+            curseforge_id: identity.project_id,
+            curseforge_file_id: Some(identity.file_id),
+            name: (!name.is_empty()).then(|| name.chars().take(200).collect()),
+            version: (!version.is_empty()).then(|| version.chars().take(100).collect()),
+            game_versions,
+            loader: share.loader.clone(),
+            stats: PackStats {
+                total_entries: Some(total),
+                translated_entries: Some(translated),
+                failed_entries: Some(failed_rows),
+                coverage_percent: Some((coverage * 100.0).round() / 100.0),
+                ..Default::default()
+            },
+            files: ModFiles {
+                resource_pack: Some(plain),
+                resource_pack_bilingual: bilingual,
+            },
+        });
+    }
+    Ok((packs, skipped, failed))
+}
+
+/// Register the mod packs in batches the site accepts. A failed batch
+/// counts its mods as failed; the whole pack is already published.
+async fn share_mod_packs(
+    web: &WebClient,
+    metadata: &PackMetadata,
+    packs: Vec<ModUpload>,
+    mut outcome: ModShareOutcome,
+    cancel: &CancellationToken,
+) -> ModShareOutcome {
+    let batch = ModBatchMetadata {
+        modpack_curseforge_id: metadata.curseforge_id,
+        modpack_name: metadata.modpack_name.clone(),
+        modpack_version: metadata.modpack_version.clone(),
+        source_lang: metadata.source_lang.clone(),
+        target_lang: metadata.target_lang.clone(),
+        is_manual_translation: metadata.is_manual_translation,
+    };
+    for chunk in packs.chunks(MAX_MOD_BATCH) {
+        let upload = ModBatchUpload {
+            metadata: batch.clone(),
+            mods: chunk.to_vec(),
+        };
+        match web.upload_mod_batch(&upload, cancel).await {
+            Ok(receipt) => {
+                let shared = receipt.packs.len().min(chunk.len());
+                outcome.shared += shared;
+                outcome.failed += chunk.len() - shared;
+            }
+            Err(_) => outcome.failed += chunk.len(),
+        }
+    }
+    outcome
+}
+
+/// The most mods one `/api/translations/batch` call registers.
+const MAX_MOD_BATCH: usize = 100;
 
 /// Copy the already-compressed, reviewed primary ZIP members into installable
 /// namespace packs, before bilingual rendering changes the staging tree.
@@ -679,7 +927,7 @@ pub fn export_job_with_options(
         .prefix(".moru-")
         .tempdir_in(out)
         .map_err(err)?;
-    let prepared = prepare(job, stage.path(), None, options, &names)?;
+    let prepared = prepare(job, stage.path(), None, options, &names, None)?;
     let files: Vec<_> = kinds(prepared.files)
         .chain(
             prepared
@@ -796,15 +1044,21 @@ pub struct JobPublication {
     pub withheld_rows: usize,
     /// The review revision the published files reflect.
     pub review_revision: u64,
+    /// Per-mod sharing, when it was asked for and the whole pack registered.
+    pub mods: Option<ModShareOutcome>,
 }
 
 /// Publish only the immutable, validated review snapshot. The staging directory outlives the PUTs and is removed on every exit path.
+/// With `share`, each identified mod jar's own pack goes to the site after
+/// the whole pack is registered; that part never fails the publication.
 pub async fn publish_job(
     job: &JobDir,
     mut metadata: PackMetadata,
     web: &WebClient,
     cancel: &CancellationToken,
+    share: Option<&ModShare>,
 ) -> Result<JobPublication, PublishError> {
+    let sharing = share.cloned();
     let approved = job.record.clone();
     let root = job
         .dir
@@ -836,6 +1090,9 @@ pub async fn publish_job(
             excluded_source_files,
             withheld,
             revision,
+            mod_packs,
+            mods_skipped,
+            mods_failed,
             ..
         } = prepare(
             &job,
@@ -843,7 +1100,12 @@ pub async fn publish_job(
             Some(&mut metadata),
             ManualExportOptions::default(),
             &names,
+            sharing.as_ref(),
         )?;
+        // The site's announcement of the whole pack counts its mod packs.
+        if sharing.is_some() {
+            metadata.mod_pack_count = Some(u32::try_from(mod_packs.len()).unwrap_or(u32::MAX));
+        }
         let upload = PackUpload { metadata, files };
         Ok((
             dir,
@@ -851,9 +1113,10 @@ pub async fn publish_job(
             excluded_source_files,
             withheld.rows(),
             revision,
+            (mod_packs, mods_skipped, mods_failed),
         ))
     });
-    let (_dir, upload, excluded_source_files, withheld_rows, review_revision) = tokio::select! {
+    let (_dir, upload, excluded_source_files, withheld_rows, review_revision, mod_packs) = tokio::select! {
         result = staging => result.map_err(err)??,
         () = cancel.cancelled() => return Err("publication cancelled".to_owned().into()),
     };
@@ -861,11 +1124,24 @@ pub async fn publish_job(
         .upload_pack(&upload, cancel)
         .await
         .map_err(PublishError::Upload)?;
+    let mods = match share {
+        Some(_) => {
+            let (packs, skipped, failed) = mod_packs;
+            let outcome = ModShareOutcome {
+                shared: 0,
+                skipped,
+                failed,
+            };
+            Some(share_mod_packs(web, &upload.metadata, packs, outcome, cancel).await)
+        }
+        None => None,
+    };
     Ok(JobPublication {
         receipt,
         excluded_source_files,
         withheld_rows,
         review_revision,
+        mods,
     })
 }
 
@@ -1180,6 +1456,7 @@ mod tests {
                 Some(&mut metadata),
                 Default::default(),
                 &names(),
+                None,
             )
             .unwrap();
             assert_eq!(prepared.excluded_source_files, usize::from(mixed));
@@ -1266,6 +1543,7 @@ mod tests {
                 Some(metadata),
                 Default::default(),
                 &names(),
+                None,
             )
             .err()
             .unwrap()
@@ -1313,6 +1591,7 @@ mod tests {
             Some(&mut metadata),
             Default::default(),
             &names(),
+            None,
         )
         .unwrap();
         assert!(prepared.excluded_source_files > 0);
@@ -1384,6 +1663,7 @@ mod tests {
             Some(&mut metadata),
             Default::default(),
             &names(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1458,6 +1738,7 @@ mod tests {
                 Some(metadata),
                 Default::default(),
                 &names(),
+                None,
             )
             .err()
             .unwrap()
@@ -1571,6 +1852,7 @@ mod tests {
             Some(&mut metadata),
             Default::default(),
             &names(),
+            None,
         )
         .unwrap()
         .files;
@@ -1597,5 +1879,80 @@ mod tests {
                 archive.display()
             );
         }
+    }
+
+    #[test]
+    fn identified_jars_get_their_own_packs_from_the_published_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let job = installable_job(&temp, false);
+        let mut metadata = PackMetadata {
+            modpack_name: "Fixture".into(),
+            ..Default::default()
+        };
+        let identity = ModIdentity {
+            project_id: 238_222,
+            file_id: 5_101_366,
+            game_versions: vec!["1.20.1".into()],
+            file_name: Some("both-1.0.jar".into()),
+            source: crate::mods::IdentitySource::Fingerprint,
+        };
+        let share = ModShare {
+            identities: BTreeMap::from([("mods/both.jar".to_owned(), identity)]),
+            loader: Some("forge".into()),
+        };
+        let prepared = prepare(
+            &job,
+            temp.path(),
+            Some(&mut metadata),
+            Default::default(),
+            &names(),
+            Some(&share),
+        )
+        .unwrap();
+        assert_eq!((prepared.mods_skipped, prepared.mods_failed), (0, 0));
+        let [pack] = prepared.mod_packs.as_slice() else {
+            panic!("one jar, one pack: {}", prepared.mod_packs.len());
+        };
+        assert_eq!(
+            (pack.curseforge_id, pack.curseforge_file_id),
+            (238_222, Some(5_101_366))
+        );
+        assert_eq!(pack.name.as_deref(), Some("Both"));
+        assert_eq!(pack.version.as_deref(), Some("both-1.0"));
+        assert_eq!(pack.loader.as_deref(), Some("forge"));
+        assert_eq!(pack.game_versions, ["1.20.1"]);
+        assert_eq!(
+            (pack.stats.total_entries, pack.stats.translated_entries),
+            (Some(2), Some(2))
+        );
+        // Only the jar's own files, never the pack's loose ones.
+        let plain = pack.files.resource_pack.as_deref().unwrap();
+        let members = Archive::open(plain).unwrap().names();
+        assert!(members.contains(&"assets/alpha/lang/ko_kr.json".to_owned()));
+        assert!(members.contains(&"assets/beta/lang/ko_kr.json".to_owned()));
+        assert!(members.contains(&"pack.mcmeta".to_owned()));
+        assert!(!members.iter().any(|name| name.contains("pack/lang")));
+        let bilingual = pack.files.resource_pack_bilingual.as_deref().unwrap();
+        let text = Archive::open(bilingual)
+            .unwrap()
+            .read("assets/alpha/lang/ko_kr.json")
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8(text).unwrap().contains("Read the book"));
+
+        // A jar nobody identified is counted, not built.
+        let elsewhere = temp.path().join("unnamed");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let unnamed = prepare(
+            &job,
+            &elsewhere,
+            Some(&mut metadata),
+            Default::default(),
+            &names(),
+            Some(&ModShare::default()),
+        )
+        .unwrap();
+        assert!(unnamed.mod_packs.is_empty());
+        assert_eq!(unnamed.mods_skipped, 1);
     }
 }

@@ -20,6 +20,8 @@ pub struct Captured {
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: Value,
+    /// The body as sent, for bodies that are not JSON.
+    pub raw: Vec<u8>,
 }
 
 impl Captured {
@@ -75,6 +77,45 @@ impl MockServer {
     }
 }
 
+/// Serves canned `(status, body)` responses in order, one per request, and
+/// records every request it answered.
+pub struct SequenceServer {
+    pub base: String,
+    requests: Arc<Mutex<Vec<Captured>>>,
+}
+
+impl SequenceServer {
+    pub async fn start(responses: Vec<(u16, String)>) -> SequenceServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let Some(request) = read_request(&mut socket).await else {
+                    return;
+                };
+                log.lock().expect("capture lock").push(request);
+                let head = format!(
+                    "HTTP/1.1 {status} Mock\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        SequenceServer { base, requests }
+    }
+
+    pub fn requests(&self) -> Vec<Captured> {
+        self.requests.lock().expect("capture lock").clone()
+    }
+}
+
 async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Captured> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -115,6 +156,7 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Captured> {
         path,
         headers,
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+        raw: body,
     })
 }
 

@@ -306,8 +306,12 @@ async fn converse_turn(
     let chat = Conversation {
         id: Uuid::new_v4().simple().to_string(),
         existing: false,
-        lead: Box::new(Shared(model.clone())),
+        lead: ChatModels {
+            primary: Box::new(Shared(model.clone())),
+            fallbacks: Vec::new(),
+        },
         summary: None,
+        compaction: moru_agent::CompactionSettings::default(),
         turn,
     };
     wb.converse(chat, "[app state] {}\n\ngo".into(), emit).await
@@ -364,7 +368,7 @@ async fn start(wb: Workbench, runs: Runs) -> Value {
     let approved = Mutex::new(Some(approved));
     let asked = AtomicBool::new(false);
     let mut run = tokio::spawn(async move {
-        wb.start_job("en_us".into(), "ko_kr".into(), false, move |event| {
+        wb.start_job("en_us".into(), "ko_kr".into(), false, None, move |event| {
             if let JobEvent::Preparing {
                 phase: "approval", ..
             } = event

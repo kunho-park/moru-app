@@ -12,8 +12,10 @@ mod picture_models;
 mod pictures;
 mod prompts;
 mod review_actions;
+mod slow;
 mod toolbox;
 mod translation_defaults;
+mod updater;
 mod web;
 mod worlds;
 
@@ -24,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use moru_llm::Effort;
-use moru_translate::{JobControl, JobDir, JobRecord, JobState, Pause, UsageTotals};
+use moru_translate::{JobBudget, JobControl, JobDir, JobRecord, JobState, Pause, UsageTotals};
 use moru_web_client::DesktopToken;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -38,11 +40,14 @@ pub use existing::ExistingTranslation;
 pub use jobs::{ExportResult, JobDeletion, JobEvent, JobResult, PreviousPreview, ScanSummary};
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
-pub use models::CatalogEntry;
+pub use models::{CatalogEntry, Connections, PresetChoice, PresetResult, Role};
 pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 pub use toolbox::{ToolEvent, ToolPick, ToolResult, ToolStream};
 pub use translation_defaults::TranslationDefaults;
-pub use web::{Account, Publication};
+#[cfg(feature = "native")]
+pub use updater::Updates;
+pub use updater::{UpdateView, updates_configured};
+pub use web::{Account, Candidate, ProposalSummary, ProposalUpdate, Publication, TermCandidates};
 pub use worlds::{WorldChange, WorldProposal, WorldScan};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -141,6 +146,14 @@ pub struct Settings {
     pub terms_model: String,
     pub summarize_model: String,
     pub review_merge_model: String,
+    /// Up to two models each role moves to, in order, when its own model's
+    /// route fails.
+    pub fallbacks: BTreeMap<models::Role, Vec<String>>,
+    /// Saved role assignments, by the name the person gave them.
+    pub presets: BTreeMap<String, models::SavedPreset>,
+    /// A role's own compaction point in tokens; absent compacts at half the
+    /// window, up to 100K.
+    pub compaction: BTreeMap<models::Role, u64>,
     /// Explicit choices only, keyed by the full provider/model identifier.
     pub model_efforts: BTreeMap<String, Effort>,
     /// Paid chat models the person allowed once, by provider/model. Only the
@@ -152,8 +165,13 @@ pub struct Settings {
     /// Before translating, ask moru.gg whether the pack is translated already.
     pub check_existing: bool,
     pub auto_upload: bool,
+    /// Signed in, a publication also shares each identified mod's own pack.
+    pub share_mods: bool,
     pub report_errors: bool,
     pub report_untranslatable: bool,
+    /// Offer moru.gg's shared glossary the job's recurring terms and the
+    /// readings set in review.
+    pub propose_terms: bool,
     pub ui_locale: String,
 }
 
@@ -166,14 +184,19 @@ impl Default for Settings {
             terms_model: String::new(),
             summarize_model: String::new(),
             review_merge_model: String::new(),
+            fallbacks: BTreeMap::new(),
+            presets: BTreeMap::new(),
+            compaction: BTreeMap::new(),
             model_efforts: BTreeMap::new(),
             approved_chat_models: BTreeSet::new(),
             compact_short_batches: true,
             translation: TranslationDefaults::default(),
             check_existing: true,
             auto_upload: true,
+            share_mods: true,
             report_errors: true,
             report_untranslatable: true,
+            propose_terms: true,
             ui_locale: "ko".into(),
         }
     }
@@ -225,15 +248,22 @@ pub struct Job {
     state: JobState,
     pause: Option<Pause>,
     usage: UsageTotals,
+    /// The cap of a paid job that has not finished, and once the budget
+    /// paused it, what is left.
+    budget: Option<JobBudget>,
     created_ms: u64,
     updated_ms: u64,
     is_example: bool,
     is_mock: bool,
+    /// Started slow (느긋하게): its lane calls go to the batch endpoint.
+    slow: bool,
     auto_publish: bool,
     publication: Option<Publication>,
     publication_pending: bool,
     /// Its translation is in its instance: it is deleted only after undo.
     applied: bool,
+    /// Terms offered to moru.gg's shared glossary and what it took.
+    term_proposals: Option<ProposalSummary>,
 }
 
 #[derive(Clone)]
@@ -252,6 +282,10 @@ struct Inner {
     local_account: Mutex<Option<(Account, DesktopToken)>>,
     web_login: web::WebLoginAttempts,
     operations: Mutex<HashMap<String, Option<(Uuid, JobControl)>>>,
+    proposals: web::Proposals,
+    candidates: web::Candidates,
+    /// Closed while an update installs; counts what leases can't name.
+    restart: updater::RestartGate,
     scanner: tokio::sync::Mutex<()>,
     dialogs: Arc<tokio::sync::Mutex<()>>,
     model_transport: reqwest::Client,
@@ -313,6 +347,9 @@ impl Workbench {
             local_account: Mutex::new(None),
             web_login: Default::default(),
             operations: Mutex::new(HashMap::new()),
+            proposals: Default::default(),
+            candidates: Default::default(),
+            restart: Default::default(),
             scanner: tokio::sync::Mutex::new(()),
             dialogs: Arc::new(tokio::sync::Mutex::new(())),
             model_transport,
@@ -494,6 +531,9 @@ impl Workbench {
             }
         }
         self.validate_model_efforts(&settings).await?;
+        settings.fallbacks.retain(|_, chain| !chain.is_empty());
+        self.validate_roles(&settings, &self.settings())?;
+        models::check_saved_presets(&settings.presets)?;
         if !matches!(settings.ui_locale.as_str(), "ko" | "en" | "ja" | "zh-CN") {
             return Err("Unsupported app language.".into());
         }
@@ -608,15 +648,20 @@ impl Workbench {
             state,
             pause: pause.clone(),
             usage: *usage,
+            budget: matches!(state, JobState::Paused | JobState::Running)
+                .then(|| job.budget())
+                .flatten(),
             created_ms: *created_ms,
             api_price_known: models::catalog_price_known(model),
             updated_ms: *updated_ms,
             is_example: self.is_example(job),
             is_mock: self.is_mock(job),
+            slow: job.record.options.slow,
             auto_publish: job.record.options.auto_publish,
             publication: self.receipt(job)?,
             publication_pending: self.publication_pending(job)?,
             applied: self.has_apply(job),
+            term_proposals: self.term_proposals(job),
         })
     }
 
@@ -644,7 +689,12 @@ impl Workbench {
         strict: bool,
     ) -> Result<Lease, Held> {
         use std::collections::hash_map::Entry;
-        match lock(&self.0.operations).entry(key.to_owned()) {
+        let mut operations = lock(&self.0.operations);
+        // Under the lock `begin_restart` closes the gate with.
+        if self.0.restart.closed() {
+            return Err(Held::Failed("moru is restarting to update.".into()));
+        }
+        match operations.entry(key.to_owned()) {
             Entry::Occupied(entry) => {
                 return Err(Held::Here {
                     runs: entry.get().is_some(),
@@ -654,6 +704,7 @@ impl Workbench {
                 entry.insert(control);
             }
         }
+        drop(operations);
         let mut lease = Lease {
             inner: self.0.clone(),
             key: key.to_owned(),

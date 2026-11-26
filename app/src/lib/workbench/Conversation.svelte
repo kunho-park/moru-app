@@ -15,6 +15,7 @@
   import CompletionShare from './CompletionShare.svelte';
   import ExistingCard from './ExistingCard.svelte';
   import FailedRetry from './FailedRetry.svelte';
+  import HardcodedMods from './HardcodedMods.svelte';
   import StartControls from './StartControls.svelte';
   import WorkerActivity from './WorkerActivity.svelte';
   import Notice from './Notice.svelte';
@@ -23,6 +24,8 @@
   import { isLocalProvider, modelName } from './providers';
   import { pace, reopens, reviewFigures, roughSeconds } from './runFigures';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
+  import { termCopy } from './termCopy';
+  import { proposalLine } from './termDesk';
   import { jobName, type WorkbenchState } from './state.svelte';
 
   let { wb }: { wb: WorkbenchState } = $props();
@@ -46,6 +49,7 @@
   let words = $derived(workerCopy(wb.locale));
   let finished = $derived(finishedCopy(wb.locale));
   let lanes = $derived(laneCopy(wb.locale));
+  let proposals = $derived(job?.state === 'completed' ? proposalLine(job.term_proposals, termCopy(wb.locale), n => wb.number(n)) : null);
   const menuCopy = {ko:['작업 메뉴','인스턴스 폴더 열기','작업 이름 바꾸기','로그 저장'],en:['Job actions','Open instance folder','Rename job','Save log'],ja:['作業メニュー','インスタンスフォルダーを開く','作業名を変更','ログを保存'],'zh-CN':['任务菜单','打开实例文件夹','重命名任务','保存日志']};
   let labels = $derived(menuCopy[wb.locale]);
   let actionsMenu = $state<HTMLDetailsElement>(null!);
@@ -288,6 +292,7 @@
           <p class="factline"><strong>{wb.text[pause.reason]}</strong>{#if pause.resume_at_ms}<span>{wb.text.availableAt} · {@render reopen(pause.resume_at_ms)}</span>{/if}{#if rowsLeft > 0}<span>{lanes.leftRows.replace('{n}', wb.number(rowsLeft))}</span>{/if}</p>
         {/if}
         {#if job.state === 'completed'}<CompletionShare {wb} {job} />{/if}
+        {#if proposals}<p class="factline" role="status">{proposals}</p>{/if}
         {#if run?.workers.rows.length}<details class="completed-workers"><summary>{wb.text.workerRecord} · {words.retained} {wb.number(run.workers.rows.length)}</summary><WorkerActivity {wb} /></details>{/if}
         {#if result && totals}
           <div class="result-band stack">
@@ -303,6 +308,7 @@
                 <ul class="mono mt-1 list-disc pl-4">{#each result.unsupported_files as path (path)}<li>{path}</li>{/each}</ul>
               </details>
             {/if}
+            {#if result.hardcoded?.length}<HardcodedMods {wb} mods={result.hardcoded} />{/if}
           </div>
         {/if}
         {#if result?.report_warning}

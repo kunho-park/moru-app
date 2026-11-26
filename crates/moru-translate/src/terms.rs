@@ -15,6 +15,7 @@ pub mod curate;
 pub(crate) mod desk;
 pub mod ledger;
 pub mod log;
+pub mod propose;
 
 use std::sync::Mutex;
 use std::time::Duration;

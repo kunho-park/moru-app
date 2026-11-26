@@ -11,6 +11,7 @@ use moru_desktop::LauncherId;
 use moru_desktop::ToolReply;
 use moru_desktop::{Environment, FolderPurpose, Settings, Shell, Workbench, loopback_origin};
 use moru_desktop::{PictureMode, PictureRegion, WorldChange};
+use moru_desktop::{PresetChoice, Role};
 use moru_desktop::{ProviderPage, ToolPickKind, ToolStream};
 use moru_translate::review::{ManualEdit, ReviewFilter, ReviewPreview, ReviewTerm, RowId};
 use serde::{Deserialize, Serialize};
@@ -160,6 +161,17 @@ enum Command {
     ModelFacts {
         ids: Vec<String>,
     },
+    ModelConnections {},
+    ApplyModelPreset {
+        preset: PresetChoice,
+        roles: Option<Vec<Role>>,
+    },
+    SaveModelPreset {
+        name: String,
+    },
+    DeleteModelPreset {
+        name: String,
+    },
     ChooseFolder {},
     SelectedInstance {},
     ChooseExample {},
@@ -224,6 +236,8 @@ enum Command {
         target: String,
         #[serde(default)]
         allow_upload: bool,
+        #[serde(default)]
+        slow: Option<bool>,
     },
     ResumeJob {
         id: String,
@@ -270,6 +284,17 @@ enum Command {
     JobTermMessages {
         id: String,
     },
+    TermCandidates {
+        id: String,
+        terms: Vec<String>,
+    },
+    NoteTermFix {
+        id: String,
+        source: String,
+        target: String,
+        scope: Option<Vec<String>>,
+    },
+    SendTermProposals {},
     ReviewUndo {
         id: String,
         batch: u64,
@@ -518,6 +543,12 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             reply.finish(backend.model_catalog(provider, query).await)
         }
         ModelFacts { ids } => reply.finish(backend.model_facts(ids).await),
+        ModelConnections {} => reply.finish(backend.model_connections().await),
+        ApplyModelPreset { preset, roles } => {
+            reply.finish(backend.apply_model_preset(preset, roles).await)
+        }
+        SaveModelPreset { name } => reply.finish(backend.save_model_preset(name).await),
+        DeleteModelPreset { name } => reply.finish(backend.delete_model_preset(name).await),
         OpenToolReportFolder { report_id, stream } => {
             reply.finish(backend.open_tool_report_folder(report_id, stream).await)
         }
@@ -525,11 +556,12 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             source,
             target,
             allow_upload,
+            slow,
         } => {
             let events = reply.clone();
             reply.finish(
                 backend
-                    .start_job(source, target, allow_upload, move |event| {
+                    .start_job(source, target, allow_upload, slow, move |event| {
                         events.event(event)
                     })
                     .await,
@@ -572,6 +604,14 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         }
         ReviewBatches { id } => reply.finish(backend.review_batches(id).await),
         JobTermMessages { id } => reply.finish(backend.job_term_messages(id).await),
+        TermCandidates { id, terms } => reply.finish(backend.term_candidates(id, terms).await),
+        NoteTermFix {
+            id,
+            source,
+            target,
+            scope,
+        } => reply.finish(backend.note_term_fix(id, source, target, scope).await),
+        SendTermProposals {} => reply.finish(backend.send_term_proposals().await),
         ReviewUndo { id, batch } => reply.finish(backend.review_undo(id, batch).await),
         ReviewTerms { id, query } => reply.finish(backend.review_terms(id, query).await),
         ReviewTermReplace {

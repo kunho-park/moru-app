@@ -1,5 +1,8 @@
 //! The model a lane calls: a moru-llm client in production, a scripted one
-//! in tests and `moru translate --mock`.
+//! in tests and `moru translate --mock`, or a role's chain of them
+//! ([`fallback`]).
+
+pub mod fallback;
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -23,6 +26,28 @@ pub trait TranslationModel: Send + Sync {
     /// `provider/model`.
     fn id(&self) -> String;
     fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage>;
+    /// The models a chain moved to since the last call, oldest first; a
+    /// single model never moves.
+    fn take_switches(&self) -> Vec<fallback::ModelSwitch> {
+        Vec::new()
+    }
+    /// The most one call with `request` can cost, in US dollars. Local,
+    /// free and subscription routes cost nothing.
+    fn ceiling_usd(&self, _request: &Request) -> f64 {
+        0.0
+    }
+    /// Whether every provider attempt is already counted against the job's
+    /// budget and journaled ([`crate::budget::Metered`]); a run meters any
+    /// other model itself.
+    fn metered(&self) -> bool {
+        false
+    }
+    /// The batch endpoint slow mode sends this model's lane calls to
+    /// ([`crate::slow`]); `None` for a route without one. A chain answers
+    /// with its first model's: a batch never moves to another model.
+    fn batches(&self) -> Option<Arc<dyn crate::slow::RemoteBatches>> {
+        None
+    }
 }
 
 impl TranslationModel for moru_llm::Client {
@@ -32,6 +57,42 @@ impl TranslationModel for moru_llm::Client {
 
     fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage> {
         Box::pin(moru_llm::Client::complete(self, request))
+    }
+
+    fn ceiling_usd(&self, request: &Request) -> f64 {
+        moru_llm::Client::ceiling_usd(self, request)
+    }
+
+    fn batches(&self) -> Option<Arc<dyn crate::slow::RemoteBatches>> {
+        moru_llm::batch::BatchClient::for_client(self)
+            .map(|client| Arc::new(client) as Arc<dyn crate::slow::RemoteBatches>)
+    }
+}
+
+/// A borrowed model, so a run can meter a model it does not own.
+impl<T: TranslationModel + ?Sized> TranslationModel for &T {
+    fn id(&self) -> String {
+        (**self).id()
+    }
+
+    fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage> {
+        (**self).complete(request)
+    }
+
+    fn take_switches(&self) -> Vec<fallback::ModelSwitch> {
+        (**self).take_switches()
+    }
+
+    fn ceiling_usd(&self, request: &Request) -> f64 {
+        (**self).ceiling_usd(request)
+    }
+
+    fn metered(&self) -> bool {
+        (**self).metered()
+    }
+
+    fn batches(&self) -> Option<Arc<dyn crate::slow::RemoteBatches>> {
+        (**self).batches()
     }
 }
 
@@ -49,29 +110,42 @@ const OLLAMA_KEEP_ALIVE: &str = "30m";
 /// The request for one call. `session` keeps a job's calls on one prompt
 /// cache where the provider keys caches by conversation.
 pub fn request(model_id: &str, messages: &Messages, session: &str) -> Request {
+    let mut request = Request {
+        system: vec![messages.system.clone()],
+        messages: vec![Message::User(UserContent::Text(messages.user.clone()))],
+        max_tokens: Some(MAX_TOKENS),
+        session_id: Some(session.to_owned()),
+        ..Request::default()
+    };
+    fit(&mut request, model_id);
+    request
+}
+
+/// `request`, built for another model, as `model_id` takes it: a chain
+/// sends the same call to the model that took over.
+pub fn retarget(request: &Request, model_id: &str) -> Request {
+    let mut request = request.clone();
+    fit(&mut request, model_id);
+    request
+}
+
+/// The fields of a request that depend on the model it goes to.
+fn fit(request: &mut Request, model_id: &str) {
     let (provider, name) = model_id.split_once('/').unwrap_or(("", model_id));
     let ollama = provider.starts_with("ollama");
     // GPT-5 models accept only their default temperature.
-    let temperature = (!name
+    request.temperature = (!name
         .rsplit('/')
         .next()
         .unwrap_or(name)
         .to_ascii_lowercase()
         .starts_with("gpt-5"))
     .then_some(TEMPERATURE);
-    Request {
-        system: vec![messages.system.clone()],
-        messages: vec![Message::User(UserContent::Text(messages.user.clone()))],
-        max_tokens: Some(MAX_TOKENS),
-        temperature,
-        session_id: Some(session.to_owned()),
-        // Thinking models burn the whole budget on reasoning and return no
-        // text when left on locally.
-        disable_reasoning_by_default: ollama,
-        num_ctx: ollama.then_some(OLLAMA_NUM_CTX),
-        keep_alive: ollama.then(|| OLLAMA_KEEP_ALIVE.to_owned()),
-        ..Request::default()
-    }
+    // Thinking models burn the whole budget on reasoning and return no text
+    // when left on locally.
+    request.disable_reasoning_by_default = ollama;
+    request.num_ctx = ollama.then_some(OLLAMA_NUM_CTX);
+    request.keep_alive = ollama.then(|| OLLAMA_KEEP_ALIVE.to_owned());
 }
 
 /// The system and user text of a request the lane built.
@@ -151,6 +225,8 @@ pub struct ScriptedModel {
     id: String,
     respond: Box<Responder>,
     requests: Mutex<Vec<Request>>,
+    /// What every call reserves from a job's budget.
+    ceiling: f64,
 }
 
 impl ScriptedModel {
@@ -162,7 +238,14 @@ impl ScriptedModel {
             id: id.into(),
             respond: Box::new(respond),
             requests: Mutex::new(Vec::new()),
+            ceiling: 0.0,
         }
+    }
+
+    /// Price every call like a paid route whose calls cost at most `usd`.
+    pub fn with_ceiling(mut self, usd: f64) -> Self {
+        self.ceiling = usd;
+        self
     }
 
     /// A model that follows a `--mock` script (see [`MockScript`]).
@@ -197,6 +280,10 @@ impl ScriptedModel {
 impl TranslationModel for ScriptedModel {
     fn id(&self) -> String {
         self.id.clone()
+    }
+
+    fn ceiling_usd(&self, _request: &Request) -> f64 {
+        self.ceiling
     }
 
     fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage> {
@@ -361,5 +448,9 @@ impl TranslationModel for Arc<ScriptedModel> {
 
     fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage> {
         self.as_ref().complete(request)
+    }
+
+    fn ceiling_usd(&self, request: &Request) -> f64 {
+        self.as_ref().ceiling_usd(request)
     }
 }

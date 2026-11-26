@@ -3,7 +3,7 @@
   import ExportReceipt from './ExportReceipt.svelte';
   import InstanceApply from './InstanceApply.svelte';
   import type { Job } from './ipc';
-  import { currentCounts, exclusionNote, publicationCopy, publicationStage, publishRefusal, siteHost, withheldNote } from './publication';
+  import { currentCounts, exclusionNote, modShareNote, publicationCopy, publicationStage, publishRefusal, siteHost, withheldNote } from './publication';
   import { jobName, type WorkbenchState } from './state.svelte';
 
   let { wb, job }: { wb: WorkbenchState; job: Job } = $props();
@@ -55,6 +55,7 @@
       {#if stage === 'published' || stage === 'changed' || stage === 'ready' || stage === 'failed'}
         {#if exclusions}<p class="factline">{exclusions}</p>{/if}
         {#if withheld}<p class="factline">{withheld}</p>{/if}
+        {#if stage !== 'ready'}{@const mods = modShareNote(wb.locale, job.publication)}{#if mods}<p class="factline">{mods}</p>{/if}{/if}
       {/if}
     </div>
     {#if stage !== 'unavailable' && stage !== 'published'}

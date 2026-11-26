@@ -1,6 +1,10 @@
 use moru_core::glossary::GlossaryStore;
+use moru_core::jar::HardcodedMod;
 use moru_core::scanner::ScanPhase;
 use moru_runtime::JobGlossary;
+use moru_translate::budget::Metered;
+use moru_translate::job::Fallback;
+use moru_translate::model::fallback::{ChainRole, FallbackModel};
 use moru_translate::previous::{self, Previous};
 use moru_translate::run::TermsRun;
 use moru_translate::terms::LedgerEntry;
@@ -11,6 +15,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::locations::identity::pack_identity;
+use crate::models::{ApprovedClient, Role, fallbacks};
 use crate::translation_defaults::MAX_CONCURRENT;
 
 pub(super) mod community;
@@ -26,11 +31,14 @@ struct Run<'a> {
 }
 
 impl Workbench {
+    /// `slow`: the start row's 느긋하게 choice for this job; `None` takes the
+    /// settings default.
     pub async fn start_job(
         &self,
         source: String,
         target: String,
         allow_upload: bool,
+        slow: Option<bool>,
         emit: impl for<'e> Fn(JobEvent<'e>) + Send + Sync + 'static,
     ) -> Result<JobResult, String> {
         let pair = pair(source, target)?;
@@ -61,6 +69,16 @@ impl Workbench {
                         terms_model: (!settings.terms_model.is_empty())
                             .then(|| settings.terms_model.clone()),
                         terms_effort: settings.model_efforts.get(&settings.terms_model).copied(),
+                        fallbacks: frozen(&settings, Role::TranslateModel),
+                        // A term model of its own brings its own chain.
+                        terms_fallbacks: if settings.terms_model.is_empty()
+                            || settings.terms_model == settings.translate_model
+                        {
+                            Vec::new()
+                        } else {
+                            frozen(&settings, Role::TermsModel)
+                        },
+                        slow: slow.unwrap_or(settings.translation.slow),
                         ..settings.translation.job_options()
                     },
                     // Fail closed until its instance permission and example marker are durable.
@@ -246,7 +264,7 @@ impl<'a> Run<'a> {
                 }));
             }
         }
-        let (stats, unsupported_files) = outcome?.unwrap_or_default();
+        let (stats, unsupported_files, hardcoded) = outcome?.unwrap_or_default();
         let (
             mut export,
             mut export_error,
@@ -255,6 +273,10 @@ impl<'a> Run<'a> {
             mut report_warning,
         ) = (None, None, None, None, None);
         if job.record.state == JobState::Completed {
+            // The window sends the job's terms once the run returns.
+            if let Err(error) = self.wb.propose_finished(&job) {
+                eprintln!("warning: the job's terms will not be offered to moru.gg: {error}");
+            }
             self.phase("export");
             match self.wb.export_into(&job, &job.dir.join("exports")) {
                 Ok(files) => export = Some(files),
@@ -278,6 +300,7 @@ impl<'a> Run<'a> {
                             &settings,
                             stats.failed_entries,
                             unsupported_files.len(),
+                            &hardcoded,
                         ))
                         .err();
                 }
@@ -292,16 +315,23 @@ impl<'a> Run<'a> {
             publication,
             publication_error,
             report_warning,
+            hardcoded: hardcoded::views(&hardcoded),
         })
     }
+}
 
+/// What a finished translate step returns: its stats, the source files it
+/// could not read, and the mods whose classes hold display text.
+type Translated = (Stats, Vec<String>, Vec<HardcodedMod>);
+
+impl<'a> Run<'a> {
     fn translate(
         &self,
         job: &mut JobDir,
         settings: &Settings,
         upload: bool,
         resume: bool,
-    ) -> Result<Option<(Stats, Vec<String>)>, String> {
+    ) -> Result<Option<Translated>, String> {
         self.phase("scan");
         if self.stopped() {
             return Ok(None);
@@ -388,6 +418,64 @@ impl<'a> Run<'a> {
             terms.model = Some(self.wb.resolve_model(id)?);
             terms.effort = options.terms_effort;
         }
+        // A model that left the catalog since the job froze it is no stand-in.
+        let stand_ins = |chain: &[Fallback]| -> Vec<(moru_llm::Model, Option<moru_llm::Effort>)> {
+            chain
+                .iter()
+                .filter_map(|fallback| {
+                    Some((
+                        self.wb.resolve_model(&fallback.model).ok()?,
+                        fallback.effort,
+                    ))
+                })
+                .collect()
+        };
+        let translate_stand_ins = stand_ins(&options.fallbacks);
+        let term_stand_ins = if terms.model.is_some() {
+            stand_ins(&options.terms_fallbacks)
+        } else {
+            Vec::new()
+        };
+        let named = RunFallbacks {
+            translate: translate_stand_ins
+                .iter()
+                .map(|(model, _)| model.clone())
+                .collect(),
+            terms: term_stand_ins
+                .iter()
+                .map(|(model, _)| model.clone())
+                .collect(),
+        };
+        // What the job may spend in all, from what its journal says it spent.
+        let priced = facts.clone();
+        let models = budget::RunModels {
+            translate: &priced,
+            terms: &terms,
+            fallbacks: &named,
+        };
+        let run_budget = budget::run_budget(
+            job,
+            &scan,
+            &previous,
+            &models,
+            settings.translation.budget_usd,
+        );
+        // A publishing run names the mods it shares; failures only count fewer.
+        let mods = if upload {
+            let Some(mods) = self.interruptible(async {
+                Ok(self
+                    .wb
+                    .mod_share_count(&folder, &scan.files)
+                    .await
+                    .unwrap_or_default())
+            })?
+            else {
+                return Ok(None);
+            };
+            mods
+        } else {
+            None
+        };
         if self
             .interruptible(self.wb.approve_run(
                 &pair,
@@ -399,12 +487,20 @@ impl<'a> Run<'a> {
                 settings,
                 resume,
                 &terms,
+                &named,
+                &run_budget,
+                mods,
+                // Slow only where the route has a batch endpoint.
+                job.record.options.slow && moru_llm::batch::Route::of(&facts).is_some(),
             ))?
             .is_none()
             || stop()
         {
             return Ok(None);
         }
+        // Every call of the run, curation included, holds to the approved cap.
+        self.control.set_budget(run_budget.budget());
+        budget::keep(job, &run_budget)?;
         self.wb.check_job_source(job)?;
         if !resume && upload {
             job.record.options.auto_publish = true;
@@ -418,6 +514,10 @@ impl<'a> Run<'a> {
         else {
             return Ok(None);
         };
+        let Some(stand_ins) = self.connect_stand_ins(translate_stand_ins)? else {
+            return Ok(None);
+        };
+        let model = self.chain(ChainRole::Translate, model, stand_ins);
         // The term model only when it is another one; `None` asks the
         // translation model.
         let term_model = match job.record.options.terms_model.clone() {
@@ -430,12 +530,15 @@ impl<'a> Run<'a> {
                 else {
                     return Ok(None);
                 };
-                Some(client)
+                let Some(stand_ins) = self.connect_stand_ins(term_stand_ins)? else {
+                    return Ok(None);
+                };
+                Some(self.chain(ChainRole::Terms, client, stand_ins))
             }
             _ => None,
         };
         let terms_model: &dyn TranslationModel = match &term_model {
-            Some(client) => client,
+            Some(chain) => chain,
             None => &model,
         };
         self.phase("glossary");
@@ -479,6 +582,7 @@ impl<'a> Run<'a> {
                         ))
                         .map_err(detail)?;
                     let Some(curation) = curation else {
+                        budget::note_left(job, &scan, &previous, &models)?;
                         return Ok(None);
                     };
                     spent = curation.usage;
@@ -537,7 +641,8 @@ impl<'a> Run<'a> {
                 },
             ))
             .map_err(detail)?;
-        Ok(Some((outcome.stats, scan.unsupported)))
+        budget::note_left(job, &scan, &previous, &models)?;
+        Ok(Some((outcome.stats, scan.unsupported, scan.hardcoded)))
     }
 
     /// The rows this job keeps from an earlier version's translation: decided
@@ -588,6 +693,57 @@ impl<'a> Run<'a> {
         decided.save(&job.dir).map_err(detail)?;
         Ok(Some(decided))
     }
+
+    /// The approved stand-ins that connect; one without its key or sign-in
+    /// now is left out rather than stopping the run. `None` once it stops.
+    fn connect_stand_ins(
+        &self,
+        stand_ins: Vec<(moru_llm::Model, Option<moru_llm::Effort>)>,
+    ) -> Result<Option<Vec<ApprovedClient>>, String> {
+        let mut clients = Vec::with_capacity(stand_ins.len());
+        for (model, effort) in stand_ins {
+            match self.interruptible(self.wb.connect_model_with_effort(model, effort)) {
+                Ok(Some(client)) => clients.push(client),
+                Ok(None) => return Ok(None),
+                Err(_) => {}
+            }
+        }
+        Ok(Some(clients))
+    }
+
+    /// A role's model and its stand-ins, each attempt metered on its own.
+    fn chain(
+        &self,
+        role: ChainRole,
+        primary: ApprovedClient,
+        stand_ins: Vec<ApprovedClient>,
+    ) -> FallbackModel {
+        let metered = |client: ApprovedClient| -> Box<dyn TranslationModel> {
+            Box::new(Metered::new(
+                client,
+                self.control.budget(),
+                self.control.meter(),
+            ))
+        };
+        FallbackModel::new(
+            role,
+            metered(primary),
+            stand_ins.into_iter().map(metered).collect(),
+            TransportPolicy::default().capacity_give_up,
+        )
+    }
+}
+
+/// A role's fallbacks as a new job keeps them, each at its chosen reasoning
+/// level.
+fn frozen(settings: &Settings, role: Role) -> Vec<Fallback> {
+    fallbacks(settings, role)
+        .iter()
+        .map(|model| Fallback {
+            model: model.clone(),
+            effort: settings.model_efforts.get(model).copied(),
+        })
+        .collect()
 }
 
 pub(super) fn verify_source(job: &JobDir) -> Result<(), String> {

@@ -5,7 +5,6 @@ use moru_core::glossary::store::RunGlossary;
 use moru_core::handlers::{Handler, handler_for};
 use moru_core::placeholder::{self, ProtectedText};
 
-use crate::job::UsageTotals;
 use crate::lane::glossary_section;
 use crate::model::TranslationModel;
 use crate::prompt::{Prompts, Tier, style_directives};
@@ -68,7 +67,7 @@ pub(super) async fn preview(
     let prompts = Prompts::new(Tier::of_model(&model_id), &record.source, &record.target);
     let options = &record.options;
     let style = style_directives(&record.target, options.speech_level, options.term_style);
-    let on_usage = |_: &UsageTotals| {};
+    let on_call = || {};
     let translator = Translator {
         model,
         model_id: &model_id,
@@ -78,7 +77,8 @@ pub(super) async fn preview(
         style: &style,
         max_refine: options.max_refine,
         session: &record.id,
-        on_usage: &on_usage,
+        on_call: &on_call,
+        together: false,
     };
     let mut stopped: Option<String> = None;
     for (file, rows) in candidates {

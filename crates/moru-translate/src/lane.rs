@@ -14,8 +14,8 @@
 mod questions;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -28,21 +28,25 @@ use moru_core::placeholder::{self, ProtectedText};
 use moru_core::validator::{self, IssueType, Severity, Validator};
 use serde::{Deserialize, Serialize};
 
+use crate::budget::RunModel;
 use crate::graph::{GraphFile, SIBLING_CONTEXT_HEADER, TranslationGraph, is_name_entry};
 use crate::job::{
     Checkpoint, CheckpointState, JobControl, JobOptions, Pause, PauseReason, UsageTotals, now_ms,
     source_digest,
 };
 use crate::limiter::AdaptiveLimiter;
+use crate::model::fallback::ModelSwitch;
 use crate::model::{BoxFuture, TranslationModel};
 use crate::previous::Previous;
 use crate::prompt::{self, Prompts, Tier};
 use crate::rules::{self, Candidate, LabelRules};
+use crate::slow::{Drive, Slow, SlowTask};
 use crate::sources::{TermSource, TmMemory, covering_rule};
 use crate::terms::desk::Desk;
 use crate::terms::ledger::LedgerView;
 use crate::terms::{TermLog, TermMessage};
 use crate::translator::{BatchAnswer, CallError, Translator, WorkerEvents};
+use crate::warmup::{self, Warmup};
 
 /// Every Nth fresh translation becomes an `entry_done` ticker event.
 const ENTRY_TICKER_INTERVAL: u64 = 5;
@@ -75,6 +79,10 @@ pub struct TransportPolicy {
     /// Starting admission for a local runtime, which serves one call at a
     /// time by default.
     pub local_start: usize,
+    /// Slow mode: the first wait before asking about a submitted batch, and
+    /// the longest the waits grow to.
+    pub slow_poll_first: Duration,
+    pub slow_poll_max: Duration,
 }
 
 impl Default for TransportPolicy {
@@ -85,6 +93,8 @@ impl Default for TransportPolicy {
             backoff_max: Duration::from_secs(60),
             capacity_give_up: Duration::from_secs(120),
             local_start: 2,
+            slow_poll_first: Duration::from_secs(60),
+            slow_poll_max: Duration::from_secs(600),
         }
     }
 }
@@ -220,6 +230,8 @@ pub enum WorkerFailure {
     Quota,
     Transport,
     Output,
+    /// The job's budget refused the call before it was sent.
+    Budget,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -295,6 +307,17 @@ pub enum LaneEvent {
     /// A question, an answer or a curation summary of the term desk.
     TermMessage {
         message: TermMessage,
+    },
+    /// A model chain moved to its next model for the rest of the run.
+    ModelSwitched {
+        #[serde(flatten)]
+        switch: ModelSwitch,
+    },
+    /// Slow mode's batches at the provider: how many are out, and since
+    /// when the oldest one went (Unix ms).
+    RemoteBatches {
+        batches: usize,
+        since_ms: Option<u64>,
     },
 }
 
@@ -390,7 +413,8 @@ enum Wave {
 
 pub struct Lane<'a> {
     config: &'a LaneConfig,
-    model: &'a dyn TranslationModel,
+    /// Metered: each call holds to the job's budget and is counted once.
+    model: RunModel<'a>,
     model_id: String,
     terms: &'a dyn TermSource,
     memory: Option<&'a TmMemory>,
@@ -402,20 +426,31 @@ pub struct Lane<'a> {
     style: String,
     limiter: AdaptiveLimiter,
     interruption: Mutex<Option<Pause>>,
-    usage: Mutex<UsageTotals>,
+    /// The run's meter when the lane started: the lane's own calls are
+    /// what it counted since.
+    meter_start: UsageTotals,
+    /// The translation prompt's first call goes alone where the provider
+    /// shares its cache only once it answered.
+    warmup: Warmup,
     requests: AtomicU64,
     fresh: AtomicU64,
     last_preparing: Mutex<Option<(&'static str, Instant, Option<usize>)>>,
     /// The ledger and the questions of the run's term desk.
     desk: Desk,
-    /// Answers term questions; `None` asks the translation model.
-    term_model: Option<&'a dyn TranslationModel>,
+    /// Answers term questions, metered; `None` asks the translation model.
+    term_model: Option<RunModel<'a>>,
     term_log: Option<&'a TermLog>,
     next_message: Mutex<u64>,
     /// This run's calls before the lane, such as its curation.
     spent: UsageTotals,
     /// Rows decided before the run to keep an earlier version's translation.
     previous: Option<&'a Previous>,
+    /// Slow mode's rounds, when the job asked for it and the model's route
+    /// has a batch endpoint ([`crate::slow`]).
+    slow: Option<Slow>,
+    /// In slow mode every batch of a wave renders at the ledger version the
+    /// wave started with: one round, one version.
+    wave_ledger: Mutex<Option<Arc<LedgerView>>>,
 }
 
 impl<'a> Lane<'a> {
@@ -437,6 +472,23 @@ impl<'a> Lane<'a> {
             Tier::Local => config.transport.local_start,
             Tier::Default => options.max_concurrent,
         };
+        let meter = control.meter();
+        if let Some(checkpoint) = checkpoint {
+            meter.attach(checkpoint);
+        }
+        // Only a route with a batch endpoint goes slow; others translate as
+        // usual.
+        let slow = options
+            .slow
+            .then(|| model.batches())
+            .flatten()
+            .map(|remote| {
+                Slow::new(
+                    remote,
+                    config.transport.slow_poll_first,
+                    config.transport.slow_poll_max,
+                )
+            });
         Lane {
             prompts: Prompts::new(tier, &config.pair.source, &config.pair.target),
             style: prompt::style_directives(
@@ -451,7 +503,9 @@ impl<'a> Lane<'a> {
                 config.transport.backoff_max,
             ),
             config,
-            model,
+            model: RunModel::new(model, control),
+            // A remote batch has no first call to warm the cache with.
+            warmup: Warmup::new(slow.is_none() && warmup::needed(&model_id)),
             model_id,
             terms,
             memory,
@@ -460,7 +514,7 @@ impl<'a> Lane<'a> {
             checkpoint,
             resume,
             interruption: Mutex::new(None),
-            usage: Mutex::new(UsageTotals::default()),
+            meter_start: meter.totals(),
             requests: AtomicU64::new(0),
             fresh: AtomicU64::new(0),
             last_preparing: Mutex::new(None),
@@ -470,6 +524,8 @@ impl<'a> Lane<'a> {
             next_message: Mutex::new(1),
             spent: UsageTotals::default(),
             previous: None,
+            slow,
+            wave_ledger: Mutex::new(None),
         }
     }
 
@@ -499,7 +555,7 @@ impl<'a> Lane<'a> {
 
     /// The lane's own calls, without what the run spent before it.
     pub fn own_usage(&self) -> UsageTotals {
-        *self.usage.lock().unwrap_or_else(|e| e.into_inner())
+        self.control.meter().totals().since(&self.meter_start)
     }
 
     fn emit(&self, event: LaneEvent) {
@@ -551,18 +607,28 @@ impl<'a> Lane<'a> {
         }
     }
 
-    fn record_usage(&self, call: &UsageTotals) {
-        if let Some(checkpoint) = self.checkpoint {
-            // A full disk costs the cost record, never the paid answer.
-            let _ = checkpoint.record_usage(call);
-        }
+    /// A call returned and the meter counted its attempts: show the run's
+    /// totals. The first response also opens the cache warm-up.
+    fn counted(&self) {
+        self.warmup.open();
         let mut total = self.spent;
-        {
-            let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
-            usage.add(call);
-            total.add(&usage);
-        }
+        total.add(&self.own_usage());
         self.emit(LaneEvent::Usage { usage: total });
+        self.note_switches();
+    }
+
+    /// Journal and show the moves the run's model chains made, once each.
+    fn note_switches(&self) {
+        let models = std::iter::once(&self.model).chain(&self.term_model);
+        for model in models.map(RunModel::get) {
+            for switch in model.take_switches() {
+                if let Some(checkpoint) = self.checkpoint {
+                    // Like a cost record: a full disk never costs the answer.
+                    let _ = checkpoint.record_switch(&switch);
+                }
+                self.emit(LaneEvent::ModelSwitched { switch });
+            }
+        }
     }
 
     fn pair(&self) -> &LangPair {
@@ -718,12 +784,41 @@ impl<'a> Lane<'a> {
 
     // --- one batch ------------------------------------------------------------------
 
+    /// How many files and batches may be under way at once. A slow round
+    /// has no slots: every batch of a wave goes in it.
+    fn admission(&self) -> usize {
+        if self.slow.is_some() {
+            usize::MAX
+        } else {
+            self.limiter.maximum()
+        }
+    }
+
+    /// In slow mode, work that may still send calls, counted from now.
+    fn slow_task(&self) -> Option<SlowTask<'_>> {
+        self.slow.as_ref().map(Slow::task)
+    }
+
+    /// The ledger a batch renders with: in slow mode, the wave's.
+    fn wave_ledger(&self) -> Arc<LedgerView> {
+        self.wave_ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| self.desk.view())
+    }
+
+    /// A batch's translator; in slow mode its calls go into `task`'s rounds.
     fn translator<'t>(
         &'t self,
-        on_usage: &'t (dyn Fn(&UsageTotals) + Send + Sync),
+        task: Option<&'t SlowTask<'t>>,
+        on_call: &'t (dyn Fn() + Send + Sync),
     ) -> Translator<'t> {
         Translator {
-            model: self.model,
+            model: match task {
+                Some(task) => task,
+                None => self.model.get(),
+            },
             model_id: &self.model_id,
             prompts: &self.prompts,
             source_lang: &self.config.pair.source,
@@ -731,7 +826,8 @@ impl<'a> Lane<'a> {
             style: &self.style,
             max_refine: self.config.options.max_refine,
             session: &self.config.session,
-            on_usage,
+            on_call,
+            together: task.is_some(),
         }
     }
 
@@ -743,7 +839,11 @@ impl<'a> Lane<'a> {
         file: &'b str,
         job: &'b BatchJob,
         mut first_permit: Option<crate::limiter::Permit<'b>>,
+        task: Option<SlowTask<'b>>,
     ) -> BoxFuture<'b, BatchResult> {
+        // In slow mode the batch counts as working from here: no round goes
+        // out before its first call.
+        let mut task = task.or_else(|| self.slow_task());
         Box::pin(async move {
             let batch = &job.batch;
             let policy = &self.config.transport;
@@ -752,14 +852,25 @@ impl<'a> Lane<'a> {
                 if self.stopping() {
                     return BatchResult::unsent(batch);
                 }
-                let permit = match first_permit.take() {
-                    Some(permit) => permit,
-                    None => tokio::select! {
-                        permit = self.limiter.acquire() => permit,
+                let permit = match (&task, first_permit.take()) {
+                    // A round has no slots.
+                    (Some(_), _) => None,
+                    (None, Some(permit)) => Some(permit),
+                    (None, None) => tokio::select! {
+                        permit = self.limiter.acquire() => Some(permit),
                         () = self.control.stopped() => return BatchResult::unsent(batch),
                     },
                 };
                 // Paused while waiting for a slot: nothing new starts.
+                if self.stopping() {
+                    return BatchResult::unsent(batch);
+                }
+                // Warming the provider's cache, the first call goes alone and
+                // the rest wait for its answer.
+                let _lead = tokio::select! {
+                    lead = self.warmup.enter() => lead,
+                    () = self.control.stopped() => return BatchResult::unsent(batch),
+                };
                 if self.stopping() {
                     return BatchResult::unsent(batch);
                 }
@@ -770,8 +881,8 @@ impl<'a> Lane<'a> {
                     sink: self.events,
                     first: &first,
                 };
-                let on_usage = |usage: &UsageTotals| self.record_usage(usage);
-                let translator = self.translator(&on_usage);
+                let on_call = || self.counted();
+                let translator = self.translator(task.as_ref(), &on_call);
                 let run = translator.run_observed(
                     &job.context,
                     &job.glossary,
@@ -877,10 +988,13 @@ impl<'a> Lane<'a> {
                 stage: job.stage,
             };
             let (left, right) = (half(0..middle), half(middle..batch.len()));
-            let (left, right) = tokio::join!(
-                self.translate_batch(file, &left, None),
-                self.translate_batch(file, &right, None)
+            // The halves count as working before this batch stops counting.
+            let halves = (
+                self.translate_batch(file, &left, None, None),
+                self.translate_batch(file, &right, None, None),
             );
+            drop(task.take());
+            let (left, right) = tokio::join!(halves.0, halves.1);
             left.merge(right)
         })
     }
@@ -931,6 +1045,7 @@ impl<'a> Lane<'a> {
         wave: Wave,
         graph: Option<&Mutex<TranslationGraph>>,
         bindings: &Bindings,
+        mut held: Option<SlowTask<'_>>,
     ) {
         let mut pending = Entries::new();
         for (i, (key, source)) in prepared.source.iter().enumerate() {
@@ -954,7 +1069,7 @@ impl<'a> Lane<'a> {
         }
         // Repeated texts within this file's wave share one call.
         let options = &self.config.options;
-        let Some((batches, aliases)) = batching::plan_wave(
+        let Some((mut batches, aliases)) = batching::plan_wave(
             &pending,
             options.batch_size,
             options.max_batch_chars,
@@ -963,6 +1078,15 @@ impl<'a> Lane<'a> {
         ) else {
             return;
         };
+        // The cache warm-up's lone first call should answer soon: send the
+        // smallest batch first. Only the order changes, never a batch.
+        if self.warmup.is_cold()
+            && let Some(smallest) = (0..batches.len())
+                .min_by_key(|&index| batches[index].values().map(String::len).sum::<usize>())
+        {
+            let first = batches.remove(smallest);
+            batches.insert(0, first);
+        }
         drop(pending);
         let mut by_rep: HashMap<String, Vec<String>> = HashMap::new();
         for (alias, rep) in aliases {
@@ -989,14 +1113,18 @@ impl<'a> Lane<'a> {
         let mut running = FuturesUnordered::new();
         let fresh_start = prepared.translated.len();
         loop {
-            while !self.stopping() && running.len() < self.limiter.maximum() {
+            while !self.stopping() && running.len() < self.admission() {
                 let Some(batch) = batches.next() else {
                     break;
                 };
+                let task = self.slow_task();
                 running.push(async move {
-                    let permit = tokio::select! {
-                        permit = self.limiter.acquire() => permit,
-                        () = self.control.stopped() => return None,
+                    let permit = match &task {
+                        Some(_) => None,
+                        None => Some(tokio::select! {
+                            permit = self.limiter.acquire() => permit,
+                            () = self.control.stopped() => return None,
+                        }),
                     };
                     if self.stopping() {
                         return None;
@@ -1012,7 +1140,7 @@ impl<'a> Lane<'a> {
                             context = format!("{context}\n{SIBLING_CONTEXT_HEADER}\n{block}");
                         }
                     }
-                    let ledger = self.desk.view();
+                    let ledger = self.wave_ledger();
                     let glossary = self.glossary_text(source_entries, &batch, bindings, &ledger)?;
                     let job = BatchJob {
                         batch,
@@ -1024,10 +1152,12 @@ impl<'a> Lane<'a> {
                             WorkerStage::Translate
                         },
                     };
-                    let answer = self.translate_batch(rel, &job, Some(permit)).await;
+                    let answer = self.translate_batch(rel, &job, permit, task).await;
                     Some((job.batch, answer, ledger.version))
                 });
             }
+            // Its batches count for themselves now.
+            drop(held.take());
             let Some(next) = running.next().await else {
                 break;
             };
@@ -1176,17 +1306,23 @@ impl<'a> Lane<'a> {
             Wave::Reconcile => !file.recheck.is_empty(),
             _ => !file.stopped && !file.to_translate.is_empty(),
         });
+        // One slow round renders at one ledger version.
+        if self.slow.is_some() {
+            *self.wave_ledger.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.desk.view());
+        }
         let mut active = FuturesUnordered::new();
         loop {
-            while !self.stopping() && active.len() < self.limiter.maximum() {
+            while !self.stopping() && active.len() < self.admission() {
                 let Some(file) = files.next() else {
                     break;
                 };
+                // Counted as working before it first runs.
+                let held = self.slow_task();
                 active.push(async move {
                     match wave {
-                        Wave::Unchanged => self.retry_unchanged(file, graph, bindings).await,
-                        Wave::Reconcile => self.recheck(file, graph, bindings).await,
-                        _ => self.translate_wave(file, wave, graph, bindings).await,
+                        Wave::Unchanged => self.retry_unchanged(file, graph, bindings, held).await,
+                        Wave::Reconcile => self.recheck(file, graph, bindings, held).await,
+                        _ => self.translate_wave(file, wave, graph, bindings, held).await,
                     }
                 });
             }
@@ -1195,6 +1331,7 @@ impl<'a> Lane<'a> {
             }
             tokio::task::yield_now().await;
         }
+        *self.wave_ledger.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Reuse the dominant real translation where another copy of the same
@@ -1282,6 +1419,7 @@ impl<'a> Lane<'a> {
         file: &mut Prepared<'_>,
         graph: Option<&Mutex<TranslationGraph>>,
         bindings: &Bindings,
+        held: Option<SlowTask<'_>>,
     ) {
         // Usually the main wave drained the queue. An aborted reply can
         // leave unsent keys; stash only the retry candidates appended here.
@@ -1312,7 +1450,7 @@ impl<'a> Lane<'a> {
                     .expect("retry candidate")
             })
             .collect();
-        self.translate_wave(file, Wave::Unchanged, graph, bindings)
+        self.translate_wave(file, Wave::Unchanged, graph, bindings, held)
             .await;
         stashed.retain(|key, _| !file.translated.contains_key(key));
         if stashed.is_empty() {
@@ -1506,7 +1644,7 @@ impl<'a> Lane<'a> {
         // order they arrive in never changes the rules.
         let results = futures_util::future::join_all(
             jobs.iter()
-                .map(|(file, job)| self.translate_batch(file, job, None)),
+                .map(|(file, job)| self.translate_batch(file, job, None, None)),
         )
         .await;
         let mut answers = HashMap::new();
@@ -1727,6 +1865,26 @@ impl<'a> Lane<'a> {
     // --- run ------------------------------------------------------------------------
 
     pub async fn run(&self, files: &[LaneFile]) -> LaneOutcome {
+        let Some(slow) = &self.slow else {
+            return self.run_waves(files).await;
+        };
+        let interrupt = |pause| self.interrupt(pause);
+        let drive = Drive {
+            control: self.control,
+            journal: self.checkpoint,
+            events: self.events,
+            interrupt: &interrupt,
+            resumed: self.resume.map_or(&[][..], |state| state.remote.as_slice()),
+        };
+        let waves = async {
+            let outcome = self.run_waves(files).await;
+            slow.finish();
+            outcome
+        };
+        tokio::join!(waves, slow.drive(&drive)).0
+    }
+
+    async fn run_waves(&self, files: &[LaneFile]) -> LaneOutcome {
         let started = Instant::now();
         let file_count = files.iter().filter(|file| !file.source.is_empty()).count();
         let rows = files.iter().map(|file| file.source.len()).sum();

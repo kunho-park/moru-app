@@ -23,6 +23,7 @@ use super::{
     CHUNK_RETRIES, CHUNK_SIZE, LedgerEntry, LedgerOrigin, MAX_CANDIDATES, MessageKind, Recipient,
     Sender, TermLog, TermMessage, post,
 };
+use crate::budget::RunModel;
 use crate::job::{
     JobControl, JobDir, JobError, JobState, LedgerCall, Pause, UsageTotals, now_ms, write_record,
 };
@@ -32,6 +33,7 @@ use crate::model::{self, TranslationModel};
 use crate::prompt::{self, CurateInputs, CuratedRule, Tier};
 use crate::run::checkpoint_header;
 use crate::translator::{CallError, classify};
+use crate::warmup::{self, Warmup};
 
 /// A rendering no longer than a label rule's.
 const MAX_RENDERING_CHARS: usize = 64;
@@ -263,8 +265,11 @@ async fn curate_chunks(
         Tier::Local => run.transport.local_start,
         Tier::Default => ceiling,
     };
+    let meter = control.meter();
+    meter.attach(&job.checkpoint);
     let curator = Curator {
-        model: run.model,
+        model: RunModel::new(run.model, control),
+        warmup: Warmup::new(warmup::needed(&model_id)),
         model_id,
         session: &job.record.id,
         pair,
@@ -278,7 +283,7 @@ async fn curate_chunks(
         ),
         job,
         events: run.events,
-        usage: Mutex::new(UsageTotals::default()),
+        meter_start: meter.totals(),
         quota: Mutex::new(None),
     };
     let chunks: Vec<&[&TermCandidate]> = unsent.chunks(CHUNK_SIZE).collect();
@@ -332,7 +337,7 @@ async fn curate_chunks(
         });
     }
     drop(running);
-    let usage = *curator.usage.lock().unwrap_or_else(|e| e.into_inner());
+    let usage = curator.usage();
     let quota = curator
         .quota
         .into_inner()
@@ -344,7 +349,8 @@ async fn curate_chunks(
 }
 
 struct Curator<'a> {
-    model: &'a dyn TranslationModel,
+    /// Metered: each call holds to the job's budget and is counted once.
+    model: RunModel<'a>,
     model_id: String,
     session: &'a str,
     pair: &'a LangPair,
@@ -353,13 +359,21 @@ struct Curator<'a> {
     limiter: AdaptiveLimiter,
     job: &'a JobDir,
     events: EventSink<'a>,
-    /// What the calls cost so far.
-    usage: Mutex<UsageTotals>,
-    /// The provider said the account is out of capacity.
+    /// The run's meter when curation started.
+    meter_start: UsageTotals,
+    /// The curation prompt's first call goes alone where the provider
+    /// shares its cache only once it answered.
+    warmup: Warmup,
+    /// The provider said the account, or the budget, is out of capacity.
     quota: Mutex<Option<Pause>>,
 }
 
 impl Curator<'_> {
+    /// What curation's calls used so far.
+    fn usage(&self) -> UsageTotals {
+        self.control.meter().totals().since(&self.meter_start)
+    }
+
     /// One chunk: the candidates it sent (lowercased) and what it kept, or
     /// `None` when the job stopped before an answer came.
     async fn chunk(&self, chunk: &[&TermCandidate]) -> Option<(Vec<String>, Vec<LedgerEntry>)> {
@@ -383,6 +397,14 @@ impl Curator<'_> {
             }
             let permit = tokio::select! {
                 permit = self.limiter.acquire() => permit,
+                () = self.control.stopped() => return None,
+            };
+            if self.control.is_stopping() {
+                return None;
+            }
+            // Warming the provider's cache, the first chunk goes alone.
+            let _lead = tokio::select! {
+                lead = self.warmup.enter() => lead,
                 () = self.control.stopped() => return None,
             };
             if self.control.is_stopping() {
@@ -435,16 +457,16 @@ impl Curator<'_> {
 
     async fn call(&self, messages: prompt::Messages) -> Result<String, CallError> {
         let request = model::request(&self.model_id, &messages, self.session);
-        let message = self.model.complete(&request).await;
-        let call = UsageTotals::of_call(&message.usage);
-        // A full disk costs the cost record, never the paid answer.
-        let _ = self.job.checkpoint.record_usage(&call);
-        let total = {
-            let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
-            usage.add(&call);
-            *usage
-        };
-        (self.events)(&LaneEvent::Usage { usage: total });
+        let message = self.model.get().complete(&request).await;
+        self.warmup.open();
+        // The meter journaled the call's attempts; show curation's total.
+        (self.events)(&LaneEvent::Usage {
+            usage: self.usage(),
+        });
+        for switch in self.model.get().take_switches() {
+            let _ = self.job.checkpoint.record_switch(&switch);
+            (self.events)(&LaneEvent::ModelSwitched { switch });
+        }
         if matches!(
             message.stop_reason,
             moru_llm::StopReason::Error | moru_llm::StopReason::Aborted

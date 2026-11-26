@@ -1180,3 +1180,124 @@ fn control_is_distinct_from_invalid_input_or_an_unparseable_file() {
         .unwrap();
     assert!(scan.file(path).unwrap().parse_error.is_some());
 }
+
+const BOOK_PAGE: &str =
+    r#"{"text":"The captain went down to the seabed at dawn and has not come back up."}"#;
+
+fn class_jar(path: &Path, version: &str) {
+    let class = crate::jar::class_file::fixtures::literal_class(&[BOOK_PAGE, "pages"]);
+    let toml = format!("[[mods]]\nmodId=\"books\"\nversion=\"{version}\"\n");
+    let data = write_zip(&[
+        NewMember {
+            name: "META-INF/mods.toml",
+            data: toml.as_bytes(),
+            deflate: true,
+        },
+        NewMember {
+            name: "assets/books/lang/en_us.json",
+            data: br#"{"item.books.log": "Logbook"}"#,
+            deflate: true,
+        },
+        NewMember {
+            name: "com/example/books/Pages.class",
+            data: &class,
+            deflate: true,
+        },
+    ])
+    .unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, data).unwrap();
+}
+
+#[test]
+fn hardcoded_text_is_read_once_and_kept_with_the_jar_record() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let jar = root.path().join("mods/books-2.0.jar");
+    class_jar(&jar, "2.0");
+    zip(
+        &root.path().join("mods/plain.jar"),
+        &[("assets/plain/lang/en_us.json", LANG)],
+    );
+    let options = ScanOptions {
+        cache_dir: Some(cache.path().into()),
+    };
+    let plain = Scanner::new("en_us", "ko_kr", &[]);
+    let classes = Scanner::new("en_us", "ko_kr", &[]).with_hardcoded_text(true);
+    let scan = |scanner: &Scanner| {
+        scanner
+            .scan_controlled(root.path(), &options, &|| false, &|_| {})
+            .unwrap()
+    };
+
+    // A scan that does not read classes reports nothing and caches no verdict.
+    let (without, _) = scan(&plain);
+    assert!(without.hardcoded.is_empty());
+    // The next one reads classes from the cached archive and keeps the verdict.
+    let (found, timing) = scan(&classes);
+    assert_eq!(timing.archives_cached, 2);
+    assert_eq!(found.hardcoded.len(), 1);
+    let books = &found.hardcoded[0];
+    assert_eq!(
+        (
+            books.mod_id.as_str(),
+            books.jar.as_str(),
+            books.version.as_deref(),
+            books.count
+        ),
+        ("books", "mods/books-2.0.jar", Some("2.0"), 1)
+    );
+    assert_eq!(
+        books.strings[0].text,
+        "The captain went down to the seabed at dawn and has not come back up."
+    );
+    // Everything else matches a scan that never looked at classes.
+    assert_eq!(
+        ScanResult {
+            hardcoded: Vec::new(),
+            ..found.clone()
+        },
+        without
+    );
+
+    // A hit answers from the record: an edited verdict comes back as written.
+    let record = cache_record(
+        cache.path(),
+        &ScanCache::key("mods/books-2.0.jar", Stamp::of(&jar).unwrap()),
+    );
+    let stored = fs::read_to_string(&record).unwrap();
+    assert!(stored.contains("seabed"));
+    fs::write(&record, stored.replace("seabed", "harbour")).unwrap();
+    let (again, timing) = scan(&classes);
+    assert_eq!(timing.archives_cached, 2);
+    assert!(again.hardcoded[0].strings[0].text.contains("harbour"));
+    // A scan without classes ignores a kept verdict.
+    assert!(scan(&plain).0.hardcoded.is_empty());
+
+    // A new jar is read again.
+    class_jar(&jar, "2.1");
+    let (changed, timing) = scan(&classes);
+    assert_eq!(timing.archives_cached, 1);
+    assert_eq!(changed.hardcoded[0].version.as_deref(), Some("2.1"));
+    assert!(changed.hardcoded[0].strings[0].text.contains("seabed"));
+}
+
+#[test]
+fn hardcoded_reading_stops_with_the_scan() {
+    let root = tempfile::tempdir().unwrap();
+    class_jar(&root.path().join("mods/books.jar"), "1.0");
+    let reading = std::sync::atomic::AtomicBool::new(false);
+    let stopped = Scanner::new("en_us", "ko_kr", &[])
+        .with_hardcoded_text(true)
+        .scan_controlled(
+            root.path(),
+            &ScanOptions::default(),
+            &|| reading.load(Ordering::Relaxed),
+            &|p| {
+                if p.phase == ScanPhase::Read {
+                    reading.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+    assert!(matches!(stopped, Err(ControlledScanError::Interrupted)));
+}

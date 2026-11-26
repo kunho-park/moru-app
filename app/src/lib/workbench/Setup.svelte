@@ -106,6 +106,12 @@
         await wb.saveSettingsPatch({ lead_model: lead, translate_model: translation, ...effortChanges });
         effortEdits = {};
       }
+      // Setup asks only for chat and translation; 균형 fills the roles still empty.
+      const empty = (['terms_model', 'review_model', 'review_merge_model', 'summarize_model'] as const).filter(role => !wb.settings?.[role]);
+      if (empty.length) {
+        const filled = await wb.client.call('apply_model_preset', { preset: { built_in: 'balanced' }, roles: [...empty] });
+        wb.settings = filled.settings;
+      }
       if (mounted) await go(3);
     } catch (error) { wb.notice = { title: 'error', detail: errorDetail(error) }; }
   }

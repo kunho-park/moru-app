@@ -1,0 +1,148 @@
+name: Release
+
+# A v2 (or later) tag builds the desktop app for Windows (NSIS, x64) and
+# macOS (Apple silicon, Intel), signs the updater packages and uploads them to
+# a draft GitHub Release. Publishing the draft stays a person's step: the app
+# finds updates through moru.gg's /api/app/latest.json, which reads published
+# releases only. v1 tags build with the workflow at their own commit.
+#
+# One-time setup, repository Settings > Secrets and variables > Actions:
+#   secret   TAURI_SIGNING_PRIVATE_KEY           the private key `tauri signer generate` wrote
+#   secret   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password
+#   variable MORU_UPDATER_PUBKEY                 the matching .pub file's text; written into
+#                                                app/src-tauri/tauri.release.conf.json here
+# Without them the build fails rather than ship an update no app can verify.
+
+on:
+  push:
+    tags:
+      - "v[2-9].*"
+      - "v[1-9][0-9]+.*"
+
+permissions:
+  contents: write
+
+jobs:
+  # Matrix jobs uploading to a release that doesn't exist yet would race to
+  # create it; make the draft once up front.
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure a draft release exists for the tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
+              --draft --title "${GITHUB_REF_NAME#v}" --notes ""
+          fi
+
+  build:
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch: x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            arch: aarch64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag against the app version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          workspace=$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          crate=$(sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' app/src-tauri/Cargo.toml)
+          tauri=$(jq -r .version app/src-tauri/tauri.conf.json)
+          ui=$(jq -r .version app/package.json)
+          echo "tag=$tag workspace=$workspace crate=$crate tauri=$tauri ui=$ui"
+          for version in "$workspace" "$crate" "$tauri" "$ui"; do
+            if [ "$version" != "$tag" ]; then
+              echo "::error::version mismatch: run scripts/bump-version.sh $tag before tagging"
+              exit 1
+            fi
+          done
+
+      - name: Write the updater public key
+        env:
+          MORU_UPDATER_PUBKEY: ${{ vars.MORU_UPDATER_PUBKEY }}
+        run: |
+          key=$(printf '%s' "$MORU_UPDATER_PUBKEY" | tr -d '[:space:]')
+          if [ -z "$key" ]; then
+            echo "::error::Set the MORU_UPDATER_PUBKEY repository variable."
+            exit 1
+          fi
+          config=app/src-tauri/tauri.release.conf.json
+          jq --arg key "$key" '.plugins.updater.pubkey = $key' "$config" > "$RUNNER_TEMP/release.conf.json"
+          mv "$RUNNER_TEMP/release.conf.json" "$config"
+
+      - name: Install Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+          key: ${{ matrix.target }}
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Build, sign and bundle
+        working-directory: app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # No Apple Developer ID yet: the macOS app is ad-hoc signed.
+          APPLE_SIGNING_IDENTITY: "-"
+        run: |
+          bun install --frozen-lockfile
+          bunx tauri build --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json 2>&1 \
+            | tee "$RUNNER_TEMP/build.log"
+          # The CLI only warns when the signing key and the embedded public key
+          # differ; the app would then reject every later update.
+          if grep -q "does not match the public key" "$RUNNER_TEMP/build.log"; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY does not match MORU_UPDATER_PUBKEY."
+            exit 1
+          fi
+
+      # The update feed finds each platform's package by these names.
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          version="${GITHUB_REF_NAME#v}"
+          arch=${{ matrix.arch }}
+          bundle="app/src-tauri/target/${{ matrix.target }}/release/bundle"
+          out="$RUNNER_TEMP/assets"
+          mkdir -p "$out"
+          # Copy the one file a pattern matches under its published name.
+          publish() {
+            # shellcheck disable=SC2206 # the pattern is meant to expand
+            local found=($1)
+            if [ "${#found[@]}" -ne 1 ]; then
+              echo "::error::expected one file for $1, found ${#found[@]}"
+              exit 1
+            fi
+            cp "${found[0]}" "$out/$2"
+          }
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            publish "$bundle/nsis/*-setup.exe" "moru_${version}_${arch}-setup.exe"
+            publish "$bundle/nsis/*-setup.exe.sig" "moru_${version}_${arch}-setup.exe.sig"
+          else
+            publish "$bundle/macos/*.app.tar.gz" "moru_${version}_${arch}.app.tar.gz"
+            publish "$bundle/macos/*.app.tar.gz.sig" "moru_${version}_${arch}.app.tar.gz.sig"
+            publish "$bundle/dmg/*.dmg" "moru_${version}_${arch}.dmg"
+          fi
+          ls -l "$out"
+          gh release upload "$GITHUB_REF_NAME" "$out"/* --clobber -R "$GITHUB_REPOSITORY"

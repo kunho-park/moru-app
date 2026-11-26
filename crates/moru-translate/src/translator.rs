@@ -3,7 +3,10 @@
 //!
 //! Missing keys are asked again together; entries whose placeholders broke
 //! are refined one by one with the checker's errors, up to `max_refine`
-//! passes. A refine result is kept only when it improves the entry.
+//! passes. A refine result is kept only when it improves the entry. In slow
+//! mode a pass's calls go out at once, as one round of a remote batch. A
+//! repair call that never went out because the job stopped admitting calls
+//! ends the repairs: the answers so far are kept, the rest stay failing.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,7 +15,7 @@ use moru_core::validator::{check_protected, strip_invented_formatting};
 use moru_llm::retry::{self, Flag};
 use moru_llm::{AssistantMessage, StopReason};
 
-use crate::job::{Pause, PauseReason, UsageTotals, now_ms};
+use crate::job::{Pause, PauseReason, now_ms};
 use crate::lane::{
     EventSink, LaneEvent, ReplySample, RequestSample, WorkerFailure, WorkerStage, WorkerStatus,
 };
@@ -22,7 +25,8 @@ use crate::prompt::{self, Prompts, RefineInputs, TranslateInputs};
 /// Why a model call gave no usable answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallError {
-    /// The provider account is out of capacity; the job stops resumably.
+    /// The provider account, or the job's budget, is out of capacity; the
+    /// job stops resumably.
     Quota(Pause),
     /// The server could not serve the call now (timeout, dropped connection,
     /// 429, 5xx): retry the same batch with less load, never split it.
@@ -81,6 +85,13 @@ pub fn classify(message: &AssistantMessage) -> CallError {
         return CallError::Aborted;
     }
     let text = message.error_message.clone().unwrap_or_default();
+    if crate::budget::is_refusal(message) {
+        return CallError::Quota(Pause {
+            reason: PauseReason::Budget,
+            resume_at_ms: None,
+            detail: text,
+        });
+    }
     let lower = text.to_lowercase();
     let status = message.error_status;
     let id = message.error_id.unwrap_or(0);
@@ -194,6 +205,9 @@ impl<'a> ActiveCall<'a> {
     fn receive<T>(&mut self, result: Result<T, CallError>) -> Result<T, CallError> {
         result.inspect_err(|error| {
             let reason = match error {
+                CallError::Quota(pause) if pause.reason == PauseReason::Budget => {
+                    WorkerFailure::Budget
+                }
                 CallError::Quota(_) => WorkerFailure::Quota,
                 CallError::Transport { .. } => WorkerFailure::Transport,
                 CallError::Output(_) => WorkerFailure::Output,
@@ -282,15 +296,30 @@ pub struct Translator<'a> {
     pub style: &'a str,
     pub max_refine: usize,
     pub session: &'a str,
-    /// Every finished call's usage, before its answer is used.
-    pub on_usage: &'a (dyn Fn(&UsageTotals) + Send + Sync),
+    /// After every call, once the job's meter counted it.
+    pub on_call: &'a (dyn Fn() + Send + Sync),
+    /// Send each repair pass's calls at once rather than one after another.
+    pub together: bool,
 }
+
+/// What one repair pass works from.
+struct Pass<'p, 'e> {
+    context: &'p str,
+    glossary: &'p str,
+    entries: &'p IndexMap<String, String>,
+    events: Option<&'p WorkerEvents<'e>>,
+    admission_closed: &'p (dyn Fn() -> bool + Sync + 'p),
+}
+
+/// The keys still failing after a pass, and whether a call came back unsent
+/// because admission closed.
+type Repaired = (IndexMap<String, Vec<String>>, bool);
 
 impl Translator<'_> {
     async fn call(&self, messages: prompt::Messages) -> Result<String, CallError> {
         let request = model::request(self.model_id, &messages, self.session);
         let message = self.model.complete(&request).await;
-        (self.on_usage)(&UsageTotals::of_call(&message.usage));
+        (self.on_call)();
         if message.stop_reason == StopReason::Error || message.stop_reason == StopReason::Aborted {
             return Err(classify(&message));
         }
@@ -382,7 +411,7 @@ impl Translator<'_> {
         entries: &IndexMap<String, String>,
         stage: WorkerStage,
         events: Option<&WorkerEvents<'_>>,
-        admission_closed: impl Fn() -> bool,
+        admission_closed: impl Fn() -> bool + Sync,
     ) -> Result<BatchAnswer, CallError> {
         let (mut translations, mut failed) = self
             .translate(context, glossary, entries, stage, events)
@@ -391,56 +420,222 @@ impl Translator<'_> {
             if failed.is_empty() || admission_closed() {
                 break;
             }
-            let mut still_failed: IndexMap<String, Vec<String>> = IndexMap::new();
-            let missing: IndexMap<String, String> = failed
-                .keys()
-                .filter(|key| !translations.contains_key(*key))
-                .map(|key| (key.clone(), entries[key].clone()))
-                .collect();
-            if !missing.is_empty() {
-                let (retried, retry_failed) = self
-                    .translate(context, glossary, &missing, WorkerStage::Missing, events)
-                    .await?;
-                translations.extend(retried);
-                still_failed.extend(retry_failed);
+            let pass = Pass {
+                context,
+                glossary,
+                entries,
+                events,
+                admission_closed: &admission_closed,
+            };
+            let (still_failed, stopped) = if self.together {
+                self.repair_together(&pass, &mut translations, &failed)
+                    .await?
+            } else {
+                self.repair_in_turn(&pass, &mut translations, &failed)
+                    .await?
+            };
+            failed = still_failed;
+            if stopped {
+                break;
             }
-            for (key, errors) in failed.iter().filter(|(key, _)| !missing.contains_key(*key)) {
-                if admission_closed() {
+        }
+        Ok((translations, failed))
+    }
+
+    /// v1's pass: the missing keys' call, then one refine call per key.
+    async fn repair_in_turn(
+        &self,
+        pass: &Pass<'_, '_>,
+        translations: &mut IndexMap<String, String>,
+        failed: &IndexMap<String, Vec<String>>,
+    ) -> Result<Repaired, CallError> {
+        let mut still_failed: IndexMap<String, Vec<String>> = IndexMap::new();
+        let missing = missing_of(pass.entries, translations, failed);
+        let mut stopped = false;
+        if !missing.is_empty() {
+            match self
+                .translate(
+                    pass.context,
+                    pass.glossary,
+                    &missing,
+                    WorkerStage::Missing,
+                    pass.events,
+                )
+                .await
+            {
+                Ok((retried, retry_failed)) => {
+                    translations.extend(retried);
+                    still_failed.extend(retry_failed);
+                }
+                Err(CallError::Aborted) if (pass.admission_closed)() => {
+                    stopped = true;
+                    still_failed.extend(still_missing(failed, &missing));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        for (key, errors) in failed.iter().filter(|(key, _)| !missing.contains_key(*key)) {
+            if stopped || (pass.admission_closed)() {
+                still_failed.insert(key.clone(), errors.clone());
+                continue;
+            }
+            let source = pass.entries[key].as_str();
+            let mut call = ActiveCall::start(
+                pass.events,
+                WorkerStage::Refine,
+                1,
+                std::iter::once((key.as_str(), source)),
+            );
+            let fixed = match self
+                .refine(
+                    source,
+                    &translations[key],
+                    &errors.join("; "),
+                    pass.glossary,
+                )
+                .await
+            {
+                Err(CallError::Aborted) if (pass.admission_closed)() => {
+                    stopped = true;
                     still_failed.insert(key.clone(), errors.clone());
                     continue;
                 }
-                let source = entries[key].as_str();
-                let mut call = ActiveCall::start(
-                    events,
+                fixed => call.receive(fixed)?,
+            };
+            let samples = call.replies(std::iter::once((key.as_str(), Some(fixed.as_str()))));
+            apply_fix(
+                pass.entries,
+                translations,
+                &mut still_failed,
+                key,
+                errors,
+                fixed,
+            );
+            let errors = still_failed.get(key);
+            call.validated(
+                1,
+                usize::from(errors.is_some()),
+                samples,
+                std::iter::once(errors),
+            );
+        }
+        Ok((still_failed, stopped))
+    }
+
+    /// The same pass with every call out at once: in slow mode it is one
+    /// round of a remote batch, not one round per key.
+    async fn repair_together(
+        &self,
+        pass: &Pass<'_, '_>,
+        translations: &mut IndexMap<String, String>,
+        failed: &IndexMap<String, Vec<String>>,
+    ) -> Result<Repaired, CallError> {
+        let mut still_failed: IndexMap<String, Vec<String>> = IndexMap::new();
+        let missing = missing_of(pass.entries, translations, failed);
+        let wrong: Vec<(&String, &Vec<String>)> = failed
+            .iter()
+            .filter(|(key, _)| !missing.contains_key(*key))
+            .collect();
+        let retry = async {
+            if missing.is_empty() {
+                return None;
+            }
+            Some(
+                self.translate(
+                    pass.context,
+                    pass.glossary,
+                    &missing,
+                    WorkerStage::Missing,
+                    pass.events,
+                )
+                .await,
+            )
+        };
+        let current: &IndexMap<String, String> = translations;
+        let refines = futures_util::future::join_all(wrong.iter().map(|(key, errors)| {
+            let source = pass.entries[*key].as_str();
+            let bad = current[*key].as_str();
+            async move {
+                let call = ActiveCall::start(
+                    pass.events,
                     WorkerStage::Refine,
                     1,
                     std::iter::once((key.as_str(), source)),
                 );
-                let fixed = call.receive(
-                    self.refine(source, &translations[key], &errors.join("; "), glossary)
-                        .await,
-                )?;
-                let samples = call.replies(std::iter::once((key.as_str(), Some(fixed.as_str()))));
-                apply_fix(
-                    entries,
-                    &mut translations,
-                    &mut still_failed,
-                    key,
-                    errors,
-                    fixed,
-                );
-                let errors = still_failed.get(key);
-                call.validated(
-                    1,
-                    usize::from(errors.is_some()),
-                    samples,
-                    std::iter::once(errors),
-                );
+                let fixed = self
+                    .refine(source, bad, &errors.join("; "), pass.glossary)
+                    .await;
+                (call, fixed)
             }
-            failed = still_failed;
+        }));
+        let (retried, fixes) = futures_util::future::join(retry, refines).await;
+        // Answers apply in v1's order: the missing keys, then each refine.
+        let mut stopped = false;
+        match retried {
+            None => {}
+            Some(Ok((retried, retry_failed))) => {
+                translations.extend(retried);
+                still_failed.extend(retry_failed);
+            }
+            Some(Err(CallError::Aborted)) if (pass.admission_closed)() => {
+                stopped = true;
+                still_failed.extend(still_missing(failed, &missing));
+            }
+            Some(Err(error)) => return Err(error),
         }
-        Ok((translations, failed))
+        for ((key, errors), (mut call, fixed)) in wrong.into_iter().zip(fixes) {
+            let fixed = match fixed {
+                Err(CallError::Aborted) if (pass.admission_closed)() => {
+                    stopped = true;
+                    still_failed.insert(key.clone(), errors.clone());
+                    continue;
+                }
+                fixed => call.receive(fixed)?,
+            };
+            let samples = call.replies(std::iter::once((key.as_str(), Some(fixed.as_str()))));
+            apply_fix(
+                pass.entries,
+                translations,
+                &mut still_failed,
+                key,
+                errors,
+                fixed,
+            );
+            let errors = still_failed.get(key);
+            call.validated(
+                1,
+                usize::from(errors.is_some()),
+                samples,
+                std::iter::once(errors),
+            );
+        }
+        Ok((still_failed, stopped))
     }
+}
+
+/// Failing keys without any answer: asked again together.
+fn missing_of(
+    entries: &IndexMap<String, String>,
+    translations: &IndexMap<String, String>,
+    failed: &IndexMap<String, Vec<String>>,
+) -> IndexMap<String, String> {
+    failed
+        .keys()
+        .filter(|key| !translations.contains_key(*key))
+        .map(|key| (key.clone(), entries[key].clone()))
+        .collect()
+}
+
+/// The missing keys' errors, for a pass whose missing call never went out.
+fn still_missing(
+    failed: &IndexMap<String, Vec<String>>,
+    missing: &IndexMap<String, String>,
+) -> Vec<(String, Vec<String>)> {
+    failed
+        .iter()
+        .filter(|(key, _)| missing.contains_key(*key))
+        .map(|(key, errors)| (key.clone(), errors.clone()))
+        .collect()
 }
 
 /// Drop keys the model invented, strip formatting tokens it added, and

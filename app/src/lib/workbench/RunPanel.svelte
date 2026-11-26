@@ -3,6 +3,7 @@
   import { tick, untrack } from 'svelte';
   import { createSubscriber } from 'svelte/reactivity';
   import { laneCopy } from './laneCopy';
+  import { settingsCopy } from './settingsCopy';
   import { type laneActivity, laneName, lanePage } from './laneFiles.svelte';
   import Notice from './Notice.svelte';
   import { isLocalProvider, modelName } from './providers';
@@ -97,6 +98,12 @@
     target.focus({ preventScroll: true });
     reveal(target, 'nearest');
   }
+
+  /** How long slow mode's oldest batch has been out, as h:mm. */
+  function waited(since: number | null): string {
+    const minutes = since == null ? 0 : Math.max(0, Math.floor((now - since) / 60_000));
+    return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`;
+  }
 </script>
 
 {#snippet cost(spent: number)}
@@ -113,6 +120,14 @@
     <div class="pause">
       <strong>{wb.text[pause.reason]}</strong>
       {#if pause.resume_at_ms}<p>{wb.text.availableAt} · {@render reopen(pause.resume_at_ms)}</p>{/if}
+      {#if pause.reason === 'budget' && job?.budget}
+        {@const budget = job.budget}
+        <p class="factline budget-figures">
+          <strong>{wb.money(job.usage.cost)} / {wb.money(budget.cap_usd)}</strong>
+          {#if budget.left_rows != null}<span>{wb.text.budgetLeft.replace('{n}', wb.number(budget.left_rows))}</span>{/if}
+          {#if budget.left_usd}<span>≈ {wb.money(budget.left_usd[0])} – {wb.money(budget.left_usd[1])}</span>{/if}
+        </p>
+      {/if}
       {#if job?.model.startsWith('chatgpt/') && pause.reason === 'quota'}
         <button type="button" class="control mt-2" onclick={() => wb.manageChatGptUsage()}>{wb.text.chatGptManage}</button>
       {/if}
@@ -210,10 +225,15 @@
             less={lanes.fewer} more={lanes.more} disabled={!steerable} onchange={(limit) => void run?.setCeiling(wb.client, limit)} /></span>
       {/if}
       {#if rowsLeft > 0}<span>{lanes.leftRows.replace('{n}', wb.number(rowsLeft))}</span>{/if}
+      {#if job?.slow}<span>{settingsCopy[wb.locale].slow}</span>{/if}
+      {#if run.remote && current}<span>{lanes.remoteBatches.replace('{n}', wb.number(run.remote.batches)).replace('{time}', waited(run.remote.since))}</span>{/if}
     </p>
     {#if run.ceilingError}
       <Notice text={wb.text} notice={{ title: 'error', cause: lanes.ceilingError, detail: run.ceilingError }} dismiss={() => { if (run) run.ceilingError = null; }} />
     {/if}
+    {#each Object.entries(run.switched) as [role, to] (role)}
+      <p class="switched" role="status" title={to}>{role === 'terms' ? `${wb.text.terms_model} · ` : ''}{wb.text.model_switched} · <strong>{modelName(to)}</strong></p>
+    {/each}
     {@render pauseDetails()}
   </section>
   {#if active.size || done.count || pending.count}
@@ -343,6 +363,7 @@
   .numbers span + span::before { content: '·'; margin-inline-end: 6px; }
   .metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(78px,1fr)); gap: 8px; }
   .pause { padding-inline-start: 8px; border-inline-start: 2px solid var(--warn); color: var(--warn); font-size: var(--text-xs); }
+  .switched { padding-inline-start: 8px; border-inline-start: 2px solid var(--info); color: var(--fg-2); font-size: var(--text-xs); overflow-wrap: anywhere; }
   .group-heading { padding: 12px 16px 4px; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
   .group-heading > span:first-child { flex: none; }
   .lane-heading strong, .file-name bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

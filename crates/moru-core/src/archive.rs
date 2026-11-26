@@ -136,6 +136,26 @@ impl<R: Read + Seek> Archive<R> {
         Ok(data)
     }
 
+    /// The member's bytes into `buf`, reusing its allocation. A member
+    /// larger than `limit` is refused without reading it.
+    pub fn read_index_into(
+        &mut self,
+        index: usize,
+        buf: &mut Vec<u8>,
+        limit: u64,
+    ) -> io::Result<()> {
+        buf.clear();
+        let file = self.zip.by_index(index)?;
+        if file.size() > limit {
+            return Err(io::Error::other("archive member exceeds the size limit"));
+        }
+        file.take(limit + 1).read_to_end(buf)?;
+        if buf.len() as u64 > limit {
+            return Err(io::Error::other("archive member exceeds the size limit"));
+        }
+        Ok(())
+    }
+
     /// The member's bytes, or None when the archive has no such member.
     pub fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>> {
         match self.zip.index_for_name(name) {

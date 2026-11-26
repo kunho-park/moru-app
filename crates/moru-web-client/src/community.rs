@@ -117,7 +117,11 @@ impl AppReport {
                         .is_some_and(|id| !crate::valid_curseforge_id(id))
             })
             || self.r#mod.as_ref().is_some_and(|module| {
-                !fits(module.id.as_deref(), 100) || !fits(module.version.as_deref(), 100)
+                !fits(module.id.as_deref(), 100)
+                    || !fits(module.version.as_deref(), 100)
+                    || module
+                        .curseforge_id
+                        .is_some_and(|id| !crate::valid_curseforge_id(id))
             })
         {
             return Err(WebError::InvalidInput("invalid report data or text length"));
@@ -162,6 +166,10 @@ pub struct ReportMod {
         serialize_with = "privacy::optional_text"
     )]
     pub version: Option<String>,
+    /// Contract v10: the mod's CurseForge project, when the app identified
+    /// the jar. A server before v10 ignores it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curseforge_id: Option<u32>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -291,4 +299,80 @@ pub enum ProposalRejection {
     Conflict,
     #[serde(other)]
     Unknown,
+}
+
+/// The community glossary's candidates for some source terms (contract v10).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CandidateLookup {
+    /// Absent means `en_us`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_lang: Option<String>,
+    pub target_lang: String,
+    /// 1-200 terms of at most 64 UTF-16 units once trimmed.
+    #[serde(serialize_with = "privacy::text_list")]
+    pub sources: Vec<String>,
+}
+
+impl CandidateLookup {
+    pub(crate) fn validate(&self) -> Result<(), WebError> {
+        crate::validate_languages(
+            Some(self.source_lang.as_deref().unwrap_or("en_us")),
+            Some(&self.target_lang),
+        )?;
+        if !(1..=200).contains(&self.sources.len())
+            || self.sources.iter().any(|source| {
+                let source = source.trim();
+                source.is_empty() || source.encode_utf16().count() > 64
+            })
+        {
+            return Err(WebError::InvalidInput(
+                "a candidate lookup needs 1-200 terms of 1-64 characters",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Every candidate for one source term under one key scope, decided by the
+/// same rule as the glossary snapshot. Sources without candidates are absent.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CandidateGroup {
+    /// The request's spelling; the server matches case-insensitively.
+    pub source: String,
+    /// Empty means every key.
+    #[serde(default)]
+    pub key_scope: Vec<String>,
+    pub state: CandidateState,
+    /// At most 5: the decided or leading candidate first, then by weight.
+    pub candidates: Vec<CandidateText>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateState {
+    /// The weighted majority decided; the leader ships in the snapshot.
+    Settled,
+    /// No candidate has won yet; nothing ships.
+    Contested,
+    /// An admin fixed the translation.
+    Locked,
+    /// Minecraft's own translation.
+    Vanilla,
+    /// A state from a newer server.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CandidateText {
+    pub target: String,
+    /// Distinct contributors backing it: accounts, or anonymous networks.
+    pub contributors: u32,
+    /// The group's decided candidate, or the one ahead in a contested group.
+    pub leading: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CandidateReply {
+    pub groups: Vec<CandidateGroup>,
 }

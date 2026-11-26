@@ -110,6 +110,10 @@
           <ul class="mono mt-1 list-disc pl-4">{#each wb.checked.manual_review as row, i (`${i}:${row}`)}<li>{row}</li>{/each}</ul>
         </details>
       {/if}
+      {#if wb.checked.hardcoded?.length}
+        {@const strings = wb.checked.hardcoded.reduce((sum, mod) => sum + mod.count, 0)}
+        <p class="factline warning-text">{wb.text.hardcoded.replace('{n}', wb.number(strings)).replace('{m}', wb.number(wb.checked.hardcoded.length))}</p>
+      {/if}
       <!-- The start row (or moru.gg's card) is pinned by the conversation above the composer. -->
       {#if wb.live && !wb.liveId}<p class="factline" role="status">{wb.text.starting}</p>{/if}
     {/if}

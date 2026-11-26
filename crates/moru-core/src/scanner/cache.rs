@@ -17,11 +17,12 @@ use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::{ControlledScanError, Inventory, Observer};
+use crate::jar::HardcodedVerdict;
 use crate::parsers::Entries;
 
 /// Bumped whenever what a record holds, or how members are chosen,
 /// changes.
-const SCHEMA: u32 = 6;
+const SCHEMA: u32 = 7;
 
 /// Size and modification time: what tells an archive changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +71,9 @@ pub struct ArchiveRecord {
     pub namespaces: Vec<String>,
     /// None when the jar was blacklisted and its members never read.
     pub members: Option<Vec<MemberRecord>>,
+    /// What the jar's classes hold; None until a scan reads them.
+    #[serde(default)]
+    pub hardcoded: Option<HardcodedVerdict>,
 }
 
 /// The cache folder of one modpack.
@@ -165,8 +169,9 @@ impl ScanCache {
             Vec<String>,
             Vec<String>,
             Option<usize>,
+            Option<HardcodedVerdict>,
         );
-        let Ok((path, stored, digest, mod_ids, namespaces, count)) =
+        let Ok((path, stored, digest, mod_ids, namespaces, count, hardcoded)) =
             serde_json::from_slice::<Header>(&bytes)
         else {
             return Ok(None);
@@ -200,6 +205,7 @@ impl ScanCache {
             mod_ids,
             namespaces,
             members,
+            hardcoded,
         }))
     }
 
@@ -236,6 +242,7 @@ impl ScanCache {
                 &record.mod_ids,
                 &record.namespaces,
                 record.members.as_ref().map(Vec::len),
+                &record.hardcoded,
             );
             if !write_line(&mut writer, &header) {
                 return Ok(());

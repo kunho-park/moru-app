@@ -19,7 +19,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 use uuid::Uuid;
 
-use crate::models::{is_local_provider, rated};
+use crate::models::{Role, compaction, fallbacks, is_local_provider, rated};
 use crate::prompts::{Lang, price};
 use crate::{Settings, Workbench, blocking, detail};
 
@@ -191,12 +191,29 @@ fn failure(model: &Model, text: &str) -> Event {
     }
 }
 
+/// A role's model and the ones it moves to, connected and allowed.
+struct ChatModels {
+    primary: Box<dyn ModelClient>,
+    fallbacks: Vec<Box<dyn ModelClient>>,
+}
+
+impl ChatModels {
+    /// Whether any of them has list prices, so its spend can be shown.
+    fn rated(&self) -> bool {
+        std::iter::once(&self.primary)
+            .chain(&self.fallbacks)
+            .any(|client| rated(client.model()))
+    }
+}
+
 /// A conversation's models, connected and allowed.
 struct Conversation {
     id: String,
     existing: bool,
-    lead: Box<dyn ModelClient>,
-    summary: Option<Box<dyn ModelClient>>,
+    lead: ChatModels,
+    summary: Option<ChatModels>,
+    /// When the conversation compacts.
+    compaction: CompactionSettings,
     /// The window's id for this message, to stop it.
     turn: Option<Uuid>,
 }
@@ -248,35 +265,77 @@ impl Workbench {
             .map(|summary| self.resolve_model(summary).map(|model| (summary, model)))
             .transpose()
             .map_err(connect_error)?;
+        // A fallback that left the catalog is no stand-in.
+        let stand_ins = |role| -> Vec<(String, Model)> {
+            fallbacks(&settings, role)
+                .iter()
+                .filter_map(|id| Some((id.clone(), self.resolve_model(id).ok()?)))
+                .collect()
+        };
+        let lead_stand_ins = stand_ins(Role::LeadModel);
+        let summary_stand_ins = if summary.is_some() {
+            stand_ins(Role::SummarizeModel)
+        } else {
+            Vec::new()
+        };
         let mut chosen = vec![(settings.lead_model.as_str(), &lead)];
         chosen.extend(summary.as_ref().map(|(id, model)| (*id, model)));
+        chosen.extend(
+            lead_stand_ins
+                .iter()
+                .chain(&summary_stand_ins)
+                .map(|(id, model)| (id.as_str(), model)),
+        );
         let allowed = self.allow_chat(&settings, &chosen).await?;
         if !allowed.is_empty() {
             emit(ChatEvent::Allowed { models: allowed });
         }
         let lead = self.connect_model(lead).await.map_err(connect_error)?;
-        if lead.facts().supports_tools == Some(false)
-            || lead
-                .facts()
-                .context_window
-                .is_some_and(|window| window < 65_536)
-        {
+        if Role::LeadModel.refuses(lead.facts()).is_some() {
             return Err("chat-model: Choose a chat model that supports tools and a context window of at least 64K tokens.".into());
         }
+        let lead = ChatModels {
+            primary: Box::new(lead),
+            fallbacks: self
+                .connect_stand_ins(lead_stand_ins, Role::LeadModel)
+                .await,
+        };
         let summary = match summary {
-            Some((_, model)) => Some(Box::new(
-                self.connect_model(model).await.map_err(connect_error)?,
-            ) as Box<dyn ModelClient>),
+            Some((_, model)) => Some(ChatModels {
+                primary: Box::new(self.connect_model(model).await.map_err(connect_error)?),
+                fallbacks: self
+                    .connect_stand_ins(summary_stand_ins, Role::SummarizeModel)
+                    .await,
+            }),
             None => None,
         };
         let chat = Conversation {
             id,
             existing,
-            lead: Box::new(lead),
+            lead,
             summary,
+            compaction: compaction(&settings, Role::LeadModel),
             turn,
         };
         self.converse(chat, prompt, emit).await
+    }
+
+    /// The fallbacks that connect and fit the role; one without its key or
+    /// sign-in now is left out rather than stopping the message.
+    async fn connect_stand_ins(
+        &self,
+        stand_ins: Vec<(String, Model)>,
+        role: Role,
+    ) -> Vec<Box<dyn ModelClient>> {
+        let mut clients: Vec<Box<dyn ModelClient>> = Vec::with_capacity(stand_ins.len());
+        for (_, model) in stand_ins {
+            if let Ok(client) = self.connect_model(model).await
+                && role.refuses(client.facts()).is_none()
+            {
+                clients.push(Box::new(client));
+            }
+        }
+        clients
     }
 
     /// The window's answer to a tool call it was sent.
@@ -302,6 +361,7 @@ impl Workbench {
             existing,
             lead,
             summary,
+            compaction,
             turn,
         } = chat;
         let path = self.0.data.join("sessions").join(format!("{id}.jsonl"));
@@ -323,34 +383,34 @@ impl Workbench {
         })
         .await?;
 
-        let lead_rated = rated(lead.model());
-        let summary_rated = summary
-            .as_ref()
-            .map_or(lead_rated, |model| rated(model.model()));
+        let lead_rated = lead.rated();
+        let summary_rated = summary.as_ref().map_or(lead_rated, ChatModels::rated);
         let ledger = Arc::new(CostLedger::new());
         let remaining = Arc::new(AtomicU8::new(MAX_CHAT_CALLS));
         let stopped = CancellationToken::new();
-        let role = |name: &str, client: Box<dyn ModelClient>| {
+        // Every model of a chain shares the message's call budget and stop.
+        let slot = |client: Box<dyn ModelClient>| {
+            ModelSlot::new(Arc::new(BudgetedModel {
+                client,
+                remaining: remaining.clone(),
+                timeout: CALL_TIMEOUT,
+                stopped: stopped.clone(),
+            }))
+        };
+        let role = |name: &str, models: ChatModels| {
             Arc::new(
-                RoleModels::new(
-                    name,
-                    ModelSlot::new(Arc::new(BudgetedModel {
-                        client,
-                        remaining: remaining.clone(),
-                        timeout: CALL_TIMEOUT,
-                        stopped: stopped.clone(),
-                    })),
-                )
-                .with_retry(RetryPolicy {
-                    max_retries: 0,
-                    ..Default::default()
-                })
-                .with_ledger(ledger.clone()),
+                RoleModels::new(name, slot(models.primary))
+                    .with_fallbacks(models.fallbacks.into_iter().map(slot))
+                    .with_retry(RetryPolicy {
+                        max_retries: 0,
+                        ..Default::default()
+                    })
+                    .with_ledger(ledger.clone()),
             )
         };
         let lead = role("lead", lead);
         let summary = summary
-            .map(|model| role("summarize", model))
+            .map(|models| role("summarize", models))
             .unwrap_or_else(|| lead.clone());
         let mut agent = Agent::builder(lead)
             .system(SYSTEM)
@@ -361,7 +421,7 @@ impl Workbench {
             })
             .tools(tools::catalog(self))
             .session(session)
-            .compaction(Some(CompactionSettings::default()))
+            .compaction(Some(compaction))
             .summarizer(summary)
             .build();
         let _running = match turn {

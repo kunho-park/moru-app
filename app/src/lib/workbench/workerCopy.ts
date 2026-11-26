@@ -35,6 +35,7 @@ const words = {
   unchanged: ['원문 그대로인 문구 재번역', 'Retry unchanged strings', '未翻訳の文字列を再翻訳', '重译未变更文本'],
   validation: ['응답 검증 실패', 'Reply failed validation', '応答の検証に失敗', '回复校验失败'],
   quota: ['모델 사용 한도', 'Provider limit reached', 'モデルの利用上限', '已达到模型使用限额'],
+  budget: ['예산 도달', 'Budget reached', '予算に到達', '已达预算'],
   transport: ['모델 연결 실패', 'Provider connection failed', 'モデル接続失敗', '模型连接失败'],
   output: ['응답 형식 오류', 'Invalid reply format', '応答形式エラー', '回复格式错误'],
   assignments: ['보낸 원문 · 미리보기', 'Source preview', '送信した原文のプレビュー', '已发送原文预览'],

@@ -46,6 +46,9 @@ fn main() {
             "review_commit",
             "review_batches",
             "job_term_messages",
+            "term_candidates",
+            "note_term_fix",
+            "send_term_proposals",
             "review_undo",
             "review_terms",
             "review_term_replace",
@@ -73,6 +76,8 @@ fn main() {
             "chat",
             "chat_reply",
             "chat_cancel",
+            "update_watch",
+            "update_install",
         ]),
     ))
     .expect("building the moru desktop manifest");

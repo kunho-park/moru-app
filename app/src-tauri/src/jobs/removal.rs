@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use moru_core::golden::is_link;
-use moru_translate::JobState;
+use moru_translate::job::RemoteRecord;
+use moru_translate::{JobState, TranslationModel};
 use serde::Serialize;
 use url::Url;
 use uuid::Uuid;
@@ -25,6 +26,18 @@ const TOMBSTONE: &str = ".deleting-";
 pub struct JobDeletion {
     deleted: Vec<String>,
     refused: Vec<Refusal>,
+    /// Deleted jobs whose batches still out could not be cancelled: they
+    /// may still run and be billed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    remote_left: Vec<RemoteLeft>,
+}
+
+/// A deleted job's batches the provider may still run, and why.
+#[derive(Debug, Serialize)]
+struct RemoteLeft {
+    id: String,
+    batches: usize,
+    detail: String,
 }
 
 /// A job left in place, and why.
@@ -66,6 +79,9 @@ struct Deletable {
     published: bool,
     /// Keyed while the folder is still in place: the key covers its identity.
     notes: Option<Notes>,
+    /// The job's model and its slow-mode batches still out.
+    model: String,
+    remote: Vec<RemoteRecord>,
 }
 
 impl Workbench {
@@ -85,6 +101,7 @@ impl Workbench {
             return Ok(JobDeletion {
                 deleted: Vec::new(),
                 refused,
+                remote_left: Vec::new(),
             });
         }
         let jobs = |state| targets.iter().filter(|job| job.state == state).count();
@@ -107,9 +124,22 @@ impl Workbench {
                 published: targets.iter().filter(|job| job.published).count(),
                 site: site.as_deref(),
                 bytes,
+                remote: targets.iter().map(|job| job.remote.len()).sum(),
             },
         );
         self.approve(title, message).await?;
+        // Batches still out stop before their journal goes; a job whose
+        // route or key is gone goes anyway, and the result says so.
+        let mut remote_left = Vec::new();
+        for target in targets.iter().filter(|job| !job.remote.is_empty()) {
+            if let Err(detail) = self.cancel_remote(&target.model, &target.remote).await {
+                remote_left.push(RemoteLeft {
+                    id: target.id.clone(),
+                    batches: target.remote.len(),
+                    detail,
+                });
+            }
+        }
         let this = self.clone();
         blocking(move || {
             let mut deleted = Vec::with_capacity(targets.len());
@@ -126,7 +156,11 @@ impl Workbench {
                     }),
                 }
             }
-            Ok(JobDeletion { deleted, refused })
+            Ok(JobDeletion {
+                deleted,
+                refused,
+                remote_left,
+            })
         })
         .await
     }
@@ -184,10 +218,30 @@ impl Workbench {
             lease,
             id: id.to_owned(),
             notes: Notes::new(self, &job).ok(),
+            // Unreadable, the journal has nothing this app could cancel.
+            remote: job.checkpoint.open_remote().unwrap_or_default(),
+            model: job.record.model.clone(),
             dir: job.dir,
             state,
             published,
         })
+    }
+
+    /// Cancel a job's batches still out at the provider.
+    async fn cancel_remote(&self, model: &str, open: &[RemoteRecord]) -> Result<(), String> {
+        let client = self.load_model(model).await?;
+        let remote = client
+            .batches()
+            .ok_or("This model's route has no batch endpoint now.")?;
+        let mut failed = None;
+        for batch in open {
+            match tokio::time::timeout(Duration::from_secs(30), remote.cancel(&batch.id)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => failed = Some(error.message),
+                Err(_) => failed = Some("The provider did not answer in time.".to_owned()),
+            }
+        }
+        failed.map_or(Ok(()), Err)
     }
 
     /// Take the folder out of the list in one step, then remove it, holding

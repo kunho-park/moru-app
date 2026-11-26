@@ -6,24 +6,17 @@ import { nameGroups } from './reviewNames';
 export type Category = 'format' | 'terminology' | 'style' | 'translation';
 export type Term = { source: string; target: string; key_scope: string[] };
 export type ReviewTool = 'replace' | 'term' | 'retranslate' | 'unify';
-type AIResult = { model: string; preview: ReviewPreview; findings: {id: RowId; category: Category; changed: boolean}[] };
+type AIResult = { model: string; merge_model: string | null; merge_error: string | null; rows: RowId[]; preview: ReviewPreview; findings: {id: RowId; category: Category; changed: boolean}[] };
 type Filter = 'failed' | 'warning' | 'edited';
 /** `control` arrives once the native side can stop the run; `done` with the first progress event. */
 type Retranslating = { rows: number; done: number | null; started: number; control: string | null; stopping: boolean };
-/** moru-translate's AI_REVIEW_MAX_ROWS. */
-export const aiPageSize = 24;
-// The native limit is 32 KiB for the whole prompt: leave room for the
-// instructions, the matching glossary terms and each row's JSON framing.
-const aiBytes = 28 * 1024, aiRowFraming = 400;
-// Each answer repeats the whole corrected row and the reply stops at 4,096 tokens.
-// Two bytes a token is a generous guess for Korean and English, so long quest
-// texts get a smaller batch rather than a cut-off reply.
-const aiReplyTokens = 3_500, aiAnswerFraming = 24;
-// review_actions.rs packs a queue with the same budgets to count and price it.
+/** moru-translate's AI_REVIEW_MAX_ROWS: one run's chunks, read in parallel and merged. */
+export const aiRunRows = 96;
+// The native side splits a run into requests and takes as many rows as one
+// run can carry; the result names them.
 const tooLarge = 'The selected review text is too large for one request';
 /** A declined native approval is the person's choice, not an error. */
 const declined = 'Cancelled by the user.';
-const encoder = new TextEncoder();
 const flagged = (row: ReviewRow) => row.status === 'failed' || row.status === 'warning';
 
 /** One instance per settled job. An outstanding native reply can update only its original desk. */
@@ -93,17 +86,11 @@ export class ReviewDesk {
   /** The next request: as many queued rows as one native request takes. */
   aiNext = $derived.by(() => {
     const next: ReviewRow[] = [];
-    let bytes = 0, tokens = 0;
     for (const key of this.#aiCandidates) {
       const row = this.byKey.get(key);
       if (!row || !flagged(row) || this.aiSeen.has(key)) continue;
-      const size = encoder.encode(row.source_text + (row.translated_text ?? '') + row.id.key + row.id.file).length + aiRowFraming;
-      const reply = encoder.encode(row.translated_text ?? row.source_text).length / 2 + aiAnswerFraming;
-      if (next.length && (bytes + size > aiBytes || tokens + reply > aiReplyTokens)) break;
       next.push(row);
-      bytes += size;
-      tokens += reply;
-      if (next.length === aiPageSize) break;
+      if (next.length === aiRunRows) break;
     }
     return next;
   });
@@ -169,6 +156,8 @@ export class ReviewDesk {
       ...draft,
       changes: [...preview.changes, ...draft.changes.filter(c => !keys.has(rowKey(c.id)))],
       failures: [...preview.failures, ...draft.failures.filter(f => !keys.has(rowKey(f.id)))],
+      // A term rides only on a draft made of that term's replacements.
+      term: draft.term && preview.term && JSON.stringify(draft.term) === JSON.stringify(preview.term) ? draft.term : undefined,
     };
     for (const c of preview.changes) {
       if (blocked(c)) this.chosen.delete(rowKey(c.id)); else this.chosen.add(rowKey(c.id));
@@ -239,7 +228,7 @@ export class ReviewDesk {
             this.aiResult = await this.client.call('review_ai', {id: this.id, rows: rows.map(r => r.id), queue, approval: this.aiApproval},
               event => { this.aiApproval = event.approval; });
             this.aiModel = this.aiResult.model;
-            for (const r of rows) this.aiSeen.add(rowKey(r.id));
+            for (const id of this.aiResult.rows) this.aiSeen.add(rowKey(id));
             return;
           } catch (error) {
             const detail = errorDetail(error);

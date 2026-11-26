@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use moru_web_client::{
-    AppReport, CancellationToken, CompatibleQuery, DesktopToken, GlossaryProposalBatch,
-    GlossaryTerm, ModBatchMetadata, ModBatchUpload, ModFiles, ModUpload, Operation, PackFiles,
-    PackMetadata, PackStats, PackUpload, ProposalRejection, PublicModel, ReportKind, ReportStatus,
-    RoleStats, StatsRole, StatsV2, TermOrigin, WebClient, WebError,
+    AppReport, CancellationToken, CandidateGroup, CandidateLookup, CandidateState, CandidateText,
+    CompatibleQuery, DesktopToken, FingerprintMatch, GlossaryProposalBatch, GlossaryTerm,
+    ModBatchMetadata, ModBatchUpload, ModFiles, ModUpload, Operation, PackFiles, PackMetadata,
+    PackStats, PackUpload, ProposalRejection, PublicModel, ReportKind, ReportMod, ReportStatus,
+    RoleStats, StatsRole, StatsV2, TermOrigin, Untranslatable, WebClient, WebError,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -830,6 +831,220 @@ async fn a_v9_lookup_reads_downloads_files_and_the_lock() {
         (found[0].download_count, found[0].files, found[0].has_lock),
         (Some(1234), Some(2), Some(true))
     );
+}
+
+#[tokio::test]
+async fn v10_candidates_fingerprints_and_the_mod_id_use_the_contract_shapes() {
+    let api = Server::bind().await;
+    let anonymous = WebClient::new(&api.origin(), VERSION, None).unwrap();
+    let web = authenticated(&api);
+    let lookup = CandidateLookup {
+        source_lang: None,
+        target_lang: "ko_kr".to_owned(),
+        sources: vec!["Wither".to_owned(), "Cogwheel".to_owned()],
+    };
+    let mut report = AppReport::new(
+        ReportKind::Untranslatable,
+        "hardcoded:create:6.0.4".to_owned(),
+        Uuid::new_v4(),
+        VERSION.to_owned(),
+        "12 strings are baked into the mod's code".to_owned(),
+    );
+    report.r#mod = Some(ReportMod {
+        id: Some("create".to_owned()),
+        version: Some("6.0.4".to_owned()),
+        curseforge_id: Some(328_085),
+    });
+    report.untranslatable = Some(Untranslatable {
+        hardcoded: Some(12),
+        ..Untranslatable::default()
+    });
+    let cancel = CancellationToken::new();
+    let caller = async {
+        let groups = anonymous
+            .glossary_candidates(&lookup, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            groups,
+            [
+                CandidateGroup {
+                    source: "Wither".to_owned(),
+                    key_scope: vec!["effect.*".to_owned()],
+                    state: CandidateState::Vanilla,
+                    candidates: vec![CandidateText {
+                        target: "시듦".to_owned(),
+                        contributors: 0,
+                        leading: true,
+                    }],
+                },
+                CandidateGroup {
+                    source: "Cogwheel".to_owned(),
+                    key_scope: vec![],
+                    state: CandidateState::Contested,
+                    candidates: vec![
+                        CandidateText {
+                            target: "톱니바퀴".to_owned(),
+                            contributors: 2,
+                            leading: true,
+                        },
+                        CandidateText {
+                            target: "코그휠".to_owned(),
+                            contributors: 1,
+                            leading: false,
+                        },
+                    ],
+                },
+                CandidateGroup {
+                    source: "Cogwheel".to_owned(),
+                    key_scope: vec!["block.*".to_owned()],
+                    state: CandidateState::Unknown,
+                    candidates: vec![],
+                },
+            ]
+        );
+        let found = web
+            .curseforge_fingerprints(&[3_294_967_295, 17], &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            found,
+            [FingerprintMatch {
+                fingerprint: 3_294_967_295,
+                project_id: 328_085,
+                file_id: 5_838_779,
+                file_name: "create-1.20.1-6.0.4.jar".to_owned(),
+                game_versions: vec!["1.20.1".to_owned(), "Forge".to_owned()],
+            }]
+        );
+        let down = web.curseforge_fingerprints(&[17], &cancel).await;
+        assert_eq!(
+            down.unwrap_err(),
+            WebError::Http {
+                operation: Operation::Fingerprints,
+                status: 503,
+                retry_after: None
+            }
+        );
+        let stray = web.curseforge_fingerprints(&[17], &cancel).await;
+        assert_eq!(
+            stray.unwrap_err(),
+            WebError::Protocol {
+                operation: Operation::Fingerprints,
+                reason: "a match for a fingerprint that was not requested"
+            }
+        );
+        let sent = anonymous.send_report(&report, &cancel).await.unwrap();
+        assert_eq!(sent.status, ReportStatus::New);
+    };
+    let server = async {
+        let candidates = api.request().await;
+        check_anonymous(&candidates);
+        assert_eq!(
+            (candidates.method.as_str(), candidates.target.as_str()),
+            ("POST", "/api/glossary/candidates")
+        );
+        // An absent source_lang is en_us on the server, as for proposals.
+        assert_eq!(
+            candidates.content(),
+            json!({"target_lang":"ko_kr","sources":["Wither","Cogwheel"]})
+        );
+        candidates.reply("200 OK", json!({"groups":[
+            {"source":"Wither","key_scope":["effect.*"],"state":"vanilla",
+             "candidates":[{"target":"시듦","contributors":0,"leading":true}]},
+            {"source":"Cogwheel","key_scope":[],"state":"contested","candidates":[
+                {"target":"톱니바퀴","contributors":2,"leading":true},
+                {"target":"코그휠","contributors":1,"leading":false}]},
+            {"source":"Cogwheel","key_scope":["block.*"],"state":"a_later_state","candidates":[]},
+        ]})).await;
+        let fingerprints = api.request().await;
+        check_token(&fingerprints, TOKEN);
+        assert_eq!(fingerprints.target, "/api/curseforge/fingerprints");
+        assert_eq!(
+            fingerprints.content(),
+            json!({"fingerprints":[3_294_967_295_u32, 17]})
+        );
+        fingerprints
+            .reply(
+                "200 OK",
+                json!({"matches":[{
+                    "fingerprint":3_294_967_295_u32, "project_id":328_085, "file_id":5_838_779,
+                    "file_name":"create-1.20.1-6.0.4.jar", "game_versions":["1.20.1","Forge"],
+                }]}),
+            )
+            .await;
+        api.request()
+            .await
+            .reply(
+                "503 Service Unavailable",
+                json!({"error":"CurseForge unavailable"}),
+            )
+            .await;
+        api.request().await.reply("200 OK", json!({"matches":[{
+            "fingerprint":18, "project_id":1, "file_id":2, "file_name":"other.jar", "game_versions":[],
+        }]})).await;
+        let submit = api.request().await;
+        check_anonymous(&submit);
+        assert_eq!(
+            submit.content()["mod"],
+            json!({"id":"create","version":"6.0.4","curseforge_id":328_085})
+        );
+        assert_eq!(submit.content()["untranslatable"], json!({"hardcoded":12}));
+        submit
+            .reply(
+                "201 Created",
+                json!({"report_id":"report-1", "status":"new", "count":1}),
+            )
+            .await;
+    };
+    tokio::join!(caller, server);
+}
+
+#[tokio::test]
+async fn v10_lookups_refuse_input_the_server_would_reject_without_a_request() {
+    let api = Server::bind().await;
+    let web = WebClient::new(&api.origin(), VERSION, None).unwrap();
+    let cancel = CancellationToken::new();
+    let lookup = |source_lang: Option<&str>, sources: Vec<String>| CandidateLookup {
+        source_lang: source_lang.map(str::to_owned),
+        target_lang: "ko_kr".to_owned(),
+        sources,
+    };
+    for bad in [
+        lookup(None, vec![]),
+        lookup(None, vec!["Cog".to_owned(); 201]),
+        lookup(None, vec!["   ".to_owned()]),
+        lookup(None, vec!["가".repeat(65)]),
+        lookup(Some("ko_kr"), vec!["Cog".to_owned()]),
+        lookup(Some("English"), vec!["Cog".to_owned()]),
+    ] {
+        assert!(matches!(
+            web.glossary_candidates(&bad, &cancel).await,
+            Err(WebError::InvalidInput(_))
+        ));
+    }
+    for bad in [vec![], vec![7; 1001]] {
+        assert!(matches!(
+            web.curseforge_fingerprints(&bad, &cancel).await,
+            Err(WebError::InvalidInput(_))
+        ));
+    }
+    let mut report = AppReport::new(
+        ReportKind::Untranslatable,
+        "hardcoded:create:6.0.4".to_owned(),
+        Uuid::new_v4(),
+        VERSION.to_owned(),
+        "fixture".to_owned(),
+    );
+    report.r#mod = Some(ReportMod {
+        curseforge_id: Some(0),
+        ..ReportMod::default()
+    });
+    assert!(matches!(
+        web.send_report(&report, &cancel).await,
+        Err(WebError::InvalidInput(_))
+    ));
+    api.assert_idle().await;
 }
 
 #[tokio::test]

@@ -188,6 +188,7 @@ async fn restart_private_job(withdraw_on_resume: bool) {
                     "en_us".into(),
                     "ko_kr".into(),
                     withdraw_on_resume,
+                    None,
                     pause_on_batch(wb.clone()),
                 )
                 .await
@@ -241,9 +242,17 @@ async fn restart_private_job(withdraw_on_resume: bool) {
         assert!(done.publication.is_none() && done.publication_error.is_none());
         assert!(done.report_warning.is_none());
         if !withdraw_on_resume {
-            // Same job, same transport. Only the explicit manual action reaches the server.
+            // Same job, same transport. Only the explicit manual action reaches the
+            // server: it asks which CurseForge files the jars are, then uploads.
             assert!(wb.publish_job(id).await.is_err());
-            assert_eq!(*lock(&calls), [terms, "POST /api/upload-url HTTP/1.1"]);
+            assert_eq!(
+                *lock(&calls),
+                [
+                    terms,
+                    "POST /api/curseforge/fingerprints HTTP/1.1",
+                    "POST /api/upload-url HTTP/1.1"
+                ]
+            );
         }
     };
     tokio::select! {
@@ -305,6 +314,7 @@ async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
                     "en_us".into(),
                     "ko_kr".into(),
                     false,
+                    None,
                     pause_on_batch(wb.clone()),
                 )
                 .await
@@ -411,6 +421,7 @@ async fn scan_pause_is_resumable_and_stale_control_cannot_stop_the_next_run() {
             "en_us".into(),
             "ko_kr".into(),
             true,
+            None,
             move |event| match event {
                 JobEvent::Started {
                     control_id, job, ..
@@ -492,7 +503,7 @@ async fn new_jobs_take_the_translation_settings_and_keep_a_ceiling_moved_mid_run
     let saved = token.clone();
     let controls = wb.clone();
     let paused = wb
-        .start_job("en_us".into(), "ko_kr".into(), false, move |event| {
+        .start_job("en_us".into(), "ko_kr".into(), false, None, move |event| {
             if let JobEvent::Started {
                 control_id, job, ..
             } = event
@@ -555,7 +566,7 @@ async fn decline_then_withdraw_and_stop_during_native_approval() {
     })
     .await;
     let declined = wb
-        .start_job("en_us".into(), "ko_kr".into(), true, |_| {})
+        .start_job("en_us".into(), "ko_kr".into(), true, None, |_| {})
         .await;
     assert!(declined.is_err());
     let mut jobs = wb.workspace_state().await.unwrap().jobs;
@@ -600,7 +611,7 @@ async fn decline_then_withdraw_and_stop_during_native_approval() {
     let run = {
         let wb = wb.clone();
         tokio::spawn(async move {
-            wb.start_job("en_us".into(), "ko_kr".into(), true, move |event| {
+            wb.start_job("en_us".into(), "ko_kr".into(), true, None, move |event| {
                 if let JobEvent::Started {
                     job, control_id, ..
                 } = event
@@ -661,6 +672,7 @@ async fn preparation_escalates_pause_to_cancel_before_admission() {
                 "en_us".into(),
                 "ko_kr".into(),
                 false,
+                None,
                 move |event| match event {
                     JobEvent::Started { control_id, .. } => {
                         control.set(control_id.to_owned()).unwrap()
@@ -699,7 +711,7 @@ async fn changed_selection_is_rescanned_and_failed_setup_releases_the_job() {
     fs::remove_file(Path::new(&preview.folder).join("kubejs/assets/fixture/lang/en_us.json"))
         .unwrap();
     let result = wb
-        .start_job("en_us".into(), "ko_kr".into(), true, |_| {})
+        .start_job("en_us".into(), "ko_kr".into(), true, None, |_| {})
         .await;
     assert!(matches!(result, Err(message) if message.contains("No supported source entries")));
     let job = wb.workspace_state().await.unwrap().jobs.pop().unwrap();
@@ -732,7 +744,7 @@ async fn waiting_for_another_scan_is_interruptible_without_unlocking_its_cache()
     let worker = wb.clone();
     let run = tokio::spawn(async move {
         worker
-            .start_job("en_us".into(), "ko_kr".into(), false, move |event| {
+            .start_job("en_us".into(), "ko_kr".into(), false, None, move |event| {
                 if let JobEvent::Started { control_id, .. } = event {
                     lock(&send)
                         .take()
@@ -773,7 +785,7 @@ async fn changing_launcher_version_during_approval_never_admits_a_request() {
     .await;
     fs::write(manifest, metadata("1.21.1")).unwrap();
     let result = wb
-        .start_job("en_us".into(), "ko_kr".into(), true, |event| {
+        .start_job("en_us".into(), "ko_kr".into(), true, None, |event| {
             assert!(!matches!(
                 event,
                 JobEvent::Lane(LaneEvent::BatchStarted { .. })
@@ -1031,7 +1043,7 @@ async fn a_vanilla_game_folder_runs_private_even_with_publishing_on() {
             .name
             .is_none()
     );
-    let run = wb.start_job("en_us".into(), "ko_kr".into(), true, |event| {
+    let run = wb.start_job("en_us".into(), "ko_kr".into(), true, None, |event| {
         if let JobEvent::Started { job, .. } = event {
             assert!(!job.auto_publish);
         }

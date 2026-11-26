@@ -480,3 +480,37 @@ async fn the_lock_beside_the_folder_is_held_until_the_job_is_gone() {
     assert!(!job.dir.exists());
     assert!(!lock_file.exists());
 }
+
+#[tokio::test]
+async fn deleting_a_slow_job_counts_its_batches_and_goes_even_when_they_cannot_be_cancelled() {
+    let f = Fixture::new(true);
+    let job = f.job("slow", JobState::Paused);
+    job.checkpoint.start(serde_json::json!({})).unwrap();
+    let out = |id: &str| RemoteRecord {
+        id: id.into(),
+        provider: "ollama".into(),
+        model: "ollama/translator".into(),
+        custom_ids: vec!["a".into(), "b".into()],
+        reserved_usd: 0.1,
+        submitted_ms: 1,
+    };
+    for id in ["msgbatch_1", "msgbatch_2"] {
+        job.checkpoint.record_remote(&out(id)).unwrap();
+    }
+    // A collected batch is not counted.
+    job.checkpoint
+        .record_remote_end("msgbatch_2", moru_translate::job::RemoteEnd::Collected)
+        .unwrap();
+
+    let deletion = f.wb.delete_jobs(ids(&["slow"])).await.unwrap();
+    assert!(f.asked()[0].1.contains("제출된 배치 1개 취소"));
+    // A local route has no batch endpoint to cancel through: the job goes
+    // anyway, and the result says what may still run.
+    assert_eq!(deletion.deleted, ["slow"]);
+    assert!(!job.dir.exists());
+    let [left] = deletion.remote_left.as_slice() else {
+        panic!("{:?}", deletion.remote_left);
+    };
+    assert_eq!((left.id.as_str(), left.batches), ("slow", 1));
+    assert!(!left.detail.is_empty());
+}

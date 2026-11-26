@@ -14,7 +14,7 @@ pub struct ReviewTerm {
 }
 
 impl ReviewTerm {
-    fn matches(&self, term: &TermRule) -> bool {
+    pub(super) fn matches(&self, term: &TermRule) -> bool {
         self.source == term.source && self.target == term.target && self.key_scope == term.key_scope
     }
 }
@@ -68,6 +68,7 @@ impl Review<'_> {
         let state = snapshot.journal.replay()?;
         state.check_bases(&snapshot.files)?;
         let mut preview = ReviewPreview::new(&snapshot.record);
+        preview.term = Some(term.clone());
         visit_scope(&snapshot.files, rows, |file, key, base| {
             let current = state.current(file, key, base);
             let Some(before) = current.translated.filter(|text| text.contains(find)) else {

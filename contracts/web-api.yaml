@@ -58,6 +58,12 @@ info:
     order and values stay as they were, so the app can show what a
     published translation brings without requesting a download (which
     counts) or its lock. A v8 app ignores them.
+    Contract v10 is additive: POST /api/glossary/candidates reads the
+    community glossary's candidates for the app's source terms, decided by
+    the snapshot's rule; POST /api/curseforge/fingerprints identifies mod
+    jars by CurseForge fingerprint with the site's key; GET
+    /api/app/latest.json is the v2 app's updater feed; AppReport.mod takes
+    the mod's `curseforge_id`. A v9 app calls none of these.
     Every `source_lang` / `target_lang` / `lang` / `source` locale is one of
     the locales Minecraft ships (any language to any other; the server keeps
     the list from the game's pack.mcmeta, currently 145 codes from 26.3,
@@ -65,8 +71,8 @@ info:
     subtags such as `be_latn`, `zlm_arab`); unknown codes get 400, and the
     source and target of one translation must differ. Before v8 only ko_kr,
     ja_jp, zh_cn and zh_tw were accepted as targets.
-  version: "0.9.0"
-  x-contract-version: 9
+  version: "0.10.0"
+  x-contract-version: 10
 servers:
   - url: "https://moru.gg"
 paths:
@@ -250,6 +256,56 @@ paths:
         "401": { description: authentication required }
         "413": { description: body over 256 KB }
         "429": { description: rate limited }
+  /api/glossary/candidates:
+    post:
+      summary: Community glossary candidates for the app's source terms (v10)
+      description: >
+        Read-only. Signed-in callers (session or desktop API token) or the
+        anonymous app with `X-Moru-Client: moru-engine/<version>`; other
+        anonymous calls get 401. Sources are trimmed and matched
+        case-insensitively against the language pair's candidates. A group is
+        every candidate for one (source_lang, source, target_lang, key_scope),
+        as in /api/glossary/proposals, decided by the rule the glossary
+        snapshot uses; a source with candidates under several key scopes has
+        one group each. Candidates an admin hid are left out and votes of
+        hidden contributors count for nothing. Each group lists at most 5
+        candidates - the decided or leading one first, then by weight - and
+        never weights, ids, accounts or addresses. Groups follow the order of
+        `sources`, the unscoped group first; sources without candidates are
+        absent. Limits: 120 requests/hour per account (per IP when
+        anonymous); 128 KB body.
+      security: [{ apiToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_lang, sources]
+              properties:
+                source_lang: { type: string, default: en_us, description: Minecraft locale of every source term }
+                target_lang: { type: string, example: ko_kr }
+                sources:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  items: { type: string, minLength: 1, maxLength: 64 }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [groups]
+                properties:
+                  groups:
+                    type: array
+                    items: { $ref: "#/components/schemas/GlossaryCandidateGroup" }
+        "400": { description: malformed lookup (languages or sources) }
+        "401": { description: authentication required }
+        "413": { description: body over 128 KB }
+        "429": { description: rate limited }
+        "503": { description: lookup unavailable }
   /api/reports:
     post:
       summary: File an app bug or untranslatable report (v8)
@@ -260,7 +316,14 @@ paths:
         fixed) is untouched. Free text is masked again on the server (home
         directories to `~`, key-shaped strings and e-mails to placeholders)
         before it is stored. Limits: 20 reports/hour per installation and per
-        IP (per account when signed in); 32 KB body.
+        IP (per account when signed in); 32 KB body. Since v10 the mod page
+        on the site shows a mod's hard-coded strings from signed-in
+        `untranslatable` reports carrying `mod.curseforge_id` and
+        `untranslatable.hardcoded`: the latest report of each mod version,
+        the newest version's count, always printed with that version, since
+        the app reports what it finds and never a clean jar. An admin marking
+        a report fixed retires it. A repeat without `mod.curseforge_id` keeps
+        the project an earlier report of the fingerprint named.
       security: [{ apiToken: [] }]
       requestBody:
         required: true
@@ -467,6 +530,50 @@ paths:
                   versions: { type: array, items: { type: string } }
         "429": { description: rate limited }
         "503": { description: versions unavailable }
+  /api/curseforge/fingerprints:
+    post:
+      summary: Identify mod files by CurseForge fingerprint (v10)
+      description: >
+        Signed-in callers or the anonymous app with the X-Moru-Client marker;
+        other anonymous calls get 401. The server asks CurseForge's
+        fingerprint matching for Minecraft (game 432) with its own key, 100
+        fingerprints per upstream request within 20 seconds in all, and
+        returns exact matches only: files CurseForge does not know are absent,
+        and the same bytes published by two projects match twice. While
+        CurseForge reports its fingerprint index as not built, the answer is
+        503, never an empty list. Nothing is stored or logged. Limits: 30
+        requests/hour per account (per IP when anonymous); 32 KB body.
+      security: [{ apiToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fingerprints]
+              properties:
+                fingerprints:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items: { type: integer, minimum: 0, maximum: 4294967295 }
+                  description: CurseForge fingerprints - MurmurHash2 (seed 1) of the file without tab, LF, CR and space bytes
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [matches]
+                properties:
+                  matches:
+                    type: array
+                    items: { $ref: "#/components/schemas/FingerprintMatch" }
+        "400": { description: malformed fingerprints }
+        "401": { description: authentication required }
+        "413": { description: body over 32 KB }
+        "429": { description: rate limited }
+        "503": { description: "CurseForge unavailable or still building its index, or the server has no CurseForge key" }
   /api/mods/modpack-search:
     get:
       summary: Search Modpack Index for a bundle's modpack
@@ -654,6 +761,28 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/SnapshotManifest" }
         "304": { description: not modified }
+  /api/app/latest.json:
+    get:
+      summary: Updater feed of the v2 desktop app (Tauri v2 static JSON) (v10)
+      description: >
+        Unauthenticated. The 200 is edge-cached for a few minutes; the GitHub
+        lookup behind it is cached for an hour in each server instance, one
+        release list serving both this feed and the download page. Describes
+        the newest published release (not a draft or prerelease) of the app's
+        GitHub repository with major version 2 or later that has signed
+        updater bundles. Versions compare as numbers, so a v1 bridge release
+        published later never wins. A platform appears only with both its
+        bundle and the bundle's `.sig`, each a download of the repository's
+        own releases: windows-x86_64 `*_x64-setup.exe`, darwin-aarch64
+        `*_aarch64.app.tar.gz`, darwin-x86_64 `*_x64.app.tar.gz`.
+      security: []
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UpdaterManifest" }
+        "204": { description: no published v2 release with signed bundles }
+        "503": { description: GitHub unavailable }
   /auth/desktop-login:
     get:
       summary: >
@@ -694,6 +823,18 @@ components:
         thumbnailUrl: { type: [string, "null"] }
         curseforgeId: { type: [integer, "null"] }
         downloads: { type: number }
+    FingerprintMatch:
+      type: object
+      required: [fingerprint, project_id, file_id, file_name, game_versions]
+      properties:
+        fingerprint: { type: integer, description: the requested fingerprint the file matches }
+        project_id: { type: integer, description: CurseForge project (mod) id }
+        file_id: { type: integer }
+        file_name: { type: string, example: create-1.20.1-6.0.4.jar }
+        game_versions:
+          type: array
+          items: { type: string }
+          description: as CurseForge lists them - Minecraft versions and loaders
     MinecraftVersions:
       type: array
       minItems: 1
@@ -1142,6 +1283,41 @@ components:
             - vanilla_term_exists
             - term_hidden
             - conflict
+    GlossaryCandidateGroup:
+      type: object
+      required: [source, key_scope, state, candidates]
+      properties:
+        source: { type: string, description: "the request's spelling (first one, when several differ only in case)" }
+        key_scope:
+          type: array
+          items: { type: string }
+          description: dotted lang-key globs as in GlossarySnapshotEntry; empty = every key
+        state:
+          type: string
+          enum: [settled, contested, locked, vanilla]
+          description: >
+            settled = the weighted majority decided and the leading candidate
+            ships in the snapshot; contested = no candidate has won yet and
+            nothing ships; locked = an admin fixed the translation; vanilla =
+            Minecraft's own translation.
+        candidates:
+          type: array
+          maxItems: 5
+          items:
+            type: object
+            required: [target, contributors, leading]
+            properties:
+              target: { type: string }
+              contributors:
+                type: integer
+                minimum: 0
+                description: distinct contributors backing it - an account, or one anonymous network
+              leading:
+                type: boolean
+                description: >
+                  The group's decided candidate (settled, locked, vanilla), or
+                  in a contested group the one strictly ahead by weight; at
+                  most one per group.
     AppReport:
       type: object
       required: [kind, fingerprint, installation_id, app_version, summary]
@@ -1170,6 +1346,7 @@ components:
           properties:
             id: { type: string, maxLength: 100 }
             version: { type: string, maxLength: 100 }
+            curseforge_id: { type: integer, minimum: 1, description: "(v10) the mod's CurseForge project, when the app identified the jar; a repeat without it keeps the stored one" }
         source_lang: { type: string, example: en_us }
         target_lang: { type: string, example: ko_kr }
         model: { type: string, maxLength: 100, description: maker/model; subscription routes are rewritten to the maker }
@@ -1188,3 +1365,22 @@ components:
         report_id: { type: string }
         count: { type: integer, description: reports of this fingerprint so far }
         status: { type: string, enum: [new, seen, fixed] }
+    UpdaterManifest:
+      type: object
+      description: Tauri v2 updater static JSON
+      required: [version, notes, pub_date, platforms]
+      properties:
+        version: { type: string, example: 2.0.0, description: without the leading v }
+        notes: { type: string, description: the GitHub release notes (Markdown) }
+        pub_date: { type: string, format: date-time }
+        platforms:
+          type: object
+          description: >
+            Keyed by Tauri target - windows-x86_64, darwin-aarch64,
+            darwin-x86_64 - and only for platforms with a signed bundle.
+          additionalProperties:
+            type: object
+            required: [signature, url]
+            properties:
+              signature: { type: string, description: text of the bundle's .sig file }
+              url: { type: string, format: uri, description: the bundle's download URL }

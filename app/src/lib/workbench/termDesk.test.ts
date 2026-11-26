@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { TermMessage } from './ipc';
 import { termCopy } from './termCopy';
-import { askingLanes, mergeTerms, recentTurns, recipient, speaker, termLimit, termThread } from './termDesk';
+import { askingLanes, candidatesByTerm, candidateTargets, mergeTerms, proposalLine, questionTerms, recentTurns, recipient, speaker, termLimit, termThread } from './termDesk';
 
 const file = 'mods/Mekanism-1.21.1-10.7.7.64.jar!/assets/mekanism/lang/en_us.json';
 const other = 'config/ftbquests/quests/chapters/ores.snbt';
@@ -117,4 +117,33 @@ test('every language labels the conversation, and counts fill in', () => {
   }
   expect(ko.ledger.replace('{n}', '3')).toBe('장부 3판');
   expect(termCopy('en').curated.replace('{n}', '52')).toBe('Settled 52 terms');
+});
+
+test('each question term is asked about once, newest first', () => {
+  const messages = [ask(1, 'Osmium'), answer(2, 'Osmium'), ask(3, 'osmium '), ask(4, 'Steel Casing'), curated(5, 3), ask(6, ' ')];
+  expect(questionTerms(messages)).toEqual(['Steel Casing', 'osmium ']);
+});
+
+test("moru.gg's contested candidates show as one line per term", () => {
+  const groups = candidatesByTerm([
+    { term: 'Osmium ', key_scope: ['item.*'], candidates: [{ target: '오스뮴', contributors: 3 }, { target: '오스미움', contributors: 2 }] },
+    { term: 'osmium', key_scope: [], candidates: [{ target: '오스미움', contributors: 1 }, { target: '삼투', contributors: 1 }] },
+  ]);
+  expect([...groups.keys()]).toEqual(['osmium']);
+  expect(candidateTargets(groups.get('osmium'))).toEqual(['오스뮴', '오스미움', '삼투']);
+  expect(candidateTargets(groups.get('steel casing'))).toEqual([]);
+  expect(ko.candidates.replace('{n}', '2')).toBe('moru.gg 후보 2개');
+});
+
+test("a finished job's proposal line", () => {
+  const number = (n: number) => String(n);
+  expect(proposalLine(null, ko, number)).toBeNull();
+  expect(proposalLine({ sent: 0, accepted: 0, waiting: 0 }, ko, number)).toBeNull();
+  expect(proposalLine({ sent: 12, accepted: 10, waiting: 0 }, ko, number)).toBe('용어 제안 12개 · 받아들임 10');
+  expect(proposalLine({ sent: 0, accepted: 0, waiting: 12 }, ko, number)).toBe('용어 제안 12개 · 보내기 대기');
+  expect(proposalLine({ sent: 12, accepted: 10, waiting: 1 }, ko, number)).toBe('용어 제안 12개 · 받아들임 10 · 대기 1');
+  for (const locale of ['ko', 'en', 'ja', 'zh-CN'] as const) {
+    const text = termCopy(locale);
+    for (const label of [text.candidates, text.proposals, text.accepted, text.toSendCount]) expect(label).toContain('{n}');
+  }
 });

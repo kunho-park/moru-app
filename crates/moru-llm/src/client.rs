@@ -64,6 +64,15 @@ impl Client {
         &self.model
     }
 
+    /// The fixed API key, when no login supplies the token.
+    pub(crate) fn fixed_key(&self) -> Option<&str> {
+        self.api_key.as_deref().filter(|_| self.source.is_none())
+    }
+
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     /// The HTTP request [`Client::stream`] would send (with the fixed key; a
     /// login's token is only looked up when streaming).
     pub fn wire_request(&self, request: &Request) -> Result<WireRequest, Failure> {
@@ -73,6 +82,39 @@ impl Client {
             self.api_key.clone(),
             self.effort_policy,
         ))
+    }
+
+    /// The most one call with `request` can cost, in US dollars: what a job
+    /// holds back from its budget while the call is out. A login bills the
+    /// subscription's quota, not money, so it reserves nothing.
+    pub fn ceiling_usd(&self, request: &Request) -> f64 {
+        if self.source.is_some() {
+            return 0.0;
+        }
+        self.ceiling_usd_at(request, &self.model.cost)
+    }
+
+    /// [`Client::ceiling_usd`] at another rate card, such as a batch
+    /// discount's: the prompt's token bound and the output cap the built
+    /// request carries (the model's own when it sends none).
+    pub fn ceiling_usd_at(&self, request: &Request, cost: &crate::catalog::ModelCost) -> f64 {
+        let Ok(wire) = self.wire_request(request) else {
+            // A request that cannot be built is never sent.
+            return 0.0;
+        };
+        // Without a cap on the wire the provider stops at the model's own.
+        let output = wire
+            .output_cap()
+            .or(self.model.max_tokens)
+            .or(request.max_tokens)
+            .unwrap_or(0);
+        crate::cost::ceiling_usd(
+            cost,
+            crate::cost::prompt_token_bound(request),
+            output,
+            request.cache_retention == crate::types::CacheRetention::Long,
+            Some(now_ms()),
+        )
     }
 
     /// Streams one assistant turn. The stream always starts with
@@ -311,7 +353,7 @@ fn feed(
     Ok(false)
 }
 
-fn transport_failure(error: &reqwest::Error) -> Failure {
+pub(crate) fn transport_failure(error: &reqwest::Error) -> Failure {
     let mut message = if error.is_timeout() {
         "Request timed out".to_owned()
     } else if error.is_connect() {
@@ -329,7 +371,7 @@ fn transport_failure(error: &reqwest::Error) -> Failure {
 
 /// Settles a failed turn: closes what the protocol closes, records the error
 /// on the message and returns the terminal `Error` event.
-fn fail(decoder: &mut dyn Decoder, failure: Failure, events: &mut Vec<Event>) -> Event {
+pub(crate) fn fail(decoder: &mut dyn Decoder, failure: Failure, events: &mut Vec<Event>) -> Event {
     decoder.close_on_failure(events);
     let message = decoder.message();
     let id = failure.classify(message.protocol.as_str(), &message.provider, &message.model);

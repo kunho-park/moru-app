@@ -2,7 +2,7 @@
   import { ArrowRight, Cpu, SlidersHorizontal } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import type { Job } from './ipc';
-  import { chatgptProvider, isLocalProvider, modelName, providerName } from './providers';
+  import { chatgptProvider, hasBatchRoute, isLocalProvider, modelName, providerName } from './providers';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { estimate, type WorkbenchState } from './state.svelte';
   import { settingsCopy } from './settingsCopy';
@@ -16,7 +16,13 @@
   let effort = $derived(job ? job.reasoning_effort : model && wb.settings?.model_efforts[model]);
   // An earlier version's translation keeps lines: the row and the estimate count only the rest.
   let kept = $derived(!job && wb.checked && wb.previous?.scan === wb.checked ? wb.previous.preview : null);
-  let cost = $derived(job || effort ? null : estimate(kept ? { ...wb.checked!, ...kept } : wb.checked));
+  // A new job on a route with a batch endpoint may go slow: the start row's
+  // choice starts from the settings default.
+  let slowOffered = $derived(Boolean(!job && model && hasBatchRoute(model)));
+  let slow = $state(untrack(() => Boolean(wb.settings?.translation.slow)));
+  let listCost = $derived(job || effort ? null : estimate(kept ? { ...wb.checked!, ...kept } : wb.checked));
+  // Both batch endpoints bill half the list price.
+  let cost = $derived(listCost && slowOffered && slow ? { low: listCost.low / 2, high: listCost.high / 2 } : listCost);
   let subject = $derived(job?.id ?? wb.checked);
   let quota = $derived(model?.startsWith(`${chatgptProvider}/`) || model?.startsWith('openai-codex/'));
   let pending = $derived(!job && wb.checked ? wb.checked.pending : null);
@@ -33,7 +39,7 @@
     event.preventDefault();
     if (!ready) return;
     const checkbox = event.currentTarget.elements.namedItem('publish');
-    void wb.runTranslation(job?.id ?? null, canPublish && checkbox instanceof HTMLInputElement && checkbox.checked);
+    void wb.runTranslation(job?.id ?? null, canPublish && checkbox instanceof HTMLInputElement && checkbox.checked, slowOffered ? slow : undefined);
   }
 </script>
 
@@ -45,6 +51,7 @@
         {#if model}
           <span class="model" title={model}><Cpu size={13} strokeWidth={1.5} aria-hidden="true" /> <strong>{modelName(model, facts.find(model))}</strong> {providerName(model)}</span>
           {#if effort}<span>{settingsCopy[wb.locale].effort} {settingsCopy[wb.locale][effort]}</span>{/if}
+          {#if job?.slow}<span>{settingsCopy[wb.locale].slow}</span>{/if}
           {#if kept}<span>{wb.text.previousReuse.replace('{n}', wb.number(kept.reused))} · {wb.text.changedLines.replace('{n}', wb.number(kept.translate))}</span>
           {:else if pending != null}<span>{wb.text.pending} {wb.number(pending)}</span>{/if}
           {#if local}<span>{wb.text.localCost}</span>
@@ -59,6 +66,12 @@
         {/if}
       </p>
       <div class="start-actions">
+        {#if slowOffered}
+          <label class="check-label slow" title={settingsCopy[wb.locale].slowNote}>
+            <input type="checkbox" name="slow" bind:checked={slow} disabled={!ready} autocomplete="off" />
+            <span>{settingsCopy[wb.locale].slow}{#if slow}<span class="subtle">{` · ${settingsCopy[wb.locale].slowNote}`}</span>{/if}</span>
+          </label>
+        {/if}
         {#if hasDestination && model}
           <label class="check-label publish">
             <input type="checkbox" name="publish" checked={canPublish} disabled={!ready || !canPublish} autocomplete="off" />
@@ -90,6 +103,8 @@
   .start-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 12px; }
   .publish { align-items: center; min-height: 44px; margin-inline-end: auto; color: var(--fg-2); font-size: var(--text-sm); cursor: pointer; }
   .publish input { margin-top: 0; }
+  .slow { align-items: center; min-height: 44px; color: var(--fg-2); font-size: var(--text-sm); cursor: pointer; }
+  .slow input { margin-top: 0; }
   .start { min-height: 44px; padding-inline: 16px; }
   @container (min-width: 620px) {
     .start-card { grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; }

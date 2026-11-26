@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Sync the Rust workspace and app versions and cut a release commit.
 #
-#   scripts/bump-version.sh 0.2.0            # bump + commit
-#   scripts/bump-version.sh 0.2.0 --tag      # bump + commit + tag v0.2.0
+#   scripts/bump-version.sh 2.0.0            # bump + commit
+#   scripts/bump-version.sh 2.0.0 --tag      # bump + commit + tag v2.0.0
+#
+# A v2 or later tag builds .github/workflows/release.yml into a draft release,
+# which checks that every version below matches the tag.
 set -euo pipefail
 
 VERSION="${1:?usage: bump-version.sh <semver> [--tag]}"
@@ -26,7 +29,19 @@ sed -i.bak 's/^  "version": ".*",$/  "version": "'"$VERSION"'",/' app/package.js
 rm -f app/package.json.bak
 grep -q "\"version\": \"$VERSION\"" app/package.json || { echo "error: app/package.json version not updated" >&2; exit 1; }
 
-git add Cargo.toml Cargo.lock app/package.json
+# The desktop app is its own Cargo workspace; Tauri takes the app's version
+# from tauri.conf.json.
+sed -i.bak '/^\[package\]/,/^\[/ s/^version = ".*"/version = "'"$VERSION"'"/' app/src-tauri/Cargo.toml
+rm -f app/src-tauri/Cargo.toml.bak
+grep -q "^version = \"$VERSION\"" app/src-tauri/Cargo.toml || { echo "error: app/src-tauri/Cargo.toml version not updated" >&2; exit 1; }
+(cd app/src-tauri && { cargo update --workspace --offline >/dev/null 2>&1 || cargo update --workspace >/dev/null; })
+
+sed -i.bak 's/^  "version": ".*",$/  "version": "'"$VERSION"'",/' app/src-tauri/tauri.conf.json
+rm -f app/src-tauri/tauri.conf.json.bak
+grep -q "\"version\": \"$VERSION\"" app/src-tauri/tauri.conf.json || { echo "error: app/src-tauri/tauri.conf.json version not updated" >&2; exit 1; }
+
+git add Cargo.toml Cargo.lock app/package.json \
+  app/src-tauri/Cargo.toml app/src-tauri/Cargo.lock app/src-tauri/tauri.conf.json
 git commit -m "release: v$VERSION"
 
 if [[ "${2:-}" == "--tag" ]]; then

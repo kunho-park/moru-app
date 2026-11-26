@@ -26,7 +26,7 @@ use crate::types::{
     ToolCall, ToolChoice, UserContent,
 };
 
-const API_VERSION: &str = "2023-06-01";
+pub(crate) const API_VERSION: &str = "2023-06-01";
 const UNKNOWN_MODEL_MAX_OUTPUT_TOKENS: u64 = 64_000;
 pub(super) const OUTPUT_FALLBACK_BUFFER: u64 = 4_000;
 const OUTPUT_CAP_WHEN_UNKNOWN: u64 = 64_000;

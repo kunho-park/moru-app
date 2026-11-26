@@ -20,11 +20,13 @@ use moru_desktop::{
     ChatGptAccount, ChatGptProfile, ProviderPage, ToolEvent, ToolPick, ToolPickKind, ToolResult,
     ToolStream,
 };
+use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
 use moru_desktop::{LauncherId, LauncherList};
 use moru_desktop::{
     PictureMode, PictureOriginal, PicturePreview, PictureRegion, WorldChange, WorldProposal,
     WorldScan,
 };
+use moru_desktop::{UpdateView, Updates};
 use moru_translate::TermMessage;
 use moru_translate::review::{
     AiReview, ManualEdit, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow, ReviewTerm, RowId,
@@ -173,12 +175,19 @@ commands! {
     model_catalog(provider: String, query: String) -> Vec<CatalogEntry>;
     selected_instance() -> Option<moru_desktop::InstanceMetadata>;
     model_facts(ids:Vec<String>) -> Vec<CatalogEntry>;
+    model_connections() -> Connections;
+    apply_model_preset(preset: PresetChoice, roles: Option<Vec<Role>>) -> PresetResult;
+    save_model_preset(name: String) -> Settings;
+    delete_model_preset(name: String) -> Settings;
     review_rows(id: String, filter: ReviewFilter) -> Vec<ReviewRow>;
     review_replace(id: String, filter: ReviewFilter, find: String, replacement: String, rows: Option<Vec<RowId>>) -> ReviewPreview;
     review_edit(id: String, edits: Vec<ManualEdit>) -> ReviewPreview;
     review_commit(id: String, preview: ReviewPreview, rows: Vec<RowId>) -> ReviewBatch;
     review_batches(id: String) -> Vec<ReviewBatch>;
     job_term_messages(id: String) -> Vec<TermMessage>;
+    term_candidates(id: String, terms: Vec<String>) -> Vec<moru_desktop::TermCandidates>;
+    note_term_fix(id: String, source: String, target: String, scope: Option<Vec<String>>) -> Option<moru_desktop::ProposalSummary>;
+    send_term_proposals() -> Vec<moru_desktop::ProposalUpdate>;
     review_undo(id: String, batch: u64) -> ReviewBatch;
     review_terms(id:String,query:String) -> Vec<ReviewTerm>;
     review_term_replace(id:String,term:ReviewTerm,find:String,rows:Option<Vec<RowId>>) -> ReviewPreview;
@@ -237,6 +246,7 @@ async fn start_job(
     source: String,
     target: String,
     allow_upload: Option<bool>,
+    slow: Option<bool>,
     on_event: Channel,
 ) -> Result<JobResult, String> {
     backend
@@ -245,6 +255,7 @@ async fn start_job(
             source,
             target,
             allow_upload.unwrap_or(false),
+            slow,
             move |event| send_job(&on_event, &event),
         )
         .await
@@ -354,6 +365,16 @@ async fn chat(
         .await
 }
 
+#[tauri::command]
+fn update_watch(updates: State<'_, Updates>, on_event: Channel<UpdateView>) -> Option<UpdateView> {
+    updates.watch(on_event)
+}
+
+#[tauri::command]
+async fn update_install(updates: State<'_, Updates>) -> Result<UpdateView, String> {
+    updates.install().await
+}
+
 fn bundled_url(url: &Url) -> bool {
     url.username().is_empty()
         && url.password().is_none()
@@ -368,10 +389,17 @@ fn main() -> std::process::ExitCode {
     if let Some(code) = moru_desktop::worker_entrypoint() {
         return code;
     }
-    tauri::Builder::default()
+    let context = tauri::generate_context!();
+    // Only a release build carries the updater's key and feed.
+    let updates = moru_desktop::updates_configured(&context.config().plugins.0);
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .plugin(tauri_plugin_opener::init());
+    if updates {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+    builder
+        .setup(move |app| {
             let preview = cfg!(feature = "preview");
             let expected_id = if preview {
                 "gg.moru.desktop.preview"
@@ -399,7 +427,13 @@ fn main() -> std::process::ExitCode {
                 let shell = Arc::new(NativeShell(app.handle().clone()));
                 Workbench::new(data, Environment::Native { example }, shell)
             })();
+            let workbench = backend.as_ref().ok().cloned();
             app.manage(DesktopState(backend));
+            app.manage(if updates {
+                Updates::start(app.handle(), workbench)
+            } else {
+                Updates::off()
+            });
 
             let config = app
                 .config()
@@ -463,6 +497,10 @@ fn main() -> std::process::ExitCode {
             model_catalog,
             selected_instance,
             model_facts,
+            model_connections,
+            apply_model_preset,
+            save_model_preset,
+            delete_model_preset,
             start_job,
             resume_job,
             pause_job,
@@ -475,6 +513,9 @@ fn main() -> std::process::ExitCode {
             review_commit,
             review_batches,
             job_term_messages,
+            term_candidates,
+            note_term_fix,
+            send_term_proposals,
             review_undo,
             review_terms,
             review_term_replace,
@@ -502,8 +543,10 @@ fn main() -> std::process::ExitCode {
             chat,
             chat_reply,
             chat_cancel,
+            update_watch,
+            update_install,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("starting the moru desktop window");
     std::process::ExitCode::SUCCESS
 }

@@ -74,6 +74,10 @@ enum Command {
         /// Print where the time went, on stderr.
         #[arg(long)]
         timings: bool,
+        /// Also read mod jars' classes for display text no language file
+        /// reaches.
+        #[arg(long)]
+        hardcoded: bool,
     },
     /// Write the resource pack (and lang overrides) for translated entries.
     Export {
@@ -195,6 +199,7 @@ fn dispatch(
             json,
             cache_dir,
             timings,
+            hardcoded,
         } => scan::run(&scan::Args {
             modpack: modpack_path,
             source,
@@ -202,6 +207,7 @@ fn dispatch(
             json,
             cache_dir,
             timings,
+            hardcoded,
         }),
         Command::Export { entries, out, zip } => export::run(&entries, &out, zip.as_deref()),
         Command::Lock { command } => lock::run(command),

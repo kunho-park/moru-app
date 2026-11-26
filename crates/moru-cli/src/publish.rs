@@ -59,6 +59,7 @@ pub fn run(args: PublishArgs) -> Result<ExitCode, String> {
             metadata,
             &web,
             &CancellationToken::new(),
+            None,
         ))
         .map_err(|error| error.to_string())?;
     // Rows still failed or pending were published in the source language.

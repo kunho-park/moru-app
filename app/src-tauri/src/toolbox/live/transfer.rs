@@ -260,7 +260,7 @@ pub(super) async fn publish(
     let result = if update {
         update_pack(wb, &selected, metadata, &web, cancel).await
     } else {
-        wb.publish_new(job, metadata, &web, cancel).await
+        wb.publish_new(job, metadata, &web, cancel, None).await
     };
     let publication = match result {
         Ok(receipt) => receipt,
@@ -285,7 +285,7 @@ async fn update_pack(
     cancel: &CancellationToken,
 ) -> Result<crate::web::Publication, String> {
     let job = &selected.job;
-    let outcome = moru_runtime::publish_job(job, metadata, web, cancel)
+    let outcome = moru_runtime::publish_job(job, metadata, web, cancel, None)
         .await
         .map_err(detail)?;
     let facts = crate::web::PublicationFacts::of(&outcome, web);

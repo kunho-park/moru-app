@@ -81,6 +81,21 @@ test('jobs the app kept are counted by cause in one notice', async () => {
   });
 });
 
+test('a deleted job whose submitted batches could not be cancelled is named in the notice', async () => {
+  const { wb } = workbench(async () => ({
+    deleted: ['a', 'b'],
+    refused: [],
+    remote_left: [{ id: 'a', batches: 2, detail: 'no API key for anthropic' }],
+  }));
+  await wb.deleteJobs(['a', 'b']);
+  expect(wb.jobs.map(item => item.id)).toEqual(['c']);
+  expect(wb.notice).toEqual({
+    title: 'error',
+    cause: '취소 못 한 배치 2',
+    detail: 'Pack a: no API key for anthropic',
+  });
+});
+
 test('declining the native question changes nothing and is not an error', async () => {
   const { wb } = workbench(() => Promise.reject('Cancelled by the user.'));
   wb.showJob('a');

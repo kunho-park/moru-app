@@ -1,0 +1,90 @@
+use std::time::Duration;
+
+use super::*;
+
+#[tokio::test]
+async fn reservations_hold_room_until_settled_or_dropped() {
+    let budget = Budget::new(Some(1.0), 0.25);
+    let first = budget.reserve(0.5).await.unwrap();
+    assert_eq!(budget.in_flight(), 1);
+    assert!((budget.reserved_usd() - 0.5).abs() < 1e-12);
+    budget.settle(first, 0.1);
+    assert!((budget.spent_usd() - 0.35).abs() < 1e-12);
+    assert_eq!((budget.in_flight(), budget.reserved_usd()), (0, 0.0));
+    // Dropped unsettled: released, nothing counted.
+    drop(budget.reserve(0.6).await.unwrap());
+    assert!((budget.spent_usd() - 0.35).abs() < 1e-12);
+    assert_eq!(budget.in_flight(), 0);
+    // Exactly filling the cap fits.
+    let full = budget.reserve(0.65).await.unwrap();
+    budget.settle(full, 0.65);
+    assert!((budget.spent_usd() - 1.0).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn a_call_that_does_not_fit_waits_for_the_ones_out() {
+    let budget = Budget::new(Some(1.0), 0.0);
+    let out = budget.reserve(0.7).await.unwrap();
+    let waiting = {
+        let budget = budget.clone();
+        tokio::spawn(async move { budget.reserve(0.5).await.map(|r| r.usd()) })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiting.is_finished(), "0.7 out, 0.5 more does not fit");
+    // The call out cost less than it held: room for the waiting one.
+    budget.settle(out, 0.2);
+    assert_eq!(waiting.await.unwrap(), Ok(0.5));
+}
+
+#[tokio::test]
+async fn with_nothing_out_a_call_that_does_not_fit_is_refused() {
+    let budget = Budget::new(Some(1.0), 0.0);
+    let out = budget.reserve(0.7).await.unwrap();
+    let waiting = {
+        let budget = budget.clone();
+        tokio::spawn(async move { budget.reserve(0.5).await.map(|r| r.usd()) })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // It cost all it held: the waiting call can never fit.
+    budget.settle(out, 0.7);
+    assert_eq!(
+        waiting.await.unwrap(),
+        Err(OverBudget {
+            cap_usd: 1.0,
+            spent_usd: 0.7,
+            needed_usd: 0.5
+        })
+    );
+    assert!(budget.reserve(0.31).await.is_err());
+    assert!(budget.reserve(0.3).await.is_ok());
+}
+
+#[tokio::test]
+async fn free_calls_and_uncapped_budgets_never_wait() {
+    let capped = Budget::new(Some(0.5), 0.6);
+    let free = capped.reserve(0.0).await.unwrap();
+    assert_eq!((free.usd(), capped.in_flight()), (0.0, 0));
+    // A free route's turn still counts what it says it cost.
+    capped.settle(free, 0.01);
+    assert!((capped.spent_usd() - 0.61).abs() < 1e-12);
+    let open = Budget::default();
+    let call = open.reserve(1e9).await.unwrap();
+    assert_eq!(call.usd(), 0.0);
+    open.settle(call, 2.0);
+    assert_eq!(open.spent_usd(), 2.0);
+}
+
+#[tokio::test]
+async fn a_hold_counts_as_out_even_past_the_cap() {
+    let budget = Budget::new(Some(1.0), 0.9);
+    let held = budget.hold(0.5);
+    assert_eq!(budget.in_flight(), 1);
+    let waiting = {
+        let budget = budget.clone();
+        tokio::spawn(async move { budget.reserve(0.05).await.is_ok() })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiting.is_finished());
+    drop(held);
+    assert!(waiting.await.unwrap());
+}

@@ -28,11 +28,14 @@ use crate::{
     lock, path_text,
 };
 
+mod budget;
+mod hardcoded;
 pub(crate) mod lock;
 mod preparation;
 mod previous;
 mod removal;
 
+pub(crate) use hardcoded::{HardcodedView, short as hardcoded_short};
 pub use previous::PreviousPreview;
 pub use removal::JobDeletion;
 pub(crate) use removal::sweep_deleted;
@@ -52,6 +55,8 @@ pub struct ScanSummary {
     minecraft_version: Option<String>,
     estimate_expected_usd: Option<f64>,
     estimate_conservative_usd: Option<f64>,
+    /// Mods whose classes hold display text no language file reaches.
+    hardcoded: Vec<HardcodedView>,
 }
 
 #[derive(Serialize)]
@@ -77,6 +82,7 @@ pub struct JobResult {
     publication: Option<Publication>,
     publication_error: Option<String>,
     report_warning: Option<String>,
+    hardcoded: Vec<HardcodedView>,
 }
 
 #[derive(Serialize)]
@@ -114,6 +120,7 @@ pub(crate) struct Scan {
     pub(crate) unsupported: Vec<String>,
     pub(crate) manual_review: Vec<String>,
     pub(crate) version: Option<String>,
+    pub(crate) hardcoded: Vec<moru_core::jar::HardcodedMod>,
     work: ScanWork,
 }
 
@@ -195,6 +202,7 @@ impl Scan {
             unsupported,
             manual_review,
             version,
+            hardcoded: scan.hardcoded.clone(),
             work,
         })
     }
@@ -212,19 +220,7 @@ impl Scan {
     // Quote the eligible entries before checkpoint/TM reuse. No work is a
     // known zero, but a model without flat token rates has no other quote.
     pub(crate) fn estimate(&self, model: &moru_llm::Model) -> Option<(f64, f64)> {
-        if self.work.batches == 0 {
-            return Some((0.0, 0.0));
-        }
-        let price = &model.cost;
-        if !rated(model) || price.long_context.is_some() || price.time_based.is_some() {
-            return None;
-        }
-        let cost = |overhead, bytes_per_token, refine: f64| {
-            let output = self.work.bytes as f64 / bytes_per_token;
-            let input = self.work.batches as f64 * overhead + output;
-            refine * (input * price.rates.input + output * price.rates.output) / 1_000_000.0
-        };
-        Some((cost(1800., 3.5, 1.0), cost(3200., 1.75, 3.0)))
+        self.work.estimate(model)
     }
 }
 
@@ -288,16 +284,61 @@ impl TermWork {
         if !rated(model) || price.long_context.is_some() || price.time_based.is_some() {
             return None;
         }
+        Some(self.cost(&price.rates))
+    }
+
+    /// [`TermWork::estimate`] at `rates` per million tokens.
+    pub(crate) fn cost(&self, rates: &moru_llm::catalog::TokenCost) -> (f64, f64) {
         // Tokens per call: the schema-heavy curation prompt with 50
         // candidates and up to 50 rules back; 20 questions and their picks.
         let cost = |calls: f64, input: f64, output: f64| {
-            calls * (input * price.rates.input + output * price.rates.output) / 1_000_000.0
+            calls * (input * rates.input + output * rates.output) / 1_000_000.0
         };
         let chunks = self.chunks as f64;
         let expected = cost(chunks, 2_600.0, 1_500.0);
         let conservative =
             cost(chunks * 3.0, 3_000.0, 2_500.0) + cost(self.answers as f64, 2_500.0, 600.0);
-        Some((expected, conservative))
+        (expected, conservative)
+    }
+}
+
+/// The models a run's chains may move to, frozen with the job, for its
+/// approval: whatever a run could spend on is named before it starts.
+#[derive(Default)]
+pub(crate) struct RunFallbacks {
+    /// The translation model's, in order.
+    pub(crate) translate: Vec<moru_llm::Model>,
+    /// The term model's own, when it is not the translation model.
+    pub(crate) terms: Vec<moru_llm::Model>,
+}
+
+impl RunFallbacks {
+    fn local(&self) -> bool {
+        self.translate
+            .iter()
+            .chain(&self.terms)
+            .all(|model| is_local_provider(&model.provider))
+    }
+
+    /// One line per model, after the model line.
+    fn lines(&self, lang: Lang, terms: bool) -> String {
+        let label = if terms {
+            lang.pick(["용어 대체", "Terms fallback", "用語の代替", "术语备用"])
+        } else {
+            lang.pick(["대체", "Fallback", "代替", "备用"])
+        };
+        let chain = if terms { &self.terms } else { &self.translate };
+        chain
+            .iter()
+            .map(|model| {
+                format!(
+                    "\n{label} {}/{} · {}",
+                    model.provider,
+                    model.id,
+                    price(lang, model)
+                )
+            })
+            .collect()
     }
 }
 
@@ -332,6 +373,7 @@ impl Workbench {
                 manual_review: scan.manual_review,
                 estimate_expected_usd: estimates.map(|pair| pair.0),
                 estimate_conservative_usd: estimates.map(|pair| pair.1),
+                hardcoded: hardcoded::views(&scan.hardcoded),
             })
         })
         .await
@@ -368,7 +410,8 @@ impl Workbench {
         // read as it was before, so its own text never becomes a new job's
         // source; a translation from another language reads it as it is.
         let originals = self.originals_of(folder, &pair.source)?;
-        let scan = match Scanner::new(&pair.source, &pair.target, &[]).scan_controlled_over(
+        let scanner = Scanner::new(&pair.source, &pair.target, &[]).with_hardcoded_text(true);
+        let scan = match scanner.scan_controlled_over(
             folder,
             &options,
             &stop,
@@ -402,12 +445,17 @@ impl Workbench {
         settings: &Settings,
         resume: bool,
         terms: &TermWork,
+        fallbacks: &RunFallbacks,
+        budget: &budget::RunBudget,
+        mods: Option<usize>,
+        slow: bool,
     ) -> Result<(), String> {
         // Only spending or publishing asks: local models kept private start at once.
         let term_model = terms.model.as_ref().unwrap_or(model);
         let calls = terms.chunks + terms.answers;
         if is_local_provider(&model.provider)
             && (calls == 0 || is_local_provider(&term_model.provider))
+            && fallbacks.local()
             && !upload
         {
             return Ok(());
@@ -420,9 +468,10 @@ impl Workbench {
         } else {
             None
         };
-        // The lines the model is sent, as the start row and the estimate count them.
-        let (files, _, _, lines) = scan.counts();
-        let (files, lines) = (count(files), count(lines));
+        // The lines the model is still sent, as the start row and the estimate
+        // count them; a resume leaves out what the journal already paid for.
+        let (files, _, _, _) = scan.counts();
+        let (files, lines) = (count(files), count(budget.work.pending));
         let lang = Lang::of(&settings.ui_locale);
         let title = if resume {
             lang.pick([
@@ -456,18 +505,38 @@ impl Workbench {
                 Lang::Zh => format!(" · 沿用上一版译文 {kept} 行"),
             });
         }
-        // The scan's estimate leaves out reasoning tokens, so a set effort shows list prices.
-        let estimate = scan.estimate(model).and_then(|(expected, conservative)| {
-            let (more, most) = terms.estimate(term_model)?;
-            Some((expected + more, conservative + most))
+        // Slow mode prices the lane's calls at the batch card; the term
+        // desk's stay streaming calls at list prices.
+        let batch_priced = slow.then(|| moru_llm::Model {
+            cost: moru_llm::batch::batch_cost(model),
+            ..model.clone()
         });
-        let cost = match (effort.or(terms.effort), estimate) {
+        // The scan's estimate leaves out reasoning tokens, so a set effort shows list prices.
+        let estimate = budget
+            .work
+            .estimate(batch_priced.as_ref().unwrap_or(model))
+            .and_then(|(expected, conservative)| {
+                let (more, most) = terms.estimate(term_model)?;
+                Some((expected + more, conservative + most))
+            });
+        let mut cost = match (effort.or(terms.effort), estimate) {
             (None, Some((expected, conservative))) => {
                 format!("≈ {} – {}", usd(expected), usd(conservative))
             }
             _ => price(lang, model),
         };
-        let publish = match (lang, origin) {
+        if slow {
+            cost.push_str(lang.pick([
+                " · 배치 API · 최대 24시간",
+                " · Batch API · up to 24 h",
+                " · バッチ API · 最大 24 時間",
+                " · 批量 API · 最长 24 小时",
+            ]));
+        }
+        if let Some(words) = budget.words(lang) {
+            cost = format!("{cost} · {words}");
+        }
+        let mut publish = match (lang, origin) {
             (Lang::Ko, Some(origin)) => format!("{origin}에 공개"),
             (Lang::En, Some(origin)) => format!("Publish to {origin}"),
             (Lang::Ja, Some(origin)) => format!("{origin} に公開"),
@@ -476,7 +545,18 @@ impl Workbench {
                 .pick(["공개 안 함", "Not published", "公開しない", "不发布"])
                 .into(),
         };
+        // Signed in, each identified mod's own pack goes along.
+        if let Some(mods) = mods.filter(|&mods| upload && mods > 0) {
+            let mods = count(mods);
+            publish.push_str(&match lang {
+                Lang::Ko => format!(" · 모드별 팩 {mods}개"),
+                Lang::En => format!(" · {mods} mod packs"),
+                Lang::Ja => format!(" · Mod 別パック {mods}"),
+                Lang::Zh => format!(" · 模组单独包 {mods} 个"),
+            });
+        }
         let mut model = format!("{}/{} · {cost}", model.provider, model.id);
+        model.push_str(&fallbacks.lines(lang, false));
         if let Some(term_model) = &terms.model
             && calls > 0
         {
@@ -485,6 +565,7 @@ impl Workbench {
                 "\n{label} {}/{}",
                 term_model.provider, term_model.id
             ));
+            model.push_str(&fallbacks.lines(lang, true));
         }
         self.approve(title, format!("{question}\n{counts}\n{model}\n{publish}"))
             .await
@@ -634,8 +715,21 @@ impl Workbench {
         preview: ReviewPreview,
         rows: Vec<RowId>,
     ) -> Result<ReviewBatch, String> {
-        self.review(id, move |review| review.commit(&preview, &rows))
-            .await
+        let this = self.clone();
+        blocking(move || {
+            let _lease = this.lease(&id, None)?;
+            let job = this.open_job(&id)?;
+            let batch = Review::new(&job).commit(&preview, &rows).map_err(detail)?;
+            // The change is saved either way; a fix that can't be kept only
+            // goes unproposed.
+            if let Some(term) = &preview.term
+                && let Err(error) = this.propose_reviewed(&job, term, &rows)
+            {
+                eprintln!("warning: the reviewed term will not be offered to moru.gg: {error}");
+            }
+            Ok(batch)
+        })
+        .await
     }
 
     pub async fn review_batches(&self, id: String) -> Result<Vec<ReviewBatch>, String> {

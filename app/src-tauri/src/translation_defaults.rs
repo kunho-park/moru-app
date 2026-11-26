@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 /// Provider calls at once a person may ask for, before a job and while it runs.
 pub(crate) const MAX_CONCURRENT: usize = 32;
 const MIN_BATCH_CHARS: usize = 1_000;
+/// The largest 직접 budget, in US dollars.
+pub(crate) const MAX_BUDGET_USD: u32 = 1_000;
 
 /// Missing in settings saved by earlier versions; every field falls back to
 /// what jobs used before, so nothing changes until a person moves one.
@@ -30,6 +32,14 @@ pub struct TranslationDefaults {
     pub term_questions: bool,
     /// 이전 번역 재사용: keep an earlier version's translation of unchanged lines.
     pub reuse_previous: bool,
+    /// 예산 상한 for a paid job, every run together: `None` (견적만큼) is the
+    /// conservative estimate its start confirm shows, a number (직접) that
+    /// many US dollars.
+    pub budget_usd: Option<u32>,
+    /// 느긋하게 · 배치 API: a new job sends its lane calls to the provider's
+    /// batch endpoint at the batch price, where the translation model's
+    /// route has one. The start row can change it for one job.
+    pub slow: bool,
 }
 
 impl Default for TranslationDefaults {
@@ -48,6 +58,8 @@ impl Default for TranslationDefaults {
             curate_terms: true,
             term_questions: true,
             reuse_previous: true,
+            budget_usd: None,
+            slow: false,
         }
     }
 }
@@ -64,6 +76,9 @@ impl TranslationDefaults {
             || !(1..=job.batch_size).contains(&self.batch_size)
             || !(MIN_BATCH_CHARS..=job.max_batch_chars).contains(&self.max_batch_chars)
             || self.max_refine > job.max_refine
+            || self
+                .budget_usd
+                .is_some_and(|usd| !(1..=MAX_BUDGET_USD).contains(&usd))
         {
             return Err("Translation settings are out of range.".into());
         }
@@ -86,6 +101,7 @@ impl TranslationDefaults {
             curate_terms: self.curate_terms,
             term_questions: self.term_questions,
             reuse_previous: self.reuse_previous,
+            slow: self.slow,
             ..defaults
         }
     }
@@ -124,7 +140,8 @@ mod tests {
             json!({
                 "max_concurrent": null, "batch_size": 30, "max_batch_chars": 8000, "max_refine": 2,
                 "use_graph": true, "no_tm": false, "speech_level": "auto", "term_style": "auto",
-                "curate_terms": true, "term_questions": true, "reuse_previous": true
+                "curate_terms": true, "term_questions": true, "reuse_previous": true,
+                "budget_usd": null, "slow": false
             })
         );
     }
@@ -132,7 +149,7 @@ mod tests {
     #[test]
     fn chosen_values_reach_the_job_and_a_partial_group_keeps_the_rest() {
         let settings: Settings = serde_json::from_value(json!({
-            "translation": {"max_concurrent": 6, "speech_level": "polite", "no_tm": true}
+            "translation": {"max_concurrent": 6, "speech_level": "polite", "no_tm": true, "budget_usd": 7, "slow": true}
         }))
         .unwrap();
         let options = settings.translation.job_options();
@@ -144,6 +161,8 @@ mod tests {
             (options.batch_size, options.max_refine, options.use_graph),
             (30, 2, true)
         );
+        assert_eq!(settings.translation.budget_usd, Some(7));
+        assert!(options.slow);
         assert!(serde_json::from_value::<Settings>(json!({"translation": {"lanes": 3}})).is_err());
     }
 
@@ -154,6 +173,7 @@ mod tests {
             batch_size: 1,
             max_batch_chars: MIN_BATCH_CHARS,
             max_refine: 0,
+            budget_usd: Some(MAX_BUDGET_USD),
             ..TranslationDefaults::default()
         };
         assert!(valid.validate().is_ok());
@@ -180,6 +200,14 @@ mod tests {
             },
             TranslationDefaults {
                 max_refine: 3,
+                ..valid.clone()
+            },
+            TranslationDefaults {
+                budget_usd: Some(0),
+                ..valid.clone()
+            },
+            TranslationDefaults {
+                budget_usd: Some(MAX_BUDGET_USD + 1),
                 ..valid.clone()
             },
         ] {

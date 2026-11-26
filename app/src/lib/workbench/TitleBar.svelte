@@ -5,6 +5,7 @@
   import { locales } from './copy';
   import type { Locale } from './ipc';
   import { jobName, type WorkbenchState } from './state.svelte';
+  import UpdateChip from './UpdateChip.svelte';
 
   let { wb }: { wb: WorkbenchState } = $props();
   let saving = $state(false);
@@ -29,6 +30,7 @@
   <span aria-hidden="true">/</span>
   <span class="truncate">{wb.setup ? wb.text.setup : wb.job ? jobName(wb.job) : wb.text.workbench}</span>
   <div class="ml-auto flex shrink-0 items-center gap-2 pr-3">
+    <UpdateChip {wb} />
     {#if wb.previewBuild}<span class="badge warn">{wb.text.previewBuild}</span>{/if}
     {#if wb.client.kind === 'bridge' && wb.connection === 'connected'}
       <span class="badge hidden sm:inline-flex">{wb.text.bridge}</span>

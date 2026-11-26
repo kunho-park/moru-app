@@ -1,0 +1,217 @@
+use moru_llm::catalog;
+
+use super::*;
+use crate::models::roles::LocalModels;
+
+/// The catalog's view of an id, as `Workbench::resolve_model` has it for
+/// public APIs; the plan's and local models have no facts.
+fn resolve(id: &str) -> Option<Model> {
+    let (provider, model) = id.split_once('/')?;
+    if provider == "dashscope" {
+        return Some(Model::unlisted(
+            provider,
+            model,
+            moru_llm::Protocol::OpenAiCompletions,
+            "",
+        ));
+    }
+    if provider == CHATGPT_PROVIDER || is_local_provider(provider) {
+        return Some(Model::unlisted(
+            provider,
+            model,
+            moru_llm::Protocol::OpenAiCompletions,
+            "",
+        ));
+    }
+    catalog().model(provider, model).cloned()
+}
+
+fn keys(providers: &[&str]) -> Connections {
+    Connections {
+        keys: providers.iter().map(|p| (*p).to_owned()).collect(),
+        ..Connections::default()
+    }
+}
+
+#[test]
+fn every_ladder_model_is_in_the_catalog_and_can_chat() {
+    for family in FAMILIES {
+        for id in family.cheap.iter().chain(family.mid).chain(family.top) {
+            let full = format!("{}/{id}", family.provider);
+            let model = resolve(&full).unwrap_or_else(|| panic!("{full} left the catalog"));
+            assert_eq!(Role::LeadModel.refuses(&model), None, "{full}");
+        }
+    }
+}
+
+#[test]
+fn balanced_puts_bulk_work_on_the_cheap_step_and_judgment_one_up() {
+    let settings = Settings {
+        translate_model: "anthropic/claude-haiku-4-5".into(),
+        ..Settings::default()
+    };
+    let (next, kept) = assign(
+        BuiltIn::Balanced,
+        &settings,
+        &keys(&["anthropic"]),
+        &Role::ALL,
+        resolve,
+    );
+    assert!(kept.is_empty());
+    assert_eq!(next.translate_model, "anthropic/claude-haiku-5-5");
+    assert_eq!(next.review_model, "anthropic/claude-haiku-5-5");
+    assert_eq!(next.summarize_model, "anthropic/claude-haiku-5-5");
+    assert_eq!(next.lead_model, "anthropic/claude-sonnet-5-5");
+    assert_eq!(next.terms_model, "anthropic/claude-sonnet-5-5");
+    assert_eq!(next.review_merge_model, "anthropic/claude-sonnet-5-5");
+    // One provider: nothing to fall back to.
+    assert!(next.fallbacks.is_empty());
+}
+
+#[test]
+fn cheap_and_quality_take_their_steps_and_other_providers_stand_in() {
+    let settings = Settings {
+        translate_model: "deepseek/deepseek-v4-flash".into(),
+        ..Settings::default()
+    };
+    let connected = keys(&["openai", "deepseek", "anthropic"]);
+    let (cheap, _) = assign(BuiltIn::Cheap, &settings, &connected, &Role::ALL, resolve);
+    // The translation model's provider first, then the table's order.
+    assert_eq!(cheap.translate_model, "deepseek/deepseek-v4-flash");
+    assert_eq!(cheap.lead_model, "deepseek/deepseek-v4-flash");
+    assert_eq!(
+        fallbacks(&cheap, Role::TranslateModel),
+        ["anthropic/claude-haiku-5-5", "openai/gpt-6-luna"]
+    );
+    let (quality, _) = assign(BuiltIn::Quality, &settings, &connected, &Role::ALL, resolve);
+    assert_eq!(quality.translate_model, "deepseek/deepseek-v4-pro");
+    assert_eq!(quality.lead_model, "deepseek/deepseek-v4-pro");
+    assert_eq!(
+        fallbacks(&quality, Role::LeadModel),
+        ["anthropic/claude-opus-5-5", "openai/gpt-6.2-sol"]
+    );
+    assert_eq!(quality.summarize_model, "deepseek/deepseek-v4-flash");
+}
+
+#[test]
+fn a_role_nothing_connected_can_fill_keeps_its_model() {
+    let settings = Settings {
+        translate_model: "ollama/qwen3:8b".into(),
+        lead_model: "ollama/qwen3:8b".into(),
+        ..Settings::default()
+    };
+    let (next, kept) = assign(
+        BuiltIn::Balanced,
+        &settings,
+        &Connections::default(),
+        &[Role::TermsModel, Role::ReviewModel],
+        resolve,
+    );
+    assert_eq!(kept, [Role::TermsModel, Role::ReviewModel]);
+    assert_eq!(next.terms_model, "");
+    assert_eq!(next.translate_model, "ollama/qwen3:8b");
+}
+
+#[test]
+fn local_only_puts_every_role_on_one_local_model_and_drops_cloud_stand_ins() {
+    let mut settings = Settings {
+        translate_model: "deepseek/deepseek-v4-flash".into(),
+        lead_model: "ollama/qwen3:8b".into(),
+        ..Settings::default()
+    };
+    settings.fallbacks.insert(
+        Role::TranslateModel,
+        vec!["anthropic/claude-haiku-5-5".into()],
+    );
+    let mut local = LocalModels::default();
+    local.push(
+        "ollama".into(),
+        vec!["ollama/gemma3".into(), "ollama/qwen3:8b".into()],
+    );
+    let connected = Connections {
+        keys: vec!["deepseek".into()],
+        local,
+        ..Connections::default()
+    };
+    let (next, kept) = assign(
+        BuiltIn::LocalOnly,
+        &settings,
+        &connected,
+        &Role::ALL,
+        resolve,
+    );
+    assert!(kept.is_empty());
+    for role in Role::ALL {
+        assert_eq!(role.model(&next), "ollama/qwen3:8b", "{role:?}");
+    }
+    assert!(next.fallbacks.is_empty());
+    // No local runner: nothing changes.
+    let (same, kept) = assign(
+        BuiltIn::LocalOnly,
+        &settings,
+        &keys(&["deepseek"]),
+        &Role::ALL,
+        resolve,
+    );
+    assert_eq!(kept.len(), 6);
+    assert_eq!(same.translate_model, settings.translate_model);
+}
+
+#[test]
+fn the_chatgpt_plan_is_ordered_by_the_api_prices_of_the_same_models() {
+    let connected = Connections {
+        chatgpt: vec![
+            "chatgpt/gpt-5.5".into(),
+            "chatgpt/gpt-5.4-mini".into(),
+            "chatgpt/gpt-5.6".into(),
+        ],
+        ..Connections::default()
+    };
+    let settings = Settings {
+        translate_model: "chatgpt/gpt-5.5".into(),
+        ..Settings::default()
+    };
+    let (next, _) = assign(
+        BuiltIn::Balanced,
+        &settings,
+        &connected,
+        &Role::ALL,
+        resolve,
+    );
+    assert_eq!(next.translate_model, "chatgpt/gpt-5.4-mini");
+    assert_eq!(next.lead_model, "chatgpt/gpt-5.6");
+}
+
+#[test]
+fn a_saved_preset_puts_back_what_was_saved_and_skips_what_left_the_catalog() {
+    let mut settings = Settings {
+        translate_model: "deepseek/deepseek-v4-flash".into(),
+        terms_model: "anthropic/claude-sonnet-5-5".into(),
+        ..Settings::default()
+    };
+    settings
+        .fallbacks
+        .insert(Role::TranslateModel, vec!["openai/gpt-6-luna".into()]);
+    let mut saved = snapshot(&settings);
+    assert_eq!(
+        saved.roles[&Role::TermsModel],
+        "anthropic/claude-sonnet-5-5"
+    );
+    saved
+        .roles
+        .insert(Role::ReviewModel, "openai/retired-model".into());
+    let changed = Settings::default();
+    let (next, kept) = restore(&saved, &changed, &Role::ALL, resolve);
+    assert_eq!(kept, [Role::ReviewModel]);
+    assert_eq!(next.translate_model, "deepseek/deepseek-v4-flash");
+    assert_eq!(
+        fallbacks(&next, Role::TranslateModel),
+        ["openai/gpt-6-luna"]
+    );
+    assert_eq!(next.terms_model, "anthropic/claude-sonnet-5-5");
+    let mut presets = BTreeMap::new();
+    presets.insert("밤에 싸게".to_owned(), saved.clone());
+    assert!(check_saved(&presets).is_ok());
+    presets.insert(" padded".to_owned(), saved);
+    assert!(check_saved(&presets).is_err());
+}

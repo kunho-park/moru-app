@@ -3,7 +3,7 @@
   import type { TermMessage } from './ipc';
   import type { WorkbenchState } from './state.svelte';
   import { termCopy } from './termCopy';
-  import { recentTurns, recipient, speaker, type TermParty } from './termDesk';
+  import { candidateTargets, recentTurns, recipient, speaker, type TermParty } from './termDesk';
   import type { TermRecord } from './termRecord.svelte';
   import { workerCopy } from './workerCopy';
 
@@ -40,6 +40,12 @@
     void curating;
     follow();
   });
+  // One lookup per batch of questions: the batch lands, then moru.gg is asked.
+  $effect(() => {
+    void thread.questions;
+    const timer = setTimeout(() => void record.lookUp(), 1500);
+    return () => clearTimeout(timer);
+  });
 </script>
 
 {#snippet party(who: TermParty)}
@@ -49,6 +55,7 @@
 {#snippet question(message: TermMessage)}
   {@const settled = thread.answers.get(message.id)}
   {@const status = settled ? 'answered' : waiting.has(message.id) ? 'waiting' : 'unanswered'}
+  {@const found = candidateTargets(record.candidates.get(message.term.trim().toLowerCase()))}
   <div class="message" data-status={status}>
     <p class="line">
       <bdi class="term">{message.term}</bdi>
@@ -62,6 +69,12 @@
           <li class={{ chosen: settled?.decided === rendering }}><bdi>{rendering}</bdi></li>
         {/each}
       </ul>
+    {/if}
+    {#if found.length}
+      <p class="evidence">
+        <span>{text.candidates.replace('{n}', wb.number(found.length))}</span>
+        {#each found as target, index (index)}<bdi>{target}</bdi>{/each}
+      </p>
     {/if}
   </div>
 {/snippet}
@@ -190,6 +203,9 @@
   .chips { display: flex; flex-wrap: wrap; gap: 4px; }
   .chips li { max-width: 100%; padding: 1px 7px; border: 1px solid var(--line); border-radius: var(--radius-control); color: var(--fg-2); font-size: var(--text-xs); overflow-wrap: anywhere; }
   .chips .chosen { border-color: var(--cream); color: var(--fg); background: var(--cream-soft); }
+  .evidence { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; color: var(--fg-muted); font-size: var(--text-xs); }
+  .evidence bdi { min-width: 0; overflow-wrap: anywhere; color: var(--fg-2); }
+  .evidence > * + *::before { content: '·'; margin-inline-end: 4px; color: var(--fg-subtle); }
   .working { display: grid; gap: 6px; margin: 0 16px 16px; padding: 8px 10px; border: 1px dashed var(--line-strong); border-radius: var(--radius-card); }
   .term-desk > .working:first-child { margin-top: 14px; }
   .empty { padding: 14px 16px; color: var(--fg-subtle); font-size: var(--text-xs); }

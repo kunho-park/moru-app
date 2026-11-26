@@ -14,14 +14,16 @@
 //! model), `rules` (the label rules the job settled for its language pair,
 //! once), `batch` (`[key, source digest, text]` rows of one file; `retried`
 //! marks the one-shot unchanged-copy retry), `usage` (one model call's
-//! tokens and cost) and `end` (the run stopped).
+//! tokens and cost), `remote` and `remote_end` (a batch sent to the
+//! provider's batch endpoint in slow mode, [`crate::slow`], and how it
+//! ended: one without an end is still out) and `end` (the run stopped).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use moru_core::glossary::{LangPair, TermRule, store::RunGlossary};
@@ -32,6 +34,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::budget::{Attempt, Budget, Meter};
 use crate::prompt::{SpeechLevel, TermStyle};
 use crate::rules::{LabelRule, LabelRules};
 use crate::terms::{Ledger, LedgerEntry};
@@ -42,6 +45,7 @@ pub const LABEL_RULES_VERSION: u64 = 1;
 pub const JOB_FILE: &str = "job.json";
 pub const CHECKPOINT_FILE: &str = "checkpoint.jsonl";
 pub const RESULT_FILE: &str = "result.json";
+pub const BUDGET_FILE: &str = "budget.json";
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -112,6 +116,9 @@ pub enum PauseReason {
     /// The job's journal could not be written: what was decided stays
     /// unannounced until a resumed run records it.
     Journal,
+    /// The next call would pass the job's budget with nothing else out
+    /// ([`crate::budget`]). Resuming asks for a new cap.
+    Budget,
 }
 
 impl PauseReason {
@@ -121,6 +128,7 @@ impl PauseReason {
             PauseReason::Quota => "quota",
             PauseReason::RateLimit => "rate_limit",
             PauseReason::Journal => "journal",
+            PauseReason::Budget => "budget",
         }
     }
 }
@@ -188,6 +196,27 @@ pub struct JobOptions {
     /// model's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terms_effort: Option<Effort>,
+    /// Where the translation model's calls go when its route fails
+    /// ([`crate::model::fallback`]), in order, frozen with the job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<Fallback>,
+    /// The term model's own, when it is not the translation model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terms_fallbacks: Vec<Fallback>,
+    /// Slow mode ([`crate::slow`]): the lane's calls go to the provider's
+    /// batch endpoint at the batch price. A route without one translates
+    /// as usual.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slow: bool,
+}
+
+/// A model a job may move to, with the reasoning level it was approved at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fallback {
+    /// `provider/model`.
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
 }
 
 impl Default for JobOptions {
@@ -210,6 +239,9 @@ impl Default for JobOptions {
             reuse_previous: false,
             terms_model: None,
             terms_effort: None,
+            fallbacks: Vec::new(),
+            terms_fallbacks: Vec::new(),
+            slow: false,
         }
     }
 }
@@ -244,6 +276,18 @@ impl UsageTotals {
             cache_read: usage.cache_read,
             cache_write: usage.cache_write,
             cost: usage.cost.total,
+        }
+    }
+
+    /// What these totals added since `earlier`, a total they grew from.
+    pub fn since(&self, earlier: &UsageTotals) -> UsageTotals {
+        UsageTotals {
+            calls: self.calls.saturating_sub(earlier.calls),
+            input: self.input.saturating_sub(earlier.input),
+            output: self.output.saturating_sub(earlier.output),
+            cache_read: self.cache_read.saturating_sub(earlier.cache_read),
+            cache_write: self.cache_write.saturating_sub(earlier.cache_write),
+            cost: (self.cost - earlier.cost).max(0.0),
         }
     }
 }
@@ -460,6 +504,45 @@ impl JobDir {
         let text = serde_json::to_string_pretty(value).expect("a result serializes");
         write_atomic(&path, text.as_bytes()).map_err(|e| JobError::Io(path, e))
     }
+
+    /// Keep the cap a paid approval set, or none for a run without one.
+    pub fn save_budget(&self, budget: Option<&JobBudget>) -> Result<(), JobError> {
+        let path = self.dir.join(BUDGET_FILE);
+        let written = match budget {
+            Some(budget) => write_atomic(
+                &path,
+                &serde_json::to_vec(budget).expect("a budget serializes"),
+            ),
+            None => match fs::remove_file(&path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            },
+        };
+        written.map_err(|e| JobError::Io(path, e))
+    }
+
+    /// The cap the last paid approval set; none without one or unreadable.
+    pub fn budget(&self) -> Option<JobBudget> {
+        let bytes = fs::read(self.dir.join(BUDGET_FILE)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+}
+
+/// A paid job's cap as its last approval set it and, once the budget paused
+/// it, what is left: kept beside the record for the run panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobBudget {
+    /// US dollars for every call of the job, earlier runs included.
+    pub cap_usd: f64,
+    /// The budget paused the job: resuming needs a new cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reached: bool,
+    /// Lines still to translate when the budget paused the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_rows: Option<usize>,
+    /// What those lines may cost: expected and conservative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_usd: Option<(f64, f64)>,
 }
 
 /// [`JobDir::save`] for a caller that holds the record and the directory
@@ -468,6 +551,37 @@ pub fn write_record(dir: &Path, record: &JobRecord) -> Result<(), JobError> {
     let path = dir.join(JOB_FILE);
     let text = serde_json::to_string_pretty(record).expect("a job record serializes");
     write_atomic(&path, text.as_bytes()).map_err(|e| JobError::Io(path, e))
+}
+
+/// One `usage` record's call.
+fn usage_of(record: &Map<String, Value>) -> UsageTotals {
+    let count = |name: &str| record.get(name).and_then(Value::as_u64).unwrap_or(0);
+    UsageTotals {
+        calls: 1,
+        input: count("input"),
+        output: count("output"),
+        cache_read: count("cache_read"),
+        cache_write: count("cache_write"),
+        cost: record.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+    }
+}
+
+/// Replay one `remote` or `remote_end` record into the batches still out.
+fn remote_line(open: &mut Vec<RemoteRecord>, mut record: Map<String, Value>) {
+    match record.remove("t").as_ref().and_then(Value::as_str) {
+        Some("remote") => {
+            if let Ok(remote) = serde_json::from_value::<RemoteRecord>(Value::Object(record)) {
+                open.retain(|out| out.id != remote.id);
+                open.push(remote);
+            }
+        }
+        Some("remote_end") => {
+            if let Some(id) = record.get("id").and_then(Value::as_str) {
+                open.retain(|out| out.id != id);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Serde runs synchronously. Put cancellation below the buffer so even a
@@ -513,19 +627,38 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Pause and cancel for a running job. Pause closes admission and lets the
 /// calls in flight finish and be recorded; cancel drops them. The job's
-/// ceiling on calls at once can be moved at any time.
+/// ceiling on calls at once can be moved at any time. The run's budget and
+/// meter ride along, so every call it makes is held to one cap and counted
+/// once.
 #[derive(Debug, Clone, Default)]
 pub struct JobControl {
     inner: std::sync::Arc<ControlInner>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ControlInner {
     flags: AtomicU8,
     cancel: CancellationToken,
     stopped: CancellationToken,
     /// Calls at once asked for during this run; `None` keeps the job's own.
     concurrency: watch::Sender<Option<usize>>,
+    /// No cap until a paid approval sets one.
+    budget: Mutex<Budget>,
+    meter: Meter,
+}
+
+impl Default for ControlInner {
+    fn default() -> Self {
+        let stopped = CancellationToken::new();
+        ControlInner {
+            flags: AtomicU8::default(),
+            cancel: CancellationToken::new(),
+            meter: Meter::new(stopped.clone()),
+            stopped,
+            concurrency: watch::Sender::default(),
+            budget: Mutex::default(),
+        }
+    }
 }
 
 impl JobControl {
@@ -592,6 +725,25 @@ impl JobControl {
     pub fn watch_concurrency(&self) -> watch::Receiver<Option<usize>> {
         self.inner.concurrency.subscribe()
     }
+
+    /// The cap a paid approval set and what the job spent before this run;
+    /// set before the run's first call.
+    pub fn set_budget(&self, budget: Budget) {
+        *self.inner.budget.lock().unwrap_or_else(|e| e.into_inner()) = budget;
+    }
+
+    pub fn budget(&self) -> Budget {
+        self.inner
+            .budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Counts and journals every provider attempt of this run.
+    pub fn meter(&self) -> Meter {
+        self.inner.meter.clone()
+    }
 }
 
 // --- checkpoint ---------------------------------------------------------------------
@@ -616,6 +768,35 @@ pub struct CheckpointState {
     pub labels: Option<LabelRecord>,
     /// `curated` and `ledger` records, in journal order.
     pub terms: Vec<TermsLine>,
+    /// Slow mode's batches still out, in journal order.
+    pub remote: Vec<RemoteRecord>,
+}
+
+/// A `remote` record: calls sent together to a provider's batch endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteRecord {
+    /// The provider's batch id.
+    pub id: String,
+    pub provider: String,
+    /// `provider/model`.
+    pub model: String,
+    /// The requests it carries, by their digests.
+    pub custom_ids: Vec<String>,
+    /// What the job's budget holds back for it: the most it can cost.
+    pub reserved_usd: f64,
+    pub submitted_ms: u64,
+}
+
+/// How a remote batch ended for the job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteEnd {
+    /// Its results were read and counted.
+    Collected,
+    /// The job cancelled it; what ran before may be billed.
+    Cancelled,
+    /// The provider would not say what became of it.
+    Lost,
 }
 
 /// What made a ledger change.
@@ -761,23 +942,24 @@ impl CheckpointState {
     }
 }
 
-/// Append-only, fsync'd journal of one job.
-#[derive(Debug)]
+/// Append-only, fsync'd journal of one job. Clones are handles on the same
+/// journal and share its write lock.
+#[derive(Debug, Clone)]
 pub struct Checkpoint {
     path: PathBuf,
-    lock: Mutex<()>,
+    lock: Arc<Mutex<()>>,
     /// Record kinds a test makes fail to be written.
     #[cfg(test)]
-    failing: Mutex<HashSet<&'static str>>,
+    failing: Arc<Mutex<HashSet<&'static str>>>,
 }
 
 impl Checkpoint {
     pub fn new(path: PathBuf) -> Self {
         Checkpoint {
             path,
-            lock: Mutex::new(()),
+            lock: Arc::default(),
             #[cfg(test)]
-            failing: Mutex::default(),
+            failing: Arc::default(),
         }
     }
 
@@ -1009,6 +1191,92 @@ impl Checkpoint {
         ))
     }
 
+    /// One provider attempt ([`crate::budget::Meter`]): a `usage` record
+    /// that also names the model asked and how the attempt ended, so a
+    /// failed attempt the provider billed counts like any other.
+    pub fn record_attempt(&self, attempt: &Attempt) -> io::Result<()> {
+        let usage = &attempt.usage;
+        self.append(Self::record(
+            "usage",
+            json!({
+                "input": usage.input,
+                "output": usage.output,
+                "cache_read": usage.cache_read,
+                "cache_write": usage.cache_write,
+                "cost": usage.cost,
+                "model": attempt.model,
+                "outcome": attempt.outcome,
+            }),
+        ))
+    }
+
+    /// What every call the journal records used, failed ones included,
+    /// without replaying every batch.
+    pub fn usage(&self) -> io::Result<UsageTotals> {
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(UsageTotals::default()),
+            Err(e) => return Err(e),
+        };
+        let mut total = UsageTotals::default();
+        for line in io::BufReader::new(file).split(b'\n') {
+            let line = line?;
+            // As with `rules`: batch text cannot forge this marker.
+            if line.windows(11).any(|window| window == br#""t":"usage""#)
+                && let Ok(Value::Object(record)) = serde_json::from_slice(&line)
+                && record.get("t").and_then(Value::as_str) == Some("usage")
+            {
+                total.add(&usage_of(&record));
+            }
+        }
+        Ok(total)
+    }
+
+    /// A model chain moved on. Replay ignores it: a resumed run starts
+    /// from the first model again.
+    pub fn record_switch(&self, switch: &crate::model::fallback::ModelSwitch) -> io::Result<()> {
+        self.append(Self::record(
+            "switch",
+            serde_json::to_value(switch).expect("a switch serializes"),
+        ))
+    }
+
+    /// A batch went out to the provider's batch endpoint.
+    pub fn record_remote(&self, remote: &RemoteRecord) -> io::Result<()> {
+        self.append(Self::record(
+            "remote",
+            serde_json::to_value(remote).expect("a remote batch serializes"),
+        ))
+    }
+
+    pub fn record_remote_end(&self, id: &str, end: RemoteEnd) -> io::Result<()> {
+        self.append(Self::record("remote_end", json!({"id": id, "end": end})))
+    }
+
+    /// The remote batches still out, without replaying every batch: what a
+    /// deleted job must cancel.
+    pub fn open_remote(&self) -> io::Result<Vec<RemoteRecord>> {
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut open = Vec::new();
+        for line in io::BufReader::new(file).split(b'\n') {
+            let line = line?;
+            // As with `rules`: batch text cannot forge these markers.
+            if (line.windows(12).any(|window| window == br#""t":"remote""#)
+                || line
+                    .windows(16)
+                    .any(|window| window == br#""t":"remote_end""#))
+                && let Ok(Value::Object(record)) = serde_json::from_slice(&line)
+            {
+                remote_line(&mut open, record);
+            }
+        }
+        Ok(open)
+    }
+
     pub fn record_end(
         &self,
         status: &str,
@@ -1058,17 +1326,7 @@ impl Checkpoint {
                         header = Some(record);
                     }
                 }
-                Some("usage") => {
-                    let count = |name: &str| record.get(name).and_then(Value::as_u64).unwrap_or(0);
-                    state.usage.add(&UsageTotals {
-                        calls: 1,
-                        input: count("input"),
-                        output: count("output"),
-                        cache_read: count("cache_read"),
-                        cache_write: count("cache_write"),
-                        cost: record.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
-                    });
-                }
+                Some("usage") => state.usage.add(&usage_of(&record)),
                 Some("batch") => {
                     let (Some(file), Some(rows)) = (
                         record.get("file").and_then(Value::as_str),
@@ -1118,6 +1376,7 @@ impl Checkpoint {
                 Some("curated" | "ledger") => {
                     state.terms.extend(TermsLine::parse(Value::Object(record)));
                 }
+                Some("remote" | "remote_end") => remote_line(&mut state.remote, record),
                 _ => {}
             }
         };

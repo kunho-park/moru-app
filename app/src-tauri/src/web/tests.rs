@@ -391,7 +391,7 @@ async fn publication_receipts_and_pending_attempts_are_scoped_and_do_not_reuploa
     assert!(
         fixture
             .wb
-            .publish_new(&job, PackMetadata::default(), &web, &cancel)
+            .publish_new(&job, PackMetadata::default(), &web, &cancel, None)
             .await
             .is_err()
     );
@@ -423,6 +423,11 @@ async fn publication_receipts_and_pending_attempts_are_scoped_and_do_not_reuploa
         withheld_rows: Some(3),
         review_revision: Some(0),
         anonymous: Some(true),
+        mods: Some(ModShareOutcome {
+            shared: 2,
+            skipped: 1,
+            failed: 0,
+        }),
     };
     let saved = fixture
         .wb

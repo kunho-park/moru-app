@@ -208,6 +208,7 @@ impl Workbench {
         blocking(move || {
             let _lease = lease;
             let _gate = this.apply_gate()?;
+            let _applying = this.busy(crate::updater::Activity::Applying);
             let job = this.open_job(&id)?;
             this.apply(&job, game_closed, language)
         })
@@ -220,6 +221,7 @@ impl Workbench {
         blocking(move || {
             let _lease = lease;
             let _gate = this.apply_gate()?;
+            let _applying = this.busy(crate::updater::Activity::Applying);
             let job = this.open_job(&id)?;
             this.undo(&job, game_closed)
         })

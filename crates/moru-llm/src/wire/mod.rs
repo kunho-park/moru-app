@@ -39,6 +39,23 @@ impl WireRequest {
             None => self.headers.push((name.to_owned(), value)),
         }
     }
+
+    /// The output tokens the request lets the model bill, thinking
+    /// included, in whichever field its protocol uses; `None` when it
+    /// sends no cap.
+    pub fn output_cap(&self) -> Option<u64> {
+        let body = &self.body;
+        let generation = &body["generationConfig"];
+        if let Some(cap) = generation["maxOutputTokens"].as_u64() {
+            // Counted on top, in case the thinking budget is not part of it.
+            let thinking = generation["thinkingConfig"]["thinkingBudget"].as_u64();
+            return Some(cap + thinking.unwrap_or(0));
+        }
+        ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+            .iter()
+            .find_map(|field| body[*field].as_u64())
+            .or_else(|| body["options"]["num_predict"].as_u64())
+    }
 }
 
 /// Turns response frames into events. One decoder per request.

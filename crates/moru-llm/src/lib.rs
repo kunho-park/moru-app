@@ -26,6 +26,7 @@
 //! ```
 
 pub mod auth;
+pub mod batch;
 pub mod catalog;
 pub mod client;
 pub mod cost;

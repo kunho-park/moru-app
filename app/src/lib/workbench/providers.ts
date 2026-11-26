@@ -18,6 +18,9 @@ export const publicProviders = [
 ] as const;
 
 export const isLocalProvider = (id: string) => localProviders.some(([provider]) => provider === id);
+/** A translate model with a batch endpoint for slow mode: an API key on Anthropic's or OpenAI's own route
+ * (`moru_llm::batch::Route`); the app's `anthropic` and `openai` providers are API keys only. */
+export const hasBatchRoute = (model: string) => /^(anthropic|openai)\//.test(model);
 export const providerNames = new Map<string, string>([[chatgptProvider, 'ChatGPT'], ...localProviders, ...publicProviders]);
 
 /** Display name of a provider, given its id or a `provider/model` id. */

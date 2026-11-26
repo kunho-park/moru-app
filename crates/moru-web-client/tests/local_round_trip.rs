@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use moru_core::archive::{NewMember, write_zip};
 use moru_web_client::{
-    AppReport, CancellationToken, CompatibleQuery, GlossaryProposalBatch, GlossaryTerm, PackFiles,
-    PackMetadata, PackStats, PackUpload, PublicModel, RoleStats, StatsRole, StatsV2, StringStats,
-    TermOrigin, WebClient,
+    AppReport, CancellationToken, CandidateLookup, CandidateState, CompatibleQuery,
+    GlossaryProposalBatch, GlossaryTerm, Operation, PackFiles, PackMetadata, PackStats, PackUpload,
+    PublicModel, RoleStats, StatsRole, StatsV2, StringStats, TermOrigin, WebClient, WebError,
 };
 use reqwest::{Client, Url, header::LOCATION};
 use tempfile::tempdir;
@@ -228,4 +228,44 @@ async fn publish_and_download_v8_artifacts() {
         .await
         .unwrap();
     assert_eq!(terms.accepted, 1);
+    // Contract v10: the term just proposed is a candidate, looked up in another spelling.
+    let groups = client
+        .glossary_candidates(
+            &CandidateLookup {
+                source_lang: Some("de_de".to_owned()),
+                target_lang: "ja_jp".to_owned(),
+                sources: vec!["modular raumschmiede".to_owned()],
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].source, "modular raumschmiede");
+    // Every run votes again; enough runs from separate installations settle it.
+    assert!(matches!(
+        groups[0].state,
+        CandidateState::Contested | CandidateState::Settled
+    ));
+    assert_eq!(groups[0].candidates[0].target, "モジュラー宇宙鍛冶場");
+    assert!(groups[0].candidates[0].leading);
+    // Without a CurseForge key the server answers 503; with the local fake, its fixture.
+    match client
+        .curseforge_fingerprints(&[3_294_967_295], &cancel)
+        .await
+    {
+        Ok(found) => assert!(
+            found
+                .iter()
+                .all(|file| file.fingerprint == 3_294_967_295 && file.project_id > 0)
+        ),
+        Err(error) => assert_eq!(
+            error,
+            WebError::Http {
+                operation: Operation::Fingerprints,
+                status: 503,
+                retry_after: None,
+            }
+        ),
+    }
 }

@@ -6,7 +6,7 @@ import { ExistingLookup } from './existing.svelte';
 import { InstanceApplies } from './instanceApply';
 import {
   basename, errorDetail,
-  type Account, type ChatCall, type DesktopClient, type Job, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
+  type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
   type Locale, type PreviousPreview, type Scan, type Settings, type ExportOptions,
 } from './ipc';
 import { JobRun } from './run.svelte';
@@ -90,6 +90,8 @@ function writePreference(key: string, value: string): void {
 const localeKey = 'moru:display-language';
 const setupKey = 'moru:first-setup-dismissed';
 const normalizeLocale = (value: string) => value.trim().toLowerCase().replaceAll('-', '_');
+/** Review fixes go this long after the last one: moru.gg takes 5 batches an hour. */
+const proposalDelay = 3 * 60_000;
 
 export class WorkbenchState {
   readonly client: DesktopClient;
@@ -160,6 +162,8 @@ export class WorkbenchState {
   #refreshing = new Set<string>();
   #refreshAgain = new Set<string>();
   #refreshTimers = new Map<string, number>();
+  /** Cancels the review fixes' pending send. */
+  #proposalWait: () => void = () => {};
   readonly #jobClient: DesktopClient;
   run = $derived(this.jobId ? this.runs.get(this.jobId) ?? null : this.liveId ? null : this.live);
   pane = $state<Surface>('lanes');
@@ -256,6 +260,42 @@ export class WorkbenchState {
       this.#refreshTimers.delete(id);
       void this.refreshExport(id);
     }, 1500));
+    this.#proposeSoon();
+  }
+
+  /** Terms waiting in any job go to moru.gg's shared glossary: at start,
+   * after every run and a while after the last review fix. A failure waits
+   * for the next of those; each job's line follows what was sent. */
+  async sendTermProposals(): Promise<void> {
+    this.#proposalWait();
+    if (this.client.kind === 'offline' || !this.webOrigin || !this.settings?.propose_terms) return;
+    try {
+      for (const { id, term_proposals } of await this.client.call('send_term_proposals', {})) {
+        const job = this.jobs.find(item => item.id === id);
+        if (job) this.#upsert({ ...job, term_proposals });
+      }
+    } catch {
+      // Kept in the job folder for the next try.
+    }
+  }
+
+  #proposeSoon(): void {
+    this.#proposalWait();
+    const timer = setTimeout(() => void this.sendTermProposals(), proposalDelay);
+    this.#proposalWait = () => clearTimeout(timer);
+  }
+
+  /** A rule the person added from a finished job's conversation goes with
+   * the job's next batch. The rule itself is saved either way. */
+  async noteTermFix(id: string, source: string, target: string, scope: string[]): Promise<void> {
+    try {
+      const term_proposals = await this.client.call('note_term_fix', { id, source, target, scope: scope.length ? scope : null });
+      const job = this.jobs.find(item => item.id === id);
+      if (job) this.#upsert({ ...job, term_proposals });
+      this.#proposeSoon();
+    } catch {
+      // Only the proposal is lost.
+    }
   }
 
   /** Rebuild a job's automatic export if review moved past it. A failure
@@ -329,6 +369,7 @@ export class WorkbenchState {
       this.setup = !initial.settings.translate_model && !initial.jobs.length && !readPreference(setupKey);
       this.connection = 'connected';
       void this.loadLaunchers();
+      void this.sendTermProposals();
     } catch (problem) {
       this.bootProblem = errorDetail(problem);
       this.connection = 'error';
@@ -468,10 +509,11 @@ export class WorkbenchState {
     this.deleting = true;
     this.notice = null;
     try {
-      const { deleted, refused } = await this.client.call('delete_jobs', { ids });
+      const { deleted, refused, remote_left = [] } = await this.client.call('delete_jobs', { ids });
+      // Before the jobs leave the list: the notice names them.
+      const notice = this.#refusalNotice(refused, remote_left);
       // A job that was already gone leaves the list too.
       this.#forgetJobs(new Set([...deleted, ...refused.flatMap(item => item.reason === 'missing' ? [item.id] : [])]));
-      const notice = this.#refusalNotice(refused);
       if (notice) this.notice = notice;
       return true;
     } catch (error) {
@@ -506,24 +548,32 @@ export class WorkbenchState {
     if (this.jobId !== null && ids.has(this.jobId)) this.newJob();
   }
 
-  /** The jobs a deletion kept, counted by cause; each raw cause stays in the details. */
-  #refusalNotice(refused: JobRefusal[]): Notice | null {
+  /** The jobs a deletion kept, counted by cause, and remote batches it could
+   * not cancel (the provider may still bill them); raw causes stay in the details. */
+  #refusalNotice(refused: JobRefusal[], remoteLeft: NonNullable<JobDeletion['remote_left']>): Notice | null {
     const counts = new Map<Key, number>();
     const details: string[] = [];
+    const named = (id: string) => {
+      const job = this.jobs.find(item => item.id === id);
+      return job ? jobName(job) : id;
+    };
     for (const { id, reason, detail } of refused) {
       if (reason === 'missing') continue;
       const key = refusalCopy[reason];
       counts.set(key, (counts.get(key) ?? 0) + 1);
-      if (detail) {
-        const job = this.jobs.find(item => item.id === id);
-        details.push(`${job ? jobName(job) : id}: ${detail}`);
-      }
+      if (detail) details.push(`${named(id)}: ${detail}`);
     }
     let kept = 0;
     for (const n of counts.values()) kept += n;
-    if (!kept) return null;
-    const cause = [['notDeleted', kept] as const, ...counts]
-      .map(([key, n]) => this.text[key].replace('{n}', this.number(n))).join(' · ');
+    let batches = 0;
+    for (const { id, batches: n, detail } of remoteLeft) {
+      batches += n;
+      if (detail) details.push(`${named(id)}: ${detail}`);
+    }
+    if (!kept && !batches) return null;
+    const parts: (readonly [Key, number])[] = kept ? [['notDeleted', kept], ...counts] : [];
+    if (batches) parts.push(['batchesLeft', batches]);
+    const cause = parts.map(([key, n]) => this.text[key].replace('{n}', this.number(n))).join(' · ');
     return details.length ? { title: 'error', cause, detail: details.join('\n') } : { title: 'error', cause };
   }
 
@@ -723,7 +773,8 @@ export class WorkbenchState {
     this.notice = error == null ? { title } : { title, detail: errorDetail(error) };
   }
 
-  async runTranslation(resumeId: string | null, allowUpload: boolean): Promise<void> {
+  /** `slow`: the start row's 느긋하게 choice for a new job; unset takes the settings default. */
+  async runTranslation(resumeId: string | null, allowUpload: boolean, slow?: boolean): Promise<void> {
     if (this.live || this.connection !== 'connected') return;
     const resume = resumeId ? this.jobs.find(({ id }) => id === resumeId) : null;
     if (resumeId ? !resume || !this.canResume(resume) : !this.checked?.entries || !this.settings?.translate_model) return;
@@ -759,7 +810,7 @@ export class WorkbenchState {
     try {
       const result = resumeId
         ? await this.client.call('resume_job', { id: resumeId, allowUpload }, accept)
-        : await this.client.call('start_job', { ...this.pair, allowUpload }, accept);
+        : await this.client.call('start_job', { ...this.pair, allowUpload, slow }, accept);
       run.finish(result);
       this.#upsert(result.job);
       if (result.publication) {
@@ -780,6 +831,7 @@ export class WorkbenchState {
       if (this.dialog?.run === run) this.close();
       this.live = null;
       this.liveId = null;
+      void this.sendTermProposals();
     }
   }
 

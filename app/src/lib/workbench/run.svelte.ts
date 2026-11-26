@@ -33,6 +33,10 @@ export class JobRun {
   done = $state(0);
   failures = $state(0);
   pause = $state.raw<Pause | null>(null);
+  /** Slow mode's batches at the provider and when the oldest went out (Unix ms). */
+  remote = $state.raw<{ batches: number; since: number | null } | null>(null);
+  /** The model each chain moved to in this run, by role. */
+  switched = $state.raw<Partial<Record<'translate' | 'terms', string>>>({});
   usage = $state.raw<Usage | null>(null);
   result = $state.raw<RunResult | null>(null);
   error = $state<string | null>(null);
@@ -111,6 +115,12 @@ export class JobRun {
         break;
       case 'paused':
         this.pause = message.pause;
+        break;
+      case 'model_switched':
+        this.switched = { ...this.switched, [message.role]: message.to };
+        break;
+      case 'remote_batches':
+        this.remote = message.batches > 0 ? { batches: message.batches, since: message.since_ms } : null;
         break;
     }
   }

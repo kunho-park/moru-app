@@ -10,10 +10,12 @@ use moru_core::batching::Entries;
 use serde_json::{Value, json};
 
 use super::{Bindings, Lane, Prepared, Wave};
+use crate::budget::RunModel;
 use crate::graph::TranslationGraph;
-use crate::job::{LedgerCall, Pause, PauseReason, UsageTotals, source_digest};
+use crate::job::{LedgerCall, Pause, PauseReason, source_digest};
 use crate::model::{self, TranslationModel};
 use crate::prompt::{self, AnswerInputs, Messages};
+use crate::slow::SlowTask;
 use crate::terms::desk::{Question, Raised, Row, Wait, kind_of};
 use crate::terms::{
     self, LedgerEntry, MAX_RECONCILE_ROWS, MessageKind, Recipient, Sender, TermLog, TermMessage,
@@ -28,7 +30,7 @@ impl<'a> Lane<'a> {
         model: Option<&'a dyn TranslationModel>,
         log: Option<&'a TermLog>,
     ) -> Self {
-        self.term_model = model;
+        self.term_model = model.map(|model| RunModel::new(model, self.control));
         self.term_log = log;
         self.next_message = Mutex::new(log.map_or(1, TermLog::next_id));
         self
@@ -363,10 +365,10 @@ impl<'a> Lane<'a> {
     }
 
     async fn term_call(&self, messages: Messages) -> Result<String, CallError> {
-        let model = self.term_model.unwrap_or(self.model);
+        let model = self.term_model.as_ref().unwrap_or(&self.model).get();
         let request = model::request(&model.id(), &messages, &self.config.session);
         let message = model.complete(&request).await;
-        self.record_usage(&UsageTotals::of_call(&message.usage));
+        self.counted();
         if matches!(
             message.stop_reason,
             moru_llm::StopReason::Error | moru_llm::StopReason::Aborted
@@ -480,6 +482,7 @@ impl<'a> Lane<'a> {
         file: &mut Prepared<'_>,
         graph: Option<&Mutex<TranslationGraph>>,
         bindings: &Bindings,
+        held: Option<SlowTask<'_>>,
     ) {
         let mut before = Entries::new();
         for key in std::mem::take(&mut file.recheck) {
@@ -489,7 +492,7 @@ impl<'a> Lane<'a> {
                 before.insert(key, text);
             }
         }
-        self.translate_wave(file, Wave::Reconcile, graph, bindings)
+        self.translate_wave(file, Wave::Reconcile, graph, bindings, held)
             .await;
         let ledger = self.desk.view();
         let mut kept = Vec::new();

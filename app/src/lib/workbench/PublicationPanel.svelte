@@ -3,7 +3,7 @@
   import ArtifactRows from './ArtifactRows.svelte';
   import DiscordAccount from './DiscordAccount.svelte';
   import { errorDetail, type Job } from './ipc';
-  import { currentCounts, exclusionNote, publicationCopy, publicationStage, publishRefusal, siteHost, updateOffer, withheldNote } from './publication';
+  import { currentCounts, exclusionNote, modShareNote, publicationCopy, publicationStage, publishRefusal, siteHost, updateOffer, withheldNote } from './publication';
   import { jobName, type WorkbenchState } from './state.svelte';
 
   let { wb, job, close, busy = $bindable(false) }: {
@@ -20,6 +20,17 @@
   // Fixes made in review count, not the run-end summary.
   const desk = $derived(job && wb.reviewDesk?.id === job.id ? wb.reviewDesk : null);
   const withheld = $derived(withheldNote(wb.locale, job?.publication, currentCounts(desk?.loaded ? desk.rows : null, result?.stats)));
+  const modShare = $derived(modShareNote(wb.locale, job?.publication));
+  let savingShare = $state(false);
+
+  // Each identified mod's own pack goes along; the site takes those from accounts only.
+  async function toggleShareMods() {
+    if (!wb.settings || savingShare) return;
+    savingShare = true;
+    try { await wb.saveSettingsPatch({ share_mods: !wb.settings.share_mods }); }
+    catch (error) { failure = errorDetail(error); }
+    finally { savingShare = false; }
+  }
   const uploadError = $derived(attempted ? failure : result?.publication_error);
   const cause = $derived(publishRefusal(wb.locale, uploadError));
   const stage = $derived(job ? publicationStage(job, wb.webOrigin, Boolean(uploadError)) : null);
@@ -64,6 +75,7 @@
     </button>
     {#if exclusions}<p class="factline">{exclusions}</p>{/if}
     {#if withheld}<p class="factline">{withheld}</p>{/if}
+    {#if modShare}<p class="factline">{modShare}</p>{/if}
     {#if job.publication.changed}<p class="factline warning-text">{text.changedSince}</p>{/if}
   </div>
   {#if offer === 'anonymousPost' || offer === 'accountPost'}<p class="detail-text">{text[offer]}</p>{/if}
@@ -128,6 +140,12 @@
       <fieldset disabled={busy}><DiscordAccount {wb} /></fieldset>
     </details>
   </div>
+  {#if wb.settings}
+    <label class="share-mods">
+      <input type="checkbox" checked={Boolean(wb.account) && wb.settings.share_mods} disabled={!wb.account || busy || savingShare} onchange={toggleShareMods} />
+      <span>{wb.account ? text.shareMods : text.shareModsSignIn}</span>
+    </label>
+  {/if}
   {#if exclusions || withheld}
     <div class="facts">
       {#if exclusions}<p class="factline">{exclusions}</p>{/if}
@@ -180,4 +198,6 @@
   .site-link:focus-visible {outline:2px solid var(--cream);outline-offset:2px;}
   .account-option > summary { cursor: pointer; color: var(--fg-2); }
   .problem { display: flex; gap: 8px; border-color: var(--danger-soft); color: var(--danger); }
+  .share-mods { display: flex; align-items: center; gap: 8px; min-height: 44px; color: var(--fg-2); }
+  .share-mods:has(input:disabled) { color: var(--fg-muted); }
 </style>

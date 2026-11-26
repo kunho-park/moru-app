@@ -5,18 +5,21 @@ use std::time::Duration;
 use moru_llm::{Model, Usage, cost::calculate_usage_cost};
 use moru_translate::lane::EntryStatus;
 use moru_translate::review::{
-    AI_REVIEW_MAX_ROWS, AiReview, AiReviewPlan, Review, ReviewFilter, ReviewPreview, ReviewRow,
+    AiReview, AiReviewCalls, AiReviewPlan, Review, ReviewFilter, ReviewModels, ReviewPreview,
     ReviewTerm, RowId,
 };
+use moru_translate::{JobOptions, TranslationModel};
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::models::{is_chatgpt, is_local_provider, rated};
 use crate::prompts::{Lang, count, price, usd};
-use crate::{Workbench, blocking, detail, lock};
+use crate::{Settings, Workbench, blocking, detail, lock};
 
 /// The instructions, style notes and JSON around one request's rows.
 const REQUEST_OVERHEAD: u64 = 2 * 1024;
+/// One review or merge call, from the request to its last word.
+const CALL_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Sent once the person approves a review queue. The rest of the queue
 /// passes it back and goes without asking.
@@ -84,8 +87,9 @@ impl Workbench {
         .await
     }
 
-    /// One request of a review queue: `rows` now, `queue` what is left of it,
-    /// `approval` the token an earlier request of the queue returned.
+    /// One run of a review queue: the first of `rows` one run takes, `queue`
+    /// what is left of it, `approval` the token an earlier run of the queue
+    /// returned. The result names the rows the run reviewed.
     pub async fn review_ai(
         &self,
         id: String,
@@ -113,143 +117,170 @@ impl Workbench {
         })
         .await?;
         let settings = self.settings();
-        let selected = if !settings.review_model.is_empty() {
-            &settings.review_model
-        } else if !settings.translate_model.is_empty() {
-            &settings.translate_model
-        } else {
-            &original_model
-        };
-        let model = self.resolve_model(selected)?;
-        let paid = !is_local_provider(&model.provider);
-        self.approve_queue(&id, &model, &rows, queue, approval, &emit)
+        let (reviewer, merger) = review_models(&settings, &original_model);
+        let reviewer = self.resolve_model(&reviewer)?;
+        let merger = self.resolve_model(&merger)?;
+        let paid = !is_local_provider(&reviewer.provider) || !is_local_provider(&merger.provider);
+        self.approve_queue(&id, [&reviewer, &merger], &rows, queue, approval, &emit)
             .await?;
         // No credential access, OAuth refresh or provider request before the
-        // person has approved this queue, its count and destination model.
-        let model = self.connect_model(model).await?;
-        let review = tokio::time::timeout(Duration::from_secs(180), plan.run(&model))
-            .await
-            .map_err(|_| "AI review timed out. The provider may count the request.".to_owned())??;
+        // person has approved this queue, its count and destination models.
+        let concurrency = if is_local_provider(&reviewer.provider) {
+            1
+        } else {
+            settings
+                .translation
+                .max_concurrent
+                .unwrap_or(JobOptions::default().max_concurrent)
+        };
+        let same = reviewer.provider == merger.provider && reviewer.id == merger.id;
+        let reviewer = self.connect_model(reviewer).await?;
+        let merger = if same {
+            None
+        } else {
+            Some(self.connect_model(merger).await?)
+        };
+        let review = plan
+            .run(ReviewModels {
+                reviewer: &reviewer,
+                merger: merger
+                    .as_ref()
+                    .map_or(&reviewer as &dyn TranslationModel, |merger| merger),
+                concurrency,
+                timeout: CALL_TIMEOUT,
+            })
+            .await?;
         if paid {
-            self.0.review_approvals.sent(&id, &rows);
+            self.0.review_approvals.sent(&id, &review.rows);
         }
         Ok(review)
     }
 
-    /// Paid models ask once per review queue, with the whole queue's numbers;
-    /// later requests carry the token that approval returned. A new queue,
-    /// another model or a restart asks again. Local models never ask.
+    /// Paid models ask once per review queue, with the whole queue's calls
+    /// and both models; later runs carry the token that approval returned.
+    /// A new queue, another model or a restart asks again. Local models
+    /// never ask.
     async fn approve_queue(
         &self,
         job: &str,
-        model: &Model,
+        [reviewer, merger]: [&Model; 2],
         rows: &[RowId],
         queue: HashSet<RowId>,
         token: Option<Uuid>,
         emit: &(impl Fn(AiReviewApproval) + Sync),
     ) -> Result<(), String> {
-        if is_local_provider(&model.provider) {
+        if is_local_provider(&reviewer.provider) && is_local_provider(&merger.provider) {
             return Ok(());
         }
-        let name = format!("{}/{}", model.provider, model.id);
+        let name = format!(
+            "{}/{} {}/{}",
+            reviewer.provider, reviewer.id, merger.provider, merger.id
+        );
         let approvals = &self.0.review_approvals;
         if token.is_some_and(|token| approvals.covers(job, token, &name, rows)) {
             return Ok(());
         }
         let this = self.clone();
         let id = job.to_owned();
-        let queue = blocking(move || {
+        let (queue, calls) = blocking(move || {
             let job = this.open_job(&id)?;
-            let mut rows = Review::new(&job).list(ReviewFilter::All).map_err(detail)?;
+            let review = Review::new(&job);
+            let mut rows = review.list(ReviewFilter::All).map_err(detail)?;
             rows.retain(|row| {
                 matches!(row.status, EntryStatus::Failed | EntryStatus::Warning)
                     && queue.contains(&row.id)
             });
-            Ok(rows)
+            let ids: Vec<RowId> = rows.into_iter().map(|row| row.id).collect();
+            let calls = review.ai_review_calls(&ids).map_err(detail)?;
+            Ok((ids, calls))
         })
         .await?;
-        let (title, message) = consent(Lang::of(&self.settings().ui_locale), model, &queue);
+        let (title, message) = consent(
+            Lang::of(&self.settings().ui_locale),
+            [reviewer, merger],
+            &calls,
+        );
         self.approve(title, message).await?;
-        let token = approvals.grant(job, name, queue.into_iter().map(|row| row.id).collect());
+        let token = approvals.grant(job, name, queue.into_iter().collect());
         emit(AiReviewApproval { approval: token });
         Ok(())
     }
 }
 
-fn consent(lang: Lang, model: &Model, queue: &[ReviewRow]) -> (&'static str, String) {
+/// The reviewer: the 검수 model, else the translation model, else the
+/// job's own. The merger: the 검수 정리 model, else the reviewer.
+fn review_models(settings: &Settings, job_model: &str) -> (String, String) {
+    let reviewer = [&settings.review_model, &settings.translate_model]
+        .into_iter()
+        .find(|model| !model.is_empty())
+        .map_or(job_model, String::as_str)
+        .to_owned();
+    let merger = if settings.review_merge_model.is_empty() {
+        reviewer.clone()
+    } else {
+        settings.review_merge_model.clone()
+    };
+    (reviewer, merger)
+}
+
+/// The approval of a review queue: its rows, then each model's calls and
+/// their cost with every reply priced at its token cap, an upper estimate.
+fn consent(
+    lang: Lang,
+    [reviewer, merger]: [&Model; 2],
+    calls: &AiReviewCalls,
+) -> (&'static str, String) {
     let title = lang.pick(["AI 검수", "AI review", "AI 校正", "AI 校对"]);
-    let requests = requests(queue);
-    let (name, rows, calls) = (&model.name, count(queue.len()), count(requests.len()));
+    let (name, rows) = (&reviewer.name, count(calls.rows));
     let question = match lang {
         Lang::Ko => format!("{name} 모델로 {rows}줄을 검수할까요?"),
         Lang::En => format!("Review {rows} lines with {name}?"),
         Lang::Ja => format!("{name} で {rows} 行を校正しますか？"),
         Lang::Zh => format!("使用 {name} 校对 {rows} 行吗？"),
     };
-    let calls = match lang {
-        Lang::Ko => format!("호출 {calls}회"),
-        Lang::En => format!("{calls} requests"),
-        Lang::Ja => format!("リクエスト {calls} 回"),
-        Lang::Zh => format!("请求 {calls} 次"),
+    let line = |model: &Model, requests: &[u64], overhead: u64, output: u64| {
+        let n = count(requests.len());
+        let calls = match lang {
+            Lang::Ko => format!("호출 {n}회"),
+            Lang::En => format!("{n} requests"),
+            Lang::Ja => format!("リクエスト {n} 回"),
+            Lang::Zh => format!("请求 {n} 次"),
+        };
+        let cost = if !is_chatgpt(model) && rated(model) {
+            let total: f64 = requests
+                .iter()
+                .map(|&bytes| {
+                    let mut usage = Usage {
+                        input: bytes + overhead,
+                        output,
+                        ..Usage::default()
+                    };
+                    calculate_usage_cost(&model.cost, &mut usage, None).total
+                })
+                .sum();
+            format!("≈ {}", usd(total))
+        } else {
+            price(lang, model)
+        };
+        format!("{}/{} · {calls} · {cost}", model.provider, model.id)
     };
-    // Every reply is priced at its token cap, so this is an upper estimate.
-    let cost = if !is_chatgpt(model) && rated(model) {
-        let total: f64 = requests
-            .iter()
-            .map(|&bytes| {
-                let mut usage = Usage {
-                    input: bytes + REQUEST_OVERHEAD,
-                    output: AiReviewPlan::OUTPUT_TOKENS,
-                    ..Usage::default()
-                };
-                calculate_usage_cost(&model.cost, &mut usage, None).total
-            })
-            .sum();
-        format!("≈ {}", usd(total))
-    } else {
-        price(lang, model)
-    };
-    (
-        title,
-        format!(
-            "{question}\n{}/{} · {calls} · {cost}",
-            model.provider, model.id
-        ),
-    )
-}
-
-/// The row bytes of each request the review desk sends for `rows`. It packs
-/// a queue with these budgets (`aiNext` in ReviewDesk.svelte.ts), so the
-/// prompt counts the requests it will send.
-fn requests(rows: &[ReviewRow]) -> Vec<u64> {
-    const ROW_BYTES: usize = 28 * 1024;
-    const ROW_FRAMING: usize = 400;
-    const REPLY_TOKENS: f64 = 3_500.0;
-    const ANSWER_FRAMING: f64 = 24.0;
-    let mut requests = Vec::new();
-    let (mut bytes, mut tokens, mut size) = (0, 0.0, 0);
-    for row in rows {
-        let current = row.translated_text.as_deref();
-        let row_bytes = row.source_text.len()
-            + current.map_or(0, str::len)
-            + row.id.key.len()
-            + row.id.file.len()
-            + ROW_FRAMING;
-        let reply = current.unwrap_or(&row.source_text).len() as f64 / 2.0 + ANSWER_FRAMING;
-        if size == AI_REVIEW_MAX_ROWS
-            || (size > 0 && (bytes + row_bytes > ROW_BYTES || tokens + reply > REPLY_TOKENS))
-        {
-            requests.push(bytes as u64);
-            (bytes, tokens, size) = (0, 0.0, 0);
-        }
-        bytes += row_bytes;
-        tokens += reply;
-        size += 1;
+    let mut message = format!(
+        "{question}\n{}",
+        line(reviewer, &calls.reviews, 0, AiReviewPlan::OUTPUT_TOKENS)
+    );
+    if !calls.merges.is_empty() {
+        let label = lang.pick(["검수 정리", "Merge reviews", "確認の統合", "合并审校"]);
+        message.push_str(&format!(
+            "\n{label} {}",
+            line(
+                merger,
+                &calls.merges,
+                REQUEST_OVERHEAD,
+                AiReviewPlan::MERGE_OUTPUT_TOKENS
+            )
+        ));
     }
-    if size > 0 {
-        requests.push(bytes as u64);
-    }
-    requests
+    (title, message)
 }
 
 #[cfg(test)]
@@ -483,50 +514,95 @@ mod tests {
         let last = || *lock(&tokens).last().unwrap();
         let plus = wb.resolve_model("dashscope/qwen-plus").unwrap();
 
-        // The first request asks once, with the whole queue's numbers.
-        wb.approve_queue("demo", &plus, &queue[..24], whole(), None, &emit)
+        // The first request asks once, with the whole queue's numbers: two
+        // reviewer calls in one run, and the merge after them.
+        wb.approve_queue("demo", [&plus, &plus], &queue[..24], whole(), None, &emit)
             .await
             .unwrap();
         assert_eq!(
             lock(&shell.asked)[0].1,
-            "Review 30 lines with qwen-plus?\ndashscope/qwen-plus · 2 requests · Price unknown"
+            "Review 30 lines with qwen-plus?\ndashscope/qwen-plus · 2 requests · Price unknown\nMerge reviews dashscope/qwen-plus · 1 requests · Price unknown"
         );
         // The rest of the queue goes on the token without asking.
-        wb.approve_queue("demo", &plus, &queue[24..], whole(), Some(last()), &emit)
-            .await
-            .unwrap();
+        wb.approve_queue(
+            "demo",
+            [&plus, &plus],
+            &queue[24..],
+            whole(),
+            Some(last()),
+            &emit,
+        )
+        .await
+        .unwrap();
         assert_eq!((shell.asked(), lock(&tokens).len()), (1, 1));
         // The approval covers each row once.
         wb.0.review_approvals.sent("demo", &queue[..24]);
-        wb.approve_queue("demo", &plus, &queue[..1], whole(), Some(last()), &emit)
-            .await
-            .unwrap();
+        wb.approve_queue(
+            "demo",
+            [&plus, &plus],
+            &queue[..1],
+            whole(),
+            Some(last()),
+            &emit,
+        )
+        .await
+        .unwrap();
         assert_eq!(shell.asked(), 2);
         // A new queue asks again.
-        wb.approve_queue("demo", &plus, &queue[..1], whole(), None, &emit)
+        wb.approve_queue("demo", [&plus, &plus], &queue[..1], whole(), None, &emit)
             .await
             .unwrap();
         assert_eq!(shell.asked(), 3);
-        // So does another model, even with the queue's token.
+        // So does another model, even with the queue's token, a merge
+        // model included.
         let max = wb.resolve_model("dashscope/qwen-max").unwrap();
-        wb.approve_queue("demo", &max, &queue[..1], whole(), Some(last()), &emit)
-            .await
-            .unwrap();
+        wb.approve_queue(
+            "demo",
+            [&plus, &max],
+            &queue[..1],
+            whole(),
+            Some(last()),
+            &emit,
+        )
+        .await
+        .unwrap();
         assert_eq!(shell.asked(), 4);
+        assert!(
+            lock(&shell.asked)[3]
+                .1
+                .ends_with("Merge reviews dashscope/qwen-max · 1 requests · Price unknown")
+        );
         // A restart forgets every approval.
         let restarted = native(&root, shell.clone());
         restarted
-            .approve_queue("demo", &max, &queue[..1], whole(), Some(last()), &emit)
+            .approve_queue(
+                "demo",
+                [&plus, &max],
+                &queue[..1],
+                whole(),
+                Some(last()),
+                &emit,
+            )
             .await
             .unwrap();
         assert_eq!((shell.asked(), lock(&tokens).len()), (5, 5));
-        // Local models never ask.
+        // Local models never ask; a paid merge model behind a local reviewer does.
         let local = Model::unlisted("lm-studio", "reviewer", Protocol::OpenAiCompletions, "");
         restarted
-            .approve_queue("demo", &local, &queue[..1], whole(), None, &emit)
+            .approve_queue("demo", [&local, &local], &queue[..1], whole(), None, &emit)
             .await
             .unwrap();
         assert_eq!((shell.asked(), lock(&tokens).len()), (5, 5));
+        restarted
+            .approve_queue("demo", [&local, &max], &queue[..1], whole(), None, &emit)
+            .await
+            .unwrap();
+        assert_eq!(shell.asked(), 6);
+        assert!(
+            lock(&shell.asked)[5]
+                .1
+                .contains("lm-studio/reviewer · 2 requests · Local · $0")
+        );
     }
 
     #[test]
@@ -534,25 +610,57 @@ mod tests {
         let mut model = Model::unlisted("anthropic", "fixture", Protocol::AnthropicMessages, "");
         model.cost.rates.input = 3.0;
         model.cost.rates.output = 15.0;
-        let rows: Vec<_> = (0..30)
-            .map(|n| ReviewRow {
-                id: row(n),
-                source_text: "Hello %s".into(),
-                translated_text: Some("안녕".into()),
-                status: EntryStatus::Failed,
-                errors: Vec::new(),
-                revision: 0,
-                reviewed: false,
-                changed: false,
-            })
-            .collect();
-        // 30 rows of 430 bytes in two requests, each with 2 KiB around its
-        // rows and a 4,096-token reply: 16,996 tokens in, 8,192 out.
-        let (title, message) = consent(Lang::Ko, &model, &rows);
+        let calls = AiReviewCalls {
+            rows: 30,
+            reviews: vec![10_000, 5_000],
+            merges: vec![3_000],
+        };
+        // Reviews: 15,000 tokens in and two 4,096-token replies. The merge:
+        // 3,000 plus 2 KiB around them in, an 8,192-token reply.
+        let (title, message) = consent(Lang::Ko, [&model, &model], &calls);
         assert_eq!(title, "AI 검수");
         assert_eq!(
             message,
-            "fixture 모델로 30줄을 검수할까요?\nanthropic/fixture · 호출 2회 · ≈ $0.1739"
+            "fixture 모델로 30줄을 검수할까요?\nanthropic/fixture · 호출 2회 · ≈ $0.1679\n검수 정리 anthropic/fixture · 호출 1회 · ≈ $0.138"
+        );
+        // One run's calls need no merge.
+        let one = AiReviewCalls {
+            rows: 3,
+            reviews: vec![2_000],
+            merges: Vec::new(),
+        };
+        assert!(
+            !consent(Lang::En, [&model, &model], &one)
+                .1
+                .contains("Merge")
+        );
+    }
+
+    #[test]
+    fn the_merge_model_defaults_to_the_reviewer() {
+        let mut settings = Settings {
+            translate_model: "deepseek/deepseek-v4-flash".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            review_models(&settings, "ollama/job"),
+            (
+                "deepseek/deepseek-v4-flash".into(),
+                "deepseek/deepseek-v4-flash".into()
+            )
+        );
+        settings.review_model = "anthropic/claude-haiku-5-5".into();
+        settings.review_merge_model = "anthropic/claude-sonnet-5-5".into();
+        assert_eq!(
+            review_models(&settings, "ollama/job"),
+            (
+                "anthropic/claude-haiku-5-5".into(),
+                "anthropic/claude-sonnet-5-5".into()
+            )
+        );
+        assert_eq!(
+            review_models(&Settings::default(), "ollama/job"),
+            ("ollama/job".into(), "ollama/job".into())
         );
     }
 }

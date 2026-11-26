@@ -1,4 +1,11 @@
 mod local;
+mod presets;
+mod roles;
+
+pub(crate) use presets::check_saved as check_saved_presets;
+pub use presets::{PresetChoice, PresetResult, SavedPreset};
+pub use roles::{Connections, Role};
+pub(crate) use roles::{compaction, fallbacks};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -580,6 +587,22 @@ impl TranslationModel for ApprovedClient {
             }
         })
     }
+
+    /// A plan call costs nothing per call.
+    fn ceiling_usd(&self, request: &Request) -> f64 {
+        match self {
+            Self::Http { client, .. } => client.ceiling_usd(request),
+            Self::ChatGpt(_) => 0.0,
+        }
+    }
+
+    /// Slow mode's endpoint: an API key on Anthropic's or OpenAI's own route.
+    fn batches(&self) -> Option<Arc<dyn moru_translate::RemoteBatches>> {
+        match self {
+            Self::Http { client, redact } => crate::slow::batches(client, redact.clone()),
+            Self::ChatGpt(_) => None,
+        }
+    }
 }
 
 impl ModelClient for ApprovedClient {
@@ -611,13 +634,13 @@ impl ModelClient for ApprovedClient {
     }
 }
 
-fn redact_text(text: &mut String, key: &str) {
+pub(crate) fn redact_text(text: &mut String, key: &str) {
     if text.contains(key) {
         *text = text.replace(key, "<redacted>");
     }
 }
 
-fn redact_message(message: &mut AssistantMessage, key: &str) {
+pub(crate) fn redact_message(message: &mut AssistantMessage, key: &str) {
     if let Some(text) = &mut message.error_message {
         redact_text(text, key)
     }

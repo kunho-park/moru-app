@@ -4,8 +4,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
+
 use crate::catalog::{LongContextCost, ModelCost, TimeBasedCost, TokenCost};
-use crate::types::{Cost, Usage};
+use crate::types::{Block, Cost, Message, Part, Request, Usage, UserContent};
 
 const MS_PER_DAY: i64 = 86_400_000;
 
@@ -64,6 +66,88 @@ pub fn calculate_uncached_input_cost(
     rates.input / 1_000_000.0
         * prompt_tokens as f64
         * time_based_multiplier(cost.time_based.as_ref(), pricing_time)
+}
+
+/// Every image a prompt carries counts as this many tokens: above what the
+/// providers bill for their largest accepted image.
+const IMAGE_TOKENS: u64 = 6_400;
+/// Role markers and separators around each message.
+const MESSAGE_TOKENS: u64 = 16;
+
+/// The most tokens `request`'s prompt can come to, without the model's
+/// tokenizer: a byte-level tokenizer never makes more tokens than the text
+/// has UTF-8 bytes. Each message adds its framing, each image a full-size
+/// image's worth.
+pub fn prompt_token_bound(request: &Request) -> u64 {
+    let mut bytes = 0u64;
+    let mut extra = 0u64;
+    let mut text = |value: &str| bytes += value.len() as u64;
+    for system in &request.system {
+        text(system);
+    }
+    for tool in request.tools.iter().flatten() {
+        text(&tool.name);
+        text(&tool.description);
+        text(&tool.parameters.to_string());
+    }
+    let mut parts = |parts: &[Part], text: &mut dyn FnMut(&str)| {
+        for part in parts {
+            match part {
+                Part::Text(value) => text(value),
+                Part::Image { .. } => extra += IMAGE_TOKENS,
+            }
+        }
+    };
+    for message in &request.messages {
+        match message {
+            Message::User(UserContent::Text(value)) => text(value),
+            Message::User(UserContent::Parts(list)) => parts(list, &mut text),
+            Message::ToolResult(result) => {
+                text(&result.tool_call_id);
+                text(&result.tool_name);
+                parts(&result.content, &mut text);
+            }
+            Message::Assistant(turn) => {
+                for block in &turn.content {
+                    match block {
+                        Block::Text { text: value, .. } => text(value),
+                        Block::Thinking { thinking, .. } => text(thinking),
+                        Block::RedactedThinking { data } => text(data),
+                        Block::ToolCall(call) => {
+                            text(&call.name);
+                            text(&Value::Object(call.arguments.clone()).to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let messages = request.system.len() + request.messages.len();
+    bytes + extra + messages as u64 * MESSAGE_TOKENS
+}
+
+/// The most a call can cost: `prompt_tokens` at the dearer of the input and
+/// cache-write rates (a cold cache writes the whole prompt; one-hour
+/// retention writes at twice the input rate), `output_tokens` at the output
+/// rate, from the rate card and long-context tier in force and never with
+/// an off-peak discount.
+pub fn ceiling_usd(
+    cost: &ModelCost,
+    prompt_tokens: u64,
+    output_tokens: u64,
+    long_retention: bool,
+    timestamp_ms: Option<i64>,
+) -> f64 {
+    let pricing_time = cost
+        .time_based
+        .as_ref()
+        .map(|_| timestamp_ms.unwrap_or_else(now_ms));
+    let rates = resolve_token_cost(cost, prompt_tokens, pricing_time);
+    let mut prompt = rates.input.max(rates.cache_write);
+    if long_retention {
+        prompt = prompt.max(rates.input * 2.0);
+    }
+    (prompt * prompt_tokens as f64 + rates.output * output_tokens as f64) / 1_000_000.0
 }
 
 /// The base rate card in force at `timestamp_ms` (no long-context tier, no

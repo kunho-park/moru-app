@@ -7,7 +7,7 @@
   import { chatgptProvider, isLocalProvider, localProviders, publicProviders } from './providers';
   import type { WorkbenchState } from './state.svelte';
 
-  let { wb, chatgpt, provider = $bindable('ollama'), method, onChoose, selected, columns, connection = true, disabled = false }: {
+  let { wb, chatgpt, provider = $bindable('ollama'), method, onChoose, selected, columns, connection = true, disabled = false, unavailable }: {
     wb: WorkbenchState;
     chatgpt: ChatGptConnection;
     provider?: string;
@@ -17,6 +17,8 @@
     columns?: readonly string[];
     connection?: boolean;
     disabled?: boolean;
+    /** Why the role cannot take this model, as a short tag; it is shown off and cannot be chosen. */
+    unavailable?: (model: Model) => string | null;
   } = $props();
   let query = $state('');
   let usd = $derived(new Intl.NumberFormat(wb.locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }));
@@ -159,8 +161,9 @@
       {#each models as model (model.id)}
         <li>
           {#if onChoose}
-            <button type="button" class="model-choice" disabled={locked} aria-pressed={selected === model.id} onclick={() => onChoose?.(model.id)}>
-              <span class="model-label"><strong>{model.name}</strong>{#if model.id !== model.name}<small>{model.id}</small>{/if}</span>
+            {@const reason = unavailable?.(model) ?? null}
+            <button type="button" class="model-choice" disabled={locked || !!reason} aria-pressed={selected === model.id} onclick={() => onChoose?.(model.id)}>
+              <span class="model-label"><strong>{model.name}</strong>{#if model.id !== model.name}<small>{model.id}</small>{/if}{#if reason}<em class="reason">{reason}</em>{/if}</span>
               {#if columns}
                 <small class="numeric">{model.context_tokens == null ? '—' : wb.number(model.context_tokens)}</small>
                 <small class="numeric">{model.input_usd_per_m == null || model.output_usd_per_m == null ? '—' : `${usd.format(model.input_usd_per_m)} / ${usd.format(model.output_usd_per_m)}`}</small>
@@ -196,5 +199,7 @@
   .model-label { display: grid; min-width: 0; padding: var(--space-2); overflow-wrap: anywhere; }
   .model-label strong { font-size: var(--text-sm); font-weight: 600; }
   .model-label small { font: var(--text-xs)/1.45 var(--font-mono); color: var(--fg-muted); }
+  .model-label .reason { justify-self: start; padding: 0 5px; border-radius: var(--radius-control); background: var(--surface-2); color: var(--fg-muted); font-size: var(--text-2xs); font-style: normal; }
+  .model-choice:disabled { cursor: not-allowed; opacity: .7; }
   @container (max-width: 275px) { .entry-line { grid-template-columns: minmax(0, 1fr); } .entry-line button { justify-self: end; } }
 </style>

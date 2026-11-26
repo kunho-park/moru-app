@@ -64,6 +64,8 @@ pub(crate) struct JobsToDelete<'a> {
     pub(crate) published: usize,
     pub(crate) site: Option<&'a str>,
     pub(crate) bytes: Option<u64>,
+    /// Slow-mode batches still out that deleting cancels.
+    pub(crate) remote: usize,
 }
 
 /// The one prompt before jobs are deleted.
@@ -94,6 +96,16 @@ pub(crate) fn delete_jobs(lang: Lang, jobs: &JobsToDelete<'_>) -> (&'static str,
     })
     .collect();
     lines.push(states.join(" · "));
+    if jobs.remote > 0 {
+        let n = count(jobs.remote);
+        lines.push(match lang {
+            Lang::Ko => format!("제출된 배치 {n}개 취소"),
+            Lang::En if jobs.remote == 1 => "Cancel 1 submitted batch".to_owned(),
+            Lang::En => format!("Cancel {n} submitted batches"),
+            Lang::Ja => format!("送信済みバッチ {n} 件を取消"),
+            Lang::Zh => format!("取消已提交的批次 {n} 个"),
+        });
+    }
     if let (1.., Some(site)) = (jobs.published, jobs.site) {
         let n = count(jobs.published);
         lines.push(match lang {
@@ -225,6 +237,7 @@ mod tests {
             published: 1,
             site: Some("moru.gg"),
             bytes: Some(12_400_000),
+            remote: 0,
         };
         assert_eq!(
             delete_jobs(Lang::Ko, &jobs),
@@ -253,11 +266,26 @@ mod tests {
             published: 0,
             site: Some("moru.gg"),
             bytes: None,
+            remote: 2,
         };
-        assert_eq!(delete_jobs(Lang::En, &one).1, "Delete 1 job?\n1 cancelled");
+        // Batches still out are counted; deleting cancels them.
+        assert_eq!(
+            delete_jobs(Lang::En, &one).1,
+            "Delete 1 job?\n1 cancelled\nCancel 2 submitted batches"
+        );
         assert_eq!(
             delete_jobs(Lang::Ko, &one).1,
-            "작업 1개를 지울까요?\n중지 1"
+            "작업 1개를 지울까요?\n중지 1\n제출된 배치 2개 취소"
+        );
+        assert!(
+            delete_jobs(Lang::Ja, &one)
+                .1
+                .ends_with("送信済みバッチ 2 件を取消")
+        );
+        assert!(
+            delete_jobs(Lang::Zh, &one)
+                .1
+                .ends_with("取消已提交的批次 2 个")
         );
         assert_eq!(size(0), "0 B");
         assert_eq!(size(812), "812 B");

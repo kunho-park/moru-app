@@ -1,3 +1,7 @@
+mod candidates;
+mod mods;
+mod proposals;
+
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
@@ -5,8 +9,9 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use moru_core::jar::HardcodedMod;
 use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
-use moru_runtime::JobPublication;
+use moru_runtime::{JobPublication, ModShare, ModShareOutcome};
 use moru_translate::review::Review;
 use moru_translate::{JobDir, JobState};
 use moru_web_client::{
@@ -24,6 +29,11 @@ use crate::{
     Environment, Settings, VERSION, Workbench, blocking, detail, keychain_entry, lock, read_json,
     safe_id, write_json,
 };
+
+pub(crate) use candidates::Candidates;
+pub use candidates::{Candidate, TermCandidates};
+pub(crate) use proposals::Proposals;
+pub use proposals::{ProposalSummary, ProposalUpdate};
 
 const SITE: &str = "https://moru.gg";
 const ACCOUNT_CACHE: &str = "account-moru.gg.json";
@@ -189,6 +199,9 @@ pub(crate) struct PublicationFacts {
     /// owning account, or any anonymous upload of the same release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     anonymous: Option<bool>,
+    /// Mod packs shared with this publication; none when it shared none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mods: Option<ModShareOutcome>,
 }
 
 impl PublicationFacts {
@@ -198,6 +211,7 @@ impl PublicationFacts {
             withheld_rows: Some(outcome.withheld_rows),
             review_revision: Some(outcome.review_revision),
             anonymous: Some(!web.signed_in()),
+            mods: outcome.mods,
         }
     }
 }
@@ -608,6 +622,23 @@ impl Workbench {
             Lang::Ja => format!("‘{name}’ の翻訳を {origin} に公開しますか？"),
             Lang::Zh => format!("将‘{name}’的翻译发布到 {origin} 吗？"),
         };
+        // Mods shared with the pack, counted before the question asks.
+        let share = self
+            .mod_share(&job, &web, metadata.loader.clone())
+            .await
+            .unwrap_or_default();
+        let place = match share.as_ref().map(|share| share.identities.len()) {
+            Some(mods) if mods > 0 => {
+                let mods = crate::prompts::count(mods);
+                match lang {
+                    Lang::Ko => format!("{place} · 모드별 팩 {mods}개"),
+                    Lang::En => format!("{place} · {mods} mod packs"),
+                    Lang::Ja => format!("{place} · Mod 別パック {mods}"),
+                    Lang::Zh => format!("{place} · 模组单独包 {mods} 个"),
+                }
+            }
+            _ => place.to_owned(),
+        };
         self.approve(title, format!("{question}\n{place}")).await?;
         let this = self.clone();
         let job = blocking(move || {
@@ -620,8 +651,15 @@ impl Workbench {
         })
         .await?;
         let update = previous.is_some();
-        self.register(&job, metadata, &web, &CancellationToken::new(), update)
-            .await
+        self.register(
+            &job,
+            metadata,
+            &web,
+            &CancellationToken::new(),
+            update,
+            share.as_ref(),
+        )
+        .await
     }
 
     async fn prepare_publication(&self, job: &JobDir) -> Result<PackMetadata, String> {
@@ -676,8 +714,19 @@ impl Workbench {
         }
         let metadata = self.prepare_publication(job).await?;
         let web = self.web_client(self.web_token().await?)?;
-        self.publish_new(job, metadata, &web, &CancellationToken::new())
+        // Identification failures never hold back the pack itself.
+        let share = self
+            .mod_share(job, &web, metadata.loader.clone())
             .await
+            .unwrap_or_default();
+        self.publish_new(
+            job,
+            metadata,
+            &web,
+            &CancellationToken::new(),
+            share.as_ref(),
+        )
+        .await
     }
 
     /// The caller must already hold the job lease and have approved publication.
@@ -687,11 +736,13 @@ impl Workbench {
         metadata: PackMetadata,
         web: &WebClient,
         cancel: &CancellationToken,
+        share: Option<&ModShare>,
     ) -> Result<Publication, String> {
         if let Some(publication) = self.reusable_publication(job)? {
             return Ok(publication);
         }
-        self.register(job, metadata, web, cancel, false).await
+        self.register(job, metadata, web, cancel, false, share)
+            .await
     }
 
     /// Upload and register under an approved lease. An update replaces the
@@ -703,6 +754,7 @@ impl Workbench {
         web: &WebClient,
         cancel: &CancellationToken,
         update: bool,
+        share: Option<&ModShare>,
     ) -> Result<Publication, String> {
         // A lost update response can only add a version to the same pack,
         // so an update may be sent again; a lost first registration may not.
@@ -714,6 +766,7 @@ impl Workbench {
         if job.record.state != JobState::Completed || self.is_example(job) || self.is_mock(job) {
             return Err("Only completed jobs outside tutorials and tests can be published.".into());
         }
+        let _publishing = self.busy(crate::updater::Activity::Publishing);
         let dir = job.dir.clone();
         let path = Path::new(&job.record.modpack).to_owned();
         let pending = job.dir.join(PENDING_RECEIPT);
@@ -729,7 +782,7 @@ impl Workbench {
             write_json(&marker, &origin)
         })
         .await?;
-        let outcome = match moru_runtime::publish_job(job, metadata, web, cancel).await {
+        let outcome = match moru_runtime::publish_job(job, metadata, web, cancel, share).await {
             Ok(outcome) => outcome,
             Err(error) if error.may_have_registered() => {
                 return Err(format!("{uncertain} {error}"));
@@ -863,9 +916,11 @@ impl Workbench {
         approved: &Settings,
         failed: usize,
         unsupported: usize,
+        hardcoded: &[HardcodedMod],
     ) -> Result<(), String> {
-        // The upload confirmation explicitly covers counts only. Never attach
-        // a local path, original text, a provider error body, a log or a stack.
+        // The upload confirmation covers counts, and for code-bound text the
+        // mod's own short strings (A27). Never attach a local path, a
+        // provider error body, a log or a stack.
         if self.web_origin().is_none() || self.is_example(job) || self.is_mock(job) {
             return Ok(());
         }
@@ -877,16 +932,16 @@ impl Workbench {
                 format!("{failed} translation rows failed validation or processing"),
             )
         });
-        let files =
-            (approved.report_untranslatable && current.report_untranslatable && unsupported > 0)
-                .then(|| {
-                    (
-                        ReportKind::Untranslatable,
-                        "unsupported-source-files",
-                        format!("{unsupported} source files were unsupported"),
-                    )
-                });
-        if failures.is_none() && files.is_none() {
+        let untranslatable = approved.report_untranslatable && current.report_untranslatable;
+        let files = (untranslatable && unsupported > 0).then(|| {
+            (
+                ReportKind::Untranslatable,
+                "unsupported-source-files",
+                format!("{unsupported} source files were unsupported"),
+            )
+        });
+        let hardcoded = if untranslatable { hardcoded } else { &[] };
+        if failures.is_none() && files.is_none() && hardcoded.is_empty() {
             return Ok(());
         }
         let Some(token) = self.web_token().await? else {
@@ -895,6 +950,7 @@ impl Workbench {
         let web = self.web_client(Some(token))?;
         let cancel = CancellationToken::new();
         let install_id = lock(&self.0.preferences).installation_id;
+        let mut reports = Vec::new();
         for (kind, fingerprint, summary) in [failures, files].into_iter().flatten() {
             let mut report = AppReport::new(
                 kind,
@@ -906,10 +962,22 @@ impl Workbench {
             report.phase = Some("translate".into());
             report.source_lang = Some(job.record.source.clone());
             report.target_lang = Some(job.record.target.clone());
+            reports.push(report);
+        }
+        if !hardcoded.is_empty() {
+            reports.extend(
+                self.hardcoded_reports(job, hardcoded, &web, install_id)
+                    .await,
+            );
+        }
+        for report in reports {
             match web.send_report(&report, &cancel).await {
                 Ok(_) => {}
-                // A v7 server has no report route.
-                Err(WebError::Http { status: 404, .. }) => return Ok(()),
+                // A v7 server has no report route; a full hour's quota
+                // refuses the rest the same way.
+                Err(WebError::Http {
+                    status: 404 | 429, ..
+                }) => return Ok(()),
                 Err(error) => return Err(detail(error)),
             }
         }

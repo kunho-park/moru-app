@@ -105,7 +105,7 @@ pub(super) async fn preview(
                     batch.keys().map(String::as_str).zip(sources()),
                 );
                 saved.retain(|rule| !ledger.supersedes(rule));
-                let mut own = labels.terms(sources());
+                let mut own = labels.terms(batch.keys().map(String::as_str).zip(sources()));
                 own.extend(
                     ledger
                         .select(batch.keys().map(String::as_str).zip(sources()), || false)
@@ -140,7 +140,7 @@ pub(super) async fn preview(
                         } else if let Some(raw) = translations.swap_remove(key) {
                             protected
                                 .restore(&raw)
-                                .map(|text| labels.apply(&record.target, &base.source, text))
+                                .map(|text| labels.apply(&record.target, key, &base.source, text))
                                 .map_err(|_| {
                                     vec!["The model changed protected placeholders".to_owned()]
                                 })

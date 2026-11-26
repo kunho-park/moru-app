@@ -18,10 +18,13 @@ use std::collections::HashMap;
 
 use indexmap::IndexMap;
 use moru_core::entry::{TranslationFiller, translation_filler};
+use moru_core::glossary::filter::IndexedTerms;
 use moru_core::glossary::miner::clean_text;
 use moru_core::glossary::{TermOrigin, TermRule};
 use moru_core::placeholder;
 use serde::{Deserialize, Serialize};
+
+use crate::sources::ruled_otherwise;
 
 /// Rules one job settles at most, the most frequent heads first. Generic
 /// labels (`Energy:`, `Tier 1:`, `Mode:`) are frequent too, so the cap leaves
@@ -285,11 +288,13 @@ pub fn infer<'a>(
     )
 }
 
-/// A job's settled rules, found by normalized head.
+/// A job's settled rules, found by normalized head. A row the person's own
+/// glossary covers with another rendering of its head keeps that rule.
 #[derive(Debug, Clone, Default)]
 pub struct LabelRules {
     rules: Vec<LabelRule>,
     by_head: HashMap<String, usize>,
+    own: Option<IndexedTerms>,
 }
 
 impl LabelRules {
@@ -298,33 +303,49 @@ impl LabelRules {
         for (i, rule) in rules.iter().enumerate() {
             by_head.entry(normalize(&rule.source)).or_insert(i);
         }
-        LabelRules { rules, by_head }
+        LabelRules {
+            rules,
+            by_head,
+            own: None,
+        }
+    }
+
+    /// Defer to `glossary`, the job's prompted rules, key by key.
+    pub fn with_glossary(mut self, glossary: Option<&IndexedTerms>) -> Self {
+        self.own = glossary.cloned();
+        self
     }
 
     pub fn rules(&self) -> &[LabelRule] {
         &self.rules
     }
 
-    fn find<'s>(&self, source: &'s str) -> Option<(usize, &'s str)> {
+    fn find<'s>(&self, key: &str, source: &'s str) -> Option<(usize, &'s str)> {
         if self.rules.is_empty() {
             return None;
         }
         let (head, _) = label(source)?;
-        Some((*self.by_head.get(&normalize(head))?, head))
+        let index = *self.by_head.get(&normalize(head))?;
+        let ruled = self
+            .own
+            .as_ref()
+            .is_some_and(|own| ruled_otherwise(own, key, head, &self.rules[index].target));
+        (!ruled).then_some((index, head))
     }
 
-    /// The rule for `source`'s label head, with the head as written there.
-    pub fn rule_for<'s>(&self, source: &'s str) -> Option<(&LabelRule, &'s str)> {
-        self.find(source)
+    /// The rule for the label head of `source` at `key`, with the head as
+    /// written there.
+    pub fn rule_for<'s>(&self, key: &str, source: &'s str) -> Option<(&LabelRule, &'s str)> {
+        self.find(key, source)
             .map(|(index, head)| (&self.rules[index], head))
     }
 
-    /// The rules a batch of `sources` is prompted with, as glossary terms:
-    /// each rule once, with the batch's spellings of the head.
-    pub fn terms<'s>(&self, sources: impl IntoIterator<Item = &'s str>) -> Vec<TermRule> {
+    /// The rules a batch of `(key, source)` rows is prompted with, as
+    /// glossary terms: each rule once, with the batch's spellings of the head.
+    pub fn terms<'s>(&self, rows: impl IntoIterator<Item = (&'s str, &'s str)>) -> Vec<TermRule> {
         let mut used: IndexMap<usize, Vec<&str>> = IndexMap::new();
-        for source in sources {
-            if let Some((index, head)) = self.find(source) {
+        for (key, source) in rows {
+            if let Some((index, head)) = self.find(key, source) {
                 let spellings = used.entry(index).or_default();
                 if !spellings.contains(&head) {
                     spellings.push(head);
@@ -347,8 +368,8 @@ impl LabelRules {
 
     /// `translated` with the rule's rendering as its head, when the answer
     /// still reads `X: rest` and `X` is another rendering.
-    pub fn repair(&self, source: &str, translated: &str) -> Option<String> {
-        let (rule, _) = self.rule_for(source)?;
+    pub fn repair(&self, key: &str, source: &str, translated: &str) -> Option<String> {
+        let (rule, _) = self.rule_for(key, source)?;
         let (start, end) = translated_head(translated)?;
         if translated[start..end].contains(rule.target.as_str()) {
             return None;
@@ -363,8 +384,14 @@ impl LabelRules {
 
     /// A fresh answer with the rule's head put back. A blank or copied
     /// answer stays as it is, so the unchanged retry still redoes it.
-    pub fn apply(&self, target_locale: &str, source: &str, translated: String) -> String {
-        match self.repair(source, &translated) {
+    pub fn apply(
+        &self,
+        target_locale: &str,
+        key: &str,
+        source: &str,
+        translated: String,
+    ) -> String {
+        match self.repair(key, source, &translated) {
             Some(fixed)
                 if translation_filler(target_locale, source, &translated)
                     != Some(TranslationFiller::BlankOrCopied) =>
@@ -377,8 +404,8 @@ impl LabelRules {
 
     /// A label entry whose translation lacks the rule's rendering, reported
     /// in the validator's glossary wording, which the review screen reads.
-    pub fn mismatch(&self, source: &str, translated: &str) -> Option<String> {
-        let (rule, head) = self.rule_for(source)?;
+    pub fn mismatch(&self, key: &str, source: &str, translated: &str) -> Option<String> {
+        let (rule, head) = self.rule_for(key, source)?;
         (!translated.contains(rule.target.as_str())).then(|| {
             format!(
                 "Glossary term mismatch: source has '{head}' but translation doesn't contain '{}'",
@@ -549,7 +576,7 @@ mod tests {
     #[test]
     fn repair_replaces_only_a_head_that_kept_the_label_shape() {
         let rules = rules(&[("Better Blockz", "베터 블록즈"), ("Chisel", "Chisel")]);
-        let repair = |source, translated| rules.repair(source, translated);
+        let repair = |source, translated| rules.repair("k", source, translated);
         assert_eq!(
             repair("Better Blockz: Iron Slate", "Better Blockz: 금속 구역 철").as_deref(),
             Some("베터 블록즈: 금속 구역 철")
@@ -583,34 +610,72 @@ mod tests {
         }
         assert_eq!(
             rules
-                .mismatch("Better Blockz: Iron Slate", "철 슬레이트 - Better Blockz")
+                .mismatch(
+                    "k",
+                    "Better Blockz: Iron Slate",
+                    "철 슬레이트 - Better Blockz"
+                )
                 .as_deref(),
             Some(
                 "Glossary term mismatch: source has 'Better Blockz' but translation doesn't contain '베터 블록즈'"
             )
         );
         assert_eq!(
-            rules.mismatch("Better Blockz: Iron Slate", "베터 블록즈: 철"),
+            rules.mismatch("k", "Better Blockz: Iron Slate", "베터 블록즈: 철"),
             None
         );
-        assert_eq!(rules.mismatch("Use the Better Blockz set", "세트"), None);
+        assert_eq!(
+            rules.mismatch("k", "Use the Better Blockz set", "세트"),
+            None
+        );
     }
 
     #[test]
     fn batch_terms_carry_each_rule_once_with_the_batch_spellings() {
         let rules = rules(&[("Better Blockz", "베터 블록즈"), ("Note", "참고")]);
-        let terms = rules.terms([
-            "BetterBlockz: Azur",
-            "Better Blockz: Bitt",
-            "Better Blockz: Korp",
-            "Note Block",
-            "A note: about blocks",
-        ]);
+        let terms = rules.terms(
+            [
+                "BetterBlockz: Azur",
+                "Better Blockz: Bitt",
+                "Better Blockz: Korp",
+                "Note Block",
+                "A note: about blocks",
+            ]
+            .map(|source| ("k", source)),
+        );
         assert_eq!(terms.len(), 1);
         assert_eq!(terms[0].source, "Better Blockz");
         assert_eq!(terms[0].aliases, ["BetterBlockz"]);
         assert_eq!(terms[0].target, "베터 블록즈");
-        assert!(rules.terms(["Note: read the guide"])[0].source == "Note");
+        assert!(rules.terms([("k", "Note: read the guide")])[0].source == "Note");
+    }
+
+    /// `Charge:` heads where the person's glossary has `Charge` → 돌진 for
+    /// `b.*` keys: those rows keep it; the label rule holds elsewhere.
+    #[test]
+    fn a_row_under_the_persons_scoped_rule_keeps_its_head() {
+        use moru_core::glossary::filter::IndexedTerms;
+        use moru_core::glossary::{TermOrigin, TermRule};
+        let own = IndexedTerms::new(vec![
+            TermRule::new("Charge", "돌진", TermOrigin::Manual).with_scope(["b.*"]),
+        ]);
+        let rules = rules(&[("Charge", "충전")]).with_glossary(Some(&own));
+        let apply = |key, source, translated: &str| {
+            rules.apply("ko_kr", key, source, translated.to_owned())
+        };
+        assert_eq!(apply("b.y", "Charge: Spear", "돌진: 창"), "돌진: 창");
+        assert_eq!(
+            apply("a.x", "Charge: Battery", "차지: 배터리"),
+            "충전: 배터리"
+        );
+        assert!(rules.terms([("b.y", "Charge: Spear")]).is_empty());
+        assert_eq!(rules.terms([("a.x", "Charge: Battery")]).len(), 1);
+        assert_eq!(rules.mismatch("b.z", "Charge: Horn", "돌진: 뿔"), None);
+        assert!(
+            rules
+                .mismatch("a.x", "Charge: Battery", "차지: 배터리")
+                .is_some()
+        );
     }
 
     #[test]

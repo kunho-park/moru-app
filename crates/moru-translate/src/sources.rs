@@ -176,3 +176,23 @@ impl TmMemory {
         )
     }
 }
+
+/// The rule `index` gives `term` as a whole at `key`: the per-key selection
+/// prompts use, scope precedence included.
+pub(crate) fn covering_rule(index: &StaticTerms, key: &str, term: &str) -> Option<TermRule> {
+    let term = term.to_lowercase();
+    index
+        .select([(key, term.as_str())])
+        .into_iter()
+        .find(|rule| {
+            rule.surfaces()
+                .iter()
+                .any(|surface| surface.to_lowercase() == term)
+        })
+}
+
+/// Whether a rule of `index` covers `term` at `key` with a rendering that
+/// `target` lacks: such a row keeps the rule's rendering.
+pub(crate) fn ruled_otherwise(index: &StaticTerms, key: &str, term: &str, target: &str) -> bool {
+    covering_rule(index, key, term).is_some_and(|rule| !target.contains(rule.target.as_str()))
+}

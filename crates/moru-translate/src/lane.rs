@@ -38,7 +38,7 @@ use crate::model::{BoxFuture, TranslationModel};
 use crate::previous::Previous;
 use crate::prompt::{self, Prompts, Tier};
 use crate::rules::{self, Candidate, LabelRules};
-use crate::sources::{TermSource, TmMemory};
+use crate::sources::{TermSource, TmMemory, covering_rule};
 use crate::terms::desk::Desk;
 use crate::terms::ledger::LedgerView;
 use crate::terms::{TermLog, TermMessage};
@@ -907,9 +907,11 @@ impl<'a> Lane<'a> {
             .names
             .select_controlled(texts(), || self.stopping())?;
         own.extend(
-            bindings
-                .labels
-                .terms(batch.keys().map(|key| prepared_source[key].as_str())),
+            bindings.labels.terms(
+                batch
+                    .keys()
+                    .map(|key| (key.as_str(), prepared_source[key].as_str())),
+            ),
         );
         own.extend(
             ledger
@@ -1069,7 +1071,9 @@ impl<'a> Lane<'a> {
                             // An answer that kept another rendering of a ruled
                             // head gets the job's; a copy still gets its retry.
                             let restored =
-                                bindings.labels.apply(&self.pair().target, source, restored);
+                                bindings
+                                    .labels
+                                    .apply(&self.pair().target, key, source, restored);
                             prepared.translated.insert(key.clone(), restored.clone());
                             settled.push((key.clone(), source_digest(source), restored.clone()));
                             answered.push((key.clone(), out.clone()));
@@ -1349,23 +1353,38 @@ impl<'a> Lane<'a> {
         if let Some(saved) = self.resume.and_then(|state| state.label_rules(self.pair())) {
             return Some(LabelRules::new(saved.to_vec()));
         }
+        // A row the person's glossary covers for its head is settled by that
+        // rule: it neither counts toward a job-wide head nor votes on one.
+        // Looked up only when a row has a label head: preparing a glossary
+        // is for rows that need it.
+        let base = std::sync::LazyLock::new(|| self.terms.index(self.pair()));
+        let ruled = |key: &str, source: &str| {
+            let Some((head, _)) = rules::label(source) else {
+                return false;
+            };
+            (*base).is_some_and(|base| covering_rule(base, key, head).is_some())
+        };
+        let ruled = &ruled;
         let pending = prepared.iter().flat_map(|file| {
             file.to_translate
                 .keys()
+                .filter(move |key| !ruled(key, &file.source[*key]))
                 .map(move |key| (file.rel.as_str(), key.as_str(), file.source[key].as_str()))
         });
-        let settled = prepared
-            .iter()
-            .flat_map(|file| file.known.keys().map(move |key| file.source[key].as_str()));
+        let settled = prepared.iter().flat_map(|file| {
+            file.known
+                .keys()
+                .filter(move |key| !ruled(key, &file.source[*key]))
+                .map(move |key| file.source[key].as_str())
+        });
         let found = rules::candidates(pending, settled, || self.stopping())?;
         if found.is_empty() {
             return Some(LabelRules::default());
         }
         self.preparing("rules", None, None);
         tokio::task::yield_now().await;
-        // A name the glossary, the ledger or a definer entry already binds
-        // keeps that binding.
-        let base = self.terms.index(self.pair());
+        // A name the ledger or a definer entry already binds keeps that
+        // binding; the glossary's names were left out above, row by row.
         let ledger = self.desk.view();
         let mut open = Vec::new();
         for candidate in found {
@@ -1382,26 +1401,6 @@ impl<'a> Lane<'a> {
             if defined {
                 continue;
             }
-            if let Some(base) = base {
-                let texts = candidate
-                    .spellings
-                    .iter()
-                    .map(|spelling| (candidate.key.as_str(), spelling.as_str()));
-                let selected = base.select_controlled(texts, || self.stopping())?;
-                let covered = selected
-                    .iter()
-                    .flat_map(|rule| rule.surfaces())
-                    .any(|surface| {
-                        let surface = surface.to_lowercase();
-                        candidate
-                            .spellings
-                            .iter()
-                            .any(|spelling| spelling.to_lowercase() == surface)
-                    });
-                if covered {
-                    continue;
-                }
-            }
             open.push(candidate);
         }
         if open.is_empty() {
@@ -1410,6 +1409,7 @@ impl<'a> Lane<'a> {
         let known = prepared.iter().flat_map(|file| {
             file.known
                 .iter()
+                .filter(move |(key, _)| !ruled(key, &file.source[*key]))
                 .map(move |(key, text)| (file.source[key].as_str(), text.as_str()))
         });
         let targets = rules::infer(&open, known, || self.stopping())?;
@@ -1645,7 +1645,7 @@ impl<'a> Lane<'a> {
             for (key, translated) in part {
                 let mut found = issues.remove(key.as_str()).unwrap_or_default();
                 let source = &file.source[key];
-                found.extend(bindings.labels.mismatch(source, translated));
+                found.extend(bindings.labels.mismatch(key, source, translated));
                 found.extend(file.notes.remove(key.as_str()).unwrap_or_default());
                 if errors.contains(key.as_str()) {
                     self.emit(LaneEvent::EntryFailed {
@@ -1784,6 +1784,11 @@ impl<'a> Lane<'a> {
             self.desk.note_label_rules(labels.rules());
             self.desk
                 .forget(labels.rules().iter().map(|rule| rule.source.as_str()));
+            let labels = if labels.rules().is_empty() {
+                labels
+            } else {
+                labels.with_glossary(self.terms.index(self.pair()))
+            };
             bindings.labels = labels;
             self.with_desk(self.wave(&mut prepared, Wave::Names, Some(graph), &bindings))
                 .await;

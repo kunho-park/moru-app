@@ -110,24 +110,16 @@ impl<'a> Lane<'a> {
     /// The person's glossary's winning rule for `term` as a whole at `key`,
     /// as `(target, key_scope)`: the same per-key selection prompts use.
     fn base_reading(&self, key: &str, term: &str) -> Option<(String, Vec<String>)> {
-        let index = self.terms.index(self.pair())?;
-        let term = term.to_lowercase();
-        index
-            .select([(key, term.as_str())])
-            .into_iter()
-            .find(|rule| {
-                rule.surfaces()
-                    .iter()
-                    .any(|surface| surface.to_lowercase() == term)
-            })
-            .map(|rule| (rule.target, rule.key_scope))
+        let rule = crate::sources::covering_rule(self.terms.index(self.pair())?, key, term)?;
+        Some((rule.target, rule.key_scope))
     }
 
     /// A row the person's own rule covers with another rendering than
     /// `target` keeps that rule's rendering.
     fn ruled_otherwise(&self, key: &str, term: &str, target: &str) -> bool {
-        self.base_reading(key, term)
-            .is_some_and(|(ruled, _)| !target.contains(ruled.as_str()))
+        self.terms
+            .index(self.pair())
+            .is_some_and(|index| crate::sources::ruled_otherwise(index, key, term, target))
     }
 
     /// Read a finished batch's rows (`key`, the model's protected answer)
@@ -430,7 +422,7 @@ impl<'a> Lane<'a> {
                     let restored =
                         bindings
                             .labels
-                            .apply(&self.pair().target, &source[key], restored);
+                            .apply(&self.pair().target, key, &source[key], restored);
                     let term = moru_core::glossary::miner::clean_text(&source[key]);
                     if self.ruled_otherwise(key, &term, &restored) {
                         continue;

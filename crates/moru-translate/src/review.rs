@@ -318,7 +318,10 @@ impl<'a> Review<'a> {
         unique(selected.iter())?;
         let snapshot = self.snapshot()?;
         let glossary = self.glossary(&snapshot.record)?;
-        let labels = self.job.label_rules()?;
+        let labels = self
+            .job
+            .label_rules()?
+            .with_glossary(Some(glossary.index()));
         let ledger = self.job.ledger()?;
         retranslate::preview(snapshot, &glossary, &labels, &ledger, selected, model).await
     }

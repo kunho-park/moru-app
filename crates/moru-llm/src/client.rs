@@ -102,12 +102,7 @@ impl Client {
             // A request that cannot be built is never sent.
             return 0.0;
         };
-        // Without a cap on the wire the provider stops at the model's own.
-        let output = wire
-            .output_cap()
-            .or(self.model.max_tokens)
-            .or(request.max_tokens)
-            .unwrap_or(0);
+        let output = output_of(&wire, &self.model, request);
         crate::cost::ceiling_usd(
             cost,
             crate::cost::prompt_token_bound(request),
@@ -201,6 +196,46 @@ impl Client {
             message
         })
     }
+}
+
+/// The output tokens one call with `request` lets `model` bill, thinking
+/// included, as a client with the default reasoning level `effort`
+/// ([`Client::with_default_effort`]) builds it: what [`Client::ceiling_usd`]
+/// holds for the answer. `None` when the request cannot be built at that
+/// level, so such a call never goes out.
+pub fn output_tokens(model: &Model, effort: Option<Effort>, request: &Request) -> Option<u64> {
+    let wire = build_at(model, effort, request)?;
+    Some(output_of(&wire, model, request))
+}
+
+/// The thinking the reasoning level `effort` adds to one call with
+/// `request`: the room its request makes on top of the answer's cap — the
+/// level's budget where the protocol raises the cap for thinking
+/// (Anthropic, Google), none where thinking stays inside it (OpenAI). Zero
+/// when either request cannot be built.
+pub fn thinking_tokens(model: &Model, effort: Effort, request: &Request) -> u64 {
+    let sent = |effort| build_at(model, effort, request)?.sent_cap();
+    match (sent(Some(effort)), sent(None)) {
+        (Some(thinking), Some(answer)) => thinking.saturating_sub(answer),
+        _ => 0,
+    }
+}
+
+/// `request` as a client with the default reasoning level `effort` builds
+/// it for `model`, without a credential.
+fn build_at(model: &Model, effort: Option<Effort>, request: &Request) -> Option<WireRequest> {
+    let prepared = Prepared::new(model, request, None, EffortPolicy::Verified(effort));
+    wire::build(&prepared).ok()
+}
+
+/// The output tokens `wire`, built for `model` from `request`, lets it bill:
+/// the cap it carries, in whichever field its protocol uses, or the model's
+/// own where it sends none, since the provider then stops there.
+fn output_of(wire: &WireRequest, model: &Model, request: &Request) -> u64 {
+    wire.output_cap()
+        .or(model.max_tokens)
+        .or(request.max_tokens)
+        .unwrap_or(0)
 }
 
 /// The events of one turn.
@@ -390,5 +425,99 @@ pub(crate) fn fail(decoder: &mut dyn Decoder, failure: Failure, events: &mut Vec
             ErrorReason::Error
         },
         message: message.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::catalog;
+    use crate::types::{Message, UserContent};
+
+    /// A call asking for 8,192 answer tokens, as a translation batch does.
+    fn call() -> Request {
+        Request {
+            messages: vec![Message::User(UserContent::Text("Translate.".into()))],
+            max_tokens: Some(8_192),
+            ..Request::default()
+        }
+    }
+
+    fn model(provider: &str, id: &str) -> &'static Model {
+        catalog().model(provider, id).unwrap()
+    }
+
+    #[test]
+    fn anthropic_adds_the_levels_thinking_budget() {
+        let haiku = model("anthropic", "claude-haiku-4-5");
+        assert_eq!(output_tokens(haiku, None, &call()), Some(8_192));
+        assert_eq!(
+            output_tokens(haiku, Some(Effort::Low), &call()),
+            Some(12_288)
+        );
+        assert_eq!(
+            output_tokens(haiku, Some(Effort::XHigh), &call()),
+            Some(40_960)
+        );
+        assert_eq!(thinking_tokens(haiku, Effort::Low, &call()), 4_096);
+        assert_eq!(thinking_tokens(haiku, Effort::XHigh, &call()), 32_768);
+        // Adaptive thinking leaves the same room.
+        let adaptive = model("anthropic", "claude-haiku-5-5");
+        assert_eq!(
+            output_tokens(adaptive, Some(Effort::Medium), &call()),
+            Some(16_384)
+        );
+        assert_eq!(thinking_tokens(adaptive, Effort::Medium, &call()), 8_192);
+        // A level the model lacks is never sent.
+        assert_eq!(output_tokens(haiku, Some(Effort::Max), &call()), None);
+        assert_eq!(thinking_tokens(haiku, Effort::Max, &call()), 0);
+    }
+
+    #[test]
+    fn google_adds_the_levels_headroom() {
+        // A budget: the hold counts it again on top of the raised cap, in
+        // case the provider bills it beside the answer.
+        let flash = model("google", "gemini-2.5-flash");
+        assert_eq!(thinking_tokens(flash, Effort::High, &call()), 24_576);
+        assert_eq!(
+            output_tokens(flash, Some(Effort::High), &call()),
+            Some(8_192 + 2 * 24_576)
+        );
+        // A level: its headroom over the lowest, which the model always
+        // thinks at.
+        let leveled = model("google", "gemini-3-flash-preview");
+        assert_eq!(
+            output_tokens(leveled, Some(Effort::High), &call()),
+            Some(24_576)
+        );
+        assert_eq!(output_tokens(leveled, None, &call()), Some(9_216));
+        assert_eq!(thinking_tokens(leveled, Effort::High, &call()), 15_360);
+    }
+
+    #[test]
+    fn openai_keeps_thinking_inside_the_answers_cap() {
+        let mini = model("openai", "gpt-5-mini");
+        assert_eq!(output_tokens(mini, None, &call()), Some(8_192));
+        assert_eq!(
+            output_tokens(mini, Some(Effort::High), &call()),
+            Some(8_192)
+        );
+        assert_eq!(thinking_tokens(mini, Effort::High, &call()), 0);
+    }
+
+    #[test]
+    fn the_hold_counts_the_same_output() {
+        let haiku = model("anthropic", "claude-haiku-4-5");
+        let client = Client::new(haiku.clone(), Some("key".into()))
+            .with_default_effort(Some(Effort::Medium));
+        let output = output_tokens(haiku, Some(Effort::Medium), &call()).unwrap();
+        let held = crate::cost::ceiling_usd(
+            &haiku.cost,
+            crate::cost::prompt_token_bound(&call()),
+            output,
+            false,
+            None,
+        );
+        assert_eq!(client.ceiling_usd(&call()), held);
     }
 }

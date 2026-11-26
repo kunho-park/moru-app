@@ -42,6 +42,6 @@ pub use lane::{
 };
 pub use model::{MockScript, Reply, ScriptedModel, TranslationModel};
 pub use run::{JobRun, export, file_outputs, lane_files, run_job, run_job_with_terms};
-pub use slow::RemoteBatches;
+pub use slow::{Item, RemoteBatches};
 pub use sources::{StaticTerms, TermSource, TmMemory, glossary_version};
 pub use terms::TermMessage;

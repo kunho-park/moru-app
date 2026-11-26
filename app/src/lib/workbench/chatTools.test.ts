@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
-import type { ChatEvent, DesktopClient, Job, JobEvent, LauncherInstance, ReviewRow, Scan, Settings, ToolReply } from './ipc';
+import type { AiReview, ChatEvent, DesktopClient, Job, JobEvent, LauncherInstance, ReviewRow, RowId, Scan, Settings, ToolReply } from './ipc';
 import { translationDefaults } from './translationDefaults';
 
 // Compile runes modules (`*.svelte.ts`) so the real workbench state runs here.
@@ -52,7 +52,7 @@ type Step = { call: string; args: Record<string, unknown> } | { text: string } |
 
 /** A fake bridge: the native commands the window calls, and a chat model
  * that plays `steps`, waiting for the window's answer to each call. */
-function bridge(steps: Step[], options: { approve?: boolean; rows?: ReviewRow[] } = {}) {
+function bridge(steps: Step[], options: { approve?: boolean; rows?: ReviewRow[]; review?: (rows: RowId[]) => AiReview } = {}) {
   const calls: { command: string; args: Record<string, unknown> }[] = [];
   const replies: ToolReply[] = [];
   const prompts: string[] = [];
@@ -111,6 +111,8 @@ function bridge(steps: Step[], options: { approve?: boolean; rows?: ReviewRow[] 
         case 'start_job': return startJob(event => onEvent?.(event));
         case 'workspace_state': return { jobs: [] };
         case 'review_rows': return options.rows ?? [];
+        case 'review_batches': return [];
+        case 'review_ai': return options.review!(args.rows as RowId[]);
         case 'apply_to_instance': return { status: 'applied', applied: {
           applied_ms: 1, resource_pack: 'Alpha 한글패치 1.2.0.zip', enabled: true, language: 'ko_kr', created: 3, replaced: 1, behind: false,
         } };
@@ -219,6 +221,24 @@ test('pack text in rows reaches the model as a quoted value and starts nothing',
   expect(cards(wb)[0]?.summary).toBe('1줄');
   expect(calls.map(call => call.command)).not.toContain('publish_job');
   expect(calls.find(call => call.command === 'chat')?.args.state).toMatchObject({ conversation: 'job', job: { name: 'Alpha', state: 'completed' } });
+});
+
+test("the chat's AI review counts the rows its run took, not the rows the window sent", async () => {
+  const rows = Array.from({ length: 40 }, (_, n): ReviewRow => ({
+    id: { file: 'kubejs/assets/a/lang/en_us.json', key: `quest.${n}`, source_digest: `d${n}` }, source_text: `Stage ${n}`,
+    translated_text: `단계 ${n}`, status: 'failed', errors: ['Missing argument'], revision: 0, reviewed: false, changed: false,
+  }));
+  // One run takes the first 24 rows it is sent.
+  const { wb, calls, replies } = bridge([{ call: 'ai_review', args: {} }], { rows, review: sent => ({
+    model: 'ollama/translator', merge_model: null, merge_error: null, rows: sent.slice(0, 24),
+    preview: { job: null, changes: [], failures: [] }, findings: [], switches: [],
+  }) });
+  wb.settings = settings('ollama/translator');
+  wb.jobs = [job('job-1')];
+  wb.showJob('job-1');
+  await wb.sendChat('문제 줄 검수해줘');
+  expect(calls.find(call => call.command === 'review_ai')?.args.rows).toHaveLength(40);
+  expect(replies[0]).toMatchObject({ status: 'done', result: { reviewed: 24, left: 16 } });
 });
 
 test('a question waits for a button or typed text from the person', async () => {

@@ -26,7 +26,7 @@
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { termCopy } from './termCopy';
   import { proposalLine } from './termDesk';
-  import { jobName, type WorkbenchState } from './state.svelte';
+  import { estimate, jobName, type WorkbenchState } from './state.svelte';
 
   let { wb }: { wb: WorkbenchState } = $props();
   let message = $state('');
@@ -276,7 +276,7 @@
         <div class="byline"><AnvilMark class="h-3.5 w-4 text-cream" /><span>moru</span>{#if job.model}<span title={job.model}>· {modelName(job.model, facts.find(job.model))}</span>{/if}{#if job.reasoning_effort}<span>· {settingsCopy[wb.locale].effort} {settingsCopy[wb.locale][job.reasoning_effort]}</span>{/if}<span>· {wb.time(run?.started ?? job.created_ms)}</span></div>
         {#if job.state === 'completed'}<details class="prior-steps"><summary>{wb.text.preparing} · {wb.text.plan}</summary>{@render steps()}</details>{:else}{@render steps()}{/if}
         {#if run?.error}<Notice text={wb.text} notice={{ title: 'error', detail: run.error }} />{/if}
-        {#if scan && job.state !== 'completed'}<div class="model-strip"><small>{wb.text.translateModel}</small><b title={job.model}>{modelName(job.model, facts.find(job.model))}</b>{#if local}<span>{wb.text.localCost}</span>{:else if !job.reasoning_effort && scan.estimate_expected_usd != null}<span>{wb.text.estimate} {wb.money(scan.estimate_expected_usd)}</span>{/if}</div>{/if}
+        {#if scan && job.state !== 'completed'}{@const shown = estimate(scan, job.slow)}<div class="model-strip"><small>{wb.text.translateModel}</small><b title={job.model}>{modelName(job.model, facts.find(job.model))}</b>{#if local}<span>{wb.text.localCost}</span>{:else if shown}<span>{wb.text.estimate} {wb.money(shown.low)}</span>{/if}</div>{/if}
         <div class="run-card">
           {#if job.state === 'running' || wb.liveId === job.id}<svg class="progress-ring" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="11" />{#if progressTotal && progressDone != null}<circle class="ring-value" cx="14" cy="14" r="11" pathLength="100" stroke-dasharray={Math.min(100,100*progressDone/progressTotal)+' 100'} />{/if}</svg>{:else if job.state === 'completed'}<Check class="ok-text" size={18}/>{:else}<Pause size={16}/>{/if}
           <div class="min-w-0 flex-1"><b>{run?.signal === 'cancel' ? words.stopping : run?.signal === 'pause' ? words.pausing : preparing ? words[preparing.phase] : wb.text[wb.jobStatus(job)]}{#if progressTotal != null && progressDone != null}{` · ${wb.number(progressDone)} / ${wb.number(progressTotal)}`}{/if}</b>
@@ -297,7 +297,7 @@
         {#if result && totals}
           <div class="result-band stack">
             <dl class="result-figures">
-              {#each [[wb.text.passed,wb.number(totals.translated)], [words.memoryHits,wb.number(totals.tm_hits)], [words.translationTime,wb.elapsed(Math.round(result.stats.duration_seconds))], local ? [lanes.cost,wb.text.localCost] : [wb.text.apiCost,job.api_price_known ? wb.money(result.stats.usage.cost) : '—'], [wb.text.failed,wb.number(totals.failed)]] as [label,value] (label)}<div><dt>{label}</dt><dd>{value}</dd></div>{/each}
+              {#each [[wb.text.passed,wb.number(totals.translated)], [words.memoryHits,wb.number(totals.tm_hits)], [words.translationTime,wb.elapsed(Math.round(result.stats.duration_seconds))], local ? [lanes.cost,wb.text.localCost] : [wb.text.apiCost,job.api_price_known ? wb.money(job.usage.cost) : '—'], [wb.text.failed,wb.number(totals.failed)]] as [label,value] (label)}<div><dt>{label}</dt><dd>{value}</dd></div>{/each}
             </dl>
             {#if totals.previous}<p class="factline">{wb.text.previousReuse.replace('{n}', wb.number(totals.previous))}</p>{/if}
             {#if totals.pending}<p class="factline">{wb.text.pending} {wb.number(totals.pending)}</p>{/if}

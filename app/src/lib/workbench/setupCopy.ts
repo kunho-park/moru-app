@@ -20,6 +20,7 @@ const words = {
   private: ['비공개', 'Private', '非公開', '不公开'],
   apiCatalog: ['공개 API 모델 목록', 'Public API catalog', '公開 API のモデル一覧', '公开 API 模型目录'],
   keyUnverified: ['키 저장 여부 미확인', 'Saved key not checked', 'キーの保存状況は未確認', '未检查密钥保存状态'],
+  keySaved: ['키 저장됨', 'Key saved', 'キー保存済み', '密钥已保存'],
   saveUnconfirmed: ['보안 저장소 응답을 확인하지 못했어요.', 'Could not confirm the key storage result.', 'キーチェーンの結果を確認できませんでした。', '无法确认密钥存储结果。'],
   savePending: ['보안 저장소 응답 대기', 'Waiting for key storage', 'キーチェーンの応答待ち', '等待密钥存储响应'],
   where: ['어디서', 'Provider', '提供元', '提供商'],

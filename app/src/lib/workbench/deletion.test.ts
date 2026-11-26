@@ -113,7 +113,7 @@ test('a job that is translating, or retrying its failed rows, counts as running'
   const { wb } = workbench(async ids => ({ deleted: ids, refused: [] }));
   const [a, b, c] = wb.jobs as [Job, Job, Job];
   wb.liveId = 'a';
-  wb.retries.set('b', { busy: true, started: 0, done: 0, total: null, controlId: null, cancelled: false, outcome: null, error: null });
+  wb.retries.set('b', { busy: true, started: 0, done: 0, total: null, controlId: null, cancelled: false, outcome: null, error: null, switched: null });
   expect([wb.jobRunning(a), wb.jobRunning(b), wb.jobRunning(c)]).toEqual([true, true, false]);
 });
 

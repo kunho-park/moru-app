@@ -21,8 +21,8 @@ use moru_translate::model::{echo, user_fields};
 use moru_translate::prompt::{Messages, SpeechLevel, TermStyle};
 use moru_translate::review::{Review, ReviewFilter, RowId};
 use moru_translate::{
-    EntryStatus, JobControl, JobOptions, JobRun, Lane, LaneConfig, LaneEvent, LaneFile, Reply,
-    ScriptedModel, StaticTerms, Stop, TmMemory, TransportPolicy, lane_files, run_job,
+    Budget, EntryStatus, JobControl, JobOptions, JobRun, Lane, LaneConfig, LaneEvent, LaneFile,
+    Reply, ScriptedModel, StaticTerms, Stop, TmMemory, TransportPolicy, lane_files, run_job,
 };
 use serde_json::{Value, json};
 
@@ -1744,6 +1744,82 @@ async fn pause_keeps_valid_rows_from_a_partial_answer_without_admitting_repairs(
     .unwrap();
     assert_eq!(complete.stop, Stop::Completed);
     assert_eq!(second.requests().len(), 1);
+    assert_eq!(requested_keys(&user_messages(&second)[0]), ["right"]);
+}
+
+#[tokio::test]
+async fn a_refused_repair_keeps_the_paid_first_answer_and_pauses_for_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut job = new_job(temp.path(), "ja_jp", "test/partial", plain_options());
+    let input = [LaneFile {
+        path: "menu.json".into(),
+        handler: "language".into(),
+        namespace: "fixture".into(),
+        source: IndexMap::from([
+            ("left".into(), "Open the door".into()),
+            ("right".into(), "Close the window".into()),
+        ]),
+        existing: IndexMap::new(),
+    }];
+    // The first answer misses a row and costs $0.50 of the $1 cap; the
+    // repair for that row may cost $0.60, and nothing else is out.
+    let model = ScriptedModel::new("test/partial", |_: &Messages| {
+        Reply::text(r#"{"translations":{"left":"ドアを開ける"}}"#).costing(1_000, 100, 0.5)
+    })
+    .with_ceiling(0.6);
+    let control = JobControl::new();
+    control.set_budget(Budget::new(Some(1.0), 0.0));
+    let terms = StaticTerms::default();
+    let outcome = run_job(
+        &mut job,
+        JobRun {
+            files: &input,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &control,
+            events: &|_| {},
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    // The repair never went out, and the job paused for its budget.
+    assert_eq!(model.requests().len(), 1);
+    let Stop::Paused(pause) = &outcome.stop else {
+        panic!("{:?}", outcome.stop);
+    };
+    assert_eq!(pause.reason, PauseReason::Budget);
+    assert_eq!(control.budget().refused_usd(), Some(0.6));
+    // The paid row is kept; the missing one waits for the next run.
+    assert_eq!(outcome.stats.pending_entries, 1);
+    let journal = job.checkpoint.load().unwrap();
+    assert!(
+        journal
+            .matches("menu.json", "left", &source_digest("Open the door"))
+            .is_some()
+    );
+    assert!((journal.usage.cost - 0.5).abs() < 1e-12);
+
+    // A larger cap sends only the missing row.
+    let second = ScriptedModel::new("test/partial", echo);
+    let resumed = JobControl::new();
+    resumed.set_budget(Budget::new(Some(5.0), journal.usage.cost));
+    let complete = run_job(
+        &mut job,
+        JobRun {
+            files: &input,
+            model: &second,
+            terms: &terms,
+            memory: None,
+            control: &resumed,
+            events: &|_| {},
+            transport: quick_transport(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(complete.stop, Stop::Completed);
     assert_eq!(requested_keys(&user_messages(&second)[0]), ["right"]);
 }
 

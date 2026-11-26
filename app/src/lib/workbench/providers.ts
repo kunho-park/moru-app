@@ -18,6 +18,8 @@ export const publicProviders = [
 ] as const;
 
 export const isLocalProvider = (id: string) => localProviders.some(([provider]) => provider === id);
+/** A `provider/model` id served by a runner on this computer. */
+export const isLocalModel = (id: string) => isLocalProvider(id.split('/', 1)[0]!);
 /** A translate model with a batch endpoint for slow mode: an API key on Anthropic's or OpenAI's own route
  * (`moru_llm::batch::Route`); the app's `anthropic` and `openai` providers are API keys only. */
 export const hasBatchRoute = (model: string) => /^(anthropic|openai)\//.test(model);

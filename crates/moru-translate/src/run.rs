@@ -177,10 +177,19 @@ pub async fn run_job_with_terms(
         });
         tokio::task::yield_now().await;
     }
-    let (resume, replay_complete) = job
+    let (mut resume, replay_complete) = job
         .checkpoint
         .replay(|| run.control.is_paused() || run.control.is_cancelled())
         .map_err(|e| JobError::Io(job.checkpoint.path().to_owned(), e))?;
+    // An interrupted replay may stop between a submission and its end: slow
+    // mode would ask about, and count, a batch it already collected. Its
+    // open submissions come from the whole journal instead.
+    if !replay_complete && let Some(state) = &mut resume {
+        state.remote = job
+            .checkpoint
+            .open_remote()
+            .map_err(|e| JobError::Io(job.checkpoint.path().to_owned(), e))?;
+    }
     if let Some(state) = &resume
         && state.identity() != header["identity"].as_str()
     {

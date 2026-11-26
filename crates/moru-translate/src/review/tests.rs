@@ -14,6 +14,7 @@ use tempfile::TempDir;
 
 use crate::job::{JobOptions, JobState, LedgerCall, RESULT_FILE, source_digest};
 use crate::lane::EntryResult;
+use crate::model::fallback::{ChainRole, FallbackModel, ModelSwitch, SwitchCause};
 use crate::model::{BoxFuture, Reply, ScriptedModel, TranslationModel, user_fields};
 use crate::prompt::translations_answer;
 
@@ -1340,6 +1341,80 @@ async fn a_failed_chunk_leaves_its_rows_unreviewed_and_a_failed_merge_keeps_the_
     );
 }
 
+/// The 검수 model and one fallback, chained as the app chains them.
+fn chained(primary: &Arc<ScriptedModel>, fallback: &Arc<ScriptedModel>) -> FallbackModel {
+    FallbackModel::new(
+        ChainRole::Review,
+        Box::new(Arc::clone(primary)),
+        vec![Box::new(Arc::clone(fallback))],
+        Duration::from_secs(120),
+    )
+}
+
+#[tokio::test]
+async fn a_reviewer_out_of_quota_hands_the_rest_of_the_run_to_its_fallback() {
+    let rows = blockz();
+    let fixture = Fixture::new(&rows);
+    let review = Review::new(&fixture.job);
+    let selected: Vec<_> = rows.iter().map(id).collect();
+    let primary = Arc::new(ScriptedModel::new(MODEL, |_| {
+        Reply::error(Some(429), "You exceeded your daily quota")
+    }));
+    let fallback = Arc::new(ScriptedModel::new("anthropic/fallback", review_reply));
+    let reviewer = chained(&primary, &fallback);
+    let result = review
+        .plan_ai_review(&selected)
+        .unwrap()
+        .run(alone(&reviewer))
+        .await
+        .unwrap();
+    // The first chunk's call moved; the second chunk and the merge went to
+    // the fallback straight away.
+    assert_eq!(primary.requests().len(), 1);
+    assert_eq!(fallback.requests().len(), 3);
+    assert_eq!(result.preview.changes.len(), 30);
+    assert!(result.preview.failures.is_empty());
+    assert_eq!(result.model, MODEL);
+    assert_eq!(
+        result.switches,
+        [ModelSwitch {
+            role: ChainRole::Review,
+            from: MODEL.into(),
+            to: "anthropic/fallback".into(),
+            cause: SwitchCause::Quota,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_chunk_fails_alone_and_never_moves_the_reviewer() {
+    const REFUSED: &str = "Your request was flagged by moderation (content_policy_violation)";
+    let rows = blockz();
+    let fixture = Fixture::new(&rows);
+    let review = Review::new(&fixture.job);
+    let selected: Vec<_> = rows.iter().map(id).collect();
+    let primary = Arc::new(ScriptedModel::new(MODEL, |messages| {
+        if messages.user.contains("quest.29") {
+            Reply::error(Some(403), REFUSED)
+        } else {
+            review_reply(messages)
+        }
+    }));
+    let fallback = Arc::new(ScriptedModel::new("anthropic/fallback", review_reply));
+    let reviewer = chained(&primary, &fallback);
+    let result = review
+        .plan_ai_review(&selected)
+        .unwrap()
+        .run(alone(&reviewer))
+        .await
+        .unwrap();
+    assert!(fallback.requests().is_empty());
+    assert!(result.switches.is_empty());
+    assert_eq!(result.preview.changes.len(), 24);
+    assert_eq!(result.preview.failures.len(), 6);
+    assert_eq!(result.preview.failures[0].errors, [REFUSED]);
+}
+
 #[tokio::test]
 async fn a_term_decision_after_the_review_makes_its_proposals_stale() {
     let entry = row("menu.a", "Tür öffnen", Some("Abre"), EntryStatus::Failed);
@@ -1410,6 +1485,10 @@ fn a_queue_counts_its_reviewer_calls_and_merges_run_by_run() {
             .iter()
             .all(|&bytes| bytes > 0 && bytes <= 32 * 1024)
     );
+    // A row whose source changed since the desk read it is left out too.
+    let mut stale = queue.clone();
+    stale[0].source_digest = source_digest("Better Blockz: Stufe 0, before");
+    assert_eq!(review.ai_review_calls(&stale).unwrap().rows, 99);
     // A run takes the selection's first 96 rows and says which.
     let plan = review.plan_ai_review(&queue[..96]).unwrap();
     let model = ScriptedModel::new(MODEL, |messages| {
@@ -1453,4 +1532,38 @@ async fn a_run_ends_before_a_row_no_request_can_carry() {
         review.plan_ai_review(&selected[2..]),
         Err(ReviewError::InvalidSelection(reason)) if reason.contains("too large")
     ));
+}
+
+#[tokio::test]
+async fn a_run_merges_in_no_more_calls_than_its_queue_counted() {
+    let rows = blockz();
+    let fixture = Fixture::new(&rows);
+    let review = Review::new(&fixture.job);
+    let selected: Vec<_> = rows.iter().map(id).collect();
+    let counted = review.ai_review_calls(&selected).unwrap();
+    assert_eq!((counted.reviews.len(), counted.merges.len()), (2, 1));
+    // Every suggestion is far longer than the text it replaces: by their own
+    // length these 30 would fill two merge calls.
+    let verbose = ScriptedModel::new(MODEL, |messages| {
+        let input: serde_json::Value = serde_json::from_str(&messages.user).unwrap();
+        let answers: Vec<_> = (0..input["rows"].as_array().unwrap().len())
+            .map(|row| json!({"row": row, "category": "style", "after": format!("{row} {}", "Bloques mejores. ".repeat(120))}))
+            .collect();
+        Reply::text(serde_json::to_string(&answers).unwrap())
+    });
+    let merger = ScriptedModel::new("anthropic/merger", |_| Reply::text("[]"));
+    let result = review
+        .plan_ai_review(&selected)
+        .unwrap()
+        .run(ReviewModels {
+            reviewer: &verbose,
+            merger: &merger,
+            concurrency: 2,
+            timeout: Duration::from_secs(10),
+        })
+        .await
+        .unwrap();
+    assert_eq!(merger.requests().len(), counted.merges.len());
+    assert_eq!(result.merge_model.as_deref(), Some("anthropic/merger"));
+    assert_eq!(result.preview.changes.len(), 30);
 }

@@ -1,45 +1,78 @@
 //! Anthropic Message Batches: one JSON request with every item's `params`,
-//! results as JSONL from the batch's `results` endpoint.
+//! results as JSONL from the batch's `results` endpoint. A batch keeps no
+//! tag of ours, so a lost one is told by its size among the batches made
+//! after the submit.
 
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 
-use super::{BatchClient, BatchError, BatchRequest, BatchResult, BatchState, BatchStatus, parse};
+use super::{BatchClient, BatchError, BatchResult, BatchState, BatchStatus, parse};
 use crate::catalog::Model;
 use crate::cost::now_ms;
 use crate::http::Frame;
-use crate::types::AssistantMessage;
+use crate::retry::parse_iso_ms;
+use crate::types::{AssistantMessage, Request};
 use crate::wire::anthropic::Stream;
 
 fn batches(client: &BatchClient) -> String {
     format!("{}/v1/messages/batches", client.base())
 }
 
+/// One item of the batch: `{"custom_id":…,"params":…}`.
+pub(super) fn push_item(out: &mut String, custom_id: &str, params: &str) {
+    out.push_str("{\"custom_id\":");
+    super::push_json_str(out, custom_id);
+    out.push_str(",\"params\":");
+    out.push_str(params);
+    out.push('}');
+}
+
 pub(super) async fn submit(
     client: &BatchClient,
-    headers: &[(String, String)],
-    requests: &[&BatchRequest],
+    requests: &[Request],
 ) -> Result<BatchStatus, BatchError> {
-    let items: Vec<Value> = requests
-        .iter()
-        .map(|request| json!({"custom_id": request.custom_id, "params": request.body}))
-        .collect();
-    let body = json!({ "requests": items }).to_string();
+    let mut body = String::from("{\"requests\":[");
+    let mut headers = None;
+    for item in client.items(requests) {
+        if headers.is_some() {
+            body.push(',');
+        }
+        push_item(&mut body, &item.custom_id, &item.body);
+        headers.get_or_insert(item.headers);
+    }
+    let Some(headers) = headers else {
+        return Err(super::no_requests());
+    };
+    body.push_str("]}");
+    let deadline = client.deadlines.upload_for(body.len());
     let text = client
         .call(
             Method::POST,
             &batches(client),
-            headers,
+            &headers,
             Some(("application/json", body.into_bytes())),
+            deadline,
+            true,
         )
         .await?;
-    status_of(&text)
+    super::created(status_of(&text))
+}
+
+/// A page of `limit` of the workspace's batches, newest first, after
+/// `after`.
+pub(super) fn list_url(client: &BatchClient, after: Option<&str>, limit: usize) -> String {
+    let mut url = format!("{}?limit={limit}", batches(client));
+    if let Some(after) = after {
+        url.push_str("&after_id=");
+        url.push_str(after);
+    }
+    url
 }
 
 pub(super) async fn status(client: &BatchClient, id: &str) -> Result<BatchStatus, BatchError> {
     let url = format!("{}/{id}", batches(client));
     let text = client
-        .call(Method::GET, &url, &client.auth_headers(), None)
+        .plain(Method::GET, &url, client.deadlines.call)
         .await?;
     status_of(&text)
 }
@@ -47,30 +80,25 @@ pub(super) async fn status(client: &BatchClient, id: &str) -> Result<BatchStatus
 pub(super) async fn cancel(client: &BatchClient, id: &str) -> Result<BatchStatus, BatchError> {
     let url = format!("{}/{id}/cancel", batches(client));
     let text = client
-        .call(Method::POST, &url, &client.auth_headers(), None)
+        .plain(Method::POST, &url, client.deadlines.call)
         .await?;
     status_of(&text)
 }
 
 /// Read from the documented endpoint rather than the batch's `results_url`,
 /// which would get the key wherever it points.
-pub(super) async fn results(
-    client: &BatchClient,
-    id: &str,
-) -> Result<Vec<BatchResult>, BatchError> {
+pub(super) async fn results(client: &BatchClient, id: &str) -> Result<String, BatchError> {
     let url = format!("{}/{id}/results", batches(client));
-    let text = client
-        .call(Method::GET, &url, &client.auth_headers(), None)
-        .await?;
-    Ok(text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter_map(|line| result(client, &line))
-        .collect())
+    client
+        .plain(Method::GET, &url, client.deadlines.download)
+        .await
 }
 
 fn status_of(text: &str) -> Result<BatchStatus, BatchError> {
-    let batch = parse(text, "a message batch")?;
+    batch_of(&parse(text, "a message batch")?)
+}
+
+pub(super) fn batch_of(batch: &Value) -> Result<BatchStatus, BatchError> {
     let id = batch["id"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -85,11 +113,16 @@ fn status_of(text: &str) -> Result<BatchStatus, BatchError> {
     Ok(BatchStatus {
         done,
         total: done + count("processing"),
+        // RFC 3339, such as `2024-09-24T18:37:24.100435Z`.
+        created_ms: batch["created_at"]
+            .as_str()
+            .and_then(parse_iso_ms)
+            .and_then(|ms| u64::try_from(ms).ok()),
         ..BatchStatus::new(id, state)
     })
 }
 
-fn result(client: &BatchClient, line: &Value) -> Option<BatchResult> {
+pub(super) fn result(client: &BatchClient, line: &Value) -> Option<BatchResult> {
     let custom_id = line["custom_id"].as_str()?.to_owned();
     let result = &line["result"];
     let message = match result["type"].as_str() {

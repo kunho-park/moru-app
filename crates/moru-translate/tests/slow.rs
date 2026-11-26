@@ -1,46 +1,119 @@
 //! Slow mode over a fake batch endpoint: a wave's batches go out as one
 //! remote batch, answers land like streamed ones, what failed goes out in the
-//! next round, a restarted job collects what it already sent, pause stops new
-//! rounds but still collects what is out, and cancel cancels it.
+//! next round, a restarted job collects what it already sent, and a
+//! submission goes out at most once — a lost answer or a crash before the
+//! batch id was kept is looked up, never sent again, and a batch adopted by
+//! mistake is given back — while pause returns at once, stop cancels, a
+//! refusal pauses resumably (as quota when it says so), throttling waits
+//! and then pauses, a batch the provider will not report on is given up once
+//! it has surely ended, and rounds are cut to the provider's limits and the
+//! budget's room.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use indexmap::IndexMap;
-use moru_llm::batch::{BatchError, BatchResult, BatchState, BatchStatus};
-use moru_llm::{AssistantMessage, Request};
+use moru_llm::batch::{
+    BatchError, BatchLimits, BatchResult, BatchState, BatchStatus, Lookup, Newest,
+};
+use moru_llm::retry::{self, Flag};
+use moru_llm::{AssistantMessage, Block, Message, Protocol, Request, StopReason, UserContent};
 use moru_translate::job::{JobDir, JobRecord, JobState, PauseReason, now_ms};
 use moru_translate::model::{BoxFuture, echo, messages_of, user_fields};
 use moru_translate::prompt::Messages;
 use moru_translate::{
-    Budget, EntryStatus, JobControl, JobOptions, JobRun, LaneEvent, LaneFile, LaneOutcome,
+    Budget, EntryStatus, Item, JobControl, JobOptions, JobRun, LaneEvent, LaneFile, LaneOutcome,
     RemoteBatches, Reply, ScriptedModel, StaticTerms, Stop, TranslationModel, TransportPolicy,
     run_job,
 };
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 const MODEL: &str = "anthropic/claude-haiku-5-5";
+
+/// What the fake does with the next submissions, in order.
+enum Plan {
+    /// Make the batch, then lose the answer on the way back.
+    LoseAnswer,
+    /// Someone else on the key makes a batch of as many requests first;
+    /// then the batch is made and the answer lost.
+    LoseAnswerAfterDecoy,
+    /// Lose the request on the way there: no batch, and no answer.
+    LoseRequest,
+    /// Make the batch and never answer: the app dies first.
+    Hang,
+    /// Refuse it outright: no batch.
+    Refuse(BatchError),
+}
 
 /// A provider's batch endpoint in memory: a batch ends once the test lets
 /// it, and `answers` answers each of its requests.
 struct FakeRemote {
     answers: ScriptedModel,
     state: Mutex<Fake>,
+    /// A submission reached the provider.
+    submitted: Notify,
 }
 
-#[derive(Default)]
+struct Made {
+    tag: String,
+    requests: Vec<Request>,
+    cancelled: bool,
+    /// Batches that had ended when this one was made.
+    ended_before: usize,
+}
+
 struct Fake {
     next: u64,
-    /// Every submission, in order: its id and requests.
-    batches: IndexMap<String, Vec<Request>>,
+    /// Every batch the provider made, in order.
+    batches: IndexMap<String, Made>,
     /// Batches stay running while held.
     held: bool,
+    /// Ids of the batches that ended, in order.
+    ended: Vec<String>,
     cancelled: Vec<String>,
     /// The most one request may cost.
     ceiling: f64,
+    limits: BatchLimits,
+    plans: VecDeque<Plan>,
+    /// Status calls never answer.
+    hang_status: bool,
+    /// Batches the provider will not report on.
+    unreported: HashSet<String>,
+    /// Cancel calls fail.
+    cancel_fails: bool,
+    /// Lookups tell a batch by its request count, as on Anthropic, rather
+    /// than by its tag.
+    by_count: bool,
+    /// Batches the job's lookups adopted, in order.
+    found: Vec<String>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Fake {
+            next: 0,
+            batches: IndexMap::new(),
+            held: false,
+            ended: Vec::new(),
+            cancelled: Vec::new(),
+            ceiling: 0.0,
+            limits: BatchLimits {
+                requests: 10_000,
+                bytes: 32 << 20,
+                input_tokens: None,
+            },
+            plans: VecDeque::new(),
+            hang_status: false,
+            unreported: HashSet::new(),
+            cancel_fails: false,
+            by_count: false,
+            found: Vec::new(),
+        }
+    }
 }
 
 impl FakeRemote {
@@ -48,6 +121,7 @@ impl FakeRemote {
         Arc::new(FakeRemote {
             answers: ScriptedModel::new(MODEL, respond),
             state: Mutex::default(),
+            submitted: Notify::new(),
         })
     }
 
@@ -59,9 +133,40 @@ impl FakeRemote {
         self.lock().held = held;
     }
 
-    /// The requests of each submission, in order.
+    /// The requests of each batch the provider made, in order.
     fn rounds(&self) -> Vec<Vec<Request>> {
-        self.lock().batches.values().cloned().collect()
+        self.lock()
+            .batches
+            .values()
+            .map(|made| made.requests.clone())
+            .collect()
+    }
+
+    fn make(&self, requests: &[Request], tag: &str) -> String {
+        let mut fake = self.lock();
+        fake.next += 1;
+        let id = format!("msgbatch_{}", fake.next);
+        let ended_before = fake.ended.len();
+        fake.batches.insert(
+            id.clone(),
+            Made {
+                tag: tag.to_owned(),
+                requests: requests.to_vec(),
+                cancelled: false,
+                ended_before,
+            },
+        );
+        id
+    }
+
+    fn state_of(&self, id: &str) -> BatchState {
+        let fake = self.lock();
+        let cancelled = fake.batches.get(id).is_some_and(|made| made.cancelled);
+        if cancelled || !fake.held {
+            BatchState::Ended
+        } else {
+            BatchState::Running
+        }
     }
 }
 
@@ -74,6 +179,48 @@ fn digest(request: &Request) -> String {
         .collect()
 }
 
+/// A result line as the fake provider keeps it.
+fn line(custom_id: &str, turn: &AssistantMessage) -> String {
+    json!({
+        "custom_id": custom_id,
+        "text": turn.text(),
+        "usage": turn.usage,
+        "stop": turn.stop_reason,
+        "error": turn.error_message,
+        "status": turn.error_status,
+        "error_id": turn.error_id,
+    })
+    .to_string()
+}
+
+fn turn_of(line: &Value) -> AssistantMessage {
+    let (provider, model) = MODEL.split_once('/').unwrap();
+    let mut turn = AssistantMessage::new(Protocol::Other("fake-batch".into()), provider, model);
+    let text = line["text"].as_str().unwrap_or_default();
+    if !text.is_empty() {
+        turn.content.push(Block::Text {
+            text: text.to_owned(),
+            signature: None,
+        });
+    }
+    turn.usage = serde_json::from_value(line["usage"].clone()).unwrap_or_default();
+    turn.stop_reason = serde_json::from_value(line["stop"].clone()).unwrap_or(StopReason::Stop);
+    turn.error_message = line["error"].as_str().map(str::to_owned);
+    turn.error_status = line["status"].as_u64().map(|status| status as u16);
+    turn.error_id = line["error_id"].as_u64().map(|id| id as u32);
+    turn
+}
+
+/// A request that never ran: cancelled before its turn.
+fn unrun() -> AssistantMessage {
+    let (provider, model) = MODEL.split_once('/').unwrap();
+    let mut turn = AssistantMessage::new(Protocol::Other("fake-batch".into()), provider, model);
+    turn.stop_reason = StopReason::Error;
+    turn.error_message = Some("The batch was cancelled before this request ran.".into());
+    turn.error_id = Some(retry::create(Flag::TRANSIENT));
+    turn
+}
+
 impl RemoteBatches for FakeRemote {
     fn model(&self) -> String {
         MODEL.to_owned()
@@ -83,62 +230,187 @@ impl RemoteBatches for FakeRemote {
         self.lock().ceiling
     }
 
-    fn custom_id(&self, request: &Request) -> Result<String, Box<AssistantMessage>> {
-        Ok(digest(request))
+    fn item(&self, request: &Request) -> Result<Item, Box<AssistantMessage>> {
+        let messages = messages_of(request);
+        let bytes = messages.system.len() + messages.user.len();
+        Ok(Item {
+            custom_id: digest(request),
+            bytes,
+            input_tokens: bytes.div_ceil(2) as u64,
+        })
+    }
+
+    fn limits(&self) -> BatchLimits {
+        self.lock().limits
     }
 
     fn submit<'a>(
         &'a self,
         requests: &'a [Request],
+        tag: &'a str,
     ) -> BoxFuture<'a, Result<BatchStatus, BatchError>> {
         Box::pin(async move {
-            let mut fake = self.lock();
-            fake.next += 1;
-            let id = format!("msgbatch_{}", fake.next);
-            fake.batches.insert(id.clone(), requests.to_vec());
-            Ok(BatchStatus::new(id, BatchState::Running))
+            let plan = self.lock().plans.pop_front();
+            match plan {
+                Some(Plan::Refuse(error)) => return Err(error),
+                Some(Plan::LoseRequest) => {
+                    return Err(lost("The connection dropped while uploading."));
+                }
+                Some(Plan::LoseAnswerAfterDecoy) => {
+                    let theirs: Vec<Request> = (0..requests.len())
+                        .map(|index| Request {
+                            system: vec!["Someone else's prompt.".into()],
+                            messages: vec![Message::User(UserContent::Text(format!(
+                                "their request {index}"
+                            )))],
+                            ..Request::default()
+                        })
+                        .collect();
+                    self.make(&theirs, "someone-else");
+                }
+                _ => {}
+            }
+            let id = self.make(requests, tag);
+            self.submitted.notify_one();
+            match plan {
+                Some(Plan::LoseAnswer | Plan::LoseAnswerAfterDecoy) => {
+                    Err(lost("The connection dropped before the answer."))
+                }
+                Some(Plan::Hang) => std::future::pending().await,
+                _ => Ok(BatchStatus::new(id, BatchState::Running)),
+            }
+        })
+    }
+
+    fn newest(&self) -> BoxFuture<'_, Result<Newest, BatchError>> {
+        Box::pin(async move {
+            Ok(Newest {
+                id: self.lock().batches.keys().last().cloned(),
+                at_ms: Some(now_ms()),
+            })
+        })
+    }
+
+    /// Lists newest first down to the batch newest before the submission:
+    /// on Anthropic the oldest of those as large, else the one tagged so.
+    fn find<'a>(
+        &'a self,
+        lookup: &'a Lookup<'a>,
+    ) -> BoxFuture<'a, Result<Option<BatchStatus>, BatchError>> {
+        Box::pin(async move {
+            let found = {
+                let mut fake = self.lock();
+                let mut found = None;
+                for (id, made) in fake.batches.iter().rev() {
+                    if lookup.after == Some(id.as_str()) {
+                        break;
+                    }
+                    if lookup.known.contains(id) {
+                        continue;
+                    }
+                    if fake.by_count {
+                        if made.requests.len() as u64 == lookup.requests {
+                            found = Some(id.clone());
+                        }
+                    } else if made.tag == lookup.tag {
+                        found = Some(id.clone());
+                        break;
+                    }
+                }
+                fake.found.extend(found.clone());
+                found
+            };
+            Ok(found.map(|id| {
+                let state = self.state_of(&id);
+                BatchStatus::new(id, state)
+            }))
         })
     }
 
     fn status<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<BatchStatus, BatchError>> {
         Box::pin(async move {
-            let state = if self.lock().held {
-                BatchState::Running
-            } else {
-                BatchState::Ended
-            };
-            Ok(BatchStatus::new(id, state))
+            if self.lock().hang_status {
+                std::future::pending::<()>().await;
+            }
+            if self.lock().unreported.contains(id) {
+                return Err(BatchError {
+                    message: "404 not_found_error: No such batch".into(),
+                    status: Some(404),
+                    transient: false,
+                    retry_after_ms: None,
+                    uncertain: false,
+                });
+            }
+            Ok(BatchStatus::new(id, self.state_of(id)))
         })
     }
 
-    fn results<'a>(
-        &'a self,
-        status: &'a BatchStatus,
-    ) -> BoxFuture<'a, Result<Vec<BatchResult>, BatchError>> {
+    fn results<'a>(&'a self, status: &'a BatchStatus) -> BoxFuture<'a, Result<String, BatchError>> {
         Box::pin(async move {
-            let requests = self
-                .lock()
-                .batches
-                .get(&status.id)
-                .cloned()
-                .unwrap_or_default();
-            let mut results = Vec::new();
+            let (requests, cancelled) = {
+                let mut fake = self.lock();
+                if !fake.ended.contains(&status.id) {
+                    fake.ended.push(status.id.clone());
+                }
+                fake.batches
+                    .get(&status.id)
+                    .map(|made| (made.requests.clone(), made.cancelled))
+                    .unwrap_or_default()
+            };
+            let mut raw = String::new();
             // Batch results come back in any order.
             for request in requests.iter().rev() {
-                results.push(BatchResult {
-                    custom_id: digest(request),
-                    message: self.answers.complete(request).await,
-                });
+                let turn = if cancelled {
+                    unrun()
+                } else {
+                    self.answers.complete(request).await
+                };
+                raw.push_str(&line(&digest(request), &turn));
+                raw.push('\n');
             }
-            Ok(results)
+            Ok(raw)
         })
+    }
+
+    fn decode(&self, raw: &str) -> Vec<BatchResult> {
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|line| BatchResult {
+                custom_id: line["custom_id"].as_str().unwrap_or_default().to_owned(),
+                message: turn_of(&line),
+            })
+            .collect()
     }
 
     fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<BatchStatus, BatchError>> {
         Box::pin(async move {
-            self.lock().cancelled.push(id.to_owned());
+            let mut fake = self.lock();
+            if fake.cancel_fails {
+                return Err(BatchError {
+                    message: "The provider failed to cancel.".into(),
+                    status: Some(500),
+                    transient: true,
+                    retry_after_ms: None,
+                    uncertain: false,
+                });
+            }
+            fake.cancelled.push(id.to_owned());
+            if let Some(made) = fake.batches.get_mut(id) {
+                made.cancelled = true;
+            }
             Ok(BatchStatus::new(id, BatchState::Canceling))
         })
+    }
+}
+
+/// A call whose answer never came back.
+fn lost(message: &str) -> BatchError {
+    BatchError {
+        message: message.into(),
+        status: None,
+        transient: true,
+        retry_after_ms: None,
+        uncertain: true,
     }
 }
 
@@ -220,16 +492,19 @@ fn transport() -> TransportPolicy {
         backoff_max: Duration::from_millis(5),
         slow_poll_first: Duration::from_millis(5),
         slow_poll_max: Duration::from_millis(20),
+        slow_cancel_wait: Duration::from_millis(200),
+        slow_lookup_window: Duration::from_secs(600),
         ..TransportPolicy::default()
     }
 }
 
-async fn run(
+async fn run_with(
     job: &mut JobDir,
     files: &[LaneFile],
     model: &BatchModel,
     control: &JobControl,
     events: &(dyn Fn(&LaneEvent) + Send + Sync),
+    transport: TransportPolicy,
 ) -> LaneOutcome {
     let terms = StaticTerms::default();
     run_job(
@@ -241,11 +516,21 @@ async fn run(
             memory: None,
             control,
             events,
-            transport: transport(),
+            transport,
         },
     )
     .await
     .unwrap()
+}
+
+async fn run(
+    job: &mut JobDir,
+    files: &[LaneFile],
+    model: &BatchModel,
+    control: &JobControl,
+    events: &(dyn Fn(&LaneEvent) + Send + Sync),
+) -> LaneOutcome {
+    run_with(job, files, model, control, events, transport()).await
 }
 
 fn status_of<'o>(outcome: &'o LaneOutcome, key: &str) -> &'o moru_translate::EntryResult {
@@ -269,13 +554,29 @@ fn is_refine(request: &Request) -> bool {
     user_fields(&messages_of(request).user).contains_key("bad_translation")
 }
 
-/// The record kinds of the job's journal, in order.
-fn journal_kinds(job: &JobDir) -> Vec<String> {
+/// The records of the job's journal, in order.
+fn journal(job: &JobDir) -> Vec<Value> {
     std::fs::read_to_string(job.checkpoint.path())
         .unwrap()
         .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+/// The record kinds of the job's journal, in order.
+fn journal_kinds(job: &JobDir) -> Vec<String> {
+    journal(job)
+        .iter()
         .filter_map(|record| record["t"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// How the job's submissions ended, in order.
+fn remote_ends(job: &JobDir) -> Vec<String> {
+    journal(job)
+        .iter()
+        .filter(|record| record["t"] == "remote_end")
+        .filter_map(|record| record["end"].as_str().map(str::to_owned))
         .collect()
 }
 
@@ -298,6 +599,13 @@ fn pack() -> Vec<LaneFile> {
             ],
         ),
     ]
+}
+
+fn all_passed(outcome: &LaneOutcome) -> bool {
+    outcome
+        .entries
+        .iter()
+        .all(|entry| entry.status == EntryStatus::Passed)
 }
 
 #[tokio::test]
@@ -349,21 +657,26 @@ async fn a_wave_goes_out_as_one_batch_and_lands_like_streamed_answers() {
     .await
     .unwrap();
     assert_eq!(outcome.entries, expected.entries);
-    assert!(
-        outcome
-            .entries
-            .iter()
-            .all(|entry| entry.status == EntryStatus::Passed)
-    );
+    assert!(all_passed(&outcome));
 
-    // Journaled as it went out and as it came back; every answer counted once.
+    // Journaled before it went out, its id once the provider gave it, and
+    // its end with what it cost; every answer counted once.
     let kinds = journal_kinds(&job);
-    let sent = kinds.iter().position(|kind| kind == "remote").unwrap();
+    let intent = kinds.iter().position(|kind| kind == "remote").unwrap();
+    let id = kinds.iter().position(|kind| kind == "remote_id").unwrap();
     let back = kinds.iter().position(|kind| kind == "remote_end").unwrap();
-    assert!(sent < back);
+    assert!(intent < id && id < back);
+    assert_eq!(
+        remote.lock().batches[0].tag.len(),
+        32,
+        "sent under its name"
+    );
     assert!(job.checkpoint.open_remote().unwrap().is_empty());
     assert_eq!(job.record.usage.calls, 4);
     assert!((job.record.usage.cost - 0.008).abs() < 1e-9);
+    assert_eq!(job.checkpoint.load().unwrap().usage.calls, 4);
+    // A completed job forgets the results it kept.
+    assert!(!job.checkpoint.results_dir().exists());
     assert_eq!(
         shown.into_inner().unwrap(),
         [(0, false), (1, true), (0, false)]
@@ -505,25 +818,22 @@ async fn a_restarted_job_collects_what_it_sent_instead_of_sending_it_again() {
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].custom_ids.len(), 4);
     assert_eq!(open[0].model, MODEL);
+    assert_eq!(open[0].id.as_deref(), Some("msgbatch_1"));
     assert_eq!(job.checkpoint.load().unwrap().remote, open);
+    assert!(job.checkpoint.load().unwrap().open_hold_usd() >= 0.0);
 
     // It ended while the app was closed; the resumed job asks about it.
     remote.hold(false);
     let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
     assert_eq!(outcome.stop, Stop::Completed);
     assert_eq!(remote.rounds().len(), 1, "nothing is sent twice");
-    assert!(
-        outcome
-            .entries
-            .iter()
-            .all(|entry| entry.status == EntryStatus::Passed)
-    );
+    assert!(all_passed(&outcome));
     assert!(job.checkpoint.open_remote().unwrap().is_empty());
     assert_eq!(job.record.usage.calls, 4);
 }
 
 #[tokio::test]
-async fn pause_stops_new_rounds_but_collects_what_is_out() {
+async fn pause_returns_at_once_and_the_resumed_run_collects_what_is_out() {
     let dir = tempfile::tempdir().unwrap();
     let files = vec![file(
         "assets/test/lang/en_us.json",
@@ -551,49 +861,44 @@ async fn pause_stops_new_rounds_but_collects_what_is_out() {
     let model = BatchModel::new(&remote);
     let mut job = new_job(dir.path(), options());
     let control = JobControl::new();
-    let paused = std::sync::atomic::AtomicBool::new(false);
     let events = |event: &LaneEvent| {
-        if matches!(event, LaneEvent::RemoteBatches { batches: 1.., .. })
-            && !paused.swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            // Paused while the first round is out; it then ends.
+        if matches!(event, LaneEvent::RemoteBatches { batches: 1.., .. }) {
             control.pause();
-            remote.hold(false);
         }
     };
-    let outcome = run(&mut job, &files, &model, &control, &events).await;
+    // The batch stays out at the provider; the run does not wait for it.
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        run(&mut job, &files, &model, &control, &events),
+    )
+    .await
+    .expect("pause returns without waiting for the batch");
 
     let Stop::Paused(pause) = &outcome.stop else {
         panic!("not paused: {:?}", outcome.stop);
     };
     assert_eq!(pause.reason, PauseReason::User);
-    // The round that was out was collected; its repair never went out.
     assert_eq!(remote.rounds().len(), 1);
-    for key in ["gui.test.door", "gui.test.roof", "gui.test.lamp"] {
-        assert_eq!(
-            status_of(&outcome, key).status,
-            EntryStatus::Passed,
-            "{key}"
-        );
-    }
-    assert_eq!(
-        status_of(&outcome, "tooltip.test.damage").status,
-        EntryStatus::Pending
+    assert!(
+        outcome
+            .entries
+            .iter()
+            .all(|entry| entry.status == EntryStatus::Pending)
     );
-    assert!(job.checkpoint.open_remote().unwrap().is_empty());
-    assert_eq!(job.record.usage.calls, 2);
+    // Still open: the next run collects it.
+    assert_eq!(job.checkpoint.open_remote().unwrap().len(), 1);
+    assert!(remote_ends(&job).is_empty());
 
-    // Resumed, only the pending line goes out: its batch, then its refine.
+    // Resumed after it ended: the round is collected, not sent again, and
+    // only the damage line's refine goes out.
+    remote.hold(false);
     let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
     assert_eq!(outcome.stop, Stop::Completed);
     let rounds = remote.rounds();
-    assert_eq!(rounds.len(), 3);
-    assert_eq!(keys_of(&rounds[1][0]), ["tooltip.test.damage"]);
-    assert!(is_refine(&rounds[2][0]));
-    assert_eq!(
-        status_of(&outcome, "tooltip.test.damage").status,
-        EntryStatus::Passed
-    );
+    assert_eq!(rounds.len(), 2);
+    assert!(is_refine(&rounds[1][0]));
+    assert!(all_passed(&outcome));
+    assert_eq!(job.record.usage.calls, 3);
 }
 
 #[tokio::test]
@@ -605,7 +910,7 @@ async fn a_round_the_budget_cannot_hold_is_never_sent() {
     let model = BatchModel::new(&remote);
     let mut job = new_job(dir.path(), options());
     let control = JobControl::new();
-    control.set_budget(Budget::new(Some(1.0), 0.0));
+    control.set_budget(Budget::new(Some(0.4), 0.0));
     let outcome = run(&mut job, &files, &model, &control, &|_| {}).await;
 
     let Stop::Paused(pause) = &outcome.stop else {
@@ -617,7 +922,90 @@ async fn a_round_the_budget_cannot_hold_is_never_sent() {
 }
 
 #[tokio::test]
-async fn cancel_cancels_what_is_out() {
+async fn a_round_goes_out_as_far_as_the_budget_has_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = pack();
+    let remote = FakeRemote::new(|messages: &Messages| echo(messages).costing(1000, 50, 0.002));
+    // Two requests fit the cap at a time; each costs far less than it holds.
+    remote.lock().ceiling = 0.4;
+    let model = BatchModel::new(&remote);
+    let mut job = new_job(dir.path(), options());
+    let control = JobControl::new();
+    control.set_budget(Budget::new(Some(1.0), 0.0));
+    let outcome = run(&mut job, &files, &model, &control, &|_| {}).await;
+
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert!(all_passed(&outcome));
+    let rounds: Vec<usize> = remote.rounds().iter().map(Vec::len).collect();
+    assert_eq!(rounds, [2, 2]);
+    // The second went out once the first had ended and settled.
+    assert_eq!(remote.lock().batches[1].ended_before, 1);
+    assert!((control.budget().spent_usd() - 0.008).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn rounds_are_cut_to_the_providers_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = pack();
+    let remote = FakeRemote::new(echo);
+    remote.lock().limits.requests = 3;
+    let model = BatchModel::new(&remote);
+    let mut job = new_job(dir.path(), options());
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    let rounds: Vec<usize> = remote.rounds().iter().map(Vec::len).collect();
+    assert_eq!(rounds, [3, 1]);
+    // Without a queue limit, the second went out before the first ended.
+    assert_eq!(remote.lock().batches[1].ended_before, 0);
+
+    // By bytes: each request is a batch of its own.
+    let dir = tempfile::tempdir().unwrap();
+    let remote = FakeRemote::new(echo);
+    remote.lock().limits.bytes = 1;
+    let model = BatchModel::new(&remote);
+    let mut job = new_job(dir.path(), options());
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert_eq!(
+        remote.rounds().iter().map(Vec::len).collect::<Vec<_>>(),
+        [1, 1, 1, 1]
+    );
+
+    // By the tokens the provider may hold queued: one batch at a time, each
+    // as large as the queue allows.
+    let dir = tempfile::tempdir().unwrap();
+    let remote = FakeRemote::new(echo);
+    let request_tokens = {
+        let probe = FakeRemote::new(echo);
+        let model = BatchModel::new(&probe);
+        let probe_dir = tempfile::tempdir().unwrap();
+        let mut job = new_job(probe_dir.path(), options());
+        run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+        let rounds = probe.rounds();
+        rounds[0]
+            .iter()
+            .map(|request| probe.item(request).unwrap().input_tokens)
+            .max()
+            .unwrap()
+    };
+    remote.lock().limits.input_tokens = Some(request_tokens * 2 + 1);
+    let model = BatchModel::new(&remote);
+    let mut job = new_job(dir.path(), options());
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    let fake = remote.lock();
+    assert!(fake.batches.len() >= 2);
+    for (index, made) in fake.batches.values().enumerate() {
+        assert!(made.requests.len() <= 2);
+        assert_eq!(
+            made.ended_before, index,
+            "each waits for the queue to clear"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stop_cancels_what_is_out_and_counts_what_it_ran() {
     let dir = tempfile::tempdir().unwrap();
     let files = pack();
     let remote = FakeRemote::new(echo);
@@ -634,12 +1022,219 @@ async fn cancel_cancels_what_is_out() {
 
     assert_eq!(outcome.stop, Stop::Cancelled);
     assert_eq!(remote.lock().cancelled, ["msgbatch_1"]);
+    // Kept open until the provider said it ended, then collected.
     assert!(job.checkpoint.open_remote().unwrap().is_empty());
-    assert!(
-        std::fs::read_to_string(job.checkpoint.path())
-            .unwrap()
-            .contains(r#""end":"cancelled""#)
+    assert_eq!(remote_ends(&job), ["collected"]);
+}
+
+#[tokio::test]
+async fn a_cancel_that_fails_leaves_the_batch_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = pack();
+    let remote = FakeRemote::new(echo);
+    remote.hold(true);
+    remote.lock().cancel_fails = true;
+    let model = BatchModel::new(&remote);
+    let mut job = new_job(dir.path(), options());
+    let control = JobControl::new();
+    let events = |event: &LaneEvent| {
+        if matches!(event, LaneEvent::RemoteBatches { batches: 1.., .. }) {
+            control.cancel();
+        }
+    };
+    let outcome = run(&mut job, &files, &model, &control, &events).await;
+
+    assert_eq!(outcome.stop, Stop::Cancelled);
+    // Never journaled as ended: deletion still sees it and cancels it.
+    assert_eq!(job.checkpoint.open_remote().unwrap().len(), 1);
+    assert!(remote_ends(&job).is_empty());
+}
+
+#[tokio::test]
+async fn a_hung_status_call_never_holds_up_pause_or_stop() {
+    for stop in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = pack();
+        let remote = FakeRemote::new(echo);
+        remote.lock().hang_status = true;
+        let model = BatchModel::new(&remote);
+        let mut job = new_job(dir.path(), options());
+        let control = JobControl::new();
+        let events = |event: &LaneEvent| {
+            if matches!(event, LaneEvent::RemoteBatches { batches: 1.., .. }) {
+                let control = control.clone();
+                // Stopped once the first question about the batch hangs.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if stop {
+                        control.cancel();
+                    } else {
+                        control.pause();
+                    }
+                });
+            }
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&mut job, &files, &model, &control, &events),
+        )
+        .await
+        .expect("a hung question to the provider holds nothing up");
+        if stop {
+            assert_eq!(outcome.stop, Stop::Cancelled);
+            assert_eq!(remote.lock().cancelled, ["msgbatch_1"]);
+        } else {
+            assert!(matches!(outcome.stop, Stop::Paused(_)));
+        }
+        // Its end was never heard: it stays open.
+        assert_eq!(job.checkpoint.open_remote().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_submit_answer_pauses_and_the_resumed_run_adopts_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = pack();
+    let remote = FakeRemote::new(|messages: &Messages| echo(messages).costing(1000, 50, 0.002));
+    remote.lock().plans.push_back(Plan::LoseAnswer);
+    let model = BatchModel::new(&remote);
+    let mut job = new_job(dir.path(), options());
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+
+    let Stop::Paused(pause) = &outcome.stop else {
+        panic!("not paused: {:?}", outcome.stop);
+    };
+    assert_eq!(pause.reason, PauseReason::BatchUnknown);
+    assert!(pause.detail.contains("connection dropped"));
+    // Journaled before it went out, still open without a batch id, and held.
+    let open = job.checkpoint.open_remote().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, None);
+    assert_eq!(open[0].custom_ids.len(), 4);
+    assert_eq!(remote.rounds().len(), 1);
+
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert!(all_passed(&outcome));
+    assert_eq!(
+        remote.rounds().len(),
+        1,
+        "the batch it made is adopted, not made again"
     );
+    assert!(job.checkpoint.open_remote().unwrap().is_empty());
+    assert_eq!(job.record.usage.calls, 4);
+}
+
+#[tokio::test]
+async fn a_crash_before_the_batch_id_was_kept_is_adopted_on_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = pack();
+    let remote = FakeRemote::new(echo);
+    remote.lock().plans.push_back(Plan::Hang);
+    let model = BatchModel::new(&remote);
+    let mut job = new_job(dir.path(), options());
+    // The provider made the batch; the app dies before it hears the id.
+    let control = JobControl::new();
+    tokio::select! {
+        _ = run(&mut job, &files, &model, &control, &|_| {}) => panic!("the submission hangs"),
+        () = remote.submitted.notified() => {}
+    }
+    let open = job.checkpoint.open_remote().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, None);
+
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert!(all_passed(&outcome));
+    assert_eq!(remote.rounds().len(), 1, "never sent twice");
+    let kinds = journal_kinds(&job);
+    assert!(kinds.contains(&"remote_id".to_owned()));
+    assert_eq!(remote_ends(&job), ["collected"]);
+}
+
+#[tokio::test]
+async fn a_submission_the_provider_never_got_goes_out_again_after_the_lookup_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = pack();
+    let remote = FakeRemote::new(echo);
+    remote.lock().plans.push_back(Plan::LoseRequest);
+    let model = BatchModel::new(&remote);
+    let mut job = new_job(dir.path(), options());
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+    let Stop::Paused(pause) = &outcome.stop else {
+        panic!("not paused: {:?}", outcome.stop);
+    };
+    assert_eq!(pause.reason, PauseReason::BatchUnknown);
+    assert!(remote.rounds().is_empty());
+
+    // Within the window the job keeps waiting for the batch to turn up.
+    let control = JobControl::new();
+    let waited = tokio::time::timeout(
+        Duration::from_millis(300),
+        run(&mut job, &files, &model, &control, &|_| {}),
+    )
+    .await;
+    assert!(waited.is_err(), "nothing goes out again inside the window");
+    assert!(remote.rounds().is_empty());
+
+    // Past it, the submission never went out: it ends unsent and its
+    // requests go out once.
+    let outcome = run_with(
+        &mut job,
+        &files,
+        &model,
+        &JobControl::new(),
+        &|_| {},
+        TransportPolicy {
+            slow_lookup_window: Duration::ZERO,
+            ..transport()
+        },
+    )
+    .await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert!(all_passed(&outcome));
+    assert_eq!(remote.rounds().len(), 1);
+    assert_eq!(remote_ends(&job), ["unsent", "collected"]);
+}
+
+#[tokio::test]
+async fn a_batch_refused_as_a_whole_pauses_the_job_resumably() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = pack();
+    let remote = FakeRemote::new(echo);
+    remote.lock().plans.push_back(Plan::Refuse(BatchError {
+        message: "413 request_too_large: Request exceeds the maximum size".into(),
+        status: Some(413),
+        transient: false,
+        retry_after_ms: None,
+        uncertain: false,
+    }));
+    let model = BatchModel::new(&remote);
+    let mut job = new_job(dir.path(), options());
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+
+    let Stop::Paused(pause) = &outcome.stop else {
+        panic!("not paused: {:?}", outcome.stop);
+    };
+    assert_eq!(pause.reason, PauseReason::BatchRefused);
+    assert!(pause.detail.contains("request_too_large"));
+    // Nothing failed and nothing was split: every line waits for the resume.
+    assert!(
+        outcome
+            .entries
+            .iter()
+            .all(|entry| entry.status == EntryStatus::Pending)
+    );
+    assert!(remote.rounds().is_empty());
+    assert!(job.checkpoint.open_remote().unwrap().is_empty());
+    assert_eq!(remote_ends(&job), ["unsent"]);
+
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert!(all_passed(&outcome));
+    let rounds = remote.rounds();
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].len(), 4, "the same round, not split");
 }
 
 #[tokio::test]
@@ -679,4 +1274,227 @@ async fn names_go_out_before_the_lines_that_use_them() {
     assert_eq!(rounds.len(), 2, "{rounds:?}");
     assert_eq!(rounds[0], ["item.test.ruby", "block.test.lamp"]);
     assert!(rounds[1].contains(&"gui.test.lamp".to_owned()));
+}
+
+/// A submission the provider turned away without making a batch.
+fn turned_away(status: Option<u16>, message: &str) -> BatchError {
+    BatchError {
+        message: message.into(),
+        status,
+        transient: true,
+        retry_after_ms: None,
+        uncertain: false,
+    }
+}
+
+#[tokio::test]
+async fn throttled_submissions_wait_then_pause_with_when_to_try_again() {
+    for (status, message, reason) in [
+        (
+            Some(429),
+            "429 rate_limit_error: Too many requests",
+            PauseReason::RateLimit,
+        ),
+        (
+            None,
+            "error sending request: connection refused",
+            PauseReason::Unreachable,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = pack();
+        let remote = FakeRemote::new(echo);
+        for _ in 0..1000 {
+            let error = turned_away(status, message);
+            remote.lock().plans.push_back(Plan::Refuse(error));
+        }
+        let model = BatchModel::new(&remote);
+        let mut job = new_job(dir.path(), options());
+        let waits: Mutex<Vec<Option<u64>>> = Mutex::default();
+        let events = |event: &LaneEvent| {
+            if let LaneEvent::SubmitWait { until_ms } = event {
+                waits.lock().unwrap().push(*until_ms);
+            }
+        };
+        let before = now_ms();
+        let outcome = run_with(
+            &mut job,
+            &files,
+            &model,
+            &JobControl::new(),
+            &events,
+            TransportPolicy {
+                capacity_give_up: Duration::from_millis(60),
+                ..transport()
+            },
+        )
+        .await;
+
+        let Stop::Paused(pause) = &outcome.stop else {
+            panic!("not paused: {:?}", outcome.stop);
+        };
+        assert_eq!(pause.reason, reason);
+        assert!(pause.detail.contains(message));
+        // Throttling says when to try again; a provider out of reach cannot.
+        match status {
+            Some(_) => assert!(pause.resume_at_ms.is_some_and(|at| at > before)),
+            None => assert_eq!(pause.resume_at_ms, None),
+        }
+        // Each wait was shown, and cleared when the run ended.
+        let waits = waits.into_inner().unwrap();
+        assert!(waits.len() >= 3, "{waits:?}");
+        assert!(waits[..waits.len() - 1].iter().all(Option::is_some));
+        assert_eq!(waits.last(), Some(&None));
+        // Nothing was made; every line waits for the resume.
+        assert!(remote.rounds().is_empty());
+        assert!(
+            outcome
+                .entries
+                .iter()
+                .all(|entry| entry.status == EntryStatus::Pending)
+        );
+        assert!(job.checkpoint.open_remote().unwrap().is_empty());
+        assert!(remote_ends(&job).iter().all(|end| end == "unsent"));
+
+        // Resumed once it lifts: the round goes out.
+        remote.lock().plans.clear();
+        let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+        assert_eq!(outcome.stop, Stop::Completed);
+        assert_eq!(remote.rounds().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_submission_refused_for_credit_pauses_as_quota() {
+    for refusal in [
+        // OpenAI says so with a throttling status.
+        turned_away(
+            Some(429),
+            "429 You exceeded your current quota, please check your plan and billing details. \
+             type=insufficient_quota code=insufficient_quota",
+        ),
+        // Anthropic, as a bad request.
+        BatchError {
+            transient: false,
+            ..turned_away(
+                Some(400),
+                "400 invalid_request_error: Your credit balance is too low to access the \
+                 Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.",
+            )
+        },
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = pack();
+        let remote = FakeRemote::new(echo);
+        let message = refusal.message.clone();
+        remote.lock().plans.push_back(Plan::Refuse(refusal));
+        let model = BatchModel::new(&remote);
+        let mut job = new_job(dir.path(), options());
+        let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+
+        let Stop::Paused(pause) = &outcome.stop else {
+            panic!("not paused: {:?}", outcome.stop);
+        };
+        assert_eq!(pause.reason, PauseReason::Quota, "{message}");
+        assert!(pause.resume_at_ms.is_some());
+        assert!(remote.rounds().is_empty());
+        assert_eq!(remote_ends(&job), ["unsent"]);
+    }
+}
+
+#[tokio::test]
+async fn a_batch_adopted_by_mistake_is_given_back_and_the_lookup_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = pack();
+    let remote = FakeRemote::new(|messages: &Messages| echo(messages).costing(1000, 50, 0.002));
+    {
+        let mut fake = remote.lock();
+        fake.by_count = true;
+        fake.plans.push_back(Plan::LoseAnswerAfterDecoy);
+    }
+    let model = BatchModel::new(&remote);
+    let mut job = new_job(dir.path(), options());
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+    let Stop::Paused(pause) = &outcome.stop else {
+        panic!("not paused: {:?}", outcome.stop);
+    };
+    assert_eq!(pause.reason, PauseReason::BatchUnknown);
+    // Someone else's batch of as many requests, then the job's own.
+    let made: Vec<String> = remote.lock().batches.keys().cloned().collect();
+    assert_eq!(made, ["msgbatch_1", "msgbatch_2"]);
+
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert!(all_passed(&outcome));
+    // The older one was taken first and given back once its results held
+    // none of the job's requests; the next lookup passed over it.
+    assert_eq!(remote.lock().found, ["msgbatch_1", "msgbatch_2"]);
+    assert_eq!(remote.lock().batches.len(), 2, "nothing sent again");
+    assert!(remote.lock().cancelled.is_empty());
+    let records = journal(&job);
+    let rejected: Vec<&str> = records
+        .iter()
+        .filter_map(|record| record["rejected"].as_str())
+        .collect();
+    assert_eq!(rejected, ["msgbatch_1"]);
+    assert_eq!(remote_ends(&job), ["collected"]);
+    // Only the job's own answers were counted.
+    assert_eq!(job.record.usage.calls, 4);
+    assert!((job.record.usage.cost - 0.008).abs() < 1e-9);
+    assert!(job.checkpoint.remote_batch_ids().unwrap() == ["msgbatch_2"]);
+}
+
+#[tokio::test]
+async fn a_batch_the_provider_will_not_report_on_is_given_up_once_it_has_surely_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = pack();
+    let remote = FakeRemote::new(|messages: &Messages| echo(messages).costing(1000, 50, 0.002));
+    {
+        let mut fake = remote.lock();
+        fake.ceiling = 0.25;
+        fake.unreported.insert("msgbatch_1".into());
+    }
+    let model = BatchModel::new(&remote);
+    let mut job = new_job(dir.path(), options());
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+    let Stop::Paused(pause) = &outcome.stop else {
+        panic!("not paused: {:?}", outcome.stop);
+    };
+    assert_eq!(pause.reason, PauseReason::BatchUnknown);
+    assert!(pause.detail.contains("No such batch"));
+    // Held, nothing sent again, until it has surely ended.
+    let open = job.checkpoint.open_remote().unwrap();
+    assert_eq!(open.len(), 1);
+    let day = TransportPolicy::default().slow_surely_ended;
+    assert_eq!(
+        pause.resume_at_ms,
+        Some(open[0].submitted_ms + day.as_millis() as u64)
+    );
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+    assert!(
+        matches!(&outcome.stop, Stop::Paused(pause) if pause.reason == PauseReason::BatchUnknown)
+    );
+    assert_eq!(remote.rounds().len(), 1);
+
+    // Once it has: its whole hold counts as spent, and its requests go out
+    // again.
+    let outcome = run_with(
+        &mut job,
+        &files,
+        &model,
+        &JobControl::new(),
+        &|_| {},
+        TransportPolicy {
+            slow_surely_ended: Duration::ZERO,
+            ..transport()
+        },
+    )
+    .await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert!(all_passed(&outcome));
+    assert_eq!(remote.rounds().len(), 2);
+    assert_eq!(remote_ends(&job), ["lost", "collected"]);
+    assert!(job.checkpoint.open_remote().unwrap().is_empty());
+    assert_eq!(job.record.usage.calls, 4);
+    assert!((job.record.usage.cost - (open[0].reserved_usd + 0.008)).abs() < 1e-9);
 }

@@ -487,19 +487,29 @@ async fn deleting_a_slow_job_counts_its_batches_and_goes_even_when_they_cannot_b
     let job = f.job("slow", JobState::Paused);
     job.checkpoint.start(serde_json::json!({})).unwrap();
     let out = |id: &str| RemoteRecord {
-        id: id.into(),
+        intent: format!("intent-{id}"),
+        id: Some(id.into()),
+        found: false,
+        rejected: Vec::new(),
         provider: "ollama".into(),
         model: "ollama/translator".into(),
         custom_ids: vec!["a".into(), "b".into()],
         reserved_usd: 0.1,
+        input_tokens: 0,
         submitted_ms: 1,
+        after: None,
+        listed_ms: None,
     };
     for id in ["msgbatch_1", "msgbatch_2"] {
         job.checkpoint.record_remote(&out(id)).unwrap();
     }
     // A collected batch is not counted.
     job.checkpoint
-        .record_remote_end("msgbatch_2", moru_translate::job::RemoteEnd::Collected)
+        .record_remote_end(
+            "intent-msgbatch_2",
+            moru_translate::job::RemoteEnd::Collected,
+            None,
+        )
         .unwrap();
 
     let deletion = f.wb.delete_jobs(ids(&["slow"])).await.unwrap();

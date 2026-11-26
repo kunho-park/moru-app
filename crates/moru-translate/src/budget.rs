@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use moru_llm::{AssistantMessage, Protocol, Request, StopReason};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::job::{Checkpoint, UsageTotals};
@@ -36,6 +36,10 @@ struct State {
     reserved: f64,
     /// Reservations holding more than nothing.
     holding: usize,
+    /// Calls waiting for room.
+    waiting: usize,
+    /// The largest hold the budget refused.
+    refused: f64,
 }
 
 #[derive(Debug, Default)]
@@ -43,6 +47,8 @@ struct Shared {
     cap: Option<f64>,
     state: Mutex<State>,
     changed: Notify,
+    /// Whether any call waits for room.
+    waits: watch::Sender<bool>,
 }
 
 impl Shared {
@@ -60,6 +66,41 @@ impl Shared {
         }
         drop(state);
         self.changed.notify_waiters();
+    }
+
+    /// `needed_usd` does not fit with nothing out: kept as the largest hold
+    /// refused, so the job's next cap covers it.
+    fn refuse(&self, state: &mut State, needed_usd: f64) -> OverBudget {
+        state.refused = state.refused.max(needed_usd);
+        OverBudget {
+            cap_usd: self.cap.unwrap_or(f64::INFINITY),
+            spent_usd: state.spent,
+            needed_usd,
+        }
+    }
+
+    /// One more call waits for room until the guard drops.
+    fn waiting(&self, state: &mut State) -> Waiting<'_> {
+        state.waiting += 1;
+        self.waits
+            .send_if_modified(|waits| !std::mem::replace(waits, true));
+        Waiting(self)
+    }
+}
+
+/// A call counted as waiting for room: admitted, refused or dropped, it
+/// stops counting.
+struct Waiting<'a>(&'a Shared);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        state.waiting = state.waiting.saturating_sub(1);
+        let any = state.waiting > 0;
+        // Under the lock, so a call that starts waiting meanwhile is shown.
+        self.0
+            .waits
+            .send_if_modified(|waits| std::mem::replace(waits, any) != any);
     }
 }
 
@@ -128,7 +169,7 @@ impl Budget {
                     spent: spent_usd.max(0.0),
                     ..State::default()
                 }),
-                changed: Notify::new(),
+                ..Shared::default()
             }),
         }
     }
@@ -150,38 +191,83 @@ impl Budget {
         lock(&self.shared.state).holding
     }
 
+    /// Whether calls wait for room: holds are out and the cap is near. The
+    /// run panel says so (「예산 대기」), since such a job goes slower.
+    pub fn waits(&self) -> watch::Receiver<bool> {
+        self.shared.waits.subscribe()
+    }
+
+    /// The largest hold the budget refused, if any: the next cap has to
+    /// cover it, or the same call is refused again.
+    pub fn refused_usd(&self) -> Option<f64> {
+        Some(lock(&self.shared.state).refused).filter(|usd| *usd > 0.0)
+    }
+
     /// Hold back `max_usd` for one call. Waits while other holds are out,
     /// since they may cost less than they hold, and fails only when none is
     /// and the call still does not fit. A call that costs nothing, or one
     /// without a cap, never waits.
     pub async fn reserve(&self, max_usd: f64) -> Result<Reservation, OverBudget> {
-        let max_usd = if max_usd.is_finite() {
-            max_usd.max(0.0)
-        } else {
-            f64::MAX
+        self.reserve_some(&[max_usd])
+            .await
+            .map(|(_, reservation)| reservation)
+    }
+
+    /// [`Budget::reserve`] for requests that go out together, such as a slow
+    /// round: waits until the first fits, then holds as many of `ceilings`,
+    /// in order, as fit, in one reservation, and says how many. Refused
+    /// only when nothing is out and the first still does not fit.
+    pub async fn reserve_some(&self, ceilings: &[f64]) -> Result<(usize, Reservation), OverBudget> {
+        let ceilings: Vec<f64> = ceilings
+            .iter()
+            .map(|usd| {
+                if usd.is_finite() {
+                    usd.max(0.0)
+                } else {
+                    f64::MAX
+                }
+            })
+            .collect();
+        let Some(cap) = self.shared.cap else {
+            return Ok((ceilings.len(), self.reservation(0.0)));
         };
-        let Some(cap) = self.shared.cap.filter(|_| max_usd > 0.0) else {
-            return Ok(self.reservation(0.0));
-        };
+        // Counted as waiting from the first wait until this returns.
+        let mut waiting = None;
         loop {
             let mut changed = pin!(self.shared.changed.notified());
             changed.as_mut().enable();
-            {
+            let admitted = {
                 let mut state = lock(&self.shared.state);
-                if state.spent + state.reserved + max_usd <= cap + EPSILON {
-                    state.reserved += max_usd;
-                    state.holding += 1;
-                    return Ok(self.reservation(max_usd));
+                let (mut count, mut usd) = (0, 0.0);
+                for &ceiling in &ceilings {
+                    // A call that costs nothing always fits.
+                    if ceiling > 0.0 && state.spent + state.reserved + usd + ceiling > cap + EPSILON
+                    {
+                        break;
+                    }
+                    count += 1;
+                    usd += ceiling;
                 }
-                if state.holding == 0 {
-                    return Err(OverBudget {
-                        cap_usd: cap,
-                        spent_usd: state.spent,
-                        needed_usd: max_usd,
-                    });
+                if count > 0 || ceilings.is_empty() {
+                    if usd > 0.0 {
+                        state.reserved += usd;
+                        state.holding += 1;
+                    }
+                    Some(Ok((count, usd)))
+                } else if state.holding == 0 {
+                    Some(Err(self.shared.refuse(&mut state, ceilings[0])))
+                } else {
+                    if waiting.is_none() {
+                        waiting = Some(self.shared.waiting(&mut state));
+                    }
+                    None
                 }
+            };
+            match admitted {
+                Some(Ok((count, usd))) => return Ok((count, self.reservation(usd))),
+                Some(Err(over)) => return Err(over),
+                None => changed.await,
             }
-            changed.await;
         }
     }
 
@@ -276,6 +362,13 @@ impl Meter {
         lock(&self.shared.totals).add(&attempt.usage);
     }
 
+    /// Count attempts their caller journaled itself: a collected slow-mode
+    /// batch's usage rides in the one record that closes it
+    /// ([`Checkpoint::record_remote_end`]), so a crash cannot count it twice.
+    pub fn count(&self, usage: &UsageTotals) {
+        lock(&self.shared.totals).add(usage);
+    }
+
     /// Every attempt recorded so far.
     pub fn totals(&self) -> UsageTotals {
         *lock(&self.shared.totals)
@@ -338,14 +431,18 @@ impl<M: TranslationModel> TranslationModel for Metered<M> {
     fn complete<'b>(&'b self, request: &'b Request) -> BoxFuture<'b, AssistantMessage> {
         Box::pin(async move {
             let ceiling = self.member.ceiling_usd(request);
-            // Admission closed while the call waited for room: it never goes.
+            // Admission closed while the call waited for room: it never goes,
+            // and it is unsent rather than refused, so its batch keeps what
+            // it paid for.
+            let stopped = &self.meter.shared.stopped;
             let reserved = tokio::select! {
                 biased;
                 reserved = self.budget.reserve(ceiling) => reserved,
-                () = self.meter.shared.stopped.cancelled() => return unsent(&self.member.id()),
+                () = stopped.cancelled() => return unsent(&self.member.id()),
             };
             let reservation = match reserved {
                 Ok(reservation) => reservation,
+                Err(_) if stopped.is_cancelled() => return unsent(&self.member.id()),
                 Err(over) => return refusal(&self.member.id(), &over),
             };
             let message = self.member.complete(request).await;

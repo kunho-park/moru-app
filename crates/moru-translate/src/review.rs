@@ -25,6 +25,7 @@ pub use ai::{
     AI_REVIEW_MAX_ROWS, AiReview, AiReviewCalls, AiReviewPlan, Finding, FindingCategory,
     ReviewModels,
 };
+pub use retranslate::RetranslateCalls;
 pub(crate) use storage::lock_job;
 use storage::{BaseFiles, BaseRow, Baseline, Current, Edit, JobStamp, Journal, Snapshot};
 pub use terms::ReviewTerm;
@@ -335,6 +336,14 @@ impl<'a> Review<'a> {
             .with_glossary(Some(glossary.index()));
         let ledger = self.job.ledger()?;
         retranslate::preview(snapshot, &glossary, &labels, &ledger, selected, model).await
+    }
+
+    /// What retranslating `selected` sends, for its approval: the rows with
+    /// text to translate, packed into model batches file by file as
+    /// [`Review::retranslate`] packs them.
+    pub fn retranslate_calls(&self, selected: &[RowId]) -> Result<RetranslateCalls, ReviewError> {
+        unique(selected.iter())?;
+        retranslate::calls(&self.snapshot()?, selected)
     }
 
     /// A preview with nothing in it yet, for collecting answers that arrive

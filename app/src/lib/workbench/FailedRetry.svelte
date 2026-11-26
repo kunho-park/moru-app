@@ -3,6 +3,7 @@
   import { createSubscriber } from 'svelte/reactivity';
   import Notice from './Notice.svelte';
   import type { Job, Stats } from './ipc';
+  import { modelName } from './providers';
   import { publicationCopy } from './publication';
   import type { WorkbenchState } from './state.svelte';
 
@@ -47,6 +48,13 @@
         <span>{text.stillFailed} <strong>{wb.number(retry.outcome.failed)}</strong></span>
       </p>
     {/if}
+    {#if retry?.switched}
+      <p class="factline switched" title={retry.switched}><span>{wb.text.model_switched} · <strong>{modelName(retry.switched)}</strong></span></p>
+    {/if}
   </div>
   {#if retry?.error}<Notice text={wb.text} notice={{ title: 'error', detail: retry.error }} dismiss={() => wb.retries.delete(job.id)} />{/if}
 {/if}
+
+<style>
+  .switched { padding-inline-start: 6px; border-inline-start: 2px solid var(--info); color: var(--fg-2); overflow-wrap: anywhere; }
+</style>

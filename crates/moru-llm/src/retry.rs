@@ -1578,7 +1578,7 @@ re!(
     r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$"
 );
 
-fn parse_iso_ms(value: &str) -> Option<i64> {
+pub(crate) fn parse_iso_ms(value: &str) -> Option<i64> {
     let captures = ISO_INSTANT.captures(value.trim())?;
     let field = |index: usize| -> Option<i64> { captures.get(index)?.as_str().parse().ok() };
     let (year, month, day) = (field(1)?, field(2)?, field(3)?);

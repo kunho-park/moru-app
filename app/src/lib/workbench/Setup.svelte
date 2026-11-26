@@ -2,11 +2,12 @@
   import { ArrowLeft, ArrowRight, Check, Plus, RefreshCw } from '@lucide/svelte';
   import { onMount, tick, untrack } from 'svelte';
   import { ChatGptConnection } from './chatgpt.svelte';
-  import { errorDetail, type Settings } from './ipc';
+  import { errorDetail, type ModelRole, type Settings } from './ipc';
   import ModelEfforts from './ModelEfforts.svelte';
   import { effortPatch, selectedEfforts, unavailableEffort, type EffortChoice, type EffortDrafts } from './modelEfforts';
   import Notice from './Notice.svelte';
-  import { canAssignModel, chatgptProvider, isLocalProvider, localProviders, modelName, providerName, providerNames } from './providers';
+  import { canAssignModel, chatgptProvider, isLocalModel, isLocalProvider, localProviders, modelName, providerName, providerNames } from './providers';
+  import { fallbacksFor } from './roleChains';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { SetupCatalog } from './setupCatalog.svelte';
   import SetupConnections from './SetupConnections.svelte';
@@ -27,6 +28,10 @@
   let scroll = $state<HTMLDivElement>();
   let lead = $state(untrack(() => wb.settings?.lead_model ?? ''));
   let translation = $state(untrack(() => wb.settings?.translate_model ?? ''));
+  // Only a first setup fills the roles it does not ask for: reopened, it leaves them as they are.
+  const firstRun = untrack(() => !wb.settings?.translate_model);
+  /** What 균형 filled in this setup: saving again here decides those roles anew. */
+  let filled: ModelRole[] = [];
   let effortEdits = $state<EffortDrafts>({});
   let source = $state<'example' | 'own'>(untrack(() => wb.folder && !wb.example ? 'own' : 'example'));
   let copy = $derived(setupCopy[wb.locale]);
@@ -101,16 +106,26 @@
   const back = () => go(step === 2 && !needsLogin ? 0 : step - 1);
   async function saveModels() {
     if (!canSave || busy || !wb.settings || !effortChanges) return;
+    const settings = wb.settings;
+    const cleared: Partial<Record<ModelRole, string>> = Object.fromEntries(filled.map(role => [role, '']));
     try {
-      if (lead !== wb.settings.lead_model || translation !== wb.settings.translate_model || effortChanges.model_efforts) {
-        await wb.saveSettingsPatch({ lead_model: lead, translate_model: translation, ...effortChanges });
+      if (lead !== settings.lead_model || translation !== settings.translate_model || effortChanges.model_efforts || filled.length) {
+        await wb.saveSettingsPatch({
+          lead_model: lead, translate_model: translation, ...cleared, ...effortChanges,
+          // As in settings, a role's fallbacks stay on its model's side and never repeat it.
+          fallbacks: fallbacksFor(settings.fallbacks, { lead_model: lead, translate_model: translation, ...cleared }),
+        });
         effortEdits = {};
       }
-      // Setup asks only for chat and translation; 균형 fills the roles still empty.
-      const empty = (['terms_model', 'review_model', 'review_merge_model', 'summarize_model'] as const).filter(role => !wb.settings?.[role]);
-      if (empty.length) {
-        const filled = await wb.client.call('apply_model_preset', { preset: { built_in: 'balanced' }, roles: [...empty] });
-        wb.settings = filled.settings;
+      // Setup asks only for chat and translation; 균형 fills the roles still empty, but never sends
+      // work a local model would do to a provider: terms and review follow translation, summaries chat.
+      const fill = !firstRun ? [] : (['terms_model', 'review_model', 'review_merge_model', 'summarize_model'] as const)
+        .filter(role => !wb.settings?.[role] && (role === 'summarize_model' ? !!lead && !isLocalModel(lead) : !isLocalModel(translation)));
+      filled = [];
+      if (fill.length) {
+        const result = await wb.client.call('apply_model_preset', { preset: { built_in: 'balanced' }, roles: [...fill] });
+        wb.settings = result.settings;
+        filled = fill.filter(role => !result.kept.includes(role));
       }
       if (mounted) await go(3);
     } catch (error) { wb.notice = { title: 'error', detail: errorDetail(error) }; }

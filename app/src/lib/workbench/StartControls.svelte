@@ -20,9 +20,8 @@
   // choice starts from the settings default.
   let slowOffered = $derived(Boolean(!job && model && hasBatchRoute(model)));
   let slow = $state(untrack(() => Boolean(wb.settings?.translation.slow)));
-  let listCost = $derived(job || effort ? null : estimate(kept ? { ...wb.checked!, ...kept } : wb.checked));
-  // Both batch endpoints bill half the list price.
-  let cost = $derived(listCost && slowOffered && slow ? { low: listCost.low / 2, high: listCost.high / 2 } : listCost);
+  // The start question's own figure: the term calls and reasoning levels included, slow mode's batch requests priced by the app.
+  let cost = $derived(job ? null : estimate(kept ? { ...wb.checked!, ...kept } : wb.checked, slowOffered && slow));
   let subject = $derived(job?.id ?? wb.checked);
   let quota = $derived(model?.startsWith(`${chatgptProvider}/`) || model?.startsWith('openai-codex/'));
   let pending = $derived(!job && wb.checked ? wb.checked.pending : null);
@@ -56,7 +55,7 @@
           {:else if pending != null}<span>{wb.text.pending} {wb.number(pending)}</span>{/if}
           {#if local}<span>{wb.text.localCost}</span>
           {:else if quota}<span>{wb.text.planQuota}</span>
-          {:else if cost}<span>{wb.text.estimate} <strong>{wb.money(cost.low)}{#if cost.high !== cost.low}–{wb.money(cost.high)}{/if}</strong></span>
+          {:else if cost}<span>{wb.text.estimate} <strong><span class="amount">{wb.money(cost.low)}</span>{#if cost.high !== cost.low}–<wbr /><span class="amount">{wb.money(cost.high)}</span>{/if}</strong></span>
           {:else}<span>{wb.text.noEstimate}</span>{/if}
         {:else}<span>{wb.text.noModel}</span>{/if}
         {#if tuning.length}
@@ -96,6 +95,8 @@
   .start-facts { min-width: 0; }
   .model { min-width: 0; overflow-wrap: anywhere; }
   .model :global(svg) { display: inline; vertical-align: -2px; }
+  /* An amount never breaks; the range wraps only after its dash. */
+  .amount { white-space: nowrap; }
   .tuning { display: inline-flex; align-items: center; gap: 4px; min-width: 0; min-height: 24px; border-radius: var(--radius-control); color: var(--fg-2); text-align: start; overflow-wrap: anywhere; }
   .tuning:hover { color: var(--fg); text-decoration: underline; }
   .tuning:focus-visible { outline: 2px solid var(--cream); outline-offset: 2px; }

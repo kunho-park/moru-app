@@ -7,15 +7,15 @@ import { createWorkerTranscript } from './workerTranscript';
 
 // The diagnostic log carries metadata only. Source and reply previews live in
 // the smaller, request-correlated transcript and are evicted together; term
-// messages live in their own conversation.
-type LogEvent = Exclude<JobEvent, { event: 'job' | 'paused' | 'batch_started' | 'batch_finished' | 'entry_done' | 'entry_failed' | 'term_message' }>
+// messages live in their own conversation, and budget and submit waits are states.
+type LogEvent = Exclude<JobEvent, { event: 'job' | 'paused' | 'batch_started' | 'batch_finished' | 'entry_done' | 'entry_failed' | 'term_message' | 'budget_wait' | 'submit_wait' }>
   | { event: 'job' }
   | { event: 'paused'; reason: Pause['reason'] }
   | { event: 'batch_started'; request_id: number; file: string; entries: number }
   | { event: 'batch_finished'; request_id: number }
   | { event: 'entry_failed'; file: string; key: string };
 
-function metadata(message: Exclude<JobEvent, { event: 'entry_done' | 'term_message' }>): LogEvent {
+function metadata(message: Exclude<JobEvent, { event: 'entry_done' | 'term_message' | 'budget_wait' | 'submit_wait' }>): LogEvent {
   switch (message.event) {
     case 'job': return { event: 'job' };
     case 'paused': return { event: 'paused', reason: message.pause.reason };
@@ -35,6 +35,10 @@ export class JobRun {
   pause = $state.raw<Pause | null>(null);
   /** Slow mode's batches at the provider and when the oldest went out (Unix ms). */
   remote = $state.raw<{ batches: number; since: number | null } | null>(null);
+  /** Calls wait for budget room: holds are out and the cap is near, so the run goes slower. */
+  budgetWait = $state(false);
+  /** Slow mode: the provider throttled the last submission or could not be reached; the next goes then (Unix ms). */
+  submitWait = $state<number | null>(null);
   /** The model each chain moved to in this run, by role. */
   switched = $state.raw<Partial<Record<'translate' | 'terms', string>>>({});
   usage = $state.raw<Usage | null>(null);
@@ -64,6 +68,15 @@ export class JobRun {
     if (message.event === 'entry_done') return;
     const time = Date.now();
     this.started ??= time;
+    // A state, not news: the log keeps neither its start nor its end.
+    if (message.event === 'budget_wait') {
+      this.budgetWait = message.waiting;
+      return;
+    }
+    if (message.event === 'submit_wait') {
+      this.submitWait = message.until_ms;
+      return;
+    }
     if (message.event === 'term_message') {
       this.termsFrom ??= message.message.id;
       this.terms = [...this.terms.slice(1 - termLimit), message.message];
@@ -134,6 +147,8 @@ export class JobRun {
     const state = result?.job.state;
     this.workers.end(state === 'cancelled' || state === 'paused' ? state : this.pause ? 'paused' : 'interrupted', this.ended);
     this.signal = null;
+    this.budgetWait = false;
+    this.submitWait = null;
     const last = this.phases.at(-1);
     if (last && last.ended === null) Object.assign(last, { ended: this.ended, stopped: state !== 'completed' });
     // A completed job can still fail to save or publish its files.

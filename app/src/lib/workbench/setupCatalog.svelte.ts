@@ -1,4 +1,4 @@
-import { SvelteMap } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type { DesktopClient, Model } from './ipc';
 import { errorDetail } from './ipc';
 import { chatgptProvider } from './providers';
@@ -27,10 +27,20 @@ export async function setupRequest<T>(request: Promise<T>, signal: AbortSignal, 
 
 export class SetupCatalog {
   readonly states = new SvelteMap<string, Probe>();
+  /** Providers whose API key this setup saved, for every step that shows the key's state. */
+  readonly keys = new SvelteSet<string>();
   readonly #scope = new AbortController();
   constructor(private readonly client: DesktopClient) {}
 
   close() { this.#scope.abort(); }
+
+  /** Saves `provider`'s key; `uncertain` when the key store has not confirmed it in time. */
+  async saveKey(provider: string, key: string): Promise<'saved' | 'error' | 'uncertain'> {
+    // A confirmation after the wait still marks the key saved.
+    const saved = this.client.call('set_provider_key', { provider, key }).then(() => { this.keys.add(provider); return true; }, () => false);
+    try { return await setupRequest(saved, this.#scope.signal, 20_000) ? 'saved' : 'error'; }
+    catch { return 'uncertain'; }
+  }
 
   async load(provider: string, refresh = false) {
     if (provider === chatgptProvider || this.#scope.signal.aborted) return;

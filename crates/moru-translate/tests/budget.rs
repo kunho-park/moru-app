@@ -95,7 +95,7 @@ async fn a_billed_failure_falls_back_within_the_cap() {
     assert_eq!(message.text(), "ok");
     // Both attempts count: the failed one was billed too.
     assert!((run.control.budget().spent_usd() - 0.45).abs() < 1e-12);
-    let journaled = run.journal.usage().unwrap();
+    let journaled = run.journal.load().unwrap().usage;
     assert_eq!(journaled.calls, 2);
     assert!((journaled.cost - 0.45).abs() < 1e-12);
     assert_eq!(run.control.meter().totals(), journaled);
@@ -113,10 +113,11 @@ async fn a_fallback_that_could_pass_the_cap_pauses_the_job_instead() {
     };
     assert_eq!(pause.reason, PauseReason::Budget);
     assert!(run.control.budget().spent_usd() <= 0.8);
+    // The next cap has to cover the refused call.
+    assert_eq!(run.control.budget().refused_usd(), Some(0.5));
 
     // After a restart the failed attempt still counts against the cap.
     let reopened = Checkpoint::new(run.journal.path().to_owned());
-    assert!((reopened.usage().unwrap().cost - 0.4).abs() < 1e-12);
     let replayed = reopened.load().unwrap().usage;
     assert_eq!((replayed.calls, replayed.cost), (1, 0.4));
 }
@@ -185,4 +186,62 @@ async fn the_first_call_warms_the_cache_alone_with_the_smallest_batch() {
         second - third
     };
     assert!(spread < Duration::from_millis(60), "{calls:?}");
+}
+
+#[tokio::test]
+async fn calls_waiting_for_budget_room_are_shown_until_they_go_out() {
+    // Each call may cost $0.60 and costs $0.10: under a $1 cap the second
+    // of two batches waits until the first settles.
+    let model = ScriptedModel::new("test/budget", |messages| {
+        let entries: serde_json::Map<String, serde_json::Value> =
+            moru_translate::model::user_fields(&messages.user)
+                .get("entries")
+                .and_then(|entries| serde_json::from_str(entries).ok())
+                .unwrap_or_default();
+        let translations: serde_json::Map<String, serde_json::Value> = entries
+            .keys()
+            .map(|key| (key.clone(), json!("ヒント")))
+            .collect();
+        Reply::text(json!({ "translations": translations }).to_string())
+            .costing(1_000, 100, 0.1)
+            .after(Duration::from_millis(40))
+    })
+    .with_ceiling(0.6);
+    let mut source = moru_core::parsers::Entries::new();
+    source.insert("tip.demo.a".into(), "First hint".into());
+    source.insert("tip.demo.b".into(), "Second hint".into());
+    let files = vec![LaneFile {
+        path: "assets/demo/lang/en_us.json".into(),
+        handler: "language".into(),
+        namespace: "demo".into(),
+        source,
+        existing: Default::default(),
+    }];
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "ja_jp"),
+        options: JobOptions {
+            batch_size: 1,
+            max_concurrent: 2,
+            use_graph: false,
+            ..JobOptions::default()
+        },
+        transport: TransportPolicy::default(),
+        session: "wait".into(),
+    };
+    let control = JobControl::new();
+    control.set_budget(Budget::new(Some(1.0), 0.0));
+    let shown = Mutex::new(Vec::new());
+    let events = |event: &moru_translate::LaneEvent| {
+        if let moru_translate::LaneEvent::BudgetWait { waiting } = event {
+            shown.lock().unwrap().push(*waiting);
+        }
+    };
+    let terms = StaticTerms::default();
+    let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
+    let outcome = lane.run(&files).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert_eq!(model.requests().len(), 2);
+    // The second call waited, then went out once the first settled.
+    assert_eq!(*shown.lock().unwrap(), [true, false]);
+    assert!((control.budget().spent_usd() - 0.2).abs() < 1e-12);
 }

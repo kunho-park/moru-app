@@ -19,7 +19,7 @@ use moru_web_client::{CancellationToken, WebClient};
 use serde::Serialize;
 use tokio::runtime::Handle;
 
-use super::{Scan, ScanWork};
+use super::{Scan, ScanWork, StartEstimate};
 use crate::existing::{release, same_release};
 use crate::locations::identity::{PackIdentity, pack_identity, version};
 use crate::{VERSION, Workbench, blocking, canonical_dir, path_text, safe_id};
@@ -43,8 +43,8 @@ pub struct PreviousPreview {
     translate: usize,
     /// Where the kept lines come from, in the order tried.
     sources: Vec<Taken>,
-    estimate_expected_usd: Option<f64>,
-    estimate_conservative_usd: Option<f64>,
+    #[serde(flatten)]
+    estimate: StartEstimate,
 }
 
 impl Scan {
@@ -103,16 +103,12 @@ impl Workbench {
                 return Ok(None);
             }
             scan.leave_out(&decided, &pair.target);
-            let estimate = this
-                .resolve_model(&settings.translate_model)
-                .ok()
-                .and_then(|model| scan.estimate(&model));
+            let estimate = this.start_estimate(&scan, &pair);
             Ok(Some(PreviousPreview {
                 reused: decided.reused(),
                 translate: pending.saturating_sub(decided.reused()),
                 sources: decided.sources,
-                estimate_expected_usd: estimate.map(|pair| pair.0),
-                estimate_conservative_usd: estimate.map(|pair| pair.1),
+                estimate,
             }))
         })
         .await

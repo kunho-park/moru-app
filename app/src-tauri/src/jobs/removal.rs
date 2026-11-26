@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use moru_core::golden::is_link;
-use moru_translate::job::RemoteRecord;
-use moru_translate::{JobState, TranslationModel};
+use moru_llm::batch::{BatchState, Lookup};
+use moru_translate::job::{RemoteRecord, now_ms};
+use moru_translate::{JobState, TranslationModel, TransportPolicy};
 use serde::Serialize;
 use url::Url;
 use uuid::Uuid;
@@ -79,9 +80,12 @@ struct Deletable {
     published: bool,
     /// Keyed while the folder is still in place: the key covers its identity.
     notes: Option<Notes>,
-    /// The job's model and its slow-mode batches still out.
+    /// The job's model, its slow-mode submissions still open, and every
+    /// batch id its journal names, so a lookup never takes one of them for
+    /// a lost submission's batch.
     model: String,
     remote: Vec<RemoteRecord>,
+    known: Vec<String>,
 }
 
 impl Workbench {
@@ -132,7 +136,10 @@ impl Workbench {
         // route or key is gone goes anyway, and the result says so.
         let mut remote_left = Vec::new();
         for target in targets.iter().filter(|job| !job.remote.is_empty()) {
-            if let Err(detail) = self.cancel_remote(&target.model, &target.remote).await {
+            if let Err(detail) = self
+                .cancel_remote(&target.model, &target.remote, &target.known)
+                .await
+            {
                 remote_left.push(RemoteLeft {
                     id: target.id.clone(),
                     batches: target.remote.len(),
@@ -220,6 +227,7 @@ impl Workbench {
             notes: Notes::new(self, &job).ok(),
             // Unreadable, the journal has nothing this app could cancel.
             remote: job.checkpoint.open_remote().unwrap_or_default(),
+            known: job.checkpoint.remote_batch_ids().unwrap_or_default(),
             model: job.record.model.clone(),
             dir: job.dir,
             state,
@@ -227,18 +235,58 @@ impl Workbench {
         })
     }
 
-    /// Cancel a job's batches still out at the provider.
-    async fn cancel_remote(&self, model: &str, open: &[RemoteRecord]) -> Result<(), String> {
+    /// Cancel a job's batches still out at the provider. A submission whose
+    /// answer was lost is looked up first; one with no batch after the
+    /// lookup window never went out. Each provider call has its own
+    /// deadline.
+    async fn cancel_remote(
+        &self,
+        model: &str,
+        open: &[RemoteRecord],
+        known: &[String],
+    ) -> Result<(), String> {
         let client = self.load_model(model).await?;
         let remote = client
             .batches()
             .ok_or("This model's route has no batch endpoint now.")?;
+        let window = u64::try_from(TransportPolicy::default().slow_lookup_window.as_millis())
+            .unwrap_or(u64::MAX);
         let mut failed = None;
-        for batch in open {
-            match tokio::time::timeout(Duration::from_secs(30), remote.cancel(&batch.id)).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => failed = Some(error.message),
-                Err(_) => failed = Some("The provider did not answer in time.".to_owned()),
+        for record in open {
+            let id = match &record.id {
+                Some(id) => id.clone(),
+                None => {
+                    let known: Vec<String> =
+                        known.iter().chain(&record.rejected).cloned().collect();
+                    let lookup = Lookup {
+                        tag: &record.intent,
+                        requests: record.custom_ids.len() as u64,
+                        after: record.after.as_deref(),
+                        created_by_ms: record.listed_ms.map(|at| at.saturating_add(window)),
+                        known: &known,
+                    };
+                    match remote.find(&lookup).await {
+                        Ok(Some(status)) => status.id,
+                        Ok(None) if now_ms() >= record.submitted_ms.saturating_add(window) => {
+                            continue;
+                        }
+                        Ok(None) => {
+                            failed = Some("A submission may still reach the provider.".to_owned());
+                            continue;
+                        }
+                        Err(error) => {
+                            failed = Some(error.message);
+                            continue;
+                        }
+                    }
+                }
+            };
+            if let Err(error) = remote.cancel(&id).await {
+                // An ended batch has nothing left to cancel.
+                match remote.status(&id).await {
+                    Ok(status) if status.state == BatchState::Ended => {}
+                    _ => failed = Some(error.message),
+                }
             }
         }
         failed.map_or(Ok(()), Err)

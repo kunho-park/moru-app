@@ -12,7 +12,9 @@ use moru_core::output::{self, FileOutput, OutputConfig, mcmeta};
 use moru_core::scanner::{Scanner, minecraft_version, mod_category};
 use moru_translate::job::RESULT_FILE;
 use moru_translate::review::{Review, ReviewFilter, Withheld};
-use moru_translate::{EntryStatus, JobDir, LaneFile, Stats, glossary_version, lane_files};
+use moru_translate::{
+    EntryStatus, JobDir, JobRecord, LaneFile, Stats, UsageTotals, glossary_version, lane_files,
+};
 use moru_web_client::{
     CancellationToken, CostStats, FileStats, ModBatchMetadata, ModBatchUpload, ModFiles, ModUpload,
     Operation, PackFiles, PackMetadata, PackReceipt, PackStats, PackUpload, PublicModel, RoleStats,
@@ -480,33 +482,39 @@ fn prepare(
             failed_entries: Some(withheld.failed as u64),
             tm_hits: Some(memory),
             coverage_percent: coverage,
-            model: model.clone(),
+            model,
             ..Default::default()
         };
-        let usage = record.usage;
+        // Each call counts for the model it went to, and a row shows a cost
+        // only when its own model has a public API price.
+        let mut roles = Vec::new();
+        let (mut usage, mut cost) = (UsageTotals::default(), None);
+        let attempts = job.checkpoint.usage_by_model().map_err(err)?;
+        for (role, name, spent) in spent_by_model(record, attempts) {
+            usage.add(&spent);
+            let priced = api_priced(&name).then_some(spent.cost);
+            if let Some(priced) = priced {
+                *cost.get_or_insert(0.0) += priced;
+            }
+            roles.push(RoleStats {
+                role: Some(role),
+                model: PublicModel::new(&name).ok(),
+                calls: Some(spent.calls),
+                input_tokens: Some(spent.input),
+                output_tokens: Some(spent.output),
+                cache_read_tokens: Some(spent.cache_read),
+                cache_write_tokens: Some(spent.cache_write),
+                cost_usd: priced,
+            });
+        }
         let input = usage
             .input
             .saturating_add(usage.cache_read)
             .saturating_add(usage.cache_write);
-        let priced = record
-            .model
-            .split_once('/')
-            .and_then(|(p, m)| moru_llm::catalog().model(p, m))
-            .is_some_and(|m| m.cost.rates.input > 0.0 || m.cost.rates.output > 0.0);
-        let cost = priced.then_some(usage.cost);
         metadata.stats_v2 = Some(StatsV2 {
             harness_version: Some(env!("CARGO_PKG_VERSION").into()),
             prompt_artifact: summary.artifact,
-            roles: vec![RoleStats {
-                role: Some(StatsRole::Translate),
-                model,
-                calls: Some(usage.calls),
-                input_tokens: Some(usage.input),
-                output_tokens: Some(usage.output),
-                cache_read_tokens: Some(usage.cache_read),
-                cache_write_tokens: Some(usage.cache_write),
-                cost_usd: cost,
-            }],
+            roles,
             strings: Some(StringStats {
                 total: Some(total),
                 translated: Some(translated),
@@ -553,6 +561,58 @@ fn prepare(
         mods_skipped,
         mods_failed,
     })
+}
+
+/// The job's calls by the model each went to, with its role: a fallback's
+/// count for the fallback. A model only the term chain names is the term
+/// model's; every other one translates. Calls the journal names no model
+/// for are the job's model's: attempts journaled before they named it, and
+/// slow-mode batches, which only a chain's first model sends. Its row comes
+/// first, since the site takes the first translation row as the pack's
+/// model.
+fn spent_by_model(
+    record: &JobRecord,
+    attempts: Vec<(Option<String>, UsageTotals)>,
+) -> Vec<(StatsRole, String, UsageTotals)> {
+    let options = &record.options;
+    let translates =
+        |model: &str| model == record.model || options.fallbacks.iter().any(|f| f.model == model);
+    let terms = |model: &str| {
+        options.terms_model.as_deref() == Some(model)
+            || options.terms_fallbacks.iter().any(|f| f.model == model)
+    };
+    let mut models = vec![(record.model.clone(), UsageTotals::default())];
+    let mut journaled = UsageTotals::default();
+    for (model, usage) in attempts {
+        journaled.add(&usage);
+        let model = model.unwrap_or_else(|| record.model.clone());
+        match models.iter_mut().find(|(name, _)| *name == model) {
+            Some((_, total)) => total.add(&usage),
+            None => models.push((model, usage)),
+        }
+    }
+    // What the record counts beyond the attempts: the slow-mode batches.
+    models[0].1.add(&record.usage.since(&journaled));
+    models
+        .into_iter()
+        .map(|(model, usage)| {
+            let role = if !translates(&model) && terms(&model) {
+                StatsRole::Terms
+            } else {
+                StatsRole::Translate
+            };
+            (role, model, usage)
+        })
+        .collect()
+}
+
+/// Whether `provider/model` has a public API price: only then is what its
+/// calls cost published.
+fn api_priced(model: &str) -> bool {
+    model
+        .split_once('/')
+        .and_then(|(provider, name)| moru_llm::catalog().model(provider, name))
+        .is_some_and(|m| m.cost.rates.input > 0.0 || m.cost.rates.output > 0.0)
 }
 
 /// The rows' translated display names followed by their source text.
@@ -1216,7 +1276,10 @@ mod tests {
     use super::*;
 
     use moru_core::archive::{Archive, NewMember, write_zip};
-    use moru_translate::{JobRecord, JobState};
+    use moru_translate::JobState;
+    use moru_translate::budget::{Attempt, Outcome};
+    use moru_translate::job::Fallback;
+    use moru_translate::model::fallback::{ChainRole, ModelSwitch, SwitchCause};
     use serde_json::json;
 
     const EXCLUDED_BOOK: NewMember<'static> = NewMember {
@@ -2020,5 +2083,104 @@ mod tests {
         .unwrap();
         assert!(unnamed.mod_packs.is_empty());
         assert_eq!(unnamed.mods_skipped, 1);
+    }
+
+    #[test]
+    fn published_stats_credit_each_call_to_the_model_that_made_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = installable_job(&temp, false);
+        // A plan, which has no public API price, translates until its quota
+        // runs out and a priced fallback takes over; the term model has its
+        // own price.
+        let (plan, fallback, terms) = (
+            "chatgpt/gpt-6",
+            "anthropic/claude-opus-5",
+            "deepseek/deepseek-flash",
+        );
+        job.record.model = plan.into();
+        job.record.options.fallbacks = vec![Fallback {
+            model: fallback.into(),
+            effort: None,
+        }];
+        job.record.options.terms_model = Some(terms.into());
+        // The record counts every call: the journal's attempts, and two
+        // slow-mode batches whose usage rides in `remote_end` records instead.
+        job.record.usage = UsageTotals {
+            calls: 8,
+            input: 10_400,
+            output: 1_790,
+            cost: 0.625,
+            ..Default::default()
+        };
+        job.save().unwrap();
+        let journal = &job.checkpoint;
+        journal.start(json!({"identity": "export"})).unwrap();
+        // From before attempts named their model.
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(journal.path())
+            .unwrap();
+        io::Write::write_all(
+            &mut file,
+            b"{\"t\":\"usage\",\"input\":100,\"output\":10,\"cost\":0.0}\n",
+        )
+        .unwrap();
+        let attempt = |model: &str, input: u64, output: u64, cost: f64, outcome: Outcome| {
+            journal
+                .record_attempt(&Attempt {
+                    model: model.into(),
+                    usage: UsageTotals {
+                        calls: 1,
+                        input,
+                        output,
+                        cost,
+                        ..Default::default()
+                    },
+                    outcome,
+                })
+                .unwrap();
+        };
+        attempt(terms, 1_000, 100, 0.125, Outcome::Answered);
+        attempt(plan, 2_000, 400, 0.0, Outcome::Answered);
+        attempt(plan, 500, 0, 0.0, Outcome::Failed);
+        journal
+            .record_switch(&ModelSwitch {
+                role: ChainRole::Translate,
+                from: plan.into(),
+                to: fallback.into(),
+                cause: SwitchCause::Quota,
+            })
+            .unwrap();
+        attempt(fallback, 3_000, 600, 0.25, Outcome::Answered);
+        attempt(fallback, 3_000, 600, 0.25, Outcome::Answered);
+
+        let mut metadata = PackMetadata {
+            modpack_name: "Fixture".into(),
+            ..Default::default()
+        };
+        prepare(
+            &job,
+            temp.path(),
+            Some(&mut metadata),
+            Default::default(),
+            &names(),
+            None,
+        )
+        .unwrap();
+        let v2 = serde_json::to_value(metadata.stats_v2.unwrap()).unwrap();
+        // The job's model first, with the unnamed attempts and the batches;
+        // the fallback's calls and cost are its own.
+        assert_eq!(
+            v2["roles"],
+            json!([
+                {"role": "translate", "maker": "openai", "model": "openai/gpt-6", "calls": 5, "input_tokens": 3_400,
+                 "output_tokens": 490, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": null},
+                {"role": "terms", "maker": "deepseek", "model": "deepseek/deepseek-flash", "calls": 1, "input_tokens": 1_000,
+                 "output_tokens": 100, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.125},
+                {"role": "translate", "maker": "anthropic", "model": "anthropic/claude-opus-5", "calls": 2, "input_tokens": 6_000,
+                 "output_tokens": 1_200, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.5},
+            ])
+        );
+        assert_eq!(v2["cost"]["total_usd"], json!(0.625));
     }
 }

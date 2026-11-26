@@ -74,7 +74,8 @@ pub struct TransportPolicy {
     pub max_retries: u32,
     pub backoff_base: Duration,
     pub backoff_max: Duration,
-    /// How long throttling may refuse every call before the job pauses.
+    /// How long throttling may refuse every call before the job pauses; in
+    /// slow mode also every submission, or not reaching the provider.
     pub capacity_give_up: Duration,
     /// Starting admission for a local runtime, which serves one call at a
     /// time by default.
@@ -83,6 +84,19 @@ pub struct TransportPolicy {
     /// the longest the waits grow to.
     pub slow_poll_first: Duration,
     pub slow_poll_max: Duration,
+    /// Slow mode: how long a stopped run gives the batches it cancelled to
+    /// end, so what they billed is counted.
+    pub slow_cancel_wait: Duration,
+    /// Slow mode: how long after a submission was journaled its batch may
+    /// still turn up at the provider — longer than any upload may take. A
+    /// submission whose answer was lost and with no batch by then never
+    /// went out.
+    pub slow_lookup_window: Duration,
+    /// Slow mode: how long after a submission its batch has surely ended.
+    /// The providers end every batch within a day of making it; a batch
+    /// the provider will not report on by then counts its whole hold as
+    /// spent, and its requests go out again.
+    pub slow_surely_ended: Duration,
 }
 
 impl Default for TransportPolicy {
@@ -95,6 +109,9 @@ impl Default for TransportPolicy {
             local_start: 2,
             slow_poll_first: Duration::from_secs(60),
             slow_poll_max: Duration::from_secs(600),
+            slow_cancel_wait: Duration::from_secs(30),
+            slow_lookup_window: Duration::from_secs(15 * 60),
+            slow_surely_ended: Duration::from_secs(25 * 60 * 60),
         }
     }
 }
@@ -319,6 +336,17 @@ pub enum LaneEvent {
         batches: usize,
         since_ms: Option<u64>,
     },
+    /// Whether calls wait for budget room: holds are out and the cap is
+    /// near, so the run goes slower until they settle.
+    BudgetWait {
+        waiting: bool,
+    },
+    /// Slow mode: the provider throttled the last submission, or could not
+    /// be reached, and the next one waits until `until_ms` (Unix ms); `None`
+    /// once a submission went through or the run ended.
+    SubmitWait {
+        until_ms: Option<u64>,
+    },
 }
 
 pub type EventSink<'a> = &'a (dyn Fn(&LaneEvent) + Send + Sync);
@@ -476,19 +504,13 @@ impl<'a> Lane<'a> {
         if let Some(checkpoint) = checkpoint {
             meter.attach(checkpoint);
         }
-        // Only a route with a batch endpoint goes slow; others translate as
-        // usual.
-        let slow = options
-            .slow
+        // Only a route with a batch endpoint goes slow, others translate as
+        // usual; and only with a journal, which keeps each submission sent
+        // at most once.
+        let slow = (options.slow && checkpoint.is_some())
             .then(|| model.batches())
             .flatten()
-            .map(|remote| {
-                Slow::new(
-                    remote,
-                    config.transport.slow_poll_first,
-                    config.transport.slow_poll_max,
-                )
-            });
+            .map(|remote| Slow::new(remote, &config.transport));
         Lane {
             prompts: Prompts::new(tier, &config.pair.source, &config.pair.target),
             style: prompt::style_directives(
@@ -615,6 +637,20 @@ impl<'a> Lane<'a> {
         total.add(&self.own_usage());
         self.emit(LaneEvent::Usage { usage: total });
         self.note_switches();
+    }
+
+    /// [`Lane::counted`] for a translator's call. A call the budget refused
+    /// pauses the job here, so a repair pass that keeps its batch's paid
+    /// answers still stops the run.
+    fn called(&self, message: &moru_llm::AssistantMessage) {
+        if crate::budget::is_refusal(message) {
+            self.interrupt(Pause {
+                reason: PauseReason::Budget,
+                resume_at_ms: None,
+                detail: String::new(),
+            });
+        }
+        self.counted();
     }
 
     /// Journal and show the moves the run's model chains made, once each.
@@ -812,7 +848,7 @@ impl<'a> Lane<'a> {
     fn translator<'t>(
         &'t self,
         task: Option<&'t SlowTask<'t>>,
-        on_call: &'t (dyn Fn() + Send + Sync),
+        on_call: &'t (dyn Fn(&moru_llm::AssistantMessage) + Send + Sync),
     ) -> Translator<'t> {
         Translator {
             model: match task {
@@ -881,7 +917,7 @@ impl<'a> Lane<'a> {
                     sink: self.events,
                     first: &first,
                 };
-                let on_call = || self.counted();
+                let on_call = |message: &moru_llm::AssistantMessage| self.called(message);
                 let translator = self.translator(task.as_ref(), &on_call);
                 let run = translator.run_observed(
                     &job.context,
@@ -1865,6 +1901,23 @@ impl<'a> Lane<'a> {
     // --- run ------------------------------------------------------------------------
 
     pub async fn run(&self, files: &[LaneFile]) -> LaneOutcome {
+        // Calls waiting for budget room are shown while the run goes on.
+        let budget = self.control.budget();
+        let mut waits = budget.waits();
+        let shown = async {
+            while waits.changed().await.is_ok() {
+                let waiting = *waits.borrow_and_update();
+                self.emit(LaneEvent::BudgetWait { waiting });
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            outcome = self.run_calls(files) => outcome,
+            () = shown => unreachable!("a pending future never resolves"),
+        }
+    }
+
+    async fn run_calls(&self, files: &[LaneFile]) -> LaneOutcome {
         let Some(slow) = &self.slow else {
             return self.run_waves(files).await;
         };

@@ -656,7 +656,8 @@ impl Workbench {
             updated_ms: *updated_ms,
             is_example: self.is_example(job),
             is_mock: self.is_mock(job),
-            slow: job.record.options.slow,
+            // A route without a batch endpoint streams whatever the option.
+            slow: job.record.options.slow && models::batch_route(model),
             auto_publish: job.record.options.auto_publish,
             publication: self.receipt(job)?,
             publication_pending: self.publication_pending(job)?,

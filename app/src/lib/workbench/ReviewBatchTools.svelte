@@ -103,6 +103,7 @@
       <div class="fields">
         <RefreshCw size={13} aria-hidden="true" />
         <strong role="status">{t.retranslating} · {d.retranslating.done === null ? '' : `${wb.number(d.retranslating.done)} / `}{wb.number(d.retranslating.rows)} {t.rows}</strong>
+        {#if d.retranslating.switched}<span class="switched" title={d.retranslating.switched}>{wb.text.model_switched} · <strong>{modelName(d.retranslating.switched)}</strong></span>{/if}
         <span class="n">{wb.text.elapsed} {elapsed}</span>
         {#if d.retranslating.control}<button class="control" disabled={d.retranslating.stopping} onclick={() => d.stopRetranslate()}><X size={13} />{d.retranslating.stopping ? t.stopping : t.stop}</button>{/if}
       </div>
@@ -137,6 +138,7 @@
     <div class="fields head"><h3 tabindex="-1" bind:this={previewHeading}>{wb.text.preview}{d.draftRows.length ? ` · ${wb.number(d.draftRows.length)} ${t.rows}` : ''}</h3>
       {#if d.draftRows.length && (mode === 'term' || mode === 'replace')}<span>{t.occurrences} {wb.number(affected)}</span>{/if}
       {#if blockedCount}<span class="danger-text">{t.blocked} {wb.number(blockedCount)}</span>{/if}
+      {#if d.draftSwitched}<span class="switched" title={d.draftSwitched}>{wb.text.model_switched} · <strong>{modelName(d.draftSwitched)}</strong></span>{/if}
       {#if d.chosen.size}<button class="control primary commit" disabled={!!d.busy} onclick={async () => { await d.applyDraft(); if (!d.draft) close(); }}><Check size={14} />{wb.text.apply} · {wb.number(d.chosen.size)}</button>{/if}
       <button class={['icon-control quiet', { commit: !d.chosen.size }]} aria-label={wb.text.close} title={wb.text.close} disabled={!!d.busy} onclick={fresh}><X size={14} /></button>
     </div>
@@ -180,6 +182,7 @@
   .scope button { min-height:26px; padding:3px 7px; color:var(--fg-muted); } .scope button[aria-pressed='true'] { background:var(--cream-soft); color:var(--fg); } button:disabled { opacity:.65; }
   .n,.commit { margin-inline-start:auto; } .control { font-size:var(--text-xs); }
   .model { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--fg-muted); }
+  .switched { padding-inline-start:6px; border-inline-start:2px solid var(--info); color:var(--fg-2); overflow-wrap:anywhere; }
   .examples { display:grid; gap:6px; margin-top:8px; } code { display:block; font:var(--text-xs)/1.5 var(--font-mono); color:var(--fg-muted); overflow-wrap:anywhere; }
   .preview { background:var(--surface); } h3 { font-size:var(--text-sm); font-weight:600; }
   .head { position:sticky; top:0; z-index:1; margin-top:-8px; padding-block:8px 6px; background:var(--surface); }

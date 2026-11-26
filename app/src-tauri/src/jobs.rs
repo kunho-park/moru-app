@@ -10,19 +10,21 @@ use moru_core::scanner::{
     ControlledScanError, ScanOptions, ScanProgress, ScanResult, Scanner, minecraft_version,
 };
 use moru_translate::job::now_ms;
+use moru_translate::model::fallback::ModelSwitch;
 use moru_translate::review::{
     ManualEdit, RetranslateFailure, Review, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow,
     RowId,
 };
 use moru_translate::{
     JobControl, JobDir, JobOptions, JobRecord, JobRun, JobState, LaneEvent, LaneFile, Stats,
-    TermMessage, TmMemory, TransportPolicy,
+    TermMessage, TmMemory, TranslationModel, TransportPolicy,
 };
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::models::{is_local_provider, rated};
+use crate::models::{is_chatgpt, is_local_provider};
 use crate::prompts::{Lang, count, price, retranslate, usd};
+use crate::review_actions::retranslate_chain;
 use crate::{
     FolderPurpose, Job, Lease, Publication, Settings, Workbench, blocking, canonical_dir, detail,
     lock, path_text,
@@ -55,10 +57,21 @@ pub struct ScanSummary {
     unsupported: Vec<String>,
     manual_review: Vec<String>,
     minecraft_version: Option<String>,
-    estimate_expected_usd: Option<f64>,
-    estimate_conservative_usd: Option<f64>,
+    #[serde(flatten)]
+    estimate: StartEstimate,
     /// Mods whose classes hold display text no language file reaches.
     hardcoded: Vec<HardcodedView>,
+}
+
+/// What the start row shows a new job with today's settings may cost: the
+/// start question's figure ([`budget::RunModels::estimate`]), streamed and,
+/// where the route has a batch endpoint, slow.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub(crate) struct StartEstimate {
+    estimate_expected_usd: Option<f64>,
+    estimate_conservative_usd: Option<f64>,
+    slow_expected_usd: Option<f64>,
+    slow_conservative_usd: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -107,12 +120,14 @@ pub enum JobEvent<'a> {
 }
 
 /// A running retranslation, after its approval: first the id `cancel_job`
-/// takes, then the rows settled so far after each slice.
+/// takes, then the rows settled so far after each slice, and each move its
+/// model's chain made.
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum RetranslateEvent {
     Control { control_id: String },
     Progress { done: usize, total: usize },
+    ModelSwitched(ModelSwitch),
 }
 
 type Emit<'a> = &'a (dyn for<'event> Fn(JobEvent<'event>) + Send + Sync);
@@ -125,6 +140,9 @@ pub(crate) struct Scan {
     pub(crate) hardcoded: Vec<moru_core::jar::HardcodedMod>,
     work: ScanWork,
 }
+
+/// The JSON around one line in a batch request, as an estimate counts it.
+const LINE_FRAMING: usize = 12;
 
 #[derive(Default)]
 struct ScanWork {
@@ -167,7 +185,7 @@ impl ScanWork {
                     EntryAction::Translate if kept(&file.path, key, text) => work.reused += 1,
                     EntryAction::Translate => {
                         count += 1;
-                        bytes += key.len() + text.len() + 12;
+                        bytes += key.len() + text.len() + LINE_FRAMING;
                     }
                     EntryAction::Literal(_) => {}
                 }
@@ -179,6 +197,25 @@ impl ScanWork {
             work.bytes += bytes;
         }
         Some(work)
+    }
+
+    /// What this work may cost on `chain`, as a job's start question figures
+    /// it ([`ScanWork::estimate_at`]): at the dearest of its models that bill
+    /// money, each with the thinking its reasoning level in `settings` adds,
+    /// since any of them may take every call. `None` when one of those has
+    /// no flat rates, or when none bills money.
+    fn estimate_chain(&self, chain: &[moru_llm::Model], settings: &Settings) -> Option<(f64, f64)> {
+        let mut billed = chain
+            .iter()
+            .filter(|model| !is_local_provider(&model.provider) && !is_chatgpt(model))
+            .peekable();
+        billed.peek()?;
+        billed.try_fold((0.0f64, 0.0f64), |(expected, conservative), model| {
+            let id = format!("{}/{}", model.provider, model.id);
+            let level = settings.model_efforts.get(&id).copied();
+            let (more, most) = self.estimate_at(model, level)?;
+            Some((expected.max(more), conservative.max(most)))
+        })
     }
 }
 
@@ -227,7 +264,7 @@ impl Scan {
 }
 
 /// The term desk's calls a run may make, for its approval.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct TermWork {
     /// The term model when it is not the translation model.
     pub(crate) model: Option<moru_llm::Model>,
@@ -239,6 +276,12 @@ pub(crate) struct TermWork {
 }
 
 impl TermWork {
+    /// Whether a run of `job` curates: it asks for curation and has not
+    /// saved its glossary yet.
+    pub(crate) fn curates(job: &JobDir) -> bool {
+        job.record.options.curate_terms && !job.dir.join("glossary.json").exists()
+    }
+
     /// What a fresh curation and the questions may need: `scan`'s lines
     /// mined without the glossary, which only removes candidates.
     pub(crate) fn of(
@@ -276,24 +319,39 @@ impl TermWork {
         })
     }
 
-    /// Expected: one call per chunk. Conservative: every chunk asked three
-    /// times and every answer call made. `None` without flat token rates.
-    pub(crate) fn estimate(&self, model: &moru_llm::Model) -> Option<(f64, f64)> {
-        if self.chunks + self.answers == 0 {
-            return Some((0.0, 0.0));
+    /// The term calls a run of a job with `options`, translating with
+    /// `model`, may make: curation while `curates`, the questions the
+    /// options allow, at the term model `resolve` finds when it is another
+    /// one. The start row and the run's approval count them alike.
+    pub(crate) fn for_job(
+        scan: &Scan,
+        target: &str,
+        options: &JobOptions,
+        model: &str,
+        curates: bool,
+        resolve: impl Fn(&str) -> Result<moru_llm::Model, String>,
+        stop: impl FnMut() -> bool,
+    ) -> Result<Option<TermWork>, String> {
+        let Some(mut terms) = TermWork::of(scan, target, curates, options.term_questions, stop)
+        else {
+            return Ok(None);
+        };
+        if let Some(id) = options.terms_model.as_ref().filter(|id| *id != model) {
+            terms.model = Some(resolve(id)?);
+            terms.effort = options.terms_effort;
         }
-        let price = &model.cost;
-        if !rated(model) || price.long_context.is_some() || price.time_based.is_some() {
-            return None;
-        }
-        Some(self.cost(&price.rates))
+        Ok(Some(terms))
     }
 
-    /// [`TermWork::estimate`] at `rates` per million tokens.
-    pub(crate) fn cost(&self, rates: &moru_llm::catalog::TokenCost) -> (f64, f64) {
+    /// Expected: one call per chunk. Conservative: every chunk asked three
+    /// times and every answer call made. Each call answers with `thinking`
+    /// more tokens, what its model's reasoning level adds. At `rates` per
+    /// million tokens.
+    pub(crate) fn cost(&self, rates: &moru_llm::catalog::TokenCost, thinking: u64) -> (f64, f64) {
         // Tokens per call: the schema-heavy curation prompt with 50
         // candidates and up to 50 rules back; 20 questions and their picks.
         let cost = |calls: f64, input: f64, output: f64| {
+            let output = output + thinking as f64;
             calls * (input * rates.input + output * rates.output) / 1_000_000.0
         };
         let chunks = self.chunks as f64;
@@ -308,10 +366,10 @@ impl TermWork {
 /// approval: whatever a run could spend on is named before it starts.
 #[derive(Default)]
 pub(crate) struct RunFallbacks {
-    /// The translation model's, in order.
-    pub(crate) translate: Vec<moru_llm::Model>,
+    /// The translation model's, in order, each at its reasoning level.
+    pub(crate) translate: Vec<(moru_llm::Model, Option<moru_llm::Effort>)>,
     /// The term model's own, when it is not the translation model.
-    pub(crate) terms: Vec<moru_llm::Model>,
+    pub(crate) terms: Vec<(moru_llm::Model, Option<moru_llm::Effort>)>,
 }
 
 impl RunFallbacks {
@@ -319,7 +377,7 @@ impl RunFallbacks {
         self.translate
             .iter()
             .chain(&self.terms)
-            .all(|model| is_local_provider(&model.provider))
+            .all(|(model, _)| is_local_provider(&model.provider))
     }
 
     /// One line per model, after the model line.
@@ -332,7 +390,7 @@ impl RunFallbacks {
         let chain = if terms { &self.terms } else { &self.translate };
         chain
             .iter()
-            .map(|model| {
+            .map(|(model, _)| {
                 format!(
                     "\n{label} {}/{} · {}",
                     model.provider,
@@ -358,10 +416,7 @@ impl Workbench {
                 .scan_current(&selection.path, &pair, None, &|_| {})?
                 .expect("uninterrupted scan");
             let (files, entries, existing, pending) = scan.counts();
-            let estimates = this
-                .resolve_model(&this.settings().translate_model)
-                .ok()
-                .and_then(|model| scan.estimate(&model));
+            let estimate = this.start_estimate(&scan, &pair);
             Ok(ScanSummary {
                 folder: path_text(&selection.path),
                 source: pair.source,
@@ -373,12 +428,52 @@ impl Workbench {
                 unsupported: scan.unsupported,
                 minecraft_version: scan.version,
                 manual_review: scan.manual_review,
-                estimate_expected_usd: estimates.map(|pair| pair.0),
-                estimate_conservative_usd: estimates.map(|pair| pair.1),
+                estimate,
                 hardcoded: hardcoded::views(&scan.hardcoded),
             })
         })
         .await
+    }
+
+    /// The start row's [`StartEstimate`] for `scan`: what the start question
+    /// of a new job with today's settings will show, the term calls it
+    /// would make included.
+    pub(crate) fn start_estimate(&self, scan: &Scan, pair: &LangPair) -> StartEstimate {
+        let settings = self.settings();
+        let Ok(model) = self.resolve_model(&settings.translate_model) else {
+            return StartEstimate::default();
+        };
+        // The options `start_job` gives a new job, read as its approval reads
+        // them; a new job has no glossary yet, so it curates if it may.
+        let options = preparation::new_job_options(&settings, Some(false));
+        let Ok(Some(terms)) = TermWork::for_job(
+            scan,
+            &pair.target,
+            &options,
+            &settings.translate_model,
+            options.curate_terms,
+            |id| self.resolve_model(id),
+            || false,
+        ) else {
+            return StartEstimate::default();
+        };
+        let fallbacks = RunFallbacks::default();
+        let streamed = budget::RunModels::of_job(&model, &options, pair, &terms, &fallbacks);
+        // Slow figures only where the route has a batch endpoint.
+        let slow = budget::Slow::of(&model, pair).and_then(|slow| {
+            budget::RunModels {
+                slow: Some(slow),
+                ..streamed
+            }
+            .estimate(&scan.work)
+        });
+        let streamed = streamed.estimate(&scan.work);
+        StartEstimate {
+            estimate_expected_usd: streamed.map(|pair| pair.0),
+            estimate_conservative_usd: streamed.map(|pair| pair.1),
+            slow_expected_usd: slow.map(|pair| pair.0),
+            slow_conservative_usd: slow.map(|pair| pair.1),
+        }
     }
 
     pub(crate) fn scan_current(
@@ -441,7 +536,6 @@ impl Workbench {
         pair: &LangPair,
         place: &str,
         model: &moru_llm::Model,
-        effort: Option<moru_llm::Effort>,
         scan: &Scan,
         upload: bool,
         settings: &Settings,
@@ -507,25 +601,22 @@ impl Workbench {
                 Lang::Zh => format!(" · 沿用上一版译文 {kept} 行"),
             });
         }
-        // Slow mode prices the lane's calls at the batch card; the term
-        // desk's stay streaming calls at list prices.
-        let batch_priced = slow.then(|| moru_llm::Model {
-            cost: moru_llm::batch::batch_cost(model),
-            ..model.clone()
-        });
-        // The scan's estimate leaves out reasoning tokens, so a set effort shows list prices.
-        let estimate = budget
-            .work
-            .estimate(batch_priced.as_ref().unwrap_or(model))
-            .and_then(|(expected, conservative)| {
-                let (more, most) = terms.estimate(term_model)?;
-                Some((expected + more, conservative + most))
-            });
-        let mut cost = match (effort.or(terms.effort), estimate) {
-            (None, Some((expected, conservative))) => {
+        // The figure the start row and the budget pause card show, from the
+        // same function; the price where it has none (the card has no flat
+        // rates).
+        let mut cost = match budget.estimate {
+            Some((expected, conservative)) => {
                 format!("≈ {} – {}", usd(expected), usd(conservative))
             }
-            _ => price(lang, model),
+            // Slow mode's lane calls bill at the batch card.
+            None if slow => price(
+                lang,
+                &moru_llm::Model {
+                    cost: moru_llm::batch::batch_cost(model),
+                    ..model.clone()
+                },
+            ),
+            None => price(lang, model),
         };
         if slow {
             cost.push_str(lang.pick([
@@ -624,9 +715,10 @@ impl Workbench {
     }
 
     /// One approval covers the whole selection, sent a few model batches at
-    /// a time. Each slice has its own deadline and reports progress; a
-    /// cancel, or a provider that stopped answering, keeps the finished
-    /// slices and sends nothing more.
+    /// a time through the retranslation's chain ([`retranslate_chain`]).
+    /// Each slice has its own deadline and reports progress; a cancel, or a
+    /// provider that stopped answering, keeps the finished slices and sends
+    /// nothing more.
     pub async fn review_retranslate(
         &self,
         id: String,
@@ -651,19 +743,20 @@ impl Workbench {
         if self.is_mock(&job) {
             return Err("A scripted test job cannot send review rows to a live model.".into());
         }
-        let chosen = self.settings().review_model;
-        let model = self
-            .load_model(if chosen.is_empty() {
-                &job.record.model
-            } else {
-                &chosen
-            })
+        // The chain as the settings have it now, each model at its
+        // reasoning level then.
+        let settings = self.settings();
+        let (role, chain) = retranslate_chain(&settings, &job.record);
+        let chain = self.resolve_chain(&chain)?;
+        self.approve_retranslate(&job, &chain, &rows, &settings)
             .await?;
-        if !is_local_provider(&model.facts().provider) {
-            let lang = Lang::of(&self.settings().ui_locale);
-            let (title, message) = retranslate(lang, model.facts(), rows.len());
-            self.approve(title, message).await?;
-        }
+        // Each model connects when the chain first calls it.
+        let model = self.lazy_chain(role, chain, &settings);
+        let moved = || {
+            for switch in model.take_switches() {
+                emit(RetranslateEvent::ModelSwitched(switch));
+            }
+        };
         let review = Review::new(&job);
         // After approval every outcome is a preview; unsent rows say why.
         let mut preview = review.empty_preview().map_err(detail)?;
@@ -692,6 +785,7 @@ impl Workbench {
             preview.changes.extend(answer.changes);
             preview.failures.extend(answer.failures);
             sent += part.len();
+            moved();
             emit(RetranslateEvent::Progress { done: sent, total });
             // A spent quota or a lost connection fails every later slice too.
             if answer.stopped.is_some() {
@@ -699,6 +793,8 @@ impl Workbench {
                 break;
             }
         }
+        // A move the slice that was stopped or timed out made.
+        moved();
         if let Some(reason) = unsent {
             preview
                 .failures
@@ -709,6 +805,38 @@ impl Workbench {
             emit(RetranslateEvent::Progress { done: total, total });
         }
         Ok(preview)
+    }
+
+    /// Before a paid retranslation of `rows` on `chain`, one question: the
+    /// lines, what they may cost at the dearest of its models and each
+    /// fallback with its price. A chain on this computer goes without
+    /// asking.
+    pub(crate) async fn approve_retranslate(
+        &self,
+        job: &JobDir,
+        chain: &[moru_llm::Model],
+        rows: &[RowId],
+        settings: &Settings,
+    ) -> Result<(), String> {
+        if chain.iter().all(|model| is_local_provider(&model.provider)) {
+            return Ok(());
+        }
+        let calls = Review::new(job).retranslate_calls(rows).map_err(detail)?;
+        let work = ScanWork {
+            pending: calls.rows,
+            batches: calls.batches,
+            bytes: calls.bytes + calls.rows * LINE_FRAMING,
+            ..ScanWork::default()
+        };
+        let lang = Lang::of(&settings.ui_locale);
+        let cost = match work.estimate_chain(chain, settings) {
+            Some((expected, conservative)) => {
+                format!("≈ {} – {}", usd(expected), usd(conservative))
+            }
+            None => price(lang, &chain[0]),
+        };
+        let (title, message) = retranslate(lang, chain, rows.len(), &cost);
+        self.approve(title, message).await
     }
 
     pub async fn review_commit(
@@ -867,7 +995,7 @@ pub(crate) fn check_source(path: &Path) -> Result<(), String> {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{Scan, Scanner, fs};
+    use super::{Scan, ScanWork, Scanner, Settings, fs};
 
     fn scan_lang(source: &Value, target: &Value) -> Scan {
         let root = tempfile::tempdir().unwrap();
@@ -935,6 +1063,53 @@ mod tests {
         );
         assert_eq!(translated.counts(), (1, 2, 1, 0));
         assert_eq!(translated.estimate(&model), Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn a_chain_is_estimated_at_its_dearest_model_that_bills_money() {
+        let priced = |provider: &str, id: &str, input: f64, output: f64| {
+            let mut model =
+                moru_llm::Model::unlisted(provider, id, moru_llm::Protocol::OpenAiCompletions, "");
+            model.cost.rates.input = input;
+            model.cost.rates.output = output;
+            model
+        };
+        let work = ScanWork {
+            pending: 6,
+            batches: 2,
+            bytes: 600,
+            ..ScanWork::default()
+        };
+        let cheap = priced("deepseek", "flash", 0.3, 1.2);
+        let dear = priced("anthropic", "sonnet", 3.0, 15.0);
+        let plan = priced("chatgpt", "gpt-5.5", 0.0, 0.0);
+        let none = Settings::default();
+        let chain = [cheap.clone(), dear.clone()];
+        assert_eq!(work.estimate_chain(&chain, &none), work.estimate(&dear));
+        assert!(work.estimate(&dear) > work.estimate(&cheap));
+        // A plan bills nothing per call: its paid fallback is the most.
+        let chain = [plan.clone(), cheap.clone()];
+        assert_eq!(work.estimate_chain(&chain, &none), work.estimate(&cheap));
+        // No figure when a paid model has no list price or nothing bills
+        // money: the question shows the model's price instead.
+        let unpriced = priced("dashscope", "qwen-plus", 0.0, 0.0);
+        assert_eq!(work.estimate_chain(&[cheap.clone(), unpriced], &none), None);
+        assert_eq!(work.estimate_chain(&[plan], &none), None);
+        // A reasoning level counts what it thinks on each call the figure
+        // counts: Claude Haiku 4.5 at High, 16,384 tokens at its $5 output.
+        let haiku = moru_llm::catalog()
+            .model("anthropic", "claude-haiku-4-5")
+            .unwrap()
+            .clone();
+        let mut thinking = Settings::default();
+        thinking
+            .model_efforts
+            .insert("anthropic/claude-haiku-4-5".into(), moru_llm::Effort::High);
+        let (low, high) = work.estimate(&haiku).unwrap();
+        let (more_low, more_high) = work.estimate_chain(&[cheap, haiku], &thinking).unwrap();
+        let call = work.batches as f64 * 16_384.0 * 5.0 / 1e6;
+        assert!((more_low - low - call).abs() < 1e-9);
+        assert!((more_high - high - 3.0 * call).abs() < 1e-9);
     }
 }
 

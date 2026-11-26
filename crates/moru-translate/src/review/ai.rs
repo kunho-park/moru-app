@@ -16,7 +16,7 @@ use moru_llm::StopReason;
 use serde::{Deserialize, Serialize};
 
 use crate::lane::EntryStatus;
-use crate::model::{self, TranslationModel};
+use crate::model::{self, TranslationModel, fallback::ModelSwitch};
 use crate::prompt::{Messages, style_directives};
 
 use super::{
@@ -31,7 +31,8 @@ const MAX_CHUNKS: usize = 4;
 /// Rows one review run takes at most.
 pub const AI_REVIEW_MAX_ROWS: usize = CHUNK_ROWS * MAX_CHUNKS;
 const MAX_INPUT_BYTES: usize = 32 * 1024;
-/// One merge call's input; more suggestions are merged in several calls.
+/// One merge call's rows, as [`AiReviewPlan::merge_bytes`] sizes them; more
+/// suggestions are merged in several calls.
 const MAX_MERGE_BYTES: usize = 48 * 1024;
 // Each answer repeats the whole corrected row and the reply stops at
 // OUTPUT_TOKENS. Two bytes a token is a generous guess for Korean and
@@ -61,7 +62,7 @@ pub struct Finding {
 
 #[derive(Debug, Serialize)]
 pub struct AiReview {
-    /// The reviewer model.
+    /// The reviewer model: its chain's first model.
     pub model: String,
     /// The model that merged the chunks' suggestions, when a merge ran.
     pub merge_model: Option<String>,
@@ -72,6 +73,9 @@ pub struct AiReview {
     pub rows: Vec<RowId>,
     pub preview: ReviewPreview,
     pub findings: Vec<Finding>,
+    /// The moves the reviewer's chain, then the merge model's, made in this
+    /// run, oldest first.
+    pub switches: Vec<ModelSwitch>,
 }
 
 struct Seed {
@@ -167,7 +171,8 @@ struct MergeInput<'a> {
     rows: Vec<MergeRow<'a>>,
 }
 
-/// The models a review run calls and how.
+/// The models a review run calls and how: each may be a chain that moves to
+/// its fallbacks ([`crate::model::fallback`]).
 pub struct ReviewModels<'a> {
     pub reviewer: &'a dyn TranslationModel,
     /// Reconciles the chunks' suggestions; the person's 검수 정리 model, else
@@ -180,7 +185,8 @@ pub struct ReviewModels<'a> {
 }
 
 /// The calls a review queue makes, for its approval: each reviewer call's
-/// prompt bytes, and each merge call's at most.
+/// prompt bytes, and the merge calls its runs can make at most, each with
+/// its rows' bytes as planned.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct AiReviewCalls {
     pub rows: usize,
@@ -224,8 +230,10 @@ impl Review<'_> {
         Ok(plan)
     }
 
-    /// What reviewing `queue` takes, run by run: rows that are no longer
-    /// flagged are left out, as the review desk leaves them out.
+    /// What reviewing `queue` takes, run by run, in the queue's order: the
+    /// order the review desk sends it in and its runs take the rows. Rows
+    /// that are no longer flagged or no longer in the job are left out, as
+    /// the desk leaves them out.
     pub fn ai_review_calls(&self, queue: &[RowId]) -> Result<AiReviewCalls, ReviewError> {
         unique(queue)?;
         let plan = self.seeds(queue, false)?;
@@ -238,27 +246,24 @@ impl Review<'_> {
                 calls.reviews.push(plan.chunk_bytes(chunk.clone()) as u64);
             }
             if run.len() > 1 {
-                // At most every row changes: its source and a suggestion as
-                // long as its current text, in merge calls of bounded size.
-                let mut bytes = 0;
-                for seed in &plan.seeds[run[0].start..run[run.len() - 1].end] {
-                    let row = MERGE_FRAMING
-                        + seed.id.key.len()
-                        + seed.source.len()
-                        + seed.before.as_deref().unwrap_or(&seed.source).len();
-                    if bytes > 0 && bytes + row > MAX_MERGE_BYTES {
-                        calls.merges.push(bytes as u64);
-                        bytes = 0;
-                    }
-                    bytes += row;
-                }
-                calls.merges.push(bytes as u64);
+                // As if every row got a suggestion: the run groups the ones
+                // that do the same way, so it never needs more merge calls.
+                let rows = run[0].start..run[run.len() - 1].end;
+                calls
+                    .merges
+                    .extend(plan.merge_groups(rows).iter().map(|group| {
+                        group
+                            .iter()
+                            .map(|&index| plan.merge_bytes(index))
+                            .sum::<usize>() as u64
+                    }));
             }
         }
         Ok(calls)
     }
 
-    /// `strict`: every row must be flagged now; otherwise others are skipped.
+    /// `strict`: every row must be flagged now; otherwise others, and rows
+    /// no longer in the job, are skipped.
     fn seeds(&self, selected: &[RowId], strict: bool) -> Result<AiReviewPlan, ReviewError> {
         let snapshot = self.snapshot()?;
         let state = snapshot.journal.replay()?;
@@ -267,7 +272,11 @@ impl Review<'_> {
         let glossary = self.glossary(record)?;
         let mut seeds = Vec::with_capacity(selected.len());
         for id in selected {
-            let base = matching_row(&snapshot.files, id)?;
+            let base = match matching_row(&snapshot.files, id) {
+                Ok(base) => base,
+                Err(_) if !strict => continue,
+                Err(error) => return Err(error),
+            };
             let current = state.current(&id.file, &id.key, base);
             if !matches!(current.status, EntryStatus::Failed | EntryStatus::Warning) {
                 if strict {
@@ -352,6 +361,12 @@ impl AiReviewPlan {
         self.input(chunk).len() + SYSTEM.len()
     }
 
+    /// Whether the run reads more than one chunk: only then can it call the
+    /// merge model.
+    pub fn may_merge(&self) -> bool {
+        self.chunks.len() > 1
+    }
+
     /// The seeds' reviewer calls, grouped into runs of at most
     /// [`MAX_CHUNKS`] calls. A row too large for any request is in no call:
     /// the run before it ends there and the next starts after it.
@@ -411,7 +426,8 @@ impl AiReviewPlan {
     /// The reviewers read their chunks, at most `concurrency` at once; then
     /// the merge model reconciles suggestions that came from different
     /// chunks. A chunk whose call failed leaves its rows unreviewed; only a
-    /// run where every call failed is an error. No call is retried.
+    /// run where every call failed is an error. No call is retried, but a
+    /// chain may send it on to its fallback, as [`AiReview::switches`] says.
     pub async fn run(self, models: ReviewModels<'_>) -> Result<AiReview, String> {
         let reviewer = models.reviewer.id();
         // Owned inputs and a collected list keep the stream's futures free
@@ -455,7 +471,10 @@ impl AiReviewPlan {
             }
         }
         let (merge_model, merge_error) = self.merge(&models, &mut outcomes).await;
-        Ok(self.finish(reviewer, merge_model, merge_error, outcomes))
+        // A merger that is the reviewer itself has nothing left to take.
+        let mut switches = models.reviewer.take_switches();
+        switches.extend(models.merger.take_switches());
+        Ok(self.finish(reviewer, merge_model, merge_error, switches, outcomes))
     }
 
     /// Indexes of the seeds whose answer changes their text.
@@ -484,7 +503,7 @@ impl AiReviewPlan {
             return (None, None);
         }
         let mut error = None;
-        for group in self.merge_groups(&suggested, outcomes) {
+        for group in self.merge_groups(suggested) {
             let input = self.merge_input(&group, outcomes);
             let answers = call(
                 models.merger,
@@ -514,19 +533,25 @@ impl AiReviewPlan {
         (Some(models.merger.id()), error)
     }
 
-    /// Suggestions in row order, in groups one merge call takes.
-    fn merge_groups(&self, suggested: &[usize], outcomes: &[Outcome]) -> Vec<Vec<usize>> {
+    /// A seed's row in a merge call, sized before the review: its key, its
+    /// source and a suggestion as long as its current text, else its source.
+    /// Merge calls group rows by these sizes, so a run makes no more of them
+    /// than its queue's approval counted, however long the suggestions turn
+    /// out.
+    fn merge_bytes(&self, index: usize) -> usize {
+        let seed = &self.seeds[index];
+        MERGE_FRAMING
+            + seed.id.key.len()
+            + seed.source.len()
+            + seed.before.as_deref().unwrap_or(&seed.source).len()
+    }
+
+    /// Seeds in row order, in groups one merge call takes.
+    fn merge_groups(&self, rows: impl IntoIterator<Item = usize>) -> Vec<Vec<usize>> {
         let mut groups: Vec<Vec<usize>> = Vec::new();
         let mut bytes = 0;
-        for &index in suggested {
-            let seed = &self.seeds[index];
-            let after = match &outcomes[index] {
-                Outcome::Answered {
-                    after: Some(after), ..
-                } => after.len(),
-                _ => 0,
-            };
-            let row = MERGE_FRAMING + seed.id.key.len() + seed.source.len() + after;
+        for index in rows {
+            let row = self.merge_bytes(index);
             match groups.last_mut() {
                 Some(group) if bytes + row <= MAX_MERGE_BYTES => group.push(index),
                 _ => {
@@ -580,6 +605,7 @@ impl AiReviewPlan {
         model: String,
         merge_model: Option<String>,
         merge_error: Option<String>,
+        switches: Vec<ModelSwitch>,
         outcomes: Vec<Outcome>,
     ) -> AiReview {
         let mut preview = self.preview;
@@ -629,6 +655,7 @@ impl AiReviewPlan {
             rows,
             preview,
             findings,
+            switches,
         }
     }
 }

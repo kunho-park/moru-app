@@ -59,28 +59,7 @@ impl Workbench {
                     target: pair.target,
                     model: settings.translate_model.clone(),
                     // A crash, pause or closed dialog before approval cannot grant sharing.
-                    options: JobOptions {
-                        reasoning_effort: settings
-                            .model_efforts
-                            .get(&settings.translate_model)
-                            .copied(),
-                        compact_short_batches: settings.compact_short_batches,
-                        // Empty: the translation model curates and answers.
-                        terms_model: (!settings.terms_model.is_empty())
-                            .then(|| settings.terms_model.clone()),
-                        terms_effort: settings.model_efforts.get(&settings.terms_model).copied(),
-                        fallbacks: frozen(&settings, Role::TranslateModel),
-                        // A term model of its own brings its own chain.
-                        terms_fallbacks: if settings.terms_model.is_empty()
-                            || settings.terms_model == settings.translate_model
-                        {
-                            Vec::new()
-                        } else {
-                            frozen(&settings, Role::TermsModel)
-                        },
-                        slow: slow.unwrap_or(settings.translation.slow),
-                        ..settings.translation.job_options()
-                    },
+                    options: new_job_options(&settings, slow),
                     // Fail closed until its instance permission and example marker are durable.
                     state: JobState::Cancelled,
                     pause: None,
@@ -412,20 +391,18 @@ impl<'a> Run<'a> {
         self.phase("approval");
         // A saved glossary means curation already ran; questions may still come.
         let options = &job.record.options;
-        let curate = options.curate_terms && !job.dir.join("glossary.json").exists();
-        let Some(mut terms) =
-            TermWork::of(&scan, &pair.target, curate, options.term_questions, stop)
+        let Some(terms) = TermWork::for_job(
+            &scan,
+            &pair.target,
+            options,
+            &job.record.model,
+            TermWork::curates(job),
+            |id| self.wb.resolve_model(id),
+            stop,
+        )?
         else {
             return Ok(None);
         };
-        if let Some(id) = options
-            .terms_model
-            .as_ref()
-            .filter(|id| **id != job.record.model)
-        {
-            terms.model = Some(self.wb.resolve_model(id)?);
-            terms.effort = options.terms_effort;
-        }
         // A model that left the catalog since the job froze it is no stand-in.
         let stand_ins = |chain: &[Fallback]| -> Vec<(moru_llm::Model, Option<moru_llm::Effort>)> {
             chain
@@ -445,22 +422,12 @@ impl<'a> Run<'a> {
             Vec::new()
         };
         let named = RunFallbacks {
-            translate: translate_stand_ins
-                .iter()
-                .map(|(model, _)| model.clone())
-                .collect(),
-            terms: term_stand_ins
-                .iter()
-                .map(|(model, _)| model.clone())
-                .collect(),
+            translate: translate_stand_ins.clone(),
+            terms: term_stand_ins.clone(),
         };
         // What the job may spend in all, from what its journal says it spent.
         let priced = facts.clone();
-        let models = budget::RunModels {
-            translate: &priced,
-            terms: &terms,
-            fallbacks: &named,
-        };
+        let models = budget::RunModels::of_job(&priced, options, &pair, &terms, &named);
         let run_budget = budget::run_budget(
             job,
             &scan,
@@ -485,15 +452,12 @@ impl<'a> Run<'a> {
         } else {
             None
         };
-        let mods = shared_jars
-            .as_ref()
-            .map(std::collections::BTreeSet::len);
+        let mods = shared_jars.as_ref().map(std::collections::BTreeSet::len);
         if self
             .interruptible(self.wb.approve_run(
                 &pair,
                 &place,
                 &facts,
-                job.record.options.reasoning_effort,
                 &scan,
                 upload,
                 settings,
@@ -502,8 +466,7 @@ impl<'a> Run<'a> {
                 &named,
                 &run_budget,
                 mods,
-                // Slow only where the route has a batch endpoint.
-                job.record.options.slow && moru_llm::batch::Route::of(&facts).is_some(),
+                models.slow.is_some(),
             ))?
             .is_none()
             || stop()
@@ -594,7 +557,7 @@ impl<'a> Run<'a> {
                         ))
                         .map_err(detail)?;
                     let Some(curation) = curation else {
-                        budget::note_left(job, &scan, &previous, &models)?;
+                        budget::note_left(job, &scan, &previous, &models, &self.control)?;
                         return Ok(None);
                     };
                     spent = curation.usage;
@@ -653,7 +616,7 @@ impl<'a> Run<'a> {
                 },
             ))
             .map_err(detail)?;
-        budget::note_left(job, &scan, &previous, &models)?;
+        budget::note_left(job, &scan, &previous, &models, &self.control)?;
         Ok(Some((
             outcome.stats,
             scan.unsupported,
@@ -748,6 +711,36 @@ impl<'a> Run<'a> {
             stand_ins.into_iter().map(metered).collect(),
             TransportPolicy::default().capacity_give_up,
         )
+    }
+}
+
+/// The options a new job starts with: today's settings, the reasoning
+/// levels, the term model and every model's stand-ins; `slow` is the start
+/// row's 느긋하게 choice, `None` the settings default. The start row's
+/// estimate reads the same ones ([`Workbench::start_estimate`]).
+pub(super) fn new_job_options(settings: &Settings, slow: Option<bool>) -> JobOptions {
+    JobOptions {
+        reasoning_effort: settings
+            .model_efforts
+            .get(&settings.translate_model)
+            .copied(),
+        compact_short_batches: settings.compact_short_batches,
+        // Empty: the translation model curates and answers.
+        terms_model: (!settings.terms_model.is_empty()).then(|| settings.terms_model.clone()),
+        terms_effort: settings.model_efforts.get(&settings.terms_model).copied(),
+        fallbacks: frozen(settings, Role::TranslateModel),
+        // A term model of its own brings its own chain.
+        terms_fallbacks: if settings.terms_model.is_empty()
+            || settings.terms_model == settings.translate_model
+        {
+            Vec::new()
+        } else {
+            frozen(settings, Role::TermsModel)
+        },
+        // Only a route with a batch endpoint goes slow.
+        slow: slow.unwrap_or(settings.translation.slow)
+            && crate::models::batch_route(&settings.translate_model),
+        ..settings.translation.job_options()
     }
 }
 

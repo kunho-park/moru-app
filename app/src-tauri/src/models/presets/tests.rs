@@ -215,3 +215,75 @@ fn a_saved_preset_puts_back_what_was_saved_and_skips_what_left_the_catalog() {
     presets.insert(" padded".to_owned(), saved);
     assert!(check_saved(&presets).is_err());
 }
+
+#[test]
+fn a_cloud_preset_leaves_work_a_local_model_does_on_this_computer() {
+    let mut settings = Settings {
+        translate_model: "ollama/qwen3:8b".into(),
+        ..Settings::default()
+    };
+    let others = [
+        Role::TermsModel,
+        Role::ReviewModel,
+        Role::ReviewMergeModel,
+        Role::SummarizeModel,
+    ];
+    let connected = keys(&["anthropic"]);
+    // Terms and reviews follow the local translation; summaries an unset chat.
+    let (next, kept) = assign(BuiltIn::Balanced, &settings, &connected, &others, resolve);
+    assert_eq!(kept, others);
+    for role in others {
+        assert_eq!(role.model(&next), "", "{role:?}");
+    }
+    // A cloud chat model's summaries may go to the cloud; a local one's stay.
+    settings.lead_model = "anthropic/claude-sonnet-5-5".into();
+    let (next, kept) = assign(BuiltIn::Balanced, &settings, &connected, &others, resolve);
+    assert_eq!(kept, others[..3]);
+    assert_eq!(next.summarize_model, "anthropic/claude-haiku-5-5");
+    settings.lead_model = "ollama/qwen3:8b".into();
+    let (_, kept) = assign(BuiltIn::Balanced, &settings, &connected, &others, resolve);
+    assert_eq!(kept, others);
+    // Every role at once: translation moves to the cloud first, and its
+    // followers with it.
+    let (next, kept) = assign(
+        BuiltIn::Balanced,
+        &settings,
+        &connected,
+        &Role::ALL,
+        resolve,
+    );
+    assert!(kept.is_empty());
+    assert_eq!(next.translate_model, "anthropic/claude-haiku-5-5");
+    assert_eq!(next.terms_model, "anthropic/claude-sonnet-5-5");
+}
+
+#[test]
+fn presets_write_review_chains_like_every_other_role() {
+    let settings = Settings {
+        translate_model: "deepseek/deepseek-v4-flash".into(),
+        ..Settings::default()
+    };
+    let connected = keys(&["openai", "deepseek", "anthropic"]);
+    let (next, _) = assign(BuiltIn::Cheap, &settings, &connected, &Role::ALL, resolve);
+    // Other providers on the same step stand in for the reviewer and the
+    // merger too.
+    for role in [Role::ReviewModel, Role::ReviewMergeModel] {
+        assert_eq!(role.model(&next), "deepseek/deepseek-v4-flash", "{role:?}");
+        assert_eq!(
+            fallbacks(&next, role),
+            ["anthropic/claude-haiku-5-5", "openai/gpt-6-luna"],
+            "{role:?}"
+        );
+    }
+    // A saved preset keeps them and puts them back.
+    let saved = snapshot(&next);
+    let (restored, _) = restore(&saved, &Settings::default(), &Role::ALL, resolve);
+    for role in [Role::ReviewModel, Role::ReviewMergeModel] {
+        assert_eq!(saved.fallbacks[&role], fallbacks(&next, role), "{role:?}");
+        assert_eq!(
+            fallbacks(&restored, role),
+            fallbacks(&next, role),
+            "{role:?}"
+        );
+    }
+}

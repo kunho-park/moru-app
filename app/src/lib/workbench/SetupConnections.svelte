@@ -37,7 +37,7 @@
   <div><strong>{providerName(provider)}</strong>
     <small>{#if provider === chatgptProvider}{wb.text.chatGptPlan} · {plan}{#if chatgpt.activeProfile} · <bdi>{chatgpt.activeProfile.label}</bdi>{/if}
       {:else if isLocalProvider(provider)}{wb.text.local} · {localStatus(provider)}
-      {:else}{wb.text.apiKey} · {copy.keyUnverified}{/if}</small>
+      {:else}{wb.text.apiKey} · {catalog.keys.has(provider) ? copy.keySaved : copy.keyUnverified}{/if}</small>
   </div>
   {#if provider === chatgptProvider && chatgpt.account === 'connected'}
     <button class="control quiet" type="button" onclick={login}>{wb.text.chatGptProfiles}</button>

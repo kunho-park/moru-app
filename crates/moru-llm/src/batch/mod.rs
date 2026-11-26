@@ -8,14 +8,22 @@
 //! A batch runs on its own: [`BatchClient::submit`] returns at once,
 //! [`BatchClient::status`] says when every request has an outcome (within
 //! 24 hours; what has not run by then expires), [`BatchClient::results`]
-//! gives each `custom_id` its turn, in any order, and
-//! [`BatchClient::cancel`] stops what has not run yet.
+//! downloads the outcomes as the provider wrote them,
+//! [`BatchClient::decode`] gives each `custom_id` its turn, in any order,
+//! and [`BatchClient::cancel`] stops what has not run yet. Every call has a
+//! deadline of its own ([`Deadlines`]). A submit whose answer was lost may
+//! still have created its batch ([`BatchError::uncertain`]):
+//! [`BatchClient::find`] looks for it before the requests go out again,
+//! among the batches listed before the newest one the provider listed just
+//! before the submit ([`BatchClient::newest`]), so no clock is compared with
+//! the provider's.
 
 mod anthropic;
 mod openai;
 
 use std::collections::HashSet;
 use std::fmt;
+use std::time::Duration;
 
 use reqwest::Method;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -39,6 +47,14 @@ const STREAM_ONLY_HEADERS: [&str; 4] = [
     "session_id",
     "x-client-request-id",
 ];
+
+/// The most pages [`BatchClient::find`] lists.
+const FIND_PAGES: usize = 10;
+
+/// Batches per listed page.
+const PAGE_SIZE: usize = 100;
+
+const MIB: usize = 1024 * 1024;
 
 /// The batch endpoint behind a client's route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +132,11 @@ pub struct BatchStatus {
     /// Why the whole batch failed (OpenAI rejects an input file it cannot
     /// use): every request ends with this error.
     pub failure: Option<String>,
+    /// When the provider created the batch, in Unix ms, if it says.
+    pub created_ms: Option<u64>,
+    /// The tag the batch was submitted with, if the provider keeps one
+    /// (OpenAI's metadata).
+    pub tag: Option<String>,
     /// OpenAI's result files.
     output_file: Option<String>,
     error_file: Option<String>,
@@ -129,6 +150,8 @@ impl BatchStatus {
             done: 0,
             total: 0,
             failure: None,
+            created_ms: None,
+            tag: None,
             output_file: None,
             error_file: None,
         }
@@ -153,6 +176,11 @@ pub struct BatchError {
     pub transient: bool,
     /// How long the provider asked to wait.
     pub retry_after_ms: Option<u64>,
+    /// The call that creates a batch went out and nothing says it failed to
+    /// take effect: no answer in time, a connection lost after it opened, a
+    /// server error, or an answer that is not a batch. The batch may exist:
+    /// [`BatchClient::find`] it before the requests go out again.
+    pub uncertain: bool,
 }
 
 impl BatchError {
@@ -162,13 +190,28 @@ impl BatchError {
             status: None,
             transient: false,
             retry_after_ms: None,
+            uncertain: false,
         }
     }
 
-    fn transport(error: &reqwest::Error) -> BatchError {
+    /// A call that got no answer within `deadline` or lost its connection.
+    /// Only a request that could not be built or a connection that never
+    /// opened says nothing was sent, so a call that `creates` a batch is
+    /// uncertain otherwise.
+    fn transport(error: &reqwest::Error, deadline: Duration, creates: bool) -> BatchError {
+        let unsent = error.is_builder() || error.is_connect();
+        let message = if error.is_timeout() && !unsent {
+            format!(
+                "The provider did not answer in time ({:.1} s).",
+                deadline.as_secs_f64()
+            )
+        } else {
+            transport_failure(error).message
+        };
         BatchError {
             transient: true,
-            ..BatchError::new(transport_failure(error).message)
+            uncertain: creates && !unsent,
+            ..BatchError::new(message)
         }
     }
 }
@@ -187,17 +230,33 @@ pub struct BatchRequest {
     /// A digest of the body: the same request always gets the same id, so
     /// a resumed job recognizes the answer to a request it already sent.
     pub custom_id: String,
-    body: Value,
+    /// The body as the JSON text that goes into the upload.
+    body: String,
     headers: Vec<(String, String)>,
     /// Where the streaming call goes, such as `/v1/responses`.
     path: String,
+    /// The item's length in the upload, separator included.
+    bytes: usize,
 }
 
 impl BatchRequest {
     /// What the batch item carries: the streaming call's body without
     /// `stream` and `stream_options`.
-    pub fn body(&self) -> &Value {
-        &self.body
+    pub fn body(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or(Value::Null)
+    }
+
+    /// The item's length in its route's upload, the separator after it
+    /// included: what it adds toward [`BatchLimits::bytes`].
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The input tokens the item may queue, estimated at one per two bytes
+    /// of its body, rounded up. Tokenizers average more bytes than that per
+    /// token, so the estimate errs high.
+    pub fn input_tokens(&self) -> u64 {
+        (self.body.len() as u64).div_ceil(2)
     }
 }
 
@@ -211,14 +270,103 @@ impl fmt::Debug for BatchRequest {
     }
 }
 
+/// How much one batch may carry ([`BatchClient::limits`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchLimits {
+    /// Requests in one batch.
+    pub requests: usize,
+    /// Upload bytes: the items' [`BatchRequest::bytes`] together.
+    pub bytes: usize,
+    /// Input tokens one batch may queue, as the items'
+    /// [`BatchRequest::input_tokens`] together, when the provider caps them.
+    pub input_tokens: Option<u64>,
+}
+
+/// How long each call may take, from connecting to the end of the answer.
+/// A deadline that runs out fails the call as transient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deadlines {
+    /// A status, a cancel, each page of a listing, and OpenAI's batch
+    /// creation.
+    pub call: Duration,
+    /// Each results download.
+    pub download: Duration,
+    /// Each upload (Anthropic's batch creation, OpenAI's input file), plus
+    /// a second for every `upload_bytes_per_s` bytes it carries.
+    pub upload: Duration,
+    /// The uplink speed an upload's bytes are given time at; `0` gives them
+    /// none.
+    pub upload_bytes_per_s: u64,
+}
+
+impl Default for Deadlines {
+    /// 30 s a call, 120 s a download, and 60 s an upload plus its bytes at
+    /// 128 KiB/s.
+    fn default() -> Deadlines {
+        Deadlines {
+            call: Duration::from_secs(30),
+            download: Duration::from_secs(120),
+            upload: Duration::from_secs(60),
+            upload_bytes_per_s: 128 * 1024,
+        }
+    }
+}
+
+impl Deadlines {
+    /// The deadline for uploading `bytes`.
+    fn upload_for(&self, bytes: usize) -> Duration {
+        let millis = (bytes as u64)
+            .saturating_mul(1000)
+            .checked_div(self.upload_bytes_per_s)
+            .unwrap_or(0);
+        self.upload.saturating_add(Duration::from_millis(millis))
+    }
+}
+
+/// The newest batch a provider listed, and the provider's clock then
+/// ([`BatchClient::newest`]): a submit made right after creates a batch
+/// listed before it, close to that time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Newest {
+    /// `None` when the provider lists no batch.
+    pub id: Option<String>,
+    /// The provider's time of the listing (its `Date` header), in Unix ms,
+    /// if it said.
+    pub at_ms: Option<u64>,
+}
+
+/// What [`BatchClient::find`] looks for: the batch a submit may have
+/// created when its answer was lost.
+#[derive(Clone, Copy, Debug)]
+pub struct Lookup<'a> {
+    /// The tag the submit sent; OpenAI keeps it on the batch.
+    pub tag: &'a str,
+    /// The items the submit carried (its requests that render, each id
+    /// once): Anthropic keeps no tag, so its batch is told by its size.
+    pub requests: u64,
+    /// The newest batch the provider listed just before the submit
+    /// ([`Newest::id`]): the submit's batch, if it made one, is listed
+    /// before it. `None` when the provider listed none.
+    pub after: Option<&'a str>,
+    /// On the provider's clock, in Unix ms: a batch it says it created
+    /// later is not the submit's (Anthropic, which keeps no tag).
+    pub created_by_ms: Option<u64>,
+    /// Batches accounted for already: never found.
+    pub known: &'a [String],
+}
+
 /// One API key's batch endpoint for one model.
 #[derive(Clone)]
 pub struct BatchClient {
     client: Client,
+    /// What the batch calls go over: the client's own transport unless
+    /// [`BatchClient::with_http`] gave another.
+    http: reqwest::Client,
     route: Route,
     key: String,
     /// The model at the batch rate card: results are priced with it.
     priced: Model,
+    deadlines: Deadlines,
 }
 
 impl BatchClient {
@@ -233,10 +381,27 @@ impl BatchClient {
         priced.cost = batch_cost(client.model());
         Some(BatchClient {
             client: client.clone(),
+            http: client.http().clone(),
             route,
             key: key.to_owned(),
             priced,
+            deadlines: Deadlines::default(),
         })
+    }
+
+    /// The same endpoint with `deadlines` instead of [`Deadlines::default`].
+    pub fn with_deadlines(mut self, deadlines: Deadlines) -> BatchClient {
+        self.deadlines = deadlines;
+        self
+    }
+
+    /// The same endpoint over `http`. Every batch call carries its own
+    /// deadline ([`Deadlines`]), so `http` needs no timeout of its own; a
+    /// read timeout runs from sending until the answer begins, and would cut
+    /// an upload short that its deadline still allows.
+    pub fn with_http(mut self, http: reqwest::Client) -> BatchClient {
+        self.http = http;
+        self
     }
 
     pub fn route(&self) -> Route {
@@ -257,6 +422,28 @@ impl BatchClient {
         self.client.ceiling_usd_at(request, &self.priced.cost)
     }
 
+    /// How much one batch may carry, under what each provider documents:
+    /// Anthropic takes 100,000 requests or 256 MB per batch, OpenAI 50,000
+    /// requests in an input file of up to 200 MB, and OpenAI's lowest usage
+    /// tier queues 3,000,000 input tokens per model for its dearer models.
+    /// Uploads stop at 32 MiB because one must finish inside its deadline
+    /// on a slow uplink: 32 MiB at the default 128 KiB/s is 256 s on top of
+    /// the upload's minute ([`Deadlines`]).
+    pub fn limits(&self) -> BatchLimits {
+        match self.route {
+            Route::Anthropic => BatchLimits {
+                requests: 10_000,
+                bytes: 32 * MIB,
+                input_tokens: None,
+            },
+            Route::OpenAi => BatchLimits {
+                requests: 10_000,
+                bytes: 32 * MIB,
+                input_tokens: Some(2_500_000),
+            },
+        }
+    }
+
     /// `request` as a batch item: the body its streaming call would send,
     /// without the streaming fields. A request that cannot be built ends
     /// with the error turn its streaming call would end with.
@@ -270,6 +457,9 @@ impl BatchClient {
             params.remove("stream");
             params.remove("stream_options");
         }
+        let body = body.to_string();
+        let custom_id = digest(&body);
+        let path = url_path(&wire.url).to_owned();
         let headers = wire
             .headers
             .into_iter()
@@ -280,27 +470,139 @@ impl BatchClient {
             })
             .collect();
         Ok(BatchRequest {
-            custom_id: digest(&body),
-            path: url_path(&wire.url).to_owned(),
+            bytes: self.item_len(&custom_id, &path, body.len()),
+            custom_id,
             body,
             headers,
+            path,
         })
     }
 
-    /// Send `requests` as one batch. A repeated id goes out once: the same
-    /// id is the same request.
-    pub async fn submit(&self, requests: &[BatchRequest]) -> Result<BatchStatus, BatchError> {
-        let Some(first) = requests.first() else {
-            return Err(BatchError::new("A batch needs at least one request."));
-        };
-        let mut seen = HashSet::new();
-        let unique: Vec<&BatchRequest> = requests
-            .iter()
-            .filter(|request| seen.insert(request.custom_id.as_str()))
-            .collect();
+    /// Send `requests` as one batch, each rendered as it goes into the
+    /// upload: one that cannot be built is left out, and a repeated one goes
+    /// once (the same id is the same request). OpenAI keeps `tag` on the
+    /// batch for [`BatchClient::find`]; Anthropic keeps no tag.
+    pub async fn submit(&self, requests: &[Request], tag: &str) -> Result<BatchStatus, BatchError> {
         match self.route {
-            Route::Anthropic => anthropic::submit(self, &first.headers, &unique).await,
-            Route::OpenAi => openai::submit(self, &first.headers, &first.path, &unique).await,
+            Route::Anthropic => anthropic::submit(self, requests).await,
+            Route::OpenAi => openai::submit(self, requests, tag).await,
+        }
+    }
+
+    /// The newest batch the provider lists, and its clock then: a submit
+    /// made after this answer creates a batch listed before it, which is how
+    /// [`BatchClient::find`] tells newer batches without the PC's clock.
+    pub async fn newest(&self) -> Result<Newest, BatchError> {
+        let (text, headers) = self
+            .call_headers(
+                Method::GET,
+                &self.list_url(None, 1),
+                &self.auth_headers(),
+                None,
+                self.deadlines.call,
+                false,
+            )
+            .await?;
+        let page = parse(&text, "a list of batches")?;
+        Ok(Newest {
+            id: page["data"]
+                .as_array()
+                .and_then(|data| data.first())
+                .and_then(|batch| batch["id"].as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            at_ms: headers
+                .get("date")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| httpdate::parse_http_date(value).ok())
+                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|since| u64::try_from(since.as_millis()).ok()),
+        })
+    }
+
+    /// The batch a submit may have created when its answer was lost
+    /// ([`BatchError::uncertain`]): one listed (newest first) before
+    /// `lookup.after`, or anywhere when the provider listed none before the
+    /// submit. On OpenAI it is the batch tagged `lookup.tag`. Anthropic
+    /// keeps no tag, so there it is the oldest such batch of
+    /// `lookup.requests` requests created by `lookup.created_by_ms`, by the
+    /// provider's clock: the submit went out right after `lookup.after` was
+    /// listed. Ids in `lookup.known` are passed over.
+    ///
+    /// A listing that cannot tell fails without a retry, since asking again
+    /// would not tell either: one that ends without reaching `lookup.after`
+    /// (the provider deleted it), or that reaches past ten pages of a
+    /// hundred before it.
+    pub async fn find(&self, lookup: &Lookup<'_>) -> Result<Option<BatchStatus>, BatchError> {
+        let mut found: Option<BatchStatus> = None;
+        let mut page_after: Option<String> = None;
+        for _ in 0..FIND_PAGES {
+            let url = self.list_url(page_after.as_deref(), PAGE_SIZE);
+            let text = self.plain(Method::GET, &url, self.deadlines.call).await?;
+            let page = parse(&text, "a list of batches")?;
+            for batch in page["data"].as_array().into_iter().flatten() {
+                let parsed = match self.route {
+                    Route::Anthropic => anthropic::batch_of(batch),
+                    Route::OpenAi => openai::batch_of(batch),
+                };
+                let Ok(batch) = parsed else {
+                    continue;
+                };
+                if lookup.after == Some(batch.id.as_str()) {
+                    // Everything from here on is older than the submit.
+                    return Ok(found);
+                }
+                if lookup.known.contains(&batch.id) {
+                    continue;
+                }
+                match self.route {
+                    Route::OpenAi if batch.tag.as_deref() == Some(lookup.tag) => {
+                        return Ok(Some(batch));
+                    }
+                    // Newest first: the last match is the oldest. One with no
+                    // readable creation time is told by its place alone.
+                    Route::Anthropic
+                        if batch.total == lookup.requests
+                            && batch
+                                .created_ms
+                                .zip(lookup.created_by_ms)
+                                .is_none_or(|(at, by)| at <= by) =>
+                    {
+                        found = Some(batch);
+                    }
+                    _ => {}
+                }
+            }
+            let last = page["last_id"]
+                .as_str()
+                .or_else(|| page["data"].as_array()?.last()?["id"].as_str());
+            match last {
+                Some(last) if page["has_more"].as_bool() == Some(true) => {
+                    page_after = Some(checked_id(last)?.to_owned());
+                }
+                // The whole listing is newer than a submit before which the
+                // provider listed nothing.
+                _ if lookup.after.is_none() => return Ok(found),
+                _ => {
+                    return Err(BatchError::new(
+                        "The provider no longer lists the batch that was newest when this \
+                         submission went out, so its batch cannot be told from older ones.",
+                    ));
+                }
+            }
+        }
+        Err(BatchError::new(format!(
+            "The provider lists more than {} batches made since this submission went out, \
+             more than a lookup reads.",
+            FIND_PAGES * PAGE_SIZE
+        )))
+    }
+
+    /// A page of `limit` batches, newest first, after the batch `after`.
+    fn list_url(&self, after: Option<&str>, limit: usize) -> String {
+        match self.route {
+            Route::Anthropic => anthropic::list_url(self, after, limit),
+            Route::OpenAi => openai::list_url(self, after, limit),
         }
     }
 
@@ -312,14 +614,28 @@ impl BatchClient {
         }
     }
 
-    /// The outcomes of an ended batch. A request the provider reports no
-    /// outcome for is missing from the list.
-    pub async fn results(&self, status: &BatchStatus) -> Result<Vec<BatchResult>, BatchError> {
+    /// The outcomes of an ended batch as the provider wrote them, one JSON
+    /// line each, to keep before [`BatchClient::decode`] reads them.
+    pub async fn results(&self, status: &BatchStatus) -> Result<String, BatchError> {
         let id = checked_id(&status.id)?;
         match self.route {
             Route::Anthropic => anthropic::results(self, id).await,
             Route::OpenAi => openai::results(self, status).await,
         }
+    }
+
+    /// Each line of [`BatchClient::results`] as the turn its request's
+    /// streaming call would have ended with. A line that cannot be read is
+    /// skipped, so a request the provider reports no outcome for is missing
+    /// from the list.
+    pub fn decode(&self, raw: &str) -> Vec<BatchResult> {
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|line| match self.route {
+                Route::Anthropic => anthropic::result(self, &line),
+                Route::OpenAi => openai::result(self, &line),
+            })
+            .collect()
     }
 
     /// Stop what has not run. Requests already running still finish and
@@ -330,6 +646,27 @@ impl BatchClient {
             Route::Anthropic => anthropic::cancel(self, id).await,
             Route::OpenAi => openai::cancel(self, id).await,
         }
+    }
+
+    /// `requests` as items, each rendered when it is taken: one that cannot
+    /// be built is left out, a repeated one comes once.
+    fn items<'a>(&'a self, requests: &'a [Request]) -> impl Iterator<Item = BatchRequest> + 'a {
+        let mut seen = HashSet::new();
+        requests
+            .iter()
+            .filter_map(|request| self.render(request).ok())
+            .filter(move |item| seen.insert(item.custom_id.clone()))
+    }
+
+    /// How long an item with `body` bytes of body is in this route's
+    /// upload, the separator after it included.
+    fn item_len(&self, custom_id: &str, path: &str, body: usize) -> usize {
+        let mut frame = String::new();
+        match self.route {
+            Route::Anthropic => anthropic::push_item(&mut frame, custom_id, ""),
+            Route::OpenAi => openai::push_item(&mut frame, custom_id, path, ""),
+        }
+        frame.len() + body + 1
     }
 
     fn base(&self) -> &str {
@@ -359,13 +696,45 @@ impl BatchClient {
         headers
     }
 
+    /// A call that sends only the key and creates nothing: a status, a
+    /// cancel, a listing, a download.
+    async fn plain(
+        &self,
+        method: Method,
+        url: &str,
+        deadline: Duration,
+    ) -> Result<String, BatchError> {
+        self.call(method, url, &self.auth_headers(), None, deadline, false)
+            .await
+    }
+
+    /// One call, given `deadline` to answer in full. A failed call that
+    /// `creates` a batch is uncertain unless the provider refused it or the
+    /// connection never opened.
     async fn call(
         &self,
         method: Method,
         url: &str,
         headers: &[(String, String)],
         body: Option<(&str, Vec<u8>)>,
+        deadline: Duration,
+        creates: bool,
     ) -> Result<String, BatchError> {
+        self.call_headers(method, url, headers, body, deadline, creates)
+            .await
+            .map(|(text, _)| text)
+    }
+
+    /// [`BatchClient::call`], with the answer's headers.
+    async fn call_headers(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<(&str, Vec<u8>)>,
+        deadline: Duration,
+        creates: bool,
+    ) -> Result<(String, HeaderMap), BatchError> {
         let mut map = HeaderMap::new();
         for (name, value) in headers {
             if let (Ok(name), Ok(value)) = (
@@ -375,20 +744,29 @@ impl BatchClient {
                 map.insert(name, value);
             }
         }
-        let mut builder = self.client.http().request(method, url).headers(map);
+        let mut builder = self
+            .http
+            .request(method, url)
+            .headers(map)
+            .timeout(deadline);
         if let Some((content_type, bytes)) = body {
             builder = builder.header("content-type", content_type).body(bytes);
         }
         let response = builder
             .send()
             .await
-            .map_err(|error| BatchError::transport(&error))?;
+            .map_err(|error| BatchError::transport(&error, deadline, creates))?;
         let status = response.status().as_u16();
         let response_headers = response.headers().clone();
+        // Taken, or failed on the provider's side: the batch may exist even
+        // when the answer is lost. Only Anthropic's "overloaded" says the
+        // request was turned away before anything was made; a 503 may come
+        // from a proxy after it passed the request on.
+        let may_exist = (200..300).contains(&status) || (status >= 500 && status != 529);
         let text = response
             .text()
             .await
-            .map_err(|error| BatchError::transport(&error))?;
+            .map_err(|error| BatchError::transport(&error, deadline, creates && may_exist))?;
         if !(200..300).contains(&status) {
             let failure = wire::http_failure(
                 &self.client.model().protocol,
@@ -402,9 +780,10 @@ impl BatchClient {
                 status: Some(status),
                 transient: status >= 500 || TRANSIENT_STATUS.contains(&status),
                 retry_after_ms: retry::retry_after_ms_from_headers(&response_headers),
+                uncertain: creates && may_exist,
             });
         }
-        Ok(text)
+        Ok((text, response_headers))
     }
 
     /// The error turn a streaming call ends with for `failure`.
@@ -467,12 +846,17 @@ fn replay(mut decoder: Box<dyn Decoder>, frames: Vec<Frame>) -> AssistantMessage
     decoder.message().clone()
 }
 
-fn digest(body: &Value) -> String {
-    Sha256::digest(body.to_string().as_bytes())
+fn digest(body: &str) -> String {
+    Sha256::digest(body.as_bytes())
         .iter()
         .take(16)
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// `text` as a JSON string.
+fn push_json_str(out: &mut String, text: &str) {
+    out.push_str(&Value::from(text).to_string());
 }
 
 /// The scheme-and-host-less part of a URL.
@@ -501,5 +885,19 @@ fn parse(text: &str, what: &str) -> Result<Value, BatchError> {
         BatchError::new(format!(
             "The provider answered with something other than {what}."
         ))
+    })
+}
+
+/// A submit with nothing to send.
+fn no_requests() -> BatchError {
+    BatchError::new("A batch needs at least one request.")
+}
+
+/// What the call that creates a batch answered. An answer that cannot be
+/// read as a batch may still come from one that exists.
+fn created(status: Result<BatchStatus, BatchError>) -> Result<BatchStatus, BatchError> {
+    status.map_err(|error| BatchError {
+        uncertain: true,
+        ..error
     })
 }

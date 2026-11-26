@@ -1,19 +1,21 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import { errorDetail, rowKey, type DesktopClient, type ReviewBatch, type ReviewChange, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
+import { errorDetail, rowKey, type AiReview, type DesktopClient, type ReviewBatch, type ReviewChange, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
 import { blocked, shownText } from './reviewText';
 import { nameGroups } from './reviewNames';
 
 export type Category = 'format' | 'terminology' | 'style' | 'translation';
 export type Term = { source: string; target: string; key_scope: string[] };
 export type ReviewTool = 'replace' | 'term' | 'retranslate' | 'unify';
-type AIResult = { model: string; merge_model: string | null; merge_error: string | null; rows: RowId[]; preview: ReviewPreview; findings: {id: RowId; category: Category; changed: boolean}[] };
+type AIResult = { model: string; merge_model: string | null; merge_error: string | null; rows: RowId[]; preview: ReviewPreview; findings: {id: RowId; category: Category; changed: boolean}[]; switches: AiReview['switches'] };
 type Filter = 'failed' | 'warning' | 'edited';
-/** `control` arrives once the native side can stop the run; `done` with the first progress event. */
-type Retranslating = { rows: number; done: number | null; started: number; control: string | null; stopping: boolean };
+/** `control` arrives once the native side can stop the run; `done` with the first progress event; `switched`
+ * is the model its chain moved to. */
+type Retranslating = { rows: number; done: number | null; started: number; control: string | null; stopping: boolean; switched: string | null };
 /** moru-translate's AI_REVIEW_MAX_ROWS: one run's chunks, read in parallel and merged. */
 export const aiRunRows = 96;
 // The native side splits a run into requests and takes as many rows as one
-// run can carry; the result names them.
+// run can carry; the result names them. Only the selection's first row can be
+// too large for any request.
 const tooLarge = 'The selected review text is too large for one request';
 /** A declined native approval is the person's choice, not an error. */
 const declined = 'Cancelled by the user.';
@@ -39,6 +41,8 @@ export class ReviewDesk {
   editing = $state<string | null>(null);
   editText = $state('');
   retranslating = $state.raw<Retranslating | null>(null);
+  /** The model the retranslation that made the draft moved to, shown with it. */
+  draftSwitched = $state<string | null>(null);
   counts = $derived.by(() => {
     const n = { failed: 0, warning: 0, edited: 0, all: this.rows.length };
     for (const r of this.rows) {
@@ -59,8 +63,11 @@ export class ReviewDesk {
   aiConsent = $state(false);
   aiResult = $state.raw<AIResult | null>(null);
   aiError = $state<string | null>(null);
+  /** The last round's first row fit no request and was left out; the rest go on. */
+  aiTooLarge = $derived(!!this.aiError?.startsWith(tooLarge));
   aiStarted = $state<number | null>(null);
   aiElapsed = $state<number | null>(null);
+  /** Rows the round sent, then the ones its run reviewed. */
   aiAttempted = $state(0);
   aiModel = $state('');
   aiChosen = new SvelteSet<string>();
@@ -141,7 +148,7 @@ export class ReviewDesk {
   select(row: ReviewRow, checked: boolean) {
     if (checked) this.selection.set(rowKey(row.id), row); else this.selection.delete(rowKey(row.id));
   }
-  clearDraft() { this.draft = null; this.chosen.clear(); }
+  clearDraft() { this.draft = null; this.chosen.clear(); this.draftSwitched = null; }
   stage(preview: ReviewPreview) {
     this.clearDraft(); this.draft = preview;
     for (const c of this.draftRows) if (!blocked(c)) this.chosen.add(rowKey(c.id));
@@ -175,13 +182,17 @@ export class ReviewDesk {
   }
   retranslate(rows: ReviewRow[]) {
     return this.run('retranslate', async () => {
-      this.retranslating = { rows: rows.length, done: null, started: Date.now(), control: null, stopping: false };
+      this.retranslating = { rows: rows.length, done: null, started: Date.now(), control: null, stopping: false, switched: null };
       try {
-        this.stage(await this.client.call('review_retranslate', { id: this.id, rows: rows.map(r => r.id) }, event => {
+        const preview = await this.client.call('review_retranslate', { id: this.id, rows: rows.map(r => r.id) }, event => {
           const now = this.retranslating;
           if (!now) return;
-          this.retranslating = event.event === 'control' ? { ...now, control: event.control_id } : { ...now, done: event.done, rows: event.total };
-        }));
+          this.retranslating = event.event === 'control' ? { ...now, control: event.control_id }
+            : event.event === 'progress' ? { ...now, done: event.done, rows: event.total } : { ...now, switched: event.to };
+        });
+        const switched = this.retranslating?.switched ?? null;
+        this.stage(preview);
+        this.draftSwitched = switched;
       } finally { this.retranslating = null; }
     });
   }
@@ -213,31 +224,25 @@ export class ReviewDesk {
     });
   }
   async reviewAI(model: string) {
-    let rows = this.aiNext;
+    const rows = this.aiNext;
     if (!model || !this.loaded || !rows.length || this.busy) return;
     this.aiQueue ??= this.#aiCandidates;
     const queue = this.#aiRemaining();
     this.aiConsent = false; this.aiError = null; this.aiResult = null; this.aiChosen.clear();
-    this.aiModel = model; this.aiElapsed = null;
+    this.aiModel = model; this.aiElapsed = null; this.aiAttempted = rows.length;
     const started = this.aiStarted = Date.now();
     await this.run('ai', async () => {
       try {
-        for (;;) {
-          this.aiAttempted = rows.length;
-          try {
-            this.aiResult = await this.client.call('review_ai', {id: this.id, rows: rows.map(r => r.id), queue, approval: this.aiApproval},
-              event => { this.aiApproval = event.approval; });
-            this.aiModel = this.aiResult.model;
-            for (const id of this.aiResult.rows) this.aiSeen.add(rowKey(id));
-            return;
-          } catch (error) {
-            const detail = errorDetail(error);
-            // The size check runs before the approval, so a smaller request asks nothing twice.
-            if (detail.startsWith(tooLarge) && rows.length > 1) { rows = rows.slice(0, Math.ceil(rows.length / 2)); continue; }
-            if (detail !== declined) this.aiError = detail;
-            return;
-          }
-        }
+        this.aiResult = await this.client.call('review_ai', {id: this.id, rows: rows.map(r => r.id), queue, approval: this.aiApproval},
+          event => { this.aiApproval = event.approval; });
+        this.aiModel = this.aiResult.model;
+        this.aiAttempted = this.aiResult.rows.length;
+        for (const id of this.aiResult.rows) this.aiSeen.add(rowKey(id));
+      } catch (error) {
+        const detail = errorDetail(error);
+        // That row fits no request; the size check comes before the approval, so leaving it out asks nothing twice.
+        if (detail.startsWith(tooLarge)) this.aiSeen.add(rowKey(rows[0]!.id));
+        if (detail !== declined) this.aiError = detail;
       } finally { this.aiElapsed = Date.now() - started; this.aiStarted = null; }
     });
   }

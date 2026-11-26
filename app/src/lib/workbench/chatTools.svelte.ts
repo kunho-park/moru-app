@@ -4,7 +4,7 @@ import {
   type ExportOptions, type Job, type LanguagePair, type ReviewPreview, type ReviewRow, type ReviewTerm, type Scan, type ToolReply,
 } from './ipc';
 import { matchingPacks } from './packIntent';
-import { chatgptProvider, isLocalProvider } from './providers';
+import { chatgptProvider, hasBatchRoute, isLocalProvider } from './providers';
 import type { ReviewDesk } from './ReviewDesk.svelte';
 import { blocked } from './reviewText';
 import type { JobRun } from './run.svelte';
@@ -359,8 +359,8 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       const local = isLocalProvider(model.split('/', 1)[0] ?? '');
       const quota = model.startsWith(`${chatgptProvider}/`) || model.startsWith('openai-codex/');
       const effort = wb.settings?.model_efforts[model] ?? null;
-      // The scan's estimate leaves out reasoning, so a set effort has list prices only.
-      const range = local || quota || effort ? null : estimate(scan);
+      // The figure counts what a set effort thinks. A job started from here goes slow as the settings say.
+      const range = local || quota ? null : estimate(scan, Boolean(wb.settings?.translation.slow) && hasBatchRoute(model));
       card.summary = local ? wb.text.localCost : quota ? wb.text.planQuota
         : range ? `${wb.money(range.low)}${range.high === range.low ? '' : `–${wb.money(range.high)}`}` : wb.text.noEstimate;
       return done({

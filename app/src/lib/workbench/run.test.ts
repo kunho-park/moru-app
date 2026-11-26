@@ -43,3 +43,20 @@ test('ceiling changes go out in order and a refused one puts back the last accep
   await run.setCeiling(client, 4);
   expect(sent).toEqual([8, 3]);
 });
+
+test('a run waiting for budget room says so until its calls go out or it ends', () => {
+  const run = new JobRun();
+  run.accept({ event: 'job', job: { id: 'job', max_concurrent: 15 } as Job, control_id: 'job:token' });
+  run.accept({ event: 'plan', total: 40, settled: 0 });
+  const logged = run.log.length;
+  run.accept({ event: 'budget_wait', waiting: true });
+  expect(run.budgetWait).toBe(true);
+  run.accept({ event: 'budget_wait', waiting: false });
+  expect(run.budgetWait).toBe(false);
+  // A state, not news: the log keeps neither edge.
+  expect(run.log.length).toBe(logged);
+
+  run.accept({ event: 'budget_wait', waiting: true });
+  run.finish();
+  expect(run.budgetWait).toBe(false);
+});

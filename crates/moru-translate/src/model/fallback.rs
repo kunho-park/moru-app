@@ -1,9 +1,11 @@
-//! A role's model and the ones that stand in for it. A job keeps calling its
-//! first model until the route itself fails: the account is out of quota,
-//! the key is refused, the model is gone, or throttling has refused every
-//! call for as long as the lane waits before it pauses. Those would pause or
-//! stop the job, so the chain moves to the next model instead, for the rest
-//! of the run; a resumed run starts from the first model again.
+//! A role's model and the ones that stand in for it. A job, or a review
+//! run, keeps calling its first model until the route itself fails: the
+//! account is out of quota, the key is refused, the model is gone, or
+//! throttling has refused every call for as long as the lane waits before
+//! it pauses. Those would pause or stop the run, so the chain moves to the
+//! next model instead, for the rest of the run; a resumed run starts from
+//! the first model again. A model that would not connect is passed over
+//! the same way ([`unconnected`]).
 //!
 //! The chain only routes calls. Each member meters its own attempts, so a
 //! failed attempt's usage is never folded into the answer that follows it.
@@ -13,7 +15,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use moru_llm::retry::{self, Flag};
-use moru_llm::{AssistantMessage, Request, StopReason};
+use moru_llm::{AssistantMessage, Protocol, Request, StopReason};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -33,18 +35,25 @@ pub enum SwitchCause {
     /// Throttled or overloaded with nothing getting through for as long as
     /// the lane waits before it pauses.
     Capacity,
+    /// The model would not connect: its key or sign-in is missing, or it
+    /// refuses its settings.
+    Unconnected,
 }
 
-/// Which of a job's chains moved: the translation model's, or the term
-/// model's when it has its own.
+/// Which chain moved: a job's translation model's, or its term model's
+/// when it has its own; a review run's reviewer's, or its merge model's
+/// when it has its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChainRole {
     Translate,
     Terms,
+    Review,
+    ReviewMerge,
 }
 
-/// One move of a chain, as the job journals and shows it.
+/// One move of a chain, as a job journals and shows it and a review run
+/// reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSwitch {
     pub role: ChainRole,
@@ -63,6 +72,39 @@ static MODEL_GONE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("a valid pattern")
 });
+
+/// A provider declining what this request says: a moderation flag, a
+/// content filter or a refusal. The next batch may go through on the same
+/// route, so it is the call's problem, whatever status it came with.
+static CONTENT_REFUSED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)content_policy_violation|\bcontent[ _-]?(?:policy|filter)|\bmoderation\b|\brefusal\b|\bflagged[ _]input\b|\b(?:input|prompt|request|content) (?:was|has been|is) flagged\b",
+    )
+    .expect("a valid pattern")
+});
+
+/// The protocol of a turn for a call a model never sent because it would
+/// not connect: no provider ever answers with it.
+const UNCONNECTED: &str = "moru-unconnected";
+
+/// The error turn of a call `model` (`provider/model`) never sent: it would
+/// not connect, for `reason`. A chain passes over it as over a refused key,
+/// and a chain left with nothing else gives this back.
+pub fn unconnected(model: &str, reason: impl Into<String>) -> AssistantMessage {
+    let (provider, name) = model.split_once('/').unwrap_or(("", model));
+    let mut message =
+        AssistantMessage::new(Protocol::Other(UNCONNECTED.to_owned()), provider, name);
+    message.stop_reason = StopReason::Error;
+    message.error_message = Some(reason.into());
+    message
+}
+
+/// Whether `message` is a call a model never sent because it would not
+/// connect ([`unconnected`]).
+pub fn is_unconnected(message: &AssistantMessage) -> bool {
+    message.stop_reason == StopReason::Error
+        && matches!(&message.protocol, Protocol::Other(name) if name == UNCONNECTED)
+}
 
 /// What a failed answer says about the route behind it.
 enum Failure {
@@ -85,13 +127,24 @@ fn failure(message: &AssistantMessage) -> Option<Failure> {
     if crate::budget::is_refusal(message) {
         return Some(Failure::Refused);
     }
+    // Never sent: what its reason says is about connecting, not the call.
+    if is_unconnected(message) {
+        return Some(Failure::Route(SwitchCause::Unconnected));
+    }
+    // Before the route checks: a refusal comes as a 403 and may carry
+    // transient flags, yet no other model is needed for the next batch.
+    let text = message.error_message.as_deref().unwrap_or("");
+    if retry::is(message.error_id.unwrap_or(0), Flag::CONTENT_BLOCKED)
+        || CONTENT_REFUSED.is_match(text)
+    {
+        return Some(Failure::Call);
+    }
     Some(match classify(message) {
         CallError::Quota(_) => Failure::Route(SwitchCause::Quota),
         CallError::Transport { .. } => Failure::Transport,
         CallError::Aborted => return None,
         CallError::Output(_) => {
             let id = message.error_id.unwrap_or(0);
-            let text = message.error_message.as_deref().unwrap_or("");
             if retry::is(id, Flag::AUTH_FAILED) || matches!(message.error_status, Some(401 | 403)) {
                 Failure::Route(SwitchCause::Auth)
             } else if message.error_status == Some(404) || MODEL_GONE.is_match(text) {
@@ -106,7 +159,7 @@ fn failure(message: &AssistantMessage) -> Option<Failure> {
 struct State {
     /// When the active model's current run of transport failures began.
     failing_since: Option<Instant>,
-    /// Moves the job has not journaled yet.
+    /// Moves not taken yet ([`TranslationModel::take_switches`]).
     switches: Vec<ModelSwitch>,
 }
 

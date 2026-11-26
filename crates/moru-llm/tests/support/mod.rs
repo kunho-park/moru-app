@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -77,8 +78,22 @@ impl MockServer {
     }
 }
 
-/// Serves canned `(status, body)` responses in order, one per request, and
-/// records every request it answered.
+/// What a [`SequenceServer`] does with one request.
+pub enum Reply {
+    /// Answers with this status and JSON body.
+    Answer(u16, String),
+    /// Answers with this status, `date` header and JSON body.
+    Dated(u16, &'static str, String),
+    /// Answers with this status and JSON body once this long has passed.
+    Late(Duration, u16, String),
+    /// Starts this answer, announcing more body than it sends, and hangs up.
+    Truncated(u16, String),
+    /// Never answers and keeps the connection open.
+    Silent,
+}
+
+/// Plays canned replies in order, one per request, and records every
+/// request it got.
 pub struct SequenceServer {
     pub base: String,
     requests: Arc<Mutex<Vec<Captured>>>,
@@ -86,12 +101,22 @@ pub struct SequenceServer {
 
 impl SequenceServer {
     pub async fn start(responses: Vec<(u16, String)>) -> SequenceServer {
+        let replies = responses
+            .into_iter()
+            .map(|(status, body)| Reply::Answer(status, body))
+            .collect();
+        SequenceServer::script(replies).await
+    }
+
+    /// Plays `replies` in order, one per request.
+    pub async fn script(replies: Vec<Reply>) -> SequenceServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let base = format!("http://{}", listener.local_addr().expect("address"));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = requests.clone();
         tokio::spawn(async move {
-            for (status, body) in responses {
+            let mut held = Vec::new();
+            for reply in replies {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
@@ -99,13 +124,42 @@ impl SequenceServer {
                     return;
                 };
                 log.lock().expect("capture lock").push(request);
+                let (status, body, announced, date) = match reply {
+                    Reply::Answer(status, body) => {
+                        let length = body.len();
+                        (status, body, length, None)
+                    }
+                    Reply::Dated(status, date, body) => {
+                        let length = body.len();
+                        (status, body, length, Some(date))
+                    }
+                    Reply::Late(after, status, body) => {
+                        tokio::time::sleep(after).await;
+                        let length = body.len();
+                        (status, body, length, None)
+                    }
+                    Reply::Truncated(status, body) => {
+                        let length = body.len() + 64;
+                        (status, body, length, None)
+                    }
+                    Reply::Silent => {
+                        held.push(socket);
+                        continue;
+                    }
+                };
+                let date = date.map_or(String::new(), |date| format!("date: {date}\r\n"));
                 let head = format!(
-                    "HTTP/1.1 {status} Mock\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
+                    "HTTP/1.1 {status} Mock\r\ncontent-type: application/json\r\ncontent-length: {announced}\r\n{date}connection: close\r\n\r\n"
                 );
                 let _ = socket.write_all(head.as_bytes()).await;
                 let _ = socket.write_all(body.as_bytes()).await;
                 let _ = socket.shutdown().await;
+            }
+            if !held.is_empty() {
+                // Later connections are refused; the silent ones stay open
+                // until the test ends.
+                drop(listener);
+                std::future::pending::<()>().await;
             }
         });
         SequenceServer { base, requests }

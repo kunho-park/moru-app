@@ -2,7 +2,8 @@
 //! 싸게 · 균형 · 품질 pick each role's model from the connected providers'
 //! ladders, 로컬만 puts every role on one local model, and a saved preset
 //! puts back the assignments a person named. A role no connected model can
-//! fill keeps what it has.
+//! fill keeps what it has, and so does one whose work stays on this
+//! computer.
 
 use std::collections::BTreeMap;
 
@@ -42,7 +43,8 @@ pub enum PresetChoice {
 #[derive(Serialize)]
 pub struct PresetResult {
     pub settings: Settings,
-    /// Roles nothing connected could fill; they keep their models.
+    /// Roles left as they were: nothing connected could fill them, or their
+    /// work stays on this computer.
     pub kept: Vec<Role>,
 }
 
@@ -249,8 +251,8 @@ fn providers(settings: &Settings, role: Role, connections: &Connections) -> Vec<
 
 /// The roles `preset` can fill from what is connected, with up to two
 /// fallbacks each from other providers on the same step. `resolve` is the
-/// catalog's view of a model id. Roles not in `roles`, and roles nothing
-/// connected can fill, keep their models.
+/// catalog's view of a model id. Roles not in `roles`, roles nothing
+/// connected can fill and roles whose work stays local keep their models.
 pub(crate) fn assign(
     preset: BuiltIn,
     settings: &Settings,
@@ -278,7 +280,13 @@ pub(crate) fn assign(
         }
         return (next, kept);
     }
-    for &role in roles {
+    // Chat and translation first: the roles that follow them look at what
+    // they became.
+    for role in Role::ALL.into_iter().filter(|role| roles.contains(role)) {
+        if stays_local(role, &next) {
+            kept.push(role);
+            continue;
+        }
         let tier = preset.tier(role);
         let usable = |id: &String| {
             !is_local_provider(id.split('/').next().unwrap_or_default())
@@ -305,6 +313,20 @@ pub(crate) fn assign(
         }
     }
     (next, kept)
+}
+
+/// Whether a cloud preset must leave `role` as it is because its work stays
+/// on this computer: terms and reviews follow a local translation model,
+/// summaries a local or unset chat model.
+fn stays_local(role: Role, settings: &Settings) -> bool {
+    let local = |id: &str| is_local_provider(id.split('/').next().unwrap_or_default());
+    match role {
+        Role::TermsModel | Role::ReviewModel | Role::ReviewMergeModel => {
+            local(&settings.translate_model)
+        }
+        Role::SummarizeModel => settings.lead_model.is_empty() || local(&settings.lead_model),
+        Role::LeadModel | Role::TranslateModel => false,
+    }
 }
 
 /// A saved preset back in place. A model no longer in the catalog leaves

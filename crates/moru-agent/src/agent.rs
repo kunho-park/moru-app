@@ -147,7 +147,10 @@ impl BeforeModelCall for Compactor {
 
 impl Compactor {
     async fn compact_if_needed(&self, context: &mut AgentContext, cancel: &CancellationToken) {
-        let Some(window) = self.main.current().client.model().context_window else {
+        // A model with no known window still compacts at the role's own count.
+        let window = self.main.current().client.model().context_window;
+        let Some(threshold) = compaction::threshold_tokens(window, &self.settings, self.max_output)
+        else {
             return;
         };
         let floor = *lock(&self.usage_floor);
@@ -157,7 +160,7 @@ impl Compactor {
         }
         self.shared.broadcast(AgentEvent::CompactionStart {
             context_tokens: tokens,
-            threshold: compaction::threshold_tokens(window, &self.settings, self.max_output),
+            threshold,
         });
         let preparation = {
             let session = lock(&self.shared.session);

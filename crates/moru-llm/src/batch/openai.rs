@@ -1,49 +1,64 @@
 //! OpenAI's Batch API: the requests as a JSONL file uploaded with purpose
-//! `batch`, a batch over that file for the endpoint the route uses, results
-//! in an output file and failures in an error file.
+//! `batch`, a batch over that file for the endpoint the route uses, tagged
+//! in its metadata, results in an output file and failures in an error file.
 
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use super::{BatchClient, BatchError, BatchRequest, BatchResult, BatchState, BatchStatus, parse};
+use super::{BatchClient, BatchError, BatchResult, BatchState, BatchStatus, parse};
 use crate::catalog::Model;
 use crate::cost::now_ms;
 use crate::http::{Failure, Frame};
-use crate::types::AssistantMessage;
+use crate::types::{AssistantMessage, Request};
 use crate::wire::openai_responses::{Dialect, Stream};
+
+/// One line of the input file, without its line break:
+/// `{"custom_id":…,"method":"POST","url":…,"body":…}`.
+pub(super) fn push_item(out: &mut String, custom_id: &str, endpoint: &str, body: &str) {
+    out.push_str("{\"custom_id\":");
+    super::push_json_str(out, custom_id);
+    out.push_str(",\"method\":\"POST\",\"url\":");
+    super::push_json_str(out, endpoint);
+    out.push_str(",\"body\":");
+    out.push_str(body);
+    out.push('}');
+}
 
 pub(super) async fn submit(
     client: &BatchClient,
-    headers: &[(String, String)],
-    endpoint: &str,
-    requests: &[&BatchRequest],
+    requests: &[Request],
+    tag: &str,
 ) -> Result<BatchStatus, BatchError> {
-    let mut lines = String::new();
-    for request in requests {
-        let line = json!({
-            "custom_id": request.custom_id,
-            "method": "POST",
-            "url": endpoint,
-            "body": request.body,
-        });
-        lines.push_str(&line.to_string());
-        lines.push('\n');
-    }
     // JSON text never holds a raw line break, so the boundary cannot occur
     // inside the file.
     let boundary = format!("moru-{}", uuid::Uuid::new_v4().simple());
-    let form = format!(
+    let mut form = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n\
          --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"moru-batch.jsonl\"\r\n\
-         Content-Type: application/jsonl\r\n\r\n{lines}\r\n--{boundary}--\r\n"
+         Content-Type: application/jsonl\r\n\r\n"
     );
+    let mut first = None;
+    for item in client.items(requests) {
+        let endpoint = &first.get_or_insert((item.headers, item.path)).1;
+        push_item(&mut form, &item.custom_id, endpoint, &item.body);
+        form.push('\n');
+    }
+    let Some((headers, endpoint)) = first else {
+        return Err(super::no_requests());
+    };
+    form.push_str("\r\n--");
+    form.push_str(&boundary);
+    form.push_str("--\r\n");
     let content_type = format!("multipart/form-data; boundary={boundary}");
+    let deadline = client.deadlines.upload_for(form.len());
     let text = client
         .call(
             Method::POST,
             &format!("{}/files", client.base()),
-            headers,
+            &headers,
             Some((&content_type, form.into_bytes())),
+            deadline,
+            false,
         )
         .await?;
     let file = parse(&text, "an uploaded file")?;
@@ -55,23 +70,37 @@ pub(super) async fn submit(
         "input_file_id": file_id,
         "endpoint": endpoint,
         "completion_window": "24h",
+        "metadata": {"moru_submission": tag},
     })
     .to_string();
     let text = client
         .call(
             Method::POST,
             &format!("{}/batches", client.base()),
-            headers,
+            &headers,
             Some(("application/json", body.into_bytes())),
+            client.deadlines.call,
+            true,
         )
         .await?;
-    status_of(&text)
+    super::created(status_of(&text))
+}
+
+/// A page of `limit` of the organization's batches, newest first, after
+/// `after`.
+pub(super) fn list_url(client: &BatchClient, after: Option<&str>, limit: usize) -> String {
+    let mut url = format!("{}/batches?limit={limit}", client.base());
+    if let Some(after) = after {
+        url.push_str("&after=");
+        url.push_str(after);
+    }
+    url
 }
 
 pub(super) async fn status(client: &BatchClient, id: &str) -> Result<BatchStatus, BatchError> {
     let url = format!("{}/batches/{id}", client.base());
     let text = client
-        .call(Method::GET, &url, &client.auth_headers(), None)
+        .plain(Method::GET, &url, client.deadlines.call)
         .await?;
     status_of(&text)
 }
@@ -79,16 +108,17 @@ pub(super) async fn status(client: &BatchClient, id: &str) -> Result<BatchStatus
 pub(super) async fn cancel(client: &BatchClient, id: &str) -> Result<BatchStatus, BatchError> {
     let url = format!("{}/batches/{id}/cancel", client.base());
     let text = client
-        .call(Method::POST, &url, &client.auth_headers(), None)
+        .plain(Method::POST, &url, client.deadlines.call)
         .await?;
     status_of(&text)
 }
 
+/// The output file, then the error file, as one JSONL text.
 pub(super) async fn results(
     client: &BatchClient,
     status: &BatchStatus,
-) -> Result<Vec<BatchResult>, BatchError> {
-    let mut out = Vec::new();
+) -> Result<String, BatchError> {
+    let mut out = String::new();
     for file in [&status.output_file, &status.error_file]
         .into_iter()
         .flatten()
@@ -96,19 +126,26 @@ pub(super) async fn results(
         let file = super::checked_id(file)?;
         let url = format!("{}/files/{file}/content", client.base());
         let text = client
-            .call(Method::GET, &url, &client.auth_headers(), None)
+            .plain(Method::GET, &url, client.deadlines.download)
             .await?;
-        out.extend(
-            text.lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .filter_map(|line| result(client, &line)),
-        );
+        if out.is_empty() {
+            out = text;
+            continue;
+        }
+        // A file's last line may end without a line break.
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&text);
     }
     Ok(out)
 }
 
 fn status_of(text: &str) -> Result<BatchStatus, BatchError> {
-    let batch = parse(text, "a batch")?;
+    batch_of(&parse(text, "a batch")?)
+}
+
+pub(super) fn batch_of(batch: &Value) -> Result<BatchStatus, BatchError> {
     let id = batch["id"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -149,13 +186,20 @@ fn status_of(text: &str) -> Result<BatchStatus, BatchError> {
         done: count("completed") + count("failed"),
         total: count("total"),
         failure,
+        // Unix seconds.
+        created_ms: batch["created_at"]
+            .as_u64()
+            .and_then(|seconds| seconds.checked_mul(1000)),
+        tag: batch["metadata"]["moru_submission"]
+            .as_str()
+            .map(str::to_owned),
         output_file: file("output_file_id"),
         error_file: file("error_file_id"),
         ..BatchStatus::new(id, state)
     })
 }
 
-fn result(client: &BatchClient, line: &Value) -> Option<BatchResult> {
+pub(super) fn result(client: &BatchClient, line: &Value) -> Option<BatchResult> {
     let custom_id = line["custom_id"].as_str()?.to_owned();
     let response = &line["response"];
     let message = if response.is_object() {

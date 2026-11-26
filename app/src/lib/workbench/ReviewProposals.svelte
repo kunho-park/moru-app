@@ -36,6 +36,8 @@
   let total = $derived(d ? [...d.aiGroups.values()].reduce((sum, group) => sum + group.length, 0) : 0);
   let unchanged = $derived(d?.aiResult?.findings.filter(f => !f.changed).length ?? 0);
   let next = $derived(d?.aiNext.length ?? 0);
+  // What each chain moved to in this round, the reviewer's and the merge model's: the model that answered.
+  let switched = $derived(Object.entries(Object.fromEntries(d?.aiResult?.switches.map(s => [s.role, s.to]) ?? [])));
   // Once a round has gone out, the header shows how far the queue has come.
   let detail = $derived(d?.aiQueue ? `${wb.number(d.aiDone)} / ${wb.number(d.aiTotal)} ${t.rows}` : model ? modelName(model) : wb.text.noModel);
   const clock = createSubscriber(update => {
@@ -76,6 +78,10 @@
     {:else if d.aiResult}
       <div class="card result-card" aria-live="polite">
         <b>{t.findings} {wb.number(total)}{#if unchanged}<small>{` · ${t.unchanged} ${wb.number(unchanged)}`}</small>{/if}</b>
+        {#each switched as [role, to] (role)}
+          <p class="switched" title={to}>{role === 'review_merge' ? `${wb.text.review_merge_model} · ` : ''}{wb.text.model_switched} · <strong>{modelName(to)}</strong></p>
+        {/each}
+        {#if d.aiResult.merge_error}<Notice text={wb.text} notice={{title:'error', cause:t.mergeFailed, detail:d.aiResult.merge_error}} />{/if}
         {#if total}
           <div class="groups" role="region" aria-label={t.findings}>{#each d.aiGroups as [category, changes] (category)}
             <button class="group" aria-expanded={open.has(category)} onclick={() => toggle(category)}>
@@ -105,7 +111,8 @@
         {:else}<button class="again" disabled={!!d.busy || job.is_mock} onclick={() => d?.requestAI()}>{t.inspect}</button>{/if}
       </div>
     {:else if d.aiError && next}
-      <div class="card"><div class="acts"><button class="control primary" disabled={!!d.busy || !model || job.is_mock} onclick={inspect}>{t.retry} · {wb.number(next)} {t.rows}</button><button class="control" disabled={!!d.busy} onclick={() => d?.skipAI()}>{t.skip}</button></div></div>
+      <!-- A row too large for any request is left out already: the queue goes on. -->
+      <div class="card"><div class="acts"><button class="control primary" disabled={!!d.busy || !model || job.is_mock} onclick={inspect}>{d.aiTooLarge ? wb.text.next : t.retry} · {wb.number(next)} {t.rows}</button>{#if !d.aiTooLarge}<button class="control" disabled={!!d.busy} onclick={() => d?.skipAI()}>{t.skip}</button>{/if}</div></div>
     {:else}
       <div class="card"><b>{t.issues} {d.loaded ? wb.number(d.counts.failed + d.counts.warning) : '—'}</b>
         {#if job.is_mock}<span>{wb.text.mockJob}</span>{:else if d.loaded && !d.counts.failed && !d.counts.warning}<span>{t.noIssues}</span>{:else}<div class="acts"><button class="control" disabled={!!d.busy} onclick={() => d?.requestAI()}>{t.inspect}</button></div>{/if}
@@ -132,4 +139,5 @@
   .group:first-child { border: 0; } .group span { margin-inline-start: auto; color: var(--fg-muted); } .diffs { display:grid; gap:6px; padding:6px 9px; }
   code { display:block; color:var(--fg-muted); font:var(--text-xs)/1.5 var(--font-mono); overflow-wrap:anywhere; } .pick { flex-wrap:nowrap; align-items:baseline; }
   .acts .control { font-size:var(--text-xs); } .again { justify-self:start; align-self:flex-start; text-decoration: underline; } summary { cursor:pointer; } .scope-list { max-height: 8em; overflow:auto; }
+  .switched { padding-inline-start: 8px; border-inline-start: 2px solid var(--info); color: var(--fg-2); font-size: var(--text-xs); overflow-wrap: anywhere; }
 </style>

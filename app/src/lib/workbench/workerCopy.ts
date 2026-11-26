@@ -21,6 +21,8 @@ const words = {
   publish: ['모루에 번역 공개 중', 'Publishing to moru', 'moru に翻訳を公開中', '正在发布到 moru'],
   pausing: ['일시정지 중', 'Pausing', '一時停止中', '正在暂停'],
   stopping: ['작업 중지 중', 'Stopping', '中止中', '正在停止'],
+  budgetWait: ['예산 대기', 'Waiting for budget', '予算待ち', '等待预算'],
+  submitWait: ['제출 대기', 'Waiting to submit', '送信待ち', '等待提交'],
   reusable: ['재사용할 번역', 'Reusable translations', '再利用できる訳文', '可复用译文'],
   active: ['응답 대기', 'Awaiting reply', '応答待ち', '等待回复'],
   success: ['응답 완료', 'Returned', '応答済み', '已回复'],

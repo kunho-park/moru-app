@@ -815,7 +815,10 @@ impl Workbench {
             // A valid receipt now takes precedence even if marker cleanup fails.
             let _ = remove_if_present(&pending);
             // A published job's terms go to moru.gg too, once.
-            if let Err(error) = this.open_job(&id).and_then(|job| this.propose_finished(&job)) {
+            if let Err(error) = this
+                .open_job(&id)
+                .and_then(|job| this.propose_finished(&job))
+            {
                 eprintln!("warning: the job's terms will not be offered to moru.gg: {error}");
             }
             Ok(publication)

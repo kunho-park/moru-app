@@ -22,6 +22,8 @@
   let waiting = $derived(!!chatgpt.action || chatgpt.account === 'signing_in');
   let key = $state('');
   let storage = $state<'idle' | 'saving' | 'uncertain' | 'error' | 'saved'>('idle');
+  // A key saved earlier in this setup shows as saved when the step opens again.
+  let shown = $derived(storage === 'idle' && catalog.keys.has(provider) ? 'saved' : storage);
   let pending = $state(false);
   let pageFailed = $state(false);
   let opening = $state(false);
@@ -31,13 +33,12 @@
     if (!key.trim() || pending || wb.client.kind !== 'native') return;
     pending = true;
     storage = 'saving';
-    const request = wb.client.call('set_provider_key', { provider, key: key.trim() });
+    const request = catalog.saveKey(provider, key.trim());
     key = '';
     try {
-      const saved = await setupRequest(request.then(() => true, () => false), scope.signal, 20_000);
-      if (!scope.signal.aborted) storage = saved ? 'saved' : 'error';
-    } catch { if (!scope.signal.aborted) storage = 'uncertain'; }
-    finally { pending = false; }
+      const result = await request;
+      if (!scope.signal.aborted) storage = result;
+    } finally { pending = false; }
   }
   async function open(page: 'anthropic_console' | 'chatgpt_usage') {
     if (opening || wb.client.kind !== 'native') return;
@@ -92,8 +93,8 @@
       <div class="line"><div class="instruction"><h2>{name} · {wb.text.apiKey}</h2>
         {#if wb.client.kind === 'native'}<form onsubmit={(e) => { e.preventDefault(); void saveKey(); }}>
           <input class="field" aria-label={wb.text.apiKey} type="password" autocomplete="off" spellcheck="false" bind:value={key} disabled={pending} />
-          <button type="submit" class="control" disabled={pending || !key.trim()}>{storage === 'saving' ? wb.text.saving : wb.text.saveKey}</button></form>
-          <p role="status" class={{ 'ok-text': storage === 'saved' }}>{storage === 'idle' ? copy.keyUnverified : storage === 'saved' ? wb.text.keySaved : storage === 'error' ? wb.text.keyError : storage === 'uncertain' ? copy.saveUnconfirmed : copy.savePending}</p>
+          <button type="submit" class="control" disabled={pending || !key.trim()}>{shown === 'saving' ? wb.text.saving : wb.text.saveKey}</button></form>
+          <p role="status" class={{ 'ok-text': shown === 'saved' }}>{shown === 'idle' ? copy.keyUnverified : shown === 'saved' ? wb.text.keySaved : shown === 'error' ? wb.text.keyError : shown === 'uncertain' ? copy.saveUnconfirmed : copy.savePending}</p>
         {:else}<p>{wb.text.nativeKeyOnly}</p>{/if}
         {#if provider === claudeApiProvider}<div><button class="control quiet" type="button" disabled={opening || wb.client.kind !== 'native'} onclick={() => open('anthropic_console')}>{wb.text.claudeConsole}<ArrowUpRight size={13} aria-hidden="true" /></button></div>{/if}
       </div></div>

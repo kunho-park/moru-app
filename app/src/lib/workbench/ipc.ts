@@ -63,7 +63,7 @@ export type InstanceMetadata = {name:string|null; version:string|null; minecraft
 export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
 export type ChatGptProfile = { id: string; label: string; active: boolean };
 export type Usage = { calls: number; input: number; output: number; cache_read: number; cache_write: number; cost: number };
-export type Pause = { reason: 'user' | 'quota' | 'rate_limit' | 'journal' | 'budget'; resume_at_ms: number | null; detail: string };
+export type Pause = { reason: 'user' | 'quota' | 'rate_limit' | 'journal' | 'budget' | 'batch_refused' | 'batch_unknown' | 'unreachable'; resume_at_ms: number | null; detail: string };
 /** A paid job's cap and, once the budget paused it, what is left: `[expected, conservative]` dollars. */
 export type JobBudget = { cap_usd: number; reached?: boolean; left_rows?: number; left_usd?: [number, number] };
 export type Job = {
@@ -118,13 +118,17 @@ export type Workspace = {
   account: Account | null;
 };
 export type LanguagePair = { source: string; target: string };
+/** What the start question of a new job will show it may cost: streamed, and slow (batch API) where the route has one. */
+export type StartEstimate = {
+  estimate_expected_usd?: number | null; estimate_conservative_usd?: number | null;
+  slow_expected_usd?: number | null; slow_conservative_usd?: number | null;
+};
 /** Where a kept line came from: a finished job, moru.gg, or an older version's folder. */
-export type PreviousPreview = {
+export type PreviousPreview = StartEstimate & {
   reused: number; translate: number;
   sources: { kind: 'job' | 'site' | 'folder'; version?: string | null; rows: number }[];
-  estimate_expected_usd: number | null; estimate_conservative_usd: number | null;
 };
-export type Scan = LanguagePair & {
+export type Scan = LanguagePair & StartEstimate & {
   folder: string;
   files: number;
   entries: number;
@@ -136,8 +140,6 @@ export type Scan = LanguagePair & {
   /** Mods whose classes hold display text no language file reaches; the biggest first. */
   hardcoded?: Hardcoded[];
   minecraft_version: string | null;
-  estimate_expected_usd?: number | null;
-  estimate_conservative_usd?: number | null;
 };
 export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; efforts?:readonly ModelEffort[] };
 export type ExportOptions = { bilingual: boolean; per_mod: boolean };
@@ -181,8 +183,10 @@ export type ExistingTranslation = {
   pack_id: string; version: string; modpack_version: string; target: string; url: string; exact: boolean;
   lock: string | null; files: number | null; downloads: number | null;
 };
-/** After approval: the id `cancel_job` takes, then rows settled so far. */
-export type RetranslateEvent = { event: 'control'; control_id: string } | { event: 'progress'; done: number; total: number };
+/** After approval: the id `cancel_job` takes, then rows settled so far, and each move of the model's chain: the
+ * 검수 chain, else the job's own. */
+export type RetranslateEvent = { event: 'control'; control_id: string } | { event: 'progress'; done: number; total: number }
+  | { event: 'model_switched'; role: 'review' | 'translate'; from: string; to: string; cause: 'quota' | 'auth' | 'model_gone' | 'capacity' | 'unconnected' };
 export type Stats = {
   total_files: number;
   total_entries: number;
@@ -249,7 +253,10 @@ export type JobEvent =
   /** A model chain moved to its next model for the rest of the run. */
   | { event: 'model_switched'; role: 'translate' | 'terms'; from: string; to: string; cause: 'quota' | 'auth' | 'model_gone' | 'capacity' }
   /** Slow mode's batches at the provider, and when the oldest went out (Unix ms). */
-  | { event: 'remote_batches'; batches: number; since_ms: number | null };
+  | { event: 'remote_batches'; batches: number; since_ms: number | null }
+  /** Whether calls wait for budget room: holds are out and the cap is near. */
+  | { event: 'budget_wait'; waiting: boolean }
+  | { event: 'submit_wait'; until_ms: number | null };
 /** A tool call of the chat model. The window runs it with the calls its buttons make and answers with
  * `chat_reply`. The app checked `args` against the tool's own type; their text is the model's. */
 export type ChatCall = { event: 'call'; call: string; tool: string; args: Record<string, unknown> };
@@ -289,8 +296,10 @@ export type ReviewBatch = { id: number; rows: number; undone: boolean };
 export type PictureRegion = { rect: { x: number; y: number; width:number; height:number }; source: string; translation: string };
 
 export type ReviewTerm = {source:string; target:string; key_scope:string[]};
-/** `rows`: the rows this run reviewed, the first of those sent. */
-export type AiReview = {model:string; merge_model:string|null; merge_error:string|null; rows:RowId[]; preview:ReviewPreview; findings:{id:RowId; category:'format'|'terminology'|'style'|'translation'; changed:boolean}[]};
+/** `rows`: the rows this run reviewed, the first of those sent. `switches`: the models the reviewer's chain, then
+ * the merge model's, moved to for the rest of the run, oldest first. */
+export type AiReview = {model:string; merge_model:string|null; merge_error:string|null; rows:RowId[]; preview:ReviewPreview; findings:{id:RowId; category:'format'|'terminology'|'style'|'translation'; changed:boolean}[];
+  switches:{role:'review'|'review_merge'; from:string; to:string; cause:'quota'|'auth'|'model_gone'|'capacity'|'unconnected'}[]};
 /** Sent when the person approves a review queue; the rest of the queue passes it back. */
 export type AiReviewApproval = {approval:string};
 

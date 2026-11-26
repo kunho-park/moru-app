@@ -2,6 +2,8 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use moru_core::archive::{NewMember, write_zip};
+use moru_translate::job::Fallback;
+use moru_translate::model::fallback::{ChainRole, SwitchCause};
 use moru_web_client::DesktopToken;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -9,6 +11,7 @@ use tokio::net::TcpListener;
 use url::Url;
 
 use super::*;
+use crate::models::Role;
 use crate::{Environment, Shell, ToolPickKind};
 
 pub(super) struct FixtureShell(
@@ -904,6 +907,9 @@ async fn retrying_failed_rows_asks_once_and_keeps_every_deadline_slice() {
                         wb.cancel_job(lock(&control).as_deref().unwrap()).unwrap();
                     }
                 }
+                RetranslateEvent::ModelSwitched(switch) => {
+                    unreachable!("a chain of one model moved: {switch:?}")
+                }
             })
             .await
             .unwrap();
@@ -1027,6 +1033,229 @@ async fn a_spent_quota_sends_no_further_retry_slices() {
                 .failures
                 .iter()
                 .all(|failure| &failure.errors == reason)
+        );
+    };
+    tokio::select! {
+        () = provider => unreachable!(),
+        done = tokio::time::timeout(Duration::from_secs(15), scenario) => done.unwrap(),
+    }
+}
+
+/// A completed job on `model`, started with `fallbacks`, whose six door
+/// rows failed; one row per model batch.
+fn failed_doors(wb: &Workbench, root: &Path, id: &str, model: &str, fallbacks: &[&str]) {
+    let job = JobDir::create(
+        &wb.jobs_dir(),
+        JobRecord {
+            id: id.into(),
+            modpack: path_text(&root.canonicalize().unwrap().join("pack")),
+            source: "en_us".into(),
+            target: "ko_kr".into(),
+            model: model.into(),
+            options: JobOptions {
+                batch_size: 1,
+                max_refine: 0,
+                fallbacks: fallbacks
+                    .iter()
+                    .map(|model| Fallback {
+                        model: (*model).into(),
+                        effort: None,
+                    })
+                    .collect(),
+                ..JobOptions::default()
+            },
+            state: JobState::Completed,
+            pause: None,
+            usage: Default::default(),
+            created_ms: 1,
+            updated_ms: 2,
+        },
+    )
+    .unwrap();
+    let entries: Vec<_> = (0..6)
+        .map(|n| {
+            json!({
+                "file": "kubejs/assets/fixture/lang/en_us.json",
+                "key": format!("gui.fixture.door{n}"),
+                "source_text": format!("Open door {n}"),
+                "translated_text": null,
+                "status": "failed",
+                "errors": ["missing translation for this key"],
+            })
+        })
+        .collect();
+    job.write_result(&json!({"job": id, "entries": entries}))
+        .unwrap();
+}
+
+/// The model a one-door batch went to, and the door's key and source.
+fn door_batch(body: &[u8]) -> (String, String, String) {
+    let request: Value = serde_json::from_slice(body).unwrap();
+    let user = request["messages"][1]["content"].as_str().unwrap();
+    let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
+    let entries: serde_json::Map<String, Value> =
+        serde_json::from_str(entries.lines().next().unwrap()).unwrap();
+    let (key, source) = entries.into_iter().next().unwrap();
+    let model = request["model"].as_str().unwrap().to_owned();
+    (model, key, source.as_str().unwrap().to_owned())
+}
+
+/// The answer translating that door, or the error the provider gives.
+fn door_reply(key: &str, source: &str, error: Option<&str>) -> String {
+    if let Some(error) = error {
+        return format!("{}\n", json!({ "error": error }));
+    }
+    let door = source.rsplit(' ').next().unwrap();
+    let content = json!({"translations": {key: format!("{door}번 문 열기")}}).to_string();
+    format!(
+        "{}\n",
+        json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"})
+    )
+}
+
+/// Retranslates `id`'s failed rows; the progress and the moves, as read.
+async fn retranslate_failed(
+    wb: &Workbench,
+    id: &str,
+) -> (ReviewPreview, Vec<String>, Vec<ModelSwitch>) {
+    let ids: Vec<_> = wb
+        .review_rows(id.into(), ReviewFilter::Failed)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    let (events, switches) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+    let preview = wb
+        .review_retranslate(id.into(), ids, |event| match event {
+            RetranslateEvent::Control { .. } => {}
+            RetranslateEvent::Progress { done, total } => {
+                lock(&events).push(format!("{done}/{total}"));
+            }
+            RetranslateEvent::ModelSwitched(switch) => {
+                lock(&events).push(format!("→ {}", switch.to));
+                lock(&switches).push(switch);
+            }
+        })
+        .await
+        .unwrap();
+    (
+        preview,
+        events.into_inner().unwrap(),
+        switches.into_inner().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn a_retranslation_out_of_quota_hands_the_rest_to_the_review_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let (socket, origin) = listener().await;
+    // A local chain never asks: a prompt here, declined, would fail the run.
+    let wb = preflight_fixture(temp.path(), origin, || false).await;
+    let mut settings = wb.settings();
+    settings.review_model = "ollama/reviewer".into();
+    settings
+        .fallbacks
+        .insert(Role::ReviewModel, vec!["ollama/standby".into()]);
+    wb.save_settings(settings).await.unwrap();
+    failed_doors(&wb, temp.path(), "quota", "ollama/fixture", &[]);
+    let calls = Mutex::new(Vec::new());
+    let provider = serve(socket, "200 OK", "application/x-ndjson", |path, body| {
+        if path == "POST /api/show HTTP/1.1" {
+            return "{}".into();
+        }
+        let (model, key, source) = door_batch(body);
+        lock(&calls).push(format!("{model} {key}"));
+        let spent = (model == "reviewer").then_some("insufficient_quota");
+        door_reply(&key, &source, spent)
+    });
+    let scenario = async {
+        let (preview, events, switches) = retranslate_failed(&wb, "quota").await;
+        assert!(preview.failures.is_empty(), "{:?}", preview.failures);
+        assert_eq!(preview.changes.len(), 6);
+        assert_eq!(preview.changes[5].after, "5번 문 열기");
+        // The spent model is asked once; its fallback takes that call and
+        // every one after it, and the move shows with the slice it came in.
+        let calls = lock(&calls).clone();
+        assert_eq!(
+            calls[..2],
+            ["reviewer gui.fixture.door0", "standby gui.fixture.door0"]
+        );
+        assert!(calls[2..].iter().all(|call| call.starts_with("standby ")));
+        assert_eq!(calls.len(), 7);
+        assert_eq!(events, ["0/6", "→ ollama/standby", "4/6", "6/6"]);
+        assert_eq!(
+            switches,
+            [ModelSwitch {
+                role: ChainRole::Review,
+                from: "ollama/reviewer".into(),
+                to: "ollama/standby".into(),
+                cause: SwitchCause::Quota,
+            }]
+        );
+    };
+    tokio::select! {
+        () = provider => unreachable!(),
+        done = tokio::time::timeout(Duration::from_secs(15), scenario) => done.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn without_a_review_model_the_jobs_own_chain_moves_on_quota_never_on_a_refusal() {
+    const REFUSED: &str = "Your request was flagged by moderation (content_policy_violation)";
+    let temp = tempfile::tempdir().unwrap();
+    let (socket, origin) = listener().await;
+    let wb = preflight_fixture(temp.path(), origin, || false).await;
+    failed_doors(
+        &wb,
+        temp.path(),
+        "own",
+        "ollama/fixture",
+        &["ollama/standby"],
+    );
+    let calls = Mutex::new(Vec::new());
+    let provider = serve(socket, "200 OK", "application/x-ndjson", |path, body| {
+        if path == "POST /api/show HTTP/1.1" {
+            return "{}".into();
+        }
+        let (model, key, source) = door_batch(body);
+        lock(&calls).push(format!("{model} {key}"));
+        // The job's model refuses one door's text, then runs out of quota.
+        let error = match (model.as_str(), key.as_str()) {
+            ("fixture", "gui.fixture.door1") => Some(REFUSED),
+            ("fixture", "gui.fixture.door3") => Some("insufficient_quota"),
+            _ => None,
+        };
+        door_reply(&key, &source, error)
+    });
+    let scenario = async {
+        let (preview, events, switches) = retranslate_failed(&wb, "own").await;
+        // The refusal fails its row alone and moves nothing.
+        assert_eq!(preview.failures.len(), 1);
+        assert_eq!(preview.failures[0].id.key, "gui.fixture.door1");
+        assert!(preview.failures[0].errors[0].contains(REFUSED));
+        assert_eq!(preview.changes.len(), 5);
+        assert_eq!(
+            *lock(&calls),
+            [
+                "fixture gui.fixture.door0",
+                "fixture gui.fixture.door1",
+                "fixture gui.fixture.door2",
+                "fixture gui.fixture.door3",
+                "standby gui.fixture.door3",
+                "standby gui.fixture.door4",
+                "standby gui.fixture.door5",
+            ]
+        );
+        assert_eq!(events, ["0/6", "→ ollama/standby", "4/6", "6/6"]);
+        assert_eq!(
+            switches,
+            [ModelSwitch {
+                role: ChainRole::Translate,
+                from: "ollama/fixture".into(),
+                to: "ollama/standby".into(),
+                cause: SwitchCause::Quota,
+            }]
         );
     };
     tokio::select! {

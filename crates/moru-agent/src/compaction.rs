@@ -6,8 +6,9 @@
 //! moru's threshold differs from omp's: by default it is
 //! `min(window × 50 %, 100K, window − output reserve)` (omp waits until the
 //! window less its reserve is full), and each role can set its own token
-//! count instead. The kept tail shrinks so that summary plus tail land inside
-//! 80 % of the threshold, as omp's recovery band does.
+//! count instead, which also holds for a model whose window is unknown. The
+//! kept tail shrinks so that summary plus tail land inside 80 % of the
+//! threshold, as omp's recovery band does.
 
 use futures_util::future;
 use moru_llm::{Block, Message, Part, Request, StopReason, Usage, UserContent};
@@ -44,10 +45,13 @@ const IMAGE_TOKENS: u64 = 1200;
 /// When to compact.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Threshold {
-    /// `min(window × 50 %, 100K, window − output reserve)`.
+    /// `min(window × 50 %, 100K, window − output reserve)`; never without
+    /// a known window.
     #[default]
     Auto,
-    /// A fixed token count chosen for the role.
+    /// A fixed token count chosen for the role: held under the room a known
+    /// window leaves for the answer, and taken as is when the window is
+    /// unknown.
     Tokens(u64),
 }
 
@@ -106,36 +110,38 @@ pub fn prompt_budget_tokens(
     }
 }
 
-/// The context size past which the next model call compacts first.
+/// The context size past which the next model call compacts first; `None`
+/// when nothing says: the window is unknown and the role set no count.
 pub fn threshold_tokens(
-    window: u64,
+    window: Option<u64>,
     settings: &CompactionSettings,
     max_output: Option<u64>,
-) -> u64 {
+) -> Option<u64> {
+    let tokens = match settings.threshold {
+        Threshold::Tokens(tokens) if tokens > 0 => Some(tokens),
+        _ => None,
+    };
+    let Some(window) = window.filter(|&window| window > 0) else {
+        return tokens;
+    };
     let budget = prompt_budget_tokens(window, settings, max_output);
-    match settings.threshold {
-        Threshold::Tokens(tokens) if tokens > 0 => {
-            if tokens >= window {
-                budget
-            } else {
-                tokens.clamp(1, window.saturating_sub(1).max(1))
-            }
-        }
-        _ => (window * AUTO_THRESHOLD_PERCENT / 100)
+    Some(match tokens {
+        Some(tokens) => tokens.min(budget).max(1),
+        None => (window * AUTO_THRESHOLD_PERCENT / 100)
             .min(AUTO_THRESHOLD_CAP_TOKENS)
             .min(budget),
-    }
+    })
 }
 
 pub fn should_compact(
     context_tokens: u64,
-    window: u64,
+    window: Option<u64>,
     settings: &CompactionSettings,
     max_output: Option<u64>,
 ) -> bool {
     settings.enabled
-        && window > 0
-        && context_tokens > threshold_tokens(window, settings, max_output)
+        && threshold_tokens(window, settings, max_output)
+            .is_some_and(|threshold| context_tokens > threshold)
 }
 
 /// omp `calculateContextTokens`: what the turn occupied in the window.
@@ -321,7 +327,7 @@ fn find_cut_point(messages: &[&AgentMessage], keep: u64) -> CutPoint {
 pub fn prepare(
     path: &[&SessionEntry],
     settings: &CompactionSettings,
-    window: u64,
+    window: Option<u64>,
     max_output: Option<u64>,
 ) -> Option<Preparation> {
     if matches!(path.last()?.kind, EntryKind::Compaction { .. }) {
@@ -365,10 +371,15 @@ pub fn prepare(
     let tokens_before = last_usage.map_or(0, calculate_context_tokens);
 
     let mut keep = settings.keep_recent_tokens;
-    if window > 0 {
-        let band = (threshold_tokens(window, settings, max_output) as f64 * RECOVERY_BAND) as u64;
-        let reserve_floor = budget_reserve_tokens(window, settings)
-            .min(settings.reserve_tokens.unwrap_or(DEFAULT_RESERVE_TOKENS));
+    if let Some(threshold) = threshold_tokens(window, settings, max_output) {
+        let band = (threshold as f64 * RECOVERY_BAND) as u64;
+        // Room for the summary; a known window may leave it less.
+        let summary = settings.reserve_tokens.unwrap_or(DEFAULT_RESERVE_TOKENS);
+        let reserve_floor = window
+            .filter(|&window| window > 0)
+            .map_or(summary, |window| {
+                budget_reserve_tokens(window, settings).min(summary)
+            });
         let tail = if band > reserve_floor {
             band - reserve_floor
         } else {
@@ -420,10 +431,10 @@ pub async fn summarize(
     models: &RoleModels,
     preparation: &Preparation,
     settings: &CompactionSettings,
-    window: u64,
+    window: Option<u64>,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
-    let reserve = effective_reserve_tokens(window, settings);
+    let reserve = effective_reserve_tokens(window.unwrap_or(0), settings);
     let previous = preparation.previous_summary.as_deref();
     let has_history = !preparation.messages_to_summarize.is_empty();
     if preparation.is_split_turn && !preparation.turn_prefix_messages.is_empty() {
@@ -680,23 +691,45 @@ mod tests {
     #[test]
     fn moru_thresholds() {
         let auto = CompactionSettings::default();
-        assert_eq!(threshold_tokens(128_000, &auto, None), 64_000);
-        assert_eq!(threshold_tokens(1_000_000, &auto, None), 100_000);
+        let at = |window: u64, settings: &CompactionSettings, output| {
+            threshold_tokens(Some(window), settings, output).unwrap()
+        };
+        assert_eq!(at(128_000, &auto, None), 64_000);
+        assert_eq!(at(1_000_000, &auto, None), 100_000);
         // 32K: half the window is also exactly the window less omp's reserve.
-        assert_eq!(threshold_tokens(32_768, &auto, None), 16_384);
+        assert_eq!(at(32_768, &auto, None), 16_384);
         // A large answer budget eats into the room before compaction.
-        assert_eq!(threshold_tokens(128_000, &auto, Some(80_000)), 48_000);
-        assert_eq!(threshold_tokens(2_000, &auto, None), 1_000);
+        assert_eq!(at(128_000, &auto, Some(80_000)), 48_000);
+        assert_eq!(at(2_000, &auto, None), 1_000);
 
+        let fixed = |tokens| CompactionSettings {
+            threshold: Threshold::Tokens(tokens),
+            ..CompactionSettings::default()
+        };
+        assert_eq!(at(128_000, &fixed(30_000), None), 30_000);
+        // A count at or past the window falls back to the prompt budget…
+        assert_eq!(at(20_000, &fixed(30_000), None), 3_616);
+        // …and so does one just under it: the answer needs its room too.
+        assert_eq!(at(128_000, &fixed(120_000), None), 108_800);
+        assert_eq!(at(128_000, &fixed(120_000), Some(30_000)), 98_000);
+        assert!(should_compact(30_001, Some(128_000), &fixed(30_000), None));
+        assert!(!should_compact(30_000, Some(128_000), &fixed(30_000), None));
+    }
+
+    #[test]
+    fn without_a_window_only_the_roles_own_count_says_when() {
+        let auto = CompactionSettings::default();
         let fixed = CompactionSettings {
             threshold: Threshold::Tokens(30_000),
             ..CompactionSettings::default()
         };
-        assert_eq!(threshold_tokens(128_000, &fixed, None), 30_000);
-        // A fixed count at or past the window falls back to the prompt budget.
-        assert_eq!(threshold_tokens(20_000, &fixed, None), 3_616);
-        assert!(should_compact(30_001, 128_000, &fixed, None));
-        assert!(!should_compact(30_000, 128_000, &fixed, None));
+        for unknown in [None, Some(0)] {
+            assert_eq!(threshold_tokens(unknown, &auto, None), None);
+            assert!(!should_compact(5_000_000, unknown, &auto, None));
+            assert_eq!(threshold_tokens(unknown, &fixed, Some(2_048)), Some(30_000));
+            assert!(should_compact(30_001, unknown, &fixed, None));
+            assert!(!should_compact(30_000, unknown, &fixed, None));
+        }
     }
 
     #[test]

@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use moru_agent::scripted::{ScriptedClient, ScriptedToolCall, ScriptedTurn};
 use moru_agent::{
-    Agent, AgentEvent, AgentMessage, Concurrency, EntryKind, ModelClient, ModelSlot, RetryPolicy,
-    RoleModels, Session, ToolError, ToolOutput, TypedTool, UpdateSink, typed,
+    Agent, AgentEvent, AgentMessage, CompactionSettings, Concurrency, EntryKind, ModelClient,
+    ModelSlot, RetryPolicy, RoleModels, Session, Threshold, ToolError, ToolOutput, TypedTool,
+    UpdateSink, typed,
 };
 use moru_llm::{Block, Message, Part, StopReason, UserContent};
 use schemars::JsonSchema;
@@ -624,6 +625,76 @@ async fn compaction_fires_at_the_threshold_and_a_resumed_session_starts_from_the
     assert_eq!(request.messages.len(), 6);
     assert!(message_text(&request.messages[0]).contains(summary));
     assert_eq!(resumed_model.remaining(), 0, "no second compaction");
+}
+
+#[tokio::test]
+async fn a_model_with_no_known_window_compacts_at_the_roles_own_count() {
+    let long_question = format!("Translate these quest lines: {}", "word ".repeat(400));
+    let long_answer = "번역 ".repeat(700);
+    let summary = "## Goal\n- Translate the quest book";
+    let add = || {
+        ScriptedTurn::tool_calls([ScriptedToolCall::new("add", json!({ "a": 2, "b": 3 }))])
+            .with_usage(2_100, 20)
+    };
+    // A local or plan model: the catalog knows no window.
+    let model = client(
+        "scripted",
+        None,
+        vec![
+            ScriptedTurn::text(long_answer.clone()).with_usage(500, 1_200),
+            add(),
+            ScriptedTurn::text(summary),
+            ScriptedTurn::text("The sum is 5.").with_usage(300, 10),
+        ],
+    );
+    let mut agent = Agent::builder(role(&model))
+        .tool(typed(Add))
+        .compaction(Some(CompactionSettings {
+            threshold: Threshold::Tokens(2_000),
+            ..CompactionSettings::default()
+        }))
+        .build();
+    let mut events = agent.subscribe();
+    agent.prompt(long_question.as_str()).await.unwrap();
+    agent.prompt("Now add 2 and 3.").await.unwrap();
+    let events = drain(&mut events);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionStart {
+            threshold: 2_000,
+            ..
+        }
+    )));
+    let done = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::CompactionEnd { outcome } => Some(outcome.clone().unwrap()),
+            _ => None,
+        })
+        .expect("compaction ended");
+    assert_eq!(done.summary, summary);
+    assert_eq!(model.remaining(), 0);
+
+    // The automatic point is a share of the window: without one, never.
+    let model = client(
+        "scripted",
+        None,
+        vec![
+            ScriptedTurn::text(long_answer).with_usage(500, 1_200),
+            add(),
+            ScriptedTurn::text("The sum is 5.").with_usage(300, 10),
+        ],
+    );
+    let mut agent = Agent::builder(role(&model)).tool(typed(Add)).build();
+    let mut events = agent.subscribe();
+    agent.prompt(long_question.as_str()).await.unwrap();
+    agent.prompt("Now add 2 and 3.").await.unwrap();
+    assert!(
+        !drain(&mut events)
+            .iter()
+            .any(|event| matches!(event, AgentEvent::CompactionStart { .. }))
+    );
+    assert_eq!(model.remaining(), 0);
 }
 
 #[tokio::test]

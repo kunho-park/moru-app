@@ -14,9 +14,11 @@
 //! model), `rules` (the label rules the job settled for its language pair,
 //! once), `batch` (`[key, source digest, text]` rows of one file; `retried`
 //! marks the one-shot unchanged-copy retry), `usage` (one model call's
-//! tokens and cost), `remote` and `remote_end` (a batch sent to the
-//! provider's batch endpoint in slow mode, [`crate::slow`], and how it
-//! ended: one without an end is still out) and `end` (the run stopped).
+//! tokens and cost), `remote`, `remote_id` and `remote_end` (slow mode,
+//! [`crate::slow`]: a submission to the provider's batch endpoint journaled
+//! before it goes out, the batch id the provider gave it, and how it ended —
+//! one without an end may be out and billed; a collected one carries what
+//! it cost) and `end` (the run stopped).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -119,6 +121,18 @@ pub enum PauseReason {
     /// The next call would pass the job's budget with nothing else out
     /// ([`crate::budget`]). Resuming asks for a new cap.
     Budget,
+    /// The provider refused a slow-mode batch as a whole ([`crate::slow`]):
+    /// nothing in it ran. The detail is the provider's reason.
+    BatchRefused,
+    /// A slow-mode batch's fate is unknown: its submission's answer was
+    /// lost, or the provider would not report on it. Its hold stays and
+    /// nothing in it is sent again until a resumed run finds out, or until
+    /// the batch has surely ended (`resume_at_ms`): then its hold counts as
+    /// spent and its requests go out again.
+    BatchUnknown,
+    /// Slow mode could not reach the provider to submit — no connection,
+    /// an upload cut short — for longer than a per-minute window lasts.
+    Unreachable,
 }
 
 impl PauseReason {
@@ -129,6 +143,9 @@ impl PauseReason {
             PauseReason::RateLimit => "rate_limit",
             PauseReason::Journal => "journal",
             PauseReason::Budget => "budget",
+            PauseReason::BatchRefused => "batch_refused",
+            PauseReason::BatchUnknown => "batch_unknown",
+            PauseReason::Unreachable => "unreachable",
         }
     }
 }
@@ -543,6 +560,9 @@ pub struct JobBudget {
     /// What those lines may cost: expected and conservative.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_usd: Option<(f64, f64)>,
+    /// The largest call the budget refused: the next cap covers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_usd: Option<f64>,
 }
 
 /// [`JobDir::save`] for a caller that holds the record and the directory
@@ -566,18 +586,52 @@ fn usage_of(record: &Map<String, Value>) -> UsageTotals {
     }
 }
 
-/// Replay one `remote` or `remote_end` record into the batches still out.
-fn remote_line(open: &mut Vec<RemoteRecord>, mut record: Map<String, Value>) {
+/// Replay one `remote`, `remote_id` or `remote_end` record into the
+/// submissions still open, counting what a collected one cost once: only
+/// the end that closes an open submission counts.
+fn remote_line(
+    open: &mut Vec<RemoteRecord>,
+    usage: &mut UsageTotals,
+    mut record: Map<String, Value>,
+) {
     match record.remove("t").as_ref().and_then(Value::as_str) {
         Some("remote") => {
             if let Ok(remote) = serde_json::from_value::<RemoteRecord>(Value::Object(record)) {
-                open.retain(|out| out.id != remote.id);
+                open.retain(|out| out.key() != remote.key());
                 open.push(remote);
             }
         }
+        Some("remote_id") => {
+            let Some(key) = record.get("intent").and_then(Value::as_str) else {
+                return;
+            };
+            let Some(remote) = open.iter_mut().find(|out| out.key() == key) else {
+                return;
+            };
+            if let Some(rejected) = record.get("rejected").and_then(Value::as_str) {
+                if remote.id.as_deref() == Some(rejected) {
+                    remote.id = None;
+                    remote.found = false;
+                }
+                remote.rejected.push(rejected.to_owned());
+            } else if let Some(id) = record.get("id").and_then(Value::as_str) {
+                remote.id = Some(id.to_owned());
+                remote.found = record.get("found").and_then(Value::as_bool) == Some(true);
+            }
+        }
         Some("remote_end") => {
-            if let Some(id) = record.get("id").and_then(Value::as_str) {
-                open.retain(|out| out.id != id);
+            let Some(key) = record.get("id").and_then(Value::as_str) else {
+                return;
+            };
+            let Some(index) = open.iter().position(|out| out.key() == key) else {
+                return;
+            };
+            open.remove(index);
+            if let Some(spent) = record
+                .get("usage")
+                .and_then(|spent| serde_json::from_value::<UsageTotals>(spent.clone()).ok())
+            {
+                usage.add(&spent);
             }
         }
         _ => {}
@@ -768,34 +822,83 @@ pub struct CheckpointState {
     pub labels: Option<LabelRecord>,
     /// `curated` and `ledger` records, in journal order.
     pub terms: Vec<TermsLine>,
-    /// Slow mode's batches still out, in journal order.
+    /// Slow mode's submissions still open — sent or maybe sent, and not
+    /// known to have ended — in journal order.
     pub remote: Vec<RemoteRecord>,
 }
 
-/// A `remote` record: calls sent together to a provider's batch endpoint.
+/// A `remote` record: calls sent together to a provider's batch endpoint,
+/// journaled before they go out ([`crate::slow`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteRecord {
-    /// The provider's batch id.
-    pub id: String,
+    /// The job's own name for the submission, journaled before it went out
+    /// and sent along as its tag. Empty in records from before intents,
+    /// which were journaled once the provider had answered.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub intent: String,
+    /// The provider's batch id, once the provider confirmed the submission
+    /// or a lookup found its batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// `id` came from a lookup, not from the provider's answer to the
+    /// submission: a batch whose results hold none of its requests is
+    /// someone else's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub found: bool,
+    /// Batches a lookup found for it whose results held none of its
+    /// requests: never its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<String>,
     pub provider: String,
     /// `provider/model`.
     pub model: String,
     /// The requests it carries, by their digests.
     pub custom_ids: Vec<String>,
-    /// What the job's budget holds back for it: the most it can cost.
+    /// What the job's budget holds back for it: the most it can cost. A
+    /// resumed run holds it again until the submission ends.
     pub reserved_usd: f64,
+    /// Input tokens it may keep queued at the provider, estimated: what a
+    /// provider that caps its queue counts against the next submission.
+    #[serde(default)]
+    pub input_tokens: u64,
+    /// When the job decided to send it (Unix ms): its batch cannot be older.
     pub submitted_ms: u64,
+    /// The newest batch the provider listed just before it went out: the
+    /// batch it made, if any, is listed before that one. `None` when the
+    /// provider listed none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// The provider's clock at that listing (Unix ms), if it said: its batch
+    /// was made soon after, by the provider's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_ms: Option<u64>,
 }
 
-/// How a remote batch ended for the job.
+impl RemoteRecord {
+    /// What its `remote_id` and `remote_end` records name it by.
+    pub fn key(&self) -> &str {
+        if self.intent.is_empty() {
+            self.id.as_deref().unwrap_or_default()
+        } else {
+            &self.intent
+        }
+    }
+}
+
+/// How a remote submission ended for the job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteEnd {
-    /// Its results were read and counted.
+    /// The provider ended it and its results were kept and counted: the
+    /// record carries what it cost.
     Collected,
-    /// The job cancelled it; what ran before may be billed.
+    /// Nothing in it ran: the provider refused it, or has no batch for a
+    /// submission whose answer was lost.
+    Unsent,
+    /// Older journals only: the job cancelled it.
     Cancelled,
-    /// The provider would not say what became of it.
+    /// The provider would not say what became of it and it has surely
+    /// ended: the record counts its whole hold as spent.
     Lost,
 }
 
@@ -939,6 +1042,12 @@ impl CheckpointState {
     /// What earlier runs curated and decided for `pair`.
     pub fn terms(&self, pair: &LangPair) -> TermsState {
         TermsState::of(&self.terms, pair)
+    }
+
+    /// What slow mode's open submissions hold back: a resumed run holds it
+    /// again, whether or not it fits, until each submission ends.
+    pub fn open_hold_usd(&self) -> f64 {
+        self.remote.iter().map(|remote| remote.reserved_usd).sum()
     }
 }
 
@@ -1178,19 +1287,6 @@ impl Checkpoint {
         self.append(record)
     }
 
-    pub fn record_usage(&self, usage: &UsageTotals) -> io::Result<()> {
-        self.append(Self::record(
-            "usage",
-            json!({
-                "input": usage.input,
-                "output": usage.output,
-                "cache_read": usage.cache_read,
-                "cache_write": usage.cache_write,
-                "cost": usage.cost,
-            }),
-        ))
-    }
-
     /// One provider attempt ([`crate::budget::Meter`]): a `usage` record
     /// that also names the model asked and how the attempt ended, so a
     /// failed attempt the provider billed counts like any other.
@@ -1210,15 +1306,17 @@ impl Checkpoint {
         ))
     }
 
-    /// What every call the journal records used, failed ones included,
-    /// without replaying every batch.
-    pub fn usage(&self) -> io::Result<UsageTotals> {
+    /// What the journaled attempts used, by the model each asked, in the
+    /// order the models first appear; `None` for attempts journaled before
+    /// they named it. Without replaying every batch. A collected slow-mode
+    /// submission's usage rides in its `remote_end` and is not here.
+    pub fn usage_by_model(&self) -> io::Result<Vec<(Option<String>, UsageTotals)>> {
         let file = match File::open(&self.path) {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(UsageTotals::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let mut total = UsageTotals::default();
+        let mut models: Vec<(Option<String>, UsageTotals)> = Vec::new();
         for line in io::BufReader::new(file).split(b'\n') {
             let line = line?;
             // As with `rules`: batch text cannot forge this marker.
@@ -1226,10 +1324,15 @@ impl Checkpoint {
                 && let Ok(Value::Object(record)) = serde_json::from_slice(&line)
                 && record.get("t").and_then(Value::as_str) == Some("usage")
             {
-                total.add(&usage_of(&record));
+                let model = record.get("model").and_then(Value::as_str);
+                let usage = usage_of(&record);
+                match models.iter_mut().find(|(name, _)| name.as_deref() == model) {
+                    Some((_, total)) => total.add(&usage),
+                    None => models.push((model.map(str::to_owned), usage)),
+                }
             }
         }
-        Ok(total)
+        Ok(models)
     }
 
     /// A model chain moved on. Replay ignores it: a resumed run starts
@@ -1241,7 +1344,7 @@ impl Checkpoint {
         ))
     }
 
-    /// A batch went out to the provider's batch endpoint.
+    /// A submission to the provider's batch endpoint, before it goes out.
     pub fn record_remote(&self, remote: &RemoteRecord) -> io::Result<()> {
         self.append(Self::record(
             "remote",
@@ -1249,12 +1352,52 @@ impl Checkpoint {
         ))
     }
 
-    pub fn record_remote_end(&self, id: &str, end: RemoteEnd) -> io::Result<()> {
-        self.append(Self::record("remote_end", json!({"id": id, "end": end})))
+    /// The provider's id for the submission named `key`, from its answer to
+    /// the submission.
+    pub fn record_remote_id(&self, key: &str, id: &str) -> io::Result<()> {
+        self.append(Self::record("remote_id", json!({"intent": key, "id": id})))
     }
 
-    /// The remote batches still out, without replaying every batch: what a
-    /// deleted job must cancel.
+    /// A lookup found batch `id` for the submission named `key`, whose
+    /// answer was lost.
+    pub fn record_remote_found(&self, key: &str, id: &str) -> io::Result<()> {
+        self.append(Self::record(
+            "remote_id",
+            json!({"intent": key, "id": id, "found": true}),
+        ))
+    }
+
+    /// Batch `id`, which a lookup found for the submission named `key`,
+    /// holds none of its requests: the submission's batch is unknown again,
+    /// and never that one.
+    pub fn record_remote_rejected(&self, key: &str, id: &str) -> io::Result<()> {
+        self.append(Self::record(
+            "remote_id",
+            json!({"intent": key, "rejected": id}),
+        ))
+    }
+
+    /// The submission named `key` ended. A collected one carries what it
+    /// cost, so a crash can never count it twice: the record that closes it
+    /// is the one that counts it.
+    pub fn record_remote_end(
+        &self,
+        key: &str,
+        end: RemoteEnd,
+        usage: Option<&UsageTotals>,
+    ) -> io::Result<()> {
+        let mut record = Self::record("remote_end", json!({"id": key, "end": end}));
+        if let Some(usage) = usage {
+            record.insert(
+                "usage".to_owned(),
+                serde_json::to_value(usage).expect("usage serializes"),
+            );
+        }
+        self.append(record)
+    }
+
+    /// The remote submissions still open, without replaying every batch:
+    /// what a resumed run looks after and a deleted job must cancel.
     pub fn open_remote(&self) -> io::Result<Vec<RemoteRecord>> {
         let file = match File::open(&self.path) {
             Ok(file) => file,
@@ -1262,19 +1405,131 @@ impl Checkpoint {
             Err(e) => return Err(e),
         };
         let mut open = Vec::new();
+        let mut usage = UsageTotals::default();
         for line in io::BufReader::new(file).split(b'\n') {
             let line = line?;
             // As with `rules`: batch text cannot forge these markers.
             if (line.windows(12).any(|window| window == br#""t":"remote""#)
                 || line
+                    .windows(15)
+                    .any(|window| window == br#""t":"remote_id""#)
+                || line
                     .windows(16)
                     .any(|window| window == br#""t":"remote_end""#))
                 && let Ok(Value::Object(record)) = serde_json::from_slice(&line)
             {
-                remote_line(&mut open, record);
+                remote_line(&mut open, &mut usage, record);
             }
         }
         Ok(open)
+    }
+
+    /// Where slow mode keeps collected results until a run has used them:
+    /// next to the journal.
+    pub fn results_dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("remote")
+    }
+
+    fn results_path(&self, key: &str) -> io::Result<PathBuf> {
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err(io::Error::other(format!("not a submission name: {key:?}")));
+        }
+        Ok(self.results_dir().join(format!("{key}.jsonl")))
+    }
+
+    /// Keep the results of the submission named `key`, synced to disk with
+    /// the folder entry, before its `remote_end` is journaled.
+    pub fn keep_results(&self, key: &str, raw: &str) -> io::Result<()> {
+        let path = self.results_path(key)?;
+        let dir = self.results_dir();
+        fs::create_dir_all(&dir)?;
+        write_atomic(&path, raw.as_bytes())?;
+        // The rename is durable only once the folder is.
+        #[cfg(unix)]
+        File::open(&dir)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Every kept result file: `(submission name, raw results)`.
+    pub fn kept_results(&self) -> io::Result<Vec<(String, String)>> {
+        let entries = match fs::read_dir(self.results_dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut kept = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            let Some(key) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".jsonl"))
+            else {
+                continue;
+            };
+            let key = key.to_owned();
+            if self.results_path(&key).is_ok() {
+                kept.push((key, fs::read_to_string(&path)?));
+            }
+        }
+        kept.sort();
+        Ok(kept)
+    }
+
+    /// Forget the results of the submission named `key`: every answer in
+    /// them was used.
+    pub fn drop_results(&self, key: &str) -> io::Result<()> {
+        match fs::remove_file(self.results_path(key)?) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Forget every kept result: the job completed.
+    pub fn drop_all_results(&self) -> io::Result<()> {
+        match fs::remove_dir_all(self.results_dir()) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Every provider batch id the journal names, open or ended: a lookup
+    /// for a lost submission never adopts one of the job's other batches. A
+    /// batch found for a submission and then rejected is nobody's again.
+    pub fn remote_batch_ids(&self) -> io::Result<Vec<String>> {
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut ids = Vec::new();
+        for line in io::BufReader::new(file).split(b'\n') {
+            let line = line?;
+            // As with `rules`: batch text cannot forge these markers.
+            if !(line.windows(12).any(|window| window == br#""t":"remote""#)
+                || line
+                    .windows(15)
+                    .any(|window| window == br#""t":"remote_id""#))
+            {
+                continue;
+            }
+            let Ok(Value::Object(record)) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            if let Some(rejected) = record.get("rejected").and_then(Value::as_str) {
+                ids.retain(|id| id != rejected);
+            } else if let Some(id) = record.get("id").and_then(Value::as_str) {
+                ids.push(id.to_owned());
+            }
+        }
+        Ok(ids)
     }
 
     pub fn record_end(
@@ -1376,7 +1631,9 @@ impl Checkpoint {
                 Some("curated" | "ledger") => {
                     state.terms.extend(TermsLine::parse(Value::Object(record)));
                 }
-                Some("remote" | "remote_end") => remote_line(&mut state.remote, record),
+                Some("remote" | "remote_id" | "remote_end") => {
+                    remote_line(&mut state.remote, &mut state.usage, record);
+                }
                 _ => {}
             }
         };
@@ -1398,6 +1655,7 @@ mod tests {
     use serde_json::json;
 
     use super::{Checkpoint, UsageTotals, source_digest};
+    use crate::budget::{Attempt, Outcome};
     use crate::rules::LabelRule;
 
     #[test]
@@ -1414,12 +1672,16 @@ mod tests {
             )
             .unwrap();
         checkpoint
-            .record_usage(&UsageTotals {
-                calls: 1,
-                input: 10,
-                output: 5,
-                cost: 0.25,
-                ..Default::default()
+            .record_attempt(&Attempt {
+                model: "anthropic/fixture".into(),
+                usage: UsageTotals {
+                    calls: 1,
+                    input: 10,
+                    output: 5,
+                    cost: 0.25,
+                    ..Default::default()
+                },
+                outcome: Outcome::Answered,
             })
             .unwrap();
         // A crash mid-append.
@@ -1504,5 +1766,117 @@ mod tests {
         checkpoint.start(json!({})).unwrap();
         assert_eq!(checkpoint.load().unwrap().label_rules(&korean), None);
         assert_eq!(checkpoint.label_rules(&korean).unwrap(), None);
+    }
+
+    #[test]
+    fn a_submission_closes_once_and_counts_what_it_cost_once() {
+        use super::{RemoteEnd, RemoteRecord};
+
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(dir.path().join("c.jsonl"));
+        checkpoint.start(json!({"identity": "x"})).unwrap();
+        let submission = |intent: &str, id: Option<&str>| RemoteRecord {
+            intent: intent.into(),
+            id: id.map(str::to_owned),
+            found: false,
+            rejected: Vec::new(),
+            provider: "anthropic".into(),
+            model: "anthropic/fixture".into(),
+            custom_ids: vec!["c1".into()],
+            reserved_usd: 0.25,
+            input_tokens: 10,
+            submitted_ms: 1,
+            after: Some("msgbatch_before".into()),
+            listed_ms: Some(2),
+        };
+        // Journaled before it went out, then its id.
+        checkpoint.record_remote(&submission("a1", None)).unwrap();
+        checkpoint.record_remote_id("a1", "msgbatch_1").unwrap();
+        // A submission from before intents, named by its batch id.
+        checkpoint
+            .record_remote(&submission("", Some("msgbatch_0")))
+            .unwrap();
+        // One whose answer was lost.
+        checkpoint.record_remote(&submission("a2", None)).unwrap();
+        let open = checkpoint.open_remote().unwrap();
+        assert_eq!(open.len(), 3);
+        assert_eq!(open[0].id.as_deref(), Some("msgbatch_1"));
+        assert!(!open[0].found);
+        assert_eq!(open[2].id, None);
+        assert_eq!(open[2].after.as_deref(), Some("msgbatch_before"));
+        let state = checkpoint.load().unwrap();
+        assert_eq!(state.remote, open);
+        assert!((state.open_hold_usd() - 0.75).abs() < 1e-12);
+
+        // A lookup finds a batch for it that turns out to be someone else's,
+        // then another.
+        checkpoint.record_remote_found("a2", "msgbatch_x").unwrap();
+        assert!(checkpoint.open_remote().unwrap()[2].found);
+        checkpoint
+            .record_remote_rejected("a2", "msgbatch_x")
+            .unwrap();
+        let open = checkpoint.open_remote().unwrap();
+        assert_eq!((open[2].id.as_deref(), open[2].found), (None, false));
+        assert_eq!(open[2].rejected, ["msgbatch_x"]);
+        assert_eq!(
+            checkpoint.remote_batch_ids().unwrap(),
+            ["msgbatch_1", "msgbatch_0"],
+            "a rejected batch is nobody's again"
+        );
+        checkpoint.record_remote_found("a2", "msgbatch_2").unwrap();
+        let open = checkpoint.open_remote().unwrap();
+        assert_eq!(
+            (open[2].id.as_deref(), open[2].found),
+            (Some("msgbatch_2"), true)
+        );
+        assert_eq!(checkpoint.load().unwrap().remote, open);
+
+        let cost = UsageTotals {
+            calls: 2,
+            input: 100,
+            output: 10,
+            cost: 0.5,
+            ..Default::default()
+        };
+        checkpoint
+            .record_remote_end("a1", RemoteEnd::Collected, Some(&cost))
+            .unwrap();
+        // An end for what is already closed counts nothing.
+        checkpoint
+            .record_remote_end("a1", RemoteEnd::Collected, Some(&cost))
+            .unwrap();
+        checkpoint
+            .record_remote_end("msgbatch_0", RemoteEnd::Collected, None)
+            .unwrap();
+        // Lost for good: its hold counts as spent.
+        let held = UsageTotals {
+            cost: 0.25,
+            ..Default::default()
+        };
+        checkpoint
+            .record_remote_end("a2", RemoteEnd::Lost, Some(&held))
+            .unwrap();
+        let state = checkpoint.load().unwrap();
+        assert!(state.remote.is_empty());
+        assert_eq!(state.usage.calls, 2);
+        assert!((state.usage.cost - 0.75).abs() < 1e-12);
+        assert!(checkpoint.open_remote().unwrap().is_empty());
+        assert_eq!(
+            checkpoint.remote_batch_ids().unwrap(),
+            ["msgbatch_1", "msgbatch_0", "msgbatch_2"]
+        );
+
+        // Kept results stay until dropped, by submission name only.
+        checkpoint.keep_results("a1", "{}\n").unwrap();
+        assert_eq!(
+            checkpoint.kept_results().unwrap(),
+            [("a1".to_owned(), "{}\n".to_owned())]
+        );
+        assert!(checkpoint.keep_results("../a1", "{}").is_err());
+        checkpoint.drop_results("a1").unwrap();
+        assert!(checkpoint.kept_results().unwrap().is_empty());
+        checkpoint.keep_results("a2", "{}\n").unwrap();
+        checkpoint.drop_all_results().unwrap();
+        assert!(!checkpoint.results_dir().exists());
     }
 }

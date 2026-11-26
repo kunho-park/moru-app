@@ -2,46 +2,115 @@
 //! endpoint ([`moru_llm::batch`]) at the batch price and come back within a
 //! day, instead of one streaming call each.
 //!
-//! A round is every call the lane's batches make before they all wait: the
-//! first translate call of each batch of a wave, then each repair pass. The
-//! lane renders them exactly as it renders streaming calls, at the wave's one
-//! ledger version, and the driver sends them as one remote batch once no
-//! batch has anything else to do. Answers go back to the waiting batches and
-//! through the same validation, repair and journal as streaming answers;
-//! what failed goes out in the next round, within the lane's own retry
-//! limits. Curation and the term desk keep their streaming calls.
+//! **Rounds.** A round is every call the lane's batches make before they all
+//! wait: the first translate call of each batch of a wave, then each repair
+//! pass. The lane renders them exactly as it renders streaming calls, at the
+//! wave's one ledger version, and the next wave waits for this one, since
+//! its prompts use what this one decided. Answers go back to the waiting
+//! batches and through the same validation, repair and journal as streaming
+//! answers; what failed goes out in the next round, within the lane's own
+//! retry limits. Curation and the term desk keep their streaming calls.
 //!
-//! Each submission first holds back its ceiling from the job's budget, and is
-//! journaled (`remote`: the batch id, provider, custom ids, the hold, when it
-//! went) before anyone waits on it. A request's custom id is a digest of what
-//! it sends, so a resumed run polls the journaled batches again and answers
-//! the same requests with their results. Pausing stops new submissions: what
-//! is out keeps running, may be billed, and is still collected before the
-//! run stops. Cancelling cancels what is out.
+//! **Submissions.** Once every batch waits, the round goes out as one or more
+//! submissions, one at a time. Each carries the queued requests, in order,
+//! that one batch may hold ([`BatchLimits`]: requests, bytes, and where the
+//! provider caps what it queues, input tokens counted with the batches
+//! already out) and that the job's budget has room for
+//! ([`crate::budget::Budget::reserve_some`]); the rest follow as room frees.
+//! Queued requests share their system prompt.
+//!
+//! **At most once.** Just before a submission goes out, the provider lists
+//! its newest batch; the submission is journaled (`remote`: a fresh name,
+//! the custom ids, the hold, when, that newest batch) before it goes out,
+//! and is sent under that name as its tag; the provider's batch id follows
+//! (`remote_id`). One whose answer was lost — a dropped connection, a
+//! deadline, a server error, a crash — keeps its hold and is never sent
+//! again blindly: the job pauses, and a resumed run looks its batch up among
+//! the batches listed before that newest one, never by the PC's clock
+//! (OpenAI by tag, Anthropic by request count), and adopts it, or, when none
+//! turns up within [`crate::TransportPolicy::slow_lookup_window`] of the
+//! submission, ends it as never sent and sends its requests again. A batch
+//! adopted that way whose results hold none of the submission's requests
+//! was someone else's: the submission is looked up again, never with it,
+//! and the batch is left for whoever owns it.
+//!
+//! **Refusals.** A provider that refuses a submission outright pauses the
+//! job with its reason, as [`PauseReason::Quota`] when it says what a
+//! streaming call out of credit says. Throttling, or a provider that cannot
+//! be reached, sends it again after a wait that doubles up to
+//! `slow_poll_max`, shown as [`LaneEvent::SubmitWait`]; once that has gone
+//! on for [`crate::TransportPolicy::capacity_give_up`], the job pauses
+//! resumably with when to try again.
+//!
+//! **Collection.** A batch is asked about after `slow_poll_first`, the waits
+//! growing ×1.5 to `slow_poll_max`, until the provider says it ended — a
+//! cancelled one too. Its results are kept in the job folder, synced, before
+//! its `remote_end` is journaled with what it cost, in one record: a crash
+//! can neither lose them nor count them twice. Answers nobody waits for yet
+//! stay kept, and a resumed run answers those requests from them. Kept
+//! results are forgotten once the lane has used every answer in them, and
+//! when the job completes. A batch the provider will not report on keeps its
+//! hold as 「과금 여부 미상」 and pauses the job, nothing in it going out
+//! again, until it has surely ended
+//! ([`crate::TransportPolicy::slow_surely_ended`] after its submission):
+//! then its whole hold counts as spent (`remote_end: lost`) and its
+//! requests go out again.
+//!
+//! **Stopping.** Pause stops new submissions at once: a submission under way
+//! settles, questions to the provider are dropped, and the batches out stay
+//! open in the journal for the next run — they keep running at the provider
+//! and may be billed. Stop also cancels them and gives them
+//! `slow_cancel_wait` to end, so what they billed is counted; a cancel that
+//! failed, or a batch still ending, stays open for a later run or the job's
+//! deletion.
+//!
+//! A pause while a repair round is out pays for that round and wastes it:
+//! its answers are kept and collected, but a resumed lane starts those rows
+//! from their first call again, because the journal keeps only rows that
+//! passed, never the failed answer a repair request is built from, so no
+//! later request asks for the kept repair answers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
-use moru_llm::batch::{BatchClient, BatchError, BatchResult, BatchState, BatchStatus};
+use moru_llm::batch::{
+    BatchClient, BatchError, BatchLimits, BatchResult, BatchState, BatchStatus, Lookup, Newest,
+};
 use moru_llm::retry::{self, ErrorFacts, Flag};
 use moru_llm::{AssistantMessage, Protocol, Request, StopReason};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
+use uuid::Uuid;
 
-use crate::budget::{Attempt, OverBudget, Reservation};
+use crate::budget::Reservation;
 use crate::job::{
     Checkpoint, JobControl, Pause, PauseReason, RemoteEnd, RemoteRecord, UsageTotals, now_ms,
 };
-use crate::lane::{EventSink, LaneEvent};
+use crate::lane::{EventSink, LaneEvent, TransportPolicy};
 use crate::model::{BoxFuture, TranslationModel};
+use crate::translator::{CallError, classify};
 
 /// The protocol of a turn the driver made for a call no provider answered.
 const NO_ANSWER: &str = "moru-batch";
-/// How long a cancelled run waits on the provider before it gives up.
-const CANCEL_WAIT: Duration = Duration::from_secs(30);
+/// How much of a provider's reason a pause keeps.
+const DETAIL_CHARS: usize = 500;
+/// The longest wait between two questions about a cancelled batch.
+const ENDING_POLL: Duration = Duration::from_secs(5);
+
+/// One request as a batch carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    /// The id it goes out under: the same request, the same id.
+    pub custom_id: String,
+    /// What it adds to an upload.
+    pub bytes: usize,
+    /// Input tokens it may queue at the provider, estimated.
+    pub input_tokens: u64,
+}
 
 /// A model's batch endpoint: requests sent together, answered within a day
 /// at the batch price.
@@ -50,61 +119,86 @@ pub trait RemoteBatches: Send + Sync {
     fn model(&self) -> String;
     /// The most `request` can cost as a batch item, in US dollars.
     fn ceiling_usd(&self, request: &Request) -> f64;
-    /// The id `request` goes out under: the same request, the same id. The
-    /// error turn its call ends with when it cannot be built.
-    fn custom_id(&self, request: &Request) -> Result<String, Box<AssistantMessage>>;
+    /// How `request` goes out; the error turn its call ends with when it
+    /// cannot be built.
+    fn item(&self, request: &Request) -> Result<Item, Box<AssistantMessage>>;
+    /// The most one batch carries.
+    fn limits(&self) -> BatchLimits;
+    /// Send `requests` as one batch, tagged `tag`.
     fn submit<'a>(
         &'a self,
         requests: &'a [Request],
+        tag: &'a str,
     ) -> BoxFuture<'a, Result<BatchStatus, BatchError>>;
-    fn status<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<BatchStatus, BatchError>>;
-    /// The outcomes of an ended batch, in any order.
-    fn results<'a>(
+    /// The newest batch the provider lists, and its clock then: what a
+    /// submission makes right after is listed before it ([`Lookup::after`]).
+    fn newest(&self) -> BoxFuture<'_, Result<Newest, BatchError>>;
+    /// The batch a submission whose answer was lost made, if the provider
+    /// lists one.
+    fn find<'a>(
         &'a self,
-        status: &'a BatchStatus,
-    ) -> BoxFuture<'a, Result<Vec<BatchResult>, BatchError>>;
+        lookup: &'a Lookup<'a>,
+    ) -> BoxFuture<'a, Result<Option<BatchStatus>, BatchError>>;
+    fn status<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<BatchStatus, BatchError>>;
+    /// An ended batch's results as the provider sent them: what the job
+    /// keeps until they are used.
+    fn results<'a>(&'a self, status: &'a BatchStatus) -> BoxFuture<'a, Result<String, BatchError>>;
+    /// The outcome of each request in kept results, in any order.
+    fn decode(&self, raw: &str) -> Vec<BatchResult>;
     fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<BatchStatus, BatchError>>;
 }
 
 impl RemoteBatches for BatchClient {
     fn model(&self) -> String {
-        format!(
-            "{}/{}",
-            BatchClient::model(self).provider,
-            BatchClient::model(self).id
-        )
+        let model = BatchClient::model(self);
+        format!("{}/{}", model.provider, model.id)
     }
 
     fn ceiling_usd(&self, request: &Request) -> f64 {
         BatchClient::ceiling_usd(self, request)
     }
 
-    fn custom_id(&self, request: &Request) -> Result<String, Box<AssistantMessage>> {
-        self.render(request).map(|rendered| rendered.custom_id)
+    fn item(&self, request: &Request) -> Result<Item, Box<AssistantMessage>> {
+        self.render(request).map(|rendered| Item {
+            bytes: rendered.bytes(),
+            input_tokens: rendered.input_tokens(),
+            custom_id: rendered.custom_id,
+        })
+    }
+
+    fn limits(&self) -> BatchLimits {
+        BatchClient::limits(self)
     }
 
     fn submit<'a>(
         &'a self,
         requests: &'a [Request],
+        tag: &'a str,
     ) -> BoxFuture<'a, Result<BatchStatus, BatchError>> {
-        // Only requests whose custom id was found are submitted, and those
-        // render the same way again.
-        let rendered: Vec<_> = requests
-            .iter()
-            .filter_map(|request| self.render(request).ok())
-            .collect();
-        Box::pin(async move { BatchClient::submit(self, &rendered).await })
+        Box::pin(BatchClient::submit(self, requests, tag))
+    }
+
+    fn newest(&self) -> BoxFuture<'_, Result<Newest, BatchError>> {
+        Box::pin(BatchClient::newest(self))
+    }
+
+    fn find<'a>(
+        &'a self,
+        lookup: &'a Lookup<'a>,
+    ) -> BoxFuture<'a, Result<Option<BatchStatus>, BatchError>> {
+        Box::pin(BatchClient::find(self, lookup))
     }
 
     fn status<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<BatchStatus, BatchError>> {
         Box::pin(BatchClient::status(self, id))
     }
 
-    fn results<'a>(
-        &'a self,
-        status: &'a BatchStatus,
-    ) -> BoxFuture<'a, Result<Vec<BatchResult>, BatchError>> {
+    fn results<'a>(&'a self, status: &'a BatchStatus) -> BoxFuture<'a, Result<String, BatchError>> {
         Box::pin(BatchClient::results(self, status))
+    }
+
+    fn decode(&self, raw: &str) -> Vec<BatchResult> {
+        BatchClient::decode(self, raw)
     }
 
     fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<BatchStatus, BatchError>> {
@@ -117,10 +211,10 @@ pub(crate) struct Drive<'d> {
     pub control: &'d JobControl,
     pub journal: Option<&'d Checkpoint>,
     pub events: EventSink<'d>,
-    /// Stop the run resumably: the budget refused a round, or the journal
-    /// could not keep one.
+    /// Stop the run resumably: the budget, the journal or the provider
+    /// stopped a submission.
     pub interrupt: &'d (dyn Fn(Pause) + Send + Sync),
-    /// Batches a resumed run's journal still has out.
+    /// Submissions a resumed run's journal still has open.
     pub resumed: &'d [RemoteRecord],
 }
 
@@ -129,14 +223,54 @@ struct Call {
     reply: oneshot::Sender<AssistantMessage>,
 }
 
-/// A batch at the provider.
+/// A request waiting for a submission.
+struct Queued {
+    /// The request without its system prompt, which `system` shares with
+    /// the other requests of its kind.
+    request: Request,
+    system: Arc<Vec<String>>,
+    item: Item,
+    ceiling: f64,
+    tickets: Vec<u64>,
+}
+
+impl Queued {
+    /// The request as it goes out.
+    fn request(&self) -> Request {
+        Request {
+            system: self.system.as_ref().clone(),
+            ..self.request.clone()
+        }
+    }
+}
+
+/// A request in a submission: the calls waiting on it.
+#[derive(Default)]
+struct Out {
+    tickets: Vec<u64>,
+    /// A waiting call's request, kept until its batch is collected: it goes
+    /// out again if the provider turns out to have no such batch, or one it
+    /// will never report on.
+    parked: Option<Queued>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// The answer to its submission was lost: look its batch up.
+    Unconfirmed,
+    /// At the provider.
+    Running,
+}
+
+/// A submission at the provider, or maybe there.
 struct Remote {
     record: RemoteRecord,
     hold: Reservation,
+    phase: Phase,
     next_poll: Instant,
     interval: Duration,
-    /// A status call is out for it.
-    polling: bool,
+    /// A question about it is out, or this run may not ask about it.
+    busy: bool,
 }
 
 #[derive(Default)]
@@ -146,14 +280,37 @@ struct State {
     /// waiting for none is still working.
     tasks: HashMap<u64, usize>,
     calls: HashMap<u64, Call>,
-    /// The next round: requests by custom id, with the calls waiting on each.
-    queued: IndexMap<String, (Request, Vec<u64>)>,
-    /// Requests out, by custom id, with the calls waiting on each.
-    out: HashMap<String, Vec<u64>>,
-    /// Answers nobody has asked for yet: what a resumed run's batches
-    /// brought back before its lane got to them.
-    ready: HashMap<String, AssistantMessage>,
+    /// Requests waiting to go out, in order, by custom id.
+    queued: IndexMap<String, Queued>,
+    /// Requests in a submission, by custom id.
+    out: HashMap<String, Out>,
+    /// Collected answers nobody asked for yet, by custom id, with the kept
+    /// results each came from.
+    ready: HashMap<String, (AssistantMessage, String)>,
+    /// Kept results with answers not yet used: the custom ids left in each.
+    kept: HashMap<String, HashSet<String>>,
+    /// Kept results whose every answer was used, forgotten once the lane has
+    /// journaled what it made of them.
+    used: Vec<String>,
     batches: Vec<Remote>,
+    /// Holds of open submissions to another model, which this run cannot
+    /// ask about.
+    foreign: Vec<Reservation>,
+    /// Every batch id the job is known to have: a lookup never adopts one.
+    known: HashSet<String>,
+    /// System prompts queued requests share.
+    systems: Vec<Arc<Vec<String>>>,
+    /// A submission is being admitted or sent.
+    sending: bool,
+    /// The provider throttled the last submission, or could not be reached:
+    /// none before this.
+    submit_after: Option<Instant>,
+    /// The wait after the next one.
+    backoff: Duration,
+    /// Since when submissions have kept failing that way.
+    throttled_since: Option<Instant>,
+    /// The run panel shows that the next submission waits.
+    wait_shown: bool,
     /// Admission closed: nothing new goes out.
     closed: bool,
     /// The lane returned.
@@ -172,22 +329,50 @@ impl State {
         }
     }
 
-    /// Calls queued for a round that never goes out end as never sent.
-    fn drop_queue(&mut self, model: &str) {
-        for (_, (_, tickets)) in std::mem::take(&mut self.queued) {
-            for ticket in tickets {
-                self.deliver(ticket, unsent(model));
-            }
+    /// Nothing new goes out: every waiting call ends as never sent.
+    fn close(&mut self, model: &str) {
+        self.closed = true;
+        let mut tickets: Vec<u64> = std::mem::take(&mut self.queued)
+            .into_values()
+            .flat_map(|queued| queued.tickets)
+            .collect();
+        for out in self.out.values_mut() {
+            out.parked = None;
+            tickets.append(&mut out.tickets);
+        }
+        for ticket in tickets {
+            self.deliver(ticket, unsent(model));
         }
     }
 
-    /// Calls whose requests went in `custom_ids` end with `answer`.
-    fn answer_all(&mut self, custom_ids: &[String], answer: &AssistantMessage) {
-        for custom_id in custom_ids {
-            for ticket in self.out.remove(custom_id).unwrap_or_default() {
-                self.deliver(ticket, answer.clone());
+    /// A collected answer nobody had asked for, now asked for.
+    fn take_ready(&mut self, custom_id: &str) -> Option<AssistantMessage> {
+        let (answer, key) = self.ready.remove(custom_id)?;
+        if let Some(left) = self.kept.get_mut(&key) {
+            left.remove(custom_id);
+            if left.is_empty() {
+                self.kept.remove(&key);
+                self.used.push(key);
             }
         }
+        Some(answer)
+    }
+
+    /// The shared copy of `system`.
+    fn system(&mut self, system: Vec<String>) -> Arc<Vec<String>> {
+        self.systems.retain(|shared| Arc::strong_count(shared) > 1);
+        if let Some(shared) = self.systems.iter().find(|shared| ***shared == system) {
+            return shared.clone();
+        }
+        let shared = Arc::new(system);
+        self.systems.push(shared.clone());
+        shared
+    }
+
+    fn batch(&mut self, key: &str) -> Option<usize> {
+        self.batches
+            .iter()
+            .position(|remote| remote.record.key() == key)
     }
 }
 
@@ -195,10 +380,21 @@ impl State {
 pub(crate) struct Slow {
     remote: Arc<dyn RemoteBatches>,
     model: String,
+    limits: BatchLimits,
     poll_first: Duration,
     poll_max: Duration,
+    cancel_wait: Duration,
+    lookup_window: Duration,
+    /// How long submissions may keep being throttled, or keep failing to
+    /// reach the provider, before the job pauses.
+    give_up: Duration,
+    /// How long after its submission a batch has surely ended.
+    surely_ended: Duration,
     state: Mutex<State>,
     changed: Notify,
+    /// Turns of the driver's loop.
+    #[cfg(test)]
+    turns: std::sync::atomic::AtomicUsize,
 }
 
 /// One lane batch's handle on the rounds: it counts as working from its
@@ -250,37 +446,75 @@ impl Drop for Waiting<'_> {
     }
 }
 
-enum Submitted {
-    /// Nothing went out: the run stopped, or the budget had no room.
-    Unsent(Vec<String>, Option<OverBudget>),
-    Sent {
-        custom_ids: Vec<String>,
+/// The next submission's requests and what each may cost.
+type Chunk = Vec<(String, f64)>;
+
+/// What admitting a chunk came to.
+enum Admission {
+    /// The budget holds `hold` for its first `count` requests, and `newest`
+    /// is the provider's newest batch just then.
+    Room {
+        chunk: Chunk,
+        count: usize,
         hold: Reservation,
-        sent: Result<BatchStatus, BatchError>,
-        at_ms: u64,
+        newest: Newest,
     },
+    /// The budget has no room for its first request.
+    OverBudget,
+    /// The provider would not list its batches: nothing went out.
+    Unlisted(BatchError),
 }
 
-enum Polled {
+/// A submission journaled and about to go out.
+struct Submission {
+    record: RemoteRecord,
+    hold: Reservation,
+    queued: Vec<(String, Queued)>,
+}
+
+/// A submission and what the provider said to it.
+struct Sent {
+    submission: Submission,
+    result: Result<BatchStatus, BatchError>,
+}
+
+/// A question for the provider about one submission.
+enum Ask {
+    Status(String),
+    /// Look up the batch of a submission whose answer was lost, never one of
+    /// these ids: the job's batches and the ones rejected for it.
+    Find(Box<RemoteRecord>, Vec<String>),
+}
+
+enum Asked {
     Running,
-    Ended(BatchStatus, Vec<BatchResult>),
+    /// The batch ended: its status and raw results (none when it failed as
+    /// a whole).
+    Ended(BatchStatus, String),
+    Found(Option<BatchStatus>),
+    Failed(BatchError),
 }
 
 impl Slow {
-    /// `poll_first` is the first wait after a submission; later waits grow
-    /// to `poll_max`.
-    pub(crate) fn new(
-        remote: Arc<dyn RemoteBatches>,
-        poll_first: Duration,
-        poll_max: Duration,
-    ) -> Slow {
+    pub(crate) fn new(remote: Arc<dyn RemoteBatches>, policy: &TransportPolicy) -> Slow {
+        let poll_first = policy.slow_poll_first;
         Slow {
             model: remote.model(),
+            limits: remote.limits(),
             remote,
             poll_first,
-            poll_max: poll_max.max(poll_first),
-            state: Mutex::default(),
+            poll_max: policy.slow_poll_max.max(poll_first),
+            cancel_wait: policy.slow_cancel_wait,
+            lookup_window: policy.slow_lookup_window,
+            give_up: policy.capacity_give_up,
+            surely_ended: policy.slow_surely_ended,
+            state: Mutex::new(State {
+                backoff: poll_first,
+                ..State::default()
+            }),
             changed: Notify::new(),
+            #[cfg(test)]
+            turns: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -303,18 +537,18 @@ impl Slow {
     }
 
     async fn call(&self, task: u64, request: &Request) -> AssistantMessage {
-        let custom_id = match self.remote.custom_id(request) {
-            Ok(custom_id) => custom_id,
+        let item = match self.remote.item(request) {
+            Ok(item) => item,
             Err(turn) => return *turn,
         };
+        let ceiling = self.remote.ceiling_usd(request);
         let (reply, answer) = oneshot::channel();
         let ticket = {
             let mut state = self.lock();
-            if let Some(answer) = state.ready.remove(&custom_id) {
+            if let Some(answer) = state.take_ready(&item.custom_id) {
                 return answer;
             }
-            let sent = state.out.contains_key(&custom_id);
-            if state.closed && !sent {
+            if state.closed {
                 return unsent(&self.model);
             }
             state.next_id += 1;
@@ -323,16 +557,26 @@ impl Slow {
             if let Some(waiting) = state.tasks.get_mut(&task) {
                 *waiting += 1;
             }
-            match state.out.get_mut(&custom_id) {
-                Some(tickets) => tickets.push(ticket),
-                None => {
-                    state
-                        .queued
-                        .entry(custom_id)
-                        .or_insert_with(|| (request.clone(), Vec::new()))
-                        .1
-                        .push(ticket);
+            let custom_id = item.custom_id.clone();
+            match state.out.get(&custom_id).map(|out| out.parked.is_none()) {
+                // Out already: wait for its answer, keeping the request in
+                // case it has to go out again.
+                Some(park) => {
+                    let parked = park.then(|| queued(&mut state, request, item, ceiling));
+                    let out = state.out.get_mut(&custom_id).expect("found above");
+                    out.tickets.push(ticket);
+                    if parked.is_some() {
+                        out.parked = parked;
+                    }
                 }
+                None => match state.queued.get_mut(&custom_id) {
+                    Some(queued) => queued.tickets.push(ticket),
+                    None => {
+                        let mut entry = queued(&mut state, request, item, ceiling);
+                        entry.tickets.push(ticket);
+                        state.queued.insert(custom_id, entry);
+                    }
+                },
             }
             ticket
         };
@@ -343,78 +587,923 @@ impl Slow {
         answer
     }
 
-    /// The next round, once every task waits: the queued requests, now out.
-    fn take_round(&self) -> Option<Vec<(String, Request)>> {
-        let mut state = self.lock();
+    /// The next submission, once every task waits: queued requests, in
+    /// order, as many as one batch holds.
+    fn next_chunk(&self) -> Option<Chunk> {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        // A wait that has passed is over: it never wakes the driver again.
+        let now = Instant::now();
+        if state.submit_after.is_some_and(|at| at <= now) {
+            state.submit_after = None;
+        }
         if state.closed
-            || state.queued.is_empty()
+            || state.sending
+            || state.submit_after.is_some()
             || state.tasks.values().any(|&waiting| waiting == 0)
         {
             return None;
         }
-        let mut round = Vec::new();
-        for (custom_id, (request, tickets)) in std::mem::take(&mut state.queued) {
-            let live: Vec<u64> = tickets
-                .into_iter()
-                .filter(|ticket| state.calls.contains_key(ticket))
-                .collect();
-            if live.is_empty() {
-                continue;
+        // A request nobody waits for any more never goes out.
+        state.queued.retain(|_, queued| {
+            queued
+                .tickets
+                .retain(|ticket| state.calls.contains_key(ticket));
+            !queued.tickets.is_empty()
+        });
+        let limits = self.limits;
+        let queued_tokens: u64 = state
+            .batches
+            .iter()
+            .map(|remote| remote.record.input_tokens)
+            .sum();
+        let mut chunk = Vec::new();
+        let (mut bytes, mut tokens) = (0usize, 0u64);
+        for (custom_id, queued) in &state.queued {
+            let queue_full = limits
+                .input_tokens
+                .is_some_and(|cap| queued_tokens + tokens + queued.item.input_tokens > cap);
+            let full = chunk.len() >= limits.requests.max(1)
+                || bytes + queued.item.bytes > limits.bytes
+                || queue_full;
+            if full {
+                // One request alone goes whatever its size, unless the
+                // provider's queue first has to make room for it.
+                if chunk.is_empty() && !(queue_full && queued_tokens > 0) {
+                    chunk.push((custom_id.clone(), queued.ceiling));
+                }
+                break;
             }
-            state.out.insert(custom_id.clone(), live);
-            round.push((custom_id, request));
+            chunk.push((custom_id.clone(), queued.ceiling));
+            bytes += queued.item.bytes;
+            tokens += queued.item.input_tokens;
         }
-        (!round.is_empty()).then_some(round)
+        if chunk.is_empty() {
+            return None;
+        }
+        state.sending = true;
+        Some(chunk)
     }
 
-    /// Batches a resumed run's journal has out: polled again at once, their
-    /// holds taken again whether or not they fit.
+    /// Hold room in the job's budget for as many of `chunk`'s requests, in
+    /// order, as fit; then ask the provider for its newest batch, which the
+    /// submission's own batch will be listed before. The listing comes last
+    /// so that it is the provider's state just before the submission.
+    async fn admit(&self, chunk: Chunk, run: &Drive<'_>) -> Admission {
+        let ceilings: Vec<f64> = chunk.iter().map(|(_, ceiling)| *ceiling).collect();
+        let Ok((count, hold)) = run.control.budget().reserve_some(&ceilings).await else {
+            return Admission::OverBudget;
+        };
+        match self.remote.newest().await {
+            Ok(newest) => Admission::Room {
+                chunk,
+                count,
+                hold,
+                newest,
+            },
+            Err(error) => Admission::Unlisted(error),
+        }
+    }
+
+    /// Journal the admitted part of a chunk as a submission, before it goes
+    /// out.
+    fn admitted(&self, admission: Admission, run: &Drive<'_>) -> Option<Submission> {
+        let (chunk, count, hold, newest) = match admission {
+            Admission::Room {
+                chunk,
+                count,
+                hold,
+                newest,
+            } => (chunk, count, hold, newest),
+            Admission::OverBudget => {
+                self.lock().sending = false;
+                (run.interrupt)(Pause {
+                    reason: PauseReason::Budget,
+                    resume_at_ms: None,
+                    detail: String::new(),
+                });
+                return None;
+            }
+            Admission::Unlisted(error) => {
+                // Nothing went out: the requests stay queued.
+                self.lock().sending = false;
+                self.refused(&error, run);
+                return None;
+            }
+        };
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        if state.closed {
+            state.sending = false;
+            return None;
+        }
+        let admitted: HashMap<String, f64> = chunk.into_iter().take(count).collect();
+        let mut taken = Vec::new();
+        let mut reserved = 0.0;
+        let mut tokens = 0;
+        for (custom_id, mut entry) in std::mem::take(&mut state.queued) {
+            let Some(ceiling) = admitted.get(&custom_id) else {
+                state.queued.insert(custom_id, entry);
+                continue;
+            };
+            entry
+                .tickets
+                .retain(|ticket| state.calls.contains_key(ticket));
+            if entry.tickets.is_empty() {
+                continue;
+            }
+            reserved += ceiling;
+            tokens += entry.item.input_tokens;
+            state.out.insert(
+                custom_id.clone(),
+                Out {
+                    tickets: std::mem::take(&mut entry.tickets),
+                    ..Out::default()
+                },
+            );
+            taken.push((custom_id, entry));
+        }
+        if taken.is_empty() {
+            state.sending = false;
+            return None;
+        }
+        let record = RemoteRecord {
+            intent: Uuid::new_v4().simple().to_string(),
+            id: None,
+            found: false,
+            rejected: Vec::new(),
+            provider: self
+                .model
+                .split_once('/')
+                .map_or("", |(provider, _)| provider)
+                .to_owned(),
+            model: self.model.clone(),
+            custom_ids: taken
+                .iter()
+                .map(|(custom_id, _)| custom_id.clone())
+                .collect(),
+            reserved_usd: reserved,
+            input_tokens: tokens,
+            submitted_ms: now_ms(),
+            after: newest.id,
+            listed_ms: newest.at_ms,
+        };
+        drop(guard);
+        // Journaled before it goes out: an answer lost on the way is looked
+        // up, never sent again blindly.
+        if let Some(journal) = run.journal
+            && let Err(error) = journal.record_remote(&record)
+        {
+            let mut state = self.lock();
+            state.sending = false;
+            requeue(&mut state, taken);
+            drop(state);
+            (run.interrupt)(journal_pause(&error));
+            return None;
+        }
+        Some(Submission {
+            record,
+            hold,
+            queued: taken,
+        })
+    }
+
+    async fn send(&self, submission: Submission) -> Sent {
+        let requests: Vec<Request> = submission
+            .queued
+            .iter()
+            .map(|(_, queued)| queued.request())
+            .collect();
+        let result = self
+            .remote
+            .submit(&requests, &submission.record.intent)
+            .await;
+        Sent { submission, result }
+    }
+
+    fn sent(&self, Sent { submission, result }: Sent, run: &Drive<'_>) {
+        let Submission {
+            mut record,
+            hold,
+            queued,
+        } = submission;
+        let key = record.key().to_owned();
+        match result {
+            Ok(status) => {
+                // Without its id, a resumed run still finds the batch.
+                if let Some(journal) = run.journal
+                    && let Err(error) = journal.record_remote_id(&key, &status.id)
+                {
+                    (run.interrupt)(journal_pause(&error));
+                }
+                let mut state = self.lock();
+                state.sending = false;
+                state.backoff = self.poll_first;
+                state.throttled_since = None;
+                let waited = std::mem::take(&mut state.wait_shown);
+                state.known.insert(status.id.clone());
+                park(&mut state, queued);
+                record.id = Some(status.id);
+                state.batches.push(Remote {
+                    record,
+                    hold,
+                    phase: Phase::Running,
+                    next_poll: Instant::now() + self.poll_first,
+                    interval: self.poll_first,
+                    busy: false,
+                });
+                drop(state);
+                if waited {
+                    (run.events)(&LaneEvent::SubmitWait { until_ms: None });
+                }
+            }
+            Err(error) if error.uncertain => {
+                // It may exist and be billed: its hold stays, and nothing in
+                // it goes out again until a resumed run has looked it up.
+                let mut state = self.lock();
+                state.sending = false;
+                park(&mut state, queued);
+                state.batches.push(Remote {
+                    record,
+                    hold,
+                    phase: Phase::Unconfirmed,
+                    next_poll: Instant::now() + self.lookup_window,
+                    interval: self.poll_first,
+                    busy: true,
+                });
+                drop(state);
+                (run.interrupt)(Pause {
+                    reason: PauseReason::BatchUnknown,
+                    resume_at_ms: None,
+                    detail: detail(&error.message),
+                });
+            }
+            Err(error) => {
+                // The provider made no batch: nothing in it ran.
+                if let Some(journal) = run.journal
+                    && let Err(journal_error) =
+                        journal.record_remote_end(&key, RemoteEnd::Unsent, None)
+                {
+                    (run.interrupt)(journal_pause(&journal_error));
+                }
+                drop(hold);
+                let mut state = self.lock();
+                state.sending = false;
+                requeue(&mut state, queued);
+                drop(state);
+                self.refused(&error, run);
+            }
+        }
+        self.announce(run);
+    }
+
+    /// The provider made no batch for a submission, or would not list its
+    /// batches before one: its requests wait in the queue. Out of credit,
+    /// the job pauses as a streaming call's would; refused outright, with
+    /// the provider's reason. Throttled or out of reach, the next submission
+    /// waits, each wait twice the last up to `poll_max`, and the job pauses
+    /// once that has gone on for `give_up`.
+    fn refused(&self, error: &BatchError, run: &Drive<'_>) {
+        let out_of_credit = self.out_of_credit(error.status, &error.message);
+        if out_of_credit.is_some() || !error.transient {
+            (run.interrupt)(out_of_credit.unwrap_or_else(|| refused_outright(&error.message)));
+            return;
+        }
+        let now = Instant::now();
+        let mut state = self.lock();
+        let wait = state
+            .backoff
+            .max(Duration::from_millis(error.retry_after_ms.unwrap_or(0)));
+        let until_ms = now_ms().saturating_add(millis(wait));
+        let since = *state.throttled_since.get_or_insert(now);
+        if now.duration_since(since) >= self.give_up {
+            drop(state);
+            (run.interrupt)(Pause {
+                // Throttling lifts in time; a provider out of reach may not.
+                reason: if error.status.is_some() {
+                    PauseReason::RateLimit
+                } else {
+                    PauseReason::Unreachable
+                },
+                resume_at_ms: error.status.is_some().then_some(until_ms),
+                detail: detail(&error.message),
+            });
+            return;
+        }
+        state.submit_after = Some(now + wait);
+        state.backoff = (state.backoff * 2).min(self.poll_max);
+        state.wait_shown = true;
+        drop(state);
+        (run.events)(&LaneEvent::SubmitWait {
+            until_ms: Some(until_ms),
+        });
+    }
+
+    /// The pause for a provider that refused a submission as a whole: out
+    /// of credit or quota when it says so, as a streaming call would hear
+    /// it, else 「배치 거절」 with its reason.
+    fn refusal(&self, status: Option<u16>, message: &str) -> Pause {
+        self.out_of_credit(status, message)
+            .unwrap_or_else(|| refused_outright(message))
+    }
+
+    /// The quota pause a streaming call would make of this answer, if any.
+    fn out_of_credit(&self, status: Option<u16>, message: &str) -> Option<Pause> {
+        match classify(&error_turn(&self.model, message.to_owned(), status, false)) {
+            CallError::Quota(pause) => Some(Pause {
+                reason: PauseReason::Quota,
+                resume_at_ms: pause.resume_at_ms,
+                detail: detail(message),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Submissions a resumed run's journal has open: held again whether or
+    /// not they fit, and asked about at once; results collected before a
+    /// crash could journal them are counted now; and kept answers no run
+    /// used yet answer their requests. Kept results that cannot be read
+    /// pause the job: going on would buy their answers again.
     fn restore(&self, run: &Drive<'_>) {
         let budget = run.control.budget();
-        let mut state = self.lock();
+        let kept = match run.journal.map(Checkpoint::kept_results).transpose() {
+            Ok(kept) => kept.unwrap_or_default(),
+            Err(error) => {
+                (run.interrupt)(journal_pause(&error));
+                return;
+            }
+        };
+        let mut kept: HashMap<String, String> = kept.into_iter().collect();
+        let mut lookups = false;
         for record in run.resumed {
+            let hold = budget.hold(record.reserved_usd);
             if record.model != self.model {
-                // Another model's batch: this run cannot ask about it.
-                if let Some(journal) = run.journal {
-                    let _ = journal.record_remote_end(&record.id, RemoteEnd::Lost);
-                }
+                // Another model's: this run cannot ask about it, and it stays
+                // held.
+                self.lock().foreign.push(hold);
                 continue;
+            }
+            let remote = Remote {
+                hold,
+                record: record.clone(),
+                phase: if record.id.is_some() {
+                    Phase::Running
+                } else {
+                    Phase::Unconfirmed
+                },
+                next_poll: Instant::now(),
+                interval: self.poll_first,
+                busy: false,
+            };
+            if let Some(raw) = kept.remove(record.key()) {
+                // Kept before a crash could journal it collected.
+                self.collect(remote, &raw, false, run);
+                continue;
+            }
+            let mut state = self.lock();
+            match &record.id {
+                Some(id) => {
+                    state.known.insert(id.clone());
+                }
+                None => lookups = true,
             }
             for custom_id in &record.custom_ids {
                 state.out.entry(custom_id.clone()).or_default();
             }
-            state.batches.push(Remote {
-                hold: budget.hold(record.reserved_usd),
-                record: record.clone(),
-                next_poll: Instant::now(),
-                interval: self.poll_first,
-                polling: false,
-            });
+            state.batches.push(remote);
+        }
+        if lookups && let Some(journal) = run.journal {
+            let ids = journal.remote_batch_ids().unwrap_or_default();
+            self.lock().known.extend(ids);
+        }
+        for (key, raw) in kept {
+            self.keep_answers(&key, &raw);
+        }
+        self.early_calls();
+    }
+
+    /// Answers in results an earlier run kept: ready for the requests that
+    /// ask for them.
+    fn keep_answers(&self, key: &str, raw: &str) {
+        let results = self.remote.decode(raw);
+        let mut state = self.lock();
+        let mut left = HashSet::new();
+        for result in results {
+            if failed(&result.message) || state.ready.contains_key(&result.custom_id) {
+                continue;
+            }
+            left.insert(result.custom_id.clone());
+            state
+                .ready
+                .insert(result.custom_id, (result.message, key.to_owned()));
+        }
+        if left.is_empty() {
+            state.used.push(key.to_owned());
+        } else {
+            state.kept.insert(key.to_owned(), left);
         }
     }
 
-    /// Batches due for a status call, marked as being asked about.
-    fn due(&self) -> Vec<String> {
-        let now = Instant::now();
-        let mut state = self.lock();
-        state
-            .batches
-            .iter_mut()
-            .filter(|remote| !remote.polling && remote.next_poll <= now)
-            .map(|remote| {
-                remote.polling = true;
-                remote.record.id.clone()
+    /// Calls the lane made before the journal was restored: answered from
+    /// kept results, or waiting on the open submission that carries them,
+    /// never sent again.
+    fn early_calls(&self) {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let early: Vec<String> = state
+            .queued
+            .keys()
+            .filter(|custom_id| {
+                state.ready.contains_key(*custom_id) || state.out.contains_key(*custom_id)
             })
-            .collect()
+            .cloned()
+            .collect();
+        for custom_id in early {
+            let Some(mut entry) = state.queued.shift_remove(&custom_id) else {
+                continue;
+            };
+            let tickets = std::mem::take(&mut entry.tickets);
+            if let Some(answer) = state.take_ready(&custom_id) {
+                for ticket in tickets {
+                    state.deliver(ticket, answer.clone());
+                }
+            } else if let Some(out) = state.out.get_mut(&custom_id) {
+                out.tickets.extend(tickets);
+                out.parked.get_or_insert(entry);
+            }
+        }
     }
 
-    fn next_poll(&self) -> Option<Instant> {
-        self.lock()
+    /// Questions due for the provider, each marked as asked.
+    fn due(&self) -> Vec<(String, Ask)> {
+        let now = Instant::now();
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let mut asks = Vec::new();
+        // One lookup at a time, oldest first: a batch one adopts is known to
+        // the next.
+        let mut finding = state
             .batches
             .iter()
-            .filter(|remote| !remote.polling)
+            .any(|remote| remote.busy && remote.phase == Phase::Unconfirmed);
+        for remote in &mut state.batches {
+            if remote.busy || remote.next_poll > now {
+                continue;
+            }
+            let ask = match (&remote.phase, &remote.record.id) {
+                (Phase::Running, Some(id)) => Ask::Status(id.clone()),
+                _ if finding => continue,
+                _ => {
+                    finding = true;
+                    let passed_over = state
+                        .known
+                        .iter()
+                        .chain(&remote.record.rejected)
+                        .cloned()
+                        .collect();
+                    Ask::Find(Box::new(remote.record.clone()), passed_over)
+                }
+            };
+            remote.busy = true;
+            asks.push((remote.record.key().to_owned(), ask));
+        }
+        asks
+    }
+
+    /// When the driver next has something to do on its own: a batch due to
+    /// be asked about, or the end of a wait before the next submission. A
+    /// lookup waiting its turn and a wait already over wake nothing; the
+    /// loop turns again when the lookup is answered or a submission ends.
+    fn next_wake(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let state = self.lock();
+        let finding = state
+            .batches
+            .iter()
+            .any(|remote| remote.busy && remote.phase == Phase::Unconfirmed);
+        state
+            .batches
+            .iter()
+            .filter(|remote| !remote.busy && !(finding && remote.phase == Phase::Unconfirmed))
             .map(|remote| remote.next_poll)
+            .chain(
+                state
+                    .submit_after
+                    .filter(|at| *at > now && !state.queued.is_empty()),
+            )
             .min()
+    }
+
+    async fn ask(&self, key: String, ask: Ask) -> (String, Asked) {
+        let asked = match ask {
+            Ask::Status(id) => self.check(&id).await,
+            Ask::Find(record, passed_over) => {
+                let lookup = Lookup {
+                    tag: &record.intent,
+                    requests: record.custom_ids.len() as u64,
+                    after: record.after.as_deref(),
+                    // Its batch is made soon after the listing, by the
+                    // provider's clock: an upload takes less than the window.
+                    created_by_ms: record
+                        .listed_ms
+                        .map(|at| at.saturating_add(millis(self.lookup_window))),
+                    known: &passed_over,
+                };
+                match self.remote.find(&lookup).await {
+                    Ok(found) => Asked::Found(found),
+                    Err(error) => Asked::Failed(error),
+                }
+            }
+        };
+        (key, asked)
+    }
+
+    /// Where batch `id` is; its results once it ended.
+    async fn check(&self, id: &str) -> Asked {
+        match self.remote.status(id).await {
+            Ok(status) if status.state != BatchState::Ended => Asked::Running,
+            Ok(status) if status.failure.is_some() => Asked::Ended(status, String::new()),
+            Ok(status) => match self.remote.results(&status).await {
+                Ok(raw) => Asked::Ended(status, raw),
+                Err(error) => Asked::Failed(error),
+            },
+            Err(error) => Asked::Failed(error),
+        }
+    }
+
+    fn answered(&self, (key, asked): (String, Asked), run: &Drive<'_>) {
+        let mut state = self.lock();
+        let Some(index) = state.batch(&key) else {
+            return;
+        };
+        match asked {
+            Asked::Running => self.reschedule(&mut state.batches[index], None),
+            Asked::Failed(error) if error.transient => {
+                self.reschedule(&mut state.batches[index], error.retry_after_ms);
+            }
+            Asked::Failed(error) => {
+                // The provider will not say what became of it. Until it has
+                // surely ended, its hold stays as 「과금 여부 미상」 and
+                // nothing in it goes out again; then its whole hold counts as
+                // spent, and its requests go out again.
+                let ended_ms = state.batches[index]
+                    .record
+                    .submitted_ms
+                    .saturating_add(millis(self.surely_ended));
+                if now_ms() >= ended_ms {
+                    let remote = state.batches.remove(index);
+                    drop(state);
+                    self.lost(remote, run);
+                    self.announce(run);
+                } else {
+                    drop(state);
+                    (run.interrupt)(Pause {
+                        reason: PauseReason::BatchUnknown,
+                        resume_at_ms: Some(ended_ms),
+                        detail: detail(&error.message),
+                    });
+                }
+            }
+            Asked::Ended(status, raw) => {
+                let remote = state.batches.remove(index);
+                drop(state);
+                match &status.failure {
+                    // Refused as a whole when the provider checked it: nothing
+                    // in it ran.
+                    Some(failure) => {
+                        self.never_ran(remote, Some(self.refusal(None, failure)), run);
+                    }
+                    None => self.collect(remote, &raw, true, run),
+                }
+                self.announce(run);
+            }
+            Asked::Found(Some(status)) => {
+                let remote = &mut state.batches[index];
+                remote.record.id = Some(status.id.clone());
+                remote.record.found = true;
+                remote.phase = Phase::Running;
+                remote.busy = false;
+                remote.next_poll = Instant::now();
+                remote.interval = self.poll_first;
+                state.known.insert(status.id.clone());
+                drop(state);
+                if let Some(journal) = run.journal
+                    && let Err(error) = journal.record_remote_found(&key, &status.id)
+                {
+                    (run.interrupt)(journal_pause(&error));
+                }
+                self.changed.notify_one();
+            }
+            Asked::Found(None) => {
+                let end = state.batches[index]
+                    .record
+                    .submitted_ms
+                    .saturating_add(millis(self.lookup_window));
+                let now = now_ms();
+                if now < end {
+                    // Its batch may yet turn up.
+                    let remote = &mut state.batches[index];
+                    remote.busy = false;
+                    remote.next_poll =
+                        Instant::now() + Duration::from_millis(end - now).min(self.poll_max);
+                } else {
+                    let remote = state.batches.remove(index);
+                    drop(state);
+                    self.never_ran(remote, None, run);
+                    self.announce(run);
+                }
+            }
+        }
+    }
+
+    fn reschedule(&self, remote: &mut Remote, retry_after_ms: Option<u64>) {
+        remote.busy = false;
+        let wait = remote
+            .interval
+            .max(Duration::from_millis(retry_after_ms.unwrap_or(0)));
+        remote.next_poll = Instant::now() + wait;
+        remote.interval = remote.interval.mul_f64(1.5).min(self.poll_max);
+    }
+
+    /// A submission nothing in ran: the provider refused it, `refused` says
+    /// why and the job pauses; or the provider has no batch for it, and its
+    /// requests go out again.
+    fn never_ran(&self, remote: Remote, refused: Option<Pause>, run: &Drive<'_>) {
+        let Remote { record, hold, .. } = remote;
+        if let Some(journal) = run.journal
+            && let Err(error) = journal.record_remote_end(record.key(), RemoteEnd::Unsent, None)
+        {
+            // Still open in the journal: a resumed run asks again.
+            (run.interrupt)(journal_pause(&error));
+            return;
+        }
+        drop(hold);
+        if let Some(pause) = refused {
+            (run.interrupt)(pause);
+            return;
+        }
+        self.send_again(&record);
+    }
+
+    /// A batch the provider will not report on has surely ended: its whole
+    /// hold counts as spent (`remote_end: lost`), the most it can have
+    /// cost, and its requests go out again.
+    fn lost(&self, remote: Remote, run: &Drive<'_>) {
+        let Remote { record, hold, .. } = remote;
+        let usage = UsageTotals {
+            cost: record.reserved_usd,
+            ..UsageTotals::default()
+        };
+        if let Some(journal) = run.journal
+            && let Err(error) =
+                journal.record_remote_end(record.key(), RemoteEnd::Lost, Some(&usage))
+        {
+            // Still open in the journal: a resumed run asks again.
+            (run.interrupt)(journal_pause(&error));
+            return;
+        }
+        run.control.meter().count(&usage);
+        run.control.budget().settle(hold, usage.cost);
+        self.send_again(&record);
+    }
+
+    /// The requests of a submission that answered nothing go out again,
+    /// with the calls that wait on them. A request no call waits for stays
+    /// unsent until a later call asks for it.
+    fn send_again(&self, record: &RemoteRecord) {
+        let mut state = self.lock();
+        let mut again = Vec::new();
+        for custom_id in &record.custom_ids {
+            let Some(out) = state.out.remove(custom_id) else {
+                continue;
+            };
+            match out.parked {
+                Some(mut parked) => {
+                    parked.tickets = out.tickets;
+                    again.push((custom_id.clone(), parked));
+                }
+                None => {
+                    for ticket in out.tickets {
+                        state.deliver(ticket, unsent(&self.model));
+                    }
+                }
+            }
+        }
+        requeue(&mut state, again);
+        drop(state);
+        self.changed.notify_one();
+    }
+
+    /// A batch a lookup adopted whose results hold none of the submission's
+    /// requests: someone else's. It is left alone — neither kept nor
+    /// counted — and the submission is looked up again, never with it.
+    fn reject(&self, mut remote: Remote, run: &Drive<'_>) {
+        let key = remote.record.key().to_owned();
+        let Some(id) = remote.record.id.take() else {
+            return;
+        };
+        if let Some(journal) = run.journal {
+            if let Err(error) = journal.record_remote_rejected(&key, &id) {
+                (run.interrupt)(journal_pause(&error));
+            }
+            // Kept by a run before it could tell: they answer nothing here.
+            let _ = journal.drop_results(&key);
+        }
+        remote.record.found = false;
+        remote.record.rejected.push(id.clone());
+        remote.phase = Phase::Unconfirmed;
+        remote.busy = false;
+        remote.next_poll = Instant::now();
+        remote.interval = self.poll_first;
+        let mut state = self.lock();
+        state.known.remove(&id);
+        for custom_id in &remote.record.custom_ids {
+            state.out.entry(custom_id.clone()).or_default();
+        }
+        state.batches.push(remote);
+        drop(state);
+        self.changed.notify_one();
+    }
+
+    /// The batch ended: keep its results, journal it collected with what it
+    /// cost, count that, release its hold at that, and hand its answers to
+    /// whoever waits. The rest are ready for later calls. A batch a lookup
+    /// adopted whose results hold none of the submission's requests is
+    /// given back instead ([`Slow::reject`]).
+    fn collect(&self, remote: Remote, raw: &str, keep: bool, run: &Drive<'_>) {
+        let results = self.remote.decode(raw);
+        let someone_elses = remote.record.found && {
+            let ours: HashSet<&str> = remote
+                .record
+                .custom_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            !results
+                .iter()
+                .any(|result| ours.contains(result.custom_id.as_str()))
+        };
+        if someone_elses {
+            self.reject(remote, run);
+            return;
+        }
+        let Remote { record, hold, .. } = remote;
+        let key = record.key().to_owned();
+        if keep
+            && let Some(journal) = run.journal
+            && let Err(error) = journal.keep_results(&key, raw)
+        {
+            // Neither kept nor counted: it stays open, and a resumed run
+            // collects it again.
+            (run.interrupt)(journal_pause(&error));
+            return;
+        }
+        let ours: HashSet<&str> = record.custom_ids.iter().map(String::as_str).collect();
+        let mut answers: HashMap<String, AssistantMessage> = HashMap::new();
+        let mut usage = UsageTotals::default();
+        for result in results {
+            // Another job's requests in an adopted batch are never ours to
+            // count.
+            if !ours.contains(result.custom_id.as_str()) || answers.contains_key(&result.custom_id)
+            {
+                continue;
+            }
+            usage.add(&UsageTotals::of_call(&result.message.usage));
+            answers.insert(result.custom_id, result.message);
+        }
+        if let Some(journal) = run.journal
+            && let Err(error) = journal.record_remote_end(&key, RemoteEnd::Collected, Some(&usage))
+        {
+            // Counted in this run; the kept results let a resumed run journal
+            // it.
+            (run.interrupt)(journal_pause(&error));
+        }
+        run.control.meter().count(&usage);
+        run.control.budget().settle(hold, usage.cost);
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let mut left = HashSet::new();
+        for custom_id in &record.custom_ids {
+            let mut tickets = state
+                .out
+                .remove(custom_id)
+                .map(|out| out.tickets)
+                .unwrap_or_default();
+            tickets.retain(|ticket| state.calls.contains_key(ticket));
+            match answers.remove(custom_id) {
+                Some(answer) if tickets.is_empty() => {
+                    if !failed(&answer) && !state.ready.contains_key(custom_id) {
+                        left.insert(custom_id.clone());
+                        state.ready.insert(custom_id.clone(), (answer, key.clone()));
+                    }
+                }
+                Some(answer) => {
+                    for ticket in tickets {
+                        state.deliver(ticket, answer.clone());
+                    }
+                }
+                None => {
+                    let missing = error_turn(
+                        &self.model,
+                        "The batch ended without an outcome for this request.".into(),
+                        None,
+                        true,
+                    );
+                    for ticket in tickets {
+                        state.deliver(ticket, missing.clone());
+                    }
+                }
+            }
+        }
+        if left.is_empty() {
+            state.used.push(key);
+        } else {
+            state.kept.insert(key, left);
+        }
+    }
+
+    /// Cancel every batch at the provider, then give them `cancel_wait` to
+    /// end so what they billed is counted. A cancel that failed, or a batch
+    /// still ending, stays open for a later run or the job's deletion; a
+    /// submission whose fate is unknown is left for them to look up.
+    async fn cancel_out(&self, run: &Drive<'_>) {
+        let out: Vec<(String, String)> = self
+            .lock()
+            .batches
+            .iter()
+            .filter(|remote| remote.phase == Phase::Running)
+            .filter_map(|remote| Some((remote.record.key().to_owned(), remote.record.id.clone()?)))
+            .collect();
+        if out.is_empty() {
+            return;
+        }
+        let ending = async {
+            // A cancel that failed is checked like the rest: the batch may
+            // have ended already.
+            join_all(out.iter().map(|(_, id)| self.remote.cancel(id))).await;
+            let mut left = out;
+            let pause = self.poll_first.min(ENDING_POLL);
+            loop {
+                let checks = join_all(left.iter().map(|(key, id)| async move {
+                    (key.clone(), id.clone(), self.check(id).await)
+                }))
+                .await;
+                left.clear();
+                for (key, id, asked) in checks {
+                    let Asked::Ended(status, raw) = asked else {
+                        left.push((key, id));
+                        continue;
+                    };
+                    let remote = {
+                        let mut state = self.lock();
+                        let Some(index) = state.batch(&key) else {
+                            continue;
+                        };
+                        state.batches.remove(index)
+                    };
+                    match status.failure {
+                        Some(_) => self.never_ran(remote, None, run),
+                        None => self.collect(remote, &raw, true, run),
+                    }
+                }
+                if left.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(pause).await;
+            }
+        };
+        let _ = tokio::time::timeout(self.cancel_wait, ending).await;
+    }
+
+    /// The run stopped: once the lane has journaled what it was answered,
+    /// forget the kept results it used; what is still out stays open.
+    async fn wind_down(&self, run: &Drive<'_>) {
+        loop {
+            let notified = self.changed.notified();
+            if self.lock().finished {
+                break;
+            }
+            notified.await;
+        }
+        let used = std::mem::take(&mut self.lock().used);
+        if let Some(journal) = run.journal {
+            for key in used {
+                let _ = journal.drop_results(&key);
+            }
+        }
+        self.lock().batches.clear();
+        self.announce(run);
+        self.end_wait(run);
+    }
+
+    /// The run panel stops showing a wait for the next submission.
+    fn end_wait(&self, run: &Drive<'_>) {
+        let mut state = self.lock();
+        state.submit_after = None;
+        if std::mem::take(&mut state.wait_shown) {
+            drop(state);
+            (run.events)(&LaneEvent::SubmitWait { until_ms: None });
+        }
     }
 
     /// Show how many batches are out and since when, when that changed.
@@ -441,291 +1530,140 @@ impl Slow {
         });
     }
 
-    async fn submit(&self, round: Vec<(String, Request)>, run: &Drive<'_>) -> Submitted {
-        let custom_ids: Vec<String> = round.iter().map(|(id, _)| id.clone()).collect();
-        let ceiling: f64 = round
-            .iter()
-            .map(|(_, request)| self.remote.ceiling_usd(request))
-            .sum();
-        let budget = run.control.budget();
-        let reserved = tokio::select! {
-            biased;
-            reserved = budget.reserve(ceiling) => reserved,
-            () = run.control.stopped() => return Submitted::Unsent(custom_ids, None),
-        };
-        let hold = match reserved {
-            Ok(hold) => hold,
-            Err(over) => return Submitted::Unsent(custom_ids, Some(over)),
-        };
-        let requests: Vec<Request> = round.into_iter().map(|(_, request)| request).collect();
-        let sent = self.remote.submit(&requests).await;
-        Submitted::Sent {
-            custom_ids,
-            hold,
-            sent,
-            at_ms: now_ms(),
-        }
-    }
-
-    fn submitted(&self, submitted: Submitted, run: &Drive<'_>) {
-        match submitted {
-            Submitted::Unsent(custom_ids, over) => {
-                if over.is_some() {
-                    (run.interrupt)(Pause {
-                        reason: PauseReason::Budget,
-                        resume_at_ms: None,
-                        detail: String::new(),
-                    });
-                }
-                self.lock().answer_all(&custom_ids, &unsent(&self.model));
-            }
-            Submitted::Sent {
-                custom_ids,
-                sent: Err(error),
-                ..
-            } => {
-                let answer = error_turn(&self.model, error.message, error.status, error.transient);
-                self.lock().answer_all(&custom_ids, &answer);
-            }
-            Submitted::Sent {
-                custom_ids,
-                hold,
-                sent: Ok(status),
-                at_ms,
-            } => {
-                let record = RemoteRecord {
-                    id: status.id,
-                    provider: self
-                        .model
-                        .split_once('/')
-                        .map_or("", |(provider, _)| provider)
-                        .to_owned(),
-                    model: self.model.clone(),
-                    custom_ids,
-                    reserved_usd: hold.usd(),
-                    submitted_ms: at_ms,
-                };
-                // Kept before anyone waits on it; a journal that cannot keep
-                // it stops the run once this batch is collected.
-                if let Some(journal) = run.journal
-                    && let Err(error) = journal.record_remote(&record)
-                {
-                    (run.interrupt)(Pause {
-                        reason: PauseReason::Journal,
-                        resume_at_ms: None,
-                        detail: error.to_string(),
-                    });
-                }
-                self.lock().batches.push(Remote {
-                    record,
-                    hold,
-                    next_poll: Instant::now() + self.poll_first,
-                    interval: self.poll_first,
-                    polling: false,
-                });
-                self.announce(run);
-            }
-        }
-    }
-
-    async fn poll(&self, id: String) -> (String, Result<Polled, BatchError>) {
-        let status = match self.remote.status(&id).await {
-            Ok(status) => status,
-            Err(error) => return (id, Err(error)),
-        };
-        if status.state != BatchState::Ended {
-            return (id, Ok(Polled::Running));
-        }
-        match self.remote.results(&status).await {
-            Ok(results) => (id, Ok(Polled::Ended(status, results))),
-            Err(error) => (id, Err(error)),
-        }
-    }
-
-    fn polled(&self, (id, polled): (String, Result<Polled, BatchError>), run: &Drive<'_>) {
-        let mut state = self.lock();
-        let Some(index) = state
-            .batches
-            .iter()
-            .position(|remote| remote.record.id == id)
-        else {
-            return;
-        };
-        match polled {
-            Ok(Polled::Running) => {
-                let remote = &mut state.batches[index];
-                remote.polling = false;
-                remote.next_poll = Instant::now() + remote.interval;
-                remote.interval = remote.interval.mul_f64(1.5).min(self.poll_max);
-            }
-            Err(error) if error.transient => {
-                let remote = &mut state.batches[index];
-                remote.polling = false;
-                let wait = remote
-                    .interval
-                    .max(Duration::from_millis(error.retry_after_ms.unwrap_or(0)));
-                remote.next_poll = Instant::now() + wait;
-                remote.interval = remote.interval.mul_f64(1.5).min(self.poll_max);
-            }
-            Ok(Polled::Ended(status, results)) => {
-                let remote = state.batches.remove(index);
-                drop(state);
-                self.collect(remote, &status, results, run);
-                self.announce(run);
-            }
-            Err(error) => {
-                // The provider will not say what became of it: its calls
-                // end with the reason, and its hold is released uncounted.
-                let remote = state.batches.remove(index);
-                let answer = error_turn(&self.model, error.message, error.status, false);
-                state.answer_all(&remote.record.custom_ids, &answer);
-                drop(state);
-                if let Some(journal) = run.journal {
-                    let _ = journal.record_remote_end(&remote.record.id, RemoteEnd::Lost);
-                }
-                self.announce(run);
-            }
-        }
-    }
-
-    /// Count every answer once, release the batch's hold at what it cost,
-    /// journal it collected, then hand the answers to whoever waits.
-    fn collect(
-        &self,
-        remote: Remote,
-        status: &BatchStatus,
-        results: Vec<BatchResult>,
-        run: &Drive<'_>,
-    ) {
-        let mut answers: HashMap<String, AssistantMessage> = results
-            .into_iter()
-            .map(|result| (result.custom_id, result.message))
-            .collect();
-        let meter = run.control.meter();
-        let mut cost = 0.0;
-        let mut collected = Vec::with_capacity(remote.record.custom_ids.len());
-        for custom_id in &remote.record.custom_ids {
-            let answer = answers
-                .remove(custom_id)
-                .unwrap_or_else(|| match &status.failure {
-                    Some(failure) => error_turn(&self.model, failure.clone(), None, false),
-                    None => error_turn(
-                        &self.model,
-                        "The batch ended without an outcome for this request.".into(),
-                        None,
-                        true,
-                    ),
-                });
-            let outcome = match answer.stop_reason {
-                StopReason::Error | StopReason::Aborted => crate::budget::Outcome::Failed,
-                _ => crate::budget::Outcome::Answered,
-            };
-            meter.record(&Attempt {
-                model: self.model.clone(),
-                usage: UsageTotals::of_call(&answer.usage),
-                outcome,
-            });
-            cost += answer.usage.cost.total;
-            collected.push((custom_id, answer));
-        }
-        run.control.budget().settle(remote.hold, cost);
-        if let Some(journal) = run.journal {
-            // The usage records above keep what it cost either way.
-            let _ = journal.record_remote_end(&remote.record.id, RemoteEnd::Collected);
-        }
-        let mut state = self.lock();
-        for (custom_id, answer) in collected {
-            let tickets = state.out.remove(custom_id).unwrap_or_default();
-            if tickets
-                .iter()
-                .any(|ticket| state.calls.contains_key(ticket))
-            {
-                for ticket in tickets {
-                    state.deliver(ticket, answer.clone());
-                }
-            } else {
-                state.ready.insert(custom_id.clone(), answer);
-            }
-        }
-    }
-
-    /// Stop what is out: the run was cancelled, or nobody waits for it.
-    async fn cancel_out(&self, run: &Drive<'_>) {
-        let batches = std::mem::take(&mut self.lock().batches);
-        if batches.is_empty() {
-            return;
-        }
-        let cancels = batches.iter().map(|remote| async {
-            let _ = tokio::time::timeout(CANCEL_WAIT, self.remote.cancel(&remote.record.id)).await;
-        });
-        futures_util::future::join_all(cancels).await;
-        if let Some(journal) = run.journal {
-            for remote in &batches {
-                let _ = journal.record_remote_end(&remote.record.id, RemoteEnd::Cancelled);
-            }
-        }
-        let mut state = self.lock();
-        for remote in batches {
-            state.answer_all(&remote.record.custom_ids, &unsent(&self.model));
-        }
-    }
-
     /// Send rounds and collect batches until the lane returns.
     pub(crate) async fn drive(&self, run: &Drive<'_>) {
         self.restore(run);
         self.announce(run);
+        let mut admissions = FuturesUnordered::new();
         let mut submissions = FuturesUnordered::new();
-        let mut polls = FuturesUnordered::new();
+        let mut asks = FuturesUnordered::new();
         loop {
-            if run.control.is_cancelled() {
-                // A submission under way may still create a batch: let it
-                // land, so it is cancelled with the rest.
-                let _ = tokio::time::timeout(CANCEL_WAIT, async {
-                    while let Some(submitted) = submissions.next().await {
-                        self.submitted(submitted, run);
-                    }
-                })
-                .await;
-                self.cancel_out(run).await;
-                self.announce(run);
-                return;
-            }
+            #[cfg(test)]
+            self.turns
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if run.control.is_stopping() {
-                let mut state = self.lock();
-                state.closed = true;
-                state.drop_queue(&self.model);
-            }
-            if let Some(round) = self.take_round() {
-                submissions.push(self.submit(round, run));
-            }
-            for id in self.due() {
-                polls.push(self.poll(id));
-            }
-            let (finished, closed) = {
-                let state = self.lock();
-                (state.finished, state.closed)
-            };
-            if finished && submissions.is_empty() && polls.is_empty() {
-                if closed {
-                    // Paused with batches nobody here waits for: they stay
-                    // journaled, and the next run collects them.
-                    self.lock().batches.clear();
-                } else {
+                self.lock().close(&self.model);
+                // Never wait on a question to the provider. A submission
+                // under way may have made a batch: let it settle.
+                asks.clear();
+                admissions.clear();
+                while let Some(sent) = submissions.next().await {
+                    self.sent(sent, run);
+                }
+                if run.control.is_cancelled() {
                     self.cancel_out(run).await;
                 }
-                self.announce(run);
+                self.wind_down(run).await;
                 return;
             }
-            let wake = self.next_poll();
+            if self.lock().finished {
+                // The lane is done: a submission under way settles, and what
+                // is still out is nobody's.
+                admissions.clear();
+                while let Some(sent) = submissions.next().await {
+                    self.sent(sent, run);
+                }
+                asks.clear();
+                self.cancel_out(run).await;
+                if let Some(journal) = run.journal {
+                    let _ = journal.drop_all_results();
+                }
+                self.lock().batches.clear();
+                self.announce(run);
+                self.end_wait(run);
+                return;
+            }
+            if admissions.is_empty()
+                && submissions.is_empty()
+                && let Some(chunk) = self.next_chunk()
+            {
+                admissions.push(self.admit(chunk, run));
+            }
+            for (key, ask) in self.due() {
+                asks.push(self.ask(key, ask));
+            }
+            let wake = self.next_wake();
             tokio::select! {
-                Some(submitted) = submissions.next() => self.submitted(submitted, run),
-                Some(polled) = polls.next() => self.polled(polled, run),
+                Some(admitted) = admissions.next() => {
+                    if let Some(submission) = self.admitted(admitted, run) {
+                        submissions.push(self.send(submission));
+                    }
+                }
+                Some(sent) = submissions.next() => self.sent(sent, run),
+                Some(asked) = asks.next() => self.answered(asked, run),
                 () = self.changed.notified() => {}
                 () = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {}
-                () = run.control.stopped(), if !closed => {}
-                () = run.control.cancelled() => {}
+                () = run.control.stopped() => {}
             }
         }
+    }
+}
+
+/// `request` waiting for a submission, its system prompt shared.
+fn queued(state: &mut State, request: &Request, item: Item, ceiling: f64) -> Queued {
+    let mut request = request.clone();
+    let system = state.system(std::mem::take(&mut request.system));
+    Queued {
+        request,
+        system,
+        item,
+        ceiling,
+        tickets: Vec::new(),
+    }
+}
+
+/// Requests a submission did not send go back to the front of the queue,
+/// with the calls that wait on them.
+fn requeue(state: &mut State, entries: Vec<(String, Queued)>) {
+    let mut queue = IndexMap::with_capacity(entries.len() + state.queued.len());
+    for (custom_id, mut entry) in entries {
+        if let Some(out) = state.out.remove(&custom_id) {
+            entry.tickets.extend(out.tickets);
+        }
+        queue.insert(custom_id, entry);
+    }
+    queue.extend(std::mem::take(&mut state.queued));
+    state.queued = queue;
+}
+
+/// The requests of a submission that may have reached the provider stay
+/// with the calls waiting on them, in case they have to go out again.
+fn park(state: &mut State, entries: Vec<(String, Queued)>) {
+    for (custom_id, entry) in entries {
+        if let Some(out) = state.out.get_mut(&custom_id) {
+            out.parked = Some(entry);
+        }
+    }
+}
+
+/// Whether `turn` is an answer no later call should be given.
+fn failed(turn: &AssistantMessage) -> bool {
+    matches!(turn.stop_reason, StopReason::Error | StopReason::Aborted)
+}
+
+fn detail(message: &str) -> String {
+    message.chars().take(DETAIL_CHARS).collect()
+}
+
+/// The pause for a submission the provider refused as a whole, with its
+/// reason.
+fn refused_outright(message: &str) -> Pause {
+    Pause {
+        reason: PauseReason::BatchRefused,
+        resume_at_ms: None,
+        detail: detail(message),
+    }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn journal_pause(error: &std::io::Error) -> Pause {
+    Pause {
+        reason: PauseReason::Journal,
+        resume_at_ms: None,
+        detail: error.to_string(),
     }
 }
 
@@ -737,7 +1675,7 @@ fn unsent(model: &str) -> AssistantMessage {
     turn
 }
 
-/// The error turn of a call whose batch failed as a whole.
+/// The error turn of a call its batch gave no outcome.
 fn error_turn(
     model: &str,
     message: String,
@@ -763,3 +1701,6 @@ fn error_turn(
     turn.error_status = status;
     turn
 }
+
+#[cfg(test)]
+mod tests;

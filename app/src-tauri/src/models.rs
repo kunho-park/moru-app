@@ -455,8 +455,11 @@ fn push_catalog<'a>(
     let id = format!("{provider}/{id}");
     if query.is_empty() || id.to_lowercase().contains(query) || name.to_lowercase().contains(query)
     {
-        let flat = model
-            .filter(|m| rated(m) && m.cost.time_based.is_none() && m.cost.long_context.is_none());
+        // The card in force at peak hours and below any long-context tier:
+        // what moru's short requests pay, and the price the budget uses too.
+        let rates = model
+            .map(|m| moru_llm::cost::effective_token_cost(&m.cost, None))
+            .filter(|rates| rates.input > 0.0 || rates.output > 0.0);
         out.push(CatalogEntry {
             name: if name.is_empty() {
                 id.clone()
@@ -465,8 +468,8 @@ fn push_catalog<'a>(
             },
             id,
             context_tokens: model.and_then(|m| m.context_window),
-            input_usd_per_m: flat.map(|m| m.cost.rates.input),
-            output_usd_per_m: flat.map(|m| m.cost.rates.output),
+            input_usd_per_m: rates.map(|rates| rates.input),
+            output_usd_per_m: rates.map(|rates| rates.output),
             tool_calls: model.and_then(|m| m.supports_tools),
             efforts: model.map_or_else(Vec::new, |m| m.configurable_efforts().collect()),
         });
@@ -568,6 +571,16 @@ pub(crate) fn catalog_price_known(id: &str) -> bool {
         .is_some_and(rated)
 }
 
+/// Whether jobs on `id` (`provider/model`) may go slow: its catalog route
+/// has a batch endpoint. Saved keys are never subscription logins
+/// ([`valid_key`]), so the route decides.
+pub(crate) fn batch_route(id: &str) -> bool {
+    id.split_once('/')
+        .filter(|(provider, _)| is_public_provider(provider))
+        .and_then(|(provider, model)| catalog().model(provider, model))
+        .is_some_and(|model| moru_llm::batch::Route::of(model).is_some())
+}
+
 impl TranslationModel for ApprovedClient {
     fn id(&self) -> String {
         format!("{}/{}", self.facts().provider, self.facts().id)
@@ -648,5 +661,40 @@ pub(crate) fn redact_message(message: &mut AssistantMessage, key: &str) {
         if let Block::Text { text, .. } = block {
             redact_text(text, key)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_price_shows_for_models_with_long_context_or_off_peak_rates() {
+        let mut out = Vec::new();
+        for id in [
+            "anthropic/claude-haiku-5-5",
+            "openai/gpt-6-luna",
+            "deepseek/deepseek-v4-flash",
+        ] {
+            let (provider, slug) = id.split_once('/').unwrap();
+            let model = catalog().model(provider, slug);
+            assert!(model.is_some(), "{id}");
+            push_catalog(&mut out, provider, slug, "", "", model);
+        }
+        // The plan's models have no API price.
+        push_catalog(&mut out, CHATGPT_PROVIDER, "gpt-5.5", "", "", None);
+        let prices: Vec<_> = out
+            .iter()
+            .map(|row| (row.input_usd_per_m, row.output_usd_per_m))
+            .collect();
+        assert_eq!(
+            prices,
+            [
+                (Some(0.1), Some(0.5)),
+                (Some(0.1), Some(0.5)),
+                (Some(0.3), Some(1.2)),
+                (None, None)
+            ]
+        );
     }
 }

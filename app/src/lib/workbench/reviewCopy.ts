@@ -61,6 +61,7 @@ const words = {
   literal: ['번역할 글자 없음', 'Nothing to translate', '翻訳する文字なし', '无可翻译文字'],
   busyJob: ['다른 작업 진행 중', 'Another task running', '別の処理を実行中', '其他操作进行中'],
   tooLarge: ['요청이 너무 큼', 'Request too large', 'リクエストが大きすぎる', '请求过大'],
+  mergeFailed: ['검수 정리가 실패해서 제안끼리 표기를 맞추지 못했어요.', 'Merging the reviews failed, so the suggestions may name the same thing differently.', '確認の統合に失敗したため、提案どうしの表記をそろえられませんでした。', '合并审校失败，建议之间的译名未能统一。'],
   stale: ['미리보기 뒤에 바뀐 줄', 'Changed since preview', 'プレビュー後に変更', '预览后已更改'],
   sourceChanged: ['원문이 바뀐 줄', 'Source changed', '原文が変わった行', '原文已更改'],
 } satisfies Record<string, readonly [string, string, string, string]>;

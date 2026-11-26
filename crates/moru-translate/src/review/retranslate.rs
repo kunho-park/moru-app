@@ -13,13 +13,87 @@ use crate::terms::Ledger;
 use crate::terms::ledger::LedgerView;
 use crate::translator::{CallError, Translator};
 
-use super::storage::{BaseRow, Snapshot};
+use super::storage::{BaseFiles, BaseRow, Snapshot};
 use super::{RetranslateFailure, ReviewError, ReviewPreview, RowId, change, matching_row};
 
 struct Candidate<'a> {
     id: &'a RowId,
     base: &'a BaseRow,
     protected: ProtectedText,
+}
+
+/// What a retranslation sends, for its approval: the rows with text to
+/// translate, the model batches they pack into, file by file, and the bytes
+/// of their keys and protected sources.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RetranslateCalls {
+    pub rows: usize,
+    pub batches: usize,
+    pub bytes: usize,
+}
+
+/// [`RetranslateCalls`] for `selected`, packed as [`preview`] packs them.
+pub(super) fn calls(
+    snapshot: &Snapshot,
+    selected: &[RowId],
+) -> Result<RetranslateCalls, ReviewError> {
+    let record = &snapshot.record;
+    let candidates = selection(&record.target, &snapshot.files, selected, &mut Vec::new())?;
+    let mut calls = RetranslateCalls::default();
+    for rows in candidates.values() {
+        let entries = batch_entries(rows);
+        calls.rows += entries.len();
+        calls.bytes += entries
+            .iter()
+            .map(|(key, text)| key.len() + text.len())
+            .sum::<usize>();
+        calls.batches += pack_batches(
+            &entries,
+            record.options.batch_size,
+            record.options.max_batch_chars,
+        )
+        .len();
+    }
+    Ok(calls)
+}
+
+/// The selected rows a retranslation sends, by file, each with its
+/// protected source. A row whose source has no text to translate fails
+/// into `failures` instead.
+fn selection<'a>(
+    target: &str,
+    files: &'a BaseFiles,
+    selected: &'a [RowId],
+    failures: &mut Vec<RetranslateFailure>,
+) -> Result<IndexMap<&'a str, IndexMap<&'a str, Candidate<'a>>>, ReviewError> {
+    let mut candidates: IndexMap<&str, IndexMap<&str, Candidate<'_>>> = IndexMap::new();
+    for id in selected {
+        let base = matching_row(files, id)?;
+        if classify_entry(target, &id.key, &base.source, None) != EntryAction::Translate {
+            failures.push(RetranslateFailure {
+                id: id.clone(),
+                errors: vec!["The source is a literal with no text to translate".to_owned()],
+            });
+            continue;
+        }
+        let protected = placeholder::protect(&base.source);
+        candidates.entry(&id.file).or_default().insert(
+            &id.key,
+            Candidate {
+                id,
+                base,
+                protected,
+            },
+        );
+    }
+    Ok(candidates)
+}
+
+/// A file's rows as its model batches carry them: key → protected source.
+fn batch_entries(rows: &IndexMap<&str, Candidate<'_>>) -> Entries {
+    rows.iter()
+        .map(|(&key, row)| (key.to_owned(), row.protected.protected.clone()))
+        .collect()
 }
 
 /// Retranslate the selected rows as the lane would: the job's glossary,
@@ -42,32 +116,13 @@ pub(super) async fn preview(
     let state = journal.replay()?;
     state.check_bases(&files)?;
     let mut preview = ReviewPreview::new(&record);
-    let mut candidates: IndexMap<&str, IndexMap<&str, Candidate<'_>>> = IndexMap::new();
-    for id in selected {
-        let base = matching_row(&files, id)?;
-        if classify_entry(&record.target, &id.key, &base.source, None) != EntryAction::Translate {
-            preview.failures.push(RetranslateFailure {
-                id: id.clone(),
-                errors: vec!["The source is a literal with no text to translate".to_owned()],
-            });
-            continue;
-        }
-        let protected = placeholder::protect(&base.source);
-        candidates.entry(&id.file).or_default().insert(
-            &id.key,
-            Candidate {
-                id,
-                base,
-                protected,
-            },
-        );
-    }
+    let candidates = selection(&record.target, &files, selected, &mut preview.failures)?;
 
     let model_id = model.id();
     let prompts = Prompts::new(Tier::of_model(&model_id), &record.source, &record.target);
     let options = &record.options;
     let style = style_directives(&record.target, options.speech_level, options.term_style);
-    let on_call = || {};
+    let on_call = |_: &moru_llm::AssistantMessage| {};
     let translator = Translator {
         model,
         model_id: &model_id,
@@ -87,10 +142,7 @@ pub(super) async fn preview(
         // first call. Existing translations are data shown in the preview,
         // never extra prompt instructions or an agent/tool input.
         let context = format!("file: {}; handler: {handler}", file.escape_debug());
-        let entries: Entries = rows
-            .iter()
-            .map(|(&key, row)| (key.to_owned(), row.protected.protected.clone()))
-            .collect();
+        let entries = batch_entries(&rows);
         for batch in pack_batches(&entries, options.batch_size, options.max_batch_chars) {
             let mut answer = if let Some(error) = &stopped {
                 Err(error.clone())

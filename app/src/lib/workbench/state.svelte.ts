@@ -7,7 +7,7 @@ import { InstanceApplies } from './instanceApply';
 import {
   basename, errorDetail,
   type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
-  type Locale, type PreviousPreview, type Scan, type Settings, type ExportOptions,
+  type Locale, type PreviousPreview, type Scan, type Settings, type ExportOptions, type StartEstimate,
 } from './ipc';
 import { JobRun } from './run.svelte';
 import { passingRows, retriedStats } from './publication';
@@ -25,10 +25,11 @@ export type DialogRequest = { kind: WindowName; id: string | null; text?: string
 /** `cause`: a localized reason that replaces the generic title; `detail` stays the raw text. */
 export type Notice = { title: Key; cause?: string; detail?: string };
 /** A completed job's one-click retry of its failed rows. Kept per job, so
- * switching jobs mid-run never drops the progress, outcome or error. */
+ * switching jobs mid-run never drops the progress, outcome or error.
+ * `switched`: the model its chain moved to. */
 export type FailedRetry = {
   busy: boolean; started: number; done: number; total: number | null; controlId: string | null; cancelled: boolean;
-  outcome: { fixed: number; failed: number } | null; error: string | null;
+  outcome: { fixed: number; failed: number } | null; error: string | null; switched: string | null;
 };
 /** Native commands that hold a job's lease; one at a time per job. */
 const leased: Record<string, true> = {
@@ -141,11 +142,11 @@ export class WorkbenchState {
     this.scan?.target === this.pair.target ? this.scan : null);
   attaching = $state(false);
   scanning = $state(false);
-  // The check in flight, and the pack, pair and model last checked: a draft checks each combination once by itself.
+  // The check in flight, and the pack, pair and models last checked: a draft checks each combination once by itself.
   #check: { key: string; done: Promise<boolean> } | null = null;
   #checkedKey = '';
-  #checkKey = $derived([this.folder, this.pair.source, this.pair.target, this.settings?.translate_model].join('\n'));
-  /** The attached pack waits for a check nobody started for its pair and model. */
+  #checkKey = $derived([this.folder, this.pair.source, this.pair.target, estimateModels(this.settings)].join('\n'));
+  /** The attached pack waits for a check nobody started for its pair and models. */
   get checkDue(): boolean { return Boolean(this.folder) && !this.checked && this.#checkKey !== this.#checkedKey; }
   live = $state<JobRun | null>(null);
   liveId = $state<string | null>(null);
@@ -378,7 +379,8 @@ export class WorkbenchState {
     const save = this.#settingsWrite.then(async () => {
       if (!this.settings) throw new Error(this.text.offline);
       const saved = await this.client.call('save_settings', { settings: { ...this.settings, ...patch } });
-      if (saved.translate_model !== this.settings.translate_model) this.scan = null;
+      // The check's figure counts the translation and term models at their levels: another one checks again.
+      if (estimateModels(saved) !== estimateModels(this.settings)) this.scan = null;
       this.settings = saved;
       this.#setLocale(saved.ui_locale);
     });
@@ -706,7 +708,7 @@ export class WorkbenchState {
   async #scan(): Promise<boolean> {
     const folder = this.folder;
     const pair = this.pair;
-    const model = this.settings?.translate_model;
+    const models = estimateModels(this.settings);
     this.notice = null;
     this.scan = null;
     this.scanning = true;
@@ -716,7 +718,7 @@ export class WorkbenchState {
     try {
       const result = await this.client.call('scan_selected', pair);
       if (lookup) await this.existing.settle(lookup, pair.target);
-      if (folder !== this.folder || model !== this.settings?.translate_model) return false;
+      if (folder !== this.folder || models !== estimateModels(this.settings)) return false;
       this.scan = result;
       if (folder && this.settings?.translation.reuse_previous && !this.example) {
         // Arrives after the start row: the row then says what is kept.
@@ -937,7 +939,7 @@ export class WorkbenchState {
       const current = this.retries.get(id);
       if (current?.busy) this.retries.set(id, { ...current, ...patch });
     };
-    this.retries.set(id, { busy: true, started, done: 0, total: null, controlId: null, cancelled: false, outcome: null, error: null });
+    this.retries.set(id, { busy: true, started, done: 0, total: null, controlId: null, cancelled: false, outcome: null, error: null, switched: null });
     try {
       // One turn on the job's lease for the whole retry: nothing else lands in between.
       const { fixed, failed, reason } = await this.serial(id, async () => {
@@ -945,7 +947,8 @@ export class WorkbenchState {
         if (!rows.length) return { fixed: 0, failed: 0, reason: null };
         const preview = await this.client.call('review_retranslate', { id, rows: rows.map(row => row.id) }, event => {
           if (event.event === 'control') update({ controlId: event.control_id });
-          else update({ done: event.done, total: event.total });
+          else if (event.event === 'progress') update({ done: event.done, total: event.total });
+          else update({ switched: event.to });
         });
         const passing = passingRows(preview);
         const fixed = passing.length ? (await this.client.call('review_commit', { id, preview, rows: passing })).rows : 0;
@@ -959,17 +962,18 @@ export class WorkbenchState {
         run.result = { ...run.result, stats: retriedStats(run.result.stats, failed) };
         run.failures = failed;
       }
-      const cancelled = this.retries.get(id)?.cancelled ?? false;
+      const current = this.retries.get(id);
+      const cancelled = current?.cancelled ?? false;
       this.retries.set(id, {
         busy: false, started, done: 0, total: null, controlId: null, cancelled,
-        outcome: { fixed, failed }, error: cancelled ? null : reason,
+        outcome: { fixed, failed }, error: cancelled ? null : reason, switched: current?.switched ?? null,
       });
       const desk = this.reviewDesk;
       if (desk?.id === id && (desk.loaded || this.pane === 'review')) void desk.reload();
     } catch (error) {
       const detail = errorDetail(error);
       if (detail === 'Cancelled by the user.') this.retries.delete(id);
-      else this.retries.set(id, { busy: false, started, done: 0, total: null, controlId: null, cancelled: false, outcome: null, error: detail });
+      else this.retries.set(id, { busy: false, started, done: 0, total: null, controlId: null, cancelled: false, outcome: null, error: detail, switched: null });
     }
   }
 
@@ -1218,9 +1222,16 @@ export function chatNotice(detail: string): Notice {
 }
 
 export function jobName(job: Job): string { return job.display_name ?? job.instance?.name ?? basename(job.modpack); }
-export function estimate(scan: Scan | null): { low: number; high: number } | null {
-  const low = scan?.estimate_expected_usd;
-  const high = scan?.estimate_conservative_usd;
+/** The start question's figure for a new job: slow (batch API) or streamed, as the app worked it out. */
+export function estimate(scan: StartEstimate | null, slow = false): { low: number; high: number } | null {
+  const low = slow ? scan?.slow_expected_usd : scan?.estimate_expected_usd;
+  const high = slow ? scan?.slow_conservative_usd : scan?.estimate_conservative_usd;
   if (low == null && high == null) return null;
   return { low: low ?? high!, high: high ?? low! };
+}
+/** What a check's figure counts besides the pack and pair: the translation and term models at their reasoning levels. */
+function estimateModels(settings: Settings | null): string {
+  if (!settings) return '';
+  const { translate_model: translate, terms_model: terms, model_efforts: levels } = settings;
+  return [translate, levels[translate] ?? '', terms, (terms && levels[terms]) || ''].join('\n');
 }

@@ -3,15 +3,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use moru_translate::review::{Review, RowId};
-use moru_translate::{JobDir, JobState};
+use moru_translate::{JobDir, JobState, TranslationModel};
 use moru_web_client::{CancellationToken, DesktopToken, PackMetadata, WebClient};
 use url::Url;
 use uuid::Uuid;
 
 use super::super::paths;
 use super::{CANCELLED, Emit, Fields, ToolStream, check_cancel, json_line, read_bounded};
-use crate::models::is_local_provider;
-use crate::prompts::{self, Lang};
+use crate::prompts::Lang;
+use crate::review_actions::retranslate_chain;
 use crate::{Lease, VERSION, Workbench, blocking, detail, write_json};
 
 const MAX_ROWS_BYTES: u64 = 1024 * 1024;
@@ -79,25 +79,13 @@ pub(super) async fn retranslate(
     super::translate::validate_saved_options(&selected.job.record)?;
     let rows = blocking(move || read_rows(&path)).await?;
     check_cancel(cancel)?;
-    let chosen = wb.settings().review_model;
-    let chosen = if chosen.is_empty() {
-        &selected.job.record.model
-    } else {
-        &chosen
-    };
-    let model = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Ok(CANCELLED),
-        loaded = wb.load_model(chosen) => loaded?,
-    };
-    if !is_local_provider(&model.facts().provider) {
-        let (title, message) = prompts::retranslate(
-            Lang::of(&wb.settings().ui_locale),
-            model.facts(),
-            rows.len(),
-        );
-        wb.approve(title, message).await?;
-    }
+    // The review desk's chain; each model connects when it first calls it.
+    let settings = wb.settings();
+    let (role, chain) = retranslate_chain(&settings, &selected.job.record);
+    let chain = wb.resolve_chain(&chain)?;
+    let chosen = format!("{}/{}", chain[0].provider, chain[0].id);
+    wb.approve_retranslate(&selected.job, &chain, &rows, &settings)
+        .await?;
     check_cancel(cancel)?;
     selected.recheck(wb).await?;
     emit(
@@ -108,6 +96,7 @@ pub(super) async fn retranslate(
             rows.len()
         ),
     );
+    let model = wb.lazy_chain(role, chain, &settings);
     let review = Review::new(&selected.job);
     let preview = tokio::select! {
         biased;
@@ -119,6 +108,9 @@ pub(super) async fn retranslate(
             .map_err(|_| "다시 번역하는 시간이 지났어요. 공급자가 이미 시작된 호출의 사용량을 계산할 수 있어요.")?
             .map_err(detail)?,
     };
+    for switch in model.take_switches() {
+        emit(ToolStream::Stderr, &format!("대체 모델 · {}\n", switch.to));
+    }
     let exit = if preview.failures.is_empty() { 0 } else { 1 };
     json_line(emit, ToolStream::Stdout, &preview)?;
     Ok(exit)

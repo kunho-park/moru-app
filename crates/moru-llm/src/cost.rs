@@ -156,6 +156,22 @@ pub fn effective_token_cost(cost: &ModelCost, timestamp_ms: Option<i64>) -> Toke
     resolve_token_cost(cost, 0, Some(timestamp_ms.unwrap_or_else(now_ms)))
 }
 
+/// The rates a call with a `prompt_tokens` prompt bills at `cost` at most:
+/// the card in force at `timestamp_ms` (now when `None`), never with an
+/// off-peak discount, and its long-context tier only when the prompt
+/// reaches it — the rates [`ceiling_usd`] holds a call at.
+pub fn call_token_cost(
+    cost: &ModelCost,
+    prompt_tokens: u64,
+    timestamp_ms: Option<i64>,
+) -> TokenCost {
+    resolve_token_cost(
+        cost,
+        prompt_tokens,
+        Some(timestamp_ms.unwrap_or_else(now_ms)),
+    )
+}
+
 fn resolve_token_cost(cost: &ModelCost, prompt_input: u64, timestamp_ms: Option<i64>) -> TokenCost {
     let due = timestamp_ms.and_then(|time| due_effective_rate(cost.time_based.as_ref(), time));
     let (rates, long_context) = match due {

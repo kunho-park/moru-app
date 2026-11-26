@@ -44,16 +44,23 @@ impl WireRequest {
     /// included, in whichever field its protocol uses; `None` when it
     /// sends no cap.
     pub fn output_cap(&self) -> Option<u64> {
+        let sent = self.sent_cap()?;
+        // Counted on top, in case the thinking budget is not part of it.
+        let thinking = self.body["generationConfig"]["thinkingConfig"]["thinkingBudget"].as_u64();
+        Some(sent + thinking.unwrap_or(0))
+    }
+
+    /// The output cap the request sends, in whichever field its protocol
+    /// uses; `None` when it sends none.
+    pub(crate) fn sent_cap(&self) -> Option<u64> {
         let body = &self.body;
-        let generation = &body["generationConfig"];
-        if let Some(cap) = generation["maxOutputTokens"].as_u64() {
-            // Counted on top, in case the thinking budget is not part of it.
-            let thinking = generation["thinkingConfig"]["thinkingBudget"].as_u64();
-            return Some(cap + thinking.unwrap_or(0));
-        }
-        ["max_tokens", "max_completion_tokens", "max_output_tokens"]
-            .iter()
-            .find_map(|field| body[*field].as_u64())
+        body["generationConfig"]["maxOutputTokens"]
+            .as_u64()
+            .or_else(|| {
+                ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+                    .iter()
+                    .find_map(|field| body[*field].as_u64())
+            })
             .or_else(|| body["options"]["num_predict"].as_u64())
     }
 }

@@ -55,6 +55,12 @@ async fn a_route_failure_moves_the_call_and_the_rest_of_the_run_to_the_next_mode
         ),
         (Some(401), "Incorrect API key provided", SwitchCause::Auth),
         (Some(403), "Forbidden", SwitchCause::Auth),
+        // OpenRouter's account-level block of a provider, not a moderation flag.
+        (
+            Some(403),
+            "The request is prohibited due to a violation of provider Terms Of Service.",
+            SwitchCause::Auth,
+        ),
         (Some(404), "Not Found", SwitchCause::ModelGone),
         (
             Some(400),
@@ -104,10 +110,21 @@ async fn the_calls_own_problems_never_move_the_chain() {
         ),
         (None, "the model returned an error without a message"),
         (Some(413), "Request entity too large"),
+        // A refusal of what this batch says: the next one may go through.
+        (
+            Some(403),
+            "Your request was flagged by moderation (content_policy_violation)",
+        ),
+        (Some(403), "The provider declined to answer (refusal)"),
+        (
+            None,
+            "Provider returned error finish_reason: content_filter",
+        ),
     ] {
         let primary = failing("a/primary", status, error);
         let fallback = answering("b/fallback", "unused");
-        let model = chain(&[&primary, &fallback], LONG);
+        // However long these last, the route is not what fails.
+        let model = chain(&[&primary, &fallback], Duration::ZERO);
         let answer = ask(&model).await;
         assert_eq!(answer.stop_reason, StopReason::Error, "{error}");
         assert_eq!(answer.error_message.as_deref(), Some(error));
@@ -185,6 +202,76 @@ async fn the_last_model_failing_returns_its_error() {
     ask(&model).await;
     assert_eq!(third.requests().len(), 2);
     assert!(model.take_switches().is_empty());
+}
+
+/// A model that would not connect.
+struct Unconnected(&'static str);
+
+impl TranslationModel for Unconnected {
+    fn id(&self) -> String {
+        self.0.to_owned()
+    }
+
+    fn complete<'a>(&'a self, _: &'a Request) -> BoxFuture<'a, AssistantMessage> {
+        Box::pin(async move { unconnected(self.0, "Save an API key for x in Settings first.") })
+    }
+}
+
+#[tokio::test]
+async fn a_model_that_will_not_connect_is_passed_over() {
+    let quota = failing("a/primary", Some(402), "insufficient credit");
+    let last = answering("c/last", "from the last");
+    let boxed =
+        |model: &Arc<ScriptedModel>| Box::new(Arc::clone(model)) as Box<dyn TranslationModel>;
+    let model = FallbackModel::new(
+        ChainRole::Review,
+        boxed(&quota),
+        vec![Box::new(Unconnected("x/unconnected")), boxed(&last)],
+        LONG,
+    );
+    assert_eq!(ask(&model).await.text(), "from the last");
+    let moves: Vec<_> = model
+        .take_switches()
+        .into_iter()
+        .map(|switch| (switch.role, switch.to, switch.cause))
+        .collect();
+    assert_eq!(
+        moves,
+        [
+            (
+                ChainRole::Review,
+                "x/unconnected".to_owned(),
+                SwitchCause::Quota
+            ),
+            (
+                ChainRole::Review,
+                "c/last".to_owned(),
+                SwitchCause::Unconnected
+            ),
+        ]
+    );
+    // The model itself, too; alone, it gives its reason back.
+    let model = FallbackModel::new(
+        ChainRole::ReviewMerge,
+        Box::new(Unconnected("x/unconnected")),
+        vec![boxed(&last)],
+        LONG,
+    );
+    assert_eq!(ask(&model).await.text(), "from the last");
+    assert_eq!(model.take_switches()[0].cause, SwitchCause::Unconnected);
+    let alone = FallbackModel::new(
+        ChainRole::Review,
+        Box::new(Unconnected("x/unconnected")),
+        Vec::new(),
+        LONG,
+    );
+    let answer = ask(&alone).await;
+    assert_eq!(answer.stop_reason, StopReason::Error);
+    assert_eq!(
+        answer.error_message.as_deref(),
+        Some("Save an API key for x in Settings first.")
+    );
+    assert!(alone.take_switches().is_empty());
 }
 
 #[tokio::test]

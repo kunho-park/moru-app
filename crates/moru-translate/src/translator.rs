@@ -92,6 +92,15 @@ pub fn classify(message: &AssistantMessage) -> CallError {
             detail: text,
         });
     }
+    // Never sent: nothing goes through a model that would not connect until
+    // its key or sign-in is back, as with a route that is down.
+    if model::fallback::is_unconnected(message) {
+        return CallError::Transport {
+            message: text,
+            rate_limited: false,
+            retry_after_ms: None,
+        };
+    }
     let lower = text.to_lowercase();
     let status = message.error_status;
     let id = message.error_id.unwrap_or(0);
@@ -287,6 +296,18 @@ impl Drop for ActiveCall<'_> {
     }
 }
 
+/// A repair call that never went out: admission closed while it waited, or
+/// the job's budget refused it. The batch keeps what it already paid for;
+/// the refusal's pause is raised by whoever saw the call
+/// ([`Translator::on_call`]).
+fn unsent(error: &CallError, admission_closed: bool) -> bool {
+    match error {
+        CallError::Aborted => admission_closed,
+        CallError::Quota(pause) => pause.reason == PauseReason::Budget,
+        _ => false,
+    }
+}
+
 pub struct Translator<'a> {
     pub model: &'a dyn TranslationModel,
     pub model_id: &'a str,
@@ -297,7 +318,7 @@ pub struct Translator<'a> {
     pub max_refine: usize,
     pub session: &'a str,
     /// After every call, once the job's meter counted it.
-    pub on_call: &'a (dyn Fn() + Send + Sync),
+    pub on_call: &'a (dyn Fn(&AssistantMessage) + Send + Sync),
     /// Send each repair pass's calls at once rather than one after another.
     pub together: bool,
 }
@@ -319,7 +340,7 @@ impl Translator<'_> {
     async fn call(&self, messages: prompt::Messages) -> Result<String, CallError> {
         let request = model::request(self.model_id, &messages, self.session);
         let message = self.model.complete(&request).await;
-        (self.on_call)();
+        (self.on_call)(&message);
         if message.stop_reason == StopReason::Error || message.stop_reason == StopReason::Aborted {
             return Err(classify(&message));
         }
@@ -467,7 +488,7 @@ impl Translator<'_> {
                     translations.extend(retried);
                     still_failed.extend(retry_failed);
                 }
-                Err(CallError::Aborted) if (pass.admission_closed)() => {
+                Err(error) if unsent(&error, (pass.admission_closed)()) => {
                     stopped = true;
                     still_failed.extend(still_missing(failed, &missing));
                 }
@@ -495,7 +516,7 @@ impl Translator<'_> {
                 )
                 .await
             {
-                Err(CallError::Aborted) if (pass.admission_closed)() => {
+                Err(error) if unsent(&error, (pass.admission_closed)()) => {
                     stopped = true;
                     still_failed.insert(key.clone(), errors.clone());
                     continue;
@@ -585,7 +606,7 @@ impl Translator<'_> {
         }
         for ((key, errors), (mut call, fixed)) in wrong.into_iter().zip(fixes) {
             let fixed = match fixed {
-                Err(CallError::Aborted) if (pass.admission_closed)() => {
+                Err(error) if unsent(&error, (pass.admission_closed)()) => {
                     stopped = true;
                     still_failed.insert(key.clone(), errors.clone());
                     continue;
@@ -752,5 +773,21 @@ mod tests {
             classify(&error(Some(400), "invalid request: max_tokens too large")),
             CallError::Output(_)
         ));
+    }
+
+    #[test]
+    fn a_model_that_would_not_connect_is_a_route_down_not_a_bad_answer() {
+        let unsent = crate::model::fallback::unconnected(
+            "anthropic/claude-haiku-5-5",
+            "Save an API key for anthropic in Settings first.",
+        );
+        assert_eq!(
+            classify(&unsent),
+            CallError::Transport {
+                message: "Save an API key for anthropic in Settings first.".into(),
+                rate_limited: false,
+                retry_after_ms: None,
+            }
+        );
     }
 }

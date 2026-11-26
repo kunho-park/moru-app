@@ -33,7 +33,11 @@
   let prep = $derived(run?.preparing);
   let current = $derived(run !== null && run === wb.live && run.ended === null);
   let statusLabel = $derived(run?.signal === 'cancel' ? text.stopping : run?.signal === 'pause' ? text.pausing
-    : run?.error ? wb.text.failed : pause ? wb.text.paused : prep ? text[prep.phase]
+    : run?.error ? wb.text.failed : pause ? wb.text.paused
+    // Calls wait for budget room: a small job near its cap goes slower. Slow mode's
+    // next submission waits out a throttled or unreachable provider.
+    : current && run?.budgetWait ? text.budgetWait : current && run?.submitWait != null ? text.submitWait
+    : prep ? text[prep.phase]
     : current ? (run?.total != null ? wb.text.running : wb.text.starting)
     : job ? wb.text[wb.jobStatus(job)] : wb.text.starting);
   let mainDone = $derived(prep ? prep.done : run?.done);
@@ -123,9 +127,9 @@
       {#if pause.reason === 'budget' && job?.budget}
         {@const budget = job.budget}
         <p class="factline budget-figures">
-          <strong>{wb.money(job.usage.cost)} / {wb.money(budget.cap_usd)}</strong>
+          <strong><span class="amount">{wb.money(job.usage.cost)}</span> / <span class="amount">{wb.money(budget.cap_usd)}</span></strong>
           {#if budget.left_rows != null}<span>{wb.text.budgetLeft.replace('{n}', wb.number(budget.left_rows))}</span>{/if}
-          {#if budget.left_usd}<span>≈ {wb.money(budget.left_usd[0])} – {wb.money(budget.left_usd[1])}</span>{/if}
+          {#if budget.left_usd}<span>≈ <span class="amount">{wb.money(budget.left_usd[0])}</span> – <span class="amount">{wb.money(budget.left_usd[1])}</span></span>{/if}
         </p>
       {/if}
       {#if job?.model.startsWith('chatgpt/') && pause.reason === 'quota'}
@@ -185,7 +189,7 @@
   {/if}
 {:else if run}
   <section class="summary" aria-label={text.progress}>
-    <h2 class={['state', { 'sr-only': current && !prep && !run.signal && mainTotal != null && mainTotal > 0 }]} role="status">{statusLabel}</h2>
+    <h2 class={['state', { 'sr-only': current && !prep && !run.signal && !run.budgetWait && run.submitWait == null && mainTotal != null && mainTotal > 0 }]} role="status">{statusLabel}</h2>
     <div class="summary-head">
       {#if mainDone != null && mainTotal != null && mainTotal > 0}
         <strong class="percentage">{wb.number(Math.floor(100 * mainDone / mainTotal))} %</strong>
@@ -227,6 +231,7 @@
       {#if rowsLeft > 0}<span>{lanes.leftRows.replace('{n}', wb.number(rowsLeft))}</span>{/if}
       {#if job?.slow}<span>{settingsCopy[wb.locale].slow}</span>{/if}
       {#if run.remote && current}<span>{lanes.remoteBatches.replace('{n}', wb.number(run.remote.batches)).replace('{time}', waited(run.remote.since))}</span>{/if}
+      {#if run.submitWait != null && current}<span>{text.submitWait} · {@render reopen(run.submitWait)}</span>{/if}
     </p>
     {#if run.ceilingError}
       <Notice text={wb.text} notice={{ title: 'error', cause: lanes.ceilingError, detail: run.ceilingError }} dismiss={() => { if (run) run.ceilingError = null; }} />
@@ -363,6 +368,8 @@
   .numbers span + span::before { content: '·'; margin-inline-end: 6px; }
   .metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(78px,1fr)); gap: 8px; }
   .pause { padding-inline-start: 8px; border-inline-start: 2px solid var(--warn); color: var(--warn); font-size: var(--text-xs); }
+  /* An amount never breaks; the figures wrap between amounts. */
+  .amount { white-space: nowrap; }
   .switched { padding-inline-start: 8px; border-inline-start: 2px solid var(--info); color: var(--fg-2); font-size: var(--text-xs); overflow-wrap: anywhere; }
   .group-heading { padding: 12px 16px 4px; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
   .group-heading > span:first-child { flex: none; }

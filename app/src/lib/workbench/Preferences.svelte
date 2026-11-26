@@ -9,7 +9,8 @@
   import Participation from './Participation.svelte';
   import Provider from './Provider.svelte';
   import ProviderAccounts from './ProviderAccounts.svelte';
-  import { canAssignModel, chatgptProvider, isLocalProvider, modelName, providerName } from './providers';
+  import { canAssignModel, chatgptProvider, isLocalModel, modelName, providerName } from './providers';
+  import { fallbacksFor } from './roleChains';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { settingsCopy } from './settingsCopy';
   import Stepper from './Stepper.svelte';
@@ -61,6 +62,8 @@
   const factFor = (model: string) => managed(model) ? chatgpt.models?.find(item => item.id === model) : facts.find(model);
   const lookingUp = (model: string) => managed(model) ? chatgpt.catalog.state === 'loading' : facts.loading;
   const named = (model: string) => modelName(model, factFor(model));
+  // 자동 is a share of the chat model's window; with none known it never comes.
+  let windowUnknown = $derived(!!settings.lead_model && !lookingUp(settings.lead_model) && factFor(settings.lead_model)?.context_tokens == null);
   let effortRows = $derived(selectedEfforts(roleIds, settings.model_efforts, {}, model => factFor(model)?.efforts));
   let numberRows = $derived([['batch_size', copy.batchSize], ['max_batch_chars', copy.batchChars], ['max_refine', copy.repairs]] as const);
   const watchAccounts = () => untrack(() => chatgpt.mount());
@@ -77,14 +80,13 @@
   function chain(key: ModelRole): string[] {
     return settings.fallbacks?.[key] ?? [];
   }
-  const local = (model: string) => isLocalProvider(model.split('/', 1)[0]!);
 
   /** Why the open slot cannot take `model`, as the picker's tag; save checks the same. */
   function refusal(model: Model): string | null {
     if (slot !== 'model') {
       const primary = settings[role];
       if (model.id === primary || chain(role).some((id, at) => id === model.id && at !== slot)) return copy.chosen;
-      if (primary && local(primary) !== local(model.id)) return local(primary) ? copy.localOnlyTag : copy.cloudOnlyTag;
+      if (primary && isLocalModel(primary) !== isLocalModel(model.id)) return isLocalModel(primary) ? copy.localOnlyTag : copy.cloudOnlyTag;
     }
     if (role === 'lead_model' && (model.tool_calls === false || (model.context_tokens != null && model.context_tokens < 65_536))) return copy.chatNeeds;
     return null;
@@ -98,7 +100,7 @@
     if (!connections) return '—';
     const source = model.split('/', 1)[0]!;
     if (managed(model)) return connections.chatgpt.includes(model) ? copy.connected : copy.needsLogin;
-    if (local(model)) return connections.local.some(([runner]) => runner === source) ? copy.connected : copy.notRunning;
+    if (isLocalModel(model)) return connections.local.some(([runner]) => runner === source) ? copy.connected : copy.notRunning;
     return connections.keys.includes(source) ? copy.connected : copy.needsKey;
   }
 
@@ -112,8 +114,7 @@
     if (slot === 'model') {
       if (value === settings[role]) return;
       // Fallbacks stay on the model's side: a new local model drops cloud ones and the other way.
-      const kept = chain(role).filter(id => id !== value && value && local(id) === local(value));
-      void save({ [role]: value, fallbacks: { ...settings.fallbacks, [role]: kept } });
+      void save({ [role]: value, fallbacks: fallbacksFor(settings.fallbacks, { [role]: value }) });
     } else {
       const next = [...chain(role)];
       next[slot] = value;
@@ -241,7 +242,7 @@
           {#each shownRoles as key (key)}
             {@const value = settings[key]}
             {@const fact = value ? factFor(value) : undefined}
-            {@const onDevice = local(value)}
+            {@const onDevice = isLocalModel(value)}
             {@const stand = chain(key)}
             <tr class={{ active: picking && role === key }}>
               <th scope="row">{wb.text[roles[key]]}</th>
@@ -285,7 +286,7 @@
                 <span class="tuning-controls">
                   <select class="field" value={settings.compaction?.lead_model ? 'tokens' : 'auto'} disabled={busy}
                     onchange={(event) => setCompaction(event.currentTarget.value === 'auto' ? null : 100_000)}>
-                    <option value="auto">{copy.compactionAuto}</option><option value="tokens">{copy.compactionTokens}</option>
+                    <option value="auto" disabled={windowUnknown}>{copy.compactionAuto}{windowUnknown ? ` · ${copy.windowUnknown}` : ''}</option><option value="tokens">{copy.compactionTokens}</option>
                   </select>
                   {#if settings.compaction?.lead_model}
                     <input class="field tokens" type="number" min="8" max="1000" step="1" aria-label={`${copy.compaction} · ${copy.compactionUnit}`} bind:value={compactionDraft} disabled={busy}

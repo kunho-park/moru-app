@@ -117,6 +117,16 @@ test('a job that is translating, or retrying its failed rows, counts as running'
   expect([wb.jobRunning(a), wb.jobRunning(b), wb.jobRunning(c)]).toEqual([true, true, false]);
 });
 
+test('a job whose mod packs are still uploading is left out of choosing until the share ends', () => {
+  const { wb } = workbench(async ids => ({ deleted: ids, refused: [] }));
+  const receipt = { url: 'https://moru.gg/ko/pack/1', pack_id: '1' };
+  const [a, b] = [
+    { ...job('a', 'completed'), publication: { ...receipt, sharing: true } },
+    { ...job('b', 'completed'), publication: { ...receipt, mods: { shared: 2, skipped: 0, failed: 0 } } },
+  ];
+  expect([wb.jobDeletable(a), wb.jobDeletable(b)]).toEqual([false, true]);
+});
+
 test('a job applied to its instance is left out of choosing and select-all until undo', async () => {
   const applied = { ...job('a', 'completed'), applied: true };
   let inInstance = true;

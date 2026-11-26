@@ -488,10 +488,11 @@ export class WorkbenchState {
     return this.liveId === job.id || Boolean(this.retries.get(job.id)?.busy);
   }
 
-  /** Nothing runs on the job and its translation is not in its instance:
-   * its backup goes with it, so an applied job waits for undo. */
+  /** Nothing runs on the job, its mod packs are not still uploading, and its
+   * translation is not in its instance: its backup goes with it, so an
+   * applied job waits for undo. */
   jobDeletable(job: Job): boolean {
-    return !this.jobRunning(job) && !job.applied;
+    return !this.jobRunning(job) && !job.applied && !job.publication?.sharing;
   }
 
   /** Delete jobs behind one native question. Declining deletes nothing; jobs

@@ -286,11 +286,15 @@ pub async fn identify(
     let now = now_ms();
     for fingerprint in &asked {
         // The same bytes on two projects name neither: sharing under the
-        // wrong project is worse than not sharing.
-        let file = match answers.remove(fingerprint) {
-            Some(mut files) if files.len() == 1 => files.pop(),
-            _ => None,
-        };
+        // wrong project is worse than not sharing. Several files of one
+        // project name it, by its earliest file.
+        let file = answers.remove(fingerprint).and_then(|files| {
+            let project = files.first()?.project_id;
+            if files.iter().any(|file| file.project_id != project) {
+                return None;
+            }
+            files.into_iter().min_by_key(|file| file.file_id)
+        });
         local.known.insert(*fingerprint, file);
     }
     let Local {

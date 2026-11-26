@@ -2,7 +2,7 @@ mod candidates;
 mod mods;
 mod proposals;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -624,7 +624,7 @@ impl Workbench {
         };
         // Mods shared with the pack, counted before the question asks.
         let share = self
-            .mod_share(&job, &web, metadata.loader.clone())
+            .mod_share(&job, &web, metadata.loader.clone(), None)
             .await
             .unwrap_or_default();
         let place = match share.as_ref().map(|share| share.identities.len()) {
@@ -708,17 +708,26 @@ impl Workbench {
         .await
     }
 
-    pub(crate) async fn publish_approved(&self, job: &JobDir) -> Result<Publication, String> {
+    /// `approved_mods`: the jars the run's approval named for sharing; the
+    /// run shares none when it named none.
+    pub(crate) async fn publish_approved(
+        &self,
+        job: &JobDir,
+        approved_mods: Option<&BTreeSet<String>>,
+    ) -> Result<Publication, String> {
         if let Some(publication) = self.reusable_publication(job)? {
             return Ok(publication);
         }
         let metadata = self.prepare_publication(job).await?;
         let web = self.web_client(self.web_token().await?)?;
         // Identification failures never hold back the pack itself.
-        let share = self
-            .mod_share(job, &web, metadata.loader.clone())
-            .await
-            .unwrap_or_default();
+        let share = match approved_mods.filter(|jars| !jars.is_empty()) {
+            Some(jars) => self
+                .mod_share(job, &web, metadata.loader.clone(), Some(jars))
+                .await
+                .unwrap_or_default(),
+            None => None,
+        };
         self.publish_new(
             job,
             metadata,
@@ -796,6 +805,8 @@ impl Workbench {
         let publication = self
             .validate_receipt(outcome.receipt.pack_id, &outcome.receipt.url, facts)
             .map_err(|error| format!("{uncertain} {error}"))?;
+        let this = self.clone();
+        let id = job.record.id.clone();
         let result = blocking(move || {
             if dir.canonicalize().map_err(detail)? != dir {
                 return Err("The app-owned job directory moved.".into());
@@ -803,10 +814,23 @@ impl Workbench {
             write_json(&dir.join("publication.json"), &publication)?;
             // A valid receipt now takes precedence even if marker cleanup fails.
             let _ = remove_if_present(&pending);
+            // A published job's terms go to moru.gg too, once.
+            if let Err(error) = this.open_job(&id).and_then(|job| this.propose_finished(&job)) {
+                eprintln!("warning: the job's terms will not be offered to moru.gg: {error}");
+            }
             Ok(publication)
         })
         .await;
-        result.map_err(|error| format!("{uncertain} Could not save the receipt: {error}"))
+        let mut publication =
+            result.map_err(|error| format!("{uncertain} Could not save the receipt: {error}"))?;
+        // The whole pack's receipt is kept: a crash from here leaves a
+        // published job, at most without its mod-pack counts.
+        if let Some(pending) = outcome.pending_mods {
+            publication.facts.mods = Some(pending.share(web, cancel).await);
+            let (dir, saved) = (job.dir.clone(), publication.clone());
+            let _ = blocking(move || write_json(&dir.join("publication.json"), &saved)).await;
+        }
+        Ok(publication)
     }
 
     fn reusable_publication(&self, job: &JobDir) -> Result<Option<Publication>, String> {
@@ -978,6 +1002,8 @@ impl Workbench {
                 Err(WebError::Http {
                     status: 404 | 429, ..
                 }) => return Ok(()),
+                // The client refuses only that report; the rest still go.
+                Err(WebError::InvalidInput(_)) => {}
                 Err(error) => return Err(detail(error)),
             }
         }

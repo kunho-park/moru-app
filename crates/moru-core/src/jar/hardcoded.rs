@@ -80,6 +80,9 @@ pub struct HardcodedVerdict {
     pub count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The source locale whose lang files the strings were checked against.
+    #[serde(default)]
+    pub locale: String,
 }
 
 /// One mod with display text no language file can reach.
@@ -198,6 +201,9 @@ static WHITESPACE: LazyLock<Regex> =
 const PREFIX_LEN: usize = 40;
 /// Real class files are far smaller; a larger member is not worth reading.
 const CLASS_LIMIT: u64 = 16 * 1024 * 1024;
+/// The largest lang file and loader metadata file read for the finder.
+const LANG_LIMIT: u64 = 32 * 1024 * 1024;
+const METADATA_LIMIT: u64 = 1024 * 1024;
 const SUBSTRING_MIN: usize = 12;
 
 /// Membership over one mod's `en_us` values. A literal differs from the
@@ -285,9 +291,10 @@ fn source_lang_values<R: Read + Seek>(zip: &mut Archive<R>, locale: &str) -> Vec
         if !matches {
             continue;
         }
-        let Ok(bytes) = zip.read_index(index) else {
+        let mut bytes = Vec::new();
+        if zip.read_index_into(index, &mut bytes, LANG_LIMIT).is_err() {
             continue;
-        };
+        }
         let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
         if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) {
             values.extend(map.into_iter().filter_map(|(_, value)| match value {
@@ -536,7 +543,10 @@ pub fn find_hardcoded<R: Read + Seek>(
         let mut rest = Vec::new();
         let mut hit = false;
         let mut hits = Vec::new();
-        for literal in parsed.literals {
+        for (at, literal) in parsed.literals.into_iter().enumerate() {
+            if at % 256 == 255 && interrupted() {
+                return None;
+            }
             match component_hit(&literal, lang) {
                 Some(text) => {
                     hit = true;
@@ -567,7 +577,10 @@ pub fn find_hardcoded<R: Read + Seek>(
     let lang = lang.expect("a hit built the index");
     // Pass 2: guilt by association, only inside classes proven above.
     for (name, literals) in proven {
-        for literal in literals {
+        for (at, literal) in literals.into_iter().enumerate() {
+            if at % 256 == 255 && interrupted() {
+                return None;
+            }
             if let Some(text) = associated_hit(&literal, &lang)
                 && seen.insert(text.clone())
             {
@@ -588,7 +601,7 @@ pub fn find_hardcoded<R: Read + Seek>(
 /// The version the jar's loader metadata declares for `mod_id`, with a
 /// Forge `${file.jarVersion}` resolved from the manifest.
 pub fn declared_version<R: Read + Seek>(zip: &mut Archive<R>, mod_id: &str) -> Option<String> {
-    let mut read = |name: &str| zip.read(name).ok().flatten();
+    let mut read = |name: &str| zip.read_capped(name, METADATA_LIMIT).ok().flatten();
     let clean = |version: &str| {
         let version = version.trim();
         (!version.is_empty() && !version.contains("${")).then(|| version.to_owned())

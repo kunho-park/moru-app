@@ -51,7 +51,6 @@ fn main() {
             "review_batches",
             "job_term_messages",
             "term_candidates",
-            "note_term_fix",
             "send_term_proposals",
             "review_undo",
             "review_terms",

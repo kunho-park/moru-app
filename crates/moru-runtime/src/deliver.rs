@@ -688,7 +688,14 @@ fn mod_packs(
         };
         let mut game_versions = identity.game_versions.clone();
         if game_versions.is_empty() {
-            game_versions.extend(job.record.options.minecraft_version.clone());
+            let job_version: Vec<String> = job
+                .record
+                .options
+                .minecraft_version
+                .iter()
+                .cloned()
+                .collect();
+            game_versions = crate::mods::minecraft_versions(&job_version);
         }
         if game_versions.is_empty() {
             skipped += 1;
@@ -742,8 +749,8 @@ fn mod_packs(
         packs.push(ModUpload {
             curseforge_id: identity.project_id,
             curseforge_file_id: Some(identity.file_id),
-            name: (!name.is_empty()).then(|| name.chars().take(200).collect()),
-            version: (!version.is_empty()).then(|| version.chars().take(100).collect()),
+            name: (!name.is_empty()).then(|| utf16_prefix(name, 200)),
+            version: (!version.is_empty()).then(|| utf16_prefix(version, 100)),
             game_versions,
             loader: share.loader.clone(),
             stats: PackStats {
@@ -762,23 +769,27 @@ fn mod_packs(
     Ok((packs, skipped, failed))
 }
 
+/// The longest prefix of `text` within `units` UTF-16 code units, the unit
+/// the site's limits count in.
+fn utf16_prefix(text: &str, units: usize) -> String {
+    let mut used = 0;
+    text.chars()
+        .take_while(|c| {
+            used += c.len_utf16();
+            used <= units
+        })
+        .collect()
+}
+
 /// Register the mod packs in batches the site accepts. A failed batch
 /// counts its mods as failed; the whole pack is already published.
 async fn share_mod_packs(
     web: &WebClient,
-    metadata: &PackMetadata,
+    batch: &ModBatchMetadata,
     packs: Vec<ModUpload>,
     mut outcome: ModShareOutcome,
     cancel: &CancellationToken,
 ) -> ModShareOutcome {
-    let batch = ModBatchMetadata {
-        modpack_curseforge_id: metadata.curseforge_id,
-        modpack_name: metadata.modpack_name.clone(),
-        modpack_version: metadata.modpack_version.clone(),
-        source_lang: metadata.source_lang.clone(),
-        target_lang: metadata.target_lang.clone(),
-        is_manual_translation: metadata.is_manual_translation,
-    };
     for chunk in packs.chunks(MAX_MOD_BATCH) {
         let upload = ModBatchUpload {
             metadata: batch.clone(),
@@ -790,14 +801,53 @@ async fn share_mod_packs(
                 outcome.shared += shared;
                 outcome.failed += chunk.len() - shared;
             }
+            // A mod the client refuses must not cost the rest of its batch.
+            Err(WebError::InvalidInput(_)) if chunk.len() > 1 => {
+                for module in chunk {
+                    let single = ModBatchUpload {
+                        metadata: batch.clone(),
+                        mods: vec![module.clone()],
+                    };
+                    match web.upload_mod_batch(&single, cancel).await {
+                        Ok(receipt) if !receipt.packs.is_empty() => outcome.shared += 1,
+                        _ => outcome.failed += 1,
+                    }
+                }
+            }
             Err(_) => outcome.failed += chunk.len(),
         }
     }
     outcome
 }
 
-/// The most mods one `/api/translations/batch` call registers.
-const MAX_MOD_BATCH: usize = 100;
+/// Mods per `/api/translations/batch` call: each carries up to two archive
+/// uploads at once, and macOS allows 256 open files by default.
+const MAX_MOD_BATCH: usize = 40;
+
+/// Mod packs staged with a publication, shared once the whole pack's
+/// receipt is kept. The staging folder lives as long as this does.
+pub struct PendingMods {
+    _dir: TempDir,
+    batch: ModBatchMetadata,
+    packs: Vec<ModUpload>,
+    outcome: ModShareOutcome,
+}
+
+impl fmt::Debug for PendingMods {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingMods")
+            .field("packs", &self.packs.len())
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingMods {
+    /// The mods shared, skipped and failed; never fails the publication.
+    pub async fn share(self, web: &WebClient, cancel: &CancellationToken) -> ModShareOutcome {
+        share_mod_packs(web, &self.batch, self.packs, self.outcome, cancel).await
+    }
+}
 
 /// Copy the already-compressed, reviewed primary ZIP members into installable
 /// namespace packs, before bilingual rendering changes the staging tree.
@@ -1044,13 +1094,16 @@ pub struct JobPublication {
     pub withheld_rows: usize,
     /// The review revision the published files reflect.
     pub review_revision: u64,
-    /// Per-mod sharing, when it was asked for and the whole pack registered.
+    /// Per-mod sharing's result, once [`PendingMods::share`] ran.
     pub mods: Option<ModShareOutcome>,
+    /// The mod packs to share, when sharing was asked for: the caller keeps
+    /// the whole pack's receipt first, then shares them.
+    pub pending_mods: Option<PendingMods>,
 }
 
 /// Publish only the immutable, validated review snapshot. The staging directory outlives the PUTs and is removed on every exit path.
-/// With `share`, each identified mod jar's own pack goes to the site after
-/// the whole pack is registered; that part never fails the publication.
+/// With `share`, each identified mod jar's own pack is staged for
+/// [`JobPublication::pending_mods`]; sharing never fails the publication.
 pub async fn publish_job(
     job: &JobDir,
     mut metadata: PackMetadata,
@@ -1116,7 +1169,7 @@ pub async fn publish_job(
             (mod_packs, mods_skipped, mods_failed),
         ))
     });
-    let (_dir, upload, excluded_source_files, withheld_rows, review_revision, mod_packs) = tokio::select! {
+    let (dir, upload, excluded_source_files, withheld_rows, review_revision, mod_packs) = tokio::select! {
         result = staging => result.map_err(err)??,
         () = cancel.cancelled() => return Err("publication cancelled".to_owned().into()),
     };
@@ -1124,15 +1177,27 @@ pub async fn publish_job(
         .upload_pack(&upload, cancel)
         .await
         .map_err(PublishError::Upload)?;
-    let mods = match share {
+    let pending_mods = match share {
         Some(_) => {
             let (packs, skipped, failed) = mod_packs;
-            let outcome = ModShareOutcome {
-                shared: 0,
-                skipped,
-                failed,
-            };
-            Some(share_mod_packs(web, &upload.metadata, packs, outcome, cancel).await)
+            let metadata = &upload.metadata;
+            Some(PendingMods {
+                _dir: dir,
+                batch: ModBatchMetadata {
+                    modpack_curseforge_id: metadata.curseforge_id,
+                    modpack_name: metadata.modpack_name.clone(),
+                    modpack_version: metadata.modpack_version.clone(),
+                    source_lang: metadata.source_lang.clone(),
+                    target_lang: metadata.target_lang.clone(),
+                    is_manual_translation: metadata.is_manual_translation,
+                },
+                packs,
+                outcome: ModShareOutcome {
+                    shared: 0,
+                    skipped,
+                    failed,
+                },
+            })
         }
         None => None,
     };
@@ -1141,7 +1206,8 @@ pub async fn publish_job(
         excluded_source_files,
         withheld_rows,
         review_revision,
-        mods,
+        mods: None,
+        pending_mods,
     })
 }
 

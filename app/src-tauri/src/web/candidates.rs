@@ -1,8 +1,9 @@
 //! moru.gg's candidates for the terms a job's questions are about, shown on
 //! the question cards as evidence only (A22): never applied, never sent to a
 //! model. Each batch of questions is one lookup of the terms not looked up
-//! yet. What moru.gg answered stays with the job until the app closes; a
-//! lookup that fails shows nothing and goes again with the next batch.
+//! yet, for a job whose terms may go to moru.gg at all. What moru.gg answered
+//! stays with the job until the app closes; a lookup that fails shows
+//! nothing and goes again with the next batch.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -62,10 +63,15 @@ impl Workbench {
         terms: Vec<String>,
     ) -> Result<Vec<TermCandidates>, String> {
         let this = self.clone();
-        let job = blocking(move || this.open_job(&id)).await?;
-        if self.web_origin().is_none() || self.is_example(&job) || self.is_mock(&job) {
+        // Asking about a job's terms sends them: the same rule as proposing.
+        let job = blocking(move || {
+            let job = this.open_job(&id)?;
+            Ok(this.proposes(&job).then_some(job))
+        })
+        .await?;
+        let Some(job) = job else {
             return Ok(Vec::new());
-        }
+        };
         let terms = askable(terms);
         let id = job.record.id.clone();
         let unknown: Vec<String> = {

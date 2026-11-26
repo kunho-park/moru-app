@@ -264,7 +264,7 @@ impl<'a> Run<'a> {
                 }));
             }
         }
-        let (stats, unsupported_files, hardcoded) = outcome?.unwrap_or_default();
+        let (stats, unsupported_files, hardcoded, shared_jars) = outcome?.unwrap_or_default();
         let (
             mut export,
             mut export_error,
@@ -287,7 +287,9 @@ impl<'a> Run<'a> {
             };
             if sharing_enabled() {
                 self.phase("publish");
-                let published = self.runtime.block_on(self.wb.publish_approved(&job));
+                let published = self
+                    .runtime
+                    .block_on(self.wb.publish_approved(&job, shared_jars.as_ref()));
                 match published {
                     Ok(receipt) => publication = Some(receipt),
                     Err(error) => publication_error = Some(error),
@@ -321,8 +323,14 @@ impl<'a> Run<'a> {
 }
 
 /// What a finished translate step returns: its stats, the source files it
-/// could not read, and the mods whose classes hold display text.
-type Translated = (Stats, Vec<String>, Vec<HardcodedMod>);
+/// could not read, the mods whose classes hold display text, and the jars
+/// its approval named for per-mod sharing.
+type Translated = (
+    Stats,
+    Vec<String>,
+    Vec<HardcodedMod>,
+    Option<std::collections::BTreeSet<String>>,
+);
 
 impl<'a> Run<'a> {
     fn translate(
@@ -460,22 +468,26 @@ impl<'a> Run<'a> {
             &models,
             settings.translation.budget_usd,
         );
-        // A publishing run names the mods it shares; failures only count fewer.
-        let mods = if upload {
-            let Some(mods) = self.interruptible(async {
+        // A publishing run names the mods it shares, and shares only those;
+        // failures only name fewer.
+        let shared_jars = if upload {
+            let Some(jars) = self.interruptible(async {
                 Ok(self
                     .wb
-                    .mod_share_count(&folder, &scan.files)
+                    .mod_share_plan(&folder, &scan.files)
                     .await
                     .unwrap_or_default())
             })?
             else {
                 return Ok(None);
             };
-            mods
+            jars
         } else {
             None
         };
+        let mods = shared_jars
+            .as_ref()
+            .map(std::collections::BTreeSet::len);
         if self
             .interruptible(self.wb.approve_run(
                 &pair,
@@ -642,7 +654,12 @@ impl<'a> Run<'a> {
             ))
             .map_err(detail)?;
         budget::note_left(job, &scan, &previous, &models)?;
-        Ok(Some((outcome.stats, scan.unsupported, scan.hardcoded)))
+        Ok(Some((
+            outcome.stats,
+            scan.unsupported,
+            scan.hardcoded,
+            shared_jars,
+        )))
     }
 
     /// The rows this job keeps from an earlier version's translation: decided

@@ -235,10 +235,17 @@ async fn restart_private_job(withdraw_on_resume: bool) {
                 .any(|file| export.kinds[file] == moru_runtime::ExportKind::ResourcePack)
         );
         assert!(files.iter().all(|file| Path::new(file).is_file()));
-        // Reading moru.gg's public terms is the one call made on its own; it
-        // carries the language pair and nothing about the pack.
+        // Reading moru.gg's public terms is the one call the run makes on its
+        // own; it carries the language pair and nothing about the pack.
         let terms = "GET /api/glossary/manifest?lang=ko_kr&source=en_us HTTP/1.1";
         assert_eq!(*lock(&calls), [terms], "automatic web calls");
+        // What the window asks for later leaves nothing of a private job
+        // either: no term proposals, no candidate lookups.
+        assert!(!wb.jobs_dir().join(&id).join("term-proposals.json").exists());
+        assert!(wb.send_term_proposals().await.unwrap().is_empty());
+        let asked = wb.term_candidates(id.clone(), vec!["Fixture".into()]);
+        assert!(asked.await.unwrap().is_empty());
+        assert_eq!(*lock(&calls), [terms], "term calls of a private job");
         assert!(done.publication.is_none() && done.publication_error.is_none());
         assert!(done.report_warning.is_none());
         if !withdraw_on_resume {

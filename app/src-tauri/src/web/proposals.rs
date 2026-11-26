@@ -65,6 +65,9 @@ struct Record {
     /// The job finished: its picks are chosen when its batch is made.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     picks_due: bool,
+    /// Its picks were chosen already; a job offers them once.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    picked: bool,
     /// Review fixes no batch has carried yet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     fixes: Vec<Proposal>,
@@ -219,21 +222,33 @@ impl SentTerm {
 }
 
 impl Workbench {
-    /// Whether a job's terms may go to moru.gg at all.
-    fn proposes(&self, job: &JobDir) -> bool {
+    /// Whether a job's terms may go to moru.gg: the person takes part, and
+    /// the job publishes, as reports require. A private job's terms stay.
+    pub(super) fn proposes(&self, job: &JobDir) -> bool {
         self.settings().propose_terms
             && self.web_origin().is_some()
             && !self.is_example(job)
             && !self.is_mock(job)
+            && self.publishes(job)
     }
 
-    /// A job just completed: its picks go with the next batch.
+    /// Published, or approved to publish when it finished.
+    fn publishes(&self, job: &JobDir) -> bool {
+        (job.record.options.auto_publish && self.settings().auto_upload)
+            || self.receipt(job).is_ok_and(|receipt| receipt.is_some())
+    }
+
+    /// A job completed or got published: its picks go with the next batch,
+    /// once.
     pub(crate) fn propose_finished(&self, job: &JobDir) -> Result<(), String> {
         if job.record.state != JobState::Completed || !self.proposes(job) {
             return Ok(());
         }
         let _records = lock(&self.0.proposals.records);
         let mut record = Record::load(&job.dir)?;
+        if record.picks_due || record.picked {
+            return Ok(());
+        }
         record.picks_due = true;
         record.save(&job.dir)
     }
@@ -251,24 +266,6 @@ impl Workbench {
             .map(|row| (row.file.as_str(), row.key.as_str()))
             .collect();
         self.record_fix(job, &term.source, &term.target, &term.key_scope, &rows)
-    }
-
-    /// A rule the person added to their glossary from a finished job's
-    /// conversation. The job's history line after it.
-    pub async fn note_term_fix(
-        &self,
-        id: String,
-        source: String,
-        target: String,
-        scope: Option<Vec<String>>,
-    ) -> Result<Option<ProposalSummary>, String> {
-        let this = self.clone();
-        blocking(move || {
-            let job = this.open_job(&id)?;
-            this.record_fix(&job, &source, &target, &scope.unwrap_or_default(), &[])?;
-            Ok(this.term_proposals(&job))
-        })
-        .await
     }
 
     fn record_fix(
@@ -421,6 +418,7 @@ impl Workbench {
                 .drain(..record.fixes.len().min(propose::MAX_BATCH))
                 .collect();
             let terms = propose::batch(fixes, picks);
+            record.picked |= record.picks_due;
             record.picks_due = false;
             if !terms.is_empty() {
                 record.pending = Some(new_batch(&job, terms));

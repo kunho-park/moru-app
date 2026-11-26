@@ -100,6 +100,9 @@ async fn launchers_come_first_and_answers_are_kept_by_fingerprint() {
             "200 OK",
             json!({"matches": [
                 file(found, 20, &["1.20.1", "Forge", "1.20", "1.20.1", "Client"]),
+                // The same bytes twice in one project still name it.
+                json!({"fingerprint": found, "project_id": 20, "file_id": 150,
+                       "file_name": "mod-20-first.jar", "game_versions": ["1.20.1", "Forge"]}),
                 file(twice, 30, &["1.20.1"]),
                 file(twice, 31, &["1.20.1"]),
             ]}),
@@ -135,9 +138,9 @@ async fn launchers_come_first_and_answers_are_kept_by_fingerprint() {
         identities.found["mods/found.jar"],
         ModIdentity {
             project_id: 20,
-            file_id: 200,
-            game_versions: vec!["1.20.1".to_owned(), "1.20".to_owned()],
-            file_name: Some("mod-20.jar".to_owned()),
+            file_id: 150,
+            game_versions: vec!["1.20.1".to_owned()],
+            file_name: Some("mod-20-first.jar".to_owned()),
             source: IdentitySource::Fingerprint,
         }
     );

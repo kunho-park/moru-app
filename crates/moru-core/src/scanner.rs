@@ -1259,8 +1259,15 @@ impl Scanner {
             self.hardcoded && kind == ArchiveKind::ModJar && blacklisted(record).is_none()
         };
         let mut record = match cached {
-            // A record from a scan that did not read classes gains them now.
-            Some(mut record) if wants_classes(&record) && record.hardcoded.is_none() => {
+            // A record from a scan that did not read classes, or read them
+            // for another source language, gains a verdict now.
+            Some(mut record)
+                if wants_classes(&record)
+                    && record
+                        .hardcoded
+                        .as_ref()
+                        .is_none_or(|verdict| verdict.locale != self.source_locale) =>
+            {
                 read.cached = true;
                 let opened = match checked {
                     Some((_, file)) => Archive::new(std::io::BufReader::new(file)),
@@ -1375,11 +1382,12 @@ impl Scanner {
             read.excluded = Some(ExcludedMod { mod_id, jar_name });
             return Ok(read);
         }
-        if let Some(verdict) = record
-            .hardcoded
-            .take()
-            .filter(|verdict| self.hardcoded && kind == ArchiveKind::ModJar && verdict.count > 0)
-        {
+        if let Some(verdict) = record.hardcoded.take().filter(|verdict| {
+            self.hardcoded
+                && kind == ArchiveKind::ModJar
+                && verdict.count > 0
+                && verdict.locale == self.source_locale
+        }) {
             read.hardcoded = Some(HardcodedMod {
                 mod_id: primary_mod_id(&record, &jar_name),
                 jar: rel.to_owned(),
@@ -1436,6 +1444,7 @@ impl Scanner {
             strings,
             count,
             version,
+            locale: self.source_locale.clone(),
         })
     }
 

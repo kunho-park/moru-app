@@ -35,7 +35,9 @@ mod preparation;
 mod previous;
 mod removal;
 
-pub(crate) use hardcoded::{HardcodedView, short as hardcoded_short};
+pub(crate) use hardcoded::{
+    HardcodedView, short as hardcoded_short, utf16_prefix as hardcoded_utf16_prefix,
+};
 pub use previous::PreviousPreview;
 pub use removal::JobDeletion;
 pub(crate) use removal::sweep_deleted;

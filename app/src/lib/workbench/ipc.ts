@@ -364,8 +364,6 @@ type Commands = {
   job_term_messages: [JobArg, TermMessage[]];
   /** moru.gg's contested groups for these question terms; empty when it can't be asked. */
   term_candidates: [JobArg & { terms: string[] }, TermCandidates[]];
-  /** A rule the person added from a finished job's conversation; the job's line after it. */
-  note_term_fix: [JobArg & { source: string; target: string; scope: string[] | null }, TermProposals | null];
   send_term_proposals: [Empty, ProposalUpdate[]];
   save_job_log: [JobArg, boolean];
   publish_job: [JobArg, Publication];

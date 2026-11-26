@@ -164,6 +164,16 @@ impl<R: Read + Seek> Archive<R> {
         }
     }
 
+    /// [`Archive::read`], refusing a member larger than `limit`.
+    pub fn read_capped(&mut self, name: &str, limit: u64) -> io::Result<Option<Vec<u8>>> {
+        let Some(index) = self.zip.index_for_name(name) else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        self.read_index_into(index, &mut bytes, limit)?;
+        Ok(Some(bytes))
+    }
+
     /// `(name, deflated, bytes)` for every file record, in order; directory
     /// records are skipped. Stored and deflated members are all an archive
     /// written by moru holds; any other method is an error.

@@ -533,8 +533,6 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       const result = await wb.client.call('toolbox_run', { runId: crypto.randomUUID(), id: 'glossary add', values, stdin: null }, () => {});
       if (result.exit_code !== 0) return failed('The glossary did not take the rule.');
       card.summary = `${source} → ${target}`;
-      // Set while reviewing a finished job: the person's reading for moru.gg.
-      if (job?.state === 'completed') void wb.noteTermFix(job.id, source, target, scope);
       return done({ added: true, source, target, pair, scope: scope.length ? scope : undefined });
     }
     case 'open_window':

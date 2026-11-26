@@ -61,6 +61,7 @@ struct Fixture {
     _temp: TempDir,
     wb: Workbench,
     pack: PathBuf,
+    origin: Url,
     replies: Arc<Mutex<VecDeque<(u16, Value)>>>,
     heard: mpsc::UnboundedReceiver<Heard>,
     site: Option<JoinHandle<()>>,
@@ -98,7 +99,7 @@ impl Fixture {
             Environment::Portable {
                 fixture: pack.clone(),
                 model_origin: None,
-                web_origin: Some(origin),
+                web_origin: Some(origin.clone()),
             },
             Arc::new(NoDialogs),
         )
@@ -107,6 +108,7 @@ impl Fixture {
             _temp: temp,
             wb,
             pack,
+            origin,
             replies,
             heard,
             site,
@@ -129,9 +131,14 @@ impl Fixture {
         serde_json::from_slice(&fs::read(job.dir.join(FILE)).unwrap()).unwrap()
     }
 
-    /// A finished job whose desk decided three terms; the job's glossary
-    /// has moru.gg's reading of a fourth.
+    /// A finished job set to publish whose desk decided three terms; the
+    /// job's glossary has moru.gg's reading of a fourth.
     fn finished_job(&self) -> JobDir {
+        self.job(true)
+    }
+
+    /// A finished job, publishing or kept private.
+    fn job(&self, auto_publish: bool) -> JobDir {
         let job = JobDir::create(
             &self.wb.jobs_dir(),
             JobRecord {
@@ -141,6 +148,7 @@ impl Fixture {
                 target: "ko_kr".into(),
                 model: "claude-code/claude-sonnet-4-6".into(),
                 options: JobOptions {
+                    auto_publish,
                     terms_model: Some("openai-codex/gpt-5.1".into()),
                     ..JobOptions::default()
                 },
@@ -391,30 +399,23 @@ async fn a_finished_jobs_recurring_terms_wait_out_a_rate_limit_and_go_once() {
 #[tokio::test]
 async fn review_fixes_go_as_the_persons_votes_once() {
     let mut fixture = Fixture::new(true).await;
-    let _job = fixture.finished_job();
+    let job = fixture.finished_job();
     let wb = fixture.wb.clone();
-    let fix = move |source: &str, target: &str, scope: Option<Vec<String>>| {
-        let wb = wb.clone();
-        let (source, target) = (source.to_owned(), target.to_owned());
-        async move {
-            wb.note_term_fix("terms-job".into(), source, target, scope)
-                .await
-                .unwrap()
-        }
+    // What a committed term replacement records, without rows.
+    let fix = |source: &str, target: &str, scope: &[String]| {
+        wb.record_fix(&job, source, target, scope, &[]).unwrap();
+        wb.term_proposals(&job)
     };
-    // Another reading than moru.gg's is the person's vote; asking twice is one.
-    assert_eq!(fix("Brass Ingot", "황동 괴", None).await, summary(0, 0, 1));
-    assert_eq!(fix("brass ingot", "황동 괴", None).await, summary(0, 0, 1));
+    // Another reading than moru.gg's is the person's vote; twice is one.
+    assert_eq!(fix("Brass Ingot", "황동 괴", &[]), summary(0, 0, 1));
+    assert_eq!(fix("brass ingot", "황동 괴", &[]), summary(0, 0, 1));
     // Coming round to moru.gg's own reading takes the vote back.
-    assert_eq!(fix("Brass Ingot", "황동 주괴", None).await, None);
+    assert_eq!(fix("Brass Ingot", "황동 주괴", &[]), None);
     // moru.gg refuses these on sight.
-    assert_eq!(fix("Gear %s", "기어 %s", None).await, None);
-    assert_eq!(fix("Gear", "Gear", None).await, None);
-    let scope = Some(vec!["item.*".to_owned()]);
-    assert_eq!(
-        fix("Mana Pool", "마나 웅덩이", scope.clone()).await,
-        summary(0, 0, 1)
-    );
+    assert_eq!(fix("Gear %s", "기어 %s", &[]), None);
+    assert_eq!(fix("Gear", "Gear", &[]), None);
+    let scope = ["item.*".to_owned()];
+    assert_eq!(fix("Mana Pool", "마나 웅덩이", &scope), summary(0, 0, 1));
 
     *lock(&fixture.wb.0.local_account) = Some((
         Account {
@@ -445,10 +446,7 @@ async fn review_fixes_go_as_the_persons_votes_once() {
         })
     );
     // Sent once: the same fix again goes nowhere.
-    assert_eq!(
-        fix("Mana Pool", "마나 웅덩이", scope).await,
-        summary(1, 1, 0)
-    );
+    assert_eq!(fix("Mana Pool", "마나 웅덩이", &scope), summary(1, 1, 0));
     assert_eq!(fixture.wb.send_term_proposals().await.unwrap(), []);
     fixture.silent();
 }
@@ -531,47 +529,111 @@ async fn a_refused_batch_is_kept_as_sent_and_an_offline_one_waits() {
 }
 
 #[tokio::test]
-async fn nothing_is_offered_with_the_setting_off() {
+async fn nothing_is_offered_or_looked_up_with_the_setting_off() {
     let mut fixture = Fixture::new(true).await;
     let job = fixture.finished_job();
-    fixture
-        .wb
-        .save_settings(Settings {
-            propose_terms: false,
-            ..Settings::default()
-        })
-        .await
-        .unwrap();
+    let off = Settings {
+        propose_terms: false,
+        ..Settings::default()
+    };
+    fixture.wb.save_settings(off.clone()).await.unwrap();
     fixture.wb.propose_finished(&job).unwrap();
     assert!(!job.dir.join(FILE).exists());
-    assert_eq!(
-        fixture
-            .wb
-            .note_term_fix(
-                "terms-job".into(),
-                "Mana Pool".into(),
-                "마나 웅덩이".into(),
-                None
-            )
-            .await
-            .unwrap(),
-        None
-    );
+    fixture
+        .wb
+        .record_fix(&job, "Mana Pool", "마나 웅덩이", &[], &[])
+        .unwrap();
+    assert_eq!(fixture.wb.term_proposals(&job), None);
+    assert_eq!(fixture.wb.send_term_proposals().await.unwrap(), []);
+    let asked = fixture
+        .wb
+        .term_candidates("terms-job".into(), vec!["Sunken Shrine".into()]);
+    assert_eq!(asked.await.unwrap(), []);
+    fixture.silent();
+
+    // What waited before the switch went off stays until it is on again.
+    fixture.wb.save_settings(Settings::default()).await.unwrap();
+    fixture.wb.propose_finished(&job).unwrap();
+    fixture.wb.save_settings(off).await.unwrap();
+    assert_eq!(fixture.wb.send_term_proposals().await.unwrap(), []);
+    fixture.silent();
+}
+
+#[tokio::test]
+async fn a_private_job_sends_nothing_until_it_is_published() {
+    let mut fixture = Fixture::new(true).await;
+    let job = fixture.job(false);
+    fixture.wb.propose_finished(&job).unwrap();
+    fixture
+        .wb
+        .record_fix(&job, "Mana Pool", "마나 웅덩이", &[], &[])
+        .unwrap();
+    assert!(!job.dir.join(FILE).exists());
+    let asked = fixture
+        .wb
+        .term_candidates("terms-job".into(), vec!["Sunken Shrine".into()]);
+    assert_eq!(asked.await.unwrap(), []);
     assert_eq!(fixture.wb.send_term_proposals().await.unwrap(), []);
     fixture.silent();
 
-    // What waited before the switch went off goes once it is on again.
-    fixture.wb.save_settings(Settings::default()).await.unwrap();
-    fixture.wb.propose_finished(&job).unwrap();
-    fixture
+    // Published by hand later: its picks go then, once.
+    let receipt = fixture
         .wb
-        .save_settings(Settings {
-            propose_terms: false,
-            ..Settings::default()
-        })
+        .validate_receipt(
+            "fixture-pack".into(),
+            &format!("{}ko/pack/fixture-pack", fixture.origin),
+            Default::default(),
+        )
+        .unwrap();
+    write_json(&job.dir.join("publication.json"), &receipt).unwrap();
+    fixture.wb.propose_finished(&job).unwrap();
+    fixture.answer(
+        200,
+        json!({"accepted": 2, "results": [{"status": "created"}, {"status": "voted"}]}),
+    );
+    assert_eq!(
+        fixture.wb.send_term_proposals().await.unwrap(),
+        update(2, 2, 0)
+    );
+    assert_eq!(fixture.heard().body["terms"].as_array().unwrap().len(), 2);
+    // A new version of the same pack offers nothing again.
+    fixture.wb.propose_finished(&job).unwrap();
+    assert_eq!(fixture.wb.send_term_proposals().await.unwrap(), []);
+    fixture.silent();
+
+    // Its questions may now be looked up: contested groups only.
+    fixture.answer(
+        200,
+        json!({"groups": [
+            {"source": "Sunken Shrine", "key_scope": [], "state": "contested", "candidates": [
+                {"target": "가라앉은 성지", "contributors": 3, "leading": true},
+                {"target": "침몰 신전", "contributors": 2, "leading": false}]},
+            {"source": "Storm Hammer", "key_scope": [], "state": "settled", "candidates": [
+                {"target": "폭풍 망치", "contributors": 4, "leading": true}]},
+        ]}),
+    );
+    let terms = vec!["Sunken Shrine".to_owned(), "Storm Hammer".to_owned()];
+    let found = fixture
+        .wb
+        .term_candidates("terms-job".into(), terms.clone())
         .await
         .unwrap();
-    assert_eq!(fixture.wb.send_term_proposals().await.unwrap(), []);
+    assert_eq!(
+        found
+            .iter()
+            .map(|group| (group.term.as_str(), group.candidates.len()))
+            .collect::<Vec<_>>(),
+        [("Sunken Shrine", 2)]
+    );
+    let heard = fixture.heard();
+    assert_eq!(heard.line, "POST /api/glossary/candidates HTTP/1.1\r\n");
+    assert_eq!(
+        heard.body,
+        json!({"source_lang": "en_us", "target_lang": "ko_kr", "sources": terms})
+    );
+    // Answered once per job: the same terms again ask nothing.
+    let again = fixture.wb.term_candidates("terms-job".into(), terms);
+    assert_eq!(again.await.unwrap(), found);
     fixture.silent();
 }
 

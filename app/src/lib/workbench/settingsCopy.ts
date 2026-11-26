@@ -4,7 +4,7 @@ export const settingsCopy = {
   ko: {
     participation: '모루 참여', share: '검증된 번역팩 자동 공개', errors: '번역 실패 건수 보고', unsupported: '번역 불가 보고',
     scope: '공개·보고 범위', published: '공개', reported: '보고', publishedItems: '번역팩 · 모드팩 정보', reportedItems: '건수 · 설치 ID · 앱 버전 · 번역 언어 · 코드에 박힌 문구 몇 줄',
-    propose: '중요 용어를 공용 용어집에 제안', proposed: '제안', proposedItems: '용어 · 키 · 모델 이름 · 설치 ID',
+    propose: '중요 용어를 공용 용어집에 제안', proposed: '제안', proposedItems: '공개하는 작업만 · 용어 · 키 · 모델 이름 · 설치 ID',
     saveError: '설정을 저장하지 못했어요.', roles: '모델 역할', model: '모델', accounts: '모델 계정과 연결',
     general: '일반', manage: '계정 관리', shortcuts: '단축키', local: '로컬',
     approvals: '대화 허용 모델', revoke: '허용 취소',
@@ -35,7 +35,7 @@ export const settingsCopy = {
   en: {
     participation: 'Contribute to moru', share: 'Auto-publish validated translation packs', errors: 'Report failed translation counts', unsupported: 'Report untranslatable text',
     scope: 'What gets shared', published: 'Published', reported: 'Reported', publishedItems: 'Translation pack · modpack details', reportedItems: 'Counts · installation ID · app version · languages · a few lines of text in code',
-    propose: 'Propose key terms to the shared glossary', proposed: 'Proposed', proposedItems: 'Terms · keys · model name · installation ID',
+    propose: 'Propose key terms to the shared glossary', proposed: 'Proposed', proposedItems: 'Published jobs only · terms · keys · model name · installation ID',
     saveError: 'Could not save settings.', roles: 'Model roles', model: 'Model', accounts: 'Model accounts and connections',
     general: 'General', manage: 'Manage account', shortcuts: 'Shortcuts', local: 'Local',
     approvals: 'Allowed chat models', revoke: 'Revoke',
@@ -66,7 +66,7 @@ export const settingsCopy = {
   ja: {
     participation: 'moru への参加', share: '検証済み翻訳パックを自動公開', errors: '翻訳の失敗件数を報告', unsupported: '翻訳できない文言を報告',
     scope: '公開・報告の範囲', published: '公開', reported: '報告', publishedItems: '翻訳パック · Modpack 情報', reportedItems: '件数 · インストール ID · アプリのバージョン · 言語 · コード内の文言数行',
-    propose: '重要な用語を共有用語集に提案', proposed: '提案', proposedItems: '用語 · キー · モデル名 · インストール ID',
+    propose: '重要な用語を共有用語集に提案', proposed: '提案', proposedItems: '公開する作業のみ · 用語 · キー · モデル名 · インストール ID',
     saveError: '設定を保存できませんでした。', roles: 'モデルの役割', model: 'モデル', accounts: 'モデルのアカウントと接続',
     general: '一般', manage: 'アカウント管理', shortcuts: 'ショートカット', local: 'ローカル',
     approvals: '許可したチャットモデル', revoke: '許可を取り消す',
@@ -97,7 +97,7 @@ export const settingsCopy = {
   'zh-CN': {
     participation: '参与 moru', share: '自动发布已验证的翻译包', errors: '报告翻译失败项数', unsupported: '报告无法翻译的文字',
     scope: '发布与报告范围', published: '发布', reported: '报告', publishedItems: '翻译包 · 整合包信息', reportedItems: '数量 · 安装标识符 · 应用版本 · 语言 · 代码中的几行文字',
-    propose: '向共享术语表提议重要术语', proposed: '提议', proposedItems: '术语 · 键 · 模型名称 · 安装标识符',
+    propose: '向共享术语表提议重要术语', proposed: '提议', proposedItems: '仅限发布的任务 · 术语 · 键 · 模型名称 · 安装标识符',
     saveError: '未能保存设置。', roles: '模型角色', model: '模型', accounts: '模型账户和连接',
     general: '常规', manage: '管理账户', shortcuts: '快捷键', local: '本地',
     approvals: '已允许的对话模型', revoke: '撤销允许',

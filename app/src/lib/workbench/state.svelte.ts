@@ -285,19 +285,6 @@ export class WorkbenchState {
     this.#proposalWait = () => clearTimeout(timer);
   }
 
-  /** A rule the person added from a finished job's conversation goes with
-   * the job's next batch. The rule itself is saved either way. */
-  async noteTermFix(id: string, source: string, target: string, scope: string[]): Promise<void> {
-    try {
-      const term_proposals = await this.client.call('note_term_fix', { id, source, target, scope: scope.length ? scope : null });
-      const job = this.jobs.find(item => item.id === id);
-      if (job) this.#upsert({ ...job, term_proposals });
-      this.#proposeSoon();
-    } catch {
-      // Only the proposal is lost.
-    }
-  }
-
   /** Rebuild a job's automatic export if review moved past it. A failure
    * keeps the old export; a quiet check on opening a job shows neither
    * progress nor errors. */

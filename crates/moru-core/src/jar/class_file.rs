@@ -8,6 +8,10 @@ use std::collections::BTreeSet;
 use simd_cesu8::mutf8;
 
 const MAGIC: [u8; 4] = [0xCA, 0xFE, 0xBA, 0xBE];
+/// Literal bytes one class may contribute; real classes hold far less.
+const MAX_LITERAL_BYTES: usize = 1024 * 1024;
+/// Class and member names past this are not real names.
+const MAX_NAME_BYTES: usize = 512;
 
 /// Payload bytes after the tag byte, per `CONSTANT_*` tag (JVMS 4.4).
 /// `CONSTANT_Utf8` (1) is length-prefixed instead.
@@ -107,22 +111,40 @@ pub fn parse_constant_pool(data: &[u8]) -> Option<ClassConstants> {
         }
         index += 1;
     }
-    let utf8 = |at: u16| match slots.get(usize::from(at)) {
-        Some(&Slot::Utf8 { start, len }) => Some(decode_mutf8(&data[start..start + len])),
+    // A hostile pool can point 65k String entries at one 64 KiB Utf8 entry:
+    // each target is decoded once, the literal bytes are capped, and owner or
+    // member names longer than any real one are not decoded at all.
+    let utf8 = |at: u16, max: usize| match slots.get(usize::from(at)) {
+        Some(&Slot::Utf8 { start, len }) if len <= max => {
+            Some(decode_mutf8(&data[start..start + len]))
+        }
         _ => None,
     };
-    let literals = strings
-        .iter()
-        .filter_map(|&at| utf8(at).map(Cow::into_owned))
-        .collect();
+    let mut taken = vec![false; slots.len()];
+    let mut budget = MAX_LITERAL_BYTES;
+    let mut literals = Vec::new();
+    for at in strings {
+        let Some(seen) = taken.get_mut(usize::from(at)) else {
+            continue;
+        };
+        let Some(&Slot::Utf8 { len, .. }) = slots.get(usize::from(at)) else {
+            continue;
+        };
+        if *seen || len > budget {
+            continue;
+        }
+        *seen = true;
+        budget -= len;
+        literals.extend(utf8(at, len).map(Cow::into_owned));
+    }
     let mut refs = BTreeSet::new();
     for (class, name_and_type) in members {
         let owner = match slots.get(usize::from(class)) {
-            Some(&Slot::Class(name)) => utf8(name),
+            Some(&Slot::Class(name)) => utf8(name, MAX_NAME_BYTES),
             _ => None,
         };
         let member = match slots.get(usize::from(name_and_type)) {
-            Some(&Slot::NameAndType(name)) => utf8(name),
+            Some(&Slot::NameAndType(name)) => utf8(name, MAX_NAME_BYTES),
             _ => None,
         };
         if let (Some(owner), Some(member)) = (owner, member)
@@ -293,5 +315,22 @@ mod tests {
         assert_eq!(decode_mutf8("책".as_bytes()), "책");
         // Astral characters arrive as surrogate pairs.
         assert_eq!(decode_mutf8(&simd_cesu8::mutf8::encode("📖")), "📖");
+    }
+
+    /// 65,533 String entries all naming one 64 KiB Utf8 entry would expand
+    /// to 4 GiB of literals; the parser decodes it once.
+    fn pathological() -> Vec<u8> {
+        let page = format!(r#"{{"text":"{}"}}"#, "word ".repeat(13_000));
+        let mut entries = vec![utf8(&page)];
+        entries.extend(std::iter::repeat_n(string(1), 65_533));
+        class_file(&entries, &[0x00, 0x21])
+    }
+
+    #[test]
+    fn repeated_string_entries_decode_once() {
+        let started = std::time::Instant::now();
+        let parsed = parse_constant_pool(&pathological()).unwrap();
+        assert_eq!(parsed.literals.len(), 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }

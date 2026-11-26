@@ -16,13 +16,25 @@ pub(crate) struct HardcodedView {
     samples: Vec<String>,
 }
 
-/// `text` on one line, cut to `max` characters with an ellipsis.
+/// `text` cut to `units` UTF-16 code units, the unit the site's limits
+/// count in.
+pub(crate) fn utf16_prefix(text: &str, units: usize) -> String {
+    let mut used = 0;
+    text.chars()
+        .take_while(|c| {
+            used += c.len_utf16();
+            used <= units
+        })
+        .collect()
+}
+
+/// `text` on one line within `max` UTF-16 units, an ellipsis marking a cut.
 pub(crate) fn short(text: &str, max: usize) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() <= max {
+    if line.encode_utf16().count() <= max {
         return line;
     }
-    let mut cut: String = line.chars().take(max.saturating_sub(1)).collect();
+    let mut cut = utf16_prefix(&line, max.saturating_sub(1));
     cut.truncate(cut.trim_end().len());
     cut.push('…');
     cut

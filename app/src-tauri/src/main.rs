@@ -186,7 +186,6 @@ commands! {
     review_batches(id: String) -> Vec<ReviewBatch>;
     job_term_messages(id: String) -> Vec<TermMessage>;
     term_candidates(id: String, terms: Vec<String>) -> Vec<moru_desktop::TermCandidates>;
-    note_term_fix(id: String, source: String, target: String, scope: Option<Vec<String>>) -> Option<moru_desktop::ProposalSummary>;
     send_term_proposals() -> Vec<moru_desktop::ProposalUpdate>;
     review_undo(id: String, batch: u64) -> ReviewBatch;
     review_terms(id:String,query:String) -> Vec<ReviewTerm>;
@@ -514,7 +513,6 @@ fn main() -> std::process::ExitCode {
             review_batches,
             job_term_messages,
             term_candidates,
-            note_term_fix,
             send_term_proposals,
             review_undo,
             review_terms,

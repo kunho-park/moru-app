@@ -288,12 +288,6 @@ enum Command {
         id: String,
         terms: Vec<String>,
     },
-    NoteTermFix {
-        id: String,
-        source: String,
-        target: String,
-        scope: Option<Vec<String>>,
-    },
     SendTermProposals {},
     ReviewUndo {
         id: String,
@@ -605,12 +599,6 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ReviewBatches { id } => reply.finish(backend.review_batches(id).await),
         JobTermMessages { id } => reply.finish(backend.job_term_messages(id).await),
         TermCandidates { id, terms } => reply.finish(backend.term_candidates(id, terms).await),
-        NoteTermFix {
-            id,
-            source,
-            target,
-            scope,
-        } => reply.finish(backend.note_term_fix(id, source, target, scope).await),
         SendTermProposals {} => reply.finish(backend.send_term_proposals().await),
         ReviewUndo { id, batch } => reply.finish(backend.review_undo(id, batch).await),
         ReviewTerms { id, query } => reply.finish(backend.review_terms(id, query).await),

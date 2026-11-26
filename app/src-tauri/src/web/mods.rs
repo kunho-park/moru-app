@@ -18,6 +18,7 @@ use ring::digest::{SHA256, digest};
 use uuid::Uuid;
 
 use crate::jobs::hardcoded_short as short;
+use crate::jobs::hardcoded_utf16_prefix as utf16_prefix;
 use crate::{VERSION, Workbench, blocking, detail};
 
 /// The site takes 20 reports an hour from an installation; leave room for
@@ -76,19 +77,24 @@ impl Workbench {
 
     /// What a publication of `job` shares per mod: none while per-mod
     /// sharing is off or the person is signed out, as the site requires an
-    /// account for it. Identification failures only leave jars out.
+    /// account for it. `approved` limits it to the jars a run's approval
+    /// named. Identification failures only leave jars out.
     pub(crate) async fn mod_share(
         &self,
         job: &JobDir,
         web: &WebClient,
         loader: Option<String>,
+        approved: Option<&BTreeSet<String>>,
     ) -> Result<Option<ModShare>, String> {
         if !self.settings().share_mods || !web.signed_in() {
             return Ok(None);
         }
         let id = job.record.id.clone();
         let this = self.clone();
-        let jars = blocking(move || translated_jars(&this.open_job(&id)?)).await?;
+        let mut jars = blocking(move || translated_jars(&this.open_job(&id)?)).await?;
+        if let Some(approved) = approved {
+            jars.retain(|jar| approved.contains(jar));
+        }
         let identities = self
             .identify_jars(Path::new(&job.record.modpack), &jars, web)
             .await;
@@ -98,13 +104,13 @@ impl Workbench {
         }))
     }
 
-    /// How many mods a run starting now would share with its publication,
-    /// for its approval; none when it would share none per mod.
-    pub(crate) async fn mod_share_count(
+    /// The jars a run starting now would share with its publication, for
+    /// its approval to name; none when it would share none per mod.
+    pub(crate) async fn mod_share_plan(
         &self,
         root: &Path,
         files: &[LaneFile],
-    ) -> Result<Option<usize>, String> {
+    ) -> Result<Option<BTreeSet<String>>, String> {
         if !self.settings().share_mods {
             return Ok(None);
         }
@@ -114,11 +120,10 @@ impl Workbench {
         let web = self.web_client(Some(token))?;
         let jars = jars_of_files(files);
         if jars.is_empty() {
-            return Ok(Some(0));
+            return Ok(Some(BTreeSet::new()));
         }
-        Ok(Some(
-            self.identify_jars(root, &jars, &web).await.found.len(),
-        ))
+        let identities = self.identify_jars(root, &jars, &web).await;
+        Ok(Some(identities.found.into_keys().collect()))
     }
 
     /// The untranslatable reports of a run's hardcoded mods, each naming its
@@ -190,15 +195,15 @@ pub(crate) fn hardcoded_reports(
                 ),
             );
             report.phase = Some("scan".into());
-            report.file = Some(found.jar.chars().take(500).collect());
+            report.file = Some(utf16_prefix(&found.jar, 500));
             report.source_lang = Some(source.to_owned());
             report.target_lang = Some(target.to_owned());
             report.r#mod = Some(ReportMod {
-                id: Some(found.mod_id.chars().take(100).collect()),
+                id: Some(utf16_prefix(&found.mod_id, 100)),
                 version: found
                     .version
                     .as_deref()
-                    .map(|version| version.chars().take(100).collect()),
+                    .map(|version| utf16_prefix(version, 100)),
                 curseforge_id: identities
                     .found
                     .get(&found.jar)

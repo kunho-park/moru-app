@@ -863,3 +863,132 @@ fn old_job_records_have_the_desk_off() {
     .unwrap();
     assert!(!old.curate_terms && !old.term_questions && old.terms_model.is_none());
 }
+
+mod ceiling {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use moru_llm::{AssistantMessage, Block, Protocol, Request};
+    use tokio::sync::Semaphore;
+
+    use super::*;
+    use crate::model::{BoxFuture, TranslationModel};
+
+    /// A curator whose calls wait until the test lets them answer.
+    struct Gated {
+        inflight: AtomicUsize,
+        /// The most calls in flight at once since the test last reset it.
+        peak: AtomicUsize,
+        gate: Semaphore,
+    }
+
+    impl TranslationModel for Gated {
+        fn id(&self) -> String {
+            "test/curator".into()
+        }
+
+        fn complete<'a>(&'a self, _: &'a Request) -> BoxFuture<'a, AssistantMessage> {
+            Box::pin(async move {
+                let now = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                self.gate.acquire().await.unwrap().forget();
+                self.inflight.fetch_sub(1, Ordering::SeqCst);
+                let mut message =
+                    AssistantMessage::new(Protocol::OpenAiCompletions, "test", "curator");
+                message.content.push(Block::Text {
+                    text: r#"{"term_rules": []}"#.into(),
+                    signature: None,
+                });
+                message
+            })
+        }
+    }
+
+    async fn reach(model: &Gated, calls: usize) {
+        for _ in 0..1000 {
+            if model.inflight.load(Ordering::SeqCst) == calls {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!(
+            "{} calls in flight, not {calls}",
+            model.inflight.load(Ordering::SeqCst)
+        );
+    }
+
+    /// Lets the curation see what changed before the test goes on.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    #[tokio::test]
+    async fn curation_follows_a_ceiling_moved_while_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = job(dir.path());
+        job.record.options.max_concurrent = 6;
+        let mut source = Entries::new();
+        for i in 0..1000 {
+            source.insert(format!("item.mod.n{i}"), format!("Widget Mark{i}"));
+        }
+        let files = [LaneFile {
+            path: "assets/mod/lang/en_us.json".into(),
+            handler: "language".into(),
+            namespace: "mod".into(),
+            source,
+            existing: Entries::new(),
+        }];
+        let model = Gated {
+            inflight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            gate: Semaphore::new(0),
+        };
+        let control = crate::JobControl::new();
+        let base = RunGlossary::new(pair(), Vec::new());
+        let driver = async {
+            reach(&model, 6).await;
+            assert_eq!(model.peak.load(Ordering::SeqCst), 6);
+            // Lowered under six calls: they finish, then one at a time.
+            control.set_concurrency(1);
+            settle().await;
+            model.peak.store(0, Ordering::SeqCst);
+            model.gate.add_permits(6);
+            reach(&model, 1).await;
+            for _ in 0..3 {
+                model.gate.add_permits(1);
+                settle().await;
+                assert_eq!(model.inflight.load(Ordering::SeqCst), 1);
+            }
+            assert_eq!(model.peak.load(Ordering::SeqCst), 1);
+            // Raised: up to four at once again.
+            control.set_concurrency(4);
+            reach(&model, 4).await;
+            settle().await;
+            assert_eq!(model.peak.load(Ordering::SeqCst), 4);
+            assert_eq!(model.inflight.load(Ordering::SeqCst), 4);
+            model.gate.add_permits(1_000);
+        };
+        let (curated, ()) = tokio::join!(
+            curate_job(
+                &mut job,
+                &base,
+                CurateRun {
+                    files: &files,
+                    model: &model,
+                    control: &control,
+                    events: &|_| {},
+                    store: None,
+                    transport: TransportPolicy::default(),
+                },
+            ),
+            driver
+        );
+        let curated = curated.unwrap().unwrap();
+        assert_eq!(curated.usage.calls, 20);
+        assert!(curated.entries.is_empty());
+        // Kept for resume, as a lane keeps it.
+        assert_eq!(job.record.options.max_concurrent, 4);
+        let saved = JobDir::open(dir.path(), "terms").unwrap();
+        assert_eq!(saved.record.options.max_concurrent, 4);
+    }
+}

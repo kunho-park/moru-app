@@ -23,7 +23,9 @@ use super::{
     CHUNK_RETRIES, CHUNK_SIZE, LedgerEntry, LedgerOrigin, MAX_CANDIDATES, MessageKind, Recipient,
     Sender, TermLog, TermMessage, post,
 };
-use crate::job::{JobControl, JobDir, JobError, JobState, LedgerCall, Pause, UsageTotals, now_ms};
+use crate::job::{
+    JobControl, JobDir, JobError, JobState, LedgerCall, Pause, UsageTotals, now_ms, write_record,
+};
 use crate::lane::{EventSink, LaneEvent, LaneFile, TransportPolicy, glossary_section};
 use crate::limiter::AdaptiveLimiter;
 use crate::model::{self, TranslationModel};
@@ -173,6 +175,10 @@ pub async fn curate_job(
     let mut kept = saved.kept;
     let (outcome, usage) = curate_chunks(job, base, &run, &pair, &unsent).await;
     job.record.usage.add(&usage);
+    // A ceiling moved during curation is the job's from now on.
+    if let Some(limit) = run.control.concurrency() {
+        job.record.options.max_concurrent = limit;
+    }
     match outcome {
         Ok(more) => kept.extend(more),
         Err(None) => return Ok(None),
@@ -250,7 +256,9 @@ async fn curate_chunks(
     let control = run.control;
     let model_id = run.model.id();
     let options = &job.record.options;
-    let ceiling = control.concurrency().unwrap_or(options.max_concurrent);
+    // Subscribed before it is read, so a change in between still arrives.
+    let mut asked = control.watch_concurrency();
+    let ceiling = asked.borrow_and_update().unwrap_or(options.max_concurrent);
     let start = match Tier::of_model(&model_id) {
         Tier::Local => run.transport.local_start,
         Tier::Default => ceiling,
@@ -291,7 +299,23 @@ async fn curate_chunks(
             };
             running.push(curator.chunk(chunk));
         }
-        let Some(finished) = running.next().await else {
+        let next = tokio::select! {
+            next = running.next() => next,
+            changed = asked.changed() => {
+                // The person moved the ceiling: the next calls follow it,
+                // and the record keeps it, as a lane's run does.
+                if changed.is_ok()
+                    && let Some(limit) = *asked.borrow_and_update()
+                {
+                    curator.limiter.set_maximum(limit);
+                    let mut record = job.record.clone();
+                    record.options.max_concurrent = limit;
+                    let _ = write_record(&job.dir, &record);
+                }
+                continue;
+            }
+        };
+        let Some(finished) = next else {
             break;
         };
         let Some((sent, entries)) = finished else {

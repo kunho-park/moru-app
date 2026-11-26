@@ -69,6 +69,8 @@ export type Job = {
   auto_publish: boolean;
   publication: Publication | null;
   publication_pending: boolean;
+  /** Its translation is in its instance: deleted only after undo. */
+  applied: boolean;
   created_ms: number;
   updated_ms: number;
 };
@@ -164,7 +166,7 @@ export type RunResult = {
   report_warning: string | null;
 };
 /** A job `delete_jobs` left in place, and why. */
-export type JobRefusal = { id: string; reason: 'invalid' | 'missing' | 'running' | 'busy' | 'failed'; detail?: string };
+export type JobRefusal = { id: string; reason: 'invalid' | 'missing' | 'running' | 'busy' | 'applied' | 'failed'; detail?: string };
 export type JobDeletion = { deleted: string[]; refused: JobRefusal[] };
 export type PrepPhase = 'scan' | 'model' | 'approval' | 'glossary' | 'previous' | 'memory' | 'classify' | 'graph' | 'terms' | 'rules' | 'batches' | 'validate' | 'export' | 'publish';
 export type Preparing = { event: 'preparing'; phase: PrepPhase; done?: number | null; total?: number | null };

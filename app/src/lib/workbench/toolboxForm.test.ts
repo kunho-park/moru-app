@@ -15,7 +15,7 @@ const savedJob: Job = {
   state: 'completed', pause: null, usage: { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 },
   auto_publish: false,
   display_name: null, instance: null, can_open_instance: false, export_directory: null, export_automatic: false,
-  api_price_known: false, is_example: false, is_mock: false, publication: null, publication_pending: false, created_ms: 1, updated_ms: 2,
+  api_price_known: false, is_example: false, is_mock: false, publication: null, publication_pending: false, applied: false, created_ms: 1, updated_ms: 2,
 };
 const context: ToolContext = {
   native: true, webOrigin: 'https://moru.gg', folder: savedJob.modpack,

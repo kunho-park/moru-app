@@ -17,6 +17,8 @@ export type ApplyEntry = {
 const idle: ApplyEntry = { state: null, loading: false, busy: null, ask: null, error: null, kept: null };
 
 type Serial = <T>(id: string, task: () => Promise<T>) => Promise<T>;
+/** Told when a job's translation went into its instance or came out. */
+type Changed = (id: string, applied: boolean) => void;
 
 /** Applying jobs to their instances. Apply and undo take the job's turn like
  * every other command that holds the job; only the person's own answer ever
@@ -24,11 +26,13 @@ type Serial = <T>(id: string, task: () => Promise<T>) => Promise<T>;
 export class InstanceApplies {
   readonly #client: DesktopClient;
   readonly #serial: Serial;
+  readonly #changed: Changed;
   #entries = new SvelteMap<string, ApplyEntry>();
 
-  constructor(client: DesktopClient, serial: Serial) {
+  constructor(client: DesktopClient, serial: Serial, changed: Changed) {
     this.#client = client;
     this.#serial = serial;
+    this.#changed = changed;
   }
 
   get(id: string): ApplyEntry {
@@ -77,6 +81,7 @@ export class InstanceApplies {
       ask: outcome.status === 'unknown' ? action : null,
       kept: outcome.status === 'undone' ? outcome.kept : null,
     });
+    if (outcome.status === 'applied' || outcome.status === 'undone') this.#changed(id, outcome.status === 'applied');
     // Read back what the instance holds now, and whether the game runs there.
     if (outcome.status !== 'unknown') await this.load(id);
     return outcome;

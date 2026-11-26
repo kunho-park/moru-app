@@ -15,6 +15,7 @@ type Reply = (args: Record<string, unknown>) => unknown;
 function harness(replies: Record<string, Reply>) {
   const calls: [string, Record<string, unknown>][] = [];
   const turns: string[] = [];
+  const changes: [string, boolean][] = [];
   const client = {
     kind: 'native',
     call: async (command: string, args: Record<string, unknown>) => {
@@ -25,13 +26,13 @@ function harness(replies: Record<string, Reply>) {
     },
   } as unknown as DesktopClient;
   // Apply and undo take the job's turn like the other commands that hold it.
-  const applies = new InstanceApplies(client, (id, task) => { turns.push(id); return task(); });
-  return { applies, calls, turns };
+  const applies = new InstanceApplies(client, (id, task) => { turns.push(id); return task(); }, (id, applied) => changes.push([id, applied]));
+  return { applies, calls, turns, changes };
 }
 
 test('an unknown game waits for the person, and only their answer says it is closed', async () => {
   let state = fresh;
-  const { applies, calls, turns } = harness({
+  const { applies, calls, turns, changes } = harness({
     apply_state: () => state,
     apply_to_instance: args => {
       if (!args.gameClosed) return { status: 'unknown' };
@@ -54,12 +55,14 @@ test('an unknown game waits for the person, and only their answer says it is clo
   expect([entry.ask, entry.busy, entry.error]).toEqual([null, null, null]);
   expect(entry.state?.applied).toEqual(applied);
   expect(turns).toEqual(['job', 'job']);
+  // Only the apply that went through changes what the job list shows.
+  expect(changes).toEqual([['job', true]]);
 });
 
 test('a running game is read back, and undo counts what it left', async () => {
   let state: ApplyState = { ...fresh, applied };
   let game: ApplyState['game'] = 'running';
-  const { applies, calls } = harness({
+  const { applies, calls, changes } = harness({
     apply_state: () => ({ ...state, game }),
     undo_apply: () => {
       if (game === 'running') return { status: 'running' };
@@ -76,6 +79,7 @@ test('a running game is read back, and undo counts what it left', async () => {
   expect(calls.filter(([command]) => command === 'undo_apply').map(([, args]) => args.gameClosed)).toEqual([false, false]);
   expect(applies.get('job').kept).toBe(2);
   expect(applies.get('job').state?.applied).toBeNull();
+  expect(changes).toEqual([['job', false]]);
 });
 
 test('a failure keeps the last state, and a second click while busy does nothing', async () => {

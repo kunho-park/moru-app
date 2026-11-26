@@ -29,6 +29,8 @@ const words = {
   notDeleted: ['지우지 못한 작업 {n}', 'Not deleted: {n}', '削除できなかった作業 {n}', '未删除的任务 {n}'],
   refusedRunning: ['번역 중 {n}', 'Translating: {n}', '翻訳中 {n}', '翻译中 {n}'],
   refusedBusy: ['사용 중 {n}', 'In use: {n}', '使用中 {n}', '使用中 {n}'],
+  refusedApplied: ['적용 중 {n}', 'Applied: {n}', '適用中 {n}', '已应用 {n}'],
+  appliedStatus: ['적용 중', 'Applied', '適用中', '已应用'],
   refusedInvalid: ['앱 작업 폴더 아님 {n}', 'Not an app job folder: {n}', 'アプリの作業フォルダーではない {n}', '非应用任务文件夹 {n}'],
   refusedFailed: ['지우기 실패 {n}', 'Could not delete: {n}', '削除に失敗 {n}', '删除失败 {n}'],
   workerRecord: ['작업자 대화 기록', 'Worker conversation history', '作業者の会話履歴', '工作线程对话记录'],

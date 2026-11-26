@@ -42,7 +42,7 @@ function jobArg(args: unknown): string | null {
 /** Windows about one job, which close when it is deleted. */
 const jobWindows: Partial<Record<WindowName, true>> = { export: true, publish: true, pause: true, cancel: true };
 const refusalCopy: Record<Exclude<JobRefusal['reason'], 'missing'>, Key> = {
-  running: 'refusedRunning', busy: 'refusedBusy', invalid: 'refusedInvalid', failed: 'refusedFailed',
+  running: 'refusedRunning', busy: 'refusedBusy', applied: 'refusedApplied', invalid: 'refusedInvalid', failed: 'refusedFailed',
 };
 
 /** A translate request keeps the pack it was answered with, so a later pick never rewrites history. */
@@ -191,7 +191,10 @@ export class WorkbenchState {
     this.client = client;
     this.#jobClient = this.#leasedClient(client);
     this.existing = new ExistingLookup(client);
-    this.applies = new InstanceApplies(client, (id, task) => this.serial(id, task));
+    this.applies = new InstanceApplies(client, (id, task) => this.serial(id, task), (id, applied) => {
+      const job = this.jobs.find(item => item.id === id);
+      if (job && job.applied !== applied) this.#upsert({ ...job, applied });
+    });
     const stored = readPreference(localeKey);
     if (stored && Object.hasOwn(locales, stored)) this.locale = stored as Locale;
     // Tests build the state without a window.
@@ -443,6 +446,12 @@ export class WorkbenchState {
   /** A translation or a retry of its failed rows runs for this job now. */
   jobRunning(job: Job): boolean {
     return this.liveId === job.id || Boolean(this.retries.get(job.id)?.busy);
+  }
+
+  /** Nothing runs on the job and its translation is not in its instance:
+   * its backup goes with it, so an applied job waits for undo. */
+  jobDeletable(job: Job): boolean {
+    return !this.jobRunning(job) && !job.applied;
   }
 
   /** Delete jobs behind one native question. Declining deletes nothing; jobs

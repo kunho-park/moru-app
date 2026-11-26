@@ -49,6 +49,9 @@ enum Reason {
     /// Other work in this app holds the job: an export, a publication, a
     /// review.
     Busy,
+    /// Its translation is in its instance; its backup is the only way back,
+    /// so it goes only after undo.
+    Applied,
     /// Reading or moving the folder failed.
     Failed,
 }
@@ -61,8 +64,6 @@ struct Deletable {
     dir: PathBuf,
     state: JobState,
     published: bool,
-    /// Its translation is in its instance: undo goes with the job.
-    applied: bool,
     /// Keyed while the folder is still in place: the key covers its identity.
     notes: Option<Notes>,
 }
@@ -104,7 +105,6 @@ impl Workbench {
                 completed: jobs(JobState::Completed),
                 cancelled: jobs(JobState::Cancelled),
                 published: targets.iter().filter(|job| job.published).count(),
-                applied: targets.iter().filter(|job| job.applied).count(),
                 site: site.as_deref(),
                 bytes,
             },
@@ -174,9 +174,12 @@ impl Workbench {
             JobState::Running => JobState::Paused,
             state => state,
         };
+        // Under the lease: no apply or undo of this job runs meanwhile.
+        if self.has_apply(&job) {
+            return Err((Reason::Applied, None));
+        }
         let published = matches!(self.receipt(&job), Ok(Some(_)))
             || self.publication_pending(&job).unwrap_or(false);
-        let applied = self.has_apply(&job);
         Ok(Deletable {
             lease,
             id: id.to_owned(),
@@ -184,7 +187,6 @@ impl Workbench {
             dir: job.dir,
             state,
             published,
-            applied,
         })
     }
 

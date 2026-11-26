@@ -232,6 +232,8 @@ pub struct Job {
     auto_publish: bool,
     publication: Option<Publication>,
     publication_pending: bool,
+    /// Its translation is in its instance: it is deleted only after undo.
+    applied: bool,
 }
 
 #[derive(Clone)]
@@ -614,6 +616,7 @@ impl Workbench {
             auto_publish: job.record.options.auto_publish,
             publication: self.receipt(job)?,
             publication_pending: self.publication_pending(job)?,
+            applied: self.has_apply(job),
         })
     }
 

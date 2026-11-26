@@ -62,8 +62,6 @@ pub(crate) struct JobsToDelete<'a> {
     pub(crate) completed: usize,
     pub(crate) cancelled: usize,
     pub(crate) published: usize,
-    /// Jobs whose translation is in their instance: undo goes with them.
-    pub(crate) applied: usize,
     pub(crate) site: Option<&'a str>,
     pub(crate) bytes: Option<u64>,
 }
@@ -103,15 +101,6 @@ pub(crate) fn delete_jobs(lang: Lang, jobs: &JobsToDelete<'_>) -> (&'static str,
             Lang::En => format!("{n} published to {site}"),
             Lang::Ja => format!("{site} に公開済み {n}"),
             Lang::Zh => format!("已发布到 {site} {n}"),
-        });
-    }
-    if jobs.applied > 0 {
-        let n = count(jobs.applied);
-        lines.push(match lang {
-            Lang::Ko => format!("인스턴스에 적용됨 {n}"),
-            Lang::En => format!("{n} applied to an instance"),
-            Lang::Ja => format!("インスタンスに適用済み {n}"),
-            Lang::Zh => format!("已应用到实例 {n}"),
         });
     }
     if let Some(bytes) = jobs.bytes {
@@ -234,7 +223,6 @@ mod tests {
             completed: 1,
             cancelled: 0,
             published: 1,
-            applied: 0,
             site: Some("moru.gg"),
             bytes: Some(12_400_000),
         };
@@ -263,7 +251,6 @@ mod tests {
             completed: 0,
             cancelled: 1,
             published: 0,
-            applied: 0,
             site: Some("moru.gg"),
             bytes: None,
         };
@@ -271,16 +258,6 @@ mod tests {
         assert_eq!(
             delete_jobs(Lang::Ko, &one).1,
             "작업 1개를 지울까요?\n중지 1"
-        );
-        // An applied job says so: its undo goes with it, its files stay.
-        let applied = JobsToDelete { applied: 1, ..one };
-        assert_eq!(
-            delete_jobs(Lang::Ko, &applied).1,
-            "작업 1개를 지울까요?\n중지 1\n인스턴스에 적용됨 1"
-        );
-        assert_eq!(
-            delete_jobs(Lang::En, &applied).1,
-            "Delete 1 job?\n1 cancelled\n1 applied to an instance"
         );
         assert_eq!(size(0), "0 B");
         assert_eq!(size(812), "812 B");

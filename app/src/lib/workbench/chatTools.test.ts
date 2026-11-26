@@ -45,7 +45,7 @@ const job = (id: string): Job => ({
   can_open_instance: true, export_directory: null, export_automatic: false, source: 'en_us', target: 'ko_kr', model: 'ollama/translator',
   reasoning_effort: null, max_concurrent: 4, state: 'completed', pause: null,
   usage: { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 }, api_price_known: false,
-  is_example: false, is_mock: false, auto_publish: false, publication: null, publication_pending: false, created_ms: 1, updated_ms: 2,
+  is_example: false, is_mock: false, auto_publish: false, publication: null, publication_pending: false, applied: false, created_ms: 1, updated_ms: 2,
 });
 
 type Step = { call: string; args: Record<string, unknown> } | { text: string } | { refused: string; error: string } | { wait: Promise<unknown> };

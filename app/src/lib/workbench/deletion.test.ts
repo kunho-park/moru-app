@@ -28,7 +28,7 @@ function job(id: string, state: Job['state']): Job {
     export_directory: null, export_automatic: false, source: 'en_us', target: 'ko_kr', model: 'ollama/translator',
     reasoning_effort: null, max_concurrent: 15, state, pause: null, usage: { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 },
     api_price_known: false, is_example: false, is_mock: false, auto_publish: false, publication: null,
-    publication_pending: false, created_ms: 1, updated_ms: 2,
+    publication_pending: false, applied: false, created_ms: 1, updated_ms: 2,
   };
 }
 
@@ -100,4 +100,34 @@ test('a job that is translating, or retrying its failed rows, counts as running'
   wb.liveId = 'a';
   wb.retries.set('b', { busy: true, started: 0, done: 0, total: null, controlId: null, cancelled: false, outcome: null, error: null });
   expect([wb.jobRunning(a), wb.jobRunning(b), wb.jobRunning(c)]).toEqual([true, true, false]);
+});
+
+test('a job applied to its instance is left out of choosing and select-all until undo', async () => {
+  const applied = { ...job('a', 'completed'), applied: true };
+  let inInstance = true;
+  const client = {
+    kind: 'native',
+    call: async (command: string) => {
+      if (command === 'delete_jobs') return { deleted: [], refused: [{ id: 'a', reason: 'applied' }] };
+      if (command === 'undo_apply') { inInstance = false; return { status: 'undone', kept: 0 }; }
+      if (command === 'apply_to_instance') { inInstance = true; return { status: 'applied', applied: null }; }
+      if (command === 'apply_state') return { blocked: null, instance: 'Pack a', game: 'closed', language: 'ko_kr', can_enable: true, applied: null, other_job: false };
+      throw new Error(`unexpected ${command}`);
+    },
+  } as unknown as DesktopClient;
+  const wb = new WorkbenchState(client);
+  wb.connection = 'connected';
+  wb.jobs = [applied, job('b', 'completed')];
+  // The group's select-all and the ⋯ delete item take only jobs that may go.
+  expect(wb.jobs.filter(item => wb.jobDeletable(item)).map(item => item.id)).toEqual(['b']);
+  // The app refuses it all the same, and the notice counts it.
+  await wb.deleteJobs(['a']);
+  expect(wb.jobs.map(item => item.id)).toEqual(['a', 'b']);
+  expect(wb.notice).toEqual({ title: 'error', cause: '지우지 못한 작업 1 · 적용 중 1' });
+  // Undo frees it; applying again holds it once more.
+  await wb.applies.undo('a');
+  expect(inInstance).toBe(false);
+  expect(wb.jobs.filter(item => wb.jobDeletable(item)).map(item => item.id)).toEqual(['a', 'b']);
+  await wb.applies.apply('a', { language: true });
+  expect(wb.jobDeletable(wb.jobs.find(item => item.id === 'a')!)).toBe(false);
 });

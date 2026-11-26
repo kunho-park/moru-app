@@ -14,8 +14,12 @@ const OPTIONS_TEXT: &str = "version:3955\r\nresourcePacks:[\"vanilla\",\"mod_res
     lang:en_us\r\nkey_key.jump:key.keyboard.space\r\nmodded:[1,2]\r\n";
 const CHAPTER: &str = "config/ftbquests/quests/chapters/workbench.snbt";
 
-/// Applying never asks a native question or picks a folder.
-struct NoPrompts;
+/// Applying never asks a native question or picks a folder; only deleting a
+/// job asks, and it is answered yes.
+#[derive(Default)]
+struct NoPrompts {
+    asked: std::sync::atomic::AtomicUsize,
+}
 
 impl Shell for NoPrompts {
     fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
@@ -24,8 +28,11 @@ impl Shell for NoPrompts {
     fn pick_tool_path(&self, _: ToolPickKind, _: &str) -> Result<Option<PathBuf>, String> {
         panic!("applying never picks a file")
     }
-    fn confirm(&self, _: &str, _: &str) -> Result<bool, String> {
-        panic!("applying never asks a native question")
+    fn confirm(&self, title: &str, _: &str) -> Result<bool, String> {
+        assert_eq!(title, "작업 삭제", "applying never asks a native question");
+        self.asked
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(true)
     }
     fn open_browser(&self, _: &url::Url) -> Result<(), String> {
         panic!("applying never opens a browser")
@@ -37,6 +44,7 @@ struct Fixture {
     root: PathBuf,
     pack: PathBuf,
     wb: Workbench,
+    shell: Arc<NoPrompts>,
 }
 
 impl Fixture {
@@ -70,6 +78,7 @@ impl Fixture {
         fs::write(pack.join("options.txt"), OPTIONS_TEXT).unwrap();
         fs::create_dir_all(pack.join("logs")).unwrap();
         fs::write(pack.join("logs/latest.log"), "[main/INFO]: Stopping!\n").unwrap();
+        let shell = Arc::new(NoPrompts::default());
         let wb = Workbench::new(
             root.join("data"),
             Environment::Portable {
@@ -77,7 +86,7 @@ impl Fixture {
                 model_origin: None,
                 web_origin: None,
             },
-            Arc::new(NoPrompts),
+            shell.clone(),
         )
         .unwrap();
         wb.select(pack.clone(), false).unwrap();
@@ -86,6 +95,7 @@ impl Fixture {
             root,
             pack,
             wb,
+            shell,
         }
     }
 
@@ -694,5 +704,33 @@ async fn after_undo_a_scan_is_what_it_was_before_applying() {
     let before = scanned(&f, "ko_kr").await;
     f.applied("one").await;
     f.undo("one").await.unwrap();
+    assert_eq!(scanned(&f, "ko_kr").await, before);
+}
+
+#[tokio::test]
+async fn an_applied_job_is_kept_until_it_is_undone() {
+    let f = Fixture::new();
+    let job = f.job("one");
+    let before = scanned(&f, "ko_kr").await;
+    f.applied("one").await;
+    let delete = || async {
+        serde_json::to_value(f.wb.delete_jobs(vec!["one".into()]).await.unwrap()).unwrap()
+    };
+    // Nothing else could go, so nothing was asked.
+    assert_eq!(
+        delete().await,
+        json!({"deleted": [], "refused": [{"id": "one", "reason": "applied"}]})
+    );
+    assert_eq!(f.shell.asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+    // The job, its backup and its note stay, so a new job still reads the originals.
+    assert!(job.dir.join(STORE).join(RECEIPT).is_file());
+    assert!(f.wb.has_apply(&job));
+    assert_eq!(scanned(&f, "ko_kr").await, before);
+    f.undo("one").await.unwrap();
+    assert_eq!(delete().await, json!({"deleted": ["one"], "refused": []}));
+    assert_eq!(f.shell.asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(!job.dir.exists());
+    // The instance is as it was, and a scan reads it as it is.
+    assert!(!f.pack.join("resourcepacks").exists());
     assert_eq!(scanned(&f, "ko_kr").await, before);
 }

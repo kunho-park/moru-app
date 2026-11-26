@@ -205,7 +205,7 @@
           <button onclick={beginRename}><Pencil size={15} />{labels[2]}</button>
           <button onclick={() => { actionsMenu.open = false; wb.saveJobLog(job!); }}><FileText size={15} />{labels[3]}</button>
           {#if wb.liveId === job.id}<button class="danger-text" disabled={!run?.canInterrupt || run.signal === 'cancel'} onclick={() => { actionsMenu.open = false; wb.open('cancel',job!.id); }}><X size={15} />{wb.text.cancelJob}</button>{/if}
-          <button class="danger-text" disabled={wb.jobRunning(job) || wb.deleting} onclick={() => { actionsMenu.open = false; void wb.deleteJobs([job!.id]); }}><Trash size={15} />{wb.text.deleteJob}</button>
+          <button class="danger-text" disabled={!wb.jobDeletable(job) || wb.deleting} title={job.applied ? wb.text.appliedStatus : undefined} onclick={() => { actionsMenu.open = false; void wb.deleteJobs([job!.id]); }}><Trash size={15} />{wb.text.deleteJob}</button>
         </div>
       </details>
     {/if}

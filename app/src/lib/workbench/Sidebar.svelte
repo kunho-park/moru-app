@@ -26,7 +26,7 @@
   let choosing = $derived(selecting && wb.jobs.length > 0);
   // The icon rail opens as a drawer over the conversation to choose jobs.
   let drawer = $derived(choosing && rail);
-  let picked = $derived(wb.jobs.filter((job) => selected.has(job.id) && !wb.jobRunning(job)));
+  let picked = $derived(wb.jobs.filter((job) => selected.has(job.id) && wb.jobDeletable(job)));
 
   async function toggleSearch() {
     finding = !finding;
@@ -86,13 +86,14 @@
   {#if job.instance?.icon}<img class="job-icon" src={job.instance.icon} alt="" />{:else}<PackMark name={jobName(job)} />{/if}
   <span class="side-label min-w-0">
     <strong class="name-original block truncate text-fg">{jobName(job)}</strong>
-    <small class="block truncate subtle">{job.instance?.version ? `${job.instance.version} · ` : ''}{wb.text[wb.jobStatus(job)]}</small>
+    <!-- While choosing, an applied job says why it cannot be chosen. -->
+    <small class="block truncate subtle">{job.instance?.version ? `${job.instance.version} · ` : ''}{choosing && job.applied ? wb.text.appliedStatus : wb.text[wb.jobStatus(job)]}</small>
   </span>
 {/snippet}
 
 {#snippet jobRows(jobs: Job[], label: string)}
   {#if jobs.length}
-    {@const open = jobs.filter((job) => !wb.jobRunning(job))}
+    {@const open = jobs.filter((job) => wb.jobDeletable(job))}
     {@const chosen = open.filter((job) => selected.has(job.id)).length}
     <h2 class="sidebar-heading">
       {#if choosing}
@@ -110,9 +111,9 @@
       {#each jobs as job (job.id)}
         <li>
           {#if choosing}
-            {@const running = wb.jobRunning(job)}
-            <label class={['side-action job pick', { locked: running }]} title={job.modpack}>
-              <input type="checkbox" checked={!running && selected.has(job.id)} disabled={running}
+            {@const locked = !wb.jobDeletable(job)}
+            <label class={['side-action job pick', { locked }]} title={job.modpack}>
+              <input type="checkbox" checked={!locked && selected.has(job.id)} disabled={locked}
                 onchange={(event) => choose([job], event.currentTarget.checked)} />
               {@render face(job)}
             </label>

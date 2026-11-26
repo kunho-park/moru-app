@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
-import type { DesktopClient, ExistingTranslation, Scan, Settings } from './ipc';
+import type { DesktopClient, ExistingTranslation, Job, Scan, Settings } from './ipc';
 import { translationDefaults } from './translationDefaults';
 
 // Compile runes modules (`*.svelte.ts`) so the real workbench state runs here.
@@ -48,6 +48,7 @@ function client(answer: () => Promise<ExistingTranslation | null>, calls: Call[]
       if (command === 'scan_selected') return Promise.resolve(scan);
       if (command === 'existing_translation') return answer();
       if (command === 'open_existing') return Promise.resolve(null);
+      if (command === 'publish_job') return Promise.resolve({ url: 'https://moru.gg/ko/pack/mine', pack_id: 'mine' });
       return Promise.reject(new Error(`unexpected ${command}`));
     },
   } as unknown as DesktopClient;
@@ -132,4 +133,50 @@ test('받기 opens the page the backend checked, by pack id', async () => {
   const lookup = new ExistingLookup(client(async () => found, calls));
   await lookup.open(found);
   expect(calls).toEqual([{ command: 'open_existing', args: { packId: 'exact', url: 'https://moru.gg/ko/pack/exact' } }]);
+});
+
+test('a publication of the pack, or 새 번역, asks moru.gg afresh', async () => {
+  let answer: ExistingTranslation | null = null;
+  const { wb, asked } = workbench(async () => answer);
+  await wb.scanSelected();
+  answer = found;
+  // Answered for the session: published meanwhile, still nothing shown.
+  await wb.scanSelected();
+  expect(asked()).toHaveLength(1);
+  expect(wb.existing.offer(folder, 'ko_kr')).toBeNull();
+
+  const job: Job = {
+    id: 'mine', modpack: folder, display_name: null, instance: null, can_open_instance: false, export_directory: null,
+    export_automatic: false, source: 'en_us', target: 'ko_kr', model: 'ollama/translator', reasoning_effort: null, max_concurrent: 15,
+    state: 'completed', pause: null, usage: { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 },
+    api_price_known: false, is_example: false, is_mock: false, auto_publish: false, publication: null, publication_pending: false, applied: false,
+    created_ms: 1, updated_ms: 2,
+  };
+  wb.jobs = [job];
+  await wb.publish(job);
+  await wb.scanSelected();
+  expect(asked()).toHaveLength(2);
+  expect(wb.existing.offer(folder, 'ko_kr')).toEqual(found);
+
+  wb.translateAnyway();
+  wb.newJob();
+  wb.folder = folder;
+  await wb.scanSelected();
+  expect(asked()).toHaveLength(3);
+  // 새 번역 also brings back a card declined before.
+  expect(wb.existing.offer(folder, 'ko_kr')).toEqual(found);
+});
+
+test('an answer asked before a publication is dropped', async () => {
+  const calls: Call[] = [];
+  const stale = Promise.withResolvers<ExistingTranslation | null>();
+  const lookup = new ExistingLookup(client(() => stale.promise, calls));
+  lookup.ask(folder, 'ko_kr');
+  lookup.forget(folder, 'ko_kr');
+  stale.resolve(null);
+  await stale.promise;
+  await lookup.settle(folder, 'ko_kr', 0);
+  // Not cached: the next check asks again.
+  lookup.ask(folder, 'ko_kr');
+  expect(calls.filter(call => call.command === 'existing_translation')).toHaveLength(2);
 });

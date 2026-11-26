@@ -51,6 +51,11 @@ export function refusal(wb: WorkbenchState, turn: Turn): TurnStop | null {
   return null;
 }
 
+/** The answer a stopped message's tool calls get: nothing was done. */
+export function stopReply(cause: TurnStop): ToolReply {
+  return { status: 'failed', error: stoppedFor[cause] };
+}
+
 const stoppedFor: Record<TurnStop, string> = {
   left: 'Stopped: the person left this conversation. Nothing was done.',
   pack: 'Stopped: the attached pack or its languages changed. Nothing was done.',

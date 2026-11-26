@@ -15,7 +15,7 @@ import { ReviewDesk } from './ReviewDesk.svelte';
 import { isReviewRequest } from './reviewCopy';
 import { matchingPacks, packIntent, type PackIntent } from './packIntent';
 import type { ToolGroup } from './toolboxCopy';
-import { chatState, runTool, ToolCard, Turn, type TurnStop } from './chatTools.svelte';
+import { chatState, runTool, stopReply, ToolCard, Turn, type TurnStop } from './chatTools.svelte';
 
 export type Surface = 'lanes' | 'terms' | 'review' | 'log' | 'publish';
 export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'pause' | 'cancel' | 'pictures' | 'world' | 'toolbox';
@@ -45,9 +45,12 @@ const refusalCopy: Record<Exclude<JobRefusal['reason'], 'missing'>, Key> = {
   running: 'refusedRunning', busy: 'refusedBusy', applied: 'refusedApplied', invalid: 'refusedInvalid', failed: 'refusedFailed',
 };
 
-/** A translate request keeps the pack it was answered with, so a later pick never rewrites history. */
+/** A translate request keeps the pack it was answered with, so a later pick never rewrites history.
+ * `pack: null`: sent to the chat model with no pack, and never bound to a later pick.
+ * `stopped`: where a chat message ended because the person moved on. */
 type Entry = { id: number; at: number } & (
-  { kind: 'user' | 'assistant'; text: string; pack?: { path: string; name: string } } | { kind: 'tool'; card: ToolCard }
+  { kind: 'user' | 'assistant'; text: string; pack?: { path: string; name: string } | null } | { kind: 'tool'; card: ToolCard }
+  | { kind: 'stopped'; cause: TurnStop }
 );
 /** One conversation: a new translation's, or a job's. */
 export class Thread {
@@ -58,8 +61,8 @@ export class Thread {
   entries = $state<Entry[]>([]);
   #next = 0;
 
-  text(kind: 'user' | 'assistant', text: string): number {
-    this.entries.push({ id: ++this.#next, at: Date.now(), kind, text });
+  text(kind: 'user' | 'assistant', text: string, pack?: { path: string; name: string } | null): number {
+    this.entries.push({ id: ++this.#next, at: Date.now(), kind, text, pack });
     return this.#next;
   }
   drop(id: number): void {
@@ -72,6 +75,9 @@ export class Thread {
   }
   tool(card: ToolCard): void {
     this.entries.push({ id: ++this.#next, at: Date.now(), kind: 'tool', card });
+  }
+  ended(cause: TurnStop): void {
+    this.entries.push({ id: ++this.#next, at: Date.now(), kind: 'stopped', cause });
   }
 }
 
@@ -526,6 +532,8 @@ export class WorkbenchState {
     // A new conversation takes the draft's place: its message in flight stops.
     this.stopTurn(this.#turn, 'left');
     this.#showDraft();
+    // A pack picked again is asked about afresh.
+    if (this.folder) this.existing.forget(this.folder);
     this.folder = null;
     this.selectedInstance = null;
     this.example = false;
@@ -546,6 +554,7 @@ export class WorkbenchState {
   stopTurn(turn: Turn | null, cause: TurnStop): void {
     if (!turn || turn.stopped) return;
     turn.stop(cause);
+    turn.thread.ended(cause);
     void this.client.call('chat_cancel', { turn: turn.id }).catch(() => {});
   }
 
@@ -753,7 +762,10 @@ export class WorkbenchState {
         : await this.client.call('start_job', { ...this.pair, allowUpload }, accept);
       run.finish(result);
       this.#upsert(result.job);
-      if (result.publication) this.#upsert({ ...result.job, publication: result.publication });
+      if (result.publication) {
+        this.#upsert({ ...result.job, publication: result.publication });
+        this.existing.forget(result.job.modpack, result.job.target);
+      }
     } catch (error) {
       const detail = errorDetail(error);
       // Declining the start prompt sent nothing: the job stays as the backend left it.
@@ -870,6 +882,8 @@ export class WorkbenchState {
       await this.#reloadJob(job.id);
       throw error;
     } finally {
+      // Published, or perhaps registered with the answer lost: moru.gg is asked again next time.
+      this.existing.forget(job.modpack, job.target);
       this.publishing.delete(job.id);
     }
   }
@@ -998,7 +1012,7 @@ export class WorkbenchState {
     const path = this.folder;
     if (!path) return;
     for (const entry of this.#draft.entries) {
-      if (entry.kind === 'user' && !entry.pack && packIntent(entry.text)?.translate) entry.pack = { path, name: this.folderName };
+      if (entry.kind === 'user' && entry.pack === undefined && packIntent(entry.text)?.translate) entry.pack = { path, name: this.folderName };
     }
   }
 
@@ -1105,14 +1119,19 @@ export class WorkbenchState {
     const turn = new Turn(thread, jobId, jobId ? null : this.folder, { ...this.pair });
     this.stopTurn(this.#turn, 'left');
     this.#turn = turn;
-    const sent = thread.text('user', text);
+    // The message keeps the pack it was sent about, whatever is picked later.
+    const sent = thread.text('user', text, !jobId && this.folder ? { path: this.folder, name: this.folderName } : null);
     thread.inFlight = true;
     try {
       const result = await this.client.call('chat', { text, id: thread.session, state, turn: turn.id }, (message) => {
-        if (message.event === 'text') thread.append(message.text);
+        if (message.event === 'allowed') this.#allowChat(message.models);
+        // A stopped message adds nothing more; a call already on its way is turned down.
+        else if (turn.stopped) {
+          if (message.event === 'call') void this.client.call('chat_reply', { call: message.call, reply: stopReply(turn.stopped) }).catch(() => {});
+        }
+        else if (message.event === 'text') thread.append(message.text);
         else if (message.event === 'call') void this.#runTool(turn, message);
-        else if (message.event === 'refused') thread.tool(ToolCard.refused(message.tool, message.error));
-        else this.#allowChat(message.models);
+        else thread.tool(ToolCard.refused(message.tool, message.error));
       });
       thread.session = result.id;
     } catch (error) {

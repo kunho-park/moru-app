@@ -272,8 +272,9 @@ test('a late start for pack A starts nothing once the person opened 새 번역 a
   expect(calls.map(call => call.command)).not.toContain('start_job');
   expect(calls.filter(call => call.command === 'chat_cancel')).toHaveLength(1);
   expect(replies).toEqual([{ status: 'failed', error: 'Stopped: the person left this conversation. Nothing was done.' }]);
-  const [card] = asked.entries.flatMap(entry => entry.kind === 'tool' ? [entry.card] : []);
-  expect([card?.status, card?.stopped]).toEqual(['cancelled', 'left']);
+  // The message ends with a marker in its own turn; the late call adds no card.
+  expect(asked.entries.map(entry => entry.kind)).toEqual(['user', 'stopped']);
+  expect(asked.entries[1]).toMatchObject({ kind: 'stopped', cause: 'left' });
   // B's draft is as the person left it.
   expect(wb.folder).toBe(beta.path);
   expect(wb.thread.entries).toEqual([]);
@@ -292,7 +293,12 @@ test('a late start stops when the person picks another pack in the same draft', 
   await sent;
   expect(calls.map(call => call.command)).not.toContain('start_job');
   expect(replies[0]).toMatchObject({ status: 'failed' });
-  expect(cards(wb)[0]).toMatchObject({ status: 'cancelled', stopped: 'pack' });
+  // The person's message still names pack A, and the turn ends with why it stopped.
+  expect(JSON.parse(JSON.stringify(wb.thread.entries))).toMatchObject([
+    { kind: 'user', text: '번역해줘', pack: { path: alpha.path, name: 'Alpha' } },
+    { kind: 'stopped', cause: 'pack' },
+  ]);
+  expect(cards(wb)).toEqual([]);
   expect(wb.folder).toBe(beta.path);
 });
 

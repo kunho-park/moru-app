@@ -2,10 +2,9 @@
 //! answers reach the model.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use moru_agent::{AgentHandle, ToolOutput};
+use moru_agent::{AgentHandle, CancellationToken, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -46,9 +45,9 @@ pub(crate) struct Chats {
 /// A turn the window may stop. Without a handle it was stopped before it ran.
 struct Turn {
     handle: Option<AgentHandle>,
-    /// Seen by every later model call, so a stop that lands before the run
-    /// begins still ends it.
-    stopped: Arc<AtomicBool>,
+    /// Watched by every model call of the turn, so a stop closes the request
+    /// in flight and one that lands before the run begins still ends it.
+    stopped: CancellationToken,
 }
 
 /// One call waiting for its answer. Dropping it stops the wait, so a late
@@ -94,7 +93,7 @@ impl Chats {
         &self,
         turn: Uuid,
         handle: AgentHandle,
-        stopped: Arc<AtomicBool>,
+        stopped: CancellationToken,
     ) -> Option<Running<'_>> {
         let mut turns = lock(&self.turns);
         if turns.get(&turn).is_some_and(|turn| turn.handle.is_none()) {
@@ -114,7 +113,7 @@ impl Chats {
                 handle: Some(handle),
                 stopped,
             }) => {
-                stopped.store(true, Ordering::SeqCst);
+                stopped.cancel();
                 handle.abort();
             }
             Some(_) => {}
@@ -123,7 +122,8 @@ impl Chats {
                 if turns.len() >= 64 {
                     turns.retain(|_, turn| turn.handle.is_some());
                 }
-                let stopped = Arc::new(AtomicBool::new(true));
+                let stopped = CancellationToken::new();
+                stopped.cancel();
                 turns.insert(
                     turn,
                     Turn {

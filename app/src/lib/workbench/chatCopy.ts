@@ -40,8 +40,8 @@ const words = {
   skipped: ['건너뜀', 'Skipped', 'スキップ済み', '已跳过'],
   answer: ['답', 'Answer', '回答', '回答'],
   statusCancelled: ['중단됨', 'Stopped', '中断', '已中止'],
-  stoppedLeft: ['대화를 떠나 멈춤', 'You left the conversation', '会話を離れたため停止', '已离开对话，已停止'],
-  stoppedPack: ['모드팩이 바뀌어 멈춤', 'The pack changed', 'Modpack が変わったため停止', '整合包已更改，已停止'],
+  stoppedLeft: ['다른 대화로 옮김', 'Moved to another conversation', '別の会話に移動', '已切换到其他对话'],
+  stoppedPack: ['모드팩·언어가 바뀜', 'Pack or languages changed', 'Modpack・言語が変更', '整合包或语言已更改'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 
 export type ChatWord = keyof typeof words;

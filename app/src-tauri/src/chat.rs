@@ -4,14 +4,14 @@
 
 use std::fs;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use moru_agent::model::EventBoxStream;
 use moru_agent::{
-    Agent, AgentEvent, AgentMessage, CompactionSettings, CostLedger, ModelClient, ModelSlot,
-    RequestOptions, RetryPolicy, RoleModels, Session,
+    Agent, AgentEvent, AgentMessage, CancellationToken, CompactionSettings, CostLedger,
+    ModelClient, ModelSlot, RequestOptions, RetryPolicy, RoleModels, Session,
 };
 use moru_llm::{AssistantMessage, ErrorReason, Event, Model, Request, StopReason};
 use serde::Serialize;
@@ -101,8 +101,9 @@ struct BudgetedModel {
     remaining: Arc<AtomicU8>,
     /// Each call's deadline.
     timeout: Duration,
-    /// Set when the window stops the turn.
-    stopped: Arc<AtomicBool>,
+    /// Cancelled when the window stops the turn: no call starts, and the one
+    /// in flight is dropped with its connection.
+    stopped: CancellationToken,
 }
 
 impl ModelClient for BudgetedModel {
@@ -111,7 +112,7 @@ impl ModelClient for BudgetedModel {
     }
 
     fn stream(&self, request: &Request) -> EventBoxStream {
-        if self.stopped.load(Ordering::SeqCst) {
+        if self.stopped.is_cancelled() {
             return Box::pin(futures_util::stream::iter([
                 Event::Start,
                 failure(self.model(), STOPPED),
@@ -133,6 +134,7 @@ impl ModelClient for BudgetedModel {
             ending: None,
             model: self.model().clone(),
             at: tokio::time::Instant::now() + self.timeout,
+            stopped: self.stopped.clone(),
         };
         Box::pin(futures_util::stream::unfold(
             state,
@@ -141,16 +143,21 @@ impl ModelClient for BudgetedModel {
                     return Some((event, state));
                 }
                 let inner = state.inner.as_mut()?;
-                match tokio::time::timeout_at(state.at, inner.next()).await {
+                let next = tokio::select! {
+                    biased;
+                    () = state.stopped.cancelled() => Err(STOPPED),
+                    next = tokio::time::timeout_at(state.at, inner.next()) => next.map_err(|_| TIMED_OUT),
+                };
+                match next {
                     Ok(Some(event)) => {
                         state.started |= matches!(event, Event::Start);
                         Some((event, state))
                     }
                     Ok(None) => None,
-                    Err(_) => {
-                        // Dropping the stream drops the request.
+                    Err(text) => {
+                        // Dropping the stream drops the request and closes its connection.
                         state.inner = None;
-                        let error = failure(&state.model, TIMED_OUT);
+                        let error = failure(&state.model, text);
                         if state.started {
                             Some((error, state))
                         } else {
@@ -171,6 +178,7 @@ struct Deadline {
     ending: Option<Event>,
     model: Model,
     at: tokio::time::Instant,
+    stopped: CancellationToken,
 }
 
 fn failure(model: &Model, text: &str) -> Event {
@@ -321,7 +329,7 @@ impl Workbench {
             .map_or(lead_rated, |model| rated(model.model()));
         let ledger = Arc::new(CostLedger::new());
         let remaining = Arc::new(AtomicU8::new(MAX_CHAT_CALLS));
-        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped = CancellationToken::new();
         let role = |name: &str, client: Box<dyn ModelClient>| {
             Arc::new(
                 RoleModels::new(

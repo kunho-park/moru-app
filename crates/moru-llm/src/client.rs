@@ -200,15 +200,13 @@ impl Job {
             return;
         }
         let mut events = Vec::new();
-        let outcome = drive(
-            &http,
-            &protocol,
-            &wire,
-            decoder.as_mut(),
-            &sender,
-            &mut events,
-        )
-        .await;
+        // A dropped stream ends the request at once, also while the provider
+        // has not answered: dropping `drive` closes the connection.
+        let outcome = tokio::select! {
+            biased;
+            () = sender.closed() => return,
+            outcome = drive(&http, &protocol, &wire, decoder.as_mut(), &sender, &mut events) => outcome,
+        };
         let last = match outcome {
             Ok(()) => match decoder.end(&mut events) {
                 Ok(()) => {

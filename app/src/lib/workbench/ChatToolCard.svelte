@@ -12,7 +12,7 @@
     running: 'statusRunning', done: 'statusDone', declined: 'statusDeclined', failed: 'statusFailed', refused: 'statusRefused',
     cancelled: 'statusCancelled',
   } as const satisfies Record<ToolStatus, keyof ReturnType<typeof chatCopy>>;
-  let summary = $derived(card.stopped ? t[card.stopped === 'left' ? 'stoppedLeft' : 'stoppedPack'] : card.summary);
+  let summary = $derived(card.summary);
 </script>
 
 {#if card.question}

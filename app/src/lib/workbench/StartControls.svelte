@@ -76,8 +76,8 @@
 {/key}
 
 <style>
-  /* Docked to the conversation's bottom edge so 번역 시작 stays in reach in a small window. */
-  .start-dock { position: sticky; bottom: 0; z-index: 2; container-type: inline-size; padding-block: 8px; background: var(--bg); }
+  /* The conversation pins this row above the composer; the container sizes the card. */
+  .start-dock { container-type: inline-size; }
   .start-card { display: grid; gap: 8px; padding: 8px 8px 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface); }
   .start-card:focus-visible { outline: 2px solid var(--cream); outline-offset: 2px; }
   .start-facts { min-width: 0; }

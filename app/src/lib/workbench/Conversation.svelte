@@ -9,9 +9,11 @@
   import PackMark from './PackMark.svelte';
   import { launcherName, loaderLabel } from './launcherCopy';
   import { settingsCopy } from './settingsCopy';
+  import { chatCopy } from './chatCopy';
   import ChatToolCard from './ChatToolCard.svelte';
   import Draft from './Draft.svelte';
   import CompletionShare from './CompletionShare.svelte';
+  import ExistingCard from './ExistingCard.svelte';
   import FailedRetry from './FailedRetry.svelte';
   import StartControls from './StartControls.svelte';
   import WorkerActivity from './WorkerActivity.svelte';
@@ -92,6 +94,11 @@
     return -1;
   });
   let scan = $derived(run && wb.scan?.folder === job?.modpack && wb.scan?.source === job?.source && wb.scan?.target === job?.target ? wb.scan : null);
+  // The current action — the start row, moru.gg's card in its place, or the resume row — is pinned
+  // above the composer however much conversation comes before it.
+  let existing = $derived(!job && wb.checked && wb.settings?.check_existing ? wb.existing.offer(wb.folder, wb.pair.target) : null);
+  let draftAction = $derived(!job && Boolean(wb.checked?.pending) && !(wb.live && !wb.liveId));
+  let jobAction = $derived(Boolean(job && !reviewing && ((job.is_mock && job.state === 'paused') || wb.canResume(job))));
   // A reply in flight holds the composer, except for the answer to the chat model's question.
   let blocked = $derived(wb.thread.inFlight && !wb.thread.asking);
   let waiting = $derived(blocked && !wb.thread.entries.some(entry => entry.kind === 'tool' && entry.card.status === 'running'));
@@ -100,7 +107,7 @@
     const last = thread.entries.at(-1);
     if (!last) return;
     if (last.kind === 'tool') void [last.card.status, last.card.summary, last.card.answer];
-    else last.text;
+    else if (last.kind !== 'stopped') last.text;
     untrack(() => {
       const nearEnd = scroll && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
       if (nearEnd || last.kind === 'user') void tick().then(() => { if (scroll) scroll.scrollTop = scroll.scrollHeight; });
@@ -155,6 +162,9 @@
           {#each entries as entry (entry.id)}
             {#if entry.kind === 'tool'}
               <ChatToolCard {wb} card={entry.card} />
+            {:else if entry.kind === 'stopped'}
+              {@const chat = chatCopy(wb.locale)}
+              <p class="factline" role="status"><X size={13} strokeWidth={1.5} aria-hidden="true" />{chat.statusCancelled} · {chat[entry.cause === 'left' ? 'stoppedLeft' : 'stoppedPack']}</p>
             {:else}
               <article class={['message', { 'user-message': entry.kind === 'user' }]}>
                 <header>
@@ -279,11 +289,6 @@
         {/if}
         {#if job.state === 'completed'}<CompletionShare {wb} {job} />{/if}
         {#if run?.workers.rows.length}<details class="completed-workers"><summary>{wb.text.workerRecord} · {words.retained} {wb.number(run.workers.rows.length)}</summary><WorkerActivity {wb} /></details>{/if}
-        {#if job.is_mock && job.state === 'paused'}
-          <div><button type="button" class="control" onclick={() => wb.open('toolbox')}>{wb.text.toolbox}</button></div>
-        {:else if wb.canResume(job)}
-          <StartControls {wb} {job} />
-        {/if}
         {#if result && totals}
           <div class="result-band stack">
             <dl class="result-figures">
@@ -315,6 +320,19 @@
           </div>
         {/if}
         {/if}
+      {/if}
+      {#if draftAction || jobAction}
+        <div class="action-dock">
+          {#if job?.is_mock && job.state === 'paused'}
+            <div><button type="button" class="control" onclick={() => wb.open('toolbox')}>{wb.text.toolbox}</button></div>
+          {:else if job}
+            <StartControls {wb} {job} />
+          {:else if existing}
+            <ExistingCard {wb} found={existing} />
+          {:else}
+            <StartControls {wb} />
+          {/if}
+        </div>
       {/if}
     </div>
   </div>
@@ -369,6 +387,8 @@
   .pack-header { display: flex; flex: none; align-items: center; gap: 12px; min-height: 60px; padding: 8px 20px; border-bottom: 1px solid var(--line-soft); }
   .pack-header h1 { margin: 0 0 2px; font-size: var(--text-md); }
   .conversation-track { display: flex; flex-direction: column; justify-content: flex-end; min-height: 100%; width: min(100%, 810px); margin: 0 auto; padding: 16px 24px; gap: 12px; }
+  /* Sticky within the whole track, so the current action stays in view while the history scrolls. */
+  .action-dock { position: sticky; bottom: 0; z-index: 2; padding-block: 8px; background: var(--bg); }
   .review-meta { color:var(--fg-muted); font-size:var(--text-xs); }
   .reviewing .conversation-track { height:100%; justify-content:flex-start; gap:10px; }
   .reviewing .conversation-track > :first-child { margin-top:auto; }

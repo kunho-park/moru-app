@@ -41,8 +41,8 @@
 </div>
 
 <style>
-  /* Docked where the start row sits, so the choice stays in reach in a small window. */
-  .existing-dock { position: sticky; bottom: 0; z-index: 2; container-type: inline-size; padding-block: 8px; background: var(--bg); }
+  /* The conversation pins this card where the start row sits; the container sizes it. */
+  .existing-dock { container-type: inline-size; }
   .existing-card { display: grid; gap: 8px; padding: 8px 8px 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface); }
   .existing-card:focus-visible { outline: 2px solid var(--cream); outline-offset: 2px; }
   .existing-card .factline { min-width: 0; }

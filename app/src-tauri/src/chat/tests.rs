@@ -823,7 +823,7 @@ async fn a_call_that_outlives_its_deadline_fails_the_message() {
         client: Box::new(Shared(model)),
         remaining: Arc::new(AtomicU8::new(1)),
         timeout: Duration::from_millis(50),
-        stopped: Arc::new(AtomicBool::new(false)),
+        stopped: CancellationToken::new(),
     };
     let events: Vec<Event> = budgeted.stream(&Request::default()).collect().await;
     let Some(Event::Error { message, .. }) = events.last() else {
@@ -837,4 +837,49 @@ async fn a_call_that_outlives_its_deadline_fails_the_message() {
         panic!("{events:?}");
     };
     assert_eq!(message.error_message.as_deref(), Some(OVER_BUDGET));
+}
+
+#[tokio::test]
+async fn stopping_a_turn_closes_its_model_connection_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let origin = Url::parse(&format!("http://{}/", server.local_addr().unwrap())).unwrap();
+    let wb = workbench(temp.path(), Prompts::new(None), Some(origin));
+    wb.save_settings(Settings {
+        lead_model: "ollama/fixture".into(),
+        ..Settings::default()
+    })
+    .await
+    .unwrap();
+    let turn = Uuid::new_v4();
+    let chatting = wb.clone();
+    let chat = tokio::spawn(async move {
+        chatting
+            .chat("hi".into(), None, None, Some(turn), |_| {})
+            .await
+    });
+    let (mut socket, _) = server.accept().await.unwrap();
+    request(&mut socket).await;
+    // The model starts its answer, then keeps everyone waiting.
+    socket
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .await
+        .unwrap();
+    wb.chat_cancel(turn).await.unwrap();
+    let mut rest = [0; 64];
+    let closed = tokio::time::timeout(Duration::from_secs(1), socket.read(&mut rest)).await;
+    assert!(
+        matches!(closed, Ok(Ok(0) | Err(_))),
+        "the stopped request kept its connection open"
+    );
+    let Err(error) = chat.await.unwrap() else {
+        panic!("a stopped message finished");
+    };
+    assert!(error.starts_with("chat-cancelled: "), "{error}");
+    // Nothing more goes to the model.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), server.accept())
+            .await
+            .is_err()
+    );
 }

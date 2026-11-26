@@ -28,9 +28,10 @@ export class ExistingLookup {
   ask(folder: string, target: string): void {
     const key = keyOf(folder, target);
     if (this.#answers.has(key) || this.#asking.has(key)) return;
-    const asked = this.#client.call('existing_translation', { folder, target })
-      .then(found => { this.#answers.set(key, found); }, () => {})
-      .finally(() => this.#asking.delete(key));
+    // An answer asked before `forget` is dropped: it may predate a publication.
+    const asked: Promise<void> = this.#client.call('existing_translation', { folder, target })
+      .then(found => { if (this.#asking.get(key) === asked) this.#answers.set(key, found); }, () => {})
+      .finally(() => { if (this.#asking.get(key) === asked) this.#asking.delete(key); });
     this.#asking.set(key, asked);
   }
 
@@ -56,6 +57,21 @@ export class ExistingLookup {
 
   decline(folder: string, target: string): void {
     this.#declined.add(keyOf(folder, target));
+  }
+
+  /** Ask moru.gg afresh next time, for one language or every one: after this
+   * pack was published, or on 새 번역. */
+  forget(folder: string, target?: string): void {
+    const keys = [...this.#answers.keys(), ...this.#asking.keys(), ...this.#late, ...this.#declined];
+    for (const key of keys) {
+      // Targets are locale codes, never with a newline: the folder follows the first one.
+      const [code, ...path] = key.split('\n');
+      if (path.join('\n') !== folder || (target !== undefined && code !== target)) continue;
+      this.#answers.delete(key);
+      this.#asking.delete(key);
+      this.#late.delete(key);
+      this.#declined.delete(key);
+    }
   }
 
   /** 받기: the translation's page on moru.gg. */

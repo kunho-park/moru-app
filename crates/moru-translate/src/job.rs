@@ -109,6 +109,9 @@ pub enum PauseReason {
     /// Throttled with nothing getting through for longer than a per-minute
     /// window lasts.
     RateLimit,
+    /// The job's journal could not be written: what was decided stays
+    /// unannounced until a resumed run records it.
+    Journal,
 }
 
 impl PauseReason {
@@ -117,6 +120,7 @@ impl PauseReason {
             PauseReason::User => "user",
             PauseReason::Quota => "quota",
             PauseReason::RateLimit => "rate_limit",
+            PauseReason::Journal => "journal",
         }
     }
 }
@@ -757,6 +761,9 @@ impl CheckpointState {
 pub struct Checkpoint {
     path: PathBuf,
     lock: Mutex<()>,
+    /// Record kinds a test makes fail to be written.
+    #[cfg(test)]
+    failing: Mutex<HashSet<&'static str>>,
 }
 
 impl Checkpoint {
@@ -764,6 +771,19 @@ impl Checkpoint {
         Checkpoint {
             path,
             lock: Mutex::new(()),
+            #[cfg(test)]
+            failing: Mutex::default(),
+        }
+    }
+
+    /// Make writing `kind` records fail, or work again.
+    #[cfg(test)]
+    pub(crate) fn fail(&self, kind: &'static str, failing: bool) {
+        let mut kinds = self.failing.lock().unwrap_or_else(|e| e.into_inner());
+        if failing {
+            kinds.insert(kind);
+        } else {
+            kinds.remove(kind);
         }
     }
 
@@ -787,6 +807,18 @@ impl Checkpoint {
     }
 
     fn append(&self, record: Map<String, Value>) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(kind) = record.get("t").and_then(Value::as_str)
+            && self
+                .failing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(kind)
+        {
+            return Err(io::Error::other(format!(
+                "{kind} records fail in this test"
+            )));
+        }
         let mut data = Self::line(record);
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(parent) = self.path.parent() {

@@ -1051,7 +1051,15 @@ impl<'a> Lane<'a> {
             // Durable before it is reported: progress the user saw is
             // progress a resumed run keeps.
             if let Some(checkpoint) = self.checkpoint {
-                let _ = checkpoint.record_batch(&prepared.rel, &settled, wave == Wave::Unchanged);
+                let journaled =
+                    checkpoint.record_batch(&prepared.rel, &settled, wave == Wave::Unchanged);
+                // A reconcile answer the journal lacks must not be the one
+                // a resumed run settles from: stop and redo it then.
+                if let Err(error) = journaled
+                    && wave == Wave::Reconcile
+                {
+                    self.journal_failed(&error);
+                }
             }
             if wave != Wave::Reconcile {
                 self.observe(prepared, &answered, result.request, seen);

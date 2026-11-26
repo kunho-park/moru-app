@@ -328,6 +328,16 @@ fn ledger_records_replay_and_old_journals_have_none() {
     );
 }
 
+/// A journal that takes every ledger change.
+fn recorded(_: LedgerCall, _: &[LedgerEntry]) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// A journal that can't be written.
+fn full(_: LedgerCall, _: &[LedgerEntry]) -> std::io::Result<()> {
+    Err(std::io::Error::other("no space left"))
+}
+
 fn row<'r>(file: &'r str, key: &'r str, source: &'r str, output: &'r str) -> Row<'r> {
     Row {
         file,
@@ -351,7 +361,9 @@ fn observe(desk: &Desk, rows: &[Row<'_>], batch: u64, seen: u64) -> Vec<Raised> 
         "ko_kr",
         &|_, _| None,
         true,
+        &recorded,
     )
+    .unwrap()
 }
 
 fn opened(raised: &[Raised]) -> Vec<(Reason, String)> {
@@ -436,7 +448,8 @@ fn a_duplicate_is_asked_and_decided_per_kind_of_key() {
     let asked = desk.take().unwrap();
     let answers = IndexMap::from([("q1".to_owned(), Some("위더".to_owned()))]);
     let [done] = desk
-        .answered(asked, Some(&answers))
+        .answered(asked, Some(&answers), &recorded)
+        .unwrap()
         .try_into()
         .ok()
         .unwrap();
@@ -462,7 +475,7 @@ fn a_duplicate_is_asked_and_decided_per_kind_of_key() {
             .unwrap()
             .is_empty()
     );
-    assert!(desk.sweep().is_empty());
+    assert!(desk.sweep(&recorded).unwrap().is_empty());
 }
 
 #[test]
@@ -613,25 +626,31 @@ fn a_row_ignoring_the_persons_rule_is_settled_for_that_rule_only() {
         request_id: 1,
         file: "f".into(),
     };
-    let followed = desk.observe(
-        &[row("a", "item.a", "Storm Hammer", "폭풍 망치")],
-        &lane,
-        1,
-        0,
-        "ko_kr",
-        &base,
-        true,
-    );
+    let followed = desk
+        .observe(
+            &[row("a", "item.a", "Storm Hammer", "폭풍 망치")],
+            &lane,
+            1,
+            0,
+            "ko_kr",
+            &base,
+            true,
+            &recorded,
+        )
+        .unwrap();
     assert!(followed.is_empty());
-    let raised = desk.observe(
-        &[row("a", "item.b", "Storm Hammer", "스톰 해머")],
-        &lane,
-        2,
-        0,
-        "ko_kr",
-        &base,
-        true,
-    );
+    let raised = desk
+        .observe(
+            &[row("a", "item.b", "Storm Hammer", "스톰 해머")],
+            &lane,
+            2,
+            0,
+            "ko_kr",
+            &base,
+            true,
+            &recorded,
+        )
+        .unwrap();
     let [Raised::Settled(question, entry)] = raised.as_slice() else {
         panic!("not settled")
     };
@@ -670,7 +689,9 @@ fn observe_charge(desk: &Desk, key: &str, output: &str, batch: u64) -> Vec<Raise
         "ko_kr",
         &charge_rules,
         true,
+        &recorded,
     )
+    .unwrap()
 }
 
 #[test]
@@ -678,7 +699,7 @@ fn rows_following_their_own_scoped_rules_are_no_duplicate() {
     let desk = Desk::default();
     assert!(observe_charge(&desk, "item.a.charge", "충전", 1).is_empty());
     assert!(observe_charge(&desk, "item.b.charge", "돌진", 2).is_empty());
-    assert!(desk.sweep().is_empty());
+    assert!(desk.sweep(&recorded).unwrap().is_empty());
     assert_eq!(desk.open_count(), 0);
     assert!(desk.duplicates().is_empty());
     assert!(desk.leftovers().is_empty());
@@ -703,7 +724,8 @@ fn an_unruled_row_is_asked_about_alone() {
     let asked = desk.take().unwrap();
     let answers = IndexMap::from([("q1".to_owned(), Some("충전".to_owned()))]);
     let [done] = desk
-        .answered(asked, Some(&answers))
+        .answered(asked, Some(&answers), &recorded)
+        .unwrap()
         .try_into()
         .ok()
         .unwrap();
@@ -750,7 +772,7 @@ fn twenty_questions_a_call_and_the_cap_leaves_the_rest_for_review() {
         };
         answers.insert(format!("q{}", index + 1), choice);
     }
-    let settled = desk.answered(asked, Some(&answers));
+    let settled = desk.answered(asked, Some(&answers), &recorded).unwrap();
     assert_eq!(settled.len(), QUESTIONS_PER_CALL - 1);
     let versions: Vec<u64> = settled.iter().map(|done| done.entry.version).collect();
     assert!(versions.windows(2).all(|pair| pair[0] < pair[1]));
@@ -990,5 +1012,179 @@ mod ceiling {
         assert_eq!(job.record.options.max_concurrent, 4);
         let saved = JobDir::open(dir.path(), "terms").unwrap();
         assert_eq!(saved.record.options.max_concurrent, 4);
+    }
+}
+
+mod journal {
+    use moru_core::glossary::LangPair;
+
+    use super::*;
+    use crate::job::{Pause, PauseReason};
+    use crate::prompt::translations_answer;
+    use crate::run::{TermsRun, run_job_with_terms};
+    use crate::{JobControl, JobRun, StaticTerms, Stop};
+
+    fn two_names(desk: &Desk) {
+        for (term, a, b) in [
+            ("Storm Hammer", "폭풍 망치", "스톰 해머"),
+            ("Void Lantern", "공허 등불", "보이드 랜턴"),
+        ] {
+            observe(desk, &[row("a", "item.x.one", term, a)], 1, 0);
+            observe(desk, &[row("b", "item.y.two", term, b)], 2, 0);
+        }
+    }
+
+    #[test]
+    fn a_failed_ledger_write_shows_nothing_and_reopens_the_questions() {
+        let desk = Desk::default();
+        two_names(&desk);
+        let asked = desk.take().unwrap();
+        let answers = IndexMap::from([
+            ("q1".to_owned(), Some(asked[0].ranked()[0].clone())),
+            ("q2".to_owned(), Some(asked[1].ranked()[0].clone())),
+        ]);
+        assert!(desk.answered(asked, Some(&answers), &full).is_err());
+        assert_eq!(desk.view().version, 0);
+        assert_eq!(desk.open_count(), 2);
+        assert!(desk.duplicates().is_empty());
+        // Asked again, the decisions are recorded once, together.
+        let writes = Mutex::new(Vec::new());
+        let journal = |call: LedgerCall, entries: &[LedgerEntry]| {
+            writes.lock().unwrap().push((call, entries.len()));
+            Ok(())
+        };
+        let asked = desk.take().unwrap();
+        let settled = desk.answered(asked, Some(&answers), &journal).unwrap();
+        assert_eq!(settled.len(), 2);
+        assert_eq!(*writes.lock().unwrap(), [(LedgerCall::Answer, 2)]);
+        assert_eq!(desk.view().version, 2);
+        assert_eq!(desk.open_count(), 0);
+    }
+
+    #[test]
+    fn a_failed_settle_write_leaves_the_persons_rule_unannounced() {
+        let desk = Desk::default();
+        let base = |_: &str, term: &str| {
+            (term == "Storm Hammer").then(|| ("폭풍 망치".to_owned(), Vec::new()))
+        };
+        let lane = Sender::Checker;
+        let rows = [row("a", "item.b", "Storm Hammer", "스톰 해머")];
+        let failed = desk.observe(&rows, &lane, 1, 0, "ko_kr", &base, true, &full);
+        assert!(failed.is_err());
+        assert_eq!(desk.view().version, 0);
+        let settled = desk
+            .observe(&rows, &lane, 2, 0, "ko_kr", &base, true, &recorded)
+            .unwrap();
+        assert!(matches!(settled.as_slice(), [Raised::Settled(..)]));
+        assert_eq!(desk.view().version, 1);
+    }
+
+    fn file(path: &str, key: &str) -> LaneFile {
+        let mut source = Entries::new();
+        source.insert(key.into(), "Storm Hammer".into());
+        LaneFile {
+            path: path.into(),
+            handler: "language".into(),
+            namespace: "mod".into(),
+            source,
+            existing: Entries::new(),
+        }
+    }
+
+    async fn run(job: &mut JobDir, files: &[LaneFile]) -> (crate::LaneOutcome, Vec<TermMessage>) {
+        let lane = ScriptedModel::new("test/lane", |messages: &Messages| {
+            let fields = user_fields(&messages.user);
+            let entries: IndexMap<String, String> =
+                serde_json::from_str(&fields["entries"]).unwrap();
+            let out = entries
+                .keys()
+                .map(|key| {
+                    let text = if key.starts_with("item.") {
+                        "폭풍 망치"
+                    } else {
+                        "스톰 해머"
+                    };
+                    (key.clone(), text.to_owned())
+                })
+                .collect();
+            Reply::text(translations_answer(&out))
+        });
+        let terms = ScriptedModel::new("test/terms", |_: &Messages| {
+            Reply::text(json!({"answers": {"q1": "폭풍 망치"}}).to_string())
+        });
+        let messages = Mutex::new(Vec::new());
+        let events = |event: &LaneEvent| {
+            if let LaneEvent::TermMessage { message } = event {
+                messages.lock().unwrap().push(message.clone());
+            }
+        };
+        let control = JobControl::new();
+        let outcome = run_job_with_terms(
+            job,
+            JobRun {
+                files,
+                model: &lane,
+                terms: &StaticTerms::new(Vec::new()),
+                memory: None,
+                control: &control,
+                events: &events,
+                transport: TransportPolicy::default(),
+            },
+            TermsRun {
+                model: Some(&terms),
+                ..TermsRun::default()
+            },
+        )
+        .await
+        .unwrap();
+        (outcome, messages.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_ledger_the_journal_refused_is_asked_again_on_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = job(dir.path());
+        job.record.model = "test/lane".into();
+        job.record.options = JobOptions {
+            term_questions: true,
+            max_concurrent: 1,
+            max_refine: 0,
+            ..JobOptions::default()
+        };
+        let files = [
+            file("a/lang/en_us.json", "item.mod.storm_hammer"),
+            file("b/lang/en_us.json", "block.mod.storm_hammer"),
+        ];
+        job.checkpoint.fail("ledger", true);
+        let (outcome, messages) = run(&mut job, &files).await;
+        assert!(matches!(
+            outcome.stop,
+            Stop::Paused(Pause {
+                reason: PauseReason::Journal,
+                ..
+            })
+        ));
+        assert!(messages.iter().all(|m| m.kind == MessageKind::Question));
+        assert_eq!(messages.len(), 1);
+        assert!(job.ledger().unwrap().is_empty());
+        assert_eq!(job.record.state, JobState::Paused);
+
+        job.checkpoint.fail("ledger", false);
+        let (outcome, messages) = run(&mut job, &files).await;
+        assert_eq!(outcome.stop, Stop::Completed);
+        let kinds: Vec<_> = messages.iter().map(|m| m.kind).collect();
+        assert_eq!(kinds, [MessageKind::Question, MessageKind::Answer]);
+        let state = job
+            .checkpoint
+            .terms(&LangPair::new("en_us", "ko_kr"))
+            .unwrap();
+        assert_eq!(state.answer_calls, 1);
+        assert_eq!(state.ledger.version(), 1);
+        assert!(
+            outcome
+                .entries
+                .iter()
+                .all(|entry| entry.translated_text.as_deref() == Some("폭풍 망치"))
+        );
     }
 }

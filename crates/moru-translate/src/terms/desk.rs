@@ -12,6 +12,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use indexmap::{IndexMap, IndexSet};
@@ -25,6 +26,7 @@ use super::ledger::{Ledger, LedgerEntry, LedgerOrigin, LedgerView, TermKey};
 use super::{
     MAX_ANSWER_CALLS, QUESTION_ATTEMPTS, QUESTION_WAIT, QUESTIONS_PER_CALL, Reason, Sender,
 };
+use crate::job::LedgerCall;
 use crate::rules::{self, LabelRule};
 
 const EXAMPLES: usize = 2;
@@ -204,6 +206,9 @@ impl Seen {
 /// term, as `(target, key_scope)`, by the selection prompts use.
 pub(crate) type Base<'b> = &'b dyn Fn(&str, &str) -> Option<(String, Vec<String>)>;
 
+/// Where decisions are recorded before anyone sees them: the job's journal.
+pub(crate) type Journal<'j> = &'j dyn Fn(LedgerCall, &[LedgerEntry]) -> io::Result<()>;
+
 /// Every rendering one protected name came back as under one kind of key.
 /// `Wither` the entity and `Wither` the effect are two names: each is
 /// asked about, decided and reconciled apart. Rows that follow the person's
@@ -359,10 +364,15 @@ impl State {
     }
 
     /// Make `found` a question, or add it to the one open for its term.
-    fn consider(&mut self, found: Detection, from: &Sender) -> Option<Raised> {
+    fn consider(
+        &mut self,
+        found: Detection,
+        from: &Sender,
+        journal: Journal<'_>,
+    ) -> io::Result<Option<Raised>> {
         if let Some(open) = self.open.get_mut(&found.key) {
             open.merge(found);
-            return None;
+            return Ok(None);
         }
         // A decided term is not asked again: reconcile brings its rows in
         // line. Only a row ignoring the decision is news, unless the person
@@ -376,26 +386,32 @@ impl State {
             || (decided.is_some() && found.reason != Reason::Violation)
             || !self.raised.insert((found.key.clone(), found.reason))
         {
-            return None;
+            return Ok(None);
         }
         // The person's rule settles a row that ignored it, within that
-        // rule's scope only.
+        // rule's scope only: journaled first, then the desk sees it.
         if let Some(target) = found.settle.clone() {
             let question = found.into_question(from.clone());
-            let entry = self.ledger.decide(
+            let mut ledger = self.ledger.clone();
+            let entry = ledger.decide(
                 &question.term,
                 Some(target),
                 &question.scope,
                 LedgerOrigin::User,
             );
+            if let Err(error) = journal(LedgerCall::Settle, std::slice::from_ref(&entry)) {
+                self.raised.remove(&(question.key.clone(), question.reason));
+                return Err(error);
+            }
+            self.ledger = ledger;
             self.refresh();
-            return Some(Raised::Settled(question, entry));
+            return Ok(Some(Raised::Settled(question, entry)));
         }
         // Rows under the person's rules never join a question: what is left
         // is the term agent's to decide.
         let question = found.into_question(from.clone());
         self.open.insert(question.key.clone(), question.clone());
-        Some(Raised::Opened(question))
+        Ok(Some(Raised::Opened(question)))
     }
 }
 
@@ -474,7 +490,8 @@ impl Desk {
         locale: &str,
         base: Base<'_>,
         raise: bool,
-    ) -> Vec<Raised> {
+        journal: Journal<'_>,
+    ) -> io::Result<Vec<Raised>> {
         let mut guard = self.lock();
         let state = &mut *guard;
         let view = state.view.clone();
@@ -583,17 +600,18 @@ impl Desk {
             }
         }
         if !raise {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        found
-            .into_iter()
-            .filter_map(|detection| state.consider(detection, from))
-            .collect()
+        let mut raised = Vec::new();
+        for detection in found {
+            raised.extend(state.consider(detection, from, journal)?);
+        }
+        Ok(raised)
     }
 
     /// After the waves: what the rows show that no question has asked yet,
     /// such as disagreements between a resumed run's rows and its new ones.
-    pub fn sweep(&self) -> Vec<Raised> {
+    pub fn sweep(&self, journal: Journal<'_>) -> io::Result<Vec<Raised>> {
         let mut guard = self.lock();
         let state = &mut *guard;
         let mut found = Vec::new();
@@ -607,10 +625,11 @@ impl Desk {
                 found.push(watch.detection());
             }
         }
-        found
-            .into_iter()
-            .filter_map(|detection| state.consider(detection, &Sender::Checker))
-            .collect()
+        let mut raised = Vec::new();
+        for detection in found {
+            raised.extend(state.consider(detection, &Sender::Checker, journal)?);
+        }
+        Ok(raised)
     }
 
     /// A wave starts: the term agent answers as questions come in.
@@ -687,37 +706,37 @@ impl Desk {
     /// choice must be one of the question's renderings or the ledger's own,
     /// or `null` to keep the term; a question without a usable answer is
     /// asked once more, then left for review. The call counts either way.
+    ///
+    /// The decisions are journaled before anything changes: when that
+    /// fails, nothing becomes visible and every question is open again.
     pub fn answered(
         &self,
         asked: Vec<Question>,
         answers: Option<&IndexMap<String, Option<String>>>,
-    ) -> Vec<Answered> {
+        journal: Journal<'_>,
+    ) -> io::Result<Vec<Answered>> {
         let mut guard = self.lock();
         let state = &mut *guard;
-        state.answer_calls += 1;
+        let mut ledger = state.ledger.clone();
+        let mut duplicates = Vec::new();
+        let mut retry = Vec::new();
         let mut settled = Vec::new();
-        for (index, mut question) in asked.into_iter().enumerate() {
+        for (index, question) in asked.iter().enumerate() {
             let choice = answers.and_then(|answers| answers.get(&format!("q{}", index + 1)));
             let decided = match choice {
                 Some(None) => Some(None),
                 Some(Some(text)) => {
                     let text = text.trim();
-                    let ledger = state
-                        .ledger
+                    let own = ledger
                         .get(&question.key.0, &question.scope)
                         .map(|entry| entry.target().to_owned());
-                    (question.renderings.contains_key(text) || ledger.as_deref() == Some(text))
+                    (question.renderings.contains_key(text) || own.as_deref() == Some(text))
                         .then(|| Some(text.to_owned()))
                 }
                 None => None,
             };
             let Some(rendering) = decided else {
-                question.attempts += 1;
-                if question.attempts < QUESTION_ATTEMPTS {
-                    state.open.insert(question.key.clone(), question);
-                } else {
-                    state.unanswered.push(question);
-                }
+                retry.push(index);
                 continue;
             };
             for (source, answers) in &question.sources {
@@ -726,21 +745,49 @@ impl Desk {
                     None => Some(source.clone()),
                 };
                 if let Some(raw) = raw {
-                    state
-                        .duplicates
-                        .push((source.clone(), question.kind.clone(), raw));
+                    duplicates.push((source.clone(), question.kind.clone(), raw));
                 }
             }
-            let entry = state.ledger.decide(
+            let entry = ledger.decide(
                 &question.term,
                 rendering,
                 &question.scope,
                 LedgerOrigin::Answer,
             );
-            settled.push(Answered { question, entry });
+            settled.push((index, entry));
+        }
+        let entries: Vec<LedgerEntry> = settled.iter().map(|(_, entry)| entry.clone()).collect();
+        if let Err(error) = journal(LedgerCall::Answer, &entries) {
+            for question in asked {
+                state.open.insert(question.key.clone(), question);
+            }
+            return Err(error);
+        }
+        state.answer_calls += 1;
+        state.ledger = ledger;
+        state.duplicates.extend(duplicates);
+        let mut asked: Vec<Option<Question>> = asked.into_iter().map(Some).collect();
+        for index in retry {
+            let Some(mut question) = asked[index].take() else {
+                continue;
+            };
+            question.attempts += 1;
+            if question.attempts < QUESTION_ATTEMPTS {
+                state.open.insert(question.key.clone(), question);
+            } else {
+                state.unanswered.push(question);
+            }
         }
         state.refresh();
-        settled
+        Ok(settled
+            .into_iter()
+            .filter_map(|(index, entry)| {
+                Some(Answered {
+                    question: asked[index].take()?,
+                    entry,
+                })
+            })
+            .collect())
     }
 
     /// Decided duplicates: each protected source and kind of key, and the

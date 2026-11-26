@@ -3,6 +3,7 @@
 //! that brings the rows in line with the final ledger.
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::Mutex;
 
 use moru_core::batching::Entries;
@@ -10,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{Bindings, Lane, Prepared, Wave};
 use crate::graph::TranslationGraph;
-use crate::job::{LedgerCall, Pause, UsageTotals, source_digest};
+use crate::job::{LedgerCall, Pause, PauseReason, UsageTotals, source_digest};
 use crate::model::{self, TranslationModel};
 use crate::prompt::{self, AnswerInputs, Messages};
 use crate::terms::desk::{Question, Raised, Row, Wait, kind_of};
@@ -87,7 +88,8 @@ impl<'a> Lane<'a> {
                 })
                 .collect();
             let batch = u64::MAX - index as u64;
-            self.desk.observe(
+            // Counting rows decides nothing, so nothing is journaled here.
+            let counted = self.desk.observe(
                 &rows,
                 &Sender::Checker,
                 batch,
@@ -95,7 +97,9 @@ impl<'a> Lane<'a> {
                 &self.pair().target,
                 &|key, term| self.base_reading(key, term),
                 false,
+                &|_, _| Ok(()),
             );
+            debug_assert!(counted.is_ok_and(|raised| raised.is_empty()));
             if self.stopping() {
                 return None;
             }
@@ -166,13 +170,39 @@ impl<'a> Lane<'a> {
             &self.pair().target,
             &|key, term| self.base_reading(key, term),
             true,
+            &|call, entries| self.record_ledger(call, entries),
         );
         self.raise(raised);
     }
 
-    /// Announce raised questions; journal and answer the ones the person's
-    /// glossary settled.
-    fn raise(&self, raised: Vec<Raised>) {
+    /// The job's journal gets a ledger change before anyone is told.
+    fn record_ledger(&self, call: LedgerCall, entries: &[LedgerEntry]) -> io::Result<()> {
+        match self.checkpoint {
+            Some(checkpoint) => checkpoint.record_ledger(self.pair(), call, entries),
+            None => Ok(()),
+        }
+    }
+
+    /// The journal could not be written: stop resumably, as a provider out
+    /// of capacity stops the job, with nothing unrecorded announced.
+    pub(super) fn journal_failed(&self, error: &io::Error) {
+        self.interrupt(Pause {
+            reason: PauseReason::Journal,
+            resume_at_ms: None,
+            detail: error.to_string(),
+        });
+    }
+
+    /// Announce raised questions and the ones the person's glossary settled
+    /// (already journaled); a journal that failed stops the run.
+    fn raise(&self, raised: io::Result<Vec<Raised>>) {
+        let raised = match raised {
+            Ok(raised) => raised,
+            Err(error) => {
+                self.journal_failed(&error);
+                return;
+            }
+        };
         for raised in raised {
             match raised {
                 Raised::Opened(question) => {
@@ -180,13 +210,6 @@ impl<'a> Lane<'a> {
                     self.post(question_message(&question, ledger));
                 }
                 Raised::Settled(question, entry) => {
-                    if let Some(checkpoint) = self.checkpoint {
-                        let _ = checkpoint.record_ledger(
-                            self.pair(),
-                            LedgerCall::Settle,
-                            std::slice::from_ref(&entry),
-                        );
-                    }
                     self.post(question_message(&question, entry.version - 1));
                     self.post(answer_message(&question, &entry));
                 }
@@ -200,7 +223,9 @@ impl<'a> Lane<'a> {
     /// After the waves: what no question has asked yet.
     pub(super) fn sweep(&self) {
         if self.questions_on() {
-            let raised = self.desk.sweep();
+            let raised = self
+                .desk
+                .sweep(&|call, entries| self.record_ledger(call, entries));
             self.raise(raised);
         }
     }
@@ -326,12 +351,19 @@ impl<'a> Lane<'a> {
             }
             Err(CallError::Output(_)) => None,
         };
-        let settled = self.desk.answered(asked, answers.as_ref());
-        let entries: Vec<LedgerEntry> = settled.iter().map(|done| done.entry.clone()).collect();
-        // Durable before anyone is told.
-        if let Some(checkpoint) = self.checkpoint {
-            let _ = checkpoint.record_ledger(self.pair(), LedgerCall::Answer, &entries);
-        }
+        // Durable before anyone is told; a failed write leaves the questions
+        // open and nothing new visible.
+        let settled = match self
+            .desk
+            .answered(asked, answers.as_ref(), &|call, entries| {
+                self.record_ledger(call, entries)
+            }) {
+            Ok(settled) => settled,
+            Err(error) => {
+                self.journal_failed(&error);
+                return false;
+            }
+        };
         for done in &settled {
             self.post(answer_message(&done.question, &done.entry));
         }
@@ -387,7 +419,7 @@ impl<'a> Lane<'a> {
                     ..
                 } = file;
                 let mut changed = Vec::new();
-                for (key, text) in translated.iter_mut() {
+                for (key, text) in translated.iter() {
                     let slot = (protected[key].protected.clone(), kind_of(key));
                     let Some(raw) = duplicates.get(&slot) else {
                         continue;
@@ -404,12 +436,18 @@ impl<'a> Lane<'a> {
                         continue;
                     }
                     if restored != *text {
-                        changed.push((key.clone(), source_digest(&source[key]), restored.clone()));
-                        *text = restored;
+                        changed.push((key.clone(), source_digest(&source[key]), restored));
                     }
                 }
-                if let Some(checkpoint) = self.checkpoint {
-                    let _ = checkpoint.record_batch(rel, &changed, false);
+                // Journaled first: a row the journal never got stays as it was.
+                if let Some(checkpoint) = self.checkpoint
+                    && let Err(error) = checkpoint.record_batch(rel, &changed, false)
+                {
+                    self.journal_failed(&error);
+                    return;
+                }
+                for (key, _, restored) in changed {
+                    translated.insert(key, restored);
                 }
             }
         }
@@ -481,8 +519,10 @@ impl<'a> Lane<'a> {
             kept.push((key.clone(), source_digest(source), text.clone()));
             file.translated.insert(key, text);
         }
-        if let Some(checkpoint) = self.checkpoint {
-            let _ = checkpoint.record_batch(&file.rel, &kept, false);
+        if let Some(checkpoint) = self.checkpoint
+            && let Err(error) = checkpoint.record_batch(&file.rel, &kept, false)
+        {
+            self.journal_failed(&error);
         }
     }
 

@@ -41,7 +41,7 @@ export type InstanceMetadata = {name:string|null; version:string|null; minecraft
 export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
 export type ChatGptProfile = { id: string; label: string; active: boolean };
 export type Usage = { calls: number; input: number; output: number; cache_read: number; cache_write: number; cost: number };
-export type Pause = { reason: 'user' | 'quota' | 'rate_limit'; resume_at_ms: number | null; detail: string };
+export type Pause = { reason: 'user' | 'quota' | 'rate_limit' | 'journal'; resume_at_ms: number | null; detail: string };
 export type Job = {
   id: string;
   modpack: string;

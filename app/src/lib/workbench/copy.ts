@@ -106,6 +106,7 @@ const words = {
   pausing: ['현재 배치 마치는 중', 'Finishing in-flight batches', '処理中のバッチを完了しています', '正在完成当前批次'],
   quota: ['모델 사용량 한도', 'Provider quota reached', 'モデルの利用上限', '已达到模型使用配额'],
   rate_limit: ['모델 요청 한도', 'Provider rate limit', 'モデルのリクエスト制限', '已达到模型请求频率限制'],
+  journal: ['작업 기록 저장 실패', "Couldn't save the job record", '作業記録の保存に失敗', '任务记录保存失败'],
   availableAt: ['다시 이용 가능', 'Available again', '利用再開', '可恢复时间'],
   resume: ['이어서 번역', 'Resume translation', '翻訳を再開', '继续翻译'],
   cancelJob: ['작업 그만두기', 'Stop job', '作業を中止', '停止任务'],

@@ -3,7 +3,6 @@
 //! per key, including when its value is empty.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 
 use indexmap::IndexMap;
@@ -63,15 +62,24 @@ pub fn parse_enabled_packs(text: &str) -> Vec<String> {
 
 pub(super) fn enabled_packs(
     modpack: &Path,
+    overlay: Option<&archive::Overlay>,
     observer: &impl Observer,
 ) -> Result<EnabledPacks, ControlledScanError> {
-    let Some((options, game_dir)) = OPTIONS_CANDIDATES.iter().find_map(|&(dir, game)| {
-        let path = modpack.join(dir).join(OPTIONS_FILE);
-        path.is_file().then_some((path, game))
+    let Some((relative, game_dir)) = OPTIONS_CANDIDATES.iter().find_map(|&(dir, game)| {
+        let relative = if dir.is_empty() {
+            OPTIONS_FILE.to_owned()
+        } else {
+            format!("{dir}/{OPTIONS_FILE}")
+        };
+        let present = match overlay.and_then(|overlay| overlay.read(&relative)) {
+            Some(read) => read.is_ok(),
+            None => modpack.join(&relative).is_file(),
+        };
+        present.then_some((relative, game))
     }) else {
         return Ok(EnabledPacks::new());
     };
-    let Ok(bytes) = archive::confined_path(modpack, &options).and_then(fs::read) else {
+    let Ok(bytes) = archive::read_path_over(modpack, &relative, overlay) else {
         return Ok(EnabledPacks::new());
     };
     let mut packs = EnabledPacks::new();

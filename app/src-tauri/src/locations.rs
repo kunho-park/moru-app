@@ -277,7 +277,7 @@ impl Notes {
     fn path(&self, kind: &str) -> PathBuf {
         self.dir.join(format!("{}-{kind}.json", self.key))
     }
-    fn get<T: DeserializeOwned>(&self, kind: &str) -> Result<Option<T>, String> {
+    pub(crate) fn get<T: DeserializeOwned>(&self, kind: &str) -> Result<Option<T>, String> {
         let bytes = match bounded(&self.path(kind), NOTE_LIMIT) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -289,7 +289,7 @@ impl Notes {
         }
         Ok(Some(note.value))
     }
-    fn put(&self, kind: &str, value: impl Serialize) -> Result<(), String> {
+    pub(crate) fn put(&self, kind: &str, value: impl Serialize) -> Result<(), String> {
         match fs::create_dir(&self.dir) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -420,9 +420,9 @@ fn export_result(
 }
 
 #[derive(Deserialize, Serialize)]
-struct Instance {
-    grant: DirectoryGrant,
-    metadata: InstanceMetadata,
+pub(crate) struct Instance {
+    pub(crate) grant: DirectoryGrant,
+    pub(crate) metadata: InstanceMetadata,
 }
 
 impl Workbench {
@@ -464,7 +464,7 @@ impl Workbench {
         Ok(())
     }
 
-    fn instance_for(&self, job: &JobDir, notes: &Notes) -> Result<Instance, String> {
+    pub(crate) fn instance_for(&self, job: &JobDir, notes: &Notes) -> Result<Instance, String> {
         let mut instance = match notes.get::<Instance>("instance")? {
             Some(instance) => instance,
             None => {

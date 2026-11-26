@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::job::{JobDir, JobError, JobRecord, source_digest};
 use crate::lane::{EntryStatus, LaneFile};
 use crate::model::TranslationModel;
+use crate::previous::Previous;
 
 pub use ai::{AI_REVIEW_MAX_ROWS, AiReview, AiReviewPlan, Finding, FindingCategory};
 pub(crate) use storage::lock_job;
@@ -411,8 +412,14 @@ impl<'a> Review<'a> {
     /// Use the current source scan for routing; reject changed export rows
     /// instead of locking translations against a different source.
     pub fn file_outputs(&self, files: &[LaneFile]) -> Result<Vec<FileOutput>, ReviewError> {
-        materialize::outputs(self.snapshot()?, files, materialize::Purpose::Export)
-            .map(|(outputs, _)| outputs)
+        let previous = Previous::load(&self.job.dir)?;
+        materialize::outputs(
+            self.snapshot()?,
+            files,
+            materialize::Purpose::Export,
+            previous.as_ref(),
+        )
+        .map(|(outputs, _)| outputs)
     }
 
     /// Freeze a completed job's deliverable rows under the job lock. Failed,
@@ -423,10 +430,12 @@ impl<'a> Review<'a> {
         files: &[LaneFile],
     ) -> Result<(Vec<FileOutput>, Withheld), ReviewError> {
         let _lock = lock_job(self.job)?;
+        let previous = Previous::load(&self.job.dir)?;
         materialize::outputs(
             Snapshot::load(self.job)?,
             files,
             materialize::Purpose::Publish,
+            previous.as_ref(),
         )
     }
 
@@ -443,7 +452,8 @@ impl<'a> Review<'a> {
         files: &[LaneFile],
     ) -> Result<GenerationResult, ReviewError> {
         let _lock = lock_job(self.job)?;
-        materialize::generate(Snapshot::load(self.job)?, config, files)
+        let previous = Previous::load(&self.job.dir)?;
+        materialize::generate(Snapshot::load(self.job)?, config, files, previous.as_ref())
     }
 
     fn snapshot(&self) -> Result<Snapshot, ReviewError> {

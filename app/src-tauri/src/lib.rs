@@ -1,7 +1,9 @@
 //! Backend shared by the packaged webview and the fixture-only QA host.
 
+mod apply;
 mod chat;
 mod chatgpt;
+mod existing;
 mod jobs;
 mod launchers;
 mod locations;
@@ -29,9 +31,11 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-pub use chat::{ChatEvent, ChatResult};
+pub use apply::{Applied, ApplyOutcome, ApplyState, GameState, UndoOutcome};
+pub use chat::{ChatEvent, ChatResult, ToolReply};
 pub use chatgpt::{ChatGptAccount, ChatGptProfile};
-pub use jobs::{ExportResult, JobDeletion, JobEvent, JobResult, ScanSummary};
+pub use existing::ExistingTranslation;
+pub use jobs::{ExportResult, JobDeletion, JobEvent, JobResult, PreviousPreview, ScanSummary};
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
 pub use models::CatalogEntry;
@@ -145,6 +149,8 @@ pub struct Settings {
     pub compact_short_batches: bool,
     /// What new jobs translate with.
     pub translation: TranslationDefaults,
+    /// Before translating, ask moru.gg whether the pack is translated already.
+    pub check_existing: bool,
     pub auto_upload: bool,
     pub report_errors: bool,
     pub report_untranslatable: bool,
@@ -164,6 +170,7 @@ impl Default for Settings {
             approved_chat_models: BTreeSet::new(),
             compact_short_batches: true,
             translation: TranslationDefaults::default(),
+            check_existing: true,
             auto_upload: true,
             report_errors: true,
             report_untranslatable: true,
@@ -248,6 +255,8 @@ struct Inner {
     model_transport: reqwest::Client,
     chatgpt: chatgpt::ChatGpt,
     toolbox: toolbox::ToolboxState,
+    /// Chat tool calls the window is running, and turns it may stop.
+    chats: chat::Chats,
 }
 
 impl Workbench {
@@ -307,6 +316,7 @@ impl Workbench {
             model_transport,
             chatgpt,
             toolbox: Default::default(),
+            chats: Default::default(),
         })))
     }
 

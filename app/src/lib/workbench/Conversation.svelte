@@ -9,6 +9,7 @@
   import PackMark from './PackMark.svelte';
   import { launcherName, loaderLabel } from './launcherCopy';
   import { settingsCopy } from './settingsCopy';
+  import ChatToolCard from './ChatToolCard.svelte';
   import Draft from './Draft.svelte';
   import CompletionShare from './CompletionShare.svelte';
   import FailedRetry from './FailedRetry.svelte';
@@ -20,7 +21,7 @@
   import { isLocalProvider, modelName } from './providers';
   import { pace, reopens, reviewFigures, roughSeconds } from './runFigures';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
-  import { jobName, toolLabel, type WorkbenchState } from './state.svelte';
+  import { jobName, type WorkbenchState } from './state.svelte';
 
   let { wb }: { wb: WorkbenchState } = $props();
   let message = $state('');
@@ -76,7 +77,7 @@
   let desk = $derived(job && wb.reviewDesk?.id === job.id ? wb.reviewDesk : null);
   // Review changes after the run count, not the run-end summary.
   let totals = $derived(desk?.loaded ? reviewFigures(desk.rows) : result
-    ? { translated: result.stats.translated_entries, failed: result.stats.failed_entries, tm_hits: result.stats.tm_hits, pending: result.stats.pending_entries }
+    ? { translated: result.stats.translated_entries, failed: result.stats.failed_entries, tm_hits: result.stats.tm_hits, previous: result.stats.previous_version ?? 0, pending: result.stats.pending_entries }
     : null);
   let failed = $derived(totals?.failed ?? run?.failures ?? 0);
   let reviewing = $derived(wb.pane === 'review' && !wb.inspectorCollapsed);
@@ -91,11 +92,15 @@
     return -1;
   });
   let scan = $derived(run && wb.scan?.folder === job?.modpack && wb.scan?.source === job?.source && wb.scan?.target === job?.target ? wb.scan : null);
+  // A reply in flight holds the composer, except for the answer to the chat model's question.
+  let blocked = $derived(wb.thread.inFlight && !wb.thread.asking);
+  let waiting = $derived(blocked && !wb.thread.entries.some(entry => entry.kind === 'tool' && entry.card.status === 'running'));
   $effect(() => {
     const thread = wb.thread;
     const last = thread.entries.at(-1);
     if (!last) return;
-    if (last.kind !== 'action') last.text;
+    if (last.kind === 'tool') void [last.card.status, last.card.summary, last.card.answer];
+    else last.text;
     untrack(() => {
       const nearEnd = scroll && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
       if (nearEnd || last.kind === 'user') void tick().then(() => { if (scroll) scroll.scrollTop = scroll.scrollHeight; });
@@ -103,7 +108,7 @@
   });
 
   function send() {
-    if (!message.trim() || (wb.thread.inFlight && !message.startsWith('/'))) return;
+    if (!message.trim() || (blocked && !message.startsWith('/'))) return;
     wb.submit(message);
     message = '';
     commandIndex = -1;
@@ -148,12 +153,8 @@
   {#if entries.length}
     <section class="stack" role="log" aria-label={wb.text.messages}>
           {#each entries as entry (entry.id)}
-            {#if entry.kind === 'action'}
-              <div class="actions">
-                <button class="control" type="button" onclick={() => wb.tool(entry.action)}>
-                  <ArrowRight size={14} strokeWidth={1.5} />{wb.text.tool} · {wb.text[toolLabel[entry.action]]}
-                </button>
-              </div>
+            {#if entry.kind === 'tool'}
+              <ChatToolCard {wb} card={entry.card} />
             {:else}
               <article class={['message', { 'user-message': entry.kind === 'user' }]}>
                 <header>
@@ -220,7 +221,7 @@
     <div class="conversation-track stack">
       {#if wb.notice}<Notice text={wb.text} notice={wb.notice} dismiss={() => (wb.notice = null)} />{/if}
       {#if !job || !reviewing}{@render turns(wb.thread.entries)}{/if}
-      {#if wb.thread.inFlight}<p class="factline" role="status">{wb.text.chatWaiting}</p>{/if}
+      {#if waiting}<p class="factline" role="status">{wb.text.chatWaiting}</p>{/if}
       {#if !job}
         {#if !wb.folder && !wb.thread.entries.length}
           <div class="empty-mark">
@@ -288,6 +289,7 @@
             <dl class="result-figures">
               {#each [[wb.text.passed,wb.number(totals.translated)], [words.memoryHits,wb.number(totals.tm_hits)], [words.translationTime,wb.elapsed(Math.round(result.stats.duration_seconds))], local ? [lanes.cost,wb.text.localCost] : [wb.text.apiCost,job.api_price_known ? wb.money(result.stats.usage.cost) : '—'], [wb.text.failed,wb.number(totals.failed)]] as [label,value] (label)}<div><dt>{label}</dt><dd>{value}</dd></div>{/each}
             </dl>
+            {#if totals.previous}<p class="factline">{wb.text.previousReuse.replace('{n}', wb.number(totals.previous))}</p>{/if}
             {#if totals.pending}<p class="factline">{wb.text.pending} {wb.number(totals.pending)}</p>{/if}
             <FailedRetry {wb} {job} stats={result.stats} />
             {#if result.unsupported_files.length}
@@ -343,7 +345,7 @@
       <button type="button" class="icon-control quiet" aria-label={wb.text.attach} title={wb.text.attach}
         disabled={wb.attaching || wb.scanning} onclick={() => wb.choosePack()}><Paperclip size={17} strokeWidth={1.5} /></button>
       <button type="button" class={['control send', { primary: Boolean(message.trim()) }]} aria-label={wb.text.send} title={wb.text.send}
-        disabled={!message.trim() || (wb.thread.inFlight && !message.startsWith('/'))} onclick={send}><ArrowUp size={17} strokeWidth={1.5} /></button>
+        disabled={!message.trim() || (blocked && !message.startsWith('/'))} onclick={send}><ArrowUp size={17} strokeWidth={1.5} /></button>
     </div>
     <div class="context-row">
       <span class="context-folder" title={job?.modpack ?? wb.folder ?? wb.text.noFolder}>

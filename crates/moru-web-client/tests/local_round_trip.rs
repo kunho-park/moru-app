@@ -172,6 +172,15 @@ async fn publish_and_download_v8_artifacts() {
         .expect("published pack missing from compatible lookup");
     assert_eq!(candidate.pack_id, receipt.pack_id);
     assert_eq!(candidate.total_entries, Some(2));
+    // Read before any download, which the lookup itself never counts.
+    assert_eq!(
+        (
+            candidate.download_count,
+            candidate.files,
+            candidate.has_lock
+        ),
+        (Some(0), Some(2), Some(true))
+    );
     let path = format!("/api/packs/{}", receipt.pack_id);
     for (suffix, bytes) in [
         ("download", plain.as_slice()),

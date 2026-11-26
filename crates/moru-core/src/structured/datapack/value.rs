@@ -1,9 +1,14 @@
 //! Borrowed spans over JSON and the SNBT used by commands since Java 1.21.5.
 //! No part of a document is serialized back except the selected string tokens.
+//! A string token can hold another document (SNBT or a JSON component inside a
+//! JSON string, JSON inside an SNBT string): a [`Layer`] decodes it and maps a
+//! replacement inside back onto the escaped token.
 
-use std::{borrow::Cow, fmt::Write, ops::Range};
+use std::{borrow::Cow, fmt::Write, ops::Range, str::CharIndices};
 
 use serde_json::value::RawValue;
+
+use super::command::SourceMap;
 
 pub(super) type Parse<T> = Result<T, &'static str>;
 const MAX_DEPTH: usize = 128;
@@ -43,21 +48,98 @@ pub(super) fn parse_command(source: &str, base: usize) -> Parse<Value<'_>> {
     Ok(value)
 }
 
-pub(super) fn parse_advancement(source: &str, base: usize) -> Result<Value<'_>, String> {
-    // Advancement components remain inline JSON, even in Java 1.21.5+.
-    let raw = serde_json::from_str::<&RawValue>(source)
-        .map_err(|error| format!("invalid advancement JSON: {error}"))?
-        .get();
-    if !raw.starts_with('{') {
-        return Err("advancement JSON is not an object".into());
-    }
-    let start = base + source.len() - source.trim_ascii_start().len();
+/// Any JSON value, spanned from its first byte in `source` (after `base`).
+pub(super) fn parse_json(source: &str, base: usize) -> Result<Value<'_>, serde_json::Error> {
+    let raw = serde_json::from_str::<&RawValue>(source)?.get();
+    let kind = match raw.as_bytes()[0] {
+        b'{' => Kind::Object,
+        b'[' => Kind::List,
+        b'"' => Kind::String,
+        _ => Kind::Other,
+    };
     Ok(Value {
         raw,
         syntax: Syntax::Json,
-        start,
-        kind: Kind::Object,
+        start: base + source.len() - source.trim_ascii_start().len(),
+        kind,
     })
+}
+
+pub(super) fn parse_advancement(source: &str, base: usize) -> Result<Value<'_>, String> {
+    // Advancement components remain inline JSON, even in Java 1.21.5+.
+    let value =
+        parse_json(source, base).map_err(|error| format!("invalid advancement JSON: {error}"))?;
+    if value.kind != Kind::Object {
+        return Err("advancement JSON is not an object".into());
+    }
+    Ok(value)
+}
+
+/// How a quoted token escapes the text inside it.
+#[derive(Clone, Copy)]
+enum Quote {
+    Json,
+    Snbt(char),
+}
+
+impl Quote {
+    /// `text` as it goes between this token's quotes. SNBT escapes only the
+    /// quote and backslashes, all the reader before Java 1.21.5 accepted.
+    fn escape(self, text: &str) -> String {
+        let mut output = String::with_capacity(text.len() + 2);
+        for ch in text.chars() {
+            match (self, ch) {
+                (Quote::Json, '"' | '\\') | (Quote::Snbt(_), '\\') => {
+                    output.push('\\');
+                    output.push(ch);
+                }
+                (Quote::Snbt(quote), _) if ch == quote => {
+                    output.push('\\');
+                    output.push(ch);
+                }
+                (Quote::Json, '\u{8}') => output.push_str("\\b"),
+                (Quote::Json, '\u{c}') => output.push_str("\\f"),
+                (Quote::Json, '\n') => output.push_str("\\n"),
+                (Quote::Json, '\r') => output.push_str("\\r"),
+                (Quote::Json, '\t') => output.push_str("\\t"),
+                (Quote::Json, _) if ch <= '\u{1f}' => {
+                    write!(output, "\\u{:04x}", ch as u32).expect("writing to a String");
+                }
+                _ => output.push(ch),
+            }
+        }
+        output
+    }
+}
+
+/// The decoded text of a string token that holds another document.
+pub(super) struct Layer<'a> {
+    pub(super) text: String,
+    /// The enclosing text's offset of every byte boundary in `text`, and of
+    /// its end (the closing quote).
+    offsets: Vec<usize>,
+    quote: Quote,
+    parent: SourceMap<'a>,
+}
+
+impl Layer<'_> {
+    /// The file range and text that replace `range` of this layer's text
+    /// with `text`, escaped for every enclosing token.
+    pub(super) fn lift(&self, range: Range<usize>, text: String) -> Option<(Range<usize>, String)> {
+        let (mut layer, mut range, mut text) = (self, range, text);
+        loop {
+            range = layer.offsets[range.start]..layer.offsets[range.end];
+            text = layer.quote.escape(&text);
+            match layer.parent {
+                SourceMap::Direct(base) => {
+                    return Some((base + range.start..base + range.end, text));
+                }
+                SourceMap::Nested(parent) => layer = parent,
+                // Only command lines continue, and they hold no layers.
+                SourceMap::Continued(_) => return None,
+            }
+        }
+    }
 }
 
 impl<'a> Value<'a> {
@@ -75,6 +157,23 @@ impl<'a> Value<'a> {
             })?;
         }
         Ok(result)
+    }
+
+    /// Every member of an object, in document order.
+    pub(super) fn members(
+        self,
+        mut visit: impl FnMut(Cow<'a, str>, Self) -> Parse<()>,
+    ) -> Parse<()> {
+        if self.kind == Kind::Object {
+            self.inside().series(b'}', |reader| {
+                let (key, value) = reader.field(0)?;
+                match string(key, self.syntax)? {
+                    Some(key) => visit(key, value),
+                    None => Ok(()),
+                }
+            })?;
+        }
+        Ok(())
     }
 
     pub(super) fn items(self, mut visit: impl FnMut(Self) -> Parse<()>) -> Parse<()> {
@@ -134,6 +233,64 @@ impl<'a> Value<'a> {
         quote
     }
 
+    /// The whole token for `text`. JSON as [`Self::write_head`] writes it;
+    /// SNBT as the reader before Java 1.21.5 takes it: in this token's quotes,
+    /// or double quotes for a bare word that `text` can't stay.
+    pub(super) fn write_token(self, output: &mut String, text: &str) {
+        if self.syntax == Syntax::Json {
+            let last = self.write_head(output, text);
+            output.push(last);
+            return;
+        }
+        let quote = match self.raw.as_bytes()[0] {
+            b'\'' => '\'',
+            b'"' => '"',
+            _ if is_bare_string(text) && text.bytes().all(word_byte) => {
+                output.push_str(text);
+                return;
+            }
+            _ => '"',
+        };
+        output.push(quote);
+        output.push_str(&Quote::Snbt(quote).escape(text));
+        output.push(quote);
+    }
+
+    /// Decode a quoted string token whose text is read again. `parent` maps
+    /// this token's enclosing text. `None` for a bare word, another kind of
+    /// value, or an escape this reader leaves alone.
+    pub(super) fn layer<'m>(self, parent: SourceMap<'m>) -> Option<Layer<'m>> {
+        let quote = match (self.kind, self.syntax, self.raw.as_bytes()[0]) {
+            (Kind::String, Syntax::Json, _) => Quote::Json,
+            (Kind::String, Syntax::Command, quote @ (b'"' | b'\'')) => {
+                Quote::Snbt(char::from(quote))
+            }
+            _ => return None,
+        };
+        let body = &self.raw[1..self.raw.len() - 1];
+        let mut text = String::with_capacity(body.len());
+        let mut offsets = Vec::with_capacity(body.len() + 1);
+        let mut chars = body.char_indices();
+        while let Some((at, ch)) = chars.next() {
+            let decoded = if ch == '\\' {
+                unescape(&mut chars, quote)?
+            } else {
+                ch
+            };
+            offsets.push(self.start + 1 + at);
+            // Inside a character is never a boundary of a replaced token.
+            offsets.resize(offsets.len() + decoded.len_utf8() - 1, usize::MAX);
+            text.push(decoded);
+        }
+        offsets.push(self.start + self.raw.len() - 1);
+        Some(Layer {
+            text,
+            offsets,
+            quote,
+            parent,
+        })
+    }
+
     fn inside(self) -> Reader<'a> {
         Reader {
             rest: &self.raw[1..],
@@ -141,6 +298,49 @@ impl<'a> Value<'a> {
             syntax: self.syntax,
         }
     }
+}
+
+/// The character after a backslash, consuming its operands.
+fn unescape(chars: &mut CharIndices<'_>, quote: Quote) -> Option<char> {
+    fn hex(chars: &mut CharIndices<'_>, digits: usize) -> Option<u32> {
+        let mut value = 0;
+        for _ in 0..digits {
+            value = value * 16 + chars.next()?.1.to_digit(16)?;
+        }
+        Some(value)
+    }
+    let (_, code) = chars.next()?;
+    Some(match (quote, code) {
+        (_, '"' | '\\') | (Quote::Json, '/') | (Quote::Snbt(_), '\'') => code,
+        (_, 'b') => '\u{8}',
+        (_, 'f') => '\u{c}',
+        (_, 'n') => '\n',
+        (_, 'r') => '\r',
+        (_, 't') => '\t',
+        (Quote::Snbt(_), 's') => ' ',
+        (Quote::Snbt(_), 'x') => char::from_u32(hex(chars, 2)?)?,
+        (Quote::Snbt(_), 'u') => char::from_u32(hex(chars, 4)?)?,
+        (Quote::Snbt(_), 'U') => char::from_u32(hex(chars, 8)?)?,
+        (Quote::Json, 'u') => {
+            let unit = hex(chars, 4)?;
+            if (0xD800..0xDC00).contains(&unit) {
+                let (_, '\\') = chars.next()? else {
+                    return None;
+                };
+                let (_, 'u') = chars.next()? else {
+                    return None;
+                };
+                let low = hex(chars, 4)?;
+                if !(0xDC00..0xE000).contains(&low) {
+                    return None;
+                }
+                char::from_u32(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00))?
+            } else {
+                char::from_u32(unit)?
+            }
+        }
+        _ => return None,
+    })
 }
 
 struct Reader<'a> {

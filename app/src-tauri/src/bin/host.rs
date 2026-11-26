@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use moru_desktop::LauncherId;
+use moru_desktop::ToolReply;
 use moru_desktop::{Environment, FolderPurpose, Settings, Shell, Workbench, loopback_origin};
 use moru_desktop::{PictureMode, PictureRegion, WorldChange};
 use moru_desktop::{ProviderPage, ToolPickKind, ToolStream};
@@ -302,6 +303,21 @@ enum Command {
     OpenExportFolder {
         id: String,
     },
+    ApplyState {
+        id: String,
+    },
+    ApplyToInstance {
+        id: String,
+        #[serde(default)]
+        game_closed: bool,
+        #[serde(default)]
+        language: bool,
+    },
+    UndoApply {
+        id: String,
+        #[serde(default)]
+        game_closed: bool,
+    },
     OpenInstanceFolder {
         id: Option<String>,
     },
@@ -329,9 +345,31 @@ enum Command {
     OpenPack {
         id: String,
     },
+    ExistingTranslation {
+        folder: String,
+        target: String,
+    },
+    OpenExisting {
+        pack_id: String,
+        url: String,
+    },
+    PreviousTranslation {
+        folder: String,
+        source: String,
+        target: String,
+    },
     Chat {
         text: String,
         id: Option<String>,
+        state: Option<serde_json::Value>,
+        turn: Option<Uuid>,
+    },
+    ChatReply {
+        call: Uuid,
+        reply: ToolReply,
+    },
+    ChatCancel {
+        turn: Uuid,
     },
 }
 
@@ -559,6 +597,13 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ExportManifest { id } => reply.finish(backend.export_manifest(id).await),
         RefreshExport { id } => reply.finish(backend.refresh_export(id).await),
         OpenExportFolder { id } => reply.finish(backend.open_export_folder(id).await),
+        ApplyState { id } => reply.finish(backend.apply_state(id).await),
+        ApplyToInstance {
+            id,
+            game_closed,
+            language,
+        } => reply.finish(backend.apply_to_instance(id, game_closed, language).await),
+        UndoApply { id, game_closed } => reply.finish(backend.undo_apply(id, game_closed).await),
         OpenInstanceFolder { id } => reply.finish(backend.open_instance_folder(id).await),
         RenameJob { id, name } => reply.finish(backend.rename_job(id, name).await),
         DeleteJobs { ids } => reply.finish(backend.delete_jobs(ids).await),
@@ -569,14 +614,33 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         LogoutWeb {} => reply.finish(backend.logout_web().await),
         JoinCommunity {} => reply.finish(backend.join_community().await),
         OpenPack { id } => reply.finish(backend.open_pack(id).await),
-        Chat { text, id } => {
+        ExistingTranslation { folder, target } => {
+            reply.finish(backend.existing_translation(folder, target).await)
+        }
+        OpenExisting { pack_id, url } => reply.finish(backend.open_existing(pack_id, url).await),
+        PreviousTranslation {
+            folder,
+            source,
+            target,
+        } => reply.finish(backend.previous_translation(folder, source, target).await),
+        Chat {
+            text,
+            id,
+            state,
+            turn,
+        } => {
             let events = reply.clone();
             reply.finish(
                 backend
-                    .chat(text, id, move |event| events.event(event))
+                    .chat(text, id, state, turn, move |event| events.event(event))
                     .await,
             );
         }
+        ChatReply {
+            call,
+            reply: answer,
+        } => reply.finish(backend.chat_reply(call, answer).await),
+        ChatCancel { turn } => reply.finish(backend.chat_cancel(turn).await),
     }
 }
 
@@ -791,6 +855,9 @@ async fn run() -> Result<(), String> {
                     | Command::ToolboxCancel { .. }
                     | Command::ChatgptCancel { .. }
                     | Command::CancelWebLogin { .. }
+                    // The chat waits on these, holding a request of its own.
+                    | Command::ChatReply { .. }
+                    | Command::ChatCancel { .. }
             )
         {
             reply.finish::<()>(Err("Too many ongoing QA requests.".into()));

@@ -28,6 +28,8 @@ pub struct TranslationDefaults {
     pub curate_terms: bool,
     /// 번역 중 용어 질문: lanes ask the term model while translating.
     pub term_questions: bool,
+    /// 이전 번역 재사용: keep an earlier version's translation of unchanged lines.
+    pub reuse_previous: bool,
 }
 
 impl Default for TranslationDefaults {
@@ -45,6 +47,7 @@ impl Default for TranslationDefaults {
             // On for every new job (owner, 2026-11-26); old jobs never had them.
             curate_terms: true,
             term_questions: true,
+            reuse_previous: true,
         }
     }
 }
@@ -82,6 +85,7 @@ impl TranslationDefaults {
             use_graph: self.use_graph,
             curate_terms: self.curate_terms,
             term_questions: self.term_questions,
+            reuse_previous: self.reuse_previous,
             ..defaults
         }
     }
@@ -110,6 +114,7 @@ mod tests {
             JobOptions {
                 curate_terms: true,
                 term_questions: true,
+                reuse_previous: true,
                 ..JobOptions::default()
             }
         );
@@ -119,7 +124,7 @@ mod tests {
             json!({
                 "max_concurrent": null, "batch_size": 30, "max_batch_chars": 8000, "max_refine": 2,
                 "use_graph": true, "no_tm": false, "speech_level": "auto", "term_style": "auto",
-                "curate_terms": true, "term_questions": true
+                "curate_terms": true, "term_questions": true, "reuse_previous": true
             })
         );
     }

@@ -161,7 +161,8 @@ const DIR_FILTER_WHITELIST: [&str; 6] = [
     "patchouli_books/",
 ];
 
-/// Jar directories that never hold text.
+/// Jar directories that never hold text, except in the advancements, loot
+/// tables and structures the datapack handler claims before this filter.
 const EXCLUDED_JAR_DIRS: [&str; 16] = [
     "/recipes/",
     "/tags/",
@@ -790,12 +791,27 @@ impl Scanner {
             .map(|(result, _)| result)
     }
 
+    /// [`Scanner::scan`], reading the loose files `overlay` holds from it.
+    pub fn scan_over(
+        &self,
+        modpack: &Path,
+        overlay: &archive::Overlay,
+    ) -> Result<ScanResult, ScanError> {
+        match self.scan_inner(modpack, &ScanOptions::default(), &Inventory, Some(overlay)) {
+            Ok((result, _)) => Ok(result),
+            Err(ControlledScanError::Scan(error)) => Err(error),
+            Err(ControlledScanError::Interrupted) => {
+                unreachable!("inventory scans cannot be interrupted")
+            }
+        }
+    }
+
     pub fn scan_with(
         &self,
         modpack: &Path,
         options: &ScanOptions,
     ) -> Result<(ScanResult, ScanTimings), ScanError> {
-        self.scan_inner(modpack, options, &Inventory)
+        self.scan_inner(modpack, options, &Inventory, None)
             .map_err(|error| match error {
                 ControlledScanError::Scan(error) => error,
                 ControlledScanError::Interrupted => {
@@ -825,7 +841,7 @@ impl Scanner {
                 total: None,
             }),
         };
-        self.scan_inner(modpack, options, &observer)
+        self.scan_inner(modpack, options, &observer, None)
     }
 
     fn scan_inner<O: Observer>(
@@ -833,6 +849,7 @@ impl Scanner {
         modpack: &Path,
         options: &ScanOptions,
         observer: &O,
+        overlay: Option<&archive::Overlay>,
     ) -> Result<(ScanResult, ScanTimings), ControlledScanError> {
         observer.begin(ScanPhase::Walk, None);
         observer.check()?;
@@ -872,7 +889,7 @@ impl Scanner {
         timings.cache_load = mark.elapsed();
 
         let mark = Instant::now();
-        let enabled_packs = overrides::enabled_packs(modpack, observer)?;
+        let enabled_packs = overrides::enabled_packs(modpack, overlay, observer)?;
         let sources = Self::sources(modpack, &enabled_packs, observer)?;
         timings.walk = mark.elapsed();
 
@@ -882,7 +899,7 @@ impl Scanner {
             .par_iter()
             .map(|source| {
                 observer.check()?;
-                let read = self.read_source(modpack, source, &cache, observer)?;
+                let read = self.read_source(modpack, source, &cache, observer, overlay)?;
                 observer.advance();
                 Ok::<_, ControlledScanError>(read)
             })
@@ -1066,6 +1083,7 @@ impl Scanner {
         source: &Source,
         cache: &ScanCache,
         observer: &O,
+        overlay: Option<&archive::Overlay>,
     ) -> Result<Outcome, ControlledScanError> {
         match source {
             Source::Loose {
@@ -1074,9 +1092,11 @@ impl Scanner {
                 file_type,
                 category,
             } => {
-                let Ok(bytes) =
-                    archive::confined_path(root, &root.join(rel)).and_then(std::fs::read)
-                else {
+                let read = match overlay.and_then(|overlay| overlay.read(rel)) {
+                    Some(read) => read,
+                    None => archive::confined_path(root, &root.join(rel)).and_then(std::fs::read),
+                };
+                let Ok(bytes) = read else {
                     return Ok(Outcome::default());
                 };
                 observer.check()?;
@@ -1379,6 +1399,13 @@ impl Scanner {
             let lowered = file.input_path.replace('\\', "/").to_lowercase();
             if matches!(file.handler, Handler::Datapack | Handler::Menu) {
                 // A resource named en_us is still a function/tip ID, not a language slot.
+                // A loot table or structure without text stays in the inventory,
+                // where it owns its ID, but isn't work.
+                if file.entries.as_ref().is_some_and(Entries::is_empty)
+                    && crate::structured::datapack::work_only_with_text(&file.input_path)
+                {
+                    continue;
+                }
                 source_files.insert(lowered, index);
                 continue;
             }

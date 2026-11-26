@@ -326,6 +326,9 @@ pub struct OutputConfig {
     pub glossary: Option<String>,
     /// The model behind entries without an origin of their own.
     pub model: Option<String>,
+    /// Loose files read as they were before the app put a translation into
+    /// the instance.
+    pub overlay: Option<std::sync::Arc<archive::Overlay>>,
 }
 
 fn join(base: &str, rel: &str) -> String {
@@ -345,6 +348,7 @@ impl OutputConfig {
             modpack: None,
             glossary: None,
             model: None,
+            overlay: None,
         }
     }
 
@@ -366,8 +370,12 @@ impl OutputConfig {
     /// The source file's text, read from the modpack or the archive it
     /// sits in.
     fn source_text(&self, source_path: &str) -> io::Result<String> {
-        archive::read_path(Path::new(&self.modpack_root), source_path)
-            .map(|bytes| text::decode(&bytes))
+        archive::read_path_over(
+            Path::new(&self.modpack_root),
+            source_path,
+            self.overlay.as_deref(),
+        )
+        .map(|bytes| text::decode(&bytes))
     }
 }
 
@@ -464,7 +472,11 @@ fn plan_for(config: &OutputConfig, file: &FileOutput, route: Route) -> Result<Pl
             Route::Override => override_output_path(config, file),
             _ => unreachable!("only deliverable routes need a plan"),
         };
-        let original = archive::read_path(Path::new(&config.modpack_root), &file.source_path)?;
+        let original = archive::read_path_over(
+            Path::new(&config.modpack_root),
+            &file.source_path,
+            config.overlay.as_deref(),
+        )?;
         let contents = crate::structured::apply(handler, &file.source_path, &original, &file.full)
             .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
         return Ok(Plan::Structured { path, contents });
@@ -696,7 +708,11 @@ fn build_lock(
             *skipped += entries.len();
             continue;
         }
-        match archive::read_path(Path::new(&config.modpack_root), &file.source_path) {
+        match archive::read_path_over(
+            Path::new(&config.modpack_root),
+            &file.source_path,
+            config.overlay.as_deref(),
+        ) {
             Ok(bytes) => lock.insert_file(id, &bytes, entries),
             Err(error) => {
                 *skipped += entries.len();

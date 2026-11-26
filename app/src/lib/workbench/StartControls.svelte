@@ -14,7 +14,9 @@
   // A local name is its id; only catalog models need their facts.
   const facts = selectedModelFacts(untrack(() => wb.client), () => model && !local ? [model] : []);
   let effort = $derived(job ? job.reasoning_effort : model && wb.settings?.model_efforts[model]);
-  let cost = $derived(job || effort ? null : estimate(wb.checked));
+  // An earlier version's translation keeps lines: the row and the estimate count only the rest.
+  let kept = $derived(!job && wb.checked && wb.previous?.scan === wb.checked ? wb.previous.preview : null);
+  let cost = $derived(job || effort ? null : estimate(kept ? { ...wb.checked!, ...kept } : wb.checked));
   let subject = $derived(job?.id ?? wb.checked);
   let quota = $derived(model?.startsWith(`${chatgptProvider}/`) || model?.startsWith('openai-codex/'));
   let pending = $derived(!job && wb.checked ? wb.checked.pending : null);
@@ -43,7 +45,8 @@
         {#if model}
           <span class="model" title={model}><Cpu size={13} strokeWidth={1.5} aria-hidden="true" /> <strong>{modelName(model, facts.find(model))}</strong> {providerName(model)}</span>
           {#if effort}<span>{settingsCopy[wb.locale].effort} {settingsCopy[wb.locale][effort]}</span>{/if}
-          {#if pending != null}<span>{wb.text.pending} {wb.number(pending)}</span>{/if}
+          {#if kept}<span>{wb.text.previousReuse.replace('{n}', wb.number(kept.reused))} · {wb.text.changedLines.replace('{n}', wb.number(kept.translate))}</span>
+          {:else if pending != null}<span>{wb.text.pending} {wb.number(pending)}</span>{/if}
           {#if local}<span>{wb.text.localCost}</span>
           {:else if quota}<span>{wb.text.planQuota}</span>
           {:else if cost}<span>{wb.text.estimate} <strong>{wb.money(cost.low)}{#if cost.high !== cost.low}–{wb.money(cost.high)}{/if}</strong></span>

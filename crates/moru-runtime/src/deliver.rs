@@ -10,8 +10,8 @@ use moru_core::lock::{self, Modpack, Origin};
 use moru_core::output::{self, OutputConfig, mcmeta};
 use moru_core::scanner::{Scanner, minecraft_version};
 use moru_translate::job::RESULT_FILE;
-use moru_translate::review::{Review, Withheld};
-use moru_translate::{JobDir, Stats, glossary_version, lane_files};
+use moru_translate::review::{Review, ReviewFilter, Withheld};
+use moru_translate::{EntryStatus, JobDir, Stats, glossary_version, lane_files};
 use moru_web_client::{
     CancellationToken, CostStats, FileStats, Operation, PackFiles, PackMetadata, PackReceipt,
     PackStats, PackUpload, PublicModel, RoleStats, RunStats, StatsRole, StatsV2, StringStats,
@@ -259,10 +259,16 @@ fn prepare(
                 .into(),
         );
     }
+    // While the app has this job's translation in the instance, read the
+    // instance as it was before.
+    let overlay = crate::originals::lent(&job.dir);
     let (lanes, excluded_source_files) = {
-        let scan = Scanner::new(&record.source, &record.target, &[])
-            .scan(root)
-            .map_err(err)?;
+        let scanner = Scanner::new(&record.source, &record.target, &[]);
+        let scan = match &overlay {
+            Some(overlay) => scanner.scan_over(root, overlay),
+            None => scanner.scan(root),
+        }
+        .map_err(err)?;
         let (lanes, excluded) = lane_files(&scan, record.options.minecraft_version.as_deref());
         (lanes, excluded.len())
     };
@@ -271,6 +277,7 @@ fn prepare(
     let mut config = OutputConfig::new(&record.modpack, &trees.path().to_string_lossy());
     config.source_locale.clone_from(&record.source);
     config.target_locale.clone_from(&record.target);
+    config.overlay = overlay;
     config
         .minecraft_version
         .clone_from(&record.options.minecraft_version);
@@ -434,9 +441,30 @@ fn prepare(
                 }
             }
         }
+        // Rows kept from an earlier version carry its maker into the lock; they
+        // are 이전 버전 here, not this run's model, memory or hand work.
+        let decided = moru_translate::previous::Previous::load(&job.dir).map_err(err)?;
+        let mut previous = 0;
+        if let Some(decided) = &decided {
+            for row in review.list(ReviewFilter::All).map_err(err)? {
+                if row.status != EntryStatus::Previous {
+                    continue;
+                }
+                let Some(kept) = decided.row(&row.id.file, &row.id.key) else {
+                    continue;
+                };
+                previous += 1;
+                let count: &mut u64 = match kept.origin {
+                    Origin::Model => &mut translated,
+                    Origin::Tm => &mut memory,
+                    Origin::Hand | Origin::Review => &mut manual,
+                };
+                *count = count.saturating_sub(1);
+            }
+        }
         let total = summary.stats.total_entries as u64;
         let skipped = summary.stats.skipped_entries as u64;
-        let covered = translated + memory + manual;
+        let covered = translated + memory + manual + previous;
         // Unreadable files have no known string count: this denominator is
         // meaningful for the whole pack only when nothing was excluded.
         let coverage = (excluded_source_files == 0).then(|| {
@@ -483,6 +511,7 @@ fn prepare(
                 translated: Some(translated),
                 tm_hits: Some(memory),
                 manual_edits: Some(manual),
+                previous_version: Some(previous),
                 skipped: Some(skipped),
                 failed: Some(withheld.failed as u64),
                 pending: Some(withheld.pending as u64),

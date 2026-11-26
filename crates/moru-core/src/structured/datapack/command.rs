@@ -1,6 +1,6 @@
 //! Locate component arguments without scanning for words inside unrelated commands.
 
-use super::value::{self, Value};
+use super::value::{self, Layer, Value};
 use std::ops::Range;
 
 pub(super) struct Piece {
@@ -8,10 +8,13 @@ pub(super) struct Piece {
     pub(super) original: usize,
 }
 
+/// Where a parsed value's offsets point in the file.
 #[derive(Clone, Copy)]
 pub(super) enum SourceMap<'a> {
     Direct(usize),
     Continued(&'a [Piece]),
+    /// Inside the decoded text of a string token.
+    Nested(&'a Layer<'a>),
 }
 
 pub(super) fn visit(

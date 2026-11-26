@@ -721,6 +721,11 @@ async fn lookup_reports_terms_and_me_use_the_contract_shapes() {
         assert_eq!(found.len(), 1);
         assert!(found[0].categories.is_none());
         assert!(found[0].total_entries.is_none());
+        // A v8 server sends none of the v9 facts.
+        assert_eq!(
+            (found[0].download_count, found[0].files, found[0].has_lock),
+            (None, None, None)
+        );
         let sent = anonymous.send_report(&report, &cancel).await.unwrap();
         assert_eq!(sent.status, ReportStatus::New);
         let duplicate = anonymous.send_report(&report, &cancel).await.unwrap();
@@ -798,6 +803,33 @@ async fn lookup_reports_terms_and_me_use_the_contract_shapes() {
             .await;
     };
     tokio::join!(caller, server);
+}
+
+#[tokio::test]
+async fn a_v9_lookup_reads_downloads_files_and_the_lock() {
+    let api = Server::bind().await;
+    let web = WebClient::new(&api.origin(), VERSION, None).unwrap();
+    let query = CompatibleQuery {
+        target_lang: "ko_kr".to_owned(),
+        curseforge_id: Some(1_107_203),
+        modpack_version: Some("1.11.0".to_owned()),
+        ..CompatibleQuery::default()
+    };
+    let cancel = CancellationToken::new();
+    let server = async {
+        let lookup = api.request().await;
+        lookup.reply("200 OK", json!({"candidates":[{
+            "pack_id":"published", "modpack_version":"1.11.0", "total_entries":12, "categories":null,
+            "url":"https://moru.gg/ko/pack/published", "download_url":"https://moru.gg/api/packs/published/download",
+            "download_count":1234, "files":2, "has_lock":true,
+        }]})).await;
+    };
+    let (found, ()) = tokio::join!(web.compatible(&query, &cancel), server);
+    let found = found.unwrap();
+    assert_eq!(
+        (found[0].download_count, found[0].files, found[0].has_lock),
+        (Some(1234), Some(2), Some(true))
+    );
 }
 
 #[tokio::test]

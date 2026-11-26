@@ -1,5 +1,7 @@
 <script lang="ts">
   import { FolderOpen } from '@lucide/svelte';
+  import { untrack } from 'svelte';
+  import InstanceApply from './InstanceApply.svelte';
   import Notice from './Notice.svelte';
   import { errorDetail, type ExportResult, type Job } from './ipc';
   import { artifactAmount, artifactFacts, currentCounts, displayBytes, publicationCopy, type ArtifactFact } from './publication';
@@ -11,8 +13,9 @@
   const desk = $derived(job && wb.reviewDesk?.id === job.id ? wb.reviewDesk : null);
   const counts = $derived(currentCounts(desk?.loaded ? desk.rows : null, result?.stats));
   const offer = $derived(job?.state === 'completed' ? wb.exportManifest(job.id) : null);
-  let bilingual = $state(false);
-  let perMod = $state(false);
+  // A window the chat opened starts with the variants it filled in.
+  let bilingual = $state(untrack(() => wb.dialog?.export?.bilingual) ?? false);
+  let perMod = $state(untrack(() => wb.dialog?.export?.per_mod) ?? false);
   let problem = $state<string|null>(null);
   // A retry, review change or export rebuild holds the job: export after it.
   const waiting = $derived(Boolean(job && wb.jobBusy(job.id)) && !busy);
@@ -91,6 +94,7 @@
       {/if}
       {#if !files.length}<p class="factline">{text.noManifest}</p>{/if}
     </fieldset>
+    {#if job}<div class="apply-slot"><InstanceApply {wb} {job} /></div>{/if}
     {#if problem || readError || result?.export_error}
       <Notice text={wb.text} notice={{title:'error', detail:problem ?? readError ?? result?.export_error ?? undefined}} />
     {/if}
@@ -115,6 +119,7 @@
   code, .amount { color:var(--fg-2);font-size:var(--text-xs); }
   code { overflow-wrap:anywhere;font-family:var(--font-mono); }
   .amount { text-align:end;font-variant-numeric:tabular-nums;white-space:nowrap; }
+  .apply-slot { margin-top:12px; }
   /* The dialog scrolls; its action row stays in view, also in small windows. */
   footer {position:sticky;bottom:0;z-index:1;flex-wrap:wrap;margin:12px -16px -16px;padding:12px 16px 16px;border-top:1px solid var(--line);background:var(--surface);}
   footer span {margin-inline-end:auto;color:var(--fg-2);font-size:var(--text-xs);}

@@ -115,6 +115,15 @@
     await save(next);
     if (tuningDraft === next) tuningDraft = null;
   }
+
+  // Like the job defaults, the switch shows its new position while it saves.
+  let existingDraft = $state<boolean | null>(null);
+  async function flipExisting() {
+    const next = !(existingDraft ?? settings.check_existing);
+    existingDraft = next;
+    await save({ check_existing: next });
+    if (existingDraft === next) existingDraft = null;
+  }
 </script>
 
 <svelte:window onkeydown={(event) => {
@@ -219,8 +228,13 @@
       {@render toggle('memory', copy.memory, !chosen.no_tm, () => tune({ no_tm: !chosen.no_tm }), null)}
       {@render toggle('curate', copy.curateTerms, chosen.curate_terms, () => tune({ curate_terms: !chosen.curate_terms }), null)}
       {@render toggle('questions', copy.termQuestions, chosen.term_questions, () => tune({ term_questions: !chosen.term_questions }), null)}
+      {@render toggle('previous', copy.reusePrevious, chosen.reuse_previous, () => tune({ reuse_previous: !chosen.reuse_previous }), null)}
       {@render toggle('compact', copy.compact, tuning.compact_short_batches, () => tune({}, !tuning.compact_short_batches),
         copy.compactFact.replace('{n}', wb.number(2 * chosen.batch_size)))}
+    </section>
+    <section aria-labelledby={`${id}-before`}>
+      <div class="section-heading"><h3 id={`${id}-before`}>{copy.beforeTranslating}</h3></div>
+      {@render toggle('existing', copy.findExisting, existingDraft ?? settings.check_existing, flipExisting, null)}
     </section>
     {@render saveProblem()}
   {:else}

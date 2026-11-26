@@ -351,7 +351,7 @@ fn part_index(index: usize) -> Option<u16> {
 
 // From 1.21.5, a heterogeneous TAG_List on disk contains only compounds;
 // non-compound values are wrapped in a sole empty-name member.
-fn list_value(tag: Tag<'_>) -> Tag<'_> {
+pub(crate) fn list_value(tag: Tag<'_>) -> Tag<'_> {
     let mut members = tag.compound();
     if let Some((b"", value)) = members.next()
         && members.next().is_none()
@@ -382,7 +382,7 @@ struct JsonSlots<'a> {
     font: Option<&'a RawValue>,
 }
 
-fn json<'a>(
+pub(crate) fn json<'a>(
     raw: &'a RawValue,
     depth: usize,
     dynamic: &mut bool,
@@ -430,7 +430,7 @@ fn json<'a>(
     Ok(())
 }
 
-fn direct(
+pub(crate) fn direct(
     tag: Tag<'_>,
     dynamic: &mut bool,
     select: &mut impl FnMut(Tag<'_>, &str) -> Result<(), String>,

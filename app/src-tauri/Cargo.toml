@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "moru-desktop"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -50,6 +50,7 @@ time = { version = "0.3", features = ["parsing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "net", "process"] }
 url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 tauri = { version = "2", optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
 tauri-plugin-opener = { version = "2", optional = true }

@@ -1,6 +1,6 @@
 //! A server function cannot be overridden by a client resource pack. Archive-owned
 //! files ship in a separate vanilla datapack; never modify or redistribute the source jar.
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 use std::{io, path::Path};
 
 use indexmap::IndexMap;
@@ -101,7 +101,8 @@ pub fn preflight_server_pack_controlled<'a>(
     interrupted: &impl Fn() -> bool,
 ) -> Option<ServerPackPreflight<'a>> {
     let mut result = ServerPackPreflight::default();
-    let mut ids = HashMap::new();
+    // Every member of an ID, and whether one of them has text to deliver.
+    let mut ids: IndexMap<_, (Vec<(&'a str, &'a str)>, bool)> = IndexMap::new();
     let mut active = Vec::new();
     for (path, has_text) in sources {
         if interrupted() {
@@ -113,20 +114,22 @@ pub fn preflight_server_pack_controlled<'a>(
         let (namespace, tail) = member.split_once('/').expect("datapack namespace");
         let (registry, name) = tail.split_once('/').expect("datapack registry");
         // The pre-1.21 plural directory names refer to the same registries.
-        let id = (namespace, registry.trim_end_matches('s'), name);
-        match ids.entry(id) {
-            Entry::Vacant(entry) => {
-                entry.insert(Some(path));
-            }
-            Entry::Occupied(mut entry) => {
-                if let Some(first) = entry.get_mut().take() {
-                    result.blocked.insert(first, Blocked::Duplicate(member));
-                }
-                result.blocked.insert(path, Blocked::Duplicate(member));
-            }
-        }
+        let (members, text) = ids
+            .entry((namespace, registry.trim_end_matches('s'), name))
+            .or_default();
+        members.push((path, member));
+        *text |= has_text;
         if has_text {
             active.push((path, origin));
+        }
+    }
+    // Only an ID the pack would write can be ambiguous. Mods that replace the
+    // same textless loot table or building are not a reason to stop.
+    for (members, text) in ids.into_values() {
+        if text && members.len() > 1 {
+            for (path, member) in members {
+                result.blocked.insert(path, Blocked::Duplicate(member));
+            }
         }
     }
     if interrupted() {

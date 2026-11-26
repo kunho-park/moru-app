@@ -176,6 +176,10 @@ pub struct JobOptions {
     /// answer them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub term_questions: bool,
+    /// Keep an earlier version's translation of rows whose source text has
+    /// not changed ([`crate::previous`]). Jobs before desktop 0.1.8 never did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reuse_previous: bool,
     /// The term model, `provider/model`, when it is not the translation
     /// model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +207,7 @@ impl Default for JobOptions {
             use_graph: true,
             curate_terms: false,
             term_questions: false,
+            reuse_previous: false,
             terms_model: None,
             terms_effort: None,
         }
@@ -494,7 +499,7 @@ impl Write for GlossaryIo<'_> {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
         let mut file = File::create(&tmp)?;

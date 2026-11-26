@@ -22,7 +22,7 @@ const { WorkbenchState, chatNotice } = await import('./state.svelte');
 const settings: Settings = {
   lead_model: 'anthropic/fixture', translate_model: '', review_model: '', terms_model: '', summarize_model: '', review_merge_model: '',
   model_efforts: {}, approved_chat_models: [], compact_short_batches: true, translation: { ...translationDefaults }, auto_upload: true, report_errors: true,
-  report_untranslatable: true, ui_locale: 'ko',
+  report_untranslatable: true, check_existing: true, ui_locale: 'ko',
 };
 
 function workbench(reply: (emit: (event: ChatEvent) => void) => Promise<unknown>) {
@@ -40,17 +40,25 @@ function workbench(reply: (emit: (event: ChatEvent) => void) => Promise<unknown>
   return { wb, calls };
 }
 
-test('a suggested action stays a button and never runs by itself', async () => {
+test('a chat model reads a translate request; without one the direct controls answer it', async () => {
   const { wb, calls } = workbench(async emit => {
-    emit({ event: 'text', text: '설정을 열 수 있어요.' });
-    emit({ event: 'action', action: 'settings' });
+    emit({ event: 'text', text: '찾아볼게요.' });
     return { id: 'session', usage: [] };
   });
-  await wb.sendChat('설정 열어줘');
+  wb.submit('ATM10 번역해줘');
+  for (let turn = 0; turn < 50 && wb.thread.inFlight; turn++) await Promise.resolve();
   expect(calls).toEqual(['chat']);
-  expect(wb.dialog).toBeNull();
-  expect(wb.notice).toBeNull();
-  expect(wb.thread.entries.map(entry => entry.kind)).toEqual(['user', 'assistant', 'action']);
+  expect(wb.thread.entries.map(entry => entry.kind)).toEqual(['user', 'assistant']);
+  // A slash command stays a direct control even with a chat model.
+  wb.submit('/모드팩 atm');
+  expect(wb.dialog).toMatchObject({ kind: 'folder', text: 'atm' });
+  expect(calls).toEqual(['chat']);
+
+  const direct = workbench(() => Promise.reject(new Error('no chat model')));
+  direct.wb.settings = { ...settings, lead_model: '' };
+  direct.wb.submit('ATM10 번역해줘');
+  await Promise.resolve();
+  expect(direct.calls).toEqual(['list_launchers']);
 });
 
 test('a model allowed in the native prompt joins the settings list', async () => {

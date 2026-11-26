@@ -2,10 +2,12 @@ import { tick } from 'svelte';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { actions, resolveCommand, type Command } from './commands';
 import { copy, gameLocales, locales, type Key } from './copy';
+import { ExistingLookup } from './existing.svelte';
+import { InstanceApplies } from './instanceApply';
 import {
   basename, errorDetail,
-  type Account, type ChatAction, type DesktopClient, type Job, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
-  type Locale, type Scan, type Settings, type ExportOptions,
+  type Account, type ChatCall, type DesktopClient, type Job, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
+  type Locale, type PreviousPreview, type Scan, type Settings, type ExportOptions,
 } from './ipc';
 import { JobRun } from './run.svelte';
 import { passingRows, retriedStats } from './publication';
@@ -13,12 +15,13 @@ import { ReviewDesk } from './ReviewDesk.svelte';
 import { isReviewRequest } from './reviewCopy';
 import { matchingPacks, packIntent, type PackIntent } from './packIntent';
 import type { ToolGroup } from './toolboxCopy';
+import { chatState, runTool, ToolCard, Turn, type TurnStop } from './chatTools.svelte';
 
 export type Surface = 'lanes' | 'terms' | 'review' | 'log' | 'publish';
 export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'pause' | 'cancel' | 'pictures' | 'world' | 'toolbox';
 export type SettingsPage = 'account' | 'models' | 'translation' | 'settings' | 'export' | 'glossary' | 'shortcuts';
-/** `page` picks a settings page; `tools` a toolbox group. */
-export type DialogRequest = { kind: WindowName; id: string | null; text?: string; run?: JobRun; page?: SettingsPage; tools?: ToolGroup };
+/** `page` picks a settings page; `tools` a toolbox group; `export` the export window's options. */
+export type DialogRequest = { kind: WindowName; id: string | null; text?: string; run?: JobRun; page?: SettingsPage; tools?: ToolGroup; export?: ExportOptions };
 /** `cause`: a localized reason that replaces the generic title; `detail` stays the raw text. */
 export type Notice = { title: Key; cause?: string; detail?: string };
 /** A completed job's one-click retry of its failed rows. Kept per job, so
@@ -41,20 +44,17 @@ const jobWindows: Partial<Record<WindowName, true>> = { export: true, publish: t
 const refusalCopy: Record<Exclude<JobRefusal['reason'], 'missing'>, Key> = {
   running: 'refusedRunning', busy: 'refusedBusy', invalid: 'refusedInvalid', failed: 'refusedFailed',
 };
-export const toolLabel: Record<ChatAction, Key> = {
-  choose_folder: 'chooseFolder', scan: 'scan', start: 'start', pause: 'pause', resume: 'resume',
-  review: 'review', export: 'export', publish: 'publish', settings: 'settings', account: 'account',
-  pictures: 'pictures', world: 'world',
-  toolbox: 'toolbox',
-};
 
 /** A translate request keeps the pack it was answered with, so a later pick never rewrites history. */
 type Entry = { id: number; at: number } & (
-  { kind: 'user' | 'assistant'; text: string; pack?: { path: string; name: string } } | { kind: 'action'; action: ChatAction }
+  { kind: 'user' | 'assistant'; text: string; pack?: { path: string; name: string } } | { kind: 'tool'; card: ToolCard }
 );
-class Thread {
+/** One conversation: a new translation's, or a job's. */
+export class Thread {
   session: string | null = null;
   inFlight = $state(false);
+  /** The chat model's question waiting for the person: typed text answers it. */
+  asking = $state.raw<ToolCard | null>(null);
   entries = $state<Entry[]>([]);
   #next = 0;
 
@@ -70,8 +70,8 @@ class Thread {
     if (last?.kind === 'assistant') last.text += text;
     else this.text('assistant', text);
   }
-  action(action: ChatAction): void {
-    this.entries.push({ id: ++this.#next, at: Date.now(), kind: 'action', action });
+  tool(card: ToolCard): void {
+    this.entries.push({ id: ++this.#next, at: Date.now(), kind: 'tool', card });
   }
 }
 
@@ -127,6 +127,8 @@ export class WorkbenchState {
   pair = $derived({ source: normalizeLocale(this.source), target: normalizeLocale(this.target) });
   validPair = $derived(/^[a-z0-9_]+$/.test(this.pair.source) && /^[a-z0-9_]+$/.test(this.pair.target) && this.pair.source !== this.pair.target);
   scan = $state.raw<Scan | null>(null);
+  /** Lines an earlier version's translation keeps for the checked pack, keyed like the scan. */
+  previous = $state.raw<{ scan: Scan; preview: PreviousPreview } | null>(null);
   checked = $derived(this.scan?.folder === this.folder && this.scan?.source === this.pair.source &&
     this.scan?.target === this.pair.target ? this.scan : null);
   attaching = $state(false);
@@ -175,12 +177,21 @@ export class WorkbenchState {
   dialog = $state.raw<DialogRequest | null>(null);
   setup = $state(false);
   #draft = $state.raw(new Thread());
+  /** The chat message in flight, pinned to what it was about. */
+  #turn: Turn | null = null;
   #threads = new SvelteMap<string, Thread>();
   thread = $derived(this.jobId ? this.#threads.get(this.jobId) ?? this.#draft : this.#draft);
+
+  /** What moru.gg already has of the attached pack. */
+  readonly existing: ExistingLookup;
+  /** 「인스턴스에 바로 적용」 per job. */
+  readonly applies: InstanceApplies;
 
   constructor(client: DesktopClient) {
     this.client = client;
     this.#jobClient = this.#leasedClient(client);
+    this.existing = new ExistingLookup(client);
+    this.applies = new InstanceApplies(client, (id, task) => this.serial(id, task));
     const stored = readPreference(localeKey);
     if (stored && Object.hasOwn(locales, stored)) this.locale = stored as Locale;
     // Tests build the state without a window.
@@ -230,6 +241,7 @@ export class WorkbenchState {
     if (job && publication?.review_revision != null && !publication.changed) {
       this.#upsert({ ...job, publication: { ...publication, changed: true } });
     }
+    this.applies.reviewed(id);
     window.clearTimeout(this.#refreshTimers.get(id));
     this.#refreshTimers.set(id, window.setTimeout(() => {
       this.#refreshTimers.delete(id);
@@ -362,6 +374,7 @@ export class WorkbenchState {
     this.notice = null;
     // Review changes made before a restart may have left the export behind.
     if (this.jobs.find(job => job.id === id)?.state === 'completed' && this.liveId !== id) void this.refreshExport(id, true);
+    this.#leftTurn();
   }
 
   toggleInspector(): void {
@@ -466,6 +479,7 @@ export class WorkbenchState {
       this.#threads.delete(id);
       this.#lastExports.delete(id);
       this.#refreshAgain.delete(id);
+      this.applies.forget(id);
       const timer = this.#refreshTimers.get(id);
       if (timer !== undefined) {
         window.clearTimeout(timer);
@@ -500,6 +514,8 @@ export class WorkbenchState {
 
   /** 새 번역: a fresh conversation that starts at the pack picker. */
   newJob(): void {
+    // A new conversation takes the draft's place: its message in flight stops.
+    this.stopTurn(this.#turn, 'left');
     this.#showDraft();
     this.folder = null;
     this.selectedInstance = null;
@@ -514,6 +530,19 @@ export class WorkbenchState {
     this.jobId = null;
     this.pane = 'lanes';
     this.notice = null;
+    this.#leftTurn();
+  }
+
+  /** Stop a chat message: nothing more it asks for runs, and its model request ends. */
+  stopTurn(turn: Turn | null, cause: TurnStop): void {
+    if (!turn || turn.stopped) return;
+    turn.stop(cause);
+    void this.client.call('chat_cancel', { turn: turn.id }).catch(() => {});
+  }
+
+  /** The person moved to another conversation than the message in flight. */
+  #leftTurn(): void {
+    if (this.#turn && this.thread !== this.#turn.thread) this.stopTurn(this.#turn, 'left');
   }
 
   jobStatus(job: Job): Key {
@@ -542,6 +571,12 @@ export class WorkbenchState {
       // The start row is docked in view; focusing must not scroll the shell or the pane.
       setup?.focus({ preventScroll: true });
     });
+  }
+
+  /** 그래도 번역: the start row takes the place of moru.gg's card for this pack and language. */
+  translateAnyway(): void {
+    if (this.folder) this.existing.decline(this.folder, this.pair.target);
+    this.#focusTranslation();
   }
 
   async loadLaunchers(): Promise<void> {
@@ -584,6 +619,9 @@ export class WorkbenchState {
       this.#showDraft();
       this.folder = folder;
       this.selectedInstance = await this.client.call('selected_instance', {}).catch(() => null);
+      // Another pack under a message in flight: what it asked for no longer fits.
+      const turn = this.#turn;
+      if (turn && !turn.attaching && turn.thread === this.#draft) this.stopTurn(turn, 'pack');
       this.#bindDraft();
       this.example = example;
       this.scan = null;
@@ -617,10 +655,19 @@ export class WorkbenchState {
     this.notice = null;
     this.scan = null;
     this.scanning = true;
+    // moru.gg is asked alongside the check; the start row waits briefly for its answer.
+    const lookup = this.settings?.check_existing && this.webOrigin && !this.example ? folder : null;
+    if (lookup) this.existing.ask(lookup, pair.target);
     try {
       const result = await this.client.call('scan_selected', pair);
+      if (lookup) await this.existing.settle(lookup, pair.target);
       if (folder !== this.folder || model !== this.settings?.translate_model) return false;
       this.scan = result;
+      if (folder && this.settings?.translation.reuse_previous && !this.example) {
+        // Arrives after the start row: the row then says what is kept.
+        void this.client.call('previous_translation', { folder, ...pair })
+          .then(preview => { if (this.scan === result) this.previous = preview ? { scan: result, preview } : null; }, () => {});
+      }
       return true;
     } catch (error) {
       this.notify('error', error);
@@ -946,20 +993,10 @@ export class WorkbenchState {
     }
   }
 
-  tool(action: ChatAction): void {
-    switch (action) {
-      case 'choose_folder': this.open('folder'); break;
-      case 'scan': this.doCommand('scan'); break;
-      case 'start': this.doCommand('translate'); break;
-      case 'pause': this.open('pause', this.liveId); break;
-      case 'resume': this.doCommand('resume'); break;
-      case 'review': this.doCommand('review'); break;
-      case 'export': this.open('export'); break;
-      case 'publish': this.open('publish'); break;
-      case 'pictures': case 'world': case 'toolbox': this.open(action); break;
-      case 'settings': this.open('settings'); break;
-      case 'account': this.open('account'); break;
-    }
+  /** The job a conversation is about; null for a new translation. */
+  jobOf(thread: Thread): string | null {
+    for (const [id, item] of this.#threads) if (item === thread) return id;
+    return null;
   }
 
   /** Attach a pack, from the launcher list or the folder picker, and check it right away. */
@@ -992,7 +1029,6 @@ export class WorkbenchState {
     if (intent.translate && intent.query && !this.launchers) await this.loadLaunchers();
     if (previous !== this.dialog || thread !== this.thread || this.attaching) return;
     const matches = matchingPacks(this.launchers?.instances ?? [], intent.query);
-    if (!intent.explicit && !matches.length && this.settings?.lead_model) { this.#submitChat(text); return; }
     if (intent.translate) {
       this.#draft.text('user', text);
       // Without a name the draft answers: its picker, or the start row of the attached pack.
@@ -1008,18 +1044,28 @@ export class WorkbenchState {
   submit(input: string): void {
     const text = input.trim();
     if (!text || this.connection !== 'connected') return;
-    if (isReviewRequest(text)) {
+    const command = text.startsWith('/');
+    // The chat model's question takes what the person types.
+    const asking = this.thread.asking;
+    if (asking && !command) {
+      this.thread.text('user', text);
+      asking.choose(text);
+      return;
+    }
+    // A chat model reads every message; these patterns are the direct controls without one.
+    const direct = command || !this.settings?.lead_model;
+    if (direct && isReviewRequest(text)) {
       if (!this.reviewDesk) { this.notify('noJob'); return; }
       this.thread.text('user', text);
       this.#showPane('review');
       this.reviewDesk.requestAI();
       return;
     }
-    const intent = packIntent(text);
+    const intent = direct ? packIntent(text) : null;
     if (intent) { void this.#submitPack(intent, text); return; }
-    if (text.startsWith('/')) {
-      const command = resolveCommand(text, this.commands);
-      if (command) this.doCommand(command);
+    if (command) {
+      const resolved = resolveCommand(text, this.commands);
+      if (resolved) this.doCommand(resolved);
       else this.notify('unknownCommand');
       return;
     }
@@ -1038,18 +1084,25 @@ export class WorkbenchState {
     void this.sendChat(text);
   }
 
-  /** One chat message. A paid model asks once in a native prompt; a suggested
-   * action only joins the thread as a button, never runs by itself. */
+  /** One chat message. A paid model asks once in a native prompt. The model's
+   * tools run here with the calls the buttons make; spending, publishing and
+   * deleting still ask in native dialogs only the person answers. */
   async sendChat(text: string): Promise<void> {
     const thread = this.thread;
     if (!this.settings?.lead_model || thread.inFlight) return;
     this.notice = null;
+    const jobId = this.jobOf(thread);
+    const state = chatState(this, jobId);
+    const turn = new Turn(thread, jobId, jobId ? null : this.folder, { ...this.pair });
+    this.stopTurn(this.#turn, 'left');
+    this.#turn = turn;
     const sent = thread.text('user', text);
     thread.inFlight = true;
     try {
-      const result = await this.client.call('chat', { text, id: thread.session }, (message) => {
+      const result = await this.client.call('chat', { text, id: thread.session, state, turn: turn.id }, (message) => {
         if (message.event === 'text') thread.append(message.text);
-        else if (message.event === 'action') thread.action(message.action);
+        else if (message.event === 'call') void this.#runTool(turn, message);
+        else if (message.event === 'refused') thread.tool(ToolCard.refused(message.tool, message.error));
         else this.#allowChat(message.models);
       });
       thread.session = result.id;
@@ -1057,10 +1110,26 @@ export class WorkbenchState {
       const detail = errorDetail(error);
       // Declining the prompt sent nothing, so the message never left.
       if (detail === 'Cancelled by the user.') thread.drop(sent);
-      else if (this.thread === thread) this.notice = chatNotice(detail);
+      // A message the person stopped by moving on says nothing more.
+      else if (!detail.startsWith('chat-cancelled:') && this.thread === thread) this.notice = chatNotice(detail);
     } finally {
+      if (this.#turn === turn) this.#turn = null;
       thread.inFlight = false;
+      // A chat that stopped no longer waits for its question.
+      thread.asking?.choose(null);
+      thread.asking = null;
     }
+  }
+
+  /** Run a tool call with the same calls the buttons make, then answer the chat. */
+  async #runTool(turn: Turn, message: ChatCall): Promise<void> {
+    const card = new ToolCard(message.tool, message.args);
+    turn.thread.tool(card);
+    turn.track(card);
+    const reply = await runTool(this, turn, card);
+    card.settle(reply);
+    // A chat that stopped waiting has nothing to answer.
+    await this.client.call('chat_reply', { call: message.call, reply }).catch(() => {});
   }
 
   #allowChat(models: string[]): void {

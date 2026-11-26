@@ -2,6 +2,7 @@
   import { ArrowRight, Check, Circle, CircleDot, FolderOpen, RefreshCw } from '@lucide/svelte';
   import { tick } from 'svelte';
   import AnvilMark from './AnvilMark.svelte';
+  import ExistingCard from './ExistingCard.svelte';
   import LauncherPicker from './LauncherPicker.svelte';
   import PackMark from './PackMark.svelte';
   import StartControls from './StartControls.svelte';
@@ -16,6 +17,8 @@
   let name = $derived(instance?.name ?? wb.folderName);
   let facts = $derived(packFacts(instance));
   let hasAttachedMessage = $derived(wb.thread.entries.some(entry => entry.kind === 'user'));
+  // What moru.gg already has of the checked pack stands in for the start row until 그래도 번역.
+  let existing = $derived(wb.checked && wb.settings?.check_existing ? wb.existing.offer(wb.folder, wb.pair.target) : null);
   const id = $props.id();
   const languages = Object.keys(gameLocales);
 
@@ -114,7 +117,7 @@
       {#if wb.live && !wb.liveId}
         <p class="factline" role="status">{wb.text.starting}</p>
       {:else if wb.checked.pending}
-        <StartControls {wb} />
+        {#if existing}<ExistingCard {wb} found={existing} />{:else}<StartControls {wb} />{/if}
       {/if}
     {/if}
   {:else}

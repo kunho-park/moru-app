@@ -6,7 +6,7 @@ import { settingsCopy } from './settingsCopy';
 export const translationDefaults: Readonly<TranslationDefaults> = Object.freeze({
   max_concurrent: null, batch_size: 30, max_batch_chars: 8000, max_refine: 2,
   use_graph: true, no_tm: false, speech_level: 'auto', term_style: 'auto',
-  curate_terms: true, term_questions: true,
+  curate_terms: true, term_questions: true, reuse_previous: true,
 });
 export const compactDefault = true;
 /** The ceiling `max_concurrent: null` stands for. */
@@ -43,6 +43,7 @@ export function tuningFacts({ translation: t, compact_short_batches }: Tuning, l
   if (t.no_tm !== d.no_tm) off(copy.memory);
   if (t.curate_terms !== d.curate_terms) off(copy.curateTerms);
   if (t.term_questions !== d.term_questions) off(copy.termQuestions);
+  if (t.reuse_previous !== d.reuse_previous) off(copy.reusePrevious);
   if (compact_short_batches !== compactDefault) off(copy.compact);
   return facts;
 }

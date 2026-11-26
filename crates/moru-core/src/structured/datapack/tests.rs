@@ -1,5 +1,8 @@
-use super::{accepts, apply, extract};
+use super::{accepts, apply, extract, work_only_with_text};
 use crate::parsers::Entries;
+
+mod loot;
+mod structure;
 
 const LEGACY_FUNCTION: &str = "data/trail/functions/vault.mcfunction";
 const MODERN_FUNCTION: &str = "datapacks/trail.zip!/data/trail/function/vault.mcfunction";
@@ -45,6 +48,35 @@ fn matches_only_function_and_advancement_resource_paths() {
         "data/trail/function/../vault.mcfunction",
     ] {
         assert!(!accepts(path), "{path}");
+    }
+}
+
+#[test]
+fn matches_loot_tables_item_modifiers_and_structures_under_both_directory_names() {
+    for path in [
+        "data/harbor/loot_tables/chests/dock.json",
+        "mods/harbor.jar!/data/harbor/loot_table/chests/dock.json",
+        "datapacks/harbor.zip!/data/harbor/item_modifiers/bless.json",
+        "kubejs/data/harbor/item_modifier/relic.json",
+        "mods/harbor.jar!/data/harbor/structures/dock/pier.nbt",
+        "datapacks/harbor/data/minecraft/structure/village/plains/houses/plains_small_house_1.nbt",
+    ] {
+        assert!(accepts(path), "{path}");
+        assert!(work_only_with_text(path), "{path}");
+    }
+    for path in [
+        "data/harbor/loot_table/chests/dock.nbt",
+        "data/harbor/structure/dock.json",
+        "data/harbor/structures/dock.snbt",
+        "assets/harbor/structures/dock.nbt",
+        "data/harbor/loot_tables/Chests/dock.json",
+        "data/harbor/structure/.nbt",
+        "data/harbor/predicates/dock.json",
+    ] {
+        assert!(!accepts(path), "{path}");
+    }
+    for path in [LEGACY_FUNCTION, "data/trail/advancement/vault.json"] {
+        assert!(!work_only_with_text(path), "{path}");
     }
 }
 

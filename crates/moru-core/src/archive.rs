@@ -209,6 +209,41 @@ pub fn read_path(root: &Path, path: &str) -> io::Result<Vec<u8>> {
     }
 }
 
+/// Loose files a read sees differently from the disk, by path relative to
+/// the modpack: the bytes a file had before something else replaced it, or
+/// nothing for a file that was not there. The desktop app lends one while a
+/// translation it put into the instance is there, so a scan or an export
+/// reads the instance as it was before.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Overlay(std::collections::BTreeMap<String, Option<Vec<u8>>>);
+
+impl Overlay {
+    pub fn insert(&mut self, path: String, bytes: Option<Vec<u8>>) {
+        self.0.insert(path, bytes);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The file's bytes as the overlay has them; `None` when the disk has the answer.
+    pub fn read(&self, path: &str) -> Option<io::Result<Vec<u8>>> {
+        self.0.get(path).map(|bytes| {
+            bytes.clone().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("{path} was not there"))
+            })
+        })
+    }
+}
+
+/// [`read_path`], with `overlay` answering for the loose files it holds.
+pub fn read_path_over(root: &Path, path: &str, overlay: Option<&Overlay>) -> io::Result<Vec<u8>> {
+    match overlay.and_then(|overlay| overlay.read(path)) {
+        Some(read) => read,
+        None => read_path(root, path),
+    }
+}
+
 /// A file to put in a new archive.
 pub struct NewMember<'a> {
     pub name: &'a str,

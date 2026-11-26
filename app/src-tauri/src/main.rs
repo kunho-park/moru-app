@@ -10,6 +10,7 @@ use std::sync::Arc;
 use moru_cli::desktop::ToolSpec;
 use moru_core::raster::Candidate;
 use moru_desktop::Job;
+use moru_desktop::ToolReply;
 use moru_desktop::{
     Account, CatalogEntry, ChatEvent, ChatResult, Environment, ExportResult, FolderPurpose,
     JobDeletion, JobEvent, JobResult, Publication, ScanSummary, Settings, Shell, Workbench,
@@ -185,6 +186,9 @@ commands! {
     export_manifest(id: String) -> Option<ExportResult>;
     refresh_export(id: String) -> Option<ExportResult>;
     open_export_folder(id:String) -> ();
+    apply_state(id:String) -> moru_desktop::ApplyState;
+    apply_to_instance(id:String,game_closed:bool,language:bool) -> moru_desktop::ApplyOutcome;
+    undo_apply(id:String,game_closed:bool) -> moru_desktop::UndoOutcome;
     open_instance_folder(id:Option<String>) -> ();
     rename_job(id:String,name:String) -> Job;
     delete_jobs(ids:Vec<String>) -> JobDeletion;
@@ -195,6 +199,11 @@ commands! {
     logout_web() -> ();
     join_community() -> ();
     open_pack(id: String) -> ();
+    existing_translation(folder: String, target: String) -> Option<moru_desktop::ExistingTranslation>;
+    open_existing(pack_id: String, url: String) -> ();
+    previous_translation(folder: String, source: String, target: String) -> Option<moru_desktop::PreviousPreview>;
+    chat_reply(call: Uuid, reply: ToolReply) -> ();
+    chat_cancel(turn: Uuid) -> ();
 }
 
 #[tauri::command]
@@ -333,11 +342,13 @@ async fn chat(
     backend: State<'_, DesktopState>,
     text: String,
     id: Option<String>,
+    state: Option<serde_json::Value>,
+    turn: Option<Uuid>,
     on_event: Channel<ChatEvent>,
 ) -> Result<ChatResult, String> {
     backend
         .ready()?
-        .chat(text, id, move |event| {
+        .chat(text, id, state, turn, move |event| {
             let _ = on_event.send(event);
         })
         .await
@@ -472,6 +483,9 @@ fn main() -> std::process::ExitCode {
             export_manifest,
             refresh_export,
             open_export_folder,
+            apply_state,
+            apply_to_instance,
+            undo_apply,
             open_instance_folder,
             rename_job,
             delete_jobs,
@@ -482,7 +496,12 @@ fn main() -> std::process::ExitCode {
             logout_web,
             join_community,
             open_pack,
+            existing_translation,
+            open_existing,
+            previous_translation,
             chat,
+            chat_reply,
+            chat_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("starting the moru desktop window");

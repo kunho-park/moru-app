@@ -1,5 +1,7 @@
 use moru_core::glossary::GlossaryStore;
+use moru_core::scanner::ScanPhase;
 use moru_runtime::JobGlossary;
+use moru_translate::previous::{self, Previous};
 use moru_translate::run::TermsRun;
 use moru_translate::terms::LedgerEntry;
 use moru_translate::terms::curate::{CurateRun, curate_job};
@@ -308,7 +310,7 @@ impl<'a> Run<'a> {
         let folder = PathBuf::from(&job.record.modpack);
         let pair = LangPair::new(&job.record.source, &job.record.target);
         let stop = || self.stopped();
-        let Some(scan) =
+        let Some(mut scan) =
             self.wb
                 .scan_current(&folder, &pair, Some(&self.control), &|progress| {
                     if progress.phase == moru_core::scanner::ScanPhase::Read {
@@ -361,6 +363,14 @@ impl<'a> Run<'a> {
         let place = name
             .or_else(|| Some(folder.file_name()?.to_str()?.to_owned()))
             .unwrap_or_else(|| path_text(&folder));
+        let Some(previous) = self.previous(job, &scan, &folder, &pair)? else {
+            return Ok(None);
+        };
+        scan.leave_out(&previous, &pair.target);
+        // The term work sees kept rows as installed: their names bind the new
+        // rows through the harvest, and curation never settles them again.
+        let installed = (previous.reused() > 0).then(|| previous.as_installed(&scan.files));
+        let term_files = installed.as_deref().unwrap_or(&scan.files);
         self.phase("approval");
         // A saved glossary means curation already ran; questions may still come.
         let options = &job.record.options;
@@ -438,7 +448,7 @@ impl<'a> Run<'a> {
             &self.wb.0.data,
             job,
             self.wb.0.environment.portable() || cfg!(feature = "preview"),
-            &scan.files,
+            term_files,
             stop,
         )?
         else {
@@ -459,7 +469,7 @@ impl<'a> Run<'a> {
                             job,
                             &terms,
                             CurateRun {
-                                files: &scan.files,
+                                files: term_files,
                                 model: terms_model,
                                 control: &self.control,
                                 events: &|event| (self.emit)(JobEvent::Lane(event)),
@@ -528,6 +538,55 @@ impl<'a> Run<'a> {
             ))
             .map_err(detail)?;
         Ok(Some((outcome.stats, scan.unsupported)))
+    }
+
+    /// The rows this job keeps from an earlier version's translation: decided
+    /// once, before the job asks to spend anything, and kept with the job so
+    /// a resume keeps exactly those. `None` once the job stops.
+    fn previous(
+        &self,
+        job: &JobDir,
+        scan: &Scan,
+        folder: &Path,
+        pair: &LangPair,
+    ) -> Result<Option<Previous>, String> {
+        if let Some(saved) = Previous::load(&job.dir).map_err(detail)? {
+            return Ok(Some(saved));
+        }
+        if !job.record.options.reuse_previous || self.wb.is_example(job) {
+            return Ok(Some(Previous::default()));
+        }
+        self.phase("previous");
+        // An older version's folder may need a scan of its own.
+        let progress = |progress: ScanProgress| {
+            let read = progress.phase == ScanPhase::Read;
+            if read || progress.done == 0 {
+                (self.emit)(JobEvent::Preparing {
+                    event: "preparing",
+                    phase: "previous",
+                    done: read.then_some(progress.done),
+                    total: progress.total.filter(|_| read),
+                });
+            }
+        };
+        let Some(sources) = self.wb.previous_sources(
+            folder,
+            pair,
+            Some(&job.record.id),
+            &self.runtime,
+            Some(&self.control),
+            &progress,
+        )?
+        else {
+            return Ok(None);
+        };
+        let naming = previous::naming(&job.record.modpack, pair, scan.version.as_deref());
+        let Some(decided) = Previous::decide(&sources, &scan.files, &naming, || self.stopped())
+        else {
+            return Ok(None);
+        };
+        decided.save(&job.dir).map_err(detail)?;
+        Ok(Some(decided))
     }
 }
 

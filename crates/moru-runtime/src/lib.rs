@@ -3,6 +3,7 @@
 pub mod assets;
 mod deliver;
 mod mojang;
+pub mod originals;
 
 use std::path::{Path, PathBuf};
 

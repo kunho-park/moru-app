@@ -54,6 +54,9 @@ fn main() {
             "export_manifest",
             "refresh_export",
             "open_export_folder",
+            "apply_state",
+            "apply_to_instance",
+            "undo_apply",
             "open_instance_folder",
             "rename_job",
             "delete_jobs",
@@ -64,7 +67,12 @@ fn main() {
             "logout_web",
             "join_community",
             "open_pack",
+            "existing_translation",
+            "open_existing",
+            "previous_translation",
             "chat",
+            "chat_reply",
+            "chat_cancel",
         ]),
     ))
     .expect("building the moru desktop manifest");

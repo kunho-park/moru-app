@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Check, ExternalLink, Send } from '@lucide/svelte';
   import ExportReceipt from './ExportReceipt.svelte';
+  import InstanceApply from './InstanceApply.svelte';
   import type { Job } from './ipc';
   import { currentCounts, exclusionNote, publicationCopy, publicationStage, publishRefusal, siteHost, withheldNote } from './publication';
   import { jobName, type WorkbenchState } from './state.svelte';
@@ -27,7 +28,7 @@
   }
 </script>
 
-{#key job.id}<ExportReceipt {wb} {job} />{/key}
+{#key job.id}<ExportReceipt {wb} {job} /><InstanceApply {wb} {job} />{/key}
 {#if stage !== 'ineligible'}
   <section class="record-card share-card" aria-label={text.share}>
     {#if stage === 'published'}

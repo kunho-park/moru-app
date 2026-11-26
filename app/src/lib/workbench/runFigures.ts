@@ -31,11 +31,12 @@ export function reopens(at: number, now: number, locale: Locale): { in: number }
 
 /** Run figures recounted from the review rows, so fixes made in review show. */
 export function reviewFigures(rows: readonly Pick<ReviewRow, 'status'>[]) {
-  const figures = { translated: 0, failed: 0, tm_hits: 0, pending: 0 };
+  const figures = { translated: 0, failed: 0, tm_hits: 0, previous: 0, pending: 0 };
   for (const { status } of rows) {
     if (status === 'passed' || status === 'warning') figures.translated++;
     else if (status === 'failed') figures.failed++;
     else if (status === 'tm_hit') figures.tm_hits++;
+    else if (status === 'previous_version') figures.previous++;
     else if (status === 'pending') figures.pending++;
   }
   return figures;

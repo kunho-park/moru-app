@@ -290,7 +290,7 @@ fn text(value: &Value) -> Option<String> {
 /// A version as people read it beside the pack's name: without an archive
 /// suffix, without the pack name before the first token that starts with a
 /// digit ("FTB Evolution-1.11.0" → "1.11.0") and without a lone `v`.
-fn version(raw: Option<&str>) -> Option<String> {
+pub(crate) fn version(raw: Option<&str>) -> Option<String> {
     let text = raw?.trim();
     let lower = text.to_ascii_lowercase();
     let text = [".zip", ".mrpack"]

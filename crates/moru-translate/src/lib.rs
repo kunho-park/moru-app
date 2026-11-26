@@ -3,8 +3,10 @@
 //! repair ([`translator`]), the run itself with its name-first waves and
 //! adaptive admission ([`lane`]), one rendering per recurring label name in
 //! a job ([`rules`]), the term desk that curates a job's vocabulary and
-//! settles the questions its lanes raise ([`terms`]), and the durable job
-//! record that makes pause, quota stops and resume lose nothing ([`job`]).
+//! settles the questions its lanes raise ([`terms`]), the rows a pack update
+//! keeps from the previous version's translation ([`previous`]), and the
+//! durable job record that makes pause, quota stops and resume lose nothing
+//! ([`job`]).
 //!
 //! The glossary and the translation memory are read through
 //! [`sources::TermSource`] and [`sources::TmMemory`]; the lane never
@@ -17,6 +19,7 @@ mod json_repair;
 pub mod lane;
 pub mod limiter;
 pub mod model;
+pub mod previous;
 pub mod prompt;
 pub mod review;
 pub mod rules;

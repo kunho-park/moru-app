@@ -1,8 +1,8 @@
 //! The translation lane (v1's `TranslationPipeline.run`): prepared files →
-//! reuse (existing translations, the checkpoint, the memory) → the job's
-//! label rules → the name-first wave → glossary bindings → the main wave →
-//! duplicate repair and the one-shot retry of unchanged copies → the term
-//! desk's reconcile → validation → results.
+//! reuse (existing translations, the previous version's, the checkpoint, the
+//! memory) → the job's label rules → the name-first wave → glossary bindings
+//! → the main wave → duplicate repair and the one-shot retry of unchanged
+//! copies → the term desk's reconcile → validation → results.
 //!
 //! A lane is a deterministic executor, not an agent loop: the model only
 //! ever sees v1's two calls, and, with term questions on, the term desk's
@@ -35,6 +35,7 @@ use crate::job::{
 };
 use crate::limiter::AdaptiveLimiter;
 use crate::model::{BoxFuture, TranslationModel};
+use crate::previous::Previous;
 use crate::prompt::{self, Prompts, Tier};
 use crate::rules::{self, Candidate, LabelRules};
 use crate::sources::{TermSource, TmMemory};
@@ -95,6 +96,9 @@ pub enum EntryStatus {
     Warning,
     Failed,
     TmHit,
+    /// Kept from an earlier version's translation ([`crate::previous`]).
+    #[serde(rename = "previous_version")]
+    Previous,
     Skipped,
     /// Never reached the model: the job paused or was cancelled first.
     Pending,
@@ -117,6 +121,9 @@ pub struct Stats {
     pub translated_entries: usize,
     pub failed_entries: usize,
     pub tm_hits: usize,
+    /// Rows kept from an earlier version's translation.
+    #[serde(default)]
+    pub previous_version: usize,
     pub skipped_entries: usize,
     pub pending_entries: usize,
     /// This run's model calls.
@@ -131,9 +138,10 @@ impl Stats {
         let count = |status: EntryStatus| entries.iter().filter(|e| e.status == status).count();
         let translated = count(EntryStatus::Passed) + count(EntryStatus::Warning);
         let tm_hits = count(EntryStatus::TmHit);
+        let previous = count(EntryStatus::Previous);
         let skipped = count(EntryStatus::Skipped);
         let failed = count(EntryStatus::Failed);
-        let done = translated + tm_hits;
+        let done = translated + tm_hits + previous;
         let translatable = entries.len().saturating_sub(skipped).max(1);
         let checked = done + failed;
         let round = |value: f64, places: i32| {
@@ -146,6 +154,7 @@ impl Stats {
             translated_entries: translated,
             failed_entries: failed,
             tm_hits,
+            previous_version: previous,
             skipped_entries: skipped,
             pending_entries: count(EntryStatus::Pending),
             usage,
@@ -405,6 +414,8 @@ pub struct Lane<'a> {
     next_message: Mutex<u64>,
     /// This run's calls before the lane, such as its curation.
     spent: UsageTotals,
+    /// Rows decided before the run to keep an earlier version's translation.
+    previous: Option<&'a Previous>,
 }
 
 impl<'a> Lane<'a> {
@@ -458,6 +469,7 @@ impl<'a> Lane<'a> {
             term_log: None,
             next_message: Mutex::new(1),
             spent: UsageTotals::default(),
+            previous: None,
         }
     }
 
@@ -475,6 +487,13 @@ impl<'a> Lane<'a> {
     /// Show `spent`, this run's calls before the lane, with its own.
     pub fn with_spent(mut self, spent: UsageTotals) -> Self {
         self.spent = spent;
+        self
+    }
+
+    /// Keep the rows `previous` decided while their source text is unchanged;
+    /// they reach neither the model nor the memory.
+    pub fn with_previous(mut self, previous: Option<&'a Previous>) -> Self {
+        self.previous = previous;
         self
     }
 
@@ -598,6 +617,24 @@ impl<'a> Lane<'a> {
                     EntryAction::Literal(existing) => existing.unwrap_or(text),
                     EntryAction::Translate => {
                         prepared.work_total += 1;
+                        if let Some(row) = self
+                            .previous
+                            .and_then(|previous| previous.get(&file.path, key, text))
+                        {
+                            if self.config.options.use_graph {
+                                prepared.known.insert(key.clone(), row.text.clone());
+                            }
+                            prepared.finals.insert(key.clone(), row.text.clone());
+                            prepared.entries.push(entry(
+                                &prepared.rel,
+                                key,
+                                text,
+                                Some(row.text.clone()),
+                                EntryStatus::Previous,
+                                Vec::new(),
+                            ));
+                            continue;
+                        }
                         if let Some(hit) = self
                             .resume
                             .filter(|s| !s.entries.is_empty())

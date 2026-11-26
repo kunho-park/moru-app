@@ -14,19 +14,21 @@ use moru_llm::{
 };
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap};
 use reqwest::{Response, StatusCode};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
 
 use super::{ChatGpt, Grant};
-use crate::chat::{ACTION_TOOL, Action};
+use crate::chat;
 use crate::{lock, models::valid_chatgpt_model_id};
 
 const MODELS: &str = "https://api.openai.com/v1/models";
 const RESPONSES: &str = "https://api.openai.com/v1/responses";
 const NAMESPACE: &str = "moru";
 const MAX_INPUT: usize = 2 * 1024 * 1024;
+/// One tool call's arguments as the model wrote them.
+const MAX_ARGUMENTS: usize = 64 * 1024;
 const MAX_JSON: usize = 1024 * 1024;
 const MAX_STREAM: usize = 8 * 1024 * 1024;
 const MAX_TEXT: usize = 256 * 1024;
@@ -323,7 +325,7 @@ impl ChatGptClient {
             }) {
                 return Err(invalid_response());
             }
-            read_sse(&mut response, &grant, prepared.proposal, send, message).await
+            read_sse(&mut response, &grant, prepared.tools, send, message).await
         };
         let result = tokio::select! {
             biased;
@@ -346,7 +348,8 @@ impl ChatGptClient {
 
 struct Prepared {
     body: Vec<u8>,
-    proposal: bool,
+    /// The chat's tools went with the request.
+    tools: bool,
 }
 
 #[derive(Serialize)]
@@ -384,7 +387,7 @@ enum Input<'a> {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum FunctionInput<'a> {
     FunctionCall {
-        name: &'static str,
+        name: &'a str,
         namespace: &'static str,
         call_id: &'a str,
         arguments: String,
@@ -395,42 +398,41 @@ enum FunctionInput<'a> {
     },
 }
 
-static PROPOSAL_TOOL: LazyLock<[Value; 1]> = LazyLock::new(|| {
-    let action = schemars::schema_for!(Action);
-    [json!({
-        "type": "namespace", "name": NAMESPACE, "description": "moru workbench suggestions",
-        "tools": [{
-            "type": "function", "name": ACTION_TOOL, "strict": true,
-            "description": "Suggest one workbench action. It never executes the action. The person decides whether to proceed.",
-            "parameters": {
-                "type": "object", "additionalProperties": false, "required": ["action"],
-                "properties": { "action": { "type": "string", "enum": action.as_value()["enum"] } }
-            }
-        }]
-    })]
+/// The chat tools this build defines, in one namespace. A request's own
+/// descriptions or schemas are never sent.
+static TOOLS: LazyLock<(Vec<String>, [Value; 1])> = LazyLock::new(|| {
+    let tools = chat::definitions();
+    let names = tools.iter().map(|tool| tool.name.clone()).collect();
+    let functions: Vec<Value> = tools
+        .into_iter()
+        .map(|tool| {
+            json!({
+                "type": "function", "name": tool.name, "description": tool.description,
+                "parameters": tool.parameters, "strict": false,
+            })
+        })
+        .collect();
+    let namespace = json!({
+        "type": "namespace", "name": NAMESPACE, "description": "moru workbench tools",
+        "tools": functions,
+    });
+    (names, [namespace])
 });
+
+fn known_tool(name: &str) -> bool {
+    TOOLS.0.iter().any(|known| known == name)
+}
 
 fn prepare(model: &str, effort: Option<Effort>, request: &Request) -> Result<Prepared, Failure> {
     let tools = request.tools.as_deref().unwrap_or_default();
-    match tools {
-        [] => {}
-        [tool] if tool.name == ACTION_TOOL => {}
-        _ => return Err(unsupported_tool()),
+    if !tools.iter().all(|tool| known_tool(&tool.name)) {
+        return Err(unsupported_tool());
     }
-    let proposal = match &request.tool_choice {
+    let tools = match &request.tool_choice {
         None | Some(ToolChoice::Auto) => !tools.is_empty(),
         Some(ToolChoice::None) => false,
         _ => return Err(unsupported_tool()),
     };
-    // A follow-up gets the result of the suggestion, but cannot suggest a second
-    // action before the next user message.
-    let proposal = proposal
-        && !request
-            .messages
-            .iter()
-            .rev()
-            .take_while(|message| !matches!(message, Message::User(_)))
-            .any(|message| matches!(message, Message::ToolResult(_)));
 
     let mut input = Vec::with_capacity(request.messages.len());
     for message in &request.messages {
@@ -451,20 +453,13 @@ fn prepare(model: &str, effort: Option<Effort>, request: &Request) -> Result<Pre
                         }),
                         Block::ToolCall(call) => {
                             let call_id = historical_call_id(&call.id)?;
-                            if call.name != ACTION_TOOL
-                                || call.arguments.len() != 1
-                                || call
-                                    .arguments
-                                    .get("action")
-                                    .and_then(|value| Action::deserialize(value).ok())
-                                    .is_none()
-                            {
+                            if !known_tool(&call.name) {
                                 return Err(unsupported_tool());
                             }
                             let arguments = serde_json::to_string(&call.arguments)
                                 .map_err(|_| unsupported_tool())?;
                             input.push(Input::Function(FunctionInput::FunctionCall {
-                                name: ACTION_TOOL,
+                                name: &call.name,
                                 namespace: NAMESPACE,
                                 call_id,
                                 arguments,
@@ -476,7 +471,7 @@ fn prepare(model: &str, effort: Option<Effort>, request: &Request) -> Result<Pre
                 }
             }
             Message::ToolResult(result) => {
-                if result.tool_name != ACTION_TOOL {
+                if !known_tool(&result.tool_name) {
                     return Err(unsupported_tool());
                 }
                 input.push(Input::Function(FunctionInput::FunctionCallOutput {
@@ -498,8 +493,8 @@ fn prepare(model: &str, effort: Option<Effort>, request: &Request) -> Result<Pre
         reasoning: effort.map(|effort| Reasoning { effort }),
         store: false,
         stream: true,
-        tools: proposal.then(|| &*PROPOSAL_TOOL),
-        parallel_tool_calls: proposal.then_some(false),
+        tools: tools.then(|| &TOOLS.1),
+        parallel_tool_calls: tools.then_some(false),
     })
     .map_err(|_| rejected("ChatGPT 요청을 준비할 수 없어요."))?;
     if body.len() > MAX_INPUT {
@@ -507,7 +502,7 @@ fn prepare(model: &str, effort: Option<Effort>, request: &Request) -> Result<Pre
             "ChatGPT에 보낼 텍스트가 너무 길어요. 내용을 줄여요.",
         ));
     }
-    Ok(Prepared { body, proposal })
+    Ok(Prepared { body, tools })
 }
 
 fn text_parts(parts: &[Part]) -> Result<Cow<'_, str>, Failure> {
@@ -538,15 +533,9 @@ fn wire_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Proposal {
-    action: Action,
-}
-
 fn final_output(
     response: &Value,
-    proposal: bool,
+    tools: bool,
     private: impl Fn(&str) -> bool,
 ) -> Result<(String, Option<ToolCall>), Failure> {
     if response["status"]
@@ -575,11 +564,13 @@ fn final_output(
                 }
             }
             Some("reasoning") => {}
-            Some("function_call") if proposal && call.is_none() => {
+            Some("function_call") if tools && call.is_none() => {
                 let namespace = &item["namespace"];
                 let caller = &item["caller"];
-                if item["name"] != ACTION_TOOL
-                    || (!namespace.is_null() && namespace != NAMESPACE)
+                let Some(name) = item["name"].as_str().filter(|name| known_tool(name)) else {
+                    return Err(unsupported_tool());
+                };
+                if (!namespace.is_null() && namespace != NAMESPACE)
                     || (!caller.is_null() && caller["type"] != "direct")
                     || item["async"] == true
                 {
@@ -591,14 +582,18 @@ fn final_output(
                     .ok_or_else(unsupported_tool)?;
                 let arguments = item["arguments"]
                     .as_str()
-                    .filter(|arguments| arguments.len() <= 1024)
+                    .filter(|arguments| arguments.len() <= MAX_ARGUMENTS)
                     .ok_or_else(unsupported_tool)?;
-                let parsed: Proposal =
-                    serde_json::from_str(arguments).map_err(|_| unsupported_tool())?;
+                // The chat checks the arguments against the tool's own type.
+                let Value::Object(arguments) =
+                    serde_json::from_str(arguments).map_err(|_| unsupported_tool())?
+                else {
+                    return Err(unsupported_tool());
+                };
                 call = Some(ToolCall {
                     id: id.to_owned(),
-                    name: ACTION_TOOL.into(),
-                    arguments: Map::from_iter([("action".into(), json!(parsed.action))]),
+                    name: name.to_owned(),
+                    arguments,
                     thought_signature: None,
                 });
             }
@@ -634,7 +629,7 @@ fn response_usage(response: &Value) -> Usage {
 async fn read_sse(
     response: &mut Response,
     grant: &Grant,
-    proposal: bool,
+    tools: bool,
     send: Option<&mpsc::Sender<Event>>,
     message: &mut AssistantMessage,
 ) -> Result<(), Failure> {
@@ -658,7 +653,7 @@ async fn read_sse(
                 WireEvent::Completed(result) => {
                     message.usage = response_usage(&result);
                     let (mut text, call) =
-                        final_output(&result, proposal, |value| grant.contains_secret(value))?;
+                        final_output(&result, tools, |value| grant.contains_secret(value))?;
                     grant.redact(&mut text);
                     if let Some(send) = send {
                         live.finish(send, &text).await?;
@@ -1027,7 +1022,7 @@ fn rejected(text: &'static str) -> Failure {
 }
 
 fn unsupported_tool() -> Failure {
-    rejected("ChatGPT에 지원하지 않는 작업 제안이 포함됐어요.")
+    rejected("ChatGPT에 지원하지 않는 도구 호출이 포함됐어요.")
 }
 
 fn invalid_response() -> Failure {
@@ -1081,7 +1076,7 @@ mod tests {
         let mut request = text_request();
         // These are not reused as a wire schema or tool description.
         request.tools = Some(vec![Tool {
-            name: ACTION_TOOL.into(),
+            name: "find_packs".into(),
             description: "untrusted description".into(),
             parameters: json!({"anything": true}),
             strict: None,
@@ -1171,7 +1166,7 @@ mod tests {
         // Only the setting validated at connect is authoritative.
         request.reasoning = Some(Effort::High);
         let prepared = prepare("gpt-6-luna", None, &request).unwrap();
-        assert!(!prepared.proposal);
+        assert!(!prepared.tools);
         let value: Value = serde_json::from_slice(&prepared.body).unwrap();
         assert_eq!(
             value,
@@ -1201,25 +1196,24 @@ mod tests {
     }
 
     #[test]
-    fn only_one_namespaced_ui_proposal_and_no_repeated_suggestion() {
+    fn only_this_builds_tools_go_in_one_namespace_and_calls_replay() {
         let mut request = chat_request();
         let prepared = prepare("gpt-real", None, &request).unwrap();
         let value: Value = serde_json::from_slice(&prepared.body).unwrap();
-        assert!(prepared.proposal);
+        assert!(prepared.tools);
         assert_eq!(value["parallel_tool_calls"], false);
         assert_eq!(value["tools"].as_array().unwrap().len(), 1);
         assert_eq!(value["tools"][0]["type"], "namespace");
         assert_eq!(value["tools"][0]["name"], NAMESPACE);
-        let tool = &value["tools"][0]["tools"][0];
-        assert_eq!(tool["name"], ACTION_TOOL);
+        let tools = value["tools"][0]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), chat::definitions().len());
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "find_packs")
+            .unwrap();
+        assert_ne!(tool["description"], "untrusted description");
+        assert_eq!(tool["strict"], false);
         assert_eq!(tool["parameters"]["additionalProperties"], false);
-        assert!(
-            tool["parameters"]["properties"]["action"]["enum"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|action| action == "review")
-        );
 
         let mut answer = AssistantMessage::new(
             moru_llm::Protocol::Other("chatgpt-plan-responses".into()),
@@ -1228,28 +1222,30 @@ mod tests {
         );
         answer.content.push(Block::ToolCall(ToolCall {
             id: "call_1".into(),
-            name: ACTION_TOOL.into(),
-            arguments: Map::from_iter([("action".into(), json!("review"))]),
+            name: "find_packs".into(),
+            arguments: Map::from_iter([("query".into(), json!("atm"))]),
             thought_signature: None,
         }));
         request.messages.extend([
             Message::Assistant(answer),
             Message::ToolResult(ToolResult {
                 tool_call_id: "call_1".into(),
-                tool_name: ACTION_TOOL.into(),
-                content: vec![Part::Text("Suggested; not executed.".into())],
+                tool_name: "find_packs".into(),
+                content: vec![Part::Text("{\"status\":\"done\"}".into())],
                 is_error: false,
             }),
         ]);
+        // The model may go on with another call after a result.
         let next = prepare("gpt-real", None, &request).unwrap();
         let value: Value = serde_json::from_slice(&next.body).unwrap();
-        assert!(!next.proposal);
-        assert!(value.get("tools").is_none());
+        assert!(next.tools);
         assert_eq!(value["input"][1]["type"], "function_call");
+        assert_eq!(value["input"][1]["name"], "find_packs");
+        assert_eq!(value["input"][1]["arguments"], r#"{"query":"atm"}"#);
         assert_eq!(
             value["input"][2],
             json!({
-                "type":"function_call_output", "call_id":"call_1", "output":"Suggested; not executed."
+                "type":"function_call_output", "call_id":"call_1", "output":"{\"status\":\"done\"}"
             })
         );
         request.tools.as_mut().unwrap()[0].name = "shell".into();
@@ -1260,26 +1256,25 @@ mod tests {
     fn terminal_output_does_not_accept_arbitrary_calls_or_arguments() {
         let mut reply = json!({"status":"completed", "output":[
             {"type":"reasoning", "encrypted_content":PRIVATE},
-            {"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"준비됐어요."}]},
-            {"type":"function_call", "name":ACTION_TOOL, "namespace":NAMESPACE, "call_id":"call_1",
-             "arguments":r#"{"action":"review"}"#}
+            {"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"찾아볼게요."}]},
+            {"type":"function_call", "name":"find_packs", "namespace":NAMESPACE, "call_id":"call_1",
+             "arguments":r#"{"query":"atm"}"#}
         ]});
         let (text, call) = final_output(&reply, true, |_| false).unwrap();
         let call = call.unwrap();
-        assert_eq!(text, "준비됐어요.");
-        assert_eq!(call.name, ACTION_TOOL);
-        assert_eq!(call.arguments["action"], "review");
+        assert_eq!(text, "찾아볼게요.");
+        assert_eq!(call.name, "find_packs");
+        assert_eq!(call.arguments["query"], "atm");
         assert!(final_output(&reply, false, |_| false).is_err());
         assert!(final_output(&reply, true, |id| id == "call_1").is_err());
-        for invalid in [
-            r#"{"action":"shell"}"#,
-            r#"{"action":"review","path":"/"}"#,
-            r#"{"action":"review","action":"publish"}"#,
-        ] {
+        for invalid in [r#"["atm"]"#, r#"{"query":"#, "null"] {
             reply["output"][2]["arguments"] = json!(invalid);
             assert!(final_output(&reply, true, |_| false).is_err());
         }
-        reply["output"][2]["arguments"] = json!(r#"{"action":"review"}"#);
+        reply["output"][2]["arguments"] = json!(r#"{"query":"atm"}"#);
+        reply["output"][2]["name"] = json!("shell");
+        assert!(final_output(&reply, true, |_| false).is_err());
+        reply["output"][2]["name"] = json!("find_packs");
         reply["output"][2]["namespace"] = json!("unexpected");
         assert!(final_output(&reply, true, |_| false).is_err());
     }

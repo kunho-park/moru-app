@@ -1,8 +1,8 @@
 //! Local-only Minecraft Java save translation. A scan identifies supported text
 //! leaves; a copy accepts only reviewed IDs from the same source fingerprint.
 
-mod fields;
-mod nbt;
+pub(crate) mod fields;
+pub(crate) mod nbt;
 mod region;
 mod snapshot;
 

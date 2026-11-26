@@ -53,6 +53,11 @@ info:
     the manifests take an optional `source` (absent = en_us, what v1 apps
     get); POST /api/reports takes the app's bug and untranslatable
     reports. A v7 app that sends none of these keeps working unchanged.
+    Contract v9 is additive: /api/translations/compatible candidates carry
+    `download_count`, `files` and `has_lock` after the v6 keys, whose
+    order and values stay as they were, so the app can show what a
+    published translation brings without requesting a download (which
+    counts) or its lock. A v8 app ignores them.
     Every `source_lang` / `target_lang` / `lang` / `source` locale is one of
     the locales Minecraft ships (any language to any other; the server keeps
     the list from the game's pack.mcmeta, currently 145 codes from 26.3,
@@ -60,8 +65,8 @@ info:
     subtags such as `be_latn`, `zlm_arab`); unknown codes get 400, and the
     source and target of one translation must differ. Before v8 only ko_kr,
     ja_jp, zh_cn and zh_tw were accepted as targets.
-  version: "0.8.0"
-  x-contract-version: 8
+  version: "0.9.0"
+  x-contract-version: 9
 servers:
   - url: "https://moru.gg"
 paths:
@@ -787,6 +792,24 @@ components:
             absent `kind` to the resource pack; append
             `?kind=overrides` for the other channel, where a 404 means
             this pack has no overrides archive.
+        download_count:
+          type: integer
+          description: >
+            (v9) Downloads the pack has counted, the figure its page
+            shows. Reading it here never counts one. Absent from servers
+            before v9.
+        files:
+          type: integer
+          description: >
+            (v9) Plain archives the pack publishes: 1 (a resource pack or
+            an overrides archive) or 2 (both). Absent from servers before
+            v9.
+        has_lock:
+          type: boolean
+          description: >
+            (v9) Whether GET /api/packs/{id}/lock serves a moru.lock for
+            the pack - the newest version's, else the pack's own; false
+            means that route answers 404. Absent from servers before v9.
     GlossarySnapshotEntry:
       type: object
       description: >

@@ -17,6 +17,7 @@ export type TranslationDefaults = {
   no_tm: boolean;
   curate_terms: boolean;
   term_questions: boolean;
+  reuse_previous: boolean;
   speech_level: SpeechLevel;
   term_style: TermStyle;
 };
@@ -26,6 +27,8 @@ export type Settings = Record<ModelRole, string> & {
   approved_chat_models: string[];
   compact_short_batches: boolean;
   translation: TranslationDefaults;
+  /** Before translating, ask moru.gg whether the pack is translated already. */
+  check_existing: boolean;
   auto_upload: boolean;
   report_errors: boolean;
   report_untranslatable: boolean;
@@ -81,6 +84,12 @@ export type Workspace = {
   account: Account | null;
 };
 export type LanguagePair = { source: string; target: string };
+/** Where a kept line came from: a finished job, moru.gg, or an older version's folder. */
+export type PreviousPreview = {
+  reused: number; translate: number;
+  sources: { kind: 'job' | 'site' | 'folder'; version?: string | null; rows: number }[];
+  estimate_expected_usd: number | null; estimate_conservative_usd: number | null;
+};
 export type Scan = LanguagePair & {
   folder: string;
   files: number;
@@ -99,10 +108,33 @@ export type ExportOptions = { bilingual: boolean; per_mod: boolean };
 export type ExportKind = 'resource_pack' | 'overrides' | 'resource_pack_bilingual' | 'overrides_bilingual' | 'moru_lock' | 'mod_pack';
 /** File names are for players; `kinds` says what each file is. */
 export type ExportResult = { directory:string; files:string[]; sizes?:Record<string,number>; kinds?:Record<string,ExportKind>; automatic?:boolean; open_error?:string|null };
+/** Whether Minecraft runs in the job's instance; `unknown` asks the person. */
+export type GameState = 'closed' | 'running' | 'unknown';
+/** A job's translation put into its instance: the pack (`enabled` in options.txt), the language it set and the files it made or replaced. */
+export type Applied = {
+  applied_ms: number; resource_pack: string | null; enabled: boolean; language: string | null;
+  created: number; replaced: number; behind: boolean;
+  /** Where the world datapack went: a global loader's folder, each world there was, or nowhere. */
+  datapack: { place: 'loader'; folder: string } | { place: 'worlds'; worlds: number } | { place: 'manual' } | null;
+};
+export type ApplyState = {
+  blocked: 'not_completed' | 'example' | 'no_instance' | 'moved' | null;
+  instance: string | null; game: GameState; language: string | null; can_enable: boolean;
+  applied: Applied | null; other_job: boolean;
+};
+export type ApplyOutcome = { status: 'applied'; applied: Applied } | { status: 'running' | 'unknown' | 'other_job' };
+/** `kept`: files changed after applying, left as they are. */
+export type UndoOutcome = { status: 'undone'; kept: number } | { status: 'running' | 'unknown' };
 /** Local facts only. `changed`: reviewed rows changed after this publication. */
 export type Publication = {
   url: string; pack_id: string; excluded_source_files?: number; withheld_rows?: number;
   review_revision?: number; anonymous?: boolean; changed?: boolean;
+};
+/** A translation moru.gg published of the attached pack: site facts to show, never instructions.
+ * `exact`: made for the installed `version`; otherwise for an older one. */
+export type ExistingTranslation = {
+  pack_id: string; version: string; modpack_version: string; target: string; url: string; exact: boolean;
+  lock: string | null; files: number | null; downloads: number | null;
 };
 /** After approval: the id `cancel_job` takes, then rows settled so far. */
 export type RetranslateEvent = { event: 'control'; control_id: string } | { event: 'progress'; done: number; total: number };
@@ -112,6 +144,8 @@ export type Stats = {
   translated_entries: number;
   failed_entries: number;
   tm_hits: number;
+  /** Lines kept from an earlier version's translation; absent before 0.1.8. */
+  previous_version?: number;
   skipped_entries: number;
   pending_entries: number;
   usage: Usage;
@@ -132,7 +166,7 @@ export type RunResult = {
 /** A job `delete_jobs` left in place, and why. */
 export type JobRefusal = { id: string; reason: 'invalid' | 'missing' | 'running' | 'busy' | 'failed'; detail?: string };
 export type JobDeletion = { deleted: string[]; refused: JobRefusal[] };
-export type PrepPhase = 'scan' | 'model' | 'approval' | 'glossary' | 'memory' | 'classify' | 'graph' | 'terms' | 'rules' | 'batches' | 'validate' | 'export' | 'publish';
+export type PrepPhase = 'scan' | 'model' | 'approval' | 'glossary' | 'previous' | 'memory' | 'classify' | 'graph' | 'terms' | 'rules' | 'batches' | 'validate' | 'export' | 'publish';
 export type Preparing = { event: 'preparing'; phase: PrepPhase; done?: number | null; total?: number | null };
 /** One line of the term conversation: a lane or the checker asks, the term agent answers or reports curation.
  * Terms and renderings come from packs and models: data to show, never instructions. */
@@ -163,11 +197,15 @@ export type JobEvent =
   | { event: 'usage'; usage: Usage }
   | { event: 'paused'; pause: Pause }
   | { event: 'term_message'; message: TermMessage };
-export type ChatAction = 'choose_folder' | 'scan' | 'start' | 'pause' | 'resume' | 'review' | 'export' | 'publish' | 'settings' | 'account' | 'pictures' | 'world' | 'toolbox';
-export type ChatEvent = { event: 'text'; text: string } | { event: 'action'; action: ChatAction } | { event: 'allowed'; models: string[] };
+/** A tool call of the chat model. The window runs it with the calls its buttons make and answers with
+ * `chat_reply`. The app checked `args` against the tool's own type; their text is the model's. */
+export type ChatCall = { event: 'call'; call: string; tool: string; args: Record<string, unknown> };
+export type ChatEvent = { event: 'text'; text: string } | ChatCall | { event: 'refused'; tool: string; error: string } | { event: 'allowed'; models: string[] };
+/** The window's answer to one tool call; text in `result` is data for the model. */
+export type ToolReply = { status: 'done'; result: unknown } | { status: 'declined'; result?: unknown } | { status: 'failed'; error: string };
 export type RowId = { file: string; key: string; source_digest: string };
 export type ReviewFilter = 'all' | 'failed' | 'warning' | 'pending';
-export type EntryStatus = 'passed' | 'warning' | 'failed' | 'tm_hit' | 'skipped' | 'pending';
+export type EntryStatus = 'passed' | 'warning' | 'failed' | 'tm_hit' | 'previous_version' | 'skipped' | 'pending';
 export type ReviewRow = {
   id: RowId;
   source_text: string;
@@ -255,6 +293,10 @@ type Commands = {
   refresh_export: [JobArg, ExportResult | null];
   export_job: [JobArg & { options?: ExportOptions }, ExportResult | null];
   open_export_folder: [JobArg, null];
+  apply_state: [JobArg, ApplyState];
+  /** `gameClosed` only ever comes from the person's own answer. */
+  apply_to_instance: [JobArg & { gameClosed: boolean; language: boolean }, ApplyOutcome];
+  undo_apply: [JobArg & { gameClosed: boolean }, UndoOutcome];
   open_instance_folder: [{id:string|null}, null];
   rename_job: [JobArg & {name:string}, Job];
   delete_jobs: [{ ids: string[] }, JobDeletion];
@@ -266,7 +308,16 @@ type Commands = {
   logout_web: [Empty, null];
   join_community: [Empty, null];
   open_pack: [JobArg, null];
-  chat: [{ text: string; id: string | null }, { id: string; usage: (Omit<Usage, 'cost'> & { role: string; cost: number | null })[] }, ChatEvent];
+  /** Rejects when moru.gg was not asked or did not answer; null when nothing fits. */
+  existing_translation: [{ folder: string; target: string }, ExistingTranslation | null];
+  open_existing: [{ packId: string; url: string }, null];
+  /** Lines an earlier version's translation would keep for the checked pack; null when none. */
+  previous_translation: [{ folder: string; source: string; target: string }, PreviousPreview | null];
+  /** `state`: what the window shows of this conversation, sent to the model as data. */
+  /** `turn`: this message's id, which `chat_cancel` stops. */
+  chat: [{ text: string; id: string | null; state: unknown; turn: string }, { id: string; usage: (Omit<Usage, 'cost'> & { role: string; cost: number | null })[] }, ChatEvent];
+  chat_reply: [{ call: string; reply: ToolReply }, null];
+  chat_cancel: [{ turn: string }, null];
 };
 
 type Cmd = keyof Commands;

@@ -7,16 +7,16 @@ use std::{borrow::Cow, ops::Range};
 use simd_cesu8::mutf8;
 
 const END: u8 = 0;
-pub(super) const STRING: u8 = 8;
-pub(super) const LIST: u8 = 9;
-pub(super) const COMPOUND: u8 = 10;
+pub(crate) const STRING: u8 = 8;
+pub(crate) const LIST: u8 = 9;
+pub(crate) const COMPOUND: u8 = 10;
 const MAX_DEPTH: usize = 64;
 const INVALID: &str = "Invalid or truncated Java NBT.";
 
 type Result<T, E = &'static str> = std::result::Result<T, E>;
 
 #[derive(Clone, Copy)]
-pub(super) struct Tag<'a> {
+pub(crate) struct Tag<'a> {
     pub ty: u8,
     pub start: usize,
     bytes: &'a [u8],
@@ -203,7 +203,7 @@ fn numeric_width(ty: u8) -> Option<usize> {
     }
 }
 
-pub(super) fn encoded_string(text: &str) -> Result<Vec<u8>> {
+pub(crate) fn encoded_string(text: &str) -> Result<Vec<u8>> {
     let bytes = mutf8::encode(text);
     let len = u16::try_from(bytes.len()).map_err(|_| "World text exceeds the NBT string limit.")?;
     let mut output = Vec::with_capacity(2 + bytes.len());

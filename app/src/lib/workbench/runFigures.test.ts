@@ -34,6 +34,6 @@ test('a short wait counts down; a long one shows one clock time', () => {
 });
 
 test('review fixes change the completion figures', () => {
-  const rows = ['passed', 'warning', 'failed', 'tm_hit', 'pending', 'skipped', 'passed'] as const;
-  expect(reviewFigures(rows.map(status => ({ status })))).toEqual({ translated: 3, failed: 1, tm_hits: 1, pending: 1 });
+  const rows = ['passed', 'warning', 'failed', 'tm_hit', 'previous_version', 'previous_version', 'pending', 'skipped', 'passed'] as const;
+  expect(reviewFigures(rows.map(status => ({ status })))).toEqual({ translated: 3, failed: 1, tm_hits: 1, previous: 2, pending: 1 });
 });

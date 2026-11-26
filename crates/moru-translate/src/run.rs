@@ -189,6 +189,9 @@ pub async fn run_job_with_terms(
             record.id
         )));
     }
+    // Rows decided before the run to keep an earlier version's translation;
+    // a resume keeps exactly the same ones.
+    let previous = crate::previous::Previous::load(&job.dir)?;
     let path = job.checkpoint.path().to_path_buf();
     let log = match &resume {
         Some(_) => job.checkpoint.resume(header),
@@ -226,7 +229,8 @@ pub async fn run_job_with_terms(
         resume.as_ref(),
     )
     .with_terms(terms.model, Some(&log))
-    .with_spent(terms.spent);
+    .with_spent(terms.spent)
+    .with_previous(previous.as_ref());
     let outcome = {
         let (dir, saved, lane) = (&job.dir, &mut job.record, &lane);
         let follow = async move {
@@ -316,7 +320,9 @@ pub fn file_outputs(entries: &[EntryResult], files: &[LaneFile], model: &str) ->
             EntryStatus::Passed | EntryStatus::Warning => {
                 Some((Origin::Model, Some(model.to_owned())))
             }
-            EntryStatus::TmHit => Some((Origin::Tm, None)),
+            // A previous row's maker comes from the job's decision; see
+            // `review::materialize`.
+            EntryStatus::TmHit | EntryStatus::Previous => Some((Origin::Tm, None)),
             _ => None,
         };
         if let Some(origin) = origin {

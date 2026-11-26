@@ -30,8 +30,10 @@ use crate::{
 
 pub(crate) mod lock;
 mod preparation;
+mod previous;
 mod removal;
 
+pub use previous::PreviousPreview;
 pub use removal::JobDeletion;
 pub(crate) use removal::sweep_deleted;
 
@@ -122,10 +124,22 @@ struct ScanWork {
     pending: usize,
     batches: usize,
     bytes: usize,
+    /// Lines an earlier version's translation keeps.
+    reused: usize,
 }
 
 impl ScanWork {
     fn of(files: &[LaneFile], target_locale: &str, stop: &impl Fn() -> bool) -> Option<Self> {
+        Self::of_kept(files, target_locale, stop, |_, _, _| false)
+    }
+
+    /// The work when `kept(file, key, source)` lines need no model.
+    fn of_kept(
+        files: &[LaneFile],
+        target_locale: &str,
+        stop: &impl Fn() -> bool,
+        kept: impl Fn(&str, &str, &str) -> bool,
+    ) -> Option<Self> {
         let mut work = Self::default();
         for file in files {
             work.entries += file.source.len();
@@ -141,6 +155,7 @@ impl ScanWork {
                     file.existing.get(key).map(String::as_str),
                 ) {
                     EntryAction::Reuse(_) => work.existing += 1,
+                    EntryAction::Translate if kept(&file.path, key, text) => work.reused += 1,
                     EntryAction::Translate => {
                         count += 1;
                         bytes += key.len() + text.len() + 12;
@@ -418,12 +433,21 @@ impl Workbench {
             Lang::Ja => format!("{name} で {lines} 行を翻訳しますか？"),
             Lang::Zh => format!("使用 {name} 翻译 {lines} 行吗？"),
         };
-        let counts = match lang {
+        let mut counts = match lang {
             Lang::Ko => format!("{place} · {pair} · 파일 {files}"),
             Lang::En => format!("{place} · {pair} · {files} files"),
             Lang::Ja => format!("{place} · {pair} · ファイル {files}"),
             Lang::Zh => format!("{place} · {pair} · 文件 {files}"),
         };
+        if scan.work.reused > 0 {
+            let kept = count(scan.work.reused);
+            counts.push_str(&match lang {
+                Lang::Ko => format!(" · 이전 번역 {kept}줄 재사용"),
+                Lang::En => format!(" · {kept} lines kept from the previous translation"),
+                Lang::Ja => format!(" · 前の翻訳から {kept} 行を再利用"),
+                Lang::Zh => format!(" · 沿用上一版译文 {kept} 行"),
+            });
+        }
         // The scan's estimate leaves out reasoning tokens, so a set effort shows list prices.
         let estimate = scan.estimate(model).and_then(|(expected, conservative)| {
             let (more, most) = terms.estimate(term_model)?;
@@ -691,6 +715,8 @@ impl Workbench {
         // appear as a whole folder or not at all, named for players. A rebuilt
         // automatic export keeps the folder name people may have opened.
         let previous = options.is_none().then(|| self.auto_folder(job)).flatten();
+        // A translation applied to the instance is read as it was before.
+        let _originals = self.lend_originals(job)?;
         let files = moru_runtime::export_job_with_options(
             job,
             root.checked()?,

@@ -4,6 +4,7 @@
 mod artifact;
 mod community;
 mod login;
+mod pack_lock;
 mod privacy;
 mod stats;
 mod upload;
@@ -39,6 +40,7 @@ pub enum Operation {
     RegisterPack,
     RegisterMods,
     Compatible,
+    ReadLock,
     SendReport,
     SubmitTerms,
     ReadProfile,
@@ -54,6 +56,7 @@ impl fmt::Display for Operation {
             Self::RegisterPack => "register the pack",
             Self::RegisterMods => "register the mod batch",
             Self::Compatible => "look up published packs",
+            Self::ReadLock => "read the pack's moru.lock",
             Self::SendReport => "send the report",
             Self::SubmitTerms => "submit glossary terms",
             Self::ReadProfile => "read the moru profile",
@@ -385,6 +388,12 @@ pub struct CompatibleTranslation {
     pub categories: Option<BTreeMap<String, u64>>,
     pub url: String,
     pub download_url: String,
+    /// Contract v9; a server before it sends none of the three.
+    pub download_count: Option<u64>,
+    /// Plain archives published: a resource pack, an overrides archive or both.
+    pub files: Option<u32>,
+    /// Whether `/api/packs/{id}/lock` serves a moru.lock.
+    pub has_lock: Option<bool>,
 }
 
 #[derive(Deserialize)]

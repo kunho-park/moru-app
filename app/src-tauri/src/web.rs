@@ -722,6 +722,8 @@ impl Workbench {
             .ok_or("No web origin is configured.")?
             .to_owned();
         let marker = pending.clone();
+        // A translation applied to the instance is read as it was before.
+        let _originals = self.lend_originals(job)?;
         blocking(move || {
             check_source(&path)?;
             write_json(&marker, &origin)
@@ -804,6 +806,17 @@ impl Workbench {
         url: &str,
         facts: PublicationFacts,
     ) -> Result<Publication, String> {
+        let url = self.pack_page(&pack_id, url)?;
+        Ok(Publication {
+            url: url.to_string(),
+            pack_id,
+            facts,
+            changed: false,
+        })
+    }
+
+    /// `url` checked to be the page of pack `pack_id` on the configured site.
+    pub(crate) fn pack_page(&self, pack_id: &str, url: &str) -> Result<Url, String> {
         let mut url = Url::parse(url)
             .map_err(|_| "The publication receipt did not contain a valid pack address.")?;
         let local = self
@@ -819,7 +832,7 @@ impl Workbench {
             && url.username().is_empty()
             && url.password().is_none()
             && url.fragment().is_none();
-        if !safe_id(&pack_id) || (!self.is_site_url(&url) && !project) || url.query().is_some() {
+        if !safe_id(pack_id) || (!self.is_site_url(&url) && !project) || url.query().is_some() {
             return Err(
                 "The website returned an unexpected publication receipt; no link was opened."
                     .into(),
@@ -833,10 +846,7 @@ impl Workbench {
             Some("ko" | "en" | "ja" | "zh" | "zh-cn" | "zh-CN") => segments.next(),
             _ => None,
         };
-        if pack != Some("pack")
-            || segments.next() != Some(pack_id.as_str())
-            || segments.next().is_some()
-        {
+        if pack != Some("pack") || segments.next() != Some(pack_id) || segments.next().is_some() {
             return Err("The publication link does not point to the registered pack.".into());
         }
         if project {
@@ -844,12 +854,7 @@ impl Workbench {
             loopback.set_path(url.path());
             url = loopback;
         }
-        Ok(Publication {
-            url: url.to_string(),
-            pack_id,
-            facts,
-            changed: false,
-        })
+        Ok(url)
     }
 
     pub(crate) async fn report_run(

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use moru_core::lock::Origin;
@@ -6,6 +6,7 @@ use moru_core::output::{self, FileOutput, GenerationResult, OutputConfig};
 
 use crate::job::{JobState, source_digest};
 use crate::lane::{EntryResult, EntryStatus, LaneFile};
+use crate::previous::Previous;
 
 use super::storage::{Current, Snapshot};
 use super::{ReviewError, RowId, Withheld};
@@ -20,6 +21,7 @@ pub(super) fn outputs(
     snapshot: Snapshot,
     scanned: &[LaneFile],
     purpose: Purpose,
+    previous: Option<&Previous>,
 ) -> Result<(Vec<FileOutput>, Withheld), ReviewError> {
     let Snapshot {
         record,
@@ -104,10 +106,20 @@ pub(super) fn outputs(
     }
 
     let mut result = crate::run::file_outputs(&entries, scanned, &record.model);
+    // A row kept from an earlier version keeps who made it there.
+    let kept: HashSet<(&str, &str)> = entries
+        .iter()
+        .filter(|entry| entry.status == EntryStatus::Previous)
+        .map(|entry| (entry.file.as_str(), entry.key.as_str()))
+        .collect();
     for file in &mut result {
         for (key, origin) in &mut file.origins {
             if state.reviewed(&file.source_path, key) {
                 *origin = (Origin::Review, None);
+            } else if kept.contains(&(file.source_path.as_str(), key.as_str()))
+                && let Some(row) = previous.and_then(|p| p.row(&file.source_path, key))
+            {
+                *origin = (row.origin, row.model.clone());
             }
         }
     }
@@ -128,6 +140,7 @@ pub(super) fn generate(
     snapshot: Snapshot,
     config: &OutputConfig,
     scanned: &[LaneFile],
+    previous: Option<&Previous>,
 ) -> Result<GenerationResult, ReviewError> {
     if Path::new(&snapshot.record.modpack) != Path::new(&config.modpack_root)
         || !snapshot
@@ -141,7 +154,7 @@ pub(super) fn generate(
     {
         return Err(ReviewError::WrongJob);
     }
-    let (files, _) = outputs(snapshot, scanned, Purpose::Export)?;
+    let (files, _) = outputs(snapshot, scanned, Purpose::Export, previous)?;
     check_routes(config, &files, Purpose::Export)?;
     output::generate(config, &files).map_err(ReviewError::Output)
 }

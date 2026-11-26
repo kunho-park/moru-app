@@ -19,7 +19,10 @@
     "allow-review-edit", "allow-review-retranslate", "allow-review-commit", "allow-review-batches", "allow-job-term-messages",
     "allow-review-terms", "allow-review-term-replace", "allow-review-ai",
     "allow-export-manifest", "allow-refresh-export", "allow-open-export-folder", "allow-open-instance-folder", "allow-rename-job", "allow-delete-jobs", "allow-save-job-log",
+    "allow-apply-state", "allow-apply-to-instance", "allow-undo-apply",
     "allow-review-undo", "allow-export-job", "allow-publish-job", "allow-login-web", "allow-cancel-web-login", "allow-logout-web",
-    "allow-join-community", "allow-open-pack", "allow-chat"
+    "allow-join-community", "allow-open-pack", "allow-existing-translation", "allow-open-existing",
+    "allow-previous-translation", "allow-chat",
+    "allow-chat-reply", "allow-chat-cancel"
   ]
 }

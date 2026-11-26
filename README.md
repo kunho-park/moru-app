@@ -129,6 +129,32 @@ Like 1.4.0, a new job settles the pack's own names before the first batch: up to
 
 Once a pack is checked, the app asks moru.gg whether it is already translated into the target language. Only the pack's CurseForge id (or, without one, its launcher name), its version and the language are sent; no path, file, job or account. A translation made for the installed version takes the start row's place as *On moru.gg · v1.11.0 · Files: 2 · Downloads: 1,234*; one made for an older version reads *Earlier version's translation*. *Get* opens its page on moru.gg and *Translate anyway* brings the start row back. A site that is slow (5 s) or unreachable shows nothing. Turn it off under *Settings → Translation → Look for an existing translation on moru.gg*.
 
+**Preview 0.1.9 — spending you set, fallbacks, updates, and sharing back:**
+
+- **Budget:** A paid job never spends past the cap its start question shows (*Cap: $n*). The cap is *As estimated* (the conservative estimate, rounded up to the cent) or your own amount under *Settings → Translation → Budget cap*.
+  - Each attempt reserves the most it can cost and settles at the actual cost. A failed attempt that was billed still counts.
+  - With a reasoning level set, the estimate counts that level's thinking on each call of the model that has it, and still shows.
+  - When the next call can't fit, the job pauses as *Budget reached* with spent / cap, the lines left and their estimate. *Resume* asks again with the new cap.
+  - Local models and plan sign-ins have no cap.
+  - Anthropic and DeepSeek routes send the first batch alone so the prompt cache is written once, then fan out.
+- **Slow · Batch API:** On the start row with an Anthropic or OpenAI API key, at half price and up to 24 hours.
+  - Lines go to the provider's batch endpoint a wave at a time.
+  - Pausing stops new submissions; batches already submitted are still collected.
+  - Stopping or deleting the job cancels them; the delete question counts them.
+  - A job reopened after a restart picks up its batches without sending them again.
+- **Models:** Each role can have up to two fallbacks: local models fall back only to local ones, cloud only to cloud.
+  - A fallback takes over when the primary is out of quota, rejects the key, no longer exists, or keeps refusing for 2 minutes. The run, the AI review card and *Retranslate* show *Fallback model · X*.
+  - A paid fallback is used only when its question names it: the start question, the AI review question for review and merging, or the retranslate question. *Retranslate* uses the *Review* model's chain, else the job's own model and the fallbacks it started with.
+  - *Presets* (*Cheap · Balanced · Quality · Local only*, or *Save current roles* under a name) fill every role from your connected providers. The model picker shows why a model can't take a role.
+  - *Chat compaction* is *Automatic (50% of window)* or *Custom* in K tokens.
+  - AI review checks up to 96 lines at a time in parallel parts of 24; the *Merge reviews* model joins their suggestions.
+- **Updates:** Release builds check moru.gg at launch and every 6 hours, download a signed update in the background, and show *Update · Restart* in the title bar. They never restart while a translation, publication or apply is running (*Update · Translating* …). Preview builds don't update themselves.
+- **Glossary proposals:** After a job is published, the recurring names the term agent decided, and the terms you replaced in *Review*, go to moru.gg's shared glossary as candidates. Turn this off with *Propose key terms to the shared glossary* under participation. Term questions show moru.gg's contested candidates as evidence only.
+- **Text in code:** The scan reads each mod's classes for display text built in Java, which no language file or resource pack can reach. The scan line shows *Text in code N · mods M*, and the completion card lists them per mod. With *Untranslatable reports* on and signed in, one short report per mod goes to moru.gg, whose mod page shows the count with its version.
+- **Per-mod sharing:** Signed in, publishing a pack also shares each mod's own resource pack (*Also share each mod’s resource pack*).
+  - Only mods identified on CurseForge are shared: from the launcher's records, else by the jar's CurseForge fingerprint looked up through moru.gg. Only the fingerprint number leaves your computer.
+  - The publish question counts them, and the receipt reads *Per mod N · skipped M*.
+
 `moru translate` reuses validated lines from the same language pair and glossary. `--no-tm` skips the memory.
 To bring over 1.4.0's memory, run `moru tm import-v1` (or pass the path to `tm.sqlite3`). It reads the old file without changing it
 and keeps existing entries in the new `memory.sqlite3`. The old file is under `%LOCALAPPDATA%\moru\moru` on Windows or

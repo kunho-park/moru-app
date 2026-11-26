@@ -36,6 +36,11 @@ jobs:
             gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
               --draft --title "${GITHUB_REF_NAME#v}" --notes ""
           fi
+          draft=$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)
+          if [ "$draft" != "true" ]; then
+            echo "::error::$GITHUB_REF_NAME is already published; tag a new version instead."
+            exit 1
+          fi
 
   build:
     needs: draft
@@ -145,4 +150,11 @@ jobs:
             publish "$bundle/dmg/*.dmg" "moru_${version}_${arch}.dmg"
           fi
           ls -l "$out"
+          # Never onto a published release: installed apps already trust its
+          # files, and it may have been published while this built.
+          draft=$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)
+          if [ "$draft" != "true" ]; then
+            echo "::error::$GITHUB_REF_NAME is already published; nothing was uploaded."
+            exit 1
+          fi
           gh release upload "$GITHUB_REF_NAME" "$out"/* --clobber -R "$GITHUB_REPOSITORY"

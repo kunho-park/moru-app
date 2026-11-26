@@ -55,6 +55,23 @@ impl JobLock {
     }
 }
 
+/// The names among the locks under `jobs` that a holder has now. A free lock
+/// is taken and let go at once; one that can't be opened guards nothing, as
+/// for leases.
+pub(crate) fn held(jobs: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(jobs.join(LOCKS)) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let id = name.strip_suffix(".lock")?;
+            matches!(JobLock::try_take(jobs, id), Ok(None)).then(|| id.to_owned())
+        })
+        .collect()
+}
+
 impl Drop for JobLock {
     fn drop(&mut self) {
         // Windows may free a lock only some time after its handle closes.

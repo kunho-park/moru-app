@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::*;
+use crate::jobs::lock::JobLock;
 use crate::{Environment, FolderPurpose, Shell, ToolPickKind};
 
 struct NoShell;
@@ -80,14 +81,20 @@ fn a_restart_waits_for_runs_publications_and_applies() {
 
     let translating = wb.lease("translating", run()).unwrap();
     assert_eq!(wb.restart_blocker(), Some(Blocker::Translating));
-    assert!(matches!(wb.begin_restart(), Err(Blocker::Translating)));
+    assert!(matches!(
+        wb.begin_restart(),
+        Err(NotNow::Busy(Blocker::Translating))
+    ));
     // A refused restart leaves the gate open.
     drop(wb.lease("export", None).unwrap());
     drop(translating);
 
     let publishing = wb.lease("published", None).unwrap();
     let upload = wb.busy(Activity::Publishing);
-    assert!(matches!(wb.begin_restart(), Err(Blocker::Publishing)));
+    assert!(matches!(
+        wb.begin_restart(),
+        Err(NotNow::Busy(Blocker::Publishing))
+    ));
     drop(upload);
     assert_eq!(wb.restart_blocker(), Some(Blocker::Working));
     drop(publishing);
@@ -116,6 +123,49 @@ fn nothing_starts_once_a_restart_begins() {
     // Installing failed: work may start again.
     drop(restart);
     drop(wb.lease("job", run()).unwrap());
+}
+
+#[test]
+fn a_second_install_leaves_the_gate_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let wb = workbench(temp.path());
+    let first = wb.begin_restart().unwrap();
+    assert!(matches!(wb.begin_restart(), Err(NotNow::Installing)));
+    // The refused try has no guard to drop: the first install still holds it.
+    assert!(wb.lease("job", None).is_err());
+    drop(first);
+    drop(wb.lease("job", None).unwrap());
+}
+
+/// File locks conflict between handles even in one process, so a lock taken
+/// outside the workbench's leases stands in for another app on the same data.
+#[test]
+fn a_restart_waits_for_another_app_on_the_same_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let wb = workbench(temp.path());
+    let jobs = wb.jobs_dir();
+    // A finished job's lock file guards nothing.
+    drop(JobLock::try_take(&jobs, "finished").unwrap().unwrap());
+    assert_eq!(wb.restart_blocker(), None);
+
+    let working = JobLock::try_take(&jobs, "elsewhere").unwrap().unwrap();
+    assert_eq!(wb.restart_blocker(), Some(Blocker::Working));
+    assert!(matches!(
+        wb.begin_restart(),
+        Err(NotNow::Busy(Blocker::Working))
+    ));
+    drop(working);
+
+    let applying = JobLock::try_take(&jobs, crate::apply::GATE)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        wb.begin_restart(),
+        Err(NotNow::Busy(Blocker::Applying))
+    ));
+    drop(applying);
+
+    drop(wb.begin_restart().unwrap());
 }
 
 /// `--config` merges like JSON Merge Patch, as the Tauri CLI does.

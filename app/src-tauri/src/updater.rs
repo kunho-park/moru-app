@@ -102,6 +102,15 @@ impl Drop for Busy {
     }
 }
 
+/// Why a restart can't begin now.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NotNow {
+    /// Work a restart would cut short.
+    Busy(Blocker),
+    /// An install already closed the gate.
+    Installing,
+}
+
 /// Keeps work from starting until the app exits; dropped when installing
 /// failed, it lets work start again.
 pub(crate) struct Restart(Option<Arc<Inner>>);
@@ -138,12 +147,16 @@ impl Workbench {
         self.blocker_among(&lock(&self.0.operations))
     }
 
-    /// Close the gate unless work runs. Leases check the gate under the same
-    /// lock, so nothing starts between this check and the exit.
-    pub(crate) fn begin_restart(&self) -> Result<Restart, Blocker> {
+    /// Close the gate unless work runs, here or in another app on the same
+    /// data, or an install already closed it. Leases check the gate under the
+    /// same lock, so nothing starts between this check and the exit.
+    pub(crate) fn begin_restart(&self) -> Result<Restart, NotNow> {
         let operations = lock(&self.0.operations);
+        if self.0.restart.closed() {
+            return Err(NotNow::Installing);
+        }
         if let Some(blocker) = self.blocker_among(&operations) {
-            return Err(blocker);
+            return Err(NotNow::Busy(blocker));
         }
         self.0.restart.closed.store(true, Ordering::SeqCst);
         Ok(Restart(Some(self.0.clone())))
@@ -161,6 +174,20 @@ impl Workbench {
             gate.publishing.load(Ordering::SeqCst) > 0,
             gate.applying.load(Ordering::SeqCst) > 0,
         )
+        .or_else(|| self.blocker_elsewhere())
+    }
+
+    /// Work another app on the same data holds; the installer would close
+    /// that app too. Asked only while this app holds no lease that locks and,
+    /// under the operations lock, takes none: every lock held now is another
+    /// app's.
+    fn blocker_elsewhere(&self) -> Option<Blocker> {
+        let held = crate::jobs::lock::held(&self.jobs_dir());
+        if held.iter().any(|name| name == crate::apply::GATE) {
+            Some(Blocker::Applying)
+        } else {
+            (!held.is_empty()).then_some(Blocker::Working)
+        }
     }
 }
 

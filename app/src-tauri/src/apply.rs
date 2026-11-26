@@ -46,7 +46,7 @@ const BACKUPS: &str = "files";
 /// The job's note binding the receipt to the job and its instance.
 const NOTE: &str = "applied";
 /// Held while any job applies or undoes, by every app on the same data.
-const GATE: &str = ".instance-apply";
+pub(crate) const GATE: &str = ".instance-apply";
 const OPTIONS: &str = "options.txt";
 const PACKS: &str = "resourcepacks";
 const MAX_FILES: usize = 100_000;

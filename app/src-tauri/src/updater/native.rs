@@ -3,12 +3,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tauri::AppHandle;
 use tauri::ipc::Channel;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 use tokio::time::Instant;
 
-use super::{Blocker, Phase, Restart, UpdateView};
+use super::{Blocker, NotNow, Phase, Restart, UpdateView};
 use crate::{Workbench, lock};
 
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -68,7 +68,11 @@ impl Updates {
             .ok_or("This build does not update itself.")?;
         let restart = match shared.workbench.as_ref().map(Workbench::begin_restart) {
             Some(Ok(restart)) => restart,
-            Some(Err(_)) => return Ok(shared.push()),
+            Some(Err(NotNow::Busy(_))) => return Ok(shared.push()),
+            // The first install holds the gate; this one leaves it closed.
+            Some(Err(NotNow::Installing)) => {
+                return Err("The update is already installing.".into());
+            }
             None => Restart::unguarded(),
         };
         let (update, package) = lock(&shared.package)
@@ -81,7 +85,14 @@ impl Updates {
                 // Windows never gets here: its installer takes over and
                 // starts the new version.
                 Ok(()) => app.restart(),
-                Err(error) => (update, package, error.to_string()),
+                Err(error) => {
+                    // Windows hides every window before starting the
+                    // installer; the failure must still be seen.
+                    if cfg!(windows) {
+                        reveal(&app);
+                    }
+                    (update, package, error.to_string())
+                }
             }
         })
         .await
@@ -89,6 +100,13 @@ impl Updates {
         // Kept for another try: the package itself was verified.
         *lock(&shared.package) = Some((update, package));
         Err(error)
+    }
+}
+
+fn reveal(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
     }
 }
 

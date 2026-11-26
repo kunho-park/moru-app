@@ -1,15 +1,19 @@
 //! A pack update through the lane: rows an earlier lock translated from the
 //! same source text are kept and never asked of the model or stored in the
 //! memory, the rest are translated, a resume keeps the same rows, and the
-//! export's lock still says who made each kept row.
+//! export's lock still says who made each kept row. Kept rows also anchor
+//! the job's renderings: a recurring label and a name read in new rows the
+//! way the earlier version read them.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use indexmap::IndexMap;
 use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::glossary::LangPair;
+use moru_core::glossary::store::RunGlossary;
 use moru_core::lock::{Lock, LockEntry, Origin};
 use moru_core::output::{self, OutputConfig};
 use moru_core::scanner::Scanner;
@@ -18,9 +22,10 @@ use moru_translate::model::{echo, user_fields};
 use moru_translate::previous::{self, Kind, Previous, Source};
 use moru_translate::prompt::Messages;
 use moru_translate::review::Review;
+use moru_translate::sources::harvest_into;
 use moru_translate::{
-    EntryStatus, JobControl, JobOptions, JobRun, LaneEvent, LaneFile, ScriptedModel, StaticTerms,
-    Stop, TmMemory, TransportPolicy, lane_files, run_job,
+    EntryStatus, JobControl, JobOptions, JobRun, LaneEvent, LaneFile, Reply, ScriptedModel,
+    StaticTerms, Stop, TmMemory, TransportPolicy, lane_files, rules, run_job,
 };
 
 const MODEL: &str = "test/echo";
@@ -48,6 +53,19 @@ fn naming() -> OutputConfig {
 }
 
 fn new_job(root: &Path) -> JobDir {
+    new_job_with(
+        root,
+        JobOptions {
+            max_concurrent: 2,
+            batch_size: 4,
+            use_graph: false,
+            reuse_previous: true,
+            ..JobOptions::default()
+        },
+    )
+}
+
+fn new_job_with(root: &Path, options: JobOptions) -> JobDir {
     JobDir::create(
         root,
         JobRecord {
@@ -56,13 +74,7 @@ fn new_job(root: &Path) -> JobDir {
             source: "en_us".to_owned(),
             target: "ko_kr".to_owned(),
             model: MODEL.to_owned(),
-            options: JobOptions {
-                max_concurrent: 2,
-                batch_size: 4,
-                use_graph: false,
-                reuse_previous: true,
-                ..JobOptions::default()
-            },
+            options,
             state: JobState::Running,
             pause: None,
             usage: Default::default(),
@@ -362,5 +374,317 @@ async fn the_exported_lock_says_who_made_each_kept_row() {
         fresh
             .iter()
             .all(|entry| entry.origin() == Origin::Model && entry.model() == Some(MODEL))
+    );
+}
+
+// --- renderings the job already has anchor ---------------------------------------
+
+const GROUPS: &str = "config/collapsiblegroups/lang/en_us.json";
+
+/// `rows` collapsible groups headed `Better Blockz:`.
+fn groups(rows: usize) -> LaneFile {
+    LaneFile {
+        path: GROUPS.to_owned(),
+        handler: "language".to_owned(),
+        namespace: "collapsiblegroups".to_owned(),
+        source: (0..rows)
+            .map(|i| {
+                (
+                    format!("collapsible_groups.group.better_blockz_{i}"),
+                    format!("Better Blockz: Slab {i}"),
+                )
+            })
+            .collect(),
+        existing: IndexMap::new(),
+    }
+}
+
+/// The earlier version translated the first `kept` groups 「베터 블록즈: …」.
+fn kept_groups(file: &LaneFile, kept: usize) -> Lock {
+    let mut lock = Lock::new("en_us", "ko_kr");
+    let id = output::file_id(&naming(), &file.path, &file.namespace).unwrap();
+    lock.insert_file(
+        id,
+        b"{}",
+        file.source
+            .iter()
+            .take(kept)
+            .enumerate()
+            .map(|(i, (key, text))| {
+                let translation = format!("베터 블록즈: 반 블록 {i}");
+                let entry = LockEntry::new(text, &translation, Origin::Model, None);
+                (key.clone(), entry)
+            }),
+    );
+    lock
+}
+
+/// Keeps the English head of every label, answers a rules call with
+/// 「베터 블록즈」 and counts rules calls, as the batches of the reported
+/// update did.
+fn english_heads(rules_calls: &'static AtomicUsize) -> ScriptedModel {
+    ScriptedModel::new(MODEL, move |messages: &Messages| {
+        let fields = user_fields(&messages.user);
+        let entries: IndexMap<String, String> =
+            serde_json::from_str(&fields["entries"]).unwrap_or_default();
+        if fields
+            .get("context")
+            .is_some_and(|context| context.starts_with(rules::CONTEXT))
+        {
+            rules_calls.fetch_add(1, Ordering::Relaxed);
+            let answer: IndexMap<String, &str> = entries
+                .into_keys()
+                .map(|key| (key, "베터 블록즈"))
+                .collect();
+            return Reply::text(serde_json::json!({ "translations": answer }).to_string());
+        }
+        let answer: IndexMap<String, String> = entries
+            .into_iter()
+            .map(|(key, text)| {
+                let out = match text.split_once(": Slab ") {
+                    Some((head, rest)) => format!("{head}: 반 블록 {rest}"),
+                    None => format!("{text} 번역"),
+                };
+                (key, out)
+            })
+            .collect();
+        Reply::text(serde_json::json!({ "translations": answer }).to_string())
+    })
+}
+
+/// The job's label rules after translating `file`, with `kept` rows
+/// decided from an earlier version's lock first.
+async fn run_groups(
+    file: LaneFile,
+    kept: Option<Lock>,
+    rules_calls: &'static AtomicUsize,
+) -> (moru_translate::LaneOutcome, Vec<(String, String)>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = new_job_with(
+        dir.path(),
+        JobOptions {
+            batch_size: 8,
+            max_concurrent: 1,
+            reuse_previous: true,
+            ..JobOptions::default()
+        },
+    );
+    let files = [file];
+    if let Some(lock) = kept {
+        decide(&job, &files, lock);
+    }
+    let model = english_heads(rules_calls);
+    let outcome = run_job(
+        &mut job,
+        JobRun {
+            files: &files,
+            model: &model,
+            terms: &StaticTerms::default(),
+            memory: None,
+            control: &JobControl::new(),
+            events: &|_| {},
+            transport: TransportPolicy::default(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.stop, Stop::Completed);
+    // Journaled like any rule: a resume and a retranslation in review keep it.
+    let saved = job
+        .label_rules()
+        .unwrap()
+        .rules()
+        .iter()
+        .map(|rule| (rule.source.clone(), rule.target.clone()))
+        .collect();
+    (outcome, saved)
+}
+
+fn settled_rule() -> Vec<(String, String)> {
+    vec![("Better Blockz".to_owned(), "베터 블록즈".to_owned())]
+}
+
+fn assert_korean_heads(outcome: &moru_translate::LaneOutcome) {
+    for entry in &outcome.entries {
+        let text = entry.translated_text.as_deref().unwrap();
+        assert!(
+            text.starts_with("베터 블록즈: 반 블록 "),
+            "{}: {text}",
+            entry.key
+        );
+    }
+}
+
+async fn update_groups(kept: usize, new: usize, rules_calls: &'static AtomicUsize) {
+    let file = groups(kept + new);
+    let lock = kept_groups(&file, kept);
+    let (outcome, saved) = run_groups(file, Some(lock), rules_calls).await;
+    assert_eq!(outcome.stats.previous_version, kept);
+    assert_korean_heads(&outcome);
+    // Settled from the kept rows, without asking.
+    assert_eq!(rules_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(saved, settled_rule());
+}
+
+/// `rows` groups the pack itself translates the first of as `installed`.
+fn installed_groups(rows: usize, installed: &[&str]) -> LaneFile {
+    let mut file = groups(rows);
+    let keys: Vec<String> = file.source.keys().cloned().collect();
+    for (i, (key, head)) in keys.into_iter().zip(installed).enumerate() {
+        file.existing.insert(key, format!("{head}: 반 블록 {i}"));
+    }
+    file
+}
+
+#[tokio::test]
+async fn a_label_once_among_new_rows_takes_the_packs_own_rendering() {
+    static RULES_CALLS: AtomicUsize = AtomicUsize::new(0);
+    let file = installed_groups(3, &["베터 블록즈", "베터 블록즈"]);
+    let (outcome, saved) = run_groups(file, None, &RULES_CALLS).await;
+    assert_korean_heads(&outcome);
+    assert_eq!(RULES_CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(saved, settled_rule());
+}
+
+#[tokio::test]
+async fn installed_labels_that_disagree_never_bring_a_head_to_a_call() {
+    static RULES_CALLS: AtomicUsize = AtomicUsize::new(0);
+    let disagreeing = ["베터 블록즈", "베터블록즈"];
+    // One new row: no rule, and nobody is asked.
+    let (outcome, saved) = run_groups(installed_groups(3, &disagreeing), None, &RULES_CALLS).await;
+    let new = outcome
+        .entries
+        .iter()
+        .find(|entry| entry.key.ends_with("_2"))
+        .unwrap();
+    assert_eq!(
+        new.translated_text.as_deref(),
+        Some("Better Blockz: 반 블록 2")
+    );
+    assert_eq!(RULES_CALLS.load(Ordering::Relaxed), 0);
+    assert!(saved.is_empty(), "{saved:?}");
+    // Enough new rows on their own: the rules call decides, as before.
+    let (outcome, saved) = run_groups(installed_groups(5, &disagreeing), None, &RULES_CALLS).await;
+    assert_eq!(RULES_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(saved, settled_rule());
+    for entry in outcome.entries.iter().skip(2) {
+        let text = entry.translated_text.as_deref().unwrap();
+        assert!(
+            text.starts_with("베터 블록즈: 반 블록 "),
+            "{}: {text}",
+            entry.key
+        );
+    }
+}
+
+#[tokio::test]
+async fn new_label_rows_take_the_rendering_of_the_kept_ones() {
+    static RULES_CALLS: AtomicUsize = AtomicUsize::new(0);
+    // The reported update: 81 kept, 2 new, too few alone for a rule.
+    update_groups(81, 2, &RULES_CALLS).await;
+}
+
+#[tokio::test]
+async fn a_label_once_among_new_rows_gets_a_rule_from_the_kept_ones() {
+    static RULES_CALLS: AtomicUsize = AtomicUsize::new(0);
+    update_groups(2, 1, &RULES_CALLS).await;
+}
+
+#[tokio::test]
+async fn a_new_row_that_renders_a_kept_name_another_way_is_settled_toward_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = new_job_with(
+        dir.path(),
+        JobOptions {
+            max_concurrent: 1,
+            term_questions: true,
+            reuse_previous: true,
+            ..JobOptions::default()
+        },
+    );
+    let path = "kubejs/assets/demo/lang/en_us.json";
+    let files = [LaneFile {
+        path: path.to_owned(),
+        handler: "language".to_owned(),
+        namespace: "demo".to_owned(),
+        source: [
+            ("block.demo.brass_casing", "Brass Casing"),
+            ("item.demo.brass_casing", "Brass Casing"),
+        ]
+        .map(|(key, text)| (key.to_owned(), text.to_owned()))
+        .into_iter()
+        .collect(),
+        existing: IndexMap::new(),
+    }];
+    let mut lock = Lock::new("en_us", "ko_kr");
+    lock.insert_file(
+        output::file_id(&naming(), path, "demo").unwrap(),
+        b"{}",
+        [(
+            "block.demo.brass_casing".to_owned(),
+            LockEntry::new("Brass Casing", "황동 케이스", Origin::Review, None),
+        )],
+    );
+    let previous = decide(&job, &files, lock);
+    // The job's glossary as the app builds it: kept rows are installed
+    // translations to the harvest.
+    let mut base = Vec::new();
+    harvest_into(&mut base, &previous.as_installed(&files), "ko_kr");
+    let terms = RunGlossary::new(pair(), base);
+    // The new item row comes back another way once, then follows its prompt.
+    let asked: Mutex<HashMap<String, usize>> = Mutex::default();
+    let model = ScriptedModel::new(MODEL, move |messages: &Messages| {
+        let fields = user_fields(&messages.user);
+        let entries: IndexMap<String, String> =
+            serde_json::from_str(fields.get("entries").map_or("{}", String::as_str))
+                .unwrap_or_default();
+        let mut asked = asked.lock().unwrap();
+        let answer: IndexMap<String, String> = entries
+            .into_keys()
+            .map(|key| {
+                let count = asked.entry(key.clone()).or_default();
+                *count += 1;
+                let text = if *count == 1 {
+                    "황동 외장"
+                } else {
+                    "황동 케이스"
+                };
+                (key, text.to_owned())
+            })
+            .collect();
+        Reply::text(serde_json::json!({ "translations": answer }).to_string())
+    });
+    let outcome = run_job(
+        &mut job,
+        JobRun {
+            files: &files,
+            model: &model,
+            terms: &terms,
+            memory: None,
+            control: &JobControl::new(),
+            events: &|_| {},
+            transport: TransportPolicy::default(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.stop, Stop::Completed);
+    let row = |key: &str| {
+        outcome
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap()
+    };
+    assert_eq!(row("block.demo.brass_casing").status, EntryStatus::Previous);
+    let item = row("item.demo.brass_casing");
+    assert_eq!(item.translated_text.as_deref(), Some("황동 케이스"));
+    assert_eq!(item.status, EntryStatus::Passed);
+    // Settled toward the kept rendering, as toward the pack's own names.
+    let decided = moru_translate::terms::read_messages(&job.dir).unwrap();
+    assert!(
+        decided.iter().any(|message| message.term == "Brass Casing"
+            && message.decided == Some(Some("황동 케이스".to_owned()))),
+        "{decided:?}"
     );
 }

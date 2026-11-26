@@ -54,12 +54,22 @@ pub struct Candidate {
     pub head: String,
     /// Every spelling, most frequent first.
     pub spellings: Vec<String>,
-    /// Label entries across the job.
+    /// Label entries across the job, translated or not.
     pub count: usize,
+    /// Of those, the entries still to translate.
+    pub pending: usize,
     /// The first label entry: its file, key and source text.
     pub file: String,
     pub key: String,
     pub example: String,
+}
+
+impl Candidate {
+    /// Only the job's own translations bring the head to [`MIN_LABELS`]: it
+    /// copies the rendering they agree on, or gets no rule and no call.
+    pub fn settled_only(&self) -> bool {
+        self.pending < MIN_LABELS
+    }
 }
 
 /// A label separator: `: ` in a source. A translation may also drop the
@@ -167,14 +177,20 @@ pub(crate) fn translated_head(text: &str) -> Option<(usize, usize)> {
 }
 
 /// Label heads starting at least [`MIN_LABELS`] of `entries` (file, key,
-/// source), most frequent first, the first seen breaking ties. `None` when
-/// stopped.
+/// source) and `settled` together, most frequent first, the first seen
+/// breaking ties. `settled` are the source texts of rows the job already
+/// has a translation of: the pack's own, an earlier version's, the
+/// memory's. They count toward a head that still starts one of `entries`,
+/// never make one alone; such a head deserves a rule only when they agree
+/// on it (see [`Candidate::settled_only`]). `None` when stopped.
 pub fn candidates<'a>(
     entries: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    settled: impl IntoIterator<Item = &'a str>,
     mut stop: impl FnMut() -> bool,
 ) -> Option<Vec<Candidate>> {
     struct Seen<'a> {
         count: usize,
+        pending: usize,
         spellings: IndexMap<&'a str, usize>,
         first: (&'a str, &'a str, &'a str),
     }
@@ -188,11 +204,24 @@ pub fn candidates<'a>(
         };
         let seen = heads.entry(normalize(head)).or_insert_with(|| Seen {
             count: 0,
+            pending: 0,
             spellings: IndexMap::new(),
             first: entry,
         });
         seen.count += 1;
+        seen.pending += 1;
         *seen.spellings.entry(head).or_default() += 1;
+    }
+    for (i, source) in settled.into_iter().enumerate() {
+        if i.is_multiple_of(128) && stop() {
+            return None;
+        }
+        if let Some((head, _)) = label(source)
+            && let Some(seen) = heads.get_mut(&normalize(head))
+        {
+            seen.count += 1;
+            *seen.spellings.entry(head).or_default() += 1;
+        }
     }
     let mut found: Vec<Candidate> = heads
         .into_values()
@@ -205,6 +234,7 @@ pub fn candidates<'a>(
                 head: spellings[0].0.to_owned(),
                 spellings: spellings.into_iter().map(|(s, _)| s.to_owned()).collect(),
                 count: seen.count,
+                pending: seen.pending,
                 file: file.to_owned(),
                 key: key.to_owned(),
                 example: example.to_owned(),
@@ -428,7 +458,7 @@ mod tests {
             ("b.json", "k6", "Elevators"),
             ("b.json", "k7", "Better Blockz: Hazard"),
         ];
-        let found = candidates(rows, || false).unwrap();
+        let found = candidates(rows, [], || false).unwrap();
         let heads: Vec<_> = found.iter().map(|c| (c.head.as_str(), c.count)).collect();
         assert_eq!(heads, [("Better Blockz", 4), ("Chisel", 3)]);
         assert_eq!(found[0].spellings, ["Better Blockz", "BetterBlockz"]);
@@ -438,7 +468,7 @@ mod tests {
         );
         let mut polls = 0;
         assert!(
-            candidates(rows, || {
+            candidates(rows, [], || {
                 polls += 1;
                 polls > 1
             })
@@ -446,6 +476,43 @@ mod tests {
         );
         let context = context(&found);
         assert!(context.ends_with("examples:\n- Better Blockz: Azur\n- Chisel: Basalt"));
+    }
+
+    #[test]
+    fn settled_rows_count_toward_a_head_still_to_translate() {
+        let rows = [
+            ("a.json", "k1", "Better Blockz: Azur"),
+            ("a.json", "k2", "Chisel: Basalt"),
+            ("a.json", "k3", "Chisel: Granite"),
+            ("a.json", "k4", "Powah: Reactor"),
+            ("a.json", "k5", "Powah: Cable"),
+            ("a.json", "k6", "Powah: Cell"),
+        ];
+        let settled = [
+            "Better Blockz: Bitt",
+            "BetterBlockz: Korp",
+            "Better Blockz: Hazard",
+            "Cabletiers: Elite",
+            "Cabletiers: Mega",
+            "Cabletiers: Ultra",
+        ];
+        let found = candidates(rows, settled, || false).unwrap();
+        let heads: Vec<_> = found
+            .iter()
+            .map(|c| (c.head.as_str(), c.count, c.pending, c.settled_only()))
+            .collect();
+        // Once to translate and three times translated: a head the job's
+        // own translations bring in. Twice to translate is still two;
+        // translated rows alone make none.
+        assert_eq!(
+            heads,
+            [("Better Blockz", 4, 1, true), ("Powah", 3, 3, false)]
+        );
+        assert_eq!(found[0].spellings, ["Better Blockz", "BetterBlockz"]);
+        assert_eq!(
+            (found[0].file.as_str(), found[0].key.as_str()),
+            ("a.json", "k1")
+        );
     }
 
     #[test]
@@ -462,6 +529,7 @@ mod tests {
                 ("f", "h", "Cabletiers: Mega"),
                 ("f", "i", "Cabletiers: Ultra"),
             ],
+            [],
             || false,
         )
         .unwrap();

@@ -1336,6 +1336,9 @@ impl<'a> Lane<'a> {
     /// Settle the job's label rules before the first wave: the journal's on
     /// resume, so a resumed run never decides again; else what the job's
     /// translations agree on, and the model for the heads they leave open.
+    /// Rows the job already has a translation of — the pack's own, an
+    /// earlier version's, the memory's — count toward a head and settle it
+    /// when they agree, so a few new label rows read like the many others.
     /// `None`, with nothing kept, when the job stopped before every call
     /// returned.
     async fn label_rules(
@@ -1351,7 +1354,10 @@ impl<'a> Lane<'a> {
                 .keys()
                 .map(move |key| (file.rel.as_str(), key.as_str(), file.source[key].as_str()))
         });
-        let found = rules::candidates(pending, || self.stopping())?;
+        let settled = prepared
+            .iter()
+            .flat_map(|file| file.known.keys().map(move |key| file.source[key].as_str()));
+        let found = rules::candidates(pending, settled, || self.stopping())?;
         if found.is_empty() {
             return Some(LabelRules::default());
         }
@@ -1406,7 +1412,17 @@ impl<'a> Lane<'a> {
                 .iter()
                 .map(move |(key, text)| (file.source[key].as_str(), text.as_str()))
         });
-        let mut targets = rules::infer(&open, known, || self.stopping())?;
+        let targets = rules::infer(&open, known, || self.stopping())?;
+        // A head only the job's own translations bring to the threshold
+        // copies the rendering they agree on, or gets no rule: never a call.
+        let (open, mut targets): (Vec<Candidate>, Vec<Option<String>>) = open
+            .into_iter()
+            .zip(targets)
+            .filter(|(candidate, target)| target.is_some() || !candidate.settled_only())
+            .unzip();
+        if open.is_empty() {
+            return Some(LabelRules::default());
+        }
         let asked: Vec<&Candidate> = open
             .iter()
             .zip(&targets)

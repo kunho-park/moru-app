@@ -338,7 +338,7 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
     case 'find_existing': {
       if (jobId) return failed(jobConversation);
       if (!turn.folder) return failed(noPack);
-      const found = await wb.client.call('existing_translation', { folder: turn.folder, target: turn.pair.target });
+      const found = await wb.existing.fetch(turn.folder, turn.pair.target);
       const site = wb.webOrigin?.replace(/^https?:\/\//, '') ?? 'moru.gg';
       if (!found) {
         card.summary = t.notOnSite.replace('{site}', site);

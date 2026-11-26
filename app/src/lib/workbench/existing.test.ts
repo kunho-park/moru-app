@@ -172,11 +172,61 @@ test('an answer asked before a publication is dropped', async () => {
   const stale = Promise.withResolvers<ExistingTranslation | null>();
   const lookup = new ExistingLookup(client(() => stale.promise, calls));
   lookup.ask(folder, 'ko_kr');
-  lookup.forget(folder, 'ko_kr');
+  lookup.published(folder, 'ko_kr');
   stale.resolve(null);
   await stale.promise;
   await lookup.settle(folder, 'ko_kr', 0);
   // Not cached: the next check asks again.
   lookup.ask(folder, 'ko_kr');
   expect(calls.filter(call => call.command === 'existing_translation')).toHaveLength(2);
+});
+
+test('publishing any instance asks afresh for every pack in that language, keeping dismissals elsewhere', async () => {
+  const calls: Call[] = [];
+  let answer: ExistingTranslation | null = null;
+  const lookup = new ExistingLookup(client(async () => answer, calls));
+  const newer = '/packs/FTB Evolution 1.11.0';
+  const older = '/packs/FTB Evolution 1.10.0';
+  const elsewhere = '/packs/Other';
+  const check = async () => {
+    for (const [path, target] of [[newer, 'ko_kr'], [elsewhere, 'ko_kr'], [newer, 'ja_jp']] as const) {
+      lookup.ask(path, target);
+      await lookup.settle(path, target);
+    }
+  };
+  await check();
+  lookup.decline(elsewhere, 'ko_kr');
+  answer = { ...found, exact: false, modpack_version: '1.10.0' };
+  // The 1.10.0 instance's job was published in Korean.
+  lookup.published(older, 'ko_kr');
+  await check();
+  const asked = calls.filter(call => call.command === 'existing_translation').map(call => call.args);
+  // Korean is asked again for both packs; Japanese keeps its answer.
+  expect(asked).toEqual([
+    { folder: newer, target: 'ko_kr' }, { folder: elsewhere, target: 'ko_kr' }, { folder: newer, target: 'ja_jp' },
+    { folder: newer, target: 'ko_kr' }, { folder: elsewhere, target: 'ko_kr' },
+  ]);
+  expect(lookup.offer(newer, 'ko_kr')).toEqual(answer);
+  expect(lookup.offer(newer, 'ja_jp')).toBeNull();
+  // A card dismissed for another pack stays dismissed.
+  expect(lookup.offer(elsewhere, 'ko_kr')).toBeNull();
+});
+
+test("the chat tool's answer is the card's: one cache", async () => {
+  const calls: Call[] = [];
+  let fail = false;
+  const lookup = new ExistingLookup(client(async () => {
+    if (fail) throw new Error('moru.gg did not answer in time.');
+    return found;
+  }, calls));
+  expect(await lookup.fetch(folder, 'ko_kr')).toEqual(found);
+  // Opening the draft afterwards shows the card at once, without asking again.
+  lookup.ask(folder, 'ko_kr');
+  await lookup.settle(folder, 'ko_kr', 0);
+  expect(lookup.offer(folder, 'ko_kr')).toEqual(found);
+  expect(calls.filter(call => call.command === 'existing_translation')).toHaveLength(1);
+  // A failed chat lookup says why and leaves the card as it was.
+  fail = true;
+  await expect(lookup.fetch(folder, 'ko_kr')).rejects.toThrow('moru.gg did not answer in time.');
+  expect(lookup.offer(folder, 'ko_kr')).toEqual(found);
 });

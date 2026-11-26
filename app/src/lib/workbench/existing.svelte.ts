@@ -59,19 +59,40 @@ export class ExistingLookup {
     this.#declined.add(keyOf(folder, target));
   }
 
-  /** Ask moru.gg afresh next time, for one language or every one: after this
-   * pack was published, or on 새 번역. */
-  forget(folder: string, target?: string): void {
+  /** 새 번역: this folder is asked about afresh in every language, dismissals included. */
+  forget(folder: string): void {
     const keys = [...this.#answers.keys(), ...this.#asking.keys(), ...this.#late, ...this.#declined];
     for (const key of keys) {
       // Targets are locale codes, never with a newline: the folder follows the first one.
-      const [code, ...path] = key.split('\n');
-      if (path.join('\n') !== folder || (target !== undefined && code !== target)) continue;
+      if (key.slice(key.indexOf('\n') + 1) !== folder) continue;
       this.#answers.delete(key);
       this.#asking.delete(key);
       this.#late.delete(key);
       this.#declined.delete(key);
     }
+  }
+
+  /** A translation of this pack was published: every pack in `target` is asked
+   * afresh, since only the backend knows which folders are the same modpack (one
+   * CurseForge id, or one launcher name), and this folder's dismissal is dropped. */
+  published(folder: string, target: string): void {
+    for (const key of [...this.#answers.keys(), ...this.#asking.keys(), ...this.#late]) {
+      if (key.split('\n', 1)[0] !== target) continue;
+      this.#answers.delete(key);
+      this.#asking.delete(key);
+      this.#late.delete(key);
+    }
+    this.#declined.delete(keyOf(folder, target));
+  }
+
+  /** The chat tool's lookup, asked now and kept for the card, which can show it at
+   * once. Rejects when moru.gg was not asked or did not answer. */
+  async fetch(folder: string, target: string): Promise<ExistingTranslation | null> {
+    const key = keyOf(folder, target);
+    const found = await this.#client.call('existing_translation', { folder, target });
+    this.#answers.set(key, found);
+    this.#late.delete(key);
+    return found;
   }
 
   /** 받기: the translation's page on moru.gg. */

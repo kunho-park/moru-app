@@ -764,7 +764,7 @@ export class WorkbenchState {
       this.#upsert(result.job);
       if (result.publication) {
         this.#upsert({ ...result.job, publication: result.publication });
-        this.existing.forget(result.job.modpack, result.job.target);
+        this.existing.published(result.job.modpack, result.job.target);
       }
     } catch (error) {
       const detail = errorDetail(error);
@@ -883,7 +883,7 @@ export class WorkbenchState {
       throw error;
     } finally {
       // Published, or perhaps registered with the answer lost: moru.gg is asked again next time.
-      this.existing.forget(job.modpack, job.target);
+      this.existing.published(job.modpack, job.target);
       this.publishing.delete(job.id);
     }
   }

@@ -2,6 +2,8 @@ mod candidates;
 mod mods;
 mod proposals;
 
+pub(crate) use mods::ModShares;
+
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io;
@@ -26,8 +28,8 @@ use crate::jobs::check_source;
 use crate::locations::identity::pack_identity;
 use crate::prompts::Lang;
 use crate::{
-    Environment, Settings, VERSION, Workbench, blocking, detail, keychain_entry, lock, read_json,
-    safe_id, write_json,
+    Environment, Lease, Settings, VERSION, Workbench, blocking, detail, keychain_entry, lock,
+    read_json, safe_id, write_json,
 };
 
 pub(crate) use candidates::Candidates;
@@ -180,6 +182,10 @@ pub struct Publication {
     /// receipt is read; a saved receipt never claims it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     changed: bool,
+    /// Mod packs of this publication are still uploading. Computed when the
+    /// receipt is read; a saved receipt never claims it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sharing: bool,
 }
 
 /// What this app knew when it published. None of it is sent to the site.
@@ -572,7 +578,7 @@ impl Workbench {
     /// Publish a completed job, or send reviewed changes made after its
     /// publication. An unchanged publication is returned as it is.
     pub async fn publish_job(&self, id: String) -> Result<Publication, String> {
-        let _lease = self.lease(&id, None)?;
+        let mut lease = self.lease(&id, None)?;
         let job = self.fetch_job(id).await?;
         let previous = self.receipt(&job)?;
         if let Some(receipt) = previous.clone().filter(|receipt| !receipt.changed) {
@@ -657,7 +663,7 @@ impl Workbench {
             &web,
             &CancellationToken::new(),
             update,
-            share.as_ref(),
+            share.as_ref().map(|share| (share, &mut lease)),
         )
         .await
     }
@@ -709,11 +715,13 @@ impl Workbench {
     }
 
     /// `approved_mods`: the jars the run's approval named for sharing; the
-    /// run shares none when it named none.
+    /// run shares none when it named none. Mod packs still uploading keep
+    /// `lease` until they are done.
     pub(crate) async fn publish_approved(
         &self,
         job: &JobDir,
         approved_mods: Option<&BTreeSet<String>>,
+        lease: &mut Lease,
     ) -> Result<Publication, String> {
         if let Some(publication) = self.reusable_publication(job)? {
             return Ok(publication);
@@ -733,19 +741,20 @@ impl Workbench {
             metadata,
             &web,
             &CancellationToken::new(),
-            share.as_ref(),
+            share.as_ref().map(|share| (share, lease)),
         )
         .await
     }
 
-    /// The caller must already hold the job lease and have approved publication.
+    /// The caller must already hold the job lease and have approved
+    /// publication; mod packs take that lease along until they are done.
     pub(crate) async fn publish_new(
         &self,
         job: &JobDir,
         metadata: PackMetadata,
         web: &WebClient,
         cancel: &CancellationToken,
-        share: Option<&ModShare>,
+        share: Option<(&ModShare, &mut Lease)>,
     ) -> Result<Publication, String> {
         if let Some(publication) = self.reusable_publication(job)? {
             return Ok(publication);
@@ -763,7 +772,7 @@ impl Workbench {
         web: &WebClient,
         cancel: &CancellationToken,
         update: bool,
-        share: Option<&ModShare>,
+        share: Option<(&ModShare, &mut Lease)>,
     ) -> Result<Publication, String> {
         // A lost update response can only add a version to the same pack,
         // so an update may be sent again; a lost first registration may not.
@@ -775,7 +784,7 @@ impl Workbench {
         if job.record.state != JobState::Completed || self.is_example(job) || self.is_mock(job) {
             return Err("Only completed jobs outside tutorials and tests can be published.".into());
         }
-        let _publishing = self.busy(crate::updater::Activity::Publishing);
+        let publishing = self.busy(crate::updater::Activity::Publishing);
         let dir = job.dir.clone();
         let path = Path::new(&job.record.modpack).to_owned();
         let pending = job.dir.join(PENDING_RECEIPT);
@@ -791,7 +800,8 @@ impl Workbench {
             write_json(&marker, &origin)
         })
         .await?;
-        let outcome = match moru_runtime::publish_job(job, metadata, web, cancel, share).await {
+        let (share, lease) = share.unzip();
+        let mut outcome = match moru_runtime::publish_job(job, metadata, web, cancel, share).await {
             Ok(outcome) => outcome,
             Err(error) if error.may_have_registered() => {
                 return Err(format!("{uncertain} {error}"));
@@ -801,6 +811,15 @@ impl Workbench {
                 return Err(detail(error));
             }
         };
+        // Nothing to upload: the first receipt already says what happened.
+        if let Some(done) = outcome
+            .pending_mods
+            .as_ref()
+            .and_then(|pending| pending.finished())
+        {
+            outcome.mods = Some(done);
+            outcome.pending_mods = None;
+        }
         let facts = PublicationFacts::of(&outcome, web);
         let publication = self
             .validate_receipt(outcome.receipt.pack_id, &outcome.receipt.url, facts)
@@ -826,12 +845,18 @@ impl Workbench {
         .await;
         let mut publication =
             result.map_err(|error| format!("{uncertain} Could not save the receipt: {error}"))?;
-        // The whole pack's receipt is kept: a crash from here leaves a
-        // published job, at most without its mod-pack counts.
-        if let Some(pending) = outcome.pending_mods {
-            publication.facts.mods = Some(pending.share(web, cancel).await);
-            let (dir, saved) = (job.dir.clone(), publication.clone());
-            let _ = blocking(move || write_json(&dir.join("publication.json"), &saved)).await;
+        // The pack's receipt is kept and returned at once: a crash from here
+        // leaves a published job, at most without its mod-pack counts.
+        if let (Some(pending), Some(lease)) = (outcome.pending_mods, lease) {
+            publication.sharing = true;
+            self.share_in_background(
+                job,
+                &publication,
+                pending,
+                web,
+                lease.hand_over(),
+                publishing,
+            );
         }
         Ok(publication)
     }
@@ -877,6 +902,7 @@ impl Workbench {
                 .revision()
                 .is_ok_and(|current| current != published)
         });
+        publication.sharing = self.0.mod_shares.running(&job.record.id);
         Ok(Some(publication))
     }
 
@@ -892,6 +918,7 @@ impl Workbench {
             pack_id,
             facts,
             changed: false,
+            sharing: false,
         })
     }
 

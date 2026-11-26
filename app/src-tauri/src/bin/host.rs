@@ -353,6 +353,9 @@ enum Command {
     PublishJob {
         id: String,
     },
+    AwaitModShare {
+        id: String,
+    },
     LoginWeb {
         attempt_id: String,
     },
@@ -637,6 +640,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         DeleteJobs { ids } => reply.finish(backend.delete_jobs(ids).await),
         SaveJobLog { id } => reply.finish(backend.save_job_log(id).await),
         PublishJob { id } => reply.finish(backend.publish_job(id).await),
+        AwaitModShare { id } => reply.finish(backend.await_mod_share(id).await),
         LoginWeb { attempt_id } => reply.finish(backend.login_web(attempt_id).await),
         CancelWebLogin { attempt_id } => reply.finish(backend.cancel_web_login(attempt_id).await),
         LogoutWeb {} => reply.finish(backend.logout_web().await),

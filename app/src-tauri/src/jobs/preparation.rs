@@ -185,7 +185,7 @@ impl<'a> Run<'a> {
     }
 
     fn execute(
-        self,
+        mut self,
         mut job: JobDir,
         settings: Settings,
         upload: bool,
@@ -266,11 +266,20 @@ impl<'a> Run<'a> {
             };
             if sharing_enabled() {
                 self.phase("publish");
-                let published = self
-                    .runtime
-                    .block_on(self.wb.publish_approved(&job, shared_jars.as_ref()));
+                let published = self.runtime.block_on(self.wb.publish_approved(
+                    &job,
+                    shared_jars.as_ref(),
+                    &mut self.lease,
+                ));
                 match published {
-                    Ok(receipt) => publication = Some(receipt),
+                    Ok(receipt) => {
+                        // The receipt shows now; mod packs may still be uploading.
+                        (self.emit)(JobEvent::Published {
+                            event: "publication",
+                            publication: &receipt,
+                        });
+                        publication = Some(receipt);
+                    }
                     Err(error) => publication_error = Some(error),
                 }
                 if sharing_enabled() {

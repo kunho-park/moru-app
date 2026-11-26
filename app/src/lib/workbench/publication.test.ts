@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { ExportResult, Locale, ReviewRow, Stats } from './ipc';
-import { artifactAmount, artifactFacts, currentCounts, exclusionNote, passingRows, publicationCopy, publicationStage, publishRefusal, receiptTitle, retriedStats, siteHost, updateOffer, withheldNote } from './publication';
+import { artifactAmount, artifactFacts, currentCounts, exclusionNote, modShareNote, passingRows, publicationCopy, publicationStage, publishRefusal, receiptTitle, retriedStats, siteHost, updateOffer, withheldNote } from './publication';
 
 const site = 'https://moru.gg';
 const example = {
@@ -177,4 +177,13 @@ test('a publication link reads as its site, not the raw address', () => {
   expect(siteHost('https://moru.gg/ko/pack/cm94ccced55953459f870012')).toBe('moru.gg');
   expect(siteHost('http://127.0.0.1:5193/ko/pack/x')).toBe('127.0.0.1:5193');
   expect(siteHost('not a url')).toBe('not a url');
+});
+
+test('mod packs read as uploading, then as counts with the answers that never came', () => {
+  const receipt = { url: `${site}/ko/pack/p`, pack_id: 'p' };
+  expect(modShareNote('ko', { ...receipt, sharing: true })).toBe('모드별 팩 올리는 중');
+  expect(modShareNote('ko', { ...receipt, mods: { shared: 3, skipped: 1, failed: 0, unknown: 2 } }))
+    .toBe('모드별 3개 · 건너뜀 1개 · 응답 없음 2개');
+  expect(modShareNote('en', { ...receipt, mods: { shared: 0, skipped: 0, failed: 1 } })).toBe('Per mod 0 · skipped 0 · failed 1');
+  expect(modShareNote('ko', receipt)).toBeNull();
 });

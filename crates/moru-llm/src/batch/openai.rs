@@ -40,7 +40,8 @@ pub(super) async fn submit(
     let mut first = None;
     for item in client.items(requests) {
         let endpoint = &first.get_or_insert((item.headers, item.path)).1;
-        push_item(&mut form, &item.custom_id, endpoint, &item.body);
+        let id = super::custom_id(tag, &item.custom_id).expect("submit checked the tag");
+        push_item(&mut form, &id, endpoint, &item.body);
         form.push('\n');
     }
     let Some((headers, endpoint)) = first else {

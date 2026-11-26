@@ -202,6 +202,7 @@ commands! {
     delete_jobs(ids:Vec<String>) -> JobDeletion;
     save_job_log(id:String) -> bool;
     publish_job(id: String) -> Publication;
+    await_mod_share(id: String) -> Option<Publication>;
     login_web(attempt_id:String) -> Option<Account>;
     cancel_web_login(attempt_id:String) -> ();
     logout_web() -> ();
@@ -530,6 +531,7 @@ fn main() -> std::process::ExitCode {
             delete_jobs,
             save_job_log,
             publish_job,
+            await_mod_share,
             login_web,
             cancel_web_login,
             logout_web,

@@ -34,6 +34,8 @@ const words = {
   refusedInvalid: ['앱 작업 폴더 아님 {n}', 'Not an app job folder: {n}', 'アプリの作業フォルダーではない {n}', '非应用任务文件夹 {n}'],
   refusedFailed: ['지우기 실패 {n}', 'Could not delete: {n}', '削除に失敗 {n}', '删除失败 {n}'],
   batchesLeft: ['취소 못 한 배치 {n}', 'Batches not cancelled: {n}', '取り消せなかったバッチ {n}', '未取消的批次 {n}'],
+  batchesUnverified: ['주인 미확인 배치 {n} · 취소 안 함', 'Unverified batches left running: {n}', '所有者未確認のバッチ {n} · 取り消さず', '未确认归属的批次 {n} · 未取消'],
+  remote_unverified: ['주인 미확인 배치 · 취소 안 함', 'Unverified batch left running', '所有者未確認のバッチ · 取り消さず', '未确认归属的批次 · 未取消'],
   workerRecord: ['작업자 대화 기록', 'Worker conversation history', '作業者の会話履歴', '工作线程对话记录'],
   working: ['진행 중', 'In progress', '進行中', '进行中'],
   past: ['지난 작업', 'Past jobs', '過去の作業', '历史任务'],

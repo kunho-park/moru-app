@@ -9,6 +9,8 @@ const words = {
   shareModsSignIn: ['모드별 공유 · 로그인 필요', 'Per-mod sharing · sign-in needed', 'Mod ごとの共有 · ログインが必要', '按模组分享 · 需要登录'],
   modsShared: ['모드별 {shared}개 · 건너뜀 {skipped}개', 'Per mod {shared} · skipped {skipped}', 'Mod 別 {shared} 件 · スキップ {skipped} 件', '按模组 {shared} 个 · 跳过 {skipped} 个'],
   modsFailed: ['실패 {failed}개', 'failed {failed}', '失敗 {failed} 件', '失败 {failed} 个'],
+  modsUnknown: ['응답 없음 {unknown}개', 'no response {unknown}', '応答なし {unknown} 件', '无响应 {unknown} 个'],
+  modsSharing: ['모드별 팩 올리는 중', 'Sharing mod packs', 'Mod 別パックを共有中', '正在分享模组包'],
   prepare: ['올리기…', 'Publish…', '公開する…', '发布…'],
   shareOnMoru: ['모루에 공개…', 'Publish to moru…', 'moru に公開する…', '发布到 moru…'],
   reviewUpload: ['공개 확인', 'Publication details', '公開の詳細', '发布详情'],
@@ -144,13 +146,17 @@ export function withheldNote(locale: Locale, receipt?: Publication | null, stats
   return count ? words.withheld[index[locale]].replace('{count}', count.toLocaleString(locale)) : null;
 }
 
-/** 「모드별 N개 · 건너뜀 M개」 for a publication that shared mod packs. */
+/** 「모드별 N개 · 건너뜀 M개」 for a publication that shared mod packs, or
+ * that they are still uploading. */
 export function modShareNote(locale: Locale, receipt?: Publication | null) {
+  if (receipt?.sharing) return words.modsSharing[index[locale]];
   const mods = receipt?.mods;
   if (!mods) return null;
   const n = (value: number) => value.toLocaleString(locale);
-  const line = words.modsShared[index[locale]].replace('{shared}', n(mods.shared)).replace('{skipped}', n(mods.skipped));
-  return mods.failed ? `${line} · ${words.modsFailed[index[locale]].replace('{failed}', n(mods.failed))}` : line;
+  const parts = [words.modsShared[index[locale]].replace('{shared}', n(mods.shared)).replace('{skipped}', n(mods.skipped))];
+  if (mods.failed) parts.push(words.modsFailed[index[locale]].replace('{failed}', n(mods.failed)));
+  if (mods.unknown) parts.push(words.modsUnknown[index[locale]].replace('{unknown}', n(mods.unknown)));
+  return parts.join(' · ');
 }
 
 const refusals = [

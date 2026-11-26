@@ -286,6 +286,8 @@ struct Inner {
     candidates: web::Candidates,
     /// Closed while an update installs; counts what leases can't name.
     restart: updater::RestartGate,
+    /// Mod packs still uploading after their publication returned.
+    mod_shares: web::ModShares,
     scanner: tokio::sync::Mutex<()>,
     dialogs: Arc<tokio::sync::Mutex<()>>,
     model_transport: reqwest::Client,
@@ -350,6 +352,7 @@ impl Workbench {
             proposals: Default::default(),
             candidates: Default::default(),
             restart: Default::default(),
+            mod_shares: Default::default(),
             scanner: tokio::sync::Mutex::new(()),
             dialogs: Arc::new(tokio::sync::Mutex::new(())),
             model_transport,
@@ -789,6 +792,17 @@ struct Lease {
 }
 
 impl Lease {
+    /// This lease for work that outlives its holder, such as mod packs still
+    /// uploading after a publication returned: the job and its lock stay
+    /// held until the returned lease drops, and this one releases nothing.
+    fn hand_over(&mut self) -> Lease {
+        Lease {
+            inner: self.inner.clone(),
+            key: std::mem::take(&mut self.key),
+            job: self.job.take(),
+        }
+    }
+
     fn signals(&self, next: Option<JobControl>) {
         if let Some(control) = lock(&self.inner.operations).get_mut(&self.key) {
             *control = next.map(|next| (Uuid::new_v4(), next));
@@ -824,7 +838,10 @@ impl Drop for Lease {
     fn drop(&mut self) {
         // The lock first: whoever takes the lease next can take the lock too.
         self.job = None;
-        lock(&self.inner.operations).remove(&self.key);
+        // A lease handed over has no key left to release.
+        if !self.key.is_empty() {
+            lock(&self.inner.operations).remove(&self.key);
+        }
     }
 }
 

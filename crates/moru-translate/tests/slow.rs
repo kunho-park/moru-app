@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 use moru_llm::batch::{
-    BatchError, BatchLimits, BatchResult, BatchState, BatchStatus, Lookup, Newest,
+    BatchError, BatchLimits, BatchResult, BatchState, BatchStatus, DIGEST_CHARS, Lookup, Newest,
 };
 use moru_llm::retry::{self, Flag};
 use moru_llm::{AssistantMessage, Block, Message, Protocol, Request, StopReason, UserContent};
@@ -170,13 +170,17 @@ impl FakeRemote {
     }
 }
 
+/// A request's replay digest, as long as the batch client's.
 fn digest(request: &Request) -> String {
     let messages = messages_of(request);
-    Sha256::digest(format!("{}\u{1f}{}", messages.system, messages.user).as_bytes())
-        .iter()
-        .take(16)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let mut hex: String =
+        Sha256::digest(format!("{}\u{1f}{}", messages.system, messages.user).as_bytes())
+            .iter()
+            .take(16)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+    hex.truncate(DIGEST_CHARS);
+    hex
 }
 
 /// A result line as the fake provider keeps it.
@@ -347,25 +351,26 @@ impl RemoteBatches for FakeRemote {
 
     fn results<'a>(&'a self, status: &'a BatchStatus) -> BoxFuture<'a, Result<String, BatchError>> {
         Box::pin(async move {
-            let (requests, cancelled) = {
+            let (requests, cancelled, tag) = {
                 let mut fake = self.lock();
                 if !fake.ended.contains(&status.id) {
                     fake.ended.push(status.id.clone());
                 }
                 fake.batches
                     .get(&status.id)
-                    .map(|made| (made.requests.clone(), made.cancelled))
+                    .map(|made| (made.requests.clone(), made.cancelled, made.tag.clone()))
                     .unwrap_or_default()
             };
             let mut raw = String::new();
-            // Batch results come back in any order.
+            // Batch results come back in any order, under the ids the
+            // submission gave them.
             for request in requests.iter().rev() {
                 let turn = if cancelled {
                     unrun()
                 } else {
                     self.answers.complete(request).await
                 };
-                raw.push_str(&line(&digest(request), &turn));
+                raw.push_str(&line(&format!("{tag}-{}", digest(request)), &turn));
                 raw.push('\n');
             }
             Ok(raw)
@@ -1497,4 +1502,105 @@ async fn a_batch_the_provider_will_not_report_on_is_given_up_once_it_has_surely_
     assert!(job.checkpoint.open_remote().unwrap().is_empty());
     assert_eq!(job.record.usage.calls, 4);
     assert!((job.record.usage.cost - (open[0].reserved_usd + 0.008)).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn a_job_never_takes_another_jobs_batch_of_the_same_requests() {
+    let files = pack();
+    let remote = FakeRemote::new(|messages: &Messages| echo(messages).costing(1000, 50, 0.002));
+    remote.lock().by_count = true;
+    let model = BatchModel::new(&remote);
+    // Job A's submission never reached the provider, but its answer is lost.
+    let dir_a = tempfile::tempdir().unwrap();
+    let mut job_a = new_job(dir_a.path(), options());
+    remote.lock().plans.push_back(Plan::LoseRequest);
+    let outcome = run(&mut job_a, &files, &model, &JobControl::new(), &|_| {}).await;
+    assert!(
+        matches!(&outcome.stop, Stop::Paused(pause) if pause.reason == PauseReason::BatchUnknown)
+    );
+    // Job B sends the very same requests, as many, while A's lookup window
+    // is open, and pays for them.
+    let dir_b = tempfile::tempdir().unwrap();
+    let mut job_b = new_job(dir_b.path(), options());
+    let outcome = run(&mut job_b, &files, &model, &JobControl::new(), &|_| {}).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert_eq!(remote.rounds().len(), 1);
+    let theirs = remote.lock().batches.keys().next().cloned().unwrap();
+    assert!((job_b.record.usage.cost - 0.008).abs() < 1e-9);
+
+    // A's lookup takes B's batch by its size, but its results name B's
+    // submission: A gives it back, finds none of its own, and sends again.
+    let outcome = run_with(
+        &mut job_a,
+        &files,
+        &model,
+        &JobControl::new(),
+        &|_| {},
+        TransportPolicy {
+            slow_lookup_window: Duration::ZERO,
+            ..transport()
+        },
+    )
+    .await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert!(all_passed(&outcome));
+    assert_eq!(remote.lock().found, std::slice::from_ref(&theirs));
+    let rejected: Vec<String> = journal(&job_a)
+        .iter()
+        .filter_map(|record| record["rejected"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(rejected, [theirs]);
+    assert_eq!(remote_ends(&job_a), ["unsent", "collected"]);
+    // A counts only its own batch, and nobody's batch was cancelled.
+    assert_eq!(remote.rounds().len(), 2);
+    assert_eq!(job_a.record.usage.calls, 4);
+    assert!((job_a.record.usage.cost - 0.008).abs() < 1e-9);
+    assert!(remote.lock().cancelled.is_empty());
+}
+
+#[tokio::test]
+async fn stop_never_cancels_a_batch_it_has_not_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = pack();
+    let remote = FakeRemote::new(echo);
+    {
+        let mut fake = remote.lock();
+        fake.by_count = true;
+        fake.plans.push_back(Plan::LoseAnswerAfterDecoy);
+    }
+    let model = BatchModel::new(&remote);
+    let mut job = new_job(dir.path(), options());
+    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+    assert!(matches!(&outcome.stop, Stop::Paused(_)));
+
+    // Resumed while both batches still run: the lookup adopts the older one
+    // of that size, which is someone else's, and the user stops the job.
+    remote.hold(true);
+    let control = JobControl::new();
+    let watcher = {
+        let remote = remote.clone();
+        let control = control.clone();
+        tokio::spawn(async move {
+            while remote.lock().found.is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            control.cancel();
+        })
+    };
+    let unverified: Mutex<Vec<usize>> = Mutex::default();
+    let events = |event: &LaneEvent| {
+        if let LaneEvent::RemoteUnverified { batches } = event {
+            unverified.lock().unwrap().push(*batches);
+        }
+    };
+    let outcome = run(&mut job, &files, &model, &control, &events).await;
+    watcher.await.unwrap();
+    assert_eq!(outcome.stop, Stop::Cancelled);
+    assert_eq!(remote.lock().found, ["msgbatch_1"]);
+    assert!(remote.lock().cancelled.is_empty(), "no cancel call");
+    assert_eq!(unverified.into_inner().unwrap(), [1]);
+    // Still open, still unverified: a later run or deletion sees it.
+    let open = job.checkpoint.open_remote().unwrap();
+    assert_eq!(open.len(), 1);
+    assert!(open[0].found && open[0].namespaced);
 }

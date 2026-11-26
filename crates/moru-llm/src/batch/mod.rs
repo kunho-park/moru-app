@@ -56,6 +56,42 @@ const PAGE_SIZE: usize = 100;
 
 const MIB: usize = 1024 * 1024;
 
+/// The most characters a provider takes in a `custom_id`
+/// (Anthropic: `^[a-zA-Z0-9_-]{1,64}$`).
+pub const CUSTOM_ID_MAX: usize = 64;
+
+/// Hex characters of a request's replay digest ([`BatchRequest::custom_id`]):
+/// 124 bits, so a 32-character submission id fits before it in a provider
+/// `custom_id` ([`custom_id`]).
+pub const DIGEST_CHARS: usize = 31;
+
+/// The provider `custom_id` of the request with replay digest `digest` in
+/// the submission named `submission`: `<submission>-<digest>`. Only the
+/// submission that sent it can name it, so two jobs with the same requests
+/// never take each other's results. `None` when it would not fit the
+/// providers' `^[a-zA-Z0-9_-]{1,64}$`.
+pub fn custom_id(submission: &str, digest: &str) -> Option<String> {
+    let id = format!("{submission}-{digest}");
+    let fits = !submission.is_empty()
+        && !digest.contains('-')
+        && id.len() <= CUSTOM_ID_MAX
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    fits.then_some(id)
+}
+
+/// The submission a provider `custom_id` names, if any, and the replay
+/// digest it carries: `<submission>-<digest>`. Ids from builds before
+/// submissions named them are a bare digest a character longer, read as
+/// its first [`DIGEST_CHARS`].
+pub fn split_custom_id(id: &str) -> (Option<&str>, &str) {
+    match id.rsplit_once('-') {
+        Some((submission, digest)) => (Some(submission), digest),
+        None => (None, id.get(..DIGEST_CHARS).unwrap_or(id)),
+    }
+}
+
 /// The batch endpoint behind a client's route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -227,8 +263,10 @@ impl std::error::Error for BatchError {}
 /// One request rendered for a batch.
 #[derive(Clone)]
 pub struct BatchRequest {
-    /// A digest of the body: the same request always gets the same id, so
-    /// a resumed job recognizes the answer to a request it already sent.
+    /// The request's replay digest ([`DIGEST_CHARS`] hex of the body): the
+    /// same request always gets the same digest, so a resumed job recognizes
+    /// the answer to a request it already sent. It goes out under
+    /// [`custom_id`].
     pub custom_id: String,
     /// The body as the JSON text that goes into the upload.
     body: String,
@@ -470,7 +508,7 @@ impl BatchClient {
             })
             .collect();
         Ok(BatchRequest {
-            bytes: self.item_len(&custom_id, &path, body.len()),
+            bytes: self.item_len(&path, body.len()),
             custom_id,
             body,
             headers,
@@ -480,11 +518,16 @@ impl BatchClient {
 
     /// Send `requests` as one batch, each rendered as it goes into the
     /// upload: one that cannot be built is left out, and a repeated one goes
-    /// once (the same id is the same request). OpenAI keeps `tag` on the
-    /// batch for [`BatchClient::find`]; Anthropic keeps no tag.
+    /// once (the same digest is the same request). Each goes out under
+    /// [`custom_id`] with `tag`, the submission's id; OpenAI also keeps `tag`
+    /// on the batch for [`BatchClient::find`]. A `tag` that cannot name a
+    /// `custom_id` sends nothing.
     pub async fn submit(&self, requests: &[Request], tag: &str) -> Result<BatchStatus, BatchError> {
+        if custom_id(tag, &"0".repeat(DIGEST_CHARS)).is_none() {
+            return Err(BatchError::new(format!("Not a submission id: {tag:?}")));
+        }
         match self.route {
-            Route::Anthropic => anthropic::submit(self, requests).await,
+            Route::Anthropic => anthropic::submit(self, requests, tag).await,
             Route::OpenAi => openai::submit(self, requests, tag).await,
         }
     }
@@ -659,12 +702,14 @@ impl BatchClient {
     }
 
     /// How long an item with `body` bytes of body is in this route's
-    /// upload, the separator after it included.
-    fn item_len(&self, custom_id: &str, path: &str, body: usize) -> usize {
+    /// upload, the separator after it included, under the longest
+    /// `custom_id` a submission gives it.
+    fn item_len(&self, path: &str, body: usize) -> usize {
+        let id = "0".repeat(CUSTOM_ID_MAX);
         let mut frame = String::new();
         match self.route {
-            Route::Anthropic => anthropic::push_item(&mut frame, custom_id, ""),
-            Route::OpenAi => openai::push_item(&mut frame, custom_id, path, ""),
+            Route::Anthropic => anthropic::push_item(&mut frame, &id, ""),
+            Route::OpenAi => openai::push_item(&mut frame, &id, path, ""),
         }
         frame.len() + body + 1
     }
@@ -846,12 +891,15 @@ fn replay(mut decoder: Box<dyn Decoder>, frames: Vec<Frame>) -> AssistantMessage
     decoder.message().clone()
 }
 
+/// A request's replay digest: the same body, the same digest.
 fn digest(body: &str) -> String {
-    Sha256::digest(body.as_bytes())
+    let mut hex: String = Sha256::digest(body.as_bytes())
         .iter()
-        .take(16)
+        .take(DIGEST_CHARS.div_ceil(2))
         .map(|byte| format!("{byte:02x}"))
-        .collect()
+        .collect();
+    hex.truncate(DIGEST_CHARS);
+    hex
 }
 
 /// `text` as a JSON string.

@@ -167,8 +167,10 @@ export type UndoOutcome = { status: 'undone'; kept: number } | { status: 'runnin
 export type Publication = {
   url: string; pack_id: string; excluded_source_files?: number; withheld_rows?: number;
   review_revision?: number; anonymous?: boolean; changed?: boolean;
-  /** Mod packs shared with the publication; absent when it shared none. */
-  mods?: { shared: number; skipped: number; failed: number };
+  /** Its mod packs are still uploading; `await_mod_share` answers once they are done. */
+  sharing?: boolean;
+  /** Mod packs shared with the publication; absent when it shared none. `unknown`: sent, no answer came back. */
+  mods?: { shared: number; skipped: number; failed: number; unknown?: number };
 };
 /** The app's own update. `blocked`: while ready, the work a restart would cut short. */
 export type UpdateView = {
@@ -217,8 +219,9 @@ export type RunResult = {
 export type Hardcoded = { mod_id: string; jar: string; count: number; samples: string[] };
 /** A job `delete_jobs` left in place, and why. */
 export type JobRefusal = { id: string; reason: 'invalid' | 'missing' | 'running' | 'busy' | 'applied' | 'failed'; detail?: string };
-/** `remote_left`: deleted jobs whose batches still out could not be cancelled; the provider may still bill them. */
-export type JobDeletion = { deleted: string[]; refused: JobRefusal[]; remote_left?: { id: string; batches: number; detail: string }[] };
+/** `remote_left`: deleted jobs whose batches still out could not be cancelled; the provider may still bill them.
+ * `unverified` ones were tied to the job only by size and time, so they were never cancelled. */
+export type JobDeletion = { deleted: string[]; refused: JobRefusal[]; remote_left?: { id: string; batches: number; unverified?: number; detail: string }[] };
 export type PrepPhase = 'scan' | 'model' | 'approval' | 'glossary' | 'previous' | 'memory' | 'classify' | 'graph' | 'terms' | 'rules' | 'batches' | 'validate' | 'export' | 'publish';
 export type Preparing = { event: 'preparing'; phase: PrepPhase; done?: number | null; total?: number | null };
 /** One line of the term conversation: a lane or the checker asks, the term agent answers or reports curation.
@@ -236,6 +239,8 @@ export type TermMessage = {
   rows: number;
   ledger: number;
 };
+/** A run's pack is published; its mod packs may still be uploading (`publication.sharing`). */
+export type PublicationEvent = { event: 'publication'; publication: Publication };
 export type JobEvent =
   | { event: 'job'; job: Job; control_id: string }
   | Preparing
@@ -256,7 +261,9 @@ export type JobEvent =
   | { event: 'remote_batches'; batches: number; since_ms: number | null }
   /** Whether calls wait for budget room: holds are out and the cap is near. */
   | { event: 'budget_wait'; waiting: boolean }
-  | { event: 'submit_wait'; until_ms: number | null };
+  | { event: 'submit_wait'; until_ms: number | null }
+  /** A stopped run left batches tied to the job only by size and time running, never cancelled. */
+  | { event: 'remote_unverified'; batches: number };
 /** A tool call of the chat model. The window runs it with the calls its buttons make and answers with
  * `chat_reply`. The app checked `args` against the tool's own type; their text is the model's. */
 export type ChatCall = { event: 'call'; call: string; tool: string; args: Record<string, unknown> };
@@ -343,8 +350,8 @@ type Commands = {
   apply_model_preset: [{ preset: PresetChoice; roles: ModelRole[] | null }, { settings: Settings; kept: ModelRole[] }];
   save_model_preset: [{ name: string }, Settings];
   delete_model_preset: [{ name: string }, Settings];
-  start_job: [LanguagePair & { allowUpload: boolean; slow?: boolean }, RunResult, JobEvent];
-  resume_job: [JobArg & { allowUpload: boolean }, RunResult, JobEvent];
+  start_job: [LanguagePair & { allowUpload: boolean; slow?: boolean }, RunResult, JobEvent | PublicationEvent];
+  resume_job: [JobArg & { allowUpload: boolean }, RunResult, JobEvent | PublicationEvent];
   pause_job: [JobArg, null];
   cancel_job: [JobArg, null];
   /** `id` is the run's control id, like `pause_job`'s. */
@@ -376,6 +383,7 @@ type Commands = {
   send_term_proposals: [Empty, ProposalUpdate[]];
   save_job_log: [JobArg, boolean];
   publish_job: [JobArg, Publication];
+  await_mod_share: [JobArg, Publication | null];
   login_web: [{attemptId: string}, Account | null];
   cancel_web_login: [{attemptId: string}, null];
   logout_web: [Empty, null];

@@ -13,6 +13,9 @@ use crate::{
 
 const MAX_STATS_V2: usize = 64 * 1024;
 const MAX_MODS: usize = 100;
+/// The site registers a batch's mods one after another, up to 40 a call
+/// from the app, each a few database round trips, after a CurseForge lookup.
+const REGISTER_MODS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -528,13 +531,10 @@ impl WebClient {
             256 * 1024,
         )?;
         self.put_all(artifacts, grants).await?;
-        self.post(
-            "/api/translations/batch",
-            body,
-            Operation::RegisterMods,
-            &[201],
-        )
-        .await
+        let request = self
+            .post_request("/api/translations/batch", body)
+            .timeout(REGISTER_MODS_TIMEOUT);
+        crate::read_json(request, Operation::RegisterMods, &[201]).await
     }
 }
 

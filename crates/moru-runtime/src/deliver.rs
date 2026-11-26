@@ -665,6 +665,31 @@ pub struct ModShareOutcome {
     /// whose pack had nothing installable.
     pub skipped: usize,
     pub failed: usize,
+    /// Mods whose registration reached the site but whose answer did not
+    /// come back: they may be on the site. Never sent again on their own,
+    /// as each send adds a version.
+    #[serde(default)]
+    pub unknown: usize,
+}
+
+/// Whether a failed batch upload may still have registered its mods: the
+/// registration was sent and its answer was lost or unreadable.
+fn may_have_registered(error: &WebError) -> bool {
+    match error {
+        WebError::Cancelled
+        | WebError::Timeout(Operation::RegisterMods)
+        | WebError::Network(Operation::RegisterMods)
+        | WebError::Protocol {
+            operation: Operation::RegisterMods,
+            ..
+        } => true,
+        WebError::Http {
+            operation: Operation::RegisterMods,
+            status,
+            ..
+        } => !matches!(*status, 400 | 401 | 403 | 429),
+        _ => false,
+    }
 }
 
 #[derive(Default)]
@@ -870,10 +895,12 @@ async fn share_mod_packs(
                     };
                     match web.upload_mod_batch(&single, cancel).await {
                         Ok(receipt) if !receipt.packs.is_empty() => outcome.shared += 1,
+                        Err(error) if may_have_registered(&error) => outcome.unknown += 1,
                         _ => outcome.failed += 1,
                     }
                 }
             }
+            Err(error) if may_have_registered(&error) => outcome.unknown += chunk.len(),
             Err(_) => outcome.failed += chunk.len(),
         }
     }
@@ -903,6 +930,11 @@ impl fmt::Debug for PendingMods {
 }
 
 impl PendingMods {
+    /// The outcome already, when no mod pack is left to upload.
+    pub fn finished(&self) -> Option<ModShareOutcome> {
+        self.packs.is_empty().then_some(self.outcome)
+    }
+
     /// The mods shared, skipped and failed; never fails the publication.
     pub async fn share(self, web: &WebClient, cancel: &CancellationToken) -> ModShareOutcome {
         share_mod_packs(web, &self.batch, self.packs, self.outcome, cancel).await
@@ -1253,9 +1285,9 @@ pub async fn publish_job(
                 },
                 packs,
                 outcome: ModShareOutcome {
-                    shared: 0,
                     skipped,
                     failed,
+                    ..ModShareOutcome::default()
                 },
             })
         }
@@ -2182,5 +2214,29 @@ mod tests {
             ])
         );
         assert_eq!(v2["cost"]["total_usd"], json!(0.625));
+    }
+
+    /// A batch whose answer was lost may be on the site: it is never
+    /// counted as failed, and is not sent again.
+    #[test]
+    fn a_lost_batch_answer_may_have_registered() {
+        let http = |status| WebError::Http {
+            operation: Operation::RegisterMods,
+            status,
+            retry_after: None,
+        };
+        assert!(may_have_registered(&WebError::Timeout(
+            Operation::RegisterMods
+        )));
+        assert!(may_have_registered(&WebError::Network(
+            Operation::RegisterMods
+        )));
+        assert!(may_have_registered(&http(502)));
+        assert!(!may_have_registered(&http(400)));
+        assert!(!may_have_registered(&http(429)));
+        assert!(!may_have_registered(&WebError::Timeout(
+            Operation::UploadSlots
+        )));
+        assert!(!may_have_registered(&WebError::InvalidInput("bad mod")));
     }
 }

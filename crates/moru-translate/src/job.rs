@@ -872,6 +872,11 @@ pub struct RemoteRecord {
     /// was made soon after, by the provider's clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listed_ms: Option<u64>,
+    /// Its requests went out as `<intent>-<digest>`, so a result is its own
+    /// only when its id names it. Builds before that sent the bare digest,
+    /// a character longer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub namespaced: bool,
 }
 
 impl RemoteRecord {
@@ -1788,6 +1793,7 @@ mod tests {
             submitted_ms: 1,
             after: Some("msgbatch_before".into()),
             listed_ms: Some(2),
+            namespaced: true,
         };
         // Journaled before it went out, then its id.
         checkpoint.record_remote(&submission("a1", None)).unwrap();

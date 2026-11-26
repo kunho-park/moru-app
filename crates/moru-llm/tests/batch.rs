@@ -7,9 +7,12 @@ mod support;
 use std::time::{Duration, Instant};
 
 use moru_llm::batch::{
-    BatchClient, BatchLimits, BatchRequest, BatchState, Deadlines, Lookup, Newest, Route,
-    batch_cost,
+    BatchClient, BatchLimits, BatchRequest, BatchState, CUSTOM_ID_MAX, DIGEST_CHARS, Deadlines,
+    Lookup, Newest, Route, batch_cost, custom_id, split_custom_id,
 };
+
+/// A submission's id, as the driver names them.
+const TAG: &str = "0123456789abcdef0123456789abcdef";
 use moru_llm::cost::calculate_usage_cost;
 use moru_llm::retry::{self, Flag};
 use moru_llm::{Client, Effort, Message, Model, Request, StopReason, Usage, UserContent, catalog};
@@ -127,7 +130,7 @@ async fn anthropic_submit_sends_the_streaming_body_without_stream() {
     let wire = client.wire_request(&request).unwrap();
     let item = batch.render(&request).unwrap();
     assert_eq!(item.body(), without_streaming(wire.body.clone()));
-    assert_eq!(item.custom_id.len(), 32);
+    assert_eq!(item.custom_id.len(), DIGEST_CHARS);
     assert!(item.custom_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_eq!(batch.render(&request).unwrap().custom_id, item.custom_id);
     assert_ne!(
@@ -141,16 +144,16 @@ async fn anthropic_submit_sends_the_streaming_body_without_stream() {
     assert!(batch.render(&unbuilt).is_err());
 
     // With nothing to send, nothing goes out.
-    assert!(batch.submit(&[], "job-1/1").await.is_err());
+    assert!(batch.submit(&[], TAG).await.is_err());
     assert!(
         batch
-            .submit(std::slice::from_ref(&unbuilt), "job-1/1")
+            .submit(std::slice::from_ref(&unbuilt), TAG)
             .await
             .is_err()
     );
     // The same request twice goes out once; one that cannot be built is left out.
     let status = batch
-        .submit(&[request.clone(), unbuilt, request.clone()], "job-1/1")
+        .submit(&[request.clone(), unbuilt, request.clone()], TAG)
         .await
         .unwrap();
     assert_eq!(status.id, "msgbatch_01");
@@ -176,8 +179,35 @@ async fn anthropic_submit_sends_the_streaming_body_without_stream() {
     assert_ne!(sent.header("accept"), Some("text/event-stream"));
     assert_eq!(
         sent.body,
-        json!({"requests": [{"custom_id": item.custom_id, "params": item.body()}]})
+        json!({"requests": [{"custom_id": format!("{TAG}-{}", item.custom_id), "params": item.body()}]})
     );
+    // The submission's id names each request, within what the providers take.
+    let sent_id = sent.body["requests"][0]["custom_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(sent_id.len() <= CUSTOM_ID_MAX);
+    assert!(
+        sent_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    );
+    assert_eq!(
+        split_custom_id(&sent_id),
+        (Some(TAG), item.custom_id.as_str())
+    );
+    // An id from a build before that is a bare digest a character longer.
+    let old = format!("{}0", item.custom_id);
+    assert_eq!(split_custom_id(&old), (None, item.custom_id.as_str()));
+    // A tag that cannot name a request sends nothing.
+    assert_eq!(custom_id("job-1/1", &item.custom_id), None);
+    assert!(
+        batch
+            .submit(std::slice::from_ref(&request), "job-1/1")
+            .await
+            .is_err()
+    );
+    assert_eq!(server.requests().len(), 1);
     // The item's share of the upload, the separator after it included.
     assert_eq!(sent.raw.len(), "{\"requests\":[]}".len() + item.bytes() - 1);
     assert_eq!(
@@ -540,7 +570,7 @@ async fn openai_submit_uploads_the_requests_then_creates_the_tagged_batch() {
         batch.render(&second).unwrap(),
     ];
     let status = batch
-        .submit(&[first.clone(), second.clone()], "job-1/3")
+        .submit(&[first.clone(), second.clone()], TAG)
         .await
         .unwrap();
     assert_eq!(status.id, "batch_abc");
@@ -582,7 +612,7 @@ async fn openai_submit_uploads_the_requests_then_creates_the_tagged_batch() {
         assert_eq!(
             line,
             &json!({
-                "custom_id": item.custom_id,
+                "custom_id": format!("{TAG}-{}", item.custom_id),
                 "method": "POST",
                 "url": "/v1/responses",
                 "body": without_streaming(wire.body),
@@ -600,7 +630,7 @@ async fn openai_submit_uploads_the_requests_then_creates_the_tagged_batch() {
         sent[1].body,
         json!({
             "input_file_id": "file-abc", "endpoint": "/v1/responses", "completion_window": "24h",
-            "metadata": {"moru_submission": "job-1/3"},
+            "metadata": {"moru_submission": TAG},
         })
     );
 }
@@ -828,22 +858,22 @@ async fn only_a_create_whose_outcome_is_unknown_is_uncertain() {
     let requests = [request("first")];
 
     // A server error can come after the batch was made.
-    let failed = batch.submit(&requests, "job-1/1").await.unwrap_err();
+    let failed = batch.submit(&requests, TAG).await.unwrap_err();
     assert_eq!(failed.status, Some(500));
     assert!(failed.transient && failed.uncertain, "{failed:?}");
     // A refusal made nothing.
-    let refused = batch.submit(&requests, "job-1/1").await.unwrap_err();
+    let refused = batch.submit(&requests, TAG).await.unwrap_err();
     assert_eq!(refused.status, Some(400));
     assert!(!refused.transient && !refused.uncertain, "{refused:?}");
     // Overloaded: turned away before anything was made, and worth a retry.
-    let overloaded = batch.submit(&requests, "job-1/1").await.unwrap_err();
+    let overloaded = batch.submit(&requests, TAG).await.unwrap_err();
     assert_eq!(overloaded.status, Some(529));
     assert!(
         overloaded.transient && !overloaded.uncertain,
         "{overloaded:?}"
     );
     // Unavailable may come from a proxy that passed the request on.
-    let unavailable = batch.submit(&requests, "job-1/1").await.unwrap_err();
+    let unavailable = batch.submit(&requests, TAG).await.unwrap_err();
     assert_eq!(unavailable.status, Some(503));
     assert!(
         unavailable.transient && unavailable.uncertain,
@@ -851,12 +881,12 @@ async fn only_a_create_whose_outcome_is_unknown_is_uncertain() {
     );
     // An answer that is not a batch, or one cut short, may come from a
     // batch that exists.
-    let unreadable = batch.submit(&requests, "job-1/1").await.unwrap_err();
+    let unreadable = batch.submit(&requests, TAG).await.unwrap_err();
     assert!(
         unreadable.uncertain && !unreadable.transient,
         "{unreadable:?}"
     );
-    let cut = batch.submit(&requests, "job-1/1").await.unwrap_err();
+    let cut = batch.submit(&requests, TAG).await.unwrap_err();
     assert!(cut.uncertain && cut.transient, "{cut:?}");
     // Only the call that creates a batch is ever uncertain.
     let status = batch.status("msgbatch_01").await.unwrap_err();
@@ -880,11 +910,11 @@ async fn an_openai_upload_that_fails_created_nothing() {
     let batch = openai_batch(&server.base);
     let requests = [request("first")];
     // The input file is not a batch.
-    let upload = batch.submit(&requests, "job-1/1").await.unwrap_err();
+    let upload = batch.submit(&requests, TAG).await.unwrap_err();
     assert_eq!(upload.status, Some(500));
     assert!(upload.transient && !upload.uncertain, "{upload:?}");
     // The batch over it may have been made.
-    let create = batch.submit(&requests, "job-1/1").await.unwrap_err();
+    let create = batch.submit(&requests, TAG).await.unwrap_err();
     assert_eq!(create.status, Some(500));
     assert!(create.transient && create.uncertain, "{create:?}");
     let sent = server.requests();
@@ -898,7 +928,7 @@ async fn a_connection_that_never_opened_sent_nothing() {
     let base = format!("http://{}", closed.local_addr().unwrap());
     drop(closed);
     let error = anthropic_batch(&base)
-        .submit(&[request("first")], "job-1/1")
+        .submit(&[request("first")], TAG)
         .await
         .unwrap_err();
     assert!(error.transient && !error.uncertain, "{error:?}");
@@ -929,10 +959,7 @@ async fn a_provider_that_never_answers_fails_the_call_in_time() {
     );
     // A create that got no answer may still have made its batch.
     let started = Instant::now();
-    let error = batch
-        .submit(&[request("first")], "job-1/1")
-        .await
-        .unwrap_err();
+    let error = batch.submit(&[request("first")], TAG).await.unwrap_err();
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "took {:?}",

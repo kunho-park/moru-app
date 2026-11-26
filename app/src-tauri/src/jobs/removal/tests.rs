@@ -499,6 +499,7 @@ async fn deleting_a_slow_job_counts_its_batches_and_goes_even_when_they_cannot_b
         submitted_ms: 1,
         after: None,
         listed_ms: None,
+        namespaced: true,
     };
     for id in ["msgbatch_1", "msgbatch_2"] {
         job.checkpoint.record_remote(&out(id)).unwrap();
@@ -523,4 +524,46 @@ async fn deleting_a_slow_job_counts_its_batches_and_goes_even_when_they_cannot_b
     };
     assert_eq!((left.id.as_str(), left.batches), ("slow", 1));
     assert!(!left.detail.is_empty());
+}
+
+#[tokio::test]
+async fn deleting_a_job_never_cancels_a_batch_it_has_not_verified() {
+    let f = Fixture::new(true);
+    let job = f.job("unverified", JobState::Paused);
+    job.checkpoint.start(serde_json::json!({})).unwrap();
+    // A lookup adopted it by its size and time; no result has shown whose
+    // it is.
+    job.checkpoint
+        .record_remote(&RemoteRecord {
+            intent: "a1".into(),
+            id: None,
+            found: false,
+            rejected: Vec::new(),
+            provider: "ollama".into(),
+            model: "ollama/translator".into(),
+            custom_ids: vec!["a".into()],
+            reserved_usd: 0.1,
+            input_tokens: 0,
+            submitted_ms: 1,
+            after: None,
+            listed_ms: None,
+            namespaced: true,
+        })
+        .unwrap();
+    job.checkpoint
+        .record_remote_found("a1", "msgbatch_theirs")
+        .unwrap();
+
+    let deletion = f.wb.delete_jobs(ids(&["unverified"])).await.unwrap();
+    assert_eq!(deletion.deleted, ["unverified"]);
+    let [left] = deletion.remote_left.as_slice() else {
+        panic!("{:?}", deletion.remote_left);
+    };
+    // Never asked to cancel: not even the model was loaded, so no failure
+    // is reported, only the batch left running.
+    assert_eq!(
+        (left.id.as_str(), left.batches, left.unverified),
+        ("unverified", 0, 1)
+    );
+    assert!(left.detail.is_empty());
 }

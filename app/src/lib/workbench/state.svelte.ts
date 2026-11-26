@@ -7,6 +7,7 @@ import { InstanceApplies } from './instanceApply';
 import {
   basename, errorDetail,
   type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
+  type PublicationEvent,
   type Locale, type PreviousPreview, type Scan, type Settings, type ExportOptions, type StartEstimate,
 } from './ipc';
 import { JobRun } from './run.svelte';
@@ -153,6 +154,8 @@ export class WorkbenchState {
   runs = new SvelteMap<string, JobRun>();
   retries = new SvelteMap<string, FailedRetry>();
   publishing = new SvelteSet<string>();
+  /** Jobs whose mod packs are still uploading, followed until they are done. */
+  #modShares = new Set<string>();
   /** A deletion is waiting for its native question or removing folders. */
   deleting = $state(false);
   /** Lease-holding commands queued or running per job. */
@@ -345,6 +348,7 @@ export class WorkbenchState {
     try {
       const initial = await this.client.call('workspace_state', {});
       this.jobs = initial.jobs.toSorted((a, b) => b.updated_ms - a.updated_ms);
+      for (const job of this.jobs) if (job.publication?.sharing) this.#followModShare(job.id);
       this.version = initial.version;
       this.previewBuild = initial.preview;
       this.webOrigin = initial.web_origin;
@@ -555,13 +559,17 @@ export class WorkbenchState {
     let kept = 0;
     for (const n of counts.values()) kept += n;
     let batches = 0;
-    for (const { id, batches: n, detail } of remoteLeft) {
+    let unverified = 0;
+    for (const { id, batches: n, unverified: u = 0, detail } of remoteLeft) {
       batches += n;
+      unverified += u;
       if (detail) details.push(`${named(id)}: ${detail}`);
     }
-    if (!kept && !batches) return null;
+    if (!kept && !batches && !unverified) return null;
     const parts: (readonly [Key, number])[] = kept ? [['notDeleted', kept], ...counts] : [];
     if (batches) parts.push(['batchesLeft', batches]);
+    // Tied to the job only by size and time, so never cancelled: they may be someone else's.
+    if (unverified) parts.push(['batchesUnverified', unverified]);
     const cause = parts.map(([key, n]) => this.text[key].replace('{n}', this.number(n))).join(' · ');
     return details.length ? { title: 'error', cause, detail: details.join('\n') } : { title: 'error', cause };
   }
@@ -780,8 +788,15 @@ export class WorkbenchState {
       this.#recordRun(id, run);
       this.showJob(id);
     } else this.#showDraft();
-    const accept = (message: JobEvent) => {
+    const accept = (message: JobEvent | PublicationEvent) => {
       if (run.ended !== null) return;
+      // The receipt shows at once; mod packs may still be uploading.
+      if (message.event === 'publication') {
+        const job = id ? this.jobs.find(item => item.id === id) : undefined;
+        if (job) this.#upsert({ ...job, publication: message.publication });
+        if (job && message.publication.sharing) this.#followModShare(job.id);
+        return;
+      }
       if (message.event === 'job') {
         id = message.job.id;
         this.liveId = id;
@@ -805,6 +820,7 @@ export class WorkbenchState {
       if (result.publication) {
         this.#upsert({ ...result.job, publication: result.publication });
         this.existing.published(result.job.modpack, result.job.target);
+        if (result.publication.sharing) this.#followModShare(result.job.id);
       }
     } catch (error) {
       const detail = errorDetail(error);
@@ -918,6 +934,9 @@ export class WorkbenchState {
       const publication = await this.serial(job.id, () => this.client.call('publish_job', { id: job.id }));
       const latest = this.jobs.find(item => item.id === job.id) ?? job;
       this.#upsert({ ...latest, publication, publication_pending: false });
+      if (publication.sharing) this.#followModShare(job.id);
+      // Publishing makes a private job's terms eligible: send them as a finished run would.
+      void this.sendTermProposals();
     } catch (error) {
       // Registration may have succeeded even if its response was lost.
       await this.#reloadJob(job.id);
@@ -927,6 +946,20 @@ export class WorkbenchState {
       this.existing.published(job.modpack, job.target);
       this.publishing.delete(job.id);
     }
+  }
+
+  /** Mod packs still uploading after a publication returned: the receipt
+   * updates once they are done, whatever the window does meanwhile. */
+  #followModShare(id: string): void {
+    if (this.#modShares.has(id)) return;
+    this.#modShares.add(id);
+    void this.client.call('await_mod_share', { id })
+      .then(publication => {
+        const job = this.jobs.find(item => item.id === id);
+        if (job && publication) this.#upsert({ ...job, publication });
+      })
+      .catch(() => this.#reloadJob(id))
+      .finally(() => this.#modShares.delete(id));
   }
 
   /** Retranslate a completed job's failed rows under one approval and save

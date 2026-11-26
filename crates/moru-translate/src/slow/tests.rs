@@ -41,7 +41,7 @@ impl RemoteBatches for Ended {
     fn item(&self, request: &Request) -> Result<Item, Box<AssistantMessage>> {
         let text = text_of(request);
         Ok(Item {
-            custom_id: format!("id-{text}"),
+            custom_id: digest_of(&text),
             bytes: text.len(),
             input_tokens: 1,
         })
@@ -120,7 +120,7 @@ fn raw(texts: &[&str]) -> String {
         .map(|text| {
             format!(
                 "{}\n",
-                json!({"custom_id": format!("id-{text}"), "text": format!("ko: {text}")})
+                json!({"custom_id": old_id(text), "text": format!("ko: {text}")})
             )
         })
         .collect()
@@ -142,12 +142,15 @@ fn record(intent: &str, id: &str, texts: &[&str]) -> RemoteRecord {
         rejected: Vec::new(),
         provider: "anthropic".into(),
         model: MODEL.into(),
-        custom_ids: texts.iter().map(|text| format!("id-{text}")).collect(),
+        custom_ids: texts.iter().map(|text| old_id(text)).collect(),
         reserved_usd: 0.5,
         input_tokens: 1,
         submitted_ms: now_ms(),
         after: None,
         listed_ms: None,
+        // Journaled by a build before ids named their submission: read by
+        // digest.
+        namespaced: false,
     }
 }
 
@@ -308,7 +311,7 @@ async fn a_resumed_run_holds_what_its_open_submissions_may_cost() {
     assert!(waited.is_err());
     let state = slow.lock();
     assert!(state.queued.is_empty());
-    assert!(state.out["id-lost"].parked.is_some());
+    assert!(state.out[&digest_of("lost")].parked.is_some());
     assert!(
         state
             .batches
@@ -590,6 +593,17 @@ async fn a_batch_that_will_not_report_counts_its_hold_once_it_has_surely_ended()
     assert!((control.budget().reserved_usd() - recent.reserved_usd).abs() < 1e-12);
     assert!((control.meter().totals().cost - old.reserved_usd).abs() < 1e-12);
     let slow_state = slow.lock();
-    assert!(slow_state.queued.contains_key("id-old"));
-    assert!(!slow_state.out.contains_key("id-old"));
+    assert!(slow_state.queued.contains_key(&digest_of("old")));
+    assert!(!slow_state.out.contains_key(&digest_of("old")));
+}
+
+/// The replay digest of the request saying `text`: as long as a real one.
+fn digest_of(text: &str) -> String {
+    format!("{:0<width$}", format!("id{text}"), width = DIGEST_CHARS)
+}
+
+/// The bare id a build before submissions named them gave that request: a
+/// digest a character longer.
+fn old_id(text: &str) -> String {
+    format!("{}f", digest_of(text))
 }

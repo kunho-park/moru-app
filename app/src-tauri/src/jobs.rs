@@ -117,6 +117,11 @@ pub enum JobEvent<'a> {
         total: Option<usize>,
     },
     Lane(&'a LaneEvent),
+    /// The pack is published; its mod packs may still be uploading.
+    Published {
+        event: &'static str,
+        publication: &'a Publication,
+    },
 }
 
 /// A running retranslation, after its approval: first the id `cancel_job`

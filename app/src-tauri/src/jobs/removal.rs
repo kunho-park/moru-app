@@ -33,12 +33,28 @@ pub struct JobDeletion {
     remote_left: Vec<RemoteLeft>,
 }
 
-/// A deleted job's batches the provider may still run, and why.
+/// A deleted job's batches the provider may still run, and why: `batches`
+/// a cancel did not reach, and `unverified` ones a lookup adopted by their
+/// size and time, never cancelled because they may be someone else's.
 #[derive(Debug, Serialize)]
 struct RemoteLeft {
     id: String,
     batches: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    unverified: usize,
     detail: String,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+/// What cancelling one job's batches left running: the last failure, and
+/// the batches never cancelled because they may be someone else's.
+#[derive(Default)]
+struct Left {
+    failed: Option<String>,
+    unverified: usize,
 }
 
 /// A job left in place, and why.
@@ -136,14 +152,31 @@ impl Workbench {
         // route or key is gone goes anyway, and the result says so.
         let mut remote_left = Vec::new();
         for target in targets.iter().filter(|job| !job.remote.is_empty()) {
-            if let Err(detail) = self
-                .cancel_remote(&target.model, &target.remote, &target.known)
-                .await
-            {
+            // A batch only a lookup by size and time tied to the job may be
+            // someone else's: it is never cancelled.
+            let (unverified, open): (Vec<_>, Vec<_>) = target
+                .remote
+                .iter()
+                .cloned()
+                .partition(|record| record.found);
+            let mut left = Left {
+                unverified: unverified.len(),
+                ..Left::default()
+            };
+            if !open.is_empty() {
+                self.cancel_remote(&target.model, &open, &target.known, &mut left)
+                    .await;
+            }
+            if left.failed.is_some() || left.unverified > 0 {
                 remote_left.push(RemoteLeft {
                     id: target.id.clone(),
-                    batches: target.remote.len(),
-                    detail,
+                    batches: if left.failed.is_some() {
+                        open.len() - (left.unverified - unverified.len())
+                    } else {
+                        0
+                    },
+                    unverified: left.unverified,
+                    detail: left.failed.unwrap_or_default(),
                 });
             }
         }
@@ -237,21 +270,30 @@ impl Workbench {
 
     /// Cancel a job's batches still out at the provider. A submission whose
     /// answer was lost is looked up first; one with no batch after the
-    /// lookup window never went out. Each provider call has its own
-    /// deadline.
+    /// lookup window never went out, and one a lookup can tie to it only by
+    /// size and time stays running, counted in `left.unverified`. Each
+    /// provider call has its own deadline; the last failure is
+    /// `left.failed`.
     async fn cancel_remote(
         &self,
         model: &str,
         open: &[RemoteRecord],
         known: &[String],
-    ) -> Result<(), String> {
-        let client = self.load_model(model).await?;
-        let remote = client
-            .batches()
-            .ok_or("This model's route has no batch endpoint now.")?;
+        left: &mut Left,
+    ) {
+        let remote = match self.load_model(model).await {
+            Ok(client) => client.batches(),
+            Err(error) => {
+                left.failed = Some(error);
+                return;
+            }
+        };
+        let Some(remote) = remote else {
+            left.failed = Some("This model's route has no batch endpoint now.".to_owned());
+            return;
+        };
         let window = u64::try_from(TransportPolicy::default().slow_lookup_window.as_millis())
             .unwrap_or(u64::MAX);
-        let mut failed = None;
         for record in open {
             let id = match &record.id {
                 Some(id) => id.clone(),
@@ -266,16 +308,26 @@ impl Workbench {
                         known: &known,
                     };
                     match remote.find(&lookup).await {
-                        Ok(Some(status)) => status.id,
+                        // Only OpenAI's tag proves whose a batch is.
+                        Ok(Some(status))
+                            if status.tag.as_deref() == Some(record.intent.as_str()) =>
+                        {
+                            status.id
+                        }
+                        Ok(Some(_)) => {
+                            left.unverified += 1;
+                            continue;
+                        }
                         Ok(None) if now_ms() >= record.submitted_ms.saturating_add(window) => {
                             continue;
                         }
                         Ok(None) => {
-                            failed = Some("A submission may still reach the provider.".to_owned());
+                            left.failed =
+                                Some("A submission may still reach the provider.".to_owned());
                             continue;
                         }
                         Err(error) => {
-                            failed = Some(error.message);
+                            left.failed = Some(error.message);
                             continue;
                         }
                     }
@@ -285,11 +337,10 @@ impl Workbench {
                 // An ended batch has nothing left to cancel.
                 match remote.status(&id).await {
                     Ok(status) if status.state == BatchState::Ended => {}
-                    _ => failed = Some(error.message),
+                    _ => left.failed = Some(error.message),
                 }
             }
         }
-        failed.map_or(Ok(()), Err)
     }
 
     /// Take the folder out of the list in one step, then remove it, holding

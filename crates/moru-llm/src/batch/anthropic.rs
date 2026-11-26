@@ -30,6 +30,7 @@ pub(super) fn push_item(out: &mut String, custom_id: &str, params: &str) {
 pub(super) async fn submit(
     client: &BatchClient,
     requests: &[Request],
+    tag: &str,
 ) -> Result<BatchStatus, BatchError> {
     let mut body = String::from("{\"requests\":[");
     let mut headers = None;
@@ -37,7 +38,8 @@ pub(super) async fn submit(
         if headers.is_some() {
             body.push(',');
         }
-        push_item(&mut body, &item.custom_id, &item.body);
+        let id = super::custom_id(tag, &item.custom_id).expect("submit checked the tag");
+        push_item(&mut body, &id, &item.body);
         headers.get_or_insert(item.headers);
     }
     let Some(headers) = headers else {

@@ -68,6 +68,7 @@ fn main() {
             "delete_jobs",
             "save_job_log",
             "publish_job",
+            "await_mod_share",
             "login_web",
             "cancel_web_login",
             "logout_web",

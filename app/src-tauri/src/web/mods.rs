@@ -2,24 +2,39 @@
 //! per-mod sharing after a publication and for untranslatable reports.
 //! Identification runs only for those two, never as part of a scan.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Mutex;
 
 use moru_core::archive::split_member;
 use moru_core::jar::HardcodedMod;
-use moru_runtime::ModShare;
 use moru_runtime::mods::{self, Identities};
+use moru_runtime::{ModShare, PendingMods};
 use moru_translate::review::{Review, ReviewFilter};
 use moru_translate::{EntryStatus, JobDir, LaneFile};
 use moru_web_client::{
     AppReport, CancellationToken, ReportKind, ReportMod, Untranslatable, WebClient,
 };
 use ring::digest::{SHA256, digest};
+use tokio::sync::watch;
 use uuid::Uuid;
 
+use super::Publication;
 use crate::jobs::hardcoded_short as short;
 use crate::jobs::hardcoded_utf16_prefix as utf16_prefix;
-use crate::{VERSION, Workbench, blocking, detail};
+use crate::updater::Busy;
+use crate::{Lease, VERSION, Workbench, blocking, detail, lock, write_json};
+
+/// Mod packs still uploading after their publication returned, by job: a
+/// receipt reads as sharing while its job is here.
+#[derive(Default)]
+pub(crate) struct ModShares(Mutex<HashMap<String, watch::Receiver<bool>>>);
+
+impl ModShares {
+    pub(crate) fn running(&self, id: &str) -> bool {
+        lock(&self.0).contains_key(id)
+    }
+}
 
 /// The site takes 20 reports an hour from an installation; leave room for
 /// the error reports of the same run.
@@ -61,6 +76,51 @@ fn translated_jars(job: &JobDir) -> Result<Vec<String>, String> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect())
+}
+
+impl Workbench {
+    /// Share the staged mod packs after the pack's receipt was kept. The
+    /// task owns the job's lease and the restart gate's count until it has
+    /// rewritten the receipt, so deletion, another publication of the job
+    /// and an update restart wait for the uploads.
+    pub(super) fn share_in_background(
+        &self,
+        job: &JobDir,
+        publication: &Publication,
+        pending: PendingMods,
+        web: &WebClient,
+        lease: Lease,
+        publishing: Busy,
+    ) {
+        let id = job.record.id.clone();
+        let (done, waiting) = watch::channel(false);
+        lock(&self.0.mod_shares.0).insert(id.clone(), waiting);
+        let (this, web, dir) = (self.clone(), web.clone(), job.dir.clone());
+        let mut saved = publication.clone();
+        saved.sharing = false;
+        tokio::spawn(async move {
+            saved.facts.mods = Some(pending.share(&web, &CancellationToken::new()).await);
+            let receipt = dir.join("publication.json");
+            if let Err(error) = blocking(move || write_json(&receipt, &saved)).await {
+                eprintln!("warning: the mod-pack counts were not kept with the receipt: {error}");
+            }
+            lock(&this.0.mod_shares.0).remove(&id);
+            drop((lease, publishing));
+            let _ = done.send(true);
+        });
+    }
+
+    /// The job's receipt once the mod packs still uploading for it are done;
+    /// at once when none are.
+    pub async fn await_mod_share(&self, id: String) -> Result<Option<Publication>, String> {
+        let waiting = lock(&self.0.mod_shares.0).get(&id).cloned();
+        if let Some(mut waiting) = waiting {
+            // A task that ended without saying so is done too.
+            let _ = waiting.wait_for(|done| *done).await;
+        }
+        let job = self.fetch_job(id).await?;
+        self.receipt(&job)
+    }
 }
 
 impl Workbench {

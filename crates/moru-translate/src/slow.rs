@@ -78,7 +78,8 @@ use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 use moru_llm::batch::{
-    BatchClient, BatchError, BatchLimits, BatchResult, BatchState, BatchStatus, Lookup, Newest,
+    BatchClient, BatchError, BatchLimits, BatchResult, BatchState, BatchStatus, DIGEST_CHARS,
+    Lookup, Newest, split_custom_id,
 };
 use moru_llm::retry::{self, ErrorFacts, Flag};
 use moru_llm::{AssistantMessage, Protocol, Request, StopReason};
@@ -747,6 +748,7 @@ impl Slow {
             submitted_ms: now_ms(),
             after: newest.id,
             listed_ms: newest.at_ms,
+            namespaced: true,
         };
         drop(guard);
         // Journaled before it goes out: an answer lost on the way is looked
@@ -943,6 +945,12 @@ impl Slow {
                 self.lock().foreign.push(hold);
                 continue;
             }
+            // Ids from builds before submissions named them carry a digest a
+            // character longer: the same request, by its first characters.
+            let mut record = record.clone();
+            for custom_id in &mut record.custom_ids {
+                custom_id.truncate(DIGEST_CHARS);
+            }
             let remote = Remote {
                 hold,
                 record: record.clone(),
@@ -989,13 +997,12 @@ impl Slow {
         let mut state = self.lock();
         let mut left = HashSet::new();
         for result in results {
-            if failed(&result.message) || state.ready.contains_key(&result.custom_id) {
+            let digest = split_custom_id(&result.custom_id).1.to_owned();
+            if failed(&result.message) || state.ready.contains_key(&digest) {
                 continue;
             }
-            left.insert(result.custom_id.clone());
-            state
-                .ready
-                .insert(result.custom_id, (result.message, key.to_owned()));
+            left.insert(digest.clone());
+            state.ready.insert(digest, (result.message, key.to_owned()));
         }
         if left.is_empty() {
             state.used.push(key.to_owned());
@@ -1178,19 +1185,28 @@ impl Slow {
                 self.announce(run);
             }
             Asked::Found(Some(status)) => {
+                // OpenAI's tag proves the batch is this submission's. One
+                // Anthropic lists by its size and time stays unverified until
+                // its results name this submission ([`Slow::collect`]).
                 let remote = &mut state.batches[index];
+                let verified = status.tag.as_deref() == Some(remote.record.intent.as_str());
                 remote.record.id = Some(status.id.clone());
-                remote.record.found = true;
+                remote.record.found = !verified;
                 remote.phase = Phase::Running;
                 remote.busy = false;
                 remote.next_poll = Instant::now();
                 remote.interval = self.poll_first;
                 state.known.insert(status.id.clone());
                 drop(state);
-                if let Some(journal) = run.journal
-                    && let Err(error) = journal.record_remote_found(&key, &status.id)
-                {
-                    (run.interrupt)(journal_pause(&error));
+                if let Some(journal) = run.journal {
+                    let journaled = if verified {
+                        journal.record_remote_id(&key, &status.id)
+                    } else {
+                        journal.record_remote_found(&key, &status.id)
+                    };
+                    if let Err(error) = journaled {
+                        (run.interrupt)(journal_pause(&error));
+                    }
                 }
                 self.changed.notify_one();
             }
@@ -1327,23 +1343,32 @@ impl Slow {
 
     /// The batch ended: keep its results, journal it collected with what it
     /// cost, count that, release its hold at that, and hand its answers to
-    /// whoever waits. The rest are ready for later calls. A batch a lookup
-    /// adopted whose results hold none of the submission's requests is
-    /// given back instead ([`Slow::reject`]).
+    /// whoever waits. The rest are ready for later calls. A result is this
+    /// submission's only when its id names the submission
+    /// (`<submission>-<digest>`; ids from builds before that are one of its
+    /// digests). An unverified batch — one a lookup adopted by its size and
+    /// time — is given back ([`Slow::reject`]) unless every result is.
     fn collect(&self, remote: Remote, raw: &str, keep: bool, run: &Drive<'_>) {
         let results = self.remote.decode(raw);
-        let someone_elses = remote.record.found && {
-            let ours: HashSet<&str> = remote
-                .record
-                .custom_ids
+        let owners: Vec<Option<String>> = {
+            let record = &remote.record;
+            results
                 .iter()
-                .map(String::as_str)
-                .collect();
-            !results
-                .iter()
-                .any(|result| ours.contains(result.custom_id.as_str()))
+                .map(|result| {
+                    let (submission, digest) = split_custom_id(&result.custom_id);
+                    let named = if record.namespaced {
+                        submission == Some(record.intent.as_str())
+                    } else {
+                        submission.is_none()
+                    };
+                    (named && record.custom_ids.iter().any(|ours| ours == digest))
+                        .then(|| digest.to_owned())
+                })
+                .collect()
         };
-        if someone_elses {
+        let unproven =
+            remote.record.found && (results.is_empty() || owners.iter().any(Option::is_none));
+        if unproven {
             self.reject(remote, run);
             return;
         }
@@ -1358,18 +1383,18 @@ impl Slow {
             (run.interrupt)(journal_pause(&error));
             return;
         }
-        let ours: HashSet<&str> = record.custom_ids.iter().map(String::as_str).collect();
         let mut answers: HashMap<String, AssistantMessage> = HashMap::new();
         let mut usage = UsageTotals::default();
-        for result in results {
-            // Another job's requests in an adopted batch are never ours to
-            // count.
-            if !ours.contains(result.custom_id.as_str()) || answers.contains_key(&result.custom_id)
-            {
+        for (result, digest) in results.into_iter().zip(owners) {
+            // Another submission's results are never this one's to count.
+            let Some(digest) = digest else {
+                continue;
+            };
+            if answers.contains_key(&digest) {
                 continue;
             }
             usage.add(&UsageTotals::of_call(&result.message.usage));
-            answers.insert(result.custom_id, result.message);
+            answers.insert(digest, result.message);
         }
         if let Some(journal) = run.journal
             && let Err(error) = journal.record_remote_end(&key, RemoteEnd::Collected, Some(&usage))
@@ -1425,15 +1450,32 @@ impl Slow {
     /// Cancel every batch at the provider, then give them `cancel_wait` to
     /// end so what they billed is counted. A cancel that failed, or a batch
     /// still ending, stays open for a later run or the job's deletion; a
-    /// submission whose fate is unknown is left for them to look up.
+    /// submission whose fate is unknown is left for them to look up. An
+    /// unverified batch may be someone else's: it is never cancelled, and
+    /// the run panel hears how many were left running.
     async fn cancel_out(&self, run: &Drive<'_>) {
-        let out: Vec<(String, String)> = self
-            .lock()
-            .batches
-            .iter()
-            .filter(|remote| remote.phase == Phase::Running)
-            .filter_map(|remote| Some((remote.record.key().to_owned(), remote.record.id.clone()?)))
-            .collect();
+        let (out, unverified) = {
+            let state = self.lock();
+            let out: Vec<(String, String)> = state
+                .batches
+                .iter()
+                .filter(|remote| remote.phase == Phase::Running && !remote.record.found)
+                .filter_map(|remote| {
+                    Some((remote.record.key().to_owned(), remote.record.id.clone()?))
+                })
+                .collect();
+            let unverified = state
+                .batches
+                .iter()
+                .filter(|remote| remote.record.found)
+                .count();
+            (out, unverified)
+        };
+        if unverified > 0 {
+            (run.events)(&LaneEvent::RemoteUnverified {
+                batches: unverified,
+            });
+        }
         if out.is_empty() {
             return;
         }

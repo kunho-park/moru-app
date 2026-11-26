@@ -347,6 +347,12 @@ pub enum LaneEvent {
     SubmitWait {
         until_ms: Option<u64>,
     },
+    /// Slow mode: a stopped run left these batches running uncancelled. A
+    /// lookup adopted them by their size and time, and their results have
+    /// not shown they are the job's: they may be someone else's.
+    RemoteUnverified {
+        batches: usize,
+    },
 }
 
 pub type EventSink<'a> = &'a (dyn Fn(&LaneEvent) + Send + Sync);

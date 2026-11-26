@@ -427,6 +427,7 @@ async fn publication_receipts_and_pending_attempts_are_scoped_and_do_not_reuploa
             shared: 2,
             skipped: 1,
             failed: 0,
+            unknown: 0,
         }),
     };
     let saved = fixture
@@ -460,6 +461,24 @@ async fn serve_site(
     api: TcpListener,
     origin: Url,
     registrations: async_mpsc::UnboundedSender<serde_json::Value>,
+) {
+    serve_site_with_batches(api, origin, registrations, None).await;
+}
+
+/// A mod batch registration and how the site answers it: a reply body, or
+/// `None` to close the connection without one.
+type Batch = (
+    serde_json::Value,
+    tokio::sync::oneshot::Sender<Option<String>>,
+);
+
+/// [`serve_site`], handing each mod batch to `batches` and answering it as
+/// the test says, which holds the batch until then.
+async fn serve_site_with_batches(
+    api: TcpListener,
+    origin: Url,
+    registrations: async_mpsc::UnboundedSender<serde_json::Value>,
+    batches: Option<async_mpsc::UnboundedSender<Batch>>,
 ) {
     loop {
         let (mut stream, _) = api.accept().await.unwrap();
@@ -497,20 +516,43 @@ async fn serve_site(
                     } else {
                         format!("{kind}.zip")
                     };
-                    let key = format!("translations/11111111-1111-4111-8111-111111111111/{name}");
-                    json!({"kind": kind, "url": format!("{origin}fake-r2/{key}"), "object_key": key})
+                    // Each upload group has its own prefix, as the site gives.
+                    let prefix = match file["group"].as_str() {
+                        Some(group) => format!(
+                            "{:08x}-0000-4000-8000-000000000000",
+                            group.parse::<u32>().unwrap()
+                        ),
+                        None => "11111111-1111-4111-8111-111111111111".to_owned(),
+                    };
+                    let key = format!("translations/{prefix}/{name}");
+                    let mut slot = json!({"kind": kind, "url": format!("{origin}fake-r2/{key}"), "object_key": key});
+                    if !file["group"].is_null() {
+                        slot["group"] = file["group"].clone();
+                    }
+                    slot
                 })
                 .collect();
             ("200 OK", json!({ "uploads": uploads }).to_string())
         } else if request.starts_with("PUT /fake-r2/") {
             ("200 OK", String::new())
         } else if request.starts_with("POST /api/translations ") {
-            registrations
-                .send(serde_json::from_slice(&body).unwrap())
-                .unwrap();
+            // A test that does not read registrations may have let go.
+            let _ = registrations.send(serde_json::from_slice(&body).unwrap());
             let receipt =
                 json!({"pack_id": "fixture-pack", "url": format!("{origin}ko/pack/fixture-pack")});
             ("201 Created", receipt.to_string())
+        } else if request.starts_with("POST /api/translations/batch ")
+            && let Some(batches) = &batches
+        {
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            batches
+                .send((serde_json::from_slice(&body).unwrap(), answer))
+                .unwrap();
+            match answered.await.unwrap() {
+                Some(reply) => ("201 Created", reply),
+                // The registration arrived; its answer never leaves.
+                None => continue,
+            }
         } else {
             panic!("unexpected request: {request}");
         };
@@ -520,6 +562,156 @@ async fn serve_site(
         );
         stream.write_all(response.as_bytes()).await.unwrap();
     }
+}
+
+/// A signed-in job whose one translated mod jar the CurseForge app named, and
+/// a site that holds that jar's batch registration until the test answers.
+async fn sharing_fixture() -> (
+    Fixture,
+    JobDir,
+    async_mpsc::UnboundedReceiver<Batch>,
+    JoinHandle<()>,
+) {
+    let api = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let origin = Url::parse(&format!("http://{}", api.local_addr().unwrap())).unwrap();
+    let fixture = Fixture::new(Some(origin.clone()));
+    let (sent, _registrations) = async_mpsc::unbounded_channel();
+    let (held, batches) = async_mpsc::unbounded_channel();
+    let site = tokio::spawn(serve_site_with_batches(api, origin, sent, Some(held)));
+    let lang = br#"{"item.fixture.gate":"Gate"}"#;
+    let jar = moru_core::archive::write_zip(&[moru_core::archive::NewMember {
+        name: "assets/fixture/lang/en_us.json",
+        data: lang,
+        deflate: false,
+    }])
+    .unwrap();
+    fs::create_dir_all(fixture.pack.join("mods")).unwrap();
+    fs::write(fixture.pack.join("mods/fixture.jar"), jar).unwrap();
+    fs::write(
+        fixture.pack.join("minecraftinstance.json"),
+        json!({"name": "Fixture", "gameVersion": "1.20.1", "installedAddons": [
+            {"addonID": 4242, "fileNameOnDisk": "fixture.jar", "installedFile": {"id": 4343}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut job = fixture.job();
+    job.record.options.minecraft_version = Some("1.20.1".into());
+    job.save().unwrap();
+    job.write_result(&json!({
+        "job": job.record.id,
+        "entries": [{"file": "mods/fixture.jar!/assets/fixture/lang/en_us.json",
+            "key": "item.fixture.gate", "source_text": "Gate", "translated_text": "문",
+            "errors": [], "status": "passed"}],
+        "stats": moru_translate::Stats { total_entries: 1, ..Default::default() },
+    }))
+    .unwrap();
+    *lock(&fixture.wb.0.local_account) = Some((
+        Account {
+            name: "Fixture".into(),
+        },
+        DesktopToken::new("fixture-bearer").unwrap(),
+    ));
+    (fixture, job, batches, site)
+}
+
+#[tokio::test]
+async fn the_receipt_returns_while_mod_packs_upload_and_the_job_stays_held() {
+    use crate::updater::{Blocker, NotNow};
+
+    let (mut fixture, job, mut batches, site) = sharing_fixture().await;
+    let id = job.record.id.clone();
+    let wb = fixture.wb.clone();
+    let publish = tokio::spawn({
+        let id = id.clone();
+        async move { wb.publish_job(id).await }
+    });
+    fixture.accept("번역 공개").await;
+    let published = timeout(LIMIT, publish).await.unwrap().unwrap().unwrap();
+    // The pack's receipt is kept and returned before the mod packs are done.
+    assert!(published.sharing);
+    assert!(published.facts.mods.is_none());
+    assert!(job.dir.join("publication.json").is_file());
+    assert!(!job.dir.join(PENDING_RECEIPT).exists());
+    let (batch, answer) = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
+    assert_eq!(batch["mods"][0]["curseforge_id"], 4242);
+
+    // While the batch is held: the job is busy and a restart must wait.
+    assert!(fixture.wb.receipt(&job).unwrap().unwrap().sharing);
+    assert!(matches!(
+        fixture.wb.begin_restart(),
+        Err(NotNow::Busy(Blocker::Publishing))
+    ));
+    let refused = fixture.wb.delete_jobs(vec![id.clone()]).await.unwrap();
+    let refused = serde_json::to_value(&refused).unwrap();
+    assert_eq!(refused["deleted"], json!([]));
+    assert_eq!(refused["refused"][0]["id"], id.as_str());
+    assert!(fixture.wb.publish_job(id.clone()).await.is_err());
+    assert!(fixture.prompts.try_recv().is_err());
+
+    let receipt = json!({"packs": [{"curseforge_id": 4242, "pack_id": "mod-pack",
+        "url": "https://moru.gg/ko/pack/mod-pack"}], "failed": []});
+    answer.send(Some(receipt.to_string())).unwrap();
+    let done = timeout(LIMIT, fixture.wb.await_mod_share(id.clone()))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!done.sharing);
+    assert_eq!(
+        done.facts
+            .mods
+            .map(|mods| (mods.shared, mods.failed, mods.unknown)),
+        Some((1, 0, 0))
+    );
+    // The task let go: the same receipt comes back, then deletion goes.
+    let again = fixture.wb.publish_job(id.clone()).await.unwrap();
+    assert_eq!(again.url, published.url);
+    let delete = tokio::spawn({
+        let wb = fixture.wb.clone();
+        let id = id.clone();
+        async move { wb.delete_jobs(vec![id]).await }
+    });
+    fixture.accept("작업 삭제").await;
+    let deleted = timeout(LIMIT, delete).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(&deleted).unwrap()["deleted"],
+        json!([id])
+    );
+    site.abort();
+}
+
+#[tokio::test]
+async fn a_batch_whose_answer_is_lost_counts_as_unknown() {
+    let (mut fixture, job, mut batches, site) = sharing_fixture().await;
+    let id = job.record.id.clone();
+    let wb = fixture.wb.clone();
+    let publish = tokio::spawn({
+        let id = id.clone();
+        async move { wb.publish_job(id).await }
+    });
+    fixture.accept("번역 공개").await;
+    timeout(LIMIT, publish).await.unwrap().unwrap().unwrap();
+    let (_, answer) = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
+    answer.send(None).unwrap();
+    let done = timeout(LIMIT, fixture.wb.await_mod_share(id))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // The site may have registered it: never counted as failed or sent again.
+    assert_eq!(
+        done.facts
+            .mods
+            .map(|mods| (mods.shared, mods.failed, mods.unknown)),
+        Some((0, 0, 1))
+    );
+    assert!(
+        timeout(Duration::from_millis(200), batches.recv())
+            .await
+            .is_err()
+    );
+    site.abort();
 }
 
 #[tokio::test]

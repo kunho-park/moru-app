@@ -337,7 +337,7 @@ impl Workbench {
         .await
     }
 
-    fn scan_current(
+    pub(crate) fn scan_current(
         &self,
         folder: &Path,
         pair: &LangPair,
@@ -364,9 +364,16 @@ impl Workbench {
         let options = ScanOptions {
             cache_dir: Some(self.0.data.join("scan-cache")),
         };
-        let scan = match Scanner::new(&pair.source, &pair.target, &[])
-            .scan_controlled(folder, &options, &stop, progress)
-        {
+        // A translation applied to the instance is read as it was before, so
+        // its own text never becomes a new job's source.
+        let originals = self.originals_of(folder)?;
+        let scan = match Scanner::new(&pair.source, &pair.target, &[]).scan_controlled_over(
+            folder,
+            &options,
+            &stop,
+            progress,
+            originals.as_ref(),
+        ) {
             Ok((scan, _)) => scan,
             Err(ControlledScanError::Interrupted) => return Ok(None),
             Err(ControlledScanError::Scan(error)) => return Err(detail(error)),

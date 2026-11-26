@@ -627,3 +627,72 @@ fn without_a_loader_or_a_world_the_datapack_waits_for_the_person() {
     assert_eq!(plan.datapack, Some(Datapack::Manual));
     assert!(plan.steps.is_empty());
 }
+
+/// What a scan of the pack hands a new job: each file's source and existing
+/// text, and the start row's counts.
+type Scanned = (Vec<(String, String, String)>, (usize, usize, usize, usize));
+
+async fn scanned(f: &Fixture, target: &str) -> Scanned {
+    let (wb, pack) = (f.wb.clone(), f.pack.clone());
+    let pair = moru_core::glossary::LangPair::new("en_us", target);
+    let scan = tokio::task::spawn_blocking(move || wb.scan_current(&pack, &pair, None, &|_| {}))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut files: Vec<_> = scan
+        .files
+        .iter()
+        .map(|file| {
+            let (source, existing) = (&file.source, &file.existing);
+            (
+                file.path.clone(),
+                format!("{source:?}"),
+                format!("{existing:?}"),
+            )
+        })
+        .collect();
+    files.sort();
+    (files, scan.counts())
+}
+
+fn chapter_source(scanned: &Scanned) -> &str {
+    &scanned
+        .0
+        .iter()
+        .find(|(path, ..)| path == CHAPTER)
+        .unwrap()
+        .1
+}
+
+#[tokio::test]
+async fn a_new_job_on_an_applied_instance_reads_it_as_it_was() {
+    let f = Fixture::new();
+    f.job("one");
+    let before = scanned(&f, "ko_kr").await;
+    let before_ja = scanned(&f, "ja_jp").await;
+    assert!(chapter_source(&before).contains("Check the bench"));
+    f.applied("one").await;
+    // The chapter on disk now holds Korean, yet a new job sees the English it had.
+    assert!(text(&f.pack.join(CHAPTER)).contains("작업대 확인"));
+    assert_eq!(scanned(&f, "ko_kr").await, before);
+    // Whatever the new job translates into, the source is the one before applying.
+    assert_eq!(scanned(&f, "ja_jp").await, before_ja);
+    // A file the person changed after applying is read as it is now.
+    fs::write(
+        f.pack.join(CHAPTER),
+        "{\n id: \"1000000000000001\"\n quests: [{id:\"1000000000000002\", subtitle:\"Check the new bench\"}]\n}",
+    )
+    .unwrap();
+    assert!(chapter_source(&scanned(&f, "ko_kr").await).contains("Check the new bench"));
+}
+
+#[tokio::test]
+async fn after_undo_a_scan_is_what_it_was_before_applying() {
+    let f = Fixture::new();
+    f.job("one");
+    let before = scanned(&f, "ko_kr").await;
+    f.applied("one").await;
+    f.undo("one").await.unwrap();
+    assert_eq!(scanned(&f, "ko_kr").await, before);
+}

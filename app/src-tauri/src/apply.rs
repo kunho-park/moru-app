@@ -439,22 +439,28 @@ impl Workbench {
         Ok(false)
     }
 
-    /// While this job's translation is in its instance, lend the files it
-    /// replaced and mark the ones it added as missing, so an export or a
-    /// publication of the job reads the instance as it was. A file changed
-    /// since it was written is not lent: it is the instance's own now.
+    /// While a translation is in this job's instance, lend the instance as it
+    /// was before to the job's export or publication (see `originals_of`).
     pub(crate) fn lend_originals(
         &self,
         job: &JobDir,
     ) -> Result<Option<moru_runtime::originals::Lent>, String> {
-        let notes = Notes::new(self, job)?;
-        let Some(note) = notes.get::<Option<AppliedNote>>(NOTE)?.flatten() else {
+        let instance = Path::new(&job.record.modpack);
+        Ok(self
+            .originals_of(instance)?
+            .map(|overlay| moru_runtime::originals::lend(instance, overlay)))
+    }
+
+    /// The instance in `folder` as it was before a translation was applied
+    /// there, whichever job applied it: the files it replaced, read from the
+    /// backup and checked against their hashes, and the files it added as
+    /// missing. A file changed since it was written is the instance's own and
+    /// is read as it is. None when no translation is applied there.
+    pub(crate) fn originals_of(&self, folder: &Path) -> Result<Option<Overlay>, String> {
+        let Some((job, note)) = self.applied_in(folder)? else {
             return Ok(None);
         };
-        if note.grant.checked()? != Path::new(&job.record.modpack) {
-            return Ok(None);
-        }
-        let store = Store::of(job);
+        let store = Store::of(&job);
         let receipt = store.receipt(&note.receipt)?;
         let root = open_root(&note.grant)?;
         let mut overlay = Overlay::default();
@@ -480,7 +486,35 @@ impl Workbench {
             };
             overlay.insert(file.path.clone(), original);
         }
-        Ok((!overlay.is_empty()).then(|| moru_runtime::originals::lend(&job.dir, overlay)))
+        Ok((!overlay.is_empty()).then_some(overlay))
+    }
+
+    /// The job whose translation is in `folder` now, with its note; one
+    /// instance holds one job's translation at a time.
+    fn applied_in(&self, folder: &Path) -> Result<Option<(JobDir, AppliedNote)>, String> {
+        for entry in fs::read_dir(self.jobs_dir()).map_err(detail)? {
+            let entry = entry.map_err(detail)?;
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !safe_id(&id) || !entry.path().join("job.json").is_file() {
+                continue;
+            }
+            let Ok(job) = self.open_job(&id) else {
+                continue;
+            };
+            let note = Notes::new(self, &job)
+                .and_then(|notes| notes.get::<Option<AppliedNote>>(NOTE))
+                .ok()
+                .flatten()
+                .flatten();
+            if let Some(note) = note
+                && note.grant.checked().is_ok_and(|path| path == folder)
+            {
+                return Ok(Some((job, note)));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether this job's translation is in its instance now.

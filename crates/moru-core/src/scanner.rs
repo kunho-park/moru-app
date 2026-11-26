@@ -791,19 +791,14 @@ impl Scanner {
             .map(|(result, _)| result)
     }
 
-    /// [`Scanner::scan`], reading the loose files `overlay` holds from it.
+    /// [`Scanner::scan`], reading the files `overlay` holds from it.
     pub fn scan_over(
         &self,
         modpack: &Path,
         overlay: &archive::Overlay,
     ) -> Result<ScanResult, ScanError> {
-        match self.scan_inner(modpack, &ScanOptions::default(), &Inventory, Some(overlay)) {
-            Ok((result, _)) => Ok(result),
-            Err(ControlledScanError::Scan(error)) => Err(error),
-            Err(ControlledScanError::Interrupted) => {
-                unreachable!("inventory scans cannot be interrupted")
-            }
-        }
+        self.scan_with_over(modpack, &ScanOptions::default(), Some(overlay))
+            .map(|(result, _)| result)
     }
 
     pub fn scan_with(
@@ -811,7 +806,17 @@ impl Scanner {
         modpack: &Path,
         options: &ScanOptions,
     ) -> Result<(ScanResult, ScanTimings), ScanError> {
-        self.scan_inner(modpack, options, &Inventory, None)
+        self.scan_with_over(modpack, options, None)
+    }
+
+    /// [`Scanner::scan_with`], reading the files `overlay` holds from it.
+    pub fn scan_with_over(
+        &self,
+        modpack: &Path,
+        options: &ScanOptions,
+        overlay: Option<&archive::Overlay>,
+    ) -> Result<(ScanResult, ScanTimings), ScanError> {
+        self.scan_inner(modpack, options, &Inventory, overlay)
             .map_err(|error| match error {
                 ControlledScanError::Scan(error) => error,
                 ControlledScanError::Interrupted => {
@@ -830,6 +835,18 @@ impl Scanner {
         interrupted: &(impl Fn() -> bool + Sync),
         progress: &(impl Fn(ScanProgress) + Sync),
     ) -> Result<(ScanResult, ScanTimings), ControlledScanError> {
+        self.scan_controlled_over(modpack, options, interrupted, progress, None)
+    }
+
+    /// [`Scanner::scan_controlled`], reading the files `overlay` holds from it.
+    pub fn scan_controlled_over(
+        &self,
+        modpack: &Path,
+        options: &ScanOptions,
+        interrupted: &(impl Fn() -> bool + Sync),
+        progress: &(impl Fn(ScanProgress) + Sync),
+        overlay: Option<&archive::Overlay>,
+    ) -> Result<(ScanResult, ScanTimings), ControlledScanError> {
         let observer = Controlled {
             interrupted,
             progress,
@@ -841,7 +858,7 @@ impl Scanner {
                 total: None,
             }),
         };
-        self.scan_inner(modpack, options, &observer, None)
+        self.scan_inner(modpack, options, &observer, overlay)
     }
 
     fn scan_inner<O: Observer>(
@@ -1117,6 +1134,10 @@ impl Scanner {
                     }],
                     ..Outcome::default()
                 })
+            }
+            // A pack the app added (its own resource pack) was not there before.
+            Source::Archive { rel, .. } if overlay.is_some_and(|overlay| overlay.absent(rel)) => {
+                Ok(Outcome::default())
             }
             Source::Archive { rel, kind } => self.read_archive(root, rel, *kind, cache, observer),
         }

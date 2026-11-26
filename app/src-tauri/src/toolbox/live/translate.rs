@@ -403,8 +403,10 @@ impl Input {
             let options = ScanOptions {
                 cache_dir: Some(paths::scan_cache(&self.data)?),
             };
+            // A translation applied to the instance is read as it was before.
+            let originals = wb.originals_of(&source)?;
             let (scan, _) = Scanner::new(&record.source, &record.target, &[])
-                .scan_with(&source, &options)
+                .scan_with_over(&source, &options, originals.as_ref())
                 .map_err(detail)?;
             let version = if self.resume.is_some() {
                 record.options.minecraft_version.clone()

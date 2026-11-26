@@ -95,7 +95,8 @@ impl Source {
             if entries.is_empty() {
                 continue;
             }
-            let Ok(bytes) = archive::read_path(root, &file.path) else {
+            let Ok(bytes) = archive::read_path_over(root, &file.path, naming.overlay.as_deref())
+            else {
                 continue;
             };
             lock.insert_file(id, &bytes, entries);

@@ -226,6 +226,11 @@ impl Overlay {
         self.0.is_empty()
     }
 
+    /// Whether the overlay says the file was not there.
+    pub fn absent(&self, path: &str) -> bool {
+        matches!(self.0.get(path), Some(None))
+    }
+
     /// The file's bytes as the overlay has them; `None` when the disk has the answer.
     pub fn read(&self, path: &str) -> Option<io::Result<Vec<u8>>> {
         self.0.get(path).map(|bytes| {

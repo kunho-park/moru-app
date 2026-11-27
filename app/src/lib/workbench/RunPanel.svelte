@@ -127,6 +127,7 @@
       {#if pause.reason === 'budget' && job?.budget}
         {@const budget = job.budget}
         <p class="factline budget-figures">
+          {#if budget.priced_only}<span>{wb.text.pricedOnly}</span>{/if}
           <strong><span class="amount">{wb.money(job.usage.cost)}</span> / <span class="amount">{wb.money(budget.cap_usd)}</span></strong>
           {#if budget.left_rows != null}<span>{wb.text.budgetLeft.replace('{n}', wb.number(budget.left_rows))}</span>{/if}
           {#if budget.left_usd}<span>≈ <span class="amount">{wb.money(budget.left_usd[0])}</span> – <span class="amount">{wb.money(budget.left_usd[1])}</span></span>{/if}

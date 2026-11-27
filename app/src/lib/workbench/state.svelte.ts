@@ -1263,9 +1263,14 @@ export function estimate(scan: StartEstimate | null, slow = false): { low: numbe
   if (low == null && high == null) return null;
   return { low: low ?? high!, high: high ?? low! };
 }
+
+export function unpricedApi(scan: StartEstimate | null, slow = false): boolean {
+  return Boolean(slow ? scan?.slow_unpriced_api : scan?.unpriced_api);
+}
 /** What a check's figure counts besides the pack and pair: the translation and term models at their reasoning levels. */
 function estimateModels(settings: Settings | null): string {
   if (!settings) return '';
-  const { translate_model: translate, terms_model: terms, model_efforts: levels } = settings;
-  return [translate, levels[translate] ?? '', terms, (terms && levels[terms]) || ''].join('\n');
+  const { translate_model: translate, terms_model: terms, model_efforts: levels, fallbacks, translation } = settings;
+  return JSON.stringify([translate, levels[translate], terms, levels[terms], fallbacks?.translate_model ?? [],
+    terms && terms !== translate ? fallbacks?.terms_model ?? [] : [], translation.curate_terms, translation.term_questions]);
 }

@@ -8,7 +8,7 @@ import { chatgptProvider, hasBatchRoute, isLocalProvider } from './providers';
 import type { ReviewDesk } from './ReviewDesk.svelte';
 import { blocked } from './reviewText';
 import type { JobRun } from './run.svelte';
-import { estimate, jobName, type SettingsPage, type Thread, type WorkbenchState } from './state.svelte';
+import { estimate, unpricedApi, jobName, type SettingsPage, type Thread, type WorkbenchState } from './state.svelte';
 
 // What the chat model's tools do, with the calls the buttons and slash commands
 // make. Every result is data for the model: short lists, clipped text, no paths.
@@ -360,11 +360,14 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       const quota = model.startsWith(`${chatgptProvider}/`) || model.startsWith('openai-codex/');
       const effort = wb.settings?.model_efforts[model] ?? null;
       // The figure counts what a set effort thinks. A job started from here goes slow as the settings say.
-      const range = local || quota ? null : estimate(scan, Boolean(wb.settings?.translation.slow) && hasBatchRoute(model));
-      card.summary = local ? wb.text.localCost : quota ? wb.text.planQuota
+      const slow = Boolean(wb.settings?.translation.slow) && hasBatchRoute(model);
+      const unpriced = unpricedApi(scan, slow);
+      const range = local || quota || unpriced ? null : estimate(scan, slow);
+      card.summary = unpriced ? wb.text.unpricedApi : local ? wb.text.localCost : quota ? wb.text.planQuota
         : range ? `${wb.money(range.low)}${range.high === range.low ? '' : `–${wb.money(range.high)}`}` : wb.text.noEstimate;
       return done({
         model, lines: scan.pending, local, plan_quota: quota, reasoning_effort: effort,
+        unpriced_api: unpriced,
         expected_usd: range?.low ?? null, conservative_usd: range?.high ?? null,
       });
     }

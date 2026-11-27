@@ -26,7 +26,7 @@
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { termCopy } from './termCopy';
   import { proposalLine } from './termDesk';
-  import { estimate, jobName, type WorkbenchState } from './state.svelte';
+  import { estimate, unpricedApi, jobName, type WorkbenchState } from './state.svelte';
 
   let { wb }: { wb: WorkbenchState } = $props();
   let message = $state('');
@@ -276,7 +276,7 @@
         <div class="byline"><AnvilMark class="h-3.5 w-4 text-cream" /><span>moru</span>{#if job.model}<span title={job.model}>· {modelName(job.model, facts.find(job.model))}</span>{/if}{#if job.reasoning_effort}<span>· {settingsCopy[wb.locale].effort} {settingsCopy[wb.locale][job.reasoning_effort]}</span>{/if}<span>· {wb.time(run?.started ?? job.created_ms)}</span></div>
         {#if job.state === 'completed'}<details class="prior-steps"><summary>{wb.text.preparing} · {wb.text.plan}</summary>{@render steps()}</details>{:else}{@render steps()}{/if}
         {#if run?.error}<Notice text={wb.text} notice={{ title: 'error', detail: run.error }} />{/if}
-        {#if scan && job.state !== 'completed'}{@const shown = estimate(scan, job.slow)}<div class="model-strip"><small>{wb.text.translateModel}</small><b title={job.model}>{modelName(job.model, facts.find(job.model))}</b>{#if local}<span>{wb.text.localCost}</span>{:else if shown}<span>{wb.text.estimate} {wb.money(shown.low)}</span>{/if}</div>{/if}
+        {#if scan && job.state !== 'completed'}{@const shown = estimate(scan, job.slow)}<div class="model-strip"><small>{wb.text.translateModel}</small><b title={job.model}>{modelName(job.model, facts.find(job.model))}</b>{#if unpricedApi(scan, job.slow)}<span>{wb.text.unpricedApi}</span>{:else if local}<span>{wb.text.localCost}</span>{:else if shown}<span>{wb.text.estimate} {wb.money(shown.low)}</span>{/if}</div>{/if}
         <div class="run-card">
           {#if job.state === 'running' || wb.liveId === job.id}<svg class="progress-ring" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="11" />{#if progressTotal && progressDone != null}<circle class="ring-value" cx="14" cy="14" r="11" pathLength="100" stroke-dasharray={Math.min(100,100*progressDone/progressTotal)+' 100'} />{/if}</svg>{:else if job.state === 'completed'}<Check class="ok-text" size={18}/>{:else}<Pause size={16}/>{/if}
           <div class="min-w-0 flex-1"><b>{run?.signal === 'cancel' ? words.stopping : run?.signal === 'pause' ? words.pausing : preparing ? words[preparing.phase] : wb.text[wb.jobStatus(job)]}{#if progressTotal != null && progressDone != null}{` · ${wb.number(progressDone)} / ${wb.number(progressTotal)}`}{/if}</b>

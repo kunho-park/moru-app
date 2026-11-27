@@ -4,7 +4,7 @@
   import type { Job } from './ipc';
   import { chatgptProvider, hasBatchRoute, isLocalProvider, modelName, providerName } from './providers';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
-  import { estimate, type WorkbenchState } from './state.svelte';
+  import { estimate, unpricedApi, type WorkbenchState } from './state.svelte';
   import { settingsCopy } from './settingsCopy';
   import { tuningFacts } from './translationDefaults';
 
@@ -22,6 +22,7 @@
   let slow = $state(untrack(() => Boolean(wb.settings?.translation.slow)));
   // The start question's own figure: the term calls and reasoning levels included, slow mode's batch requests priced by the app.
   let cost = $derived(job ? null : estimate(kept ? { ...wb.checked!, ...kept } : wb.checked, slowOffered && slow));
+  let unpriced = $derived(job ? Boolean(job.budget?.priced_only) : unpricedApi(kept ?? wb.checked, slowOffered && slow));
   let subject = $derived(job?.id ?? wb.checked);
   let quota = $derived(model?.startsWith(`${chatgptProvider}/`) || model?.startsWith('openai-codex/'));
   let pending = $derived(!job && wb.checked ? wb.checked.pending : null);
@@ -53,7 +54,8 @@
           {#if job?.slow}<span>{settingsCopy[wb.locale].slow}</span>{/if}
           {#if kept}<span>{wb.text.previousReuse.replace('{n}', wb.number(kept.reused))} · {wb.text.changedLines.replace('{n}', wb.number(kept.translate))}</span>
           {:else if pending != null}<span>{wb.text.pending} {wb.number(pending)}</span>{/if}
-          {#if local}<span>{wb.text.localCost}</span>
+          {#if unpriced}<span>{wb.text.unpricedApi}</span>
+          {:else if local}<span>{wb.text.localCost}</span>
           {:else if quota}<span>{wb.text.planQuota}</span>
           {:else if cost}<span>{wb.text.estimate} <strong><span class="amount">{wb.money(cost.low)}</span>{#if cost.high !== cost.low}–<wbr /><span class="amount">{wb.money(cost.high)}</span>{/if}</strong></span>
           {:else}<span>{wb.text.noEstimate}</span>{/if}

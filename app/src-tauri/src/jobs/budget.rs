@@ -13,7 +13,7 @@ use moru_translate::{Budget, JobBudget, JobControl, JobDir, JobOptions, PauseRea
 use std::borrow::Cow;
 
 use super::{RunFallbacks, Scan, ScanWork, TermWork};
-use crate::models::{is_chatgpt, is_local_provider, rated};
+use crate::models::{free_api, is_chatgpt, is_local_provider, rated};
 use crate::prompts::{Lang, usd};
 
 /// The rates a run's calls bill at `cost` at most, as every hold prices
@@ -33,8 +33,8 @@ fn flat(model: &Model, cost: &ModelCost) -> Option<TokenCost> {
     (rated(model) && cost.time_based.is_none() && below_tier).then_some(rates)
 }
 
-/// A route billed in money: priced, not on the person's machine, not a plan.
-fn paid(model: &Model) -> bool {
+/// A metered API route for which the app has a rate card.
+fn priced_api(model: &Model) -> bool {
     rated(model) && !is_local_provider(&model.provider) && !is_chatgpt(model)
 }
 
@@ -153,8 +153,9 @@ pub(crate) struct RunBudget {
     pub(crate) estimate: Option<(f64, f64)>,
     /// What the job's journal says its calls cost so far.
     pub(crate) spent: f64,
-    /// US dollars for the whole job, earlier runs included; `None` when no
-    /// model of the run bills money.
+    /// First reachable API model whose charges cannot be calculated.
+    pub(super) unpriced_model: Option<String>,
+    /// Caps only the models with rate cards; not a total cap when `unpriced_model` is set.
     pub(crate) cap: Option<f64>,
 }
 
@@ -162,6 +163,21 @@ impl RunBudget {
     /// The confirm's budget numbers, after the estimate: the cap, and what
     /// the job already spent when it spent anything.
     pub(crate) fn words(&self, lang: Lang) -> Option<String> {
+        if let Some(model) = &self.unpriced_model {
+            let unknown = lang.pick(["단가 미확인", "Price unknown", "単価不明", "单价未知"]);
+            return Some(match self.cap {
+                Some(cap) => {
+                    let label = lang.pick([
+                        "단가 확인 모델만 상한",
+                        "Priced models only, cap",
+                        "単価が判明したモデルのみ上限",
+                        "仅已知单价的模型限额",
+                    ]);
+                    format!("{unknown}: {model} · {label} {}", usd(cap))
+                }
+                None => format!("{unknown}: {model}"),
+            });
+        }
         let cap = usd(self.cap?);
         Some(if self.spent > 0.0 {
             let spent = usd(self.spent);
@@ -294,18 +310,12 @@ impl RunModels<'_> {
 
     /// The chain the term calls go through: the translation model's when
     /// the term model is the same. Term calls stream in slow mode too.
-    fn term_chain(&self) -> Box<dyn Iterator<Item = (&Model, Option<Effort>)> + '_> {
-        match &self.terms.model {
-            Some(model) => Box::new(
-                std::iter::once((model, self.terms.effort)).chain(
-                    self.fallbacks
-                        .terms
-                        .iter()
-                        .map(|(model, effort)| (model, *effort)),
-                ),
-            ),
-            None => Box::new(self.translate_chain()),
-        }
+    fn term_chain(&self) -> impl Iterator<Item = (&Model, Option<Effort>)> {
+        let (primary, effort, fallbacks) = match &self.terms.model {
+            Some(model) => (model, self.terms.effort, &self.fallbacks.terms),
+            None => (self.translate, self.effort, &self.fallbacks.translate),
+        };
+        std::iter::once((primary, effort)).chain(fallbacks.iter().map(|(m, e)| (m, *e)))
     }
 
     /// Whether the run makes any term call.
@@ -313,11 +323,31 @@ impl RunModels<'_> {
         self.terms.chunks + self.terms.answers > 0
     }
 
-    /// Whether any call of the run bills money: the term chain's only when
-    /// the run makes term calls, as its approval asks.
-    fn paid(&self) -> bool {
-        self.translate_chain().any(|(model, _)| paid(model))
-            || (self.term_calls() && self.term_chain().any(|(model, _)| paid(model)))
+    /// Batches use only the primary; term calls still stream through their own chain.
+    fn active_models(&self) -> impl Iterator<Item = &Model> {
+        let fallbacks = if self.slow.is_some() {
+            &[][..]
+        } else {
+            self.fallbacks.translate.as_slice()
+        };
+        std::iter::once(self.translate)
+            .chain(fallbacks.iter().map(|(model, _)| model))
+            .chain(
+                self.term_calls()
+                    .then(|| self.term_chain())
+                    .into_iter()
+                    .flatten()
+                    .map(|(model, _)| model),
+            )
+    }
+
+    fn unpriced_api(&self) -> Option<&Model> {
+        self.active_models().find(|model| {
+            !is_local_provider(&model.provider)
+                && !is_chatgpt(model)
+                && !rated(model)
+                && !free_api(model)
+        })
     }
 
     /// The models the lane's calls may bill, paid ones only: in slow mode
@@ -327,20 +357,22 @@ impl RunModels<'_> {
         match self.slow {
             Some(_) => Box::new(
                 std::iter::once(self.translate)
-                    .filter(|model| paid(model))
+                    .filter(|model| priced_api(model))
                     .map(|model| Billed {
                         model,
                         effort: self.effort,
                         card: Cow::Owned(moru_llm::batch::batch_cost(model)),
                     }),
             ),
-            None => Box::new(self.translate_chain().filter(|(model, _)| paid(model)).map(
-                |(model, effort)| Billed {
-                    model,
-                    effort,
-                    card: Cow::Borrowed(&model.cost),
-                },
-            )),
+            None => Box::new(
+                self.translate_chain()
+                    .filter(|(model, _)| priced_api(model))
+                    .map(|(model, effort)| Billed {
+                        model,
+                        effort,
+                        card: Cow::Borrowed(&model.cost),
+                    }),
+            ),
         }
     }
 
@@ -349,7 +381,7 @@ impl RunModels<'_> {
     fn term_billed(&self) -> impl Iterator<Item = Billed<'_>> {
         let calls = self.term_calls();
         self.term_chain()
-            .filter(move |(model, _)| calls && paid(model))
+            .filter(move |(model, _)| calls && priced_api(model))
             .map(|(model, effort)| Billed {
                 model,
                 effort,
@@ -372,6 +404,17 @@ impl RunModels<'_> {
     /// level adds. The start row, the start and resume questions and the
     /// budget pause card all show this. `None` without flat token rates.
     pub(crate) fn estimate(&self, work: &ScanWork) -> Option<(f64, f64)> {
+        self.quote(work).0
+    }
+
+    pub(super) fn quote(&self, work: &ScanWork) -> (Option<(f64, f64)>, Option<&Model>) {
+        if let Some(unknown) = self.unpriced_api() {
+            return (None, Some(unknown));
+        }
+        (self.primary_estimate(work), None)
+    }
+
+    fn primary_estimate(&self, work: &ScanWork) -> Option<(f64, f64)> {
         let lane = if work.batches == 0 {
             (0.0, 0.0)
         } else {
@@ -526,7 +569,7 @@ pub(crate) fn run_budget(
         .flatten();
     let work = scan.rest(&job.record.target, previous, journal.as_ref());
     let spent = journal.as_ref().map_or(0.0, |state| state.usage.cost);
-    let cap = models.paid().then(|| {
+    let cap = models.active_models().any(priced_api).then(|| {
         let kept = job.budget();
         let reached = kept.is_some_and(|budget| budget.reached);
         let reconciles = may_reconcile(job, models.terms, journal.as_ref());
@@ -541,8 +584,10 @@ pub(crate) fn run_budget(
             .max(kept.and_then(|budget| budget.refused_usd).unwrap_or(0.0));
         cap(setting, spent, rest, reached, open + call)
     });
+    let (estimate, unpriced) = models.quote(&work);
     RunBudget {
-        estimate: models.estimate(&work),
+        estimate,
+        unpriced_model: unpriced.map(|model| format!("{}/{}", model.provider, model.id)),
         work,
         spent,
         cap,
@@ -553,6 +598,7 @@ pub(crate) fn run_budget(
 pub(crate) fn keep(job: &JobDir, budget: &RunBudget) -> Result<(), String> {
     let kept = budget.cap.map(|cap_usd| JobBudget {
         cap_usd,
+        priced_only: budget.unpriced_model.is_some(),
         ..JobBudget::default()
     });
     job.save_budget(kept.as_ref()).map_err(crate::detail)

@@ -549,8 +549,11 @@ impl JobDir {
 /// it, what is left: kept beside the record for the run panel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct JobBudget {
-    /// US dollars for every call of the job, earlier runs included.
+    /// US dollars for calls with known prices, earlier runs included.
     pub cap_usd: f64,
+    /// The approved run also had an API route whose charges cannot be counted here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub priced_only: bool,
     /// The budget paused the job: resuming needs a new cap.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reached: bool,

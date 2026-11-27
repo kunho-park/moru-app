@@ -564,6 +564,13 @@ pub(crate) fn rated(model: &Model) -> bool {
     rate.input > 0.0 || rate.output > 0.0
 }
 
+/// A missing rate card alone is not evidence of free inference.
+pub(crate) fn free_api(model: &Model) -> bool {
+    model.provider == "openrouter"
+        && (model.id == "openrouter/free" || model.id.ends_with(":free"))
+        && model.cost == Default::default()
+}
+
 pub(crate) fn catalog_price_known(id: &str) -> bool {
     id.split_once('/')
         .filter(|(provider, _)| is_public_provider(provider))

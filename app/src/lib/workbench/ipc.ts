@@ -65,7 +65,7 @@ export type ChatGptProfile = { id: string; label: string; active: boolean };
 export type Usage = { calls: number; input: number; output: number; cache_read: number; cache_write: number; cost: number };
 export type Pause = { reason: 'user' | 'quota' | 'rate_limit' | 'journal' | 'budget' | 'batch_refused' | 'batch_unknown' | 'unreachable'; resume_at_ms: number | null; detail: string };
 /** A paid job's cap and, once the budget paused it, what is left: `[expected, conservative]` dollars. */
-export type JobBudget = { cap_usd: number; reached?: boolean; left_rows?: number; left_usd?: [number, number] };
+export type JobBudget = { cap_usd: number; priced_only?: boolean; reached?: boolean; left_rows?: number; left_usd?: [number, number] };
 export type Job = {
   id: string;
   modpack: string;
@@ -122,6 +122,7 @@ export type LanguagePair = { source: string; target: string };
 export type StartEstimate = {
   estimate_expected_usd?: number | null; estimate_conservative_usd?: number | null;
   slow_expected_usd?: number | null; slow_conservative_usd?: number | null;
+  unpriced_api?: boolean; slow_unpriced_api?: boolean;
 };
 /** Where a kept line came from: a finished job, moru.gg, or an older version's folder. */
 export type PreviousPreview = StartEstimate & {

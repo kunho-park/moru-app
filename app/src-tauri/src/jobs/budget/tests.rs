@@ -110,6 +110,7 @@ fn the_confirm_shows_the_cap_and_what_was_spent() {
         estimate: None,
         spent: 0.0,
         cap: Some(0.85),
+        unpriced_model: None,
     };
     assert_eq!(start.words(Lang::Ko).as_deref(), Some("상한 $0.85"));
     assert_eq!(start.words(Lang::En).as_deref(), Some("Cap $0.85"));
@@ -209,13 +210,13 @@ fn a_chain_is_priced_at_its_dearest_model_and_free_routes_have_no_cap() {
     };
     let rates = dear.cost.rates;
     assert_eq!(chained.cost(&work), work.priced(&rates, rates.input, 0, 0));
-    assert!(chained.paid());
+    assert!(chained.active_models().any(priced_api));
     let local = priced("ollama", 0.0, 0.0);
     let free = RunModels {
         translate: &local,
         ..alone
     };
-    assert!(!free.paid());
+    assert!(!free.active_models().any(priced_api));
     // A paid term model the run never calls bills nothing.
     let unasked = TermWork {
         model: Some(dear.clone()),
@@ -226,8 +227,175 @@ fn a_chain_is_priced_at_its_dearest_model_and_free_routes_have_no_cap() {
             terms: &unasked,
             ..free
         }
-        .paid()
+        .active_models()
+        .any(priced_api)
     );
+}
+
+#[test]
+fn only_reachable_unpriced_api_routes_make_the_total_unknown() {
+    let lane = catalog("anthropic", "claude-haiku-4-5");
+    let unknown = priced("dashscope", 0.0, 0.0);
+    let stand = RunFallbacks {
+        translate: vec![(unknown.clone(), None)],
+        terms: Vec::new(),
+    };
+    let without_terms = TermWork::default();
+    let streamed = RunModels {
+        translate: &lane,
+        effort: None,
+        terms: &without_terms,
+        fallbacks: &stand,
+        slow: None,
+    };
+    assert_eq!(streamed.unpriced_api().unwrap().provider, "dashscope");
+    assert!(streamed.estimate(&big_job()).is_none());
+    let slow = RunModels {
+        slow: Some(Slow { instructions: 200 }),
+        ..streamed
+    };
+    assert!(slow.unpriced_api().is_none());
+    assert!(slow.estimate(&big_job()).is_some());
+    // The batch never switches, but active term calls can switch even on a slow job.
+    let shared = TermWork {
+        answers: 1,
+        ..TermWork::default()
+    };
+    assert!(
+        RunModels {
+            terms: &shared,
+            ..slow
+        }
+        .unpriced_api()
+        .is_some()
+    );
+    let unused = TermWork {
+        model: Some(unknown.clone()),
+        ..TermWork::default()
+    };
+    let separate = RunModels {
+        terms: &unused,
+        ..slow
+    };
+    assert!(separate.unpriced_api().is_none());
+    let active = TermWork {
+        chunks: 1,
+        ..unused
+    };
+    assert!(
+        RunModels {
+            terms: &active,
+            ..slow
+        }
+        .unpriced_api()
+        .is_some()
+    );
+
+    let no_fallbacks = RunFallbacks::default();
+    for (provider, id) in [
+        ("ollama", "local"),
+        ("chatgpt", "plan"),
+        ("openrouter", "example/model:free"),
+        ("openrouter", "openrouter/free"),
+    ] {
+        let included = Model::unlisted(provider, id, Protocol::OpenAiCompletions, "");
+        let run = RunModels {
+            translate: &included,
+            fallbacks: &no_fallbacks,
+            ..streamed
+        };
+        assert!(run.unpriced_api().is_none(), "{provider}/{id}");
+        assert!(!run.active_models().any(priced_api));
+    }
+}
+
+#[tokio::test]
+async fn a_fixed_limit_blocks_an_unpriced_primary_or_fallback_before_approval() {
+    use crate::{Environment, FolderPurpose, Settings, Shell, ToolPickKind, Workbench};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    struct Decline(Mutex<Vec<String>>);
+    impl Shell for Decline {
+        fn confirm(&self, _: &str, message: &str) -> Result<bool, String> {
+            self.0.lock().unwrap().push(message.into());
+            Ok(false)
+        }
+        fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+            unreachable!()
+        }
+        fn pick_tool_path(&self, _: ToolPickKind, _: &str) -> Result<Option<PathBuf>, String> {
+            unreachable!()
+        }
+        fn open_browser(&self, _: &url::Url) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let shell = Arc::new(Decline(Mutex::new(Vec::new())));
+    let wb = Workbench::new(
+        root.path().join("data"),
+        Environment::Native {
+            example: root.path().join("example"),
+        },
+        shell.clone(),
+    )
+    .unwrap();
+    let job = job(root.path(), JobOptions::default());
+    let scan = scan(&[("ui.test", "Check the book")]);
+    let pair = LangPair::new("en_us", "ko_kr");
+    let qwen = wb.resolve_model("dashscope/qwen-plus").unwrap();
+    let priced = catalog("anthropic", "claude-haiku-4-5");
+    let terms = TermWork::default();
+    for mixed in [false, true] {
+        let primary = if mixed { &priced } else { &qwen };
+        let mut fallbacks = RunFallbacks::default();
+        if mixed {
+            fallbacks.translate.push((qwen.clone(), None));
+        }
+        let models = RunModels {
+            translate: primary,
+            effort: None,
+            terms: &terms,
+            fallbacks: &fallbacks,
+            slow: None,
+        };
+        for (setting, resume) in [
+            (Some(5), false),
+            (Some(5), true),
+            (None, false),
+            (None, true),
+        ] {
+            let mut settings = Settings::default();
+            settings.translation.budget_usd = setting;
+            let budget = run_budget(&job, &scan, &Previous::default(), &models, setting);
+            assert!(budget.estimate.is_none());
+            assert_eq!(budget.cap.is_some(), mixed);
+            let error = wb
+                .approve_run(
+                    &pair, "Pack", primary, &scan, false, &settings, resume, &terms, &fallbacks,
+                    &budget, None, false,
+                )
+                .await
+                .unwrap_err();
+            let mut asked = shell.0.lock().unwrap();
+            if setting.is_some() {
+                assert!(asked.is_empty());
+                assert!(
+                    error.contains("dashscope/qwen-plus")
+                        && error.contains("$5")
+                        && error.contains("상한을 적용할 수 없어요")
+                );
+            } else {
+                assert_eq!(error, "Cancelled by the user.");
+                let prompt = asked
+                    .pop()
+                    .expect("unpriced API use needs a native question");
+                assert!(prompt.lines().next().unwrap().contains("총비용 상한 없이"));
+                assert!(prompt.contains("단가 미확인: dashscope/qwen-plus"));
+                assert_eq!(prompt.contains("단가 확인 모델만 상한"), mixed);
+            }
+        }
+    }
 }
 
 #[test]

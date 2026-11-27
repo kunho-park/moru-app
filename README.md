@@ -131,11 +131,11 @@ Once a pack is checked, the app asks moru.gg whether it is already translated in
 
 **Preview 0.1.9 — spending you set, fallbacks, updates, and sharing back:**
 
-- **Budget:** Before each paid attempt the app checks whether its maximum charge fits the cap in the start question (*Cap: $n*). Choose an estimate-based cap or a dollar amount under *Settings → Translation → Budget cap*. The provider's invoice is authoritative: a crash during a streaming call can leave its charge unrecorded.
-  - Each attempt reserves the most it can cost and settles at the actual cost. A failed attempt that was billed still counts.
+- **Budget:** For API models with known prices, the app reserves the maximum cost before each attempt and settles at actual usage, including billed failures. Choose *As estimated* or a dollar amount under *Settings → Translation → Budget cap*. A crash during a streaming call can leave its charge unrecorded; check the provider's bill for the actual total.
+  - **Unknown does not mean free.** If translation or term work can call an API model without rates (including a fallback, e.g. `dashscope/qwen-plus`), a fixed dollar cap blocks start and resume before inference. With *As estimated*, the native question names the unpriced model and asks whether to proceed **without a total spending cap**. Any recorded cost or limit then covers only priced models.
   - With a reasoning level set, the estimate counts that level's thinking on each call of the model that has it, and still shows.
   - When the next call can't fit, the job pauses as *Budget reached* with spent / cap, the lines left and their estimate. *Resume* asks again with the new cap.
-  - Local models and plan sign-ins have no cap.
+  - Local models do not incur API charges. ChatGPT plan usage is quota, not per-token billing; explicit [OpenRouter free variants](https://openrouter.ai/docs/guides/routing/model-variants/free) and its [free router](https://openrouter.ai/docs/guides/routing/routers/free-router) are distinct from APIs whose price is unknown.
   - Anthropic and DeepSeek routes send the first batch alone so the prompt cache is written once, then fan out.
 - **Slow · Batch API:** Available for Anthropic and OpenAI API keys. The estimate uses the provider's batch rates, without assuming a prompt-cache discount. Each submission can take up to 24 hours.
   - Pausing stops new submissions without waiting for batches already with the provider. Those may still be billed; resume to collect their results.

@@ -47,7 +47,7 @@ const settings: Settings = {
 const figures = [{ low: 59.36, high: 194.85 }, { low: 112.6, high: 354.58 }];
 
 /** `held` keeps every check out until the test lets it answer. */
-function workbench(held?: Promise<void>) {
+function workbench(held?: Promise<void>, quoted: Partial<Pick<Scan, 'unpriced_api' | 'slow_unpriced_api'>> = {}) {
   const checks: unknown[] = [];
   const client = {
     kind: 'native',
@@ -58,6 +58,7 @@ function workbench(held?: Promise<void>) {
         const scan: Scan = {
           folder, source: 'en_us', target: 'ko_kr', files: 12, entries: 340, existing: 0, pending: 340, unsupported: [],
           manual_review: [], minecraft_version: '1.21.1', estimate_expected_usd: figure.low, estimate_conservative_usd: figure.high,
+          ...quoted,
         };
         return scan;
       }
@@ -108,6 +109,23 @@ test('the start row shows the figure with a level set, and a new level checks th
   expect(wb.checkDue).toBe(true);
   expect(await wb.scanSelected()).toBe(true);
   await wb.saveSettingsPatch({ model_efforts: { [model]: 'high', 'anthropic/claude-sonnet-5-5': 'low' } });
+  expect(wb.checkDue).toBe(true);
+});
+
+test('an unpriced API used for terms is not advertised as a free local job', async () => {
+  const { wb } = workbench(undefined, { unpriced_api: true });
+  wb.settings = { ...settings, translate_model: 'ollama/local', terms_model: 'dashscope/qwen-plus' };
+  await wb.scanSelected();
+  expect(startRow(wb)).toContain(wb.text.unpricedApi);
+  expect(startRow(wb)).not.toContain(wb.text.localCost);
+});
+
+test('adding an unpriced fallback invalidates the old estimate', async () => {
+  const { wb } = workbench();
+  await wb.scanSelected();
+  expect(wb.checked).not.toBeNull();
+  await wb.saveSettingsPatch({ fallbacks: { translate_model: ['dashscope/qwen-plus'] } });
+  expect(wb.checked).toBeNull();
   expect(wb.checkDue).toBe(true);
 });
 

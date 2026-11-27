@@ -412,28 +412,7 @@ impl<'a> Run<'a> {
         else {
             return Ok(None);
         };
-        // A model that left the catalog since the job froze it is no stand-in.
-        let stand_ins = |chain: &[Fallback]| -> Vec<(moru_llm::Model, Option<moru_llm::Effort>)> {
-            chain
-                .iter()
-                .filter_map(|fallback| {
-                    Some((
-                        self.wb.resolve_model(&fallback.model).ok()?,
-                        fallback.effort,
-                    ))
-                })
-                .collect()
-        };
-        let translate_stand_ins = stand_ins(&options.fallbacks);
-        let term_stand_ins = if terms.model.is_some() {
-            stand_ins(&options.terms_fallbacks)
-        } else {
-            Vec::new()
-        };
-        let named = RunFallbacks {
-            translate: translate_stand_ins.clone(),
-            terms: term_stand_ins.clone(),
-        };
+        let named = RunFallbacks::resolve(self.wb, options, &terms);
         // What the job may spend in all, from what its journal says it spent.
         let priced = facts.clone();
         let models = budget::RunModels::of_job(&priced, options, &pair, &terms, &named);
@@ -498,7 +477,7 @@ impl<'a> Run<'a> {
         else {
             return Ok(None);
         };
-        let Some(stand_ins) = self.connect_stand_ins(translate_stand_ins)? else {
+        let Some(stand_ins) = self.connect_stand_ins(&named.translate)? else {
             return Ok(None);
         };
         let model = self.chain(ChainRole::Translate, model, stand_ins);
@@ -514,7 +493,7 @@ impl<'a> Run<'a> {
                 else {
                     return Ok(None);
                 };
-                let Some(stand_ins) = self.connect_stand_ins(term_stand_ins)? else {
+                let Some(stand_ins) = self.connect_stand_ins(&named.terms)? else {
                     return Ok(None);
                 };
                 Some(self.chain(ChainRole::Terms, client, stand_ins))
@@ -687,11 +666,11 @@ impl<'a> Run<'a> {
     /// now is left out rather than stopping the run. `None` once it stops.
     fn connect_stand_ins(
         &self,
-        stand_ins: Vec<(moru_llm::Model, Option<moru_llm::Effort>)>,
+        stand_ins: &[(moru_llm::Model, Option<moru_llm::Effort>)],
     ) -> Result<Option<Vec<ApprovedClient>>, String> {
         let mut clients = Vec::with_capacity(stand_ins.len());
         for (model, effort) in stand_ins {
-            match self.interruptible(self.wb.connect_model_with_effort(model, effort)) {
+            match self.interruptible(self.wb.connect_model_with_effort(model.clone(), *effort)) {
                 Ok(Some(client)) => clients.push(client),
                 Ok(None) => return Ok(None),
                 Err(_) => {}

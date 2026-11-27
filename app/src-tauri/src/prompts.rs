@@ -3,7 +3,7 @@
 
 use moru_llm::Model;
 
-use crate::models::{is_chatgpt, is_local_provider, rated};
+use crate::models::{free_api, is_chatgpt, is_local_provider, rated};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lang {
@@ -175,6 +175,16 @@ pub(crate) fn price(lang: Lang, model: &Model) -> String {
                 "ChatGPT plan",
                 "ChatGPT プラン",
                 "ChatGPT 套餐",
+            ])
+            .into();
+    }
+    if free_api(model) {
+        return lang
+            .pick([
+                "무료 API · $0",
+                "Free API · $0",
+                "無料 API · $0",
+                "免费 API · $0",
             ])
             .into();
     }

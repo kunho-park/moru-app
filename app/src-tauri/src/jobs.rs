@@ -72,6 +72,8 @@ pub(crate) struct StartEstimate {
     estimate_conservative_usd: Option<f64>,
     slow_expected_usd: Option<f64>,
     slow_conservative_usd: Option<f64>,
+    unpriced_api: bool,
+    slow_unpriced_api: bool,
 }
 
 #[derive(Serialize)]
@@ -378,6 +380,23 @@ pub(crate) struct RunFallbacks {
 }
 
 impl RunFallbacks {
+    fn resolve(wb: &Workbench, options: &JobOptions, terms: &TermWork) -> Self {
+        let chain = |frozen: &[moru_translate::job::Fallback]| {
+            frozen
+                .iter()
+                .filter_map(|item| Some((wb.resolve_model(&item.model).ok()?, item.effort)))
+                .collect()
+        };
+        Self {
+            translate: chain(&options.fallbacks),
+            terms: if terms.model.is_some() {
+                chain(&options.terms_fallbacks)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
     fn local(&self) -> bool {
         self.translate
             .iter()
@@ -462,22 +481,26 @@ impl Workbench {
         ) else {
             return StartEstimate::default();
         };
-        let fallbacks = RunFallbacks::default();
+        let fallbacks = RunFallbacks::resolve(self, &options, &terms);
         let streamed = budget::RunModels::of_job(&model, &options, pair, &terms, &fallbacks);
         // Slow figures only where the route has a batch endpoint.
-        let slow = budget::Slow::of(&model, pair).and_then(|slow| {
-            budget::RunModels {
-                slow: Some(slow),
-                ..streamed
-            }
-            .estimate(&scan.work)
-        });
-        let streamed = streamed.estimate(&scan.work);
+        let (slow, slow_unpriced_api) =
+            budget::Slow::of(&model, pair).map_or((None, false), |slow| {
+                let models = budget::RunModels {
+                    slow: Some(slow),
+                    ..streamed
+                };
+                let (amount, unknown) = models.quote(&scan.work);
+                (amount, unknown.is_some())
+            });
+        let (streamed, unknown) = streamed.quote(&scan.work);
         StartEstimate {
             estimate_expected_usd: streamed.map(|pair| pair.0),
             estimate_conservative_usd: streamed.map(|pair| pair.1),
             slow_expected_usd: slow.map(|pair| pair.0),
             slow_conservative_usd: slow.map(|pair| pair.1),
+            unpriced_api: unknown.is_some(),
+            slow_unpriced_api,
         }
     }
 
@@ -551,10 +574,31 @@ impl Workbench {
         mods: Option<usize>,
         slow: bool,
     ) -> Result<(), String> {
+        let lang = Lang::of(&settings.ui_locale);
+        if let (Some(model), Some(limit)) =
+            (&budget.unpriced_model, settings.translation.budget_usd)
+        {
+            let cap = usd(f64::from(limit));
+            return Err(match lang {
+                Lang::Ko => format!(
+                    "{model}의 API 단가를 몰라 {cap} 상한을 적용할 수 없어요. 단가가 있는 모델을 쓰거나, ‘견적만큼’에서 총비용 상한 없이 진행할지 확인해 주세요."
+                ),
+                Lang::En => format!(
+                    "The API price for {model} is unknown, so the {cap} cap cannot be enforced. Use a priced model or choose ‘As estimated’ to approve a run without a total cap."
+                ),
+                Lang::Ja => format!(
+                    "{model} の API 単価が不明なため、上限 {cap} を適用できません。単価が判明しているモデルを使うか、「見積もりどおり」で総額の上限なしの実行を確認してください。"
+                ),
+                Lang::Zh => format!(
+                    "{model} 的 API 单价未知，无法执行 {cap} 的上限。请使用单价已知的模型，或选择“按估算”后确认不设总额上限。"
+                ),
+            });
+        }
         // Only spending or publishing asks: local models kept private start at once.
         let term_model = terms.model.as_ref().unwrap_or(model);
         let calls = terms.chunks + terms.answers;
-        if is_local_provider(&model.provider)
+        if budget.unpriced_model.is_none()
+            && is_local_provider(&model.provider)
             && (calls == 0 || is_local_provider(&term_model.provider))
             && fallbacks.local()
             && !upload
@@ -573,7 +617,6 @@ impl Workbench {
         // count them; a resume leaves out what the journal already paid for.
         let (files, _, _, _) = scan.counts();
         let (files, lines) = (count(files), count(budget.work.pending));
-        let lang = Lang::of(&settings.ui_locale);
         let title = if resume {
             lang.pick([
                 "이어서 번역",
@@ -585,11 +628,15 @@ impl Workbench {
             lang.pick(["번역 시작", "Start translation", "翻訳を開始", "开始翻译"])
         };
         let (name, pair) = (&model.name, format!("{} → {}", pair.source, pair.target));
-        let question = match lang {
-            Lang::Ko => format!("{name} 모델로 {lines}줄을 번역할까요?"),
-            Lang::En => format!("Translate {lines} lines with {name}?"),
-            Lang::Ja => format!("{name} で {lines} 行を翻訳しますか？"),
-            Lang::Zh => format!("使用 {name} 翻译 {lines} 行吗？"),
+        let question = match (lang, budget.unpriced_model.is_some()) {
+            (Lang::Ko, true) => format!("총비용 상한 없이 {lines}줄을 번역할까요?"),
+            (Lang::En, true) => format!("Translate {lines} lines without a total spending cap?"),
+            (Lang::Ja, true) => format!("総額の上限なしで {lines} 行を翻訳しますか？"),
+            (Lang::Zh, true) => format!("不设总费用上限，翻译 {lines} 行吗？"),
+            (Lang::Ko, false) => format!("{name} 모델로 {lines}줄을 번역할까요?"),
+            (Lang::En, false) => format!("Translate {lines} lines with {name}?"),
+            (Lang::Ja, false) => format!("{name} で {lines} 行を翻訳しますか？"),
+            (Lang::Zh, false) => format!("使用 {name} 翻译 {lines} 行吗？"),
         };
         let mut counts = match lang {
             Lang::Ko => format!("{place} · {pair} · 파일 {files}"),

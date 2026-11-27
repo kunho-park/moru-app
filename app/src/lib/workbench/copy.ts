@@ -114,6 +114,8 @@ const words = {
   translateAnyway: ['그래도 번역', 'Translate anyway', 'それでも翻訳', '仍然翻译'],
   estimate: ['예상 비용', 'Estimated cost', '見積もり', '预估费用'],
   noEstimate: ['비용 추정 없음', 'No cost estimate', '費用見積もりなし', '暂无费用估算'],
+  unpricedApi: ['API 단가 미확인 · 총비용 상한 적용 불가', 'Unknown API price · no total cap', 'API 単価不明 · 総額の上限なし', 'API 单价未知 · 无法限制总费用'],
+  pricedOnly: ['단가 확인 모델만', 'Priced models only', '単価が判明したモデルのみ', '仅已知单价的模型'],
   apiCost: ['API 기준 비용', 'API list-price cost', 'API 価格換算', '按 API 标价计算'],
   localCost: ['로컬 · $0', 'Local · $0', 'ローカル · $0', '本地 · $0'],
   start: ['번역 시작', 'Start translation', '翻訳を開始', '开始翻译'],

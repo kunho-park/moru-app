@@ -250,9 +250,13 @@
               <td><button class="model-trigger" type="button" id={`${id}-${key}`} aria-expanded={picking && role === key}
                 disabled={busy} onclick={() => picking && role === key ? closePicker() : openPicker(key)}>
                 <span>{value ? named(value) : key === 'terms_model' ? copy.sameAsTranslate : key === 'review_merge_model' ? copy.sameAsReview : key === 'summarize_model' ? copy.sameAsLead : wb.text.noModel}</span><ChevronRight size={14}/></button></td>
-              <td class="numeric" title={value && fact?.context_tokens == null ? columns[2] : undefined}>{!value ? '' : fact?.context_tokens == null ? '—' : wb.number(fact.context_tokens)}</td>
+              <td class="numeric amount" title={value && fact?.context_tokens == null ? columns[2] : undefined}>{!value ? '' : fact?.context_tokens == null ? '—' : wb.number(fact.context_tokens)}</td>
               <td class="numeric" title={value && !onDevice && (fact?.input_usd_per_m == null || fact.output_usd_per_m == null) ? columns[2] : undefined}>
-                {#if !value}{:else if onDevice}{usd.format(0)} · {copy.local}{:else if fact?.input_usd_per_m == null || fact.output_usd_per_m == null}—{:else}{usd.format(fact.input_usd_per_m)} / {usd.format(fact.output_usd_per_m)}{/if}
+                {#if value}
+                  {#if onDevice}<span class="amount">{usd.format(0)}</span> · {copy.local}
+                  {:else if fact?.input_usd_per_m == null || fact.output_usd_per_m == null}—
+                  {:else}<span class="amount">{usd.format(fact.input_usd_per_m)}</span> / <span class="amount">{usd.format(fact.output_usd_per_m)}</span>{/if}
+                {/if}
               </td>
               <td class="fallbacks" title={stand.join('\n') || undefined}>{stand.length ? stand.map(named).join(' · ') : '—'}</td>
               <td class={['state', { ok: routeState(value, key) === copy.connected }]}>{routeState(value, key)}</td>
@@ -445,7 +449,10 @@
   tbody tr { height: 52px; }
   thead th { background: var(--surface); font-size: var(--text-xs); font-weight: 500; color: var(--fg-muted); }
   .numeric { text-align: end; font-variant-numeric: tabular-nums; color: var(--fg-muted); font-size: var(--text-xs); }
+  .amount { white-space: nowrap; }
   table th:nth-child(3) { width: 30%; }
+  table th:nth-child(5) { width: max(14ch, 14%); }
+  @container (max-width: 720px) { th, td { padding-inline: 6px; } }
   @container (max-width: 565px) { th, td { padding: 7px 5px; } .numeric, .fallbacks { display: none; } }
   .presets, .slots { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: var(--space-2); }
   .saved-preset { display: inline-flex; align-items: center; }

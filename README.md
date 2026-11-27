@@ -131,17 +131,16 @@ Once a pack is checked, the app asks moru.gg whether it is already translated in
 
 **Preview 0.1.9 — spending you set, fallbacks, updates, and sharing back:**
 
-- **Budget:** A paid job never spends past the cap its start question shows (*Cap: $n*). The cap is *As estimated* (the conservative estimate, rounded up to the cent) or your own amount under *Settings → Translation → Budget cap*.
+- **Budget:** Before each paid attempt the app checks whether its maximum charge fits the cap in the start question (*Cap: $n*). Choose an estimate-based cap or a dollar amount under *Settings → Translation → Budget cap*. The provider's invoice is authoritative: a crash during a streaming call can leave its charge unrecorded.
   - Each attempt reserves the most it can cost and settles at the actual cost. A failed attempt that was billed still counts.
   - With a reasoning level set, the estimate counts that level's thinking on each call of the model that has it, and still shows.
   - When the next call can't fit, the job pauses as *Budget reached* with spent / cap, the lines left and their estimate. *Resume* asks again with the new cap.
   - Local models and plan sign-ins have no cap.
   - Anthropic and DeepSeek routes send the first batch alone so the prompt cache is written once, then fan out.
-- **Slow · Batch API:** On the start row with an Anthropic or OpenAI API key, at half price and up to 24 hours.
-  - Lines go to the provider's batch endpoint a wave at a time.
-  - Pausing stops new submissions; batches already submitted are still collected.
-  - Stopping or deleting the job cancels them; the delete question counts them.
-  - A job reopened after a restart picks up its batches without sending them again.
+- **Slow · Batch API:** Available for Anthropic and OpenAI API keys. The estimate uses the provider's batch rates, without assuming a prompt-cache discount. Each submission can take up to 24 hours.
+  - Pausing stops new submissions without waiting for batches already with the provider. Those may still be billed; resume to collect their results.
+  - If a submission loses its reply, the app looks for that submission before it sends the work again. If it still can't determine the outcome after 25 hours, it counts the reserved amount as spent.
+  - Stop and delete request cancellation only for batches the app can identify as its own. The delete notice counts any batches that could not be cancelled.
 - **Models:** Each role can have up to two fallbacks: local models fall back only to local ones, cloud only to cloud.
   - A fallback takes over when the primary is out of quota, rejects the key, no longer exists, or keeps refusing for 2 minutes. The run, the AI review card and *Retranslate* show *Fallback model · X*.
   - A paid fallback is used only when its question names it: the start question, the AI review question for review and merging, or the retranslate question. *Retranslate* uses the *Review* model's chain, else the job's own model and the fallbacks it started with.
@@ -153,7 +152,7 @@ Once a pack is checked, the app asks moru.gg whether it is already translated in
 - **Text in code:** The scan reads each mod's classes for display text built in Java, which no language file or resource pack can reach. The scan line shows *Text in code N · mods M*, and the completion card lists them per mod. With *Untranslatable reports* on and signed in, one short report per mod goes to moru.gg, whose mod page shows the count with its version.
 - **Per-mod sharing:** Signed in, publishing a pack also shares each mod's own resource pack (*Also share each mod’s resource pack*).
   - Only mods identified on CurseForge are shared: from the launcher's records, else by the jar's CurseForge fingerprint looked up through moru.gg. Only the fingerprint number leaves your computer.
-  - The publish question counts them, and the receipt reads *Per mod N · skipped M*.
+  - The publish question counts the mods. The pack receipt appears first and updates as mod sharing finishes. *No response* means the server may already have registered those packs; the app does not submit them again automatically.
 
 `moru translate` reuses validated lines from the same language pair and glossary. `--no-tm` skips the memory.
 To bring over 1.4.0's memory, run `moru tm import-v1` (or pass the path to `tm.sqlite3`). It reads the old file without changing it

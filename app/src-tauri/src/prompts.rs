@@ -78,8 +78,9 @@ pub(crate) struct JobsToDelete<'a> {
     pub(crate) published: usize,
     pub(crate) site: Option<&'a str>,
     pub(crate) bytes: Option<u64>,
-    /// Slow-mode batches still out that deleting cancels.
-    pub(crate) remote: usize,
+    pub(crate) confirmed_batches: usize,
+    pub(crate) unverified_batches: usize,
+    pub(crate) pending_submissions: usize,
 }
 
 /// The one prompt before jobs are deleted.
@@ -110,14 +111,32 @@ pub(crate) fn delete_jobs(lang: Lang, jobs: &JobsToDelete<'_>) -> (&'static str,
     })
     .collect();
     lines.push(states.join(" · "));
-    if jobs.remote > 0 {
-        let n = count(jobs.remote);
+    if jobs.confirmed_batches > 0 {
+        let n = count(jobs.confirmed_batches);
         lines.push(match lang {
             Lang::Ko => format!("제출된 배치 {n}개 취소"),
-            Lang::En if jobs.remote == 1 => "Cancel 1 submitted batch".to_owned(),
+            Lang::En if jobs.confirmed_batches == 1 => "Cancel 1 submitted batch".to_owned(),
             Lang::En => format!("Cancel {n} submitted batches"),
             Lang::Ja => format!("送信済みバッチ {n} 件を取消"),
             Lang::Zh => format!("取消已提交的批次 {n} 个"),
+        });
+    }
+    if jobs.unverified_batches > 0 {
+        let n = count(jobs.unverified_batches);
+        lines.push(match lang {
+            Lang::Ko => format!("주인 미확인 배치 {n} · 취소 안 함"),
+            Lang::En => format!("Unverified batches left running: {n}"),
+            Lang::Ja => format!("所有者未確認のバッチ {n} · 取り消さず"),
+            Lang::Zh => format!("未确认归属的批次 {n} · 不取消"),
+        });
+    }
+    if jobs.pending_submissions > 0 {
+        let n = count(jobs.pending_submissions);
+        lines.push(match lang {
+            Lang::Ko => format!("제출 응답 없음 {n}건 · 내 배치로 확인되면 취소"),
+            Lang::En => format!("Submissions to look up: {n} · cancel only if verified"),
+            Lang::Ja => format!("送信結果未確認 {n} 件 · 自分のバッチのみ取消"),
+            Lang::Zh => format!("提交结果待确认 {n} 个 · 仅取消已确认归属的批次"),
         });
     }
     if let (1.., Some(site)) = (jobs.published, jobs.site) {
@@ -251,7 +270,9 @@ mod tests {
             published: 1,
             site: Some("moru.gg"),
             bytes: Some(12_400_000),
-            remote: 0,
+            confirmed_batches: 0,
+            unverified_batches: 0,
+            pending_submissions: 0,
         };
         assert_eq!(
             delete_jobs(Lang::Ko, &jobs),
@@ -280,7 +301,9 @@ mod tests {
             published: 0,
             site: Some("moru.gg"),
             bytes: None,
-            remote: 2,
+            confirmed_batches: 2,
+            unverified_batches: 0,
+            pending_submissions: 0,
         };
         // Batches still out are counted; deleting cancels them.
         assert_eq!(

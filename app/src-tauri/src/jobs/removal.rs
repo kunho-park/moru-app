@@ -135,6 +135,16 @@ impl Workbench {
                         .map_or(host.to_owned(), |port| format!("{host}:{port}")),
                 )
             });
+        let mut confirmed_batches = 0;
+        let mut unverified_batches = 0;
+        let mut pending_submissions = 0;
+        for record in targets.iter().flat_map(|job| &job.remote) {
+            match (record.found, &record.id) {
+                (true, _) => unverified_batches += 1,
+                (false, None) => pending_submissions += 1,
+                (false, Some(_)) => confirmed_batches += 1,
+            }
+        }
         let (title, message) = prompts::delete_jobs(
             Lang::of(&self.settings().ui_locale),
             &prompts::JobsToDelete {
@@ -144,7 +154,9 @@ impl Workbench {
                 published: targets.iter().filter(|job| job.published).count(),
                 site: site.as_deref(),
                 bytes,
-                remote: targets.iter().map(|job| job.remote.len()).sum(),
+                confirmed_batches,
+                unverified_batches,
+                pending_submissions,
             },
         );
         self.approve(title, message).await?;

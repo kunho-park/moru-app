@@ -512,9 +512,21 @@ async fn deleting_a_slow_job_counts_its_batches_and_goes_even_when_they_cannot_b
             None,
         )
         .unwrap();
+    job.checkpoint
+        .record_remote(&RemoteRecord {
+            id: None,
+            ..out("pending")
+        })
+        .unwrap();
 
     let deletion = f.wb.delete_jobs(ids(&["slow"])).await.unwrap();
-    assert!(f.asked()[0].1.contains("제출된 배치 1개 취소"));
+    let asked = f.asked();
+    assert!(asked[0].1.contains("제출된 배치 1개 취소"));
+    assert!(
+        asked[0]
+            .1
+            .contains("제출 응답 없음 1건 · 내 배치로 확인되면 취소")
+    );
     // A local route has no batch endpoint to cancel through: the job goes
     // anyway, and the result says what may still run.
     assert_eq!(deletion.deleted, ["slow"]);
@@ -522,7 +534,7 @@ async fn deleting_a_slow_job_counts_its_batches_and_goes_even_when_they_cannot_b
     let [left] = deletion.remote_left.as_slice() else {
         panic!("{:?}", deletion.remote_left);
     };
-    assert_eq!((left.id.as_str(), left.batches), ("slow", 1));
+    assert_eq!((left.id.as_str(), left.batches), ("slow", 2));
     assert!(!left.detail.is_empty());
 }
 
@@ -555,6 +567,9 @@ async fn deleting_a_job_never_cancels_a_batch_it_has_not_verified() {
         .unwrap();
 
     let deletion = f.wb.delete_jobs(ids(&["unverified"])).await.unwrap();
+    let asked = f.asked();
+    assert!(asked[0].1.contains("주인 미확인 배치 1 · 취소 안 함"));
+    assert!(!asked[0].1.contains("제출된 배치 1개 취소"));
     assert_eq!(deletion.deleted, ["unverified"]);
     let [left] = deletion.remote_left.as_slice() else {
         panic!("{:?}", deletion.remote_left);

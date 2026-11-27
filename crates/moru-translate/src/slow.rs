@@ -274,6 +274,13 @@ struct Remote {
     busy: bool,
 }
 
+struct SubmitWait {
+    wake: Instant,
+    deadline: Instant,
+    resume_at_ms: Option<u64>,
+    message: String,
+}
+
 #[derive(Default)]
 struct State {
     next_id: u64,
@@ -303,9 +310,8 @@ struct State {
     systems: Vec<Arc<Vec<String>>>,
     /// A submission is being admitted or sent.
     sending: bool,
-    /// The provider throttled the last submission, or could not be reached:
-    /// none before this.
-    submit_after: Option<Instant>,
+    /// Wake at the next permitted retry or the pause deadline, whichever comes first.
+    submit_wait: Option<SubmitWait>,
     /// The wait after the next one.
     backoff: Duration,
     /// Since when submissions have kept failing that way.
@@ -590,17 +596,28 @@ impl Slow {
 
     /// The next submission, once every task waits: queued requests, in
     /// order, as many as one batch holds.
-    fn next_chunk(&self) -> Option<Chunk> {
+    fn next_chunk(&self, run: &Drive<'_>) -> Option<Chunk> {
         let mut guard = self.lock();
         let state = &mut *guard;
-        // A wait that has passed is over: it never wakes the driver again.
         let now = Instant::now();
-        if state.submit_after.is_some_and(|at| at <= now) {
-            state.submit_after = None;
+        if let Some(wait) = state.submit_wait.take_if(|wait| wait.wake <= now)
+            && now >= wait.deadline
+        {
+            drop(guard);
+            (run.interrupt)(Pause {
+                reason: if wait.resume_at_ms.is_some() {
+                    PauseReason::RateLimit
+                } else {
+                    PauseReason::Unreachable
+                },
+                resume_at_ms: wait.resume_at_ms,
+                detail: detail(&wait.message),
+            });
+            return None;
         }
         if state.closed
             || state.sending
-            || state.submit_after.is_some()
+            || state.submit_wait.is_some()
             || state.tasks.values().any(|&waiting| waiting == 0)
         {
             return None;
@@ -688,7 +705,7 @@ impl Slow {
             Admission::Unlisted(error) => {
                 // Nothing went out: the requests stay queued.
                 self.lock().sending = false;
-                self.refused(&error, run);
+                self.refused(error, run);
                 return None;
             }
         };
@@ -853,7 +870,7 @@ impl Slow {
                 state.sending = false;
                 requeue(&mut state, queued);
                 drop(state);
-                self.refused(&error, run);
+                self.refused(error, run);
             }
         }
         self.announce(run);
@@ -865,7 +882,7 @@ impl Slow {
     /// the provider's reason. Throttled or out of reach, the next submission
     /// waits, each wait twice the last up to `poll_max`, and the job pauses
     /// once that has gone on for `give_up`.
-    fn refused(&self, error: &BatchError, run: &Drive<'_>) {
+    fn refused(&self, error: BatchError, run: &Drive<'_>) {
         let out_of_credit = self.out_of_credit(error.status, &error.message);
         if out_of_credit.is_some() || !error.transient {
             (run.interrupt)(out_of_credit.unwrap_or_else(|| refused_outright(&error.message)));
@@ -876,28 +893,21 @@ impl Slow {
         let wait = state
             .backoff
             .max(Duration::from_millis(error.retry_after_ms.unwrap_or(0)));
-        let until_ms = now_ms().saturating_add(millis(wait));
-        let since = *state.throttled_since.get_or_insert(now);
-        if now.duration_since(since) >= self.give_up {
-            drop(state);
-            (run.interrupt)(Pause {
-                // Throttling lifts in time; a provider out of reach may not.
-                reason: if error.status.is_some() {
-                    PauseReason::RateLimit
-                } else {
-                    PauseReason::Unreachable
-                },
-                resume_at_ms: error.status.is_some().then_some(until_ms),
-                detail: detail(&error.message),
-            });
-            return;
-        }
-        state.submit_after = Some(now + wait);
+        let wall = now_ms();
+        let deadline = *state.throttled_since.get_or_insert(now) + self.give_up;
+        let delay = wait.min(deadline.saturating_duration_since(now));
+        state.submit_wait = Some(SubmitWait {
+            wake: now + delay,
+            deadline,
+            // Pausing sooner does not shorten the provider's Retry-After.
+            resume_at_ms: error.status.map(|_| wall.saturating_add(millis(wait))),
+            message: error.message,
+        });
         state.backoff = (state.backoff * 2).min(self.poll_max);
         state.wait_shown = true;
         drop(state);
         (run.events)(&LaneEvent::SubmitWait {
-            until_ms: Some(until_ms),
+            until_ms: Some(wall.saturating_add(millis(delay))),
         });
     }
 
@@ -1077,12 +1087,10 @@ impl Slow {
         asks
     }
 
-    /// When the driver next has something to do on its own: a batch due to
-    /// be asked about, or the end of a wait before the next submission. A
-    /// lookup waiting its turn and a wait already over wake nothing; the
-    /// loop turns again when the lookup is answered or a submission ends.
+    /// Wake for a due poll or a pending submission wait. `next_chunk` consumes
+    /// an elapsed wait before another submission, even when it must pause.
     fn next_wake(&self) -> Option<Instant> {
-        let now = Instant::now();
+        // A wait can expire between admission and arming the timer.
         let state = self.lock();
         let finding = state
             .batches
@@ -1095,8 +1103,10 @@ impl Slow {
             .map(|remote| remote.next_poll)
             .chain(
                 state
-                    .submit_after
-                    .filter(|at| *at > now && !state.queued.is_empty()),
+                    .submit_wait
+                    .as_ref()
+                    .filter(|_| !state.queued.is_empty())
+                    .map(|wait| wait.wake),
             )
             .min()
     }
@@ -1541,7 +1551,7 @@ impl Slow {
     /// The run panel stops showing a wait for the next submission.
     fn end_wait(&self, run: &Drive<'_>) {
         let mut state = self.lock();
-        state.submit_after = None;
+        state.submit_wait = None;
         if std::mem::take(&mut state.wait_shown) {
             drop(state);
             (run.events)(&LaneEvent::SubmitWait { until_ms: None });
@@ -1617,7 +1627,7 @@ impl Slow {
             }
             if admissions.is_empty()
                 && submissions.is_empty()
-                && let Some(chunk) = self.next_chunk()
+                && let Some(chunk) = self.next_chunk(run)
             {
                 admissions.push(self.admit(chunk, run));
             }

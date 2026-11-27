@@ -1370,6 +1370,49 @@ async fn throttled_submissions_wait_then_pause_with_when_to_try_again() {
 }
 
 #[tokio::test]
+async fn a_long_retry_after_pauses_at_the_job_deadline_without_resubmitting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = new_job(dir.path(), options());
+    let remote = FakeRemote::new(echo);
+    let retry_after_ms = 3_600_000;
+    remote.lock().plans.push_back(Plan::Refuse(BatchError {
+        retry_after_ms: Some(retry_after_ms),
+        ..turned_away(Some(429), "Too many requests")
+    }));
+    let deadline = Duration::from_millis(30);
+    let before = now_ms();
+    let started = tokio::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_with(
+            &mut job,
+            &pack(),
+            &BatchModel::new(&remote),
+            &JobControl::new(),
+            &|_| {},
+            TransportPolicy {
+                capacity_give_up: deadline,
+                ..transport()
+            },
+        ),
+    )
+    .await
+    .expect("the job must not wait an hour to pause");
+    let Stop::Paused(pause) = outcome.stop else {
+        panic!("expected a rate-limit pause");
+    };
+    assert_eq!(pause.reason, PauseReason::RateLimit);
+    assert!(started.elapsed() >= deadline);
+    assert!(
+        pause
+            .resume_at_ms
+            .is_some_and(|at| at >= before + retry_after_ms)
+    );
+    // A second attempt would have succeeded; it must not bypass Retry-After.
+    assert!(remote.rounds().is_empty());
+}
+
+#[tokio::test]
 async fn a_submission_refused_for_credit_pauses_as_quota() {
     for refusal in [
         // OpenAI says so with a throttling status.

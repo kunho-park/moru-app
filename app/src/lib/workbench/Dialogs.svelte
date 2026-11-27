@@ -42,7 +42,12 @@
         {@const mode = request.kind}
         {@const run = request.run}
         {#if run.total != null}<p class="factline">{wb.number(run.done)} / {wb.number(run.total)}</p>{/if}
-        {@render confirm(wb.text[titles[mode]], () => { wb.close(); return wb.signal(wb.liveId, mode); })}
+        {@render confirm(wb.text[titles[mode]], () => {
+          if (run !== wb.live) return;
+          // Closing clears the request that supplies both the run and the mode.
+          void wb.signal(wb.liveId, mode);
+          wb.close();
+        })}
       {:else}
         <p class="factline">{job ? wb.text[wb.jobStatus(job)] : wb.text.noJob}</p>
       {/if}

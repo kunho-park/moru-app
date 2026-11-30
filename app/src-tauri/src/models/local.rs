@@ -34,6 +34,21 @@ async fn metadata<T: DeserializeOwned>(req: RequestBuilder) -> Result<T, String>
     serde_json::from_slice(&bytes).map_err(|_| "로컬 모델 정보 형식을 확인할 수 없어요.".into())
 }
 
+/// An absent runner should cost a moment: Windows takes about two seconds to
+/// refuse a loopback connection, and setup asks every runner.
+async fn listening(origin: &url::Url) -> bool {
+    let Ok(addresses) = origin.socket_addrs(|| None) else {
+        return false;
+    };
+    for address in addresses {
+        let connect = tokio::net::TcpStream::connect(address);
+        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(500), connect).await {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Deserialize)]
 struct OllamaTags {
     models: Vec<OllamaName>,
@@ -172,6 +187,9 @@ pub(super) async fn list(
     query: &str,
 ) -> Result<(), String> {
     let (origin, _) = wb.local_route(provider)?;
+    if !listening(&origin).await {
+        return Err("로컬 모델 서버에 연결할 수 없어요.".into());
+    }
     if provider == "lm-studio"
         && let Ok(native) = lm_studio(wb).await
     {

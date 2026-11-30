@@ -166,11 +166,15 @@ impl Workbench {
     /// plan, and the models each local runner lists. Nothing is sent to a
     /// paid provider; a runner that is not running lists nothing.
     pub async fn model_connections(&self) -> Result<Connections, String> {
-        let mut connections = Connections::default();
-        if !self.0.environment.portable() {
+        let cloud = async {
+            let mut keys = Vec::new();
+            let mut chatgpt = Vec::new();
+            if self.0.environment.portable() {
+                return (keys, chatgpt);
+            }
             for provider in PUBLIC {
                 if self.provider_key_ready(provider).await.unwrap_or(false) {
-                    connections.keys.push((*provider).to_owned());
+                    keys.push((*provider).to_owned());
                 }
             }
             if self.0.chatgpt.configured()
@@ -180,20 +184,31 @@ impl Workbench {
                 )
                 && let Ok(models) = self.0.chatgpt.catalog().await
             {
-                connections.chatgpt = models
+                chatgpt = models
                     .into_iter()
                     .map(|model| format!("{CHATGPT_PROVIDER}/{}", model.id))
                     .collect();
             }
-        }
-        for provider in super::LOCALS {
-            let mut rows = Vec::new();
-            if local::list(self, &mut rows, provider, "").await.is_ok() && !rows.is_empty() {
-                connections.local.push(
-                    (*provider).to_owned(),
-                    rows.into_iter().map(|row| row.id).collect(),
-                );
-            }
+            (keys, chatgpt)
+        };
+        // Asked together: each runner that isn't there takes its own time to refuse.
+        let runners =
+            futures_util::future::join_all(super::LOCALS.iter().map(|provider| async move {
+                let mut rows = Vec::new();
+                let listed = local::list(self, &mut rows, provider, "").await.is_ok();
+                (listed && !rows.is_empty()).then(|| {
+                    let models: Vec<String> = rows.into_iter().map(|row| row.id).collect();
+                    ((*provider).to_owned(), models)
+                })
+            }));
+        let ((keys, chatgpt), runners) = tokio::join!(cloud, runners);
+        let mut connections = Connections {
+            keys,
+            chatgpt,
+            ..Connections::default()
+        };
+        for (provider, models) in runners.into_iter().flatten() {
+            connections.local.push(provider, models);
         }
         Ok(connections)
     }

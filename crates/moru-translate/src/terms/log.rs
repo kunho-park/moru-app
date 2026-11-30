@@ -91,6 +91,8 @@ impl TermLog {
         }
         file.write_all(&line)?;
         file.sync_data()?;
+        // Windows cannot replace the destination while this writer is open.
+        drop(file);
         state.lines += 1;
         if state.lines > MAX_MESSAGES + SLACK {
             state.lines = self.keep_last()?;

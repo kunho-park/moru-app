@@ -954,9 +954,20 @@ async fn rounds_are_cut_to_the_providers_limits() {
     let files = pack();
     let remote = FakeRemote::new(echo);
     remote.lock().limits.requests = 3;
+    remote.hold(true);
     let model = BatchModel::new(&remote);
     let mut job = new_job(dir.path(), options());
-    let outcome = run(&mut job, &files, &model, &JobControl::new(), &|_| {}).await;
+    let events = |event: &LaneEvent| {
+        if matches!(event, LaneEvent::RemoteBatches { batches: 2.., .. }) {
+            remote.hold(false);
+        }
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        run(&mut job, &files, &model, &JobControl::new(), &events),
+    )
+    .await
+    .expect("the second batch is submitted while the first is still running");
     assert_eq!(outcome.stop, Stop::Completed);
     let rounds: Vec<usize> = remote.rounds().iter().map(Vec::len).collect();
     assert_eq!(rounds, [3, 1]);

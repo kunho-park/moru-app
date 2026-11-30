@@ -26,28 +26,57 @@ pub(super) struct PickedPath {
 
 #[derive(Clone, PartialEq, Eq)]
 struct Identity {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     device: u64,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     inode: u64,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    created: Option<u64>,
+    #[cfg(not(any(unix, windows)))]
     created: Option<std::time::SystemTime>,
 }
 
 impl Identity {
-    fn of(metadata: &Metadata) -> Self {
+    fn of(_path: &Path, metadata: &Metadata) -> Result<(Self, u64), String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            Self {
-                device: metadata.dev(),
-                inode: metadata.ino(),
+            Ok((
+                Self {
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                },
+                metadata.nlink(),
+            ))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = fs::OpenOptions::new()
+                .access_mode(0)
+                .custom_flags(0x0200_0000 | 0x0020_0000)
+                .open(_path)
+                .map_err(detail)?;
+            let info = winapi_util::file::information(file).map_err(detail)?;
+            if info.file_attributes() & 0x0400 != 0 || is_link(metadata) {
+                return Err("The selected path moved or was replaced. Choose it again.".into());
             }
+            Ok((
+                Self {
+                    device: info.volume_serial_number(),
+                    inode: info.file_index(),
+                    created: info.creation_time(),
+                },
+                info.number_of_links(),
+            ))
         }
-        #[cfg(not(unix))]
-        Self {
-            created: metadata.created().ok(),
-        }
+        #[cfg(not(any(unix, windows)))]
+        Ok((
+            Self {
+                created: metadata.created().ok(),
+            },
+            1,
+        ))
     }
 }
 
@@ -71,6 +100,7 @@ impl PickedPath {
             _ => &path,
         };
         let info = fs::symlink_metadata(authority).map_err(detail)?;
+        let (identity, links) = Identity::of(authority, &info)?;
         if info.is_file() {
             if info.len() > MAX_INPUT_FILE {
                 return Err(
@@ -78,11 +108,11 @@ impl PickedPath {
                 );
             }
             if existing_save {
-                check_single_link(&info)?;
+                check_single_link(links)?;
             }
         }
         Ok(Self {
-            identity: Identity::of(&info),
+            identity,
             path,
             kind,
             existing_save,
@@ -135,17 +165,10 @@ fn metadata(path: &Path) -> Result<Option<Metadata>, String> {
     }
 }
 
-#[cfg(unix)]
-fn check_single_link(info: &Metadata) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-    if info.nlink() != 1 {
+fn check_single_link(links: u64) -> Result<(), String> {
+    if links != 1 {
         return Err("Tool-managed files cannot be hard links.".into());
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_single_link(_: &Metadata) -> Result<(), String> {
     Ok(())
 }
 
@@ -183,7 +206,7 @@ fn tree(root: &Path, writable: bool) -> Result<(), String> {
                     path.display()
                 ));
             } else if writable {
-                check_single_link(&info)?;
+                check_single_link(Identity::of(&path, &info)?.1)?;
                 if info.len() > MAX_INPUT_FILE {
                     return Err("A tool-managed file exceeds 128 MiB.".into());
                 }
@@ -210,7 +233,7 @@ fn optional_tree(path: &Path) -> Result<(), String> {
 fn optional_file(path: &Path) -> Result<(), String> {
     if let Some(info) = metadata(path)? {
         regular_file(path)?;
-        check_single_link(&info)?;
+        check_single_link(Identity::of(path, &info)?.1)?;
         if info.len() > MAX_INPUT_FILE {
             return Err("A tool-managed file exceeds 128 MiB.".into());
         }

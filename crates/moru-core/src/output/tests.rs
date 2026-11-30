@@ -184,7 +184,13 @@ fn resourcepack_lang_is_fresh_only_with_mcmeta() {
     )
     .unwrap();
     let out = join(&config.output_dir, "resourcepack/assets/m/lang/ko_kr.json");
-    assert_eq!(result.resourcepack_files, std::slice::from_ref(&out));
+    assert!(
+        result
+            .resourcepack_files
+            .iter()
+            .map(Path::new)
+            .eq([Path::new(&out)])
+    );
     assert_eq!(read_json(&out), entries(&[("a", "알파"), ("c", "감마")]));
     let mcmeta = fs::read_to_string(result.pack_mcmeta.unwrap()).unwrap();
     assert!(mcmeta.contains("\"pack_format\": 15") && mcmeta.contains("moru.gg"));
@@ -261,7 +267,13 @@ fn format_three_lang_file_is_lowercase_and_loadable() {
     )
     .unwrap();
     let out = join(&config.output_dir, "resourcepack/assets/m/lang/ko_kr.lang");
-    assert_eq!(result.resourcepack_files, std::slice::from_ref(&out));
+    assert!(
+        result
+            .resourcepack_files
+            .iter()
+            .map(Path::new)
+            .eq([Path::new(&out)])
+    );
     assert_eq!(fs::read_to_string(out).unwrap(), "a=알파");
 }
 
@@ -341,7 +353,13 @@ fn override_carries_full_merged_state() {
             &config.output_dir,
             "overrides/kubejs/assets/test/lang/ko_kr.json",
         );
-        assert_eq!(result.override_files, std::slice::from_ref(&out));
+        assert!(
+            result
+                .override_files
+                .iter()
+                .map(Path::new)
+                .eq([Path::new(&out)])
+        );
         assert_eq!(read_json(&out), entries(&[("a", "알파"), ("b", "베타")]));
         assert!(result.pack_mcmeta.is_none());
     }

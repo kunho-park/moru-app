@@ -131,6 +131,56 @@ fn grants_are_scoped_to_the_command_field_and_picker_type() {
     assert!(Input::new(&state, tool, form("base", &wrong.handle), None).is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn a_replacement_with_the_same_creation_time_loses_its_grant() {
+    use std::os::windows::fs::FileTimesExt;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let path = root.join("selected.lock");
+    fs::write(&path, "original").unwrap();
+    let original = fs::metadata(&path).unwrap();
+    let picked = PickedPath::new(&path, ToolPickKind::File, false).unwrap();
+    fs::rename(&path, root.join("original.lock")).unwrap();
+    let replacement = fs::File::create(&path).unwrap();
+    replacement
+        .set_times(
+            fs::FileTimes::new()
+                .set_created(original.created().unwrap())
+                .set_modified(original.modified().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().created().unwrap(),
+        original.created().unwrap()
+    );
+    assert!(picked.recheck().is_err());
+}
+
+#[test]
+fn writable_tool_inputs_cannot_alias_another_file() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let original = root.join("original.jsonl");
+    let alias = root.join("session.jsonl");
+    fs::write(&original, "original").unwrap();
+    fs::hard_link(&original, &alias).unwrap();
+    assert!(PickedPath::new(&alias, ToolPickKind::SaveFile, true).is_err());
+    assert!(PickedPath::new(&alias, ToolPickKind::File, false).is_ok());
+    let data = root.join("data");
+    fs::create_dir(&data).unwrap();
+    fs::hard_link(&original, data.join("memory.sqlite3")).unwrap();
+    assert!(paths::validate_data(&data).is_err());
+    fs::remove_file(data.join("memory.sqlite3")).unwrap();
+    fs::create_dir(data.join("glossaries")).unwrap();
+    fs::hard_link(&original, data.join("glossaries/terms.json")).unwrap();
+    assert!(paths::validate_data(&data).is_err());
+    fs::hard_link(&original, data.join("memory.sqlite3-wal")).unwrap();
+    assert!(paths::memory_sidecars(&data.join("memory.sqlite3")).is_err());
+    assert_eq!(fs::read_to_string(original).unwrap(), "original");
+}
+
 #[cfg(unix)]
 #[test]
 fn refuses_relocated_or_linked_inputs_and_output_parents() {

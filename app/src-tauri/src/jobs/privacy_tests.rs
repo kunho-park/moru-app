@@ -1294,3 +1294,87 @@ async fn a_vanilla_game_folder_runs_private_even_with_publishing_on() {
         }
     }
 }
+
+/// Answers every lane with each source line marked as translated, placeholders intact.
+fn echo_reply(first: &str, body: &[u8]) -> String {
+    assert_eq!(first, "POST /api/chat HTTP/1.1");
+    let request: Value = serde_json::from_slice(body).unwrap();
+    let user = request["messages"][1]["content"].as_str().unwrap();
+    let content = if user.contains("[[ ## candidates ## ]]") {
+        json!({"term_rules": []})
+    } else if user.contains("[[ ## questions ## ]]") {
+        json!({"answers": {}})
+    } else {
+        let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
+        let entries: serde_json::Map<String, Value> =
+            serde_json::from_str(entries.lines().next().unwrap()).unwrap();
+        let translations: serde_json::Map<String, Value> = entries
+            .into_iter()
+            .map(|(key, source)| (key, format!("번역 {}", source.as_str().unwrap()).into()))
+            .collect();
+        json!({"translations": translations})
+    };
+    format!(
+        "{}\n",
+        json!({"model": "fixture", "message": {"role": "assistant", "content": content.to_string()}, "done": true, "done_reason": "stop"})
+    )
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_bundled_tutorial_translates_and_saves_its_export() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    // Shipped beside the app, outside every launcher, as setup offers it.
+    let example = root.join("moru 2").join("tutorial");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources/tutorial"),
+        &example,
+    );
+    let (model, origin) = listener().await;
+    let wb = Workbench::new(
+        root.join("data"),
+        Environment::Portable {
+            fixture: example.clone(),
+            model_origin: Some(origin),
+            web_origin: None,
+        },
+        Arc::new(FixtureShell(example, Box::new(|| true))),
+    )
+    .unwrap();
+    super::preparation::community::mark_synced(&wb, &LangPair::new("en_us", "ko_kr"));
+    wb.save_settings(Settings {
+        translate_model: "ollama/fixture".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    wb.choose_example().await.unwrap();
+    wb.scan_selected("en_us".into(), "ko_kr".into())
+        .await
+        .unwrap();
+    let run = wb.start_job("en_us".into(), "ko_kr".into(), true, None, |_| {});
+    tokio::select! {
+        () = serve(model, "200 OK", "application/x-ndjson", echo_reply) => unreachable!(),
+        result = tokio::time::timeout(Duration::from_secs(30), run) => {
+            let done = result.unwrap().unwrap();
+            assert_eq!(done.job.state, JobState::Completed);
+            assert!(done.publication.is_none() && done.publication_error.is_none());
+            assert_eq!(done.export_error, None);
+            let export = done.export.expect("the tutorial's automatic export");
+            assert!(export.files.iter().any(|file| file.ends_with(".zip")), "{:?}", export.files);
+        }
+    }
+}

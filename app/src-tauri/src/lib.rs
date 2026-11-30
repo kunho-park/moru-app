@@ -55,6 +55,24 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_ID: &str = "gg.moru.workbench";
 pub const PREVIEW_APP_ID: &str = "gg.moru.desktop.preview";
 
+/// The installed app reads its tutorial pack and golden files beside the
+/// executable, `tauri dev` from the source tree. Ask Tauri: `tauri build`
+/// turns on Tauri's own `custom-protocol`, never this crate's feature of that
+/// name.
+#[inline]
+pub const fn bundled() -> bool {
+    #[cfg(feature = "native")]
+    {
+        // Settled at compile time, so the source-tree paths are not shipped.
+        const BUNDLED: bool = !tauri::is_dev();
+        BUNDLED
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        false
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum FolderPurpose {
     Modpack,
@@ -131,7 +149,7 @@ impl Environment {
 
     fn golden_dir(&self) -> PathBuf {
         if let Self::Native { example } = self
-            && cfg!(feature = "custom-protocol")
+            && bundled()
         {
             example.with_file_name("golden")
         } else {

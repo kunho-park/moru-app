@@ -416,7 +416,7 @@ fn main() -> std::process::ExitCode {
                     .path()
                     .app_local_data_dir()
                     .map_err(|error| error.to_string())?;
-                let example = if cfg!(feature = "custom-protocol") {
+                let example = if moru_desktop::bundled() {
                     app.path()
                         .resource_dir()
                         .map_err(|error| error.to_string())?
@@ -441,7 +441,7 @@ fn main() -> std::process::ExitCode {
                 .windows
                 .first()
                 .ok_or_else(|| io::Error::other("Missing workbench window configuration"))?;
-            let dev = (!cfg!(feature = "custom-protocol"))
+            let dev = (!moru_desktop::bundled())
                 .then(|| Url::parse("http://127.0.0.1:5190").expect("fixed dev origin"));
             let builder = WebviewWindowBuilder::from_config(app, config)?;
             #[cfg(target_os = "windows")]

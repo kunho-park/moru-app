@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Sync the Rust workspace and app versions and cut a release commit.
 #
-#   scripts/bump-version.sh 2.0.0            # bump + commit
-#   scripts/bump-version.sh 2.0.0 --tag      # bump + commit + tag v2.0.0
+#   scripts/bump-version.sh 2.0.0                 # bump + commit
+#   scripts/bump-version.sh 2.0.0-beta.1 --tag    # bump + commit + tag v2.0.0-beta.1
 #
 # A v2 or later tag builds .github/workflows/release.yml into a draft release,
 # which checks that every version below matches the tag.
 set -euo pipefail
 
 VERSION="${1:?usage: bump-version.sh <semver> [--tag]}"
-if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "error: '$VERSION' is not X.Y.Z" >&2
+semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+if ! [[ "$VERSION" =~ $semver ]]; then
+  echo "error: '$VERSION' is not X.Y.Z or X.Y.Z-pre (2.0.0-beta.1)" >&2
   exit 1
 fi
 

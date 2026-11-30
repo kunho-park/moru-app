@@ -1,11 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "moru",
+  "mainBinaryName": "moru2",
   "bundle": { "createUpdaterArtifacts": true },
   "plugins": {
     "updater": {
       "pubkey": "",
-      "endpoints": ["https://moru.gg/api/app/latest.json"],
+      "endpoints": ["https://moru.gg/api/app/latest.json?current={{current_version}}"],
       "windows": { "installMode": "passive" }
     }
   }

@@ -28,6 +28,8 @@ on [moru.gg](https://moru.gg), where anyone can download them.
 - **1.4.0**, on the [Releases](https://github.com/kunho-park/moru-app/releases/latest) page, is the app you can install today.
   It translates English into Korean, Japanese and Chinese. Its source is under the
   [`v1.4.0`](https://github.com/kunho-park/moru-app/tree/v1.4.0) tag.
+- **2.0.0-beta.1** ([pre-release](https://github.com/kunho-park/moru-app/releases)) is the first public build of main. It
+  installs as *moru 2* beside 1.4.0, keeps its own settings and history, and updates itself to later betas.
 - **main** is the next version, rewritten in Rust: any language into any language, driven from a chat ("translate this
   modpack"). Its scan reads mod jars in memory instead of unpacking them: on a 300-jar test pack (440 MiB), 1.4.0 takes 5.6 s
   and leaves 260 MB of unpacked files inside the modpack; main takes 0.05 s and writes nothing.
@@ -147,7 +149,7 @@ Once a pack is checked, the app asks moru.gg whether it is already translated in
   - *Presets* (*Cheap · Balanced · Quality · Local only*, or *Save current roles* under a name) fill every role from your connected providers. The model picker shows why a model can't take a role.
   - *Chat compaction* is *Automatic (50% of window)* or *Custom* in K tokens.
   - AI review checks up to 96 lines at a time in parallel parts of 24; the *Merge reviews* model joins their suggestions.
-- **Updates:** Release builds check moru.gg at launch and every 6 hours, download a signed update in the background, and show *Update · Restart* in the title bar. They never restart while a translation, publication or apply is running (*Update · Translating* …). Preview builds don't update themselves.
+- **Updates:** Release builds check moru.gg at launch and every 6 hours, download a signed update in the background, and show *Update · Restart* in the title bar. They never restart while a translation, publication or apply is running (*Update · Translating* …). A beta is also offered later betas. Preview builds don't update themselves.
 - **Glossary proposals:** After a job is published, the recurring names the term agent decided, and the terms you replaced in *Review*, go to moru.gg's shared glossary as candidates. Turn this off with *Propose key terms to the shared glossary* under participation. Term questions show moru.gg's contested candidates as evidence only.
 - **Text in code:** The scan reads each mod's classes for display text built in Java, which no language file or resource pack can reach. The scan line shows *Text in code N · mods M*, and the completion card lists them per mod. With *Untranslatable reports* on and signed in, one short report per mod goes to moru.gg, whose mod page shows the count with its version.
 - **Per-mod sharing:** Signed in, publishing a pack also shares each mod's own resource pack (*Also share each mod’s resource pack*).

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "moru",
+  "productName": "moru 2",
   "version": "0.1.9",
-  "identifier": "gg.moru.desktop",
+  "identifier": "gg.moru.workbench",
   "build": {
     "beforeDevCommand": "bun run dev",
     "devUrl": "http://127.0.0.1:5190",

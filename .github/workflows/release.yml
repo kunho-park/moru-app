@@ -4,7 +4,10 @@ name: Release
 # macOS (Apple silicon, Intel), signs the updater packages and uploads them to
 # a draft GitHub Release. Publishing the draft stays a person's step: the app
 # finds updates through moru.gg's /api/app/latest.json, which reads published
-# releases only. v1 tags build with the workflow at their own commit.
+# releases only. A tag with a prerelease suffix (v2.0.0-beta.1) makes a
+# prerelease: GitHub keeps the last full release as latest, and the feed
+# offers it only to installs that are prereleases themselves. v1 tags build
+# with the workflow at their own commit.
 #
 # One-time setup, repository Settings > Secrets and variables > Actions:
 #   secret   TAURI_SIGNING_PRIVATE_KEY           the private key `tauri signer generate` wrote
@@ -33,8 +36,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if ! gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            prerelease=()
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then prerelease=(--prerelease); fi
             gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
-              --draft --title "${GITHUB_REF_NAME#v}" --notes ""
+              --draft "${prerelease[@]}" --title "${GITHUB_REF_NAME#v}" --notes ""
           fi
           draft=$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)
           if [ "$draft" != "true" ]; then

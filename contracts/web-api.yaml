@@ -62,8 +62,9 @@ info:
     community glossary's candidates for the app's source terms, decided by
     the snapshot's rule; POST /api/curseforge/fingerprints identifies mod
     jars by CurseForge fingerprint with the site's key; GET
-    /api/app/latest.json is the v2 app's updater feed; AppReport.mod takes
-    the mod's `curseforge_id`. A v9 app calls none of these.
+    /api/app/latest.json is the v2 app's updater feed (a prerelease install
+    passes `current` to follow prereleases); AppReport.mod takes the mod's
+    `curseforge_id`. A v9 app calls none of these.
     Every `source_lang` / `target_lang` / `lang` / `source` locale is one of
     the locales Minecraft ships (any language to any other; the server keeps
     the list from the game's pack.mcmeta, currently 145 codes from 26.3,
@@ -770,18 +771,28 @@ paths:
         release list serving both this feed and the download page. Describes
         the newest published release (not a draft or prerelease) of the app's
         GitHub repository with major version 2 or later that has signed
-        updater bundles. Versions compare as numbers, so a v1 bridge release
-        published later never wins. A platform appears only with both its
-        bundle and the bundle's `.sig`, each a download of the repository's
-        own releases: windows-x86_64 `*_x64-setup.exe`, darwin-aarch64
-        `*_aarch64.app.tar.gz`, darwin-x86_64 `*_x64.app.tar.gz`.
+        updater bundles. An app whose `current` version is a prerelease
+        (2.0.0-beta.1) gets the newest release or prerelease instead, so a
+        beta moves on to the next beta or to the release after it. Versions
+        compare by semver precedence (2.0.0-beta.9 < 2.0.0-beta.10 < 2.0.0),
+        so a v1 bridge release published later never wins. A platform appears
+        only with both its bundle and the bundle's `.sig`, each a download of
+        the repository's own releases: windows-x86_64 `*_x64-setup.exe`,
+        darwin-aarch64 `*_aarch64.app.tar.gz`, darwin-x86_64
+        `*_x64.app.tar.gz`.
       security: []
+      parameters:
+        - name: current
+          in: query
+          required: false
+          description: "the asking app's version, as Tauri fills {{current_version}}"
+          schema: { type: string, example: 2.0.0-beta.1 }
       responses:
         "200":
           content:
             application/json:
               schema: { $ref: "#/components/schemas/UpdaterManifest" }
-        "204": { description: no published v2 release with signed bundles }
+        "204": { description: no published v2 release with signed bundles for the asking app }
         "503": { description: GitHub unavailable }
   /auth/desktop-login:
     get:
@@ -1370,7 +1381,7 @@ components:
       description: Tauri v2 updater static JSON
       required: [version, notes, pub_date, platforms]
       properties:
-        version: { type: string, example: 2.0.0, description: without the leading v }
+        version: { type: string, example: 2.0.0, description: "without the leading v; a prerelease keeps its suffix (2.0.0-beta.2)" }
         notes: { type: string, description: the GitHub release notes (Markdown) }
         pub_date: { type: string, format: date-time }
         platforms:

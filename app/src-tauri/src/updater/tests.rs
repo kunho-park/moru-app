@@ -204,19 +204,24 @@ const RELEASE: &str = include_str!("../../tauri.release.conf.json");
 fn only_a_release_with_a_key_updates_itself() {
     assert!(!updates_configured(&plugins(&config(&[BASE]))));
     assert!(!updates_configured(&plugins(&config(&[BASE, PREVIEW]))));
+    assert_eq!(config(&[BASE, PREVIEW])["identifier"], crate::PREVIEW_APP_ID);
     // As committed the key is empty: the release workflow writes it.
     assert!(!updates_configured(&plugins(&config(&[BASE, RELEASE]))));
 
     let mut release = config(&[BASE, RELEASE]);
     release["plugins"]["updater"]["pubkey"] = json!("dW50cnVzdGVkIGNvbW1lbnQ=");
     assert!(updates_configured(&plugins(&release)));
+    // Tauri fills in the installed version, so a beta is also offered betas.
     assert_eq!(
         release["plugins"]["updater"]["endpoints"],
-        json!(["https://moru.gg/api/app/latest.json"])
+        json!(["https://moru.gg/api/app/latest.json?current={{current_version}}"])
     );
-    // The release keeps the installed app's identity and ships signatures.
-    assert_eq!(release["identifier"], "gg.moru.desktop");
-    assert_eq!(release["productName"], "moru");
+    // 1.4.0 is `moru`, gg.moru.desktop and moru.exe. A name, id and process of
+    // our own keep either installer from taking the other's shortcuts or
+    // closing the other app.
+    assert_eq!(release["identifier"], crate::APP_ID);
+    assert_eq!(release["productName"], "moru 2");
+    assert_eq!(release["mainBinaryName"], "moru2");
     assert_eq!(release["bundle"]["createUpdaterArtifacts"], true);
     assert_eq!(release["build"]["features"], json!(["native"]));
 

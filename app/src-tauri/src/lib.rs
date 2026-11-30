@@ -51,6 +51,9 @@ pub use web::{Account, Candidate, ProposalSummary, ProposalUpdate, Publication, 
 pub use worlds::{WorldChange, WorldProposal, WorldScan};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 1.4.0 (Electron) owns `gg.moru.desktop`; an id of our own keeps both installed.
+pub const APP_ID: &str = "gg.moru.workbench";
+pub const PREVIEW_APP_ID: &str = "gg.moru.desktop.preview";
 
 #[derive(Clone, Copy)]
 pub enum FolderPurpose {

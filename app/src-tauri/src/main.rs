@@ -402,9 +402,9 @@ fn main() -> std::process::ExitCode {
         .setup(move |app| {
             let preview = cfg!(feature = "preview");
             let expected_id = if preview {
-                "gg.moru.desktop.preview"
+                moru_desktop::PREVIEW_APP_ID
             } else {
-                "gg.moru.desktop"
+                moru_desktop::APP_ID
             };
             if app.config().identifier != expected_id {
                 return Err(

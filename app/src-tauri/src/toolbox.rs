@@ -568,7 +568,7 @@ fn check_pick(wb: &Workbench, id: &str, field: &str, picked: &PickedPath) -> Res
             .0
             .data
             .parent()
-            .is_some_and(|root| picked.path.starts_with(root.join("gg.moru.desktop")))
+            .is_some_and(|root| picked.path.starts_with(root.join(crate::APP_ID)))
     {
         return Err("Preview tools cannot select the installed app's production data.".into());
     }

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ArrowUpRight, Check, ChevronRight, Search } from '@lucide/svelte';
   import { onMount, tick, untrack } from 'svelte';
-  import { basename, errorDetail, type Model } from './ipc';
+  import { basename, errorDetail, shownPath, type Model } from './ipc';
   import { chatgptProvider, localProviders, publicProviders } from './providers';
   import type { WorkbenchState } from './state.svelte';
   import { groups, toolboxCopy, toolGroup } from './toolboxCopy';
@@ -372,7 +372,7 @@
       const saved = await wb.client.call('toolbox_save', { runId: id, stream: selectedStream });
       if (saved) {
         savedFile = { id, stream: selectedStream, path: saved };
-        outputNote = `${t.saved}: ${saved}`;
+        outputNote = `${t.saved}: ${shownPath(saved)}`;
       }
     } catch (error) { problem = { title: t.saveError, detail: errorDetail(error) }; }
     finally { outputAction = null; }
@@ -392,7 +392,7 @@
     if (field.name === 'cache_dir') return t.cacheFolder;
     if (field.name === 'data_dir') return t.currentData;
     if ((field.name === 'modpack' || field.name === 'modpack_root') && needsJobSource(selectedId ?? '', draft, context)) return t.resumePath;
-    if (field.name === 'modpack' && context.folder && !draft.paths.modpack) return `${t.useAttached}: ${context.folder}`;
+    if (field.name === 'modpack' && context.folder && !draft.paths.modpack) return `${t.useAttached}: ${shownPath(context.folder)}`;
     if (field.name === 'mock' && resume && job?.is_mock) return t.resumeMock;
     return null;
   }
@@ -546,7 +546,7 @@
                 <button type="button" class="control" disabled={!output[stream] || outputAction !== null} onclick={copyOutput}>{t.copy}</button>
                 <button type="button" class="control" disabled={locked || !output[stream]} onclick={saveOutput}>{t.save}</button>
                 {#if wb.client.kind === 'native' && savedFile && savedFile.id === reportId && savedFile.stream === stream}
-                  <button type="button" class="control" title={savedFile.path} disabled={locked} onclick={openReportFolder}><ArrowUpRight size={14}/>{wb.text.exportLocation}</button>
+                  <button type="button" class="control" title={shownPath(savedFile.path)} disabled={locked} onclick={openReportFolder}><ArrowUpRight size={14}/>{wb.text.exportLocation}</button>
                 {/if}
               </div>
               {/if}
@@ -618,7 +618,7 @@
   {:else if isPath(field.kind)}
     <div class="field-item" role="group" aria-labelledby={`${key}-label`} aria-describedby={description}>
       <span class="field-label inline-label" id={`${key}-label`}>{label} {#if must}<small class="required-mark">{t.required}</small>{/if}</span>
-      {#if draft.paths[name]}<p class="factline mono location">{draft.paths[name].label}</p>{/if}
+      {#if draft.paths[name]}<p class="factline mono location">{shownPath(draft.paths[name].label)}</p>{/if}
       <div class="actions">
         {#if field.kind === 'file_or_folder'}
           <button type="button" class="control" onclick={() => pick(field, false)}>{t.chooseFile}</button>

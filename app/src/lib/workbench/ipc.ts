@@ -481,6 +481,13 @@ export function basename(path: string): string {
   return path.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || path;
 }
 
+/** Keep filesystem identities intact; remove Windows' extended prefix only for display. */
+export function shownPath(path: string): string {
+  if (!path.startsWith('\\\\?\\')) return path;
+  const plain = path.slice(4);
+  return plain.slice(0, 4).toUpperCase() === 'UNC\\' ? `\\\\${plain.slice(4)}` : plain;
+}
+
 export function rowKey(id: RowId): string {
   return JSON.stringify([id.file, id.key, id.source_digest]);
 }

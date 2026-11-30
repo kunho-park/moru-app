@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Check, FolderOpen, RefreshCw } from '@lucide/svelte';
   import { onMount } from 'svelte';
-  import type { LauncherId, LauncherList } from './ipc';
+  import { shownPath, type LauncherId, type LauncherList } from './ipc';
   import { isLauncherId, launcherName, launcherText, packFacts } from './launcherCopy';
   import PackMark from './PackMark.svelte';
   import { instanceFolder } from './packIntent';
@@ -123,7 +123,7 @@
                 <span class="pack-detail">
                   <bdi id={`${packLabel}-name`} class="pack-name name-original">{pack.name}</bdi>
                   {#if facts}<span id={`${packLabel}-facts`} class="pack-facts">{facts}</span>{/if}
-                  <span id={`${packLabel}-path`} class="row-path mono" title={pack.path}><bdi dir="ltr">{pack.path}</bdi></span>
+                  <span id={`${packLabel}-path`} class="row-path mono" title={shownPath(pack.path)}><bdi dir="ltr">{shownPath(pack.path)}</bdi></span>
                 </span>
                 {#if current}<Check class="current" size={16} strokeWidth={1.5} aria-hidden="true" />{/if}
               </button>
@@ -150,7 +150,7 @@
                 <strong class="name-original">{name}</strong>
                 <span class="badge">{root.custom ? text.customRoot : root.path ? text.defaultRoot : text.noRoot}</span>
               </div>
-              {#if root.path}<p class="pack-path mono" dir="ltr">{root.path}</p>{/if}
+              {#if root.path}<p class="pack-path mono" dir="ltr">{shownPath(root.path)}</p>{/if}
               {#if isLauncherId(id)}
                 <div class="actions">
                   <button type="button" class="control" aria-label={`${text.chooseRoot}: ${name}`} aria-disabled={busy}

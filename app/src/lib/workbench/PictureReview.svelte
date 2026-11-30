@@ -1,7 +1,7 @@
 <script lang="ts">
   import { FileArchive, FolderOpen, Plus } from '@lucide/svelte';
   import { tick, untrack } from 'svelte';
-  import { errorDetail, type PictureRegion } from './ipc';
+  import { errorDetail, shownPath, type PictureRegion } from './ipc';
   import { buildPictureOverlay, pictureLanguage, pictureRectsOverlap, pictureRedrawLimit, pictureRegionLimit, withinPicture } from './pictureBox';
   import { pictureCopy, type PictureWord } from './pictureCopy';
   import { localProviders, publicProviders } from './providers';
@@ -280,7 +280,7 @@
   }
 </script>
 
-<Window title={`${t('title')} · ${t('beta')}`} subtitle={wb.folder ?? undefined} closeLabel={wb.text.close}
+<Window title={`${t('title')} · ${t('beta')}`} subtitle={wb.folder ? shownPath(wb.folder) : undefined} closeLabel={wb.text.close}
   {close} width={1120} locked={busy === 'save' || wb.attaching}>
   <div class="picture-inspector stack">
     <div class="picture-toolbar">
@@ -289,7 +289,7 @@
           <span>{t('image')} <b>{wb.number(files.length)}</b></span>
           <select class="field mono" aria-label={t('image')} value={path} disabled={blocked} onchange={(event) => openImage(event.currentTarget.value)}>
             <option value="">{t('selectImage')}</option>
-            {#each files as file (file.path)}<option value={file.path}>{file.asset} · {file.path}</option>{/each}
+            {#each files as file (file.path)}<option value={file.path}>{file.asset} · {shownPath(file.path)}</option>{/each}
           </select>
         </label>
       {/if}

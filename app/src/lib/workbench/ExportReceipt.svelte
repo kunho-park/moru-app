@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Check, FolderOpen, X } from '@lucide/svelte';
-  import type { Job } from './ipc';
+  import { shownPath, type Job } from './ipc';
   import { publicationCopy, receiptTitle } from './publication';
   import type { WorkbenchState } from './state.svelte';
   let {wb,job,dismiss}:{wb:WorkbenchState;job:Job;dismiss?:()=>void} = $props();
@@ -24,7 +24,7 @@
   <section aria-label={title} class="receipt">
     <Check size={16} class="ok-text" aria-hidden="true" />
     <div><strong role="status">{title}</strong>{#if receipt?.files.length}<small>{` · ${wb.text.files} ${wb.number(receipt.files.length)}`}</small>{/if}
-      <button data-export-path type="button" class="path mono" title={directory} disabled={busy || rebuilding} onclick={open}>{directory}</button>
+      <button data-export-path type="button" class="path mono" title={shownPath(directory)} disabled={busy || rebuilding} onclick={open}>{shownPath(directory)}</button>
     </div>
     <div class="buttons"><button type="button" class="control" disabled={busy || rebuilding} onclick={open}><FolderOpen size={15} aria-hidden="true" />{text.openFolder}</button>
       {#if dismiss}<button type="button" class="icon-control quiet" aria-label={wb.text.close} onclick={dismiss}><X size={14} aria-hidden="true"/></button>{/if}

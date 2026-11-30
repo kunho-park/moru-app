@@ -5,6 +5,7 @@
   import LauncherPicker from './LauncherPicker.svelte';
   import PackMark from './PackMark.svelte';
   import { gameLocales } from './copy';
+  import { shownPath } from './ipc';
   import { packFacts } from './launcherCopy';
   import type { WorkbenchState } from './state.svelte';
 
@@ -58,7 +59,7 @@
           {#if instance?.icon}<img class="pack-icon" src={instance.icon} alt="" />{:else}<PackMark {name} />{/if}
           <div class="min-w-0">
             <b class="name-original">{name}</b>
-            <small class="pack-path mono" title={wb.folder}><bdi dir="ltr">{wb.folder}</bdi></small>
+            <small class="pack-path mono" title={shownPath(wb.folder)}><bdi dir="ltr">{shownPath(wb.folder)}</bdi></small>
           </div>
         </div>
       </div>

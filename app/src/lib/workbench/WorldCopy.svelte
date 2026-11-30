@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Check, Folder, FolderOpen } from '@lucide/svelte';
   import { tick } from 'svelte';
-  import { errorDetail, type LanguagePair } from './ipc';
+  import { errorDetail, shownPath, type LanguagePair } from './ipc';
   import { chatgptProvider, isLocalProvider } from './providers';
   import type { WorkbenchState } from './state.svelte';
   import { maxUnits, worldText, type WorldField, type WorldProposal, type WorldScan } from './worldCopy';
@@ -118,7 +118,7 @@
   <div class="world stack">
     <section class="world-summary stack" aria-label={t.choose}>
       <div class="actions justify-between">
-        <h3 id={`${id}-world`} tabindex="-1" class="world-name"><Folder size={18} strokeWidth={1.5} aria-hidden="true" />{scan?.world ?? wb.text.noFolder}</h3>
+        <h3 id={`${id}-world`} tabindex="-1" class="world-name"><Folder size={18} strokeWidth={1.5} aria-hidden="true" />{scan ? shownPath(scan.world) : wb.text.noFolder}</h3>
         <button class={['control', { primary: !scan }]} type="button" disabled={busy !== null} onclick={chooseWorld}>{t.choose}</button>
       </div>
       {#if scan}
@@ -242,7 +242,7 @@
     {#if output}
       <section class="result stack" role="status">
         <h3 id={`${id}-output`} tabindex="-1" class="actions font-semibold ok-text"><Check size={16} />{t.done}</h3>
-        <code class="location mono">{output}</code>
+        <code class="location mono">{shownPath(output)}</code>
       </section>
     {/if}
   </div>

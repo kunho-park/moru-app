@@ -57,10 +57,11 @@
   nav {display:flex;flex-direction:column;gap:2px;padding:16px 8px;border-inline-end:1px solid var(--line-soft);overflow:auto}
   h2 {font-size:var(--text-lg);margin:0 10px 10px} nav button {display:flex;align-items:center;gap:10px;text-align:start;min-height:44px;padding:4px 10px;border-radius:var(--radius-control);color:var(--fg-2)}
   nav button:hover,nav button[aria-current] {background:var(--surface);color:var(--fg)} nav button[aria-current] :global(svg) {color:var(--cream)} .back {margin-top:auto}
+  nav button { white-space:nowrap; } nav button :global(svg) { flex:none; }
   main {position:relative;min-width:0;overflow:auto;padding:20px} h1 {font-size:var(--text-xl);margin:0 0 16px} .setup {margin-top:16px}
   dl {max-width:600px} dl div {display:flex;align-items:center;justify-content:space-between;gap:16px;border-bottom:1px solid var(--line-soft);padding:10px 0}
   dd {color:var(--fg-2);text-align:end} kbd {font-family:var(--font-mono);color:var(--fg-muted)}
   .job {display:flex;align-items:center;justify-content:space-between;gap:16px;max-width:600px;margin-top:16px}
   .job strong {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
-  @media(max-width:900px){.settings-surface{grid-template-columns:112px minmax(0,1fr)}main{padding:14px}nav{padding-inline:4px}}
+  @media(max-width:900px){.settings-surface{grid-template-columns:132px minmax(0,1fr)}main{padding:14px}nav{padding-inline:4px}}
 </style>

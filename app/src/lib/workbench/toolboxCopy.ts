@@ -82,6 +82,7 @@ const fields: Record<string, Words> = {
   find: ['찾을 문구', 'Find text', '検索する文', '查找内容'],
   force: ['같은 버전도 다시 받기', 'Fetch even the same version', '同じバージョンも取得', '重新下载同一版本'],
   glossary_version: ['용어집 지문', 'Glossary fingerprint', '用語集のフィンガープリント', '术语表指纹'],
+  hardcoded: ['코드에 포함된 문구도 찾기', 'Include text embedded in code', 'コード内の文も検索', '查找代码中的文本'],
   jars: ['모드 JAR 수', 'Number of mod JARs', 'Mod JAR の数', '模组 JAR 数量'],
   job: ['번역 작업', 'Translation job', '翻訳ジョブ', '翻译任务'],
   json: ['JSON 형식으로 출력', 'Output as JSON', 'JSON 形式で出力', '输出 JSON 格式'],

@@ -450,10 +450,11 @@
   thead th { background: var(--surface); font-size: var(--text-xs); font-weight: 500; color: var(--fg-muted); }
   .numeric { text-align: end; font-variant-numeric: tabular-nums; color: var(--fg-muted); font-size: var(--text-xs); }
   .amount { white-space: nowrap; }
+  table th:first-child { width: 16%; }
   table th:nth-child(3) { width: 30%; }
   table th:nth-child(5) { width: max(14ch, 14%); }
   @container (max-width: 720px) { th, td { padding-inline: 6px; } }
-  @container (max-width: 565px) { th, td { padding: 7px 5px; } .numeric, .fallbacks { display: none; } }
+  @container (max-width: 720px) { .numeric, .fallbacks { display: none; } table th:first-child { width: 22%; } table th:nth-child(3) { width: 42%; } }
   .presets, .slots { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: var(--space-2); }
   .saved-preset { display: inline-flex; align-items: center; }
   .chip { min-height: 28px; padding: 2px 10px; color: var(--fg-2); background: var(--surface-2); border-radius: var(--radius-control); font-size: var(--text-xs); }

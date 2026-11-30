@@ -112,6 +112,14 @@ test('diagnostic JSON is checked against the actual input format', () => {
   for (const locale of ['ko', 'en', 'ja', 'zh-CN'] as const) expect(toolboxCopy(locale).name(spec.id)).not.toBe(spec.id);
 });
 
+test('scan options use localized labels in every display language', () => {
+  for (const locale of ['ko', 'en', 'ja', 'zh-CN'] as const) {
+    for (const name of ['source', 'target', 'hardcoded', 'modpack_path', 'cache_dir', 'timings', 'json']) {
+      expect(toolboxCopy(locale).field('scan', name)).not.toBe(name);
+    }
+  }
+});
+
 test('a completed run preserves JSON for a repeat but always removes private input', () => {
   for (const stdin of ['json', 'secret'] as const) {
     const spec = tool(stdin === 'json' ? 'placeholder protect' : 'auth login', [], stdin);

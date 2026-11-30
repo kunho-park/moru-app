@@ -2,7 +2,7 @@
   import { ChevronDown, Cpu, Image, ListChecks, Map, Plus, Search, SlidersHorizontal, Trash, User, Wrench, X } from '@lucide/svelte';
   import { tick } from 'svelte';
   import { MediaQuery, SvelteSet } from 'svelte/reactivity';
-  import type { Job } from './ipc';
+  import { shownPath, type Job } from './ipc';
   import PackMark from './PackMark.svelte';
   import { jobName, type WorkbenchState } from './state.svelte';
 
@@ -112,14 +112,14 @@
         <li>
           {#if choosing}
             {@const locked = !wb.jobDeletable(job)}
-            <label class={['side-action job pick', { locked }]} title={job.modpack}>
+            <label class={['side-action job pick', { locked }]} title={shownPath(job.modpack)}>
               <input type="checkbox" checked={!locked && selected.has(job.id)} disabled={locked}
                 onchange={(event) => choose([job], event.currentTarget.checked)} />
               {@render face(job)}
             </label>
           {:else}
             <button type="button" class="side-action job" aria-current={wb.jobId === job.id ? 'true' : undefined}
-              aria-label={`${jobName(job)} · ${wb.text[wb.jobStatus(job)]}`} title={job.modpack} onclick={() => { wb.close(); wb.showJob(job.id); }}>
+              aria-label={`${jobName(job)} · ${wb.text[wb.jobStatus(job)]}`} title={shownPath(job.modpack)} onclick={() => { wb.close(); wb.showJob(job.id); }}>
               {@render face(job)}
             </button>
           {/if}

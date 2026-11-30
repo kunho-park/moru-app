@@ -12,7 +12,7 @@ const words = {
   unreachable: ['응답 없음', 'No response', '応答なし', '无响应'],
   available: ['실행 중', 'Running', '実行中', '运行中'],
   responded: ['모델 목록 응답', 'Catalog responded', '一覧の応答あり', '目录已响应'],
-  found: ['모델 {n}개', '{n} models', 'モデル {n} 件', '{n} 个模型'],
+  found: ['모델 {n}개', 'Models: {n}', 'モデル {n} 件', '{n} 个模型'],
   signedIn: ['로그인됨', 'Signed in', 'ログイン済み', '已登录'],
   needsLogin: ['로그인 필요', 'Sign-in required', 'ログインが必要', '需要登录'],
   findAgain: ['다시 찾기', 'Find again', '再検索', '重新查找'],

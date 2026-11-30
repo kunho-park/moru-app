@@ -20,6 +20,7 @@
   import WorkerActivity from './WorkerActivity.svelte';
   import Notice from './Notice.svelte';
   import { actions, commandDetail, matchCommands, resolveCommand, shortcuts, type Command } from './commands';
+  import { shownPath } from './ipc';
   import { laneCopy } from './laneCopy';
   import { isLocalProvider, modelName } from './providers';
   import { pace, reopens, reviewFigures, roughSeconds } from './runFigures';
@@ -154,7 +155,7 @@
 </script>
 
 {#snippet attachment(card: { path: string; name: string })}
-  <div class="attached-card" title={card.path}><Folder size={19} strokeWidth={1.5} /><span><b>{card.name}</b><small class="path-tail"><bdi>{card.path}</bdi></small></span></div>
+  <div class="attached-card" title={shownPath(card.path)}><Folder size={19} strokeWidth={1.5} /><span><b>{card.name}</b><small class="path-tail"><bdi>{shownPath(card.path)}</bdi></small></span></div>
 {/snippet}
 {#snippet reopen(at: number)}
   {@const when = reopens(at, now, wb.locale)}
@@ -187,7 +188,7 @@
   <header class="pack-header">
     {#if instance?.icon}<img class="header-icon" src={instance.icon} alt="" />{:else}<PackMark name={pack} />{/if}
     <div class="min-w-0 flex-1">
-      <h1 class="truncate name-original" title={job?.modpack ?? wb.folder ?? undefined}>
+      <h1 class="truncate name-original" title={shownPath(job?.modpack ?? wb.folder ?? '') || undefined}>
         {job || wb.folder ? pack : wb.text.newJob}
       </h1>
       {#if reviewing && job}

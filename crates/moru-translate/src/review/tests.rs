@@ -106,6 +106,16 @@ impl Fixture {
     }
 }
 
+#[test]
+fn a_job_stopped_before_its_first_row_has_nothing_to_review() {
+    let fixture = Fixture::new(&[]);
+    fs::remove_file(fixture.job.dir.join(RESULT_FILE)).unwrap();
+    let review = Review::new(&fixture.job);
+    assert!(review.list(ReviewFilter::All).unwrap().is_empty());
+    // An export still needs the result: missing, it fails rather than ships nothing.
+    assert!(review.file_outputs(&[]).is_err());
+}
+
 fn row(key: &str, source: &str, text: Option<&str>, status: EntryStatus) -> EntryResult {
     EntryResult {
         file: LANG.to_owned(),

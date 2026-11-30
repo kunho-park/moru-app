@@ -460,8 +460,13 @@ impl<'a> Review<'a> {
     /// instead of locking translations against a different source.
     pub fn file_outputs(&self, files: &[LaneFile]) -> Result<Vec<FileOutput>, ReviewError> {
         let previous = Previous::load(&self.job.dir)?;
+        // An export needs the lane's result; missing, it is an error, not an empty pack.
+        let snapshot = {
+            let _lock = lock_job(self.job)?;
+            Snapshot::load(self.job)?
+        };
         materialize::outputs(
-            self.snapshot()?,
+            snapshot,
             files,
             materialize::Purpose::Export,
             previous.as_ref(),
@@ -505,7 +510,7 @@ impl<'a> Review<'a> {
 
     fn snapshot(&self) -> Result<Snapshot, ReviewError> {
         let _lock = lock_job(self.job)?;
-        Snapshot::load(self.job)
+        Snapshot::load_reviewable(self.job)
     }
 
     fn glossary(&self, record: &JobRecord) -> Result<RunGlossary, ReviewError> {

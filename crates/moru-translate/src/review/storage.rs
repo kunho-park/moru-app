@@ -126,9 +126,30 @@ pub(super) struct Snapshot {
 impl Snapshot {
     // Call under the job lock so the result and job metadata are coherent.
     pub fn load(job: &JobDir) -> Result<Self, ReviewError> {
+        Self::load_with(job, false)
+    }
+
+    /// What review reads. A job stopped before its first row has no result
+    /// yet, so nothing to review.
+    pub fn load_reviewable(job: &JobDir) -> Result<Self, ReviewError> {
+        Self::load_with(job, true)
+    }
+
+    fn load_with(job: &JobDir, missing_is_empty: bool) -> Result<Self, ReviewError> {
         let record = load_record(job)?;
         let path = job.dir.join(RESULT_FILE);
-        let file = File::open(&path).map_err(|error| JobError::Io(path.clone(), error))?;
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if missing_is_empty && error.kind() == io::ErrorKind::NotFound => {
+                let journal = Journal::load(job, &record)?;
+                return Ok(Self {
+                    record,
+                    files: BaseFiles::new(),
+                    journal,
+                });
+            }
+            Err(error) => return Err(JobError::Io(path, error).into()),
+        };
         let raw: ResultFile = read(file, &path)?;
         if raw.job != record.id {
             return Err(JobError::Corrupt(path, "result belongs to another job".to_owned()).into());

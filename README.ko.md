@@ -26,7 +26,7 @@
 
 - **1.4.0**: 지금 설치해서 쓰는 앱이에요([Releases](https://github.com/kunho-park/moru-app/releases/latest)). 영어를 한국어, 일본어, 중국어로
   번역해요. 소스는 [`v1.4.0`](https://github.com/kunho-park/moru-app/tree/v1.4.0) 태그에 있어요.
-- **2.0.0-beta.1**: main의 첫 공개 빌드예요([사전 출시판](https://github.com/kunho-park/moru-app/releases)). *moru 2*라는 이름으로 1.4.0
+- **2.0 베타**: main의 공개 빌드예요([사전 출시판](https://github.com/kunho-park/moru-app/releases)). *moru 2*라는 이름으로 1.4.0
   옆에 따로 설치되고, 설정과 기록도 따로 써요. 다음 베타가 나오면 스스로 업데이트해요.
 - **main**: 다음 버전이에요. Rust로 새로 만들고 있고, 어떤 언어든 어떤 언어로든 번역하고, 채팅으로 "이 모드팩 번역해 줘"라고 시키는 앱이 될
   거예요. 스캔은 jar를 디스크에 풀지 않고 메모리에서 바로 읽어요. jar 300개(440 MiB) 테스트 팩에서 1.4.0은 5.6초가 걸리고 모드팩 안에

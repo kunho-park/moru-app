@@ -28,8 +28,8 @@ on [moru.gg](https://moru.gg), where anyone can download them.
 - **1.4.0**, on the [Releases](https://github.com/kunho-park/moru-app/releases/latest) page, is the app you can install today.
   It translates English into Korean, Japanese and Chinese. Its source is under the
   [`v1.4.0`](https://github.com/kunho-park/moru-app/tree/v1.4.0) tag.
-- **2.0.0-beta.1** ([pre-release](https://github.com/kunho-park/moru-app/releases)) is the first public build of main. It
-  installs as *moru 2* beside 1.4.0, keeps its own settings and history, and updates itself to later betas.
+- **The 2.0 beta** ([pre-release](https://github.com/kunho-park/moru-app/releases)) is the public build of main. It installs
+  as *moru 2* beside 1.4.0, keeps its own settings and history, and updates itself to later betas.
 - **main** is the next version, rewritten in Rust: any language into any language, driven from a chat ("translate this
   modpack"). Its scan reads mod jars in memory instead of unpacking them: on a 300-jar test pack (440 MiB), 1.4.0 takes 5.6 s
   and leaves 260 MB of unpacked files inside the modpack; main takes 0.05 s and writes nothing.

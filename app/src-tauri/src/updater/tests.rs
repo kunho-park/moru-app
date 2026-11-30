@@ -204,7 +204,10 @@ const RELEASE: &str = include_str!("../../tauri.release.conf.json");
 fn only_a_release_with_a_key_updates_itself() {
     assert!(!updates_configured(&plugins(&config(&[BASE]))));
     assert!(!updates_configured(&plugins(&config(&[BASE, PREVIEW]))));
-    assert_eq!(config(&[BASE, PREVIEW])["identifier"], crate::PREVIEW_APP_ID);
+    assert_eq!(
+        config(&[BASE, PREVIEW])["identifier"],
+        crate::PREVIEW_APP_ID
+    );
     // As committed the key is empty: the release workflow writes it.
     assert!(!updates_configured(&plugins(&config(&[BASE, RELEASE]))));
 

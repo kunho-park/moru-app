@@ -606,11 +606,15 @@ async fn a_paid_translation_asks_and_a_declined_prompt_starts_nothing() {
     let seen = shell.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 1, "the person answered the start once");
     assert_eq!(seen[0].0, "Start translation");
+    // qwen-plus has no rates, so the chat's start asks without a total cap, naming it.
     assert!(
-        seen[0].1.starts_with("Translate 1 lines with qwen-plus?\n"),
+        seen[0]
+            .1
+            .starts_with("Translate 1 lines without a total spending cap?\n"),
         "{}",
         seen[0].1
     );
+    assert!(seen[0].1.contains("dashscope/qwen-plus"), "{}", seen[0].1);
     assert!(runs.lock().unwrap().is_empty());
     let state = serde_json::to_value(wb.workspace_state().await.unwrap()).unwrap();
     for job in state["jobs"].as_array().unwrap() {

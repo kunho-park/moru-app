@@ -9,6 +9,9 @@ name: Release
 # offers it only to installs that are prereleases themselves. v1 tags build
 # with the workflow at their own commit.
 #
+# 1.x apps update from GitHub's latest release, so v1.6.0, which only points
+# them to moru 2, stays latest: publish 2.x releases with --latest=false.
+#
 # One-time setup, repository Settings > Secrets and variables > Actions:
 #   secret   TAURI_SIGNING_PRIVATE_KEY           the private key `tauri signer generate` wrote
 #   secret   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password

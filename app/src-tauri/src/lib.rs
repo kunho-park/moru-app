@@ -180,6 +180,10 @@ pub struct Settings {
     /// Paid chat models the person allowed once, by provider/model. Only the
     /// native prompt adds one; settings can only remove them.
     pub approved_chat_models: BTreeSet<String>,
+    /// An OpenAI-compatible server the person named, as its base URL
+    /// (`https://host/v1`); its models are `custom/<model>`. Only
+    /// `set_custom_server` changes it.
+    pub custom_server: String,
     pub compact_short_batches: bool,
     /// What new jobs translate with.
     pub translation: TranslationDefaults,
@@ -210,6 +214,7 @@ impl Default for Settings {
             compaction: BTreeMap::new(),
             model_efforts: BTreeMap::new(),
             approved_chat_models: BTreeSet::new(),
+            custom_server: String::new(),
             compact_short_batches: true,
             translation: TranslationDefaults::default(),
             check_existing: true,
@@ -570,6 +575,7 @@ impl Workbench {
                 settings
                     .approved_chat_models
                     .retain(|id| approved.contains(id));
+                settings.custom_server = current.custom_server.clone();
                 *current = settings;
             })
         })

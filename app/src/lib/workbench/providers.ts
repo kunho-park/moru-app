@@ -2,6 +2,8 @@ import type { Model } from './ipc';
 
 export const chatgptProvider = 'chatgpt';
 export const claudeApiProvider = 'anthropic';
+/** The OpenAI-compatible server named in settings. */
+export const customProvider = 'custom';
 
 export const localProviders = [
   ['ollama', 'Ollama'], ['lm-studio', 'LM Studio'], ['vllm', 'vLLM'], ['llama.cpp', 'llama.cpp'], ['litellm', 'LiteLLM'],
@@ -23,7 +25,7 @@ export const isLocalModel = (id: string) => isLocalProvider(id.split('/', 1)[0]!
 /** A translate model with a batch endpoint for slow mode: an API key on Anthropic's or OpenAI's own route
  * (`moru_llm::batch::Route`); the app's `anthropic` and `openai` providers are API keys only. */
 export const hasBatchRoute = (model: string) => /^(anthropic|openai)\//.test(model);
-export const providerNames = new Map<string, string>([[chatgptProvider, 'ChatGPT'], ...localProviders, ...publicProviders]);
+export const providerNames = new Map<string, string>([[chatgptProvider, 'ChatGPT'], ...localProviders, ...publicProviders, [customProvider, 'Custom']]);
 
 /** Display name of a provider, given its id or a `provider/model` id. */
 export function providerName(id: string): string {

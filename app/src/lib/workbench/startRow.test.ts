@@ -39,7 +39,7 @@ const folder = '/packs/FTB Evolution';
 const model = 'anthropic/claude-haiku-4-5';
 const settings: Settings = {
   lead_model: '', translate_model: model, review_model: '', terms_model: '', summarize_model: '', review_merge_model: '',
-  model_efforts: { [model]: 'medium' }, approved_chat_models: [], compact_short_batches: true,
+  model_efforts: { [model]: 'medium' }, approved_chat_models: [], custom_server: '', compact_short_batches: true,
   translation: { ...translationDefaults, reuse_previous: false }, auto_upload: false, report_errors: true,
   report_untranslatable: true, propose_terms: true, check_existing: false, share_mods: true, ui_locale: 'ko',
 };

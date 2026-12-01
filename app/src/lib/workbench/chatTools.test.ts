@@ -27,7 +27,7 @@ const { ToolCard } = await import('./chatTools.svelte');
 
 const settings = (translate: string): Settings => ({
   lead_model: 'ollama/chat', translate_model: translate, review_model: '', terms_model: '', summarize_model: '', review_merge_model: '',
-  model_efforts: {}, approved_chat_models: [], compact_short_batches: true, translation: { ...translationDefaults }, auto_upload: true,
+  model_efforts: {}, approved_chat_models: [], custom_server: '', compact_short_batches: true, translation: { ...translationDefaults }, auto_upload: true,
   check_existing: true, report_errors: true, report_untranslatable: true, propose_terms: true, share_mods: true, ui_locale: 'ko',
 });
 const alpha: LauncherInstance = {

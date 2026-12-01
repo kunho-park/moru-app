@@ -4,7 +4,7 @@
   import type { ChatGptConnection } from './chatgpt.svelte';
   import Notice from './Notice.svelte';
   import { errorDetail, type Model } from './ipc';
-  import { chatgptProvider, isLocalProvider, localProviders, publicProviders } from './providers';
+  import { chatgptProvider, customProvider, isLocalProvider, localProviders, publicProviders } from './providers';
   import type { WorkbenchState } from './state.svelte';
 
   let { wb, chatgpt, provider = $bindable('ollama'), method, onChoose, selected, columns, connection = true, disabled = false, unavailable }: {
@@ -24,9 +24,11 @@
   let usd = $derived(new Intl.NumberFormat(wb.locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }));
   let localDraft = $state.raw<{ provider: string; name: string } | null>(null);
   let keyDraft = $state.raw<{ provider: string; value: string } | null>(null);
-  let busy = $state<'key' | 'catalog' | null>(null);
+  let busy = $state<'key' | 'catalog' | 'server' | null>(null);
   let keyResult = $state.raw<{ provider: string; saved: boolean } | null>(null);
   let record = $state.raw<{ provider: string; models?: Model[]; problem?: string } | null>(null);
+  let serverDraft = $state.raw<{ url: string; key: string } | null>(null);
+  let serverResult = $state.raw<{ saved: true } | { problem: string } | null>(null);
   let providerId = $derived(provider.trim());
   let localModel = $derived(localDraft?.provider === providerId ? localDraft.name : '');
   let current = $derived(record?.provider === providerId ? record : null);
@@ -38,7 +40,12 @@
   let apiKey = $derived(keyDraft?.provider === providerId ? keyDraft.value : '');
   let local = $derived(isLocalProvider(providerId));
   let managed = $derived(providerId === chatgptProvider);
-  let validProvider = $derived(local || managed || publicProviders.some(([id]) => id === providerId));
+  let custom = $derived(providerId === customProvider);
+  let savedServer = $derived(wb.settings?.custom_server ?? '');
+  let serverUrl = $derived(serverDraft?.url ?? savedServer);
+  let serverKey = $derived(serverDraft?.key ?? '');
+  let serverValid = $derived(!serverUrl.trim() || validServer(serverUrl.trim()));
+  let validProvider = $derived(local || managed || custom || publicProviders.some(([id]) => id === providerId));
   let locked = $derived(disabled || !!busy);
   let managedModels = $derived.by(() => {
     const all = chatgpt.models;
@@ -54,13 +61,15 @@
     keyDraft = null;
     keyResult = null;
     localDraft = null;
+    serverDraft = null;
+    serverResult = null;
     record = null;
     if (onChoose) void listModels();
   }
 
   async function listModels() {
     const id = providerId;
-    if (!validProvider || managed || locked) return;
+    if (!validProvider || managed || locked || (custom && !savedServer)) return;
     busy = 'catalog';
     record = null;
     try { record = { provider: id, models: await wb.client.call('model_catalog', { provider: id, query: '' }) }; }
@@ -79,6 +88,32 @@
     catch { keyResult = { provider: id, saved: false }; }
     finally { busy = null; }
   }
+
+  /** What the server check in `models::custom_base` accepts. */
+  function validServer(text: string): boolean {
+    try {
+      const url = new URL(text);
+      return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password && !url.search && !url.hash;
+    } catch { return false; }
+  }
+
+  async function saveServer(event: SubmitEvent) {
+    event.preventDefault();
+    if (!custom || locked || !serverValid) return;
+    const url = serverUrl.trim();
+    const key = serverKey.trim();
+    busy = 'server';
+    serverResult = null;
+    let saved = false;
+    try {
+      await wb.saveCustomServer(url, key || undefined);
+      serverDraft = null;
+      serverResult = { saved: true };
+      saved = true;
+    } catch (error) { serverResult = { problem: errorDetail(error) }; }
+    finally { busy = null; }
+    if (saved && url && onChoose) void listModels();
+  }
 </script>
 
 <div class="provider">
@@ -93,12 +128,13 @@
       {#if method !== 'local'}
         <optgroup label={wb.text.apiKey}>
           {#each publicProviders as [id, name] (id)}<option value={id}>{name}</option>{/each}
+          <option value={customProvider}>{wb.text.customServer}</option>
         </optgroup>
       {/if}
     </select>
   </label>
 
-  {#if connection && !local && !managed}
+  {#if connection && !local && !managed && !custom}
     {#if wb.client.kind === 'native'}
       <div class="entry-line">
         <label class="field-label">{wb.text.apiKey}
@@ -118,6 +154,31 @@
     {/if}
   {/if}
 
+  {#if connection && custom}
+    <form class="server" onsubmit={saveServer}>
+      <label class="field-label">{wb.text.serverUrl}
+        <input class="field mono" type="url" inputmode="url" placeholder="https://example.com/v1" autocomplete="off" spellcheck="false"
+          value={serverUrl} disabled={locked} aria-invalid={!serverValid || undefined}
+          oninput={(event) => (serverDraft = { url: event.currentTarget.value, key: serverKey })} />
+      </label>
+      <div class="entry-line">
+        {#if wb.client.kind === 'native'}
+          <label class="field-label">{wb.text.apiKeyOptional}
+            <input type="password" class="field" autocomplete="off" spellcheck="false" value={serverKey} disabled={locked}
+              oninput={(event) => (serverDraft = { url: serverUrl, key: event.currentTarget.value })} />
+          </label>
+        {:else}<span></span>{/if}
+        <button type="submit" class="control" disabled={locked || !serverValid || (serverUrl.trim() === savedServer && !serverKey.trim())}>
+          {busy === 'server' ? wb.text.saving : wb.text.save}
+        </button>
+      </div>
+    </form>
+    {#if serverResult}
+      {#if 'saved' in serverResult}<p class="ok-text" role="status">{wb.text.saved}</p>
+      {:else}<Notice text={wb.text} notice={{ title: 'serverError', detail: serverResult.problem }} />{/if}
+    {/if}
+  {/if}
+
   {#if managed}
     {#if onChoose}
       {#if managedModels}
@@ -133,7 +194,7 @@
         <p class="factline">{wb.text.chatGptChooseListed}</p>
       {/if}
     {/if}
-  {:else if onChoose || local}
+  {:else if (onChoose || local) && (!custom || savedServer)}
     <form class="entry-line" onsubmit={(event) => { event.preventDefault(); void listModels(); }}>
       <label class="field-label">{wb.text.modelSearch}<input type="search" class="field" bind:value={query} disabled={locked} /></label>
       <button type="submit" class="control" disabled={locked || !validProvider}><Search size={15} strokeWidth={1.5} />{wb.text.modelList}</button>
@@ -141,9 +202,9 @@
     {#if busy === 'catalog'}<p class="factline" role="status">{wb.text.loading}</p>{/if}
     {#if current?.problem}<Notice text={wb.text} notice={{ title: 'error', detail: current.problem }} />{/if}
     {#if matches}{@render modelList(matches)}{/if}
-    {#if local && onChoose}
+    {#if (local || custom) && onChoose}
       <div class="entry-line">
-        <label class="field-label">{wb.text.localName}
+        <label class="field-label">{custom ? wb.text.customModel : wb.text.localName}
           <input class="field mono" value={localModel} oninput={(event) => (localDraft = { provider: providerId, name: event.currentTarget.value })}
             autocomplete="off" spellcheck="false" disabled={locked} />
         </label>
@@ -182,7 +243,8 @@
 {/snippet}
 
 <style>
-  .provider { min-width: 0; container-type: inline-size; display: grid; gap: var(--space-3); }
+  .provider, .server { min-width: 0; display: grid; gap: var(--space-3); }
+  .provider { container-type: inline-size; }
   .field-label, .field { min-width: 0; }
   .entry-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2); align-items: end; }
   .models { max-height: 196px; overflow: auto; border-block: 1px solid var(--line); }

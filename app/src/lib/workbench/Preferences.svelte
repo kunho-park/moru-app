@@ -9,7 +9,7 @@
   import Participation from './Participation.svelte';
   import Provider from './Provider.svelte';
   import ProviderAccounts from './ProviderAccounts.svelte';
-  import { canAssignModel, chatgptProvider, isLocalModel, modelName, providerName } from './providers';
+  import { canAssignModel, chatgptProvider, customProvider, isLocalModel, modelName, providerName } from './providers';
   import { fallbacksFor } from './roleChains';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { settingsCopy } from './settingsCopy';
@@ -101,6 +101,8 @@
     const source = model.split('/', 1)[0]!;
     if (managed(model)) return connections.chatgpt.includes(model) ? copy.connected : copy.needsLogin;
     if (isLocalModel(model)) return connections.local.some(([runner]) => runner === source) ? copy.connected : copy.notRunning;
+    // The server may need no key, so its address is what makes it usable.
+    if (source === customProvider) return settings.custom_server ? copy.connected : copy.needsAddress;
     return connections.keys.includes(source) ? copy.connected : copy.needsKey;
   }
 

@@ -1,3 +1,4 @@
+mod custom;
 mod local;
 mod presets;
 mod roles;
@@ -56,6 +57,8 @@ pub(crate) const PUBLIC: &[&str] = &[
     "vercel-ai-gateway",
 ];
 pub(crate) const LOCALS: &[&str] = &["ollama", "lm-studio", "vllm", "llama.cpp", "litellm"];
+/// The OpenAI-compatible server named in settings (`Settings::custom_server`).
+pub(crate) const CUSTOM: &str = "custom";
 const DASHSCOPE: &str = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
 pub(crate) const CHATGPT_PROVIDER: &str = "chatgpt";
 const QWEN: &[&str] = &["qwen3-max", "qwen-max", "qwen-plus", "qwen-turbo"];
@@ -152,7 +155,9 @@ impl Workbench {
             }
             return Ok(result);
         }
-        if is_local_provider(&provider) {
+        if provider == CUSTOM {
+            custom::list(self, &mut result, &query).await?;
+        } else if is_local_provider(&provider) {
             local::list(self, &mut result, &provider, &query).await?;
         } else if !self.0.environment.portable() {
             if !provider.is_empty() && !is_public_provider(&provider) {
@@ -239,7 +244,7 @@ impl Workbench {
                 "The portable QA host cannot access the OS keychain. Use a local model.".into(),
             );
         }
-        if !is_public_provider(&provider) {
+        if !is_public_provider(&provider) && provider != CUSTOM {
             return Err("This provider does not accept a public API key here.".into());
         }
         let key = key.trim();
@@ -265,6 +270,15 @@ impl Workbench {
             .ok_or("Choose a model in provider/model form.")?;
         if !valid_model_id(name) {
             return Err("Invalid model name.".into());
+        }
+        if provider == CUSTOM {
+            let base = self.custom_server()?;
+            return Ok(Model::unlisted(
+                CUSTOM,
+                name,
+                Protocol::OpenAiCompletions,
+                base.as_str().trim_end_matches('/'),
+            ));
         }
         if is_local_provider(provider) {
             let (origin, protocol) = self.local_route(provider)?;
@@ -398,6 +412,8 @@ impl Workbench {
         }
         let key = if is_local_provider(&model.provider) {
             None
+        } else if model.provider == CUSTOM {
+            self.custom_key().await?
         } else {
             Some(self.provider_key(&model.provider).await?)
         };
@@ -423,7 +439,7 @@ impl Workbench {
     }
 
     async fn lookup_provider_key(&self, provider: &str) -> Result<Option<String>, String> {
-        if self.0.environment.portable() || !is_public_provider(provider) {
+        if self.0.environment.portable() || !(is_public_provider(provider) || provider == CUSTOM) {
             return Err("A public provider API key is not available here.".into());
         }
         let entry = provider_entry(provider);
@@ -435,6 +451,69 @@ impl Workbench {
         .await?;
         Ok(key.filter(|key| valid_key(key)))
     }
+
+    /// The custom server's base URL.
+    pub(crate) fn custom_server(&self) -> Result<Url, String> {
+        let saved = lock(&self.0.preferences).settings.custom_server.clone();
+        if saved.is_empty() {
+            return Err("Save the custom server's address in Settings first.".into());
+        }
+        let base = custom_base(&saved)?;
+        let loopback = base.host().is_some_and(|host| match host {
+            url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+            url::Host::Ipv4(ip) => ip.is_loopback(),
+            url::Host::Ipv6(ip) => ip.is_loopback(),
+        });
+        // The QA host reaches only this machine.
+        if self.0.environment.portable() && !loopback {
+            return Err("The QA host only permits a configured loopback model server.".into());
+        }
+        Ok(base)
+    }
+
+    /// The custom server's saved key; the server may not need one.
+    pub(crate) async fn custom_key(&self) -> Result<Option<String>, String> {
+        if self.0.environment.portable() {
+            return Ok(None);
+        }
+        self.lookup_provider_key(CUSTOM).await
+    }
+
+    /// Save the custom server's address, and its key when `key` is given
+    /// (empty removes it). An empty address forgets the server.
+    pub async fn set_custom_server(
+        &self,
+        url: String,
+        key: Option<String>,
+    ) -> Result<Settings, String> {
+        let url = url.trim();
+        let base = if url.is_empty() {
+            String::new()
+        } else {
+            custom_base(url)?.as_str().trim_end_matches('/').to_owned()
+        };
+        if let Some(key) = key {
+            self.set_provider_key(CUSTOM.into(), key).await?;
+        }
+        let this = self.clone();
+        blocking(move || this.change_settings(|settings| settings.custom_server = base)).await
+    }
+}
+
+/// An address for an OpenAI-compatible API, `/v1` and all: http or https,
+/// with no credentials, query or fragment that a request would carry along.
+pub(crate) fn custom_base(raw: &str) -> Result<Url, String> {
+    Url::parse(raw.trim())
+        .ok()
+        .filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+        .ok_or_else(|| "Enter the server's address, like https://example.com/v1.".into())
 }
 
 fn unsupported_effort(model: &Model, level: Effort) -> String {

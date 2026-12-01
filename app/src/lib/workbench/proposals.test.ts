@@ -26,7 +26,7 @@ const { WorkbenchState } = await import('./state.svelte');
 
 const settings: Settings = {
   lead_model: '', translate_model: 'ollama/translator', review_model: '', terms_model: '', summarize_model: '', review_merge_model: '',
-  model_efforts: {}, approved_chat_models: [], compact_short_batches: true, translation: { ...translationDefaults }, auto_upload: true,
+  model_efforts: {}, approved_chat_models: [], custom_server: '', compact_short_batches: true, translation: { ...translationDefaults }, auto_upload: true,
   report_errors: true, report_untranslatable: true, propose_terms: true, check_existing: true, share_mods: true, ui_locale: 'ko',
 };
 // Kept private when it finished: publishing it by hand is what makes its terms go.

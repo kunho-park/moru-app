@@ -20,6 +20,7 @@ fn main() {
             "world_copy",
             "save_settings",
             "set_provider_key",
+            "set_custom_server",
             "chatgpt_account",
             "chatgpt_profiles",
             "chatgpt_login",

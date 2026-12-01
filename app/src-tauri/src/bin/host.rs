@@ -227,6 +227,11 @@ enum Command {
         provider: String,
         key: String,
     },
+    SetCustomServer {
+        url: String,
+        #[serde(default)]
+        key: Option<String>,
+    },
     ModelCatalog {
         provider: String,
         query: String,
@@ -536,6 +541,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         SetProviderKey { provider, key } => {
             reply.finish(backend.set_provider_key(provider, key).await)
         }
+        SetCustomServer { url, key } => reply.finish(backend.set_custom_server(url, key).await),
         ModelCatalog { provider, query } => {
             reply.finish(backend.model_catalog(provider, query).await)
         }

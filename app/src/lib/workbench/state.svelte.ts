@@ -392,6 +392,16 @@ export class WorkbenchState {
     try { await save; } finally { this.#pendingWrites--; }
   }
 
+  /** `key`: absent keeps the saved one, empty removes it. */
+  async saveCustomServer(url: string, key?: string): Promise<void> {
+    this.#pendingWrites++;
+    const save = this.#settingsWrite.then(async () => {
+      this.settings = await this.client.call('set_custom_server', { url, key: key ?? null });
+    });
+    this.#settingsWrite = save.catch(() => {});
+    try { await save; } finally { this.#pendingWrites--; }
+  }
+
   dismissSetup(): void {
     this.setup = false;
     writePreference(setupKey, '1');

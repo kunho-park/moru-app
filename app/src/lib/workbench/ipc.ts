@@ -40,6 +40,8 @@ export type Settings = Record<ModelRole, string> & {
   model_efforts: Partial<Record<string, ModelEffort>>;
   /** Paid chat models allowed once in the native prompt; settings may only remove them. */
   approved_chat_models: string[];
+  /** An OpenAI-compatible server's base URL (`custom/<model>`); only `set_custom_server` changes it. */
+  custom_server: string;
   compact_short_batches: boolean;
   translation: TranslationDefaults;
   /** Before translating, ask moru.gg whether the pack is translated already. */
@@ -344,6 +346,8 @@ type Commands = {
   world_copy: [{digest:string;changes:WorldChange[]},string|null];
   save_settings: [{ settings: Settings }, Settings];
   set_provider_key: [{ provider: string; key: string }, null];
+  /** `key`: absent keeps the saved one, empty removes it. An empty `url` forgets the server. */
+  set_custom_server: [{ url: string; key?: string | null }, Settings];
   model_catalog: [{ provider: string; query: string }, Model[]];
   model_facts: [{ids:string[]}, Model[]];
   model_connections: [Empty, Connections];
@@ -426,7 +430,9 @@ const native: DesktopClient = {
 const bridge: DesktopClient = {
   kind: 'bridge',
   call<C extends Cmd>(command: C, args: Commands[C][0], callback?: (event: EventFor<C>) => void) {
-    if (command === 'set_provider_key') return Promise.reject(new Error('Key storage requires the installed app.'));
+    if (command === 'set_provider_key' || (command === 'set_custom_server' && 'key' in args && args.key)) {
+      return Promise.reject(new Error('Key storage requires the installed app.'));
+    }
     // Keep compatibility with the desktop app's ES2023 WebView target.
     return new Promise<Commands[C][1]>((resolve, reject) => {
       const url = new URL('/_moru/ipc', location.href);

@@ -15,7 +15,7 @@
     "allow-toolbox-catalog", "allow-toolbox-pick", "allow-toolbox-run", "allow-toolbox-cancel", "allow-toolbox-save",
     "allow-open-tool-report-folder", "allow-model-facts", "allow-model-connections",
     "allow-apply-model-preset", "allow-save-model-preset", "allow-delete-model-preset",
-    "allow-save-settings", "allow-set-provider-key", "allow-model-catalog", "allow-start-job",
+    "allow-save-settings", "allow-set-provider-key", "allow-set-custom-server", "allow-model-catalog", "allow-start-job",
     "allow-resume-job", "allow-pause-job", "allow-cancel-job", "allow-set-job-concurrency", "allow-review-rows", "allow-review-replace",
     "allow-review-edit", "allow-review-retranslate", "allow-review-commit", "allow-review-batches", "allow-job-term-messages",
     "allow-review-terms", "allow-review-term-replace", "allow-review-ai",

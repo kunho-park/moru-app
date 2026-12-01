@@ -163,6 +163,7 @@ commands! {
     world_copy(digest:String,changes:Vec<WorldChange>) -> Option<String>;
     save_settings(settings: Settings) -> Settings;
     set_provider_key(provider: String, key: String) -> ();
+    set_custom_server(url: String, key: Option<String>) -> Settings;
     chatgpt_account() -> ChatGptAccount;
     chatgpt_profiles() -> Vec<ChatGptProfile>;
     chatgpt_login(attempt_id:Uuid,profile:Option<String>,new_account:Option<bool>) -> ChatGptAccount;
@@ -474,6 +475,7 @@ fn main() -> std::process::ExitCode {
             scan_selected,
             save_settings,
             set_provider_key,
+            set_custom_server,
             chatgpt_account,
             chatgpt_profiles,
             chatgpt_login,

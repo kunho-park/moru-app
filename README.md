@@ -42,6 +42,7 @@ You need one model:
 - an API key: OpenAI, Anthropic, Google Gemini, DeepSeek, xAI, Mistral, Groq, OpenRouter, Qwen, Kimi, GLM, MiniMax and more
 - a ChatGPT plan, through *Continue with ChatGPT*
 - a local runner: Ollama, LM Studio, vLLM, llama.cpp or LiteLLM
+- any OpenAI-compatible server: *Custom server*, with its address and a key if it needs one
 
 ### Coming from moru 1.x
 
@@ -170,11 +171,13 @@ writes them (`%1$s`).
 ### Text in a modpack
 
 Mod language files, FTB Quests (legacy SNBT/NBT, 1.20 chapters, 1.21.1 locale tables), BetterQuesting, Heracles and Vault
-Hunters quests, Patchouli and Tinkers' Construct books, KubeJS display text, Origins, Puffish Skills, FancyMenu layouts,
-Darkhax Tips, advancements, `tellraw`/titles/bossbars, and the text in loot tables and structure templates (item names and
-lore, books, signs, lecterns, named mobs) under both the 1.21 and the older folder names. IDs, commands and actions stay as
-they are; script text assembled at run time is listed for manual review. Server text from a jar or zip goes into a
-translation datapack in `overrides/moru-world-datapacks/`. Structures already generated keep their text.
+Hunters quests, Patchouli and Tinkers' Construct books, GuideME guides (AE2 and its addons) and Oracle Index books (Oritech),
+KubeJS display text, Origins, Puffish Skills, FancyMenu layouts, Darkhax Tips, advancements, `tellraw`/titles/bossbars, and
+the text in loot tables and structure templates (item names and lore, books, signs, lecterns, named mobs) under both the 1.21
+and the older folder names. IDs, commands and actions stay as they are; script text assembled at run time is listed for
+manual review. Guide pages go into the guide's own language folder, tags and links untouched; a page the mod already ships
+in your language stays as it is. Server text from a jar or zip goes into a translation datapack in
+`overrides/moru-world-datapacks/`. Structures already generated keep their text.
 
 Text a mod builds in Java can't be changed by any language file or resource pack. The scan reads each mod's classes for it
 and shows *Text in code N · mods M*; with *Untranslatable reports* on and signed in, one short report per mod goes to

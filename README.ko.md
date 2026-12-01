@@ -39,6 +39,7 @@
 - API 키: OpenAI, Anthropic, Google Gemini, DeepSeek, xAI, Mistral, Groq, OpenRouter, Qwen, Kimi, GLM, MiniMax 등
 - ChatGPT 요금제: *ChatGPT로 계속*
 - 내 컴퓨터의 실행기: Ollama, LM Studio, vLLM, llama.cpp, LiteLLM
+- OpenAI 호환 서버: *커스텀 서버*에 주소와, 필요하면 키
 
 ### moru 1.x를 쓰고 있었다면
 
@@ -151,10 +152,11 @@ moru 2는 따로 설치되는 앱이에요.
 ### 모드팩 속 문구
 
 모드 언어 파일, FTB Quests(구형 SNBT/NBT, 1.20 챕터, 1.21.1 언어 표), BetterQuesting · Heracles · Vault Hunters 퀘스트, Patchouli ·
-Tinkers' Construct 책, KubeJS 표시 문구, Origins, Puffish Skills, FancyMenu 화면, Darkhax 로딩 팁, 발전 과제, `tellraw` · 제목 · 보스바,
-노획물 목록과 구조물의 글(아이템 이름 · 설명, 책, 표지판, 독서대, 이름 붙은 몹)을 1.21 전후 폴더 이름 모두에서 옮겨요. ID · 명령 · 동작은
-그대로 두고, 스크립트가 실행될 때 조합되는 문구는 직접 확인 목록에 남겨요. 모드 jar나 ZIP에서 나온 서버 문구는
-`overrides/moru-world-datapacks/`의 번역 데이터팩에 들어가요. 이미 생성된 구조물의 글은 그대로예요.
+Tinkers' Construct 책, GuideME 가이드(AE2와 애드온) · Oracle Index 책(Oritech), KubeJS 표시 문구, Origins, Puffish Skills, FancyMenu
+화면, Darkhax 로딩 팁, 발전 과제, `tellraw` · 제목 · 보스바, 노획물 목록과 구조물의 글(아이템 이름 · 설명, 책, 표지판, 독서대, 이름 붙은
+몹)을 1.21 전후 폴더 이름 모두에서 옮겨요. ID · 명령 · 동작은 그대로 두고, 스크립트가 실행될 때 조합되는 문구는 직접 확인 목록에 남겨요.
+가이드 페이지는 태그와 링크를 그대로 둔 채 그 가이드의 언어 폴더에 쓰고, 모드에 이미 들어 있는 그 언어 페이지는 건드리지 않아요. 모드
+jar나 ZIP에서 나온 서버 문구는 `overrides/moru-world-datapacks/`의 번역 데이터팩에 들어가요. 이미 생성된 구조물의 글은 그대로예요.
 
 모드가 자바 코드로 만든 글은 언어 파일로도 리소스팩으로도 바꿀 수 없어요. 스캔이 모드 클래스에서 이런 글을 찾아 *코드에 박힌 문구 N개 ·
 모드 M개*로 보여 주고, *번역 불가 보고*를 켜고 로그인했으면 모드마다 짧은 보고가 moru.gg로 가서 모드 페이지에 개수가 보여요.

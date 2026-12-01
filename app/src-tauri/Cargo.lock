@@ -2754,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "moru-agent"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "futures-util",
  "moru-llm",
@@ -2768,7 +2768,7 @@ dependencies = [
 
 [[package]]
 name = "moru-cli"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "clap",
  "indexmap 2.14.2",
@@ -2788,7 +2788,7 @@ dependencies = [
 
 [[package]]
 name = "moru-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "atomicwrites",
  "base64 0.23.1",
@@ -2816,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "moru-desktop"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.23.1",
  "dunce",
@@ -2853,7 +2853,7 @@ dependencies = [
 
 [[package]]
 name = "moru-llm"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.23.1",
  "form_urlencoded",
@@ -2873,7 +2873,7 @@ dependencies = [
 
 [[package]]
 name = "moru-runtime"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "indexmap 2.14.2",
  "moru-core",
@@ -2891,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "moru-translate"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "futures-util",
  "indexmap 2.14.2",
@@ -2908,7 +2908,7 @@ dependencies = [
 
 [[package]]
 name = "moru-web-client"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "form_urlencoded",
  "futures-util",

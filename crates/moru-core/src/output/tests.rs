@@ -722,3 +722,66 @@ fn description_defaults_to_the_target_language() {
     config.description = Some("custom §amoru.gg".to_owned());
     assert_eq!(config.description(), "custom §amoru.gg");
 }
+
+#[test]
+fn guide_pages_land_in_the_guides_language_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    jar(
+        tmp.path(),
+        "ae2.jar",
+        &[(
+            "assets/ae2/ae2guide/config/channels.md",
+            "# Channels\n\nCables carry channels.\n",
+        )],
+    );
+    jar(
+        tmp.path(),
+        "oritech.jar",
+        &[(
+            "assets/oracle_index/books/oritech/docs/_meta.json",
+            r#"{"reactor": {"name": "Reactors", "icon": null}}"#,
+        )],
+    );
+    let config = config(tmp.path());
+    let page = "mods/ae2.jar!/assets/ae2/ae2guide/config/channels.md";
+    let meta = "mods/oritech.jar!/assets/oracle_index/books/oritech/docs/_meta.json";
+    // A page folder named like an override marker is still an asset.
+    assert_eq!(route_for(page), Route::ResourcePack);
+    let page_id = file_id(&config, page, "ae2").unwrap();
+    let meta_id = file_id(&config, meta, "oracle_index").unwrap();
+    assert_eq!(
+        page_id,
+        "resourcepack/assets/ae2/ae2guide/_ko_kr/config/channels.md"
+    );
+    assert_eq!(
+        meta_id,
+        "resourcepack/assets/oracle_index/books/oritech/translated/ko_kr/docs/_meta.json"
+    );
+    generate(
+        &config,
+        &[
+            file(
+                page,
+                &[("heading.1", "채널")],
+                &[("heading.1", "채널"), ("text.1", "Cables carry channels.")],
+                "ae2",
+            ),
+            file(
+                meta,
+                &[("reactor/name", "원자로")],
+                &[("reactor/name", "원자로")],
+                "oracle_index",
+            ),
+        ],
+    )
+    .unwrap();
+    let out = tmp.path().join("out");
+    assert_eq!(
+        fs::read_to_string(out.join(page_id)).unwrap(),
+        "# 채널\n\nCables carry channels.\n"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join(meta_id)).unwrap(),
+        "{\n  \"reactor\": {\n    \"name\": \"원자로\",\n    \"icon\": null\n  }\n}\n"
+    );
+}

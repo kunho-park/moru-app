@@ -1301,3 +1301,60 @@ fn hardcoded_reading_stops_with_the_scan() {
         );
     assert!(matches!(stopped, Err(ControlledScanError::Interrupted)));
 }
+
+#[test]
+fn guide_pages_already_in_the_target_language_are_not_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path().join("modpack");
+    zip(
+        &modpack.join("mods/ae2.jar"),
+        &[
+            ("assets/ae2/ae2guide/index.md", "# Start\n\nHello world.\n"),
+            (
+                "assets/ae2/ae2guide/config/channels.md",
+                "# Channels\n\nCables carry channels.\n",
+            ),
+            (
+                "assets/ae2/ae2guide/_ko_kr/index.md",
+                "# 시작\n\n안녕하세요.\n",
+            ),
+            (
+                "assets/ae2/ae2guide/_de_de/config/channels.md",
+                "# Kanäle\n",
+            ),
+            ("assets/ae2/ae2guide/assets/diagram.png", "png"),
+        ],
+    );
+    zip(
+        &modpack.join("mods/oritech.jar"),
+        &[
+            (
+                "assets/oracle_index/books/oritech/content/_meta.json",
+                r#"{"motor.mdx": "Motor"}"#,
+            ),
+            (
+                "assets/oracle_index/books/oritech/content/motor.mdx",
+                "---\ntitle: Motor\n---\n\nSpins.\n",
+            ),
+            (
+                "assets/oracle_index/books/oritech/translated/ko_kr/content/motor.mdx",
+                "---\ntitle: 모터\n---\n\n돌아요.\n",
+            ),
+        ],
+    );
+    let result = scan(&modpack, &[]);
+    let work: BTreeSet<&str> = result
+        .source_only_files
+        .iter()
+        .map(|pair| pair.source_path.as_str())
+        .collect();
+    assert_eq!(
+        work,
+        BTreeSet::from([
+            "mods/ae2.jar!/assets/ae2/ae2guide/config/channels.md",
+            "mods/oritech.jar!/assets/oracle_index/books/oritech/content/_meta.json",
+        ])
+    );
+    assert!(result.paired_files.is_empty());
+    assert!(result.target_only_files.is_empty());
+}

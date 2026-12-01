@@ -168,6 +168,10 @@ pub fn route_for(source_path: &str) -> Route {
     if crate::structured::menu::tips_relative(&norm).is_some() {
         return Route::ResourcePack;
     }
+    // A page's folder may be named like one the override markers match.
+    if in_archive && crate::structured::guide::accepts(&norm) {
+        return Route::ResourcePack;
+    }
     if crate::structured::datapack::accepts(&norm) {
         return if !in_archive || server_pack::location(&norm).is_some() {
             Route::Override
@@ -743,20 +747,29 @@ fn suffix_as_written(path: &str) -> &str {
 
 /// The path below `/assets/` or `/resources/`, locale swapped. A
 /// modpack-relative path counts as rooted, so `assets/…` at the top
-/// matches too.
+/// matches too. A guide page moves into its language folder instead.
 fn asset_relative(config: &OutputConfig, source_path: &str) -> Option<String> {
     if let Some(rel) = crate::structured::menu::tips_relative(source_path) {
         return Some(rel.to_owned());
     }
-    let source = format!("/{}", source_path.replace('\\', "/"));
+    let guide =
+        crate::structured::guide::target_path(source_path, &config.target_locale.to_lowercase());
+    let source = format!(
+        "/{}",
+        guide.as_deref().unwrap_or(source_path).replace('\\', "/")
+    );
     for marker in ["/assets/", "/resources/"] {
         let found = source
             .as_bytes()
             .windows(marker.len())
             .position(|window| window.eq_ignore_ascii_case(marker.as_bytes()));
         if let Some(index) = found {
+            let rel = &source[index + marker.len()..];
+            if guide.is_some() {
+                return Some(rel.to_owned());
+            }
             return Some(replace_locale_in_path(
-                &source[index + marker.len()..],
+                rel,
                 &config.source_locale,
                 &config.target_locale,
                 config.pack_format < 3,
@@ -865,8 +878,14 @@ fn override_pack_path(config: &OutputConfig, source_path: &str) -> String {
     {
         return modpack_relative(config, source_path);
     }
+    let relative = modpack_relative(config, source_path);
+    if let Some(path) =
+        crate::structured::guide::target_path(&relative, &config.target_locale.to_lowercase())
+    {
+        return path;
+    }
     replace_locale_in_path(
-        &modpack_relative(config, source_path),
+        &relative,
         &config.source_locale,
         &config.target_locale,
         true,

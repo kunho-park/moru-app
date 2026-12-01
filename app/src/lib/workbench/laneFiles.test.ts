@@ -8,6 +8,8 @@ test('jar members are named after the mod, without versions or loaders', () => {
   expect(laneName('mods\\Jade-1.20.1-forge-11.6.1.jar!\\assets\\jade\\lang\\en_us.json')).toBe('Jade');
   expect(laneName('mods/create-1.21.1-6.0.4.jar!/META-INF/jarjar/flywheel-neoforge-1.0.0.jar!/assets/flywheel/lang/en_us.json')).toBe('flywheel');
   expect(laneName('mods/botania-1.20.1-443.jar!/assets/botania/patchouli_books/lexicon/en_us/entries/intro.json')).toBe('botania · Patchouli');
+  expect(laneName('mods/appliedenergistics2-19.2.10.jar!/assets/ae2/ae2guide/ae2-mechanics/channels.md')).toBe('appliedenergistics2 · GuideME');
+  expect(laneName('mods/oritech-neoforge-1.21.1-1.2.14.jar!/assets/oracle_index/books/oritech/content/machines/pulverizer.mdx')).toBe('oritech · Oracle Index');
 });
 
 test('loose files are named after the folder that holds lang/', () => {

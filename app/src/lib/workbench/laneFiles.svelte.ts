@@ -66,7 +66,11 @@ export function laneName(path: string): string {
   const parts = (archives.at(-1) ?? '').split('/').filter(Boolean);
   const file = parts.at(-1) ?? path;
   const stem = file.replace(/\.[^.]+$/, '');
-  const kind = parts.includes('patchouli_books') ? 'Patchouli' : parts.includes('ftbquests') ? 'FTB Quests' : null;
+  const kind = parts.includes('patchouli_books') ? 'Patchouli'
+    : parts.includes('ftbquests') ? 'FTB Quests'
+    : parts.includes('oracle_index') ? 'Oracle Index'
+    : parts.includes('ae2guide') || (parts.includes('guides') && /\.md$/i.test(file)) ? 'GuideME'
+    : null;
   const jar = archives.length > 1 ? archives.at(-2)?.split('/').at(-1) : undefined;
   if (jar) return kind ? `${modName(jar)} · ${kind}` : modName(jar);
   if (kind === 'Patchouli') return [kind, parts[parts.indexOf('patchouli_books') + 1]].filter(Boolean).join(' · ');

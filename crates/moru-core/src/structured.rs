@@ -2,6 +2,7 @@
 
 pub(crate) mod datapack;
 mod ftb;
+pub(crate) mod guide;
 mod kubejs;
 pub(crate) mod menu;
 mod narrative;
@@ -18,6 +19,7 @@ pub(crate) fn extract(handler: Handler, path: &str, bytes: &[u8]) -> Result<Entr
         Handler::Datapack => datapack::extract(path, bytes),
         Handler::FtbQuests => ftb::extract(path, bytes),
         Handler::KubeJsDisplayName => kubejs::extract(path, bytes),
+        Handler::Guide => guide::extract(path, bytes),
         Handler::Language => unreachable!("language files use the language parser"),
         _ => narrative::extract(handler, path, bytes),
     }
@@ -34,6 +36,7 @@ pub(crate) fn apply(
         Handler::Datapack => datapack::apply(path, original, translated),
         Handler::FtbQuests => ftb::apply(path, original, translated),
         Handler::KubeJsDisplayName => kubejs::apply(path, original, translated),
+        Handler::Guide => guide::apply(path, original, translated),
         Handler::Language => unreachable!("language files use the language writer"),
         _ => narrative::apply(handler, path, original, translated),
     }

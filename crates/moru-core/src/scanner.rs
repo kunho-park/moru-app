@@ -692,7 +692,7 @@ fn detected_locales(path_lower: &str) -> Vec<&str> {
 /// Whether a jar member is worth reading: a supported extension, inside a
 /// folder that can hold text, outside the data folders that never do.
 fn should_read_from_jar(entry: &str) -> bool {
-    if crate::structured::datapack::accepts(entry) {
+    if crate::structured::datapack::accepts(entry) || crate::structured::guide::accepts(entry) {
         return true;
     }
     let Some((stem, extension)) = handlers::file_name(entry).rsplit_once('.') else {
@@ -1187,6 +1187,14 @@ impl Scanner {
             // locale-shaped paths elsewhere depends on the inventory.
             return (None, None, Vec::new());
         }
+        if O::PAIR_ONLY
+            && handler == Handler::Guide
+            && crate::structured::guide::locale_slot(name)
+                .is_some_and(|(_, locale)| locale != self.source_locale)
+        {
+            // A page in another language, the target's included, is never work.
+            return (None, None, Vec::new());
+        }
         entries_for(handler, name, bytes)
     }
 
@@ -1495,6 +1503,10 @@ impl Scanner {
         let mut detected = HashSet::new();
         for file in &result.translation_files {
             observer.check()?;
+            // A guide's language folders say nothing about other files.
+            if file.handler == Handler::Guide {
+                continue;
+            }
             let lowered = file.input_path.replace('\\', "/").to_lowercase();
             for locale in detected_locales(&lowered) {
                 if !detected.contains(locale) {
@@ -1505,6 +1517,16 @@ impl Scanner {
         detected.remove(&self.source_locale);
         detected.remove(&self.target_locale);
 
+        // A page the guide already has in the target language stays as its
+        // translator wrote it, so the source page is not work.
+        let translated_pages: HashSet<String> = result
+            .translation_files
+            .iter()
+            .filter(|file| file.handler == Handler::Guide)
+            .filter_map(|file| crate::structured::guide::locale_slot(&file.input_path))
+            .filter(|(_, locale)| *locale == self.target_locale)
+            .map(|(base, _)| base)
+            .collect();
         let mut source_files: IndexMap<String, usize> = IndexMap::new();
         let mut target_files: IndexMap<String, usize> = IndexMap::new();
         let ignored = Self::choose_ftb_siblings(&result.translation_files, observer)?;
@@ -1512,6 +1534,18 @@ impl Scanner {
             observer.check()?;
             observer.advance();
             if ignored.contains(&index) {
+                continue;
+            }
+            if file.handler == Handler::Guide {
+                if let Some((base, locale)) =
+                    crate::structured::guide::locale_slot(&file.input_path)
+                {
+                    if locale == self.target_locale {
+                        file.lang_type = LangType::Target;
+                    } else if locale == self.source_locale && !translated_pages.contains(&base) {
+                        source_files.insert(base, index);
+                    }
+                }
                 continue;
             }
             let lowered = file.input_path.replace('\\', "/").to_lowercase();

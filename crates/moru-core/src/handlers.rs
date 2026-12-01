@@ -11,6 +11,7 @@ pub enum Handler {
     KubeJsDisplayName,
     Menu,
     Datapack,
+    Guide,
     Patchouli,
     Origins,
     PuffishSkills,
@@ -38,11 +39,12 @@ pub fn suffix(path: &str) -> String {
 impl Handler {
     /// Highest priority first: the first handler that claims a path owns
     /// it.
-    pub const REGISTRY: [Handler; 12] = [
+    pub const REGISTRY: [Handler; 13] = [
         Handler::FtbQuests,
         Handler::KubeJsDisplayName,
         Handler::Menu,
         Handler::Datapack,
+        Handler::Guide,
         Handler::Patchouli,
         Handler::Origins,
         Handler::PuffishSkills,
@@ -59,6 +61,7 @@ impl Handler {
             Handler::KubeJsDisplayName => "kubejs_display_name",
             Handler::Menu => "menu",
             Handler::Datapack => "datapack",
+            Handler::Guide => "guide",
             Handler::Patchouli => "patchouli",
             Handler::Origins => "origins",
             Handler::PuffishSkills => "puffish_skills",
@@ -92,6 +95,7 @@ impl Handler {
         match self {
             Handler::Menu => crate::structured::menu::accepts(path),
             Handler::Datapack => crate::structured::datapack::accepts(path),
+            Handler::Guide => crate::structured::guide::accepts(path),
             Handler::FtbQuests => {
                 (matches!(suffix().as_str(), ".snbt" | ".nbt" | ".json5")
                     && any_in(&["/ftbquests/", "/config/ftbquests/"]))

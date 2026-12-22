@@ -278,6 +278,12 @@ const words = {
   example: ['예제 모드팩', 'Example modpack', 'サンプル Modpack', '示例整合包'],
   chooseExample: ['예제 모드팩 열기', 'Open example modpack', 'サンプル Modpack を開く', '打开示例整合包'],
   exampleStatus: ['예제 · 공개 안 함', 'Example · Not published', 'サンプル · 公開しない', '示例 · 不发布'],
+  // Running and pausing: limits, automatic resume and the parts left out.
+  credit: ['크레딧 부족', 'Out of credit', 'クレジット不足', '余额不足'],
+  creditApi: ['API 크레딧 · 구독과 별도', 'API credit · Separate from a subscription', 'API クレジット · サブスクリプションとは別', 'API 额度 · 与订阅分开'],
+  openBilling: ['충전 페이지', 'Top-up page', 'チャージページ', '充值页面'],
+  throttled: ['요청 한도에 맞춰 천천히', "Slowed to the provider's rate limit", 'リクエスト制限に合わせて減速', '按请求限制降速'],
+  atOnce: ['동시 {n}', '{n} at once', '同時 {n}', '同时 {n}'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 
 export type Key = keyof typeof words;

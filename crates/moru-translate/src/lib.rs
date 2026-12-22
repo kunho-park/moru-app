@@ -20,6 +20,7 @@ pub mod job;
 mod json_repair;
 pub mod lane;
 pub mod limiter;
+mod limits;
 pub mod model;
 pub mod previous;
 pub mod prompt;
@@ -30,6 +31,7 @@ pub mod scope;
 pub mod slow;
 pub mod sources;
 pub mod terms;
+mod throttle;
 pub mod translator;
 mod warmup;
 

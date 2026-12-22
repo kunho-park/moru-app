@@ -32,6 +32,7 @@ use crate::limiter::AdaptiveLimiter;
 use crate::model::{self, TranslationModel};
 use crate::prompt::{self, CurateInputs, CuratedRule, Tier};
 use crate::run::checkpoint_header;
+use crate::throttle;
 use crate::translator::{CallError, classify};
 use crate::warmup::{self, Warmup};
 
@@ -281,6 +282,7 @@ async fn curate_chunks(
             run.transport.backoff_base,
             run.transport.backoff_max,
         ),
+        policy: &run.transport,
         job,
         events: run.events,
         meter_start: meter.totals(),
@@ -357,6 +359,7 @@ struct Curator<'a> {
     base: &'a RunGlossary,
     control: &'a JobControl,
     limiter: AdaptiveLimiter,
+    policy: &'a TransportPolicy,
     job: &'a JobDir,
     events: EventSink<'a>,
     /// The run's meter when curation started.
@@ -395,7 +398,7 @@ impl Curator<'_> {
             if self.control.is_stopping() {
                 return None;
             }
-            let permit = tokio::select! {
+            let mut permit = tokio::select! {
                 permit = self.limiter.acquire() => permit,
                 () = self.control.stopped() => return None,
             };
@@ -416,28 +419,50 @@ impl Curator<'_> {
                 target_lang: &self.pair.target,
                 feedback: &feedback,
             });
-            let answer = tokio::select! {
-                biased;
-                () = self.control.cancelled() => Err(CallError::Aborted),
-                answer = self.call(messages) => answer,
+            let answer = loop {
+                let answer = tokio::select! {
+                    biased;
+                    () = self.control.cancelled() => Err(CallError::Aborted),
+                    answer = self.call(&messages) => answer,
+                };
+                let Err(CallError::Transport {
+                    rate_limited: true,
+                    retry_after_ms,
+                    ..
+                }) = answer
+                else {
+                    break answer;
+                };
+                let next = throttle::readmit(
+                    &self.limiter,
+                    permit,
+                    retry_after_ms,
+                    self.policy,
+                    self.control,
+                    self.events,
+                );
+                match next.await {
+                    Ok(next) => permit = next,
+                    Err(pause) => {
+                        if let Some(pause) = pause {
+                            self.stop_for(pause);
+                        }
+                        return None;
+                    }
+                }
             };
             drop(permit);
             match answer {
-                Ok(text) => {
-                    self.limiter.record_success();
-                    match prompt::parse_term_rules(&text) {
-                        Ok(rules) => return Some((sent, accept(chunk, &rules))),
-                        Err(error) => feedback = cut(&error.message),
-                    }
-                }
+                Ok(text) => match prompt::parse_term_rules(&text) {
+                    Ok(rules) => return Some((sent, accept(chunk, &rules))),
+                    Err(error) => feedback = cut(&error.message),
+                },
                 Err(CallError::Quota(pause)) => {
                     // The provider's error body is no part of a public job.
-                    let mut quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
-                    quota.get_or_insert(Pause {
+                    self.stop_for(Pause {
                         detail: String::new(),
                         ..pause
                     });
-                    self.control.stop_for_provider();
                     return None;
                 }
                 Err(CallError::Aborted) => return None,
@@ -455,8 +480,15 @@ impl Curator<'_> {
         Some((sent, Vec::new()))
     }
 
-    async fn call(&self, messages: prompt::Messages) -> Result<String, CallError> {
-        let request = model::request(&self.model_id, &messages, self.session);
+    /// The first pause stands: it is why the rest never went out.
+    fn stop_for(&self, pause: Pause) {
+        let mut quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
+        quota.get_or_insert(pause);
+        self.control.stop_for_provider();
+    }
+
+    async fn call(&self, messages: &prompt::Messages) -> Result<String, CallError> {
+        let request = model::request(&self.model_id, messages, self.session);
         let message = self.model.get().complete(&request).await;
         self.warmup.open();
         // The meter journaled the call's attempts; show curation's total.
@@ -472,6 +504,9 @@ impl Curator<'_> {
             moru_llm::StopReason::Error | moru_llm::StopReason::Aborted
         ) {
             return Err(classify(&message));
+        }
+        if self.limiter.record_success() {
+            (self.events)(&throttle::shown(&self.limiter));
         }
         Ok(message.text())
     }

@@ -44,6 +44,23 @@ test('ceiling changes go out in order and a refused one puts back the last accep
   expect(sent).toEqual([8, 3]);
 });
 
+test('a rate limit shows the slower pace until the run is back at its own', () => {
+  const run = new JobRun();
+  run.accept({ event: 'job', job: { id: 'job', max_concurrent: 8 } as Job, control_id: 'job:token' });
+  const logged = run.log.length;
+  run.accept({ event: 'throttled', until_ms: 1_000, at_once: 4 });
+  expect(run.throttle).toEqual({ until: 1_000, atOnce: 4 });
+  run.accept({ event: 'throttled', until_ms: null, at_once: 4 });
+  expect(run.throttle).toEqual({ until: null, atOnce: 4 });
+  run.accept({ event: 'throttled', until_ms: null, at_once: 8 });
+  expect(run.throttle).toBeNull();
+  expect(run.log.length).toBe(logged);
+
+  run.accept({ event: 'throttled', until_ms: 2_000, at_once: 2 });
+  run.finish();
+  expect(run.throttle).toBeNull();
+});
+
 test('a run waiting for budget room says so until its calls go out or it ends', () => {
   const run = new JobRun();
   run.accept({ event: 'job', job: { id: 'job', max_concurrent: 15 } as Job, control_id: 'job:token' });

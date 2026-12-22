@@ -106,6 +106,18 @@ pub enum ToolPickKind {
 pub enum ProviderPage {
     AnthropicConsole,
     ChatgptUsage,
+    // Where a provider's API account is topped up, as its own docs or
+    // errors link it: `<provider>_billing`.
+    AnthropicBilling,
+    DeepseekBilling,
+    GoogleBilling,
+    GroqBilling,
+    HuggingfaceBilling,
+    OpenaiBilling,
+    OpenrouterBilling,
+    TogetherBilling,
+    XaiBilling,
+    ZaiBilling,
 }
 
 impl ProviderPage {
@@ -113,6 +125,18 @@ impl ProviderPage {
         match self {
             Self::AnthropicConsole => "https://platform.claude.com/settings/keys",
             Self::ChatgptUsage => "https://chatgpt.com/settings/usage",
+            Self::AnthropicBilling => "https://platform.claude.com/spending/billing",
+            Self::DeepseekBilling => "https://platform.deepseek.com/top_up",
+            Self::GoogleBilling => "https://aistudio.google.com/billing",
+            Self::GroqBilling => "https://console.groq.com/settings/billing",
+            Self::HuggingfaceBilling => "https://huggingface.co/settings/billing",
+            Self::OpenaiBilling => "https://platform.openai.com/account/billing",
+            Self::OpenrouterBilling => "https://openrouter.ai/settings/credits",
+            Self::TogetherBilling => {
+                "https://api.together.ai/settings/organization/~current/billing"
+            }
+            Self::XaiBilling => "https://console.x.ai/team/default/billing",
+            Self::ZaiBilling => "https://z.ai/manage-apikey/billing",
         }
     }
 }

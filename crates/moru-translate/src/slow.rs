@@ -35,11 +35,11 @@
 //! and the batch is left for whoever owns it.
 //!
 //! **Refusals.** A provider that refuses a submission outright pauses the
-//! job with its reason, as [`PauseReason::Quota`] when it says what a
-//! streaming call out of credit says. Throttling, or a provider that cannot
+//! job with its reason; one whose account is out of quota or credit, as a
+//! streaming call's would. Throttling, or a provider that cannot
 //! be reached, sends it again after a wait that doubles up to
 //! `slow_poll_max`, shown as [`LaneEvent::SubmitWait`]; once that has gone
-//! on for [`crate::TransportPolicy::capacity_give_up`], the job pauses
+//! on for [`crate::TransportPolicy::throttle_give_up`], the job pauses
 //! resumably with when to try again.
 //!
 //! **Collection.** A batch is asked about after `slow_poll_first`, the waits
@@ -513,7 +513,7 @@ impl Slow {
             poll_max: policy.slow_poll_max.max(poll_first),
             cancel_wait: policy.slow_cancel_wait,
             lookup_window: policy.slow_lookup_window,
-            give_up: policy.capacity_give_up,
+            give_up: policy.throttle_give_up,
             surely_ended: policy.slow_surely_ended,
             state: Mutex::new(State {
                 backoff: poll_first,
@@ -883,9 +883,9 @@ impl Slow {
     /// waits, each wait twice the last up to `poll_max`, and the job pauses
     /// once that has gone on for `give_up`.
     fn refused(&self, error: BatchError, run: &Drive<'_>) {
-        let out_of_credit = self.out_of_credit(error.status, &error.message);
-        if out_of_credit.is_some() || !error.transient {
-            (run.interrupt)(out_of_credit.unwrap_or_else(|| refused_outright(&error.message)));
+        let out = self.account_out(error.status, &error.message);
+        if out.is_some() || !error.transient {
+            (run.interrupt)(out.unwrap_or_else(|| refused_outright(&error.message)));
             return;
         }
         let now = Instant::now();
@@ -915,17 +915,17 @@ impl Slow {
     /// of credit or quota when it says so, as a streaming call would hear
     /// it, else 「배치 거절」 with its reason.
     fn refusal(&self, status: Option<u16>, message: &str) -> Pause {
-        self.out_of_credit(status, message)
+        self.account_out(status, message)
             .unwrap_or_else(|| refused_outright(message))
     }
 
-    /// The quota pause a streaming call would make of this answer, if any.
-    fn out_of_credit(&self, status: Option<u16>, message: &str) -> Option<Pause> {
+    /// The pause a streaming call would make of this answer when the
+    /// account behind it is out.
+    fn account_out(&self, status: Option<u16>, message: &str) -> Option<Pause> {
         match classify(&error_turn(&self.model, message.to_owned(), status, false)) {
             CallError::Quota(pause) => Some(Pause {
-                reason: PauseReason::Quota,
-                resume_at_ms: pause.resume_at_ms,
                 detail: detail(message),
+                ..pause
             }),
             _ => None,
         }

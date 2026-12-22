@@ -110,9 +110,12 @@ impl JobState {
 pub enum PauseReason {
     /// The user asked.
     User,
-    /// The provider account is out of capacity: credit, a daily quota, a
-    /// subscription window.
+    /// A plan's or a quota's window is used up: a day's, a month's, a
+    /// subscription's five hours. It reopens by itself.
     Quota,
+    /// The provider account needs a top-up, or a plan that serves the
+    /// model: no time clears it.
+    Credit,
     /// Throttled with nothing getting through for longer than a per-minute
     /// window lasts.
     RateLimit,
@@ -141,6 +144,7 @@ impl PauseReason {
         match self {
             PauseReason::User => "user",
             PauseReason::Quota => "quota",
+            PauseReason::Credit => "credit",
             PauseReason::RateLimit => "rate_limit",
             PauseReason::Journal => "journal",
             PauseReason::Budget => "budget",

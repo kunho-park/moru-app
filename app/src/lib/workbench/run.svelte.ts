@@ -8,14 +8,14 @@ import { createWorkerTranscript } from './workerTranscript';
 // The diagnostic log carries metadata only. Source and reply previews live in
 // the smaller, request-correlated transcript and are evicted together; term
 // messages live in their own conversation, and budget and submit waits are states.
-type LogEvent = Exclude<JobEvent, { event: 'job' | 'paused' | 'batch_started' | 'batch_finished' | 'entry_done' | 'entry_failed' | 'term_message' | 'budget_wait' | 'submit_wait' }>
+type LogEvent = Exclude<JobEvent, { event: 'job' | 'paused' | 'batch_started' | 'batch_finished' | 'entry_done' | 'entry_failed' | 'term_message' | 'budget_wait' | 'submit_wait' | 'throttled' }>
   | { event: 'job' }
   | { event: 'paused'; reason: Pause['reason'] }
   | { event: 'batch_started'; request_id: number; file: string; entries: number }
   | { event: 'batch_finished'; request_id: number }
   | { event: 'entry_failed'; file: string; key: string };
 
-function metadata(message: Exclude<JobEvent, { event: 'entry_done' | 'term_message' | 'budget_wait' | 'submit_wait' }>): LogEvent {
+function metadata(message: Exclude<JobEvent, { event: 'entry_done' | 'term_message' | 'budget_wait' | 'submit_wait' | 'throttled' }>): LogEvent {
   switch (message.event) {
     case 'job': return { event: 'job' };
     case 'paused': return { event: 'paused', reason: message.pause.reason };
@@ -39,6 +39,8 @@ export class JobRun {
   budgetWait = $state(false);
   /** Slow mode: the provider throttled the last submission or could not be reached; the next goes then (Unix ms). */
   submitWait = $state<number | null>(null);
+  /** The provider's rate limit slowed the run: when calls go again (Unix ms) and how many at once. */
+  throttle = $state.raw<{ until: number | null; atOnce: number } | null>(null);
   /** The model each chain moved to in this run, by role. */
   switched = $state.raw<Partial<Record<'translate' | 'terms', string>>>({});
   usage = $state.raw<Usage | null>(null);
@@ -75,6 +77,12 @@ export class JobRun {
     }
     if (message.event === 'submit_wait') {
       this.submitWait = message.until_ms;
+      return;
+    }
+    if (message.event === 'throttled') {
+      // Back at the job's own ceiling with nothing to wait for, it is over.
+      const over = message.until_ms === null && this.ceiling !== null && message.at_once >= this.ceiling;
+      this.throttle = over ? null : { until: message.until_ms, atOnce: message.at_once };
       return;
     }
     if (message.event === 'term_message') {
@@ -149,6 +157,7 @@ export class JobRun {
     this.signal = null;
     this.budgetWait = false;
     this.submitWait = null;
+    this.throttle = null;
     const last = this.phases.at(-1);
     if (last && last.ended === null) Object.assign(last, { ended: this.ended, stopped: state !== 'completed' });
     // A completed job can still fail to save or publish its files.

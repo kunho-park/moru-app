@@ -299,7 +299,7 @@ impl<'a> Lane<'a> {
             decisions: &decisions,
             target_lang: &self.pair().target,
         });
-        let permit = tokio::select! {
+        let mut permit = tokio::select! {
             permit = self.limiter.acquire() => permit,
             () = self.control.stopped() => {
                 self.desk.put_back(asked);
@@ -310,26 +310,32 @@ impl<'a> Lane<'a> {
             self.desk.put_back(asked);
             return false;
         }
-        let reply = tokio::select! {
-            biased;
-            () = self.control.cancelled() => Err(CallError::Aborted),
-            reply = self.term_call(messages) => reply,
+        let reply = loop {
+            let reply = tokio::select! {
+                biased;
+                () = self.control.cancelled() => Err(CallError::Aborted),
+                reply = self.term_call(&messages) => reply,
+            };
+            let Err(CallError::Transport {
+                rate_limited: true,
+                retry_after_ms,
+                ..
+            }) = reply
+            else {
+                break reply;
+            };
+            match self.readmit(permit, retry_after_ms).await {
+                Some(next) => permit = next,
+                None => {
+                    self.desk.put_back(asked);
+                    return false;
+                }
+            }
         };
         drop(permit);
         let answers = match reply {
-            Ok(text) => {
-                self.limiter.record_success();
-                prompt::parse_answers(&text).ok()
-            }
-            Err(CallError::Quota(pause)) => {
-                self.interrupt(Pause {
-                    detail: String::new(),
-                    ..pause
-                });
-                self.desk.put_back(asked);
-                return false;
-            }
-            Err(CallError::Aborted) => {
+            Ok(text) => prompt::parse_answers(&text).ok(),
+            Err(CallError::Quota(_) | CallError::Aborted) => {
                 self.desk.put_back(asked);
                 return false;
             }
@@ -364,11 +370,11 @@ impl<'a> Lane<'a> {
         !self.stopping()
     }
 
-    async fn term_call(&self, messages: Messages) -> Result<String, CallError> {
+    async fn term_call(&self, messages: &Messages) -> Result<String, CallError> {
         let model = self.term_model.as_ref().unwrap_or(&self.model).get();
-        let request = model::request(&model.id(), &messages, &self.config.session);
+        let request = model::request(&model.id(), messages, &self.config.session);
         let message = model.complete(&request).await;
-        self.counted();
+        self.called(&message);
         if matches!(
             message.stop_reason,
             moru_llm::StopReason::Error | moru_llm::StopReason::Aborted

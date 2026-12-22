@@ -612,6 +612,39 @@ fn retry_hints_from_bodies() {
         Some(5 * 60_000)
     );
     assert_eq!(hint("Your limit will reset at 2001-01-01 00:00:00"), None);
+    for (wait, expected) in [
+        ("900ms", 900),
+        ("7m12s", 432_000),
+        ("6m0s", 360_000),
+        ("1h2m24.2s", 3_744_200),
+        ("83 min", 4_980_000),
+    ] {
+        assert_eq!(
+            hint(&format!(
+                "429 Rate limit reached. Please try again in {wait}. Visit"
+            )),
+            Some(expected),
+            "{wait}"
+        );
+    }
+    assert_eq!(
+        hint("request reached organization max RPM: 3, please try again after 1 seconds"),
+        Some(1_000)
+    );
+    // Dates, however they are introduced; 2099-01-01 in Unix ms.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let new_year = 4_070_908_800_000 - now.as_millis() as u64;
+    for text in [
+        "You will regain access on 2099-01-01 at 00:00 UTC.",
+        "$5.02 of $5.00 used; resets 2099-01-01T00:00:00.000Z.",
+        r#"{"limit":5,"resets_at":"2099-01-01T00:00:00Z"}"#,
+        "Your limit will reset at 2099-01-01 00:00:00",
+    ] {
+        let wait = hint(text).unwrap_or_default();
+        assert!(wait.abs_diff(new_year) < 5_000, "{text}: {wait}");
+    }
     let naive = extract_retry_hint(
         None,
         Some("已达到使用上限。您的限额将在 2099-09-01 09:44:51 重置。"),

@@ -133,6 +133,7 @@ pub(super) async fn preview(
         max_refine: options.max_refine,
         session: &record.id,
         on_call: &on_call,
+        pace: None,
         together: false,
     };
     let mut stopped: Option<String> = None;

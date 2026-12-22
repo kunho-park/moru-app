@@ -1,4 +1,4 @@
-import type { Model } from './ipc';
+import type { BillingPage, Model } from './ipc';
 
 export const chatgptProvider = 'chatgpt';
 export const claudeApiProvider = 'anthropic';
@@ -31,6 +31,17 @@ export const providerNames = new Map<string, string>([[chatgptProvider, 'ChatGPT
 export function providerName(id: string): string {
   const source = id.split('/', 1)[0] ?? '';
   return providerNames.get(source) ?? source;
+}
+
+const billingPages: readonly BillingPage[] = [
+  'anthropic_billing', 'deepseek_billing', 'google_billing', 'groq_billing', 'huggingface_billing',
+  'openai_billing', 'openrouter_billing', 'together_billing', 'xai_billing', 'zai_billing',
+];
+
+/** Where the account behind a `provider/model` id is topped up, when its page is known. */
+export function billingPage(id: string): BillingPage | null {
+  const page = `${id.split('/', 1)[0]}_billing`;
+  return billingPages.find(known => known === page) ?? null;
 }
 
 /** The catalog's display name, else the model part of a `provider/model` id. */

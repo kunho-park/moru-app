@@ -11,6 +11,7 @@ import {
   type Locale, type PreviousPreview, type Scan, type Settings, type ExportOptions, type StartEstimate,
 } from './ipc';
 import { JobRun } from './run.svelte';
+import { billingPage } from './providers';
 import { passingRows, retriedStats } from './publication';
 import { ReviewDesk } from './ReviewDesk.svelte';
 import { isReviewRequest } from './reviewCopy';
@@ -933,6 +934,14 @@ export class WorkbenchState {
 
   async manageChatGptUsage(): Promise<void> {
     try { await this.client.call('open_provider_page', { page: 'chatgpt_usage' }); }
+    catch (error) { this.notify('providerPageError', error); }
+  }
+
+  /** Where the account behind a `provider/model` id is topped up. */
+  async openBilling(model: string): Promise<void> {
+    const page = billingPage(model);
+    if (!page) return;
+    try { await this.client.call('open_provider_page', { page }); }
     catch (error) { this.notify('providerPageError', error); }
   }
 

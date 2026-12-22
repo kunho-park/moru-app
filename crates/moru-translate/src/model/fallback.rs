@@ -1,11 +1,11 @@
 //! A role's model and the ones that stand in for it. A job, or a review
 //! run, keeps calling its first model until the route itself fails: the
-//! account is out of quota, the key is refused, the model is gone, or
-//! throttling has refused every call for as long as the lane waits before
-//! it pauses. Those would pause or stop the run, so the chain moves to the
-//! next model instead, for the rest of the run; a resumed run starts from
-//! the first model again. A model that would not connect is passed over
-//! the same way ([`unconnected`]).
+//! account is out of quota or credit, the key is refused, the model is
+//! gone, or throttling has refused every call for longer than a per-minute
+//! window lasts. Those would pause, stop or stall the run, so the chain
+//! moves to the next model instead, for the rest of the run; a resumed run
+//! starts from the first model again. A model that would not connect is
+//! passed over the same way ([`unconnected`]).
 //!
 //! The chain only routes calls. Each member meters its own attempts, so a
 //! failed attempt's usage is never folded into the answer that follows it.
@@ -32,8 +32,8 @@ pub enum SwitchCause {
     Auth,
     /// The provider no longer serves the model.
     ModelGone,
-    /// Throttled or overloaded with nothing getting through for as long as
-    /// the lane waits before it pauses.
+    /// Throttled or overloaded with nothing getting through for longer than
+    /// a per-minute window lasts.
     Capacity,
     /// The model would not connect: its key or sign-in is missing, or it
     /// refuses its settings.
@@ -172,8 +172,8 @@ pub struct FallbackModel {
     /// Only ever moves forward within a run.
     active: AtomicUsize,
     state: Mutex<State>,
-    /// How long transport failures may last before the chain moves on: the
-    /// lane's own wait before it pauses.
+    /// How long transport failures may last before the chain moves on
+    /// ([`crate::TransportPolicy::capacity_give_up`]).
     give_up: Duration,
 }
 

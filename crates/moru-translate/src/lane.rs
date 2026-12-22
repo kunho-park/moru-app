@@ -8,8 +8,9 @@
 //! ever sees v1's two calls, and, with term questions on, the term desk's
 //! answer call for questions code raised. Pause closes
 //! admission and lets calls in flight finish and be recorded; a provider
-//! out of capacity pauses the same way with the time it says the limit
-//! lifts; cancel drops what is in flight.
+//! account that is out pauses the same way, with the time it says the
+//! limit lifts; one that only wants fewer calls at once gets fewer;
+//! cancel drops what is in flight.
 
 mod questions;
 
@@ -26,15 +27,16 @@ use moru_core::glossary::filter::{IndexedTerms, render_terms_with, rule_note};
 use moru_core::glossary::{LangPair, TermOrigin, TermRule, vanilla};
 use moru_core::placeholder::{self, ProtectedText};
 use moru_core::validator::{self, IssueType, Severity, Validator};
+use moru_llm::StopReason;
 use serde::{Deserialize, Serialize};
 
 use crate::budget::RunModel;
 use crate::graph::{GraphFile, SIBLING_CONTEXT_HEADER, TranslationGraph, is_name_entry};
 use crate::job::{
-    Checkpoint, CheckpointState, JobControl, JobOptions, Pause, PauseReason, UsageTotals, now_ms,
+    Checkpoint, CheckpointState, JobControl, JobOptions, Pause, PauseReason, UsageTotals,
     source_digest,
 };
-use crate::limiter::AdaptiveLimiter;
+use crate::limiter::{AdaptiveLimiter, Permit};
 use crate::model::fallback::ModelSwitch;
 use crate::model::{BoxFuture, TranslationModel};
 use crate::previous::Previous;
@@ -46,7 +48,8 @@ use crate::sources::{TermSource, TmMemory, covering_rule};
 use crate::terms::desk::Desk;
 use crate::terms::ledger::LedgerView;
 use crate::terms::{TermLog, TermMessage};
-use crate::translator::{BatchAnswer, CallError, Translator, WorkerEvents};
+use crate::throttle;
+use crate::translator::{BatchAnswer, CallError, Pace, Translator, WorkerEvents, classify};
 use crate::warmup::{self, Warmup};
 
 /// Every Nth fresh translation becomes an `entry_done` ticker event.
@@ -75,9 +78,14 @@ pub struct TransportPolicy {
     pub max_retries: u32,
     pub backoff_base: Duration,
     pub backoff_max: Duration,
-    /// How long throttling may refuse every call before the job pauses; in
-    /// slow mode also every submission, or not reaching the provider.
+    /// How long throttling may refuse every call before a chain moves to
+    /// its next model.
     pub capacity_give_up: Duration,
+    /// How long throttling may refuse every call before the job pauses; in
+    /// slow mode every submission, or not reaching the provider. A rate
+    /// limit only slows a run down, so this is well past any per-minute
+    /// window.
+    pub throttle_give_up: Duration,
     /// Starting admission for a local runtime, which serves one call at a
     /// time by default.
     pub local_start: usize,
@@ -107,6 +115,7 @@ impl Default for TransportPolicy {
             backoff_base: Duration::from_secs(2),
             backoff_max: Duration::from_secs(60),
             capacity_give_up: Duration::from_secs(120),
+            throttle_give_up: Duration::from_secs(10 * 60),
             local_start: 2,
             slow_poll_first: Duration::from_secs(60),
             slow_poll_max: Duration::from_secs(600),
@@ -359,6 +368,13 @@ pub enum LaneEvent {
     SubmitWait {
         until_ms: Option<u64>,
     },
+    /// The provider refused a call for sending too much at once: calls go
+    /// again at `until_ms` (Unix ms), `at_once` at a time. Told again when
+    /// one gets through and as the pace recovers, up to the job's ceiling.
+    Throttled {
+        until_ms: Option<u64>,
+        at_once: usize,
+    },
     /// Slow mode: a stopped run left these batches running uncancelled. A
     /// lookup adopted them by their size and time, and their results have
     /// not shown they are the job's: they may be someone else's.
@@ -446,6 +462,33 @@ struct BatchJob {
 struct Bindings {
     names: IndexedTerms,
     labels: LabelRules,
+}
+
+/// A batch's place among the lane's calls. A throttled call gives it back
+/// and takes one again.
+struct Slot<'l, 'a> {
+    lane: &'l Lane<'a>,
+    permit: Mutex<Option<Permit<'l>>>,
+}
+
+impl<'l> Slot<'l, '_> {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<Permit<'l>>> {
+        self.permit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Pace for Slot<'_, '_> {
+    fn readmit(&self, retry_after_ms: Option<u64>) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let Some(permit) = self.held().take() else {
+                return false;
+            };
+            let next = self.lane.readmit(permit, retry_after_ms).await;
+            let admitted = next.is_some();
+            *self.held() = next;
+            admitted
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -666,18 +709,49 @@ impl<'a> Lane<'a> {
         self.note_switches();
     }
 
-    /// [`Lane::counted`] for a translator's call. A call the budget refused
-    /// pauses the job here, so a repair pass that keeps its batch's paid
-    /// answers still stops the run.
+    /// [`Lane::counted`] for one model call. A call the budget or the
+    /// provider's account refused pauses the job here, so a repair pass that
+    /// keeps its batch's paid answers still stops the run: every retry and
+    /// queued batch would be refused alike.
     fn called(&self, message: &moru_llm::AssistantMessage) {
-        if crate::budget::is_refusal(message) {
+        if !matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
+            if self.limiter.record_success() {
+                self.emit(throttle::shown(&self.limiter));
+            }
+        } else if let CallError::Quota(pause) = classify(message) {
+            // The provider's error body isn't part of a public job.
             self.interrupt(Pause {
-                reason: PauseReason::Budget,
-                resume_at_ms: None,
                 detail: String::new(),
+                ..pause
             });
         }
         self.counted();
+    }
+
+    /// The next slot for a call the provider throttled ([`throttle`]);
+    /// `None` when the run ends first.
+    async fn readmit<'l>(
+        &'l self,
+        permit: Permit<'l>,
+        retry_after_ms: Option<u64>,
+    ) -> Option<Permit<'l>> {
+        let next = throttle::readmit(
+            &self.limiter,
+            permit,
+            retry_after_ms,
+            &self.config.transport,
+            self.control,
+            self.events,
+        );
+        match next.await {
+            Ok(permit) => Some(permit),
+            Err(pause) => {
+                if let Some(pause) = pause {
+                    self.interrupt(pause);
+                }
+                None
+            }
+        }
     }
 
     /// Journal and show the moves the run's model chains made, once each.
@@ -887,6 +961,7 @@ impl<'a> Lane<'a> {
         &'t self,
         task: Option<&'t SlowTask<'t>>,
         on_call: &'t (dyn Fn(&moru_llm::AssistantMessage) + Send + Sync),
+        slot: &'t dyn Pace,
     ) -> Translator<'t> {
         Translator {
             model: match task {
@@ -901,6 +976,8 @@ impl<'a> Lane<'a> {
             max_refine: self.config.options.max_refine,
             session: &self.config.session,
             on_call,
+            // A round has no slots.
+            pace: task.is_none().then_some(slot),
             together: task.is_some(),
         }
     }
@@ -912,7 +989,7 @@ impl<'a> Lane<'a> {
         &'b self,
         file: &'b str,
         job: &'b BatchJob,
-        mut first_permit: Option<crate::limiter::Permit<'b>>,
+        mut first_permit: Option<Permit<'b>>,
         task: Option<SlowTask<'b>>,
     ) -> BoxFuture<'b, BatchResult> {
         // In slow mode the batch counts as working from here: no round goes
@@ -956,7 +1033,11 @@ impl<'a> Lane<'a> {
                     first: &first,
                 };
                 let on_call = |message: &moru_llm::AssistantMessage| self.called(message);
-                let translator = self.translator(task.as_ref(), &on_call);
+                let slot = Slot {
+                    lane: self,
+                    permit: Mutex::new(permit),
+                };
+                let translator = self.translator(task.as_ref(), &on_call, &slot);
                 let run = translator.run_observed(
                     &job.context,
                     &job.glossary,
@@ -970,10 +1051,9 @@ impl<'a> Lane<'a> {
                     () = self.control.cancelled() => Err(CallError::Aborted),
                     result = run => result,
                 };
-                drop(permit);
+                drop(slot);
                 match result {
                     Ok((translations, failed)) => {
-                        self.limiter.record_success();
                         // Repairs are new requests. If admission closed after
                         // a partial reply, retain usable paid rows and leave
                         // only the unfinished keys for a future run.
@@ -989,34 +1069,29 @@ impl<'a> Lane<'a> {
                             request: first.get().copied(),
                         };
                     }
-                    Err(CallError::Quota(pause)) => {
-                        // Every retry and queued batch would be refused alike.
-                        // The provider's error body isn't part of a public job.
-                        self.interrupt(Pause {
-                            detail: String::new(),
-                            ..pause
-                        });
+                    // Paused by the call itself ([`Lane::called`]).
+                    Err(CallError::Quota(_) | CallError::Aborted) => {
                         return BatchResult::unsent(batch);
                     }
-                    Err(CallError::Aborted) => return BatchResult::unsent(batch),
+                    // It waited for its turn until the run ended.
                     Err(CallError::Transport {
-                        rate_limited,
-                        retry_after_ms,
-                        ..
-                    }) => transport = Some((rate_limited, retry_after_ms)),
+                        rate_limited: true, ..
+                    }) if task.is_none() => return BatchResult::unsent(batch),
+                    Err(CallError::Transport { rate_limited, .. }) => {
+                        transport = Some(rate_limited)
+                    }
                     Err(CallError::Output(_)) => transport = None,
                 }
-                let Some((rate_limited, retry_after_ms)) = transport else {
+                let Some(rate_limited) = transport else {
                     break;
                 };
                 let delay = self.limiter.record_transport_failure();
                 if rate_limited && self.limiter.failing_for() >= policy.capacity_give_up {
-                    // Throttled with nothing getting through for longer than
-                    // a per-minute window lasts.
-                    let wait = retry_after_ms.unwrap_or(delay.as_millis() as u64);
+                    // A round's requests, throttled one by one with nothing
+                    // getting through.
                     self.interrupt(Pause {
                         reason: PauseReason::RateLimit,
-                        resume_at_ms: Some(now_ms() + wait),
+                        resume_at_ms: None,
                         detail: String::new(),
                     });
                     return BatchResult::unsent(batch);

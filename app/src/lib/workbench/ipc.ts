@@ -65,7 +65,8 @@ export type InstanceMetadata = {name:string|null; version:string|null; minecraft
 export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
 export type ChatGptProfile = { id: string; label: string; active: boolean };
 export type Usage = { calls: number; input: number; output: number; cache_read: number; cache_write: number; cost: number };
-export type Pause = { reason: 'user' | 'quota' | 'rate_limit' | 'journal' | 'budget' | 'batch_refused' | 'batch_unknown' | 'unreachable'; resume_at_ms: number | null; detail: string };
+/** `quota` reopens by itself, `rate_limit` is per-minute throttling that never let up, `credit` needs a top-up. */
+export type Pause = { reason: 'user' | 'quota' | 'rate_limit' | 'credit' | 'journal' | 'budget' | 'batch_refused' | 'batch_unknown' | 'unreachable'; resume_at_ms: number | null; detail: string };
 /** A paid job's cap and, once the budget paused it, what is left: `[expected, conservative]` dollars. */
 export type JobBudget = { cap_usd: number; priced_only?: boolean; reached?: boolean; left_rows?: number; left_usd?: [number, number] };
 export type Job = {
@@ -265,6 +266,8 @@ export type JobEvent =
   /** Whether calls wait for budget room: holds are out and the cap is near. */
   | { event: 'budget_wait'; waiting: boolean }
   | { event: 'submit_wait'; until_ms: number | null }
+  /** The provider's rate limit slowed the run: calls go again at `until_ms`, `at_once` at a time. */
+  | { event: 'throttled'; until_ms: number | null; at_once: number }
   /** A stopped run left batches tied to the job only by size and time running, never cancelled. */
   | { event: 'remote_unverified'; batches: number };
 /** A tool call of the chat model. The window runs it with the calls its buttons make and answers with
@@ -313,6 +316,9 @@ export type AiReview = {model:string; merge_model:string|null; merge_error:strin
 /** Sent when the person approves a review queue; the rest of the queue passes it back. */
 export type AiReviewApproval = {approval:string};
 
+/** Where a provider's API account is topped up (`billingPage`). */
+export type BillingPage = `${'anthropic' | 'deepseek' | 'google' | 'groq' | 'huggingface' | 'openai' | 'openrouter' | 'together' | 'xai' | 'zai'}_billing`;
+
 type Empty = Record<string, never>;
 type JobArg = { id: string };
 type Commands = {
@@ -322,7 +328,7 @@ type Commands = {
   chatgpt_login: [{attemptId: string; profile?: string | null; newAccount?: boolean}, ChatGptAccount];
   chatgpt_cancel: [{attemptId: string}, ChatGptAccount];
   chatgpt_logout: [Empty, ChatGptAccount];
-  open_provider_page: [{page:'anthropic_console' | 'chatgpt_usage'}, null];
+  open_provider_page: [{page:'anthropic_console' | 'chatgpt_usage' | BillingPage}, null];
   toolbox_catalog: [Empty, ToolSpec[]];
   toolbox_pick: [{id: string; field: string; asFolder?: boolean}, ToolPickerResult | null];
   toolbox_run: [{runId: string; id: string; values: Record<string, unknown>; stdin: string | null}, ToolResult, ToolEvent];

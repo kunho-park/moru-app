@@ -1016,6 +1016,66 @@ fn an_edit_a_replacement_or_an_approval_the_writer_refuses_is_blocked() {
     review.commit(&typed, &select(&typed)).unwrap();
 }
 
+#[tokio::test]
+async fn model_proposals_go_through_the_writers_rule() {
+    let source = "Das $(item)Netz/$ fängt [Drohnen](https://moru.gg/a)";
+    let (fixture, rows, _) = book(&[(
+        source,
+        "La red atrapa",
+        EntryStatus::Warning,
+        &["original diagnostic"],
+    )]);
+    let review = Review::new(&fixture.job);
+    let answer = |link: &str| {
+        let link = link.to_owned();
+        ScriptedModel::new(MODEL, move |messages| {
+            let entries: IndexMap<String, String> =
+                serde_json::from_str(&user_fields(&messages.user)["entries"]).unwrap();
+            assert_eq!(
+                entries["pages[0].text"],
+                "Das {{COLOR}}Netz{{RESET}} fängt [Drohnen](https://moru.gg/a)"
+            );
+            Reply::text(translations_answer(&IndexMap::from([(
+                "pages[0].text".to_owned(),
+                format!("La {{{{COLOR}}}}red{{{{RESET}}}}(nueva) atrapa [drones]({link})"),
+            )])))
+        })
+    };
+    let good = review
+        .retranslate(&[id(&rows[0])], &answer("https://moru.gg/a"))
+        .await
+        .unwrap();
+    assert_eq!(
+        good.changes[0].after,
+        "La $(item)red/$ (nueva) atrapa [drones](https://moru.gg/a)"
+    );
+    let bad = review
+        .retranslate(&[id(&rows[0])], &answer("https://moru.gg/b"))
+        .await
+        .unwrap();
+    assert!(bad.changes.is_empty());
+    assert_eq!(
+        bad.failures[0].errors[0],
+        "markup https://moru.gg/a dropped (1x); it must appear exactly as in the source"
+    );
+
+    let plan = review.plan_ai_review(&[id(&rows[0])]).unwrap();
+    let reviewer = ScriptedModel::new(MODEL, |messages| {
+        let input: serde_json::Value = serde_json::from_str(&messages.user).unwrap();
+        assert_eq!(input["rows"][0]["status"], "failed");
+        Reply::text(
+            r#"[{"row":0,"category":"format","after":"La $(item)red$ atrapa [drones](https://moru.gg/b)"}]"#,
+        )
+    });
+    let result = plan.run(alone(&reviewer)).await.unwrap();
+    let change = &result.preview.changes[0];
+    assert_eq!(
+        change.after,
+        "La $(item)red/$ atrapa [drones](https://moru.gg/b)"
+    );
+    assert!(change.issues.iter().any(|issue| issue.blocking));
+}
+
 /// A mod that is gone, or a file that can't be opened, takes only its own
 /// rows with it. An updated pack is another matter: its rows no longer match.
 #[test]

@@ -377,6 +377,52 @@ async fn the_exported_lock_says_who_made_each_kept_row() {
     );
 }
 
+/// A lock made before the writer's rule was checked can hold a row it refuses.
+#[test]
+fn an_earlier_row_the_writer_refuses_is_not_kept_and_a_mendable_one_is_mended() {
+    const PAGE: &str = "patchouli_books/drones/en_us/entries/filter.json";
+    let sources = [
+        ("pages[0].text", "Open the $(item)Hatch/$ to leave."),
+        ("pages[1].text", "See the $(item)Portal/$ page."),
+    ];
+    let file = LaneFile {
+        path: PAGE.to_owned(),
+        handler: "patchouli".to_owned(),
+        namespace: "drones".to_owned(),
+        source: sources
+            .map(|(key, text)| (key.to_owned(), text.to_owned()))
+            .into(),
+        existing: IndexMap::new(),
+    };
+    let mut lock = Lock::new("en_us", "ko_kr");
+    lock.insert_file(
+        output::file_id(&naming(), PAGE, "drones").unwrap(),
+        b"{}",
+        [
+            (0, "$(item)해치$를 열고 나가세요."),
+            (1, "차원문 쪽을 보세요."),
+        ]
+        .map(|(at, text): (usize, &str)| {
+            let (key, source) = sources[at];
+            (
+                key.to_owned(),
+                LockEntry::new(source, text, Origin::Model, None),
+            )
+        }),
+    );
+    let source = Source {
+        kind: Kind::Job,
+        version: None,
+        lock,
+    };
+    let previous = Previous::decide(&[source], &[file], &naming(), || false).unwrap();
+    assert_eq!(
+        previous.row(PAGE, "pages[0].text").unwrap().text,
+        "$(item)해치/$를 열고 나가세요."
+    );
+    assert!(previous.row(PAGE, "pages[1].text").is_none());
+}
+
 // --- renderings the job already has anchor ---------------------------------------
 
 const GROUPS: &str = "config/collapsiblegroups/lang/en_us.json";

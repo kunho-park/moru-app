@@ -1439,6 +1439,225 @@ async fn a_reworded_english_model_answer_is_not_graph_context_or_memory() {
     );
 }
 
+const FILTER: &str = "$(li)$(#800)'Emi'/$ (or $(#800)\"Emi\"/$) matches the $(item)Drone/$.";
+const PORTAL: &str = "See the [guide](https://example.org/portal) for the $(item)Portal/$.";
+const HATCH: &str = "Open the $(item)Hatch/$ to leave.";
+
+/// A Patchouli guide entry with one page for each of `texts`.
+fn guide_pack(root: &Path, texts: &[&str]) -> Vec<LaneFile> {
+    let path = root.join("patchouli_books/drones/en_us/entries/filter.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let pages: Vec<Value> = texts
+        .iter()
+        .map(|text| json!({"type": "patchouli:text", "text": text}))
+        .collect();
+    fs::write(path, json!({"pages": pages}).to_string()).unwrap();
+    scanned_korean_files(root)
+}
+
+/// The answers a guidebook gets: `answers` by the page's text as the model
+/// sees it, then `fixed` for every repair.
+fn guide_model(answers: &'static [(&'static str, &'static str)], fixed: &str) -> ScriptedModel {
+    let fixed = fixed.to_owned();
+    ScriptedModel::new("test/korean", move |messages: &Messages| {
+        let fields = user_fields(&messages.user);
+        let Some(entries) = fields.get("entries") else {
+            return Reply::text(json!({"fixed_translation": fixed}).to_string());
+        };
+        let entries: IndexMap<String, String> = serde_json::from_str(entries).unwrap();
+        let translations: IndexMap<String, String> = entries
+            .into_iter()
+            .map(|(key, text)| {
+                assert!(!text.contains("/$"), "the reset is a token: {text}");
+                let answer = answers
+                    .iter()
+                    .find(|(marker, _)| text.contains(marker))
+                    .unwrap_or_else(|| panic!("no answer for {text}"));
+                (key, answer.1.to_owned())
+            })
+            .collect();
+        Reply::text(json!({"translations": translations}).to_string())
+    })
+}
+
+async fn run_guide(
+    files: &[LaneFile],
+    model: &ScriptedModel,
+    memory: Option<&TmMemory>,
+) -> moru_translate::LaneOutcome {
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "ko_kr"),
+        options: plain_options(),
+        transport: quick_transport(),
+        session: "test".to_owned(),
+    };
+    let control = JobControl::new();
+    let terms = StaticTerms::default();
+    Lane::new(
+        &config,
+        model,
+        &terms,
+        memory,
+        &control,
+        &|_: &LaneEvent| {},
+        None,
+        None,
+    )
+    .run(files)
+    .await
+}
+
+#[tokio::test]
+async fn an_answer_the_writer_refuses_is_repaired_or_sent_back_to_the_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let files = guide_pack(temp.path(), &[FILTER, PORTAL]);
+    let model = guide_model(
+        &[
+            // The reset lost its space: mended here, without another call.
+            (
+                "Emi",
+                "{{BR}}{{COLOR1}}'Emi'{{RESET}}(또는 {{COLOR1}}\"Emi\"{{RESET}})는 {{COLOR2}}드론{{RESET}}과 맞아요.",
+            ),
+            // The link changed: only the model can put it back.
+            (
+                "Portal",
+                "{{COLOR}}차원문{{RESET}}은 [안내서](https://example.org/gate)를 보세요.",
+            ),
+        ],
+        "{{COLOR}}차원문{{RESET}}은 [안내서](https://example.org/portal)를 보세요.",
+    );
+    let outcome = run_guide(&files, &model, None).await;
+    let rows: Vec<_> = outcome
+        .entries
+        .iter()
+        .map(|entry| (entry.status, entry.translated_text.as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                EntryStatus::Passed,
+                "$(li)$(#800)'Emi'/$ (또는 $(#800)\"Emi\"/$)는 $(item)드론/$과 맞아요."
+            ),
+            (
+                EntryStatus::Passed,
+                "$(item)차원문/$은 [안내서](https://example.org/portal)를 보세요."
+            ),
+        ]
+    );
+    let users = user_messages(&model);
+    assert_eq!(users.len(), 2, "one batch and one repair");
+    assert_eq!(
+        user_fields(&users[1])["validation_errors"],
+        "markup https://example.org/portal dropped (1x); it must appear exactly as in the source; \
+         markup https://example.org/gate added or duplicated (1x); do not invent markup"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_the_writer_still_refuses_is_failed_and_never_remembered() {
+    const BROKEN: &str = "{{COLOR}}차원문{{RESET}}은 [안내서](https://example.org/gate)를 보세요.";
+    let temp = tempfile::tempdir().unwrap();
+    let files = guide_pack(temp.path(), &[PORTAL, HATCH]);
+    let model = guide_model(
+        &[
+            ("Portal", BROKEN),
+            ("Hatch", "{{COLOR}}해치{{RESET}}를 열고 나가세요."),
+        ],
+        BROKEN,
+    );
+    let memory = TmMemory::new(moru_core::tm::Tm::open_in_memory().unwrap(), &[]);
+    let outcome = run_guide(&files, &model, Some(&memory)).await;
+    let [portal, hatch] = outcome.entries.as_slice() else {
+        panic!("two pages: {:?}", outcome.entries);
+    };
+    assert_eq!(portal.status, EntryStatus::Failed);
+    assert_eq!(
+        portal.errors,
+        [
+            "markup https://example.org/portal dropped (1x); it must appear exactly as in the source",
+            "markup https://example.org/gate added or duplicated (1x); do not invent markup",
+        ]
+    );
+    assert_eq!(outcome.stats.failed_entries, 1);
+    assert_eq!(hatch.status, EntryStatus::Passed);
+    let pair = LangPair::new("en_us", "ko_kr");
+    let remembered = |source| memory.tm().exact(&pair, source, memory.glossary_version());
+    assert_eq!(remembered(PORTAL), None);
+    assert!(remembered(HATCH).is_some());
+
+    // The export carries the page that holds and names the one that doesn't.
+    let job = new_job(temp.path(), "ko_kr", "test/korean", plain_options());
+    let out = temp.path().join("out");
+    let generated = moru_translate::export(
+        &JobRecord {
+            modpack: temp.path().to_string_lossy().into_owned(),
+            ..job.record.clone()
+        },
+        &out.to_string_lossy(),
+        None,
+        &outcome.entries,
+        &files,
+    )
+    .unwrap();
+    assert_eq!(generated.override_files.len(), 1);
+    let written: Value =
+        serde_json::from_slice(&fs::read(&generated.override_files[0]).unwrap()).unwrap();
+    assert_eq!(written["pages"][0]["text"], PORTAL);
+    assert_eq!(
+        written["pages"][1]["text"],
+        "$(item)해치/$를 열고 나가세요."
+    );
+}
+
+/// A text another file kept fine can be one this file's writer refuses.
+#[tokio::test]
+async fn a_memory_the_writer_refuses_is_translated_again_and_a_mendable_one_is_not() {
+    let temp = tempfile::tempdir().unwrap();
+    let files = guide_pack(temp.path(), &[PORTAL, HATCH]);
+    let pair = LangPair::new("en_us", "ko_kr");
+    let tm = moru_core::tm::Tm::open_in_memory().unwrap();
+    for (source, text) in [
+        (PORTAL, "안내서에서 차원문을 보세요."),
+        (HATCH, "$(item)해치$를 열고 나가세요."),
+    ] {
+        tm.store::<&str>(
+            &pair,
+            source,
+            text,
+            moru_core::tm::SHARED_VERSION,
+            moru_core::tm::MANUAL_ORIGIN,
+            &[],
+        )
+        .unwrap();
+    }
+    let memory = TmMemory::new(tm, &[]);
+    let model = guide_model(
+        &[(
+            "Portal",
+            "{{COLOR}}차원문{{RESET}}은 [안내서](https://example.org/portal)를 보세요.",
+        )],
+        "",
+    );
+    let outcome = run_guide(&files, &model, Some(&memory)).await;
+    let rows: Vec<_> = outcome
+        .entries
+        .iter()
+        .map(|entry| (entry.status, entry.translated_text.as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                EntryStatus::Passed,
+                "$(item)차원문/$은 [안내서](https://example.org/portal)를 보세요."
+            ),
+            (EntryStatus::TmHit, "$(item)해치/$를 열고 나가세요."),
+        ]
+    );
+    assert_eq!(user_messages(&model).len(), 1);
+}
+
 #[tokio::test]
 async fn large_first_file_can_stop_in_preparation_and_resume_without_losing_paid_rows() {
     // Thousands of distinct names, one file with an ordinal run, and many

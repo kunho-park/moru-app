@@ -308,6 +308,9 @@ fn unsent(error: &CallError, admission_closed: bool) -> bool {
     }
 }
 
+/// What is wrong with an answer by its key, once its tokens are all there.
+pub type Refusals<'a> = &'a (dyn Fn(&str, &str) -> Vec<String> + Send + Sync);
+
 pub struct Translator<'a> {
     pub model: &'a dyn TranslationModel,
     pub model_id: &'a str,
@@ -317,6 +320,9 @@ pub struct Translator<'a> {
     pub style: &'a str,
     pub max_refine: usize,
     pub session: &'a str,
+    /// What the file's writer would refuse: repaired like a broken
+    /// placeholder, with these as the errors.
+    pub refusals: Refusals<'a>,
     /// After every call, once the job's meter counted it.
     pub on_call: &'a (dyn Fn(&AssistantMessage) + Send + Sync),
     /// Send each repair pass's calls at once rather than one after another.
@@ -378,7 +384,7 @@ impl Translator<'_> {
                 .keys()
                 .map(|k| (k.as_str(), answer.get(k).map(String::as_str))),
         );
-        let (translations, failed) = initial_state(entries, answer);
+        let (translations, failed) = initial_state(entries, answer, self.refusals);
         call.validated(
             entries.len(),
             failed.len(),
@@ -524,7 +530,7 @@ impl Translator<'_> {
                 fixed => call.receive(fixed)?,
             };
             let samples = call.replies(std::iter::once((key.as_str(), Some(fixed.as_str()))));
-            apply_fix(
+            self.apply_fix(
                 pass.entries,
                 translations,
                 &mut still_failed,
@@ -614,7 +620,7 @@ impl Translator<'_> {
                 fixed => call.receive(fixed)?,
             };
             let samples = call.replies(std::iter::once((key.as_str(), Some(fixed.as_str()))));
-            apply_fix(
+            self.apply_fix(
                 pass.entries,
                 translations,
                 &mut still_failed,
@@ -631,6 +637,31 @@ impl Translator<'_> {
             );
         }
         Ok((still_failed, stopped))
+    }
+
+    /// Keep a refine result only when it has fewer errors than before.
+    fn apply_fix(
+        &self,
+        entries: &IndexMap<String, String>,
+        translations: &mut IndexMap<String, String>,
+        still_failed: &mut IndexMap<String, Vec<String>>,
+        key: &str,
+        errors: &[String],
+        fixed: String,
+    ) {
+        let fixed = strip_invented_formatting(&entries[key], &fixed);
+        let new_errors = answer_errors(&entries[key], key, Some(&fixed), self.refusals);
+        if new_errors.is_empty() || new_errors.len() < errors.len() {
+            let value = if fixed.is_empty() {
+                translations.get(key).cloned().unwrap_or_default()
+            } else {
+                fixed
+            };
+            translations.insert(key.to_owned(), value);
+        }
+        if !new_errors.is_empty() {
+            still_failed.insert(key.to_owned(), new_errors);
+        }
     }
 }
 
@@ -659,11 +690,27 @@ fn still_missing(
         .collect()
 }
 
+/// What is wrong with an answer: its tokens first, then what the writer of
+/// its file refuses.
+fn answer_errors(
+    source: &str,
+    key: &str,
+    answer: Option<&str>,
+    refusals: Refusals<'_>,
+) -> Vec<String> {
+    let errors = check_protected(source, answer);
+    match answer {
+        Some(answer) if errors.is_empty() => refusals(key, answer),
+        _ => errors,
+    }
+}
+
 /// Drop keys the model invented, strip formatting tokens it added, and
-/// collect what the deterministic check rejects.
+/// collect what the deterministic checks reject.
 fn initial_state(
     entries: &IndexMap<String, String>,
     answer: IndexMap<String, String>,
+    refusals: Refusals<'_>,
 ) -> BatchAnswer {
     let translations: IndexMap<String, String> = answer
         .into_iter()
@@ -676,35 +723,12 @@ fn initial_state(
     let failed = entries
         .iter()
         .filter_map(|(key, source)| {
-            let errors = check_protected(source, translations.get(key).map(String::as_str));
+            let answer = translations.get(key).map(String::as_str);
+            let errors = answer_errors(source, key, answer, refusals);
             (!errors.is_empty()).then(|| (key.clone(), errors))
         })
         .collect();
     (translations, failed)
-}
-
-/// Keep a refine result only when it has fewer errors than before.
-fn apply_fix(
-    entries: &IndexMap<String, String>,
-    translations: &mut IndexMap<String, String>,
-    still_failed: &mut IndexMap<String, Vec<String>>,
-    key: &str,
-    errors: &[String],
-    fixed: String,
-) {
-    let fixed = strip_invented_formatting(&entries[key], &fixed);
-    let new_errors = check_protected(&entries[key], Some(&fixed));
-    if new_errors.is_empty() || new_errors.len() < errors.len() {
-        let value = if fixed.is_empty() {
-            translations.get(key).cloned().unwrap_or_default()
-        } else {
-            fixed
-        };
-        translations.insert(key.to_owned(), value);
-    }
-    if !new_errors.is_empty() {
-        still_failed.insert(key.to_owned(), new_errors);
-    }
 }
 
 #[cfg(test)]

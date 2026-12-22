@@ -1052,7 +1052,10 @@ async fn a_spent_quota_sends_no_further_retry_slices() {
         let failed: Vec<_> = preview.failures.iter().map(|failure| &failure.id).collect();
         assert_eq!(failed, ids.iter().collect::<Vec<_>>());
         let reason = &preview.failures[0].errors;
-        assert!(reason[0].starts_with("Model credit exhausted"), "{reason:?}");
+        assert!(
+            reason[0].starts_with("Model credit exhausted"),
+            "{reason:?}"
+        );
         assert!(
             preview
                 .failures

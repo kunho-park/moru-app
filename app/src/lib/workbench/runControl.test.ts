@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
-import type { DesktopClient, Scan, Scope, ScopePreview, Settings } from './ipc';
+import type { AutoEvent, DesktopClient, Job, RunResult, Scan, Scope, ScopePreview, Settings } from './ipc';
 import { translationDefaults } from './translationDefaults';
 
 // Compile runes modules (`*.svelte.ts`) so the real workbench state runs here.
@@ -32,18 +32,30 @@ const scan: Scan = {
   folder, source: 'en_us', target: 'ko_kr', files: 3, entries: 120, existing: 20, pending: 100, unsupported: [], manual_review: [],
   minecraft_version: '1.21.1', units: [], scope: { mods: ['jade'] }, left_out: { files: 1, lines: 5 },
 };
+const paused: Job = {
+  id: 'job-1', modpack: folder, display_name: null, instance: null, can_open_instance: false, export_directory: null, export_automatic: false,
+  source: 'en_us', target: 'ko_kr', model: 'anthropic/fixture', reasoning_effort: null, max_concurrent: 4, state: 'paused',
+  pause: { reason: 'quota', resume_at_ms: null, detail: '' }, usage: { calls: 3, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 },
+  api_price_known: true, is_example: false, is_mock: false, auto_publish: false, publication: null, publication_pending: false, applied: false,
+  auto_resume: { on: true, at_ms: 900_000, probing: true, needs_approval: false, error: null }, created_ms: 1, updated_ms: 2,
+};
+
 async function workbench(scopePreview?: (scope: Scope) => Promise<ScopePreview>) {
   const calls: { command: string; args: Record<string, unknown> }[] = [];
+  let send!: (event: AutoEvent) => void;
+  let jobs = [paused];
   const client = {
     kind: 'native',
-    call(command: string, args: Record<string, unknown>) {
+    call(command: string, args: Record<string, unknown>, onEvent?: (event: never) => void) {
       calls.push({ command, args });
       switch (command) {
         case 'workspace_state': return Promise.resolve({
-          version: '1', jobs: [], selected_folder: folder, selected_instance: null, preview: false, web_origin: null, settings, account: null,
+          version: '1', jobs, selected_folder: folder, selected_instance: null, preview: false, web_origin: null, settings, account: null,
         });
+        case 'watch_auto_resume': send = onEvent as typeof send; return new Promise(() => {});
         case 'scan_selected': return Promise.resolve(scan);
         case 'scope_preview': return scopePreview!(args.scope as Scope);
+        case 'save_settings': return Promise.resolve(args.settings);
         case 'start_job': return Promise.reject('Cancelled by the user.');
         case 'previous_translation': case 'list_launchers': return Promise.resolve(null);
         default: return Promise.reject(new Error(`unexpected ${command}`));
@@ -52,7 +64,7 @@ async function workbench(scopePreview?: (scope: Scope) => Promise<ScopePreview>)
   } as unknown as DesktopClient;
   const wb = new WorkbenchState(client);
   await wb.initialize();
-  return { wb, calls };
+  return { wb, calls, send: (event: AutoEvent) => send(event), keep: (next: Job[]) => { jobs = next; } };
 }
 
 const numbers = (scope: Scope, pending: number): ScopePreview => ({
@@ -84,4 +96,34 @@ test('a choice the app cannot count goes back to the one before', async () => {
   await wb.leaveOut({ mods: ['create'] });
   expect(wb.checked).toEqual(scan);
   expect(wb.notice?.detail).toBe('The pack moved.');
+});
+
+test('a job that goes on by itself shows its run without opening anything', async () => {
+  const { wb, send } = await workbench();
+  // A try that got nothing changes only when the next one is.
+  const next = { ...paused.auto_resume!, at_ms: 2_700_000 };
+  send({ event: 'waiting', job: { ...paused, auto_resume: next } });
+  expect([wb.jobs[0]?.state, wb.jobs[0]?.auto_resume, wb.live, wb.runs.size]).toEqual(['paused', next, null, 0]);
+
+  send({ event: 'run', id: paused.id, message: { event: 'job', job: { ...paused, state: 'running', pause: null, auto_resume: null }, control_id: 'control' } });
+  send({ event: 'run', id: paused.id, message: { event: 'plan', total: 100, settled: 40 } });
+  expect([wb.liveId, wb.live?.controlId, wb.live?.total, wb.jobId]).toEqual([paused.id, 'control', 100, null]);
+  expect(wb.jobStatus(wb.jobs[0]!)).toBe('running');
+
+  const result = {
+    job: { ...paused, state: 'completed', pause: null }, stats: { usage: paused.usage, failed_entries: 0 }, unsupported_files: [], publication: null,
+  } as unknown as RunResult;
+  send({ event: 'done', id: paused.id, result });
+  expect([wb.live, wb.liveId, wb.jobs[0]?.state, wb.jobId]).toEqual([null, null, 'completed', null]);
+  expect(wb.runs.get(paused.id)?.result).toEqual(result);
+});
+
+test('switching it off in the settings shows on every job that waits', async () => {
+  const { wb, keep } = await workbench();
+  const off = { on: false, at_ms: null, probing: true, needs_approval: false, error: null };
+  keep([{ ...paused, auto_resume: off }]);
+  await wb.saveSettingsPatch({ translation: { ...translationDefaults, auto_resume: false } });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(wb.jobs[0]?.auto_resume).toEqual(off);
 });

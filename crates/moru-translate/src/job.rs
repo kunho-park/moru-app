@@ -364,6 +364,38 @@ pub struct JobRecord {
     pub updated_ms: u64,
 }
 
+impl JobRecord {
+    /// A run of the job is under way.
+    pub(crate) fn begun(&mut self) {
+        self.state = JobState::Running;
+        self.pause = None;
+        self.updated_ms = now_ms();
+    }
+
+    /// How a run left the job. One that only tried ([`JobControl::is_trying`])
+    /// leaves it paused as it was; just what the provider says anew about the
+    /// account counts, and a time that proved wrong goes.
+    pub(crate) fn ended(&mut self, state: JobState, pause: Option<Pause>, tried: bool) {
+        if !tried {
+            self.state = state;
+            self.pause = pause;
+            self.updated_ms = now_ms();
+            return;
+        }
+        let nothing_new = |pause: &Pause| {
+            matches!(
+                pause.reason,
+                PauseReason::User | PauseReason::RateLimit | PauseReason::Unreachable
+            )
+        };
+        if let Some(news) = pause.filter(|pause| !nothing_new(pause)) {
+            self.pause = Some(news);
+        } else if let Some(pause) = &mut self.pause {
+            pause.resume_at_ms = pause.resume_at_ms.filter(|at| *at > now_ms());
+        }
+    }
+}
+
 /// A job's directory: `<root>/<id>/`.
 #[derive(Debug)]
 pub struct JobDir {
@@ -738,6 +770,10 @@ struct ControlInner {
     /// No cap until a paid approval sets one.
     budget: Mutex<Budget>,
     meter: Meter,
+    /// Nobody asked for the run just now ([`JobControl::unattended`]).
+    unattended: bool,
+    /// The provider let a call of it through.
+    through: CancellationToken,
 }
 
 impl Default for ControlInner {
@@ -750,6 +786,8 @@ impl Default for ControlInner {
             stopped,
             concurrency: watch::Sender::default(),
             budget: Mutex::default(),
+            unattended: false,
+            through: CancellationToken::new(),
         }
     }
 }
@@ -761,6 +799,28 @@ impl JobControl {
 
     pub fn new() -> Self {
         JobControl::default()
+    }
+
+    /// The control of a run that goes on by itself. Until a call gets
+    /// through ([`JobControl::let_through`]) it only tries: its job stays
+    /// paused on disk as it was, and so it is left when nothing does.
+    pub fn unattended() -> Self {
+        JobControl {
+            inner: Arc::new(ControlInner {
+                unattended: true,
+                ..ControlInner::default()
+            }),
+        }
+    }
+
+    /// An unattended run nothing of which has got through yet.
+    pub fn is_trying(&self) -> bool {
+        self.inner.unattended && !self.inner.through.is_cancelled()
+    }
+
+    /// The provider takes calls again: the run is like any other from here.
+    pub fn let_through(&self) {
+        self.inner.through.cancel();
     }
 
     pub fn pause(&self) {
@@ -801,6 +861,11 @@ impl JobControl {
 
     pub fn cancelled(&self) -> tokio_util::sync::WaitForCancellationFuture<'_> {
         self.inner.cancel.cancelled()
+    }
+
+    /// Returns once [`JobControl::let_through`] was called.
+    pub(crate) fn through(&self) -> tokio_util::sync::WaitForCancellationFuture<'_> {
+        self.inner.through.cancelled()
     }
 
     /// Ask the run for another ceiling on provider calls at once. The next

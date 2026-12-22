@@ -5,6 +5,7 @@ use moru_runtime::JobGlossary;
 use moru_translate::budget::Metered;
 use moru_translate::job::Fallback;
 use moru_translate::model::fallback::{ChainRole, FallbackModel};
+use moru_translate::model::probe::Probe;
 use moru_translate::previous::{self, Previous};
 use moru_translate::run::TermsRun;
 use moru_translate::terms::LedgerEntry;
@@ -13,6 +14,7 @@ use moru_translate::{Pause, PauseReason, TranslationModel, UsageTotals};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
+use super::auto::{Approved, NEEDS_APPROVAL};
 use super::*;
 use crate::locations::identity::pack_identity;
 use crate::models::{ApprovedClient, Role, fallbacks};
@@ -21,7 +23,7 @@ use crate::translation_defaults::MAX_CONCURRENT;
 pub(super) mod community;
 
 /// A lease controls one invocation, not every future resume of the same journal.
-struct Run<'a> {
+pub(super) struct Run<'a> {
     wb: &'a Workbench,
     lease: Lease,
     control: JobControl,
@@ -50,7 +52,7 @@ impl Workbench {
             // The run scans for itself.
             *lock(&wb.0.scanned) = None;
             let id = Uuid::new_v4().simple().to_string();
-            let mut run = Run::new(&wb, &id, &emit)?;
+            let mut run = Run::new(&wb, &id, JobControl::new(), &emit)?;
             let settings = wb.settings();
             let upload = allow_upload && settings.auto_upload && !selection.is_example;
             let now = now_ms();
@@ -96,7 +98,7 @@ impl Workbench {
     ) -> Result<JobResult, String> {
         let wb = self.clone();
         blocking(move || {
-            let run = Run::new(&wb, &id, &emit)?;
+            let run = Run::new(&wb, &id, JobControl::new(), &emit)?;
             let mut job = wb.open_job(&id)?;
             if wb.is_mock(&job) {
                 return Err("Resume this test job in the toolbox with its original model script; no provider was called.".into());
@@ -105,13 +107,13 @@ impl Workbench {
                 return Err("Only paused or interrupted jobs can be resumed.".into());
             }
             let settings = wb.settings();
-            let upload = job.record.options.auto_publish && allow_upload && settings.auto_upload && !wb.is_example(&job);
             // Persist withdrawal before the first event, rescan, dialog, or model lookup.
-            job.record.options.auto_publish = upload;
+            let upload = keep_upload(&wb, &mut job, &settings, allow_upload);
             job.record.state = JobState::Running;
             job.record.pause = None;
             job.record.updated_ms = now_ms();
             job.save().map_err(detail)?;
+            wb.forget_tries(&job)?;
             run.execute(job, settings, upload, true)
         }).await
     }
@@ -149,9 +151,28 @@ impl Workbench {
     }
 }
 
+/// Whether a resumed job is still published when it completes; the
+/// permission it started with may only be withdrawn.
+pub(super) fn keep_upload(
+    wb: &Workbench,
+    job: &mut JobDir,
+    settings: &Settings,
+    allowed: bool,
+) -> bool {
+    let upload = &mut job.record.options.auto_publish;
+    *upload &= allowed && settings.auto_upload;
+    let upload = *upload && !wb.is_example(job);
+    job.record.options.auto_publish = upload;
+    upload
+}
+
 impl<'a> Run<'a> {
-    fn new(wb: &'a Workbench, id: &str, emit: Emit<'a>) -> Result<Self, String> {
-        let control = JobControl::new();
+    pub(super) fn new(
+        wb: &'a Workbench,
+        id: &str,
+        control: JobControl,
+        emit: Emit<'a>,
+    ) -> Result<Self, String> {
         let token = Uuid::new_v4();
         let lease = wb.lease(id, Some((token, control.clone())))?;
         Ok(Self {
@@ -191,7 +212,7 @@ impl<'a> Run<'a> {
         })
     }
 
-    fn execute(
+    pub(super) fn execute(
         mut self,
         mut job: JobDir,
         settings: Settings,
@@ -206,8 +227,14 @@ impl<'a> Run<'a> {
             });
             self.translate(&mut job, &settings, upload, resume)
         })();
-        self.lease.signals(None);
-        let stop = if self.control.is_cancelled() {
+        // A try nobody asked for gives way until it lets go of the job.
+        if !self.control.is_trying() {
+            self.lease.signals(None);
+        }
+        let stop = if self.control.is_trying() {
+            // Nothing got through: the job is as it was.
+            None
+        } else if self.control.is_cancelled() {
             Some(JobState::Cancelled)
         } else if self.control.is_paused() || outcome.is_err() {
             Some(JobState::Paused)
@@ -443,9 +470,17 @@ impl<'a> Run<'a> {
             &models,
             settings.translation.budget_usd,
         );
+        // A run nobody asked for just now holds to what was approved last.
+        let approved = if self.control.is_trying() {
+            Some(Approved::load(job).ok_or(NEEDS_APPROVAL)?)
+        } else {
+            None
+        };
         // A publishing run names the mods it shares, and shares only those;
         // failures only name fewer.
-        let shared_jars = if upload {
+        let shared_jars = if let Some(approved) = &approved {
+            approved.jars.clone().filter(|_| upload)
+        } else if upload {
             let Some(jars) = self.interruptible(async {
                 Ok(self
                     .wb
@@ -461,24 +496,32 @@ impl<'a> Run<'a> {
             None
         };
         let mods = shared_jars.as_ref().map(std::collections::BTreeSet::len);
-        if self
-            .interruptible(self.wb.approve_run(
-                &pair,
-                &place,
-                &facts,
-                &scan,
-                upload,
-                settings,
-                resume,
-                &terms,
-                &named,
-                &run_budget,
-                mods,
-                models.slow.is_some(),
-            ))?
-            .is_none()
-            || stop()
-        {
+        let run_budget = if let Some(approved) = &approved {
+            approved.hold(job, run_budget, upload)?
+        } else {
+            if self
+                .interruptible(self.wb.approve_run(
+                    &pair,
+                    &place,
+                    &facts,
+                    &scan,
+                    upload,
+                    settings,
+                    resume,
+                    &terms,
+                    &named,
+                    &run_budget,
+                    mods,
+                    models.slow.is_some(),
+                ))?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            Approved::new(job, &run_budget, upload, shared_jars.as_ref()).save(job)?;
+            run_budget
+        };
+        if stop() {
             return Ok(None);
         }
         // Every call of the run, curation included, holds to the approved cap.
@@ -500,7 +543,7 @@ impl<'a> Run<'a> {
         let Some(stand_ins) = self.connect_stand_ins(&named.translate)? else {
             return Ok(None);
         };
-        let model = self.chain(ChainRole::Translate, model, stand_ins);
+        let model = self.probe(self.chain(ChainRole::Translate, model, stand_ins));
         // The term model only when it is another one; `None` asks the
         // translation model.
         let term_model = match job.record.options.terms_model.clone() {
@@ -516,7 +559,7 @@ impl<'a> Run<'a> {
                 let Some(stand_ins) = self.connect_stand_ins(&named.terms)? else {
                     return Ok(None);
                 };
-                Some(self.chain(ChainRole::Terms, client, stand_ins))
+                Some(self.probe(self.chain(ChainRole::Terms, client, stand_ins)))
             }
             _ => None,
         };
@@ -699,6 +742,11 @@ impl<'a> Run<'a> {
             }
         }
         Ok(Some(clients))
+    }
+
+    /// `chain`, asked with one call first when the run goes on by itself.
+    fn probe(&self, chain: FallbackModel) -> Probe<FallbackModel> {
+        Probe::new(chain, self.control.clone())
     }
 
     /// A role's model and its stand-ins, each attempt metered on its own.

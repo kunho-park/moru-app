@@ -26,6 +26,6 @@
     "allow-join-community", "allow-open-pack", "allow-existing-translation", "allow-open-existing",
     "allow-previous-translation", "allow-chat",
     "allow-chat-reply", "allow-chat-cancel", "allow-update-watch", "allow-update-install",
-    "allow-scope-preview", "allow-job-scope", "allow-set-job-scope"
+    "allow-scope-preview", "allow-job-scope", "allow-set-job-scope", "allow-set-auto-resume", "allow-watch-auto-resume"
   ]
 }

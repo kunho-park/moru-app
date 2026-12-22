@@ -164,6 +164,8 @@ function jobFacts(wb: WorkbenchState, job: Job) {
     name: jobName(job), state: wb.jobStatus(job), source: job.source, target: job.target, model: job.model,
     version: job.instance?.version ?? null, published: job.publication ? !job.publication.changed || 'changed since' : false,
     example: job.is_example || undefined, scripted: job.is_mock || undefined, left_out: job.left_out?.files ? job.left_out : undefined,
+    waits_for: job.pause?.reason,
+    resumes_by_itself: job.auto_resume?.at_ms ? new Date(job.auto_resume.at_ms).toISOString() : undefined,
   };
 }
 

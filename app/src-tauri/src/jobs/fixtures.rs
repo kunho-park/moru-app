@@ -1,5 +1,5 @@
-//! A pack with several mods and a loopback model server that echoes lines,
-//! for tests of whole runs.
+//! A pack with several mods and a loopback model server that echoes lines
+//! until it is told otherwise, for tests of whole runs.
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
@@ -16,6 +16,24 @@ use super::privacy_tests::FixtureShell;
 use super::*;
 use crate::Environment;
 
+/// How the server answers its next requests.
+#[derive(Clone, Default)]
+pub(crate) enum Answer {
+    #[default]
+    Echo,
+    Refuse(Refusal),
+    /// It takes the request and never answers.
+    Silence,
+    /// It closes the connection.
+    HangUp,
+}
+
+#[derive(Clone)]
+pub(crate) struct Refusal {
+    pub(crate) status: u16,
+    pub(crate) body: &'static str,
+}
+
 /// An OpenAI-compatible server: `custom/…` models are paid ones to the app,
 /// so each run asks for approval; `ollama/…` ones are local and never do.
 pub(crate) struct ModelServer {
@@ -25,6 +43,7 @@ pub(crate) struct ModelServer {
 
 #[derive(Default)]
 struct ServerState {
+    answer: Mutex<Answer>,
     /// Source lines answered, in order.
     lines: Mutex<Vec<String>>,
     requests: AtomicUsize,
@@ -44,6 +63,10 @@ impl ModelServer {
         Self { origin, state }
     }
 
+    pub(crate) fn answers(&self, answer: Answer) {
+        *lock(&self.state.answer) = answer;
+    }
+
     /// The source lines it translated since the last call.
     pub(crate) fn take_lines(&self) -> BTreeSet<String> {
         std::mem::take(&mut *lock(&self.state.lines))
@@ -51,6 +74,7 @@ impl ModelServer {
             .collect()
     }
 
+    /// Requests it got, refused ones included.
     pub(crate) fn requests(&self) -> usize {
         self.state.requests.load(Ordering::SeqCst)
     }
@@ -79,6 +103,15 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
         return respond(&mut stream, 404, "application/json", "{}").await;
     }
     state.requests.fetch_add(1, Ordering::SeqCst);
+    let answer = lock(&state.answer).clone();
+    match answer {
+        Answer::Echo => {}
+        Answer::Refuse(Refusal { status, body }) => {
+            return respond(&mut stream, status, "application/json", body).await;
+        }
+        Answer::Silence => std::future::pending().await,
+        Answer::HangUp => return None,
+    }
     let request: Value = serde_json::from_slice(&body).ok()?;
     let user = request["messages"].as_array()?.last()?["content"].as_str()?;
     let content = if user.contains("[[ ## candidates ## ]]") {

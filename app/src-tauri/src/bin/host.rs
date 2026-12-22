@@ -259,6 +259,11 @@ enum Command {
         id: String,
         scope: Scope,
     },
+    SetAutoResume {
+        id: String,
+        on: Option<bool>,
+    },
+    WatchAutoResume {},
     ResumeJob {
         id: String,
         #[serde(default)]
@@ -593,6 +598,15 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         } => reply.finish(backend.scope_preview(source, target, scope).await),
         JobScope { id } => reply.finish(backend.job_scope(id).await),
         SetJobScope { id, scope } => reply.finish(backend.set_job_scope(id, scope).await),
+        SetAutoResume { id, on } => reply.finish(backend.set_auto_resume(id, on).await),
+        WatchAutoResume {} => {
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .watch_auto_resume(move |event| events.event(event))
+                    .await,
+            );
+        }
         ResumeJob { id, allow_upload } => {
             let events = reply.clone();
             reply.finish(

@@ -25,7 +25,7 @@ use super::{
 };
 use crate::budget::RunModel;
 use crate::job::{
-    JobControl, JobDir, JobError, JobState, LedgerCall, Pause, UsageTotals, now_ms, write_record,
+    JobControl, JobDir, JobError, JobState, LedgerCall, Pause, UsageTotals, write_record,
 };
 use crate::lane::{EventSink, LaneEvent, LaneFile, TransportPolicy, glossary_section};
 use crate::limiter::AdaptiveLimiter;
@@ -186,7 +186,7 @@ pub async fn curate_job(
         Ok(more) => kept.extend(more),
         Err(None) => return Ok(None),
         Err(Some(pause)) => {
-            pause_job(job, pause, events)?;
+            pause_job(job, pause, control, events)?;
             return Ok(None);
         }
     }
@@ -232,14 +232,18 @@ pub async fn curate_job(
 }
 
 /// A provider out of capacity pauses the job resumably, as a lane would.
-fn pause_job(job: &mut JobDir, pause: Pause, events: EventSink<'_>) -> Result<(), JobError> {
+fn pause_job(
+    job: &mut JobDir,
+    pause: Pause,
+    control: &JobControl,
+    events: EventSink<'_>,
+) -> Result<(), JobError> {
     let journal = job.checkpoint.path().to_owned();
     job.checkpoint
         .record_end(JobState::Paused.as_str(), Some(pause.reason.as_str()), None)
         .map_err(|error| JobError::Io(journal, error))?;
-    job.record.state = JobState::Paused;
-    job.record.pause = Some(pause.clone());
-    job.record.updated_ms = now_ms();
+    job.record
+        .ended(JobState::Paused, Some(pause.clone()), control.is_trying());
     job.save()?;
     events(&LaneEvent::Paused { pause });
     Ok(())

@@ -31,6 +31,7 @@ use crate::{
     lock, path_text,
 };
 
+mod auto;
 mod budget;
 #[cfg(test)]
 pub(crate) mod fixtures;
@@ -41,6 +42,8 @@ mod previous;
 mod removal;
 mod scope;
 
+pub use auto::AutoEvent;
+pub(crate) use auto::{AutoResume, AutoView};
 pub(crate) use hardcoded::{
     HardcodedView, short as hardcoded_short, utf16_prefix as hardcoded_utf16_prefix,
 };

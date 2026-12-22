@@ -16,12 +16,12 @@ use moru_desktop::{
     JobDeletion, JobEvent, JobResult, Publication, ScanSummary, Settings, Shell, Workbench,
     WorkspaceState,
 };
+use moru_desktop::{AutoEvent, JobScope, ScopePreview};
 use moru_desktop::{
     ChatGptAccount, ChatGptProfile, ProviderPage, ToolEvent, ToolPick, ToolPickKind, ToolResult,
     ToolStream,
 };
 use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
-use moru_desktop::{JobScope, ScopePreview};
 use moru_desktop::{LauncherId, LauncherList};
 use moru_desktop::{
     PictureMode, PictureOriginal, PicturePreview, PictureRegion, WorldChange, WorldProposal,
@@ -219,6 +219,19 @@ commands! {
     scope_preview(source: String, target: String, scope: Scope) -> ScopePreview;
     job_scope(id: String) -> JobScope;
     set_job_scope(id: String, scope: Scope) -> Job;
+    set_auto_resume(id: String, on: Option<bool>) -> Job;
+}
+
+/// Looks after jobs that go on by themselves until another window asks.
+#[tauri::command]
+async fn watch_auto_resume(
+    backend: State<'_, DesktopState>,
+    on_event: Channel,
+) -> Result<(), String> {
+    backend
+        .ready()?
+        .watch_auto_resume(move |event: AutoEvent<'_>| send_json(&on_event, &event))
+        .await
 }
 
 #[tauri::command]
@@ -285,6 +298,10 @@ async fn resume_job(
 }
 
 fn send_job(channel: &Channel, event: &JobEvent<'_>) {
+    send_json(channel, event);
+}
+
+fn send_json(channel: &Channel, event: &impl serde::Serialize) {
     if let Ok(body) = serde_json::to_string(event) {
         // The window may close; don't discard an already paid batch or its checkpoint.
         let _ = channel.send(InvokeResponseBody::Json(body));
@@ -557,6 +574,8 @@ fn main() -> std::process::ExitCode {
             scope_preview,
             job_scope,
             set_job_scope,
+            set_auto_resume,
+            watch_auto_resume,
         ])
         .run(context)
         .expect("starting the moru desktop window");

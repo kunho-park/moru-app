@@ -86,6 +86,8 @@ fn main() {
             "scope_preview",
             "job_scope",
             "set_job_scope",
+            "set_auto_resume",
+            "watch_auto_resume",
         ]),
     ))
     .expect("building the moru desktop manifest");

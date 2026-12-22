@@ -23,7 +23,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use moru_llm::Effort;
 use moru_translate::{
@@ -40,8 +41,8 @@ pub use chat::{ChatEvent, ChatResult, ToolReply};
 pub use chatgpt::{ChatGptAccount, ChatGptProfile};
 pub use existing::ExistingTranslation;
 pub use jobs::{
-    ExportResult, JobDeletion, JobEvent, JobResult, JobScope, PreviousPreview, ScanSummary,
-    ScopePreview,
+    AutoEvent, ExportResult, JobDeletion, JobEvent, JobResult, JobScope, PreviousPreview,
+    ScanSummary, ScopePreview,
 };
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
@@ -322,7 +323,12 @@ pub struct Job {
     /// What the job leaves out; none in jobs from before there was a choice.
     scope: Option<Scope>,
     left_out: jobs::LeftView,
+    /// How it goes on by itself while its provider's limit has it paused.
+    auto_resume: Option<jobs::AutoView>,
 }
+
+/// Each lease's key, with the control of one that is a run.
+type Operations = HashMap<String, Option<(Uuid, JobControl)>>;
 
 #[derive(Clone)]
 pub struct Workbench(Arc<Inner>);
@@ -335,13 +341,16 @@ struct Inner {
     selected: Mutex<Option<Selection>>,
     /// The start page's last scan.
     scanned: Mutex<Option<jobs::Scanned>>,
+    auto: jobs::AutoResume,
     launcher_gate: Mutex<launchers::MetadataCache>,
     world_source: Mutex<Option<worlds::WorldSelection>>,
     pictures: Mutex<pictures::PictureDesk>,
     review_approvals: review_actions::ReviewApprovals,
     local_account: Mutex<Option<(Account, DesktopToken)>>,
     web_login: web::WebLoginAttempts,
-    operations: Mutex<HashMap<String, Option<(Uuid, JobControl)>>>,
+    operations: Mutex<Operations>,
+    /// A lease was let go.
+    released: Condvar,
     proposals: web::Proposals,
     candidates: web::Candidates,
     /// Closed while an update installs; counts what leases can't name.
@@ -403,6 +412,7 @@ impl Workbench {
             preferences: Mutex::new(preferences),
             selected: Mutex::new(None),
             scanned: Mutex::new(None),
+            auto: Default::default(),
             launcher_gate: Mutex::new(Default::default()),
             world_source: Mutex::new(None),
             pictures: Mutex::new(Default::default()),
@@ -410,6 +420,7 @@ impl Workbench {
             local_account: Mutex::new(None),
             web_login: Default::default(),
             operations: Mutex::new(HashMap::new()),
+            released: Condvar::new(),
             proposals: Default::default(),
             candidates: Default::default(),
             restart: Default::default(),
@@ -731,6 +742,7 @@ impl Workbench {
             term_proposals: self.term_proposals(job),
             scope: job.record.options.scope.clone(),
             left_out: (&job.record.options.left_out).into(),
+            auto_resume: self.auto_view(job),
         })
     }
 
@@ -763,6 +775,17 @@ impl Workbench {
         if self.0.restart.closed() {
             return Err(Held::Failed("moru is restarting to update.".into()));
         }
+        if control
+            .as_ref()
+            .is_some_and(|(_, control)| control.is_trying())
+        {
+            // A run nobody asked for never goes beside another.
+            if operations.values().any(Option::is_some) {
+                return Err(Held::Here { runs: true });
+            }
+        } else {
+            operations = self.go_first(operations, key, control.is_some());
+        }
         match operations.entry(key.to_owned()) {
             Entry::Occupied(entry) => {
                 return Err(Held::Here {
@@ -788,6 +811,38 @@ impl Workbench {
             lease.hold(&self.jobs_dir(), strict)?;
         }
         Ok(lease)
+    }
+
+    /// What the person does goes before a run nobody asked for, while that
+    /// only tries: it gives up when it holds `key`, or when this is a `run`
+    /// too, and has let go of `key` on return.
+    fn go_first<'a>(
+        &self,
+        operations: MutexGuard<'a, Operations>,
+        key: &str,
+        run: bool,
+    ) -> MutexGuard<'a, Operations> {
+        let mut in_the_way = false;
+        for (held, control) in &*operations {
+            if let Some((_, control)) = control
+                && control.is_trying()
+                && (run || held == key)
+            {
+                control.cancel();
+                in_the_way |= held == key;
+            }
+        }
+        if !in_the_way {
+            return operations;
+        }
+        // Its call is dropped at once; only a scan takes a moment to stop.
+        self.0
+            .released
+            .wait_timeout_while(operations, Duration::from_secs(5), |operations| {
+                operations.contains_key(key)
+            })
+            .unwrap_or_else(|error| error.into_inner())
+            .0
     }
 
     /// Native yes/no prompt, only before money is spent, something is
@@ -906,6 +961,7 @@ impl Drop for Lease {
         // A lease handed over has no key left to release.
         if !self.key.is_empty() {
             lock(&self.inner.operations).remove(&self.key);
+            self.inner.released.notify_all();
         }
     }
 }

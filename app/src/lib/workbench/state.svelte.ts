@@ -9,7 +9,7 @@ import {
   type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
   type PublicationEvent,
   type Locale, type PreviousPreview, type Scan, type Settings, type ExportOptions, type StartEstimate,
-  type JobScope, type Scope,
+  type AutoEvent, type JobScope, type RunResult, type Scope,
 } from './ipc';
 import { JobRun } from './run.svelte';
 import { billingPage } from './providers';
@@ -320,10 +320,13 @@ export class WorkbenchState {
     }
   }
 
-  async #reloadJob(id: string): Promise<void> {
+  #reloadJob(id: string): Promise<void> {
+    return this.#reloadJobs(job => job.id === id);
+  }
+
+  async #reloadJobs(which: (job: Job) => boolean): Promise<void> {
     const state = await this.client.call('workspace_state', {}).catch(() => null);
-    const latest = state?.jobs.find(item => item.id === id);
-    if (latest) this.#upsert(latest);
+    for (const job of state?.jobs ?? []) if (which(job)) this.#upsert(job);
   }
 
   number(value: number): string { return this.#number.format(value); }
@@ -366,6 +369,7 @@ export class WorkbenchState {
       this.connection = 'connected';
       void this.loadLaunchers();
       void this.sendTermProposals();
+      this.#followAutoResume();
     } catch (problem) {
       this.bootProblem = errorDetail(problem);
       this.connection = 'error';
@@ -389,6 +393,8 @@ export class WorkbenchState {
       const saved = await this.client.call('save_settings', { settings: { ...this.settings, ...patch } });
       // The check's figure counts the translation and term models at their levels: another one checks again.
       if (estimateModels(saved) !== estimateModels(this.settings)) this.scan = null;
+      // The jobs that follow the settings go on by themselves, or no longer do.
+      if (saved.translation.auto_resume !== this.settings.translation.auto_resume) void this.#reloadJobs(job => job.pause !== null);
       this.settings = saved;
       this.#setLocale(saved.ui_locale);
     });
@@ -807,11 +813,8 @@ export class WorkbenchState {
     } else this.#showDraft();
     const accept = (message: JobEvent | PublicationEvent) => {
       if (run.ended !== null) return;
-      // The receipt shows at once; mod packs may still be uploading.
       if (message.event === 'publication') {
-        const job = id ? this.jobs.find(item => item.id === id) : undefined;
-        if (job) this.#upsert({ ...job, publication: message.publication });
-        if (job && message.publication.sharing) this.#followModShare(job.id);
+        if (id) this.#published(id, message);
         return;
       }
       if (message.event === 'job') {
@@ -832,13 +835,7 @@ export class WorkbenchState {
       const result = resumeId
         ? await this.client.call('resume_job', { id: resumeId, allowUpload }, accept)
         : await this.client.call('start_job', { ...this.pair, allowUpload, slow, scope }, accept);
-      run.finish(result);
-      this.#upsert(result.job);
-      if (result.publication) {
-        this.#upsert({ ...result.job, publication: result.publication });
-        this.existing.published(result.job.modpack, result.job.target);
-        if (result.publication.sharing) this.#followModShare(result.job.id);
-      }
+      this.#finished(run, result);
     } catch (error) {
       const detail = errorDetail(error);
       // Declining the start prompt sent nothing: the job stays as the backend left it.
@@ -855,6 +852,66 @@ export class WorkbenchState {
       this.liveId = null;
       void this.sendTermProposals();
     }
+  }
+
+  /** The receipt shows at once; mod packs may still be uploading. */
+  #published(id: string, { publication }: PublicationEvent): void {
+    const job = this.jobs.find(item => item.id === id);
+    if (!job) return;
+    this.#upsert({ ...job, publication });
+    if (publication.sharing) this.#followModShare(id);
+  }
+
+  #finished(run: JobRun, result: RunResult): void {
+    const { job, publication } = result;
+    run.finish(result);
+    this.#upsert(job);
+    if (!publication) return;
+    this.#upsert({ ...job, publication });
+    this.existing.published(job.modpack, job.target);
+    if (publication.sharing) this.#followModShare(job.id);
+  }
+
+  /** Jobs that go on by themselves once a limit lifts: their runs show like any other, and nothing opens or closes. */
+  #followAutoResume(): void {
+    let current: { id: string; run: JobRun } | null = null;
+    const over = () => {
+      if (current && this.live === current.run) { this.live = null; this.liveId = null; }
+      current = null;
+    };
+    const follow = (event: AutoEvent) => {
+      if (event.event === 'waiting') { this.#upsert(event.job); return; }
+      const { id } = event;
+      if (current?.id !== id) {
+        over();
+        current = { id, run: new JobRun() };
+        this.#recordRun(id, current.run);
+        if (!this.live) { this.live = current.run; this.liveId = id; }
+      }
+      const { run } = current;
+      if (event.event === 'run') {
+        const { message } = event;
+        if (message.event === 'publication') { this.#published(id, message); return; }
+        if (message.event === 'job') this.#upsert(message.job);
+        run.accept(message);
+        return;
+      }
+      if (event.event === 'done') this.#finished(run, event.result);
+      else {
+        run.finish(undefined, event.error);
+        void this.#reloadJob(id);
+      }
+      if (this.dialog?.run === run) this.close();
+      over();
+      void this.sendTermProposals();
+    };
+    this.client.call('watch_auto_resume', {}, follow).catch(() => {});
+  }
+
+  /** `on: null` follows the settings again. */
+  async setAutoResume(id: string, on: boolean | null): Promise<void> {
+    try { this.#upsert(await this.client.call('set_auto_resume', { id, on })); }
+    catch (error) { this.notify('error', error); }
   }
 
   #choice = 0;

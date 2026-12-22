@@ -71,6 +71,19 @@ pub fn classify(message: &AssistantMessage) -> CallError {
     }
     let status = message.error_status;
     let id = message.error_id.unwrap_or(0);
+    // The one call that tried was refused: the run ends on it.
+    if model::probe::is_closed(message) {
+        let throttled = matches!(limits::limit(status, id, &text), Some(Limit::Throttled(_)));
+        return CallError::Quota(Pause {
+            reason: if throttled {
+                PauseReason::RateLimit
+            } else {
+                PauseReason::Unreachable
+            },
+            resume_at_ms: None,
+            detail: String::new(),
+        });
+    }
     let out = |reason, reopens_ms: Option<u64>| {
         CallError::Quota(Pause {
             reason,

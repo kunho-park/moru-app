@@ -26,6 +26,8 @@ export type TranslationDefaults = {
   slow: boolean;
   /** Mods every new job leaves out, by declared id. */
   skip_mods: string[];
+  /** Paused by a limit that lifts by itself, a job goes on without being asked. */
+  auto_resume: boolean;
 };
 /** A role's saved assignments; an empty model is the role's default. */
 export type SavedPreset = { roles: Partial<Record<ModelRole, string>>; fallbacks: Partial<Record<ModelRole, string[]>> };
@@ -107,6 +109,8 @@ export type Job = {
   /** What it leaves out; null in jobs from before there was a choice. */
   scope?: Scope | null;
   left_out?: LeftOut;
+  /** How it goes on by itself; null unless a limit that lifts by itself paused it. */
+  auto_resume?: AutoResume | null;
   created_ms: number;
   updated_ms: number;
 };
@@ -348,6 +352,17 @@ export type ScopePreview = StartEstimate & Pick<Scan, 'files' | 'entries' | 'exi
 };
 /** `pending`: lines a resumed run would send with this choice. */
 export type JobScope = { scope: Scope; units: ScopeUnit[]; left_out: LeftOut; pending: number };
+/** `at_ms`: when it goes on by itself (Unix ms); null while it is off or waits for the person. `probing`: the provider
+ * named no time, so that is when it asks again. `needs_approval`: the run would go past what was approved, so the
+ * person resumes it once. `error`: why the last try never reached the provider. */
+export type AutoResume = { on: boolean; at_ms: number | null; probing: boolean; needs_approval: boolean; error: string | null };
+/** A job going on by itself: its run from the start once a call got through, then how it ended; `waiting`: nothing
+ * got through and the job waits as before. */
+export type AutoEvent =
+  | { event: 'run'; id: string; message: JobEvent | PublicationEvent }
+  | { event: 'done'; id: string; result: RunResult }
+  | { event: 'failed'; id: string; error: string }
+  | { event: 'waiting'; job: Job };
 
 /** Where a provider's API account is topped up (`billingPage`). */
 export type BillingPage = `${'anthropic' | 'deepseek' | 'google' | 'groq' | 'huggingface' | 'openai' | 'openrouter' | 'together' | 'xai' | 'zai'}_billing`;
@@ -453,6 +468,10 @@ type Commands = {
   job_scope: [JobArg, JobScope];
   /** For the job's next run: a finished job waits for it, paused. */
   set_job_scope: [JobArg & { scope: Scope }, Job];
+  /** `on: null` follows the settings. */
+  set_auto_resume: [JobArg & { on: boolean | null }, Job];
+  /** Answers once another window watches instead. */
+  watch_auto_resume: [Empty, null, AutoEvent];
 };
 
 type Cmd = keyof Commands;

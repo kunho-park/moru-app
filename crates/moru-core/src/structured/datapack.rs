@@ -2,13 +2,15 @@
 //! functions, advancements, the loot tables and item modifiers that name items
 //! and fill books, and the structure templates generated buildings carry.
 
-mod command;
-mod component;
+pub(crate) mod command;
+pub(crate) mod component;
+mod literals;
 mod loot;
-mod structure;
+pub(crate) mod node;
+pub(crate) mod structure;
 #[cfg(test)]
 mod tests;
-mod value;
+pub(crate) mod value;
 
 use std::{fmt, fmt::Write, ops::Range};
 

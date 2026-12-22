@@ -6,12 +6,14 @@ pub(crate) mod guide;
 mod kubejs;
 pub(crate) mod menu;
 mod narrative;
+mod rules;
 
 use crate::handlers::Handler;
 use crate::parsers::Entries;
 
 pub(crate) use ftb::legacy_ftb_data;
 pub(crate) use kubejs::scan as scan_script;
+pub use rules::RowRule;
 
 pub(crate) fn extract(handler: Handler, path: &str, bytes: &[u8]) -> Result<Entries, String> {
     match handler {
@@ -20,6 +22,7 @@ pub(crate) fn extract(handler: Handler, path: &str, bytes: &[u8]) -> Result<Entr
         Handler::FtbQuests => ftb::extract(path, bytes),
         Handler::KubeJsDisplayName => kubejs::extract(path, bytes),
         Handler::Guide => guide::extract(path, bytes),
+        Handler::World => unreachable!("a map's rows are not a file"),
         Handler::Language => unreachable!("language files use the language parser"),
         _ => narrative::extract(handler, path, bytes),
     }
@@ -37,6 +40,7 @@ pub(crate) fn apply(
         Handler::FtbQuests => ftb::apply(path, original, translated),
         Handler::KubeJsDisplayName => kubejs::apply(path, original, translated),
         Handler::Guide => guide::apply(path, original, translated),
+        Handler::World => unreachable!("a map is written as a copy of its save"),
         Handler::Language => unreachable!("language files use the language writer"),
         _ => narrative::apply(handler, path, original, translated),
     }

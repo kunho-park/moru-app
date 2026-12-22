@@ -31,6 +31,7 @@ use crate::handlers::{self, Handler};
 use crate::jar::{self, HardcodedMod, HardcodedVerdict};
 use crate::parsers::{Entries, SUPPORTED_EXTENSIONS};
 use crate::text;
+use crate::world::{self, MapInfo};
 use cache::{ArchiveRecord, MemberRecord, ScanCache, Stamp};
 use walk::NamePattern;
 
@@ -90,7 +91,7 @@ pub struct ScanProgress {
     pub total: Option<usize>,
 }
 
-trait Observer: Sync {
+pub(crate) trait Observer: Sync {
     const PAIR_ONLY: bool;
     fn check(&self) -> Result<(), ControlledScanError> {
         Ok(())
@@ -99,7 +100,7 @@ trait Observer: Sync {
     fn advance(&self) {}
 }
 
-struct Inventory;
+pub(crate) struct Inventory;
 impl Observer for Inventory {
     const PAIR_ONLY: bool = false;
 }
@@ -270,6 +271,8 @@ pub struct ScanResult {
     /// Mod jars whose classes hold display text no language file reaches,
     /// in scan order. Empty unless the scanner looked at classes.
     pub hardcoded: Vec<HardcodedMod>,
+    /// What was scanned, when it is a map and not a modpack.
+    pub map: Option<MapInfo>,
     language_resolution: HashMap<usize, overrides::Resolution>,
 }
 
@@ -897,28 +900,17 @@ impl Scanner {
         observer.begin(ScanPhase::Walk, None);
         observer.check()?;
         let started = Instant::now();
+        // Only a map comes as a file, the zip it is shared as.
+        if modpack.is_file() || world::holds_save(modpack).map_err(ScanError)? {
+            return self.scan_map(modpack, observer);
+        }
         if !modpack.is_dir() {
             return Err(
                 ScanError(format!("modpack folder not found: {}", modpack.display())).into(),
             );
         }
         let mut timings = ScanTimings::default();
-        let mut result = ScanResult {
-            modpack_path: modpack.to_string_lossy().into_owned(),
-            source_locale: self.source_locale.clone(),
-            target_locale: self.target_locale.clone(),
-            paired_files: Vec::new(),
-            source_only_files: Vec::new(),
-            target_only_files: Vec::new(),
-            translation_files: Vec::new(),
-            excluded_mods: Vec::new(),
-            source_overrides: Vec::new(),
-            total_source_files: 0,
-            total_target_files: 0,
-            total_paired: 0,
-            hardcoded: Vec::new(),
-            language_resolution: HashMap::new(),
-        };
+        let mut result = self.nothing_yet(modpack);
 
         let mark = Instant::now();
         let cache = match &options.cache_dir {
@@ -991,6 +983,83 @@ impl Scanner {
             return Err(ControlledScanError::Interrupted);
         }
         timings.cache_save = mark.elapsed();
+        timings.total = started.elapsed();
+        Ok((result, timings))
+    }
+
+    fn nothing_yet(&self, root: &Path) -> ScanResult {
+        ScanResult {
+            modpack_path: root.to_string_lossy().into_owned(),
+            source_locale: self.source_locale.clone(),
+            target_locale: self.target_locale.clone(),
+            paired_files: Vec::new(),
+            source_only_files: Vec::new(),
+            target_only_files: Vec::new(),
+            translation_files: Vec::new(),
+            excluded_mods: Vec::new(),
+            source_overrides: Vec::new(),
+            total_source_files: 0,
+            total_target_files: 0,
+            total_paired: 0,
+            hardcoded: Vec::new(),
+            map: None,
+            language_resolution: HashMap::new(),
+        }
+    }
+
+    /// A map's text as files of rows, and its resource pack's language files.
+    fn scan_map<O: Observer>(
+        &self,
+        root: &Path,
+        observer: &O,
+    ) -> Result<(ScanResult, ScanTimings), ControlledScanError> {
+        let started = Instant::now();
+        let scan = world::scan(root, observer)?;
+        let mut timings = ScanTimings {
+            read: started.elapsed(),
+            loose_files: scan.documents,
+            ..ScanTimings::default()
+        };
+        let mut result = self.nothing_yet(root);
+        let file = |input_path, handler, hash, read: (Option<Entries>, Option<String>, _)| {
+            TranslationFile {
+                input_path,
+                file_type: "map",
+                lang_type: LangType::Source,
+                jar_name: None,
+                category: "Map".to_owned(),
+                handler,
+                hash,
+                entries: read.0,
+                parse_error: read.1,
+                manual_review: read.2,
+            }
+        };
+        for (path, rows) in scan.rows {
+            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+            for (key, text) in &rows {
+                hasher.update(key.as_bytes());
+                hasher.update(&[0]);
+                hasher.update(text.as_bytes());
+                hasher.update(&[0]);
+            }
+            let read = (Some(rows), None, Vec::new());
+            result
+                .translation_files
+                .push(file(path, Handler::World, hasher.digest(), read));
+        }
+        for (path, bytes) in scan.languages {
+            observer.check()?;
+            let read = self.parse_member::<O>(Handler::Language, &path, &bytes);
+            result
+                .translation_files
+                .push(file(path, Handler::Language, xxh3_64(&bytes), read));
+        }
+        result.map = Some(scan.info);
+        let mark = Instant::now();
+        observer.begin(ScanPhase::Pair, Some(result.translation_files.len()));
+        self.build_file_pairs(&mut result, observer)?;
+        timings.pairing = mark.elapsed();
         timings.total = started.elapsed();
         Ok((result, timings))
     }
@@ -1504,7 +1573,7 @@ impl Scanner {
         for file in &result.translation_files {
             observer.check()?;
             // A guide's language folders say nothing about other files.
-            if file.handler == Handler::Guide {
+            if matches!(file.handler, Handler::Guide | Handler::World) {
                 continue;
             }
             let lowered = file.input_path.replace('\\', "/").to_lowercase();
@@ -1549,7 +1618,10 @@ impl Scanner {
                 continue;
             }
             let lowered = file.input_path.replace('\\', "/").to_lowercase();
-            if matches!(file.handler, Handler::Datapack | Handler::Menu) {
+            if matches!(
+                file.handler,
+                Handler::Datapack | Handler::Menu | Handler::World
+            ) {
                 // A resource named en_us is still a function/tip ID, not a language slot.
                 // A loot table or structure without text stays in the inventory,
                 // where it owns its ID, but isn't work.

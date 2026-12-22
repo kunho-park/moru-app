@@ -1,0 +1,664 @@
+//! What a text is to the player, how much room it has, and what the game
+//! would do to a translation that needs more.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use super::sentence::Part;
+use crate::glossary::miner::name_key_prefix;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Class {
+    Sign(Board),
+    /// A page of a written book.
+    Page,
+    /// A page of a book and quill: plain text.
+    Quill,
+    /// A written book's title, and an objective's or a team's name before
+    /// Java 1.13.
+    Title,
+    /// What a team puts around its members' names before Java 1.13.
+    Affix,
+    /// What an item, an entity or a container is called.
+    Name,
+    Lore,
+    /// Any other component: messages, titles, displays.
+    Text,
+    /// The rest of a command's line, as chat prints it.
+    Chat,
+}
+
+/// What is said in one place: the pieces of its components, one list per
+/// component. Two places with the same unit get the same translation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Unit {
+    pub class: Class,
+    pub lines: Vec<Vec<Part>>,
+}
+
+impl Unit {
+    pub fn of(class: Class, text: &str) -> Self {
+        Unit {
+            class,
+            lines: vec![vec![Part::plain(text)]],
+        }
+    }
+
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        self.lines.iter().flatten().filter_map(Part::text)
+    }
+
+    /// Where its only text is, when the rest of its pieces are empty.
+    fn only(&self) -> Option<(usize, usize)> {
+        let mut found = None;
+        for (line, parts) in self.lines.iter().enumerate() {
+            for (index, part) in parts.iter().enumerate() {
+                if part.text() != Some("") && found.replace((line, index)).is_some() {
+                    return None;
+                }
+            }
+        }
+        found
+    }
+
+    /// The text of a unit that has just one.
+    pub fn single(&self) -> Option<&str> {
+        self.only()
+            .and_then(|(line, index)| self.lines[line][index].text())
+    }
+
+    /// Everything it shows, as a selector's `name` compares it.
+    pub fn plain(&self) -> String {
+        self.texts().collect()
+    }
+
+    /// Everything it shows, line by line, for a person to recognize.
+    pub fn shown(&self) -> String {
+        let lines: Vec<String> = self
+            .lines
+            .iter()
+            .map(|parts| parts.iter().filter_map(Part::text).collect())
+            .collect();
+        lines.join("\n").trim_matches('\n').to_owned()
+    }
+
+    /// The answer that keeps all of it.
+    pub fn kept(&self) -> Answer {
+        self.lines
+            .iter()
+            .map(|parts| vec![None; parts.len()])
+            .collect()
+    }
+}
+
+/// What each piece of a unit becomes; `None` keeps it.
+pub(super) type Answer = Vec<Vec<Option<String>>>;
+
+/// The translations to put into a copy.
+#[derive(Default)]
+pub(super) struct Answers {
+    pub names: HashMap<String, String>,
+    pub units: HashMap<Unit, Answer>,
+}
+
+impl Answers {
+    pub fn name(&self, name: &str) -> Option<&str> {
+        self.names.get(name).map(String::as_str)
+    }
+
+    /// `loose`: a component that may be anything's name takes the name's
+    /// translation.
+    pub fn of(&self, unit: &Unit, loose: bool) -> Option<Answer> {
+        if (loose || unit.class == Class::Name)
+            && let Some((line, index)) = unit.only()
+            && let Some(name) = unit.lines[line][index]
+                .text()
+                .and_then(|name| self.name(name))
+        {
+            let mut answer = unit.kept();
+            answer[line][index] = Some(name.to_owned());
+            return Some(answer);
+        }
+        self.units.get(unit).cloned()
+    }
+}
+
+/// Whether there is a word in `text` besides format codes and arguments. A
+/// path or an ID, as map makers name what no one is meant to see, is none.
+pub(super) fn worded(text: &str) -> bool {
+    let id = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-./:".contains(c);
+    if text.trim_end_matches(':').contains(['/', ':']) && text.chars().all(id) {
+        return false;
+    }
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '§' => {
+                chars.next();
+            }
+            '$' if chars.peek() == Some(&'(') => {
+                chars.find(|c| *c == ')');
+            }
+            '%' => {
+                while chars.next_if(|c| c.is_ascii_digit() || *c == '$').is_some() {}
+                chars.next_if(char::is_ascii_alphabetic);
+            }
+            _ if c.is_alphabetic() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+const SLUG_CHARS: usize = 40;
+
+/// `text` as part of a row's key. A word that would make the key look like a
+/// game object's (`item.…`) gets an underscore.
+pub(super) fn slug(text: &str) -> String {
+    let mut slug = String::new();
+    let mut length = 0;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '§' {
+            chars.next();
+        } else if c.is_alphanumeric() {
+            slug.extend(c.to_lowercase());
+            length += 1;
+        } else if !slug.is_empty() && !slug.ends_with('_') {
+            slug.push('_');
+            length += 1;
+        }
+        if length >= SLUG_CHARS {
+            break;
+        }
+    }
+    slug.truncate(slug.trim_end_matches('_').len());
+    if slug.is_empty() {
+        slug.push_str("text");
+    }
+    if name_key_prefix(&format!("{slug}.")).is_some() {
+        slug.push('_');
+    }
+    slug
+}
+
+/// `<Guide> Welcome!`: who speaks, and what is left for the line. The angle
+/// brackets are chat's, and the name in them is somebody's.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Speaker<'t> {
+    pub before: &'t str,
+    pub name: &'t str,
+    pub between: &'t str,
+    pub line: &'t str,
+}
+
+pub(super) fn speaker(text: &str) -> Option<Speaker<'_>> {
+    /// The end of the spaces and format codes from `at`.
+    fn past(text: &str, mut at: usize) -> usize {
+        while let Some(c) = text[at..].chars().next() {
+            if c == '§' {
+                at += c.len_utf8();
+                at += text[at..].chars().next().map_or(0, char::len_utf8);
+            } else if c.is_whitespace() {
+                at += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        at
+    }
+    let open = past(text, 0);
+    let inside = text[open..].strip_prefix('<')?;
+    let start = past(text, open + 1);
+    let close = open + 1 + inside.find('>')?;
+    let mut end = text.get(start..close)?.trim_end().len() + start;
+    // Codes that end the name's colour before the bracket.
+    while let Some(at) = text[start..end]
+        .rfind('§')
+        .filter(|at| text[start + at..end].chars().count() == 2)
+    {
+        end = start + text[start..start + at].trim_end().len();
+    }
+    let name = &text[start..end];
+    let named = worded(name)
+        && name.chars().count() <= 40
+        && !name.contains(['<', '\n', '§', '@', '=', '/'])
+        && !name.contains("$(");
+    let after = past(text, close + 1);
+    named.then(|| Speaker {
+        before: &text[..start],
+        name,
+        between: &text[end..after],
+        line: &text[after..],
+    })
+}
+
+// --- room ---------------------------------------------------------------------
+
+/// Pixels a line of a sign has; a longer one is cut at its first word that
+/// doesn't fit.
+const SIGN_WIDTH: u32 = 90;
+const HANGING_SIGN_WIDTH: u32 = 60;
+/// What a sign's line kept before Java 1.8.
+const OLD_SIGN_UNITS: usize = 15;
+const PAGE_WIDTH: u32 = 114;
+const PAGE_LINES: usize = 14;
+const TITLE_UNITS: usize = 32;
+const AFFIX_UNITS: usize = 16;
+/// A book and quill's page.
+const QUILL_UNITS: usize = 1024;
+
+/// How far the vanilla font moves on for a character. A map's own font may
+/// differ, and then this is only a guess.
+fn advance(c: char) -> u32 {
+    match c {
+        '!' | '\'' | ',' | '.' | ':' | ';' | 'i' | '|' => 2,
+        '`' | 'l' => 3,
+        ' ' | '"' | '(' | ')' | '*' | 'I' | '[' | ']' | 't' | '{' | '}' => 4,
+        '<' | '>' | 'f' | 'k' => 5,
+        '@' | '~' => 7,
+        // Full-width glyphs, drawn from Unifont at half size.
+        '\u{1100}'..='\u{11ff}'
+        | '\u{2e80}'..='\u{a4cf}'
+        | '\u{a960}'..='\u{a97f}'
+        | '\u{ac00}'..='\u{d7ff}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{ff00}'..='\u{ffef}'
+        | '\u{1f000}'..='\u{3ffff}' => 9,
+        _ if c.is_control() => 0,
+        _ => 6,
+    }
+}
+
+/// The visible characters of `text` with their widths, format codes applied.
+fn glyphs(text: &str) -> impl Iterator<Item = (usize, char, u32)> {
+    let mut bold = false;
+    let mut chars = text.char_indices();
+    std::iter::from_fn(move || {
+        loop {
+            let (at, c) = chars.next()?;
+            if c != '§' {
+                return Some((at, c, advance(c) + u32::from(bold)));
+            }
+            match chars.next().map(|(_, code)| code.to_ascii_lowercase()) {
+                Some('l') => bold = true,
+                Some('0'..='9' | 'a'..='f' | 'r') => bold = false,
+                _ => {}
+            }
+        }
+    })
+}
+
+pub(super) fn width(text: &str) -> u32 {
+    glyphs(text).map(|(.., width)| width).sum()
+}
+
+/// Han and kana run on without spaces, so a line may end after any of them.
+fn unspaced(c: char) -> bool {
+    matches!(c, '\u{2e80}'..='\u{a4cf}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}')
+}
+
+fn hangul(c: char) -> bool {
+    matches!(c, '\u{ac00}'..='\u{d7a3}')
+}
+
+fn units(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// `text` in lines of at most `limit` pixels and `longest` characters, broken
+/// at spaces and between Han and kana. `tight` breaks inside Korean words too.
+/// A word longer than a line is cut in any case, and the colour of a broken
+/// line goes on in the next.
+fn wrap(text: &str, limit: u32, longest: usize, tight: bool) -> Vec<String> {
+    let breaks = |c: char| unspaced(c) || (tight && hangul(c));
+    let too_wide = |text: &str| width(text) > limit || units(text) > longest;
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut codes = String::new();
+    // Whether the line has more than the codes it goes on with.
+    let mut started = false;
+    for word in text.split(' ').filter(|word| !word.is_empty()) {
+        let mut rest = word;
+        loop {
+            let gap = if started { advance(' ') } else { 0 };
+            let room = limit.saturating_sub(width(&line) + gap);
+            let letters = longest.saturating_sub(units(&line) + usize::from(started));
+            // How much of it goes on this line: all, or up to a break.
+            let mut taken = 0;
+            let mut used = 0;
+            let mut fits = true;
+            for (at, c, width) in glyphs(rest) {
+                let end = at + c.len_utf8();
+                used += width;
+                if used > room || units(&rest[..end]) > letters {
+                    fits = false;
+                    break;
+                }
+                if breaks(c) || (!started && too_wide(rest)) {
+                    taken = end;
+                }
+            }
+            if fits {
+                taken = rest.len();
+            }
+            if taken > 0 || (fits && !started) {
+                if started {
+                    line.push(' ');
+                }
+                line.push_str(&rest[..taken]);
+                started = true;
+                rest = &rest[taken..];
+                if rest.is_empty() {
+                    break;
+                }
+            } else if !started {
+                // Not even one character fits; it can't get better.
+                line.push_str(rest);
+                started = true;
+                break;
+            }
+            active_codes(&line, &mut codes);
+            lines.push(std::mem::replace(&mut line, codes.clone()));
+            started = false;
+        }
+    }
+    if started {
+        lines.push(line);
+    }
+    lines
+}
+
+/// The format codes still on at the end of `line`.
+fn active_codes(line: &str, codes: &mut String) {
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '§' {
+            continue;
+        }
+        let Some(code) = chars.next() else {
+            return;
+        };
+        match code.to_ascii_lowercase() {
+            'r' => codes.clear(),
+            '0'..='9' | 'a'..='f' => {
+                codes.clear();
+                codes.extend(['§', code]);
+            }
+            'k'..='o' => codes.extend(['§', code]),
+            _ => {}
+        }
+    }
+}
+
+/// Lines a book page takes.
+fn page_lines(text: &str) -> usize {
+    text.split('\n')
+        .map(|line| wrap(line, PAGE_WIDTH, usize::MAX, false).len().max(1))
+        .sum()
+}
+
+// --- signs ---------------------------------------------------------------------
+
+/// The sign a text is on, as far as it decides how much a line holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct Board {
+    pub hanging: bool,
+    /// Its text is bold, which makes every letter a pixel wider.
+    pub bold: bool,
+    /// From before Java 1.8, when a line ended after 15 characters.
+    pub old: bool,
+}
+
+impl Board {
+    const PARTS: [&str; 3] = ["hanging_", "bold_", "old_"];
+
+    /// The last part of its row's key: `front`, `hanging_bold_back`.
+    pub fn key(self, side: &str) -> String {
+        let own = [self.hanging, self.bold, self.old];
+        let parts = Self::PARTS.iter().zip(own).filter(|(_, own)| *own);
+        parts.map(|(part, _)| *part).collect::<String>() + side
+    }
+
+    pub fn of_key(mut part: &str) -> Self {
+        let [hanging, bold, old] = Self::PARTS.map(|own| {
+            let rest = part.strip_prefix(own);
+            part = rest.unwrap_or(part);
+            rest.is_some()
+        });
+        Board { hanging, bold, old }
+    }
+
+    fn width(self) -> u32 {
+        let width = if self.hanging {
+            HANGING_SIGN_WIDTH
+        } else {
+            SIGN_WIDTH
+        };
+        // Most letters go from six pixels to seven.
+        if self.bold { width * 6 / 7 } else { width }
+    }
+
+    fn units(self) -> usize {
+        if self.old { OLD_SIGN_UNITS } else { usize::MAX }
+    }
+
+    /// Whether a line shows whole; one as long as its source does.
+    fn holds(self, line: &str, source: &str) -> bool {
+        width(line) <= self.width().max(width(source))
+            && units(line) <= self.units().max(units(source))
+    }
+
+    pub fn too_long(self) -> Refusal {
+        if self.hanging {
+            Refusal::HangingSignTooLong
+        } else {
+            Refusal::SignTooLong
+        }
+    }
+
+    pub fn check_line(self, source: &str, text: &str) -> Option<Refusal> {
+        (!self.holds(text, source)).then(|| self.too_long())
+    }
+}
+
+/// The lines `text` takes on a sign of `slots` lines whose text was
+/// `sources`. Line by line when it can stay so, broken anew when it can't.
+pub(super) fn fit_sign(
+    board: Board,
+    slots: usize,
+    sources: &[&str],
+    text: &str,
+) -> Option<Vec<String>> {
+    let mut lines: Vec<&str> = text.split('\n').map(str::trim).collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    let blank = lines.iter().take_while(|line| line.is_empty()).count();
+    lines.drain(..blank);
+    let own = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect();
+    if lines.len() == sources.len()
+        && lines
+            .iter()
+            .zip(sources)
+            .all(|(line, source)| board.holds(line, source))
+    {
+        return Some(own(&lines));
+    }
+    if lines.len() <= slots && lines.iter().all(|line| board.holds(line, "")) {
+        return Some(own(&lines));
+    }
+    // Rules drawn above and below the text keep their lines.
+    let above = lines.iter().take_while(|line| !worded(line)).count();
+    let below = lines[above..]
+        .iter()
+        .rev()
+        .take_while(|line| !worded(line))
+        .count();
+    let body = &lines[above..lines.len() - below];
+    if body.iter().any(|line| !line.is_empty() && !worded(line)) {
+        return None;
+    }
+    let mut joined = String::new();
+    for line in body.iter().filter(|line| !line.is_empty()) {
+        let runs_on = joined.ends_with(unspaced) && line.starts_with(unspaced);
+        if !joined.is_empty() && !runs_on {
+            joined.push(' ');
+        }
+        joined.push_str(line);
+    }
+    let room = slots.checked_sub(above + below)?;
+    let wrapped = [false, true]
+        .into_iter()
+        .map(|tight| wrap(&joined, board.width(), board.units(), tight))
+        .find(|lines| lines.len() <= room && lines.iter().all(|line| board.holds(line, "")))?;
+    let mut output: Vec<String> = own(&lines[..above]);
+    output.extend(wrapped);
+    output.extend(own(&lines[lines.len() - below..]));
+    Some(output)
+}
+
+// --- refusals --------------------------------------------------------------------
+
+/// Why a translation can't go where its source was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Refusal {
+    SignTooLong,
+    HangingSignTooLong,
+    PageTooLong,
+    /// The game takes no more than `limit` characters.
+    TooLong {
+        length: usize,
+        limit: usize,
+    },
+    LineBreak,
+    /// A lore of so many lines came back with others.
+    Lines(usize),
+    /// The marks between pieces came back in another order.
+    Order,
+    /// Words beside a value where no piece could hold them.
+    NoPlace,
+    /// A piece that does something when it is clicked came back empty.
+    Event,
+    Selector,
+    ReadsAsCode,
+    SameName,
+    /// The encoding it has to go into can't hold it.
+    Unwritable,
+}
+
+/// One line, for the model that is asked again as much as for the person.
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refusal::SignTooLong => f.write_str(
+                "text is too long for a sign (4 lines of about 10 full-width or 15 Latin characters); shorten it",
+            ),
+            Refusal::HangingSignTooLong => f.write_str(
+                "text is too long for a hanging sign (4 lines of about 6 full-width or 10 Latin characters); shorten it",
+            ),
+            Refusal::PageTooLong => {
+                f.write_str("text is too long for a book page (14 lines); shorten it")
+            }
+            Refusal::TooLong { length, limit } => write!(
+                f,
+                "text is too long here ({length}, at most {limit}); shorten it"
+            ),
+            Refusal::LineBreak => {
+                f.write_str("text breaks the line; it must stay on one line")
+            }
+            Refusal::Lines(count) => {
+                write!(f, "text must keep its {count} lines, blank ones included")
+            }
+            Refusal::Order => f.write_str(
+                "the styled pieces changed order; keep every tag and value in the order of the source",
+            ),
+            Refusal::NoPlace => f.write_str(
+                "there are words beside a value where the source has none; move them to where the source has words",
+            ),
+            Refusal::Event => {
+                f.write_str("a piece that can be clicked is empty; keep words in it")
+            }
+            Refusal::Selector => {
+                f.write_str("target selectors (@p, @a) changed; keep them exactly as in the source")
+            }
+            Refusal::ReadsAsCode => {
+                f.write_str("text reads as code here; it must stay plain text")
+            }
+            Refusal::SameName => f.write_str(
+                "another name in this map has the same translation, and a command tells them apart; use a different one",
+            ),
+            Refusal::Unwritable => {
+                f.write_str("text can't be written in every place its source stands in")
+            }
+        }
+    }
+}
+
+/// The `@…` tokens chat would resolve, sorted.
+fn selectors(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices('@') {
+        if !bytes
+            .get(at + 1)
+            .is_some_and(|b| matches!(b, b'a' | b'e' | b'n' | b'p' | b'r' | b's'))
+        {
+            continue;
+        }
+        let end = match bytes.get(at + 2) {
+            Some(b'[') => crate::structured::datapack::command::after_fragment(bytes, at + 2, 0)
+                .unwrap_or(at + 2),
+            _ => at + 2,
+        };
+        found.push(&text[at..end]);
+    }
+    found.sort_unstable();
+    found
+}
+
+/// Whether the lines with words are the same ones.
+pub(super) fn same_lines(source: &str, text: &str) -> bool {
+    let blank = |line: &str| line.trim().is_empty();
+    source
+        .split('\n')
+        .map(blank)
+        .eq(text.split('\n').map(blank))
+}
+
+/// What a text can break where its source was.
+pub(super) fn check(class: Class, source: &str, text: &str) -> Option<Refusal> {
+    let length = units(text);
+    match class {
+        Class::Page if page_lines(text) > PAGE_LINES.max(page_lines(source)) => {
+            Some(Refusal::PageTooLong)
+        }
+        Class::Quill
+            if length > QUILL_UNITS || page_lines(text) > PAGE_LINES.max(page_lines(source)) =>
+        {
+            Some(Refusal::PageTooLong)
+        }
+        Class::Title if length > TITLE_UNITS => Some(Refusal::TooLong {
+            length,
+            limit: TITLE_UNITS,
+        }),
+        Class::Affix if length > AFFIX_UNITS => Some(Refusal::TooLong {
+            length,
+            limit: AFFIX_UNITS,
+        }),
+        Class::Title | Class::Affix | Class::Name | Class::Chat | Class::Lore
+            if text.contains('\n') && !source.contains('\n') =>
+        {
+            Some(Refusal::LineBreak)
+        }
+        Class::Lore if source.contains('\n') && !same_lines(source, text) => {
+            Some(Refusal::Lines(source.split('\n').count()))
+        }
+        Class::Chat if text.ends_with('\\') => Some(Refusal::Unwritable),
+        Class::Chat if selectors(source) != selectors(text) => Some(Refusal::Selector),
+        _ if super::visit::reads_as_json(text) && !super::visit::reads_as_json(source) => {
+            Some(Refusal::ReadsAsCode)
+        }
+        _ => None,
+    }
+}

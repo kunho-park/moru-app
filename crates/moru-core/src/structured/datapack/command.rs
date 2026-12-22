@@ -3,14 +3,14 @@
 use super::value::{self, Layer, Value};
 use std::ops::Range;
 
-pub(super) struct Piece {
-    pub(super) logical: Range<usize>,
-    pub(super) original: usize,
+pub(crate) struct Piece {
+    pub(crate) logical: Range<usize>,
+    pub(crate) original: usize,
 }
 
 /// Where a parsed value's offsets point in the file.
 #[derive(Clone, Copy)]
-pub(super) enum SourceMap<'a> {
+pub(crate) enum SourceMap<'a> {
     Direct(usize),
     Continued(&'a [Piece]),
     /// Inside the decoded text of a string token.
@@ -20,6 +20,34 @@ pub(super) enum SourceMap<'a> {
 pub(super) fn visit(
     source: &str,
     mut visit: impl FnMut(usize, Value<'_>, SourceMap<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut broken = None;
+    lines(source, |number, line, map, whole| {
+        let Some(argument) = component_argument(line) else {
+            return Ok(());
+        };
+        if !whole {
+            broken = Some(number);
+            return Ok(());
+        }
+        let component = value::parse_command(argument, line.len() - argument.len())
+            .map_err(|error| format!("mcfunction line {number}: {error}"))?;
+        visit(number, component, map)
+    })?;
+    match broken {
+        Some(number) => Err(format!(
+            "mcfunction line {number}: unterminated line continuation"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Every command line, joined over its continuations: its first line's
+/// number, its text without the space around it, where that text lies in
+/// `source`, and whether it is whole or runs past the end of the file.
+pub(crate) fn lines(
+    source: &str,
+    mut visit: impl FnMut(usize, &str, SourceMap<'_>, bool) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut rest = source.strip_prefix('\u{feff}').unwrap_or(source);
     let mut number = 0;
@@ -39,38 +67,29 @@ pub(super) fn visit(
         // joined command; keep the backslashes, line endings and indentation
         // mapped to the original, even if a string crosses a line boundary.
         let continuation = trimmed.strip_suffix('\\');
-        let (line, map) = if pieces.is_empty() && continuation.is_none() {
-            first_line = number;
-            (trimmed, SourceMap::Direct(original))
-        } else {
-            if pieces.is_empty() {
-                first_line = number;
-            }
-            let start = joined.len();
-            joined.push_str(continuation.unwrap_or(trimmed));
-            pieces.push(Piece {
-                logical: start..joined.len(),
-                original,
-            });
-            if continuation.is_some() {
-                continue;
-            }
-            (joined.as_str(), SourceMap::Continued(&pieces))
-        };
-        if let Some(argument) = component_argument(line) {
-            let component = value::parse_command(argument, line.len() - argument.len())
-                .map_err(|error| format!("mcfunction line {first_line}: {error}"))?;
-            visit(first_line, component, map)?;
+        if pieces.is_empty() && continuation.is_none() {
+            visit(number, trimmed, SourceMap::Direct(original), true)?;
+            continue;
         }
-        joined.clear();
-        pieces.clear();
+        if pieces.is_empty() {
+            first_line = number;
+        }
+        let start = joined.len();
+        joined.push_str(continuation.unwrap_or(trimmed));
+        pieces.push(Piece {
+            logical: start..joined.len(),
+            original,
+        });
+        if continuation.is_none() {
+            visit(first_line, &joined, SourceMap::Continued(&pieces), true)?;
+            joined.clear();
+            pieces.clear();
+        }
     }
-    if !pieces.is_empty() && component_argument(&joined).is_some() {
-        return Err(format!(
-            "mcfunction line {first_line}: unterminated line continuation"
-        ));
+    if pieces.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    visit(first_line, &joined, SourceMap::Continued(&pieces), false)
 }
 
 fn command_whitespace(ch: char) -> bool {
@@ -129,10 +148,12 @@ fn component_argument(line: &str) -> Option<&str> {
     (!argument.starts_with('$')).then_some(argument)
 }
 
-struct Arguments<'a>(&'a str);
+/// A command's arguments, taken one at a time.
+#[derive(Clone, Copy)]
+pub(crate) struct Arguments<'a>(pub(crate) &'a str);
 
 impl<'a> Arguments<'a> {
-    fn take(&mut self) -> Option<&'a str> {
+    pub(crate) fn take(&mut self) -> Option<&'a str> {
         let rest = self.0.trim_ascii_start();
         let bytes = rest.as_bytes();
         let mut end = 0;
@@ -229,7 +250,7 @@ impl<'a> Arguments<'a> {
 
 // Selectors, NBT paths and inline predicates/items can all contain spaces
 // and quote the word `run`. Never interpret their contents as command tokens.
-fn after_fragment(bytes: &[u8], at: usize, depth: usize) -> Option<usize> {
+pub(crate) fn after_fragment(bytes: &[u8], at: usize, depth: usize) -> Option<usize> {
     if depth > 128 {
         return None;
     }

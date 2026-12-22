@@ -40,7 +40,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net",
 tokio-util = "0.7"
 toml = "1"
 uuid = { version = "1", features = ["v4", "v5"] }
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
+xxhash-rust = { version = "0.8", features = ["xxh3", "xxh32"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]

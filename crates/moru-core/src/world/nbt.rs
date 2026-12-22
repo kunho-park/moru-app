@@ -10,7 +10,8 @@ const END: u8 = 0;
 pub(crate) const STRING: u8 = 8;
 pub(crate) const LIST: u8 = 9;
 pub(crate) const COMPOUND: u8 = 10;
-const MAX_DEPTH: usize = 64;
+/// The game's own limit.
+const MAX_DEPTH: usize = 512;
 const INVALID: &str = "Invalid or truncated Java NBT.";
 
 type Result<T, E = &'static str> = std::result::Result<T, E>;
@@ -48,6 +49,25 @@ impl<'a> Tag<'a> {
 
     pub fn int(self) -> Option<i32> {
         (self.ty == 3).then(|| i32::from_be_bytes(self.bytes.try_into().expect("int tag")))
+    }
+
+    pub fn double(self) -> Option<f64> {
+        (self.ty == 6).then(|| f64::from_be_bytes(self.bytes.try_into().expect("double tag")))
+    }
+
+    /// Whether a byte, the NBT boolean, is set.
+    pub fn is_true(self) -> bool {
+        self.ty == 1 && self.bytes != [0]
+    }
+
+    /// From 1.21.5 a list on disk holds one type only: a list of mixed values
+    /// wraps each that isn't a compound in one with a single unnamed member.
+    pub fn unwrapped(self) -> Self {
+        let mut members = self.compound();
+        match (members.next(), members.next()) {
+            (Some((b"", value)), None) => value,
+            _ => self,
+        }
     }
 
     pub fn compound(self) -> impl Iterator<Item = (&'a [u8], Self)> {
@@ -145,7 +165,7 @@ impl<'a> Cursor<'a> {
 
     fn skip(&mut self, ty: u8, depth: usize) -> Result<()> {
         if depth > MAX_DEPTH {
-            return Err("Java NBT nesting exceeds the world-copy limit.");
+            return Err("The NBT is nested deeper than the game reads.");
         }
         if let Some(width) = numeric_width(ty) {
             return self.fixed(1, width);
@@ -205,7 +225,8 @@ fn numeric_width(ty: u8) -> Option<usize> {
 
 pub(crate) fn encoded_string(text: &str) -> Result<Vec<u8>> {
     let bytes = mutf8::encode(text);
-    let len = u16::try_from(bytes.len()).map_err(|_| "World text exceeds the NBT string limit.")?;
+    let len =
+        u16::try_from(bytes.len()).map_err(|_| "The text is longer than an NBT string can be.")?;
     let mut output = Vec::with_capacity(2 + bytes.len());
     output.extend_from_slice(&len.to_be_bytes());
     output.extend_from_slice(&bytes);

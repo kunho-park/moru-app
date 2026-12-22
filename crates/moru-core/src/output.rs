@@ -955,7 +955,46 @@ pub fn publish_new_directory(stage: &Path, target: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 pub fn publish_new_directory(stage: &Path, target: &Path) -> io::Result<()> {
-    atomicwrites::move_atomic(stage, target)
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let moved = atomicwrites::move_atomic(stage, target);
+    match &moved {
+        // Windows moves no folder while anything reads a file in it, and virus
+        // scanners and sync clients read every new file.
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(ACCESS_DENIED | SHARING_VIOLATION)
+            ) =>
+        {
+            move_files(stage, target)
+        }
+        _ => moved,
+    }
+}
+
+/// The new folder `target` with the files of `stage`, moved one at a time;
+/// nothing of it stays when one of them can't be.
+#[cfg(any(windows, test))]
+fn move_files(stage: &Path, target: &Path) -> io::Result<()> {
+    fn fill(from: &Path, to: &Path) -> io::Result<()> {
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let (source, target) = (entry.path(), to.join(entry.file_name()));
+            if entry.file_type()?.is_dir() {
+                fs::create_dir(&target)?;
+                fill(&source, &target)?;
+            } else {
+                fs::rename(&source, &target).or_else(|_| fs::copy(&source, &target).map(drop))?;
+            }
+        }
+        Ok(())
+    }
+    fs::create_dir(target)?;
+    let filled = fill(stage, target);
+    // Best effort: what a reader still holds can't go yet.
+    let _ = fs::remove_dir_all(if filled.is_ok() { stage } else { target });
+    filled
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

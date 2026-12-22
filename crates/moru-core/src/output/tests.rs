@@ -785,3 +785,26 @@ fn guide_pages_land_in_the_guides_language_folder() {
         "{\n  \"reactor\": {\n    \"name\": \"원자로\",\n    \"icon\": null\n  }\n}\n"
     );
 }
+
+/// How Windows publishes a folder while a virus scanner reads a file in it.
+#[test]
+fn staged_files_move_one_by_one_and_never_into_a_folder_that_is_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stage = tmp.path().join("stage");
+    let target = tmp.path().join("target");
+    write(&stage.join("pack.zip"), "zip");
+    write(&stage.join("nested/moru.lock"), "lock");
+    move_files(&stage, &target).unwrap();
+    assert_eq!(fs::read_to_string(target.join("pack.zip")).unwrap(), "zip");
+    assert_eq!(
+        fs::read_to_string(target.join("nested/moru.lock")).unwrap(),
+        "lock"
+    );
+    assert!(!stage.exists());
+
+    write(&stage.join("pack.zip"), "newer");
+    let taken = move_files(&stage, &target).unwrap_err();
+    assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(target.join("pack.zip")).unwrap(), "zip");
+    assert!(stage.join("pack.zip").exists());
+}

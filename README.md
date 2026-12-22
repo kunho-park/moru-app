@@ -134,12 +134,13 @@ a chat model, `/` commands and a few fixed phrases such as `<pack> 번역해줘`
 
 ### Review
 
-*Review* starts from failed and flagged lines. Select rows to preview a replacement, apply a glossary change or ask the model
-for suggestions; apply all or only the ones you want, and undo restores the previous text. AI review checks up to 96 lines at
-a time in parallel parts of 24, and the *Merge reviews* model joins their suggestions. *Retranslate N failed lines* on the
-completion card retranslates only those lines and keeps the ones that pass validation. *Review → Unify names* picks one
-rendering per recurring name without a model call. Issues appear in the app's language, with placeholders as the source
-writes them (`%1$s`).
+*Review* starts from failed and flagged lines. A translation its file can't take, such as a guidebook page that lost a link,
+counts as failed. Select rows to preview a replacement, apply a glossary change or ask the model for suggestions; apply all
+or only the ones you want, and undo restores the previous text. AI review checks up to 96 lines at a time in parallel parts
+of 24, and the *Merge reviews* model joins their suggestions. *Retranslate N failed lines* on the completion card
+retranslates only those lines and keeps the ones that pass validation. *Review → Unify names* picks one rendering per
+recurring name without a model call. Issues appear in the app's language, with placeholders as the source writes them
+(`%1$s`).
 
 ### Export, apply and publish
 
@@ -147,7 +148,8 @@ writes them (`%1$s`).
   them: `<pack> 한글패치 <version>.zip` and `… 덮어쓰기.zip` for Korean, the language's own name for other targets
   (`<pack> 日本語 <version>.zip`). *Bilingual* adds original-text variants and *Per-mod resource packs* an installable ZIP for
   each asset namespace. A finished job is saved automatically and rebuilt within seconds after review changes; a manual
-  export opens its folder.
+  export opens its folder. A line or file that can't go in keeps its source text and is listed with the reason, and the rest
+  is exported, applied and published without it.
 - **Apply to instance:** the export window and the completion card put a finished translation straight into the instance it
   came from: the resource pack into `resourcepacks/`, enabled last in `options.txt`, the game's language switched to the
   target unless you untick it, and the overrides unpacked into the instance. Every file it would replace is copied into the
@@ -158,10 +160,10 @@ writes them (`%1$s`).
   world's `datapacks/`. While applied, scans, exports and publications read the instance as it was before.
 - **Publish:** new installs publish validated translations and send supported reports; turn participation off in settings or
   uncheck publication for one job before starting it; that job sends nothing automatically, even after a pause or restart. Publishing sends the pack's name,
-  version, Minecraft version and loader as the launcher records them; a folder with no pack name stays private. Lines that
-  failed stay in the source language and show as *Kept in source: N*; only verified, installable files go up. After fixing a
-  published translation, *Publish changes* adds a revision to the same moru.gg page. The tutorial and scripted jobs never
-  publish.
+  version, Minecraft version and loader as the launcher records them; a folder with no pack name stays private until you
+  rename the job. Lines that failed stay in the source language and show as *Kept in source: N*; only verified, installable
+  files go up. After fixing a published translation, *Publish changes* adds a revision to the same moru.gg page. The tutorial
+  and scripted jobs never publish.
 - **Per-mod sharing:** signed in, publishing a pack also shares each mod's own resource pack, for mods identified on
   CurseForge from the launcher's records or the jar's fingerprint (looked up through moru.gg; only the number leaves your
   computer). The pack's receipt appears first and updates as mod sharing finishes.

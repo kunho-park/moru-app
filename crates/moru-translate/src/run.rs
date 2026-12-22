@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use indexmap::IndexMap;
+use moru_core::entry::in_target_language;
 use moru_core::glossary::LangPair;
 use moru_core::handlers::Handler;
 use moru_core::lock::Origin;
@@ -93,10 +94,19 @@ pub fn lane_files_controlled(
             }
             continue;
         }
-        let Some((source, existing)) = scan.lane_entries(pair, interrupted).ok()? else {
+        let Some((source, mut existing)) = scan.lane_entries(pair, interrupted).ok()? else {
             unsupported.push(pair.source_path.clone());
             continue;
         };
+        // A patch that translated the file in place left no target file: the
+        // text itself is the translation.
+        for (key, text) in &source {
+            if existing.get(key).is_none_or(|text| text.trim().is_empty())
+                && in_target_language(&scan.source_locale, &scan.target_locale, text)
+            {
+                existing.insert(key.clone(), text.clone());
+            }
+        }
         files.push(LaneFile {
             path: pair.source_path.clone(),
             handler: file.handler.name().to_owned(),

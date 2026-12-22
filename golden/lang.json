@@ -3056,7 +3056,7 @@
         "text": "{\n  \"a\": \"x\", // tail\n  // whole line\n  \"b\": \"http://example.com\"\n}"
       },
       "output": {
-        "text": "{\n    \"a\": \"가\",\n    \"b.c\": \"줄\\n바꿈 \\\"따옴표\\\" \\\\ 역슬래시\",\n    \"b.d[1].q\": \"🍂 %s\",\n    \"missing\": \"없음\",\n    \"_comment\": \"주석\",\n    \"k\": \"탭\\t제어\\u0001\",\n    \"msg\": \"첫 줄\\n둘째 줄\\r끝\",\n    \"key\": \"값\"\n}"
+        "text": "{\n    \"a\": \"가\",\n    \"b\": \"http://example.com\"\n}"
       }
     },
     {
@@ -3644,7 +3644,7 @@
         "text": "{\"url\": \"a//b\", \"x\": \"y\" /* block */}"
       },
       "output": {
-        "text": "{\n    \"a\": \"가\",\n    \"b.c\": \"줄\\n바꿈 \\\"따옴표\\\" \\\\ 역슬래시\",\n    \"b.d[1].q\": \"🍂 %s\",\n    \"missing\": \"없음\",\n    \"_comment\": \"주석\",\n    \"k\": \"탭\\t제어\\u0001\",\n    \"msg\": \"첫 줄\\n둘째 줄\\r끝\",\n    \"key\": \"값\"\n}"
+        "text": "{\n    \"url\": \"a//b\",\n    \"x\": \"y\"\n}"
       }
     },
     {
@@ -5900,11 +5900,20 @@
       ]
     },
     {
-      "error": true,
+      "error": false,
       "input": {
         "text": "{\n  \"a\": \"x\", // tail\n  // whole line\n  \"b\": \"http://example.com\"\n}"
       },
-      "result": null
+      "result": [
+        [
+          "a",
+          "x"
+        ],
+        [
+          "b",
+          "http://example.com"
+        ]
+      ]
     },
     {
       "error": false,
@@ -6026,11 +6035,20 @@
       ]
     },
     {
-      "error": true,
+      "error": false,
       "input": {
         "text": "{\"url\": \"a//b\", \"x\": \"y\" /* block */}"
       },
-      "result": null
+      "result": [
+        [
+          "url",
+          "a//b"
+        ],
+        [
+          "x",
+          "y"
+        ]
+      ]
     },
     {
       "error": false,
@@ -7603,11 +7621,20 @@
       "result": null
     },
     {
-      "error": true,
+      "error": false,
       "input": {
         "text": "{\n  \"a\": \"x\", // tail\n  //  whole line\n  \"b\": \"http://eample.com\"\n}"
       },
-      "result": null
+      "result": [
+        [
+          "a",
+          "x"
+        ],
+        [
+          "b",
+          "http://eample.com"
+        ]
+      ]
     },
     {
       "error": true,
@@ -7740,11 +7767,20 @@
       "result": null
     },
     {
-      "error": true,
+      "error": false,
       "input": {
         "text": "{\"url\": \"a//b\", \"x\": \"y\" /* blockk */}"
       },
-      "result": null
+      "result": [
+        [
+          "url",
+          "a//b"
+        ],
+        [
+          "x",
+          "y"
+        ]
+      ]
     },
     {
       "error": true,
@@ -8367,11 +8403,20 @@
       "result": null
     },
     {
-      "error": true,
+      "error": false,
       "input": {
         "text": "{\n  \"a\": \"x\", // tail\n // whole line\n  \"b\": \"http://example.com\"\n}"
       },
-      "result": null
+      "result": [
+        [
+          "a",
+          "x"
+        ],
+        [
+          "b",
+          "http://example.com"
+        ]
+      ]
     },
     {
       "error": true,
@@ -9670,11 +9715,20 @@
       "result": null
     },
     {
-      "error": true,
+      "error": false,
       "input": {
         "text": "{\"url\": \"a/b/b\",  \"x\": \"y\" /* block */}"
       },
-      "result": null
+      "result": [
+        [
+          "url",
+          "a/b/b"
+        ],
+        [
+          "x",
+          "y"
+        ]
+      ]
     },
     {
       "error": true,
@@ -10517,11 +10571,20 @@
       "result": null
     },
     {
-      "error": true,
+      "error": false,
       "input": {
         "text": "{\n \"a\": \"x\", // tail\n  // who-le line\n  \"b\": \"http://exampxample.com\"\n}"
       },
-      "result": null
+      "result": [
+        [
+          "a",
+          "x"
+        ],
+        [
+          "b",
+          "http://exampxample.com"
+        ]
+      ]
     },
     {
       "error": true,
@@ -11025,11 +11088,20 @@
       "result": null
     },
     {
-      "error": true,
+      "error": false,
       "input": {
         "text": "{\n  \"a\": \"x\", /// tail\n  // who#le line\n  \"b\": \"http://exa+mple.com\"\n}"
       },
-      "result": null
+      "result": [
+        [
+          "a",
+          "x"
+        ],
+        [
+          "b",
+          "http://exa+mple.com"
+        ]
+      ]
     },
     {
       "error": true,

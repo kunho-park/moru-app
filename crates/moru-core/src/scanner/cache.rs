@@ -22,7 +22,7 @@ use crate::parsers::Entries;
 
 /// Bumped whenever what a record holds, or how members are chosen,
 /// changes.
-const SCHEMA: u32 = 8;
+const SCHEMA: u32 = 9;
 
 /// Size and modification time: what tells an archive changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +66,9 @@ pub struct ArchiveRecord {
     /// Ids the jar declares in its loader metadata.
     #[serde(default)]
     pub mod_ids: Vec<String>,
+    /// The name the first of them goes by.
+    #[serde(default)]
+    pub mod_name: Option<String>,
     /// `assets/<namespace>` folders.
     #[serde(default)]
     pub namespaces: Vec<String>,
@@ -74,6 +77,18 @@ pub struct ArchiveRecord {
     /// What the jar's classes hold; None until a scan reads them.
     #[serde(default)]
     pub hardcoded: Option<HardcodedVerdict>,
+}
+
+impl ArchiveRecord {
+    /// What the jar answers to: its declared ids, or its asset namespaces
+    /// when it declares none.
+    pub(super) fn ids(&self) -> &[String] {
+        if self.mod_ids.is_empty() {
+            &self.namespaces
+        } else {
+            &self.mod_ids
+        }
+    }
 }
 
 /// The cache folder of one modpack.
@@ -167,11 +182,12 @@ impl ScanCache {
             Stamp,
             Option<u64>,
             Vec<String>,
+            Option<String>,
             Vec<String>,
             Option<usize>,
             Option<HardcodedVerdict>,
         );
-        let Ok((path, stored, digest, mod_ids, namespaces, count, hardcoded)) =
+        let Ok((path, stored, digest, mod_ids, mod_name, namespaces, count, hardcoded)) =
             serde_json::from_slice::<Header>(&bytes)
         else {
             return Ok(None);
@@ -203,6 +219,7 @@ impl ScanCache {
             path,
             stamp,
             mod_ids,
+            mod_name,
             namespaces,
             members,
             hardcoded,
@@ -240,6 +257,7 @@ impl ScanCache {
                 record.stamp,
                 fingerprint,
                 &record.mod_ids,
+                &record.mod_name,
                 &record.namespaces,
                 record.members.as_ref().map(Vec::len),
                 &record.hardcoded,

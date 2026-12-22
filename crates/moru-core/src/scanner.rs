@@ -12,7 +12,7 @@ pub mod minecraft_version;
 pub mod overrides;
 pub mod walk;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
@@ -239,6 +239,17 @@ pub struct LanguageFilePair {
     target_index: Option<usize>,
 }
 
+/// A mod jar with files a handler claimed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModJar {
+    /// The archive's path, as in [`TranslationFile::input_path`].
+    pub path: String,
+    /// The ids it declares, or its asset namespaces when it declares none.
+    pub ids: Vec<String>,
+    /// The name it declares for people.
+    pub name: Option<String>,
+}
+
 /// A mod jar left out by the blacklist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcludedMod {
@@ -262,6 +273,7 @@ pub struct ScanResult {
     pub source_only_files: Vec<LanguageFilePair>,
     pub target_only_files: Vec<String>,
     pub translation_files: Vec<TranslationFile>,
+    pub mods: Vec<ModJar>,
     pub excluded_mods: Vec<ExcludedMod>,
     pub source_overrides: Vec<SourceOverride>,
     pub total_source_files: usize,
@@ -318,6 +330,38 @@ impl ScanResult {
         self.resolved_rows(pair, entries, resolution)
             .filter_map(|(_, target)| target.map(|(k, v)| (k.clone(), v.clone())))
             .collect()
+    }
+
+    /// For each source line the pair owns, in [`ScanResult::lane_entries`]'
+    /// order, the path of the file its target line was read from.
+    pub fn target_paths<'a>(
+        &'a self,
+        pair: &'a LanguageFilePair,
+    ) -> Box<dyn Iterator<Item = Option<&'a str>> + 'a> {
+        let path = |index: usize| self.translation_files[index].input_path.as_str();
+        let Some(entries) = self.source_file(pair).entries.as_ref() else {
+            return Box::new(std::iter::empty());
+        };
+        let paired = self.paired_target(pair);
+        let beside = move |key: &String| {
+            paired
+                .is_some_and(|rows| rows.contains_key(key))
+                .then(|| pair.target_index.map(path))
+                .flatten()
+        };
+        let Some(resolution) = self.language_resolution.get(&pair.source_index) else {
+            return Box::new(entries.keys().map(beside));
+        };
+        let mut overlay = resolution.overlay_targets.iter().peekable();
+        Box::new(
+            owned_rows(entries, resolution)
+                .enumerate()
+                .filter_map(move |(i, row)| {
+                    let (key, _) = row?;
+                    let over = overlay.next_if(|(source, _)| *source == i);
+                    Some(over.map_or_else(|| beside(key), |(_, at)| Some(path(at.file))))
+                }),
+        )
     }
 
     fn paired_target(&self, pair: &LanguageFilePair) -> Option<&Entries> {
@@ -466,26 +510,43 @@ fn parse_json(bytes: &[u8]) -> Option<serde_json::Value> {
 /// The ids a jar declares in fabric.mod.json, quilt.mod.json,
 /// (neoforge.)mods.toml or mcmod.info.
 pub fn declared_mod_ids<R: Read + Seek>(zip: &mut Archive<R>) -> BTreeSet<String> {
-    declared_mod_ids_with(zip, &Inventory).expect("inventory scans cannot be interrupted")
+    declared_mods_with(zip, &Inventory)
+        .expect("inventory scans cannot be interrupted")
+        .into_keys()
+        .collect()
 }
 
-fn declared_mod_ids_with<R: Read + Seek>(
+/// Declared id → the name it goes by, when the loader metadata has one.
+fn declared_mods_with<R: Read + Seek>(
     zip: &mut Archive<R>,
     observer: &impl Observer,
-) -> Result<BTreeSet<String>, ControlledScanError> {
+) -> Result<BTreeMap<String, Option<String>>, ControlledScanError> {
     let mut read = |name: &str| zip.read(name).ok().flatten();
-    let mut ids = BTreeSet::new();
+    let mut mods = BTreeMap::new();
+    let mut declare = |id: &str, name: Option<&str>| {
+        if id.trim().is_empty() {
+            return;
+        }
+        // A name still holding a build placeholder says nothing.
+        let name = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.contains("${"));
+        let known = mods.entry(id.to_owned()).or_insert(None);
+        if known.is_none() {
+            *known = name.map(str::to_owned);
+        }
+    };
     observer.check()?;
     if let Some(fabric) = read("fabric.mod.json").and_then(|b| parse_json(&b))
         && let Some(id) = fabric["id"].as_str()
     {
-        ids.insert(id.to_owned());
+        declare(id, fabric["name"].as_str());
     }
     observer.check()?;
     if let Some(quilt) = read("quilt.mod.json").and_then(|b| parse_json(&b))
         && let Some(id) = quilt["quilt_loader"]["id"].as_str()
     {
-        ids.insert(id.to_owned());
+        declare(id, quilt["quilt_loader"]["metadata"]["name"].as_str());
     }
     for entry in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
         observer.check()?;
@@ -496,7 +557,7 @@ fn declared_mod_ids_with<R: Read + Seek>(
             .parse::<toml::Table>()
             .unwrap_or_default();
         if let Some(toml::Value::String(id)) = data.get("modId") {
-            ids.insert(id.clone());
+            declare(id, data.get("displayName").and_then(toml::Value::as_str));
         }
         if let Some(toml::Value::Array(mods)) = data.get("mods") {
             for item in mods {
@@ -504,7 +565,7 @@ fn declared_mod_ids_with<R: Read + Seek>(
                 if let toml::Value::Table(table) = item
                     && let Some(toml::Value::String(id)) = table.get("modId")
                 {
-                    ids.insert(id.clone());
+                    declare(id, table.get("displayName").and_then(toml::Value::as_str));
                 }
             }
         }
@@ -514,12 +575,11 @@ fn declared_mod_ids_with<R: Read + Seek>(
         for item in &mods {
             observer.check()?;
             if let Some(id) = item["modid"].as_str() {
-                ids.insert(id.to_owned());
+                declare(id, item["name"].as_str());
             }
         }
     }
-    ids.retain(|id| !id.trim().is_empty());
-    Ok(ids)
+    Ok(mods)
 }
 
 /// Top-level `assets/<namespace>` names.
@@ -752,6 +812,7 @@ enum Source {
 #[derive(Default)]
 struct Outcome {
     files: Vec<TranslationFile>,
+    jar: Option<ModJar>,
     excluded: Option<ExcludedMod>,
     /// The cache file the archive's record lives in.
     cache_key: Option<String>,
@@ -911,6 +972,7 @@ impl Scanner {
             source_only_files: Vec::new(),
             target_only_files: Vec::new(),
             translation_files: Vec::new(),
+            mods: Vec::new(),
             excluded_mods: Vec::new(),
             source_overrides: Vec::new(),
             total_source_files: 0,
@@ -961,6 +1023,7 @@ impl Scanner {
             timings.archives_cached += usize::from(read.cached);
             timings.members_read += read.members_read;
             result.translation_files.extend(read.files);
+            result.mods.extend(read.jar);
             result.excluded_mods.extend(read.excluded);
             result.hardcoded.extend(read.hardcoded);
             keep.extend(read.cache_key);
@@ -968,7 +1031,7 @@ impl Scanner {
 
         let mark = Instant::now();
         observer.begin(ScanPhase::Pair, Some(result.translation_files.len()));
-        self.build_file_pairs(&mut result, observer)?;
+        self.build_file_pairs(&mut result, &enabled_packs, observer)?;
         timings.pairing = mark.elapsed();
 
         let mark = Instant::now();
@@ -1204,12 +1267,8 @@ impl Scanner {
         if self.mod_blacklist.is_empty() {
             return None;
         }
-        let candidates = if record.mod_ids.is_empty() {
-            &record.namespaces
-        } else {
-            &record.mod_ids
-        };
-        candidates
+        record
+            .ids()
             .iter()
             .find(|candidate| self.mod_blacklist.contains(&normalize_mod_id(candidate)))
             .cloned()
@@ -1305,14 +1364,18 @@ impl Scanner {
                     path: rel.to_owned(),
                     stamp,
                     mod_ids: Vec::new(),
+                    mod_name: None,
                     namespaces: Vec::new(),
                     members: None,
                     hardcoded: None,
                 };
                 if kind == ArchiveKind::ModJar {
-                    record.mod_ids = declared_mod_ids_with(&mut zip, observer)?
-                        .into_iter()
-                        .collect();
+                    let mut names = Vec::new();
+                    for (id, name) in declared_mods_with(&mut zip, observer)? {
+                        record.mod_ids.push(id);
+                        names.extend(name);
+                    }
+                    record.mod_name = names.into_iter().next();
                     if !O::PAIR_ONLY || record.mod_ids.is_empty() {
                         let mut namespaces = BTreeSet::new();
                         for index in 0..zip.member_count() {
@@ -1402,6 +1465,13 @@ impl Scanner {
                 version: verdict.version,
                 strings: verdict.strings,
                 count: verdict.count,
+            });
+        }
+        if kind == ArchiveKind::ModJar && record.members.as_ref().is_some_and(|m| !m.is_empty()) {
+            read.jar = Some(ModJar {
+                path: rel.to_owned(),
+                ids: record.ids().to_vec(),
+                name: record.mod_name.take(),
             });
         }
         let (file_type, category, jar) = match kind {
@@ -1498,6 +1568,7 @@ impl Scanner {
     fn build_file_pairs(
         &self,
         result: &mut ScanResult,
+        enabled_packs: &overrides::EnabledPacks,
         observer: &impl Observer,
     ) -> Result<(), ControlledScanError> {
         let mut detected = HashSet::new();
@@ -1518,17 +1589,23 @@ impl Scanner {
         detected.remove(&self.target_locale);
 
         // A page the guide already has in the target language stays as its
-        // translator wrote it, so the source page is not work.
+        // translator wrote it, so the source page is not work. A pack that is
+        // not selected shows no page in the game.
         let translated_pages: HashSet<String> = result
             .translation_files
             .iter()
-            .filter(|file| file.handler == Handler::Guide)
+            .filter(|file| {
+                file.handler == Handler::Guide && overrides::mounted(file, enabled_packs).is_some()
+            })
             .filter_map(|file| crate::structured::guide::locale_slot(&file.input_path))
             .filter(|(_, locale)| *locale == self.target_locale)
             .map(|(base, _)| base)
             .collect();
         let mut source_files: IndexMap<String, usize> = IndexMap::new();
         let mut target_files: IndexMap<String, usize> = IndexMap::new();
+        // Whole-file assets in the target language, by layer: a book page a
+        // selected pack translates is the one the game opens.
+        let mut translated_assets: HashMap<String, (usize, usize)> = HashMap::new();
         let ignored = Self::choose_ftb_siblings(&result.translation_files, observer)?;
         for (index, file) in result.translation_files.iter_mut().enumerate() {
             observer.check()?;
@@ -1568,6 +1645,16 @@ impl Scanner {
                     &mut source_files
                 } else if code == self.target_locale {
                     file.lang_type = LangType::Target;
+                    if file.handler != Handler::Language
+                        && let Some((layer, asset)) = overrides::mounted(file, enabled_packs)
+                    {
+                        let top = translated_assets
+                            .entry(base_path(asset))
+                            .or_insert((layer, index));
+                        if top.0 <= layer {
+                            *top = (layer, index);
+                        }
+                    }
                     &mut target_files
                 } else {
                     continue;
@@ -1619,7 +1706,14 @@ impl Scanner {
             observer.check()?;
             let file = &result.translation_files[index];
             let (namespace, mod_id) = extract_namespace(file);
-            let target_index = target_files.get(base).copied();
+            let over = (file.handler != Handler::Language && !translated_assets.is_empty())
+                .then(|| overrides::mounted(file, enabled_packs))
+                .flatten()
+                .and_then(|(layer, asset)| {
+                    let &(top, target) = translated_assets.get(&base_path(asset))?;
+                    (top > layer).then_some(target)
+                });
+            let target_index = over.or_else(|| target_files.get(base).copied());
             let target_path =
                 target_index.map(|target| result.translation_files[target].input_path.clone());
             let pair = LanguageFilePair {

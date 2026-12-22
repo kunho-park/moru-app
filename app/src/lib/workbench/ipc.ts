@@ -147,8 +147,13 @@ export type Scan = LanguagePair & StartEstimate & {
 export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; efforts?:readonly ModelEffort[] };
 export type ExportOptions = { bilingual: boolean; per_mod: boolean };
 export type ExportKind = 'resource_pack' | 'overrides' | 'resource_pack_bilingual' | 'overrides_bilingual' | 'moru_lock' | 'mod_pack';
-/** File names are for players; `kinds` says what each file is. */
-export type ExportResult = { directory:string; files:string[]; sizes?:Record<string,number>; kinds?:Record<string,ExportKind>; automatic?:boolean; open_error?:string|null };
+/** What a delivery leaves in the source language. A row opens in review; a file's `reason` is about the
+ * file itself, and its translated rows stay behind with it. */
+export type WithheldRow = { id: RowId; status: 'failed' | 'pending'; reasons: string[] };
+export type WithheldFile = { file: string; reason: string; rows: number };
+export type Withheld = { rows: WithheldRow[]; files: WithheldFile[] };
+/** File names are for players; `kinds` says what each file is. `withheld` comes only with the export that just ran. */
+export type ExportResult = { directory:string; files:string[]; sizes?:Record<string,number>; kinds?:Record<string,ExportKind>; automatic?:boolean; open_error?:string|null; withheld?:Withheld };
 /** Whether Minecraft runs in the job's instance; `unknown` asks the person. */
 export type GameState = 'closed' | 'running' | 'unknown';
 /** A job's translation put into its instance: the pack (`enabled` in options.txt), the language it set and the files it made or replaced. */
@@ -163,7 +168,8 @@ export type ApplyState = {
   instance: string | null; game: GameState; language: string | null; can_enable: boolean;
   applied: Applied | null; other_job: boolean;
 };
-export type ApplyOutcome = { status: 'applied'; applied: Applied } | { status: 'running' | 'unknown' | 'other_job' };
+/** `withheld.files` are the instance's own paths, or the job's where the export already left them out. */
+export type ApplyOutcome = { status: 'applied'; applied: Applied; withheld: Withheld } | { status: 'running' | 'unknown' | 'other_job' };
 /** `kept`: files changed after applying, left as they are. */
 export type UndoOutcome = { status: 'undone'; kept: number } | { status: 'running' | 'unknown' };
 /** Local facts only. `changed`: reviewed rows changed after this publication. */
@@ -174,6 +180,8 @@ export type Publication = {
   sharing?: boolean;
   /** Mod packs shared with the publication; absent when it shared none. `unknown`: sent, no answer came back. */
   mods?: { shared: number; skipped: number; failed: number; unknown?: number };
+  /** Only with the upload that just ran; a saved receipt keeps the count alone. */
+  withheld?: Withheld;
 };
 /** The app's own update. `blocked`: while ready, the work a restart would cut short. */
 export type UpdateView = {

@@ -115,7 +115,7 @@ function bridge(steps: Step[], options: { approve?: boolean; rows?: ReviewRow[];
         case 'review_ai': return options.review!(args.rows as RowId[]);
         case 'apply_to_instance': return { status: 'applied', applied: {
           applied_ms: 1, resource_pack: 'Alpha 한글패치 1.2.0.zip', enabled: true, language: 'ko_kr', created: 3, replaced: 1, behind: false,
-        } };
+        }, withheld: { rows: [], files: [{ file: 'config/quests/a.snbt', reason: 'access denied', rows: 7 }] } };
         case 'undo_apply': return { status: 'undone', kept: 0 };
         case 'apply_state': return { blocked: null, instance: 'Alpha', game: 'closed', language: 'ko_kr', can_enable: true, applied: null, other_job: false };
         default: throw new Error(`unexpected ${command}`);
@@ -365,7 +365,10 @@ test('the chat applies a job to its instance and undoes it, never saying the gam
   expect(calls.find(call => call.command === 'apply_to_instance')?.args).toEqual({ id: 'job-1', gameClosed: false, language: true });
   expect(calls.find(call => call.command === 'undo_apply')?.args).toEqual({ id: 'job-1', gameClosed: false });
   expect(replies).toEqual([
-    { status: 'done', result: { applied: true, resource_pack: 'Alpha 한글패치 1.2.0.zip', enabled: true, language: 'ko_kr', files_created: 3, files_replaced: 1 } },
+    { status: 'done', result: {
+      applied: true, resource_pack: 'Alpha 한글패치 1.2.0.zip', enabled: true, language: 'ko_kr', files_created: 3, files_replaced: 1,
+      lines_left_in_source: 7, left_out: [{ file: 'config/quests/a.snbt', reason: 'access denied' }],
+    } },
     { status: 'done', result: { undone: true, changed_files_kept: 0 } },
   ]);
   expect(cards(wb).map(card => card.status)).toEqual(['done', 'done']);

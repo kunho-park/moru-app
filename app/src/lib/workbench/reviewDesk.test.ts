@@ -104,6 +104,25 @@ test('a round counts the rows its run reviewed, not the rows it sent', async () 
   expect(sent.map(s => s.approval)).toEqual([null, 'queue-token']);
 });
 
+test('what a delivery left behind opens alone and picked, even while the rows still load', async () => {
+  const { desk: d } = desk(() => review([]));
+  d.filters = new SvelteSet();
+  // The pane that opens asks for the rows too: both wait for one read.
+  const opening = d.ensureLoaded();
+  const gone: RowId = { file: 'mods/gone.jar!/a.json', key: 'a', source_digest: 'x' };
+  await d.showWithheld([rows[3]!.id, gone, rows[8]!.id]);
+  await opening;
+  expect(d.loaded).toBe(true);
+  expect(keys(d.filtered.map(r => r.id))).toEqual(['quest.3', 'quest.8']);
+  expect([...d.selection.keys()]).toEqual([rowKey(rows[3]!.id), rowKey(rows[8]!.id)]);
+  expect(d.counts.withheld).toBe(2);
+  // Clearing the filters shows every row again, and the list stays at hand.
+  d.filters.clear();
+  expect(d.filtered).toHaveLength(120);
+  d.filters.add('withheld');
+  expect(d.filtered).toHaveLength(2);
+});
+
 test('a retranslation shows the model its chain moved to, then keeps it with the draft it made', async () => {
   const preview: ReviewPreview = { job: null, changes: [], failures: [] };
   let during: string | null | undefined;

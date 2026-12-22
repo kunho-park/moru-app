@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { ExportResult, Locale, ReviewRow, Stats } from './ipc';
-import { artifactAmount, artifactFacts, currentCounts, exclusionNote, modShareNote, passingRows, publicationCopy, publicationStage, publishRefusal, receiptTitle, retriedStats, siteHost, updateOffer, withheldNote } from './publication';
+import { artifactAmount, artifactFacts, currentCounts, deliveryProblem, exclusionNote, modShareNote, passingRows, publicationCopy, publicationStage, publishRefusal, receiptTitle, retriedStats, siteHost, updateOffer, withheldNote } from './publication';
 
 const site = 'https://moru.gg';
 const example = {
@@ -89,10 +89,11 @@ test('known local refusals get a short cause; anything else stays generic', () =
     ['The job or its source changed after publication was approved.', 'sourceChanged'],
     ['The Minecraft version has changed. Translate the updated pack before publishing.', 'versionChanged'],
     ['The Minecraft version has changed. Start a new translation for this pack version.', 'versionChanged'],
-    ['no translated rows can be delivered', 'nothingToPublish'],
+    ['no translated rows can be delivered: mods/a.jar!/data/a.json: not found', 'nothingToPublish'],
     ['no installable translations in this job', 'nothingToPublish'],
     ['Use a public pack name and version, not a local path.', 'localPathName'],
-    ['The selected modpack does not have a usable name.', 'unnamedPack'],
+    ['The selected modpack does not have a usable name. Rename the job, then publish it.', 'unnamedPack'],
+    ['moru.lock: disk full', 'diskFull'],
   ] as const;
   for (const locale of locales) {
     const text = publicationCopy(locale);
@@ -101,6 +102,31 @@ test('known local refusals get a short cause; anything else stays generic', () =
       expect(publishRefusal(locale, raw)).toBeNull();
     }
     expect(text.retryFailed).toContain('{count}');
+  }
+});
+
+test('an export or an apply that fails as a whole says why and what to do', () => {
+  const known = [
+    ['no installable translations in this job: mods/a.jar!/a.json / pages[0].text: markup /$ dropped (1x); it must appear exactly as in the source', 'nothingToInstall'],
+    ['The Minecraft version has changed. Start a new translation for this pack version.', 'versionChanged'],
+    ['C:\\Users\\me\\Desktop\\Pack 한글패치.zip: disk full', 'diskFull'],
+    ['D:\\: access denied', 'cannotWrite'],
+    ['\\\\nas\\packs: access denied', 'cannotWrite'],
+    ['pack.mcmeta: access denied', 'cannotWrite'],
+    ['/mnt/cd: read-only location', 'cannotWrite'],
+    ['C:\\Users\\me\\a\\b: name too long or not allowed', 'badPath'],
+    ['C:\\Users\\me\\Desktop\\Pack 한글패치: in use by another program', 'fileInUse'],
+    ['E:\\packs: not found', 'folderGone'],
+    ['The folder moved or was replaced. Choose the original folder again.', 'folderMoved'],
+    ['The approved modpack folder moved or now points somewhere else. Reattach the folder.', 'folderMoved'],
+    ['Choose an output directory outside the source modpack.', 'insidePack'],
+  ] as const;
+  for (const locale of locales) {
+    const text = publicationCopy(locale);
+    for (const [raw, cause] of known) expect(deliveryProblem(locale, raw)).toBe(text[cause]);
+    for (const raw of [null, undefined, '', 'Another apply is still running.', 'HTTP 404: not found', 'HTTP 403: access denied']) {
+      expect(deliveryProblem(locale, raw)).toBeNull();
+    }
   }
 });
 

@@ -1,7 +1,7 @@
 import { chatCopy, type ChatWord } from './chatCopy';
 import {
   basename, errorDetail,
-  type ExportOptions, type Job, type LanguagePair, type ReviewPreview, type ReviewRow, type ReviewTerm, type Scan, type ToolReply,
+  type ExportOptions, type Job, type LanguagePair, type ReviewPreview, type ReviewRow, type ReviewTerm, type Scan, type ToolReply, type Withheld,
 } from './ipc';
 import { matchingPacks } from './packIntent';
 import { chatgptProvider, hasBatchRoute, isLocalProvider } from './providers';
@@ -9,6 +9,7 @@ import type { ReviewDesk } from './ReviewDesk.svelte';
 import { blocked } from './reviewText';
 import type { JobRun } from './run.svelte';
 import { estimate, unpricedApi, jobName, type SettingsPage, type Thread, type WorkbenchState } from './state.svelte';
+import { withheldCount } from './withheld';
 
 // What the chat model's tools do, with the calls the buttons and slash commands
 // make. Every result is data for the model: short lists, clipped text, no paths.
@@ -547,7 +548,7 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       const result = await wb.exportFiles(job.id, options);
       if (!result) return declined;
       card.summary = `${basename(result.directory)} · ${wb.text.files} ${wb.number(result.files.length)}`;
-      return done({ folder: basename(result.directory), files: result.files.length });
+      return done({ folder: basename(result.directory), files: result.files.length, ...leftBehind(result.withheld) });
     }
     case 'apply_to_instance': case 'undo_apply': {
       if (!job) return failed(noJob);
@@ -559,11 +560,11 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       if (!outcome) return failed(wb.applies.get(job.id).error ?? 'The instance is busy with another apply or undo.');
       switch (outcome.status) {
         case 'applied': {
-          const { applied } = outcome;
+          const { applied, withheld } = outcome;
           card.summary = wb.text.saved;
           return done({
             applied: true, resource_pack: applied.resource_pack ? basename(applied.resource_pack) : null, enabled: applied.enabled,
-            language: applied.language, files_created: applied.created, files_replaced: applied.replaced,
+            language: applied.language, files_created: applied.created, files_replaced: applied.replaced, ...leftBehind(withheld),
           });
         }
         case 'undone':
@@ -593,7 +594,7 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       await wb.publish(job);
       const publication = wb.jobs.find(item => item.id === job.id)?.publication;
       card.summary = wb.text.publish;
-      return done({ published: true, page: publication?.url ?? null });
+      return done({ published: true, page: publication?.url ?? null, ...leftBehind(publication?.withheld) });
     }
     case 'ask_person': {
       if (!card.question) return failed('A question needs text and choices.');
@@ -607,6 +608,18 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
     default:
       return failed(`The app has no tool named ${card.tool}.`);
   }
+}
+
+/** What a delivery left in the source text, for the model to tell: the count and the first few causes. */
+function leftBehind(withheld: Withheld | undefined) {
+  if (!withheld || !(withheld.rows.length + withheld.files.length)) return {};
+  return {
+    lines_left_in_source: withheldCount(withheld),
+    left_out: [
+      ...withheld.files.slice(0, 5).map(({ file, reason }) => ({ file, reason: clip(reason, 200) })),
+      ...withheld.rows.slice(0, 5).map(({ id, reasons }) => ({ file: id.file, key: id.key, reason: clip(reasons[0] ?? 'not translated', 200) })),
+    ].slice(0, 5),
+  };
 }
 
 function checked(wb: WorkbenchState, card: ToolCard): ToolReply {

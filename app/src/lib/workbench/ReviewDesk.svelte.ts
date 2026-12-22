@@ -7,7 +7,7 @@ export type Category = 'format' | 'terminology' | 'style' | 'translation';
 export type Term = { source: string; target: string; key_scope: string[] };
 export type ReviewTool = 'replace' | 'term' | 'retranslate' | 'unify';
 type AIResult = { model: string; merge_model: string | null; merge_error: string | null; rows: RowId[]; preview: ReviewPreview; findings: {id: RowId; category: Category; changed: boolean}[]; switches: AiReview['switches'] };
-type Filter = 'failed' | 'warning' | 'edited';
+type Filter = 'failed' | 'warning' | 'edited' | 'withheld';
 /** `control` arrives once the native side can stop the run; `done` with the first progress event; `switched`
  * is the model its chain moved to. */
 type Retranslating = { rows: number; done: number | null; started: number; control: string | null; stopping: boolean; switched: string | null };
@@ -33,6 +33,8 @@ export class ReviewDesk {
   problem = $state<string | null>(null);
   selection = new SvelteMap<string, ReviewRow>();
   filters = new SvelteSet<Filter>();
+  /** The rows a delivery left in the source text, which the `withheld` filter shows. */
+  withheld = $state.raw<ReadonlySet<string>>(new Set());
   draft = $state.raw<ReviewPreview | null>(null);
   draftRows = $derived(this.draft?.changes ?? []);
   chosen = new SvelteSet<string>();
@@ -44,7 +46,7 @@ export class ReviewDesk {
   /** The model the retranslation that made the draft moved to, shown with it. */
   draftSwitched = $state<string | null>(null);
   counts = $derived.by(() => {
-    const n = { failed: 0, warning: 0, edited: 0, all: this.rows.length };
+    const n = { failed: 0, warning: 0, edited: 0, withheld: this.withheld.size, all: this.rows.length };
     for (const r of this.rows) {
       if (r.status === 'warning' || r.status === 'failed') n[r.status]++;
       if (r.changed) n.edited++;
@@ -55,6 +57,7 @@ export class ReviewDesk {
     const needle = this.query.trim().toLocaleLowerCase();
     if (!needle && !this.filters.size) return this.rows;
     return this.rows.filter(r => (!this.filters.size || (r.changed && this.filters.has('edited')) ||
+      (this.filters.has('withheld') && this.withheld.has(rowKey(r.id))) ||
       ((r.status === 'failed' || r.status === 'warning') && this.filters.has(r.status))) &&
       (!needle || [r.id.key, r.id.file, r.source_text, r.translated_text].some(t => t?.toLocaleLowerCase().includes(needle))));
   });
@@ -137,7 +140,23 @@ export class ReviewDesk {
     }
     this.loaded = true;
   }
-  ensureLoaded() { if (!this.loaded) return this.reload(); }
+  #loading: Promise<void> | null = null;
+  /** Read the rows once: asked again while they load, the same read answers. */
+  ensureLoaded(): Promise<void> {
+    if (this.loaded) return Promise.resolve();
+    return this.#loading ??= this.reload().finally(() => { this.#loading = null; });
+  }
+  /** The rows a delivery left in the source text, alone in the table and picked, ready to be fixed. */
+  async showWithheld(ids: readonly RowId[]) {
+    await this.ensureLoaded();
+    const rows = ids.flatMap(id => this.row(id) ?? []);
+    this.withheld = new Set(rows.map(r => rowKey(r.id)));
+    this.query = '';
+    this.filters.clear();
+    this.filters.add('withheld');
+    this.selection.clear();
+    for (const row of rows) this.select(row, true);
+  }
   reload() {
     return this.run('load', async () => {
       this.clearDraft(); this.aiResult = null; this.aiChosen.clear(); this.selection.clear(); this.editing = null;

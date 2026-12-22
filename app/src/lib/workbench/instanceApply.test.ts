@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { InstanceApplies } from './instanceApply';
-import type { Applied, ApplyState, DesktopClient } from './ipc';
+import type { Applied, ApplyState, DesktopClient, Withheld } from './ipc';
 
 const applied: Applied = {
   applied_ms: 1, resource_pack: 'All the Mods 10 한글패치 4.2.zip', enabled: true, language: 'ko_kr',
@@ -9,6 +9,8 @@ const applied: Applied = {
 const fresh: ApplyState = {
   blocked: null, instance: 'All the Mods 10', game: 'closed', language: 'en_us', can_enable: true, applied: null, other_job: false,
 };
+
+const withheld: Withheld = { rows: [], files: [{ file: 'config/quests/a.snbt', reason: 'access denied', rows: 4 }] };
 
 type Reply = (args: Record<string, unknown>) => unknown;
 
@@ -37,7 +39,11 @@ test('an unknown game waits for the person, and only their answer says it is clo
     apply_to_instance: args => {
       if (!args.gameClosed) return { status: 'unknown' };
       state = { ...fresh, language: 'ko_kr', applied };
-      return { status: 'applied', applied };
+      return { status: 'applied', applied, withheld };
+    },
+    undo_apply: () => {
+      state = fresh;
+      return { status: 'undone', kept: 0 };
     },
   });
   await applies.load('job');
@@ -57,6 +63,10 @@ test('an unknown game waits for the person, and only their answer says it is clo
   expect(turns).toEqual(['job', 'job']);
   // Only the apply that went through changes what the job list shows.
   expect(changes).toEqual([['job', true]]);
+  // What it went without stays until the instance changes again.
+  expect(entry.withheld).toEqual(withheld);
+  await applies.undo('job');
+  expect(applies.get('job').withheld).toBeNull();
 });
 
 test('a running game is read back, and undo counts what it left', async () => {

@@ -123,6 +123,8 @@ function literals(source: string, name: string): string[] {
 
 const counted = (label: string, shown: string[], from: string, to: string) => `${[label, ...shown].join(' ')} · ${from} → ${to}`;
 
+const refusedMarkup = /^markup (.+) (dropped|added or duplicated) \((\d+)x\);/;
+
 type Rule = [RegExp, (match: RegExpExecArray, t: ReviewCopy, source: string) => string];
 const rules: Rule[] = [
   [/^(?:missing translation for this key|translation is empty|Translation is empty|Translation missing for key:.*)$/, (_, t) => t.missing],
@@ -153,8 +155,13 @@ const rules: Rule[] = [
   [/^Another operation is still using this job or session\.$/, (_, t) => t.busyJob],
   [/^The selected review text is too large for one request/, (_, t) => t.tooLarge],
   [/: the row changed after preview; generate a new preview$/, (_, t) => t.stale],
-  [/: the source row is missing or has changed$/, (_, t) => t.sourceChanged],
+  [/: the source row is missing or has changed$|^the source text changed after the translation$/, (_, t) => t.sourceChanged],
   [/^(?:Select 1–24 failed or warning rows for AI review|Only current failed or warning rows can be sent for AI review)\.$/, (_, t) => t.noEligible],
+  // What the writer of the row's file refuses, as moru-core's `structured/rules.rs` says it.
+  [refusedMarkup, (m, t) => `${t.markup} ${m[1]} · ${m[3]}× ${m[2] === 'dropped' ? t.dropped : t.extra}`],
+  [/^text is too long here \((\d+), at most (\d+)\); shorten it$/, (m, t) => `${t.tooLong} · ${m[1]} / ${m[2]}`],
+  [/^text reads as code here; it must stay plain text$/, (_, t) => t.readsAsCode],
+  [/^text breaks the line; it must stay on one line$/, (_, t) => t.oneLine],
 ];
 
 /** Translate known native messages; `source` maps protected tokens back to its literals. Unknown provider text stays under details. */
@@ -168,11 +175,19 @@ export function diagnostic(message: string, t: ReviewCopy, source = ''): string 
 
 /** Localized, deduplicated lines for one row's messages, or `fallback` when none is known. */
 export function issueLines(messages: readonly string[], t: ReviewCopy, source: string, fallback: string): string[] {
-  // The restorer's catch-all repeats what a token count already says.
+  // The restorer's catch-all repeats what a token count already says, and a
+  // count repeats the literals the file's writer named.
   const specific = messages.some(m => /^placeholder \S+ (?:dropped|added or duplicated) /.test(m));
+  const named = new Set(messages.flatMap(m => refusedMarkup.exec(m)?.[1] ?? []));
+  const repeats = (message: string) => {
+    const pattern = /^Placeholder count mismatch for (\w+):/.exec(message)?.[1] ??
+      (message.startsWith('Color code count mismatch:') ? 'mc_color_section' : null);
+    return pattern !== null && literals(source, pattern).some(literal => named.has(literal));
+  };
   const lines = new Set<string>();
   for (const message of messages) {
     if (specific && message.startsWith('Placeholder validation failed for original text: ')) continue;
+    if (named.size && (repeats(message) || message.startsWith('Extra '))) continue;
     const line = diagnostic(message, t, source);
     if (line) lines.add(line);
   }

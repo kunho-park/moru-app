@@ -39,6 +39,7 @@ use crate::model::fallback::ModelSwitch;
 use crate::model::{BoxFuture, TranslationModel};
 use crate::previous::Previous;
 use crate::prompt::{self, Prompts, Tier};
+use crate::review::Held;
 use crate::rules::{self, Candidate, LabelRules};
 use crate::slow::{Drive, Slow, SlowTask};
 use crate::sources::{TermSource, TmMemory, covering_rule};
@@ -153,6 +154,10 @@ pub struct Stats {
     pub previous_version: usize,
     pub skipped_entries: usize,
     pub pending_entries: usize,
+    /// Lines to translate in the parts the job leaves out, which its
+    /// coverage counts as not translated.
+    #[serde(default)]
+    pub left_out_entries: usize,
     /// This run's model calls.
     pub usage: UsageTotals,
     pub duration_seconds: f64,
@@ -161,7 +166,13 @@ pub struct Stats {
 }
 
 impl Stats {
-    fn of(entries: &[EntryResult], files: usize, usage: UsageTotals, started: Instant) -> Stats {
+    fn of(
+        entries: &[EntryResult],
+        files: usize,
+        left_out: usize,
+        usage: UsageTotals,
+        started: Instant,
+    ) -> Stats {
         let count = |status: EntryStatus| entries.iter().filter(|e| e.status == status).count();
         let translated = count(EntryStatus::Passed) + count(EntryStatus::Warning);
         let tm_hits = count(EntryStatus::TmHit);
@@ -169,7 +180,7 @@ impl Stats {
         let skipped = count(EntryStatus::Skipped);
         let failed = count(EntryStatus::Failed);
         let done = translated + tm_hits + previous;
-        let translatable = entries.len().saturating_sub(skipped).max(1);
+        let translatable = (entries.len().saturating_sub(skipped) + left_out).max(1);
         let checked = done + failed;
         let round = |value: f64, places: i32| {
             let scale = 10f64.powi(places);
@@ -184,6 +195,7 @@ impl Stats {
             previous_version: previous,
             skipped_entries: skipped,
             pending_entries: count(EntryStatus::Pending),
+            left_out_entries: left_out,
             usage,
             duration_seconds: round(started.elapsed().as_secs_f64(), 2),
             coverage_percent: round(100.0 * done as f64 / translatable as f64, 2),
@@ -479,6 +491,8 @@ pub struct Lane<'a> {
     spent: UsageTotals,
     /// Rows decided before the run to keep an earlier version's translation.
     previous: Option<&'a Previous>,
+    /// Rows a person settled in review.
+    held: Option<&'a Held>,
     /// Slow mode's rounds, when the job asked for it and the model's route
     /// has a batch endpoint ([`crate::slow`]).
     slow: Option<Slow>,
@@ -552,6 +566,7 @@ impl<'a> Lane<'a> {
             next_message: Mutex::new(1),
             spent: UsageTotals::default(),
             previous: None,
+            held: None,
             slow,
             wave_ledger: Mutex::new(None),
         }
@@ -578,6 +593,12 @@ impl<'a> Lane<'a> {
     /// they reach neither the model nor the memory.
     pub fn with_previous(mut self, previous: Option<&'a Previous>) -> Self {
         self.previous = previous;
+        self
+    }
+
+    /// Keep the rows `held` has as the last run and review left them.
+    pub fn with_held(mut self, held: Option<&'a Held>) -> Self {
+        self.held = held;
         self
     }
 
@@ -710,6 +731,17 @@ impl<'a> Lane<'a> {
             let rows = &file.source.as_slice()[start..(start + PREP_CHUNK).min(file.source.len())];
             let mut pending = Vec::new();
             for (key, text) in rows {
+                if let Some(held) = self.held.and_then(|held| held.get(&file.path, key, text)) {
+                    if held.base.status != EntryStatus::Skipped {
+                        prepared.work_total += 1;
+                    }
+                    if self.config.options.use_graph {
+                        prepared.known.insert(key.clone(), held.text.clone());
+                    }
+                    prepared.finals.insert(key.clone(), held.text.clone());
+                    prepared.entries.push(held.base.clone());
+                    continue;
+                }
                 let output = match classify_entry(
                     &self.pair().target,
                     key,
@@ -2126,7 +2158,8 @@ impl<'a> Lane<'a> {
         }
         let mut usage = self.spent;
         usage.add(&self.own_usage());
-        let mut stats = Stats::of(&entries, files, usage, started);
+        let left_out = self.config.options.left_out.lines;
+        let mut stats = Stats::of(&entries, files, left_out, usage, started);
         stats.total_entries = rows;
         LaneOutcome {
             stats,

@@ -211,6 +211,8 @@ pub async fn run_job_with_terms(
     // Rows decided before the run to keep an earlier version's translation;
     // a resume keeps exactly the same ones.
     let previous = crate::previous::Previous::load(&job.dir)?;
+    // Unreadable, its history stays for the review desk to report.
+    let held = crate::review::Review::new(job).held().unwrap_or_default();
     let path = job.checkpoint.path().to_path_buf();
     let log = match &resume {
         Some(_) => job.checkpoint.resume(header),
@@ -249,7 +251,8 @@ pub async fn run_job_with_terms(
     )
     .with_terms(terms.model, Some(&log))
     .with_spent(terms.spent)
-    .with_previous(previous.as_ref());
+    .with_previous(previous.as_ref())
+    .with_held(Some(&held));
     let outcome = {
         let (dir, saved, lane) = (&job.dir, &mut job.record, &lane);
         let follow = async move {

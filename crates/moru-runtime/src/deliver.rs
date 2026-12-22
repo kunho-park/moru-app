@@ -12,6 +12,7 @@ use moru_core::output::{self, FileOutput, OutputConfig, mcmeta};
 use moru_core::scanner::{Scanner, minecraft_version, mod_category};
 use moru_translate::job::RESULT_FILE;
 use moru_translate::review::{Review, ReviewFilter, Withheld};
+use moru_translate::scope::{self, FileWork};
 use moru_translate::{
     EntryStatus, JobDir, JobRecord, LaneFile, Stats, UsageTotals, glossary_version, lane_files,
 };
@@ -273,7 +274,10 @@ fn prepare(
     // While the app has a translation from this job's source language in the
     // instance, read the instance as it was before.
     let overlay = crate::originals::lent(root, &record.source);
-    let (lanes, excluded_source_files) = {
+    // What the job leaves out is not delivered, and its lines count as the
+    // pack's untranslated ones.
+    let mut scoped = record.options.clone();
+    let (lanes, left, excluded_source_files) = {
         let scanner = Scanner::new(&record.source, &record.target, &[]);
         let scan = match &overlay {
             Some(overlay) => scanner.scan_over(root, overlay),
@@ -281,8 +285,10 @@ fn prepare(
         }
         .map_err(err)?;
         let (lanes, excluded) = lane_files(&scan, record.options.minecraft_version.as_deref());
-        (lanes, excluded.len())
+        let parted = scope::part(&scan.mods, &record.target, &mut scoped, lanes, excluded);
+        (parted.files, parted.left, parted.unsupported.len())
     };
+    let left_out = &scoped.left_out;
     let review = Review::new(job);
     let trees = TempDir::new_in(destination).map_err(err)?;
     let mut config = OutputConfig::new(&record.modpack, &trees.path().to_string_lossy());
@@ -398,6 +404,7 @@ fn prepare(
             &config,
             &rows,
             &lanes,
+            &left,
             &review,
             share,
             destination,
@@ -465,8 +472,8 @@ fn prepare(
                 *count = count.saturating_sub(1);
             }
         }
-        let total = summary.stats.total_entries as u64;
-        let skipped = summary.stats.skipped_entries as u64;
+        let total = (summary.stats.total_entries + left_out.entries) as u64;
+        let skipped = (summary.stats.skipped_entries + left_out.entries - left_out.lines) as u64;
         let covered = translated + memory + manual + previous;
         // Unreadable files have no known string count: this denominator is
         // meaningful for the whole pack only when nothing was excluded.
@@ -523,7 +530,7 @@ fn prepare(
                 previous_version: Some(previous),
                 skipped: Some(skipped),
                 failed: Some(withheld.failed as u64),
-                pending: Some(withheld.pending as u64),
+                pending: Some((withheld.pending + left_out.lines) as u64),
                 coverage_percent: coverage,
                 ..Default::default()
             }),
@@ -700,9 +707,22 @@ struct JarCounts {
     skipped: u64,
 }
 
-/// Review rows by the mod jar they come from.
-fn jar_counts(review: &Review) -> Result<HashMap<String, JarCounts>, String> {
+/// Review rows by the mod jar they come from, with what the job leaves out
+/// of the jar.
+fn jar_counts(
+    review: &Review,
+    left: &[LaneFile],
+    target: &str,
+) -> Result<HashMap<String, JarCounts>, String> {
     let mut counts: HashMap<String, JarCounts> = HashMap::new();
+    for file in left {
+        if let Some((jar, _)) = archive::split_member(&file.path) {
+            let work = FileWork::of(file, target);
+            let count = counts.entry(jar.to_owned()).or_default();
+            count.total += work.entries as u64;
+            count.skipped += (work.entries - work.lines) as u64;
+        }
+    }
     for row in review.list(ReviewFilter::All).map_err(err)? {
         let Some((jar, _)) = archive::split_member(&row.id.file) else {
             continue;
@@ -747,6 +767,7 @@ fn mod_packs(
     config: &OutputConfig,
     rows: &[FileOutput],
     lanes: &[LaneFile],
+    left: &[LaneFile],
     review: &Review,
     share: &ModShare,
     destination: &Path,
@@ -764,7 +785,7 @@ fn mod_packs(
     if by_jar.is_empty() {
         return Ok((Vec::new(), 0, 0));
     }
-    let counts = jar_counts(review)?;
+    let counts = jar_counts(review, left, &job.record.target)?;
     let (mut packs, mut skipped, mut failed) = (Vec::new(), 0, 0);
     for (index, (jar, mut jar_rows)) in by_jar.into_iter().enumerate() {
         let Some(identity) = share.identities.get(jar) else {
@@ -2040,6 +2061,72 @@ mod tests {
                 archive.display()
             );
         }
+    }
+
+    #[test]
+    fn parts_left_out_are_not_delivered_and_never_count_as_covered() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = installable_job(&temp, false);
+        job.record.options.scope = Some(scope::Scope {
+            files: BTreeSet::from([
+                "mods/both.jar!/assets/beta/".to_owned(),
+                "kubejs/".to_owned(),
+            ]),
+            ..Default::default()
+        });
+        job.save().unwrap();
+        // What a run with this scope leaves: the rows it covers.
+        let mut result: serde_json::Value =
+            serde_json::from_slice(&fs::read(job.dir.join(RESULT_FILE)).unwrap()).unwrap();
+        result["stats"]["total_entries"] = json!(1);
+        job.write_result(&result).unwrap();
+        let mut metadata = PackMetadata {
+            modpack_name: "Fixture".into(),
+            ..Default::default()
+        };
+        let share = ModShare {
+            identities: BTreeMap::from([(
+                "mods/both.jar".to_owned(),
+                ModIdentity {
+                    project_id: 1,
+                    file_id: 2,
+                    game_versions: vec!["1.20.1".into()],
+                    file_name: None,
+                    source: crate::mods::IdentitySource::Fingerprint,
+                },
+            )]),
+            loader: None,
+        };
+        let prepared = prepare(
+            &job,
+            temp.path(),
+            Some(&mut metadata),
+            Default::default(),
+            &names(),
+            Some(&share),
+        )
+        .unwrap();
+        assert!(prepared.files.overrides.is_none());
+        let pack = Archive::open(prepared.files.resource_pack.as_deref().unwrap())
+            .unwrap()
+            .names();
+        assert!(pack.contains(&"assets/alpha/lang/ko_kr.json".to_owned()));
+        assert!(!pack.iter().any(|name| name.contains("beta")));
+        // One of the pack's three lines, however complete the job is.
+        let covered = |percent: Option<f64>, expected: f64| {
+            assert!((percent.unwrap() - expected).abs() < 0.01, "{percent:?}");
+        };
+        covered(metadata.stats.coverage_percent, 100.0 / 3.0);
+        let strings = metadata.stats_v2.unwrap().strings.unwrap();
+        assert_eq!(
+            (strings.total, strings.translated, strings.pending),
+            (Some(3), Some(1), Some(2))
+        );
+        let [module] = prepared.mod_packs.as_slice() else {
+            panic!("one jar, one pack");
+        };
+        assert_eq!(module.stats.total_entries, Some(2));
+        covered(module.stats.coverage_percent, 50.0);
     }
 
     #[test]

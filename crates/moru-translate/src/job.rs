@@ -39,6 +39,7 @@ use tokio_util::sync::CancellationToken;
 use crate::budget::{Attempt, Budget, Meter};
 use crate::prompt::{SpeechLevel, TermStyle};
 use crate::rules::{LabelRule, LabelRules};
+use crate::scope::{LeftOut, Scope};
 use crate::terms::{Ledger, LedgerEntry};
 
 pub const CHECKPOINT_VERSION: u64 = 1;
@@ -225,6 +226,13 @@ pub struct JobOptions {
     /// as usual.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub slow: bool,
+    /// What the person left out ([`crate::scope`]), changed between runs;
+    /// `None` in jobs from before there was a choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Scope>,
+    /// What the last scan found in it, kept with every run.
+    #[serde(default, skip_serializing_if = "LeftOut::is_empty")]
+    pub left_out: LeftOut,
 }
 
 /// A model a job may move to, with the reasoning level it was approved at.
@@ -259,6 +267,8 @@ impl Default for JobOptions {
             fallbacks: Vec::new(),
             terms_fallbacks: Vec::new(),
             slow: false,
+            scope: None,
+            left_out: LeftOut::default(),
         }
     }
 }

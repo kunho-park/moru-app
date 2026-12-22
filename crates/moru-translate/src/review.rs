@@ -26,6 +26,7 @@ pub use ai::{
     ReviewModels,
 };
 pub use retranslate::RetranslateCalls;
+pub use storage::Held;
 pub(crate) use storage::lock_job;
 use storage::{BaseFiles, BaseRow, Baseline, Current, Edit, JobStamp, Journal, Snapshot};
 pub use terms::ReviewTerm;
@@ -205,6 +206,11 @@ pub struct Review<'a> {
 impl<'a> Review<'a> {
     pub const fn new(job: &'a JobDir) -> Self {
         Self { job }
+    }
+
+    /// The rows a later run of the job keeps as review left them.
+    pub fn held(&self) -> Result<Held, ReviewError> {
+        Held::load(self.job)
     }
 
     pub fn list(&self, filter: ReviewFilter) -> Result<Vec<ReviewRow>, ReviewError> {

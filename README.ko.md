@@ -4,7 +4,7 @@
 
 # moru
 
-마인크래프트 모드팩을 원하는 언어로 번역해요.
+마인크래프트 모드팩과 맵을 원하는 언어로 번역해요.
 
 [![Release](https://img.shields.io/github/v/release/kunho-park/moru-app?sort=semver)](https://github.com/kunho-park/moru-app/releases)
 [![Downloads](https://img.shields.io/github/downloads/kunho-park/moru-app/total)](https://github.com/kunho-park/moru-app/releases)
@@ -21,7 +21,8 @@
 
 모드팩에서 번역할 글(모드 언어 파일, 퀘스트 북, 가이드북, 스크립트, 노획물과 구조물)을 찾아 고른 모델로 어떤 언어든 어떤 언어로든
 번역하고, 게임에 바로 넣을 수 있는 리소스팩으로 묶어 줘요. 필요한 팩이면 덮어쓰기 파일도 같이 나와요. 대화로 "이 모드팩 번역해 줘"라고
-시켜도 되고 버튼으로 해도 돼요. 다 된 번역은 [moru.gg](https://moru.gg)에 올려서 누구나 받을 수 있어요.
+시켜도 되고 버튼으로 해도 돼요. 다 된 번역은 [moru.gg](https://moru.gg)에 올려서 누구나 받을 수 있어요. Java 에디션 맵도 같은
+방식으로 번역하고, 번역된 월드 복사본으로 저장해요.
 
 ## 설치
 
@@ -161,14 +162,28 @@ jar나 ZIP에서 나온 서버 문구는 `overrides/moru-world-datapacks/`의 �
 모드가 자바 코드로 만든 글은 언어 파일로도 리소스팩으로도 바꿀 수 없어요. 스캔이 모드 클래스에서 이런 글을 찾아 *코드에 박힌 문구 N개 ·
 모드 M개*로 보여 주고, *번역 불가 보고*를 켜고 로그인했으면 모드마다 짧은 보고가 moru.gg로 가서 모드 페이지에 개수가 보여요.
 
-### 월드 · 이미지
+### 맵 속 문구
 
-- `/월드`: 닫아 둔 Java 월드나 압축을 푼 백업에서 표지판 양면 · 독서대의 책 · 디스플레이 · 액자 아이템 이름을 검수하고, 고른 문구만
-  **새 세이브 복사본**에 넣어요.
+`/맵`에서 월드 폴더나 배포된 ZIP을 골라요. 찾은 글은 모드팩과 같은 용어집 · 검사 · 검수를 거쳐요.
+
+- 표지판, 쓴 책과 깃펜 책, 아이템이 있을 수 있는 모든 곳(상자, 겹쳐 넣은 셜커 상자와 꾸러미, 액자, 몹, 주민 거래, 플레이어 인벤토리)의
+  아이템 이름과 설명, 몹과 상자 이름, 글자 표시
+- 명령 블록 · 명령 블록이 든 광산 수레 · 함수에서 명령어가 보여 주거나 이름 붙이는 글(`tellraw`, `title`, `bossbar`, `scoreboard`,
+  `team`, `say`, `give`, `summon`, `setblock`, `data`, `dialog` …)
+- 맵의 데이터팩, `resources.zip`의 언어 파일, 맵 이름, 점수판, 보스바, 명령어 저장소
+
+색이 여러 개인 문장도 검수에서는 한 줄이고, 조각이 시작하는 자리에 표시가 있어요(`Find the <2>Golden Key`). 표지판이나 책 페이지에
+다 들어가지 않는 번역은 모델이 줄여서 다시 써요. `@e[name="Guide"]`처럼 명령어가 찾는 이름은 명령어에서도 함께 바꾸고, 함께 바꿀 수 없는
+곳이 하나라도 있으면 원문으로 두고 까닭과 함께 보여 줘요. 선택자 · 점수 · 좌표 · ID는 바꾸지 않아요.
+
+*월드 폴더로 저장*이나 *ZIP으로 저장*을 누르면 맵 이름을 딴 **새 복사본**을 만들어요. 번역한 글이 없는 청크는 원본과 바이트까지 같고, 원본
+맵은 읽기만 해요. 마인크래프트에서 닫아 둔 맵이어야 하고, 1.2 이후 버전으로 저장한 맵만 읽어요. 베드락 월드는 읽을 수 없어요. 맵 번역은
+moru.gg에 올리지 않아요.
+
+### 이미지
+
 - `/이미지`(베타): 정지 PNG를 골라 글자 상자를 직접 그리거나 비전 모델로 한 번에 읽고, 원본 리소스팩 위에 켤 별도 ZIP으로 저장해요. 다시
-  그리기는 확인을 거치는 별도 단계예요. 두 방식 모두 원본 크기와 고른 영역 밖 픽셀을 그대로 둬요.
-
-둘 다 moru.gg에 올리지 않아요.
+  그리기는 확인을 거치는 별도 단계예요. 두 방식 모두 원본 크기와 고른 영역 밖 픽셀을 그대로 둬요. moru.gg에는 올리지 않아요.
 
 ### 도구 모음과 명령줄
 
@@ -176,7 +191,7 @@ jar나 ZIP에서 나온 서버 문구는 `overrides/moru-world-datapacks/`의 �
 명령줄에서는:
 
 - `moru translate 모드팩/폴더 --target ko_kr --model …`로 번역해요. 언어 쌍과 용어집이 같은 검증된 번역은 다시 쓰고, `--no-tm`이면 메모리를
-  쓰지 않아요.
+  쓰지 않아요. 맵 폴더나 ZIP을 넣어도 되고, 복사본은 `--out`에 저장해요. `.zip`으로 끝나면 ZIP으로 만들어요.
 - `moru tm import-v1 [tm.sqlite3]`로 1.x의 번역 메모리를 가져와요.
 - `moru review 작업ID list --filter failed`로 손볼 줄을 봐요. `replace`와 `edit`는 미리 보고, `apply`로 저장하고 `undo`로 되돌려요.
   `moru review 작업ID export 폴더`는 게임에 넣을 압축 파일을 만들어요.
@@ -194,11 +209,12 @@ cargo test
 cargo run -p moru-cli -- golden check                           # 1.4.0이 낸 결과와 비교
 cargo run --release -p moru-cli -- scan 모드팩/폴더 --timings
 cargo run -p moru-cli -- translate 모드팩/폴더 --target ko_kr --model anthropic/claude-sonnet-4-5
+cargo run -p moru-cli -- translate 맵.zip --target ko_kr --model anthropic/claude-sonnet-4-5
 (cd app && bun install && bun x tauri dev)                       # 네이티브 앱. bun run dev는 화면만 열어요
 ```
 
 ```
-crates/moru-core/   스캔, 파서, 자리표시자, 배치, 검증, 내보내기, moru.lock
+crates/moru-core/   스캔, 파서, 맵, 자리표시자, 배치, 검증, 내보내기, moru.lock
 crates/moru-translate/  번역 레인: 프롬프트, 재시도, 일시정지와 이어하기
 crates/moru-cli/    moru 명령
 app/                Tauri 네이티브 앱과 Svelte 화면

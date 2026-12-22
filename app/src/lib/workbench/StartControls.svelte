@@ -23,7 +23,8 @@
   // The start question's own figure: the term calls and reasoning levels included, slow mode's batch requests priced by the app.
   let cost = $derived(job ? null : estimate(kept ? { ...wb.checked!, ...kept } : wb.checked, slowOffered && slow));
   let unpriced = $derived(job ? Boolean(job.budget?.priced_only) : unpricedApi(kept ?? wb.checked, slowOffered && slow));
-  let subject = $derived(job?.id ?? wb.checked);
+  // Another check starts the row over; a changed choice of what to leave out only changes its numbers.
+  let subject = $derived(job?.id ?? (wb.checked && wb.checkId));
   let quota = $derived(model?.startsWith(`${chatgptProvider}/`) || model?.startsWith('openai-codex/'));
   let pending = $derived(!job && wb.checked ? wb.checked.pending : null);
   let hasDestination = $derived(Boolean(wb.webOrigin && !(job ? job.is_example || job.is_mock : wb.example)));

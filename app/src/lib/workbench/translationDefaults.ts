@@ -7,6 +7,7 @@ export const translationDefaults: Readonly<TranslationDefaults> = Object.freeze(
   max_concurrent: null, batch_size: 30, max_batch_chars: 8000, max_refine: 2,
   use_graph: true, no_tm: false, speech_level: 'auto', term_style: 'auto',
   curate_terms: true, term_questions: true, reuse_previous: true, budget_usd: null, slow: false,
+  skip_mods: [],
 });
 export const compactDefault = true;
 /** The ceiling `max_concurrent: null` stands for. */
@@ -27,7 +28,8 @@ export type Tuning = Pick<Settings, 'translation' | 'compact_short_batches'>;
 
 export function isDefaultTuning({ translation, compact_short_batches }: Tuning): boolean {
   return compact_short_batches === compactDefault
-    && (Object.keys(translationDefaults) as (keyof TranslationDefaults)[]).every(key => translation[key] === translationDefaults[key]);
+    && (Object.keys(translationDefaults) as (keyof TranslationDefaults)[])
+      .every(key => key === 'skip_mods' ? !translation.skip_mods.length : translation[key] === translationDefaults[key]);
 }
 
 /** Short facts for what a new job would do differently from the defaults, in settings order. */
@@ -49,5 +51,6 @@ export function tuningFacts({ translation: t, compact_short_batches }: Tuning, l
   if (t.term_questions !== d.term_questions) off(copy.termQuestions);
   if (t.reuse_previous !== d.reuse_previous) off(copy.reusePrevious);
   if (compact_short_batches !== compactDefault) off(copy.compact);
+  if (t.skip_mods.length) facts.push(copy.skipModsFact.replace('{n}', number(t.skip_mods.length)));
   return facts;
 }

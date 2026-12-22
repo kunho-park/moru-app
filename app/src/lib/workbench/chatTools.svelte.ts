@@ -2,11 +2,13 @@ import { chatCopy, type ChatWord } from './chatCopy';
 import {
   basename, errorDetail,
   type ExportOptions, type Job, type LanguagePair, type ReviewPreview, type ReviewRow, type ReviewTerm, type Scan, type ToolReply,
+  type LeftOut, type Scope, type ScopeUnit,
 } from './ipc';
 import { matchingPacks } from './packIntent';
 import { chatgptProvider, hasBatchRoute, isLocalProvider } from './providers';
 import type { ReviewDesk } from './ReviewDesk.svelte';
 import { blocked } from './reviewText';
+import { findUnits, kindRows, kindWords, pickKind, pickUnit, textKinds, unitName, unitRows } from './scope';
 import type { JobRun } from './run.svelte';
 import { estimate, unpricedApi, jobName, type SettingsPage, type Thread, type WorkbenchState } from './state.svelte';
 
@@ -146,7 +148,7 @@ function checkFacts(scan: Scan) {
   return {
     source: scan.source, target: scan.target, files: scan.files, lines: scan.entries, translated: scan.existing,
     left: scan.pending, unsupported_files: scan.unsupported.length, manual_review: scan.manual_review.length,
-    minecraft: scan.minecraft_version,
+    minecraft: scan.minecraft_version, left_out: scan.left_out?.files ? scan.left_out : undefined,
   };
 }
 
@@ -161,7 +163,7 @@ function jobFacts(wb: WorkbenchState, job: Job) {
   return {
     name: jobName(job), state: wb.jobStatus(job), source: job.source, target: job.target, model: job.model,
     version: job.instance?.version ?? null, published: job.publication ? !job.publication.changed || 'changed since' : false,
-    example: job.is_example || undefined, scripted: job.is_mock || undefined,
+    example: job.is_example || undefined, scripted: job.is_mock || undefined, left_out: job.left_out?.files ? job.left_out : undefined,
   };
 }
 
@@ -263,6 +265,19 @@ function resolveRows(desk: ReviewDesk, refs: readonly RowRef[]): ReviewRow[] | s
 
 function refs(value: unknown): RowRef[] | null {
   return Array.isArray(value) ? value.filter((row): row is RowRef => typeof row?.file === 'string' && typeof row?.key === 'string') : null;
+}
+
+/** The pack a message is about, by mod and kind, with what is left out of it; a string says why there is none. */
+async function contents(wb: WorkbenchState, turn: Turn): Promise<{ units: ScopeUnit[]; scope: Scope } | string> {
+  if (!turn.job) {
+    const scan = wb.checked;
+    if (!scan) return turn.folder ? 'Check the pack first with check_pack.' : noPack;
+    return { units: scan.units ?? [], scope: scan.scope ?? {} };
+  }
+  const job = wb.jobs.find(item => item.id === turn.job);
+  if (!job) return noJob;
+  if (wb.jobRunning(job)) return 'The job is running. What it translates can change once it pauses or finishes.';
+  return wb.jobScope(job.id);
 }
 
 /** Run one tool call of `turn`; any throw becomes the failure the model reads. */
@@ -604,6 +619,44 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       card.summary = answer ?? t.skipped;
       return done(answer === null ? { answer: null, note: 'The person skipped the question.' } : { answer });
     }
+    case 'pack_contents': {
+      const pack = await contents(wb, turn);
+      if (typeof pack === 'string') return failed(pack);
+      const query = text(args.query)?.trim().toLocaleLowerCase();
+      const rows = unitRows(pack.units, pack.scope)
+        .filter(({ unit }) => !query || [unitName(unit), unit.root, ...unit.ids].some(name => name.toLocaleLowerCase().includes(query)));
+      card.summary = count('mods', rows.length);
+      return done({
+        total: rows.length,
+        mods: rows.slice(0, 40).map(({ unit, lines, existing, out }) => ({
+          id: unit.ids[0] ?? unit.root, name: unitName(unit), lines, already_translated: existing, left_out: out === 'none' ? undefined : out,
+        })),
+        kinds: kindRows(pack.units, pack.scope).map(({ kind, lines, existing, out }) => (
+          { kind, lines, already_translated: existing, left_out: out === 'none' ? undefined : out })),
+      });
+    }
+    case 'leave_out': {
+      const pack = await contents(wb, turn);
+      if (typeof pack === 'string') return failed(pack);
+      const names = Array.isArray(args.mods) ? args.mods.filter((name): name is string => typeof name === 'string') : [];
+      const kinds = textKinds.filter(kind => Array.isArray(args.kinds) && args.kinds.includes(kind));
+      const { found, unknown } = findUnits(pack.units, names);
+      if (unknown.length) return failed(`Not in this pack: ${unknown.slice(0, 5).join(', ')}. pack_contents finds its mods.`);
+      const out = args.put_back !== true;
+      let { scope } = pack;
+      for (const unit of found) scope = pickUnit(pack.units, scope, unit, out);
+      for (const kind of kinds) scope = pickKind(scope, kind, out);
+      const stale = gone();
+      if (stale) return stale;
+      let left: LeftOut | undefined;
+      if (job) left = (await wb.setJobScope(job.id, scope)).left_out;
+      else {
+        if (!await wb.leaveOut(scope)) return failed(wb.notice?.detail ?? 'The choice was not kept.');
+        left = wb.checked?.left_out;
+      }
+      card.summary = wb.text.leftOut.replace('{n}', wb.number(left?.lines ?? 0));
+      return done({ left_out: left, lines_to_translate: job ? undefined : wb.checked?.pending });
+    }
     default:
       return failed(`The app has no tool named ${card.tool}.`);
   }
@@ -693,6 +746,11 @@ export function cardDetail(wb: WorkbenchState, card: ToolCard): string | null {
     case 'retranslate_rows': case 'ai_review':
       return Array.isArray(args.rows) ? t.lines.replace('{n}', wb.number(args.rows.length)) : filter;
     case 'add_term': return `${quote(args.source)} → ${quote(args.target)}`;
+    case 'pack_contents': return quote(args.query);
+    case 'leave_out': return [
+      ...Array.isArray(args.mods) ? args.mods.map(name => clip(text(name), 60)) : [],
+      ...textKinds.filter(kind => Array.isArray(args.kinds) && args.kinds.includes(kind)).map(kind => wb.text[kindWords[kind]]),
+    ].join(' · ');
     case 'open_window': {
       const names: Record<string, string> = {
         review: wb.text.review, export: wb.text.export, publish: wb.text.publish, account: wb.text.account,
@@ -710,7 +768,7 @@ const labels: Record<string, ChatWord> = {
   list_rows: 'list_rows', propose_edits: 'propose_edits', propose_replace: 'propose_replace',
   retranslate_rows: 'retranslate_rows', ai_review: 'ai_review', glossary_terms: 'glossary_terms', add_term: 'add_term',
   open_window: 'open_window', export: 'export', publish: 'publish', ask_person: 'ask_person',
-  apply_to_instance: 'apply_to_instance', undo_apply: 'undo_apply',
+  apply_to_instance: 'apply_to_instance', undo_apply: 'undo_apply', pack_contents: 'pack_contents', leave_out: 'leave_out',
 };
 
 /** The tool's name in the person's language. */

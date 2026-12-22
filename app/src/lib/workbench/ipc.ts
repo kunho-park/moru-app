@@ -24,6 +24,8 @@ export type TranslationDefaults = {
   budget_usd: number | null;
   /** 느긋하게 · 배치 API: new jobs send their lane calls to the provider's batch endpoint where the route has one. */
   slow: boolean;
+  /** Mods every new job leaves out, by declared id. */
+  skip_mods: string[];
 };
 /** A role's saved assignments; an empty model is the role's default. */
 export type SavedPreset = { roles: Partial<Record<ModelRole, string>>; fallbacks: Partial<Record<ModelRole, string[]>> };
@@ -102,6 +104,9 @@ export type Job = {
   applied: boolean;
   /** Terms offered to moru.gg's shared glossary; absent before the backend knew them. */
   term_proposals?: TermProposals | null;
+  /** What it leaves out; null in jobs from before there was a choice. */
+  scope?: Scope | null;
+  left_out?: LeftOut;
   created_ms: number;
   updated_ms: number;
 };
@@ -145,6 +150,10 @@ export type Scan = LanguagePair & StartEstimate & {
   /** Mods whose classes hold display text no language file reaches; the biggest first. */
   hardcoded?: Hardcoded[];
   minecraft_version: string | null;
+  /** The whole pack by mod and kind; the numbers above are without what `scope` leaves out. */
+  units?: ScopeUnit[];
+  scope?: Scope;
+  left_out?: LeftOut;
 };
 export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; efforts?:readonly ModelEffort[] };
 export type ExportOptions = { bilingual: boolean; per_mod: boolean };
@@ -203,6 +212,8 @@ export type Stats = {
   /** Lines kept from an earlier version's translation; absent before 0.1.8. */
   previous_version?: number;
   skipped_entries: number;
+  /** Lines of the parts the job leaves out; none of the counts above include them. */
+  left_out_entries?: number;
   pending_entries: number;
   usage: Usage;
   duration_seconds: number;
@@ -317,6 +328,27 @@ export type AiReview = {model:string; merge_model:string|null; merge_error:strin
 /** Sent when the person approves a review queue; the rest of the queue passes it back. */
 export type AiReviewApproval = {approval:string};
 
+/** What a file's text is for. */
+export type TextKind = 'language' | 'quests' | 'books' | 'scripts' | 'menus' | 'data';
+/** What a job leaves out: mods by declared id, kinds of text, and scan paths, where one ending in `/` is everything
+ * below it. Everything else in the pack is translated, also what an update adds. */
+export type Scope = { mods?: string[]; kinds?: TextKind[]; files?: string[] };
+export type ScopeFile = { path: string; kind: TextKind; lines: number; existing: number };
+/** A mod jar, or one of the pack's own folders and archives, with the text in it. `root` starts the scan path of each
+ * of its `files`; `ids` is empty for the pack's own places. `lines` a run would translate, `existing` ones are in the
+ * target language already, and `existing` of the unit says where from: beside the source, a resource pack, a folder
+ * the game loads, or the source file itself. */
+export type ScopeUnit = {
+  ids: string[]; root: string; name: string | null; files: ScopeFile[];
+  existing: { from: 'shipped' | 'pack' | 'folder' | 'in_place'; name?: string; lines: number }[];
+};
+export type LeftOut = { files: number; lines: number };
+export type ScopePreview = StartEstimate & Pick<Scan, 'files' | 'entries' | 'existing' | 'pending'> & {
+  scope: Scope; left_out: LeftOut; previous: PreviousPreview | null;
+};
+/** `pending`: lines a resumed run would send with this choice. */
+export type JobScope = { scope: Scope; units: ScopeUnit[]; left_out: LeftOut; pending: number };
+
 /** Where a provider's API account is topped up (`billingPage`). */
 export type BillingPage = `${'anthropic' | 'deepseek' | 'google' | 'groq' | 'huggingface' | 'openai' | 'openrouter' | 'together' | 'xai' | 'zai'}_billing`;
 
@@ -362,7 +394,7 @@ type Commands = {
   apply_model_preset: [{ preset: PresetChoice; roles: ModelRole[] | null }, { settings: Settings; kept: ModelRole[] }];
   save_model_preset: [{ name: string }, Settings];
   delete_model_preset: [{ name: string }, Settings];
-  start_job: [LanguagePair & { allowUpload: boolean; slow?: boolean }, RunResult, JobEvent | PublicationEvent];
+  start_job: [LanguagePair & { allowUpload: boolean; slow?: boolean; scope?: Scope }, RunResult, JobEvent | PublicationEvent];
   resume_job: [JobArg & { allowUpload: boolean }, RunResult, JobEvent | PublicationEvent];
   pause_job: [JobArg, null];
   cancel_job: [JobArg, null];
@@ -415,6 +447,12 @@ type Commands = {
   update_watch: [Empty, UpdateView | null, UpdateView];
   /** Restarts into the new version; while work runs it returns what it waits for. */
   update_install: [Empty, UpdateView];
+  /** The attached pack's numbers with `scope` left out of it. */
+  scope_preview: [LanguagePair & { scope: Scope }, ScopePreview];
+  /** The pack of a job that is not running, by mod and kind. */
+  job_scope: [JobArg, JobScope];
+  /** For the job's next run: a finished job waits for it, paused. */
+  set_job_scope: [JobArg & { scope: Scope }, Job];
 };
 
 type Cmd = keyof Commands;

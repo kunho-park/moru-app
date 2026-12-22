@@ -216,7 +216,7 @@ commands! {
     previous_translation(folder: String, source: String, target: String) -> Option<moru_desktop::PreviousPreview>;
     chat_reply(call: Uuid, reply: ToolReply) -> ();
     chat_cancel(turn: Uuid) -> ();
-    scope_preview(scope: Scope) -> ScopePreview;
+    scope_preview(source: String, target: String, scope: Scope) -> ScopePreview;
     job_scope(id: String) -> JobScope;
     set_job_scope(id: String, scope: Scope) -> Job;
 }

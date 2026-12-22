@@ -168,16 +168,19 @@ impl Workbench {
         })
     }
 
-    /// The start page's numbers with `scope` left out of the last scan.
-    pub async fn scope_preview(&self, scope: Scope) -> Result<ScopePreview, String> {
+    /// The start page's numbers with `scope` left out of the selected pack.
+    pub async fn scope_preview(
+        &self,
+        source: String,
+        target: String,
+        scope: Scope,
+    ) -> Result<ScopePreview, String> {
+        let pair = pair(source, target)?;
+        let folder = self.selection()?.path;
         let this = self.clone();
         blocking(move || {
             let mut kept = lock(&this.0.scanned);
-            let selected = this.selection()?.path;
-            let scanned = kept
-                .as_mut()
-                .filter(|scanned| scanned.folder == selected)
-                .ok_or("Scan the modpack again.")?;
+            let scanned = this.scanned(&mut kept, &folder, &pair)?;
             let scope = scope.normalized();
             scanned.scan.rescope(Some(&scope));
             let (files, entries, existing, pending) = scanned.scan.counts();
@@ -212,15 +215,14 @@ impl Workbench {
         })
     }
 
-    /// [`Workbench::previous_translation`] over the kept scan of `folder`,
-    /// scanned now when the start page has none.
-    pub(super) fn preview_previous(
+    /// The kept scan of `folder`, made now when the last one was of another
+    /// pack or pair, or a run took its place.
+    fn scanned<'a>(
         &self,
+        kept: &'a mut Option<Scanned>,
         folder: &Path,
         pair: &LangPair,
-        sources: &[Source],
-    ) -> Result<Option<PreviousPreview>, String> {
-        let mut kept = lock(&self.0.scanned);
+    ) -> Result<&'a mut Scanned, String> {
         let fits = kept
             .as_ref()
             .is_some_and(|scanned| scanned.folder == folder && scanned.pair == *pair);
@@ -230,7 +232,18 @@ impl Workbench {
                 .expect("uninterrupted scan");
             *kept = Some(self.keep_scanned(folder.to_owned(), pair.clone(), scan).0);
         }
-        let scanned = kept.as_mut().expect("kept above");
+        Ok(kept.as_mut().expect("kept above"))
+    }
+
+    /// [`Workbench::previous_translation`] over the kept scan of `folder`.
+    pub(super) fn preview_previous(
+        &self,
+        folder: &Path,
+        pair: &LangPair,
+        sources: &[Source],
+    ) -> Result<Option<PreviousPreview>, String> {
+        let mut kept = lock(&self.0.scanned);
+        let scanned = self.scanned(&mut kept, folder, pair)?;
         let naming = previous::naming(&path_text(folder), pair, scanned.scan.version.as_deref());
         // Over the whole pack, so what is put back later finds its rows too.
         scanned.previous = Previous::decide(sources, scanned.scan.everything(), &naming, || false);

@@ -234,7 +234,7 @@ async fn chatting_with_a_local_model_sends_without_a_prompt() {
         assert!(first.starts_with("POST /api/chat "), "{first}");
         let body: Value = serde_json::from_slice(&body).unwrap();
         // Every tool goes with the message; none takes a path.
-        assert_eq!(body["tools"].as_array().unwrap().len(), 21);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 23);
         let user = body["messages"].as_array().unwrap().last().unwrap()["content"]
             .as_str()
             .unwrap()

@@ -24,6 +24,12 @@ async fn scan(wb: &Workbench) -> ScanSummary {
         .unwrap()
 }
 
+async fn preview(wb: &Workbench, scope: Scope) -> ScopePreview {
+    wb.scope_preview("en_us".into(), "ko_kr".into(), scope)
+        .await
+        .unwrap()
+}
+
 async fn start(wb: &Workbench, scope: Option<Scope>) -> Result<JobResult, String> {
     wb.start_job("en_us".into(), "ko_kr".into(), false, None, scope, |_| {})
         .await
@@ -53,12 +59,12 @@ async fn the_start_page_follows_the_settings_then_the_persons_choice_for_the_pac
         kinds: BTreeSet::from([TextKind::Quests]),
         ..leaving_out(&["Twilight Forest"])
     };
-    let preview = wb.scope_preview(choice.clone()).await.unwrap();
-    assert_eq!(preview.scope.mods, leaving_out(&["twilightforest"]).mods);
-    assert_eq!((preview.pending, preview.existing), (3, 0));
-    assert_eq!((preview.left_out.files, preview.left_out.lines), (2, 2));
+    let shown = preview(&wb, choice.clone()).await;
+    assert_eq!(shown.scope.mods, leaving_out(&["twilightforest"]).mods);
+    assert_eq!((shown.pending, shown.existing), (3, 0));
+    assert_eq!((shown.left_out.files, shown.left_out.lines), (2, 2));
 
-    let done = start(&wb, Some(choice)).await.unwrap();
+    let done = start(&wb, Some(choice.clone())).await.unwrap();
     assert_eq!(done.job.state, JobState::Completed);
     assert_eq!(
         server.take_lines(),
@@ -72,6 +78,10 @@ async fn the_start_page_follows_the_settings_then_the_persons_choice_for_the_pac
     let next = scan(&wb).await;
     assert_eq!(Some(next.scope), done.job.scope);
     assert_eq!(next.pending, 3);
+
+    // The page still shows the pack once a run took its scan's place.
+    start(&wb, Some(choice)).await.unwrap();
+    assert_eq!(preview(&wb, Scope::default()).await.pending, 5);
 }
 
 #[tokio::test(flavor = "multi_thread")]

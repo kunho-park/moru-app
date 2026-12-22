@@ -9,6 +9,7 @@ import {
   type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
   type PublicationEvent,
   type Locale, type PreviousPreview, type Scan, type Settings, type ExportOptions, type StartEstimate,
+  type JobScope, type Scope,
 } from './ipc';
 import { JobRun } from './run.svelte';
 import { billingPage } from './providers';
@@ -142,6 +143,8 @@ export class WorkbenchState {
   previous = $state.raw<{ scan: Scan; preview: PreviousPreview } | null>(null);
   checked = $derived(this.scan?.folder === this.folder && this.scan?.source === this.pair.source &&
     this.scan?.target === this.pair.target ? this.scan : null);
+  /** Goes up with every finished check: `checked` is a new object whenever the choice of what to leave out changes. */
+  checkId = $state(0);
   attaching = $state(false);
   scanning = $state(false);
   // The check in flight, and the pack, pair and models last checked: a draft checks each combination once by itself.
@@ -740,10 +743,11 @@ export class WorkbenchState {
       if (lookup) await this.existing.settle(lookup, pair.target);
       if (folder !== this.folder || models !== estimateModels(this.settings)) return false;
       this.scan = result;
+      const check = ++this.checkId;
       if (folder && this.settings?.translation.reuse_previous && !this.example) {
         // Arrives after the start row: the row then says what is kept.
         void this.client.call('previous_translation', { folder, ...pair })
-          .then(preview => { if (this.scan === result) this.previous = preview ? { scan: result, preview } : null; }, () => {});
+          .then(preview => { if (this.checkId === check && this.scan) this.previous = preview ? { scan: this.scan, preview } : null; }, () => {});
       }
       return true;
     } catch (error) {
@@ -796,6 +800,7 @@ export class WorkbenchState {
     this.liveId = id;
     this.close();
     this.notice = null;
+    const scope = this.checked?.scope;
     if (id) {
       this.#recordRun(id, run);
       this.showJob(id);
@@ -826,7 +831,7 @@ export class WorkbenchState {
     try {
       const result = resumeId
         ? await this.client.call('resume_job', { id: resumeId, allowUpload }, accept)
-        : await this.client.call('start_job', { ...this.pair, allowUpload, slow }, accept);
+        : await this.client.call('start_job', { ...this.pair, allowUpload, slow, scope }, accept);
       run.finish(result);
       this.#upsert(result.job);
       if (result.publication) {
@@ -850,6 +855,44 @@ export class WorkbenchState {
       this.liveId = null;
       void this.sendTermProposals();
     }
+  }
+
+  #choice = 0;
+  /** Leave `scope` out of the checked pack: the choice shows at once, its numbers as soon as the app has them. False
+   * when the app could not count it and the choice before stands. */
+  async leaveOut(scope: Scope): Promise<boolean> {
+    const before = this.checked;
+    if (!before) return false;
+    const turn = ++this.#choice;
+    const show = (scan: Scan, preview = this.previous?.scan === this.scan ? this.previous?.preview ?? null : null) => {
+      this.scan = scan;
+      this.previous = preview ? { scan, preview } : null;
+    };
+    const check = this.checkId;
+    const stale = () => turn !== this.#choice || check !== this.checkId || !this.checked;
+    show({ ...before, scope });
+    try {
+      const { previous, ...numbers } = await this.client.call('scope_preview', { source: before.source, target: before.target, scope });
+      if (!stale()) show({ ...this.checked!, ...numbers }, previous);
+      return true;
+    } catch (error) {
+      if (stale()) return true;
+      show(before);
+      this.notify('error', error);
+      return false;
+    }
+  }
+
+  /** The pack of a job that is not running, by mod and kind, with what its next run leaves out. */
+  jobScope(id: string): Promise<JobScope> {
+    return this.serial(id, () => this.client.call('job_scope', { id }));
+  }
+
+  /** For the job's next run: a finished job waits for it, paused, and what it translated is not sent again. */
+  async setJobScope(id: string, scope: Scope): Promise<Job> {
+    const job = await this.serial(id, () => this.client.call('set_job_scope', { id, scope }));
+    this.#upsert(job);
+    return job;
   }
 
   async signal(id: string | null, mode: 'pause' | 'cancel'): Promise<void> {

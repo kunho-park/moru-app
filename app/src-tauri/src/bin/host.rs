@@ -248,6 +248,8 @@ enum Command {
         scope: Option<Scope>,
     },
     ScopePreview {
+        source: String,
+        target: String,
         scope: Scope,
     },
     JobScope {
@@ -584,7 +586,11 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
                     .await,
             );
         }
-        ScopePreview { scope } => reply.finish(backend.scope_preview(scope).await),
+        ScopePreview {
+            source,
+            target,
+            scope,
+        } => reply.finish(backend.scope_preview(source, target, scope).await),
         JobScope { id } => reply.finish(backend.job_scope(id).await),
         SetJobScope { id, scope } => reply.finish(backend.set_job_scope(id, scope).await),
         ResumeJob { id, allow_upload } => {

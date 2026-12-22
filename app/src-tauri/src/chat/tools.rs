@@ -56,7 +56,7 @@ const fn entry<P: Forwarded>() -> Entry {
 }
 
 /// Every tool, in the order the model reads them.
-const TOOLS: [Entry; 21] = [
+const TOOLS: [Entry; 23] = [
     entry::<FindPacks>(),
     entry::<AttachPack>(),
     entry::<CheckPack>(),
@@ -78,6 +78,8 @@ const TOOLS: [Entry; 21] = [
     entry::<ApplyToInstance>(),
     entry::<UndoApply>(),
     entry::<AskPerson>(),
+    entry::<PackContents>(),
+    entry::<LeaveOut>(),
 ];
 
 pub(super) fn catalog(wb: &Workbench) -> Vec<Arc<dyn AgentTool>> {
@@ -616,6 +618,68 @@ impl Forwarded for AskPerson {
             text("choices", choice, 60)?;
         }
         Ok(())
+    }
+}
+
+#[derive(Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PackContents {
+    /// Part of a mod's name or id. Leave out for the biggest ones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query: Option<String>,
+}
+
+impl Forwarded for PackContents {
+    const NAME: &'static str = "pack_contents";
+    const DESCRIPTION: &'static str = "What the checked pack, or this conversation's job, holds by mod and by kind of text: lines to translate, lines already in the target language, and what is left out.";
+    const WAIT: Duration = SCAN;
+
+    fn check(&self) -> Result<(), String> {
+        optional("query", self.query.as_deref(), 200)
+    }
+}
+
+/// `moru_translate::TextKind`, as pack_contents names it.
+#[derive(Clone, Copy, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TextPart {
+    Language,
+    Quests,
+    Books,
+    Scripts,
+    Menus,
+    Data,
+}
+
+#[derive(Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LeaveOut {
+    /// Mods, by id or name from pack_contents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mods: Option<Vec<String>>,
+    /// Kinds of text in every mod.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kinds: Option<Vec<TextPart>>,
+    /// true translates these again instead of leaving them out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    put_back: Option<bool>,
+}
+
+impl Forwarded for LeaveOut {
+    const NAME: &'static str = "leave_out";
+    const DESCRIPTION: &'static str = "Leave mods or kinds of text out of the translation, keeping what was left out before. Works on the checked pack before it starts, and on this conversation's job while it is not running: the job then waits for control_translation resume.";
+    const WAIT: Duration = SCAN;
+
+    fn check(&self) -> Result<(), String> {
+        let mods = self.mods.as_deref().unwrap_or_default();
+        let kinds = self.kinds.as_deref().unwrap_or_default();
+        if mods.is_empty() && kinds.is_empty() {
+            return Err("Give `mods` or `kinds`.".into());
+        }
+        if mods.len() > 200 {
+            return Err("Give at most 200 mods.".into());
+        }
+        mods.iter().try_for_each(|name| text("mods", name, 200))
     }
 }
 

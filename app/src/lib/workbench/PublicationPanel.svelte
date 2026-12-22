@@ -3,6 +3,7 @@
   import ArtifactRows from './ArtifactRows.svelte';
   import DiscordAccount from './DiscordAccount.svelte';
   import { errorDetail, type Job } from './ipc';
+  import { mapText } from './mapCopy';
   import { currentCounts, exclusionNote, modShareNote, publicationCopy, publicationStage, publishRefusal, siteHost, updateOffer, withheldNote } from './publication';
   import { jobName, type WorkbenchState } from './state.svelte';
 
@@ -66,7 +67,7 @@
 {#if !job}
   <p class="factline">{wb.text.noJob}</p>
 {:else if stage === 'ineligible'}
-  <p class="factline">{wb.text[job.is_example ? 'exampleStatus' : job.is_mock ? 'mockNotPublic' : 'completedOnly']}</p>
+  <p class="factline">{job.is_map ? mapText(wb.locale).notPublic : wb.text[job.is_example ? 'exampleStatus' : job.is_mock ? 'mockNotPublic' : 'completedOnly']}</p>
 {:else if job.publication}
   <div class="record-card stack" role="status">
     <p class="flex items-center gap-2 ok-text"><Check size={16} strokeWidth={1.5} aria-hidden="true" /><strong>{text.published}</strong></p>

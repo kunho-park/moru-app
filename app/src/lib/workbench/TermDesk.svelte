@@ -80,7 +80,7 @@
 {/snippet}
 
 {#snippet answer(message: TermMessage)}
-  {@const to = recipient(message, thread, text)}
+  {@const to = recipient(message, thread, text, wb.locale)}
   <div class="message">
     <p class="line">
       <bdi class="term">{message.term}</bdi>
@@ -132,7 +132,7 @@
             {#if turn.from.kind === 'lane'}<GitFork size={13} strokeWidth={1.5} aria-hidden="true" />
             {:else if turn.from.kind === 'checker'}<ScanSearch size={13} strokeWidth={1.5} aria-hidden="true" />
             {:else}<BookA size={13} strokeWidth={1.5} aria-hidden="true" />{/if}
-            {@render party(speaker(turn.from, text))}
+            {@render party(speaker(turn.from, text, wb.locale))}
             {#if turn.kind !== 'answer'}
               <span class="to"><ArrowRight size={12} aria-hidden="true" /><span class="sr-only">→</span>{turn.kind === 'question' ? text.agent : text.channel}</span>
             {/if}

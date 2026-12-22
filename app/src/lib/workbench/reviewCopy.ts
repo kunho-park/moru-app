@@ -64,6 +64,17 @@ const words = {
   mergeFailed: ['검수 정리가 실패해서 제안끼리 표기를 맞추지 못했어요.', 'Merging the reviews failed, so the suggestions may name the same thing differently.', '確認の統合に失敗したため、提案どうしの表記をそろえられませんでした。', '合并审校失败，建议之间的译名未能统一。'],
   stale: ['미리보기 뒤에 바뀐 줄', 'Changed since preview', 'プレビュー後に変更', '预览后已更改'],
   sourceChanged: ['원문이 바뀐 줄', 'Source changed', '原文が変わった行', '原文已更改'],
+  // What a translated copy of a map can't take.
+  mapSign: ['표지판보다 긴 글', 'Too long for the sign', '看板に収まらない長さ', '超出告示牌长度'],
+  mapHangingSign: ['매다는 표지판보다 긴 글', 'Too long for the hanging sign', '吊り看板に収まらない長さ', '超出悬挂式告示牌长度'],
+  mapPage: ['책 한 쪽보다 긴 글', 'Too long for one book page', '本の 1 ページに収まらない長さ', '超出一页书的长度'],
+  mapLines: ['원문의 {n}줄과 줄 나눔이 다름', 'Lines differ from the source’s {n}', '原文の {n} 行と行の分け方が違う', '分行与原文的 {n} 行不同'],
+  mapOrder: ['서식 · 값의 순서가 바뀜', 'Styled parts or values out of order', '書式・値の順番が変わった', '格式或数值的顺序有变化'],
+  mapPlace: ['값 옆에 글을 넣을 자리가 없음', 'No room for words beside a value', '値の隣に文を入れられない', '数值旁没有可放文字的位置'],
+  mapEvent: ['누르는 부분이 비어 있음', 'The clickable part is empty', 'クリックする部分が空', '可点击的部分为空'],
+  mapSelector: ['@p 같은 선택자가 바뀜', 'A selector such as @p changed', '@p などのセレクターが変わった', '@p 等选择器有变化'],
+  mapSameName: ['명령어가 구분하는 다른 이름과 같은 번역', 'Same as another name that commands tell apart', 'コマンドが区別する別の名前と同じ翻訳', '与命令需要区分的另一名称相同'],
+  mapUnwritable: ['이 자리에 쓸 수 없는 글', 'Can’t be written there', 'ここには書けない文', '无法写入此处的文本'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 export type ReviewCopy = Record<keyof typeof words, string>;
 const columns: Record<Locale, number> = {ko: 0, en: 1, ja: 2, 'zh-CN': 3};

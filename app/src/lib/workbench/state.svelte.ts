@@ -8,8 +8,9 @@ import {
   basename, errorDetail,
   type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
   type PublicationEvent,
-  type Locale, type PreviousPreview, type Scan, type Settings, type ExportOptions, type StartEstimate,
+  type Locale, type MapCopy, type PreviousPreview, type Scan, type Settings, type ExportOptions, type StartEstimate,
 } from './ipc';
+import { mapCause } from './mapCopy';
 import { JobRun } from './run.svelte';
 import { passingRows, retriedStats } from './publication';
 import { ReviewDesk } from './ReviewDesk.svelte';
@@ -19,7 +20,7 @@ import type { ToolGroup } from './toolboxCopy';
 import { chatState, runTool, stopReply, ToolCard, Turn, type TurnStop } from './chatTools.svelte';
 
 export type Surface = 'lanes' | 'terms' | 'review' | 'log' | 'publish';
-export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'pause' | 'cancel' | 'pictures' | 'world' | 'toolbox';
+export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'pause' | 'cancel' | 'pictures' | 'map' | 'toolbox';
 export type SettingsPage = 'account' | 'models' | 'translation' | 'settings' | 'export' | 'glossary' | 'shortcuts';
 /** `page` picks a settings page; `tools` a toolbox group; `export` the export window's options. */
 export type DialogRequest = { kind: WindowName; id: string | null; text?: string; run?: JobRun; page?: SettingsPage; tools?: ToolGroup; export?: ExportOptions };
@@ -187,6 +188,8 @@ export class WorkbenchState {
     return counts ? counts.failed + counts.warning : (this.run?.result?.stats.failed_entries ?? this.run?.failures) || null;
   }
   #lastExports = new SvelteMap<string, ExportResult>();
+  /** The copy of a job's map saved last in this session, and what it kept in the source language. */
+  mapCopies = new SvelteMap<string, MapCopy>();
   exportHandoffId = $state<string | null>(null);
   dialog = $state.raw<DialogRequest | null>(null);
   setup = $state(false);
@@ -293,6 +296,8 @@ export class WorkbenchState {
    * keeps the old export; a quiet check on opening a job shows neither
    * progress nor errors. */
   async refreshExport(id: string, quiet = false): Promise<void> {
+    // A map's copy is the person's own world from the moment it is saved.
+    if (this.jobs.find(job => job.id === id)?.is_map) return;
     if (this.#refreshing.has(id)) {
       // A change may have landed after the running check read the journal.
       if (!quiet) this.#refreshAgain.add(id);
@@ -472,6 +477,18 @@ export class WorkbenchState {
     return result;
   }
 
+  /** Save a translated copy of the job's map: a world folder of its own, or a zip to share. */
+  async saveMap(id: string, zip: boolean): Promise<MapCopy | null> {
+    const saved = await this.serial(id, () => this.client.call('export_map', { id, zip }));
+    if (saved) {
+      this.mapCopies.set(id, saved);
+      this.#lastExports.set(id, { directory: saved.directory, files: zip ? [saved.path] : [], automatic: false, open_error: saved.open_error });
+      const job = this.jobs.find(item => item.id === id);
+      if (job) this.#upsert({ ...job, export_directory: saved.directory, export_automatic: false });
+    }
+    return saved;
+  }
+
   async openExportFolder(id: string): Promise<void> {
     const receipt = this.lastExport(id);
     let open_error: string | null = null;
@@ -539,6 +556,7 @@ export class WorkbenchState {
       this.exporting.delete(id);
       this.#threads.delete(id);
       this.#lastExports.delete(id);
+      this.mapCopies.delete(id);
       this.#refreshAgain.delete(id);
       this.applies.forget(id);
       const timer = this.#refreshTimers.get(id);
@@ -680,6 +698,11 @@ export class WorkbenchState {
     return this.#attach(() => this.client.call(example ? 'choose_example' : 'choose_folder', {}), example);
   }
 
+  /** Attach a map: its world folder, or the zip it is shared as. */
+  async attachMap(zip: boolean): Promise<boolean> {
+    return this.#attach(() => this.client.call('choose_map', { zip }), false);
+  }
+
   async attachLauncher(id: string): Promise<boolean> {
     this.launcherError = null;
     return this.#attach(() => this.client.call('select_launcher_instance', { id }), false, true);
@@ -732,14 +755,15 @@ export class WorkbenchState {
     this.scan = null;
     this.scanning = true;
     // moru.gg is asked alongside the check; the start row waits briefly for its answer.
-    const lookup = this.settings?.check_existing && this.webOrigin && !this.example ? folder : null;
+    const map = this.selectedInstance?.map ?? false;
+    const lookup = this.settings?.check_existing && this.webOrigin && !this.example && !map ? folder : null;
     if (lookup) this.existing.ask(lookup, pair.target);
     try {
       const result = await this.client.call('scan_selected', pair);
       if (lookup) await this.existing.settle(lookup, pair.target);
       if (folder !== this.folder || models !== estimateModels(this.settings)) return false;
       this.scan = result;
-      if (folder && this.settings?.translation.reuse_previous && !this.example) {
+      if (folder && this.settings?.translation.reuse_previous && !this.example && !map) {
         // Arrives after the start row: the row then says what is kept.
         void this.client.call('previous_translation', { folder, ...pair })
           .then(preview => { if (this.scan === result) this.previous = preview ? { scan: result, preview } : null; }, () => {});
@@ -778,7 +802,9 @@ export class WorkbenchState {
   close(): void { this.dialog = null; }
 
   notify(title: Key, error?: unknown): void {
-    this.notice = error == null ? { title } : { title, detail: errorDetail(error) };
+    if (error == null) { this.notice = { title }; return; }
+    const detail = errorDetail(error);
+    this.notice = { title, cause: mapCause(detail, this.locale) ?? undefined, detail };
   }
 
   /** `slow`: the start row's 느긋하게 choice for a new job; unset takes the settings default. */
@@ -787,7 +813,8 @@ export class WorkbenchState {
     const resume = resumeId ? this.jobs.find(({ id }) => id === resumeId) : null;
     if (resumeId ? !resume || !this.canResume(resume) : !this.checked?.entries || !this.settings?.translate_model) return;
     const example = resume ? resume.is_example : this.example;
-    allowUpload = allowUpload && !example && (!resume || resume.auto_publish) && Boolean(this.settings?.auto_upload && this.webOrigin);
+    const map = resume ? resume.is_map : this.selectedInstance?.map;
+    allowUpload = allowUpload && !example && !map && (!resume || resume.auto_publish) && Boolean(this.settings?.auto_upload && this.webOrigin);
     const run = new JobRun();
     const draft = this.#draft;
     let id = resumeId;
@@ -938,7 +965,7 @@ export class WorkbenchState {
 
   /** Publish a completed job, or send reviewed changes made after it was published. */
   async publish(job: Job): Promise<void> {
-    if (job.is_example || job.is_mock || job.publication_pending || job.state !== 'completed') return;
+    if (job.is_example || job.is_mock || job.is_map || job.publication_pending || job.state !== 'completed') return;
     if (job.publication && !job.publication.changed) return;
     this.publishing.add(job.id);
     try {
@@ -1068,7 +1095,7 @@ export class WorkbenchState {
       case 'export': this.open('export'); break;
       case 'publish': this.open('publish'); break;
       case 'logs': this.#showPane('log'); break;
-      case 'pictures': case 'world': case 'toolbox': this.open(command); break;
+      case 'pictures': case 'map': case 'toolbox': this.open(command); break;
       case 'models': this.open('models'); break;
       case 'settings': this.open('settings'); break;
       case 'account': this.open('account'); break;
@@ -1081,13 +1108,13 @@ export class WorkbenchState {
     return actions.map(([id]) => id).filter(id => {
       switch (id) {
         case 'translate': return !this.live;
-        case 'folder': case 'packs': return !this.attaching && !this.scanning;
+        case 'folder': case 'packs': case 'map': return !this.attaching && !this.scanning;
         case 'scan': return Boolean(this.folder) && !this.attaching && !this.scanning;
         case 'pause': return Boolean(this.live?.canInterrupt && !this.live.signal);
         case 'resume': return this.canResume();
         case 'review': return this.reviewDesk !== null;
         case 'export': return job?.state === 'completed';
-        case 'publish': return job?.state === 'completed' && !job.is_example && !job.is_mock;
+        case 'publish': return job?.state === 'completed' && !job.is_example && !job.is_mock && !job.is_map;
         case 'logs': return Boolean(this.run?.log.length);
         default: return true;
       }
@@ -1113,6 +1140,17 @@ export class WorkbenchState {
   async choosePack(id?: string): Promise<boolean> {
     const attached = id === undefined ? await this.attach() : await this.attachLauncher(id);
     if (attached) await this.checkPack();
+    return attached;
+  }
+
+  /** Attach a map from the map window, which closes, and check it right away. */
+  async chooseMap(zip: boolean): Promise<boolean> {
+    const origin = this.dialog;
+    const attached = await this.attachMap(zip);
+    if (attached) {
+      if (this.dialog === origin) this.close();
+      await this.checkPack();
+    }
     return attached;
   }
 

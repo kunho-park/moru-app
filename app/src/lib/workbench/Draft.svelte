@@ -6,6 +6,8 @@
   import PackMark from './PackMark.svelte';
   import { gameLocales } from './copy';
   import { shownPath } from './ipc';
+  import { mapText } from './mapCopy';
+  import MapFacts from './MapFacts.svelte';
   import { packFacts } from './launcherCopy';
   import type { WorkbenchState } from './state.svelte';
 
@@ -72,7 +74,7 @@
       </div>
       {#if wb.checked}
         <div class="step">
-          <Check aria-hidden="true" /><b>{wb.text.scanned}</b><span>{wb.text.files} {wb.number(wb.checked.files)} · {wb.text.strings} {wb.number(wb.checked.entries)}</span>
+          <Check aria-hidden="true" /><b>{wb.text.scanned}</b><span>{wb.checked.map ? `${mapText(wb.locale).regions} ${wb.number(wb.checked.map.regions)}` : `${wb.text.files} ${wb.number(wb.checked.files)}`} · {wb.text.strings} {wb.number(wb.checked.entries)}</span>
           <button type="button" class="control quiet" disabled={busy} onclick={() => wb.scanSelected()}><RefreshCw size={14} strokeWidth={1.5} aria-hidden="true" />{wb.text.refresh}</button>
         </div>
         <div class="step"><Check aria-hidden="true" /><b>{wb.text.existing}</b><span>{wb.number(wb.checked.existing)} · {wb.text.pending} {wb.number(wb.checked.pending)}</span></div>
@@ -99,6 +101,7 @@
       {:else if !wb.checked.pending}
         <p class="ok-text" role="status">{wb.text.allTranslated}</p>
       {/if}
+      {#if wb.checked.map}<MapFacts {wb} map={wb.checked.map} />{/if}
       {#if wb.checked.unsupported.length}
         <details class="detail-text">
           <summary class="warning-text">{wb.text.unsupported} · {wb.number(wb.checked.unsupported.length)}</summary>

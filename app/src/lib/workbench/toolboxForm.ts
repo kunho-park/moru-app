@@ -73,7 +73,7 @@ export function isPath(kind: ToolKind): boolean {
 
 export function availableJobs(id: string, context: ToolContext): Job[] {
   return context.jobs.filter((job) => {
-    if (id === 'publish') return job.state === 'completed' && !job.is_example && !job.is_mock;
+    if (id === 'publish') return job.state === 'completed' && !job.is_example && !job.is_mock && !job.is_map;
     if (id === 'translate') return job.id !== context.liveId && (job.state === 'paused' || job.state === 'running');
     if (id === 'review retranslate' && job.is_mock) return false;
     if (id.startsWith('review ')) return job.id !== context.liveId;
@@ -187,7 +187,7 @@ export function refreshesJobs(id: string, draft: ToolDraft): boolean {
 
 const positionals: Record<string, readonly string[]> = {
   scan: ['modpack_path'], translate: ['modpack'], publish: ['job'],
-  'lock show': ['path'], 'lock merge': ['base', 'other'], 'bench make-pack': ['dir'], 'llm chat': ['prompt'],
+  'lock show': ['path'], 'lock merge': ['base', 'other'], 'bench make-pack': ['dir'], 'bench make-map': ['dir'], 'llm chat': ['prompt'],
   'auth login': ['provider'], 'auth logout': ['provider'], 'auth status': ['provider'],
   'glossary add': ['source_term', 'target_term'], 'glossary remove': ['source_term'], 'glossary import': ['csv'],
   'glossary harvest': ['source_file', 'target_file'], 'tm lookup': ['text'], 'tm import': ['file'], 'tm import-v1': ['file'],
@@ -254,6 +254,8 @@ const invalid = (key: FormIssue['key'], field?: string): Validation => ({ issue:
 // Bounds the desktop runner applies in addition to the CLI's unsigned integer type.
 export function numberBounds(tool: string, name: string): readonly [number, number] | null {
   if (tool === 'bench make-pack' && name === 'jars') return [0, 500];
+  if (tool === 'bench make-map' && name === 'regions') return [0, 500];
+  if (tool === 'bench make-map' && name === 'chunks') return [1, 1024];
   if (tool === 'translate' && name === 'max_concurrent') return [1, 32];
   if (tool === 'publish' && name === 'curseforge_id') return [1, 2_147_483_647];
   if (tool === 'llm chat' && name === 'max_tokens') return [1, 128_000];

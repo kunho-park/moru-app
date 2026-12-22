@@ -1,5 +1,4 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
-import type { WorldChange, WorldProposal, WorldScan } from './worldCopy';
 import type { ToolSpec, ToolPickerResult, ToolStream, ToolEvent, ToolResult } from './toolboxForm';
 
 export type Locale = 'ko' | 'en' | 'ja' | 'zh-CN';
@@ -61,7 +60,9 @@ export type LauncherRoot = { launcher: LauncherId; path: string | null; custom: 
 /** `name` is the launcher's own name for the pack, else its folder name. */
 export type LauncherInstance = { id: string; launcher: LauncherId; name: string; path: string } & Omit<InstanceMetadata, 'name'>;
 export type LauncherList = { roots: LauncherRoot[]; instances: LauncherInstance[] };
-export type InstanceMetadata = {name:string|null; version:string|null; minecraft_version:string|null; loader:string|null; icon:string|null};
+export type InstanceMetadata = {name:string|null; version:string|null; minecraft_version:string|null; loader:string|null; icon:string|null;
+  /** A Minecraft map, not a modpack. */
+  map?: boolean};
 export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
 export type ChatGptProfile = { id: string; label: string; active: boolean };
 export type Usage = { calls: number; input: number; output: number; cache_read: number; cache_write: number; cost: number };
@@ -91,6 +92,8 @@ export type Job = {
   api_price_known: boolean;
   is_example: boolean;
   is_mock: boolean;
+  /** Translates a Minecraft map: its result is a copy the person saves, never an export or a publication. */
+  is_map?: boolean;
   /** Started slow (느긋하게): its lane calls go to the provider's batch endpoint. */
   slow?: boolean;
   auto_publish: boolean;
@@ -143,7 +146,24 @@ export type Scan = LanguagePair & StartEstimate & {
   /** Mods whose classes hold display text no language file reaches; the biggest first. */
   hardcoded?: Hardcoded[];
   minecraft_version: string | null;
+  /** What a map holds; absent for a modpack. */
+  map?: MapInfo | null;
 };
+/** Why a text of a map stays in the source language. `refused`: `detail` has the translation's faults, a line each. */
+export type MapReason = 'command' | 'unread_command' | 'stored' | 'texture' | 'unread_chunks' | 'game' | 'refused' | 'untranslated';
+/** `count`: how often it stands in the map. `place`: one of them, `<review file>#<key>`. */
+export type MapLeft = { text: string; reason: MapReason; detail: string | null; count: number; place: string };
+export type MapInfo = {
+  name: string; release: string | null; regions: number; chunks: number;
+  /** Places with text by what holds it: `signs`, `book_pages`, `functions`… */
+  sources: Record<string, number>;
+  /** `compressions`: chunks by a compression only a mod or a server knows. */
+  unreadable: { compressions: Record<string, number>; damaged_chunks: number; files: string[] };
+  /** Names and texts that stay whatever is translated. */
+  left: MapLeft[];
+};
+/** A translated copy of a map. `directory`: the folder that opens — the copy, or the one its zip is in. */
+export type MapCopy = { directory: string; path: string; zip: boolean; translated: number; left: MapLeft[]; open_error: string | null };
 export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; efforts?:readonly ModelEffort[] };
 export type ExportOptions = { bilingual: boolean; per_mod: boolean };
 export type ExportKind = 'resource_pack' | 'overrides' | 'resource_pack_bilingual' | 'overrides_bilingual' | 'moru_lock' | 'mod_pack';
@@ -159,7 +179,7 @@ export type Applied = {
   datapack: { place: 'loader'; folder: string } | { place: 'worlds'; worlds: number } | { place: 'manual' } | null;
 };
 export type ApplyState = {
-  blocked: 'not_completed' | 'example' | 'no_instance' | 'moved' | null;
+  blocked: 'not_completed' | 'example' | 'map' | 'no_instance' | 'moved' | null;
   instance: string | null; game: GameState; language: string | null; can_enable: boolean;
   applied: Applied | null; other_job: boolean;
 };
@@ -341,9 +361,10 @@ type Commands = {
   picture_analyze: [{id:string; model:string; source:string; target:string}, PictureRegion[]];
   picture_preview: [{id:string; regions:PictureRegion[]; mode:'box'|'redraw'; model:string; target:string; overlay:string|null},{token:string; png:string}];
   picture_save: [{id:string; token:string},string|null];
-  world_scan: [Empty, WorldScan|null];
-  world_translate: [{digest:string;source:string;target:string;model:string},WorldProposal];
-  world_copy: [{digest:string;changes:WorldChange[]},string|null];
+  /** Attaches a map like a modpack folder: a world folder, or with `zip` the zip it is shared as. */
+  choose_map: [{ zip: boolean }, string | null];
+  /** Asks for a folder and saves the job's translated map in it under a name of its own. */
+  export_map: [JobArg & { zip: boolean }, MapCopy | null];
   save_settings: [{ settings: Settings }, Settings];
   set_provider_key: [{ provider: string; key: string }, null];
   /** `key`: absent keeps the saved one, empty removes it. An empty `url` forgets the server. */

@@ -160,7 +160,7 @@
           <time class="mono subtle" datetime={new Date(time).toISOString()}>{wb.time(time)}</time>
           <div class="min-w-0">
             {#if message.event === 'progress'}
-              <strong title={message.file}>{laneName(message.file)}</strong>
+              <strong title={message.file}>{laneName(message.file, wb.locale)}</strong>
               <p class="mono subtle">{wb.number(message.done)} / {wb.number(message.total)}</p>
             {:else}
               <strong>{message.event === 'preparing' ? text[message.phase] : wb.text[message.event]}</strong>
@@ -170,7 +170,7 @@
             {:else if message.event === 'plan'}
               <p class="factline">{wb.text.strings} {wb.number(message.total)} · {wb.text.settled} {wb.number(message.settled)}</p>
             {:else if message.event === 'batch_started'}
-              <p class="mono subtle">#{message.request_id} · {laneName(message.file)} · {wb.number(message.entries)}</p>
+              <p class="mono subtle">#{message.request_id} · {laneName(message.file, wb.locale)} · {wb.number(message.entries)}</p>
             {:else if message.event === 'batch_finished'}
               <p class="mono subtle">#{message.request_id}</p>
             {:else if message.event === 'entry_failed'}
@@ -250,14 +250,14 @@
           {@const file = run.files.get(path)}
           {@const previous = last.get(path)}
           {@const asks = asking?.has(path) ?? false}
-          <div class="lane" role="group" aria-label={`${laneName(path)}${asks ? ` · ${termText.asking}` : ''}`}>
+          <div class="lane" role="group" aria-label={`${laneName(path, wb.locale)}${asks ? ` · ${termText.asking}` : ''}`}>
             <div class="lane-heading">
-              <i class="dot"></i><strong title={path}>{laneName(path)}</strong>
+              <i class="dot"></i><strong title={path}>{laneName(path, wb.locale)}</strong>
               {#if asks}<span class="asking">{termText.asking}</span>{/if}
               {#if file}<span>{wb.number(file.done)} <em>/ {wb.number(file.total)}</em></span>{/if}
             </div>
             <span class="path-tail lane-path mono" title={path}><bdi>{path}</bdi></span>
-            {#if file && file.total > 0}<progress class="run-meter" max={file.total} value={file.done} aria-label={laneName(path)}></progress>{/if}
+            {#if file && file.total > 0}<progress class="run-meter" max={file.total} value={file.done} aria-label={laneName(path, wb.locale)}></progress>{/if}
             {#each requests as row (row.task.request_id)}
               <button type="button" class="request-link" title={lanes.replies} onclick={() => showReply(row.task.request_id)}>
                 <span>{text[row.task.stage]} · {text.request} #{wb.number(row.task.request_id)}</span>
@@ -324,9 +324,9 @@
         <li class="compact-row">
           {#if complete}<Check size={13} strokeWidth={1.5} class="ok-text" />{:else}<Clock3 size={13} strokeWidth={1.5} />{/if}
           {#if reply}
-            <button type="button" class="file-name" title={`${path} · ${lanes.replies}`} onclick={() => showReply(reply.task.request_id)}><bdi>{laneName(path)}</bdi><ChevronRight size={12} /></button>
+            <button type="button" class="file-name" title={`${path} · ${lanes.replies}`} onclick={() => showReply(reply.task.request_id)}><bdi>{laneName(path, wb.locale)}</bdi><ChevronRight size={12} /></button>
           {:else}
-            <span class="file-name" title={path}><bdi>{laneName(path)}</bdi></span>
+            <span class="file-name" title={path}><bdi>{laneName(path, wb.locale)}</bdi></span>
           {/if}
           <span class="path-tail row-path mono" title={path}><bdi>{path}</bdi></span>
           {#if file}<span class="compact-count">{wb.number(file.done)} / {wb.number(file.total)}</span>{/if}

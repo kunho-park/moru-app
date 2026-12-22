@@ -172,14 +172,14 @@
     <div class="tool-launch">
       <button type="button" class="side-action" title={wb.text.toolbox} aria-label={wb.text.toolbox}
         onclick={() => wb.open('toolbox')}><Wrench size={16} strokeWidth={1.5} /><span class="side-label">{wb.text.toolbox}</span></button>
-      <button type="button" class="icon-control quiet more" aria-label={`${wb.text.pictures} · ${wb.text.world}`} aria-expanded={extraTools}
+      <button type="button" class="icon-control quiet more" aria-label={`${wb.text.pictures} · ${wb.text.map}`} aria-expanded={extraTools}
         onclick={() => (extraTools = !extraTools)}><ChevronDown strokeWidth={1.5} size={14} /></button>
     </div>
     {#if extraTools}
     <button type="button" class="side-action" title={wb.text.pictures} aria-label={wb.text.pictures}
       onclick={() => wb.open('pictures')}><Image size={16} strokeWidth={1.5} /><span class="side-label">{wb.text.pictures}</span></button>
-    <button type="button" class="side-action" title={wb.text.world} aria-label={wb.text.world}
-      onclick={() => wb.open('world')}><Map size={16} strokeWidth={1.5} /><span class="side-label">{wb.text.world}</span></button>
+    <button type="button" class="side-action" title={wb.text.map} aria-label={wb.text.map}
+      onclick={() => wb.open('map')}><Map size={16} strokeWidth={1.5} /><span class="side-label">{wb.text.map}</span></button>
     {/if}
   </div>
   <div class="sidebar-foot">

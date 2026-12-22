@@ -151,6 +151,17 @@ const rules: Rule[] = [
   [/: the row changed after preview; generate a new preview$/, (_, t) => t.stale],
   [/: the source row is missing or has changed$/, (_, t) => t.sourceChanged],
   [/^(?:Select 1–24 failed or warning rows for AI review|Only current failed or warning rows can be sent for AI review)\.$/, (_, t) => t.noEligible],
+  // What a translated copy of a map can't take, as moru-core's `world/text.rs` says it.
+  [/^text is too long for a sign \(/, (_, t) => t.mapSign],
+  [/^text is too long for a hanging sign \(/, (_, t) => t.mapHangingSign],
+  [/^text is too long for a book page \(/, (_, t) => t.mapPage],
+  [/^text must keep its (\d+) lines, blank ones included$/, (m, t) => t.mapLines.replace('{n}', m[1]!)],
+  [/^the styled pieces changed order;/, (_, t) => t.mapOrder],
+  [/^there are words beside a value where the source has none;/, (_, t) => t.mapPlace],
+  [/^a piece that can be clicked is empty;/, (_, t) => t.mapEvent],
+  [/^target selectors \(@p, @a\) changed;/, (_, t) => t.mapSelector],
+  [/^another name in this map has the same translation,/, (_, t) => t.mapSameName],
+  [/^text can't be written in every place its source stands in$/, (_, t) => t.mapUnwritable],
 ];
 
 /** Translate known native messages; `source` maps protected tokens back to its literals. Unknown provider text stays under details. */

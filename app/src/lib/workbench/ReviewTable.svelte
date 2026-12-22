@@ -57,7 +57,7 @@
   <thead><tr><th scope="col"><input type="checkbox" aria-label={wb.text.selectShown} checked={pageSelected} indeterminate={!pageSelected && visible.some(r => d.selection.has(rowKey(r.id)))} disabled={!!d.busy || !visible.length} onchange={e => { for (const r of visible) d.select(r,e.currentTarget.checked); d.clearDraft(); }} /></th><th scope="col"><span class="sr-only">{wb.text.review}</span></th><th scope="col">{wb.text.source} · {job.source}</th><th scope="col">{wb.text.target} · {job.target}</th><th scope="col"><span class="sr-only">{wb.text.edit}</span></th></tr></thead>
   {#each groups as [file,items] (file)}
     {@const info = fileStats.get(file)}
-    {@const name = laneName(file)}
+    {@const name = laneName(file, wb.locale)}
     <tbody><tr class="file"><th colspan="5" scope="rowgroup"><button aria-expanded={!shut(file)} onclick={() => shut(file) ? closed.delete(file) : closed.add(file)}>
       {#if shut(file)}<ChevronRight size={13} />{:else}<ChevronDown size={13} />{/if}{#if name}<b>{name}</b>{/if}<code title={file}>{file}</code><span class="stats">{#if info?.failed}{wb.text.failed} {wb.number(info.failed)}{/if}{#if info?.warning}{info.failed ? ' · ' : ''}{wb.text.warning} {wb.number(info.warning)}{/if}</span>
     </button></th></tr>

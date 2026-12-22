@@ -59,6 +59,24 @@ test('diagnostics localize native evidence and name the placeholder the source s
   expect(diagnostic('unknown response from the provider', t)).toBeNull();
 });
 
+test('what a map can not take is named without the raw message', () => {
+  const t = reviewCopy('en');
+  for (const [message, line] of [
+    ['text is too long for a sign (4 lines of about 10 full-width or 15 Latin characters); shorten it', t.mapSign],
+    ['text is too long for a hanging sign (4 lines of about 6 full-width or 10 Latin characters); shorten it', t.mapHangingSign],
+    ['text is too long for a book page (14 lines); shorten it', t.mapPage],
+    ['text must keep its 4 lines, blank ones included', 'Lines differ from the source’s 4'],
+    ['the styled pieces changed order; keep every tag and value in the order of the source', t.mapOrder],
+    ['there are words beside a value where the source has none; move them to where the source has words', t.mapPlace],
+    ['a piece that can be clicked is empty; keep words in it', t.mapEvent],
+    ['target selectors (@p, @a) changed; keep them exactly as in the source', t.mapSelector],
+    ['another name in this map has the same translation, and a command tells them apart; use a different one', t.mapSameName],
+    ["text can't be written in every place its source stands in", t.mapUnwritable],
+  ] as const) expect(diagnostic(message, t)).toBe(line);
+  // Where a message's pieces meet is marked, and the marks are chips like any tag.
+  expect(placeholderParts('Click <click:2>here<3> to join %1$s')).toEqual(['Click ', '<click:2>', 'here', '<3>', ' to join ', '%1$s', '']);
+});
+
 test('a row reads as one line per problem, with the raw catch-alls folded away', () => {
   const t = reviewCopy('ko');
   // Colour codes are counted by two native checks; the restorer repeats a token count.

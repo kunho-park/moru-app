@@ -40,7 +40,7 @@ is running (*Update · Translating* …).
 You need one model:
 
 - an API key: OpenAI, Anthropic, Google Gemini, DeepSeek, xAI, Mistral, Groq, OpenRouter, Qwen, Kimi, GLM, MiniMax and more
-- a ChatGPT plan, through *Continue with ChatGPT*
+- a ChatGPT plan, the free one included: *Continue with ChatGPT* or *Sign in with Codex*
 - a local runner: Ollama, LM Studio, vLLM, llama.cpp or LiteLLM
 - any OpenAI-compatible server: *Custom server*, with its address and a key if it needs one
 
@@ -109,13 +109,15 @@ a chat model, `/` commands and a few fixed phrases such as `<pack> 번역해줘`
 
 ### Models and spending
 
-- **Connect:** *Continue with ChatGPT* uses [OpenAI's sign-in for local apps](https://developers.openai.com/siwc/token-sharing-open-source/sign-in);
-  plan usage is quota, and reaching a limit never switches to API-key billing ([manage usage](https://chatgpt.com/settings/usage)).
+- **Connect:** *Continue with ChatGPT* uses [OpenAI's sign-in for local apps](https://developers.openai.com/siwc/token-sharing-open-source/sign-in).
+  If OpenAI does not offer it to your account or workspace, *Sign in with Codex* connects the same plan, in the browser or with a code.
+  Plan usage is quota, and reaching a limit never switches to API-key billing ([manage usage](https://chatgpt.com/settings/usage)).
   Claude and the others connect with an API key. Chatting with a paid model asks once per model; revoke it under
   *Settings → Models → Allowed chat models*. Local models never ask.
 - **Roles and presets:** chat, translation, terms, review, merging reviews and summaries each take a model.
   *Presets* (*Cheap · Balanced · Quality · Local only*, or *Save current roles*) fill every role from your connected
-  providers, and the picker shows why a model can't take a role. *Chat compaction* is *Automatic (50% of window)* or *Custom*.
+  providers, and the picker shows why a model can't take a role. Until you choose, the model moru suggests is
+  preselected. *Chat compaction* is *Automatic (50% of window)* or *Custom*.
 - **Fallbacks:** each role can have up to two, local only to local and cloud only to cloud. A fallback takes over when the
   primary is out of quota, rejects the key, no longer exists, or keeps refusing for 2 minutes. A paid fallback is used only
   when the question you answered names it.

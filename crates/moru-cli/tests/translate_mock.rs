@@ -40,10 +40,10 @@ fn a_quota_pause_resumes_into_a_locked_export() {
     let data = dir.path().join("data");
     let out = dir.path().join("out");
     let broke = dir.path().join("broke.json");
-    // The jar's batch hits a spent account; everything else echoes.
+    // The jar's batch hits the plan's limit; everything else echoes.
     fs::write(
         &broke,
-        r#"{"turns": [{"match": "item.testmod.copper_wand", "error": {"status": 402, "message": "Payment Required: insufficient credits"}}], "then": "echo"}"#,
+        r#"{"turns": [{"match": "item.testmod.copper_wand", "error": {"status": 429, "message": "You have hit your usage limit. Try again in 180 min."}}], "then": "echo"}"#,
     )
     .unwrap();
     let echo = dir.path().join("echo.json");

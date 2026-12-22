@@ -1,4 +1,5 @@
-//! `moru scan`: what a modpack holds to translate, as text or `--json`.
+//! `moru scan`: what a modpack or a map holds to translate, as text or
+//! `--json`.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -84,7 +85,9 @@ fn items(value: &Value) -> &[Value] {
 
 fn print_report(report: &Value) {
     let totals = &report["totals"];
-    println!("Modpack: {}", text(&report["modpack_path"]));
+    let map = &report["map"];
+    let kind = if map.is_null() { "Modpack" } else { "Map" };
+    println!("{kind}: {}", text(&report["modpack_path"]));
     println!(
         "Locales: {} -> {}",
         text(&report["source_locale"]),
@@ -129,6 +132,9 @@ fn print_report(report: &Value) {
             text(&file["category"])
         );
     }
+    if !map.is_null() {
+        print_map(map);
+    }
     if let Some(mods) = report["hardcoded"].as_array() {
         println!("[hardcoded] ({})", mods.len());
         for found in mods {
@@ -143,6 +149,49 @@ fn print_report(report: &Value) {
                 println!("    [{}] {}", text(&string["kind"]), text(&string["text"]));
             }
         }
+    }
+}
+
+fn print_map(map: &Value) {
+    println!(
+        "[map] {} minecraft={} regions={} chunks={}",
+        text(&map["name"]),
+        text(&map["release"]),
+        text(&map["regions"]),
+        text(&map["chunks"])
+    );
+    for (source, count) in map["sources"].as_object().into_iter().flatten() {
+        println!("  {source} {count}");
+    }
+    let unreadable = &map["unreadable"];
+    let damaged = &unreadable["damaged_chunks"];
+    if damaged != 0 {
+        println!("[unreadable] {damaged} damaged chunks");
+    }
+    for (compression, count) in unreadable["compressions"].as_object().into_iter().flatten() {
+        println!("[unreadable] {count} chunks of compression {compression}");
+    }
+    for file in items(&unreadable["files"]) {
+        println!("[unreadable] {}", text(file));
+    }
+    print_left(items(&map["left"]));
+}
+
+/// Text a map keeps in its source language, and why.
+pub(crate) fn print_left(left: &[Value]) {
+    println!("[left] ({})", left.len());
+    for one in left {
+        let detail = match &one["detail"] {
+            Value::String(detail) => format!(": {}", detail.replace('\n', "; ")),
+            _ => String::new(),
+        };
+        println!(
+            "  {}{detail} x{} {} {}",
+            text(&one["reason"]),
+            text(&one["count"]),
+            text(&one["place"]),
+            one["text"]
+        );
     }
 }
 
@@ -168,11 +217,8 @@ fn print_timings(timings: &ScanTimings) {
 }
 
 pub fn run(args: &Args) -> Result<ExitCode, String> {
-    if !args.modpack.is_dir() {
-        eprintln!(
-            "moru: modpack folder does not exist: {}",
-            args.modpack.display()
-        );
+    if !args.modpack.exists() {
+        eprintln!("moru: nothing at {}", args.modpack.display());
         return Ok(ExitCode::from(1));
     }
     let options = ScanOptions {
@@ -183,6 +229,9 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         .scan_with(&args.modpack, &options)
         .map_err(|error| format!("scan failed: {error}"))?;
     let mut report = report(&result);
+    if let Some(map) = &result.map {
+        report["map"] = json!(map);
+    }
     if args.hardcoded {
         report["hardcoded"] = result
             .hardcoded

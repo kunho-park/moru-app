@@ -1,5 +1,6 @@
-//! `moru translate`: translate a modpack's language files as a durable job,
-//! then export the resource pack and overrides with `moru.lock` beside them.
+//! `moru translate`: translate a modpack or a map as a durable job, then
+//! export the resource pack and overrides with `moru.lock` beside them, or a
+//! translated copy of the map.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::process::ExitCode;
 use clap::Args;
 use moru_core::glossary::store::is_locale;
 use moru_core::scanner::{Scanner, minecraft_version};
+use moru_core::world;
 use moru_translate::job::now_ms;
 use moru_translate::prompt::{SpeechLevel, TermStyle};
 use moru_translate::{
@@ -18,7 +20,8 @@ use serde_json::json;
 
 #[derive(Args)]
 pub struct TranslateArgs {
-    /// The modpack folder. Optional with `--resume` (the job knows it).
+    /// The modpack folder, or a map's world folder or zip. Optional with
+    /// `--resume` (the job knows it).
     modpack: Option<PathBuf>,
     /// Target Minecraft locale.
     #[arg(long)]
@@ -42,7 +45,8 @@ pub struct TranslateArgs {
     /// data directory).
     #[arg(long)]
     data_dir: Option<PathBuf>,
-    /// Export directory (default: the job's `export/`).
+    /// Export directory (default: the job's `export/`). A map's copy goes
+    /// into it; a new path is the copy itself, a zip when it ends in `.zip`.
     #[arg(long)]
     out: Option<PathBuf>,
     /// Neither read nor fill the translation memory.
@@ -72,7 +76,7 @@ fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
     let modpack = args
         .modpack
         .as_ref()
-        .ok_or("a modpack folder is required")?;
+        .ok_or("a modpack folder or a map is required")?;
     let source = args
         .source
         .as_deref()
@@ -105,6 +109,7 @@ fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
             .clone()
             .or_else(|| minecraft_version::detect(&modpack)),
         no_tm: args.no_tm,
+        map: world::holds_save(&modpack)?,
         ..JobOptions::default()
     };
     let now = now_ms();
@@ -256,9 +261,19 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         ))
         .map_err(|e| e.to_string())?;
 
+    let map = record.options.map;
+    // Half a map is no copy to play, and it would take the finished one's place.
+    let copied = (map && outcome.stop == Stop::Completed)
+        .then(|| {
+            let own = job.dir.join("export");
+            if args.out.is_none() {
+                std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
+            }
+            moru_runtime::export_map(&job, args.out.as_ref().unwrap_or(&own))
+        })
+        .transpose()?;
     let out = args.out.clone().unwrap_or_else(|| job.dir.join("export"));
-    let generated = outcome
-        .has_result()
+    let generated = (!map && outcome.has_result())
         .then(|| {
             moru_translate::export(
                 &record,
@@ -287,16 +302,16 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
             "lock": generated.lock_path,
             "errors": generated.errors,
         })),
+        "map": copied,
     });
     println!(
         "{}",
         serde_json::to_string_pretty(&summary).expect("a summary serializes")
     );
-    Ok(
-        if generated.is_some_and(|g| g.errors.is_empty()) && outcome.stats.failed_entries == 0 {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        },
-    )
+    let exported = copied.is_some() || generated.is_some_and(|g| g.errors.is_empty());
+    Ok(if exported && outcome.stats.failed_entries == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }

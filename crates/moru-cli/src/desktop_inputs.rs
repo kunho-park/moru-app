@@ -71,6 +71,15 @@ pub fn directory(path: &Path) -> Result<PathBuf, String> {
     canonical_entry(path, true)
 }
 
+/// Resolve what was selected to translate: a folder, or the zip of a map.
+pub fn source(path: &Path) -> Result<PathBuf, String> {
+    let zipped = path.is_file()
+        && path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+    canonical_entry(path, !zipped)
+}
+
 /// Resolve an existing regular file named by untrusted data under the selected root.
 pub fn confined_file(root: &Path, relative: &str) -> Result<PathBuf, String> {
     let root = directory(root)?;

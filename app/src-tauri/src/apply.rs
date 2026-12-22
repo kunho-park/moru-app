@@ -23,10 +23,13 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use moru_core::archive::Overlay;
+use moru_core::cause::cause;
 use moru_core::golden::validate_relative_path;
+use moru_core::lock::Lock;
+use moru_core::output::{OVERRIDES_DIRNAME, RESOURCEPACK_DIRNAME};
 use moru_runtime::{ExportKind, ManualExportOptions};
 use moru_translate::job::now_ms;
-use moru_translate::review::Review;
+use moru_translate::review::{Review, Withheld, WithheldFile};
 use moru_translate::{JobDir, JobState};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
@@ -121,8 +124,11 @@ pub struct Applied {
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ApplyOutcome {
+    /// `withheld`: what the instance goes without. Its files are the
+    /// instance's own, or the job's where the export already left them out.
     Applied {
         applied: Applied,
+        withheld: Withheld,
     },
     /// The game is running there: nothing was written.
     Running,
@@ -182,6 +188,10 @@ struct AppliedNote {
     grant: DirectoryGrant,
     /// SHA-256 of the receipt as written.
     receipt: String,
+    /// And of the shorter one that replaces it when some files could not be
+    /// written. Both undo: a file never written is as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revised: Option<String>,
 }
 
 impl Workbench {
@@ -279,7 +289,7 @@ impl Workbench {
         let root = open_root(&instance.grant)?;
         let game = game_folder(&root).map_err(detail)?;
         state.game = game::state(&path.join(game));
-        if let Some(text) = read_options(&root, game)? {
+        if let Some(text) = read_options(&root, game) {
             state.language = options::language(&text);
             state.can_enable = options::readable(&text);
         }
@@ -341,33 +351,46 @@ impl Workbench {
         let version = job.record.options.minecraft_version.as_deref();
         let format = moru_core::output::pack_format_for_minecraft_version(version, u32::MAX);
         let lang = language.then(|| options::game_language(&job.record.target, format <= 2));
-        let mut plan = Plan::default();
+        let lock = file(ExportKind::MoruLock).ok_or("The export has no translation record.")?;
+        let rows = Rows(Lock::read(lock).map_err(detail)?);
+        let mut plan = Plan::new(&root, game);
         if let Some(overrides) = file(ExportKind::Overrides) {
-            plan.overrides(overrides, &root, game)?;
+            plan.overrides(overrides, &rows)?;
         }
         if let Some(pack) = file(ExportKind::ResourcePack) {
-            plan.resource_pack(game, pack)?;
+            plan.resource_pack(pack, &rows)?;
         }
-        plan.options(&root, game, lang.as_deref(), format <= 3)?;
-        if plan.steps.is_empty() {
-            return Err("No installable translations in this job.".into());
+        plan.options(lang.as_deref(), format <= 3);
+        let nothing = |left_out: Vec<WithheldFile>| {
+            let mut withheld = exported.withheld.clone();
+            withheld.files.extend(left_out);
+            format!("no installable translations in this job: {withheld}")
+        };
+        if !plan.installs() {
+            return Err(nothing(plan.left_out));
         }
-        plan.inspect(&root)?;
         // The export took a while: look again right before writing.
         if let Some(outcome) = refusal(game::state(&game_path), game_closed) {
             return Ok(outcome);
         }
         let store = Store::fresh(job).map_err(detail)?;
-        let receipt = plan.backup(&root, &store, revision)?;
-        let digest = store.write_receipt(&receipt).map_err(detail)?;
-        notes.put(
-            NOTE,
-            Some(AppliedNote {
-                grant,
-                receipt: digest,
-            }),
-        )?;
-        if let Err(error) = plan.install(&root) {
+        let mut receipt = plan.backup(&store, revision)?;
+        let written = serde_json::to_vec(&receipt).map_err(detail)?;
+        store.write_receipt(&written).map_err(detail)?;
+        let mut note = AppliedNote {
+            grant,
+            receipt: digest(&written),
+            revised: None,
+        };
+        notes.put(NOTE, Some(&note))?;
+        let installed = plan.install().and_then(|()| {
+            if plan.installs() {
+                Ok(())
+            } else {
+                Err(nothing(std::mem::take(&mut plan.left_out)))
+            }
+        });
+        if let Err(error) = installed {
             // Every file goes back as it was, and the record with it. A record
             // that could not be undone stays, so 되돌리기 can finish it.
             return Err(match revert(&root, &store, &receipt) {
@@ -378,8 +401,18 @@ impl Workbench {
                 Err(undo) => format!("{error} Undo did not finish: {undo}"),
             });
         }
+        if plan.steps.len() < receipt.files.len() {
+            plan.keep_written(&mut receipt);
+            let revised = serde_json::to_vec(&receipt).map_err(detail)?;
+            note.revised = Some(digest(&revised));
+            notes.put(NOTE, Some(&note))?;
+            store.write_receipt(&revised).map_err(detail)?;
+        }
+        let mut withheld = exported.withheld;
+        withheld.files.append(&mut plan.left_out);
         Ok(ApplyOutcome::Applied {
             applied: summary(job, &receipt),
+            withheld,
         })
     }
 
@@ -414,7 +447,7 @@ impl Workbench {
         if note.grant != *grant {
             return Err("The translation was applied to another folder.".into());
         }
-        Store::of(job).receipt(&note.receipt).map(Some)
+        Store::of(job).receipt(&note).map(Some)
     }
 
     /// Whether another job's translation is applied to the instance.
@@ -475,7 +508,7 @@ impl Workbench {
             return Ok(None);
         }
         let store = Store::of(&job);
-        let receipt = store.receipt(&note.receipt)?;
+        let receipt = store.receipt(&note)?;
         let root = open_root(&note.grant)?;
         let mut overlay = Overlay::default();
         for file in &receipt.files {
@@ -695,25 +728,42 @@ fn at<T>(
     then(held.as_ref().unwrap_or(root), name).map(Some)
 }
 
-fn read_options(root: &Dir, game: &str) -> Result<Option<String>, String> {
-    let read = at(root, &inside(game, OPTIONS), None, |dir, name| {
-        match dir.entry(name)? {
-            Entry::File(_) => {}
-            Entry::Missing => return Ok(None),
-            Entry::Other => return Err(io::Error::other(format!("{OPTIONS} is not a plain file"))),
-        }
+/// The game's options; none when there are none the app can read and write
+/// back: a missing file, a link, or one the game could not have written.
+fn read_options(root: &Dir, game: &str) -> Option<String> {
+    let bytes = at(root, &inside(game, OPTIONS), None, |dir, name| {
         let mut bytes = Vec::new();
         dir.read(name)?
             .take(MAX_OPTIONS + 1)
             .read_to_end(&mut bytes)?;
-        Ok(Some(bytes))
+        Ok(bytes)
     })
-    .map_err(detail)?
-    .flatten();
-    // A file the game could not have written is left alone.
-    Ok(read
-        .filter(|bytes| bytes.len() as u64 <= MAX_OPTIONS)
-        .and_then(|bytes| String::from_utf8(bytes).ok()))
+    .ok()??;
+    (bytes.len() as u64 <= MAX_OPTIONS)
+        .then(|| String::from_utf8(bytes).ok())
+        .flatten()
+}
+
+/// How many translated rows each exported file has.
+struct Rows(Lock);
+
+impl Rows {
+    fn overrides(&self, name: &str) -> usize {
+        self.0
+            .files()
+            .get(&format!("{OVERRIDES_DIRNAME}/{name}"))
+            .map_or(0, |file| file.entries().len())
+    }
+
+    fn resource_pack(&self) -> usize {
+        let tree = format!("{RESOURCEPACK_DIRNAME}/");
+        self.0
+            .files()
+            .iter()
+            .filter(|(id, _)| id.starts_with(&tree))
+            .map(|(_, file)| file.entries().len())
+            .sum()
+    }
 }
 
 enum Source {
@@ -726,42 +776,121 @@ struct Step {
     role: Role,
     source: Source,
     after: String,
+    /// The translated rows it brings.
+    rows: usize,
     /// The file being replaced, when there is one.
     keep: Option<Keep>,
-    before: Option<(String, String)>,
 }
 
-#[derive(Default)]
-struct Plan {
+/// What applying writes. A file that can't be written is left out with its
+/// reason, and the rest is applied without it.
+struct Plan<'a> {
+    root: &'a Dir,
+    game: &'a str,
     steps: Vec<Step>,
+    left_out: Vec<WithheldFile>,
+    /// Paths taken so far, folded: Windows and macOS see one file for both
+    /// spellings.
+    taken: HashSet<String>,
     resource_pack: Option<String>,
     options: Option<options::Edit>,
+    /// Folders to make, parents first.
     dirs: Vec<String>,
     datapack: Option<Datapack>,
 }
 
-impl Plan {
-    fn add(
-        &mut self,
-        path: String,
-        role: Role,
-        source: Source,
-        after: String,
-    ) -> Result<(), String> {
-        validate_relative_path(&path).map_err(detail)?;
-        self.steps.push(Step {
-            path,
-            role,
-            source,
-            after,
-            keep: None,
-            before: None,
+impl<'a> Plan<'a> {
+    fn new(root: &'a Dir, game: &'a str) -> Self {
+        Self {
+            root,
+            game,
+            steps: Vec::new(),
+            left_out: Vec::new(),
+            taken: HashSet::new(),
+            resource_pack: None,
+            options: None,
+            dirs: Vec::new(),
+            datapack: None,
+        }
+    }
+
+    /// Whether anything of the translation itself goes in.
+    fn installs(&self) -> bool {
+        self.steps.iter().any(|step| step.role != Role::Options)
+    }
+
+    /// Takes the step when its file can go where it belongs; true when so.
+    fn add(&mut self, mut step: Step) -> bool {
+        match self.target(&step.path) {
+            Ok(keep) => {
+                step.keep = keep;
+                self.steps.push(step);
+                true
+            }
+            Err(reason) => {
+                self.leave_out(step, reason);
+                false
+            }
+        }
+    }
+
+    fn leave_out(&mut self, step: Step, reason: String) {
+        match step.role {
+            Role::Override => {}
+            Role::ResourcePack => self.resource_pack = None,
+            Role::Options => self.options = None,
+        }
+        self.left_out.push(WithheldFile {
+            file: step.path,
+            reason,
+            rows: step.rows,
         });
-        Ok(())
+    }
+
+    /// The file standing at `path`, if any, checked before anything is
+    /// written: each folder on the way is a real folder, the file a plain
+    /// file, and no other step writes it. Notes the folders to make.
+    fn target(&mut self, path: &str) -> Result<Option<Keep>, String> {
+        if validate_relative_path(path).is_err() {
+            return Err("the file's path is not allowed on every system".into());
+        }
+        if !self.taken.insert(path.to_lowercase()) {
+            return Err("another file of the same path is delivered".into());
+        }
+        let found = at(self.root, path, None, |dir, name| dir.entry(name));
+        match found.map_err(|error| cause(&error))? {
+            Some(Entry::File(keep)) => return Ok(Some(keep)),
+            Some(Entry::Missing) => return Ok(None),
+            Some(Entry::Other) => return Err("not a plain file".into()),
+            None => {}
+        }
+        // The folders from the first missing one down are made.
+        let folders = path.rsplit_once('/').map_or("", |(folders, _)| folders);
+        let mut held: Option<Dir> = None;
+        let mut walked = 0;
+        let mut missing = false;
+        for part in folders.split('/').filter(|part| !part.is_empty()) {
+            walked += part.len() + usize::from(walked > 0);
+            if !missing {
+                let child = held.as_ref().unwrap_or(self.root).child(part, false);
+                match child.map_err(|error| cause(&error))? {
+                    Some((dir, _)) => {
+                        held = Some(dir);
+                        continue;
+                    }
+                    None => missing = true,
+                }
+            }
+            let folder = &folders[..walked];
+            if self.taken.insert(format!("{folder}/")) {
+                self.dirs.push(folder.to_owned());
+            }
+        }
+        Ok(None)
     }
 
     /// Every file in the overrides archive, read and checked before anything is written.
-    fn overrides(&mut self, archive: &Path, root: &Dir, game: &str) -> Result<(), String> {
+    fn overrides(&mut self, archive: &Path, rows: &Rows) -> Result<(), String> {
         let mut zip = zip::ZipArchive::new(BufReader::new(File::open(archive).map_err(detail)?))
             .map_err(detail)?;
         if zip.len() > MAX_FILES {
@@ -790,34 +919,41 @@ impl Plan {
             files.push((name, bytes));
         }
         files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let file = |path: String, bytes: Vec<u8>, rows: usize| Step {
+            path,
+            role: Role::Override,
+            after: digest(&bytes),
+            source: Source::Bytes(bytes),
+            rows,
+            keep: None,
+        };
         let mut datapack = Vec::new();
         for (name, bytes) in files {
+            let rows = rows.overrides(&name);
             if let Some(inside_pack) = name.strip_prefix(WORLD_DATAPACKS) {
                 // The pack folder goes where the game loads it, not its note.
                 if inside_pack.starts_with(&format!("{DATAPACK}/")) {
-                    datapack.push((inside_pack.to_owned(), bytes));
+                    datapack.push((inside_pack.to_owned(), bytes, rows));
                 }
                 continue;
             }
-            let after = digest(&bytes);
-            self.add(name, Role::Override, Source::Bytes(bytes), after)?;
+            self.add(file(name, bytes, rows));
         }
         if datapack.is_empty() {
             return Ok(());
         }
-        let (place, folders) = datapack_place(root, game).map_err(detail)?;
+        let (place, folders) = datapack_place(self.root, self.game).map_err(detail)?;
         for folder in folders {
-            for (inside_pack, bytes) in &datapack {
-                let after = digest(bytes);
-                let path = inside(game, &format!("{folder}/{inside_pack}"));
-                self.add(path, Role::Override, Source::Bytes(bytes.clone()), after)?;
+            for (inside_pack, bytes, rows) in &datapack {
+                let path = inside(self.game, &format!("{folder}/{inside_pack}"));
+                self.add(file(path, bytes.clone(), *rows));
             }
         }
         self.datapack = Some(place);
         Ok(())
     }
 
-    fn resource_pack(&mut self, game: &str, pack: &Path) -> Result<(), String> {
+    fn resource_pack(&mut self, pack: &Path, rows: &Rows) -> Result<(), String> {
         let name = pack
             .file_name()
             .and_then(|name| name.to_str())
@@ -828,119 +964,80 @@ impl Plan {
             &mut io::sink(),
         )
         .map_err(detail)?;
-        self.add(
-            inside(game, &format!("{PACKS}/{name}")),
-            Role::ResourcePack,
-            Source::File(pack.to_owned()),
+        let step = Step {
+            path: inside(self.game, &format!("{PACKS}/{name}")),
+            role: Role::ResourcePack,
+            source: Source::File(pack.to_owned()),
             after,
-        )?;
-        self.resource_pack = Some(name);
+            rows: rows.resource_pack(),
+            keep: None,
+        };
+        if self.add(step) {
+            self.resource_pack = Some(name);
+        }
         Ok(())
     }
 
     /// Our pack on top in `options.txt`, and the language when asked. A
     /// missing file stays missing: a game that never ran writes its own, and a
     /// pack shipping default options copies them only when there is none.
-    fn options(
-        &mut self,
-        root: &Dir,
-        game: &str,
-        lang: Option<&str>,
-        legacy: bool,
-    ) -> Result<(), String> {
-        let Some(text) = read_options(root, game)? else {
-            return Ok(());
+    fn options(&mut self, lang: Option<&str>, legacy: bool) {
+        let Some(text) = read_options(self.root, self.game) else {
+            return;
         };
         let pack = self
             .resource_pack
             .as_deref()
             .map(|name| options::pack_id(name, legacy));
         let Some((text, Some(edit))) = options::edit(&text, pack.as_deref(), lang, legacy) else {
-            return Ok(());
+            return;
         };
         let bytes = text.into_bytes();
-        let after = digest(&bytes);
-        self.add(
-            inside(game, OPTIONS),
-            Role::Options,
-            Source::Bytes(bytes),
-            after,
-        )?;
-        self.options = Some(edit);
-        Ok(())
-    }
-
-    /// Check every target before anything is written: each folder on the way
-    /// is a real folder, each file a plain file, no two the same. Note the
-    /// files that will be replaced and the folders that will be made.
-    fn inspect(&mut self, root: &Dir) -> Result<(), String> {
-        let mut seen = HashSet::with_capacity(self.steps.len());
-        let mut dirs = HashSet::new();
-        for step in &mut self.steps {
-            // Folded, since Windows and macOS see one file for both spellings.
-            if !seen.insert(step.path.to_lowercase()) {
-                return Err(format!("{}: written twice", step.path));
-            }
-            let fail = |error: io::Error| format!("{}: {error}", step.path);
-            match at(root, &step.path, None, |dir, name| dir.entry(name)).map_err(fail)? {
-                Some(Entry::File(keep)) => step.keep = Some(keep),
-                Some(Entry::Missing) => {}
-                Some(Entry::Other) => return Err(format!("{}: not a plain file", step.path)),
-                None => {
-                    // The folders from the first missing one down are made.
-                    let folders = step
-                        .path
-                        .rsplit_once('/')
-                        .map_or("", |(folders, _)| folders);
-                    let mut held: Option<Dir> = None;
-                    let mut walked = 0;
-                    let mut missing = false;
-                    for part in folders.split('/').filter(|part| !part.is_empty()) {
-                        walked += part.len() + usize::from(walked > 0);
-                        if !missing {
-                            match held
-                                .as_ref()
-                                .unwrap_or(root)
-                                .child(part, false)
-                                .map_err(fail)?
-                            {
-                                Some((dir, _)) => {
-                                    held = Some(dir);
-                                    continue;
-                                }
-                                None => missing = true,
-                            }
-                        }
-                        let folder = &folders[..walked];
-                        if dirs.insert(folder.to_owned()) {
-                            self.dirs.push(folder.to_owned());
-                        }
-                    }
-                }
-            }
+        let step = Step {
+            path: inside(self.game, OPTIONS),
+            role: Role::Options,
+            after: digest(&bytes),
+            source: Source::Bytes(bytes),
+            rows: 0,
+            keep: None,
+        };
+        if self.add(step) {
+            self.options = Some(edit);
         }
-        Ok(())
     }
 
-    /// Copy every file about to be replaced into the store; the receipt.
-    fn backup(&mut self, root: &Dir, store: &Store, revision: u64) -> Result<Receipt, String> {
+    /// Copy every file about to be replaced into the store; the receipt. A
+    /// file that can't be read is not replaced.
+    fn backup(&mut self, store: &Store, revision: u64) -> Result<Receipt, String> {
         let mut files = Vec::with_capacity(self.steps.len());
-        for (index, step) in self.steps.iter_mut().enumerate() {
-            if step.keep.is_some() {
-                let kept = at(root, &step.path, None, |dir, name| {
-                    store.keep(index, &mut dir.read(name)?)
-                })
-                .map_err(|error| format!("{}: {error}", step.path))?
-                .ok_or_else(|| format!("{}: the folder is gone", step.path))?;
-                step.before = Some(kept);
-            }
+        for step in std::mem::take(&mut self.steps) {
+            let kept = match step.keep {
+                None => None,
+                Some(_) => match at(self.root, &step.path, None, |dir, name| dir.read(name)) {
+                    Ok(Some(mut original)) => Some(
+                        store
+                            .keep(files.len(), &mut original)
+                            .map_err(|error| format!("{}: {}", step.path, cause(&error)))?,
+                    ),
+                    Ok(None) => {
+                        self.leave_out(step, "not found".into());
+                        continue;
+                    }
+                    Err(error) => {
+                        self.leave_out(step, cause(&error));
+                        continue;
+                    }
+                },
+            };
+            let (backup, before) = kept.unzip();
             files.push(Written {
                 path: step.path.clone(),
                 role: step.role,
-                before: step.before.as_ref().map(|(_, digest)| digest.clone()),
-                backup: step.before.as_ref().map(|(name, _)| name.clone()),
+                before,
+                backup,
                 after: step.after.clone(),
             });
+            self.steps.push(step);
         }
         Ok(Receipt {
             applied_ms: now_ms(),
@@ -953,19 +1050,58 @@ impl Plan {
         })
     }
 
-    fn install(&self, root: &Dir) -> Result<(), String> {
+    /// Write every file that can be written. A full disk stops it all: what
+    /// still fits would be a random part of the translation.
+    fn install(&mut self) -> Result<(), String> {
         let mut made = Vec::new();
-        for step in &self.steps {
+        for step in std::mem::take(&mut self.steps) {
+            let turns_on = |edit: &options::Edit| edit.pack.is_some();
+            if step.role == Role::Options
+                && self.resource_pack.is_none()
+                && self.options.as_ref().is_some_and(turns_on)
+            {
+                // The pack it turns on could not be written.
+                self.options = None;
+                continue;
+            }
             let mut source: Box<dyn Read> = match &step.source {
                 Source::Bytes(bytes) => Box::new(bytes.as_slice()),
-                Source::File(path) => Box::new(BufReader::new(File::open(path).map_err(detail)?)),
+                Source::File(path) => match File::open(path) {
+                    Ok(file) => Box::new(BufReader::new(file)),
+                    Err(error) => {
+                        self.leave_out(step, cause(&error));
+                        continue;
+                    }
+                },
             };
-            at(root, &step.path, Some(&mut made), |dir, name| {
+            let written = at(self.root, &step.path, Some(&mut made), |dir, name| {
                 dir.write(name, &mut source, step.keep, &step.after)
-            })
-            .map_err(|error| format!("{}: {error}", step.path))?;
+            });
+            drop(source);
+            match written {
+                Ok(_) => self.steps.push(step),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                    ) =>
+                {
+                    return Err(format!("{}: {}", step.path, cause(&error)));
+                }
+                Err(error) => self.leave_out(step, cause(&error)),
+            }
         }
         Ok(())
+    }
+
+    /// The receipt without the files that could not be written.
+    fn keep_written(&self, receipt: &mut Receipt) {
+        let written: HashSet<&str> = self.steps.iter().map(|step| step.path.as_str()).collect();
+        receipt
+            .files
+            .retain(|file| written.contains(file.path.as_str()));
+        receipt.resource_pack.clone_from(&self.resource_pack);
+        receipt.options.clone_from(&self.options);
     }
 }
 
@@ -1109,23 +1245,23 @@ impl Store {
         File::open(self.0.join(name))
     }
 
-    fn write_receipt(&self, receipt: &Receipt) -> io::Result<String> {
-        let bytes = serde_json::to_vec(receipt)?;
+    fn write_receipt(&self, bytes: &[u8]) -> io::Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.as_file().sync_all()?;
         file.persist(self.0.join(RECEIPT))
             .map_err(|error| error.error)?;
-        Ok(digest(&bytes))
+        Ok(())
     }
 
-    /// The receipt, when it is the one the note names.
-    fn receipt(&self, expected: &str) -> Result<Receipt, String> {
+    /// The receipt, when it is one the note names.
+    fn receipt(&self, note: &AppliedNote) -> Result<Receipt, String> {
         let mut bytes = Vec::new();
         File::open(self.0.join(RECEIPT))
             .and_then(|file| file.take(MAX_RECEIPT + 1).read_to_end(&mut bytes))
             .map_err(detail)?;
-        if digest(&bytes) != expected {
+        let found = digest(&bytes);
+        if found != note.receipt && Some(&found) != note.revised.as_ref() {
             return Err("The apply record was changed outside the app.".into());
         }
         let receipt: Receipt = serde_json::from_slice(&bytes).map_err(detail)?;

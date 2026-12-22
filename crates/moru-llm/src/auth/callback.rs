@@ -23,6 +23,8 @@ use super::AuthError;
 
 const MAX_REQUEST_HEAD: usize = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How many random ports to try before giving up on a callback.
+const PORT_TRIES: usize = 8;
 
 /// What the browser brought back.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,31 +84,18 @@ impl CallbackServer {
                     ))
                 })?
         };
-        let primary = match TcpListener::bind(SocketAddr::new(primary_ip, port)).await {
-            Ok(listener) => listener,
-            Err(error) if taken(&error) && port != 0 => {
-                if !allow_fallback {
-                    return Err(AuthError::PortInUse { port });
-                }
-                TcpListener::bind(SocketAddr::new(primary_ip, 0)).await?
+        let any_port = port == 0 || allow_fallback;
+        let mut tries = 0;
+        let listeners = loop {
+            let asked = if tries == 0 { port } else { 0 };
+            match listen(primary_ip, asked, hostname == "localhost").await {
+                Ok(listeners) => break listeners,
+                Err(error) if !taken(&error) => return Err(error.into()),
+                Err(_) if any_port && tries < PORT_TRIES => tries += 1,
+                Err(_) => return Err(AuthError::PortInUse { port }),
             }
-            Err(error) => return Err(error.into()),
         };
-        let bound = primary.local_addr()?.port();
-        let mut listeners = vec![primary];
-        if hostname == "localhost" {
-            match TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), bound)).await {
-                Ok(listener) => listeners.push(listener),
-                // Somebody else holds [::1] on this exact port: they would get
-                // the code, so a fixed port counts as busy.
-                Err(error) if taken(&error) && bound == port && !allow_fallback => {
-                    return Err(AuthError::PortInUse { port });
-                }
-                // No IPv6 loopback on this machine, or a random port that
-                // happens to clash: the IPv4 listener serves alone.
-                Err(_) => {}
-            }
-        }
+        let bound = listeners[0].local_addr()?.port();
         let tasks = listeners
             .into_iter()
             .map(|listener| tokio::spawn(serve(listener, route.clone())))
@@ -132,6 +121,23 @@ impl CallbackServer {
     ) -> Result<CallbackResult, AuthError> {
         wait_for_code(Some(&mut self.results), expected_state, manual, timeout).await
     }
+}
+
+/// Listens on `ip:port` and, for `both`, on the IPv6 loopback at the same
+/// port: whoever else held that would get the code.
+async fn listen(ip: IpAddr, port: u16, both: bool) -> io::Result<Vec<TcpListener>> {
+    let primary = TcpListener::bind(SocketAddr::new(ip, port)).await?;
+    let bound = primary.local_addr()?.port();
+    let mut listeners = vec![primary];
+    if both {
+        match TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), bound)).await {
+            Ok(listener) => listeners.push(listener),
+            Err(error) if taken(&error) => return Err(error),
+            // No IPv6 loopback on this machine: the IPv4 listener serves alone.
+            Err(_) => {}
+        }
+    }
+    Ok(listeners)
 }
 
 /// Whether the port cannot be had: another program listens on it, or Windows
@@ -244,10 +250,20 @@ async fn answer(mut socket: TcpStream, route: &Route) -> io::Result<()> {
 impl Route {
     fn handle(&self, target: &str) -> (u16, String) {
         let Ok(url) = Url::parse(&format!("http://localhost{target}")) else {
-            return (400, page(false, "요청을 읽지 못했어요."));
+            return (
+                400,
+                page(
+                    false,
+                    "요청을 읽지 못했어요.",
+                    "The request could not be read.",
+                ),
+            );
         };
         if url.path() != self.path {
-            return (404, page(false, "찾는 페이지가 없어요."));
+            return (
+                404,
+                page(false, "찾는 페이지가 없어요.", "There is no such page."),
+            );
         }
         let query = |name: &str| {
             url.query_pairs()
@@ -269,11 +285,18 @@ impl Route {
             }
             return (
                 400,
-                page(false, &format!("로그인이 거절됐어요: {description}")),
+                page(
+                    false,
+                    &format!("로그인이 거절됐어요: {description}"),
+                    "Sign-in was refused. Close this window and return to moru.",
+                ),
             );
         }
         let Some(code) = query("code").filter(|code| !code.is_empty()) else {
-            return (400, page(false, "인증 코드가 없어요."));
+            return (
+                400,
+                page(false, "인증 코드가 없어요.", "The sign-in code is missing."),
+            );
         };
         if !state_ok {
             return (
@@ -281,18 +304,24 @@ impl Route {
                 page(
                     false,
                     "이 로그인에서 보낸 요청이 아니에요. moru에서 로그인을 다시 시작해 주세요.",
+                    "This request is not from this sign-in. Start again from moru.",
                 ),
             );
         }
         let _ = self.results.send(Ok(CallbackResult { code, state }));
         (
             200,
-            page(true, "로그인이 끝났어요. 이 창을 닫고 moru로 돌아가세요."),
+            page(
+                true,
+                "로그인이 끝났어요. 이 창을 닫고 moru로 돌아가세요.",
+                "Signed in. Close this window and return to moru.",
+            ),
         )
     }
 }
 
-fn page(ok: bool, message: &str) -> String {
+/// The browser does not know which language moru speaks, so both are there.
+fn page(ok: bool, message: &str, english: &str) -> String {
     let title = if ok {
         "moru 로그인 완료"
     } else {
@@ -305,7 +334,7 @@ fn page(ok: bool, message: &str) -> String {
     format!(
         "<!doctype html><html lang=\"ko\"><head><meta charset=\"utf-8\"><title>{title}</title></head>\
          <body style=\"font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem\">\
-         <h1 style=\"font-size:1.25rem\">{title}</h1><p>{message}</p></body></html>"
+         <h1 style=\"font-size:1.25rem\">{title}</h1><p>{message}</p><p lang=\"en\">{english}</p></body></html>"
     )
 }
 
@@ -356,6 +385,21 @@ pub fn parse_callback_input(input: &str) -> ParsedInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_port_held_on_the_ipv6_loopback_is_not_shared() {
+        // A machine without that loopback has nothing to share.
+        let Ok(held) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else {
+            return;
+        };
+        let port = held.local_addr().unwrap().port();
+        let bind =
+            |fallback| CallbackServer::bind("localhost", port, "/callback", "state", fallback);
+        assert_ne!(bind(true).await.unwrap().port(), port);
+        assert!(
+            matches!(bind(false).await, Err(AuthError::PortInUse { port: busy }) if busy == port)
+        );
+    }
 
     #[test]
     fn pasted_input_forms() {

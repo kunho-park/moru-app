@@ -9,7 +9,7 @@ use moru_llm::{
 use serde_json::{Map, Value};
 
 use super::{CHATGPT_PROVIDER, valid_chatgpt_model_id};
-use crate::signin::{Cause, Problem};
+use crate::signin::{Cause, Problem, named};
 
 /// ChatGPT through the Codex sign-in.
 pub(crate) const CODEX_PROVIDER: &str = moru_llm::auth::codex::PROVIDER;
@@ -97,7 +97,7 @@ pub(crate) fn select(
         .into_iter()
         .find(|row| row.id == id)
         .ok_or(Problem::new(
-            Cause::Failed,
+            Cause::Model,
             "연결한 ChatGPT 계정에서 사용할 수 없는 모델이에요. 모델을 다시 선택해요.",
         ))?;
     if effort.is_some_and(|effort| !row.efforts.contains(&effort)) {
@@ -111,6 +111,7 @@ pub(crate) fn select(
 
 /// Ends `message` with `failure`.
 pub(crate) fn fail(message: &mut AssistantMessage, failure: Failure) {
+    let failure = named(failure);
     message.content.clear();
     message.stop_reason = if failure.aborted {
         StopReason::Aborted

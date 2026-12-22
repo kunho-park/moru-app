@@ -39,6 +39,8 @@ pub(crate) enum Cause {
     Clock,
     /// This account, workspace or region cannot use its plan this way.
     NotEligible,
+    /// The account does not offer the model.
+    Model,
     /// Another account than the one asked for.
     WrongAccount,
     /// Nobody is signed in any more.
@@ -68,6 +70,7 @@ impl Cause {
             Self::Unverified => "unverified",
             Self::Clock => "clock",
             Self::NotEligible => "not-eligible",
+            Self::Model => "model",
             Self::WrongAccount => "wrong-account",
             Self::Expired => "expired",
             Self::Consent => "consent",
@@ -113,37 +116,56 @@ pub(crate) fn plain(error: &str) -> &str {
         .map_or(error, |(_, text)| text)
 }
 
+/// What a failed request made with an account says about that account.
+fn cause_of(failure: &Failure) -> Cause {
+    let any = |flags: u32| failure.flags & flags != 0;
+    if failure.code.as_deref() == Some("model_not_found") {
+        Cause::Model
+    } else if any(Flag::ACCOUNT_POLICY) {
+        Cause::NotEligible
+    } else if any(Flag::AUTH_FAILED) {
+        Cause::Expired
+    } else if any(Flag::TRANSIENT | Flag::TIMEOUT) {
+        Cause::Network
+    } else {
+        Cause::Failed
+    }
+}
+
 impl From<Failure> for Problem {
-    /// What a failed request made with an account says about that account.
     fn from(failure: Failure) -> Self {
-        let any = |flags: u32| failure.flags & flags != 0;
         Self {
-            cause: if any(Flag::ACCOUNT_POLICY) {
-                Cause::NotEligible
-            } else if any(Flag::AUTH_FAILED) {
-                Cause::Expired
-            } else if any(Flag::TRANSIENT | Flag::TIMEOUT) {
-                Cause::Network
-            } else {
-                Cause::Failed
-            },
+            cause: cause_of(&failure),
             text: failure.message.into(),
         }
     }
 }
 
 impl From<Problem> for Failure {
-    /// What a call that needed the account ends with: only a connection that
-    /// did not answer is worth another try.
+    /// What a call that needed the account ends with, its cause still in its
+    /// words: only a connection that did not answer is worth another try.
     fn from(problem: Problem) -> Self {
+        let flags = match problem.cause {
+            Cause::Network => Flag::TRANSIENT,
+            Cause::NotEligible | Cause::Model => Flag::ACCOUNT_POLICY,
+            _ => Flag::AUTH_FAILED,
+        };
         Failure {
-            flags: match problem.cause {
-                Cause::Network => Flag::TRANSIENT,
-                Cause::NotEligible => Flag::ACCOUNT_POLICY,
-                _ => Flag::AUTH_FAILED,
-            },
-            ..Failure::new(problem.text)
+            flags,
+            ..Failure::new(String::from(problem))
         }
+    }
+}
+
+/// `failure` with its cause in its words when the account is it.
+pub(crate) fn named(failure: Failure) -> Failure {
+    let refused = failure.flags & (Flag::ACCOUNT_POLICY | Flag::AUTH_FAILED) != 0;
+    if !refused || failure.message.starts_with(CODE) {
+        return failure;
+    }
+    Failure {
+        message: format!("{CODE}{}: {}", cause_of(&failure).code(), failure.message),
+        ..failure
     }
 }
 

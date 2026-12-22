@@ -1172,6 +1172,54 @@ mod tests {
         assert!(!admission.message.contains(PRIVATE));
     }
 
+    #[test]
+    fn a_refused_account_is_told_apart_from_a_used_up_plan_and_a_missing_model() {
+        for (status, code, cause) in [
+            (
+                403,
+                "subscription_sharing_user_not_eligible",
+                "signin-not-eligible: ",
+            ),
+            (
+                403,
+                "subscription_sharing_route_not_supported",
+                "signin-not-eligible: ",
+            ),
+            (
+                403,
+                "subscription_sharing_v2_client_not_enabled",
+                "signin-not-eligible: ",
+            ),
+            (
+                403,
+                "chatpass_v2_scope_not_authorized",
+                "signin-not-eligible: ",
+            ),
+            (403, "unheard_of", "signin-not-eligible: "),
+            (401, "invalid_token", "signin-expired: "),
+            (404, "model_not_found", "signin-model: "),
+            (429, USAGE_LIMIT, ""),
+            (503, "subscription_sharing_usage_unavailable", ""),
+        ] {
+            let failure = crate::signin::named(provider_failure(
+                Some(StatusCode::from_u16(status).unwrap()),
+                &HeaderMap::new(),
+                &json!({"error": {"code": code}}),
+                |_| false,
+            ));
+            assert!(
+                failure.message.starts_with(cause),
+                "{code}: {}",
+                failure.message
+            );
+            assert_eq!(
+                failure.message.starts_with("signin-"),
+                !cause.is_empty(),
+                "{code}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn text_stream_never_emits_a_bearer_split_across_deltas() {
         let grant = Grant::test_fixture(PRIVATE);

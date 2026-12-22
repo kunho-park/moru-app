@@ -16,6 +16,7 @@ use moru_llm::auth::{
 };
 use moru_llm::catalog::Thinking;
 use moru_llm::http::Failure;
+use moru_llm::retry::{self, Flag};
 use moru_llm::wire::openai_codex::list_models;
 use moru_llm::{AssistantMessage, Client, Effort, Event, Model, Request, catalog};
 use serde::Serialize;
@@ -116,6 +117,22 @@ fn answered(status: Option<u16>) -> Option<Problem> {
     match status {
         None | Some(408 | 425 | 429 | 500..=599) => Some(UNREACHABLE),
         Some(403) => Some(NOT_ELIGIBLE),
+        _ => None,
+    }
+}
+
+/// What a failed turn says of the account rather than of the request.
+fn refused(message: &AssistantMessage) -> Option<Cause> {
+    let is = |flags| retry::is(message.error_id.unwrap_or(0), flags);
+    let text = message.error_message.as_deref()?;
+    if text.contains("model is not supported when using Codex with a ChatGPT account") {
+        return Some(Cause::Model);
+    }
+    match message.error_status {
+        Some(401) => Some(Cause::Expired),
+        Some(403) if is(Flag::AUTH_FAILED) && !is(Flag::USAGE_LIMIT | Flag::CONTENT_BLOCKED) => {
+            Some(Cause::NotEligible)
+        }
         _ => None,
     }
 }
@@ -538,13 +555,25 @@ impl CodexClient {
                 return Err(ACCOUNT_CHANGED);
             }
             let token = credential.token.clone();
-            let message = self.send(request, credential, send).await;
-            // Refused before it ran out, and before a word was answered.
-            if message.error_status != Some(401) || renewed {
+            let mut message = self.send(request, credential, send).await;
+            let Some(cause) = refused(&message) else {
                 return Ok(message);
+            };
+            // Refused before it ran out, and before a word was answered.
+            if cause == Cause::Expired && !renewed {
+                renewed = true;
+                credential = codex.replaced(token).await?;
+                continue;
             }
-            renewed = true;
-            credential = codex.replaced(token).await?;
+            let refusal = Failure {
+                status: message.error_status,
+                ..Failure::from(Problem {
+                    cause,
+                    text: message.error_message.take().unwrap_or_default().into(),
+                })
+            };
+            plan::fail(&mut message, refusal);
+            return Ok(message);
         }
     }
 

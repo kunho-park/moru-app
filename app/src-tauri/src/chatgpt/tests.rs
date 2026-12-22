@@ -597,6 +597,7 @@ struct OpenAi {
     /// What becomes of the answer to a token request.
     tokens: fn(Reply) -> Reply,
     models: fn() -> Reply,
+    responses: fn() -> Reply,
 }
 
 impl Default for OpenAi {
@@ -616,8 +617,19 @@ impl Default for OpenAi {
                     }]}),
                 )
             },
+            responses: not_eligible,
         }
     }
+}
+
+fn not_eligible() -> Reply {
+    Reply::json(
+        403,
+        json!({"error": {
+            "code": "subscription_sharing_user_not_eligible",
+            "message": "This user is not eligible.",
+        }}),
+    )
 }
 
 const TOKEN: &str = "/api/accounts/oauth/token";
@@ -664,6 +676,7 @@ impl OpenAi {
                 ),
                 REVOKE => Reply::json(200, json!({})),
                 "/v1/models" => (self.models)(),
+                "/v1/responses" => (self.responses)(),
                 other => panic!("unexpected request: {other}"),
             };
             if self.dated { reply.served(now) } else { reply }
@@ -886,15 +899,7 @@ async fn a_locked_keychain_stops_a_sign_in_and_a_cleared_one_starts_over() {
 async fn an_account_openai_does_not_let_in_is_told_apart() {
     let dir = tempfile::tempdir().unwrap();
     let openai = OpenAi {
-        models: || {
-            Reply::json(
-                403,
-                json!({"error": {
-                    "code": "subscription_sharing_user_not_eligible",
-                    "message": "This user is not eligible.",
-                }}),
-            )
-        },
+        models: not_eligible,
         ..OpenAi::default()
     };
     let (fake, approve) = openai.start().await;
@@ -907,4 +912,36 @@ async fn an_account_openai_does_not_let_in_is_told_apart() {
     assert!(String::from(problem).starts_with("signin-not-eligible: "));
     // Signed in all the same: the account is fine, its plan is not let in.
     assert_eq!(chatgpt.account().await.unwrap(), ChatGptAccount::Connected);
+}
+
+#[tokio::test]
+async fn a_translation_request_the_account_is_refused_for_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    // The models are listed, and none of them runs.
+    let (fake, approve) = OpenAi::default().start().await;
+    let chatgpt = connecting(dir.path(), MemoryBackend::new(), &fake.origin, PATIENT);
+    sign_in(&chatgpt, approve).await.unwrap();
+    let model = moru_llm::Model::unlisted(
+        crate::models::CHATGPT_PROVIDER,
+        "gpt-6-luna",
+        moru_llm::Protocol::OpenAiResponses,
+        "",
+    );
+    let client = chatgpt.connect(model, None).await.unwrap();
+    let request = moru_llm::Request {
+        messages: vec![moru_llm::Message::User(moru_llm::UserContent::from(
+            "Compass",
+        ))],
+        ..moru_llm::Request::default()
+    };
+    for _ in 0..2 {
+        let text = client.complete(&request).await.error_message.unwrap();
+        assert!(text.starts_with("signin-not-eligible: "), "{text}");
+        assert_eq!(text.matches("signin-").count(), 1, "{text}");
+    }
+    assert_eq!(
+        fake.seen("/v1/responses").len(),
+        1,
+        "a refusal is not asked for again"
+    );
 }

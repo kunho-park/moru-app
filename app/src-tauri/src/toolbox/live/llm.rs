@@ -15,6 +15,7 @@ use crate::models::{
     ApprovedClient, LOCALS, PUBLIC, plan::is_plan_provider, rated, valid_key, valid_model_id,
 };
 use crate::prompts::{Lang, price};
+use crate::signin::plain;
 use crate::{Environment, Workbench};
 
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
@@ -408,7 +409,7 @@ async fn stream(
                 let raw = message
                     .error_message
                     .as_deref()
-                    .unwrap_or("모델 응답에 문제가 생겼어요.");
+                    .map_or("모델 응답에 문제가 생겼어요.", plain);
                 let safe =
                     key.map_or_else(|| raw.into(), |secret| raw.replace(secret, "<redacted>"));
                 let detail: String = safe

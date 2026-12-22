@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::models::{ApprovedClient, Role, fallbacks, is_local_provider, plan::is_plan, rated};
 use crate::prompts::{Lang, count, price, unpriced, usd};
-use crate::{Settings, Workbench, blocking, detail, lock, signin};
+use crate::{Settings, Workbench, blocking, detail, lock};
 
 /// The instructions, style notes and JSON around one request's rows.
 const REQUEST_OVERHEAD: u64 = 2 * 1024;
@@ -366,7 +366,7 @@ impl TranslationModel for Lazy {
                 .await;
             match client {
                 Ok(client) => client.complete(request).await,
-                Err(reason) => fallback::unconnected(&self.id(), signin::plain(reason)),
+                Err(reason) => fallback::unconnected(&self.id(), reason),
             }
         })
     }

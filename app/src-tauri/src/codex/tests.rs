@@ -463,12 +463,12 @@ async fn work_never_goes_on_with_another_account_or_after_signing_out() {
     let stopped = call.expect("signing out stops a call that is out");
     assert_eq!(stopped.stop_reason, StopReason::Error);
     let next = client.complete(&question).await;
-    assert_eq!(next.error_message.as_deref(), Some(&*NEEDS_SIGN_IN.text));
+    assert_eq!(next.error_message, Some(NEEDS_SIGN_IN.into()));
 
     *lock(&account) = "acct-2";
     sign_in(&app, approve).await.unwrap();
     let other = client.complete(&question).await;
-    assert_eq!(other.error_message.as_deref(), Some(&*ACCOUNT_CHANGED.text));
+    assert_eq!(other.error_message, Some(ACCOUNT_CHANGED.into()));
     assert_eq!(fake.seen(RESPONSES).len(), 1, "nothing went out for it");
 }
 
@@ -486,6 +486,64 @@ async fn an_account_openai_does_not_let_in_is_told_apart() {
     let app = codex(dir.path(), &MemoryBackend::new(), &fake);
     sign_in(&app, approve).await.unwrap();
     assert_eq!(app.catalog().await.err(), Some(NOT_ELIGIBLE));
+}
+
+#[tokio::test]
+async fn a_translation_request_the_account_is_refused_for_says_why() {
+    let answer = Arc::new(Mutex::new((0, Value::Null)));
+    let current = Arc::clone(&answer);
+    let fake = Fake::start(move |request| match request.path.as_str() {
+        RESPONSES => {
+            let (status, body) = lock(&current).clone();
+            Reply::json(status, body)
+        }
+        _ => openai(request),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = codex(dir.path(), &MemoryBackend::new(), &fake);
+    sign_in(&app, approve).await.unwrap();
+    let client = job(&app).await.unwrap();
+    let model = "The 'gpt-7-luna' model is not supported when using Codex with a ChatGPT account.";
+    for (status, body, cause) in [
+        (
+            403,
+            json!({"detail": "Codex is turned off for this workspace"}),
+            "signin-not-eligible: ",
+        ),
+        (401, json!({"detail": "revoked"}), "signin-expired: "),
+        (400, json!({"detail": model}), "signin-model: "),
+    ] {
+        *lock(&answer) = (status, body);
+        let refused = client.complete(&ask()).await;
+        let text = refused.error_message.unwrap();
+        assert!(text.starts_with(cause), "{text}");
+        assert_eq!(refused.error_status, Some(status));
+        let id = refused.error_id.unwrap();
+        assert!(
+            retry::is(id, Flag::ACCOUNT_POLICY | Flag::AUTH_FAILED),
+            "{text}"
+        );
+        assert!(
+            !retry::is(id, Flag::CONTENT_BLOCKED | Flag::TRANSIENT),
+            "{text}"
+        );
+    }
+    // What the plan or the text itself is refused for is no matter of the account.
+    for (status, body) in [
+        (
+            429,
+            json!({"error": {"type": "usage_limit_reached", "plan_type": "plus", "resets_in_seconds": 4981}}),
+        ),
+        (
+            400,
+            json!({"error": {"code": "invalid_prompt", "message": "flagged"}}),
+        ),
+    ] {
+        *lock(&answer) = (status, body);
+        let text = client.complete(&ask()).await.error_message.unwrap();
+        assert!(!text.starts_with("signin-"), "{text}");
+    }
 }
 
 #[tokio::test]

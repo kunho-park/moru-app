@@ -29,7 +29,6 @@ impl PublicModel {
             .unwrap_or(raw);
         let public = if let Some((maker, model)) = raw.split_once('/') {
             match maker {
-                "openai-codex" | "openai-codex-device" => format!("openai/{model}"),
                 "antigravity-cli" | "google-antigravity" | "google-gemini-cli" => {
                     format!("google/{model}")
                 }

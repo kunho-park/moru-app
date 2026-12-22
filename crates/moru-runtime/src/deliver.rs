@@ -492,7 +492,7 @@ fn prepare(
         let attempts = job.checkpoint.usage_by_model().map_err(err)?;
         for (role, name, spent) in spent_by_model(record, attempts) {
             usage.add(&spent);
-            let priced = api_priced(&name).then_some(spent.cost);
+            let priced = list_price(&name, &spent);
             if let Some(priced) = priced {
                 *cost.get_or_insert(0.0) += priced;
             }
@@ -606,13 +606,28 @@ fn spent_by_model(
         .collect()
 }
 
-/// Whether `provider/model` has a public API price: only then is what its
-/// calls cost published.
-fn api_priced(model: &str) -> bool {
-    model
-        .split_once('/')
-        .and_then(|(provider, name)| moru_llm::catalog().model(provider, name))
-        .is_some_and(|m| m.cost.rates.input > 0.0 || m.cost.rates.output > 0.0)
+/// What the calls to `provider/model` come to at its public API price, the
+/// only cost that is published; `None` without one. A plan's calls bill
+/// nothing themselves, so their tokens are priced as the maker's API would.
+fn list_price(model: &str, spent: &UsageTotals) -> Option<f64> {
+    let public = lock::public_model(model);
+    let (provider, name) = public.split_once('/')?;
+    let cost = &moru_llm::catalog().model(provider, name)?.cost;
+    if cost.rates.input <= 0.0 && cost.rates.output <= 0.0 {
+        return None;
+    }
+    if public == model {
+        return Some(spent.cost);
+    }
+    // No long-context tier: these are many short calls, summed.
+    let rates = moru_llm::cost::effective_token_cost(cost, None);
+    Some(
+        (rates.input * spent.input as f64
+            + rates.output * spent.output as f64
+            + rates.cache_read * spent.cache_read as f64
+            + rates.cache_write * spent.cache_write as f64)
+            / 1_000_000.0,
+    )
 }
 
 /// The rows' translated display names followed by their source text.
@@ -2214,6 +2229,113 @@ mod tests {
             ])
         );
         assert_eq!(v2["cost"]["total_usd"], json!(0.625));
+    }
+
+    /// Everything a publication sends, as one text: the metadata, the lock and
+    /// every member of the archives.
+    fn published(temp: &TempDir, job: &JobDir) -> (serde_json::Value, String) {
+        let mut metadata = PackMetadata {
+            modpack_name: "Fixture".into(),
+            ..Default::default()
+        };
+        let share = ModShare::default();
+        let prepared = prepare(
+            job,
+            temp.path(),
+            Some(&mut metadata),
+            Default::default(),
+            &names(),
+            Some(&share),
+        )
+        .unwrap();
+        let metadata = json!({"pack": &metadata, "stats_v2": &metadata.stats_v2});
+        let mut text = metadata.to_string();
+        let files = prepared.files;
+        text.push_str(&fs::read_to_string(files.moru_lock.unwrap()).unwrap());
+        for path in [
+            files.resource_pack,
+            files.overrides,
+            files.resource_pack_bilingual,
+            files.overrides_bilingual,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            text.push_str(path.file_name().unwrap().to_str().unwrap());
+            let mut archive = Archive::open(&path).unwrap();
+            for name in archive.names() {
+                text.push_str(&name);
+                text.push_str(&String::from_utf8_lossy(
+                    &archive.read(&name).unwrap().unwrap(),
+                ));
+            }
+        }
+        (metadata, text)
+    }
+
+    #[test]
+    fn a_chatgpt_plans_job_is_published_as_the_makers_models_at_list_prices() {
+        // The same calls through an API key and through either ChatGPT
+        // sign-in: what moru.gg gets does not tell them apart.
+        let publish = |provider: &str| {
+            let temp = tempfile::tempdir().unwrap();
+            let mut job = installable_job(&temp, false);
+            job.record.model = format!("{provider}/gpt-6-luna");
+            job.record.options.terms_model = Some(format!("{provider}/gpt-6-sol"));
+            job.save().unwrap();
+            let journal = &job.checkpoint;
+            journal.start(json!({"identity": "export"})).unwrap();
+            for (model, input, output) in [("gpt-6-luna", 40_000, 9_000), ("gpt-6-sol", 3_000, 500)]
+            {
+                let mut usage = moru_llm::Usage {
+                    input,
+                    output,
+                    cache_read: 1_000,
+                    ..Default::default()
+                };
+                let openai = moru_llm::catalog().model("openai", model).unwrap();
+                moru_llm::cost::calculate_usage_cost(&openai.cost, &mut usage, None);
+                journal
+                    .record_attempt(&Attempt {
+                        model: format!("{provider}/{model}"),
+                        usage: UsageTotals {
+                            calls: 1,
+                            input,
+                            output,
+                            cache_read: 1_000,
+                            // A plan's call bills nothing.
+                            cost: if provider == "openai" {
+                                usage.cost.total
+                            } else {
+                                0.0
+                            },
+                            ..Default::default()
+                        },
+                        outcome: Outcome::Answered,
+                    })
+                    .unwrap();
+            }
+            published(&temp, &job)
+        };
+        let (api, _) = publish("openai");
+        for route in ["openai-codex", "chatgpt"] {
+            let (metadata, text) = publish(route);
+            for trace in ["codex", "chatgpt", "plan", "subscription"] {
+                assert!(!text.to_lowercase().contains(trace), "{route}: {trace}");
+            }
+            let models: Vec<_> = metadata["stats_v2"]["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|role| role["model"].as_str().unwrap())
+                .collect();
+            assert_eq!(models, ["openai/gpt-6-luna", "openai/gpt-6-sol"]);
+            let cost = |value: &serde_json::Value| {
+                value["stats_v2"]["cost"]["total_usd"].as_f64().unwrap()
+            };
+            assert!(cost(&api) > 0.0);
+            assert!((cost(&metadata) - cost(&api)).abs() < 1e-12, "{route}");
+        }
     }
 
     /// A batch whose answer was lost may be on the site: it is never

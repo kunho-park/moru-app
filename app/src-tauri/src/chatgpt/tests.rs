@@ -1,5 +1,13 @@
 use super::*;
+use crate::signin::fake::{Fake, Reply, come_back, query};
+use aws_lc_rs::rsa::{KeyPair, KeySize};
+use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use moru_llm::auth::secret::MemoryBackend;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::LazyLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 use tokio::time::{Duration, timeout};
@@ -131,7 +139,8 @@ async fn only_a_validated_callback_can_close_its_browser_tab() {
         response
     }
 
-    let auth = oauth::Authorization::start(Uuid::new_v4(), Some(CLIENT), None, false)
+    let remote = Remote::new(Client::new());
+    let auth = oauth::Authorization::start(&remote, Uuid::new_v4(), Some(CLIENT), None, false)
         .await
         .unwrap();
     let port = url::Url::parse(&auth.redirect_uri).unwrap().port().unwrap();
@@ -158,11 +167,11 @@ async fn only_a_validated_callback_can_close_its_browser_tab() {
     ));
 }
 
-fn chatgpt(data: &std::path::Path, secrets: MemoryBackend, enabled: bool) -> ChatGpt {
+fn chatgpt(data: &Path, secrets: MemoryBackend, enabled: bool) -> ChatGpt {
     ChatGpt::with_store(
         enabled,
         data.to_path_buf(),
-        Client::new(),
+        Remote::new(Client::new()),
         Arc::new(secrets),
     )
 }
@@ -438,24 +447,26 @@ fn rotation_scope_and_timing_are_taken_from_the_token_response() {
         }))
         .unwrap();
         assert!(reply.validate(true).is_ok());
-        let (tokens, _) = Tokens::read(
-            reply,
-            1_900_000_000,
-            "resource.invoke chatgpt.tokens.use.direct",
-        );
+        // This computer's clock is ten minutes behind the server's.
+        let arrival = Arrival {
+            local: 1_899_999_400,
+            server: 1_900_000_000,
+        };
+        let (tokens, _) = Tokens::read(reply, arrival, "resource.invoke chatgpt.tokens.use.direct");
         assert!(tokens.can_invoke());
-        assert_eq!(tokens.refresh_after, 1_900_000_000);
+        assert_eq!(tokens.expires, arrival.local + 3600);
+        assert_eq!(tokens.refresh_after, arrival.local);
     }
     let reply: TokenResponse = serde_json::from_value(serde_json::json!({
         "access_token": SECRET, "refresh_token": "test-rotation", "token_type": "Bearer",
         "expires_in": 3600, "scope": "openid profile"
     }))
     .unwrap();
-    let (tokens, _) = Tokens::read(
-        reply,
-        1_900_000_000,
-        "resource.invoke chatgpt.tokens.use.direct",
-    );
+    let arrival = Arrival {
+        local: 1_900_000_000,
+        server: 1_900_000_000,
+    };
+    let (tokens, _) = Tokens::read(reply, arrival, "resource.invoke chatgpt.tokens.use.direct");
     assert!(!tokens.can_invoke());
 }
 
@@ -488,7 +499,7 @@ async fn storage_is_ciphertext_locked_and_reusable_across_restarts() {
         );
     }
     let other = chatgpt(dir.path(), secrets.clone(), true);
-    assert!(other.account().await.is_err());
+    assert_eq!(other.account().await.unwrap_err().cause, Cause::InUse);
     drop(first);
     assert_eq!(other.account().await.unwrap(), ChatGptAccount::Connected);
     assert_eq!(other.grant().await.unwrap().generation(), generation);
@@ -510,7 +521,7 @@ async fn storage_is_ciphertext_locked_and_reusable_across_restarts() {
     *tampered.last_mut().unwrap() ^= 1;
     std::fs::write(path, tampered).unwrap();
     let other = chatgpt(dir.path(), secrets, true);
-    assert!(other.account().await.is_err());
+    assert_eq!(other.account().await.unwrap_err().cause, Cause::Storage);
 }
 
 #[tokio::test]
@@ -530,4 +541,370 @@ async fn disabled_runtime_does_not_open_browser_or_keychain() {
     assert!(chatgpt.profiles().await.unwrap().is_empty());
     assert!(secrets.names().is_empty());
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+// --- Whole sign-ins against a loopback OpenAI.
+
+/// Signs ID tokens with a key made for this run.
+struct Signer {
+    key: KeyPair,
+    modulus: String,
+}
+
+static SIGNER: LazyLock<Signer> = LazyLock::new(|| {
+    let key = KeyPair::generate(KeySize::Rsa2048).unwrap();
+    // PKCS#1: a header of nine bytes, the modulus, then the exponent 65537.
+    let public = key.public_key().as_ref();
+    assert_eq!((public.len(), &public[265..]), (270, &[2, 3, 1, 0, 1][..]));
+    let modulus = URL_SAFE_NO_PAD.encode(&public[9..265]);
+    Signer { key, modulus }
+});
+
+/// An ID token for the fixture account, good for five minutes from `issued`.
+fn id_token(nonce: &str, issued: u64) -> String {
+    let part = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
+    let signed = format!(
+        "{}.{}",
+        part(json!({"alg": "RS256", "kid": "run-key"})),
+        part(json!({
+            "iss": "https://auth.openai.com", "aud": CLIENT, "sub": SUBJECT, "nonce": nonce,
+            "iat": issued, "nbf": issued, "exp": issued + 300,
+            "email": "fixture@example.invalid", "email_verified": true,
+        }))
+    );
+    let mut signature = vec![0; SIGNER.key.public_modulus_len()];
+    SIGNER
+        .key
+        .sign(
+            &RSA_PKCS1_SHA256,
+            &aws_lc_rs::rand::SystemRandom::new(),
+            signed.as_bytes(),
+            &mut signature,
+        )
+        .unwrap();
+    format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature))
+}
+
+/// OpenAI's servers with a clock `skew` seconds from this computer's, which
+/// they state when `dated`.
+struct OpenAi {
+    skew: i64,
+    dated: bool,
+    /// Seconds the first access token lasts.
+    lifetime: u64,
+    /// The nonce ID tokens repeat in place of the one that was asked for.
+    nonce: Option<&'static str>,
+    /// What becomes of the answer to a token request.
+    tokens: fn(Reply) -> Reply,
+    models: fn() -> Reply,
+}
+
+impl Default for OpenAi {
+    fn default() -> Self {
+        Self {
+            skew: 0,
+            dated: true,
+            lifetime: 3600,
+            nonce: None,
+            tokens: |reply| reply,
+            models: || {
+                Reply::json(
+                    200,
+                    json!({"models": [{
+                        "slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "visibility": "list",
+                        "supported_reasoning_levels": [{"effort": "low"}],
+                    }]}),
+                )
+            },
+        }
+    }
+}
+
+const TOKEN: &str = "/api/accounts/oauth/token";
+const REVOKE: &str = "/api/accounts/oauth/revoke";
+
+impl OpenAi {
+    /// The servers, and a sign-in page that comes back with an approval.
+    async fn start(self) -> (Fake, impl Fn(url::Url) -> Result<(), String> + Clone) {
+        let asked = Arc::new(StdMutex::new(String::new()));
+        let nonce = Arc::clone(&asked);
+        let fake = Fake::start(move |request| {
+            let now = oauth::now().checked_add_signed(self.skew).unwrap();
+            let reply = match request.path.as_str() {
+                TOKEN => {
+                    let renewal = request.form()["grant_type"] == "refresh_token";
+                    let (access, lifetime) = if renewal {
+                        ("test-renewed", 3600)
+                    } else {
+                        (SECRET, self.lifetime)
+                    };
+                    (self.tokens)(Reply::json(
+                        200,
+                        json!({
+                            "access_token": access, "refresh_token": "test-refresh",
+                            "token_type": "Bearer", "expires_in": lifetime,
+                            "scope": "openid offline_access resource.invoke chatgpt.tokens.use.direct",
+                            "id_token": id_token(self.nonce.unwrap_or(&lock(&nonce)), now),
+                        }),
+                    ))
+                }
+                "/.well-known/jwks.json" => Reply::json(
+                    200,
+                    json!({"keys": [{
+                        "kty": "RSA", "kid": "run-key", "use": "sig", "alg": "RS256",
+                        "n": SIGNER.modulus, "e": "AQAB",
+                    }]}),
+                ),
+                "/.well-known/openid-configuration" => Reply::json(
+                    200,
+                    json!({
+                        "issuer": "https://auth.openai.com",
+                        "revocation_endpoint": format!("{}{REVOKE}", request.origin),
+                    }),
+                ),
+                REVOKE => Reply::json(200, json!({})),
+                "/v1/models" => (self.models)(),
+                other => panic!("unexpected request: {other}"),
+            };
+            if self.dated { reply.served(now) } else { reply }
+        })
+        .await;
+        (fake, move |page: url::Url| {
+            *lock(&asked) = query(&page)["nonce"].clone();
+            come_back(&page, &format!("code=fixture-code&client_id={CLIENT}"));
+            Ok(())
+        })
+    }
+}
+
+/// An app of its own whose OpenAI is at `origin` and waits `wait` for the
+/// browser.
+fn connecting(
+    data: &Path,
+    secrets: impl SecretBackend + 'static,
+    origin: &str,
+    wait: u64,
+) -> ChatGpt {
+    let remote = Remote::at(
+        crate::models::transport().unwrap(),
+        origin,
+        Duration::from_millis(wait),
+    );
+    ChatGpt::with_store(true, data.to_path_buf(), remote, Arc::new(secrets))
+}
+
+const PATIENT: u64 = 10_000;
+
+async fn sign_in(
+    chatgpt: &ChatGpt,
+    launch: impl FnOnce(url::Url) -> Result<(), String> + Send + 'static,
+) -> AccountResult {
+    chatgpt
+        .start_login(launch, Some(Uuid::new_v4()), None, false)
+        .await
+}
+
+#[tokio::test]
+async fn a_clock_ten_minutes_off_does_not_fail_a_sign_in() {
+    // The answer is judged on the server's clock, which dated it, and what it
+    // allows is timed on this computer's.
+    for skew in [-600, 600] {
+        let dir = tempfile::tempdir().unwrap();
+        let openai = OpenAi {
+            skew,
+            ..OpenAi::default()
+        };
+        let (fake, approve) = openai.start().await;
+        let chatgpt = connecting(dir.path(), MemoryBackend::new(), &fake.origin, PATIENT);
+        assert_eq!(
+            sign_in(&chatgpt, approve).await.unwrap(),
+            ChatGptAccount::Connected,
+            "{skew}"
+        );
+        let models = chatgpt.catalog().await.unwrap();
+        assert_eq!(models[0].id, "gpt-6-luna");
+        let asked = fake.seen("/v1/models");
+        assert_eq!(asked[0].bearer.as_deref(), Some(SECRET));
+        assert_eq!(fake.seen(TOKEN).len(), 1, "a fresh token is not renewed");
+        assert_eq!(chatgpt.logout().await.unwrap(), ChatGptAccount::SignedOut);
+        assert_eq!(fake.seen(REVOKE)[0].form()["token"], "test-refresh");
+
+        // Renewing goes by the same clocks.
+        let dir = tempfile::tempdir().unwrap();
+        let openai = OpenAi {
+            skew,
+            lifetime: 30,
+            ..OpenAi::default()
+        };
+        let (fake, approve) = openai.start().await;
+        let chatgpt = connecting(dir.path(), MemoryBackend::new(), &fake.origin, PATIENT);
+        sign_in(&chatgpt, approve).await.unwrap();
+        for _ in 0..2 {
+            assert!(chatgpt.catalog().await.is_ok(), "{skew}");
+        }
+        let asked = fake.seen("/v1/models");
+        assert_eq!(asked[1].bearer.as_deref(), Some("test-renewed"));
+        assert_eq!(fake.seen(TOKEN).len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_clock_is_named_only_when_the_answer_is_not_dated() {
+    let dir = tempfile::tempdir().unwrap();
+    let openai = OpenAi {
+        skew: 600,
+        dated: false,
+        ..OpenAi::default()
+    };
+    let (fake, approve) = openai.start().await;
+    let chatgpt = connecting(dir.path(), MemoryBackend::new(), &fake.origin, PATIENT);
+    let problem = sign_in(&chatgpt, approve).await.unwrap_err();
+    assert_eq!(problem.cause, Cause::Clock);
+    assert_eq!(chatgpt.account().await.unwrap(), ChatGptAccount::SignedOut);
+
+    let dir = tempfile::tempdir().unwrap();
+    let openai = OpenAi {
+        nonce: Some("another-sign-in"),
+        ..OpenAi::default()
+    };
+    let (fake, approve) = openai.start().await;
+    let chatgpt = connecting(dir.path(), MemoryBackend::new(), &fake.origin, PATIENT);
+    let problem = sign_in(&chatgpt, approve).await.unwrap_err();
+    assert_eq!(problem.cause, Cause::Unverified);
+    // Tokens nobody will use are handed back.
+    assert_eq!(fake.seen(REVOKE).len(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_while_the_answer_is_checked_leaves_nobody_signed_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let openai = OpenAi {
+        tokens: |reply| reply.late(Duration::from_millis(100)),
+        ..OpenAi::default()
+    };
+    let (fake, approve) = openai.start().await;
+    let chatgpt = connecting(dir.path(), MemoryBackend::new(), &fake.origin, PATIENT);
+    let id = Uuid::new_v4();
+    let login = chatgpt.start_login(approve, Some(id), None, false);
+    let cancel = async {
+        while fake.seen(TOKEN).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        chatgpt.cancel(id).await
+    };
+    let (login, cancelled) = tokio::join!(login, cancel);
+    assert_eq!(login.unwrap(), ChatGptAccount::SignedOut);
+    assert_eq!(cancelled.unwrap(), ChatGptAccount::SignedOut);
+    assert_eq!(fake.seen(REVOKE).len(), 1);
+    assert!(chatgpt.profiles().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_sign_in_that_ends_without_an_account_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, _) = OpenAi::default().start().await;
+    let chatgpt = connecting(dir.path(), MemoryBackend::new(), &fake.origin, 200);
+    let denied = |page: url::Url| {
+        come_back(&page, "error=access_denied");
+        Ok(())
+    };
+    let problem = sign_in(&chatgpt, denied).await.unwrap_err();
+    assert_eq!(problem.cause, Cause::Denied);
+    assert!(String::from(problem).starts_with("signin-denied: "));
+    // The page OpenAI shows when a plan or workspace is not let in never
+    // comes back.
+    let problem = sign_in(&chatgpt, |_| Ok(())).await.unwrap_err();
+    assert_eq!(problem.cause, Cause::TimedOut);
+    let problem = sign_in(&chatgpt, |_| Err("no browser".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(problem.cause, Cause::Browser);
+    // Each ended for good: the next one starts.
+    assert_eq!(chatgpt.account().await.unwrap(), ChatGptAccount::SignedOut);
+
+    let other = connecting(dir.path(), MemoryBackend::new(), &fake.origin, PATIENT);
+    let problem = sign_in(&other, |_| panic!("nothing to sign in to"))
+        .await
+        .unwrap_err();
+    assert_eq!(problem.cause, Cause::InUse);
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_answer_is_not_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let openai = OpenAi {
+        tokens: |_| Reply::json(503, json!({"error": "overloaded"})),
+        ..OpenAi::default()
+    };
+    let (fake, approve) = openai.start().await;
+    let chatgpt = connecting(dir.path(), MemoryBackend::new(), &fake.origin, PATIENT);
+    let problem = sign_in(&chatgpt, approve).await.unwrap_err();
+    assert_eq!(problem.cause, Cause::Network);
+}
+
+struct LockedKeychain;
+
+impl SecretBackend for LockedKeychain {
+    fn get(&self, _: &str) -> Result<Option<String>, String> {
+        Err("locked".into())
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("locked".into())
+    }
+    fn delete(&self, _: &str) -> Result<(), String> {
+        Err("locked".into())
+    }
+}
+
+#[tokio::test]
+async fn a_locked_keychain_stops_a_sign_in_and_a_cleared_one_starts_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, approve) = OpenAi::default().start().await;
+    let locked = connecting(dir.path(), LockedKeychain, &fake.origin, PATIENT);
+    let problem = sign_in(&locked, |_| panic!("nowhere to keep the answer"))
+        .await
+        .unwrap_err();
+    assert_eq!(problem.cause, Cause::Keychain);
+    drop(locked);
+
+    let secrets = MemoryBackend::new();
+    let first = connecting(dir.path(), secrets.clone(), &fake.origin, PATIENT);
+    sign_in(&first, approve.clone()).await.unwrap();
+    drop(first);
+    for name in secrets.names() {
+        secrets.delete(&name).unwrap();
+    }
+    let second = connecting(dir.path(), secrets, &fake.origin, PATIENT);
+    assert_eq!(second.account().await.unwrap(), ChatGptAccount::SignedOut);
+    assert_eq!(
+        sign_in(&second, approve).await.unwrap(),
+        ChatGptAccount::Connected
+    );
+}
+
+#[tokio::test]
+async fn an_account_openai_does_not_let_in_is_told_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let openai = OpenAi {
+        models: || {
+            Reply::json(
+                403,
+                json!({"error": {
+                    "code": "subscription_sharing_user_not_eligible",
+                    "message": "This user is not eligible.",
+                }}),
+            )
+        },
+        ..OpenAi::default()
+    };
+    let (fake, approve) = openai.start().await;
+    let chatgpt = connecting(dir.path(), MemoryBackend::new(), &fake.origin, PATIENT);
+    sign_in(&chatgpt, approve).await.unwrap();
+    let Err(problem) = chatgpt.catalog().await else {
+        panic!("the list was refused")
+    };
+    assert_eq!(problem.cause, Cause::NotEligible);
+    assert!(String::from(problem).starts_with("signin-not-eligible: "));
+    // Signed in all the same: the account is fine, its plan is not let in.
+    assert_eq!(chatgpt.account().await.unwrap(), ChatGptAccount::Connected);
 }

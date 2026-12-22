@@ -22,7 +22,7 @@ use moru_translate::{
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::models::{is_chatgpt, is_local_provider};
+use crate::models::{is_local_provider, plan::is_plan};
 use crate::prompts::{Lang, count, price, retranslate, usd};
 use crate::review_actions::retranslate_chain;
 use crate::{
@@ -214,7 +214,7 @@ impl ScanWork {
     fn estimate_chain(&self, chain: &[moru_llm::Model], settings: &Settings) -> Option<(f64, f64)> {
         let mut billed = chain
             .iter()
-            .filter(|model| !is_local_provider(&model.provider) && !is_chatgpt(model))
+            .filter(|model| !is_local_provider(&model.provider) && !is_plan(model))
             .peekable();
         billed.peek()?;
         billed.try_fold((0.0f64, 0.0f64), |(expected, conservative), model| {

@@ -1,10 +1,11 @@
 use moru_llm::catalog;
 
 use super::*;
+use crate::models::plan::is_plan_provider;
 use crate::models::roles::LocalModels;
 
 /// The catalog's view of an id, as `Workbench::resolve_model` has it for
-/// public APIs; the plan's and local models have no facts.
+/// public APIs; the plans' and local models have no facts.
 fn resolve(id: &str) -> Option<Model> {
     let (provider, model) = id.split_once('/')?;
     if provider == "dashscope" {
@@ -15,7 +16,7 @@ fn resolve(id: &str) -> Option<Model> {
             "",
         ));
     }
-    if provider == CHATGPT_PROVIDER || is_local_provider(provider) {
+    if is_plan_provider(provider) || is_local_provider(provider) {
         return Some(Model::unlisted(
             provider,
             model,
@@ -158,28 +159,46 @@ fn local_only_puts_every_role_on_one_local_model_and_drops_cloud_stand_ins() {
 }
 
 #[test]
-fn the_chatgpt_plan_is_ordered_by_the_api_prices_of_the_same_models() {
-    let connected = Connections {
-        chatgpt: vec![
-            "chatgpt/gpt-5.5".into(),
-            "chatgpt/gpt-5.4-mini".into(),
-            "chatgpt/gpt-5.6".into(),
-        ],
+fn a_chatgpt_plan_is_ordered_by_the_api_prices_of_the_same_models() {
+    let listed = |plan: &str| {
+        ["gpt-5.5", "gpt-5.4-mini", "gpt-5.6"]
+            .map(|id| format!("{plan}/{id}"))
+            .to_vec()
+    };
+    let balanced = |connected: &Connections, translate: &str| {
+        let settings = Settings {
+            translate_model: translate.into(),
+            ..Settings::default()
+        };
+        assign(BuiltIn::Balanced, &settings, connected, &Role::ALL, resolve).0
+    };
+    let chatgpt = Connections {
+        chatgpt: listed(CHATGPT_PROVIDER),
         ..Connections::default()
     };
-    let settings = Settings {
-        translate_model: "chatgpt/gpt-5.5".into(),
-        ..Settings::default()
-    };
-    let (next, _) = assign(
-        BuiltIn::Balanced,
-        &settings,
-        &connected,
-        &Role::ALL,
-        resolve,
-    );
+    let next = balanced(&chatgpt, "chatgpt/gpt-5.5");
     assert_eq!(next.translate_model, "chatgpt/gpt-5.4-mini");
     assert_eq!(next.lead_model, "chatgpt/gpt-5.6");
+
+    let codex = Connections {
+        codex: listed(CODEX_PROVIDER),
+        ..Connections::default()
+    };
+    let next = balanced(&codex, "openai-codex/gpt-5.5");
+    assert_eq!(next.translate_model, "openai-codex/gpt-5.4-mini");
+    assert_eq!(next.lead_model, "openai-codex/gpt-5.6");
+
+    // Signed in both ways, one stands in for the other.
+    let both = Connections {
+        chatgpt: chatgpt.chatgpt,
+        ..codex
+    };
+    let next = balanced(&both, "");
+    assert_eq!(next.translate_model, "chatgpt/gpt-5.4-mini");
+    assert_eq!(
+        next.fallbacks[&Role::TranslateModel],
+        ["openai-codex/gpt-5.4-mini"]
+    );
 }
 
 #[test]

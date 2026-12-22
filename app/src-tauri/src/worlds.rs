@@ -12,7 +12,7 @@ use moru_translate::{TranslationModel, model, prompt::Messages};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::models::{is_chatgpt, is_local_provider, rated};
+use crate::models::{is_local_provider, plan::is_plan, rated};
 use crate::prompts::{Lang, count, price, usd};
 use crate::{
     Environment, FolderPurpose, Workbench, blocking, canonical_dir, detail, lock, path_text,
@@ -168,7 +168,7 @@ fn consent(
         Lang::Zh => format!("请求 {calls} 次"),
     };
     // Request budgets bound each reply, so this is an upper estimate.
-    let cost = if !is_chatgpt(model) && rated(model) {
+    let cost = if !is_plan(model) && rated(model) {
         let input: usize = batches
             .iter()
             .map(|batch| batch.user.len() + system.len() + 256)

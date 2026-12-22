@@ -13,9 +13,9 @@ use serde::Serialize;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use crate::models::{ApprovedClient, Role, fallbacks, is_chatgpt, is_local_provider, rated};
+use crate::models::{ApprovedClient, Role, fallbacks, is_local_provider, plan::is_plan, rated};
 use crate::prompts::{Lang, count, price, unpriced, usd};
-use crate::{Settings, Workbench, blocking, detail, lock};
+use crate::{Settings, Workbench, blocking, detail, lock, signin};
 
 /// The instructions, style notes and JSON around one request's rows.
 const REQUEST_OVERHEAD: u64 = 2 * 1024;
@@ -366,7 +366,7 @@ impl TranslationModel for Lazy {
                 .await;
             match client {
                 Ok(client) => client.complete(request).await,
-                Err(reason) => fallback::unconnected(&self.id(), reason.as_str()),
+                Err(reason) => fallback::unconnected(&self.id(), signin::plain(reason)),
             }
         })
     }
@@ -411,11 +411,11 @@ fn consent(
                 })
                 .sum()
         };
-        let listed = |model: &&Model| !is_chatgpt(model) && rated(model);
+        let listed = |model: &&Model| !is_plan(model) && rated(model);
         // A paid model without list prices leaves the most unknown.
         let cost = if chain
             .iter()
-            .any(|model| !is_local_provider(&model.provider) && !is_chatgpt(model) && !rated(model))
+            .any(|model| !is_local_provider(&model.provider) && !is_plan(model) && !rated(model))
         {
             unpriced(lang).to_owned()
         } else if let Some(most) = chain.iter().filter(listed).map(total).reduce(f64::max) {

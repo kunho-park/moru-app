@@ -5,8 +5,10 @@ use moru_agent::{CompactionSettings, Threshold};
 use moru_llm::Model;
 use serde::{Deserialize, Serialize};
 
+use super::plan::CODEX_PROVIDER;
 use super::{CHATGPT_PROVIDER, PUBLIC, is_local_provider, local};
-use crate::{Settings, Workbench};
+use crate::codex::CodexState;
+use crate::{ChatGptAccount, Settings, Workbench};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -163,33 +165,34 @@ impl Workbench {
     }
 
     /// Which routes answer now: providers with a saved key, the ChatGPT
-    /// plan, and the models each local runner lists. Nothing is sent to a
+    /// plans, and the models each local runner lists. Nothing is sent to a
     /// paid provider; a runner that is not running lists nothing.
     pub async fn model_connections(&self) -> Result<Connections, String> {
-        let cloud = async {
+        let keys = async {
             let mut keys = Vec::new();
-            let mut chatgpt = Vec::new();
             if self.0.environment.portable() {
-                return (keys, chatgpt);
+                return keys;
             }
             for provider in PUBLIC {
                 if self.provider_key_ready(provider).await.unwrap_or(false) {
                     keys.push((*provider).to_owned());
                 }
             }
-            if self.0.chatgpt.configured()
-                && matches!(
-                    self.0.chatgpt.account().await,
-                    Ok(crate::ChatGptAccount::Connected)
-                )
-                && let Ok(models) = self.0.chatgpt.catalog().await
-            {
-                chatgpt = models
-                    .into_iter()
-                    .map(|model| format!("{CHATGPT_PROVIDER}/{}", model.id))
-                    .collect();
+            keys
+        };
+        let chatgpt = async {
+            let account = self.0.chatgpt.account().await;
+            if !matches!(account, Ok(ChatGptAccount::Connected)) {
+                return Vec::new();
             }
-            (keys, chatgpt)
+            self.plan_ids(CHATGPT_PROVIDER).await
+        };
+        let codex = async {
+            let account = self.0.codex.account().await;
+            if !account.is_ok_and(|account| account.state() == CodexState::Connected) {
+                return Vec::new();
+            }
+            self.plan_ids(CODEX_PROVIDER).await
         };
         // Asked together: each runner that isn't there takes its own time to refuse.
         let runners =
@@ -201,16 +204,28 @@ impl Workbench {
                     ((*provider).to_owned(), models)
                 })
             }));
-        let ((keys, chatgpt), runners) = tokio::join!(cloud, runners);
+        let (keys, chatgpt, codex, runners) = tokio::join!(keys, chatgpt, codex, runners);
         let mut connections = Connections {
             keys,
             chatgpt,
+            codex,
             ..Connections::default()
         };
         for (provider, models) in runners.into_iter().flatten() {
             connections.local.push(provider, models);
         }
         Ok(connections)
+    }
+
+    /// `provider/<id>` of what a plan's account lists; nothing when it cannot
+    /// be asked.
+    async fn plan_ids(&self, provider: &str) -> Vec<String> {
+        self.plan_models(provider)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|model| format!("{provider}/{}", model.id))
+            .collect()
     }
 }
 
@@ -221,6 +236,8 @@ pub struct Connections {
     pub keys: Vec<String>,
     /// The connected ChatGPT plan's models, `chatgpt/<id>`, in its order.
     pub chatgpt: Vec<String>,
+    /// The Codex sign-in's, `openai-codex/<id>`.
+    pub codex: Vec<String>,
     /// Running local runners and the models each lists, `provider/model`.
     pub local: LocalModels,
 }

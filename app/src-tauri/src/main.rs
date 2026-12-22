@@ -20,6 +20,7 @@ use moru_desktop::{
     ChatGptAccount, ChatGptProfile, ProviderPage, ToolEvent, ToolPick, ToolPickKind, ToolResult,
     ToolStream,
 };
+use moru_desktop::{CodexAccount, CodexStep};
 use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
 use moru_desktop::{LauncherId, LauncherList};
 use moru_desktop::{
@@ -169,6 +170,9 @@ commands! {
     chatgpt_login(attempt_id:Uuid,profile:Option<String>,new_account:Option<bool>) -> ChatGptAccount;
     chatgpt_cancel(attempt_id:Uuid) -> ChatGptAccount;
     chatgpt_logout() -> ChatGptAccount;
+    codex_account() -> CodexAccount;
+    codex_cancel(attempt_id:Uuid) -> CodexAccount;
+    codex_logout() -> CodexAccount;
     open_provider_page(page:ProviderPage) -> ();
     toolbox_pick(id:String,field:String,as_folder:Option<bool>) -> Option<ToolPick>;
     toolbox_save(run_id:String,stream:ToolStream) -> Option<String>;
@@ -214,6 +218,21 @@ commands! {
     previous_translation(folder: String, source: String, target: String) -> Option<moru_desktop::PreviousPreview>;
     chat_reply(call: Uuid, reply: ToolReply) -> ();
     chat_cancel(turn: Uuid) -> ();
+}
+
+#[tauri::command]
+async fn codex_login(
+    backend: State<'_, DesktopState>,
+    attempt_id: Uuid,
+    device: Option<bool>,
+    on_event: Channel<CodexStep>,
+) -> Result<CodexAccount, String> {
+    backend
+        .ready()?
+        .codex_login(attempt_id, device, move |step| {
+            let _ = on_event.send(step);
+        })
+        .await
 }
 
 #[tauri::command]
@@ -481,6 +500,10 @@ fn main() -> std::process::ExitCode {
             chatgpt_login,
             chatgpt_cancel,
             chatgpt_logout,
+            codex_account,
+            codex_login,
+            codex_cancel,
+            codex_logout,
             open_provider_page,
             toolbox_catalog,
             toolbox_pick,

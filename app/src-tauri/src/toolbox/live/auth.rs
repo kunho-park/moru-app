@@ -1,11 +1,16 @@
 use moru_web_client::CancellationToken;
+use serde::Serialize;
 use serde_json::json;
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
 use url::Url;
+use uuid::Uuid;
 
 use super::{CANCELLED, Emit, Fields, ToolStream, check_cancel, json_line};
+use crate::codex::CodexState;
+use crate::models::plan::{CODEX_PROVIDER, is_plan_provider};
 use crate::models::{CHATGPT_PROVIDER, LOCALS, PUBLIC, valid_key};
-use crate::{ChatGptAccount, Workbench};
+use crate::signin::Problem;
+use crate::{ChatGptAccount, CodexStep, Workbench};
 
 pub(super) async fn login(
     wb: &Workbench,
@@ -17,32 +22,30 @@ pub(super) async fn login(
     let provider = fields.required("provider")?;
     let device = fields.flag("device");
     let manual = fields.flag("no_browser");
-    if provider == CHATGPT_PROVIDER {
+    if is_plan_provider(provider) {
         if fields.flag("api_key") || stdin.is_some() {
             return Err("ChatGPT 요금제 연결에는 API 키를 쓰지 않아요. OpenAI API 결제를 쓰려면 openai를 선택해요.".into());
         }
-        if device {
-            return Err("공식 ChatGPT 데스크톱 로그인은 기기 코드나 무인 로그인을 지원하지 않아요. 같은 컴퓨터에서 브라우저로 로그인하거나 로그인 주소를 복사해 열어요.".into());
+        if device && provider == CHATGPT_PROVIDER {
+            return Err("공식 ChatGPT 데스크톱 로그인은 기기 코드를 지원하지 않아요. 기기 코드를 쓰려면 openai-codex를 선택해요.".into());
         }
         if wb.0.environment.portable() {
             return Err("미리보기 도구에서는 ChatGPT 요금제를 연결할 수 없어요.".into());
         }
         check_cancel(cancel)?;
-        let result = if manual {
-            manual_login(wb, cancel, emit).await?
+        let connected = if provider == CODEX_PROVIDER {
+            codex_login(wb, device, manual, cancel, emit)
+                .await?
+                .map(|state| state == CodexState::Connected)
         } else {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                result = wb.chatgpt_login(uuid::Uuid::new_v4(), None, None) => Some(result?),
-            }
+            chatgpt_login(wb, manual, cancel, emit)
+                .await?
+                .map(|account| account == ChatGptAccount::Connected)
         };
-        let Some(account) = result else {
+        let Some(connected) = connected else {
             emit(ToolStream::Stderr, "ChatGPT 로그인을 중단했어요.\n");
             return Ok(CANCELLED);
         };
-        let connected = matches!(&account, ChatGptAccount::Connected);
-        emit_plan(emit, account)?;
         return Ok(if connected { 0 } else { 1 });
     }
 
@@ -64,39 +67,108 @@ pub(super) async fn login(
     Ok(0)
 }
 
-async fn manual_login(
+async fn chatgpt_login(
     wb: &Workbench,
+    manual: bool,
     cancel: &CancellationToken,
     emit: Emit<'_>,
 ) -> Result<Option<ChatGptAccount>, String> {
-    let (send, mut link) = oneshot::channel();
-    let login = wb.0.chatgpt.login_manual(
+    let (send, prompts) = mpsc::unbounded_channel();
+    let chatgpt = &wb.0.chatgpt;
+    let account = if manual {
+        let login = chatgpt.login_manual(move |url| copied(url, &send), None, false);
+        wait(login, prompts, cancel, emit).await?
+    } else {
+        let login = chatgpt.login(wb.0.shell.clone(), Uuid::new_v4(), None, false);
+        wait(login, prompts, cancel, emit).await?
+    };
+    if let Some(account) = account {
+        emit_plan(emit, CHATGPT_PROVIDER, account)?;
+    }
+    Ok(account)
+}
+
+async fn codex_login(
+    wb: &Workbench,
+    device: bool,
+    manual: bool,
+    cancel: &CancellationToken,
+    emit: Emit<'_>,
+) -> Result<Option<CodexState>, String> {
+    let (send, prompts) = mpsc::unbounded_channel();
+    let shell = wb.0.shell.clone();
+    let links = send.clone();
+    let login = wb.0.codex.login(
         move |url| {
-            if !official_link(&url) {
-                return Err("OpenAI 공식 로그인 주소를 확인하지 못했어요.".into());
+            if manual {
+                copied(url, &links)
+            } else {
+                shell.open_browser(&url)
             }
-            send.send(url).map_err(|_| "로그인 창을 닫았어요.".into())
         },
         None,
-        false,
+        device,
+        move |step| {
+            if let CodexStep::Device { url, code } = step {
+                let _ = send.send(Prompt::Code { url, code });
+            }
+        },
     );
+    let state = wait(login, prompts, cancel, emit)
+        .await?
+        .map(|account| account.state());
+    if let Some(state) = state {
+        emit_plan(emit, CODEX_PROVIDER, state)?;
+    }
+    Ok(state)
+}
+
+/// What a sign-in asks of the person.
+enum Prompt {
+    /// Open this in a browser on this computer.
+    Link(Url),
+    /// Enter `code` at `url`, in any browser.
+    Code { url: String, code: String },
+}
+
+/// Hands the sign-in page over as a link instead of opening it.
+fn copied(url: Url, prompts: &mpsc::UnboundedSender<Prompt>) -> Result<(), String> {
+    if !official_link(&url) {
+        return Err("OpenAI 공식 로그인 주소를 확인하지 못했어요.".into());
+    }
+    prompts
+        .send(Prompt::Link(url))
+        .map_err(|_| "로그인 창을 닫았어요.".into())
+}
+
+/// `login`'s account, with what it asks written out on the way; `None` once
+/// the person stops it.
+async fn wait<T>(
+    login: impl Future<Output = Result<T, Problem>>,
+    mut prompts: mpsc::UnboundedReceiver<Prompt>,
+    cancel: &CancellationToken,
+    emit: Emit<'_>,
+) -> Result<Option<T>, String> {
     tokio::pin!(login);
-    let mut waiting = true;
     loop {
-        tokio::select! {
+        // The runner marks this entire procedure's output transient.
+        let (how, what) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(None),
-            result = &mut link, if waiting => {
-                waiting = false;
-                if let Ok(url) = result {
-                    emit(ToolStream::Stderr, "아래 주소를 같은 컴퓨터의 브라우저에서 열어요. 앱이 로그인 결과를 기다리고 있어요.\n");
-                    // The runner marks this entire procedure's output transient.
-                    emit(ToolStream::Stdout, url.as_str());
-                    emit(ToolStream::Stdout, "\n");
-                }
-            }
-            result = &mut login => return result.map(Some),
-        }
+            Some(prompt) = prompts.recv() => match prompt {
+                Prompt::Link(url) => (
+                    "아래 주소를 같은 컴퓨터의 브라우저에서 열어요. 앱이 로그인 결과를 기다리고 있어요.\n",
+                    format!("{url}\n"),
+                ),
+                Prompt::Code { url, code } => (
+                    "아래 주소를 브라우저에서 열고 코드를 입력해요. 앱이 로그인 결과를 기다리고 있어요.\n",
+                    format!("{url}\n{code}\n"),
+                ),
+            },
+            result = &mut login => return Ok(Some(result?)),
+        };
+        emit(ToolStream::Stderr, how);
+        emit(ToolStream::Stdout, &what);
     }
 }
 
@@ -106,7 +178,7 @@ fn official_link(url: &Url) -> bool {
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
-        && url.path() == "/api/accounts/authorize"
+        && matches!(url.path(), "/api/accounts/authorize" | "/oauth/authorize")
         && url.fragment().is_none()
         && url.query_pairs().all(|(key, _)| {
             !matches!(
@@ -133,7 +205,7 @@ pub(super) async fn status(
         });
     }
     let mut ok = true;
-    for &provider in [CHATGPT_PROVIDER, "claude", "custom"]
+    for &provider in [CHATGPT_PROVIDER, CODEX_PROVIDER, "claude", "custom"]
         .iter()
         .chain(PUBLIC)
         .chain(LOCALS)
@@ -145,17 +217,25 @@ pub(super) async fn status(
 }
 
 async fn status_of(wb: &Workbench, provider: &str, emit: Emit<'_>) -> Result<bool, String> {
-    if provider == CHATGPT_PROVIDER {
-        match wb.chatgpt_account().await {
-            Ok(account) => emit_plan(emit, account)?,
-            Err(error) => {
-                json_line(
-                    emit,
-                    ToolStream::Stderr,
-                    &json!({"provider":provider,"status":"unavailable","error":error}),
-                )?;
-                return Ok(false);
+    if is_plan_provider(provider) {
+        let shown = if provider == CODEX_PROVIDER {
+            match wb.0.codex.account().await {
+                Ok(account) => emit_plan(emit, provider, account.state()).map(|()| None)?,
+                Err(problem) => Some(problem),
             }
+        } else {
+            match wb.0.chatgpt.account().await {
+                Ok(account) => emit_plan(emit, provider, account).map(|()| None)?,
+                Err(problem) => Some(problem),
+            }
+        };
+        if let Some(problem) = shown {
+            json_line(
+                emit,
+                ToolStream::Stderr,
+                &json!({"provider":provider,"status":"unavailable","error":problem.text}),
+            )?;
+            return Ok(false);
         }
     } else if LOCALS.contains(&provider) {
         json_line(
@@ -198,13 +278,18 @@ pub(super) async fn logout(
     emit: Emit<'_>,
 ) -> Result<i32, String> {
     let provider = fields.required("provider")?;
-    if provider == CHATGPT_PROVIDER {
+    if is_plan_provider(provider) {
         if wb.0.environment.portable() {
             return Err("미리보기 도구에는 저장된 ChatGPT 연결이 없어요.".into());
         }
         check_cancel(cancel)?;
-        let account = wb.chatgpt_logout().await?;
-        emit_plan(emit, account)?;
+        if provider == CODEX_PROVIDER {
+            let account = wb.0.codex.logout().await?;
+            emit_plan(emit, provider, account.state())?;
+        } else {
+            let account = wb.0.chatgpt.logout().await?;
+            emit_plan(emit, provider, account)?;
+        }
     } else if PUBLIC.contains(&provider) {
         check_cancel(cancel)?;
         wb.set_provider_key(provider.to_owned(), String::new())
@@ -216,11 +301,11 @@ pub(super) async fn logout(
     Ok(0)
 }
 
-fn emit_plan(emit: Emit<'_>, account: ChatGptAccount) -> Result<(), String> {
+fn emit_plan(emit: Emit<'_>, provider: &str, status: impl Serialize) -> Result<(), String> {
     json_line(
         emit,
         ToolStream::Stdout,
-        &json!({"provider":"chatgpt","mode":"chatgpt_plan","status":account}),
+        &json!({"provider":provider,"mode":"chatgpt_plan","status":status}),
     )
 }
 
@@ -237,15 +322,15 @@ fn unavailable(provider: &str) -> &'static str {
         "claude" | "claude-cli" | "anthropic-subscription" => {
             "Claude 구독은 공식 Claude 웹에서 사용해요. 모루에 연결해 번역하려면 anthropic과 별도의 Anthropic API 키를 사용해요."
         }
-        "openai-codex" | "codex" => {
-            "다른 앱의 ChatGPT 로그인을 가져오지 않아요. 공식 요금제 연결은 chatgpt를 선택해요."
+        "codex" => {
+            "다른 앱의 ChatGPT 로그인을 가져오지 않아요. openai-codex를 선택해 모루에서 로그인해요."
         }
         "custom" => {
             "별도 서버의 키는 저장하지 않아요. 모델 대화에서 base_url과 그 서버 전용 키를 한 번 입력해요."
         }
         _ if LOCALS.contains(&provider) => "로컬 모델 서버에는 저장할 로그인 정보가 없어요.",
         _ => {
-            "이 제공자의 CLI·구독 로그인을 가져오지 않아요. 지원되는 API·로컬 제공자 또는 chatgpt를 선택해요."
+            "이 제공자의 CLI·구독 로그인을 가져오지 않아요. 지원되는 API·로컬 제공자나 chatgpt, openai-codex를 선택해요."
         }
     }
 }
@@ -257,9 +342,11 @@ mod tests {
     #[test]
     fn copy_link_is_only_first_party_and_has_no_private_hint() {
         let base = "https://auth.openai.com/api/accounts/authorize";
-        assert!(official_link(
-            &Url::parse(&format!("{base}?response_type=code&state=fixture")).unwrap()
-        ));
+        for page in [base, "https://auth.openai.com/oauth/authorize"] {
+            assert!(official_link(
+                &Url::parse(&format!("{page}?response_type=code&state=fixture")).unwrap()
+            ));
+        }
         for value in [
             format!("{base}?id_token_hint=fixture"),
             format!("{base}?%63ode=fixture"),

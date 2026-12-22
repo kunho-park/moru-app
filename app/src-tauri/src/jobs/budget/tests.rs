@@ -295,6 +295,7 @@ fn only_reachable_unpriced_api_routes_make_the_total_unknown() {
     for (provider, id) in [
         ("ollama", "local"),
         ("chatgpt", "plan"),
+        ("openai-codex", "plan"),
         ("openrouter", "example/model:free"),
         ("openrouter", "openrouter/free"),
     ] {

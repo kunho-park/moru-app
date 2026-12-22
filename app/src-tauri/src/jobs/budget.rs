@@ -13,7 +13,7 @@ use moru_translate::{Budget, JobBudget, JobControl, JobDir, JobOptions, PauseRea
 use std::borrow::Cow;
 
 use super::{RunFallbacks, Scan, ScanWork, TermWork};
-use crate::models::{free_api, is_chatgpt, is_local_provider, rated};
+use crate::models::{free_api, is_local_provider, plan::is_plan, rated};
 use crate::prompts::{Lang, usd};
 
 /// The rates a run's calls bill at `cost` at most, as every hold prices
@@ -35,7 +35,7 @@ fn flat(model: &Model, cost: &ModelCost) -> Option<TokenCost> {
 
 /// A metered API route for which the app has a rate card.
 fn priced_api(model: &Model) -> bool {
-    rated(model) && !is_local_provider(&model.provider) && !is_chatgpt(model)
+    rated(model) && !is_local_provider(&model.provider) && !is_plan(model)
 }
 
 /// The request every call of a run makes to `model` (`model::request`):
@@ -344,7 +344,7 @@ impl RunModels<'_> {
     fn unpriced_api(&self) -> Option<&Model> {
         self.active_models().find(|model| {
             !is_local_provider(&model.provider)
-                && !is_chatgpt(model)
+                && !is_plan(model)
                 && !rated(model)
                 && !free_api(model)
         })

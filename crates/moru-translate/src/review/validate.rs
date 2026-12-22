@@ -1,5 +1,6 @@
 use indexmap::IndexMap;
 use moru_core::glossary::{LangPair, TermOrigin, TermRule, store::RunGlossary, vanilla};
+use moru_core::output::RowRule;
 use moru_core::placeholder::{self, Kind, ProtectedText};
 use moru_core::validator::{self, Severity, Validator};
 
@@ -7,6 +8,7 @@ use super::ReviewIssue;
 
 pub(super) fn candidate(
     glossary: &RunGlossary,
+    file: &str,
     key: &str,
     source: &str,
     after: &str,
@@ -14,7 +16,7 @@ pub(super) fn candidate(
     // Selecting independently for each key is important: e.g. the entity
     // Wither and the effect Wither must not require each other's target.
     let terms = glossary.terms_for(&glossary.pair, [(key, source)]);
-    candidate_with_terms(terms, &glossary.pair, key, source, after)
+    candidate_with_terms(terms, &glossary.pair, file, key, source, after)
 }
 
 /// As in the lane, the game's names hold only on the game's own keys: mod
@@ -22,6 +24,7 @@ pub(super) fn candidate(
 pub(super) fn candidate_with_terms(
     mut terms: Vec<TermRule>,
     pair: &LangPair,
+    file: &str,
     key: &str,
     source: &str,
     after: &str,
@@ -29,7 +32,7 @@ pub(super) fn candidate_with_terms(
     if !vanilla::game(&pair.source).is_some_and(|game| game.defines(key)) {
         terms.retain(|term| term.origin != TermOrigin::Vanilla);
     }
-    check(&for_terms(terms), key, source, after)
+    check(&for_terms(terms), file, key, source, after)
 }
 
 pub(super) fn for_terms(terms: Vec<TermRule>) -> Validator {
@@ -56,6 +59,7 @@ pub(super) fn for_terms(terms: Vec<TermRule>) -> Validator {
 
 pub(super) fn check(
     validator: &Validator,
+    file: &str,
     key: &str,
     source: &str,
     after: &str,
@@ -85,6 +89,16 @@ pub(super) fn check(
             blocking: true,
         });
     }
+    issues.extend(
+        RowRule::of(file)
+            .refusals(file, key, source, after)
+            .into_iter()
+            .map(|message| ReviewIssue {
+                code: "file_format".to_owned(),
+                message,
+                blocking: true,
+            }),
+    );
     issues
 }
 
@@ -149,7 +163,8 @@ mod tests {
             ],
         );
         let codes = |key, source, after| -> Vec<String> {
-            candidate(&glossary, key, source, after)
+            let file = "mods/drills.jar!/assets/drills/lang/en_us.json";
+            candidate(&glossary, file, key, source, after)
                 .into_iter()
                 .map(|issue| issue.code)
                 .collect()

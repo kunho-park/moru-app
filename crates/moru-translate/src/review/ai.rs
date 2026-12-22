@@ -101,6 +101,7 @@ impl Seed {
             // These stable issue codes describe this exact translation.
             issue_codes: validate::check(
                 &self.validator,
+                &self.id.file,
                 &self.id.key,
                 &self.source,
                 self.before.as_deref().unwrap_or_default(),
@@ -636,7 +637,13 @@ impl AiReviewPlan {
                 changed: after.is_some(),
             });
             if let Some(after) = after {
-                let issues = validate::check(&seed.validator, &seed.id.key, &seed.source, &after);
+                let issues = validate::check(
+                    &seed.validator,
+                    &seed.id.file,
+                    &seed.id.key,
+                    &seed.source,
+                    &after,
+                );
                 preview.changes.push(PreviewChange {
                     id: seed.id,
                     before: seed.before,

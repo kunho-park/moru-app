@@ -225,6 +225,10 @@ pub struct JobOptions {
     /// as usual.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub slow: bool,
+    /// The source is a Minecraft map, not a modpack: its translation is a
+    /// copy of the map, and moru.gg has no place for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub map: bool,
 }
 
 /// A model a job may move to, with the reasoning level it was approved at.
@@ -259,6 +263,7 @@ impl Default for JobOptions {
             fallbacks: Vec::new(),
             terms_fallbacks: Vec::new(),
             slow: false,
+            map: false,
         }
     }
 }

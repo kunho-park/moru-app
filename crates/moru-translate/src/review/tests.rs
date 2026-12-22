@@ -1577,3 +1577,70 @@ async fn a_run_merges_in_no_more_calls_than_its_queue_counted() {
     assert_eq!(result.merge_model.as_deref(), Some("anthropic/merger"));
     assert_eq!(result.preview.changes.len(), 30);
 }
+
+#[test]
+fn an_edit_a_map_cant_take_beside_its_other_rows_is_blocked() {
+    let name = |key: &str, source: &str, text: Option<&str>, status| EntryResult {
+        file: "level.dat!/names".to_owned(),
+        ..row(key, source, text, status)
+    };
+    let rows = [
+        name("item.brot", "Brot", Some("Pan"), EntryStatus::Passed),
+        name(
+            "item.karminschluessel",
+            "Karminschlüssel",
+            Some("Llave carmesí"),
+            EntryStatus::Passed,
+        ),
+        name("item.laib", "Laib", Some("Hogaza"), EntryStatus::Passed),
+        name(
+            "item.roter_schluessel.compared",
+            "Roter Schlüssel",
+            Some("Llave roja"),
+            EntryStatus::Passed,
+        ),
+        name("item.tor", "Tor", Some("Llave roja"), EntryStatus::Failed),
+    ];
+    let fixture = Fixture::new(&rows);
+    let review = Review::new(&fixture.job);
+    let blocked = |preview: &ReviewPreview| -> Vec<String> {
+        preview
+            .changes
+            .iter()
+            .flat_map(|change| &change.issues)
+            .filter(|issue| issue.blocking)
+            .map(|issue| issue.message.clone())
+            .collect()
+    };
+    // Nothing compares bread, so two of them may share a word; the failed row
+    // keeps its source in the copy and is no rival to the red key.
+    let fine = review
+        .propose_manual(&[edit(&rows[2], "Pan"), edit(&rows[3], "Llave encarnada")])
+        .unwrap();
+    assert_eq!(blocked(&fine), [""; 0]);
+    review.commit(&fine, &select(&fine)).unwrap();
+
+    let same = review
+        .propose_manual(&[edit(&rows[1], "Llave encarnada")])
+        .unwrap();
+    assert!(blocked(&same)[0].starts_with("another name in this map has the same translation"));
+    assert!(matches!(
+        review.commit(&same, &select(&same)),
+        Err(ReviewError::InvalidEdit { id: refused, .. }) if refused == id(&rows[1])
+    ));
+    // Trading the two names is no conflict, but half of the trade is.
+    let trade = review
+        .propose_manual(&[
+            edit(&rows[1], "Llave encarnada"),
+            edit(&rows[3], "Llave carmesí"),
+        ])
+        .unwrap();
+    assert_eq!(blocked(&trade), [""; 0]);
+    let selected = select(&trade);
+    assert!(review.commit(&trade, &selected[..1]).is_err());
+    review.commit(&trade, &selected).unwrap();
+    assert_eq!(
+        text(&review, "item.karminschluessel").as_deref(),
+        Some("Llave encarnada")
+    );
+}

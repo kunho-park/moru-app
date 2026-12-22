@@ -3,9 +3,10 @@ use moru_core::batching::{Entries, pack_batches};
 use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::glossary::store::RunGlossary;
 use moru_core::handlers::{Handler, handler_for};
+use moru_core::output::RowRule;
 use moru_core::placeholder::{self, ProtectedText};
 
-use crate::lane::glossary_section;
+use crate::lane::{answer_refusals, glossary_section};
 use crate::model::TranslationModel;
 use crate::prompt::{Prompts, Tier, style_directives};
 use crate::rules::LabelRules;
@@ -123,20 +124,25 @@ pub(super) async fn preview(
     let options = &record.options;
     let style = style_directives(&record.target, options.speech_level, options.term_style);
     let on_call = |_: &moru_llm::AssistantMessage| {};
-    let translator = Translator {
-        model,
-        model_id: &model_id,
-        prompts: &prompts,
-        source_lang: &record.source,
-        target_lang: &record.target,
-        style: &style,
-        max_refine: options.max_refine,
-        session: &record.id,
-        on_call: &on_call,
-        together: false,
-    };
     let mut stopped: Option<String> = None;
     for (file, rows) in candidates {
+        let rule = RowRule::of(file);
+        let refusals = |key: &str, answer: &str| {
+            answer_refusals(rule, file, key, &rows[key].base.source, answer)
+        };
+        let translator = Translator {
+            model,
+            model_id: &model_id,
+            prompts: &prompts,
+            source_lang: &record.source,
+            target_lang: &record.target,
+            style: &style,
+            max_refine: options.max_refine,
+            session: &record.id,
+            refusals: &refusals,
+            on_call: &on_call,
+            together: false,
+        };
         let handler = handler_for(file).unwrap_or(Handler::Language).name();
         // Only the file identity and protected source are inputs to the
         // first call. Existing translations are data shown in the preview,
@@ -220,7 +226,7 @@ pub(super) async fn preview(
         }
     }
     preview.stopped = stopped;
-    Ok(preview)
+    Ok(preview.judged(&files, &state))
 }
 
 fn call_error(error: CallError) -> String {

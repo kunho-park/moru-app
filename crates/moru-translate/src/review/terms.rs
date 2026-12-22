@@ -84,8 +84,14 @@ impl Review<'_> {
             let Some(after) = repair(before, find, &term.target) else {
                 return;
             };
-            let issues =
-                validate::candidate_with_terms(terms, &glossary.pair, key, &base.source, &after);
+            let issues = validate::candidate_with_terms(
+                terms,
+                &glossary.pair,
+                file,
+                key,
+                &base.source,
+                &after,
+            );
             preview.changes.push(validated_change(
                 base.id(file, key),
                 base,
@@ -94,7 +100,7 @@ impl Review<'_> {
                 issues,
             ));
         })?;
-        Ok(preview)
+        Ok(preview.judged(&snapshot.files, &state))
     }
 }
 

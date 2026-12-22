@@ -7,6 +7,7 @@ mod materialize;
 mod retranslate;
 mod storage;
 mod terms;
+mod together;
 mod validate;
 
 use std::collections::{HashMap, HashSet};
@@ -287,7 +288,7 @@ impl<'a> Review<'a> {
                 ));
             }
         })?;
-        Ok(preview)
+        Ok(preview.judged(&files, &state))
     }
 
     pub fn propose_manual(&self, edits: &[ManualEdit]) -> Result<ReviewPreview, ReviewError> {
@@ -312,7 +313,7 @@ impl<'a> Review<'a> {
                 &glossary,
             ));
         }
-        Ok(preview)
+        Ok(preview.judged(&files, &state))
     }
 
     /// Use the lane's batch prompts and protection with a caller-supplied
@@ -425,7 +426,8 @@ impl<'a> Review<'a> {
                     });
                 }
             }
-            let issues = validate::candidate(&glossary, &id.key, &base.source, &change.after);
+            let issues =
+                validate::candidate(&glossary, &id.file, &id.key, &base.source, &change.after);
             if issues.iter().any(|issue| issue.blocking) {
                 return Err(ReviewError::InvalidEdit {
                     id: id.clone(),
@@ -437,6 +439,16 @@ impl<'a> Review<'a> {
                 baseline: change.baseline.clone(),
                 text: change.after.clone(),
                 warnings: issues.into_iter().map(|issue| issue.message).collect(),
+            });
+        }
+        let changes = saved.iter().map(|edit| (&edit.id, edit.text.as_str()));
+        if let Some((id, issue)) = together::conflicts(&files, &state, changes)
+            .into_iter()
+            .next()
+        {
+            return Err(ReviewError::InvalidEdit {
+                id: id.clone(),
+                issues: vec![issue],
             });
         }
         journal.commit(saved)
@@ -585,7 +597,7 @@ fn change(
     after: String,
     glossary: &RunGlossary,
 ) -> PreviewChange {
-    let issues = validate::candidate(glossary, &id.key, &base.source, &after);
+    let issues = validate::candidate(glossary, &id.file, &id.key, &base.source, &after);
     validated_change(id, base, current, after, issues)
 }
 

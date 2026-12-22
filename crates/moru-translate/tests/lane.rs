@@ -2894,3 +2894,108 @@ async fn a_mod_name_the_game_uses_as_an_interface_string_never_binds_the_job() {
         outcome.entries
     );
 }
+
+/// A list of a map's rows, as its scan gives them.
+fn map_rows(path: &str, rows: &[(&str, &str)]) -> LaneFile {
+    LaneFile {
+        path: path.to_owned(),
+        handler: "map".to_owned(),
+        namespace: String::new(),
+        source: rows
+            .iter()
+            .map(|(key, text)| ((*key).to_owned(), (*text).to_owned()))
+            .collect(),
+        existing: IndexMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_maps_text_is_shortened_to_fit_and_its_names_are_judged_together() {
+    let files = [
+        map_rows(
+            "level.dat!/names",
+            &[
+                ("item.bread", "Bread"),
+                ("item.crimson_key", "Crimson Key"),
+                ("item.loaf", "Loaf"),
+                ("item.red_key.compared", "Red Key"),
+            ],
+        ),
+        map_rows(
+            "level.dat!/signs/overworld",
+            &[
+                ("1_1_1.front", "Read me"),
+                ("2_1_1.front.styled", "Press <2>Start"),
+            ],
+        ),
+    ];
+    let model = ScriptedModel::new("test/korean", |messages: &Messages| {
+        let fields = user_fields(&messages.user);
+        let Some(entries) = fields.get("entries") else {
+            return Reply::text(json!({"fixed_translation": "읽어 보세요"}).to_string());
+        };
+        let entries: IndexMap<String, String> = serde_json::from_str(entries).unwrap();
+        let translations: IndexMap<String, String> = entries
+            .into_iter()
+            .map(|(key, text)| {
+                let answer = match text.as_str() {
+                    "Bread" | "Loaf" => "빵",
+                    "Red Key" | "Crimson Key" => "빨간 열쇠",
+                    "Read me" => return (key, "이 표지판을 꼭 읽어 보세요 ".repeat(8)),
+                    // The colour of `Start` is a token like any tag.
+                    "Press {{TAG}}Start" => "{{TAG}}시작",
+                    other => panic!("no answer for {other}"),
+                };
+                (key, answer.to_owned())
+            })
+            .collect();
+        Reply::text(json!({"translations": translations}).to_string())
+    });
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "ko_kr"),
+        options: plain_options(),
+        transport: quick_transport(),
+        session: "test".to_owned(),
+    };
+    let (control, terms) = (JobControl::new(), StaticTerms::default());
+    let events = |_: &LaneEvent| {};
+    let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
+    let outcome = lane.run(&files).await;
+
+    // The sign alone went back to the model, with what was wrong.
+    let repairs: Vec<String> = user_messages(&model)
+        .iter()
+        .filter_map(|user| user_fields(user).get("validation_errors").cloned())
+        .collect();
+    assert_eq!(repairs.len(), 1, "{repairs:?}");
+    assert!(
+        repairs[0].starts_with("text is too long for a sign"),
+        "{repairs:?}"
+    );
+    // Two breads are fine. Two keys that a command tells apart aren't.
+    let rows: Vec<_> = outcome
+        .entries
+        .iter()
+        .map(|row| {
+            (
+                row.key.as_str(),
+                row.status,
+                row.errors.first().map_or("", String::as_str),
+            )
+        })
+        .collect();
+    let same = "another name in this map has the same translation";
+    let expected = [
+        ("item.bread", EntryStatus::Passed, ""),
+        ("item.crimson_key", EntryStatus::Failed, same),
+        ("item.loaf", EntryStatus::Passed, ""),
+        ("item.red_key.compared", EntryStatus::Failed, same),
+        ("1_1_1.front", EntryStatus::Passed, ""),
+        ("2_1_1.front.styled", EntryStatus::Passed, ""),
+    ];
+    assert_eq!(rows.len(), expected.len(), "{rows:?}");
+    for ((key, status, error), expected) in rows.into_iter().zip(expected) {
+        assert_eq!((key, status), (expected.0, expected.1), "{error}");
+        assert!(error.starts_with(expected.2), "{key}: {error}");
+    }
+}

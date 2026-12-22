@@ -1250,16 +1250,20 @@ impl Scanner {
             };
             let mut hasher = xxhash_rust::xxh3::Xxh3::new();
             let mut buf = [0u8; 65536];
-            let io_error = |error| ScanError(format!("validating {rel}: {error}"));
+            // A jar that opens but doesn't read is like one that doesn't open.
             loop {
                 observer.check()?;
-                let n = file.read(&mut buf).map_err(io_error)?;
+                let Ok(n) = file.read(&mut buf) else {
+                    return Ok(read);
+                };
                 if n == 0 {
                     break;
                 }
                 hasher.update(&buf[..n]);
             }
-            file.rewind().map_err(io_error)?;
+            if file.rewind().is_err() {
+                return Ok(read);
+            }
             Some((hasher.digest(), file))
         } else {
             None

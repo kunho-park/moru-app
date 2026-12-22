@@ -60,6 +60,12 @@ pub struct LoginMeta {
     pub authorized_ms: u64,
     #[serde(default)]
     pub refreshed_ms: u64,
+    /// Names the tokens this describes, so a copy of older ones is told apart.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tokens: String,
+    /// The provider turned the refresh token down: only a new sign-in helps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
 }
 
 /// "This owner is refreshing the token until `until_ms`." A lease that has

@@ -58,7 +58,10 @@ fn control(model: &Model, level: Effort) -> Option<Control<'_>> {
                 .is_none_or(|max| max >= budget + super::anthropic::OUTPUT_FALLBACK_BUFFER)
                 .then_some(Budget("/thinking/budget_tokens", budget))
         }
-        Protocol::OpenAiResponses | Protocol::OpenAiCompletions | Protocol::OpenRouter => {
+        Protocol::OpenAiResponses
+        | Protocol::OpenAiCodexResponses
+        | Protocol::OpenAiCompletions
+        | Protocol::OpenRouter => {
             let c = model
                 .compat
                 .get("whenThinking")
@@ -76,7 +79,10 @@ fn control(model: &Model, level: Effort) -> Option<Control<'_>> {
             if matches!(wire, "none" | "default" | "adaptive") {
                 return None;
             }
-            if model.protocol == Protocol::OpenAiResponses {
+            if matches!(
+                model.protocol,
+                Protocol::OpenAiResponses | Protocol::OpenAiCodexResponses
+            ) {
                 return graded.then_some(Named("/reasoning/effort", wire));
             }
             if !flag("supportsReasoningParams", true) {

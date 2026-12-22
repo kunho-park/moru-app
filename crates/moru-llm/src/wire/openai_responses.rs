@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
 
 use super::openai_compat::{
@@ -1265,6 +1266,8 @@ pub(crate) fn codex_failure_message(event: &Value) -> String {
     if let Some(status) = status.filter(|status| !status.is_empty()) {
         meta.push(format!("status={status}"));
     }
+    // The answer's headers, and the server's clock with them, are gone by now.
+    let wait = error.and_then(|error| super::openai_codex::reset_wait_ms(error, &HeaderMap::new()));
     let detail = match message.filter(|message| !message.is_empty()) {
         Some(message) => {
             let meta = if meta.is_empty() {
@@ -1286,10 +1289,14 @@ pub(crate) fn codex_failure_message(event: &Value) -> String {
             format!("Codex response failed: {raw}")
         }
     };
-    if kind == Some("error") {
+    let detail = if kind == Some("error") {
         detail.replacen("response failed", "error event", 1)
     } else {
         detail
+    };
+    match wait {
+        Some(ms) => crate::retry::with_retry_after(detail, ms),
+        None => detail,
     }
 }
 

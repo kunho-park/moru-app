@@ -237,11 +237,16 @@ fn describe(source: &SourceStatus, now_ms: u64) -> String {
             email,
             account_id,
             expires_ms,
+            refused,
         } => format!(
             "moru login{}",
             details(vec![
                 email.clone().or_else(|| account_id.clone()),
-                expiry(*expires_ms, now_ms)
+                if *refused {
+                    Some("expired, sign in again".into())
+                } else {
+                    expiry(*expires_ms, now_ms)
+                }
             ])
         ),
         SourceStatus::CliLogin {

@@ -21,6 +21,14 @@ fn fixture(name: &str) -> Value {
     serde_json::from_str(&text).expect("fixture is JSON")
 }
 
+/// Where moru's error text says more than omp's: a ChatGPT usage limit keeps
+/// the wait its body states, which omp drops.
+const LONGER_ERRORS: [(&str, &str, &str); 1] = [(
+    "openai_codex_http_429",
+    "You have hit your ChatGPT usage limit.",
+    "You have hit your ChatGPT usage limit. Try again in ~60 min. retry-after-ms=3600000",
+)];
+
 /// Request fields omp fills from per-process random state (Codex telemetry).
 const VOLATILE_BODY_FIELDS: [&str; 1] = ["client_metadata"];
 
@@ -69,9 +77,23 @@ async fn replay(name: &str) {
             .replace(&server.base, origin),
     )
     .unwrap();
-    let expected_events = expect["events"].as_array().expect("recorded events");
+    let mut expected_events = expect["events"]
+        .as_array()
+        .expect("recorded events")
+        .clone();
+    for (_, omp, moru) in LONGER_ERRORS
+        .iter()
+        .filter(|(fixture, ..)| *fixture == name)
+    {
+        let message = expected_events
+            .iter_mut()
+            .find_map(|event| event.pointer_mut("/message/errorMessage"))
+            .expect("a recorded error");
+        assert_eq!(message, omp, "{name}: omp's own text");
+        *message = Value::from(*moru);
+    }
     if let Some(found) = diff(
-        &Value::Array(expected_events.clone()),
+        &Value::Array(expected_events),
         &Value::Array(events.clone()),
         "events",
     ) {

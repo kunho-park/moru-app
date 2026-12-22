@@ -1303,6 +1303,22 @@ fn parse_reset(value: &str, seconds_unit: bool, now: i64) -> Option<u64> {
     (target > now as f64).then(|| (target - now as f64).ceil() as u64)
 }
 
+/// The answering server's clock, from its `Date` header: instants a server
+/// names are measured against it, since this computer's may be off.
+pub fn server_time_ms(headers: &HeaderMap) -> Option<i64> {
+    parse_date_ms(headers.get("date")?.to_str().ok()?.trim())
+}
+
+/// [`server_time_ms`], or this computer's clock when the answer has no date.
+pub(crate) fn server_now_ms(headers: &HeaderMap) -> i64 {
+    server_time_ms(headers).unwrap_or_else(now_ms)
+}
+
+/// `message` with a wait of `ms` that [`extract_retry_hint`] reads back.
+pub(crate) fn with_retry_after(message: String, ms: u64) -> String {
+    format!("{message} {RETRY_AFTER_HINT}{ms}")
+}
+
 /// Appends ` retry-after-ms=N` from the response headers, once.
 pub fn append_retry_after_hint(message: &str, headers: &HeaderMap) -> String {
     if message.contains(RETRY_AFTER_HINT) {

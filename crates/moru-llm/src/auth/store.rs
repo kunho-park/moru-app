@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -67,6 +67,8 @@ pub enum SourceStatus {
         email: Option<String>,
         account_id: Option<String>,
         expires_ms: u64,
+        /// The provider will not renew it: sign in again.
+        refused: bool,
     },
     /// The login of the provider's own CLI, used in place.
     CliLogin {
@@ -114,7 +116,7 @@ pub struct LoginSummary {
 }
 
 /// The tokens of a moru-owned login, as stored in the keychain.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct StoredTokens {
     access: String,
     #[serde(default)]
@@ -123,7 +125,7 @@ struct StoredTokens {
 
 /// Where a login lives.
 enum LoginKind {
-    Moru,
+    Moru(LoginMeta),
     ClaudeCode(ClaudeCodeLogin),
     CodexCli(PathBuf),
 }
@@ -147,6 +149,9 @@ struct Inner {
     cli_logins: bool,
     macos_keychain: bool,
     gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Each login's tokens with the state they were read for: the keychain,
+    /// which may ask the person, is read again only once the login changed.
+    tokens: Mutex<HashMap<String, (LoginMeta, StoredTokens)>>,
 }
 
 /// Configures an [`AuthStore`]; [`AuthStore::open`] is the product's.
@@ -227,6 +232,7 @@ impl AuthStoreBuilder {
                 cli_logins: self.cli_logins,
                 macos_keychain: real_keychain,
                 gates: Mutex::new(HashMap::new()),
+                tokens: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -482,8 +488,26 @@ impl AuthStore {
     pub async fn login(
         &self,
         provider: &str,
-        mut options: LoginOptions,
+        options: LoginOptions,
     ) -> Result<LoginSummary, AuthError> {
+        let credentials = self.authorize(provider, options).await?;
+        self.store_login(provider, &credentials)?;
+        Ok(LoginSummary {
+            provider: provider.to_owned(),
+            email: credentials.email,
+            account_id: credentials.account_id,
+            expires_ms: credentials.expires_ms,
+        })
+    }
+
+    /// Runs the provider's subscription login without storing it, for a
+    /// caller that may still turn the result down ([`AuthStore::store_login`]
+    /// keeps it).
+    pub async fn authorize(
+        &self,
+        provider: &str,
+        mut options: LoginOptions,
+    ) -> Result<OAuthCredentials, AuthError> {
         let unsupported = |reason: String| AuthError::Unsupported {
             provider: provider.to_owned(),
             reason,
@@ -504,86 +528,147 @@ impl AuthStore {
             .rule(provider)
             .ok_or_else(|| unsupported("no login rule".into()))?;
         let ctx = self.ctx(provider);
-        let credentials = if provider == codex::PROVIDER {
-            codex::login(&ctx, &rule, &mut options).await?
-        } else {
-            match &rule.login {
-                Some(Login::OAuthCode(login)) => {
-                    engine::login_oauth_code(&ctx, login, &mut options).await?
-                }
-                Some(Login::DeviceCode(login)) => {
-                    engine::login_device_code(&ctx, login, &mut options).await?
-                }
-                _ => return Err(unsupported("no login rule".into())),
+        if provider == codex::PROVIDER {
+            return codex::login(&ctx, &rule, &mut options).await;
+        }
+        match &rule.login {
+            Some(Login::OAuthCode(login)) => {
+                engine::login_oauth_code(&ctx, login, &mut options).await
             }
-        };
-        self.save_moru_login(provider, &credentials, true)?;
-        Ok(LoginSummary {
-            provider: provider.to_owned(),
-            email: credentials.email,
-            account_id: credentials.account_id,
-            expires_ms: credentials.expires_ms,
-        })
+            Some(Login::DeviceCode(login)) => {
+                engine::login_device_code(&ctx, login, &mut options).await
+            }
+            _ => Err(unsupported("no login rule".into())),
+        }
     }
 
-    /// Stores a login made elsewhere (an import, a test fixture).
+    /// Stores a login [`AuthStore::authorize`] ran, or one made elsewhere.
     pub fn store_login(
         &self,
         provider: &str,
         credentials: &OAuthCredentials,
     ) -> Result<(), AuthError> {
-        self.save_moru_login(provider, credentials, true)
+        self.save_moru_login(provider, credentials, None)?;
+        Ok(())
     }
 
     /// Forgets moru's own login for `provider`; `false` when there was none.
     /// The CLIs' logins are theirs to sign out of.
     pub fn logout(&self, provider: &str) -> Result<bool, AuthError> {
-        self.inner
-            .secrets
-            .delete(&login_name(provider))
-            .map_err(keychain)?;
-        Ok(self.inner.state.update(|state| {
-            state
-                .providers
-                .get_mut(provider)
-                .and_then(|entry| entry.login.take())
-                .is_some()
-        })?)
+        let removed = self
+            .inner
+            .state
+            .update(|state| -> Result<bool, AuthError> {
+                self.inner
+                    .secrets
+                    .delete(&login_name(provider))
+                    .map_err(keychain)?;
+                Ok(state
+                    .providers
+                    .get_mut(provider)
+                    .and_then(|entry| entry.login.take())
+                    .is_some())
+            })??;
+        self.tokens().remove(provider);
+        Ok(removed)
     }
 
+    fn tokens(&self) -> MutexGuard<'_, HashMap<String, (LoginMeta, StoredTokens)>> {
+        self.inner
+            .tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stores a new login, or `renewed`'s with its new tokens; `false` when
+    /// that one was signed out or replaced while its answer was on the way.
+    /// Tokens and state change under one lock, so neither ever describes
+    /// another login's.
     fn save_moru_login(
         &self,
         provider: &str,
         credentials: &OAuthCredentials,
-        interactive: bool,
-    ) -> Result<(), AuthError> {
-        let tokens = serde_json::to_string(&StoredTokens {
+        renewed: Option<&LoginMeta>,
+    ) -> Result<bool, AuthError> {
+        let tokens = StoredTokens {
             access: credentials.access.clone(),
             refresh: credentials.refresh.clone(),
-        })
-        .map_err(|error| AuthError::Invalid(error.to_string()))?;
-        self.inner
-            .secrets
-            .set(&login_name(provider), &tokens)
-            .map_err(keychain)?;
+        };
+        let secret = serde_json::to_string(&tokens)
+            .map_err(|error| AuthError::Invalid(error.to_string()))?;
         let now = now_ms();
-        self.inner.state.update(|state| {
-            let entry = state.providers.entry(provider.to_owned()).or_default();
-            let authorized_ms = match (&entry.login, interactive) {
-                (Some(previous), false) => previous.authorized_ms,
-                _ => now,
-            };
-            entry.login = Some(LoginMeta {
-                expires_ms: credentials.expires_ms,
-                account_id: credentials.account_id.clone(),
-                email: credentials.email.clone(),
-                org_id: credentials.org_id.clone(),
-                org_name: credentials.org_name.clone(),
-                authorized_ms,
-                refreshed_ms: if interactive { 0 } else { now },
-            });
+        let saved =
+            self.inner
+                .state
+                .update(|state| -> Result<Option<LoginMeta>, AuthError> {
+                    let entry = state.providers.entry(provider.to_owned()).or_default();
+                    let authorized_ms = match (&entry.login, renewed) {
+                        (_, None) => now,
+                        (Some(current), Some(renewed))
+                            if current.authorized_ms == renewed.authorized_ms =>
+                        {
+                            renewed.authorized_ms
+                        }
+                        (_, Some(_)) => return Ok(None),
+                    };
+                    self.inner
+                        .secrets
+                        .set(&login_name(provider), &secret)
+                        .map_err(keychain)?;
+                    let meta = LoginMeta {
+                        expires_ms: credentials.expires_ms,
+                        account_id: credentials.account_id.clone(),
+                        email: credentials.email.clone(),
+                        org_id: credentials.org_id.clone(),
+                        org_name: credentials.org_name.clone(),
+                        authorized_ms,
+                        refreshed_ms: if renewed.is_some() { now } else { 0 },
+                        tokens: uuid::Uuid::new_v4().to_string(),
+                        refused: false,
+                    };
+                    entry.login = Some(meta.clone());
+                    Ok(Some(meta))
+                })??;
+        let Some(meta) = saved else {
+            return Ok(false);
+        };
+        self.tokens().insert(provider.to_owned(), (meta, tokens));
+        Ok(true)
+    }
+
+    /// The tokens of the login `meta` describes.
+    fn login_tokens(
+        &self,
+        provider: &str,
+        meta: &LoginMeta,
+    ) -> Result<Option<StoredTokens>, AuthError> {
+        if let Some((known, tokens)) = self.tokens().get(provider)
+            && known == meta
+        {
+            return Ok(Some(tokens.clone()));
+        }
+        let Some(secret) = self
+            .inner
+            .secrets
+            .get(&login_name(provider))
+            .map_err(keychain)?
+        else {
+            return Ok(None);
+        };
+        let tokens: StoredTokens = serde_json::from_str(&secret).map_err(|_| {
+            AuthError::Keychain(format!("the stored `{provider}` login is damaged"))
         })?;
-        Ok(())
+        self.tokens()
+            .insert(provider.to_owned(), (meta.clone(), tokens.clone()));
+        Ok(Some(tokens))
+    }
+
+    /// moru's own login for `provider`, while its tokens are in the keychain.
+    pub fn login_meta(&self, provider: &str) -> Result<Option<LoginMeta>, AuthError> {
+        Ok(match self.load_login(provider)? {
+            Some((LoginKind::Moru(meta), _)) => Some(meta),
+            _ => None,
+        })
     }
 
     fn claude_path(&self) -> Option<PathBuf> {
@@ -606,28 +691,20 @@ impl AuthStore {
             .remove(provider)
             .and_then(|entry| entry.login);
         if let Some(meta) = meta {
-            let Some(secret) = self
-                .inner
-                .secrets
-                .get(&login_name(provider))
-                .map_err(keychain)?
-            else {
+            let Some(tokens) = self.login_tokens(provider, &meta)? else {
                 return Ok(None);
             };
-            let tokens: StoredTokens = serde_json::from_str(&secret).map_err(|_| {
-                AuthError::Keychain(format!("the stored `{provider}` login is damaged"))
-            })?;
             let credentials = OAuthCredentials {
                 access: tokens.access,
                 refresh: tokens.refresh,
                 expires_ms: meta.expires_ms,
-                account_id: meta.account_id,
-                email: meta.email,
-                org_id: meta.org_id,
-                org_name: meta.org_name,
+                account_id: meta.account_id.clone(),
+                email: meta.email.clone(),
+                org_id: meta.org_id.clone(),
+                org_name: meta.org_name.clone(),
                 id_token: None,
             };
-            return Ok(Some((LoginKind::Moru, credentials)));
+            return Ok(Some((LoginKind::Moru(meta), credentials)));
         }
         if !self.inner.cli_logins {
             return Ok(None);
@@ -665,25 +742,62 @@ impl AuthStore {
         self.inner
             .gates
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(provider.to_owned())
             .or_default()
             .clone()
     }
 
     /// The login's credentials, refreshed first when they are about to
-    /// expire. One refresh at a time per provider: within this process by a
-    /// lock, across processes by the lease in the state file. Whoever waits
-    /// picks up the token the refresher stored.
+    /// expire.
     pub async fn fresh_login(&self, provider: &str) -> Result<OAuthCredentials, AuthError> {
+        self.renewed(provider, RefreshReason::Expiry, &|login| {
+            login.needs_refresh(now_ms())
+        })
+        .await
+    }
+
+    /// The login's credentials after the provider refused `token` before it
+    /// ran out: refreshed, unless another call has done so already.
+    pub async fn replaced(
+        &self,
+        provider: &str,
+        token: &str,
+    ) -> Result<ResolvedCredential, AuthError> {
+        let credentials = self
+            .renewed(provider, RefreshReason::Unauthorized, &|login| {
+                login.access == token
+            })
+            .await?;
+        self.resolved(provider, credentials)
+    }
+
+    /// The login's credentials, refreshed first while `stale` says so. One
+    /// refresh at a time per provider: within this process by a lock, across
+    /// processes by the lease in the state file. Whoever waits picks up the
+    /// token the refresher stored.
+    async fn renewed(
+        &self,
+        provider: &str,
+        reason: RefreshReason,
+        stale: &(dyn Fn(&OAuthCredentials) -> bool + Send + Sync),
+    ) -> Result<OAuthCredentials, AuthError> {
         let gate = self.gate(provider);
         let _held = gate.lock().await;
         let not_logged_in = || AuthError::NotLoggedIn {
             provider: provider.to_owned(),
         };
         loop {
-            let (_, credentials) = self.load_login(provider)?.ok_or_else(not_logged_in)?;
-            if !credentials.needs_refresh(now_ms()) {
+            let (kind, credentials) = self.load_login(provider)?.ok_or_else(not_logged_in)?;
+            if let LoginKind::Moru(meta) = &kind
+                && meta.refused
+            {
+                return Err(AuthError::Expired {
+                    provider: provider.to_owned(),
+                    detail: "the provider refused to renew it".into(),
+                });
+            }
+            if !stale(&credentials) {
                 return Ok(credentials);
             }
             let now = now_ms();
@@ -693,7 +807,7 @@ impl AuthStore {
                 .try_lease(provider, &self.inner.owner, now, LEASE_TTL_MS)?
             {
                 LeaseGrant::Acquired => {
-                    let outcome = self.refresh_holding_lease(provider).await;
+                    let outcome = self.refresh_holding_lease(provider, reason, stale).await;
                     let released = self.inner.state.release_lease(provider, &self.inner.owner);
                     let credentials = outcome?;
                     released?;
@@ -707,38 +821,77 @@ impl AuthStore {
         }
     }
 
-    async fn refresh_holding_lease(&self, provider: &str) -> Result<OAuthCredentials, AuthError> {
+    async fn refresh_holding_lease(
+        &self,
+        provider: &str,
+        reason: RefreshReason,
+        stale: &(dyn Fn(&OAuthCredentials) -> bool + Send + Sync),
+    ) -> Result<OAuthCredentials, AuthError> {
         // Somebody may have refreshed between our read and the lease.
         let (kind, credentials) =
             self.load_login(provider)?
                 .ok_or_else(|| AuthError::NotLoggedIn {
                     provider: provider.to_owned(),
                 })?;
-        if !credentials.needs_refresh(now_ms()) {
+        if !stale(&credentials) {
             return Ok(credentials);
         }
         let rule = self.rule(provider).ok_or_else(|| AuthError::Unsupported {
             provider: provider.to_owned(),
             reason: "no refresh rule".into(),
         })?;
-        let refreshed = engine::refresh(
-            &self.ctx(provider),
-            &rule,
-            &credentials,
-            RefreshReason::Expiry,
-        )
-        .await?;
+        let refreshed = engine::refresh(&self.ctx(provider), &rule, &credentials, reason)
+            .await
+            .inspect_err(|error| {
+                if let (AuthError::Expired { .. }, LoginKind::Moru(meta)) = (error, &kind) {
+                    self.mark_refused(provider, meta);
+                }
+            })?;
         match kind {
-            LoginKind::Moru => self.save_moru_login(provider, &refreshed, false)?,
+            LoginKind::Moru(meta) => {
+                if !self.save_moru_login(provider, &refreshed, Some(&meta))? {
+                    // Signed out meanwhile, or in again as somebody else.
+                    return self
+                        .load_login(provider)?
+                        .map(|(_, credentials)| credentials)
+                        .ok_or_else(|| AuthError::NotLoggedIn {
+                            provider: provider.to_owned(),
+                        });
+                }
+            }
             LoginKind::ClaudeCode(mut login) => login.write(&refreshed)?,
             LoginKind::CodexCli(path) => codex::write_cli_login(&path, &refreshed)?,
         }
         Ok(refreshed)
     }
 
+    /// The grant behind `meta` is dead. Kept with the login, so nothing asks
+    /// the provider again until the person signs in.
+    fn mark_refused(&self, provider: &str, meta: &LoginMeta) {
+        // Without the mark the next call only asks once more.
+        let _ = self.inner.state.update(|state| {
+            if let Some(login) = state
+                .providers
+                .get_mut(provider)
+                .and_then(|entry| entry.login.as_mut())
+                && login == meta
+            {
+                login.refused = true;
+            }
+        });
+    }
+
     /// A fresh access token and the identity a request carries with it.
     pub async fn access_token(&self, provider: &str) -> Result<ResolvedCredential, AuthError> {
         let credentials = self.fresh_login(provider).await?;
+        self.resolved(provider, credentials)
+    }
+
+    fn resolved(
+        &self,
+        provider: &str,
+        credentials: OAuthCredentials,
+    ) -> Result<ResolvedCredential, AuthError> {
         let device_id = if provider == "anthropic" {
             Some(claude::device_id_for(
                 &self.install_id()?,
@@ -803,6 +956,7 @@ impl AuthStore {
                 email: login.email,
                 account_id: login.account_id,
                 expires_ms: login.expires_ms,
+                refused: login.refused,
             });
         } else if self.inner.cli_logins {
             match provider {

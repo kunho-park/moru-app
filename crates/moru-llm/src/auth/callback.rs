@@ -84,7 +84,7 @@ impl CallbackServer {
         };
         let primary = match TcpListener::bind(SocketAddr::new(primary_ip, port)).await {
             Ok(listener) => listener,
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse && port != 0 => {
+            Err(error) if taken(&error) && port != 0 => {
                 if !allow_fallback {
                     return Err(AuthError::PortInUse { port });
                 }
@@ -99,11 +99,7 @@ impl CallbackServer {
                 Ok(listener) => listeners.push(listener),
                 // Somebody else holds [::1] on this exact port: they would get
                 // the code, so a fixed port counts as busy.
-                Err(error)
-                    if error.kind() == io::ErrorKind::AddrInUse
-                        && bound == port
-                        && !allow_fallback =>
-                {
+                Err(error) if taken(&error) && bound == port && !allow_fallback => {
                     return Err(AuthError::PortInUse { port });
                 }
                 // No IPv6 loopback on this machine, or a random port that
@@ -136,6 +132,15 @@ impl CallbackServer {
     ) -> Result<CallbackResult, AuthError> {
         wait_for_code(Some(&mut self.results), expected_state, manual, timeout).await
     }
+}
+
+/// Whether the port cannot be had: another program listens on it, or Windows
+/// keeps it in a range reserved for Hyper-V and answers "access denied".
+fn taken(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+    )
 }
 
 /// Waits for a callback result or a pasted code.

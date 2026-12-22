@@ -908,7 +908,8 @@ async fn login_client(ctx: &Ctx<'_>, rule: &AuthRule) -> Result<LoginClient, Aut
 }
 
 /// Exchanges the refresh token for new credentials (omp
-/// `createRequestRefresh`). A 4xx answer means the grant is dead.
+/// `createRequestRefresh`). [`AuthError::Expired`] means the grant is dead;
+/// a throttled or blocked request may go through later.
 pub(crate) async fn refresh(
     ctx: &Ctx<'_>,
     rule: &AuthRule,
@@ -1001,20 +1002,17 @@ pub(crate) async fn refresh(
         true,
     )
     .await?;
-    if (400..500).contains(&response.status) {
-        return Err(AuthError::Expired {
-            provider: ctx.provider.to_owned(),
-            detail: format!(
-                "the refresh was refused: {} {}",
-                response.status,
-                body_text(&response.body)
-                    .chars()
-                    .take(200)
-                    .collect::<String>()
-            ),
-        });
-    }
     if !response.ok() {
+        let answer = format!("{} {}", response.status, body_text(&response.body));
+        if response.status < 500 && crate::retry::is_oauth_expiry(&answer) {
+            return Err(AuthError::Expired {
+                provider: ctx.provider.to_owned(),
+                detail: format!(
+                    "the refresh was refused: {}",
+                    answer.chars().take(200).collect::<String>()
+                ),
+            });
+        }
         return Err(http_error(
             &format!("{} token refresh", ctx.provider),
             Some(response.status),

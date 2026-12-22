@@ -1,6 +1,7 @@
 //! Parse JS/TS without running it. Only rewrite literal text in documented
 //! display positions; leave executable expressions in the original script.
 
+use super::{Picks, Reasons};
 use crate::{parsers::Entries, placeholder};
 use std::ops::Range;
 use tree_sitter::{Node, Parser, Tree};
@@ -56,7 +57,56 @@ fn inspect(
     Ok((entries, review))
 }
 
-pub(super) fn apply(path: &str, bytes: &[u8], translated: &Entries) -> Result<Vec<u8>, String> {
+/// What the script needs of a translated literal: the same placeholders, and
+/// text that can't run or stop the script from loading.
+pub(super) fn check(source: &str, target: &str, reasons: &mut Reasons) {
+    // Plain prose doesn't need placeholder matching or allocation.
+    let marker = ['$', '%', '§', '&', '{', '<', '\\'];
+    if !source.contains(marker) && !target.contains(marker) {
+        return;
+    }
+    fn literals(text: &placeholder::ProtectedText) -> impl Iterator<Item = &str> {
+        const OPEN: &str = "${";
+        let spans = || text.placeholders.iter().map(|p| p.original.as_str());
+        // Without its brace it is no placeholder, but a template literal
+        // starts an expression there all the same.
+        let open = text.original.matches(OPEN).count()
+            - spans().filter(|span| span.starts_with(OPEN)).count();
+        spans().chain(std::iter::repeat_n(OPEN, open))
+    }
+    let (before, after) = (placeholder::protect(source), placeholder::protect(target));
+    reasons.literals(literals(&before), literals(&after));
+    if broken_escape(target) {
+        reasons.code();
+    }
+}
+
+/// `\x` and `\u` need their digits, or the whole script fails to parse.
+fn broken_escape(text: &str) -> bool {
+    let hex = |digits: Option<&str>| {
+        digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        rest = &rest[at + 1..];
+        let Some(escape) = rest.chars().next() else {
+            return false;
+        };
+        rest = &rest[escape.len_utf8()..];
+        let whole = match escape {
+            'x' => hex(rest.get(..2)),
+            'u' if rest.starts_with('{') => hex(rest[1..].split_once('}').map(|(d, _)| d)),
+            'u' => hex(rest.get(..4)),
+            _ => true,
+        };
+        if !whole {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn apply(path: &str, bytes: &[u8], picks: &mut Picks<'_>) -> Result<Vec<u8>, String> {
     let source = script_source(bytes)?;
     let mut parser = parser(path)?;
     let tree = parse(&mut parser, source)?;
@@ -69,26 +119,18 @@ pub(super) fn apply(path: &str, bytes: &[u8], translated: &Entries) -> Result<Ve
         let Some(original) = raw_text(source, site.node) else {
             return Ok(());
         };
-        let key = key(site.field, ordinal);
-        let Some(text) = translated
-            .get(&key)
-            .filter(|text| text.as_str() != original)
-        else {
+        let Some(text) = picks.take(&key(site.field, ordinal), original) else {
             return Ok(());
         };
         let body = body_range(site.node);
         if body.start < copied {
             return Err("overlapping KubeJS text slots".into());
         }
-        if !same_placeholders(original, text) {
-            return Err(format!("{key}: protected placeholders changed"));
-        }
         if copied == 0 {
             output.reserve(source.len());
         }
         output.push_str(&source[copied..body.start]);
-        write_body(&mut output, source, site.node, text)
-            .map_err(|error| format!("{key}: {error}"))?;
+        write_body(&mut output, source, site.node, text);
         copied = body.end;
         Ok(())
     })?;
@@ -99,8 +141,7 @@ pub(super) fn apply(path: &str, bytes: &[u8], translated: &Entries) -> Result<Ve
     if output.len() > MAX_SCRIPT_BYTES {
         return Err("translated KubeJS script exceeds 16 MiB".into());
     }
-    // The input uses raw JS escapes for legacy compatibility. Check that a
-    // translation hasn't e.g. introduced an incomplete Unicode escape.
+    // A script that no longer parses would not load: better the source text.
     parse(&mut parser, &output)?;
     Ok(output.into_bytes())
 }
@@ -172,37 +213,10 @@ fn body_range(literal: Node<'_>) -> Range<usize> {
     literal.start_byte() + 1..literal.end_byte() - 1
 }
 
-fn same_placeholders(original: &str, translated: &str) -> bool {
-    // Plain prose doesn't need placeholder matching or allocation.
-    let marker = ['$', '%', '§', '&', '{', '<', '\\'];
-    if !original.contains(marker) && !translated.contains(marker) {
-        return true;
-    }
-    let mut before = placeholder::protect(original).placeholders;
-    let mut after = placeholder::protect(translated).placeholders;
-    if before.len() != after.len() {
-        return false;
-    }
-    before.sort_unstable_by(|a, b| a.original.cmp(&b.original));
-    after.sort_unstable_by(|a, b| a.original.cmp(&b.original));
-    before
-        .iter()
-        .zip(&after)
-        .all(|(a, b)| a.original == b.original)
-}
-
-fn write_body(
-    output: &mut String,
-    source: &str,
-    literal: Node<'_>,
-    mut remaining: &str,
-) -> Result<(), &'static str> {
+fn write_body(output: &mut String, source: &str, literal: Node<'_>, text: &str) {
     let quote = char::from(source.as_bytes()[literal.start_byte()]);
     let mut escaped = false;
-    while let Some(c) = remaining.chars().next() {
-        if quote == '`' && !escaped && remaining.starts_with("${") {
-            return Err("unexpected template interpolation");
-        }
+    for c in text.chars() {
         if let Some(replacement) = match c {
             '\n' => Some("\\n"),
             '\r' => Some("\\r"),
@@ -218,10 +232,8 @@ fn write_body(
             output.push(c);
         }
         escaped = c == '\\' && !escaped;
-        remaining = &remaining[c.len_utf8()..];
     }
     if escaped {
         output.push('\\');
     }
-    Ok(())
 }

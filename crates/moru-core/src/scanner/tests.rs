@@ -922,6 +922,50 @@ fn a_scan_leaves_the_modpack_byte_identical() {
     }
 }
 
+/// Ad Astra 1.15.20: `en_us/entries/the_moon.json` has a page `ko_kr` lacks,
+/// so the Korean "Returning home" sits where the English "The environment" is.
+#[test]
+fn a_books_own_pages_that_answer_to_other_pages_are_translated_anew() {
+    let book = |locale: &str| {
+        format!("assets/ad_astra/patchouli_books/astrodux/{locale}/entries/the_moon.json")
+    };
+    let english = r#"{"name":"The Moon","pages":[{"type":"patchouli:spotlight","text":"A dusty rock."},{"title":"The environment","text":"There is $(item)no oxygen$() here."},{"title":"Returning home","text":"Press $(k:jump) in a lander."}]}"#;
+    let lane = |korean: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        zip(
+            &tmp.path().join("mods/ad_astra.jar"),
+            &[
+                (book("en_us").as_str(), english),
+                (book("ko_kr").as_str(), korean),
+            ],
+        );
+        let result = scan(tmp.path(), &[]);
+        let pair = result.all_translation_pairs().next().unwrap();
+        let (source, existing) = result.lane_entries(pair, &|| false).unwrap().unwrap();
+        assert_eq!(source.len(), 6);
+        existing.into_keys().collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lane(
+            r#"{"name":"달","pages":[{"type":"patchouli:spotlight","text":"먼지투성이 바위예요."},{"title":"집으로 돌아가기","text":"착륙선에서 $(k:jump) 키를 누르세요."}]}"#
+        ),
+        ["name", "pages[0].text"]
+    );
+    // As many pages as the source: only the line whose macro is gone.
+    assert_eq!(
+        lane(
+            r#"{"name":"달","pages":[{"type":"patchouli:spotlight","text":"먼지투성이 바위예요."},{"title":"환경","text":"여기엔 산소가 없어요."},{"title":"집으로 돌아가기","text":"착륙선에서 $(k:jump) 키를 누르세요."}]}"#
+        ),
+        [
+            "name",
+            "pages[0].text",
+            "pages[1].title",
+            "pages[2].title",
+            "pages[2].text"
+        ]
+    );
+}
+
 #[test]
 fn controlled_scan_keeps_all_effective_rows_but_not_unrelated_language_payloads() {
     let root = tempfile::tempdir().unwrap();

@@ -419,7 +419,6 @@ fn run_manifest(
             .chain(&mut result.pack_mcmeta)
             .chain(&mut result.pack_icon)
             .chain(&mut result.lock_path)
-            .chain(&mut result.errors)
         {
             *path = path.replace(&config.output_dir, out_text);
         }
@@ -436,7 +435,8 @@ fn run_manifest(
             "mod": loss.r#mod,
             "entry_count": loss.entry_count,
         })).collect::<Vec<_>>(),
-        "errors": result.errors,
+        "left_out": result.left_out,
+        "refused": result.refused,
         "archives": archives,
         "lock": result.lock.as_ref().map(|lock| json!({
             "path": result.lock_path,
@@ -449,7 +449,7 @@ fn run_manifest(
         "{}",
         serde_json::to_string_pretty(&summary).expect("a Value always serializes")
     );
-    Ok(if result.errors.is_empty() {
+    Ok(if result.left_out.is_empty() && result.refused.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

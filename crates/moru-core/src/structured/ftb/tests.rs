@@ -1,4 +1,5 @@
-use super::{MAX_DEPTH, apply, extract, nbt};
+use super::{MAX_DEPTH, extract, nbt};
+use crate::handlers::Handler;
 use crate::parsers::Entries;
 
 mod versions;
@@ -12,6 +13,10 @@ fn entries<const N: usize>(fields: [(&str, &str); N]) -> Entries {
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect()
+}
+
+fn apply(path: &str, book: &[u8], translated: &Entries) -> Result<Vec<u8>, String> {
+    crate::structured::written(Handler::FtbQuests, path, book, translated)
 }
 
 #[test]
@@ -327,7 +332,10 @@ fn malformed_documents_and_oversized_nbt_strings_fail_without_output() {
     }
     let too_long = "😺".repeat(11_000); // < 65535 bytes in UTF-8, > 65535 in MUTF-8.
     let result = apply(NBT, &valid, &entries([("chapter.title", &too_long)]));
-    assert!(result.unwrap_err().contains("65535"));
+    assert_eq!(
+        result.unwrap_err(),
+        "chapter.title: text is too long here (66000, at most 65535); shorten it"
+    );
 }
 
 #[test]

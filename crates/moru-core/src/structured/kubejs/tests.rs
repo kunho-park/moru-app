@@ -1,4 +1,5 @@
-use super::{apply, dynamic_candidates, extract, scan};
+use super::{dynamic_candidates, extract, scan};
+use crate::handlers::Handler;
 use crate::parsers::Entries;
 
 const JS: &str = "kubejs/startup_scripts/items.js";
@@ -11,6 +12,10 @@ fn entries<const N: usize>(fields: [(&str, &str); N]) -> Entries {
         .into_iter()
         .map(|(key, text)| (key.to_owned(), text.to_owned()))
         .collect()
+}
+
+fn apply(path: &str, script: &[u8], translated: &Entries) -> Result<Vec<u8>, String> {
+    crate::structured::written(Handler::KubeJsDisplayName, path, script, translated)
 }
 
 #[test]
@@ -122,8 +127,24 @@ event.create('tick').displayName(`Tick Shop`);
 fn rejects_new_template_interpolation_and_changed_format_codes() {
     let source =
         b"StartupEvents.registry('item', e => e.create('x').displayName(`Literal %1$s Text`))";
-    for invalid in ["이름", "%2$s 이름", "%1$s 이름 ${guard()}"] {
-        assert!(apply(JS, source, &entries([("display_name.0001", invalid)])).is_err());
+    for (invalid, reason) in [
+        ("이름", "markup %1$s dropped (1x)"),
+        ("%2$s 이름", "markup %1$s dropped (1x)"),
+        ("%1$s 이름 ${guard()}", "markup ${guard()} added"),
+        ("%1$s 이름 ${guard(", "markup ${ added"),
+        // An escape without its digits stops the whole script.
+        (r"%1$s \u12 이름", "text reads as code here"),
+        (r"%1$s \x4 이름", "text reads as code here"),
+        (r"%1$s \u{} 이름", "text reads as code here"),
+    ] {
+        let error = apply(JS, source, &entries([("display_name.0001", invalid)])).unwrap_err();
+        assert!(
+            error.starts_with("display_name.0001: ") && error.contains(reason),
+            "{invalid}: {error}"
+        );
+    }
+    for fine in [r"%1$s \u0041", r"%1$s \x41", r"%1$s \\u"] {
+        apply(JS, source, &entries([("display_name.0001", fine)])).unwrap();
     }
     let rewritten = apply(JS, source, &entries([("display_name.0001", "`%1$s` 이름")])).unwrap();
     assert!(

@@ -1010,7 +1010,7 @@ async fn memory_hits_skip_the_model_and_reach_the_lock() {
         &lane_files,
     )
     .unwrap();
-    assert!(generated.errors.is_empty(), "{:?}", generated.errors);
+    assert!(generated.left_out.is_empty(), "{:?}", generated.left_out);
     let lock = Lock::read(Path::new(generated.lock_path.as_deref().unwrap())).unwrap();
     let origins: HashMap<String, Origin> = lock
         .files()
@@ -1257,7 +1257,7 @@ async fn a_partial_korean_pack_only_sends_missing_or_untranslated_entries() {
         &files,
     )
     .unwrap();
-    assert!(generated.errors.is_empty(), "{:?}", generated.errors);
+    assert!(generated.left_out.is_empty(), "{:?}", generated.left_out);
     assert_eq!(generated.override_files.len(), 1);
     let merged: Value =
         serde_json::from_slice(&fs::read(&generated.override_files[0]).unwrap()).unwrap();

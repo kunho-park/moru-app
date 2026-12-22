@@ -62,9 +62,9 @@ pub fn run(args: PublishArgs) -> Result<ExitCode, String> {
             None,
         ))
         .map_err(|error| error.to_string())?;
-    // Rows still failed or pending were published in the source language.
+    crate::print_withheld(&publication.withheld);
     let mut printed = serde_json::json!(publication.receipt);
-    printed["withheld_rows"] = publication.withheld_rows.into();
+    printed["withheld_rows"] = publication.withheld.count().into();
     crate::print_json(&printed);
     Ok(ExitCode::SUCCESS)
 }

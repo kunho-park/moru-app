@@ -30,6 +30,7 @@ use crate::archive::{self, Archive};
 use crate::handlers::{self, Handler};
 use crate::jar::{self, HardcodedMod, HardcodedVerdict};
 use crate::parsers::{Entries, SUPPORTED_EXTENSIONS};
+use crate::structured::RowRule;
 use crate::text;
 use cache::{ArchiveRecord, MemberRecord, ScanCache, Stamp};
 use walk::NamePattern;
@@ -326,13 +327,16 @@ impl ScanResult {
     }
 
     /// Copy both effective maps for the lane in one pass over an overlay.
-    /// An unparseable source has no maps; interruption discards all copies.
+    /// The pack's own lines the writer would refuse are left out, so they
+    /// count as text to translate. An unparseable source has no maps;
+    /// interruption discards all copies.
     pub fn lane_entries(
         &self,
         pair: &LanguageFilePair,
         interrupted: &impl Fn() -> bool,
     ) -> Result<Option<(Entries, Entries)>, ControlledScanError> {
-        let Some(entries) = self.source_file(pair).entries.as_ref() else {
+        let file = self.source_file(pair);
+        let Some(entries) = file.entries.as_ref() else {
             return Ok(None);
         };
         let Some(resolution) = self.language_resolution.get(&pair.source_index) else {
@@ -346,13 +350,14 @@ impl ScanResult {
                 }
                 Ok(map)
             };
-            return Ok(Some((
-                copy(entries)?,
-                self.paired_target(pair)
-                    .map(copy)
-                    .transpose()?
-                    .unwrap_or_default(),
-            )));
+            let source = copy(entries)?;
+            let mut existing = self
+                .paired_target(pair)
+                .map(copy)
+                .transpose()?
+                .unwrap_or_default();
+            RowRule::of(&file.input_path).retain_writable(&file.input_path, &source, &mut existing);
+            return Ok(Some((source, existing)));
         };
         let mut source = Entries::with_capacity(entries.len() - resolution.shadowed.len());
         let mut target = Entries::new();

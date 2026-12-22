@@ -94,7 +94,8 @@ fn exported_lock_sits_beside_the_pack_and_a_later_scan_plans_against_it() {
         zip.to_str().unwrap(),
     ]))
     .unwrap();
-    assert_eq!(summary["errors"], json!([]));
+    assert_eq!(summary["left_out"], json!([]));
+    assert_eq!(summary["refused"], json!([]));
     assert_eq!(summary["lock"]["files"], json!(current.len()));
     assert_eq!(summary["lock"]["entries"], json!(total));
     assert_eq!(summary["lock"]["skipped"], json!(0));

@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 
 use super::{
-    Rule, TITLE, WRITABLE_PAGE, Walk,
+    Walk,
     command::SourceMap,
     value::{self, Kind, Parse, Value},
 };
@@ -17,7 +17,7 @@ const FILE: SourceMap<'static> = SourceMap::Direct(0);
 
 pub(super) fn visit<E>(root: Value<'_>, modifier: bool, walk: &mut Walk<E>) -> Parse<()>
 where
-    E: FnMut(&str, &str, Value<'_>, SourceMap<'_>, Rule),
+    E: FnMut(&str, &str, Value<'_>, SourceMap<'_>),
 {
     let mut loot = Loot {
         walk,
@@ -37,7 +37,7 @@ struct Loot<'w, E> {
 
 impl<E> Loot<'_, E>
 where
-    E: FnMut(&str, &str, Value<'_>, SourceMap<'_>, Rule),
+    E: FnMut(&str, &str, Value<'_>, SourceMap<'_>),
 {
     fn table(&mut self, table: Value<'_>) -> Parse<()> {
         table.members(|key, value| match key.as_ref() {
@@ -94,12 +94,12 @@ where
                 }),
                 ("set_writable_book_pages", "pages") => self.field(key, |loot| {
                     loot.list(value, |loot, page| {
-                        loot.filterable(page, |loot, page| loot.text(page, FILE, WRITABLE_PAGE))
+                        loot.filterable(page, |loot, page| loot.text(page, FILE))
                     })
                 }),
                 // The author is a name and stays.
                 ("set_book_cover", "title") => self.field(key, |loot| {
-                    loot.filterable(value, |loot, title| loot.text(title, FILE, TITLE))
+                    loot.filterable(value, |loot, title| loot.text(title, FILE))
                 }),
                 ("set_components", "components") => self.field(key, |loot| loot.components(value)),
                 ("set_nbt", "tag") => self.field(key, |loot| loot.snbt(value)),
@@ -138,13 +138,13 @@ where
                         if written {
                             loot.component(page, FILE)
                         } else {
-                            loot.text(page, FILE, WRITABLE_PAGE)
+                            loot.text(page, FILE)
                         }
                     })
                 })
             }),
             "title" if written => self.field("title", |loot| {
-                loot.filterable(value, |loot, title| loot.text(title, FILE, TITLE))
+                loot.filterable(value, |loot, title| loot.text(title, FILE))
             }),
             _ => Ok(()),
         })
@@ -173,7 +173,7 @@ where
             "pages" => self.field("pages", |loot| {
                 loot.list(value, |loot, page| loot.legacy(page, map))
             }),
-            "title" => self.field("title", |loot| loot.text(value, map, TITLE)),
+            "title" => self.field("title", |loot| loot.text(value, map)),
             _ => Ok(()),
         })
     }
@@ -203,7 +203,7 @@ where
         if value.kind == Kind::String {
             self.legacy(value, map)
         } else {
-            self.emit(value, map, Rule::Text)
+            self.emit(value, map)
         }
     }
 
@@ -217,28 +217,28 @@ where
             let text = layer.text.trim_start();
             if text.starts_with(['"', '{', '[']) {
                 if let Ok(json) = value::parse_json(&layer.text, 0) {
-                    return self.emit(json, SourceMap::Nested(&layer), Rule::Text);
+                    return self.emit(json, SourceMap::Nested(&layer));
                 }
                 if text.starts_with('{') {
                     return Ok(());
                 }
             }
         }
-        self.emit(value, map, Rule::Plain)
+        self.emit(value, map)
     }
 
     /// A string that is never a component.
-    fn text(&mut self, value: Value<'_>, map: SourceMap<'_>, rule: Rule) -> Parse<()> {
+    fn text(&mut self, value: Value<'_>, map: SourceMap<'_>) -> Parse<()> {
         if value.kind == Kind::String {
-            self.emit(value, map, rule)
+            self.emit(value, map)
         } else {
             Ok(())
         }
     }
 
-    fn emit(&mut self, value: Value<'_>, map: SourceMap<'_>, rule: Rule) -> Parse<()> {
+    fn emit(&mut self, value: Value<'_>, map: SourceMap<'_>) -> Parse<()> {
         self.walk
-            .component(format_args!("{}", self.path), value, map, rule)
+            .component(format_args!("{}", self.path), value, map)
     }
 
     fn field(&mut self, name: &str, visit: impl FnOnce(&mut Self) -> Parse<()>) -> Parse<()> {

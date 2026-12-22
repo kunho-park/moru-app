@@ -133,23 +133,29 @@ fn unknown_formats_are_local_and_incompatible_formats_have_no_winner() {
         assert_eq!(explicit.blocked_paths().count(), 0);
     }
 
-    // The low-level writer still rejects an unfiltered export, before
-    // replacing an existing output tree.
+    // An unfiltered export leaves both out and still writes the rest.
     let out = tmp.path().join("out");
-    let marker = out.join("resourcepack/keep.txt");
-    fs::create_dir_all(marker.parent().unwrap()).unwrap();
-    fs::write(&marker, b"original").unwrap();
     let cfg = OutputConfig::new(source.to_str().unwrap(), out.to_str().unwrap());
-    let existing = [lang, first, second].map(|path| FileOutput {
+    let files = [lang, first, second].map(|path| FileOutput {
         source_path: path.into(),
         fresh: [("slot".into(), "translated text".into())]
             .into_iter()
             .collect(),
         ..Default::default()
     });
-    let error = output::generate(&cfg, &existing).unwrap_err();
-    assert!(error.to_string().contains("different formats"), "{error}");
-    assert_eq!(fs::read(marker).unwrap(), b"original");
+    let result = output::generate(&cfg, &files).unwrap();
+    let reason = "the source datapacks are for different Minecraft versions";
+    assert_eq!(
+        result
+            .left_out
+            .iter()
+            .map(|file| (file.source_path.as_str(), file.reason.as_str()))
+            .collect::<Vec<_>>(),
+        [(first, reason), (second, reason)]
+    );
+    assert_eq!(result.resourcepack_files.len(), 1);
+    // A world datapack without a file in it would only be an empty folder.
+    assert!(result.override_files.is_empty() && !out.join("overrides").exists());
 }
 
 /// A one-sign structure template, as `StructureTemplate` saves it in 1.20.1.
@@ -327,7 +333,7 @@ fn loot_tables_and_structures_reach_the_server_pack_or_their_folder_under_either
     let mut cfg = OutputConfig::new(source.to_str().unwrap(), out.to_str().unwrap());
     cfg.minecraft_version = Some("1.20.1".into());
     let result = output::generate(&cfg, &files).unwrap();
-    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(result.left_out.is_empty(), "{:?}", result.left_out);
 
     let pack = "overrides/moru-world-datapacks/moru-translation";
     let folder = "overrides/datapacks/harbor/data/harbor";

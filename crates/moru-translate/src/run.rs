@@ -7,7 +7,7 @@ use indexmap::IndexMap;
 use moru_core::glossary::LangPair;
 use moru_core::handlers::Handler;
 use moru_core::lock::Origin;
-use moru_core::output::{self, FileOutput, GenerationResult, OutputConfig, OutputError};
+use moru_core::output::{self, FileOutput, GenerationResult, OutputConfig};
 use moru_core::parsers::Entries;
 use moru_core::scanner::ScanResult;
 use serde_json::json;
@@ -352,7 +352,7 @@ pub fn export(
     glossary: Option<String>,
     entries: &[EntryResult],
     files: &[LaneFile],
-) -> Result<GenerationResult, OutputError> {
+) -> std::io::Result<GenerationResult> {
     let mut config = OutputConfig::new(&job.modpack, out);
     config.source_locale.clone_from(&job.source);
     config.target_locale.clone_from(&job.target);

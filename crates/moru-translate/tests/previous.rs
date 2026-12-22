@@ -345,7 +345,7 @@ async fn the_exported_lock_says_who_made_each_kept_row() {
     let mut config = OutputConfig::new(&job.record.modpack, &out.to_string_lossy());
     config.model = Some(MODEL.to_owned());
     let generated = Review::new(&job).materialize(&config, &files).unwrap();
-    assert!(generated.errors.is_empty(), "{:?}", generated.errors);
+    assert!(generated.left_out.is_empty(), "{:?}", generated.left_out);
     let exported = generated.lock.unwrap();
     let naming = naming();
     let mut origins = HashSet::new();

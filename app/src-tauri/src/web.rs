@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use moru_core::jar::HardcodedMod;
 use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
 use moru_runtime::{JobPublication, ModShare, ModShareOutcome};
-use moru_translate::review::Review;
+use moru_translate::review::{Review, Withheld};
 use moru_translate::{JobDir, JobState};
 use moru_web_client::{
     AppReport, CancellationToken, DesktopLogin, DesktopToken, PackMetadata, ReportKind, WebClient,
@@ -187,6 +187,10 @@ pub struct Publication {
     /// receipt is read; a saved receipt never claims it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sharing: bool,
+    /// What the upload that just ran left in the source language. A saved
+    /// receipt keeps only how many rows, since review moves on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) withheld: Option<Withheld>,
 }
 
 /// What this app knew when it published. None of it is sent to the site.
@@ -215,7 +219,7 @@ impl PublicationFacts {
     pub(crate) fn of(outcome: &JobPublication, web: &WebClient) -> Self {
         Self {
             excluded_source_files: Some(outcome.excluded_source_files),
-            withheld_rows: Some(outcome.withheld_rows),
+            withheld_rows: Some(outcome.withheld.count()),
             review_revision: Some(outcome.review_revision),
             anonymous: Some(!web.signed_in()),
             mods: outcome.mods,
@@ -844,6 +848,7 @@ impl Workbench {
         .await;
         let mut publication =
             result.map_err(|error| format!("{uncertain} Could not save the receipt: {error}"))?;
+        publication.withheld = Some(outcome.withheld);
         // The pack's receipt is kept and returned at once: a crash from here
         // leaves a published job, at most without its mod-pack counts.
         if let (Some(pending), Some(lease)) = (outcome.pending_mods, lease) {
@@ -918,6 +923,7 @@ impl Workbench {
             facts,
             changed: false,
             sharing: false,
+            withheld: None,
         })
     }
 

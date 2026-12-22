@@ -12,20 +12,17 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
+use super::{Picks, Reasons};
 use crate::handlers::Handler;
 use crate::parsers::Entries;
 use crate::parsers::json::{self, Object};
-use crate::placeholder::{self, Kind};
+use crate::placeholder::{self, Kind, ProtectedText};
 
 pub(super) fn extract(handler: Handler, path: &str, bytes: &[u8]) -> Result<Entries, String> {
-    let mut document = load(path, bytes)?;
     let mut entries = Entries::new();
-    Walk {
-        id: String::new(),
-        operation: Operation::Extract(&mut entries),
-    }
-    .visit(handler, path, &mut document)
-    .map_err(|error| format!("{path}: {error}"))?;
+    walk(handler, path, bytes, &mut |id, text| {
+        entries.insert(id.to_owned(), text.clone());
+    })?;
     Ok(entries)
 }
 
@@ -33,16 +30,31 @@ pub(super) fn apply(
     handler: Handler,
     path: &str,
     bytes: &[u8],
-    translated: &Entries,
+    picks: &mut Picks<'_>,
 ) -> Result<Vec<u8>, String> {
+    let document = walk(handler, path, bytes, &mut |id, text| {
+        if let Some(target) = picks.take(id, text) {
+            target.clone_into(text);
+        }
+    })?;
+    Ok(json::to_pretty(&Value::Object(document), 4).into_bytes())
+}
+
+/// The document after every text slot went through `slot`.
+fn walk(
+    handler: Handler,
+    path: &str,
+    bytes: &[u8],
+    slot: &mut dyn FnMut(&str, &mut String),
+) -> Result<Object, String> {
     let mut document = load(path, bytes)?;
     Walk {
         id: String::new(),
-        operation: Operation::Apply(translated),
+        slot,
     }
     .visit(handler, path, &mut document)
     .map_err(|error| format!("{path}: {error}"))?;
-    Ok(json::to_pretty(&Value::Object(document), 4).into_bytes())
+    Ok(document)
 }
 
 // The lang parser's comment recovery is not string-aware. Remove only real
@@ -74,14 +86,9 @@ fn load(path: &str, bytes: &[u8]) -> Result<Object, String> {
 
 type WalkResult = Result<(), String>;
 
-enum Operation<'a> {
-    Extract(&'a mut Entries),
-    Apply(&'a Entries),
-}
-
 struct Walk<'a> {
     id: String,
-    operation: Operation<'a>,
+    slot: &'a mut dyn FnMut(&str, &mut String),
 }
 
 #[derive(Clone, Copy)]
@@ -131,29 +138,10 @@ impl Walk<'_> {
     }
 
     fn text(&mut self, value: &mut Value, kind: Text) -> WalkResult {
-        let Value::String(source) = value else {
-            return Ok(());
-        };
-        if !kind.accepts(source) {
-            return Ok(());
-        }
-        match &mut self.operation {
-            Operation::Extract(entries) => {
-                entries.insert(self.id.clone(), source.clone());
-            }
-            Operation::Apply(translations) => {
-                if let Some(target) = translations.get(&self.id)
-                    && source.as_str() != target.as_str()
-                {
-                    if !kind.preserves_markup(source, target) {
-                        return Err(format!(
-                            "translation of {} changed a markup or link literal",
-                            self.id
-                        ));
-                    }
-                    source.clone_from(target);
-                }
-            }
+        if let Value::String(text) = value
+            && kind.accepts(text)
+        {
+            (self.slot)(&self.id, text);
         }
         Ok(())
     }
@@ -171,44 +159,45 @@ impl Text {
             Self::PatchouliTemplate => !TEMPLATE_BINDING.is_match(value),
         }
     }
+}
 
-    /// Translations arrive with placeholders already restored. Keep the
-    /// exact literals, but allow translated phrases to move intact spans.
-    fn preserves_markup(self, source: &str, target: &str) -> bool {
-        fn markup(text: &str) -> Option<placeholder::ProtectedText> {
-            (text.contains("$(") || text.contains('<')).then(|| placeholder::protect(text))
-        }
-        fn literals(value: &Option<placeholder::ProtectedText>) -> impl Iterator<Item = &str> {
-            value.iter().flat_map(|protected| {
-                protected.placeholders.iter().filter_map(|span| {
-                    let literal = span.original.as_str();
-                    (span.kind == Kind::Tag || literal.starts_with("$(")).then_some(literal)
-                })
-            })
-        }
-        let before = markup(source);
-        let after = markup(target);
-        same_literals(literals(&before), literals(&after))
-            && same_literals(link_targets(source), link_targets(target))
-            && (!matches!(self, Self::PatchouliTemplate)
-                || same_literals(
-                    TEMPLATE_VARIABLE.find_iter(source).map(|m| m.as_str()),
-                    TEMPLATE_VARIABLE.find_iter(target).map(|m| m.as_str()),
-                ))
+/// Translations arrive with placeholders already restored: every macro, tag
+/// and link target has to come back exactly, wherever the words put it.
+pub(super) fn check(
+    handler: Handler,
+    key: &str,
+    source: &str,
+    target: &str,
+    reasons: &mut Reasons,
+) {
+    let (before, after) = (markup(source), markup(target));
+    reasons.literals(
+        literals(source, before.as_ref()),
+        literals(target, after.as_ref()),
+    );
+    if handler == Handler::Patchouli && key.starts_with("components[") {
+        let variables = |text| TEMPLATE_VARIABLE.find_iter(text).map(|m| m.as_str());
+        reasons.literals(variables(source), variables(target));
     }
 }
 
-fn same_literals<'a>(
-    before: impl Iterator<Item = &'a str>,
-    after: impl Iterator<Item = &'a str>,
-) -> bool {
-    let mut before: Vec<_> = before.collect();
-    let mut after: Vec<_> = after.collect();
-    if before != after && before.len() == after.len() {
-        before.sort_unstable();
-        after.sort_unstable();
-    }
-    before == after
+fn markup(text: &str) -> Option<ProtectedText> {
+    (text.contains("$(") || text.contains('<')).then(|| placeholder::protect(text))
+}
+
+fn literals<'a>(text: &'a str, markup: Option<&'a ProtectedText>) -> impl Iterator<Item = &'a str> {
+    let spans = move || {
+        markup
+            .into_iter()
+            .flat_map(|markup| &markup.placeholders)
+            .filter(|span| {
+                span.kind == Kind::Tag || span.original.starts_with("$(") || span.original == "/$"
+            })
+            .map(|span| span.original.as_str())
+    };
+    // A link inside a macro or tag changes with it.
+    let links = link_targets(text).filter(move |link| !spans().any(|span| span.contains(link)));
+    spans().chain(links)
 }
 
 static LINK_TARGET: LazyLock<Regex> = LazyLock::new(|| {

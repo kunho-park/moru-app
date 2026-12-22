@@ -415,6 +415,7 @@ fn export_result(
         kinds,
         automatic,
         open_error: None,
+        withheld: None,
     })
 }
 
@@ -1131,6 +1132,23 @@ mod tests {
         wb.open_export_folder("manual".into()).await.unwrap();
         assert_eq!(lock(&f.shell.opened).len(), 3);
         assert!(dunce::simplified(&lock(&f.shell.opened)[2]) == child);
+
+        // A picked folder that is a link stands for the folder behind it, and
+        // one that is gone is named.
+        #[cfg(unix)]
+        {
+            let link = f.data.join("desktop");
+            std::os::unix::fs::symlink(&out, &link).unwrap();
+            *lock(&f.shell.folder) = Some(link);
+            let linked = wb.export_job("manual".into(), None).await.unwrap().unwrap();
+            assert_eq!(Path::new(&linked.directory).parent(), Some(out.as_path()));
+        }
+        let gone = f.data.join("gone");
+        *lock(&f.shell.folder) = Some(gone.clone());
+        assert_eq!(
+            wb.export_job("manual".into(), None).await.err().unwrap(),
+            format!("{}: not found", gone.display())
+        );
     }
 
     #[tokio::test]

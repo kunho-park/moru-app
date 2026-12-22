@@ -488,13 +488,10 @@ fn decode_snbt_string(text: &str, quote: char) -> Cow<'_, str> {
     Cow::Owned(decoded)
 }
 
-pub(super) fn write_legacy_string(output: &mut Vec<u8>, text: &str) -> Result<(), String> {
-    // 1.12 joins trimmed physical lines before parsing. Vanilla JsonToNBT
-    // only unescapes quotes and backslashes, so a literal newline would
-    // not round-trip (nor would replacing it with a `\n` escape).
-    if text.contains(['\r', '\n']) {
-        return Err("legacy FTB SNBT strings cannot contain a line break".into());
-    }
+/// 1.12 joins trimmed physical lines before parsing, and vanilla JsonToNBT
+/// only unescapes quotes and backslashes: a line break can't be written, as
+/// one or as `\n`, so the writer's rule refuses it.
+pub(super) fn write_legacy_string(output: &mut Vec<u8>, text: &str) {
     output.push(b'"');
     for &byte in text.as_bytes() {
         if matches!(byte, b'"' | b'\\') {
@@ -503,7 +500,6 @@ pub(super) fn write_legacy_string(output: &mut Vec<u8>, text: &str) -> Result<()
         output.push(byte);
     }
     output.push(b'"');
-    Ok(())
 }
 
 pub(super) fn write_snbt_string(output: &mut Vec<u8>, text: &str, component: bool) {

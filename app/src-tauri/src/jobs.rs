@@ -13,7 +13,7 @@ use moru_translate::job::now_ms;
 use moru_translate::model::fallback::ModelSwitch;
 use moru_translate::review::{
     ManualEdit, RetranslateFailure, Review, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow,
-    RowId,
+    RowId, Withheld,
 };
 use moru_translate::{
     JobControl, JobDir, JobOptions, JobRecord, JobRun, JobState, LaneEvent, LaneFile, Stats,
@@ -87,6 +87,10 @@ pub struct ExportResult {
     pub(crate) automatic: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) open_error: Option<String>,
+    /// What the files leave in the source language; none for an export read
+    /// back later, when review may have moved on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) withheld: Option<Withheld>,
 }
 
 #[derive(Serialize)]
@@ -946,6 +950,10 @@ impl Workbench {
         let this = self.clone();
         blocking(move || {
             let _lease = lease;
+            // A desktop moved to another drive is a link to the person's folder.
+            let out = out
+                .canonicalize()
+                .map_err(|error| detail(moru_core::cause::at(out.display(), error)))?;
             let out = moru_cli::desktop_inputs::directory(&out)?;
             if out.starts_with(Path::new(&job.record.modpack)) {
                 return Err("Choose an output directory outside the source modpack.".into());
@@ -969,7 +977,7 @@ impl Workbench {
         match fs::create_dir(out) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(detail(e)),
+            Err(e) => return Err(detail(moru_core::cause::at(out.display(), e))),
         }
         self.export_to(job, out, None)
     }
@@ -1001,14 +1009,16 @@ impl Workbench {
         let previous = options.is_none().then(|| self.auto_folder(job)).flatten();
         // A translation applied to the instance is read as it was before.
         let _originals = self.lend_originals(job)?;
-        let files = moru_runtime::export_job_with_options(
+        let exported = moru_runtime::export_job_with_options(
             job,
             root.checked()?,
             options.unwrap_or_default(),
             &self.export_name(job),
             previous.as_deref(),
         )?;
-        self.finish_export(job, &root, files, options.is_some())
+        let mut result = self.finish_export(job, &root, exported.files, options.is_some())?;
+        result.withheld = Some(exported.withheld);
+        Ok(result)
     }
 
     pub(crate) fn check_job_source(&self, job: &JobDir) -> Result<(), String> {

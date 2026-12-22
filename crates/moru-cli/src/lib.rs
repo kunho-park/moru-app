@@ -23,6 +23,7 @@ use clap::{Parser, Subcommand};
 use indexmap::IndexMap;
 use moru_core::batching::{self, Entries};
 use moru_core::golden;
+use moru_translate::review::Withheld;
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -279,6 +280,21 @@ fn print_json(value: &Value) {
         "{}",
         serde_json::to_string_pretty(value).expect("a Value always serializes")
     );
+}
+
+/// What a delivery leaves in the source language, a line each, beside the
+/// JSON on stdout.
+fn print_withheld(withheld: &Withheld) {
+    for file in &withheld.files {
+        eprintln!("left out: {}: {}", file.file, file.reason);
+    }
+    for row in &withheld.rows {
+        let reason = match row.reasons.as_slice() {
+            [] => "not translated".to_owned(),
+            reasons => reasons.join("; "),
+        };
+        eprintln!("left out: {} / {}: {reason}", row.id.file, row.id.key);
+    }
 }
 
 fn map_one_or_many(

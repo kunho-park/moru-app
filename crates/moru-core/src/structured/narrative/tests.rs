@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::structured::written as apply;
 
 fn entries(pairs: &[(&str, &str)]) -> Entries {
     pairs
@@ -121,11 +122,48 @@ fn patchouli_can_move_but_not_retarget_macros() {
             &entries(&[("pages[0].text", bad)]),
         )
         .unwrap_err();
-        assert!(
-            error.contains(path) && error.contains("pages[0].text"),
-            "{error}"
-        );
+        assert!(error.starts_with("pages[0].text: markup $("), "{error}");
     }
+}
+
+/// Ad Astra's Korean book has a page fewer than the English one, so its
+/// second page's text answers to the third.
+#[test]
+fn a_page_that_changed_its_macros_keeps_the_source_and_the_rest_is_written() {
+    let path =
+        "mods/ad_astra.jar!/assets/ad_astra/patchouli_books/astrodux/en_us/entries/the_moon.json";
+    let bytes = br#"{"name":"The Moon","pages":[{"type":"patchouli:spotlight","text":"A dusty rock."},{"title":"The environment","text":"There is $(item)no oxygen$() here."},{"title":"Returning home","text":"Press $(k:jump) in a lander."}]}"#;
+    let written = crate::structured::apply(
+        Handler::Patchouli,
+        path,
+        bytes,
+        &entries(&[
+            ("name", "달"),
+            ("pages[0].text", "먼지투성이 바위예요."),
+            ("pages[1].text", "착륙선에서 $(k:jump) 키를 누르세요."),
+            ("pages[2].title", "집으로 돌아가기"),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        written.refused,
+        [(
+            "pages[1].text".to_owned(),
+            vec![
+                "markup $() dropped (1x); it must appear exactly as in the source".to_owned(),
+                "markup $(item) dropped (1x); it must appear exactly as in the source".to_owned(),
+                "markup $(k:jump) added or duplicated (1x); do not invent markup".to_owned(),
+            ]
+        )]
+    );
+    let page: Value = serde_json::from_slice(&written.contents).unwrap();
+    assert_eq!(page["name"], "달");
+    assert_eq!(page["pages"][0]["text"], "먼지투성이 바위예요.");
+    assert_eq!(
+        page["pages"][1]["text"],
+        "There is $(item)no oxygen$() here."
+    );
+    assert_eq!(page["pages"][2]["title"], "집으로 돌아가기");
 }
 
 #[test]

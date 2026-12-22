@@ -538,10 +538,17 @@ async fn exports_read_the_instance_as_it_was_while_applied() {
         "{\n id: \"1000000000000001\"\n quests: [{id:\"1000000000000002\", subtitle:\"Check the new bench\"}]\n}",
     )
     .unwrap();
-    let Err(error) = f.wb.export_into(&job, &exports) else {
-        panic!("a changed chapter was exported");
-    };
-    assert!(error.contains("source changed"), "{error}");
+    let export = f.wb.export_into(&job, &exports).unwrap();
+    let withheld = export.withheld.as_ref().unwrap();
+    assert_eq!(withheld.rows.len(), 1);
+    assert_eq!(withheld.rows[0].id.file, CHAPTER);
+    assert_eq!(
+        withheld.rows[0].reasons,
+        ["the source text changed after the translation"]
+    );
+    let members = archives(&export);
+    assert!(!members["Overrides"].contains_key(CHAPTER));
+    assert_eq!(members["ResourcePack"], before["ResourcePack"]);
 }
 
 /// A plan of an overrides archive holding a world datapack and its note.

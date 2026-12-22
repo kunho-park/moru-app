@@ -7,10 +7,13 @@
 //! suggested, so one name is not fixed two ways. Every proposal keeps the
 //! revision and the ledger version its row had when the run was planned.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
+use moru_core::output::RowRule;
+use moru_core::placeholder;
 use moru_core::validator::Validator;
 use moru_llm::StopReason;
 use serde::{Deserialize, Serialize};
@@ -20,8 +23,8 @@ use crate::model::{self, TranslationModel, fallback::ModelSwitch};
 use crate::prompt::{Messages, style_directives};
 
 use super::{
-    Baseline, PreviewChange, RetranslateFailure, Review, ReviewError, ReviewPreview, RowId,
-    matching_row, unique, validate,
+    Baseline, PreviewChange, RetranslateFailure, Review, ReviewError, ReviewIssue, ReviewPreview,
+    RowId, matching_row, unique, validate,
 };
 
 /// Rows one reviewer call reads.
@@ -85,10 +88,22 @@ struct Seed {
     revision: u64,
     baseline: Baseline,
     validator: Validator,
+    rule: RowRule,
     status: EntryStatus,
 }
 
 impl Seed {
+    fn issues(&self, text: &str) -> Vec<ReviewIssue> {
+        validate::check(
+            &self.validator,
+            self.rule,
+            &self.id.file,
+            &self.id.key,
+            &self.source,
+            text,
+        )
+    }
+
     fn row(&self) -> InputRow<'_> {
         InputRow {
             file: &self.id.file,
@@ -99,15 +114,11 @@ impl Seed {
             terms: self.terms().collect(),
             // Don't send raw transport errors or prior model diagnostics.
             // These stable issue codes describe this exact translation.
-            issue_codes: validate::check(
-                &self.validator,
-                &self.id.key,
-                &self.source,
-                self.before.as_deref().unwrap_or_default(),
-            )
-            .into_iter()
-            .map(|issue| issue.code)
-            .collect(),
+            issue_codes: self
+                .issues(self.before.as_deref().unwrap_or_default())
+                .into_iter()
+                .map(|issue| issue.code)
+                .collect(),
         }
     }
 
@@ -290,10 +301,11 @@ impl Review<'_> {
             seeds.push(Seed {
                 id: id.clone(),
                 source: base.source.clone(),
-                before: current.translated.map(str::to_owned),
+                before: current.translated.map(Cow::into_owned),
                 baseline: Baseline::of(base),
                 revision: current.revision,
                 validator: validate::for_terms(terms),
+                rule: base.rule,
                 status: current.status,
             });
         }
@@ -629,14 +641,16 @@ impl AiReviewPlan {
                     continue;
                 }
             };
-            let after = after.filter(|s| Some(s.as_str()) != seed.before.as_deref());
+            let after = after
+                .map(|text| placeholder::repaired(&seed.source, text))
+                .filter(|s| Some(s.as_str()) != seed.before.as_deref());
             findings.push(Finding {
                 id: seed.id.clone(),
                 category,
                 changed: after.is_some(),
             });
             if let Some(after) = after {
-                let issues = validate::check(&seed.validator, &seed.id.key, &seed.source, &after);
+                let issues = seed.issues(&after);
                 preview.changes.push(PreviewChange {
                     id: seed.id,
                     before: seed.before,

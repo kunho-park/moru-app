@@ -13,7 +13,7 @@ pub use server_pack::{
     ServerPackPreflight, preflight_server_pack, preflight_server_pack_controlled,
 };
 
-use std::fmt;
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,12 +21,15 @@ use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use regex::Regex;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::archive;
+use crate::cause::{at, cause};
 use crate::handlers::{self, Handler};
 use crate::lock::{self, Lock, LockEntry, Modpack, Origin};
-use crate::parsers::{self, Entries, Format, ParserError, json::to_pretty};
+use crate::parsers::{self, Entries, Format, json::to_pretty};
+pub use crate::structured::RowRule;
 use crate::text;
 
 pub const DEFAULT_PACK_FORMAT: u32 = 15;
@@ -391,6 +394,22 @@ pub struct JarDataLoss {
     pub entry_count: usize,
 }
 
+/// A source file the output goes without; its rows keep their source text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LeftOut {
+    pub source_path: String,
+    pub reason: String,
+}
+
+/// A translation its file's writer refused ([`RowRule`]); the slot keeps its
+/// source text and the rest of the file is written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusedRow {
+    pub source_path: String,
+    pub key: String,
+    pub reasons: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GenerationResult {
     pub resourcepack_files: Vec<String>,
@@ -399,7 +418,9 @@ pub struct GenerationResult {
     pub pack_icon: Option<String>,
     pub skipped_existing: usize,
     pub jar_data_losses: Vec<JarDataLoss>,
-    pub errors: Vec<String>,
+    /// Files that could not be read or written.
+    pub left_out: Vec<LeftOut>,
+    pub refused: Vec<RefusedRow>,
     /// What this export translated, whenever some file came with its
     /// source text: the app keeps it with the job and sends it to moru.gg.
     pub lock: Option<Lock>,
@@ -410,106 +431,18 @@ pub struct GenerationResult {
     pub lock_skipped: usize,
 }
 
-#[derive(Debug)]
-pub enum OutputError {
-    /// A file whose handler has no writer yet.
-    Unsupported {
-        source_path: String,
-        handler: &'static str,
-    },
-    Io(io::Error),
-}
-
-impl fmt::Display for OutputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            OutputError::Unsupported {
-                source_path,
-                handler,
-            } => {
-                write!(
-                    f,
-                    "{source_path}: the {handler} output is not supported yet"
-                )
-            }
-            OutputError::Io(error) => write!(f, "{error}"),
-        }
-    }
-}
-
-impl std::error::Error for OutputError {}
-
-impl From<io::Error> for OutputError {
-    fn from(error: io::Error) -> Self {
-        OutputError::Io(error)
-    }
-}
-
-/// How a deliverable file is written.
-enum Plan {
-    /// Merged into a resource-pack lang file.
-    Lang,
-    Structured {
-        path: String,
-        contents: Vec<u8>,
-    },
-    /// Copied to the overrides tree through the lang parser its output
-    /// name selects; `None` when no parser takes it and it is skipped.
-    Override(Option<Format>),
-}
-
-fn plan_for(config: &OutputConfig, file: &FileOutput, route: Route) -> Result<Plan, OutputError> {
-    let unsupported = |handler: &'static str| OutputError::Unsupported {
-        source_path: file.source_path.clone(),
-        handler,
-    };
-    if let Some(handler) = handlers::handler_for(&file.source_path)
-        && handler != Handler::Language
-    {
-        let path = match route {
-            Route::ResourcePack => {
-                let Some(rel) = asset_relative(config, &file.source_path) else {
-                    return Ok(Plan::Override(None));
-                };
-                join(&config.resourcepack_dir(), &format!("assets/{rel}"))
-            }
-            Route::Override => override_output_path(config, file),
-            _ => unreachable!("only deliverable routes need a plan"),
-        };
-        let original = archive::read_path_over(
-            Path::new(&config.modpack_root),
-            &file.source_path,
-            config.overlay.as_deref(),
-        )?;
-        let contents = crate::structured::apply(handler, &file.source_path, &original, &file.full)
-            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
-        return Ok(Plan::Structured { path, contents });
-    }
-    if route != Route::Override {
-        return Ok(Plan::Lang);
-    }
-    let output = override_output_path(config, file);
-    match Format::for_path(&output) {
-        Some(format) => Ok(Plan::Override(Some(format))),
-        None if parser_exists(&output) => Err(unsupported("parser")),
-        None => Ok(Plan::Override(None)),
-    }
-}
-
 /// Write the resource pack and overrides for `files`, and `moru.lock`
-/// beside them. Every file is checked before anything is written, so an
-/// unsupported file leaves the output untouched.
-pub fn generate(
-    config: &OutputConfig,
-    files: &[FileOutput],
-) -> Result<GenerationResult, OutputError> {
+/// beside them. One bad file never stops the others: what could not be
+/// delivered is listed in [`GenerationResult::refused`] and
+/// [`GenerationResult::left_out`]. Only an output folder that can't be used
+/// is an error.
+pub fn generate(config: &OutputConfig, files: &[FileOutput]) -> io::Result<GenerationResult> {
     let mut result = generate_trees(config, files)?;
     result.lock = build_lock(config, files, &mut result);
     let path = join(&config.output_dir, lock::FILE_NAME);
     match &result.lock {
         Some(lock) => {
-            fs::create_dir_all(&config.output_dir)?;
-            fs::write(&path, lock.to_string())?;
+            write_file(&path, lock.to_string()).map_err(|error| at(&path, error))?;
             result.lock_path = Some(path);
         }
         // The trees were just replaced; an earlier export's lock would
@@ -518,7 +451,7 @@ pub fn generate(
             if let Err(error) = fs::remove_file(&path)
                 && error.kind() != io::ErrorKind::NotFound
             {
-                return Err(error.into());
+                return Err(at(path, error));
             }
         }
     }
@@ -527,10 +460,7 @@ pub fn generate(
 
 /// The installable trees alone. The bilingual sibling is rendered with
 /// this, so its parenthetical translations never reach a lock.
-pub fn generate_trees(
-    config: &OutputConfig,
-    files: &[FileOutput],
-) -> Result<GenerationResult, OutputError> {
+pub fn generate_trees(config: &OutputConfig, files: &[FileOutput]) -> io::Result<GenerationResult> {
     let server = preflight_server_pack(
         Path::new(&config.modpack_root),
         config.minecraft_version.as_deref(),
@@ -538,33 +468,16 @@ pub fn generate_trees(
             .iter()
             .map(|file| (file.source_path.as_str(), !file.fresh.is_empty())),
     );
-    let routes: Vec<Route> = files
-        .iter()
-        .map(|file| route_for(&file.source_path))
-        .collect();
-    let mut plans = Vec::with_capacity(files.len());
-    for (file, &route) in files.iter().zip(&routes) {
-        let deliverable =
-            matches!(route, Route::ResourcePack | Route::Override) && !file.fresh.is_empty();
-        if deliverable && let Some(error) = server.error(&file.source_path) {
-            return Err(error.into());
-        }
-        plans.push(if deliverable {
-            Some(plan_for(config, file, route)?)
-        } else {
-            None
-        });
-    }
-
     let mut result = GenerationResult::default();
     for tree in [config.resourcepack_dir(), config.overrides_dir()] {
         if Path::new(&tree).exists() {
-            fs::remove_dir_all(&tree)?;
+            fs::remove_dir_all(&tree).map_err(|error| at(tree, error))?;
         }
     }
 
-    let mut buckets: IndexMap<String, (String, Entries)> = IndexMap::new();
-    for ((file, route), plan) in files.iter().zip(routes).zip(plans) {
+    let mut buckets: IndexMap<String, (Vec<&str>, Entries)> = IndexMap::new();
+    for file in files {
+        let route = route_for(&file.source_path);
         match route {
             Route::SkipJarData => {
                 if !file.fresh.is_empty() {
@@ -577,68 +490,129 @@ pub fn generate_trees(
                 continue;
             }
             Route::SkipExtracted => continue,
-            _ => {}
+            Route::ResourcePack | Route::Override => {}
         }
-        let Some(plan) = plan else {
+        if file.fresh.is_empty() {
             result.skipped_existing += 1;
             continue;
+        }
+        let structured = handlers::handler_for(&file.source_path)
+            .filter(|&handler| handler != Handler::Language);
+        let written = if let Some(reason) = server.reason(&file.source_path) {
+            Err(reason)
+        } else if let Some(handler) = structured {
+            write_structured(config, file, handler, route, &mut result)
+        } else if route == Route::Override {
+            write_override(config, file).map(|path| result.override_files.extend(path))
+        } else {
+            let (sources, rows) = buckets.entry(lang_output_path(config, file)).or_default();
+            sources.push(&file.source_path);
+            rows.extend(file.fresh.iter().map(|(k, v)| (k.clone(), v.clone())));
+            Ok(())
         };
-        match plan {
-            Plan::Structured { path, contents } => {
-                if let Some(parent) = Path::new(&path).parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&path, contents)?;
-                if route == Route::Override {
-                    result.override_files.push(path);
-                } else {
-                    result.resourcepack_files.push(path);
-                }
-            }
-            Plan::Override(format) => match write_override(config, file, format) {
-                Ok(Some(path)) => result.override_files.push(path),
-                Ok(None) => {}
-                Err(error) => result.errors.push(format!(
-                    "Failed to generate output for {}: {error}",
-                    file.source_path
-                )),
-            },
-            Plan::Lang => {
-                let output = lang_output_path(config, file);
-                let bucket = buckets
-                    .entry(output)
-                    .or_insert_with(|| (file.source_path.clone(), Entries::new()));
-                bucket
-                    .1
-                    .extend(file.fresh.iter().map(|(k, v)| (k.clone(), v.clone())));
-            }
+        if let Err(reason) = written {
+            result.leave_out(&file.source_path, reason);
         }
     }
-    if let Some(metadata) = server.metadata(&config.target_locale) {
-        let root = PathBuf::from(config.overrides_dir());
-        let dir = root.join(server_pack::DIR);
-        fs::create_dir_all(&dir)?;
-        fs::write(dir.join("pack.mcmeta"), metadata)?;
-        fs::write(
-            root.join(server_pack::ROOT).join("INSTALL.txt"),
-            server_pack::INSTALL,
-        )?;
+    let overrides = PathBuf::from(config.overrides_dir());
+    let datapack = overrides.join(server_pack::DIR);
+    if let Some(metadata) = server.metadata(&config.target_locale)
+        && result
+            .override_files
+            .iter()
+            .any(|path| Path::new(path).starts_with(&datapack))
+    {
+        let install = overrides.join(server_pack::ROOT).join("INSTALL.txt");
+        write_file(datapack.join("pack.mcmeta"), metadata)
+            .and_then(|()| write_file(install, server_pack::INSTALL))
+            .map_err(|error| at(server_pack::DIR, error))?;
     }
-    for (output, (source, data)) in buckets {
-        match write_lang_file(config, &output, &source, &data) {
+    for (output, (sources, data)) in buckets {
+        match write_lang_file(config, &output, sources[0], &data) {
             Ok(()) => result.resourcepack_files.push(output),
-            Err(error) => result
-                .errors
-                .push(format!("Failed to write lang file {output}: {error}")),
+            Err(reason) => {
+                for source in sources {
+                    result.leave_out(source, reason.clone());
+                }
+            }
         }
     }
     if !result.resourcepack_files.is_empty() {
-        result.pack_mcmeta = Some(write_pack_mcmeta(config)?);
         let icon = join(&config.resourcepack_dir(), "pack.png");
-        fs::write(&icon, PACK_ICON)?;
+        result.pack_mcmeta =
+            Some(write_pack_mcmeta(config).map_err(|error| at("pack.mcmeta", error))?);
+        write_file(&icon, PACK_ICON).map_err(|error| at("pack.png", error))?;
         result.pack_icon = Some(icon);
     }
     Ok(result)
+}
+
+impl GenerationResult {
+    fn leave_out(&mut self, source_path: &str, reason: String) {
+        // Some readers name the file first; it is already named here.
+        let reason = reason
+            .strip_prefix(source_path)
+            .and_then(|rest| rest.strip_prefix(": "))
+            .map(str::to_owned)
+            .unwrap_or(reason);
+        self.left_out.push(LeftOut {
+            source_path: source_path.to_owned(),
+            reason,
+        });
+    }
+}
+
+/// Writes the file, creating its folders.
+fn write_file(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    if let Some(parent) = path.as_ref().parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, contents)
+}
+
+/// One structured file at its place in the pack or the overrides. A file
+/// whose every translation was refused is not written: it would only cover
+/// the game's own copy with the source text.
+fn write_structured(
+    config: &OutputConfig,
+    file: &FileOutput,
+    handler: Handler,
+    route: Route,
+    result: &mut GenerationResult,
+) -> Result<(), String> {
+    let path = if route == Route::Override {
+        override_output_path(config, file)
+    } else {
+        let rel = asset_relative(config, &file.source_path)
+            .ok_or("no resource pack or override can carry this file")?;
+        join(&config.resourcepack_dir(), &format!("assets/{rel}"))
+    };
+    let original = archive::read_path_over(
+        Path::new(&config.modpack_root),
+        &file.source_path,
+        config.overlay.as_deref(),
+    )
+    .map_err(|error| cause(&error))?;
+    let written = crate::structured::apply(handler, &file.source_path, &original, &file.full)?;
+    if written.taken != 0 || written.refused.is_empty() {
+        write_file(&path, written.contents).map_err(|error| cause(&error))?;
+        if route == Route::Override {
+            result.override_files.push(path);
+        } else {
+            result.resourcepack_files.push(path);
+        }
+    }
+    result.refused.extend(
+        written
+            .refused
+            .into_iter()
+            .map(|(key, reasons)| RefusedRow {
+                source_path: file.source_path.clone(),
+                key,
+                reasons,
+            }),
+    );
+    Ok(())
 }
 
 /// The name `moru.lock` gives a translated file: where it lands in the
@@ -668,7 +642,8 @@ pub fn file_id(config: &OutputConfig, source_path: &str, namespace: &str) -> Opt
 }
 
 /// What `files` translated, as `moru.lock` records it; `None` when no file
-/// came with its source text.
+/// came with its source text. It never claims a line the output went
+/// without.
 fn build_lock(
     config: &OutputConfig,
     files: &[FileOutput],
@@ -680,13 +655,29 @@ fn build_lock(
     let mut lock = Lock::new(&config.source_locale, &config.target_locale);
     lock.modpack.clone_from(&config.modpack);
     lock.glossary.clone_from(&config.glossary);
+    let left_out: HashSet<&str> = result
+        .left_out
+        .iter()
+        .map(|file| file.source_path.as_str())
+        .collect();
+    let refused: HashSet<(&str, &str)> = result
+        .refused
+        .iter()
+        .map(|row| (row.source_path.as_str(), row.key.as_str()))
+        .collect();
     let skipped = &mut result.lock_skipped;
     for file in files {
+        if left_out.contains(file.source_path.as_str()) {
+            continue;
+        }
         let Some(id) = file_id(config, &file.source_path, &file.namespace) else {
             continue;
         };
         let mut entries = Vec::with_capacity(file.full.len());
         for (key, translation) in &file.full {
+            if refused.contains(&(file.source_path.as_str(), key.as_str())) {
+                continue;
+            }
             let Some(source) = file.source.get(key) else {
                 *skipped += 1;
                 continue;
@@ -718,14 +709,8 @@ fn build_lock(
             config.overlay.as_deref(),
         ) {
             Ok(bytes) => lock.insert_file(id, &bytes, entries),
-            Err(error) => {
-                *skipped += entries.len();
-                result.errors.push(format!(
-                    "Failed to read {} for {}: {error}",
-                    file.source_path,
-                    lock::FILE_NAME
-                ));
-            }
+            // The translation is in the pack; only its record is missing.
+            Err(_) => *skipped += entries.len(),
         }
     }
     Some(lock)
@@ -811,20 +796,15 @@ fn write_lang_file(
     source: &str,
     data: &Entries,
 ) -> Result<(), String> {
-    let path = Path::new(output);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    if handlers::suffix(output) == ".lang" {
+    let payload = if handlers::suffix(output) == ".lang" {
         let original = config.source_text(source).unwrap_or_default();
-        return Format::Lang
-            .dump(path, &original, data)
-            .map_err(|error| error.to_string());
-    }
-    let mut sorted: Vec<(&String, &String)> = data.iter().collect();
-    sorted.sort();
-    let payload = to_pretty(&parsers::json::object_of(sorted), 2);
-    fs::write(path, payload).map_err(|error| error.to_string())
+        Format::Lang.dump_text(&original, data)
+    } else {
+        let mut sorted: Vec<(&String, &String)> = data.iter().collect();
+        sorted.sort();
+        to_pretty(&parsers::json::object_of(sorted), 2)
+    };
+    write_file(output, payload).map_err(|error| cause(&error))
 }
 
 pub fn pack_metadata(pack_format: u32, description: &str) -> String {
@@ -899,32 +879,31 @@ fn override_output_path(config: &OutputConfig, file: &FileOutput) -> String {
     )
 }
 
-/// The full merged file at its modpack-relative path. The folder is
-/// created even when no parser takes the file.
-fn write_override(
-    config: &OutputConfig,
-    file: &FileOutput,
-    format: Option<Format>,
-) -> Result<Option<String>, String> {
+/// The full merged file at its modpack-relative path, through the lang
+/// parser its name selects. The folder is created even when no parser takes
+/// the file.
+fn write_override(config: &OutputConfig, file: &FileOutput) -> Result<Option<String>, String> {
     let relative = override_pack_path(config, &file.source_path);
     let output = join(&config.overrides_dir(), &relative);
-    let path = Path::new(&output);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let Some(format) = format else {
-        return Ok(None);
+    let Some(format) = Format::for_path(&output) else {
+        if parser_exists(&output) {
+            return Err("this file type has no writer yet".to_owned());
+        }
+        return Path::new(&output)
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .map(|()| None)
+            .map_err(|error| cause(&error));
     };
-    let original = config
-        .source_text(&file.source_path)
-        .map_err(|error| ParserError::Read(error).to_string())?;
+    let read = |path: &str| config.source_text(path);
+    let original = read(&file.source_path).map_err(|error| cause(&error))?;
     let target = if file.source_path == relative {
         None
     } else {
-        match config.source_text(&relative) {
+        match read(&relative) {
             Ok(contents) => Some(contents),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(ParserError::Read(error).to_string()),
+            Err(error) => return Err(at(relative, error).to_string()),
         }
     };
     let contents = match (format, target) {
@@ -936,7 +915,7 @@ fn write_override(
         }
         (_, None) => format.dump_text(&original, &file.full),
     };
-    fs::write(path, contents).map_err(|error| ParserError::Write(error).to_string())?;
+    write_file(&output, contents).map_err(|error| cause(&error))?;
     Ok(Some(output))
 }
 

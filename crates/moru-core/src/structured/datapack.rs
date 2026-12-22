@@ -12,6 +12,7 @@ mod value;
 
 use std::{fmt, fmt::Write, ops::Range};
 
+use super::{Picks, Reasons};
 use crate::parsers::Entries;
 use command::SourceMap;
 use value::Value;
@@ -89,15 +90,53 @@ pub(super) fn extract(path: &str, bytes: &[u8]) -> Result<Entries, String> {
     }
     let source = source_text(bytes)?;
     let mut entries = Entries::new();
-    walk(path, source, |key, text, _, _, _| {
+    walk(path, source, |key, text, _, _| {
         entries.insert(key.to_owned(), text.to_owned());
     })?;
     Ok(entries)
 }
 
-pub(super) fn apply(path: &str, bytes: &[u8], translated: &Entries) -> Result<Vec<u8>, String> {
+/// The game refuses a book past these UTF-16 lengths, and the loot table or
+/// building with it: a title, and a book and quill's page since 1.20.5.
+const MAX_TITLE: usize = 32;
+const MAX_PAGE: usize = 1024;
+
+/// What the game needs of a translated slot in item data. Functions and
+/// advancements hold whole text components, which take any text.
+pub(super) fn check(path: &str, key: &str, source: &str, target: &str, reasons: &mut Reasons) {
+    if !work_only_with_text(path) {
+        return;
+    }
+    // `….title.0001`, `….pages.3.0001`: the last number counts literals.
+    let mut segments = key.rsplit('.').skip(1);
+    let limit = match (segments.next(), segments.next()) {
+        (Some("title"), _) => Some(MAX_TITLE),
+        (_, Some("pages")) => Some(MAX_PAGE),
+        _ => None,
+    };
+    let units = |text: &str| text.encode_utf16().count();
+    if let Some(limit) = limit
+        && units(source) <= limit
+        && units(target) > limit
+    {
+        reasons.too_long(units(target), limit);
+    }
+    // Some of these strings are read as a component whenever they parse.
+    if is_component(target) && !is_component(source) {
+        reasons.code();
+    }
+}
+
+/// Whether the text is JSON the game would take for a text component. In
+/// quotes it reads the same without them, so that stays text.
+fn is_component(text: &str) -> bool {
+    text.trim_start().starts_with(['{', '['])
+        && serde_json::from_str::<&serde_json::value::RawValue>(text).is_ok()
+}
+
+pub(super) fn apply(path: &str, bytes: &[u8], picks: &mut Picks<'_>) -> Result<Vec<u8>, String> {
     if file_kind(path) == Some(FileKind::Structure) {
-        return structure::apply(bytes, translated);
+        return structure::apply(bytes, picks);
     }
     let source = source_text(bytes)?;
     let mut patch = Patch {
@@ -105,11 +144,8 @@ pub(super) fn apply(path: &str, bytes: &[u8], translated: &Entries) -> Result<Ve
         result: String::new(),
         copied: 0,
     };
-    walk(path, source, |key, text, value, map, rule| {
-        if let Some(target) = translated
-            .get(key)
-            .filter(|target| target.as_str() != text && rule.allows(target))
-        {
+    walk(path, source, |key, text, value, map| {
+        if let Some(target) = picks.take(key, text) {
             patch.replace(value, map, target);
         }
     })?;
@@ -124,43 +160,6 @@ fn source_text(bytes: &[u8]) -> Result<&str, String> {
     std::str::from_utf8(bytes).map_err(|error| format!("invalid datapack UTF-8: {error}"))
 }
 
-/// What a replacement has to keep true about its slot.
-#[derive(Clone, Copy)]
-enum Rule {
-    /// A text component's literal, or a string the game never parses.
-    Text,
-    /// Plain text in a string the game reads as JSON when it can (old item
-    /// NBT, 1.20.5's flattened components): it must not turn into JSON.
-    Plain,
-    /// A book string the game refuses past this many UTF-16 units, and the
-    /// book or its loot with it.
-    Capped(usize),
-}
-
-/// A written book's title.
-const TITLE: Rule = Rule::Capped(32);
-/// A book and quill's page since Java 1.20.5.
-const WRITABLE_PAGE: Rule = Rule::Capped(1024);
-
-impl Rule {
-    fn allows(self, text: &str) -> bool {
-        match self {
-            Rule::Text => true,
-            Rule::Plain => !reads_as_json(text),
-            Rule::Capped(units) => text.encode_utf16().count() <= units,
-        }
-    }
-}
-
-/// Whether a string that may hold a JSON component reads as one. A string
-/// that opens an object but doesn't parse is neither JSON nor plain text.
-fn reads_as_json(text: &str) -> bool {
-    let text = text.trim_start();
-    text.starts_with('{')
-        || (text.starts_with(['"', '['])
-            && serde_json::from_str::<&serde_json::value::RawValue>(text).is_ok())
-}
-
 /// Text worth a translator's time; macro lines are filled in at run time.
 fn eligible(text: &str) -> bool {
     !text.trim().is_empty() && !text.contains("$(")
@@ -169,7 +168,7 @@ fn eligible(text: &str) -> bool {
 fn walk(
     path: &str,
     source: &str,
-    emit: impl FnMut(&str, &str, Value<'_>, SourceMap<'_>, Rule),
+    emit: impl FnMut(&str, &str, Value<'_>, SourceMap<'_>),
 ) -> Result<(), String> {
     let mut walk = Walk {
         key: String::new(),
@@ -179,7 +178,7 @@ fn walk(
     let base = source.len() - input.len();
     match file_kind(path) {
         Some(FileKind::Function) => command::visit(source, |number, value, map| {
-            walk.component(format_args!("line.{number}"), value, map, Rule::Text)
+            walk.component(format_args!("line.{number}"), value, map)
                 .map_err(|error| format!("mcfunction line {number}: {error}"))
         }),
         Some(FileKind::Advancement) => {
@@ -196,7 +195,6 @@ fn walk(
                             format_args!("display.{field}"),
                             value,
                             SourceMap::Direct(0),
-                            Rule::Text,
                         )?;
                     }
                 }
@@ -223,13 +221,12 @@ struct Walk<Emit> {
     emit: Emit,
 }
 
-impl<Emit: FnMut(&str, &str, Value<'_>, SourceMap<'_>, Rule)> Walk<Emit> {
+impl<Emit: FnMut(&str, &str, Value<'_>, SourceMap<'_>)> Walk<Emit> {
     fn component(
         &mut self,
         prefix: fmt::Arguments<'_>,
         value: Value<'_>,
         map: SourceMap<'_>,
-        rule: Rule,
     ) -> value::Parse<()> {
         self.key.clear();
         self.key.write_fmt(prefix).expect("writing to a String");
@@ -244,7 +241,7 @@ impl<Emit: FnMut(&str, &str, Value<'_>, SourceMap<'_>, Rule)> Walk<Emit> {
             {
                 self.key.truncate(prefix_len);
                 write!(&mut self.key, ".{ordinal:04}").expect("writing to a String");
-                (self.emit)(&self.key, &text, literal, map, rule);
+                (self.emit)(&self.key, &text, literal, map);
             }
             Ok(())
         })

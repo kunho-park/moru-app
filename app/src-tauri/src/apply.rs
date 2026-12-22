@@ -321,7 +321,7 @@ impl Workbench {
             .prefix(".apply-")
             .tempdir_in(&job.dir)
             .map_err(detail)?;
-        let files = moru_runtime::export_job_with_options(
+        let exported = moru_runtime::export_job_with_options(
             job,
             stage.path(),
             ManualExportOptions {
@@ -332,7 +332,8 @@ impl Workbench {
             None,
         )?;
         let file = |kind| {
-            files
+            exported
+                .files
                 .iter()
                 .find(|(found, _)| *found == kind)
                 .map(|(_, path)| path)

@@ -583,7 +583,7 @@ fn materialization_writes_real_pack_and_override_with_accurate_origins() {
     let job = fixture.reopen();
     let review = Review::new(&job);
     let generated = review.materialize(&config, &files).unwrap();
-    assert!(generated.errors.is_empty(), "{:?}", generated.errors);
+    assert!(generated.left_out.is_empty(), "{:?}", generated.left_out);
     assert_eq!(generated.resourcepack_files.len(), 1);
     assert_eq!(generated.override_files.len(), 1);
     let lang: serde_json::Value =
@@ -610,14 +610,25 @@ fn materialization_writes_real_pack_and_override_with_accurate_origins() {
         Origin::Review
     );
 
+    // A line the pack rewrote is never put against its new text; the rest goes.
     let mut changed_scan = files.clone();
     changed_scan[0]
         .source
         .insert("menu.first".to_owned(), "Ein neuer Bildschirm".to_owned());
-    assert!(matches!(
-        review.materialize(&config, &changed_scan),
-        Err(ReviewError::Conflict { .. })
-    ));
+    let (outputs, withheld) = review.file_outputs(&changed_scan).unwrap();
+    assert_eq!(outputs[0].fresh.len(), 2);
+    assert_eq!(
+        withheld.rows,
+        [WithheldRow {
+            id: id(&rows[0]),
+            status: EntryStatus::Failed,
+            reasons: vec!["the source text changed after the translation".to_owned()],
+        }]
+    );
+    review.materialize(&config, &changed_scan).unwrap();
+    let lock = Lock::read(Path::new(&lock_path)).unwrap();
+    let kept = lock.files()[&resource_id].entries();
+    assert!(!kept.contains_key("menu.first") && kept.contains_key("menu.tm"));
     review.undo(batch.id).unwrap();
     review.materialize(&config, &files).unwrap();
     let lock = Lock::read(Path::new(&lock_path)).unwrap();
@@ -658,20 +669,19 @@ fn publication_withholds_unfinished_rows_exactly_like_an_export() {
     let mut reopened = fixture.reopen();
     reopened.record.state = JobState::Completed;
     reopened.save().unwrap();
-    let (outputs, withheld) = review.publication_outputs(&files).unwrap();
+    let delivery = review.publication_outputs(&files).unwrap();
+    let (outputs, withheld) = &delivery;
     assert_eq!(
-        withheld,
-        Withheld {
-            failed: 1,
-            pending: 2
-        }
+        (withheld.failed(), withheld.pending(), withheld.count()),
+        (1, 2, 3)
     );
-    assert_eq!(withheld.rows(), 3);
+    assert_eq!(withheld.rows[1].id, id(&rows[1]));
+    assert_eq!(withheld.rows[1].reasons, ["original diagnostic"]);
     assert_eq!(
         outputs[0].fresh.keys().collect::<Vec<_>>(),
         ["menu.warning"]
     );
-    assert_eq!(review.file_outputs(&files).unwrap(), outputs);
+    assert_eq!(review.file_outputs(&files).unwrap(), delivery);
 
     let preview = review
         .propose_manual(&[
@@ -681,13 +691,7 @@ fn publication_withholds_unfinished_rows_exactly_like_an_export() {
         .unwrap();
     let batch = review.commit(&preview, &select(&preview)).unwrap();
     let (fixed, withheld) = review.publication_outputs(&files).unwrap();
-    assert_eq!(
-        withheld,
-        Withheld {
-            failed: 0,
-            pending: 1
-        }
-    );
+    assert_eq!((withheld.failed(), withheld.pending()), (0, 1));
     assert_eq!(fixed[0].fresh.len(), 3);
     assert_eq!(fixed[0].origins["menu.pending"], (Origin::Review, None));
     assert_eq!(fixed[0].fresh["menu.pending"], "Primera opción");
@@ -702,7 +706,7 @@ fn publication_withholds_unfinished_rows_exactly_like_an_export() {
         ))
     ));
     review.undo(batch.id).unwrap();
-    assert_eq!(review.publication_outputs(&files).unwrap().1.rows(), 3);
+    assert_eq!(review.publication_outputs(&files).unwrap().1.count(), 3);
 
     // A withheld row still belongs to the approved source. An export never
     // checks the rows it leaves out.
@@ -712,7 +716,7 @@ fn publication_withholds_unfinished_rows_exactly_like_an_export() {
         review.publication_outputs(&changed),
         Err(ReviewError::Conflict { id: stale, .. }) if stale == id(&rows[1])
     ));
-    assert_eq!(review.file_outputs(&changed).unwrap(), outputs);
+    assert_eq!(review.file_outputs(&changed).unwrap(), delivery);
 
     let skipped = [row(
         "menu.skip",
@@ -725,9 +729,7 @@ fn publication_withholds_unfinished_rows_exactly_like_an_export() {
         let scan = fixture.write_sources(only);
         assert!(matches!(
             review.publication_outputs(&scan),
-            Err(ReviewError::NotPublishable(
-                "no translated rows can be delivered"
-            ))
+            Err(ReviewError::NothingToDeliver(_))
         ));
     }
 }
@@ -762,22 +764,305 @@ fn publication_validates_even_skipped_rows_that_produce_no_text() {
 }
 
 #[test]
-fn publication_rejects_a_nonportable_creator_path_even_if_the_row_matches() {
-    let mut saved = row("menu.ok", "Fertig", Some("Listo"), EntryStatus::Passed);
-    let fixture = Fixture::new(std::slice::from_ref(&saved));
-    let mut files = fixture.write_sources(std::slice::from_ref(&saved));
-    saved.file = "mods/demo.jar!/assets/CON/lang/de_de.json".into();
-    files[0].path.clone_from(&saved.file);
-    fixture.write_result(&[saved]);
+fn a_nonportable_creator_path_stays_out_of_a_publication_and_nothing_else_does() {
+    const CON: &str = "mods/demo.jar!/assets/CON/lang/de_de.json";
+    let mut unsafe_row = row("menu.con", "Fertig", Some("Listo"), EntryStatus::Passed);
+    let fine = row("menu.ok", "Weiter", Some("Siguiente"), EntryStatus::Passed);
+    let fixture = Fixture::new(&[]);
+    let mut files = fixture.write_sources(std::slice::from_ref(&fine));
+    unsafe_row.file = CON.into();
+    files.push(LaneFile {
+        path: CON.into(),
+        source: IndexMap::from([("menu.con".to_owned(), "Fertig".to_owned())]),
+        ..files[0].clone()
+    });
+    fixture.write_result(&[fine, unsafe_row.clone()]);
     let mut job = fixture.reopen();
     job.record.state = JobState::Completed;
     job.save().unwrap();
+    let review = Review::new(&job);
+    let (outputs, withheld) = review.publication_outputs(&files).unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].source_path, LANG);
+    assert_eq!(
+        withheld.files,
+        [WithheldFile {
+            file: CON.to_owned(),
+            reason: "the file's path is not allowed on every system".to_owned(),
+            rows: 1,
+        }]
+    );
+    // A local export writes where this system can.
+    assert_eq!(review.file_outputs(&files).unwrap().0.len(), 2);
+
+    fixture.write_result(&[unsafe_row]);
+    let error = review.publication_outputs(&files[1..]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "no translated rows can be delivered: {CON}: the file's path is not allowed on every system"
+        )
+    );
+}
+
+/// Many mods ship `assets/minecraft/lang/en_us.json`: an edit in one of them
+/// used to stop every publication of the job.
+#[test]
+fn a_reviewed_row_in_a_lang_path_two_mods_share_is_delivered_with_both() {
+    let shared = |jar: &str, key: &str, source: &str, text: &str| {
+        let mut entry = row(key, source, Some(text), EntryStatus::Passed);
+        entry.file = format!("mods/{jar}.jar!/assets/minecraft/lang/de_de.json");
+        entry
+    };
+    let rows = [
+        shared("a", "item.a", "Hammer", "Martillo"),
+        shared("b", "item.b", "Zange", "Alicates"),
+        shared("b", "item.b.tip", "Sehr stabil", "Muy firme"),
+    ];
+    let fixture = Fixture::new(&rows);
+    let files: Vec<LaneFile> = [&rows[..1], &rows[1..]]
+        .into_iter()
+        .map(|rows| LaneFile {
+            path: rows[0].file.clone(),
+            handler: "language".to_owned(),
+            namespace: "minecraft".to_owned(),
+            source: rows
+                .iter()
+                .map(|row| (row.key.clone(), row.source_text.clone()))
+                .collect(),
+            existing: IndexMap::new(),
+        })
+        .collect();
+    let mut job = fixture.reopen();
+    job.record.state = JobState::Completed;
+    job.save().unwrap();
+    let review = Review::new(&job);
+    let preview = review
+        .propose_manual(&[edit(&rows[2], "Muy resistente")])
+        .unwrap();
+    review.commit(&preview, &select(&preview)).unwrap();
+    let (outputs, withheld) = review.publication_outputs(&files).unwrap();
+    assert!(withheld.is_empty());
+    // The lock keeps one source file for each path: the reviewed one.
+    assert_eq!(outputs[0].source_path, rows[1].file);
+    assert_eq!(outputs[0].fresh["item.b.tip"], "Muy resistente");
+    assert_eq!(outputs[1].fresh["item.a"], "Martillo");
+}
+
+const BOOK: &str = "patchouli_books/drones/de_de/entries/filter.json";
+const FILTER: &str = "$(li)$(#800)'Emil'/$ (oder $(#800)\"Emil\"/$) findet $(item)Drohnen/$";
+
+/// A finished job's guidebook page: one page for each `(source, text, status, errors)`.
+fn book(
+    pages: &[(&str, &str, EntryStatus, &[&str])],
+) -> (Fixture, Vec<EntryResult>, Vec<LaneFile>) {
+    let rows: Vec<EntryResult> = pages
+        .iter()
+        .enumerate()
+        .map(|(at, (source, text, status, errors))| EntryResult {
+            file: BOOK.to_owned(),
+            key: format!("pages[{at}].text"),
+            source_text: (*source).to_owned(),
+            translated_text: Some((*text).to_owned()),
+            status: *status,
+            errors: errors.iter().map(|error| (*error).to_owned()).collect(),
+        })
+        .collect();
+    let mut fixture = Fixture::new(&rows);
+    let page = json!({"pages": pages.iter().map(|(source, ..)| json!({"text": source})).collect::<Vec<_>>()});
+    let path = Path::new(&fixture.job.record.modpack).join(BOOK);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, page.to_string()).unwrap();
+    fixture.job.record.state = JobState::Completed;
+    fixture.job.save().unwrap();
+    let files = vec![LaneFile {
+        path: BOOK.to_owned(),
+        handler: "patchouli".to_owned(),
+        namespace: "drones".to_owned(),
+        source: rows
+            .iter()
+            .map(|row| (row.key.clone(), row.source_text.clone()))
+            .collect(),
+        existing: IndexMap::new(),
+    }];
+    (fixture, rows, files)
+}
+
+/// Jobs finished before the review judged rows by the writer's rule.
+#[test]
+fn opening_an_old_job_fails_what_the_writer_refuses_and_mends_what_it_can() {
+    let (fixture, rows, files) = book(&[
+        // The reset's space and slash went missing: both come back.
+        (
+            FILTER,
+            "$(li)$(#800)'Emil'/$(o $(#800)\"Emil\"/$) encuentra $(item)drones$",
+            EntryStatus::Warning,
+            &["Translation is much longer than source (ratio: 3.2x)"],
+        ),
+        // A macro is really gone.
+        (
+            "Das $(item)Netz/$ fängt",
+            "La red atrapa",
+            EntryStatus::Warning,
+            &["Translation is much shorter than source (ratio: 0.1x)"],
+        ),
+        // Percentage points were taken for a format specifier.
+        (
+            "Schaden plus 0.2%",
+            "0.2%p más de daño",
+            EntryStatus::Failed,
+            &["Extra java_format placeholders in translation"],
+        ),
+        // A specifier is really gone.
+        (
+            "Schaden %s",
+            "Daño",
+            EntryStatus::Failed,
+            &["Placeholder count mismatch for java_format: source=1, translated=0"],
+        ),
+    ]);
+    let review = Review::new(&fixture.job);
+    let listed = review.list(ReviewFilter::All).unwrap();
+    assert_eq!(
+        listed.iter().map(|row| row.status).collect::<Vec<_>>(),
+        [
+            EntryStatus::Warning,
+            EntryStatus::Failed,
+            EntryStatus::Passed,
+            EntryStatus::Failed,
+        ]
+    );
+    assert_eq!(
+        listed[0].translated_text.as_deref(),
+        Some("$(li)$(#800)'Emil'/$ (o $(#800)\"Emil\"/$) encuentra $(item)drones/$")
+    );
+    assert!(!listed[0].reviewed && !listed[0].changed);
+    assert_eq!(
+        listed[1].errors[..2],
+        [
+            "markup /$ dropped (1x); it must appear exactly as in the source",
+            "markup $(item) dropped (1x); it must appear exactly as in the source",
+        ]
+    );
+    assert!(listed[2].errors.is_empty());
+
+    for (outputs, withheld) in [
+        review.file_outputs(&files).unwrap(),
+        review.publication_outputs(&files).unwrap(),
+    ] {
+        assert_eq!(
+            outputs[0].fresh.keys().collect::<Vec<_>>(),
+            ["pages[0].text", "pages[2].text"]
+        );
+        assert!(outputs[0].fresh["pages[0].text"].contains("'Emil'/$ (o "));
+        let kept: Vec<_> = withheld.rows.iter().map(|row| row.id.clone()).collect();
+        assert_eq!(kept, [id(&rows[1]), id(&rows[3])]);
+        assert_eq!(withheld.rows[0].reasons, listed[1].errors);
+    }
+}
+
+#[test]
+fn an_edit_a_replacement_or_an_approval_the_writer_refuses_is_blocked() {
+    let (fixture, rows, _) = book(&[
+        (
+            FILTER,
+            FILTER,
+            EntryStatus::Warning,
+            &["original diagnostic"],
+        ),
+        (
+            "Siehe [Hilfe](https://moru.gg/hilfe)",
+            "Mira la [ayuda](https://moru.gg/hilfe)",
+            EntryStatus::Passed,
+            &[],
+        ),
+    ]);
+    let review = Review::new(&fixture.job);
+    let blocked = |preview: &ReviewPreview| -> Vec<String> {
+        preview.changes[0]
+            .issues
+            .iter()
+            .filter(|issue| issue.blocking && issue.code == "file_format")
+            .map(|issue| issue.message.clone())
+            .collect()
+    };
+    let manual = review
+        .propose_manual(&[edit(&rows[1], "Mira la [ayuda](https://moru.gg/ayuda)")])
+        .unwrap();
+    assert_eq!(
+        blocked(&manual),
+        [
+            "markup https://moru.gg/hilfe dropped (1x); it must appear exactly as in the source",
+            "markup https://moru.gg/ayuda added or duplicated (1x); do not invent markup",
+        ]
+    );
     assert!(matches!(
-        Review::new(&job).publication_outputs(&files),
-        Err(ReviewError::NotPublishable(
-            "a translated file has an unsafe publication path"
-        ))
+        review.commit(&manual, &select(&manual)),
+        Err(ReviewError::InvalidEdit { .. })
     ));
+    let replaced = review
+        .propose_replace(ReviewFilter::All, "hilfe", "ayuda", None)
+        .unwrap();
+    assert_eq!(blocked(&replaced), blocked(&manual));
+
+    // What a person types is mended like a model's answer.
+    let typed = review
+        .propose_manual(&[edit(
+            &rows[0],
+            "$(li)$(#800)'Emil'/$(o $(#800)\"Emil\"/$) encuentra $(item)drones/$",
+        )])
+        .unwrap();
+    assert!(typed.changes[0].after.contains("'Emil'/$ (o "));
+    review.commit(&typed, &select(&typed)).unwrap();
+}
+
+/// A mod that is gone, or a file that can't be opened, takes only its own
+/// rows with it. An updated pack is another matter: its rows no longer match.
+#[test]
+fn a_source_file_that_cannot_be_read_is_left_out_of_every_delivery() {
+    let mut gone = row("item.gone", "Zange", Some("Alicates"), EntryStatus::Passed);
+    gone.file = "mods/gone.jar!/assets/gone/lang/de_de.json".to_owned();
+    let mut unfinished = row("item.later", "Hammer", None, EntryStatus::Pending);
+    unfinished.file.clone_from(&gone.file);
+    let fine = row("menu.ok", "Weiter", Some("Siguiente"), EntryStatus::Passed);
+    let rows = [fine, gone.clone(), unfinished];
+    let fixture = Fixture::new(&rows);
+    let files = fixture.write_sources(&rows[..1]);
+    let mut job = fixture.reopen();
+    job.record.state = JobState::Completed;
+    job.save().unwrap();
+    let review = Review::new(&job);
+    let left_out = |reason: &str| Withheld {
+        rows: Vec::new(),
+        files: vec![WithheldFile {
+            file: gone.file.clone(),
+            reason: reason.to_owned(),
+            rows: 1,
+        }],
+    };
+    for (outputs, withheld) in [
+        review.file_outputs(&files).unwrap(),
+        review.publication_outputs(&files).unwrap(),
+    ] {
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(withheld, left_out("not found"));
+        assert_eq!((withheld.failed(), withheld.count()), (1, 1));
+    }
+
+    let jar = Path::new(&job.record.modpack).join("mods/gone.jar");
+    fs::create_dir_all(jar.parent().unwrap()).unwrap();
+    fs::write(&jar, "not a zip").unwrap();
+    let (_, withheld) = review.publication_outputs(&files).unwrap();
+    assert_eq!(withheld.files.len(), 1);
+
+    // The jar opens but no longer holds the file: the mod was updated.
+    fs::write(&jar, moru_core::archive::write_zip(&[]).unwrap()).unwrap();
+    assert!(matches!(
+        review.publication_outputs(&files),
+        Err(ReviewError::Conflict { .. })
+    ));
+    let (_, withheld) = review.file_outputs(&files).unwrap();
+    assert_eq!(withheld.failed(), 1);
 }
 
 #[test]

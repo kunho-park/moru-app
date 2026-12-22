@@ -9,11 +9,14 @@ mod storage;
 mod terms;
 mod validate;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io;
 
 use moru_core::glossary::{LangPair, store::RunGlossary};
-use moru_core::output::{FileOutput, GenerationResult, OutputConfig, OutputError};
+use moru_core::output::{FileOutput, GenerationResult, LeftOut, OutputConfig, RefusedRow};
+use moru_core::placeholder;
 use serde::{Deserialize, Serialize};
 
 use crate::job::{JobDir, JobError, JobRecord, source_digest};
@@ -128,18 +131,113 @@ pub struct ReviewBatch {
     pub undone: bool,
 }
 
-/// Rows a publication leaves out, exactly as a local export does: the game
-/// shows their source text. Fixing them in review makes them deliverable.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What a delivery goes without: the game shows the source text there, and
+/// everything else is delivered. A row is fixed in review; a file's reason
+/// says what to do about the file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Withheld {
-    pub failed: usize,
-    /// Pending rows and rows that never got a translation.
-    pub pending: usize,
+    pub rows: Vec<WithheldRow>,
+    pub files: Vec<WithheldFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WithheldRow {
+    pub id: RowId,
+    /// `pending` for a row without a translation, `failed` for one whose
+    /// translation can't be used.
+    pub status: EntryStatus,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WithheldFile {
+    pub file: String,
+    pub reason: String,
+    /// The translated rows that stay behind with it.
+    pub rows: usize,
 }
 
 impl Withheld {
-    pub const fn rows(self) -> usize {
-        self.failed + self.pending
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.files.is_empty()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.status == EntryStatus::Pending)
+            .count()
+    }
+
+    /// Rows with a translation nobody will see, those of whole files included.
+    pub fn failed(&self) -> usize {
+        self.rows.len() - self.pending() + self.files.iter().map(|file| file.rows).sum::<usize>()
+    }
+
+    /// Every row that keeps its source text.
+    pub fn count(&self) -> usize {
+        self.failed() + self.pending()
+    }
+
+    /// With what the writer turned away of the `given` files.
+    pub fn extend(
+        &mut self,
+        given: &[FileOutput],
+        refused: Vec<RefusedRow>,
+        left_out: Vec<LeftOut>,
+    ) {
+        if refused.is_empty() && left_out.is_empty() {
+            return;
+        }
+        let given: HashMap<&str, &FileOutput> = given
+            .iter()
+            .map(|file| (file.source_path.as_str(), file))
+            .collect();
+        self.rows.extend(refused.into_iter().filter_map(|row| {
+            // The pack's own translations have no source here and no review row.
+            let source = given[row.source_path.as_str()].source.get(&row.key)?;
+            Some(WithheldRow {
+                id: RowId {
+                    source_digest: source_digest(source),
+                    file: row.source_path,
+                    key: row.key,
+                },
+                status: EntryStatus::Failed,
+                reasons: row.reasons,
+            })
+        }));
+        self.files
+            .extend(left_out.into_iter().map(|file| WithheldFile {
+                rows: given[file.source_path.as_str()].fresh.len(),
+                file: file.source_path,
+                reason: file.reason,
+            }));
+    }
+}
+
+/// The first few reasons, for an error that has to stand on its own.
+impl fmt::Display for Withheld {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const SHOWN: usize = 3;
+        let files = self
+            .files
+            .iter()
+            .map(|file| (file.file.as_str(), None, file.reason.as_str()));
+        let rows = self.rows.iter().filter_map(|row| {
+            let reason = row.reasons.first()?;
+            Some((row.id.file.as_str(), Some(&row.id.key), reason.as_str()))
+        });
+        for (index, (file, key, reason)) in files.chain(rows).take(SHOWN).enumerate() {
+            if index > 0 {
+                f.write_str("; ")?;
+            }
+            f.write_str(file)?;
+            if let Some(key) = key {
+                write!(f, " / {key}")?;
+            }
+            write!(f, ": {reason}")?;
+        }
+        Ok(())
     }
 }
 
@@ -149,11 +247,19 @@ pub enum ReviewError {
     WrongJob,
     InvalidSelection(&'static str),
     NotPublishable(&'static str),
-    Conflict { id: RowId, reason: &'static str },
-    InvalidEdit { id: RowId, issues: Vec<ReviewIssue> },
+    /// Not one row can be delivered; what was withheld says why.
+    NothingToDeliver(Withheld),
+    Conflict {
+        id: RowId,
+        reason: &'static str,
+    },
+    InvalidEdit {
+        id: RowId,
+        issues: Vec<ReviewIssue>,
+    },
     UnknownBatch(u64),
     AlreadyUndone(u64),
-    Output(OutputError),
+    Output(io::Error),
 }
 
 impl fmt::Display for ReviewError {
@@ -164,6 +270,14 @@ impl fmt::Display for ReviewError {
                 f.write_str("the preview or export configuration belongs to a different job")
             }
             Self::InvalidSelection(reason) | Self::NotPublishable(reason) => f.write_str(reason),
+            Self::NothingToDeliver(withheld) => {
+                f.write_str("no translated rows can be delivered")?;
+                let reasons = withheld.to_string();
+                if !reasons.is_empty() {
+                    write!(f, ": {reasons}")?;
+                }
+                Ok(())
+            }
             Self::Conflict { id, reason } => write!(f, "{} / {}: {reason}", id.file, id.key),
             Self::InvalidEdit { id, issues } => {
                 write!(f, "{} / {}: invalid review edit", id.file, id.key)?;
@@ -224,12 +338,19 @@ impl<'a> Review<'a> {
                 if !filter.includes(status) {
                     continue;
                 }
-                let changed = reviewed && translated != base.translated.as_deref();
-                let (text, errors) = if reviewed {
-                    (translated.map(str::to_owned), errors.to_vec())
-                } else {
-                    (base.translated, base.errors)
+                let changed = reviewed && translated.as_deref() != base.translated.as_deref();
+                // Only what differs from the lane's row is copied.
+                let text = match translated {
+                    Some(Cow::Owned(text)) => Some(text),
+                    Some(Cow::Borrowed(text)) if reviewed => Some(text.to_owned()),
+                    _ => None,
                 };
+                let errors = match errors {
+                    Cow::Owned(errors) => Some(errors),
+                    Cow::Borrowed(errors) if reviewed => Some(errors.to_vec()),
+                    Cow::Borrowed(_) => None,
+                };
+                let (text, errors) = (text.or(base.translated), errors.unwrap_or(base.errors));
                 rows.push(ReviewRow {
                     id: RowId {
                         file: file.clone(),
@@ -276,7 +397,10 @@ impl<'a> Review<'a> {
         visit_scope(&files, rows, |file, key, base| {
             let current = state.current(file, key, base);
             if filter.includes(current.status)
-                && let Some(before) = current.translated.filter(|text| text.contains(find))
+                && let Some(before) = current
+                    .translated
+                    .as_deref()
+                    .filter(|text| text.contains(find))
             {
                 preview.changes.push(change(
                     base.id(file, key),
@@ -405,7 +529,7 @@ impl<'a> Review<'a> {
             let base = matching_row(&files, id)?;
             let current = state.current(&id.file, &id.key, base);
             if current.revision != change.revision
-                || current.translated != change.before.as_deref()
+                || current.translated.as_deref() != change.before.as_deref()
                 || !change.baseline.matches(base)
             {
                 return Err(ReviewError::Conflict {
@@ -425,7 +549,7 @@ impl<'a> Review<'a> {
                     });
                 }
             }
-            let issues = validate::candidate(&glossary, &id.key, &base.source, &change.after);
+            let issues = validate::candidate(&glossary, &id.file, &id.key, base, &change.after);
             if issues.iter().any(|issue| issue.blocking) {
                 return Err(ReviewError::InvalidEdit {
                     id: id.clone(),
@@ -456,9 +580,13 @@ impl<'a> Review<'a> {
         Journal::load(self.job, &record)?.undo(batch_id)
     }
 
-    /// Use the current source scan for routing; reject changed export rows
-    /// instead of locking translations against a different source.
-    pub fn file_outputs(&self, files: &[LaneFile]) -> Result<Vec<FileOutput>, ReviewError> {
+    /// What an export of the current source scan delivers, and what it goes
+    /// without: a row whose source text changed is never written against the
+    /// new one.
+    pub fn file_outputs(
+        &self,
+        files: &[LaneFile],
+    ) -> Result<(Vec<FileOutput>, Withheld), ReviewError> {
         let previous = Previous::load(&self.job.dir)?;
         // An export needs the lane's result; missing, it is an error, not an empty pack.
         let snapshot = {
@@ -471,12 +599,11 @@ impl<'a> Review<'a> {
             materialize::Purpose::Export,
             previous.as_ref(),
         )
-        .map(|(outputs, _)| outputs)
     }
 
-    /// Freeze a completed job's deliverable rows under the job lock. Failed,
-    /// pending and empty rows are left out as a local export leaves them out,
-    /// and counted; every saved row must still match the scanned source.
+    /// Freeze a completed job's deliverable rows under the job lock. What an
+    /// export goes without a publication goes without too, but every row of
+    /// a file that can be read must still match the scanned source.
     pub fn publication_outputs(
         &self,
         files: &[LaneFile],
@@ -585,7 +712,8 @@ fn change(
     after: String,
     glossary: &RunGlossary,
 ) -> PreviewChange {
-    let issues = validate::candidate(glossary, &id.key, &base.source, &after);
+    let after = placeholder::repaired(&base.source, after);
+    let issues = validate::candidate(glossary, &id.file, &id.key, base, &after);
     validated_change(id, base, current, after, issues)
 }
 
@@ -598,7 +726,7 @@ fn validated_change(
 ) -> PreviewChange {
     PreviewChange {
         id,
-        before: current.translated.map(str::to_owned),
+        before: current.translated.as_deref().map(str::to_owned),
         after,
         revision: current.revision,
         issues,

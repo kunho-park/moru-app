@@ -6,6 +6,7 @@ use std::{ops::Range, sync::LazyLock};
 use regex::Regex;
 
 use super::Style;
+use crate::placeholder::JAVA_CONVERSIONS;
 
 const LITERALS: &str = r#"(?x)
     (?i: (?: [a-z][a-z0-9+.-]*:// | mailto: | www\. ) [^\s<>\[\]{}()"']+ )
@@ -14,7 +15,6 @@ const LITERALS: &str = r#"(?x)
   | \$\([^)]*\) | \$?\{ | \} | \[ | \]
   | \x60+
   | [§&](?:\#[0-9a-fA-F]{6}|(?i:[0-9a-fk-orx]))
-  | %(?:\d+\$)?[sdifxXobeEgGaAcChHnp%]
   | \\[nrt\\"'{}\[\]()\x60*_\#+\-.!|>~^]?
   | </?[a-zA-Z][^<>\r\n]*>
   | [\p{Cc}\p{Cf}\p{Zl}\p{Zp}]
@@ -33,14 +33,15 @@ const FANCY: &str = r#"(?x)
 
 const MARKDOWN: &str = r"(?x) \^{3} | \|+ | \*+ | _+ | \+{2} | ~+ | ;{2,} | -{3,} | !\[";
 
-static LITERAL_TOKENS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(LITERALS).expect("menu literal syntax"));
-static FANCY_TOKENS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!("{FANCY} | {LITERALS}")).expect("FancyMenu literal syntax")
-});
-static MARKDOWN_TOKENS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!("{MARKDOWN} | {FANCY} | {LITERALS}")).expect("FancyMenu styled text syntax")
-});
+static LITERAL_TOKENS: LazyLock<Regex> = LazyLock::new(|| tokens(LITERALS));
+static FANCY_TOKENS: LazyLock<Regex> = LazyLock::new(|| tokens(&format!("{FANCY} | {LITERALS}")));
+static MARKDOWN_TOKENS: LazyLock<Regex> =
+    LazyLock::new(|| tokens(&format!("{MARKDOWN} | {FANCY} | {LITERALS}")));
+
+/// Every style also keeps Java's format specifiers.
+fn tokens(syntax: &str) -> Regex {
+    Regex::new(&format!(r"{syntax} | %(?:\d+\$)?[{JAVA_CONVERSIONS}%]")).expect("menu text syntax")
+}
 static LINE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\A[ \t]*(?:#{1,3}|[>+*~\-]|[0-9]+[.)])[ \t]+")
         .expect("FancyMenu Markdown line prefix")
@@ -76,8 +77,21 @@ pub(super) fn parts(text: &str, style: Style) -> impl Iterator<Item = Range<usiz
     })
 }
 
-pub(super) fn safe_replacement(text: &str, style: Style) -> bool {
-    !text.trim().is_empty() && !verbatim(text.trim()) && next_control(text, 0, style).is_none()
+/// The controls in `text` taken by itself, whole commands included. Marks a
+/// script needs between its letters, and a `~` with no second one to strike
+/// through to ("10~20"), read as text.
+pub(super) fn controls(text: &str, style: Style) -> impl Iterator<Item = &str> {
+    let range = text.matches('~').count() == 1;
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let found = next_control(text, from, style)?;
+        from = found.end;
+        Some(&text[found])
+    })
+    .filter(move |control| {
+        !(range && *control == "~")
+            && !control.starts_with(['\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}'])
+    })
 }
 
 fn verbatim(text: &str) -> bool {

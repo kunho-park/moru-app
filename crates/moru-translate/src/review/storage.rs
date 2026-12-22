@@ -1,15 +1,18 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
+use moru_core::output::RowRule;
+use moru_core::placeholder;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::job::{JOB_FILE, JobDir, JobError, JobRecord, RESULT_FILE, source_digest};
 use crate::lane::{EntryResult, EntryStatus};
 
-use super::{ReviewBatch, ReviewError, RowId};
+use super::{ReviewBatch, ReviewError, RowId, validate};
 
 const REVIEW_FILE: &str = "review.json";
 const REVIEW_VERSION: u32 = 1;
@@ -101,6 +104,8 @@ pub(super) struct BaseRow {
     pub translated: Option<String>,
     pub status: EntryStatus,
     pub errors: Vec<String>,
+    /// What the writer of the row's file takes.
+    pub rule: RowRule,
 }
 
 impl BaseRow {
@@ -156,13 +161,24 @@ impl Snapshot {
         }
 
         let mut files = BaseFiles::new();
+        // A result lists its rows file by file.
+        let mut last: Option<(String, RowRule)> = None;
         for entry in raw.entries {
+            let rule = match &last {
+                Some((file, rule)) if *file == entry.file => *rule,
+                _ => {
+                    let rule = RowRule::of(&entry.file);
+                    last = Some((entry.file.clone(), rule));
+                    rule
+                }
+            };
             let keys = files.entry(entry.file).or_default();
             let row = BaseRow {
                 source: entry.source_text,
                 translated: entry.translated_text,
                 status: entry.status,
                 errors: entry.errors,
+                rule,
             };
             if keys.insert(entry.key, row).is_some() {
                 return Err(JobError::Corrupt(path, "duplicate result file/key".to_owned()).into());
@@ -239,11 +255,19 @@ pub(super) struct State<'a> {
 }
 
 pub(super) struct Current<'a> {
-    pub translated: Option<&'a str>,
+    pub translated: Option<Cow<'a, str>>,
     pub status: EntryStatus,
-    pub errors: &'a [String],
+    pub errors: Cow<'a, [String]>,
     pub revision: u64,
     pub reviewed: bool,
+}
+
+fn settled(warnings: &[String]) -> EntryStatus {
+    if warnings.is_empty() {
+        EntryStatus::Passed
+    } else {
+        EntryStatus::Warning
+    }
 }
 
 impl State<'_> {
@@ -255,29 +279,58 @@ impl State<'_> {
         self.row(file, key).is_some_and(|row| !row.edits.is_empty())
     }
 
+    /// The row as it stands, judged by today's checks whatever version saved
+    /// it: a text its file's writer refuses is a failure even where the lane
+    /// or a reviewer passed it, and a placeholder that was only miscounted
+    /// is none.
     pub fn current<'a>(&'a self, file: &str, key: &str, base: &'a BaseRow) -> Current<'a> {
         let history = self.row(file, key);
-        let revision = history.map_or(0, |row| row.revision);
-        if let Some((_, edit)) = history.and_then(|row| row.edits.last()) {
-            return Current {
-                translated: Some(&edit.text),
-                status: if edit.warnings.is_empty() {
-                    EntryStatus::Passed
-                } else {
-                    EntryStatus::Warning
-                },
-                errors: &edit.warnings,
-                revision,
-                reviewed: true,
-            };
+        let edit = history.and_then(|row| row.edits.last());
+        let (text, status, errors) = match edit {
+            Some((_, edit)) => (
+                Some(edit.text.as_str()),
+                settled(&edit.warnings),
+                edit.warnings.as_slice(),
+            ),
+            None => (
+                base.translated.as_deref(),
+                base.status,
+                base.errors.as_slice(),
+            ),
+        };
+        let mut current = Current {
+            translated: text.map(|text| placeholder::repair(&base.source, text)),
+            status,
+            errors: Cow::Borrowed(errors),
+            revision: history.map_or(0, |row| row.revision),
+            reviewed: edit.is_some(),
+        };
+        let Some(text) = current
+            .translated
+            .as_deref()
+            .filter(|text| !text.is_empty())
+        else {
+            return current;
+        };
+        if status == EntryStatus::Failed {
+            if validate::only_miscounted(base.rule, file, key, &base.source, text, errors) {
+                let left: Vec<String> = errors
+                    .iter()
+                    .filter(|message| !validate::is_miscount(message))
+                    .cloned()
+                    .collect();
+                current.status = settled(&left);
+                current.errors = Cow::Owned(left);
+            }
+        } else if status != EntryStatus::Pending {
+            let mut refused = base.rule.refusals(file, key, &base.source, text);
+            if !refused.is_empty() {
+                refused.extend(errors.iter().cloned());
+                current.status = EntryStatus::Failed;
+                current.errors = Cow::Owned(refused);
+            }
         }
-        Current {
-            translated: base.translated.as_deref(),
-            status: base.status,
-            errors: &base.errors,
-            revision,
-            reviewed: false,
-        }
+        current
     }
 
     pub fn check_bases(&self, base: &BaseFiles) -> Result<(), ReviewError> {

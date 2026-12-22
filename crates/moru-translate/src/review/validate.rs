@@ -1,20 +1,23 @@
 use indexmap::IndexMap;
 use moru_core::glossary::{LangPair, TermOrigin, TermRule, store::RunGlossary, vanilla};
+use moru_core::output::RowRule;
 use moru_core::placeholder::{self, Kind, ProtectedText};
 use moru_core::validator::{self, Severity, Validator};
 
 use super::ReviewIssue;
+use super::storage::BaseRow;
 
 pub(super) fn candidate(
     glossary: &RunGlossary,
+    file: &str,
     key: &str,
-    source: &str,
+    base: &BaseRow,
     after: &str,
 ) -> Vec<ReviewIssue> {
     // Selecting independently for each key is important: e.g. the entity
     // Wither and the effect Wither must not require each other's target.
-    let terms = glossary.terms_for(&glossary.pair, [(key, source)]);
-    candidate_with_terms(terms, &glossary.pair, key, source, after)
+    let terms = glossary.terms_for(&glossary.pair, [(key, &base.source)]);
+    candidate_with_terms(terms, &glossary.pair, file, key, base, after)
 }
 
 /// As in the lane, the game's names hold only on the game's own keys: mod
@@ -22,14 +25,38 @@ pub(super) fn candidate(
 pub(super) fn candidate_with_terms(
     mut terms: Vec<TermRule>,
     pair: &LangPair,
+    file: &str,
     key: &str,
-    source: &str,
+    base: &BaseRow,
     after: &str,
 ) -> Vec<ReviewIssue> {
     if !vanilla::game(&pair.source).is_some_and(|game| game.defines(key)) {
         terms.retain(|term| term.origin != TermOrigin::Vanilla);
     }
-    check(&for_terms(terms), key, source, after)
+    check(&for_terms(terms), base.rule, file, key, &base.source, after)
+}
+
+/// Whether a saved message says placeholders or colour codes were counted
+/// and differ.
+pub(super) fn is_miscount(message: &str) -> bool {
+    message.contains(" count mismatch")
+        || (message.starts_with("Extra ") && message.ends_with(" placeholders in translation"))
+}
+
+/// Whether a row failed because an earlier check counted its placeholders
+/// wrong ("0.2%p" as a specifier) and today's checks find nothing.
+pub(super) fn only_miscounted(
+    rule: RowRule,
+    file: &str,
+    key: &str,
+    source: &str,
+    text: &str,
+    errors: &[String],
+) -> bool {
+    errors.iter().any(|message| is_miscount(message))
+        && check(&Validator::default(), rule, file, key, source, text)
+            .iter()
+            .all(|issue| !issue.blocking)
 }
 
 pub(super) fn for_terms(terms: Vec<TermRule>) -> Validator {
@@ -56,6 +83,8 @@ pub(super) fn for_terms(terms: Vec<TermRule>) -> Validator {
 
 pub(super) fn check(
     validator: &Validator,
+    rule: RowRule,
+    file: &str,
     key: &str,
     source: &str,
     after: &str,
@@ -85,6 +114,15 @@ pub(super) fn check(
             blocking: true,
         });
     }
+    issues.extend(
+        rule.refusals(file, key, source, after)
+            .into_iter()
+            .map(|message| ReviewIssue {
+                code: "file_format".to_owned(),
+                message,
+                blocking: true,
+            }),
+    );
     issues
 }
 
@@ -136,8 +174,11 @@ fn preserves_literals(source: &ProtectedText, candidate: &ProtectedText) -> bool
 #[cfg(test)]
 mod tests {
     use moru_core::glossary::{LangPair, TermOrigin, TermRule, store::RunGlossary};
+    use moru_core::output::RowRule;
 
     use super::candidate;
+    use crate::lane::EntryStatus;
+    use crate::review::storage::BaseRow;
 
     #[test]
     fn only_the_games_own_keys_are_held_to_its_names() {
@@ -148,8 +189,16 @@ mod tests {
                 TermRule::new("Drill", "드릴", TermOrigin::Manual),
             ],
         );
-        let codes = |key, source, after| -> Vec<String> {
-            candidate(&glossary, key, source, after)
+        let file = "mods/drills.jar!/assets/drills/lang/en_us.json";
+        let codes = |key, source: &str, after| -> Vec<String> {
+            let base = BaseRow {
+                source: source.to_owned(),
+                translated: None,
+                status: EntryStatus::Pending,
+                errors: Vec::new(),
+                rule: RowRule::of(file),
+            };
+            candidate(&glossary, file, key, &base, after)
                 .into_iter()
                 .map(|issue| issue.code)
                 .collect()

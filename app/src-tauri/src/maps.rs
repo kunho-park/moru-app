@@ -1,0 +1,143 @@
+//! Minecraft maps: a world folder, or the zip a map is shared as, goes
+//! through the same jobs as a modpack and comes out as a translated copy.
+
+use std::path::Path;
+
+use moru_cli::desktop_inputs::{directory, source};
+use moru_core::world::{self, Copied, Left};
+use serde::Serialize;
+
+use crate::locations::{DirectoryGrant, InstanceMetadata, label, thumbnail};
+use crate::{Environment, FolderPurpose, ToolPickKind, Workbench, blocking, path_text};
+
+/// A translated copy of a job's map.
+#[derive(Debug, Serialize)]
+pub struct MapCopy {
+    /// The folder that opens: the copy itself, or the one its zip is in.
+    directory: String,
+    path: String,
+    zip: bool,
+    /// Texts that differ from the map's, each counted once.
+    translated: usize,
+    /// What the copy still says in the source language, and why.
+    left: Vec<Left>,
+    open_error: Option<String>,
+}
+
+/// A map as the launcher list and the start row show a pack; `None` when
+/// `path` is no single map.
+pub(crate) fn metadata(path: &Path) -> Option<InstanceMetadata> {
+    let cover = world::cover(path)?;
+    Some(InstanceMetadata {
+        name: label(&cover.name).map(str::to_owned),
+        minecraft_version: cover.release,
+        icon: cover.icon.and_then(thumbnail),
+        map: true,
+        ..InstanceMetadata::default()
+    })
+}
+
+impl Workbench {
+    /// The one of a dialog's titles in the person's language: Korean,
+    /// English, Japanese, Chinese.
+    fn title(&self, [ko, en, ja, zh]: [&'static str; 4]) -> &'static str {
+        match self.settings().ui_locale.as_str() {
+            "en" => en,
+            "ja" => ja,
+            "zh-CN" => zh,
+            _ => ko,
+        }
+    }
+
+    /// Pick a map for the next job: its world folder, or its zip.
+    pub async fn choose_map(&self, zip: bool) -> Result<Option<String>, String> {
+        let picked = if zip {
+            let title = self.title([
+                "번역할 맵 ZIP 선택",
+                "Choose a map ZIP",
+                "マップの ZIP を選択",
+                "选择地图 ZIP",
+            ]);
+            self.pick_tool(ToolPickKind::MapZip, title.into()).await?
+        } else {
+            self.pick(FolderPurpose::Map(self.title([
+                "번역할 맵의 월드 폴더 선택",
+                "Choose a map's world folder",
+                "マップのワールドフォルダーを選択",
+                "选择地图的世界文件夹",
+            ])))
+            .await?
+        };
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        let this = self.clone();
+        blocking(move || {
+            let path = source(&path)?;
+            if !world::holds_save(&path)? {
+                return Err("world-invalid: There is no Minecraft Java world here.".into());
+            }
+            if let Environment::Portable { fixture, .. } = &this.0.environment
+                && !path.starts_with(fixture)
+            {
+                return Err("The QA host can only open its configured fixture.".into());
+            }
+            this.select(path, false).map(Some)
+        })
+        .await
+    }
+
+    /// Save a translated copy of the job's map into a folder the person
+    /// picks: a world folder of its own, or a zip to share.
+    pub async fn export_map(&self, id: String, zip: bool) -> Result<Option<MapCopy>, String> {
+        let lease = self.lease(&id, None)?;
+        let job = self.fetch_job(id).await?;
+        if !job.record.options.map {
+            return Err("This job does not translate a map.".into());
+        }
+        let purpose = FolderPurpose::MapCopy(self.title([
+            "번역한 맵을 저장할 폴더 선택",
+            "Choose where to save the translated map",
+            "翻訳したマップの保存先を選択",
+            "选择译后地图的保存位置",
+        ]));
+        let Some(out) = self.pick(purpose).await? else {
+            return Ok(None);
+        };
+        let this = self.clone();
+        blocking(move || {
+            let _lease = lease;
+            let out = directory(&out)?;
+            if this.0.environment.portable() && out != this.0.data.join("exports") {
+                return Err(
+                    "The QA host may export only under its disposable data directory.".into(),
+                );
+            }
+            let picked = DirectoryGrant::capture(&out)?;
+            this.check_job_source(&job)?;
+            let name = this.export_name(&job);
+            let path = moru_runtime::map_copy_path(&job, &name, picked.checked()?, zip);
+            let Copied {
+                path,
+                translated,
+                left,
+                ..
+            } = moru_runtime::export_map(&job, &path)?;
+            // The copy is there whatever happens to its folder from here on.
+            let folder = if zip { &out } else { &path };
+            let open_error = this
+                .keep_map_copy(&job, folder)
+                .and_then(|folder| this.0.shell.open_directory(folder.checked()?))
+                .err();
+            Ok(Some(MapCopy {
+                directory: path_text(dunce::simplified(folder)),
+                path: path_text(dunce::simplified(&path)),
+                zip,
+                translated,
+                left,
+                open_error,
+            }))
+        })
+        .await
+    }
+}

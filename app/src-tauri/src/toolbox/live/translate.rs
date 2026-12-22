@@ -234,8 +234,10 @@ pub(super) async fn run(
         stats,
         stop,
     } = outcome;
+    // Half a map is no copy to play.
+    let unfinished = job.record.options.map && !matches!(&stop, Stop::Completed);
     let (export, export_error) =
-        if !has_result || cancel.is_cancelled() || matches!(&stop, Stop::Cancelled) {
+        if !has_result || unfinished || cancel.is_cancelled() || matches!(&stop, Stop::Cancelled) {
             (None, None)
         } else {
             let this = wb.clone();
@@ -259,6 +261,10 @@ pub(super) async fn run(
                     }
                     out
                 };
+                if result_record.options.map {
+                    let job = paths::open_job(&this, &data, &result_record.id)?;
+                    return moru_runtime::export_map(&job, &base).map(|copied| json!(copied));
+                }
                 export(
                     &result_record,
                     &base,
@@ -371,7 +377,7 @@ impl Input {
                 .modpack
                 .as_deref()
                 .or_else(|| selection.as_ref().map(|selection| selection.path.as_path()))
-                .ok_or("번역할 모드팩 폴더를 선택해요.")?;
+                .ok_or("번역할 모드팩 폴더나 맵을 선택해요.")?;
             let source = paths::modpack(wb, picked)?;
             let example = selection
                 .as_ref()
@@ -429,6 +435,7 @@ impl Input {
         }
         if self.resume.is_none() {
             record.options.minecraft_version.clone_from(&scan.version);
+            record.options.map = scan.map.is_some();
         }
         Ok(Prepared {
             lease,

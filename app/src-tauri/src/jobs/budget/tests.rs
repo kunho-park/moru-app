@@ -37,6 +37,7 @@ fn scan(rows: &[(&str, &str)]) -> Scan {
         manual_review: Vec::new(),
         version: None,
         hardcoded: Vec::new(),
+        map: None,
         work,
     }
 }

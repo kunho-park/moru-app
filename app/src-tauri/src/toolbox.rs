@@ -759,6 +759,8 @@ fn integer(value: &Value) -> Option<u64> {
 fn check_number(tool: &str, field: &str, number: u64) -> Result<(), String> {
     let bounds = match (tool, field) {
         ("bench make-pack", "jars") => Some((0, 500)),
+        ("bench make-map", "regions") => Some((0, 500)),
+        ("bench make-map", "chunks") => Some((1, 1024)),
         ("translate", "max_concurrent") => Some((1, 32)),
         ("batch", "batch_size" | "max_batch_chars") => Some((1, 1_000_000)),
         ("glossary mine", "max" | "min_count") => Some((1, 1_000_000)),

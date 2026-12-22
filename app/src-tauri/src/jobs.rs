@@ -9,6 +9,7 @@ use moru_core::glossary::{LangPair, store::is_locale};
 use moru_core::scanner::{
     ControlledScanError, ScanOptions, ScanProgress, ScanResult, Scanner, minecraft_version,
 };
+use moru_core::world::MapInfo;
 use moru_translate::job::now_ms;
 use moru_translate::model::fallback::ModelSwitch;
 use moru_translate::review::{
@@ -26,8 +27,7 @@ use crate::models::{is_chatgpt, is_local_provider};
 use crate::prompts::{Lang, count, price, retranslate, usd};
 use crate::review_actions::retranslate_chain;
 use crate::{
-    FolderPurpose, Job, Lease, Publication, Settings, Workbench, blocking, canonical_dir, detail,
-    lock, path_text,
+    FolderPurpose, Job, Lease, Publication, Settings, Workbench, blocking, detail, lock, path_text,
 };
 
 mod budget;
@@ -61,6 +61,8 @@ pub struct ScanSummary {
     estimate: StartEstimate,
     /// Mods whose classes hold display text no language file reaches.
     hardcoded: Vec<HardcodedView>,
+    /// What a map holds, when one was scanned.
+    map: Option<MapInfo>,
 }
 
 /// What the start row shows a new job with today's settings may cost: the
@@ -145,6 +147,7 @@ pub(crate) struct Scan {
     pub(crate) manual_review: Vec<String>,
     pub(crate) version: Option<String>,
     pub(crate) hardcoded: Vec<moru_core::jar::HardcodedMod>,
+    pub(crate) map: Option<MapInfo>,
     work: ScanWork,
 }
 
@@ -249,6 +252,7 @@ impl Scan {
             manual_review,
             version,
             hardcoded: scan.hardcoded.clone(),
+            map: scan.map.clone(),
             work,
         })
     }
@@ -454,6 +458,7 @@ impl Workbench {
                 manual_review: scan.manual_review,
                 estimate,
                 hardcoded: hardcoded::views(&scan.hardcoded),
+                map: scan.map,
             })
         })
         .await
@@ -639,6 +644,8 @@ impl Workbench {
             (Lang::Zh, false) => format!("使用 {name} 翻译 {lines} 行吗？"),
         };
         let mut counts = match lang {
+            // A map's lines are in lists of its own making, not in files.
+            _ if scan.map.is_some() => format!("{place} · {pair}"),
             Lang::Ko => format!("{place} · {pair} · 파일 {files}"),
             Lang::En => format!("{place} · {pair} · {files} files"),
             Lang::Ja => format!("{place} · {pair} · ファイル {files}"),
@@ -1034,7 +1041,8 @@ fn require_files(scan: &Scan) -> Result<(), String> {
 }
 
 pub(crate) fn check_source(path: &Path) -> Result<(), String> {
-    if canonical_dir(path)? != path {
+    // A folder, or the zip of a map.
+    if moru_cli::desktop_inputs::source(path)? != path {
         return Err(
             "The approved modpack folder moved or now points somewhere else. Reattach the folder."
                 .into(),
@@ -1165,6 +1173,9 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "jobs/map_tests.rs"]
+mod map_tests;
 #[cfg(test)]
 #[path = "jobs/privacy_tests.rs"]
 mod privacy_tests;

@@ -2,7 +2,7 @@ use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use moru_cli::desktop_inputs::{directory, regular_file, save_path};
+use moru_cli::desktop_inputs::{directory, regular_file, save_path, source};
 use moru_core::golden::is_link;
 use moru_translate::{JobDir, job::JOB_FILE};
 use tempfile::TempDir;
@@ -87,7 +87,7 @@ impl PickedPath {
         allow_existing_save: bool,
     ) -> Result<Self, String> {
         let (path, existing_save) = match kind {
-            ToolPickKind::File => (regular_file(path)?, false),
+            ToolPickKind::File | ToolPickKind::MapZip => (regular_file(path)?, false),
             ToolPickKind::Folder | ToolPickKind::OutputFolder => (directory(path)?, false),
             ToolPickKind::SaveFile if allow_existing_save && metadata(path)?.is_some() => {
                 (regular_file(path)?, true)
@@ -102,7 +102,11 @@ impl PickedPath {
         let info = fs::symlink_metadata(authority).map_err(detail)?;
         let (identity, links) = Identity::of(authority, &info)?;
         if info.is_file() {
-            if info.len() > MAX_INPUT_FILE {
+            // Maps are shared as zips, which are read a member at a time.
+            let zip = path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+            if info.len() > MAX_INPUT_FILE && !zip {
                 return Err(
                     "The selected file exceeds the desktop tool's 128 MiB input limit.".into(),
                 );
@@ -280,7 +284,7 @@ pub(super) fn restrict_portable(wb: &Workbench, path: &Path, write: bool) -> Res
 }
 
 pub(super) fn modpack(wb: &Workbench, root: &Path) -> Result<PathBuf, String> {
-    let root = directory(root)?;
+    let root = source(root)?;
     if let Environment::Portable { fixture, .. } = &wb.0.environment
         && root != *fixture
         && !wb.portable_launcher_instance(&root)
@@ -288,7 +292,9 @@ pub(super) fn modpack(wb: &Workbench, root: &Path) -> Result<PathBuf, String> {
         return Err("The QA host can only use its configured modpack fixture.".into());
     }
     check_source(&root)?;
-    read_tree(&root)?;
+    if root.is_dir() {
+        read_tree(&root)?;
+    }
     Ok(root)
 }
 

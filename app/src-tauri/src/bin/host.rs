@@ -10,7 +10,7 @@ use std::sync::Arc;
 use moru_desktop::LauncherId;
 use moru_desktop::ToolReply;
 use moru_desktop::{Environment, FolderPurpose, Settings, Shell, Workbench, loopback_origin};
-use moru_desktop::{PictureMode, PictureRegion, WorldChange};
+use moru_desktop::{PictureMode, PictureRegion};
 use moru_desktop::{PresetChoice, Role};
 use moru_desktop::{ProviderPage, ToolPickKind, ToolStream};
 use moru_translate::review::{ManualEdit, ReviewFilter, ReviewPreview, ReviewTerm, RowId};
@@ -35,8 +35,8 @@ struct FixtureShell {
 impl Shell for FixtureShell {
     fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String> {
         let path = match purpose {
-            FolderPurpose::Modpack | FolderPurpose::World => &self.fixture,
-            FolderPurpose::Export => &self.exports,
+            FolderPurpose::Modpack | FolderPurpose::Map(_) => &self.fixture,
+            FolderPurpose::Export | FolderPurpose::MapCopy(_) => &self.exports,
             FolderPurpose::LauncherRoot(id) => {
                 let root = self.fixture.join("launchers/custom").join(id.as_str());
                 return Ok(root.is_dir().then_some(root));
@@ -49,7 +49,7 @@ impl Shell for FixtureShell {
         Ok(match kind {
             ToolPickKind::Folder => Some(self.fixture.clone()),
             ToolPickKind::OutputFolder => Some(self.exports.clone()),
-            ToolPickKind::File => self
+            ToolPickKind::File | ToolPickKind::MapZip => self
                 .tool_files
                 .lock()
                 .map_err(|_| "File chooser is unavailable.")?
@@ -209,16 +209,12 @@ enum Command {
         id: Uuid,
         token: Uuid,
     },
-    WorldScan {},
-    WorldTranslate {
-        digest: String,
-        source: String,
-        target: String,
-        model: String,
+    ChooseMap {
+        zip: bool,
     },
-    WorldCopy {
-        digest: String,
-        changes: Vec<WorldChange>,
+    ExportMap {
+        id: String,
+        zip: bool,
     },
     SaveSettings {
         settings: Settings,
@@ -529,14 +525,8 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
                 .await,
         ),
         PictureSave { id, token } => reply.finish(backend.picture_save(id, token).await),
-        WorldScan {} => reply.finish(backend.world_scan().await),
-        WorldTranslate {
-            digest,
-            source,
-            target,
-            model,
-        } => reply.finish(backend.world_translate(digest, source, target, model).await),
-        WorldCopy { digest, changes } => reply.finish(backend.world_copy(digest, changes).await),
+        ChooseMap { zip } => reply.finish(backend.choose_map(zip).await),
+        ExportMap { id, zip } => reply.finish(backend.export_map(id, zip).await),
         SaveSettings { settings } => reply.finish(backend.save_settings(settings).await),
         SetProviderKey { provider, key } => {
             reply.finish(backend.set_provider_key(provider, key).await)

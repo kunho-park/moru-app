@@ -40,7 +40,7 @@ impl Destinations {
                 }
                 ToolPickKind::OutputFolder => {
                     let prefix = match id {
-                        "bench make-pack" => "moru-benchmark-",
+                        "bench make-pack" | "bench make-map" => "moru-benchmark-",
                         _ => "moru-export-",
                     };
                     let folder = private_dir(&target.path, prefix)?;
@@ -79,7 +79,7 @@ impl Destinations {
                         worker_path: work,
                     });
                 }
-                ToolPickKind::File | ToolPickKind::Folder => (),
+                ToolPickKind::File | ToolPickKind::Folder | ToolPickKind::MapZip => (),
             }
         }
         Ok((values, pending))

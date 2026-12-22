@@ -26,8 +26,8 @@ use crate::prompt::{self, Prompts, RefineInputs, TranslateInputs};
 /// Why a model call gave no usable answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallError {
-    /// The provider account, or the job's budget, is out of capacity; the
-    /// job stops resumably.
+    /// The provider account is out of capacity or refused, or the job's
+    /// budget is spent; the job stops resumably.
     Quota(Pause),
     /// The server could not serve the call now (timeout, dropped connection,
     /// 429, 5xx): retry the same batch with less load, never split it.
@@ -78,6 +78,9 @@ pub fn classify(message: &AssistantMessage) -> CallError {
             detail: text.chars().take(500).collect(),
         })
     };
+    if limits::content_refused(id, &text) {
+        return CallError::Output(text);
+    }
     match limits::limit(status, id, &text) {
         Some(Limit::Credit) => return out(PauseReason::Credit, None),
         // Without a time from the provider there is none to show.
@@ -88,6 +91,9 @@ pub fn classify(message: &AssistantMessage) -> CallError {
                 rate_limited: true,
                 retry_after_ms,
             };
+        }
+        None if limits::account_refused(status, id, &text) => {
+            return out(PauseReason::AccountRefused, None);
         }
         None => {}
     }
@@ -175,10 +181,12 @@ impl<'a> ActiveCall<'a> {
     fn receive<T>(&mut self, result: Result<T, CallError>) -> Result<T, CallError> {
         result.inspect_err(|error| {
             let reason = match error {
-                CallError::Quota(pause) if pause.reason == PauseReason::Budget => {
-                    WorkerFailure::Budget
-                }
-                CallError::Quota(_) => WorkerFailure::Quota,
+                CallError::Quota(pause) => match pause.reason {
+                    PauseReason::Budget => WorkerFailure::Budget,
+                    PauseReason::Credit => WorkerFailure::Credit,
+                    PauseReason::AccountRefused => WorkerFailure::AccountRefused,
+                    _ => WorkerFailure::Quota,
+                },
                 CallError::Transport { .. } => WorkerFailure::Transport,
                 CallError::Output(_) => WorkerFailure::Output,
                 CallError::Aborted => return, // Drop emits cancelled.

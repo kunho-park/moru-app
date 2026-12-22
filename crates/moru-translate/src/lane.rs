@@ -266,6 +266,10 @@ pub enum WorkerStatus {
 pub enum WorkerFailure {
     Validation,
     Quota,
+    /// The provider account needs a top-up.
+    Credit,
+    /// The key, the sign-in or the account was refused.
+    AccountRefused,
     Transport,
     Output,
     /// The job's budget refused the call before it was sent.
@@ -719,11 +723,7 @@ impl<'a> Lane<'a> {
                 self.emit(throttle::shown(&self.limiter));
             }
         } else if let CallError::Quota(pause) = classify(message) {
-            // The provider's error body isn't part of a public job.
-            self.interrupt(Pause {
-                detail: String::new(),
-                ..pause
-            });
+            self.interrupt(pause.without_body());
         }
         self.counted();
     }

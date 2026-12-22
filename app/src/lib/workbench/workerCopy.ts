@@ -37,6 +37,8 @@ const words = {
   unchanged: ['원문 그대로인 문구 재번역', 'Retry unchanged strings', '未翻訳の文字列を再翻訳', '重译未变更文本'],
   validation: ['응답 검증 실패', 'Reply failed validation', '応答の検証に失敗', '回复校验失败'],
   quota: ['모델 사용 한도', 'Provider limit reached', 'モデルの利用上限', '已达到模型使用限额'],
+  credit: ['크레딧 부족', 'Out of credit', 'クレジット不足', '余额不足'],
+  account_refused: ['모델 계정 확인 필요', 'Model account needs attention', 'モデルのアカウントを確認', '需要检查模型账户'],
   budget: ['예산 도달', 'Budget reached', '予算に到達', '已达预算'],
   transport: ['모델 연결 실패', 'Provider connection failed', 'モデル接続失敗', '模型连接失败'],
   output: ['응답 형식 오류', 'Invalid reply format', '応答形式エラー', '回复格式错误'],

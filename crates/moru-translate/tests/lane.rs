@@ -462,7 +462,7 @@ async fn worker_replies_follow_the_actual_request_not_the_last_active_file() {
     assert_eq!(right["samples"][0]["source"], "A garden gate");
     assert_eq!(refused["request_id"], right["request_id"]);
     assert_eq!(refused["status"], "error");
-    assert_eq!(refused["reason"], "quota");
+    assert_eq!(refused["reason"], "credit");
     assert_eq!(refused["samples"], serde_json::json!([]));
     assert_eq!(partial["request_id"], left["request_id"]);
     assert_eq!(partial["status"], "partial");
@@ -961,6 +961,35 @@ async fn an_account_out_of_credit_mid_repair_keeps_the_lines_it_paid_for() {
     assert_eq!(outcome.stats.translated_entries, 1, "{:?}", outcome.entries);
     assert_eq!(outcome.stats.pending_entries, 1);
     assert_eq!(model.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_sign_in_refused_mid_run_pauses_instead_of_failing_the_rest() {
+    let files = quest_file((0..10).map(|n| format!("Bring {n} logs")));
+    let calls = Mutex::new(0);
+    let model = ScriptedModel::new("test/expired", move |messages: &Messages| {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        if *calls <= 2 {
+            echo(messages)
+        } else {
+            Reply::error(Some(401), "signin-expired: Sign in with ChatGPT again")
+        }
+    });
+    let outcome = run_quests(&files, &model, 1, &|_| {}).await;
+    let Stop::Paused(pause) = &outcome.stop else {
+        panic!("not paused: {:?}", outcome.stop);
+    };
+    assert_eq!(
+        (pause.reason, pause.resume_at_ms),
+        (PauseReason::AccountRefused, None)
+    );
+    // The app's own code for what is wrong stays; a provider's words never do.
+    assert_eq!(pause.detail, "signin-expired");
+    assert_eq!(outcome.stats.translated_entries, 4);
+    assert_eq!(outcome.stats.failed_entries, 0);
+    assert_eq!(outcome.stats.pending_entries, 6);
+    assert_eq!(model.requests().len(), 3);
 }
 
 #[tokio::test]

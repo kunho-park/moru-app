@@ -458,11 +458,7 @@ impl Curator<'_> {
                     Err(error) => feedback = cut(&error.message),
                 },
                 Err(CallError::Quota(pause)) => {
-                    // The provider's error body is no part of a public job.
-                    self.stop_for(Pause {
-                        detail: String::new(),
-                        ..pause
-                    });
+                    self.stop_for(pause.without_body());
                     return None;
                 }
                 Err(CallError::Aborted) => return None,

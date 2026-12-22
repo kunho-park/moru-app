@@ -48,7 +48,9 @@ test('diagnostics localize native evidence and name the placeholder the source s
   expect(diagnostic('Translation appears unchanged from source', t)).toBe('원문 그대로');
   expect(diagnostic('Model request was cancelled', t)).toBe('중지됨');
   expect(diagnostic('Retranslation timed out. The provider may count calls it already started.', t)).toBe('시간 초과');
-  expect(diagnostic('Model quota exhausted: You exceeded your current quota', t)).toBe('모델 사용량 한도');
+  expect(diagnostic('Model quota exhausted: You have hit your ChatGPT usage limit', t)).toBe('모델 사용량 한도');
+  expect(diagnostic('Model credit exhausted: Your credit balance is too low', t)).toBe('크레딧 부족');
+  expect(diagnostic('Model account refused: invalid x-api-key', t)).toBe('모델 계정 확인 필요');
   expect(diagnostic('No review answer for this row.', t)).toBe('모델 답 없음');
   expect(diagnostic('Another operation is still using this job or session.', t)).toBe('다른 작업 진행 중');
   expect(diagnostic('mods/a.jar!/assets/a/lang/en_us.json / a.b: the row changed after preview; generate a new preview', t)).toBe('미리보기 뒤에 바뀐 줄');

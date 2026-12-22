@@ -68,6 +68,36 @@ static THROTTLED: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+/// A provider declining what this request says: a moderation flag, a
+/// content filter or a refusal. The next batch may go through on the same
+/// account, whatever status it came with.
+static CONTENT_REFUSED: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r"(?i)content_policy_violation|\bcontent[ _-]?(?:policy|filter)|\bmoderation\b|\brefusal\b|\bcyber_policy\b|\btrusted access for cyber|\bflagged[ _]input\b|\b(?:input|prompt|request|content) (?:was|has been|is) flagged\b",
+    )
+});
+
+pub(crate) fn content_refused(id: u32, text: &str) -> bool {
+    retry::is(id, Flag::CONTENT_BLOCKED) || CONTENT_REFUSED.is_match(text)
+}
+
+/// A refused key in words: Gemini answers one with a plain 400.
+static KEY_REFUSED: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r"(?i)\bapi key (?:not valid|expired|not found)\b|\b(?:incorrect|invalid)[ _]api[ _]key\b|\binvalid x-api-key\b|\bauthentication_error\b",
+    )
+});
+
+/// Whether the key, the sign-in or the account behind it was refused:
+/// nothing goes through until the person puts it right.
+pub(crate) fn account_refused(status: Option<u16>, id: u32, text: &str) -> bool {
+    status == Some(401)
+        || retry::is(id, Flag::ACCOUNT_POLICY)
+        // Elsewhere the words it is told by ("forbidden") may be the pack's.
+        || (matches!(status, None | Some(403)) && retry::is(id, Flag::AUTH_FAILED))
+        || KEY_REFUSED.is_match(text)
+}
+
 /// Gemini's daily quotas, by the ids its errors carry.
 static GEMINI_DAILY: LazyLock<Regex> = LazyLock::new(|| pattern(r#""quotaId"\s*:\s*"[^"]*PerDay"#));
 

@@ -279,6 +279,7 @@ const words = {
   chooseExample: ['예제 모드팩 열기', 'Open example modpack', 'サンプル Modpack を開く', '打开示例整合包'],
   exampleStatus: ['예제 · 공개 안 함', 'Example · Not published', 'サンプル · 公開しない', '示例 · 不发布'],
   // Running and pausing: limits, automatic resume and the parts left out.
+  account_refused: ['모델 계정 확인 필요', 'Model account needs attention', 'モデルのアカウントを確認', '需要检查模型账户'],
   credit: ['크레딧 부족', 'Out of credit', 'クレジット不足', '余额不足'],
   creditApi: ['API 크레딧 · 구독과 별도', 'API credit · Separate from a subscription', 'API クレジット · サブスクリプションとは別', 'API 额度 · 与订阅分开'],
   openBilling: ['충전 페이지', 'Top-up page', 'チャージページ', '充值页面'],

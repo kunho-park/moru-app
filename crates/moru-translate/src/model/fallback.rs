@@ -14,12 +14,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use moru_llm::retry::{self, Flag};
 use moru_llm::{AssistantMessage, Protocol, Request, StopReason};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::{BoxFuture, TranslationModel, retarget};
+use crate::job::PauseReason;
+use crate::limits;
 use crate::translator::{CallError, classify};
 
 /// Why a chain moved to its next model.
@@ -73,16 +74,6 @@ static MODEL_GONE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("a valid pattern")
 });
 
-/// A provider declining what this request says: a moderation flag, a
-/// content filter or a refusal. The next batch may go through on the same
-/// route, so it is the call's problem, whatever status it came with.
-static CONTENT_REFUSED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)content_policy_violation|\bcontent[ _-]?(?:policy|filter)|\bmoderation\b|\brefusal\b|\bflagged[ _]input\b|\b(?:input|prompt|request|content) (?:was|has been|is) flagged\b",
-    )
-    .expect("a valid pattern")
-});
-
 /// The protocol of a turn for a call a model never sent because it would
 /// not connect: no provider ever answers with it.
 const UNCONNECTED: &str = "moru-unconnected";
@@ -131,28 +122,23 @@ fn failure(message: &AssistantMessage) -> Option<Failure> {
     if is_unconnected(message) {
         return Some(Failure::Route(SwitchCause::Unconnected));
     }
-    // Before the route checks: a refusal comes as a 403 and may carry
-    // transient flags, yet no other model is needed for the next batch.
     let text = message.error_message.as_deref().unwrap_or("");
-    if retry::is(message.error_id.unwrap_or(0), Flag::CONTENT_BLOCKED)
-        || CONTENT_REFUSED.is_match(text)
-    {
-        return Some(Failure::Call);
-    }
     Some(match classify(message) {
-        CallError::Quota(_) => Failure::Route(SwitchCause::Quota),
+        CallError::Quota(pause) => Failure::Route(match pause.reason {
+            PauseReason::AccountRefused => SwitchCause::Auth,
+            _ => SwitchCause::Quota,
+        }),
         CallError::Transport { .. } => Failure::Transport,
         CallError::Aborted => return None,
-        CallError::Output(_) => {
-            let id = message.error_id.unwrap_or(0);
-            if retry::is(id, Flag::AUTH_FAILED) || matches!(message.error_status, Some(401 | 403)) {
-                Failure::Route(SwitchCause::Auth)
-            } else if message.error_status == Some(404) || MODEL_GONE.is_match(text) {
-                Failure::Route(SwitchCause::ModelGone)
-            } else {
-                Failure::Call
-            }
+        // Declined for what it says, the next batch may go through on the
+        // same route, whatever status and words it came with.
+        CallError::Output(_) if limits::content_refused(message.error_id.unwrap_or(0), text) => {
+            Failure::Call
         }
+        CallError::Output(_) if message.error_status == Some(404) || MODEL_GONE.is_match(text) => {
+            Failure::Route(SwitchCause::ModelGone)
+        }
+        CallError::Output(_) => Failure::Call,
     })
 }
 

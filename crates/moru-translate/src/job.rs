@@ -25,11 +25,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use moru_core::glossary::{LangPair, TermRule, store::RunGlossary};
 use moru_llm::Effort;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -116,6 +117,9 @@ pub enum PauseReason {
     /// The provider account needs a top-up, or a plan that serves the
     /// model: no time clears it.
     Credit,
+    /// The key, the sign-in or the account behind the model was refused:
+    /// the person has to put it right.
+    AccountRefused,
     /// Throttled with nothing getting through for longer than a per-minute
     /// window lasts.
     RateLimit,
@@ -145,6 +149,7 @@ impl PauseReason {
             PauseReason::User => "user",
             PauseReason::Quota => "quota",
             PauseReason::Credit => "credit",
+            PauseReason::AccountRefused => "account_refused",
             PauseReason::RateLimit => "rate_limit",
             PauseReason::Journal => "journal",
             PauseReason::Budget => "budget",
@@ -163,6 +168,23 @@ pub struct Pause {
     /// The provider's error, for logs.
     #[serde(default)]
     pub detail: String,
+}
+
+impl Pause {
+    /// The pause as a streaming run keeps it: a provider's error body is no
+    /// part of a public job. Only moru's own code for a sign-in that was
+    /// refused stays (`signin-expired`), for the window to word.
+    pub(crate) fn without_body(mut self) -> Pause {
+        static SIGN_IN: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\bsignin-[a-z]+(?:-[a-z]+)*\b").expect("a valid pattern")
+        });
+        self.detail = Some(self.reason)
+            .filter(|reason| *reason == PauseReason::AccountRefused)
+            .and_then(|_| SIGN_IN.find(&self.detail))
+            .map(|code| code.as_str().to_owned())
+            .unwrap_or_default();
+        self
+    }
 }
 
 /// Translation settings are fixed for the life of a job, except how many

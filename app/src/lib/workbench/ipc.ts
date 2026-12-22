@@ -65,8 +65,9 @@ export type InstanceMetadata = {name:string|null; version:string|null; minecraft
 export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
 export type ChatGptProfile = { id: string; label: string; active: boolean };
 export type Usage = { calls: number; input: number; output: number; cache_read: number; cache_write: number; cost: number };
-/** `quota` reopens by itself, `rate_limit` is per-minute throttling that never let up, `credit` needs a top-up. */
-export type Pause = { reason: 'user' | 'quota' | 'rate_limit' | 'credit' | 'journal' | 'budget' | 'batch_refused' | 'batch_unknown' | 'unreachable'; resume_at_ms: number | null; detail: string };
+/** `quota` reopens by itself, `rate_limit` is per-minute throttling that never let up, `credit` needs a top-up,
+ * `account_refused`: the key or the sign-in was refused. */
+export type Pause = { reason: 'user' | 'quota' | 'rate_limit' | 'credit' | 'account_refused' | 'journal' | 'budget' | 'batch_refused' | 'batch_unknown' | 'unreachable'; resume_at_ms: number | null; detail: string };
 /** A paid job's cap and, once the budget paused it, what is left: `[expected, conservative]` dollars. */
 export type JobBudget = { cap_usd: number; priced_only?: boolean; reached?: boolean; left_rows?: number; left_usd?: [number, number] };
 export type Job = {
@@ -253,7 +254,7 @@ export type JobEvent =
   | { event: 'batch_started'; request_id: number; file: string; key: string; entries: number;
       stage: 'translate' | 'missing' | 'refine' | 'unchanged' | 'rules'; samples: {key: string; source: string}[] }
   | { event: 'batch_finished'; request_id: number; status: 'success' | 'partial' | 'error' | 'cancelled';
-      reason: 'validation' | 'quota' | 'budget' | 'transport' | 'output' | null; samples: {key: string; translated: string | null; errors: string[]}[] }
+      reason: 'validation' | 'quota' | 'credit' | 'account_refused' | 'budget' | 'transport' | 'output' | null; samples: {key: string; translated: string | null; errors: string[]}[] }
   | { event: 'entry_done'; key: string; source: string; translated: string }
   | { event: 'entry_failed'; file: string; key: string; errors: string[] }
   | { event: 'usage'; usage: Usage }

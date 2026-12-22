@@ -31,13 +31,15 @@ enum Sorted {
     Window(Reopens),
     /// Too much at once: fewer calls, after a wait when one is named.
     Throttled(Option<u64>),
+    /// The key or the sign-in was refused.
+    Account,
     /// The same call again, soon.
     Retry,
     /// The batch's own problem.
     Batch,
 }
 use Reopens::{At, In, PacificMidnight, Unknown};
-use Sorted::{Batch, Credit, Retry, Throttled, Window};
+use Sorted::{Account, Batch, Credit, Retry, Throttled, Window};
 
 /// One request answered with `status`, `headers` and `body`.
 fn refusing(status: u16, headers: &str, body: &str) -> String {
@@ -104,6 +106,9 @@ fn matches(error: &CallError, expected: Sorted, asked: u64) -> bool {
     match (error, expected) {
         (CallError::Quota(pause), Credit) => {
             pause.reason == PauseReason::Credit && pause.resume_at_ms.is_none()
+        }
+        (CallError::Quota(pause), Account) => {
+            pause.reason == PauseReason::AccountRefused && pause.resume_at_ms.is_none()
         }
         (CallError::Quota(pause), Window(reopens)) => {
             pause.reason == PauseReason::Quota
@@ -432,6 +437,36 @@ async fn every_providers_refusal_is_read_for_what_clears_it() {
             r#"{"object":"error","message":"Requests rate limit exceeded","type":"rate_limited","param":null,"code":"1300"}"#,
             Throttled(None),
         ),
+        // Keys and sign-ins refused mid-run.
+        (
+            "anthropic",
+            401,
+            "",
+            r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+            Account,
+        ),
+        (
+            "openai",
+            403,
+            "",
+            r#"{"error":{"code":"unsupported_country_region_territory","message":"Country, region, or territory not supported","param":null,"type":"request_forbidden"}}"#,
+            Account,
+        ),
+        (
+            "google",
+            400,
+            "",
+            r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com"}]}}"#,
+            Account,
+        ),
+        // A 403 about what one batch says.
+        (
+            "openrouter",
+            403,
+            "",
+            r#"{"error":{"code":403,"message":"fixture requires moderation on OpenAI. Your input was flagged for \"violence\". No credits were charged.","metadata":{"reasons":["violence"],"flagged_input":"Kill the king"}}}"#,
+            Batch,
+        ),
         // No words at all.
         ("custom", 402, "", "", Credit),
         ("custom", 429, "", "", Throttled(None)),
@@ -455,6 +490,13 @@ async fn every_providers_refusal_is_read_for_what_clears_it() {
             422,
             "",
             r#"{"error":{"message":"input[3]: 'You need 10 more credits to top up the daily quota' failed validation"}}"#,
+            Batch,
+        ),
+        (
+            "custom",
+            400,
+            "",
+            r#"{"error":{"message":"Unsupported value in input: 'Forbidden Arcanus: 403 unauthorized souls'"}}"#,
             Batch,
         ),
     ];

@@ -55,6 +55,8 @@ const words = {
   noAnswer: ['모델 답 없음', 'No model answer', 'モデルの回答なし', '模型未回答'],
   unavailable: ['모델 연결 실패', 'Model unreachable', 'モデル接続エラー', '模型连接失败'],
   quota: ['모델 사용량 한도', 'Model quota reached', 'モデルの利用上限', '模型额度已用完'],
+  credit: ['크레딧 부족', 'Out of credit', 'クレジット不足', '余额不足'],
+  account: ['모델 계정 확인 필요', 'Model account needs attention', 'モデルのアカウントを確認', '需要检查模型账户'],
   unreadable: ['모델 답 오류', 'Bad model answer', 'モデル回答エラー', '模型回答错误'],
   stopped: ['중지됨', 'Stopped', '中止済み', '已停止'],
   timedOut: ['시간 초과', 'Timed out', 'タイムアウト', '超时'],

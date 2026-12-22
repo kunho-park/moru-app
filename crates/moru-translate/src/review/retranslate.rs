@@ -5,6 +5,7 @@ use moru_core::glossary::store::RunGlossary;
 use moru_core::handlers::{Handler, handler_for};
 use moru_core::placeholder::{self, ProtectedText};
 
+use crate::job::PauseReason;
 use crate::lane::glossary_section;
 use crate::model::TranslationModel;
 use crate::prompt::{Prompts, Tier, style_directives};
@@ -226,7 +227,14 @@ pub(super) async fn preview(
 
 fn call_error(error: CallError) -> String {
     match error {
-        CallError::Quota(pause) => format!("Model quota exhausted: {}", pause.detail),
+        CallError::Quota(pause) => {
+            let what = match pause.reason {
+                PauseReason::Credit => "credit exhausted",
+                PauseReason::AccountRefused => "account refused",
+                _ => "quota exhausted",
+            };
+            format!("Model {what}: {}", pause.detail)
+        }
         CallError::Transport { message, .. } => format!("Model request unavailable: {message}"),
         CallError::Output(message) => format!("Model response could not be read: {message}"),
         CallError::Aborted => "Model request was cancelled".to_owned(),

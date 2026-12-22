@@ -57,10 +57,10 @@ impl Identity {
                 .custom_flags(0x0200_0000 | 0x0020_0000)
                 .open(_path)
                 .map_err(detail)?;
-            let info = winapi_util::file::information(file).map_err(detail)?;
-            if info.file_attributes() & 0x0400 != 0 || is_link(metadata) {
+            if is_link(&file.metadata().map_err(detail)?) || is_link(metadata) {
                 return Err("The selected path moved or was replaced. Choose it again.".into());
             }
+            let info = winapi_util::file::information(file).map_err(detail)?;
             Ok((
                 Self {
                     device: info.volume_serial_number(),

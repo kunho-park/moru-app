@@ -1,19 +1,22 @@
 <script lang="ts">
   import { Check, KeyRound, Search } from '@lucide/svelte';
   import { onMount } from 'svelte';
-  import type { ChatGptConnection } from './chatgpt.svelte';
   import Notice from './Notice.svelte';
-  import { errorDetail, type Model } from './ipc';
-  import { chatgptProvider, customProvider, isLocalProvider, localProviders, publicProviders } from './providers';
+  import { errorDetail, type Model, type ModelUse } from './ipc';
+  import type { PlanConnections } from './plans.svelte';
+  import { customProvider, isLocalProvider, localProviders, planProviders, publicProviders, recommendedFirst, recommendedFor } from './providers';
+  import { signInNotice } from './signIn.svelte';
   import type { WorkbenchState } from './state.svelte';
 
-  let { wb, chatgpt, provider = $bindable('ollama'), method, onChoose, selected, columns, connection = true, disabled = false, unavailable }: {
+  let { wb, plans, provider = $bindable('ollama'), method, onChoose, selected, use = null, columns, connection = true, disabled = false, unavailable }: {
     wb: WorkbenchState;
-    chatgpt: ChatGptConnection;
+    plans: PlanConnections;
     provider?: string;
     method?: 'local' | 'api';
     onChoose?: (id: string) => void;
     selected?: string;
+    /** What the model is for: moru's suggestion for it comes first, and marked while nothing is chosen. */
+    use?: ModelUse | null;
     columns?: readonly string[];
     connection?: boolean;
     disabled?: boolean;
@@ -32,14 +35,17 @@
   let providerId = $derived(provider.trim());
   let localModel = $derived(localDraft?.provider === providerId ? localDraft.name : '');
   let current = $derived(record?.provider === providerId ? record : null);
+  let plan = $derived(plans.of(providerId));
+  let models = $derived(plan ? plan.models : current?.models);
   let matches = $derived.by(() => {
     const needle = query.trim().toLowerCase();
-    return !needle ? current?.models : current?.models?.filter(({ id, name }) =>
-      id.toLowerCase().includes(needle) || name.toLowerCase().includes(needle));
+    const found = needle ? models?.filter(({ id, name }) => id.toLowerCase().includes(needle) || name.toLowerCase().includes(needle)) : models;
+    return found && recommendedFirst(found, use);
   });
+  let marked = $derived(selected || (use && models && recommendedFor(models, use)?.id));
   let apiKey = $derived(keyDraft?.provider === providerId ? keyDraft.value : '');
   let local = $derived(isLocalProvider(providerId));
-  let managed = $derived(providerId === chatgptProvider);
+  let managed = $derived(!!plan);
   let custom = $derived(providerId === customProvider);
   let savedServer = $derived(wb.settings?.custom_server ?? '');
   let serverUrl = $derived(serverDraft?.url ?? savedServer);
@@ -47,12 +53,6 @@
   let serverValid = $derived(!serverUrl.trim() || validServer(serverUrl.trim()));
   let validProvider = $derived(local || managed || custom || publicProviders.some(([id]) => id === providerId));
   let locked = $derived(disabled || !!busy);
-  let managedModels = $derived.by(() => {
-    const all = chatgpt.models;
-    if (!all || !query.trim()) return all;
-    const needle = query.trim().toLowerCase();
-    return all.filter(({ id, name }) => id.toLowerCase().includes(needle) || name.toLowerCase().includes(needle));
-  });
   onMount(() => { if (onChoose) void listModels(); });
 
   function setProvider(id: string) {
@@ -119,7 +119,9 @@
 <div class="provider">
   <label class="field-label">{wb.text.provider}
     <select class="field" value={providerId} disabled={locked} onchange={(event) => setProvider(event.currentTarget.value)}>
-      {#if method !== 'local' && method !== 'api'}<option value={chatgptProvider}>ChatGPT</option>{/if}
+      {#if method !== 'local' && method !== 'api'}
+        {#each planProviders as [id, name] (id)}<option value={id}>{name}</option>{/each}
+      {/if}
       {#if method !== 'api'}
         <optgroup label={wb.text.local}>
           {#each localProviders as [id, name] (id)}<option value={id}>{name}</option>{/each}
@@ -179,16 +181,16 @@
     {/if}
   {/if}
 
-  {#if managed}
+  {#if plan}
     {#if onChoose}
-      {#if managedModels}
-        <p class="factline"><strong>{wb.text.chatGptPlan}</strong>{#if chatgpt.activeProfile}<bdi>{chatgpt.activeProfile.label}</bdi>{/if}</p>
+      {#if matches}
+        <p class="factline"><strong>{wb.text.chatGptPlan}</strong>{#if plan.label}<bdi>{plan.label}</bdi>{/if}</p>
         <label class="field-label">{wb.text.modelSearch}<input type="search" class="field" bind:value={query} disabled={locked} /></label>
-        {@render modelList(managedModels)}
-      {:else if chatgpt.catalog.state === 'error'}
-        <Notice text={wb.text} notice={{ title: 'chatGptModelsError' }} />
-        <div><button class="control" type="button" disabled={locked} onclick={() => chatgpt.refresh()}>{wb.text.refresh}</button></div>
-      {:else if chatgpt.catalog.state === 'loading'}
+        {@render modelList(matches)}
+      {:else if plan.catalog.state === 'error'}
+        <Notice text={wb.text} notice={signInNotice(wb.text, 'chatGptModelsError', plan.catalog.problem)} />
+        <div><button class="control" type="button" disabled={locked} onclick={() => plan.refresh()}>{wb.text.refresh}</button></div>
+      {:else if plan.catalog.state === 'loading'}
         <p class="factline" role="status">{wb.text.chatGptModelsLoading}</p>
       {:else}
         <p class="factline">{wb.text.chatGptChooseListed}</p>
@@ -223,7 +225,7 @@
         <li>
           {#if onChoose}
             {@const reason = unavailable?.(model) ?? null}
-            <button type="button" class="model-choice" disabled={locked || !!reason} aria-pressed={selected === model.id} onclick={() => onChoose?.(model.id)}>
+            <button type="button" class="model-choice" disabled={locked || !!reason} aria-pressed={marked === model.id} onclick={() => onChoose?.(model.id)}>
               <span class="model-label"><strong>{model.name}</strong>{#if model.id !== model.name}<small>{model.id}</small>{/if}{#if reason}<em class="reason">{reason}</em>{/if}</span>
               {#if columns}
                 <small class="numeric">{model.context_tokens == null ? '—' : wb.number(model.context_tokens)}</small>

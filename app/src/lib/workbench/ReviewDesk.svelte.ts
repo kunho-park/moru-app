@@ -1,5 +1,5 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import { errorDetail, rowKey, type AiReview, type DesktopClient, type ReviewBatch, type ReviewChange, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
+import { errorText, rowKey, type AiReview, type DesktopClient, type ReviewBatch, type ReviewChange, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
 import { blocked, shownText } from './reviewText';
 import { nameGroups } from './reviewNames';
 
@@ -121,7 +121,7 @@ export class ReviewDesk {
     this.problem = null;
     try { await task(); }
     catch (error) {
-      const detail = errorDetail(error);
+      const detail = errorText(error);
       if (detail !== declined) this.problem = detail;
     }
     finally { this.busy = null; }
@@ -239,7 +239,7 @@ export class ReviewDesk {
         this.aiAttempted = this.aiResult.rows.length;
         for (const id of this.aiResult.rows) this.aiSeen.add(rowKey(id));
       } catch (error) {
-        const detail = errorDetail(error);
+        const detail = errorText(error);
         // That row fits no request; the size check comes before the approval, so leaving it out asks nothing twice.
         if (detail.startsWith(tooLarge)) this.aiSeen.add(rowKey(rows[0]!.id));
         if (detail !== declined) this.aiError = detail;

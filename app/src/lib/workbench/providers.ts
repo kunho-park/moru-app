@@ -1,9 +1,14 @@
-import type { Model } from './ipc';
+import type { Model, ModelRole, ModelUse } from './ipc';
 
 export const chatgptProvider = 'chatgpt';
+/** ChatGPT by the sign-in Codex uses. */
+export const codexProvider = 'openai-codex';
 export const claudeApiProvider = 'anthropic';
 /** The OpenAI-compatible server named in settings. */
 export const customProvider = 'custom';
+
+/** The sign-ins to a ChatGPT plan, moru's first choice first. */
+export const planProviders = [[chatgptProvider, 'ChatGPT'], [codexProvider, 'ChatGPT (Codex)']] as const;
 
 export const localProviders = [
   ['ollama', 'Ollama'], ['lm-studio', 'LM Studio'], ['vllm', 'vLLM'], ['llama.cpp', 'llama.cpp'], ['litellm', 'LiteLLM'],
@@ -22,10 +27,12 @@ export const publicProviders = [
 export const isLocalProvider = (id: string) => localProviders.some(([provider]) => provider === id);
 /** A `provider/model` id served by a runner on this computer. */
 export const isLocalModel = (id: string) => isLocalProvider(id.split('/', 1)[0]!);
+/** A provider, or a `provider/model` id, on a ChatGPT plan: calls count against the plan and bill nothing. */
+export const isPlan = (id: string) => planProviders.some(([provider]) => provider === id.split('/', 1)[0]);
 /** A translate model with a batch endpoint for slow mode: an API key on Anthropic's or OpenAI's own route
  * (`moru_llm::batch::Route`); the app's `anthropic` and `openai` providers are API keys only. */
 export const hasBatchRoute = (model: string) => /^(anthropic|openai)\//.test(model);
-export const providerNames = new Map<string, string>([[chatgptProvider, 'ChatGPT'], ...localProviders, ...publicProviders, [customProvider, 'Custom']]);
+export const providerNames = new Map<string, string>([...planProviders, ...localProviders, ...publicProviders, [customProvider, 'Custom']]);
 
 /** Display name of a provider, given its id or a `provider/model` id. */
 export function providerName(id: string): string {
@@ -41,6 +48,23 @@ export function modelName(id: string, facts?: Pick<Model, 'name'> | null): strin
   return split > 0 ? id.slice(split + 1) : id;
 }
 
-export function canAssignModel(id: string, chatgptModels: readonly Model[] | null): boolean {
-  return !id.startsWith(`${chatgptProvider}/`) || (chatgptModels?.some((model) => model.id === id) ?? false);
+/** Whether a role may take `id`: a plan's model only while the signed-in account lists it in `listed`. */
+export function canAssignModel(id: string, listed: readonly Model[] | null): boolean {
+  return !isPlan(id) || (listed?.some((model) => model.id === id) ?? false);
+}
+
+/** The model moru suggests for `use` among one provider's `models`. */
+export function recommendedFor<T extends Pick<Model, 'recommended'>>(models: readonly T[], use: ModelUse): T | undefined {
+  return models.find((model) => model.recommended?.includes(use));
+}
+
+/** `models` with the one moru suggests for `use` first. */
+export function recommendedFirst<T extends Pick<Model, 'recommended'>>(models: readonly T[], use: ModelUse | null): readonly T[] {
+  const first = use && recommendedFor(models, use);
+  return first ? [first, ...models.filter((model) => model !== first)] : models;
+}
+
+/** The use a role's model is suggested for, if moru suggests one. */
+export function roleUse(role: ModelRole): Exclude<ModelUse, 'long_chat'> | null {
+  return role === 'translate_model' || role === 'lead_model' || role === 'review_model' ? role : null;
 }

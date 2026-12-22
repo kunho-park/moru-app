@@ -2,7 +2,8 @@
   import { Check, Folder, FolderOpen } from '@lucide/svelte';
   import { tick } from 'svelte';
   import { errorDetail, shownPath, type LanguagePair } from './ipc';
-  import { chatgptProvider, isLocalProvider } from './providers';
+  import { isLocalProvider, isPlan } from './providers';
+  import { accountCause } from './signIn.svelte';
   import type { WorkbenchState } from './state.svelte';
   import { maxUnits, worldText, type WorldField, type WorldProposal, type WorldScan } from './worldCopy';
   import Window from './Window.svelte';
@@ -15,7 +16,7 @@
   let review = $state.raw<{ pair: LanguagePair; model: string | null; proposal: WorldProposal | null } | null>(null);
   let rows = $state<Row[]>([]);
   let busy = $state<Operation | null>(null);
-  let problem = $state<string | null>(null);
+  let problem = $state.raw<unknown>(null);
   let output = $state<string | null>(null);
   let page = $state(0);
   const pageSize = 20;
@@ -24,7 +25,7 @@
   // Free or plan-covered runs say so; a paid model's numbers come with its native prompt.
   let cost = $derived.by(() => {
     const provider = model.split('/', 1)[0] ?? '';
-    return isLocalProvider(provider) ? wb.text.localCost : provider === chatgptProvider ? wb.text.planQuota : null;
+    return isLocalProvider(provider) ? wb.text.localCost : isPlan(provider) ? wb.text.planQuota : null;
   });
   let selected = $derived(rows.filter((row) => row.checked && isEdited(row)));
   let pages = $derived(Math.ceil(rows.length / pageSize));
@@ -32,9 +33,10 @@
   let unsupported = $derived(scan?.unsupported.reduce((sum, chunk) => sum + chunk.count, 0) ?? 0);
   let errorTitle = $derived(errorLabel(problem));
 
-  function errorLabel(raw: string | null) {
-    if (!raw) return wb.text.error;
-    const code = raw.split(':', 1)[0] ?? '';
+  function errorLabel(error: unknown) {
+    const cause = accountCause(wb.text, error);
+    if (cause) return cause;
+    const code = errorDetail(error).split(':', 1)[0] ?? '';
     if (code === 'world-pair') return wb.text.invalidPair;
     return Object.hasOwn(t, code) ? t[code as keyof typeof t] : wb.text.error;
   }
@@ -45,8 +47,7 @@
     problem = null;
     try { await action(); }
     catch (error) {
-      const detail = errorDetail(error);
-      if (detail !== 'Cancelled by the user.') problem = detail;
+      if (errorDetail(error) !== 'Cancelled by the user.') problem = error;
     } finally { busy = null; }
   }
 
@@ -147,7 +148,7 @@
     {#if problem}
       <div class="issue stack" role="alert">
         <p class="danger-text">{errorTitle}</p>
-        <details class="detail-text"><summary>{wb.text.raw}</summary><pre class="raw-error mono">{problem}</pre></details>
+        <details class="detail-text"><summary>{wb.text.raw}</summary><pre class="raw-error mono">{errorDetail(problem)}</pre></details>
       </div>
     {/if}
 

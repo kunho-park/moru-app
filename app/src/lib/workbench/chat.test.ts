@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
-import type { ChatEvent, DesktopClient, Settings } from './ipc';
+import { signInCause, type ChatEvent, type DesktopClient, type Settings } from './ipc';
 import { translationDefaults } from './translationDefaults';
 
 // Compile runes modules (`*.svelte.ts`) so the real workbench state runs here.
@@ -83,4 +83,9 @@ test('chat errors show a localized cause and keep the raw text as detail', async
   expect(wb.notice).toEqual({ title: 'chatTimeout', detail: 'Chat timed out.' });
   expect(chatNotice('chat-limit: over')).toEqual({ title: 'chatLimit', detail: 'over' });
   expect(chatNotice('Another operation is still using this job or session.').title).toBe('error');
+  // The account's cause stays in the text: the notice puts it in words.
+  const signedOut = workbench(() => Promise.reject('chat-connect: signin-expired: 만료됐어요.')).wb;
+  await signedOut.sendChat('hi');
+  expect(signedOut.notice).toEqual({ title: 'chatConnect', detail: 'signin-expired: 만료됐어요.' });
+  expect(signInCause(signedOut.notice?.detail)).toBe('expired');
 });

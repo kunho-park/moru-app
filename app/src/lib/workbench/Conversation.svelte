@@ -25,6 +25,7 @@
   import { isLocalProvider, modelName } from './providers';
   import { pace, reopens, reviewFigures, roughSeconds } from './runFigures';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
+  import { accountCause } from './signIn.svelte';
   import { termCopy } from './termCopy';
   import { proposalLine } from './termDesk';
   import { estimate, unpricedApi, jobName, type WorkbenchState } from './state.svelte';
@@ -290,7 +291,8 @@
           {#if wb.liveId === job.id && run?.canInterrupt}<button class="control" type="button" disabled={Boolean(run.signal)} onclick={() => wb.signal(job!.id,'pause')}><Pause size={13}/>{wb.text.pause}</button>{/if}
         </div>
         {#if pause && job.state === 'paused' && pause.reason !== 'user'}
-          <p class="factline"><strong>{wb.text[pause.reason]}</strong>{#if pause.resume_at_ms}<span>{wb.text.availableAt} · {@render reopen(pause.resume_at_ms)}</span>{/if}{#if rowsLeft > 0}<span>{lanes.leftRows.replace('{n}', wb.number(rowsLeft))}</span>{/if}</p>
+          {@const refusal = accountCause(wb.text, pause.detail)}
+          <p class="factline"><strong>{wb.text[pause.reason]}</strong>{#if refusal}<span>{refusal}</span>{/if}{#if pause.resume_at_ms}<span>{wb.text.availableAt} · {@render reopen(pause.resume_at_ms)}</span>{/if}{#if rowsLeft > 0}<span>{lanes.leftRows.replace('{n}', wb.number(rowsLeft))}</span>{/if}</p>
         {/if}
         {#if job.state === 'completed'}<CompletionShare {wb} {job} />{/if}
         {#if proposals}<p class="factline" role="status">{proposals}</p>{/if}

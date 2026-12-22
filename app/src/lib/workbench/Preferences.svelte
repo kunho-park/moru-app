@@ -1,18 +1,19 @@
 <script lang="ts">
   import { Cable, Check, ChevronRight, MessageSquare, SlidersHorizontal, X } from '@lucide/svelte';
   import { tick, untrack } from 'svelte';
-  import { ChatGptConnection } from './chatgpt.svelte';
   import { locales, roles } from './copy';
-  import { errorDetail, type Connections, type Model, type ModelRole, type PresetChoice, type Settings, type SpeechLevel, type TermStyle, type TranslationDefaults } from './ipc';
+  import { errorDetail, errorText, type Connections, type Model, type ModelRole, type PresetChoice, type Settings, type SpeechLevel, type TermStyle, type TranslationDefaults } from './ipc';
   import ModelEfforts from './ModelEfforts.svelte';
   import { selectedEfforts, type EffortChoice } from './modelEfforts';
   import Participation from './Participation.svelte';
+  import { PlanConnections } from './plans.svelte';
   import Provider from './Provider.svelte';
   import ProviderAccounts from './ProviderAccounts.svelte';
-  import { canAssignModel, chatgptProvider, customProvider, isLocalModel, modelName, providerName } from './providers';
+  import { customProvider, isLocalModel, isPlan, modelName, providerName, roleUse } from './providers';
   import { fallbacksFor } from './roleChains';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { settingsCopy } from './settingsCopy';
+  import { accountCause } from './signIn.svelte';
   import Stepper from './Stepper.svelte';
   import { autoConcurrency, compactDefault, fixedBudget, isDefaultTuning, limits, translationDefaults, type Tuning } from './translationDefaults';
   import type { WorkbenchState } from './state.svelte';
@@ -43,7 +44,8 @@
   let problem = $state<string | null>(null);
   const id = $props.id();
   const pickerHeading = `${id}-picker`;
-  const chatgpt = untrack(() => new ChatGptConnection(wb.client));
+  const plans = untrack(() => new PlanConnections(wb.client));
+  const signInOwner = Symbol();
   let copy = $derived(settingsCopy[wb.locale]);
   const headings = {
     ko: ['컨텍스트', '입력 / 출력 · 100만 토큰당', '정보 없음'],
@@ -58,22 +60,21 @@
   // model_facts accepts at most 12 ids.
   const facts = selectedModelFacts(untrack(() => wb.client),
     () => mode === 'models' ? [...new Set([...roleIds, ...settings.approved_chat_models])].slice(0, 12) : []);
-  const managed = (model: string) => model.startsWith(`${chatgptProvider}/`);
-  const factFor = (model: string) => managed(model) ? chatgpt.models?.find(item => item.id === model) : facts.find(model);
-  const lookingUp = (model: string) => managed(model) ? chatgpt.catalog.state === 'loading' : facts.loading;
+  const factFor = (model: string) => isPlan(model) ? plans.find(model) : facts.find(model);
+  const lookingUp = (model: string) => isPlan(model) ? plans.loading(model) : facts.loading;
   const named = (model: string) => modelName(model, factFor(model));
   // 자동 is a share of the chat model's window; with none known it never comes.
   let windowUnknown = $derived(!!settings.lead_model && !lookingUp(settings.lead_model) && factFor(settings.lead_model)?.context_tokens == null);
   let effortRows = $derived(selectedEfforts(roleIds, settings.model_efforts, {}, model => factFor(model)?.efforts));
   let numberRows = $derived([['batch_size', copy.batchSize], ['max_batch_chars', copy.batchChars], ['max_refine', copy.repairs]] as const);
-  const watchAccounts = () => untrack(() => chatgpt.mount());
+  const watchAccounts = () => untrack(() => plans.mount());
 
   async function save(patch: Partial<Settings>) {
     pending++;
     saved = false;
     problem = null;
     try { await wb.saveSettingsPatch(patch); saved = true; }
-    catch (error) { problem = errorDetail(error); }
+    catch (error) { problem = errorText(error); }
     finally { pending--; }
   }
 
@@ -97,9 +98,9 @@
     if (!model) return '—';
     const fact = factFor(model);
     if (key === 'lead_model' && (fact?.tool_calls === false || (fact?.context_tokens != null && fact.context_tokens < 65_536))) return copy.chatNeeds;
+    if (isPlan(model)) return plans.canAssign(model) ? copy.connected : plans.loading(model) ? '—' : copy.needsLogin;
     if (!connections) return '—';
     const source = model.split('/', 1)[0]!;
-    if (managed(model)) return connections.chatgpt.includes(model) ? copy.connected : copy.needsLogin;
     if (isLocalModel(model)) return connections.local.some(([runner]) => runner === source) ? copy.connected : copy.notRunning;
     // The server may need no key, so its address is what makes it usable.
     if (source === customProvider) return settings.custom_server ? copy.connected : copy.needsAddress;
@@ -111,7 +112,7 @@
   }
 
   function chooseModel(value: string) {
-    if (!canAssignModel(value, chatgpt.models)) return;
+    if (!plans.canAssign(value)) return;
     void closePicker();
     if (slot === 'model') {
       if (value === settings[role]) return;
@@ -140,7 +141,7 @@
     saved = false;
     problem = null;
     try { wb.settings = await task(); saved = true; }
-    catch (error) { problem = errorDetail(error); }
+    catch (error) { problem = errorText(error); }
     finally { pending--; }
   }
 
@@ -171,12 +172,19 @@
     document.getElementById(pickerHeading)?.focus();
   }
 
-  async function useChatGpt() {
+  async function usePlan(id: string) {
     // Select synchronously for the account row; keep focus on its cancel action during sign-in.
-    provider = chatgptProvider;
+    provider = id;
     picking = true;
     await tick();
-    if (chatgpt.account === 'connected' && !chatgpt.action) document.getElementById(pickerHeading)?.focus();
+    const plan = plans.of(id);
+    if (plan?.account === 'connected' && !plan.action) document.getElementById(pickerHeading)?.focus();
+  }
+
+  function codexInstead() {
+    plans.chatgpt.cancelLogin(signInOwner);
+    void usePlan(plans.codex.provider);
+    void plans.codex.login(signInOwner);
   }
 
   async function closePicker() {
@@ -301,7 +309,8 @@
                 </span>
               </div>
             {/if}
-            <Provider {wb} {chatgpt} bind:provider {columns} disabled={busy} selected={slot === 'model' ? settings[role] : chain(role)[slot]} onChoose={chooseModel} unavailable={refusal} />
+            <Provider {wb} {plans} bind:provider {columns} disabled={busy} selected={slot === 'model' ? settings[role] : chain(role)[slot]}
+              use={slot === 'model' ? roleUse(role) : null} onChoose={chooseModel} unavailable={refusal} />
             {#if slot === 'model' && settings[role]}
               <button class="control quiet" type="button" disabled={busy} onclick={() => chooseModel('')}>{role === 'terms_model' ? copy.sameAsTranslate : role === 'review_merge_model' ? copy.sameAsReview : role === 'summarize_model' ? copy.sameAsLead : wb.text.noModel}</button>
             {/if}
@@ -329,7 +338,9 @@
     <section class="accounts" aria-labelledby={`${id}-accounts`}>
       <div class="section-heading"><Cable size={16} strokeWidth={1.5} aria-hidden="true" /><h3 id={`${id}-accounts`}>{copy.accounts}</h3></div>
       <div class="account-rows">
-        <ProviderAccounts {wb} {chatgpt} active={provider.trim() === chatgptProvider} disabled={busy} onChatGpt={useChatGpt} />
+        {#each [plans.chatgpt, plans.codex] as plan (plan.provider)}
+          <ProviderAccounts {wb} {plan} owner={signInOwner} active={provider.trim() === plan.provider} disabled={busy} onPick={() => usePlan(plan.provider)} onCodex={codexInstead} />
+        {/each}
       </div>
     </section>
   {:else if mode === 'translation'}
@@ -424,8 +435,8 @@
 
 {#snippet saveProblem()}
   {#if problem !== null}
-    <div role="alert" class="danger-text">{copy.saveError}
-      <details class="detail-text"><summary>{wb.text.raw}</summary><pre class="raw-error mono">{problem}</pre></details>
+    <div role="alert" class="danger-text">{accountCause(wb.text, problem) ?? copy.saveError}
+      <details class="detail-text"><summary>{wb.text.raw}</summary><pre class="raw-error mono">{errorDetail(problem)}</pre></details>
     </div>
   {/if}
 {/snippet}

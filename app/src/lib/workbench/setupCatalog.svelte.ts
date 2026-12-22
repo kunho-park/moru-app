@@ -1,7 +1,7 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type { DesktopClient, Model } from './ipc';
 import { errorDetail } from './ipc';
-import { chatgptProvider } from './providers';
+import { isPlan } from './providers';
 
 export const defaultPorts: Record<string, number> = { ollama: 11434, 'lm-studio': 1234, vllm: 8000, 'llama.cpp': 8080, litellm: 4000 };
 export type Probe = { state: 'checking' | 'unknown' | 'unreachable' } | { state: 'ready'; models: Model[] };
@@ -43,7 +43,7 @@ export class SetupCatalog {
   }
 
   async load(provider: string, refresh = false) {
-    if (provider === chatgptProvider || this.#scope.signal.aborted) return;
+    if (isPlan(provider) || this.#scope.signal.aborted) return;
     const last = this.states.get(provider);
     if (last && (!refresh || last.state === 'checking')) return;
     this.states.set(provider, { state: 'checking' });

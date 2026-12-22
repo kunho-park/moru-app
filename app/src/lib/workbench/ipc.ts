@@ -29,8 +29,8 @@ export type TranslationDefaults = {
 export type SavedPreset = { roles: Partial<Record<ModelRole, string>>; fallbacks: Partial<Record<ModelRole, string[]>> };
 export type BuiltInPreset = 'cheap' | 'balanced' | 'quality' | 'local_only';
 export type PresetChoice = { built_in: BuiltInPreset } | { saved: string };
-/** What answers now: providers with a saved key, the ChatGPT plan's models, running local runners' models. */
-export type Connections = { keys: string[]; chatgpt: string[]; local: [string, string[]][] };
+/** What answers now: providers with a saved key, the models each ChatGPT sign-in lists, running local runners' models. */
+export type Connections = { keys: string[]; chatgpt: string[]; codex: string[]; local: [string, string[]][] };
 export type Settings = Record<ModelRole, string> & {
   /** Up to two models a role moves to, in order, when its own model's route fails. */
   fallbacks?: Partial<Record<ModelRole, string[]>>;
@@ -64,6 +64,16 @@ export type LauncherList = { roots: LauncherRoot[]; instances: LauncherInstance[
 export type InstanceMetadata = {name:string|null; version:string|null; minecraft_version:string|null; loader:string|null; icon:string|null};
 export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
 export type ChatGptProfile = { id: string; label: string; active: boolean };
+/** ChatGPT by the sign-in Codex uses, which every plan includes. `expired`: ChatGPT no longer renews it. */
+export type CodexAccount = { state: 'unavailable' | 'signed_out' | 'signing_in' | 'expired' | 'connected'; email: string | null; plan: string | null };
+/** What the person does next: the sign-in page is open in the browser, or `code` goes in at `url`, on any device. */
+export type CodexStep = { step: 'browser' } | { step: 'device'; url: string; code: string };
+const signInCauses = ['denied', 'timed-out', 'cancelled', 'browser', 'in-use', 'keychain', 'storage', 'network', 'unverified', 'clock',
+  'not-eligible', 'model', 'wrong-account', 'expired', 'consent', 'changed', 'busy', 'unrevoked', 'failed'] as const;
+/** Why a ChatGPT sign-in ended without an account, or its account cannot be used; `cancelled` is the person's own doing. */
+export type SignInCause = typeof signInCauses[number];
+/** What moru suggests a model for among its provider's; `long_chat` is a chat that grows long. */
+export type ModelUse = 'translate_model' | 'lead_model' | 'long_chat' | 'review_model';
 export type Usage = { calls: number; input: number; output: number; cache_read: number; cache_write: number; cost: number };
 export type Pause = { reason: 'user' | 'quota' | 'rate_limit' | 'journal' | 'budget' | 'batch_refused' | 'batch_unknown' | 'unreachable'; resume_at_ms: number | null; detail: string };
 /** A paid job's cap and, once the budget paused it, what is left: `[expected, conservative]` dollars. */
@@ -144,7 +154,7 @@ export type Scan = LanguagePair & StartEstimate & {
   hardcoded?: Hardcoded[];
   minecraft_version: string | null;
 };
-export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; efforts?:readonly ModelEffort[] };
+export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; efforts?:readonly ModelEffort[]; recommended?:readonly ModelUse[] };
 export type ExportOptions = { bilingual: boolean; per_mod: boolean };
 export type ExportKind = 'resource_pack' | 'overrides' | 'resource_pack_bilingual' | 'overrides_bilingual' | 'moru_lock' | 'mod_pack';
 /** File names are for players; `kinds` says what each file is. */
@@ -322,7 +332,12 @@ type Commands = {
   chatgpt_login: [{attemptId: string; profile?: string | null; newAccount?: boolean}, ChatGptAccount];
   chatgpt_cancel: [{attemptId: string}, ChatGptAccount];
   chatgpt_logout: [Empty, ChatGptAccount];
-  open_provider_page: [{page:'anthropic_console' | 'chatgpt_usage'}, null];
+  codex_account: [Empty, CodexAccount];
+  /** `device` asks for a code; without it a code still comes when the browser cannot come back to the app. */
+  codex_login: [{attemptId: string; device?: boolean}, CodexAccount, CodexStep];
+  codex_cancel: [{attemptId: string}, CodexAccount];
+  codex_logout: [Empty, CodexAccount];
+  open_provider_page: [{page:'anthropic_console' | 'chatgpt_usage' | 'codex_device'}, null];
   toolbox_catalog: [Empty, ToolSpec[]];
   toolbox_pick: [{id: string; field: string; asFolder?: boolean}, ToolPickerResult | null];
   toolbox_run: [{runId: string; id: string; values: Record<string, unknown>; stdin: string | null}, ToolResult, ToolEvent];
@@ -477,10 +492,25 @@ export function createDesktopClient(): DesktopClient {
   return import.meta.env.DEV && __MORU_DEV_BRIDGE__ ? bridge : offline;
 }
 
-export function errorDetail(error: unknown): string {
+/** What went wrong as the app sent it, with the account's cause a `Notice` puts in words. */
+export function errorText(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === 'string') return error;
   return JSON.stringify(error) ?? String(error);
+}
+
+// The app writes `signin-<cause>: <words>`; a paused job keeps the code alone.
+const accountCode = new RegExp(`\\bsignin-(${signInCauses.join('|')})(?:: |$)`);
+
+/** What went wrong in the app's own words; an account's cause is `signInCause`'s to tell. */
+export function errorDetail(error: unknown): string {
+  return errorText(error).replace(accountCode, '');
+}
+
+/** Why a ChatGPT sign-in, or a call that needed its account, failed; null when `error` names no cause. */
+export function signInCause(error: unknown): SignInCause | null {
+  const code = accountCode.exec(errorText(error))?.[1] as SignInCause | undefined;
+  return code && code !== 'failed' ? code : null;
 }
 
 export function basename(path: string): string {

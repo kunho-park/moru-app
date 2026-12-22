@@ -1,13 +1,15 @@
 import { expect, test } from 'bun:test';
-import { canAssignModel } from './providers';
+import type { Model } from './ipc';
+import { canAssignModel, recommendedFirst, recommendedFor, roleUse } from './providers';
 
-const catalog = [{ id: 'chatgpt/listed-model', name: 'Listed model' }];
-
-test('ChatGPT role assignments require the exact ID in the authorized catalog', () => {
-  expect(canAssignModel('chatgpt/listed-model', null)).toBe(false);
-  expect(canAssignModel('chatgpt/listed-model', [])).toBe(false);
-  expect(canAssignModel('chatgpt/unlisted-model', catalog)).toBe(false);
-  expect(canAssignModel('chatgpt/listed-model', catalog)).toBe(true);
+test('a plan’s role assignments require the exact ID in the account’s own list', () => {
+  for (const plan of ['chatgpt', 'openai-codex']) {
+    const listed = [{ id: `${plan}/listed-model`, name: 'Listed model' }];
+    expect(canAssignModel(`${plan}/listed-model`, null)).toBe(false);
+    expect(canAssignModel(`${plan}/listed-model`, [])).toBe(false);
+    expect(canAssignModel(`${plan}/unlisted-model`, listed)).toBe(false);
+    expect(canAssignModel(`${plan}/listed-model`, listed)).toBe(true);
+  }
 });
 
 test('local and API roles do not depend on ChatGPT connection', () => {
@@ -15,4 +17,18 @@ test('local and API roles do not depend on ChatGPT connection', () => {
   expect(canAssignModel('anthropic/api-model', null)).toBe(true);
   expect(canAssignModel('openai/api-model', null)).toBe(true);
   expect(canAssignModel('', null)).toBe(true);
+});
+
+test('the suggested model comes first and the rest keep their order', () => {
+  const models: Model[] = [
+    { id: 'chatgpt/gpt-6.2-sol', name: 'Sol', recommended: ['long_chat'] },
+    { id: 'chatgpt/gpt-6.1-terra', name: 'Terra', recommended: [] },
+    { id: 'chatgpt/gpt-6-luna', name: 'Luna', recommended: ['translate_model', 'lead_model'] },
+  ];
+  const ids = (list: readonly Model[]) => list.map(({ name }) => name);
+  expect(recommendedFor(models, 'translate_model')?.name).toBe('Luna');
+  expect(ids(recommendedFirst(models, roleUse('lead_model')))).toEqual(['Luna', 'Sol', 'Terra']);
+  // No suggestion for the role, or from the provider: nothing moves.
+  expect(recommendedFirst(models, roleUse('terms_model'))).toBe(models);
+  expect(recommendedFirst(models, roleUse('review_model'))).toBe(models);
 });

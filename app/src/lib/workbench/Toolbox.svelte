@@ -2,11 +2,12 @@
   import { ArrowUpRight, Check, ChevronRight, Search } from '@lucide/svelte';
   import { onMount, tick, untrack } from 'svelte';
   import { basename, errorDetail, shownPath, type Model } from './ipc';
-  import { chatgptProvider, localProviders, publicProviders } from './providers';
+  import { chatgptProvider, codexProvider, isPlan, localProviders, planProviders, publicProviders } from './providers';
+  import { accountCause } from './signIn.svelte';
   import type { WorkbenchState } from './state.svelte';
   import { groups, toolboxCopy, toolGroup } from './toolboxCopy';
   import {
-    availableJobs, chosenJob, cliArgument, cliName, disabledReason, initialDraft, isPath, isResuming,
+    availableJobs, chosenJob, cliArgument, cliName, deviceSignIn, disabledReason, initialDraft, isPath, isResuming,
     jsonShape, listedTools, manualSignInLink, needsJobSource, numberBounds, patternLimit, prepareNextRun, refreshesJobs, required, secretKind, streams, validate,
     type ToolContext, type ToolDraft, type ToolEvent, type ToolField, type ToolResult, type ToolSpec, type ToolStream,
   } from './toolboxForm';
@@ -18,7 +19,7 @@
   let developer = $derived(import.meta.env.DEV || wb.previewBuild);
   let categories = $derived(['all', ...groups.filter(group => developer || group !== 'diagnostics')] as const);
   type Category = 'all' | typeof groups[number];
-  type PlanModels = { state: 'idle' | 'loading' | 'error' } | { state: 'ready'; items: Model[] };
+  type PlanModels = { state: 'idle' | 'loading' } | { state: 'error'; error: unknown } | { state: 'ready'; items: Model[] };
   type Problem = { title: string; detail?: string };
   const previewLimit = 64 * 1024;
   const freshOutput = () => ({ stdout: '', stderr: '', clipped: { stdout: false, stderr: false } });
@@ -61,7 +62,7 @@
   let locked = $derived(Boolean(runningId || choosing || outputAction));
   let check = $derived(selected ? validate(selected, draft, context) : null);
   let provider = $derived(draft.text.provider?.trim() ?? '');
-  let isPlanChat = $derived(selectedId === 'llm chat' && provider === chatgptProvider);
+  let isPlanChat = $derived(selectedId === 'llm chat' && isPlan(provider));
   let issue = $derived(isPlanChat && (planModels.state !== 'ready' || !planModels.items.some(({ id }) => id === draft.text.model))
     ? { key: 'listModel', field: 'model' } as const : check?.issue);
   let secret = $derived(selected ? secretKind(selected, draft, context) : null);
@@ -70,8 +71,9 @@
   let resume = $derived(selected ? isResuming(selected.id, draft) : false);
   let externalJobs = $derived(Boolean(draft.paths.data_dir));
   let transient = $derived(selectedId === 'auth login');
-  let chatGptLogin = $derived(transient && provider === chatgptProvider);
-  let loginLink = $derived(chatGptLogin && runningId && !cancelRequested && draft.flags.no_browser ? manualSignInLink(output.stdout) : null);
+  let planLogin = $derived(transient && isPlan(provider));
+  let loginLink = $derived(planLogin && runningId && !cancelRequested && draft.flags.no_browser ? manualSignInLink(output.stdout) : null);
+  let loginCode = $derived(planLogin && runningId && !cancelRequested ? deviceSignIn(output.stdout) : null);
   const optionalSettings = new Set(['api_key', 'device', 'timings', 'cache_dir', 'data_dir', 'json', 'offline', 'mock',
     'no_tm', 'minecraft_version', 'term_style', 'speech_level', 'max_concurrent', 'max_tokens', 'reasoning',
     'system', 'no_dedup', 'max_batch_chars', 'no_vanilla', 'force', 'glossary_version', 'session', 'web']);
@@ -93,6 +95,7 @@
         switch (event.status) {
           case 'connected': return wb.text.chatGptConnected;
           case 'needs_consent': return wb.text.chatGptNeedsConsent;
+          case 'expired': return wb.text.codexExpired;
           case 'signed_out': return wb.text.signedOut;
           case 'unavailable': return wb.text.chatGptUnavailable;
           case 'key_saved': return wb.text.keySaved;
@@ -121,7 +124,9 @@
   let providers = $derived.by(() => {
     const changingAccount = selectedId === 'auth login' || selectedId === 'auth logout';
     const options: { id: string; label: string; disabled: boolean }[] = [
-      { id: chatgptProvider, label: wb.text.chatGptPlan, disabled: selectedId !== 'auth status' && !context.native },
+      ...planProviders.map(([id, name]) => ({
+        id, label: id === chatgptProvider ? wb.text.chatGptPlan : name, disabled: selectedId !== 'auth status' && !context.native,
+      })),
       ...publicProviders.map(([id, name]) => ({
         id, label: id === 'anthropic' ? 'Claude API (Anthropic)' : name,
         disabled: selectedId !== 'auth status' && !context.native,
@@ -138,7 +143,7 @@
     void tick().then(() => document.getElementById(`${uid}-search`)?.focus());
     return () => {
       const runId = runningId;
-      if (runId && chatGptLogin && !result) void wb.client.call('toolbox_cancel', { runId }).catch(() => {});
+      if (runId && planLogin && !result) void wb.client.call('toolbox_cancel', { runId }).catch(() => {});
       draft.stdin = '';
       clearOutput();
     };
@@ -189,8 +194,9 @@
       planModels = { state: 'idle' };
     }
     if ((name === 'provider' || name === 'base_url' || name === 'web') && selected?.stdin === 'secret') draft.stdin = '';
-    if (name === 'provider' && value !== chatgptProvider) draft.flags.no_browser = false;
-    if (name === 'provider' && (value === chatgptProvider || localProviders.some(([id]) => id === value))) draft.flags.api_key = false;
+    if (name === 'provider' && !isPlan(value)) draft.flags.no_browser = false;
+    if (name === 'provider' && value !== codexProvider) draft.flags.device = false;
+    if (name === 'provider' && (isPlan(value) || localProviders.some(([id]) => id === value))) draft.flags.api_key = false;
     if ((name === 'job' || name === 'resume') && draft.text[name] !== value) {
       delete draft.paths.modpack_root;
       if (name === 'resume') {
@@ -235,14 +241,14 @@
     if (locked || !isPlanChat || !context.native || planModels.state === 'loading') return;
     const request = ++planRequest;
     planModels = { state: 'loading' };
+    const prefix = `${provider}/`;
     try {
-      const prefix = `${chatgptProvider}/`;
-      const models = await wb.client.call('model_catalog', { provider: chatgptProvider, query: '' });
+      const models = await wb.client.call('model_catalog', { provider, query: '' });
       if (request !== planRequest) return;
       planModels = { state: 'ready', items: models.filter(({ id }) => id.startsWith(prefix))
         .map(({ id, name }) => ({ id: id.slice(prefix.length), name })) };
-    } catch {
-      if (request === planRequest) planModels = { state: 'error' };
+    } catch (error) {
+      if (request === planRequest) planModels = { state: 'error', error };
     }
   }
 
@@ -350,6 +356,11 @@
     catch { outputNote = t.linkCopyError; }
   }
 
+  async function openCodePage() {
+    try { await wb.client.call('open_provider_page', { page: 'codex_device' }); }
+    catch { outputNote = wb.text.providerPageError; }
+  }
+
   async function copyOutput() {
     if (outputAction || !output[stream]) return;
     outputAction = 'copy';
@@ -398,7 +409,7 @@
   }
 </script>
 
-<Window title={wb.text.toolbox} closeLabel={wb.text.close} {close} locked={locked && !(runningId && chatGptLogin)} width={1000}>
+<Window title={wb.text.toolbox} closeLabel={wb.text.close} {close} locked={locked && !(runningId && planLogin)} width={1000}>
   <div class={['toolbox', { unavailable: !catalogue?.length }]}>
     <section class="browse" aria-label={wb.text.toolbox}>
       <label class="field-label search-label" for={`${uid}-search`}>
@@ -525,10 +536,14 @@
               {#if accountOutcome}<p class="factline" role="status">{accountOutcome}</p>{/if}
               {#if result?.truncated}<p class="detail-text warning-text" role="status">{t.truncated}</p>{/if}
               {#if transient}
-                {#if chatGptLogin && runningId && !cancelRequested}
+                {#if planLogin && runningId && !cancelRequested}
                   <div class="actions">
                     <p class="detail-text" role="status">{wb.text.signInWait}</p>
                     {#if loginLink}<button type="button" class="control" onclick={copyLoginLink}>{t.copyLogin}</button>{/if}
+                    {#if loginCode}
+                      <span>{wb.text.codexCode} · <strong class="mono">{loginCode.code}</strong></span>
+                      <button type="button" class="control" onclick={openCodePage}>{wb.text.codexOpenPage}<ArrowUpRight size={14} aria-hidden="true" /></button>
+                    {/if}
                   </div>
                 {/if}
               {:else}
@@ -691,7 +706,7 @@
           {/if}
         </select>
         {#if planModels.state === 'loading'}<span class="detail-text" role="status">{wb.text.chatGptModelsLoading}</span>
-        {:else if planModels.state === 'error'}<span class="detail-text danger-text" role="status">{wb.text.chatGptModelsError}</span>
+        {:else if planModels.state === 'error'}<span class="detail-text danger-text" role="status">{accountCause(wb.text, planModels.error) ?? wb.text.chatGptModelsError}</span>
         {:else if planModels.state === 'ready' && !planModels.items.length}<span class="detail-text" role="status">{t.noPlanModels}</span>{/if}
       {:else if options.length}
         <select id={key} class="field" disabled={Boolean(disabled)} value={disabled ? '' : value} aria-required={must} aria-invalid={invalid} aria-describedby={description}

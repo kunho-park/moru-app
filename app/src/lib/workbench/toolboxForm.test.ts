@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import type { Job } from './ipc';
 import { toolboxCopy, toolGroup } from './toolboxCopy';
 import {
-  availableJobs, disabledReason, initialDraft, listedTools, manualSignInLink, prepareNextRun, secretKind, validate,
+  availableJobs, deviceSignIn, disabledReason, initialDraft, listedTools, manualSignInLink, prepareNextRun, secretKind, validate,
   type ToolContext, type ToolField, type ToolKind, type ToolSpec,
 } from './toolboxForm';
 
@@ -78,16 +78,18 @@ test('repeated scopes and large integer IDs remain typed and exact', () => {
   expect(validate(undo, numberDraft, context).issue?.key).toBe('invalidNumber');
 });
 
-test('the public ChatGPT plan does not forward API keys, alternate endpoints or unsupported settings', () => {
+test('a ChatGPT plan does not forward API keys, alternate endpoints or unsupported settings', () => {
   const spec = tool('llm chat', ['provider', 'model', 'prompt', 'base_url', 'reasoning'].map(name => field(name, 'text')), 'secret');
-  const draft = initialDraft(spec, context);
-  draft.text = { provider: 'chatgpt', model: 'some-model', prompt: 'Hello', base_url: 'http://127.0.0.1:1234/v1', reasoning: 'high' };
-  draft.stdin = 'unsubmitted input';
-  expect(disabledReason(spec.id, 'base_url', draft, context)).toBe('noPlanEndpoint');
-  expect(disabledReason(spec.id, 'reasoning', draft, context)).toBe('planParameter');
-  expect(validate(spec, draft, context)).toEqual({
-    values: { provider: 'chatgpt', model: 'some-model', prompt: 'Hello' }, stdin: null,
-  });
+  for (const provider of ['chatgpt', 'openai-codex']) {
+    const draft = initialDraft(spec, context);
+    draft.text = { provider, model: 'some-model', prompt: 'Hello', base_url: 'http://127.0.0.1:1234/v1', reasoning: 'high' };
+    draft.stdin = 'unsubmitted input';
+    expect(disabledReason(spec.id, 'base_url', draft, context)).toBe('noPlanEndpoint');
+    expect(disabledReason(spec.id, 'reasoning', draft, context)).toBe('planParameter');
+    expect(validate(spec, draft, context)).toEqual({
+      values: { provider, model: 'some-model', prompt: 'Hello' }, stdin: null,
+    });
+  }
 });
 
 test('only the desktop API key mode has required private input', () => {
@@ -99,6 +101,9 @@ test('only the desktop API key mode has required private input', () => {
   draft.text.provider = 'chatgpt';
   draft.flags = { device: true, api_key: true };
   expect(validate(spec, draft, context)).toEqual({ values: { provider: 'chatgpt' }, stdin: null });
+  // Only Codex's sign-in has a code to ask for.
+  draft.text.provider = 'openai-codex';
+  expect(validate(spec, draft, context)).toEqual({ values: { provider: 'openai-codex', device: true }, stdin: null });
 });
 
 test('diagnostic JSON is checked against the actual input format', () => {
@@ -184,6 +189,14 @@ test('manual sign-in offers only a complete official link for explicit copying',
   const url = 'https://auth.openai.com/api/accounts/authorize?response_type=code';
   expect(manualSignInLink(url)).toBeNull();
   expect(manualSignInLink(`${url}\n`)).toBe(url);
+  const codex = 'https://auth.openai.com/oauth/authorize?response_type=code';
+  expect(manualSignInLink(`${codex}\n`)).toBe(codex);
+  const page = 'https://auth.openai.com/codex/device';
+  expect(deviceSignIn(`${page}\nABCD-1234`)).toBeNull();
+  expect(deviceSignIn(`${page}\nABCD-1234\n`)).toEqual({ url: page, code: 'ABCD-1234' });
+  // Port 1455 was taken after the link went out.
+  expect(deviceSignIn(`${codex}\n${page}\nABCD-1234\n`)?.code).toBe('ABCD-1234');
+  expect(deviceSignIn(`${page.replace('openai.com', 'openai.com.invalid')}\nABCD-1234\n`)).toBeNull();
   for (const value of [`${url}&%63ode=x`, `${url}#fragment`, url.replace('openai.com', 'openai.com.invalid'), 'diagnostic']) {
     expect(manualSignInLink(`${value}\n`)).toBeNull();
   }

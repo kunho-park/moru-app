@@ -1,5 +1,5 @@
 import type { Job } from './ipc';
-import { chatgptProvider, isLocalProvider, publicProviders } from './providers';
+import { codexProvider, isLocalProvider, isPlan, publicProviders } from './providers';
 import { toolGroup } from './toolboxCopy';
 
 export type ToolKind = 'text' | 'multi_text' | 'number' | 'flag' | 'choice' |
@@ -118,14 +118,14 @@ export function disabledReason(id: string, field: string, draft: ToolDraft, cont
     if (field === 'mock' && chosenJob(id, draft, context)?.is_mock === false) return 'liveCannotMock';
   }
   if (id === 'auth login') {
-    if (field === 'device') return 'deviceUnavailable';
-    if (field === 'no_browser' && provider !== chatgptProvider) return 'browserOnly';
+    if (field === 'device' && provider !== codexProvider) return 'deviceUnavailable';
+    if (field === 'no_browser' && !isPlan(provider)) return 'browserOnly';
     if (field === 'api_key') {
-      if (provider === chatgptProvider) return 'planApiSeparate';
+      if (isPlan(provider)) return 'planApiSeparate';
       if (isLocalProvider(provider)) return 'localNoKey';
     }
   }
-  if (id === 'llm chat' && provider === chatgptProvider) {
+  if (id === 'llm chat' && isPlan(provider)) {
     if (field === 'base_url') return 'noPlanEndpoint';
     if (field === 'reasoning' || field === 'max_tokens') return 'planParameter';
   }
@@ -154,12 +154,18 @@ export function manualSignInLink(stdout: string): string | null {
   const end = stdout.indexOf('\n');
   if (end < 0) return null;
   const line = stdout.slice(0, end);
-  if (!line.startsWith('https://auth.openai.com/api/accounts/authorize?')) return null;
+  if (!/^https:\/\/auth\.openai\.com\/(?:api\/accounts|oauth)\/authorize\?/.test(line)) return null;
   try {
     const url = new URL(line);
     if (url.hash || ['access_token', 'refresh_token', 'code', 'id_token_hint', 'login_hint'].some(key => url.searchParams.has(key))) return null;
     return line;
   } catch { return null; }
+}
+
+/** The code a sign-in waits for and the page it goes in at, from the same transcript. */
+export function deviceSignIn(stdout: string): { url: string; code: string } | null {
+  const [, url, code] = /^(https:\/\/auth\.openai\.com\/codex\/device)\n([A-Z\d]+(?:-[A-Z\d]+)*)\n/m.exec(stdout) ?? [];
+  return url && code ? { url, code } : null;
 }
 
 export function prepareNextRun(spec: ToolSpec, draft: ToolDraft) {
@@ -175,7 +181,7 @@ export function secretKind(spec: ToolSpec, draft: ToolDraft, context: ToolContex
   if (spec.stdin !== 'secret') return null;
   if (spec.id === 'publish') return draft.flags.token_stdin && canUseToken(context, draft.text.web) ? 'tokenInput' : null;
   const provider = draft.text.provider?.trim() ?? '';
-  if (spec.id === 'llm chat') return context.native && draft.text.base_url?.trim() && provider !== chatgptProvider ? 'runKeyInput' : null;
+  if (spec.id === 'llm chat') return context.native && draft.text.base_url?.trim() && !isPlan(provider) ? 'runKeyInput' : null;
   if (spec.id === 'auth login') return context.native && isPublicProvider(provider) ? 'apiKeyInput' : null;
   return null;
 }
@@ -330,7 +336,7 @@ export function validate(spec: ToolSpec, draft: ToolDraft, context: ToolContext)
       const left = id === 'llm chat' ? provider : modelProvider(text);
       const right = id === 'llm chat' ? text : text.slice(left.length + 1);
       if ((id !== 'llm chat' && (!text.includes('/') || !providerPattern.test(left))) ||
-          !(left === chatgptProvider ? planSlugPattern : modelPattern).test(right)) return invalid(id === 'llm chat' ? 'invalidModelId' : 'invalidModel', name);
+          !(isPlan(left) ? planSlugPattern : modelPattern).test(right)) return invalid(id === 'llm chat' ? 'invalidModelId' : 'invalidModel', name);
       values[name] = text;
     } else if (name === 'web' || name === 'base_url') {
       if (!safeUrl(text) || (name === 'base_url' && !allowedEndpoint(text, context.native))) return invalid('invalidUrl', name);
@@ -352,12 +358,12 @@ export function validate(spec: ToolSpec, draft: ToolDraft, context: ToolContext)
   if (id === 'translate' && !isResuming(id, draft) && (values.source || 'en_us') === values.target) return invalid('sameLocale', 'target');
   if (id === 'auth login' || id === 'auth logout') {
     if (!context.native) return invalid('nativeAccountOnly', 'provider');
-    if (provider !== chatgptProvider && !isPublicProvider(provider)) return invalid('noCredentialRoute', 'provider');
+    if (!isPlan(provider) && !isPublicProvider(provider)) return invalid('noCredentialRoute', 'provider');
   }
   if (id === 'llm chat') {
     if (provider === 'custom' && !base) return invalid('localCustom', 'base_url');
     if (!context.native && !isLocalProvider(provider) && !(provider === 'custom' && base)) return invalid('nativeModelOnly', 'provider');
-    if (provider !== 'custom' && provider !== chatgptProvider && !isLocalProvider(provider) && !isPublicProvider(provider)) {
+    if (provider !== 'custom' && !isPlan(provider) && !isLocalProvider(provider) && !isPublicProvider(provider)) {
       return invalid('noCredentialRoute', 'provider');
     }
   }

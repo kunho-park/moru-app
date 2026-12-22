@@ -4,7 +4,7 @@ import {
   type ExportOptions, type Job, type LanguagePair, type ReviewPreview, type ReviewRow, type ReviewTerm, type Scan, type ToolReply,
 } from './ipc';
 import { matchingPacks } from './packIntent';
-import { chatgptProvider, hasBatchRoute, isLocalProvider } from './providers';
+import { hasBatchRoute, isLocalProvider, isPlan } from './providers';
 import type { ReviewDesk } from './ReviewDesk.svelte';
 import { blocked } from './reviewText';
 import type { JobRun } from './run.svelte';
@@ -357,7 +357,7 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       const model = wb.settings?.translate_model;
       if (!model) return failed('No translation model is set. Open the models window.');
       const local = isLocalProvider(model.split('/', 1)[0] ?? '');
-      const quota = model.startsWith(`${chatgptProvider}/`) || model.startsWith('openai-codex/');
+      const quota = isPlan(model);
       const effort = wb.settings?.model_efforts[model] ?? null;
       // The figure counts what a set effort thinks. A job started from here goes slow as the settings say.
       const slow = Boolean(wb.settings?.translation.slow) && hasBatchRoute(model);

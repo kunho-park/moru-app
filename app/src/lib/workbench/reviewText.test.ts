@@ -31,6 +31,9 @@ test('protected tokens are numbered exactly as moru-core numbers them', () => {
   expect(protect('<%s>')).toBe('<{{ARG}}>');
   expect(protect('<b>bold</b> and <color=red>red')).toBe('{{TAG1}}bold{{TAG2}} and {{TAG3}}red');
   expect(protect('Hello ${player} and {player}, $(playername)')).toBe('Hello {{VAR1}} and {{VAR2}}, {{VAR3}}');
+  // `/$` closes a macro; without one it is a price, and `%p` was never a specifier here.
+  expect(protect('$(item)Tiles/$ cost $5')).toBe('{{COLOR}}Tiles{{RESET}} cost $5');
+  expect(protect('$5/$10 · 0.2%p · 25%ige')).toBe('$5/$10 · 0.2%p · 25%ige');
   expect(placeholderTokens('Silk Touch: %1$s').get('{{ARG}}')).toBe('%1$s');
 });
 

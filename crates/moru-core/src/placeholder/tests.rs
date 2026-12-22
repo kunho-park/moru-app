@@ -499,6 +499,107 @@ fn a_bare_dollar_is_not_a_macro() {
     assert!(protect("100$ reward").placeholders.is_empty());
 }
 
+/// PneumaticCraft writes every guidebook reset as `/$`.
+const FILTER_PAGE: &str = "$(li)$(#800)@drone/$ matches $(l:tools/drone)Drones/$$(li)$(#800)'MineMaarten'/$ (or $(#800)\"Minemaarten\"/$) matches an entity named 'MineMaarten'";
+const SIGN_PAGE: &str = "$(li)$(item)Aphorism Tiles/$ can be edited in-place by $(thing)right-clicking/$ with an empty hand ($(l:https://minecraft.gamepedia.com/Formatting_codes)standard Minecraft codes/$).";
+
+#[test]
+fn a_guidebook_reset_is_one_token() {
+    let protected = protect(FILTER_PAGE);
+    assert_eq!(
+        protected.protected,
+        "{{BR}}{{COLOR}}@drone{{RESET}} matches {{TAG}}Drones{{RESET}}{{BR}}{{COLOR}}'MineMaarten'{{RESET}} (or {{COLOR}}\"Minemaarten\"{{RESET}}) matches an entity named 'MineMaarten'"
+    );
+    assert_eq!(
+        protected.restore(&protected.protected).unwrap(),
+        FILTER_PAGE
+    );
+    // The path in a link is part of its macro.
+    let link = "$(l:https://moru.gg/$x)moru/$";
+    assert_eq!(protect(link).protected, "{{TAG}}moru{{RESET}}");
+}
+
+#[test]
+fn prices_outside_a_guidebook_are_prose() {
+    assert!(protect("Costs $5/$10 a day").placeholders.is_empty());
+    assert!(!has_placeholder("Costs $5/$10 a day"));
+    assert!(count_placeholders("Costs $5/$10 a day").is_empty());
+}
+
+#[test]
+fn resets_a_model_broke_are_put_back() {
+    for (source, broken, repaired) in [
+        // Brackets glued to a reset get their space back.
+        (
+            FILTER_PAGE,
+            "$(li)$(#800)@drone/$은 $(l:tools/drone)드론/$과 일치해요$(li)$(#800)'MineMaarten'/$(또는 $(#800)\"Minemaarten\"/$)는 이름이 'MineMaarten'인 엔티티와 일치해요",
+            "$(li)$(#800)@drone/$은 $(l:tools/drone)드론/$과 일치해요$(li)$(#800)'MineMaarten'/$ (또는 $(#800)\"Minemaarten\"/$)는 이름이 'MineMaarten'인 엔티티와 일치해요",
+        ),
+        // A lone `$` regains its slash.
+        (
+            SIGN_PAGE,
+            "$(li)$(item)격언 타일$은 빈손으로 $(thing)우클릭/$해서 편집할 수 있어요 ($(l:https://minecraft.gamepedia.com/Formatting_codes)마인크래프트 기본 코드/$).",
+            "$(li)$(item)격언 타일/$은 빈손으로 $(thing)우클릭/$해서 편집할 수 있어요 ($(l:https://minecraft.gamepedia.com/Formatting_codes)마인크래프트 기본 코드/$).",
+        ),
+        // Both at once: the slash and the space are gone.
+        (
+            "$(#800)'MineMaarten'/$ (or $(#800)\"Minemaarten\"/$)",
+            "$(#800)'MineMaarten'$(또는 $(#800)\"Minemaarten\"$)",
+            "$(#800)'MineMaarten'/$ (또는 $(#800)\"Minemaarten\"/$)",
+        ),
+        // The next macro lost its own `$` to the reset before it.
+        (
+            "$(item)Drones/$$(li)Fly",
+            "$(item)드론/$(li)날기",
+            "$(item)드론/$$(li)날기",
+        ),
+        // `$()` is what `/$` stands for.
+        (
+            "$(item)Drones/$ fly",
+            "$(item)드론$()은 날아요",
+            "$(item)드론/$은 날아요",
+        ),
+    ] {
+        assert_eq!(repair(source, broken), repaired);
+        assert_eq!(repair(source, repaired), repaired);
+        assert_eq!(
+            protect(&repair(source, broken)).placeholders.len(),
+            protect(source).placeholders.len()
+        );
+    }
+}
+
+#[test]
+fn a_translation_with_more_than_one_reading_is_left_alone() {
+    for (source, target) in [
+        // Nothing marks where the reset was.
+        ("$(item)Drones/$ fly", "$(item)드론은 날아요"),
+        // One reset lost, two signs that could be it.
+        ("$(item)Drones/$ fly", "$(item)드론$은 $날아요"),
+        // The source has a price, so the lone `$` may be the price.
+        ("$(item)Drones/$ cost $5", "$(item)드론은 $5예요"),
+        // Another macro is gone too.
+        ("$(item)Drones/$ $(br)fly", "$(item)드론$은 날아요"),
+        // The source itself glues brackets to a reset.
+        ("$(item)Drones/$(all) fly", "$(item)드론/$(모두) 날아요"),
+        ("Costs $5/$10", "$5/$(10)"),
+        ("Plain text", "$ 그대로"),
+    ] {
+        assert!(
+            matches!(repair(source, target), Cow::Borrowed(text) if text == target),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn percent_signs_before_other_letters_are_prose() {
+    // Korean percentage points and a German adjective.
+    assert!(protect("0.2%p 늘어요").placeholders.is_empty());
+    assert!(protect("Eine 25%ige Chance").placeholders.is_empty());
+    assert_eq!(protect("%d%%p").protected, "{{ARG1}}{{ARG2}}p");
+}
+
 #[test]
 fn an_unterminated_macro_is_left_as_prose() {
     assert!(protect("$(l unterminated").placeholders.is_empty());

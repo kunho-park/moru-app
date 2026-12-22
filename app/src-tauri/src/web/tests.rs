@@ -865,9 +865,11 @@ async fn publication_carries_the_launcher_name_version_game_and_loader() {
     )
     .unwrap();
     // A CurseForge app instance as the app writes it: no top-level version.
+    // The name is as long and as decorated as authors make them.
+    let name = "The Last War - TaCZ Guns And Adventure  (Survival Horror Zombie Apocalypse Modpack) [\"Remain's\"]";
     let instance = json!({
         "baseModLoader": {"name": "neoforge-21.1.172", "minecraftVersion": "1.21.1"},
-        "name": "FTB Evolution",
+        "name": name,
         "gameVersion": "1.21.1",
         "installedModpack": {"addonID": 1107203, "name": "FTB Evolution",
             "installedFile": {"id": 6372421, "displayName": "FTB Evolution-1.11.0",
@@ -898,7 +900,7 @@ async fn publication_carries_the_launcher_name_version_game_and_loader() {
     fixture.accept("번역 공개").await;
     publishing.await.unwrap().unwrap();
     let registration = registrations.recv().await.unwrap();
-    assert_eq!(registration["modpack_name"], "FTB Evolution");
+    assert_eq!(registration["modpack_name"], name.replace("  ", " "));
     assert_eq!(registration["modpack_version"], "1.11.0");
     assert_eq!(registration["game_versions"], json!(["1.21.1"]));
     assert_eq!(registration["loader"], "neoforge");
@@ -925,7 +927,7 @@ fn every_launcher_loader_form_files_under_its_kind() {
 }
 
 #[tokio::test]
-async fn a_vanilla_game_folder_is_never_published() {
+async fn a_vanilla_game_folder_is_published_only_under_the_jobs_own_name() {
     // The installed app: the QA host only ever opens its own fixture.
     let mut fixture = Fixture::new(None);
     let root = fixture.pack.parent().unwrap().to_owned();
@@ -960,7 +962,12 @@ async fn a_vanilla_game_folder_is_never_published() {
             .err()
             .unwrap();
         assert!(refused.contains("does not have a usable name"), "{refused}");
+        // Refused before anything is asked or sent.
+        assert!(fixture.prompts.try_recv().is_err());
+
+        let id = job.record.id.clone();
+        fixture.wb.rename_job(id, "내 모드팩".into()).await.unwrap();
+        let metadata = fixture.wb.prepare_publication(&job).await.unwrap();
+        assert_eq!(metadata.modpack_name, "내 모드팩");
     }
-    // Refused before anything is asked or sent.
-    assert!(fixture.prompts.try_recv().is_err());
 }

@@ -10,6 +10,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use moru_cli::desktop_inputs::{directory, regular_file, save_path};
+use moru_core::text::{one_line, prefix};
 use moru_runtime::{ExportKind, PackName};
 use moru_translate::review::Review;
 use moru_translate::{JobDir, job::CHECKPOINT_FILE};
@@ -24,7 +25,8 @@ pub(crate) mod identity;
 
 const REVOKED: &str = "The folder moved or was replaced. Choose the original folder again.";
 const NOTE_LIMIT: usize = 64 * 1024;
-pub(crate) const META_LIMIT: usize = 4 * 1024 * 1024;
+/// The longest pack name moru.gg keeps, in UTF-16 units.
+pub(crate) const NAME_UNITS: usize = 200;
 const ICON_LIMIT: usize = 1024 * 1024;
 const ICON_FILES: [&str; 2] = ["icon.png", "pack.png"];
 const LOG_TAIL: u64 = 256 * 1024;
@@ -148,15 +150,12 @@ pub(crate) fn read_job_record(dir: &Path) -> Result<moru_translate::JobRecord, S
     serde_json::from_slice(&bytes).map_err(detail)
 }
 
-fn label(value: &str) -> Option<&str> {
-    let s = value.trim();
-    (!s.is_empty()
-        && s.len() <= 320
-        && s.chars().count() <= 80
-        && !s.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        }))
-    .then_some(s)
+/// A name or version as one clean line of at most `units` UTF-16 units; none
+/// when nothing of it shows. What a pack is called is never refused.
+pub(crate) fn label(value: &str, units: usize) -> Option<String> {
+    let line = one_line(value);
+    let kept = prefix(&line, units, usize::MAX).trim_end();
+    (!kept.is_empty()).then(|| kept.to_owned())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -673,6 +672,13 @@ impl Workbench {
         receipt.grant.checked().ok().map(Path::to_owned)
     }
 
+    /// The name the person gave the job.
+    pub(crate) fn given_name(&self, job: &JobDir) -> Option<String> {
+        Notes::new(self, job)
+            .and_then(|notes| notes.get::<String>("name"))
+            .ok()?
+    }
+
     pub(crate) fn job_locations(&self, job: &JobDir) -> Presentation {
         let Ok(notes) = Notes::new(self, job) else {
             return Presentation::default();
@@ -680,11 +686,7 @@ impl Workbench {
         let instance = self.instance_for(job, &notes).ok().map(|i| i.metadata);
         let export = self.export_for(job, &notes).ok();
         Presentation {
-            display_name: notes
-                .get::<String>("name")
-                .ok()
-                .flatten()
-                .filter(|name| label(name).is_some()),
+            display_name: self.given_name(job),
             export_directory: export
                 .as_ref()
                 .and_then(|(grant, _)| dunce::simplified(&grant.path).to_str().map(str::to_owned)),
@@ -740,7 +742,7 @@ impl Workbench {
     pub async fn rename_job(&self, id: String, name: String) -> Result<Job, String> {
         let wb = self.clone();
         blocking(move || {
-            let name = label(&name).ok_or("Enter a job name of 1–80 characters.")?;
+            let name = label(&name, NAME_UNITS).ok_or("Enter a job name.")?;
             let job = wb.open_job(&id)?;
             Notes::new(&wb, &job)?.put("name", name)?;
             wb.view(&job, true)
@@ -1167,8 +1169,15 @@ mod tests {
             renamed.instance.unwrap().name.as_deref(),
             Some("Local Pack")
         );
+        for (typed, kept) in [
+            ("\u{202e}Remain  [Zombie]\n".to_owned(), "Remain [Zombie]"),
+            ("가".repeat(201), "가".repeat(200).as_str()),
+        ] {
+            let renamed = wb.rename_job("history".into(), typed).await.unwrap();
+            assert_eq!(renamed.display_name.as_deref(), Some(kept));
+        }
         assert!(
-            wb.rename_job("history".into(), "\u{202e}name".into())
+            wb.rename_job("history".into(), " \u{202e}\n".into())
                 .await
                 .is_err()
         );

@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::jobs::check_source;
 use crate::locations::identity::pack_identity;
+use crate::locations::label;
 use crate::prompts::Lang;
 use crate::{
     Environment, Lease, Settings, VERSION, Workbench, blocking, detail, keychain_entry, lock,
@@ -683,17 +684,15 @@ impl Workbench {
             this.check_job_source(&job)?;
             // The same reader as the launcher list and the start prompt.
             let pack = pack_identity(path);
-            let modpack_name = pack
-                .name
-                .as_deref()
-                .and_then(|name| nonempty(name, 200))
-                .ok_or("The selected modpack does not have a usable name.")?;
+            let modpack_name = pack.name.or_else(|| this.given_name(&job)).ok_or(
+                "The selected modpack does not have a usable name. Rename the job, then publish it.",
+            )?;
             Ok(PackMetadata {
                 modpack_name,
                 modpack_version: pack
                     .version
                     .as_deref()
-                    .and_then(|version| nonempty(version, 100)),
+                    .and_then(|version| label(version, 100)),
                 curseforge_id: public_project_id(pack.curseforge_id),
                 curseforge_file_id: public_project_id(pack.curseforge_file_id),
                 loader: pack
@@ -1058,11 +1057,6 @@ fn display_text(value: &str, max: usize) -> String {
         })
         .take(max)
         .collect()
-}
-
-fn nonempty(value: &str, max: usize) -> Option<String> {
-    let value = display_text(value, max);
-    (!value.is_empty() && value.encode_utf16().count() <= max).then_some(value)
 }
 
 fn public_project_id(value: Option<u32>) -> Option<u32> {

@@ -14,7 +14,7 @@ use moru_core::glossary::LangPair;
 use moru_core::lock::{self, Lock};
 use moru_core::scanner::ScanProgress;
 use moru_translate::previous::{self, Kind, Previous, Source, Taken};
-use moru_translate::{JobControl, JobDir, JobState};
+use moru_translate::{JobControl, JobDir, JobRecord, JobState};
 use moru_web_client::{CancellationToken, WebClient};
 use serde::Serialize;
 use tokio::runtime::Handle;
@@ -22,7 +22,7 @@ use tokio::runtime::Handle;
 use super::{Scan, ScanWork, StartEstimate};
 use crate::existing::{release, same_release};
 use crate::locations::identity::{PackIdentity, pack_identity, version};
-use crate::{VERSION, Workbench, blocking, canonical_dir, path_text, safe_id};
+use crate::{InstanceMetadata, VERSION, Workbench, blocking, canonical_dir, path_text, safe_id};
 
 #[cfg(test)]
 mod tests;
@@ -45,6 +45,22 @@ pub struct PreviousPreview {
     sources: Vec<Taken>,
     #[serde(flatten)]
     estimate: StartEstimate,
+}
+
+impl PreviousPreview {
+    pub(super) fn new(
+        reused: usize,
+        translate: usize,
+        sources: Vec<Taken>,
+        estimate: StartEstimate,
+    ) -> Self {
+        Self {
+            reused,
+            translate,
+            sources,
+            estimate,
+        }
+    }
 }
 
 impl Scan {
@@ -81,10 +97,6 @@ impl Workbench {
         }
         let this = self.clone();
         blocking(move || {
-            let Some(mut scan) = this.scan_current(&selection.path, &pair, None, &|_| {})? else {
-                return Ok(None);
-            };
-            let pending = scan.counts().3;
             let Some(sources) = this.previous_sources(
                 &selection.path,
                 &pair,
@@ -96,22 +108,43 @@ impl Workbench {
             else {
                 return Ok(None);
             };
-            let naming = previous::naming(&folder, &pair, scan.version.as_deref());
-            let decided =
-                Previous::decide(&sources, &scan.files, &naming, || false).expect("never stopped");
-            if decided.reused() == 0 {
+            if sources.is_empty() {
                 return Ok(None);
             }
-            scan.leave_out(&decided, &pair.target);
-            let estimate = this.start_estimate(&scan, &pair);
-            Ok(Some(PreviousPreview {
-                reused: decided.reused(),
-                translate: pending.saturating_sub(decided.reused()),
-                sources: decided.sources,
-                estimate,
-            }))
+            this.preview_previous(&selection.path, &pair, &sources)
         })
         .await
+    }
+
+    /// This app's jobs with a `wanted` record for the pack in `folder`, or
+    /// for one of its name, each with the instance it was made for.
+    pub(super) fn jobs_of_pack(
+        &self,
+        folder: &Path,
+        pack: &PackIdentity,
+        wanted: impl Fn(&JobRecord) -> bool,
+    ) -> Vec<(JobDir, Option<InstanceMetadata>)> {
+        let Ok(entries) = fs::read_dir(self.jobs_dir()) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|id| safe_id(id))
+            .filter_map(|id| self.open_job(&id).ok())
+            .filter(|job| wanted(&job.record) && !self.is_example(job) && !self.is_mock(job))
+            .filter_map(|job| {
+                let instance = self.job_locations(&job).instance;
+                let name = instance
+                    .as_ref()
+                    .and_then(|instance| instance.name.as_deref());
+                let same_pack = Path::new(&job.record.modpack) == folder
+                    || name
+                        .zip(pack.name.as_deref())
+                        .is_some_and(|(a, b)| same_name(a, b));
+                same_pack.then_some((job, instance))
+            })
+            .collect()
     }
 
     /// The earlier translations of the pack in `folder`, in the order they
@@ -159,35 +192,15 @@ impl Workbench {
         pack: &PackIdentity,
         asking: Option<&str>,
     ) -> Option<Source> {
-        let mut jobs: Vec<JobDir> = fs::read_dir(self.jobs_dir())
-            .ok()?
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|id| safe_id(id) && Some(id.as_str()) != asking)
-            .filter_map(|id| self.open_job(&id).ok())
-            .filter(|job| {
-                let record = &job.record;
-                record.state == JobState::Completed
-                    && record.source.eq_ignore_ascii_case(&pair.source)
-                    && record.target.eq_ignore_ascii_case(&pair.target)
-                    && !self.is_example(job)
-                    && !self.is_mock(job)
-            })
-            .collect();
-        jobs.sort_by_key(|job| Reverse(job.record.updated_ms));
+        let mut jobs = self.jobs_of_pack(folder, pack, |record| {
+            record.state == JobState::Completed
+                && Some(record.id.as_str()) != asking
+                && record.source.eq_ignore_ascii_case(&pair.source)
+                && record.target.eq_ignore_ascii_case(&pair.target)
+        });
+        jobs.sort_by_key(|(job, _)| Reverse(job.record.updated_ms));
         let installed = version(pack.version.as_deref());
-        jobs.into_iter().find_map(|job| {
-            let instance = self.job_locations(&job).instance;
-            let name = instance
-                .as_ref()
-                .and_then(|instance| instance.name.as_deref());
-            let same_pack = Path::new(&job.record.modpack) == folder
-                || name
-                    .zip(pack.name.as_deref())
-                    .is_some_and(|(a, b)| same_name(a, b));
-            if !same_pack {
-                return None;
-            }
+        jobs.into_iter().find_map(|(job, instance)| {
             let made_for = version(instance.as_ref().and_then(|i| i.version.as_deref()));
             // The same version again is a new translation, not an update.
             if let (Some(made_for), Some(installed)) = (&made_for, &installed)
@@ -290,7 +303,9 @@ impl Workbench {
         let Some((path, made_for)) = closest_older(older, &installed) else {
             return Ok(Some(None));
         };
-        let Some(old) = self.scan_current(&path, pair, control, &|update| progress(update))? else {
+        let Some(old) =
+            self.scan_current(&path, pair, None, control, &|update| progress(update))?
+        else {
             return Ok(None);
         };
         let mut naming = previous::naming(&path_text(&path), pair, old.version.as_deref());

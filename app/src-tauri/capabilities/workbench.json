@@ -25,6 +25,7 @@
     "allow-review-undo", "allow-export-job", "allow-publish-job", "allow-await-mod-share", "allow-login-web", "allow-cancel-web-login", "allow-logout-web",
     "allow-join-community", "allow-open-pack", "allow-existing-translation", "allow-open-existing",
     "allow-previous-translation", "allow-chat",
-    "allow-chat-reply", "allow-chat-cancel", "allow-update-watch", "allow-update-install"
+    "allow-chat-reply", "allow-chat-cancel", "allow-update-watch", "allow-update-install",
+    "allow-scope-preview", "allow-job-scope", "allow-set-job-scope"
   ]
 }

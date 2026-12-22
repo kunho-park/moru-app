@@ -13,6 +13,7 @@ use moru_desktop::{Environment, FolderPurpose, Settings, Shell, Workbench, loopb
 use moru_desktop::{PictureMode, PictureRegion, WorldChange};
 use moru_desktop::{PresetChoice, Role};
 use moru_desktop::{ProviderPage, ToolPickKind, ToolStream};
+use moru_translate::Scope;
 use moru_translate::review::{ManualEdit, ReviewFilter, ReviewPreview, ReviewTerm, RowId};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -243,6 +244,18 @@ enum Command {
         allow_upload: bool,
         #[serde(default)]
         slow: Option<bool>,
+        #[serde(default)]
+        scope: Option<Scope>,
+    },
+    ScopePreview {
+        scope: Scope,
+    },
+    JobScope {
+        id: String,
+    },
+    SetJobScope {
+        id: String,
+        scope: Scope,
     },
     ResumeJob {
         id: String,
@@ -560,16 +573,20 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             target,
             allow_upload,
             slow,
+            scope,
         } => {
             let events = reply.clone();
             reply.finish(
                 backend
-                    .start_job(source, target, allow_upload, slow, move |event| {
+                    .start_job(source, target, allow_upload, slow, scope, move |event| {
                         events.event(event)
                     })
                     .await,
             );
         }
+        ScopePreview { scope } => reply.finish(backend.scope_preview(scope).await),
+        JobScope { id } => reply.finish(backend.job_scope(id).await),
+        SetJobScope { id, scope } => reply.finish(backend.set_job_scope(id, scope).await),
         ResumeJob { id, allow_upload } => {
             let events = reply.clone();
             reply.finish(

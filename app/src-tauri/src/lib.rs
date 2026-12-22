@@ -26,7 +26,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use moru_llm::Effort;
-use moru_translate::{JobBudget, JobControl, JobDir, JobRecord, JobState, Pause, UsageTotals};
+use moru_translate::{
+    JobBudget, JobControl, JobDir, JobRecord, JobState, Pause, Scope, UsageTotals,
+};
 use moru_web_client::DesktopToken;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -37,7 +39,10 @@ pub use apply::{Applied, ApplyOutcome, ApplyState, GameState, UndoOutcome};
 pub use chat::{ChatEvent, ChatResult, ToolReply};
 pub use chatgpt::{ChatGptAccount, ChatGptProfile};
 pub use existing::ExistingTranslation;
-pub use jobs::{ExportResult, JobDeletion, JobEvent, JobResult, PreviousPreview, ScanSummary};
+pub use jobs::{
+    ExportResult, JobDeletion, JobEvent, JobResult, JobScope, PreviousPreview, ScanSummary,
+    ScopePreview,
+};
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
 pub use models::{CatalogEntry, Connections, PresetChoice, PresetResult, Role};
@@ -290,6 +295,9 @@ pub struct Job {
     applied: bool,
     /// Terms offered to moru.gg's shared glossary and what it took.
     term_proposals: Option<ProposalSummary>,
+    /// What the job leaves out; none in jobs from before there was a choice.
+    scope: Option<Scope>,
+    left_out: jobs::LeftView,
 }
 
 #[derive(Clone)]
@@ -301,6 +309,8 @@ struct Inner {
     shell: Arc<dyn Shell>,
     preferences: Mutex<Preferences>,
     selected: Mutex<Option<Selection>>,
+    /// The start page's last scan.
+    scanned: Mutex<Option<jobs::Scanned>>,
     launcher_gate: Mutex<launchers::MetadataCache>,
     world_source: Mutex<Option<worlds::WorldSelection>>,
     pictures: Mutex<pictures::PictureDesk>,
@@ -368,6 +378,7 @@ impl Workbench {
             shell,
             preferences: Mutex::new(preferences),
             selected: Mutex::new(None),
+            scanned: Mutex::new(None),
             launcher_gate: Mutex::new(Default::default()),
             world_source: Mutex::new(None),
             pictures: Mutex::new(Default::default()),
@@ -531,6 +542,7 @@ impl Workbench {
             metadata,
         });
         *lock(&self.0.pictures) = Default::default();
+        *lock(&self.0.scanned) = None;
         Ok(visible)
     }
 
@@ -693,6 +705,8 @@ impl Workbench {
             publication_pending: self.publication_pending(job)?,
             applied: self.has_apply(job),
             term_proposals: self.term_proposals(job),
+            scope: job.record.options.scope.clone(),
+            left_out: (&job.record.options.left_out).into(),
         })
     }
 

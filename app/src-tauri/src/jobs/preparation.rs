@@ -32,19 +32,23 @@ struct Run<'a> {
 
 impl Workbench {
     /// `slow`: the start row's 느긋하게 choice for this job; `None` takes the
-    /// settings default.
+    /// settings default. `scope`: what the person left out; `None` leaves out
+    /// what the pack's latest job did ([`Workbench::first_scope`]).
     pub async fn start_job(
         &self,
         source: String,
         target: String,
         allow_upload: bool,
         slow: Option<bool>,
+        scope: Option<Scope>,
         emit: impl for<'e> Fn(JobEvent<'e>) + Send + Sync + 'static,
     ) -> Result<JobResult, String> {
         let pair = pair(source, target)?;
         let selection = self.selection()?;
         let wb = self.clone();
         blocking(move || {
+            // The run scans for itself.
+            *lock(&wb.0.scanned) = None;
             let id = Uuid::new_v4().simple().to_string();
             let mut run = Run::new(&wb, &id, &emit)?;
             let settings = wb.settings();
@@ -59,7 +63,10 @@ impl Workbench {
                     target: pair.target,
                     model: settings.translate_model.clone(),
                     // A crash, pause or closed dialog before approval cannot grant sharing.
-                    options: new_job_options(&settings, slow),
+                    options: JobOptions {
+                        scope: scope.map(Scope::normalized),
+                        ..new_job_options(&settings, slow)
+                    },
                     // Fail closed until its instance permission and example marker are durable.
                     state: JobState::Cancelled,
                     pause: None,
@@ -336,20 +343,25 @@ impl<'a> Run<'a> {
         let folder = PathBuf::from(&job.record.modpack);
         let pair = LangPair::new(&job.record.source, &job.record.target);
         let stop = || self.stopped();
-        let Some(mut scan) =
-            self.wb
-                .scan_current(&folder, &pair, Some(&self.control), &|progress| {
-                    if progress.phase == moru_core::scanner::ScanPhase::Read {
-                        (self.emit)(JobEvent::Preparing {
-                            event: "preparing",
-                            phase: "scan",
-                            done: Some(progress.done),
-                            total: progress.total,
-                        });
-                    } else if progress.done == 0 {
-                        self.phase("scan");
-                    }
-                })?
+        let progress = |progress: ScanProgress| {
+            if progress.phase == ScanPhase::Read {
+                (self.emit)(JobEvent::Preparing {
+                    event: "preparing",
+                    phase: "scan",
+                    done: Some(progress.done),
+                    total: progress.total,
+                });
+            } else if progress.done == 0 {
+                self.phase("scan");
+            }
+        };
+        let Some(mut scan) = self.wb.scan_current(
+            &folder,
+            &pair,
+            job.record.options.scope.as_ref(),
+            Some(&self.control),
+            &progress,
+        )?
         else {
             return Ok(None);
         };
@@ -366,7 +378,13 @@ impl<'a> Run<'a> {
                     .into(),
             );
         }
+        if !resume && job.record.options.scope.is_none() {
+            let scope = self.wb.first_scope(&folder, &pair, &scan);
+            scan.rescope(Some(&scope));
+            job.record.options.scope = Some(scope);
+        }
         require_files(&scan)?;
+        job.record.options.left_out.clone_from(&scan.left_out);
         job.record
             .options
             .minecraft_version
@@ -397,6 +415,8 @@ impl<'a> Run<'a> {
         // rows through the harvest, and curation never settles them again.
         let installed = (previous.reused() > 0).then(|| previous.as_installed(&scan.files));
         let term_files = installed.as_deref().unwrap_or(&scan.files);
+        // Names already translated in what is left out still bind.
+        let named_files = term_files.iter().chain(&scan.left);
         self.phase("approval");
         // A saved glossary means curation already ran; questions may still come.
         let options = &job.record.options;
@@ -514,7 +534,7 @@ impl<'a> Run<'a> {
             &self.wb.0.data,
             job,
             self.wb.0.environment.portable() || cfg!(feature = "preview"),
-            term_files,
+            named_files,
             stop,
         )?
         else {
@@ -654,7 +674,9 @@ impl<'a> Run<'a> {
             return Ok(None);
         };
         let naming = previous::naming(&job.record.modpack, pair, scan.version.as_deref());
-        let Some(decided) = Previous::decide(&sources, &scan.files, &naming, || self.stopped())
+        // Over the whole pack, so what is put back later keeps its rows too.
+        let Some(decided) =
+            Previous::decide(&sources, scan.everything(), &naming, || self.stopped())
         else {
             return Ok(None);
         };

@@ -118,12 +118,13 @@ pub enum JobGlossary {
     },
 }
 
-/// The saved glossary on resume; otherwise the fresh one, unsaved.
-pub fn prepare_job_glossary_controlled(
+/// The saved glossary on resume; otherwise the fresh one, unsaved. The names
+/// already translated in `files` become its rules.
+pub fn prepare_job_glossary_controlled<'a>(
     data: &Path,
     job: &JobDir,
     offline: bool,
-    files: &[moru_translate::LaneFile],
+    files: impl IntoIterator<Item = &'a moru_translate::LaneFile>,
     stop: impl Fn() -> bool,
 ) -> Result<Option<JobGlossary>, String> {
     if stop() {

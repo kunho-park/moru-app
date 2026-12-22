@@ -83,6 +83,9 @@ fn main() {
             "chat_cancel",
             "update_watch",
             "update_install",
+            "scope_preview",
+            "job_scope",
+            "set_job_scope",
         ]),
     ))
     .expect("building the moru desktop manifest");

@@ -130,7 +130,7 @@ fn expire(wb: &Workbench) {
 }
 
 async fn start(wb: &Workbench) -> crate::jobs::JobResult {
-    wb.start_job("en_us".into(), "ko_kr".into(), false, None, |_| {})
+    wb.start_job("en_us".into(), "ko_kr".into(), false, None, None, |_| {})
         .await
         .unwrap()
 }
@@ -222,6 +222,7 @@ async fn a_resumed_job_keeps_its_saved_glossary_and_reads_nothing() {
                 "en_us".into(),
                 "ko_kr".into(),
                 false,
+                None,
                 None,
                 move |event| match event {
                     JobEvent::Started { control_id, .. } => {
@@ -319,11 +320,18 @@ async fn stopping_during_the_read_stops_the_job_and_leaves_the_pair_due() {
     let scenario = async {
         let slot = control.clone();
         let cancelled = wb
-            .start_job("en_us".into(), "ko_kr".into(), false, None, move |event| {
-                if let JobEvent::Started { control_id, .. } = event {
-                    *lock(&slot) = Some(control_id.to_owned());
-                }
-            })
+            .start_job(
+                "en_us".into(),
+                "ko_kr".into(),
+                false,
+                None,
+                None,
+                move |event| {
+                    if let JobEvent::Started { control_id, .. } = event {
+                        *lock(&slot) = Some(control_id.to_owned());
+                    }
+                },
+            )
             .await
             .unwrap();
         assert_eq!(cancelled.job.state, JobState::Cancelled);

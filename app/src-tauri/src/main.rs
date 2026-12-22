@@ -21,12 +21,14 @@ use moru_desktop::{
     ToolStream,
 };
 use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
+use moru_desktop::{JobScope, ScopePreview};
 use moru_desktop::{LauncherId, LauncherList};
 use moru_desktop::{
     PictureMode, PictureOriginal, PicturePreview, PictureRegion, WorldChange, WorldProposal,
     WorldScan,
 };
 use moru_desktop::{UpdateView, Updates};
+use moru_translate::Scope;
 use moru_translate::TermMessage;
 use moru_translate::review::{
     AiReview, ManualEdit, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow, ReviewTerm, RowId,
@@ -214,6 +216,9 @@ commands! {
     previous_translation(folder: String, source: String, target: String) -> Option<moru_desktop::PreviousPreview>;
     chat_reply(call: Uuid, reply: ToolReply) -> ();
     chat_cancel(turn: Uuid) -> ();
+    scope_preview(scope: Scope) -> ScopePreview;
+    job_scope(id: String) -> JobScope;
+    set_job_scope(id: String, scope: Scope) -> Job;
 }
 
 #[tauri::command]
@@ -248,6 +253,7 @@ async fn start_job(
     target: String,
     allow_upload: Option<bool>,
     slow: Option<bool>,
+    scope: Option<Scope>,
     on_event: Channel,
 ) -> Result<JobResult, String> {
     backend
@@ -257,6 +263,7 @@ async fn start_job(
             target,
             allow_upload.unwrap_or(false),
             slow,
+            scope,
             move |event| send_job(&on_event, &event),
         )
         .await
@@ -547,6 +554,9 @@ fn main() -> std::process::ExitCode {
             chat_cancel,
             update_watch,
             update_install,
+            scope_preview,
+            job_scope,
+            set_job_scope,
         ])
         .run(context)
         .expect("starting the moru desktop window");

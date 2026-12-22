@@ -192,6 +192,7 @@ async fn restart_private_job(withdraw_on_resume: bool) {
                     "ko_kr".into(),
                     withdraw_on_resume,
                     None,
+                    None,
                     pause_on_batch(wb.clone()),
                 )
                 .await
@@ -325,6 +326,7 @@ async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
                     "ko_kr".into(),
                     false,
                     None,
+                    None,
                     pause_on_batch(wb.clone()),
                 )
                 .await
@@ -432,6 +434,7 @@ async fn scan_pause_is_resumable_and_stale_control_cannot_stop_the_next_run() {
             "ko_kr".into(),
             true,
             None,
+            None,
             move |event| match event {
                 JobEvent::Started {
                     control_id, job, ..
@@ -513,20 +516,27 @@ async fn new_jobs_take_the_translation_settings_and_keep_a_ceiling_moved_mid_run
     let saved = token.clone();
     let controls = wb.clone();
     let paused = wb
-        .start_job("en_us".into(), "ko_kr".into(), false, None, move |event| {
-            if let JobEvent::Started {
-                control_id, job, ..
-            } = event
-            {
-                assert_eq!(job.max_concurrent, 6);
-                assert!(controls.set_job_concurrency(control_id, 0).is_err());
-                assert!(controls.set_job_concurrency(control_id, 33).is_err());
-                // Moved before the lane starts, then paused: the job keeps it.
-                controls.set_job_concurrency(control_id, 2).unwrap();
-                controls.pause_job(control_id).unwrap();
-                saved.set(control_id.to_owned()).unwrap();
-            }
-        })
+        .start_job(
+            "en_us".into(),
+            "ko_kr".into(),
+            false,
+            None,
+            None,
+            move |event| {
+                if let JobEvent::Started {
+                    control_id, job, ..
+                } = event
+                {
+                    assert_eq!(job.max_concurrent, 6);
+                    assert!(controls.set_job_concurrency(control_id, 0).is_err());
+                    assert!(controls.set_job_concurrency(control_id, 33).is_err());
+                    // Moved before the lane starts, then paused: the job keeps it.
+                    controls.set_job_concurrency(control_id, 2).unwrap();
+                    controls.pause_job(control_id).unwrap();
+                    saved.set(control_id.to_owned()).unwrap();
+                }
+            },
+        )
         .await
         .unwrap();
     assert_eq!(paused.job.state, JobState::Paused);
@@ -576,7 +586,7 @@ async fn decline_then_withdraw_and_stop_during_native_approval() {
     })
     .await;
     let declined = wb
-        .start_job("en_us".into(), "ko_kr".into(), true, None, |_| {})
+        .start_job("en_us".into(), "ko_kr".into(), true, None, None, |_| {})
         .await;
     assert!(declined.is_err());
     let mut jobs = wb.workspace_state().await.unwrap().jobs;
@@ -621,15 +631,22 @@ async fn decline_then_withdraw_and_stop_during_native_approval() {
     let run = {
         let wb = wb.clone();
         tokio::spawn(async move {
-            wb.start_job("en_us".into(), "ko_kr".into(), true, None, move |event| {
-                if let JobEvent::Started {
-                    job, control_id, ..
-                } = event
-                {
-                    assert!(!job.auto_publish);
-                    saved.set((job.id.clone(), control_id.to_owned())).unwrap();
-                }
-            })
+            wb.start_job(
+                "en_us".into(),
+                "ko_kr".into(),
+                true,
+                None,
+                None,
+                move |event| {
+                    if let JobEvent::Started {
+                        job, control_id, ..
+                    } = event
+                    {
+                        assert!(!job.auto_publish);
+                        saved.set((job.id.clone(), control_id.to_owned())).unwrap();
+                    }
+                },
+            )
             .await
         })
     };
@@ -683,6 +700,7 @@ async fn preparation_escalates_pause_to_cancel_before_admission() {
                 "ko_kr".into(),
                 false,
                 None,
+                None,
                 move |event| match event {
                     JobEvent::Started { control_id, .. } => {
                         control.set(control_id.to_owned()).unwrap()
@@ -721,7 +739,7 @@ async fn changed_selection_is_rescanned_and_failed_setup_releases_the_job() {
     fs::remove_file(Path::new(&preview.folder).join("kubejs/assets/fixture/lang/en_us.json"))
         .unwrap();
     let result = wb
-        .start_job("en_us".into(), "ko_kr".into(), true, None, |_| {})
+        .start_job("en_us".into(), "ko_kr".into(), true, None, None, |_| {})
         .await;
     assert!(matches!(result, Err(message) if message.contains("No supported source entries")));
     let job = wb.workspace_state().await.unwrap().jobs.pop().unwrap();
@@ -754,15 +772,22 @@ async fn waiting_for_another_scan_is_interruptible_without_unlocking_its_cache()
     let worker = wb.clone();
     let run = tokio::spawn(async move {
         worker
-            .start_job("en_us".into(), "ko_kr".into(), false, None, move |event| {
-                if let JobEvent::Started { control_id, .. } = event {
-                    lock(&send)
-                        .take()
-                        .unwrap()
-                        .send(control_id.to_owned())
-                        .unwrap();
-                }
-            })
+            .start_job(
+                "en_us".into(),
+                "ko_kr".into(),
+                false,
+                None,
+                None,
+                move |event| {
+                    if let JobEvent::Started { control_id, .. } = event {
+                        lock(&send)
+                            .take()
+                            .unwrap()
+                            .send(control_id.to_owned())
+                            .unwrap();
+                    }
+                },
+            )
             .await
     });
     let id = tokio::time::timeout(Duration::from_secs(5), waiting)
@@ -795,7 +820,7 @@ async fn changing_launcher_version_during_approval_never_admits_a_request() {
     .await;
     fs::write(manifest, metadata("1.21.1")).unwrap();
     let result = wb
-        .start_job("en_us".into(), "ko_kr".into(), true, None, |event| {
+        .start_job("en_us".into(), "ko_kr".into(), true, None, None, |event| {
             assert!(!matches!(
                 event,
                 JobEvent::Lane(LaneEvent::BatchStarted { .. })
@@ -1279,7 +1304,7 @@ async fn a_vanilla_game_folder_runs_private_even_with_publishing_on() {
             .name
             .is_none()
     );
-    let run = wb.start_job("en_us".into(), "ko_kr".into(), true, None, |event| {
+    let run = wb.start_job("en_us".into(), "ko_kr".into(), true, None, None, |event| {
         if let JobEvent::Started { job, .. } = event {
             assert!(!job.auto_publish);
         }
@@ -1365,7 +1390,7 @@ async fn the_bundled_tutorial_translates_and_saves_its_export() {
     wb.scan_selected("en_us".into(), "ko_kr".into())
         .await
         .unwrap();
-    let run = wb.start_job("en_us".into(), "ko_kr".into(), true, None, |_| {});
+    let run = wb.start_job("en_us".into(), "ko_kr".into(), true, None, None, |_| {});
     tokio::select! {
         () = serve(model, "200 OK", "application/x-ndjson", echo_reply) => unreachable!(),
         result = tokio::time::timeout(Duration::from_secs(30), run) => {

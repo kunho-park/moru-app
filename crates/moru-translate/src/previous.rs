@@ -172,14 +172,14 @@ impl Previous {
     /// Which rows of `files` the sources translate, trying them in order: a
     /// row goes to the first source whose lock has its unchanged source text
     /// with a translation that passes. `None` when stopped.
-    pub fn decide(
+    pub fn decide<'a>(
         sources: &[Source],
-        files: &[LaneFile],
+        files: impl IntoIterator<Item = &'a LaneFile>,
         naming: &OutputConfig,
         stop: impl Fn() -> bool,
     ) -> Option<Previous> {
         let target = naming.target_locale.as_str();
-        let mut named = Vec::with_capacity(files.len());
+        let mut named = Vec::new();
         // Files with one name share it in a lock; the first text of a key
         // is the one compared, as the first file is the one a lock keeps.
         let mut scanned: BTreeMap<String, Entries> = BTreeMap::new();

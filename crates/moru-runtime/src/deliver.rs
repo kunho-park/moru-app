@@ -10,6 +10,7 @@ use moru_core::golden::validate_relative_path;
 use moru_core::lock::{self, Modpack, Origin};
 use moru_core::output::{self, FileOutput, OutputConfig, mcmeta};
 use moru_core::scanner::{Scanner, minecraft_version, mod_category};
+use moru_core::text::{one_line, prefix};
 use moru_translate::job::RESULT_FILE;
 use moru_translate::review::{Review, ReviewFilter, Withheld};
 use moru_translate::{
@@ -64,18 +65,24 @@ impl PackName {
     }
 }
 
-/// The longest base name, in characters and UTF-8 bytes, so the folder and
-/// every file in it stay inside each host's name and path limits. The pack
-/// name gives way first; a version is cut at `VERSION_CHARS`.
-const BASE_CHARS: usize = 64;
-const BASE_BYTES: usize = 160;
-const VERSION_CHARS: usize = 24;
+/// The longest file and folder names before ` Bilingual Overrides.zip`, in the
+/// UTF-16 units Windows counts. Its paths end at 259, and the app's own export
+/// folder below a 20-character account name, the longest there is, takes 108:
+/// 108 + 40 + 1 + 84 + 24 = 257.
+const FILE_UNITS: usize = 84;
+const FOLDER_UNITS: usize = 40;
+/// Linux and macOS end a name at 255 UTF-8 bytes; the longest addition is
+/// ` 원문 병기 덮어쓰기.zip` with 31.
+const NAME_BYTES: usize = 200;
+/// The pack name gives way first; a version only past this.
+const VERSION_UNITS: usize = 24;
 
 /// Export file and folder names in the language the pack translates into:
 /// the game's resource-pack list shows a ZIP's file name.
 struct Names {
-    /// `<pack> 한글패치 <version>`: the folder and the resource pack.
+    /// `<pack> 한글패치 <version>`, for the files and, shorter, their folder.
     base: String,
+    folder: String,
     /// 한글패치 for Korean, else the language's own name.
     language: String,
     overrides: &'static str,
@@ -98,25 +105,24 @@ impl Names {
         } else {
             clean(mcmeta::language_name(&locale).unwrap_or(locale.as_str()))
         };
-        let tail = match pack.version.as_deref().map(clean) {
-            Some(version) if !version.is_empty() => {
-                format!("{language} {}", cut(&version, VERSION_CHARS, BASE_BYTES))
-            }
-            _ => language.clone(),
+        let version = pack.version.as_deref().map(clean).unwrap_or_default();
+        let tail = match cut(&version, VERSION_UNITS, NAME_BYTES) {
+            "" => language.clone(),
+            version => format!("{language} {version}"),
         };
         let name = clean(&pack.name);
-        let name = cut(
-            &name,
-            BASE_CHARS.saturating_sub(tail.chars().count() + 1),
-            BASE_BYTES.saturating_sub(tail.len() + 1),
-        );
-        let base = if name.is_empty() {
-            tail
-        } else {
-            format!("{name} {tail}")
+        let within = |units: usize| {
+            let name = cut(
+                &name,
+                units.saturating_sub(tail.encode_utf16().count() + 1),
+                NAME_BYTES.saturating_sub(tail.len() + 1),
+            );
+            // A long language and version alone can fill a folder's name.
+            portable(cut(&joined(name, &tail), units, NAME_BYTES).to_owned())
         };
         Self {
-            base: portable(base),
+            base: within(FILE_UNITS),
+            folder: within(FOLDER_UNITS),
             language,
             overrides,
             bilingual,
@@ -139,11 +145,8 @@ impl Names {
 
     /// `<namespace> 한글패치.zip`, numbered from ` (2)` while `taken` holds it.
     fn mod_pack(&self, namespace: &str, taken: &mut HashSet<String>) -> String {
-        let stem = format!(
-            "{} {}",
-            cut(namespace, BASE_CHARS, BASE_BYTES),
-            self.language
-        );
+        let namespace = clean(namespace);
+        let stem = joined(cut(&namespace, FILE_UNITS, NAME_BYTES), &self.language);
         let mut n = 1;
         loop {
             let name = portable(numbered(&stem, n) + ".zip");
@@ -155,7 +158,15 @@ impl Names {
     }
 
     fn folder(&self, n: usize) -> String {
-        numbered(&self.base, n)
+        numbered(&self.folder, n)
+    }
+}
+
+fn joined(name: &str, tail: &str) -> String {
+    if name.is_empty() {
+        tail.to_owned()
+    } else {
+        format!("{name} {tail}")
     }
 }
 
@@ -167,40 +178,62 @@ fn numbered(stem: &str, n: usize) -> String {
     }
 }
 
-/// Text every supported host keeps in a file name: characters Windows
-/// reserves, controls and whitespace become single spaces, bidi controls
-/// go, and no dot or space starts or ends it.
+/// Text every supported host keeps in a file name: one line, with a space
+/// for each character Windows reserves and no dot or space at either end.
 fn clean(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
-            continue;
-        }
-        if c.is_whitespace()
-            || c.is_control()
-            || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        {
-            if !out.ends_with(' ') {
-                out.push(' ');
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out.trim_matches([' ', '.']).to_owned()
+    let allowed = text.replace(['<', '>', ':', '"', '/', '\\', '|', '?', '*'], " ");
+    one_line(&allowed).trim_matches([' ', '.']).to_owned()
 }
 
-/// The longest prefix within `chars` characters and `bytes` UTF-8 bytes,
-/// without a dot or space left at its end.
-fn cut(text: &str, chars: usize, bytes: usize) -> &str {
-    let end = text
-        .char_indices()
-        .map(|(start, c)| start + c.len_utf8())
-        .take(chars)
-        .take_while(|&end| end <= bytes)
-        .last()
-        .unwrap_or(0);
-    text[..end].trim_end_matches([' ', '.'])
+/// `text` within `units` and `bytes` ([`prefix`]). What has to go goes in
+/// whole words and whole brackets, and leaves no separator behind.
+fn cut(text: &str, units: usize, bytes: usize) -> &str {
+    let mut kept = prefix(text, units, bytes);
+    if kept.len() == text.len() {
+        return text;
+    }
+    // A name without spaces, or one long word, is cut where the limit falls.
+    if !text[kept.len()..].starts_with(' ')
+        && let Some(space) = kept.rfind(' ')
+        && space >= kept.len() / 2
+    {
+        kept = &kept[..space];
+    }
+    while let Some((at, bracket)) = open_bracket(kept) {
+        kept = match &kept[..at] {
+            // The whole name is in brackets: only the opening one goes.
+            "" => kept[bracket.len_utf8()..].trim_start(),
+            before => before,
+        };
+    }
+    kept.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || (c.is_ascii_punctuation() && !")]}'!".contains(c))
+            || "–—·•".contains(c)
+    })
+}
+
+/// The first bracket nothing closes, and where it stands.
+fn open_bracket(text: &str) -> Option<(usize, char)> {
+    const PAIRS: [(char, char); 8] = [
+        ('(', ')'),
+        ('[', ']'),
+        ('{', '}'),
+        ('（', '）'),
+        ('［', '］'),
+        ('【', '】'),
+        ('「', '」'),
+        ('『', '』'),
+    ];
+    let mut open: Vec<(usize, char, char)> = Vec::new();
+    for (at, c) in text.char_indices() {
+        if let Some(&(_, close)) = PAIRS.iter().find(|(bracket, _)| *bracket == c) {
+            open.push((at, c, close));
+        } else if open.last().is_some_and(|&(_, _, close)| close == c) {
+            open.pop();
+        }
+    }
+    open.first().map(|&(at, bracket, _)| (at, bracket))
 }
 
 /// A Win32 device name keeps its meaning before an extension (`con.x.zip`),
@@ -834,8 +867,8 @@ fn mod_packs(
         packs.push(ModUpload {
             curseforge_id: identity.project_id,
             curseforge_file_id: Some(identity.file_id),
-            name: (!name.is_empty()).then(|| utf16_prefix(name, 200)),
-            version: (!version.is_empty()).then(|| utf16_prefix(version, 100)),
+            name: (!name.is_empty()).then(|| prefix(name, 200, usize::MAX).to_owned()),
+            version: (!version.is_empty()).then(|| prefix(version, 100, usize::MAX).to_owned()),
             game_versions,
             loader: share.loader.clone(),
             stats: PackStats {
@@ -852,18 +885,6 @@ fn mod_packs(
         });
     }
     Ok((packs, skipped, failed))
-}
-
-/// The longest prefix of `text` within `units` UTF-16 code units, the unit
-/// the site's limits count in.
-fn utf16_prefix(text: &str, units: usize) -> String {
-    let mut used = 0;
-    text.chars()
-        .take_while(|c| {
-            used += c.len_utf16();
-            used <= units
-        })
-        .collect()
 }
 
 /// Register the mod packs in batches the site accepts. A failed batch
@@ -1569,16 +1590,6 @@ mod tests {
             "_CON.v2 한글패치 덮어쓰기.zip"
         );
         assert_eq!(all("ko_kr", "???", Some("2.0"))[0], "한글패치 2.0.zip");
-        // A long pack name gives way to the language and version.
-        let long = all("ko_kr", &"가".repeat(200), Some(&"9".repeat(40)));
-        assert_eq!(
-            long[4],
-            format!("{} 한글패치 {}", "가".repeat(34), "9".repeat(24))
-        );
-        assert_eq!(long[4].chars().count(), BASE_CHARS);
-        for name in long {
-            assert!(name.len() <= 255 && validate_relative_path(&name).is_ok());
-        }
 
         // A mod named like the pack, or like a Windows device, keeps a usable name.
         let names = Names::new(
@@ -1600,6 +1611,75 @@ mod tests {
             ja.mod_pack("alpha", &mut HashSet::new()),
             "alpha 日本語.zip"
         );
+    }
+
+    #[test]
+    fn a_long_pack_name_ends_with_a_whole_word_and_leaves_no_bracket_open() {
+        let file = |name: &str, version: &str| {
+            let version = (!version.is_empty()).then(|| version.to_owned());
+            let name = name.to_owned();
+            Names::new("ko_kr", &PackName { name, version }).zip(false, false)
+        };
+        const WAR: &str =
+            "The Last War - TaCZ Guns And Adventure (Survival Horror Zombie Apocalypse)";
+        for (name, version, expected) in [
+            (
+                WAR,
+                "1.20.1-63.0.0",
+                "The Last War - TaCZ Guns And Adventure 한글패치 1.20.1-63.0.0.zip",
+            ),
+            // Short enough: nothing is touched, whatever it looks like.
+            (
+                "Remain [Zombie + SCP Apocalypse (Beta",
+                "",
+                "Remain [Zombie + SCP Apocalypse (Beta 한글패치.zip",
+            ),
+            (
+                "The Longest Modpack Name Anybody Ever Came Up With For Fun - Reforged and Remastered",
+                "1.0",
+                "The Longest Modpack Name Anybody Ever Came Up With For Fun - Reforged and 한글패치 1.0.zip",
+            ),
+            (
+                "(The Longest Modpack Name Anybody Ever Came Up With For Fun, Reforged and Remastered)",
+                "",
+                "The Longest Modpack Name Anybody Ever Came Up With For Fun, Reforged and 한글패치.zip",
+            ),
+        ] {
+            assert_eq!(file(name, version), expected);
+        }
+        // A name without spaces is cut between characters, never inside one.
+        let astronauts = file(&"👩\u{200d}🚀".repeat(40), "2");
+        assert_eq!(
+            astronauts,
+            format!("{} 한글패치 2.zip", "👩\u{200d}🚀".repeat(15))
+        );
+        assert_eq!(
+            file(&"각".repeat(200), &"9".repeat(40)),
+            format!("{} 한글패치 {}.zip", "각".repeat(54), "9".repeat(24))
+        );
+
+        // The app's own export folder below the longest Windows account name.
+        let root = r"C:\Users\\AppData\Local\gg.moru.workbench\jobs\\exports\".len() + 20 + 32;
+        for target in ["ko_kr", "ja_jp", "en_us", "id_id", "xx_yy"] {
+            for name in ["W", "가", "👩\u{200d}🚀", "word "] {
+                let names = Names::new(
+                    target,
+                    &PackName {
+                        name: name.repeat(300),
+                        version: Some("1.20.1-63.0.0-hotfix.2024.12".into()),
+                    },
+                );
+                let folder = names.folder(1);
+                for file in [names.zip(true, true), names.zip(false, false)] {
+                    let units = |text: &str| text.encode_utf16().count();
+                    assert!(root + units(&folder) + 1 + units(&file) <= 259, "{file}");
+                    for name in [&file, &names.folder(1000)] {
+                        assert!(name.len() <= 255, "{name}");
+                        validate_relative_path(name).unwrap();
+                    }
+                }
+            }
+        }
     }
 
     #[test]

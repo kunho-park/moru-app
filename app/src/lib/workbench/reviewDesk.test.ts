@@ -1,8 +1,7 @@
 import { expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
-import type * as Reactivity from 'svelte/reactivity';
-import { rowKey, type AiReview, type DesktopClient, type RetranslateEvent, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
+import type { AiReview, AiReviewEnd, AiReviewEvent, DesktopClient, RetranslateEvent, ReviewPreview, ReviewRow, RowId, Usage } from './ipc';
 
 // Compile runes modules (`*.svelte.ts`) so the real review desk runs here.
 plugin({
@@ -16,92 +15,94 @@ plugin({
 });
 // Dynamic: the compile plugin above must be registered before the module loads.
 const { ReviewDesk } = await import('./ReviewDesk.svelte');
-// Bun resolves `svelte/reactivity` to the server build, whose sets are plain
-// `Set`s; the desk's queue follows the rows it has seen through the browser's,
-// so its path is picked here.
-const browser = Bun.resolveSync('svelte/reactivity', import.meta.dir).replace(/index-server\.js$/, 'index-client.js');
-const { SvelteSet } = await import(browser) as typeof Reactivity;
 
-const tooLarge = 'The selected review text is too large for one request; select fewer or shorter rows.';
 const row = (n: number): ReviewRow => ({
   id: { file: 'config/ftbquests/quests/chapters/ores.snbt', key: `quest.${n}`, source_digest: `d${n}` },
   source_text: `Stage ${n}`, translated_text: `단계 ${n}`, status: n % 2 ? 'warning' : 'failed',
   errors: ['Missing argument'], revision: 0, reviewed: false, changed: false,
 });
 const rows = Array.from({ length: 120 }, (_, n) => row(n));
-const keys = (ids: RowId[]) => ids.map(id => id.key);
-const review = (reviewed: RowId[], merge_error: string | null = null): AiReview => ({
-  model: 'anthropic/claude-fixture', merge_model: merge_error ? 'anthropic/claude-merger' : null, merge_error, rows: reviewed,
-  preview: { job: null, changes: [], failures: [] }, findings: reviewed.map(id => ({ id, category: 'style' as const, changed: false })), switches: [],
+const usage: Usage = { calls: 1, input: 10, output: 5, cache_read: 0, cache_write: 0, cost: 0.01 };
+/** A run that suggests a fix for every row it was given. */
+const run = (asked: RowId[], failures: ReviewPreview['failures'] = []): AiReview => ({
+  model: 'anthropic/claude-fixture', merge_model: null, merge_error: null, rows: asked, switches: [],
+  preview: { job: 'stamp', failures, changes: asked.map(id => ({ id, before: 'before', after: `fixed ${id.key}`, revision: 0, issues: [], baseline: null })) },
+  findings: asked.map(id => ({ id, category: 'style' as const, changed: true })),
 });
+type Queue = { rows: RowId[] | null; emit: (event: AiReviewEvent) => void };
 
-type Sent = { rows: RowId[]; queue: RowId[]; approval: string | null };
-/** A desk over `rows` whose native review answers each request with `answer`. */
-function desk(answer: (sent: Sent, emit: (event: { approval: string }) => void) => AiReview) {
-  const sent: Sent[] = [];
+/** A desk over `rows` whose native side keeps what `review` finds, as the app does. */
+function desk(review: (queue: Queue) => Promise<AiReviewEnd>) {
+  const calls: { command: string; args: Record<string, unknown> }[] = [];
+  let kept: AiReview | null = null;
   const client = {
     kind: 'native',
-    async call(command: string, args: Sent, onEvent?: (event: { approval: string }) => void) {
-      if (command === 'review_rows') return rows;
-      if (command === 'review_batches') return [];
-      if (command === 'review_ai') {
-        sent.push(args);
-        return answer(args, event => onEvent?.(event));
+    async call(command: string, args: Record<string, unknown>, onEvent?: (event: AiReviewEvent) => void) {
+      calls.push({ command, args });
+      switch (command) {
+        case 'review_rows': return rows;
+        case 'review_batches': return [];
+        case 'review_ai_saved': return kept;
+        case 'review_ai_dismiss': return kept = null;
+        case 'pause_job': case 'cancel_job': return null;
+        case 'review_ai': return review({ rows: args.rows as RowId[] | null, emit: event => {
+          if (event.event === 'found') kept = event.review;
+          onEvent?.(event);
+        } });
+        default: throw new Error(`unexpected ${command}`);
       }
-      throw new Error(`unexpected ${command}`);
     },
   } as unknown as DesktopClient;
-  const d = new ReviewDesk(client, 'job-1');
-  d.aiSeen = new SvelteSet<string>();
-  return { desk: d, sent };
+  return { desk: new ReviewDesk(client, 'job-1'), calls };
 }
 
-test('a row too large for any request is left out alone, and the queue goes on after it', async () => {
-  let first = true;
-  const { desk: d, sent } = desk(({ rows: asked }) => {
-    if (first) { first = false; throw tooLarge; }
-    return review(asked.slice(0, 30));
+test('one start goes through every run, and its suggestions add up to one apply', async () => {
+  const ids = rows.map(r => r.id);
+  const failed = ids.slice(96, 100).map(id => ({ id, errors: ['Invalid AI review response'] }));
+  const { desk: d, calls } = desk(async ({ emit }) => {
+    emit({ event: 'control', control_id: 'job-1:queue' });
+    emit({ event: 'found', review: run(ids.slice(0, 96)) });
+    emit({ event: 'progress', done: 96, total: 120, failed: 0, usage });
+    expect([d.aiRun?.done, d.aiRun?.total, d.aiRun?.usage?.cost, d.aiApplicable.length]).toEqual([96, 120, 0.01, 96]);
+    emit({ event: 'found', review: run(ids.slice(100), failed) });
+    emit({ event: 'progress', done: 120, total: 120, failed: 4, usage });
+    return { reviewed: 116, failed: 4, left: 0, usage, stopped: null };
   });
   await d.reload();
   d.requestAI();
-  expect(d.aiNext).toHaveLength(96);
-
+  expect(d.aiNext).toHaveLength(120);
   await d.reviewAI('anthropic/claude-fixture');
-  // One request: no smaller retry, which could only fail the same way.
-  expect(sent).toHaveLength(1);
-  expect(sent[0]!.rows).toHaveLength(96);
-  expect(d.aiError).toBe(tooLarge);
-  expect(d.aiTooLarge).toBe(true);
-  expect([...d.aiSeen]).toEqual([rowKey(rows[0]!.id)]);
-  expect([d.aiDone, d.aiTotal]).toEqual([1, 120]);
-  expect(d.aiNext[0]?.id.key).toBe('quest.1');
-
-  // The next round starts at the row after it, and the queue it sends starts there too.
-  await d.reviewAI('anthropic/claude-fixture');
-  expect(keys(sent[1]!.rows)).toEqual(keys(rows.slice(1, 97).map(r => r.id)));
-  expect(keys(sent[1]!.queue)).toEqual(keys(rows.slice(1).map(r => r.id)));
-  expect([d.aiError, d.aiTooLarge]).toEqual([null, false]);
-  expect([d.aiDone, d.aiNext[0]?.id.key]).toEqual([31, 'quest.31']);
+  // Nobody picked rows: the app decides which are left.
+  expect(calls.filter(call => call.command === 'review_ai').map(call => call.args.rows)).toEqual([null]);
+  expect([d.aiRun, d.aiError, d.aiApplicable.length, d.aiResult?.preview.failures.length]).toEqual([null, null, 116, 4]);
+  // Only what got no answer is left for another start.
+  expect(d.aiNext.map(r => r.id)).toEqual(failed.map(f => f.id));
 });
 
-test('a round counts the rows its run reviewed, not the rows it sent', async () => {
-  const during: number[] = [];
-  const { desk: d, sent } = desk(({ rows: asked }, emit) => {
-    during.push(d.aiAttempted);
-    emit({ approval: 'queue-token' });
-    return review(asked.slice(0, 24), 'Invalid AI review response: expected value at line 1 column 1');
+test('stopping waits for what was sent, a second press does not, and what came is kept', async () => {
+  let end!: (result: AiReviewEnd) => void;
+  const { desk: d, calls } = desk(({ emit }) => {
+    emit({ event: 'control', control_id: 'job-1:queue' });
+    emit({ event: 'found', review: run(rows.slice(0, 24).map(r => r.id)) });
+    return new Promise(resolve => { end = resolve; });
   });
   await d.reload();
   d.requestAI();
-  await d.reviewAI('anthropic/claude-fixture');
-  // While the run goes, the rows sent; then the rows it took.
-  expect(during).toEqual([96]);
-  expect(d.aiAttempted).toBe(24);
-  expect(d.aiResult?.merge_error).toStartWith('Invalid AI review response');
-  expect([d.aiDone, d.aiNext[0]?.id.key]).toEqual([24, 'quest.24']);
-  // The queue's approval rides along with the next round.
-  await d.reviewAI('anthropic/claude-fixture');
-  expect(sent.map(s => s.approval)).toEqual([null, 'queue-token']);
+  const reviewed = d.reviewAI('anthropic/claude-fixture');
+  await d.stopAI();
+  expect(d.aiRun?.stopping).toBe('pause');
+  await d.stopAI();
+  await d.stopAI();
+  expect(calls.filter(call => call.command.endsWith('_job')).map(call => call.command)).toEqual(['pause_job', 'cancel_job']);
+  end({ reviewed: 24, failed: 0, left: 96, usage, stopped: null });
+  await reviewed;
+  expect([d.busy, d.aiEnd?.left, d.aiApplicable.length, d.aiNext.length]).toEqual([null, 96, 24, 96]);
+
+  // Another visit to the job finds them again; dropped, they are gone.
+  await d.reload();
+  expect(d.aiApplicable).toHaveLength(24);
+  await d.dismissAI();
+  expect(d.aiApplicable).toHaveLength(0);
 });
 
 test('a retranslation shows the model its chain moved to, then keeps it with the draft it made', async () => {

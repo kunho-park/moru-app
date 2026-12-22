@@ -38,8 +38,8 @@
   let next = $derived(d?.aiNext.length ?? 0);
   // What each chain moved to in this round, the reviewer's and the merge model's: the model that answered.
   let switched = $derived(Object.entries(Object.fromEntries(d?.aiResult?.switches.map(s => [s.role, s.to]) ?? [])));
-  // Once a round has gone out, the header shows how far the queue has come.
-  let detail = $derived(d?.aiQueue ? `${wb.number(d.aiDone)} / ${wb.number(d.aiTotal)} ${t.rows}` : model ? modelName(model) : wb.text.noModel);
+  // While it goes, the header shows how far it has come.
+  let detail = $derived(d?.aiRun ? `${wb.number(d.aiRun.done)} / ${wb.number(d.aiRun.total)} ${t.rows}` : model ? modelName(model) : wb.text.noModel);
   const clock = createSubscriber(update => {
     const timer = setInterval(update, 1000);
     return () => clearInterval(timer);
@@ -63,15 +63,16 @@
     </div>
     {#if d.aiError}<Notice text={wb.text} notice={{title:'error', cause:diagnostic(d.aiError, t) ?? undefined, detail:d.aiError}} dismiss={() => { if (d) d.aiError = null; }} />{/if}
     {#if d.busy === 'ai'}
-      <div class="card" role="status"><b>{t.inspecting}</b><span>{wb.number(d.aiAttempted)} {t.rows} · {modelName(d.aiModel)}</span></div>
+      <div class="card" role="status"><b>{t.inspecting}</b><span>{modelName(d.aiModel)}{#if d.aiRun?.usage?.cost}{` · ${wb.money(d.aiRun.usage.cost)}`}{/if}{#if d.aiRun?.failed}{` · ${wb.text.failed} ${wb.number(d.aiRun.failed)}`}{/if}</span>
+        <div class="acts"><button class="control" disabled={!d.aiRun?.control || d.aiRun.stopping === 'cancel'} onclick={() => d?.stopAI()}>{d.aiRun?.stopping ? t.stopNow : t.stop}</button></div></div>
     {:else if d.aiConsent}
       <div class="card">
         <b>{t.ai}{next ? ` · ${wb.number(next)} ${t.rows}` : ''}</b>
         {#if !d.loaded}{#if d.busy}<span role="status">{wb.text.reviewBusy}</span>{:else}<div class="acts"><button class="control" onclick={() => d?.reload()}>{wb.text.refresh}</button></div>{/if}
         {:else if !next}<span>{d.aiScope ? t.noEligible : t.noIssues}</span>
         {:else}
-          <div class="facts"><span>{d.aiScope ? wb.text.selected : t.issues} {wb.number(d.aiTotal)}</span><span title={model}>{model ? modelName(model) : wb.text.noModel}</span></div>
-          <details><summary>{t.candidates} · {wb.number(next)}</summary><ul class="scope-list">{#each d.aiNext as r (rowKey(r.id))}<li><code>{r.id.file} · {r.id.key}</code></li>{/each}</ul></details>
+          <div class="facts"><span>{d.aiScope ? wb.text.selected : t.issues} {wb.number(next)}</span><span title={model}>{model ? modelName(model) : wb.text.noModel}</span></div>
+          <details><summary>{t.candidates} · {wb.number(next)}</summary><ul class="scope-list">{#each d.aiNext.slice(0, 100) as r (rowKey(r.id))}<li><code>{r.id.file} · {r.id.key}</code></li>{/each}</ul></details>
         {/if}
         <div class="acts"><button class="control primary" disabled={!!d.busy || !model || !d.loaded || !next || job.is_mock} onclick={inspect}>{t.inspect}{next ? ` · ${wb.number(next)}` : ''}</button><button class="control quiet" disabled={d.busy === 'save'} onclick={() => { if (d) d.aiConsent = false; }}>{wb.text.cancel}</button></div>
       </div>
@@ -81,6 +82,7 @@
         {#each switched as [role, to] (role)}
           <p class="switched" title={to}>{role === 'review_merge' ? `${wb.text.review_merge_model} · ` : ''}{wb.text.model_switched} · <strong>{modelName(to)}</strong></p>
         {/each}
+        {#if d.aiEnd?.stopped && d.aiEnd.stopped.reason !== 'user'}<p class="switched">{wb.text[d.aiEnd.stopped.reason]}</p>{/if}
         {#if d.aiResult.merge_error}<Notice text={wb.text} notice={{title:'error', cause:t.mergeFailed, detail:d.aiResult.merge_error}} />{/if}
         {#if total}
           <div class="groups" role="region" aria-label={t.findings}>{#each d.aiGroups as [category, changes] (category)}
@@ -107,12 +109,11 @@
             <button class="control" disabled={!!d.busy} onclick={choose}>{t.choose}</button>
           {/if}
         </div>{/if}
-        {#if next}{#if !choosing}<div class="acts"><button class={['control', { primary: !d.aiApplicable.length }]} disabled={!!d.busy || !model || job.is_mock} onclick={inspect}>{wb.text.next} · {wb.number(next)} {t.rows}</button></div>{/if}
+        {#if next}{#if !choosing}<div class="acts"><button class={['control', { primary: !d.aiApplicable.length }]} disabled={!!d.busy || !model || job.is_mock} onclick={inspect}>{t.inspect} · {wb.number(next)}</button></div>{/if}
         {:else}<button class="again" disabled={!!d.busy || job.is_mock} onclick={() => d?.requestAI()}>{t.inspect}</button>{/if}
       </div>
     {:else if d.aiError && next}
-      <!-- A row too large for any request is left out already: the queue goes on. -->
-      <div class="card"><div class="acts"><button class="control primary" disabled={!!d.busy || !model || job.is_mock} onclick={inspect}>{d.aiTooLarge ? wb.text.next : t.retry} · {wb.number(next)} {t.rows}</button>{#if !d.aiTooLarge}<button class="control" disabled={!!d.busy} onclick={() => d?.skipAI()}>{t.skip}</button>{/if}</div></div>
+      <div class="card"><div class="acts"><button class="control primary" disabled={!!d.busy || !model || job.is_mock} onclick={inspect}>{t.retry} · {wb.number(next)} {t.rows}</button></div></div>
     {:else}
       <div class="card"><b>{t.issues} {d.loaded ? wb.number(d.counts.failed + d.counts.warning) : '—'}</b>
         {#if job.is_mock}<span>{wb.text.mockJob}</span>{:else if d.loaded && !d.counts.failed && !d.counts.warning}<span>{t.noIssues}</span>{:else}<div class="acts"><button class="control" disabled={!!d.busy} onclick={() => d?.requestAI()}>{t.inspect}</button></div>{/if}

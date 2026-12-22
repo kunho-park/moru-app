@@ -22,7 +22,7 @@ use crate::model::TranslationModel;
 use crate::previous::Previous;
 
 pub use ai::{
-    AI_REVIEW_MAX_ROWS, AiReview, AiReviewCalls, AiReviewPlan, Finding, FindingCategory,
+    AiReview, AiReviewCalls, AiReviewEnd, AiReviewEvent, AiReviewPlan, Finding, FindingCategory,
     ReviewModels,
 };
 pub use retranslate::RetranslateCalls;

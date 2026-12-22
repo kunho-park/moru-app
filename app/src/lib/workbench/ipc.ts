@@ -325,12 +325,19 @@ export type ReviewBatch = { id: number; rows: number; undone: boolean };
 export type PictureRegion = { rect: { x: number; y: number; width:number; height:number }; source: string; translation: string };
 
 export type ReviewTerm = {source:string; target:string; key_scope:string[]};
-/** `rows`: the rows this run reviewed, the first of those sent. `switches`: the models the reviewer's chain, then
- * the merge model's, moved to for the rest of the run, oldest first. */
+/** What AI review found, a run's or all that was kept. `rows`: the rows a reviewer answered for, suggestion or not.
+ * `switches`: the models the reviewer's chain, then the merge model's, moved to since the run before, oldest first. */
 export type AiReview = {model:string; merge_model:string|null; merge_error:string|null; rows:RowId[]; preview:ReviewPreview; findings:{id:RowId; category:'format'|'terminology'|'style'|'translation'; changed:boolean}[];
   switches:{role:'review'|'review_merge'; from:string; to:string; cause:'quota'|'auth'|'model_gone'|'capacity'|'unconnected'}[]};
-/** Sent when the person approves a review queue; the rest of the queue passes it back. */
-export type AiReviewApproval = {approval:string};
+/** A review queue under way, once it is approved: `control_id` is what `pause_job` (calls already out come back) and
+ * `cancel_job` (they are dropped) take; `found` is a run that ended and was kept. */
+export type AiReviewEvent =
+  | { event: 'control'; control_id: string }
+  | { event: 'progress'; done: number; total: number; failed: number; usage: Usage }
+  | { event: 'found'; review: AiReview }
+  | { event: 'throttled'; until_ms: number | null; at_once: number };
+/** `left`: rows nothing was sent for. `stopped`: what ended the queue early; null when the person did, or nothing. */
+export type AiReviewEnd = { reviewed: number; failed: number; left: number; usage: Usage; stopped: Pause | null };
 
 /** What a file's text is for. */
 export type TextKind = 'language' | 'quests' | 'books' | 'scripts' | 'menus' | 'data';
@@ -424,7 +431,12 @@ type Commands = {
   review_undo: [JobArg & { batch: number }, ReviewBatch];
   review_terms: [JobArg & {query:string}, ReviewTerm[]];
   review_term_replace: [JobArg & {term:ReviewTerm;find:string;rows:RowId[]|null}, ReviewPreview];
-  review_ai: [JobArg & {rows:RowId[]; queue:RowId[]; approval:string|null}, AiReview, AiReviewApproval];
+  /** The whole queue under one approval. `rows: null`: every failed or warning row nobody has looked at. */
+  review_ai: [JobArg & { rows: RowId[] | null }, AiReviewEnd, AiReviewEvent];
+  /** What reviews found and kept, for the rows still as they were read. */
+  review_ai_saved: [JobArg, AiReview | null];
+  /** Drops the suggestions for `rows`, which still count as read; answers with the ones left. */
+  review_ai_dismiss: [JobArg & { rows: RowId[] }, AiReview | null];
   export_manifest: [JobArg, ExportResult | null];
   refresh_export: [JobArg, ExportResult | null];
   export_job: [JobArg & { options?: ExportOptions }, ExportResult | null];

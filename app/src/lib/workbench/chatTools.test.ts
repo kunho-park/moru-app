@@ -59,7 +59,7 @@ type Step = { call: string; args: Record<string, unknown> } | { text: string } |
 
 /** A fake bridge: the native commands the window calls, and a chat model
  * that plays `steps`, waiting for the window's answer to each call. */
-function bridge(steps: Step[], options: { approve?: boolean; rows?: ReviewRow[]; review?: (rows: RowId[]) => AiReview } = {}) {
+function bridge(steps: Step[], options: { approve?: boolean; rows?: ReviewRow[]; review?: (rows: RowId[] | null) => AiReview } = {}) {
   const calls: { command: string; args: Record<string, unknown> }[] = [];
   const replies: ToolReply[] = [];
   const prompts: string[] = [];
@@ -123,7 +123,13 @@ function bridge(steps: Step[], options: { approve?: boolean; rows?: ReviewRow[];
         case 'workspace_state': return { jobs: [] };
         case 'review_rows': return options.rows ?? [];
         case 'review_batches': return [];
-        case 'review_ai': return options.review!(args.rows as RowId[]);
+        case 'review_ai_saved': return null;
+        case 'review_ai': {
+          const review = options.review!(args.rows as RowId[] | null);
+          onEvent?.({ event: 'control', control_id: 'job-1:review' });
+          onEvent?.({ event: 'found', review });
+          return { reviewed: review.rows.length, failed: 0, left: 0, usage: job('job-1').usage, stopped: null };
+        }
         case 'apply_to_instance': return { status: 'applied', applied: {
           applied_ms: 1, resource_pack: 'Alpha 한글패치 1.2.0.zip', enabled: true, language: 'ko_kr', created: 3, replaced: 1, behind: false,
         } };
@@ -262,17 +268,17 @@ test("the chat's AI review counts the rows its run took, not the rows the window
     id: { file: 'kubejs/assets/a/lang/en_us.json', key: `quest.${n}`, source_digest: `d${n}` }, source_text: `Stage ${n}`,
     translated_text: `단계 ${n}`, status: 'failed', errors: ['Missing argument'], revision: 0, reviewed: false, changed: false,
   }));
-  // One run takes the first 24 rows it is sent.
-  const { wb, calls, replies } = bridge([{ call: 'ai_review', args: {} }], { rows, review: sent => ({
-    model: 'ollama/translator', merge_model: null, merge_error: null, rows: sent.slice(0, 24),
+  const { wb, calls, replies } = bridge([{ call: 'ai_review', args: {} }], { rows, review: () => ({
+    model: 'ollama/translator', merge_model: null, merge_error: null, rows: rows.map(row => row.id),
     preview: { job: null, changes: [], failures: [] }, findings: [], switches: [],
   }) });
   wb.settings = settings('ollama/translator');
   wb.jobs = [job('job-1')];
   wb.showJob('job-1');
   await wb.sendChat('문제 줄 검수해줘');
-  expect(calls.find(call => call.command === 'review_ai')?.args.rows).toHaveLength(40);
-  expect(replies[0]).toMatchObject({ status: 'done', result: { reviewed: 24, left: 16 } });
+  // One call takes the whole queue; the app decides which rows are left.
+  expect(calls.filter(call => call.command === 'review_ai').map(call => call.args.rows)).toEqual([null]);
+  expect(replies[0]).toMatchObject({ status: 'done', result: { running: false, reviewed: 40, left: 0 } });
 });
 
 test('a question waits for a button or typed text from the person', async () => {

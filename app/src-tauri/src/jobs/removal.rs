@@ -198,7 +198,6 @@ impl Workbench {
             for mut target in targets {
                 match this.bury(&mut target) {
                     Ok(()) => {
-                        this.0.review_approvals.forget(&target.id);
                         deleted.push(target.id);
                     }
                     Err((reason, detail)) => refused.push(Refusal {

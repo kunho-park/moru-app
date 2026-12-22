@@ -4,15 +4,18 @@ use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::glossary::store::RunGlossary;
 use moru_core::handlers::{Handler, handler_for};
 use moru_core::placeholder::{self, ProtectedText};
+use moru_llm::{AssistantMessage, StopReason};
 
-use crate::job::PauseReason;
-use crate::lane::glossary_section;
-use crate::model::TranslationModel;
+use crate::job::{JobControl, PauseReason};
+use crate::lane::{TransportPolicy, glossary_section};
+use crate::limiter::AdaptiveLimiter;
+use crate::model::{BoxFuture, TranslationModel};
 use crate::prompt::{Prompts, Tier, style_directives};
 use crate::rules::LabelRules;
 use crate::terms::Ledger;
 use crate::terms::ledger::LedgerView;
-use crate::translator::{CallError, Translator};
+use crate::throttle;
+use crate::translator::{CallError, Pace, Translator};
 
 use super::storage::{BaseFiles, BaseRow, Snapshot};
 use super::{RetranslateFailure, ReviewError, ReviewPreview, RowId, change, matching_row};
@@ -97,6 +100,32 @@ fn batch_entries(rows: &IndexMap<&str, Candidate<'_>>) -> Entries {
         .collect()
 }
 
+/// Calls one after another, at the pace a busy provider asks for. Whoever
+/// stops the retranslation drops it, wait and all.
+struct InTurn {
+    limiter: AdaptiveLimiter,
+    policy: TransportPolicy,
+    control: JobControl,
+}
+
+impl Pace for InTurn {
+    fn readmit(&self, retry_after_ms: Option<u64>) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let permit = self.limiter.acquire().await;
+            throttle::readmit(
+                &self.limiter,
+                permit,
+                retry_after_ms,
+                &self.policy,
+                &self.control,
+                &|_| {},
+            )
+            .await
+            .is_ok()
+        })
+    }
+}
+
 /// Retranslate the selected rows as the lane would: the job's glossary,
 /// label rules and term decisions in every prompt, and the label heads put
 /// back after.
@@ -123,7 +152,17 @@ pub(super) async fn preview(
     let prompts = Prompts::new(Tier::of_model(&model_id), &record.source, &record.target);
     let options = &record.options;
     let style = style_directives(&record.target, options.speech_level, options.term_style);
-    let on_call = |_: &moru_llm::AssistantMessage| {};
+    let policy = TransportPolicy::default();
+    let pace = InTurn {
+        limiter: AdaptiveLimiter::new(1, 1, policy.backoff_base, policy.backoff_max),
+        policy,
+        control: JobControl::new(),
+    };
+    let on_call = |message: &AssistantMessage| {
+        if !matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
+            pace.limiter.record_success();
+        }
+    };
     let translator = Translator {
         model,
         model_id: &model_id,
@@ -134,7 +173,7 @@ pub(super) async fn preview(
         max_refine: options.max_refine,
         session: &record.id,
         on_call: &on_call,
-        pace: None,
+        pace: Some(&pace),
         together: false,
     };
     let mut stopped: Option<String> = None;

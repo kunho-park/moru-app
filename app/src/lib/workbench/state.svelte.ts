@@ -1,4 +1,4 @@
-import { tick } from 'svelte';
+import { tick, untrack } from 'svelte';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { actions, resolveCommand, type Command } from './commands';
 import { copy, gameLocales, locales, type Key } from './copy';
@@ -38,6 +38,7 @@ export type FailedRetry = {
 const leased: Record<string, true> = {
   review_rows: true, review_replace: true, review_edit: true, review_retranslate: true, review_commit: true,
   review_batches: true, review_undo: true, review_terms: true, review_term_replace: true, review_ai: true,
+  review_ai_saved: true, review_ai_dismiss: true,
 };
 function jobArg(args: unknown): string | null {
   const id = (args as { id?: unknown } | null)?.id;
@@ -184,7 +185,10 @@ export class WorkbenchState {
   get inspectorCollapsed(): boolean { return this.narrow ? !this.#drawerOpen : this.#panelClosed; }
   #reviewId = $derived(this.job && this.liveId !== this.job.id && this.job.state !== 'running' ? this.job.id : null);
   /** Only a settled job has a review desk: a running one never swaps the run view away. */
-  reviewDesk = $derived.by(() => this.#reviewId ? new ReviewDesk(this.#jobClient, this.#reviewId) : null);
+  reviewDesk = $derived.by(() => { const id = this.#reviewId; return id ? untrack(() => this.#desk(id)) : null; });
+  /** Jobs whose AI review runs, whichever job is open. */
+  reviewing = new SvelteSet<string>();
+  #desks = new Map<string, ReviewDesk>();
   /** Failed and warned rows: the loaded review desk, else this run's failures. */
   get reviewIssues(): number | null {
     const counts = this.reviewDesk?.loaded ? this.reviewDesk.counts : null;
@@ -219,6 +223,14 @@ export class WorkbenchState {
     const narrow = globalThis.matchMedia?.('(max-width: 960px)');
     this.#narrow = narrow?.matches ?? false;
     narrow?.addEventListener('change', event => { this.#narrow = event.matches; this.#drawerOpen = false; });
+  }
+
+  /** A fresh desk, unless the job's AI review still tells the one it began on. */
+  #desk(id: string): ReviewDesk {
+    for (const key of [...this.#desks.keys()]) if (!this.reviewing.has(key)) this.#desks.delete(key);
+    const desk = this.#desks.get(id) ?? new ReviewDesk(this.#jobClient, id, this.reviewing);
+    this.#desks.set(id, desk);
+    return desk;
   }
 
   /** True while a command holding this job's lease is queued or running;
@@ -512,7 +524,7 @@ export class WorkbenchState {
    * translation is not in its instance: its backup goes with it, so an
    * applied job waits for undo. */
   jobDeletable(job: Job): boolean {
-    return !this.jobRunning(job) && !job.applied && !job.publication?.sharing;
+    return !this.jobRunning(job) && !this.reviewing.has(job.id) && !job.applied && !job.publication?.sharing;
   }
 
   /** Delete jobs behind one native question. Declining deletes nothing; jobs
@@ -638,7 +650,7 @@ export class WorkbenchState {
   }
 
   canResume(job = this.job): boolean {
-    return Boolean(job && !job.is_mock && !this.live && (job.state === 'paused' || job.state === 'running'));
+    return Boolean(job && !job.is_mock && !this.live && !this.reviewing.has(job.id) && (job.state === 'paused' || job.state === 'running'));
   }
 
   #recordRun(id: string, run: JobRun): void {

@@ -458,11 +458,14 @@ pub(super) struct AiReview {
     /// Only these rows; leave out for every failed and warning row not reviewed yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     rows: Option<Vec<RowRef>>,
+    /// true ends the review that is running and keeps its suggestions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop: Option<bool>,
 }
 
 impl Forwarded for AiReview {
     const NAME: &'static str = "ai_review";
-    const DESCRIPTION: &'static str = "Have the review model check problem rows for placeholders, terms, tone and meaning, one round at a time. Its suggestions appear in the review panel for the person to apply. A paid model asks the person first.";
+    const DESCRIPTION: &'static str = "Have the review model check problem rows for placeholders, terms, tone and meaning, through to the last one. Its suggestions appear in the review panel for the person to apply. A paid model asks the person once for all of them. A long review goes on after this returns; translation_status shows how far it is.";
     const WAIT: Duration = PERSON;
 
     fn check(&self) -> Result<(), String> {

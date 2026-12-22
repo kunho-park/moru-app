@@ -26,6 +26,8 @@ pub(crate) enum Answer {
     Silence,
     /// It closes the connection.
     HangUp,
+    /// Nonsense for a review call that asks about this key.
+    Garble(&'static str),
 }
 
 #[derive(Clone)]
@@ -103,9 +105,9 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
         return respond(&mut stream, 404, "application/json", "{}").await;
     }
     state.requests.fetch_add(1, Ordering::SeqCst);
-    let answer = lock(&state.answer).clone();
-    match answer {
-        Answer::Echo => {}
+    let mode = lock(&state.answer).clone();
+    match mode {
+        Answer::Echo | Answer::Garble(_) => {}
         Answer::Refuse(Refusal { status, body }) => {
             return respond(&mut stream, status, "application/json", body).await;
         }
@@ -114,7 +116,9 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
     }
     let request: Value = serde_json::from_slice(&body).ok()?;
     let user = request["messages"].as_array()?.last()?["content"].as_str()?;
-    let content = if user.contains("[[ ## candidates ## ]]") {
+    let content = if let Ok(review) = serde_json::from_str::<Value>(user) {
+        reviewed(&state, review["rows"].as_array()?)
+    } else if user.contains("[[ ## candidates ## ]]") {
         json!({"term_rules": []})
     } else if user.contains("[[ ## questions ## ]]") {
         json!({"answers": {}})
@@ -156,6 +160,23 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
     ]
     .concat();
     respond(&mut stream, 200, "text/event-stream", &reply).await
+}
+
+/// A reviewer's suggestions; a merge changes none of them.
+fn reviewed(state: &ServerState, rows: &[Value]) -> Value {
+    let garbled = |key: &Value| matches!(&*lock(&state.answer), Answer::Garble(bad) if key == bad);
+    if rows.iter().any(|row| garbled(&row["key"])) {
+        return json!("not a review");
+    }
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| row.get("suggestion").is_none())
+        .map(|(n, row)| {
+            lock(&state.lines).push(row["key"].as_str().unwrap_or_default().to_owned());
+            let source = row["source"].as_str().unwrap_or_default();
+            json!({"row": n, "category": "format", "after": format!("번역 {source}")})
+        })
+        .collect()
 }
 
 async fn respond(

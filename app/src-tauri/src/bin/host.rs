@@ -330,9 +330,14 @@ enum Command {
     },
     ReviewAi {
         id: String,
+        rows: Option<Vec<RowId>>,
+    },
+    ReviewAiSaved {
+        id: String,
+    },
+    ReviewAiDismiss {
+        id: String,
         rows: Vec<RowId>,
-        queue: Vec<RowId>,
-        approval: Option<Uuid>,
     },
     ExportJob {
         id: String,
@@ -654,19 +659,16 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             find,
             rows,
         } => reply.finish(backend.review_term_replace(id, term, find, rows).await),
-        ReviewAi {
-            id,
-            rows,
-            queue,
-            approval,
-        } => {
+        ReviewAi { id, rows } => {
             let events = reply.clone();
             reply.finish(
                 backend
-                    .review_ai(id, rows, queue, approval, move |event| events.event(event))
+                    .review_ai(id, rows, move |event| events.event(event))
                     .await,
             );
         }
+        ReviewAiSaved { id } => reply.finish(backend.review_ai_saved(id).await),
+        ReviewAiDismiss { id, rows } => reply.finish(backend.review_ai_dismiss(id, rows).await),
         ExportJob { id, options } => reply.finish(backend.export_job(id, options).await),
         ExportManifest { id } => reply.finish(backend.export_manifest(id).await),
         RefreshExport { id } => reply.finish(backend.refresh_export(id).await),

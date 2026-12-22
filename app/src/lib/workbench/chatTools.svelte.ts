@@ -165,6 +165,7 @@ function jobFacts(wb: WorkbenchState, job: Job) {
     version: job.instance?.version ?? null, published: job.publication ? !job.publication.changed || 'changed since' : false,
     example: job.is_example || undefined, scripted: job.is_mock || undefined, left_out: job.left_out?.files ? job.left_out : undefined,
     waits_for: job.pause?.reason,
+    ai_review: wb.reviewDesk?.id === job.id && wb.reviewDesk.aiRun ? { done: wb.reviewDesk.aiRun.done, total: wb.reviewDesk.aiRun.total } : undefined,
     resumes_by_itself: job.auto_resume?.at_ms ? new Date(job.auto_resume.at_ms).toISOString() : undefined,
   };
 }
@@ -500,35 +501,44 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       return desk.problem ? failed(desk.problem) : declined;
     }
     case 'ai_review': {
+      const running = wb.reviewDesk?.id === turn.job ? wb.reviewDesk : null;
+      if (args.stop === true) {
+        if (!running?.aiRun) return failed('No AI review of this job is running.');
+        await running.stopAI();
+        return done({ stopping: true, note: 'Requests already sent come back first; every finished suggestion is kept.' });
+      }
       const desk = await deskFor(wb, turn);
       if (typeof desk === 'string') return failed(desk);
       if (!job || job.is_mock) return failed('A scripted test job cannot send rows to a model.');
       const model = wb.settings?.review_model || wb.settings?.translate_model || job.model;
       const picked = refs(args.rows);
+      desk.selection.clear();
       if (picked) {
         const rows = resolveRows(desk, picked);
         if (typeof rows === 'string') return failed(rows);
-        desk.selection.clear();
         for (const row of rows) desk.select(row, true);
-        desk.requestAI();
-      } else if (!desk.aiQueue || desk.aiDone >= desk.aiTotal) {
-        desk.selection.clear();
-        desk.requestAI();
       }
+      desk.requestAI();
       if (!desk.aiNext.length) {
         desk.aiConsent = false;
         return done({ reviewed: 0, note: 'No failed or warning rows are waiting for AI review.' });
       }
       wb.doCommand('review');
-      await desk.reviewAI(model);
-      const result = desk.aiResult;
-      if (!result) return desk.aiError ? failed(desk.aiError) : declined;
+      const finished = desk.reviewAI(model);
+      // Once the person approved, a long review goes on without this message.
+      let approved: number | null = null;
+      while (desk.aiRun && (approved === null || Date.now() - approved < 45_000)) {
+        if (desk.aiRun.control) approved ??= Date.now();
+        await Promise.race([finished, wait(250)]);
+      }
+      const { aiRun: run, aiEnd: end } = desk;
+      if (!run && !end) return desk.aiError ? failed(desk.aiError) : declined;
       const suggestions = Object.fromEntries([...desk.aiGroups].map(([category, changes]) => [category, changes.length]));
-      const total = Object.values(suggestions).reduce((sum, n) => sum + n, 0);
-      card.summary = count('proposed', total);
+      card.summary = count('proposed', Object.values(suggestions).reduce((sum, n) => sum + n, 0));
       return done({
-        model: result.model, reviewed: desk.aiAttempted, suggestions, unchanged: result.findings.filter(finding => !finding.changed).length,
-        left: desk.aiTotal - desk.aiDone, where: 'The review panel shows the suggestions; the person applies them there.',
+        model: desk.aiModel, running: Boolean(run), reviewed: end ? end.reviewed : run!.done - run!.failed, failed: (end ?? run!).failed,
+        left: end ? end.left : run!.total - run!.done, stopped_by: end?.stopped?.reason, suggestions,
+        where: 'The review panel shows the suggestions; the person applies them there.',
       });
     }
     case 'glossary_terms': {

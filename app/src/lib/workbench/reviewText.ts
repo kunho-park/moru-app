@@ -149,10 +149,10 @@ const rules: Rule[] = [
   [/^(?:Retranslation|AI review) timed out\./, (_, t) => t.timedOut],
   [/^The source is a literal with no text to translate$/, (_, t) => t.literal],
   [/^Another operation is still using this job or session\.$/, (_, t) => t.busyJob],
-  [/^The selected review text is too large for one request/, (_, t) => t.tooLarge],
+  [/^This row's text is too large for one AI review request/, (_, t) => t.tooLarge],
   [/: the row changed after preview; generate a new preview$/, (_, t) => t.stale],
   [/: the source row is missing or has changed$/, (_, t) => t.sourceChanged],
-  [/^(?:Select 1–24 failed or warning rows for AI review|Only current failed or warning rows can be sent for AI review)\.$/, (_, t) => t.noEligible],
+  [/^No failed or warning rows are left for AI review\.$/, (_, t) => t.noIssues],
 ];
 
 /** Translate known native messages; `source` maps protected tokens back to its literals. Unknown provider text stays under details. */

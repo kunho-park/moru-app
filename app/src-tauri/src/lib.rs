@@ -48,6 +48,7 @@ pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
 pub use models::{CatalogEntry, Connections, PresetChoice, PresetResult, Role};
 pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
+pub use review_actions::ReviewAiEvent;
 pub use toolbox::{ToolEvent, ToolPick, ToolResult, ToolStream};
 pub use translation_defaults::TranslationDefaults;
 #[cfg(feature = "native")]
@@ -345,7 +346,6 @@ struct Inner {
     launcher_gate: Mutex<launchers::MetadataCache>,
     world_source: Mutex<Option<worlds::WorldSelection>>,
     pictures: Mutex<pictures::PictureDesk>,
-    review_approvals: review_actions::ReviewApprovals,
     local_account: Mutex<Option<(Account, DesktopToken)>>,
     web_login: web::WebLoginAttempts,
     operations: Mutex<Operations>,
@@ -416,7 +416,6 @@ impl Workbench {
             launcher_gate: Mutex::new(Default::default()),
             world_source: Mutex::new(None),
             pictures: Mutex::new(Default::default()),
-            review_approvals: Default::default(),
             local_account: Mutex::new(None),
             web_login: Default::default(),
             operations: Mutex::new(HashMap::new()),

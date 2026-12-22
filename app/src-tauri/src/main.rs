@@ -16,7 +16,7 @@ use moru_desktop::{
     JobDeletion, JobEvent, JobResult, Publication, ScanSummary, Settings, Shell, Workbench,
     WorkspaceState,
 };
-use moru_desktop::{AutoEvent, JobScope, ScopePreview};
+use moru_desktop::{AutoEvent, JobScope, ReviewAiEvent, ScopePreview};
 use moru_desktop::{
     ChatGptAccount, ChatGptProfile, ProviderPage, ToolEvent, ToolPick, ToolPickKind, ToolResult,
     ToolStream,
@@ -31,7 +31,8 @@ use moru_desktop::{UpdateView, Updates};
 use moru_translate::Scope;
 use moru_translate::TermMessage;
 use moru_translate::review::{
-    AiReview, ManualEdit, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow, ReviewTerm, RowId,
+    AiReview, AiReviewEnd, ManualEdit, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow,
+    ReviewTerm, RowId,
 };
 use tauri::ipc::{Channel, InvokeResponseBody, JavaScriptChannelId};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
@@ -220,6 +221,8 @@ commands! {
     job_scope(id: String) -> JobScope;
     set_job_scope(id: String, scope: Scope) -> Job;
     set_auto_resume(id: String, on: Option<bool>) -> Job;
+    review_ai_saved(id: String) -> Option<AiReview>;
+    review_ai_dismiss(id: String, rows: Vec<RowId>) -> Option<AiReview>;
 }
 
 /// Looks after jobs that go on by themselves until another window asks.
@@ -340,17 +343,15 @@ async fn review_retranslate(
 #[tauri::command]
 async fn review_ai(
     backend: State<'_, DesktopState>,
-    webview: tauri::Webview,
     id: String,
-    rows: Vec<RowId>,
-    queue: Vec<RowId>,
-    approval: Option<Uuid>,
-    on_event: Option<JavaScriptChannelId>,
-) -> Result<AiReview, String> {
-    // Without a listener the queue's approval never comes back: each request asks.
+    rows: Option<Vec<RowId>>,
+    on_event: Channel,
+) -> Result<AiReviewEnd, String> {
     backend
         .ready()?
-        .review_ai(id, rows, queue, approval, listener(webview, on_event))
+        .review_ai(id, rows, move |event: ReviewAiEvent<'_>| {
+            send_json(&on_event, &event)
+        })
         .await
 }
 
@@ -576,6 +577,8 @@ fn main() -> std::process::ExitCode {
             set_job_scope,
             set_auto_resume,
             watch_auto_resume,
+            review_ai_saved,
+            review_ai_dismiss,
         ])
         .run(context)
         .expect("starting the moru desktop window");

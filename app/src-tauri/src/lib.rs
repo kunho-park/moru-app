@@ -413,6 +413,8 @@ pub struct Job {
     taken: Option<Taken>,
     /// It goes into the game it came from by itself.
     apply: bool,
+    /// It was finished, and its reviewers read all of it once more.
+    again: bool,
     /// What it took of the limits of the plans that translated it.
     plan_use: Vec<jobs::PlanUse>,
 }
@@ -496,6 +498,10 @@ impl Workbench {
             Some(preferences) => preferences,
             None => {
                 let preferences = Preferences {
+                    settings: Settings {
+                        ui_locale: preferences::first_language().into(),
+                        ..Default::default()
+                    },
                     installation_id: Uuid::new_v4(),
                     ..Default::default()
                 };
@@ -812,6 +818,12 @@ impl Workbench {
             .map(|item| item.metadata.clone()))
     }
 
+    /// The language the open pack or map is written in, where its files say.
+    pub async fn pack_language(&self) -> Result<Option<String>, String> {
+        let selection = self.selection()?;
+        blocking(move || Ok(moru_core::languages::main_language(&selection.path))).await
+    }
+
     fn selection(&self) -> Result<Selection, String> {
         lock(&self.0.selected)
             .clone()
@@ -1037,6 +1049,7 @@ impl Workbench {
             quality: Quality::load(job).ok().flatten(),
             taken: taken::taken(job),
             apply: job.record.options.apply,
+            again: jobs::reads_again(job),
             after: self.after_view(job),
             plan_use: jobs::plan_use(job),
         })

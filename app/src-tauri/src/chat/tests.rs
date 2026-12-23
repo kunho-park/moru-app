@@ -214,6 +214,23 @@ async fn respond(socket: &mut tokio::net::TcpStream, reply: &str) {
         .unwrap();
 }
 
+#[test]
+fn whoever_translates_answers_the_chat_until_another_model_is_named() {
+    let temp = tempfile::tempdir().unwrap();
+    let wb = workbench(temp.path(), Prompts::new(None), None);
+    let mut settings = Settings {
+        ai: "anthropic".into(),
+        ..Settings::default()
+    };
+    let strong = wb.model_pair("anthropic").unwrap().strong;
+    assert_eq!(wb.chat_model(&settings), strong);
+    // A server nobody asked yet lists nothing: its model answers itself.
+    settings.translate_model = "ollama/qwen3".into();
+    assert_eq!(wb.chat_model(&settings), "ollama/qwen3");
+    settings.lead_model = "ollama/chat".into();
+    assert_eq!(wb.chat_model(&settings), "ollama/chat");
+}
+
 #[tokio::test]
 async fn chatting_with_a_local_model_sends_without_a_prompt() {
     let temp = tempfile::tempdir().unwrap();

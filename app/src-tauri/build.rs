@@ -5,6 +5,7 @@ fn main() {
             "workspace_state",
             "choose_folder",
             "selected_instance",
+            "pack_language",
             "choose_example",
             "list_launchers",
             "choose_launcher_root",

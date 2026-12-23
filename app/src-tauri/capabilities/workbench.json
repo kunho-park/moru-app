@@ -6,7 +6,7 @@
   "webviews": ["main"],
   "permissions": [
     "core:window:allow-minimize", "core:window:allow-toggle-maximize", "core:window:allow-close", "core:window:allow-start-dragging",
-    "core:window:allow-internal-toggle-maximize", "allow-selected-instance",
+    "core:window:allow-internal-toggle-maximize", "allow-selected-instance", "allow-pack-language",
     "allow-workspace-state", "allow-choose-folder", "allow-choose-example", "allow-scan-selected",
     "allow-list-launchers", "allow-choose-launcher-root", "allow-select-launcher-instance",
     "allow-picture-list", "allow-picture-open", "allow-picture-analyze", "allow-picture-preview", "allow-picture-save",

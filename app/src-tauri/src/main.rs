@@ -217,6 +217,7 @@ commands! {
     open_tool_report_folder(report_id:String,stream:ToolStream) -> ();
     model_catalog(provider: String, query: String) -> Vec<CatalogEntry>;
     selected_instance() -> Option<moru_desktop::InstanceMetadata>;
+    pack_language() -> Option<String>;
     model_facts(ids:Vec<String>) -> Vec<CatalogEntry>;
     model_connections() -> Connections;
     apply_model_preset(preset: PresetChoice, roles: Option<Vec<Role>>) -> PresetResult;
@@ -646,6 +647,7 @@ fn main() -> std::process::ExitCode {
             export_map,
             model_catalog,
             selected_instance,
+            pack_language,
             model_facts,
             model_connections,
             apply_model_preset,

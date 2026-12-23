@@ -195,6 +195,7 @@ enum Command {
     },
     ChooseFolder {},
     SelectedInstance {},
+    PackLanguage {},
     ChooseExample {},
     ListLaunchers {},
     ChooseLauncherRoot {
@@ -618,6 +619,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ToolboxSave { run_id, stream } => reply.finish(backend.toolbox_save(run_id, stream).await),
         ChooseFolder {} => reply.finish(backend.choose_folder().await),
         SelectedInstance {} => reply.finish(backend.selected_instance().await),
+        PackLanguage {} => reply.finish(backend.pack_language().await),
         ChooseExample {} => reply.finish(backend.choose_example().await),
         ListLaunchers {} => reply.finish(backend.list_launchers().await),
         ChooseLauncherRoot { launcher, reset } => {

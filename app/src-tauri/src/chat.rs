@@ -21,7 +21,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 use uuid::Uuid;
 
-use crate::models::{Role, compaction, fallbacks, is_local_provider, rated};
+use crate::models::{Role, compaction, fallbacks, in_use, is_local_provider, rated};
 use crate::prompts::{Lang, price};
 use crate::{Settings, Workbench, blocking, detail};
 
@@ -221,6 +221,16 @@ struct Conversation {
 }
 
 impl Workbench {
+    /// Who answers in the chat: the person's own model for it, or the strong
+    /// one of the AI they translate with.
+    fn chat_model(&self, settings: &Settings) -> String {
+        if !settings.lead_model.is_empty() {
+            return settings.lead_model.clone();
+        }
+        self.model_pair(in_use(settings))
+            .map_or_else(|| settings.translate_model.clone(), |pair| pair.strong)
+    }
+
     /// One chat message. `state` is what the window shows of this
     /// conversation; the model reads it as data before the person's text.
     /// `turn` lets the window stop the message with `chat_cancel`.
@@ -257,12 +267,11 @@ impl Workbench {
         .to_string();
         let _lease = self.lease(&format!("$chat:{id}"), None)?;
         let settings = self.settings();
+        let lead_id = self.chat_model(&settings);
         let summary_id = Some(settings.summarize_model.as_str())
-            .filter(|summary| !summary.is_empty() && *summary != settings.lead_model);
+            .filter(|summary| !summary.is_empty() && *summary != lead_id);
         // Resolving reads no credential; a paid model is allowed before connecting.
-        let lead = self
-            .resolve_model(&settings.lead_model)
-            .map_err(connect_error)?;
+        let lead = self.resolve_model(&lead_id).map_err(connect_error)?;
         let summary = summary_id
             .map(|summary| self.resolve_model(summary).map(|model| (summary, model)))
             .transpose()
@@ -280,7 +289,7 @@ impl Workbench {
         } else {
             Vec::new()
         };
-        let mut chosen = vec![(settings.lead_model.as_str(), &lead)];
+        let mut chosen = vec![(lead_id.as_str(), &lead)];
         chosen.extend(summary.as_ref().map(|(id, model)| (*id, model)));
         chosen.extend(
             lead_stand_ins

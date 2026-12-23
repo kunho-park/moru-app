@@ -29,6 +29,27 @@ const LATER: [&str; 10] = [
 const PRIVATE_BEFORE: &str = "private_before_ms";
 const TOLD_BACKGROUND: &str = "told_background";
 
+/// What the first window speaks: the system's language.
+pub(crate) fn first_language() -> &'static str {
+    #[cfg(feature = "native")]
+    return sys_locale::get_locale().map_or("en", |locale| spoken(&locale));
+    #[cfg(not(feature = "native"))]
+    "ko"
+}
+
+/// The language of the app's own for a system in `locale`: `ko-KR`,
+/// `zh_Hans_CN.UTF-8`.
+#[cfg(any(feature = "native", test))]
+fn spoken(locale: &str) -> &'static str {
+    let language = locale.split(['-', '_', '.']).next().unwrap_or_default();
+    match language.to_ascii_lowercase().as_str() {
+        "ko" => "ko",
+        "ja" => "ja",
+        "zh" => "zh-CN",
+        _ => "en",
+    }
+}
+
 impl Settings {
     /// These settings with `patch` over them. `translation` is a group: a
     /// patch of it holds what changed in it alone, too.
@@ -135,6 +156,13 @@ mod tests {
 
     use super::*;
     use moru_translate::Preset;
+
+    #[test]
+    fn the_first_window_speaks_the_systems_language_or_english() {
+        let systems = ["ko-KR", "ja", "zh_Hant_TW.UTF-8", "en-GB", "de_DE", "C", ""];
+        let spoken = systems.map(spoken);
+        assert_eq!(spoken, ["ko", "ja", "zh-CN", "en", "en", "en", "en"]);
+    }
 
     #[test]
     fn a_patch_changes_what_it_names_and_nothing_else() {

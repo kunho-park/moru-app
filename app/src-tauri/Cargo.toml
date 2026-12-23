@@ -12,7 +12,7 @@ default-run = "moru"
 
 [features]
 default = []
-native = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-notification", "dep:tauri-plugin-opener", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-updater"]
+native = ["dep:sys-locale", "dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-notification", "dep:tauri-plugin-opener", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-updater"]
 preview = ["native"]
 custom-protocol = ["native", "tauri/custom-protocol"]
 portable = ["dep:open", "tokio/io-std"]
@@ -43,6 +43,7 @@ moru-runtime = { path = "../../crates/moru-runtime" }
 moru-translate = { path = "../../crates/moru-translate" }
 moru-web-client = { path = "../../crates/moru-web-client" }
 open = { version = "5", optional = true }
+sys-locale = { version = "0.3", optional = true }
 png = "0.18.1"
 reqwest = { version = "0.13", features = ["json", "multipart", "form"] }
 ring = "0.17.14"

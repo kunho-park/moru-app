@@ -173,7 +173,7 @@ async fn a_site_that_is_down_or_full_is_tried_again_also_after_a_restart() {
     let start = now_ms();
     done.site.refuses(Some(DOWN));
     done.wb.finish_due(start).await;
-    assert_eq!(done.stand()[1], ("waiting", Some(Hold::Network)));
+    assert_eq!(done.stand()[1], ("waiting", Some(Hold::Site)));
     assert_eq!(done.told(), 1);
     // It refuses for a while more, for another reason.
     done.site.refuses(Some(LIMITED));

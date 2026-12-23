@@ -23,20 +23,33 @@ export function modal(onClose: () => void): Attachment<HTMLDialogElement> {
 /** When what had the focus goes away, the heading of the page has it: a keyboard and a screen reader go on from there.
  * Whoever types somewhere else is left alone. */
 export const keepFocus: Attachment<HTMLElement> = shell => {
-  let last: Element | null = null;
-  const took = (event: FocusEvent) => { last = event.target instanceof Element ? event.target : null; };
+  let last: HTMLElement | null = null;
+  let off = false;
+  const took = (event: FocusEvent) => {
+    last = event.target instanceof HTMLElement ? event.target : null;
+    off = false;
+  };
   const watch = new MutationObserver(() => {
-    if (!last || last.isConnected) return;
+    if (!last) return;
+    const free = !document.activeElement || document.activeElement === document.body;
+    if (last.isConnected) {
+      // A button that was off while its work was done takes it back.
+      if (last.matches(':disabled')) off = true;
+      else if (off) {
+        off = false;
+        if (free) last.focus({ preventScroll: true });
+      }
+      return;
+    }
     last = null;
-    const active = document.activeElement;
-    if (active && active !== document.body) return;
+    if (!free) return;
     const heading = shell.querySelector<HTMLElement>('main h1');
     if (!heading) return;
     heading.tabIndex = -1;
     heading.focus({ preventScroll: true });
   });
   shell.addEventListener('focusin', took);
-  watch.observe(shell, { childList: true, subtree: true });
+  watch.observe(shell, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled'] });
   return () => {
     shell.removeEventListener('focusin', took);
     watch.disconnect();

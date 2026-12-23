@@ -62,8 +62,9 @@ pub(crate) enum Hold {
     GameUnsure,
     /// The game's folder, on a drive that is not there now.
     Folder,
+    /// No way to the site.
     Network,
-    /// The site's own limit, or a site too old for it.
+    /// The site: its limit, one that is down or too old for it.
     Site,
     /// A name: the pack has none to be shared under.
     Name,
@@ -276,7 +277,9 @@ impl From<PublishError> for Taken {
             PublishError::Prepare(_) => folder_or_failed(text),
             // The same uploader's translation of the same version is updated
             // in place, so one whose answer was lost goes again.
-            _ if error.may_have_registered() => Taken::Wait(Hold::Network, Some(text), None),
+            PublishError::Upload(ref cause) if error.may_have_registered() => {
+                Taken::Wait(on_the_way(cause), Some(text), None)
+            }
             PublishError::Upload(error) => error.into(),
         }
     }
@@ -291,12 +294,22 @@ impl From<Unshared> for Taken {
     }
 }
 
+/// Who has to be there again for what `error` stopped: the network, or a site
+/// that answered with something else.
+fn on_the_way(error: &WebError) -> Hold {
+    match error {
+        WebError::Timeout(_) | WebError::Network(_) | WebError::Cancelled => Hold::Network,
+        _ => Hold::Site,
+    }
+}
+
 impl From<WebError> for Taken {
     fn from(error: WebError) -> Self {
         let text = Some(error.to_string());
+        let hold = on_the_way(&error);
         match error {
             WebError::Timeout(_) | WebError::Network(_) | WebError::Protocol { .. } => {
-                Taken::Wait(Hold::Network, text, None)
+                Taken::Wait(hold, text, None)
             }
             WebError::Http {
                 status: 429,
@@ -307,10 +320,10 @@ impl From<WebError> for Taken {
                 text,
                 Some(retry_after.unwrap_or(Duration::from_secs(30 * 60))),
             ),
-            WebError::Http { status: 500.., .. } => Taken::Wait(Hold::Network, text, None),
+            WebError::Http { status: 500.., .. } => Taken::Wait(hold, text, None),
             // It was lost on the way, and goes up whole the next time.
             WebError::Refused(refusal) if refusal.reason == RefusalReason::Missing => {
-                Taken::Wait(Hold::Network, text, None)
+                Taken::Wait(hold, text, None)
             }
             WebError::NotOffered(_) => {
                 Taken::Wait(Hold::Site, text, Some(Duration::from_secs(24 * 60 * 60)))

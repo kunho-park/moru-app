@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::Instant;
 
 use moru_core::archive;
 use moru_core::entry::{EntryAction, classify_entry, translation_filler};
@@ -26,8 +27,8 @@ use moru_core::placeholder;
 use moru_core::validator::{Severity, Validator};
 use serde::{Deserialize, Serialize};
 
-use crate::job::{JobError, source_digest, write_atomic};
-use crate::lane::LaneFile;
+use crate::job::{JobDir, JobError, JobState, UsageTotals, source_digest, write_atomic};
+use crate::lane::{EntryResult, EntryStatus, LaneFile, LaneOutcome, Stats, Stop};
 
 /// The decision, kept in the job's folder.
 pub const FILE_NAME: &str = "previous.json";
@@ -344,6 +345,52 @@ impl Previous {
         let bytes = serde_json::to_vec(self).expect("a decision serializes");
         write_atomic(&path, &bytes).map_err(|error| JobError::Io(path, error))
     }
+}
+
+/// Bring `job` to its end with the rows `previous` keeps and nothing else:
+/// what it does not cover stays in the source language. Asks no model.
+pub fn finish(job: &mut JobDir, files: &[LaneFile], previous: &Previous) -> Result<(), JobError> {
+    let started = Instant::now();
+    let mut entries = Vec::new();
+    for file in files {
+        for (key, source) in &file.source {
+            let existing = file.existing.get(key).map(String::as_str);
+            let (text, status) = match classify_entry(&job.record.target, key, source, existing) {
+                EntryAction::Reuse(existing) => (Some(existing.to_owned()), EntryStatus::Skipped),
+                EntryAction::Literal(existing) => {
+                    let text = existing.unwrap_or(source).to_owned();
+                    (Some(text), EntryStatus::Skipped)
+                }
+                EntryAction::Translate => match previous.get(&file.path, key, source) {
+                    Some(row) => (Some(row.text.clone()), EntryStatus::Previous),
+                    None => (None, EntryStatus::Failed),
+                },
+            };
+            entries.push(EntryResult {
+                file: file.path.clone(),
+                key: key.clone(),
+                source_text: source.clone(),
+                translated_text: text,
+                status,
+                errors: Vec::new(),
+            });
+        }
+    }
+    let stats = Stats::of(&entries, files.len(), 0, UsageTotals::default(), started);
+    let outcome = LaneOutcome {
+        entries,
+        stats,
+        stop: Stop::Completed,
+    };
+    previous.save(&job.dir)?;
+    let journal = &job.checkpoint;
+    journal
+        .start(crate::run::checkpoint_header(&job.record))
+        .and_then(|()| journal.record_end(JobState::Completed.as_str(), None, None))
+        .map_err(|error| JobError::Io(journal.path().to_owned(), error))?;
+    crate::result::write(job, &outcome, None)?;
+    job.record.state = JobState::Completed;
+    job.save()
 }
 
 /// The offered rows the checks a fresh answer goes through accept: no

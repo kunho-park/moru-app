@@ -13,11 +13,14 @@ mod maps;
 mod models;
 mod picture_models;
 mod pictures;
+mod play;
 mod preferences;
 mod prompts;
 mod review_actions;
 mod signin;
 mod slow;
+mod storage;
+mod taken;
 mod toolbox;
 mod translation_defaults;
 mod updater;
@@ -50,7 +53,7 @@ pub use codex::{CodexAccount, CodexStep};
 pub use existing::ExistingTranslation;
 pub use jobs::{
     ExportResult, FinishStep, JobDeletion, JobEvent, JobResult, JobScope, JobsEvent, Order,
-    PreviousPreview, Quote, ScanSummary, ScopePreview, SeenPrice,
+    PreviousPreview, Quote, ScanEvent, ScanSummary, ScopePreview, SeenPrice,
 };
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
@@ -60,7 +63,10 @@ pub use models::{
     PresetResult, Role,
 };
 pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
+pub use play::Play;
 use preferences::Preferences;
+pub use storage::Storage;
+pub use taken::{SharedPack, TakeEvent, Taken};
 pub use toolbox::{ToolEvent, ToolPick, ToolResult, ToolStream};
 pub use translation_defaults::TranslationDefaults;
 #[cfg(feature = "native")]
@@ -219,6 +225,14 @@ impl Environment {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    Dark,
+    Light,
+    System,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -271,6 +285,12 @@ pub struct Settings {
     /// readings set in review.
     pub propose_terms: bool,
     pub ui_locale: String,
+    /// None follows the window's own default.
+    pub theme: Option<Theme>,
+    /// The language packs are translated into; empty follows the window's.
+    pub target: String,
+    /// Tell a person who looks elsewhere that a job is done or needs them.
+    pub notify: bool,
 }
 
 impl Default for Settings {
@@ -302,6 +322,9 @@ impl Default for Settings {
             report_untranslatable: true,
             propose_terms: true,
             ui_locale: "ko".into(),
+            theme: None,
+            target: String::new(),
+            notify: true,
         }
     }
 }
@@ -325,6 +348,8 @@ pub struct WorkspaceState {
     selected_is_example: bool,
     settings: Settings,
     account: Option<Account>,
+    /// Whether jobs go on with the window closed.
+    runs_without_window: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -378,6 +403,8 @@ pub struct Job {
     quality: Option<Quality>,
     /// Its files, the game and moru.gg, once it is finished.
     after: Option<jobs::AfterView>,
+    /// Where the translation came from, when it was not made here.
+    taken: Option<Taken>,
 }
 
 /// Each lease's key, with the control of one that is a run.
@@ -419,6 +446,8 @@ struct Inner {
     claude: claude_code::Claude,
     /// Whether it was signed in when it was last asked.
     claude_ready: AtomicBool,
+    /// The look at a pack the window waits for.
+    scanning: Mutex<Option<JobControl>>,
     /// What the last look for an AI found.
     ai: models::Kept,
     toolbox: toolbox::ToolboxState,
@@ -498,6 +527,7 @@ impl Workbench {
             codex,
             claude,
             claude_ready: AtomicBool::default(),
+            scanning: Mutex::default(),
             ai: Default::default(),
             toolbox: Default::default(),
             chats: Default::default(),
@@ -547,6 +577,7 @@ impl Workbench {
                 selected_is_example: selection.is_some_and(|item| item.is_example),
                 settings: this.settings(),
                 account: this.cached_account()?,
+                runs_without_window: false,
             })
         })
         .await
@@ -954,6 +985,7 @@ impl Workbench {
             over_usd: jobs::over_usd(job),
             // Unreadable, the result is shown without it.
             quality: Quality::load(job).ok().flatten(),
+            taken: taken::taken(job),
             after: self.after_view(job),
         })
     }

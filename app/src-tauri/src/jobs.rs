@@ -1,11 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use moru_core::glossary::{LangPair, store::is_locale};
 use moru_core::scanner::{
-    ControlledScanError, ModJar, ScanOptions, ScanProgress, ScanResult, Scanner, minecraft_version,
+    ControlledScanError, ModJar, ScanOptions, ScanPhase, ScanProgress, ScanResult, Scanner,
+    minecraft_version,
 };
 use moru_core::scene::Scene;
 use moru_core::world::MapInfo;
@@ -15,7 +16,7 @@ use moru_translate::review::{
     ManualEdit, RetranslateFailure, Review, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow,
     RowId, Withheld,
 };
-use moru_translate::scope::Unit;
+use moru_translate::scope::{TextKind, Unit};
 use moru_translate::{
     Budget, JobControl, JobDir, JobOptions, JobRecord, JobState, LaneEvent, LaneFile, LeftOut,
     Preset, Scope, Stats, TermMessage, TranslationModel, TransportPolicy,
@@ -83,6 +84,15 @@ pub struct ScanSummary {
     left_out: LeftView,
     /// What a map holds, when one was scanned.
     map: Option<MapInfo>,
+}
+
+/// How far a scan is, and the files with text it found so far.
+#[derive(Serialize)]
+pub struct ScanEvent {
+    done: usize,
+    /// None until the folder was walked.
+    total: Option<usize>,
+    found: BTreeMap<TextKind, usize>,
 }
 
 #[derive(Serialize)]
@@ -225,18 +235,36 @@ impl Scan {
 }
 
 impl Workbench {
+    /// Look through the selected pack. Another look, or
+    /// [`Workbench::cancel_scan`], ends one that is under way.
     pub async fn scan_selected(
         &self,
         source: String,
         target: String,
+        tell: impl Fn(ScanEvent) + Send + Sync + 'static,
     ) -> Result<ScanSummary, String> {
         let pair = pair(source, target)?;
         let selection = self.selection()?;
+        let control = JobControl::new();
+        self.cancel_scan();
+        *lock(&self.0.scanning) = Some(control.clone());
         let this = self.clone();
         blocking(move || {
+            let progress = |progress: ScanProgress| {
+                let mut found = BTreeMap::new();
+                for (handler, files) in progress.found.files() {
+                    *found.entry(TextKind::read_by(handler)).or_default() += files;
+                }
+                let read = progress.phase == ScanPhase::Read;
+                tell(ScanEvent {
+                    done: if read { progress.done } else { 0 },
+                    total: progress.total.filter(|_| read),
+                    found,
+                });
+            };
             let scan = this
-                .scan_current(&selection.path, &pair, None, None, &|_| {})?
-                .expect("uninterrupted scan");
+                .scan_current(&selection.path, &pair, None, Some(&control), &progress)?
+                .ok_or("scan-cancelled: The check was stopped.")?;
             let scanned = this.keep_scanned(selection.path.clone(), pair.clone(), scan);
             let scan = &scanned.scan;
             let (files, entries, existing, pending) = scan.counts();
@@ -262,6 +290,12 @@ impl Workbench {
             Ok(summary)
         })
         .await
+    }
+
+    pub fn cancel_scan(&self) {
+        if let Some(control) = lock(&self.0.scanning).take() {
+            control.cancel();
+        }
     }
 
     pub(crate) fn scan_current(
@@ -612,7 +646,7 @@ impl Workbench {
     }
 }
 
-fn pair(source: String, target: String) -> Result<LangPair, String> {
+pub(crate) fn pair(source: String, target: String) -> Result<LangPair, String> {
     let source = source.trim().to_ascii_lowercase();
     let target = target.trim().to_ascii_lowercase();
     if !is_locale(&source) || !is_locale(&target) || source == target {

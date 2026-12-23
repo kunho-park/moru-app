@@ -1423,6 +1423,25 @@ impl Checkpoint {
         write_atomic(&self.path, &data)
     }
 
+    /// The job's pack is in another folder now, as `header` says: the journal
+    /// belongs to it there.
+    pub fn moved(&self, header: Value) -> io::Result<()> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let data = fs::read(&self.path)?;
+        let end = data
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(data.len(), |at| at + 1);
+        let mut begin: Map<String, Value> = serde_json::from_slice(&data[..end])?;
+        for name in ["identity", "modpack_path"] {
+            begin.insert(name.to_owned(), header[name].clone());
+        }
+        let mut moved = Value::Object(begin).to_string().into_bytes();
+        moved.push(b'\n');
+        moved.extend_from_slice(&data[end..]);
+        write_atomic(&self.path, &moved)
+    }
+
     /// Begin a resumed run, keeping every recorded translation.
     pub fn resume(&self, header: Value) -> io::Result<()> {
         let mut record = Self::record("begin", header);
@@ -2184,6 +2203,24 @@ mod tests {
         checkpoint.start(json!({})).unwrap();
         assert_eq!(checkpoint.load().unwrap().label_rules(&korean), None);
         assert_eq!(checkpoint.label_rules(&korean).unwrap(), None);
+    }
+
+    #[test]
+    fn a_job_whose_pack_moved_keeps_everything_it_paid_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Checkpoint::new(dir.path().join("journal.jsonl"));
+        let header = |folder: &str| json!({"identity": folder, "modpack_path": folder});
+        journal.start(header("/old")).unwrap();
+        let row = ("key".to_owned(), source_digest("Text"), "번역".to_owned());
+        journal.record_batch("a.json", &[row], false).unwrap();
+        journal.moved(header("/new")).unwrap();
+        assert_eq!(journal.header().unwrap().unwrap()["identity"], "/new");
+        let state = journal.load().unwrap();
+        assert!(
+            state
+                .matches("a.json", "key", &source_digest("Text"))
+                .is_some()
+        );
     }
 
     #[test]

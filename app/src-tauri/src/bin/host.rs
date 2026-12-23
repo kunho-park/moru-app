@@ -274,6 +274,31 @@ enum Command {
         id: String,
         on: Option<bool>,
     },
+    CancelScan {},
+    SharedPacks {
+        target: String,
+    },
+    TakeExisting {
+        pack_id: String,
+        source: String,
+        target: String,
+    },
+    AiConnections {},
+    UseAi {
+        provider: String,
+    },
+    PlayOptions {
+        id: String,
+    },
+    Play {
+        id: String,
+    },
+    RelocateJob {
+        id: String,
+    },
+    Storage {},
+    ClearCache {},
+    OpenDataFolder {},
     WatchJobs {},
     ResumeJob {
         id: String,
@@ -573,7 +598,12 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         }
         SelectLauncherInstance { id } => reply.finish(backend.select_launcher_instance(id).await),
         ScanSelected { source, target } => {
-            reply.finish(backend.scan_selected(source, target).await)
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .scan_selected(source, target, move |event| events.event(event))
+                    .await,
+            )
         }
         PictureList {} => reply.finish(backend.picture_list().await),
         PictureOpen { path } => reply.finish(backend.picture_open(path).await),
@@ -629,6 +659,38 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         JobScope { id } => reply.finish(backend.job_scope(id).await),
         SetJobScope { id, scope } => reply.finish(backend.set_job_scope(id, scope).await),
         SetAutoResume { id, on } => reply.finish(backend.set_auto_resume(id, on).await),
+        CancelScan {} => {
+            backend.cancel_scan();
+            reply.finish(Ok(()));
+        }
+        SharedPacks { target } => {
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .shared_packs(target, move |event| events.event(event))
+                    .await,
+            );
+        }
+        TakeExisting {
+            pack_id,
+            source,
+            target,
+        } => {
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .take_existing(pack_id, source, target, move |event| events.event(event))
+                    .await,
+            );
+        }
+        AiConnections {} => reply.finish(backend.ai_connections().await),
+        UseAi { provider } => reply.finish(backend.use_ai(provider).await),
+        PlayOptions { id } => reply.finish(backend.play_options(id).await),
+        Play { id } => reply.finish(backend.play(id).await),
+        RelocateJob { id } => reply.finish(backend.relocate_job(id).await),
+        Storage {} => reply.finish(backend.storage().await),
+        ClearCache {} => reply.finish(backend.clear_cache().await),
+        OpenDataFolder {} => reply.finish(backend.open_data_folder().await),
         WatchJobs {} => {
             let events = reply.clone();
             reply.finish(backend.watch_jobs(move |event| events.event(event)).await);
@@ -883,6 +945,7 @@ async fn run() -> Result<(), String> {
         data.display()
     );
 
+    tokio::spawn(backend.clone().keep_going());
     let mut input = BufReader::new(tokio::io::stdin());
     let (out, mut lines) = mpsc::unbounded_channel::<Vec<u8>>();
     let writer = tokio::spawn(async move {
@@ -954,7 +1017,14 @@ async fn run() -> Result<(), String> {
             reply.finish::<()>(Err("Too many ongoing QA requests.".into()));
             continue;
         }
-        running.spawn(dispatch(backend.clone(), request.command, reply));
+        let watches = matches!(request.command, Command::WatchJobs {});
+        let task = dispatch(backend.clone(), request.command, reply);
+        // It lasts as long as the host does, so nothing waits for its end.
+        if watches {
+            tokio::spawn(task);
+        } else {
+            running.spawn(task);
+        }
     }
     while let Some(result) = running.join_next().await {
         result.map_err(display)?;

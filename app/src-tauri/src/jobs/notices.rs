@@ -21,6 +21,9 @@ impl Workbench {
     }
 
     fn notify(&self, job: &JobDir, title: &str, body: String) {
+        if !self.settings().notify {
+            return;
+        }
         let body = [self.known_as(job), body]
             .into_iter()
             .filter(|part| !part.is_empty())

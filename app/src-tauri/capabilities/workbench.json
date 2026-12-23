@@ -20,7 +20,7 @@
     "allow-save-settings", "allow-set-provider-key", "allow-set-custom-server", "allow-model-catalog", "allow-start-job",
     "allow-resume-job", "allow-pause-job", "allow-cancel-job", "allow-set-job-concurrency", "allow-review-rows", "allow-review-replace",
     "allow-review-edit", "allow-review-retranslate", "allow-review-commit", "allow-review-batches", "allow-job-term-messages",
-    "allow-review-terms", "allow-review-term-replace", "allow-review-ai",
+    "allow-review-terms", "allow-review-term-replace",
     "allow-term-candidates", "allow-send-term-proposals",
     "allow-export-manifest", "allow-refresh-export", "allow-open-export-folder", "allow-open-instance-folder", "allow-rename-job", "allow-delete-jobs", "allow-save-job-log",
     "allow-apply-state", "allow-apply-to-instance", "allow-undo-apply",
@@ -28,7 +28,8 @@
     "allow-join-community", "allow-open-pack", "allow-existing-translation", "allow-open-existing",
     "allow-previous-translation", "allow-chat",
     "allow-chat-reply", "allow-chat-cancel", "allow-update-watch", "allow-update-install",
-    "allow-scope-preview", "allow-job-scope", "allow-set-job-scope", "allow-set-auto-resume", "allow-watch-auto-resume",
-    "allow-review-ai-saved", "allow-review-ai-dismiss"
+    "allow-scope-preview", "allow-job-scope", "allow-set-job-scope", "allow-set-auto-resume",
+    "allow-cancel-scan", "allow-shared-packs", "allow-take-existing", "allow-review-job", "allow-job-quote", "allow-retranslate-quote", "allow-take-step", "allow-relocate-job",
+    "allow-ai-connections", "allow-use-ai", "allow-play-options", "allow-play", "allow-storage", "allow-clear-cache", "allow-open-data-folder", "allow-watch-jobs"
   ]
 }

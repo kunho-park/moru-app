@@ -108,6 +108,8 @@ struct SiteState {
     /// What it answers everything with.
     refusal: Mutex<Option<Refusal>>,
     registered: Mutex<Vec<Value>>,
+    /// The record of the one translation it offers for downloading.
+    offered: Mutex<Option<Vec<u8>>>,
 }
 
 impl Site {
@@ -126,6 +128,11 @@ impl Site {
 
     pub(crate) fn refuses(&self, refusal: Option<Refusal>) {
         *lock(&self.state.refusal) = refusal;
+    }
+
+    /// It has a translation of the pack's very version, with this record.
+    pub(crate) fn offers(&self, record: Vec<u8>) {
+        *lock(&self.state.offered) = Some(record);
     }
 
     /// What was registered so far, in order.
@@ -161,6 +168,28 @@ async fn serve_site(mut stream: TcpStream, state: Arc<SiteState>, origin: Url) -
             (200, json!({ "uploads": uploads }))
         }
         ("PUT", path) if path.starts_with("/files/") => (200, Value::Null),
+        ("GET", "/api/packs/fixture-pack/lock") => {
+            let moved = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {origin}files/moru.lock\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            return stream.write_all(moved.as_bytes()).await.ok();
+        }
+        ("GET", "/files/moru.lock") => {
+            let record = lock(&state.offered).clone()?;
+            let record = String::from_utf8(record).ok()?;
+            return respond(&mut stream, 200, "text/plain", &record).await;
+        }
+        ("GET", path) if path.contains("compatible") => {
+            let found = lock(&state.offered).is_some().then(|| {
+                json!({"pack_id": "fixture-pack", "modpack_version": "1.2", "has_lock": true,
+                    "url": format!("{origin}ko/pack/fixture-pack"),
+                    "download_url": format!("{origin}api/packs/fixture-pack/download")})
+            });
+            (
+                200,
+                json!({ "candidates": found.into_iter().collect::<Vec<_>>() }),
+            )
+        }
         ("POST", "/api/translations") => {
             lock(&state.registered).push(serde_json::from_slice(&body).ok()?);
             let url = format!("{origin}ko/pack/fixture-pack");

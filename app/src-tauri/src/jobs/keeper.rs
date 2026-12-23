@@ -562,6 +562,14 @@ impl Workbench {
         self.0.keeper.runs.notify_one();
     }
 
+    /// The job's folder is back: it goes on, and what follows it does too.
+    pub(crate) fn job_found(&self, job: &JobDir) -> Result<(), String> {
+        self.forget_tries(job)?;
+        self.0.keeper.runs.notify_one();
+        self.0.keeper.steps.notify_one();
+        Ok(())
+    }
+
     /// Settings no longer let jobs go on: neither do the tries that follow
     /// them.
     pub(crate) fn call_off_tries(&self) {

@@ -363,7 +363,10 @@ fn act(job: Option<String>) -> Act {
         let job = job.clone();
         Box::pin(async move {
             let check = |wb: Workbench| async move {
-                match wb.scan_selected("en_us".into(), "ko_kr".into()).await {
+                match wb
+                    .scan_selected("en_us".into(), "ko_kr".into(), |_| {})
+                    .await
+                {
                     Ok(scan) => done(scan),
                     Err(error) => failed(error),
                 }

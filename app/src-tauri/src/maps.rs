@@ -112,7 +112,8 @@ impl Workbench {
         let this = self.clone();
         blocking(move || {
             let _lease = lease;
-            let out = directory(&out)?;
+            // A desktop moved to another drive is a link to the person's folder.
+            let out = directory(&out.canonicalize().map_err(crate::detail)?)?;
             if this.0.environment.portable() && out != this.0.data.join("exports") {
                 return Err(
                     "The QA host may export only under its disposable data directory.".into(),

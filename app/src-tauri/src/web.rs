@@ -27,6 +27,7 @@ use crate::jobs::{FinishStep, check_source, moved_on, stamp};
 use crate::locations::identity::pack_identity;
 use crate::locations::label;
 use crate::prompts::Lang;
+use crate::taken::made_here;
 use crate::{
     Environment, Lease, VERSION, Workbench, blocking, detail, keychain_entry, lock, read_json,
     safe_id, write_json,
@@ -657,6 +658,7 @@ impl Workbench {
                 .to_owned()
                 .into());
         }
+        made_here(job)?;
         if job.record.state != JobState::Completed {
             return Err("Only completed jobs can be published.".to_owned().into());
         }

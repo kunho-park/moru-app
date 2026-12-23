@@ -257,3 +257,75 @@ async fn a_finished_job_that_translated_more_since_is_delivered_again() {
     let state = serde_json::to_value(state).unwrap();
     assert_eq!(state["applied"]["behind"], true);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_translation_the_site_has_is_taken_with_one_action_and_never_shared_back() {
+    let made = Finished::new().await;
+    made.wb.finish_due(now_ms()).await;
+    let job = made.wb.open_job(&made.id).unwrap();
+    let record = made.wb.auto_folder(&job).unwrap().join("moru.lock");
+
+    // Another computer with the same pack, where nothing waits.
+    let other = Finished::with(Order {
+        apply: Some(false),
+        share: Some(false),
+        ..Order::default()
+    })
+    .await;
+    let mut settings = other.wb.settings();
+    settings.auto_apply = true;
+    other.wb.save_settings(settings).await.unwrap();
+    other.site.offers(fs::read(record).unwrap());
+    let requests = other.server.requests();
+    let job = other
+        .wb
+        .take_existing(
+            "fixture-pack".into(),
+            "en_us".into(),
+            "ko_kr".into(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!((job.state, job.applied), (JobState::Completed, true));
+    assert!(other.quests().contains("번역 Punch a tree"));
+    assert_eq!(other.server.requests(), requests, "no model was asked");
+    assert_eq!(job.taken.as_ref().unwrap().pack_id, "fixture-pack");
+    assert!(other.site.registered().is_empty());
+    for refused in [
+        other.wb.publish_job(job.id.clone()).await.err(),
+        other
+            .wb
+            .review_job(job.id.clone(), Order::default())
+            .await
+            .err(),
+    ] {
+        assert!(refused.unwrap().contains("came from moru.gg"));
+    }
+    let undone = other.wb.undo_apply(job.id, false).await.unwrap();
+    assert!(matches!(undone, UndoOutcome::Undone { kept: 0 }));
+    assert!(!other.quests().contains("번역"));
+
+    // One that is gone, or for another pack, takes nothing.
+    let gone = other
+        .wb
+        .take_existing("other".into(), "en_us".into(), "ko_kr".into(), |_| {})
+        .await;
+    assert!(gone.err().unwrap().starts_with("taken-gone: "));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_the_person_points_at_is_the_jobs_from_then_on() {
+    let done = Finished::new().await;
+    let folder = now(&done.wb, &done.id).modpack;
+    let found = done.wb.relocate_job(done.id.clone()).await.unwrap();
+    assert_eq!(found.unwrap().modpack, folder);
+    done.wb.finish_due(now_ms()).await;
+    assert_eq!(done.stand()[0], ("done", None));
+    let more = Order {
+        scope: Some(Scope::default()),
+        ..Order::default()
+    };
+    let more = go_on(&done.wb, &done.id, more).await;
+    assert_eq!(more.state, JobState::Completed);
+}

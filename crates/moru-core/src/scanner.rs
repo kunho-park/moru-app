@@ -91,6 +91,33 @@ pub struct ScanProgress {
     pub phase: ScanPhase,
     pub done: usize,
     pub total: Option<usize>,
+    pub found: Found,
+}
+
+/// Files with text to translate read so far, by the handler that reads them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Found([usize; Handler::REGISTRY.len()]);
+
+impl Found {
+    pub fn files(&self) -> impl Iterator<Item = (Handler, usize)> {
+        Handler::REGISTRY
+            .into_iter()
+            .map(|handler| (handler, self.0[handler as usize]))
+            .filter(|(_, files)| *files > 0)
+    }
+
+    fn add(&mut self, read: &[TranslationFile]) {
+        for file in read {
+            if file.lang_type != LangType::Target
+                && file
+                    .entries
+                    .as_ref()
+                    .is_some_and(|entries| !entries.is_empty())
+            {
+                self.0[file.handler as usize] += 1;
+            }
+        }
+    }
 }
 
 pub(crate) trait Observer: Sync {
@@ -99,6 +126,7 @@ pub(crate) trait Observer: Sync {
         Ok(())
     }
     fn begin(&self, _phase: ScanPhase, _total: Option<usize>) {}
+    fn found(&self, _read: &[TranslationFile]) {}
     fn advance(&self) {}
 }
 
@@ -133,8 +161,12 @@ impl<C: Fn() -> bool + Sync, P: Fn(ScanProgress) + Sync> Observer for Controlled
             phase,
             done: 0,
             total,
+            ..*last
         };
         (self.progress)(*last);
+    }
+    fn found(&self, read: &[TranslationFile]) {
+        self.last.lock().unwrap().found.add(read);
     }
     fn advance(&self) {
         let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -954,6 +986,7 @@ impl Scanner {
                 phase: ScanPhase::Walk,
                 done: 0,
                 total: None,
+                found: Found::default(),
             }),
         };
         self.scan_inner(modpack, options, &observer, overlay)
@@ -1005,6 +1038,7 @@ impl Scanner {
             .map(|source| {
                 observer.check()?;
                 let read = self.read_source(modpack, source, &cache, observer, overlay)?;
+                observer.found(&read.files);
                 observer.advance();
                 Ok::<_, ControlledScanError>(read)
             })

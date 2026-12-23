@@ -137,7 +137,7 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
         assert_eq!(chosen.minecraft_version.as_deref(), Some("1.20.1"));
 
         let scan = wb
-            .scan_selected("en_us".into(), "ko_kr".into())
+            .scan_selected("en_us".into(), "ko_kr".into(), |_| {})
             .await
             .unwrap();
         assert_eq!((scan.entries, scan.pending), (2, 2));
@@ -250,7 +250,7 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
     let wb = open(&root, &server, "custom/fixture").await;
     let scenario = async {
         let scan = wb
-            .scan_selected("en_us".into(), "ko_kr".into())
+            .scan_selected("en_us".into(), "ko_kr".into(), |_| {})
             .await
             .unwrap();
         let lists: Vec<&str> = scan.units.iter().map(|unit| unit.root.as_str()).collect();

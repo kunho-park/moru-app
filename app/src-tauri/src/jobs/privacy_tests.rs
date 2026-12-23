@@ -545,7 +545,7 @@ async fn a_pack_emptied_since_its_check_says_so_and_lets_go_of_the_job() {
     let (_model, origin) = listener().await;
     let wb = preflight_fixture(temp.path(), origin).await;
     let preview = wb
-        .scan_selected("en_us".into(), "ko_kr".into())
+        .scan_selected("en_us".into(), "ko_kr".into(), |_| {})
         .await
         .unwrap();
     assert_eq!(preview.entries, 1);
@@ -1215,7 +1215,7 @@ async fn the_bundled_tutorial_translates_and_saves_its_export() {
     .await
     .unwrap();
     wb.choose_example().await.unwrap();
-    wb.scan_selected("en_us".into(), "ko_kr".into())
+    wb.scan_selected("en_us".into(), "ko_kr".into(), |_| {})
         .await
         .unwrap();
     let scenario = async {

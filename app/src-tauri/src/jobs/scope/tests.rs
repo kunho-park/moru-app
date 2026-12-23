@@ -19,7 +19,7 @@ fn lines(expected: &[&str]) -> BTreeSet<String> {
 }
 
 async fn scan(wb: &Workbench) -> ScanSummary {
-    wb.scan_selected("en_us".into(), "ko_kr".into())
+    wb.scan_selected("en_us".into(), "ko_kr".into(), |_| {})
         .await
         .unwrap()
 }

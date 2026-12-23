@@ -36,19 +36,21 @@ pub enum TextKind {
 
 impl TextKind {
     pub fn of(path: &str) -> Self {
-        match handler_for(path) {
-            Some(
-                Handler::FtbQuests
-                | Handler::TheVaultQuest
-                | Handler::BetterQuesting
-                | Handler::Heracles,
-            ) => Self::Quests,
-            Some(Handler::Patchouli | Handler::TConstruct | Handler::Guide) => Self::Books,
-            Some(Handler::KubeJsDisplayName) => Self::Scripts,
-            Some(Handler::Menu) => Self::Menus,
-            Some(Handler::Datapack | Handler::Origins | Handler::PuffishSkills) => Self::Data,
-            Some(Handler::World) => Self::World,
-            Some(Handler::Language) | None => Self::Language,
+        handler_for(path).map_or(Self::Language, Self::read_by)
+    }
+
+    pub fn read_by(handler: Handler) -> Self {
+        match handler {
+            Handler::FtbQuests
+            | Handler::TheVaultQuest
+            | Handler::BetterQuesting
+            | Handler::Heracles => Self::Quests,
+            Handler::Patchouli | Handler::TConstruct | Handler::Guide => Self::Books,
+            Handler::KubeJsDisplayName => Self::Scripts,
+            Handler::Menu => Self::Menus,
+            Handler::Datapack | Handler::Origins | Handler::PuffishSkills => Self::Data,
+            Handler::World => Self::World,
+            Handler::Language => Self::Language,
         }
     }
 }

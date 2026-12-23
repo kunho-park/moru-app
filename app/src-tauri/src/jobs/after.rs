@@ -337,6 +337,17 @@ impl Workbench {
         )
     }
 
+    /// The job's translation came from moru.gg: only the game is left.
+    pub(crate) fn begin_taken(&self, job: &JobDir) -> Result<(), String> {
+        let after = After {
+            files: Step::when(true),
+            place: Step::when(job.record.options.apply),
+            told: true,
+            ..After::default()
+        };
+        self.keep_after(job, &after)
+    }
+
     /// Whether the job goes to moru.gg by itself: the person started it that
     /// way, and did not turn sharing off in the settings since.
     pub(crate) fn shares(&self, job: &JobDir) -> bool {
@@ -436,7 +447,7 @@ impl Workbench {
         self.view_of(id).await
     }
 
-    pub(super) async fn view_of(&self, id: String) -> Result<Job, String> {
+    pub(crate) async fn view_of(&self, id: String) -> Result<Job, String> {
         let this = self.clone();
         blocking(move || this.open_job(&id).and_then(|job| this.view(&job, true))).await
     }
@@ -483,16 +494,20 @@ impl Workbench {
     /// Take every step whose time has come at `now`.
     pub(crate) async fn finish_due(&self, now: u64) {
         for id in self.jobs_left().await {
-            for step in FinishStep::ALL {
-                self.take(&id, step, now, false).await;
-            }
-            let this = self.clone();
-            let _ = blocking(move || {
-                this.tell_finished(&id);
-                Ok(())
-            })
-            .await;
+            self.finish_job(id, now).await;
         }
+    }
+
+    pub(crate) async fn finish_job(&self, id: String, now: u64) {
+        for step in FinishStep::ALL {
+            self.take(&id, step, now, false).await;
+        }
+        let this = self.clone();
+        let _ = blocking(move || {
+            this.tell_finished(&id);
+            Ok(())
+        })
+        .await;
     }
 
     /// The jobs something of this is left for.

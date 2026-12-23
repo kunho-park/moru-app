@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use moru_core::glossary::GlossaryStore;
 use moru_core::jar::HardcodedMod;
-use moru_core::scanner::ScanPhase;
 use moru_translate::budget::Metered;
 use moru_translate::model::fallback::{ChainRole, FallbackModel};
 use moru_translate::model::probe::Probe;
@@ -16,9 +15,9 @@ use super::budget::{Chains, Member};
 use super::order::{Approved, LIMIT_UNHELD, NEEDS_APPROVAL, Order, PRICE_UNSEEN, Was, by_hand};
 use super::quotes::Pays;
 use super::*;
-use crate::existing::taken_refusal;
 use crate::locations::identity::pack_identity;
 use crate::models::ApprovedClient;
+use crate::taken::made_here;
 use crate::translation_defaults::MAX_CONCURRENT;
 
 pub(super) mod community;
@@ -133,9 +132,7 @@ impl Workbench {
             if this.is_mock(&job) {
                 return Err("Resume this test job in the toolbox with its original model script; no provider was called.".into());
             }
-            if let Some(refusal) = taken_refusal(&job) {
-                return Err(refusal.into());
-            }
+            made_here(&job)?;
             let finished = job.record.state == JobState::Completed;
             if job.record.state == JobState::Cancelled || (review && !finished) {
                 return Err("Only a job that stopped or finished can go on.".into());

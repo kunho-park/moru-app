@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::jobs::{moved_on, stamp};
 use crate::{
-    Environment, ExportResult, Job, Selection, ToolPickKind, Workbench, blocking, detail,
-    launchers::DirectoryIdentity, lock, write_json,
+    Environment, ExportResult, FolderPurpose, Job, Selection, ToolPickKind, Workbench, blocking,
+    detail, launchers::DirectoryIdentity, lock, path_text, write_json,
 };
 
 pub(crate) mod identity;
@@ -738,6 +738,49 @@ impl Workbench {
             .ok()??;
         self.check_export(job, &receipt.grant, false).ok()?;
         receipt.grant.checked().ok().map(Path::to_owned)
+    }
+
+    /// The job's pack is somewhere else now: the person picks its folder, and
+    /// the job goes on there. `None` when they pick none.
+    pub async fn relocate_job(&self, id: String) -> Result<Option<Job>, String> {
+        const OTHER: &str = "other-pack: This is another pack than the job's.";
+        let lease = self.lease(&id, None)?;
+        let job = self.fetch_job(id.clone()).await?;
+        let Some(path) = self.pick(FolderPurpose::Modpack).await? else {
+            return Ok(None);
+        };
+        let this = self.clone();
+        blocking(move || {
+            let mut job = job;
+            let grant = DirectoryGrant::capture(&path.canonicalize().map_err(detail)?)?;
+            let found = grant.metadata();
+            let notes = Notes::new(&this, &job)?;
+            let before = notes
+                .get::<Instance>("instance")?
+                .map(|instance| instance.metadata);
+            let renamed = before
+                .and_then(|before| before.name)
+                .is_some_and(|name| found.name.as_ref() != Some(&name));
+            if renamed || found.map != job.record.options.map {
+                return Err(OTHER.into());
+            }
+            job.record.modpack = path_text(&grant.path);
+            let instance = Instance {
+                grant,
+                metadata: found,
+            };
+            notes.put("instance", instance)?;
+            if job.checkpoint.exists() {
+                job.checkpoint
+                    .moved(moru_translate::run::checkpoint_header(&job.record))
+                    .map_err(detail)?;
+            }
+            job.save().map_err(detail)?;
+            drop(lease);
+            this.job_found(&job)?;
+            this.view(&job, true).map(Some)
+        })
+        .await
     }
 
     /// The name the person gave the job.

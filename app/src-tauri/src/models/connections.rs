@@ -11,7 +11,7 @@ use url::Url;
 
 use super::plan::CODEX_PROVIDER;
 use super::presets::{FAMILIES, pair_of};
-use super::{CHATGPT_PROVIDER, CUSTOM, CatalogEntry, LOCALS, PUBLIC, QWEN, custom, local};
+use super::{CHATGPT_PROVIDER, CUSTOM, CatalogEntry, LOCALS, PUBLIC, QWEN, Role, custom, local};
 use crate::claude_code::{self, ClaudePays, ClaudeState};
 use crate::codex::CodexState;
 use crate::signin::{Cause, Problem};
@@ -220,6 +220,31 @@ impl Workbench {
                 })
             }
         }
+    }
+
+    /// New translations use `provider`, whatever models were named before.
+    pub async fn use_ai(&self, provider: String) -> Result<Settings, String> {
+        let pair = self
+            .model_pair(&provider)
+            .ok_or("ai-unknown: This AI lists no model for a translation.")?;
+        let mut settings = self.settings();
+        // Only the server itself knows what it runs, and it may be off when
+        // the app starts.
+        let own = provider == CUSTOM || LOCALS.contains(&&*provider);
+        settings.translate_model = if own { pair.fast } else { String::new() };
+        settings.review_model.clear();
+        settings.terms_model.clear();
+        settings.review_merge_model.clear();
+        for role in [
+            Role::TranslateModel,
+            Role::ReviewModel,
+            Role::TermsModel,
+            Role::ReviewMergeModel,
+        ] {
+            settings.fallbacks.remove(&role);
+        }
+        settings.ai = provider;
+        self.save_settings(settings).await
     }
 
     fn claude_pair(&self) -> Option<ModelPair> {

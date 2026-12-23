@@ -230,7 +230,6 @@ pub(super) async fn preview(
         journal,
     } = snapshot;
     let state = journal.replay()?;
-    state.check_bases(&files)?;
     let mut preview = ReviewPreview::new(&record);
     let candidates = selection(&record.target, &files, selected, &mut preview.failures)?;
 

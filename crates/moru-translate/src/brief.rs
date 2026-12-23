@@ -12,8 +12,9 @@ use moru_core::scene::{Scene, SceneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::budget::Role;
 use crate::caller::Caller;
-use crate::job::{JobControl, JobDir, JobError};
+use crate::job::{JobControl, JobDir, JobError, Pause};
 use crate::lane::{
     EventSink, LaneEvent, LaneFile, RequestSample, Stage, TransportPolicy, WorkerFailure,
     WorkerStage, WorkerStatus,
@@ -159,11 +160,14 @@ fn clean_line(text: &str, most: usize) -> String {
 
 /// Reads a sample of the job's rows, has the lead model write the brief and
 /// keeps it with the job, so a resumed run and a reviewer have the same one.
-/// `None` when there is little to know, the model gave none, or the job
-/// stopped first: translating goes on without.
-pub async fn write(job: &JobDir, run: BriefRun<'_>) -> Option<Brief> {
+/// `None` when there is little to know, the model gave none, or the person
+/// stopped it: translating goes on without. `Err` when the provider or the
+/// budget ended the run.
+pub async fn write(job: &JobDir, run: BriefRun<'_>) -> Result<Option<Brief>, Pause> {
     let record = &job.record;
-    let sample = sample(&run, &record.target)?;
+    let Some(sample) = sample(&run, &record.target) else {
+        return Ok(None);
+    };
     (run.events)(&LaneEvent::Stage {
         stage: Stage::Brief,
         done: 0,
@@ -175,7 +179,15 @@ pub async fn write(job: &JobDir, run: BriefRun<'_>) -> Option<Brief> {
         record.options.term_style,
     );
     let messages = prompt::brief(&record.source, &record.target, &style, &sample.text);
-    let caller = Caller::new(job, run.model, run.control, run.events, run.transport, 1);
+    let caller = Caller::new(
+        job,
+        run.model,
+        Role::Terms,
+        run.control,
+        run.events,
+        run.transport,
+        1,
+    );
     // No other call runs beside it, so its number needs only to differ.
     let started = LaneEvent::BatchStarted {
         request_id: 0,
@@ -210,7 +222,12 @@ pub async fn write(job: &JobDir, run: BriefRun<'_>) -> Option<Brief> {
         reason: (status == WorkerStatus::Error).then_some(WorkerFailure::Output),
         samples: Vec::new(),
     });
-    let brief = brief?;
+    if let Some(pause) = caller.pause() {
+        return Err(pause);
+    }
+    let Some(brief) = brief else {
+        return Ok(None);
+    };
     if let Err(error) = brief.save(job) {
         eprintln!("keeping the brief: {error}");
     }
@@ -219,7 +236,7 @@ pub async fn write(job: &JobDir, run: BriefRun<'_>) -> Option<Brief> {
         done: 1,
         total: 1,
     });
-    Some(brief)
+    Ok(Some(brief))
 }
 
 struct Sample {

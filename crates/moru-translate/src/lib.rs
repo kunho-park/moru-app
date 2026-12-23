@@ -6,9 +6,10 @@
 //! a job ([`rules`]), the term desk that curates a job's vocabulary and
 //! settles the questions its lanes raise ([`terms`]), the rows a pack update
 //! keeps from the previous version's translation ([`previous`]), slow
-//! mode's rounds through a provider's batch endpoint ([`slow`]), and the
-//! durable job record that makes pause, quota stops and resume lose nothing
-//! ([`job`]).
+//! mode's rounds through a provider's batch endpoint ([`slow`]), the review
+//! that ends every run ([`finish`]), and the durable job record that makes
+//! pause, quota stops and resume lose nothing ([`job`]). [`run`] puts them
+//! together.
 //!
 //! The glossary and the translation memory are read through
 //! [`sources::TermSource`] and [`sources::TmMemory`]; the lane never
@@ -30,6 +31,7 @@ mod limits;
 pub mod model;
 pub mod previous;
 pub mod prompt;
+mod result;
 pub mod review;
 pub mod rules;
 pub mod run;
@@ -42,18 +44,19 @@ pub mod translator;
 mod warmup;
 
 pub use brief::Brief;
-pub use budget::{Budget, Meter, Metered};
-pub use finish::{Quality, ReviewDepth, Reviewers};
+pub use budget::{Budget, Meter, Metered, Preset, Role};
+pub use finish::{Quality, ReviewDepth};
 pub use job::{
     JobBudget, JobControl, JobDir, JobOptions, JobRecord, JobState, Pause, PauseReason, UsageTotals,
 };
 pub use lane::{
-    EntryResult, EntryStatus, Lane, LaneConfig, LaneEvent, LaneFile, LaneOutcome, Stats, Stop,
-    TransportPolicy,
+    EntryResult, EntryStatus, Lane, LaneConfig, LaneEvent, LaneFile, LaneOutcome, Stage, Stats,
+    Stop, TransportPolicy,
 };
 pub use model::{MockScript, Reply, ScriptedModel, TranslationModel};
 pub use run::{
-    Crew, JobRun, export, file_outputs, lane_files, run_job, run_job_with_terms, run_whole_job,
+    Crew, JobGlossary, JobRun, PackFacts, TermsRun, WholeRun, export, file_outputs, lane_files,
+    run_job, run_job_with_terms, run_whole_job,
 };
 pub use scope::{LeftOut, Scope, TextKind};
 pub use slow::{Item, RemoteBatches};

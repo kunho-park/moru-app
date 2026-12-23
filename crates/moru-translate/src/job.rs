@@ -14,11 +14,12 @@
 //! model), `rules` (the label rules the job settled for its language pair,
 //! once), `batch` (`[key, source digest, text]` rows of one file; `retried`
 //! marks the one-shot unchanged-copy retry), `usage` (one model call's
-//! tokens and cost), `remote`, `remote_id` and `remote_end` (slow mode,
-//! [`crate::slow`]: a submission to the provider's batch endpoint journaled
-//! before it goes out, the batch id the provider gave it, and how it ended —
-//! one without an end may be out and billed; a collected one carries what
-//! it cost) and `end` (the run stopped).
+//! tokens and cost, and whose work it was), `remote`, `remote_id` and
+//! `remote_end` (slow mode, [`crate::slow`]: a submission to the provider's
+//! batch endpoint journaled before it goes out, the batch id the provider
+//! gave it, and how it ended — one without an end may be out and billed; a
+//! collected one carries what it cost), `pass`, `read`, `redone` and
+//! `pass_end` (the review, [`crate::finish`]) and `end` (the run stopped).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -37,8 +38,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::budget::{Attempt, Budget, Meter};
+use crate::budget::{Attempt, Budget, Meter, Role};
 use crate::finish::ReviewDepth;
+use crate::finish::pass::{Pass, PassRecord};
 use crate::prompt::{SpeechLevel, TermStyle};
 use crate::rules::{LabelRule, LabelRules};
 use crate::scope::{LeftOut, Scope};
@@ -171,6 +173,55 @@ pub struct Pause {
     pub detail: String,
 }
 
+/// A pause as `job.json` keeps it. An older moru on the same machine reads
+/// every job to list them and gives up on a reason it doesn't know, so the
+/// file names the nearest one 2.0 has and the exact one beside it.
+mod kept_pause {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{Pause, PauseReason};
+
+    #[derive(Serialize, Deserialize)]
+    struct Kept {
+        reason: PauseReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exact: Option<serde_json::Value>,
+        resume_at_ms: Option<u64>,
+        #[serde(default)]
+        detail: String,
+    }
+
+    pub fn serialize<S: Serializer>(pause: &Option<Pause>, out: S) -> Result<S::Ok, S::Error> {
+        pause
+            .as_ref()
+            .map(|pause| {
+                let reason = match pause.reason {
+                    PauseReason::Credit | PauseReason::AccountRefused => PauseReason::Quota,
+                    reason => reason,
+                };
+                Kept {
+                    reason,
+                    exact: (reason != pause.reason).then(|| pause.reason.as_str().into()),
+                    resume_at_ms: pause.resume_at_ms,
+                    detail: pause.detail.clone(),
+                }
+            })
+            .serialize(out)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Pause>, D::Error> {
+        let kept = Option::<Kept>::deserialize(input)?;
+        Ok(kept.map(|kept| Pause {
+            reason: kept
+                .exact
+                .and_then(|exact| serde_json::from_value(exact).ok())
+                .unwrap_or(kept.reason),
+            resume_at_ms: kept.resume_at_ms,
+            detail: kept.detail,
+        }))
+    }
+}
+
 impl Pause {
     /// The pause as a streaming run keeps it: a provider's error body is no
     /// part of a public job. Only moru's own code for a sign-in that was
@@ -191,7 +242,8 @@ impl Pause {
 /// Translation settings are fixed for the life of a job, except how many
 /// calls it makes at once: a running job may change that, and the record
 /// keeps the last value for resume. Its separate sharing permission may
-/// only be withdrawn when the job resumes.
+/// only be withdrawn when the job resumes. A finished job may be given a
+/// review it never had, with that review's models.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobOptions {
     /// Missing in jobs created before desktop 0.1.3; absence is not consent.
@@ -392,7 +444,7 @@ pub struct JobRecord {
     pub model: String,
     pub options: JobOptions,
     pub state: JobState,
-    #[serde(default)]
+    #[serde(default, with = "kept_pause")]
     pub pause: Option<Pause>,
     /// Every run of the job so far.
     #[serde(default)]
@@ -487,6 +539,16 @@ struct SavedGlossary<V, R> {
 }
 
 impl JobDir {
+    /// Another handle on the same job: its folder, its journal and a copy of
+    /// its record as it is now.
+    pub(crate) fn handle(&self) -> JobDir {
+        JobDir {
+            dir: self.dir.clone(),
+            record: self.record.clone(),
+            checkpoint: self.checkpoint.clone(),
+        }
+    }
+
     /// A new job: a fresh id, `job.json` written, no checkpoint yet.
     pub fn create(root: &Path, mut record: JobRecord) -> Result<JobDir, JobError> {
         if record.id.is_empty() {
@@ -621,10 +683,10 @@ impl JobDir {
         write_record(&self.dir, &self.record)
     }
 
-    pub fn write_result(&self, value: &Value) -> Result<(), JobError> {
+    pub fn write_result(&self, value: &(impl Serialize + ?Sized)) -> Result<(), JobError> {
         let path = self.dir.join(RESULT_FILE);
-        let text = serde_json::to_string_pretty(value).expect("a result serializes");
-        write_atomic(&path, text.as_bytes()).map_err(|e| JobError::Io(path, e))
+        let text = serde_json::to_vec_pretty(value).expect("a result serializes");
+        write_atomic(&path, &text).map_err(|e| JobError::Io(path, e))
     }
 
     /// Keep the cap a paid approval set, or none for a run without one.
@@ -807,8 +869,9 @@ struct ControlInner {
     /// No cap until a paid approval sets one.
     budget: Mutex<Budget>,
     meter: Meter,
-    /// Nobody asked for the run just now ([`JobControl::unattended`]).
-    unattended: bool,
+    /// Where a run nobody asked for stands ([`JobControl::unattended`]): one
+    /// value, so of getting through and giving way only one can happen.
+    attempt: AtomicU8,
     /// The provider let a call of it through.
     through: CancellationToken,
 }
@@ -823,7 +886,7 @@ impl Default for ControlInner {
             stopped,
             concurrency: watch::Sender::default(),
             budget: Mutex::default(),
-            unattended: false,
+            attempt: AtomicU8::new(JobControl::ASKED_FOR),
             through: CancellationToken::new(),
         }
     }
@@ -833,6 +896,11 @@ impl JobControl {
     const PAUSE: u8 = 1;
     const CANCEL: u8 = 2;
     const PROVIDER_STOP: u8 = 4;
+
+    const ASKED_FOR: u8 = 0;
+    const TRYING: u8 = 1;
+    const THROUGH: u8 = 2;
+    const GAVE_WAY: u8 = 3;
 
     pub fn new() -> Self {
         JobControl::default()
@@ -844,20 +912,46 @@ impl JobControl {
     pub fn unattended() -> Self {
         JobControl {
             inner: Arc::new(ControlInner {
-                unattended: true,
+                attempt: AtomicU8::new(Self::TRYING),
                 ..ControlInner::default()
             }),
         }
     }
 
-    /// An unattended run nothing of which has got through yet.
+    /// An unattended run nothing of which has got through, over or not.
     pub fn is_trying(&self) -> bool {
-        self.inner.unattended && !self.inner.through.is_cancelled()
+        matches!(
+            self.inner.attempt.load(Ordering::Acquire),
+            Self::TRYING | Self::GAVE_WAY
+        )
     }
 
-    /// The provider takes calls again: the run is like any other from here.
+    fn attempted(&self, end: u8) -> bool {
+        self.inner
+            .attempt
+            .compare_exchange(Self::TRYING, end, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// The provider takes calls again: the run is like any other from here,
+    /// unless it gave way first.
     pub fn let_through(&self) {
-        self.inner.through.cancel();
+        if self.attempted(Self::THROUGH) {
+            self.inner.through.cancel();
+        }
+    }
+
+    /// The person wants the job, or to run something else: a try stops and
+    /// leaves its job as it was. `false` when it got through before that and
+    /// is a run like any other, or always was one: only [`JobControl::pause`]
+    /// and [`JobControl::cancel`] stop those.
+    pub fn give_way(&self) -> bool {
+        let gave_way = self.attempted(Self::GAVE_WAY)
+            || self.inner.attempt.load(Ordering::Acquire) == Self::GAVE_WAY;
+        if gave_way {
+            self.cancel();
+        }
+        gave_way
     }
 
     pub fn pause(&self) {
@@ -966,6 +1060,19 @@ pub struct CheckpointState {
     /// Slow mode's submissions still open — sent or maybe sent, and not
     /// known to have ended — in journal order.
     pub remote: Vec<RemoteRecord>,
+    /// Whether a run of the job ever came to its end.
+    pub(crate) completed: bool,
+    /// The last reviewing of the job and what came of it so far.
+    pub(crate) pass: Option<Pass>,
+}
+
+/// What the calls to one model in one role came to over a job's runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelUsage {
+    /// `provider/model`.
+    pub model: Option<String>,
+    pub role: Option<Role>,
+    pub usage: UsageTotals,
 }
 
 /// A `remote` record: calls sent together to a provider's batch endpoint,
@@ -1059,6 +1166,8 @@ pub enum LedgerCall {
     Answer,
     /// Questions the person's own glossary settled, with no call.
     Settle,
+    /// Names the review settled ([`crate::finish`]).
+    Review,
 }
 
 /// A `ledger` record: decisions one change made.
@@ -1069,6 +1178,10 @@ pub struct LedgerRecord {
     pub call: LedgerCall,
     #[serde(default)]
     pub entries: Vec<LedgerEntry>,
+    /// The names a [`LedgerCall::Review`] was asked about, those it left as
+    /// they were included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<String>,
 }
 
 /// A `curated` record: one finished chunk of a curation still under way.
@@ -1136,7 +1249,7 @@ impl TermsState {
                             state.kept.clear();
                         }
                         LedgerCall::Answer => state.answer_calls += 1,
-                        LedgerCall::Settle => {}
+                        LedgerCall::Settle | LedgerCall::Review => {}
                     }
                     state.ledger.apply(record.entries.iter().cloned());
                 }
@@ -1236,6 +1349,11 @@ impl Checkpoint {
     /// Whether the file holds any record.
     pub fn exists(&self) -> bool {
         fs::metadata(&self.path).is_ok_and(|m| m.len() > 0)
+    }
+
+    /// The first `begin` record; `None` for a job no run has begun.
+    pub(crate) fn header(&self) -> io::Result<Option<Map<String, Value>>> {
+        Ok(self.replay(|| true)?.0.map(|state| state.header))
     }
 
     fn line(record: Map<String, Value>) -> Vec<u8> {
@@ -1415,6 +1533,31 @@ impl Checkpoint {
         Ok(TermsState::of(&lines, pair))
     }
 
+    /// Names the review settled, and which names it was asked about: one
+    /// record, so a name is never asked about twice or decided unasked.
+    pub(crate) fn record_names(
+        &self,
+        pair: &LangPair,
+        asked: &[String],
+        entries: &[LedgerEntry],
+    ) -> io::Result<()> {
+        self.append(Self::record(
+            "ledger",
+            json!({
+                "source": pair.source,
+                "target": pair.target,
+                "call": LedgerCall::Review,
+                "entries": entries,
+                "asked": asked,
+            }),
+        ))
+    }
+
+    /// One step of a review.
+    pub(crate) fn record_pass(&self, step: &PassRecord<'_>) -> io::Result<()> {
+        self.append(Self::record(step.kind(), step.fields()))
+    }
+
     /// One completed batch: `(key, source digest, text)` rows of one file.
     pub fn record_batch(
         &self,
@@ -1437,8 +1580,17 @@ impl Checkpoint {
     /// that also names the model asked and how the attempt ended, so a
     /// failed attempt the provider billed counts like any other.
     pub fn record_attempt(&self, attempt: &Attempt) -> io::Result<()> {
+        self.record_attempt_of(attempt, None)
+    }
+
+    /// [`Checkpoint::record_attempt`] by the model in `role`.
+    pub(crate) fn record_attempt_of(
+        &self,
+        attempt: &Attempt,
+        role: Option<Role>,
+    ) -> io::Result<()> {
         let usage = &attempt.usage;
-        self.append(Self::record(
+        let mut record = Self::record(
             "usage",
             json!({
                 "input": usage.input,
@@ -1449,20 +1601,25 @@ impl Checkpoint {
                 "model": attempt.model,
                 "outcome": attempt.outcome,
             }),
-        ))
+        );
+        if let Some(role) = role {
+            record.insert("role".to_owned(), json!(role));
+        }
+        self.append(record)
     }
 
-    /// What the journaled attempts used, by the model each asked, in the
-    /// order the models first appear; `None` for attempts journaled before
-    /// they named it. Without replaying every batch. A collected slow-mode
-    /// submission's usage rides in its `remote_end` and is not here.
-    pub fn usage_by_model(&self) -> io::Result<Vec<(Option<String>, UsageTotals)>> {
+    /// What the journaled attempts used, by the model each asked and its
+    /// role, in the order they first appear; `None` for attempts journaled
+    /// before they said. Without replaying every batch. A collected
+    /// slow-mode submission's usage rides in its `remote_end` and is not
+    /// here.
+    pub fn usage_by_model(&self) -> io::Result<Vec<ModelUsage>> {
         let file = match File::open(&self.path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let mut models: Vec<(Option<String>, UsageTotals)> = Vec::new();
+        let mut models: Vec<ModelUsage> = Vec::new();
         for line in io::BufReader::new(file).split(b'\n') {
             let line = line?;
             // As with `rules`: batch text cannot forge this marker.
@@ -1471,10 +1628,20 @@ impl Checkpoint {
                 && record.get("t").and_then(Value::as_str) == Some("usage")
             {
                 let model = record.get("model").and_then(Value::as_str);
+                let role = record
+                    .get("role")
+                    .and_then(|role| serde_json::from_value(role.clone()).ok());
                 let usage = usage_of(&record);
-                match models.iter_mut().find(|(name, _)| name.as_deref() == model) {
-                    Some((_, total)) => total.add(&usage),
-                    None => models.push((model.map(str::to_owned), usage)),
+                match models
+                    .iter_mut()
+                    .find(|spent| spent.model.as_deref() == model && spent.role == role)
+                {
+                    Some(spent) => spent.usage.add(&usage),
+                    None => models.push(ModelUsage {
+                        model: model.map(str::to_owned),
+                        role,
+                        usage,
+                    }),
                 }
             }
         }
@@ -1775,7 +1942,24 @@ impl Checkpoint {
                     }
                 }
                 Some("curated" | "ledger") => {
-                    state.terms.extend(TermsLine::parse(Value::Object(record)));
+                    let line = TermsLine::parse(Value::Object(record));
+                    if let (Some(pass), Some(TermsLine::Ledger(ledger))) = (&mut state.pass, &line)
+                    {
+                        pass.asked.extend(ledger.asked.iter().cloned());
+                    }
+                    state.terms.extend(line);
+                }
+                Some("pass" | "read" | "redone" | "pass_end") => {
+                    Pass::replay(&mut state.pass, record);
+                }
+                Some("end")
+                    if record.get("status").and_then(Value::as_str)
+                        == Some(JobState::Completed.as_str()) =>
+                {
+                    state.completed = true;
+                    if let Some(pass) = &mut state.pass {
+                        pass.run_completed();
+                    }
                 }
                 Some("remote" | "remote_id" | "remote_end") => {
                     remote_line(&mut state.remote, &mut state.usage, record);
@@ -1800,7 +1984,10 @@ mod tests {
     use moru_core::glossary::LangPair;
     use serde_json::json;
 
-    use super::{Checkpoint, UsageTotals, source_digest};
+    use super::{
+        Checkpoint, JobControl, JobOptions, JobRecord, JobState, Pause, PauseReason, UsageTotals,
+        source_digest,
+    };
     use crate::budget::{Attempt, Outcome};
     use crate::rules::LabelRule;
 
@@ -1863,6 +2050,91 @@ mod tests {
         );
         assert_eq!(state.usage.cost, 0.25);
         assert_eq!(state.usage.calls, 1);
+    }
+
+    #[test]
+    fn a_paused_job_is_listed_by_the_moru_before_this_one_too() {
+        // The reasons 2.0 knows; any other takes its whole job list down.
+        const KNOWN: [&str; 8] = [
+            "user",
+            "quota",
+            "rate_limit",
+            "journal",
+            "budget",
+            "batch_refused",
+            "batch_unknown",
+            "unreachable",
+        ];
+        for reason in [
+            PauseReason::User,
+            PauseReason::Quota,
+            PauseReason::Credit,
+            PauseReason::AccountRefused,
+            PauseReason::RateLimit,
+            PauseReason::Journal,
+            PauseReason::Budget,
+            PauseReason::BatchRefused,
+            PauseReason::BatchUnknown,
+            PauseReason::Unreachable,
+        ] {
+            let record = JobRecord {
+                id: "x".into(),
+                modpack: "/packs/x".into(),
+                source: "en_us".into(),
+                target: "ko_kr".into(),
+                model: "test/model".into(),
+                options: JobOptions::default(),
+                state: JobState::Paused,
+                pause: Some(Pause {
+                    reason,
+                    resume_at_ms: Some(5),
+                    detail: "why".into(),
+                }),
+                usage: UsageTotals::default(),
+                created_ms: 1,
+                updated_ms: 2,
+            };
+            let kept = serde_json::to_value(&record).unwrap();
+            assert!(
+                KNOWN.contains(&kept["pause"]["reason"].as_str().unwrap()),
+                "{kept}"
+            );
+            let read: JobRecord = serde_json::from_value(kept).unwrap();
+            assert_eq!(read.pause, record.pause);
+        }
+        // An unfinished build wrote the exact reason; a later one may name one
+        // this build does not know.
+        let read = |pause: serde_json::Value| {
+            let mut record = json!({
+                "id": "x", "modpack": "p", "source": "a", "target": "b", "model": "m/m",
+                "options": JobOptions::default(), "state": "paused",
+                "created_ms": 1, "updated_ms": 2,
+            });
+            record["pause"] = pause;
+            serde_json::from_value::<JobRecord>(record).unwrap().pause
+        };
+        let credit = json!({"reason": "credit", "resume_at_ms": null});
+        assert_eq!(read(credit).unwrap().reason, PauseReason::Credit);
+        let later = json!({"reason": "quota", "exact": "weather", "resume_at_ms": null});
+        assert_eq!(read(later).unwrap().reason, PauseReason::Quota);
+        assert_eq!(read(json!(null)), None);
+    }
+
+    #[test]
+    fn a_try_either_gets_through_or_gives_way() {
+        let control = JobControl::unattended();
+        assert!(control.is_trying());
+        assert!(control.give_way() && control.is_cancelled());
+        // Its answer came in a moment too late: the job stays as it was.
+        control.let_through();
+        assert!(control.is_trying());
+
+        let control = JobControl::unattended();
+        control.let_through();
+        assert!(!control.give_way());
+        assert!(!control.is_trying() && !control.is_cancelled());
+        // Nobody calls off what somebody asked for.
+        assert!(!JobControl::new().give_way());
     }
 
     #[test]

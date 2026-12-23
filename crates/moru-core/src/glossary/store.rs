@@ -314,6 +314,50 @@ impl GlossaryStore {
         Ok(added)
     }
 
+    /// Keep the renderings a finished job settled on: an extracted row for
+    /// the same source takes the new one, and a row of any other origin wins
+    /// as in [`Self::merge_extracted`]. Returns rows added or changed.
+    pub fn settle_extracted<S, T>(
+        &self,
+        pair: &LangPair,
+        pairs: impl IntoIterator<Item = (S, T)>,
+    ) -> Result<usize, StoreError>
+    where
+        S: AsRef<str>,
+        T: AsRef<str>,
+    {
+        let mut terms = self.load(pair);
+        let mut changed = 0;
+        for (source, target) in pairs {
+            let (source, target) = (source.as_ref().trim(), target.as_ref().trim());
+            if source.is_empty() || target.is_empty() {
+                continue;
+            }
+            let lowered = source.to_lowercase();
+            let mut known = terms
+                .iter_mut()
+                .filter(|term| term.source.trim().to_lowercase() == lowered)
+                .peekable();
+            if known.peek().is_none() {
+                terms.push(TermRule::new(source, target, TermOrigin::Extracted));
+                changed += 1;
+                continue;
+            }
+            for term in known.filter(|term| {
+                term.origin == TermOrigin::Extracted
+                    && term.key_scope.is_empty()
+                    && term.target != target
+            }) {
+                term.target = target.to_owned();
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.save(pair, &terms)?;
+        }
+        Ok(changed)
+    }
+
     /// Swap every server-owned row of `pair` for `synced`, keeping the
     /// user's rows first.
     pub fn replace_server_rows(

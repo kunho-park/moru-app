@@ -81,7 +81,7 @@ pub(super) fn for_terms(terms: Vec<TermRule>) -> Validator {
     Validator::new(glossary)
 }
 
-pub(super) fn check(
+pub(crate) fn check(
     validator: &Validator,
     rule: RowRule,
     file: &str,
@@ -122,7 +122,7 @@ pub(super) fn check(
 pub(super) const FILE_FORMAT: &str = "file_format";
 
 /// A text the row's file can't hold.
-pub(super) fn refused(message: String) -> ReviewIssue {
+pub(crate) fn refused(message: String) -> ReviewIssue {
     ReviewIssue {
         code: FILE_FORMAT.to_owned(),
         message,

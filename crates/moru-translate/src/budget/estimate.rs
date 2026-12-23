@@ -1,0 +1,474 @@
+//! What a whole run takes, worked out before it starts: its calls, their
+//! tokens, and with the models' prices and paces the money and the time, part
+//! by part. Everything is counted from the rows a run would send and from
+//! what a call of each part carries; the shares nobody can count beforehand
+//! are what real runs came to.
+
+use std::collections::{HashMap, HashSet};
+
+use moru_core::entry::{EntryAction, classify_entry};
+use moru_core::glossary::LangPair;
+use moru_core::scene::Scene;
+use moru_llm::catalog::TokenCost;
+use serde::{Deserialize, Serialize};
+
+use super::Role;
+use crate::finish::ReviewDepth;
+use crate::finish::plan::{self, Line, Reading};
+use crate::graph::is_name_entry;
+use crate::job::{JobDir, JobError, JobOptions, source_digest};
+use crate::lane::{LaneFile, Stage};
+use crate::previous::Previous;
+use crate::review::Review;
+use crate::terms::{CHUNK_SIZE, MAX_CANDIDATES, curate};
+
+/// How thorough a run is: which kind of model does what, and how much of the
+/// translation is read over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preset {
+    /// The provider's fast model does it all, and only what a check flagged
+    /// is read again.
+    Quick,
+    /// The fast model translates; the strong one settles the vocabulary and
+    /// reads everything.
+    #[default]
+    Balanced,
+    /// The strong model does it all.
+    Best,
+}
+
+/// The two models a provider has for a preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strength {
+    Fast,
+    Strong,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 3] = [Preset::Quick, Preset::Balanced, Preset::Best];
+
+    pub fn model(self, role: Role) -> Strength {
+        match (self, role) {
+            (Preset::Quick, _) | (Preset::Balanced, Role::Translate) => Strength::Fast,
+            (Preset::Balanced | Preset::Best, _) => Strength::Strong,
+        }
+    }
+
+    pub fn review(self) -> ReviewDepth {
+        match self {
+            Preset::Quick => ReviewDepth::Flagged,
+            Preset::Balanced | Preset::Best => ReviewDepth::Full,
+        }
+    }
+}
+
+/// What one role's model charges and how it answers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Price {
+    /// US dollars for a million tokens; nothing for a plan or a local model.
+    pub rates: TokenCost,
+    /// Tokens of thinking its reasoning level allows each call at most.
+    pub thinking: u64,
+}
+
+/// One part of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Part {
+    pub stage: Stage,
+    pub role: Role,
+    pub calls: usize,
+    /// Prompt tokens, those a cache serves included.
+    pub input: u64,
+    pub output: u64,
+    /// US dollars, as expected; `None` without a price.
+    pub usd: Option<f64>,
+}
+
+/// What a run is expected to take, and the most it may.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Estimate {
+    /// US dollars: expected, and the cap that covers it whatever goes wrong
+    /// in the usual way. `None` when a model it needs has no price.
+    pub usd: Option<(f64, f64)>,
+    /// The same in minutes.
+    pub minutes: (f64, f64),
+    pub calls: usize,
+    pub parts: Vec<Part>,
+}
+
+/// How much of a pack is left to do, counted without a model.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Work {
+    /// Rows a translator gets, and their text in tokens.
+    pub rows: usize,
+    tokens: f64,
+    batches: usize,
+    /// Terms that would be settled before the first row.
+    candidates: usize,
+    /// The job has no brief yet.
+    brief: bool,
+    /// Rows a full review reads, in how many calls, and the source text those
+    /// show in tokens.
+    pub scenes: Reads,
+    /// Things with a name of their own.
+    names: usize,
+    /// Tokens a translation takes for each of its source's.
+    growth: f64,
+}
+
+/// What a review reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Reads {
+    pub rows: usize,
+    calls: usize,
+    tokens: f64,
+}
+
+/// Tokens of `text` as today's large models count them: about four English
+/// letters in one, one and a third for a Korean syllable or a Japanese or
+/// Chinese character.
+fn tokens(text: &str) -> f64 {
+    text.chars()
+        .map(|c| match c {
+            '\0'..='\x7f' => 0.27,
+            '\u{1100}'..='\u{11ff}' | '\u{ac00}'..='\u{d7a3}' => 1.3,
+            '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' => 1.2,
+            _ => 0.6,
+        })
+        .sum()
+}
+
+/// Tokens a translation into `locale` takes for each of its source's.
+fn growth(source: &str, target: &str) -> f64 {
+    let weight = |locale: &str| match locale.split('_').next().unwrap_or(locale) {
+        "ko" => 2.1,
+        "ja" => 2.2,
+        "zh" | "lzh" => 1.5,
+        "en" => 1.0,
+        "ru" | "uk" | "bg" | "el" | "ar" | "he" | "th" | "hi" => 1.9,
+        _ => 1.35,
+    };
+    weight(target) / weight(source)
+}
+
+impl Work {
+    /// The work `files` are when `settled(file, key, source)` rows need no
+    /// translator. `scenes` are a map's own.
+    pub fn of(
+        files: &[LaneFile],
+        scenes: &[Scene],
+        pair: &LangPair,
+        settled: impl Fn(&str, &str, &str) -> bool,
+    ) -> Work {
+        let options = JobOptions::default();
+        Self::counted(files, scenes, pair, &options, settled, |_, _| false)
+    }
+
+    /// The work left in a job: what its earlier runs, an earlier version's
+    /// translation and a person settled needs no translator, and what
+    /// reviewers read needs no reading.
+    pub fn left(job: &JobDir, files: &[LaneFile], scenes: &[Scene]) -> Result<Work, JobError> {
+        let pair = LangPair::new(&job.record.source, &job.record.target);
+        let state = job.checkpoint.load().unwrap_or_default();
+        let previous = Previous::load(&job.dir)?;
+        let held = Review::new(job).held().unwrap_or_default();
+        let finished = crate::result::settled(job, files)?.is_some();
+        let pass = state.pass.as_ref().filter(|pass| pass.is_open());
+        let mut work = Self::counted(
+            files,
+            scenes,
+            &pair,
+            &job.record.options,
+            |file, key, source| {
+                finished
+                    || previous
+                        .as_ref()
+                        .is_some_and(|previous| previous.get(file, key, source).is_some())
+                    || held.contains(file, key, source)
+                    || state.matches(file, key, &source_digest(source)).is_some()
+            },
+            |file, key| pass.is_some_and(|pass| pass.knows(file, key)),
+        );
+        if job.dir.join("glossary.json").exists() {
+            work.candidates = 0;
+        }
+        work.brief = crate::brief::Brief::load(job).ok().flatten().is_none();
+        Ok(work)
+    }
+
+    fn counted(
+        files: &[LaneFile],
+        scenes: &[Scene],
+        pair: &LangPair,
+        options: &JobOptions,
+        settled: impl Fn(&str, &str, &str) -> bool,
+        read: impl Fn(&str, &str) -> bool,
+    ) -> Work {
+        let growth = growth(&pair.source, &pair.target);
+        let mut work = Work {
+            brief: true,
+            growth,
+            ..Work::default()
+        };
+        let mut open: HashSet<(&str, &str)> = HashSet::new();
+        let mut unsettled: Vec<(&str, &str)> = Vec::new();
+        for file in files {
+            let (mut rows, mut bytes) = (0usize, 0usize);
+            let mut said: HashSet<&str> = HashSet::new();
+            for (key, source) in &file.source {
+                let existing = file.existing.get(key).map(String::as_str);
+                if classify_entry(&pair.target, key, source, existing) != EntryAction::Translate {
+                    continue;
+                }
+                open.insert((&file.path, key));
+                work.names += usize::from(is_name_entry(key, source));
+                if settled(&file.path, key, source) {
+                    continue;
+                }
+                work.rows += 1;
+                unsettled.push((key, source));
+                // Equal texts of a file are asked for once.
+                if said.insert(source) {
+                    rows += 1;
+                    bytes += source.len();
+                    work.tokens += tokens(source);
+                }
+            }
+            work.batches += rows
+                .div_ceil(options.batch_size.max(1))
+                .max(bytes.div_ceil(options.max_batch_chars.max(1)));
+        }
+        work.candidates = curate::mine(&pair.source, unsettled, &[], || false)
+            .map_or(0, |mined| mined.len().min(MAX_CANDIDATES));
+        let sources: HashMap<&str, &LaneFile> = files
+            .iter()
+            .map(|file| (file.path.as_str(), file))
+            .collect();
+        let scenes = crate::context::scenes(files, scenes);
+        let lines = scenes.iter().map(|scene| {
+            let rows: Vec<(&str, &str, &str)> = scene
+                .rows
+                .iter()
+                .filter_map(|row| {
+                    let source = sources.get(row.file.as_str())?.source.get(&row.key)?;
+                    Some((row.file.as_str(), row.key.as_str(), source.as_str()))
+                })
+                .collect();
+            let asked = |(file, key, _): (&str, &str, &str)| {
+                open.contains(&(file, key)) && !read(file, key)
+            };
+            let sentences = rows
+                .iter()
+                .any(|row| asked(*row) && !is_name_entry(row.1, row.2));
+            rows.into_iter()
+                .map(|row| Line {
+                    bytes: (row.2.len() as f64 * (1.0 + growth)) as usize,
+                    read: if sentences && asked(row) {
+                        Reading::Scene
+                    } else {
+                        Reading::Shown
+                    },
+                })
+                .collect::<Vec<Line>>()
+        });
+        let calls = plan::calls(lines);
+        work.scenes.calls = calls.len();
+        for part in calls.iter().flatten() {
+            for &(at, asked) in &part.rows {
+                work.scenes.rows += usize::from(asked);
+                let row = scenes[part.scene].rows.get(at);
+                let source = row.and_then(|row| {
+                    sources
+                        .get(row.file.as_str())
+                        .and_then(|file| file.source.get(&row.key))
+                });
+                work.scenes.tokens += source.map_or(0.0, |source| tokens(source));
+            }
+        }
+        work
+    }
+}
+
+/// What a call of each part carries beside its rows, in tokens: its
+/// instructions with the brief, and the terms its rows mention.
+const TRANSLATE_PROMPT: f64 = 2_600.0;
+const TERMS_PROMPT: f64 = 2_600.0;
+const REVIEW_PROMPT: f64 = 1_700.0;
+/// The brief: a sample of the pack in, a page out.
+const BRIEF: (f64, f64) = (6_000.0, 900.0);
+/// One candidate's rule in a curation's answer.
+const TERM_ANSWER: f64 = 30.0;
+/// The JSON around one row, in a request and in an answer.
+const ROW: f64 = 8.0;
+/// Rows a check flags after translating, and rows a full review corrects.
+const FLAGGED: f64 = 0.06;
+const CORRECTED: f64 = 0.10;
+/// The reason that comes with a correction.
+const REASON: f64 = 25.0;
+/// Rows that are translated again.
+const REDONE: f64 = 0.03;
+/// Names in a hundred that reviewers or rows call differently.
+const DISPUTED: f64 = 0.04;
+/// Rows a call of flagged rows, or of a round of redoing, takes.
+const LOOSE_ROWS: f64 = 12.0;
+/// Of the thinking a level allows, what a call uses.
+const THOUGHT: f64 = 0.35;
+/// Repairs and second tries of a translation, over its first ones.
+const REPAIRS: f64 = 1.08;
+/// How much dearer than expected a run may turn out before its cap ends it.
+const AT_MOST: f64 = 2.0;
+
+/// Seconds until a call begins to answer, and tokens a second from there.
+const LATENCY: f64 = 2.0;
+const PACE: f64 = 75.0;
+/// How much longer a run may take under a provider's rate limit.
+const SLOWEST: f64 = 3.0;
+
+/// What a job with `options` takes for `work`, its models priced by `price`.
+/// A part whose model has no price leaves the whole without one.
+pub fn estimate(
+    work: &Work,
+    options: &JobOptions,
+    price: impl Fn(Role) -> Option<Price>,
+) -> Estimate {
+    let mut parts = Vec::new();
+    let mut add = |stage, role, calls: f64, input: f64, output: f64| {
+        if calls <= 0.0 {
+            return;
+        }
+        parts.push((stage, role, calls.ceil(), input, output));
+    };
+    let reviews = !options.review.is_off();
+    if work.brief && (work.rows > 0 || reviews) {
+        add(Stage::Brief, Role::Terms, 1.0, BRIEF.0, BRIEF.1);
+    }
+    if options.curate_terms && work.candidates > 0 {
+        let candidates = work.candidates as f64;
+        let calls = (candidates / CHUNK_SIZE as f64).ceil();
+        add(
+            Stage::Terms,
+            Role::Terms,
+            calls,
+            calls * TERMS_PROMPT,
+            candidates * TERM_ANSWER,
+        );
+    }
+    if work.rows > 0 {
+        let (calls, rows) = (work.batches as f64, work.rows as f64);
+        let input = calls * TRANSLATE_PROMPT + work.tokens + rows * ROW;
+        let output = work.tokens * work.growth + rows * ROW;
+        add(
+            Stage::Translate,
+            Role::Translate,
+            calls * REPAIRS,
+            input * REPAIRS,
+            output * REPAIRS,
+        );
+    }
+    let read = work.scenes;
+    // Rows a review only flags come from all of them.
+    let (rows, average) = match read.rows {
+        0 => (0.0, 0.0),
+        rows => (rows as f64, read.tokens / rows as f64),
+    };
+    let answered = average * work.growth + ROW + REASON;
+    let shown = average * (1.0 + work.growth) + 2.0 * ROW;
+    match options.review {
+        ReviewDepth::Off => {}
+        ReviewDepth::Flagged => {
+            let flagged = rows * FLAGGED;
+            let calls = (flagged / LOOSE_ROWS).ceil();
+            // Each with a few lines around it.
+            let input = calls * REVIEW_PROMPT + flagged * 4.0 * shown;
+            add(
+                Stage::Review,
+                Role::Review,
+                calls,
+                input,
+                flagged * answered,
+            );
+        }
+        ReviewDepth::Full => {
+            let calls = read.calls as f64;
+            let input =
+                calls * REVIEW_PROMPT + read.tokens * (1.0 + work.growth) + rows * 2.0 * ROW;
+            let output = calls * 2.0 * ROW + rows * CORRECTED * answered;
+            add(Stage::Review, Role::Review, calls, input, output);
+        }
+    }
+    if reviews && rows > 0.0 {
+        let disputed = (work.names as f64 * DISPUTED).ceil();
+        let calls = (disputed / 40.0).ceil();
+        add(
+            Stage::Review,
+            Role::Merge,
+            calls,
+            calls * REVIEW_PROMPT + disputed * 150.0,
+            disputed * 20.0,
+        );
+        let redone = (rows * REDONE).ceil();
+        let calls = (redone / LOOSE_ROWS).ceil();
+        add(
+            Stage::Redo,
+            Role::Review,
+            calls,
+            calls * REVIEW_PROMPT + redone * 4.0 * shown,
+            redone * answered,
+        );
+    }
+
+    let at_once = options.max_concurrent.max(1) as f64;
+    let mut usd = Some((0.0, 0.0));
+    let mut seconds = 0.0;
+    let mut total = 0;
+    let parts = parts
+        .into_iter()
+        .map(|(stage, role, calls, input, output)| {
+            let price = price(role);
+            let thinking = calls * price.map_or(0.0, |price| price.thinking as f64);
+            let expected = output + thinking * THOUGHT;
+            let cost = |output: f64| {
+                let rates = price?.rates;
+                Some((input * rates.input + output * rates.output) / 1_000_000.0)
+            };
+            usd = usd.zip(cost(expected).zip(cost(output + thinking))).map(
+                |((some, most), (more, fullest))| (some + more, most + fullest.max(more * AT_MOST)),
+            );
+            // Names go before the lines that use them.
+            let rounds: f64 = if stage == Stage::Translate { 2.0 } else { 1.0 };
+            let each = LATENCY + expected / calls / PACE;
+            seconds += (calls / at_once).ceil().max(rounds.min(calls)) * each;
+            total += calls as usize;
+            Part {
+                stage,
+                role,
+                calls: calls as usize,
+                input: input as u64,
+                output: expected as u64,
+                usd: cost(expected),
+            }
+        })
+        .collect();
+    Estimate {
+        usd,
+        minutes: (seconds / 60.0, seconds * SLOWEST / 60.0),
+        calls: total,
+        parts,
+    }
+}
+
+impl Role {
+    /// The largest prompt a call of this role makes, in tokens: what the
+    /// next call of a run may hold back of its cap.
+    pub fn largest_prompt(self) -> u64 {
+        match self {
+            // A full batch of 8,000 characters at up to a token each, with
+            // its glossary.
+            Role::Translate => 16_000,
+            Role::Terms => 20_000,
+            Role::Review | Role::Merge => 24_000,
+        }
+    }
+}

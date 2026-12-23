@@ -1,30 +1,46 @@
-//! A job end to end: scan output in, lane run against the durable record,
-//! results and the resource pack out.
+//! A job end to end, as one resumable run: getting to know the pack,
+//! settling its vocabulary, translating, and the review its options ask for
+//! ([`crate::finish`]). Every part holds to the same budget, is counted by
+//! the same meter and stops and resumes by the same control. What a part
+//! already settled or paid for is in the job's folder, so a run goes on
+//! where the last one ended, whatever ended it.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use indexmap::IndexMap;
 use moru_core::entry::in_target_language;
-use moru_core::glossary::LangPair;
+use moru_core::glossary::store::RunGlossary;
+use moru_core::glossary::{GlossaryStore, LangPair, TermRule};
 use moru_core::handlers::Handler;
 use moru_core::lock::Origin;
 use moru_core::output::{self, FileOutput, GenerationResult, OutputConfig};
 use moru_core::parsers::Entries;
 use moru_core::scanner::ScanResult;
 use moru_core::scene::Scene;
+use moru_core::tm::Tm;
 use serde_json::json;
 
-use crate::finish::Reviewers;
+use crate::brief::{self, Brief, BriefRun};
+use crate::context;
+use crate::finish::{self, Finishing};
 use crate::job::{
-    JobControl, JobDir, JobError, JobRecord, JobState, UsageTotals, identity, write_record,
+    CheckpointState, JobControl, JobDir, JobError, JobRecord, JobState, Pause, PauseReason,
+    UsageTotals, identity, write_record,
 };
 use crate::lane::{
-    EntryResult, EntryStatus, EventSink, Lane, LaneConfig, LaneFile, LaneOutcome, Stop,
-    TransportPolicy,
+    EntryResult, EntryStatus, EventSink, Lane, LaneConfig, LaneEvent, LaneFile, LaneOutcome, Stage,
+    Stats, Stop, TransportPolicy,
 };
 use crate::model::TranslationModel;
+use crate::previous::Previous;
+use crate::result;
 use crate::sources::{TermSource, TmMemory};
-use crate::terms::TermLog;
+use crate::terms::curate::{CurateRun, curate_job};
+use crate::terms::{LedgerEntry, TermLog};
 
 /// Extracted game text and paths that cannot be parsed or installed.
 pub fn lane_files(
@@ -120,6 +136,8 @@ pub fn lane_files_controlled(
     (!interrupted()).then_some((files, unsupported))
 }
 
+/// A run whose glossary and memory the caller has ready: no brief, no
+/// curation, one model for every part.
 pub struct JobRun<'a> {
     pub files: &'a [LaneFile],
     pub model: &'a dyn TranslationModel,
@@ -135,9 +153,136 @@ pub struct JobRun<'a> {
 pub struct TermsRun<'a> {
     /// Answers term questions; `None` asks the translation model.
     pub model: Option<&'a dyn TranslationModel>,
-    /// What this run spent before the lane, such as its curation: already
-    /// journaled and in the record, shown with the lane's own calls.
-    pub spent: UsageTotals,
+}
+
+/// Run (or resume) `job`. A job with a checkpoint resumes: what it already
+/// paid for is settled from the journal and never sent again.
+pub async fn run_job(job: &mut JobDir, run: JobRun<'_>) -> Result<LaneOutcome, JobError> {
+    run_job_with_terms(job, run, TermsRun::default()).await
+}
+
+/// [`run_job`] with the term desk's model.
+pub async fn run_job_with_terms(
+    job: &mut JobDir,
+    run: JobRun<'_>,
+    terms: TermsRun<'_>,
+) -> Result<LaneOutcome, JobError> {
+    let source = Source {
+        files: run.files,
+        scenes: &[],
+        pack: None,
+        words: Words::Ready {
+            terms: run.terms,
+            memory: run.memory,
+        },
+    };
+    let crew = Crew {
+        translator: run.model,
+        terms: terms.model,
+        reviewer: None,
+        merger: None,
+    };
+    pipeline(job, source, crew, run.control, run.events, run.transport).await
+}
+
+/// A job's glossary as a run starts with it.
+pub enum JobGlossary {
+    /// What an earlier run of the job saved, verbatim: its memory key.
+    Saved(RunGlossary),
+    /// A fresh job's: the person's, the game's and the pack's own terms,
+    /// not saved until its curation adds what it decided.
+    Fresh {
+        terms: RunGlossary,
+        version: Option<String>,
+    },
+}
+
+impl JobGlossary {
+    /// The glossary the job's lines are held to, saved with it: a fresh one
+    /// takes in what curation decided, and from here on its fingerprint keys
+    /// the job's memory. `None` when stopped.
+    pub fn keep(
+        self,
+        job: &JobDir,
+        curated: Vec<TermRule>,
+        stop: impl Fn() -> bool,
+    ) -> Result<Option<RunGlossary>, JobError> {
+        let (mut terms, version) = match self {
+            JobGlossary::Saved(terms) => return Ok(Some(terms)),
+            JobGlossary::Fresh { terms, version } => (terms, version),
+        };
+        terms.append_harvested(curated);
+        if !terms.index().prepare(&stop) {
+            return Ok(None);
+        }
+        let saved = job.save_glossary_controlled(terms.rules(), version.as_deref(), &stop)?;
+        Ok(saved.then_some(terms))
+    }
+}
+
+/// What a pack or map says about itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackFacts {
+    pub name: String,
+    pub summary: Option<String>,
+    pub loader: Option<String>,
+    /// The names its mods declare for people.
+    pub mods: Vec<String>,
+}
+
+/// What a whole run works on.
+pub struct WholeRun<'a> {
+    /// What the job translates, its scope applied.
+    pub files: &'a [LaneFile],
+    /// What the scan knows of where a map's rows show; none for a pack.
+    pub scenes: &'a [Scene],
+    /// What the pack says about itself, for its brief.
+    pub pack: Option<&'a PackFacts>,
+    pub glossary: JobGlossary,
+    /// Where curated terms are kept for the person's next jobs.
+    pub store: Option<&'a GlossaryStore>,
+    /// Opened; `None` neither reads nor fills it.
+    pub memory: Option<Tm>,
+    pub control: &'a JobControl,
+    pub events: EventSink<'a>,
+    pub transport: TransportPolicy,
+}
+
+/// Who does what in a run. A role without a model of its own is the one
+/// before it.
+#[derive(Clone, Copy)]
+pub struct Crew<'a> {
+    /// The job record's own model.
+    pub translator: &'a dyn TranslationModel,
+    /// Writes the brief, curates the vocabulary and answers term questions.
+    pub terms: Option<&'a dyn TranslationModel>,
+    /// Reads the translation over and redoes what was refused; `None` asks
+    /// the translator.
+    pub reviewer: Option<&'a dyn TranslationModel>,
+    /// Settles what reviewers disagree on; `None` asks the reviewer.
+    pub merger: Option<&'a dyn TranslationModel>,
+}
+
+/// Run `job` to its end, from wherever it stands: a new one, one that
+/// stopped or was killed in any part, or a finished one whose options ask
+/// for a review it never had. A run that ends early says why in its outcome
+/// and leaves everything it paid for in the job's folder.
+pub async fn run_whole_job(
+    job: &mut JobDir,
+    run: WholeRun<'_>,
+    crew: Crew<'_>,
+) -> Result<LaneOutcome, JobError> {
+    let source = Source {
+        files: run.files,
+        scenes: run.scenes,
+        pack: run.pack,
+        words: Words::Job {
+            glossary: run.glossary,
+            store: run.store,
+            memory: run.memory,
+        },
+    };
+    pipeline(job, source, crew, run.control, run.events, run.transport).await
 }
 
 /// Immutable identity and translation settings on every fresh/resumed begin.
@@ -153,225 +298,614 @@ pub fn checkpoint_header(record: &JobRecord) -> serde_json::Value {
     })
 }
 
-/// Run (or resume) `job`. A job with a checkpoint resumes: what it already
-/// paid for is settled from the journal and never sent again.
-pub async fn run_job(job: &mut JobDir, run: JobRun<'_>) -> Result<LaneOutcome, JobError> {
-    run_job_with_terms(job, run, TermsRun::default()).await
+struct Source<'a> {
+    files: &'a [LaneFile],
+    scenes: &'a [Scene],
+    pack: Option<&'a PackFacts>,
+    words: Words<'a>,
 }
 
-/// [`run_job`] with the term desk's model and what the run already spent.
-pub async fn run_job_with_terms(
+/// What a run's lines are held to and what it remembers.
+enum Words<'a> {
+    Ready {
+        terms: &'a dyn TermSource,
+        memory: Option<&'a TmMemory>,
+    },
+    /// Settled on the way: curation adds to the glossary, and the glossary
+    /// keys the memory.
+    Job {
+        glossary: JobGlossary,
+        store: Option<&'a GlossaryStore>,
+        memory: Option<Tm>,
+    },
+}
+
+/// The job's journal, read back.
+struct Replayed {
+    state: CheckpointState,
+    /// The run stopped before all of it was read.
+    cut: bool,
+    /// The run's meter then: what it counts since is not in `state`.
+    counted: UsageTotals,
+}
+
+/// How a run came to its end.
+struct Ended {
+    outcome: LaneOutcome,
+    before: Before,
+    /// What the job's journal counts up to `counted`, the run's meter then;
+    /// `None` when the run stopped before all of it was read.
+    journaled: Option<UsageTotals>,
+    counted: UsageTotals,
+}
+
+/// What a run found of the ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Before {
+    /// None came to its end.
+    Unfinished,
+    /// One did, and this one had more to translate since.
+    Finished,
+    /// One did, and what it left is whole: this one only reviews it.
+    Whole,
+}
+
+async fn pipeline(
     job: &mut JobDir,
-    run: JobRun<'_>,
-    terms: TermsRun<'_>,
-) -> Result<LaneOutcome, JobError> {
-    let crew = Crew {
-        terms,
-        ..Crew::default()
-    };
-    run_whole_job(job, run, crew).await
-}
-
-/// What a run has besides its translators.
-#[derive(Clone, Copy, Default)]
-pub struct Crew<'a> {
-    pub terms: TermsRun<'a>,
-    pub reviewers: Reviewers<'a>,
-    /// What the scan knows of where a map's rows show.
-    pub scenes: &'a [Scene],
-    /// What the pack says about itself, for its brief.
-    pub pack: Option<&'a PackFacts>,
-}
-
-/// What a pack or map says about itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PackFacts {
-    pub name: String,
-    pub summary: Option<String>,
-    pub loader: Option<String>,
-    /// The names its mods declare for people.
-    pub mods: Vec<String>,
-}
-
-/// Run (or resume) `job` to its end: brief, terms, translation, and the
-/// review its options ask for ([`crate::finish`]).
-pub async fn run_whole_job(
-    job: &mut JobDir,
-    run: JobRun<'_>,
+    source: Source<'_>,
     crew: Crew<'_>,
+    control: &JobControl,
+    events: EventSink<'_>,
+    transport: TransportPolicy,
 ) -> Result<LaneOutcome, JobError> {
-    let terms = crew.terms;
     let _guard = crate::review::lock_job(job)?;
     // Subscribed before it is read, so a change in between still arrives.
-    let mut asked = run.control.watch_concurrency();
+    let mut asked = control.watch_concurrency();
     if let Some(limit) = *asked.borrow_and_update() {
         job.record.options.max_concurrent = limit;
     }
-    let record = job.record.clone();
-    if run.model.id() != record.model {
+    if crew.translator.id() != job.record.model {
         return Err(JobError::Mismatch(format!(
             "job {} translates with {}, not {}",
-            record.id,
-            record.model,
-            run.model.id()
+            job.record.id,
+            job.record.model,
+            crew.translator.id()
         )));
     }
-    let header = checkpoint_header(&record);
-    if job.checkpoint.exists() {
-        (run.events)(&crate::LaneEvent::Preparing {
-            phase: "memory",
-            done: None,
-            total: None,
-        });
-        tokio::task::yield_now().await;
-    }
-    let (mut resume, replay_complete) = job
-        .checkpoint
-        .replay(|| run.control.is_paused() || run.control.is_cancelled())
-        .map_err(|e| JobError::Io(job.checkpoint.path().to_owned(), e))?;
-    // An interrupted replay may stop between a submission and its end: slow
-    // mode would ask about, and count, a batch it already collected. Its
-    // open submissions come from the whole journal instead.
-    if !replay_complete && let Some(state) = &mut resume {
-        state.remote = job
-            .checkpoint
-            .open_remote()
-            .map_err(|e| JobError::Io(job.checkpoint.path().to_owned(), e))?;
-    }
-    if let Some(state) = &resume
-        && state.identity() != header["identity"].as_str()
-    {
-        return Err(JobError::Mismatch(format!(
-            "job {}'s checkpoint belongs to another modpack or language pair",
-            record.id
-        )));
-    }
-    // Rows decided before the run to keep an earlier version's translation;
-    // a resume keeps exactly the same ones.
-    let previous = crate::previous::Previous::load(&job.dir)?;
-    // Unreadable, its history stays for the review desk to report.
-    let held = crate::review::Review::new(job).held().unwrap_or_default();
-    let path = job.checkpoint.path().to_path_buf();
-    let log = match &resume {
-        Some(_) => job.checkpoint.resume(header),
-        None => job.checkpoint.start(header),
-    }
-    .map_err(|e| JobError::Io(path.clone(), e))
-    .and_then(|()| {
-        // A fresh journal starts the conversation over too.
-        if resume.is_none() {
-            TermLog::start(&job.dir).map_err(|e| JobError::Io(path.clone(), e))
-        } else {
-            Ok(TermLog::open(&job.dir))
-        }
-    })?;
-
-    if !run.control.is_trying() {
+    let fresh = open_journal(job)?;
+    if !control.is_trying() {
         job.record.begun();
         job.save()?;
     }
-
-    let scenes = crate::context::scenes(run.files, crew.scenes);
-    let brief = crate::brief::Brief::load(job)?;
-
-    let config = LaneConfig {
-        pair: LangPair::new(&record.source, &record.target),
-        options: record.options.clone(),
-        transport: run.transport,
-        session: record.id.clone(),
+    let meter = control.meter();
+    meter.attach(&job.checkpoint);
+    let started = Instant::now();
+    let before = meter.totals();
+    let told = Told::new(events);
+    let stages = Stages {
+        job: job.handle(),
+        fresh,
+        crew,
+        control,
+        told: &told,
+        events: &|event| told.hear(event),
+        transport,
+        before,
     };
-    let lane = Lane::new(
-        &config,
-        run.model,
-        run.terms,
-        run.memory,
-        run.control,
-        run.events,
-        Some(&job.checkpoint),
-        resume.as_ref(),
-    )
-    .with_terms(terms.model, Some(&log))
-    .with_spent(terms.spent)
-    .with_previous(previous.as_ref())
-    .with_held(Some(&held))
-    .with_brief(brief.as_ref())
-    .with_scenes(&scenes);
-    let outcome = {
-        let (dir, saved, lane) = (&job.dir, &mut job.record, &lane);
-        let mut trying = run.control.is_trying();
-        let follow = async move {
-            // A failed write here loses a preference or a label, never a paid
-            // row; the record is written again when the run stops.
-            loop {
-                tokio::select! {
-                    () = run.control.through(), if trying => {
-                        trying = false;
-                        saved.begun();
-                        let _ = write_record(dir, saved);
-                    }
-                    changed = asked.changed() => {
-                        // The control outlives its run, so the watch never
-                        // closes first.
-                        if changed.is_err() {
-                            std::future::pending::<()>().await;
-                        }
-                        let Some(limit) = *asked.borrow_and_update() else {
-                            continue;
-                        };
-                        lane.set_ceiling(limit);
-                        if saved.options.max_concurrent != limit {
-                            saved.options.max_concurrent = limit;
-                            let _ = write_record(dir, saved);
-                        }
-                    }
-                }
-            }
-        };
+    let ended = {
+        let (dir, record) = (&job.dir, &mut job.record);
         tokio::select! {
-            outcome = lane.run(run.files) => outcome,
-            () = follow => unreachable!("it follows until the lane ends"),
+            ended = stages.run(source) => ended?,
+            () = follow(dir, record, control, asked) => {
+                unreachable!("it follows until the run ends")
+            }
         }
     };
+    let Ended {
+        mut outcome,
+        before: found,
+        journaled,
+        counted,
+    } = ended;
+    let spent = meter.totals();
+    outcome.stats.usage = spent.since(&before);
+    outcome.stats.duration_seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
 
-    let (state, reason) = match &outcome.stop {
-        Stop::Completed => (JobState::Completed, None),
-        Stop::Paused(pause) => (JobState::Paused, Some(pause.reason.as_str())),
+    let (state, pause) = match (&outcome.stop, found) {
+        (Stop::Completed, _) => (JobState::Completed, None),
+        (Stop::Paused(pause), _) => (JobState::Paused, Some(pause.clone())),
+        (Stop::Cancelled, Before::Unfinished) => (JobState::Cancelled, None),
+        // Nothing takes a finished translation from the person: called off,
+        // the rest of a wider one waits, and one that was only read again is
+        // what it was.
+        (Stop::Cancelled, Before::Finished) => (JobState::Paused, Some(by_hand())),
+        (Stop::Cancelled, Before::Whole) => (JobState::Completed, None),
+    };
+    let (status, reason) = match &outcome.stop {
         Stop::Cancelled => (JobState::Cancelled, None),
+        _ => (state, pause.as_ref().map(|pause| pause.reason.as_str())),
     };
     job.checkpoint
-        .record_end(state.as_str(), reason, None)
-        .map_err(|e| JobError::Io(path.clone(), e))?;
-    if state == JobState::Completed {
-        // Nothing was left to ask the provider for.
-        run.control.let_through();
+        .record_end(status.as_str(), reason, None)
+        .map_err(|error| journal_error(job, error))?;
+    if outcome.stop == Stop::Completed {
+        // Nothing was left to ask a provider for.
+        control.let_through();
     }
-    let tried = run.control.is_trying();
-    let pause = match &outcome.stop {
-        Stop::Paused(pause) => Some(pause.clone()),
-        _ => None,
+    job.record.ended(state, pause, control.is_trying());
+    // The journal holds every call this job made; without a full replay the
+    // record does.
+    job.record.usage = match journaled {
+        Some(mut usage) => {
+            usage.add(&spent.since(&counted));
+            usage
+        }
+        None => {
+            let mut usage = job.record.usage;
+            usage.add(&outcome.stats.usage);
+            usage
+        }
     };
-    job.record.ended(state, pause, tried);
-    // The journal holds every call this job made, this run's curation
-    // included; without a full replay the record does.
-    job.record.usage = if replay_complete {
-        resume.as_ref().map(|s| s.usage).unwrap_or_default()
-    } else {
-        record.usage
-    };
-    job.record.usage.add(&lane.own_usage());
-    // A try that got nothing leaves the last result standing.
-    if outcome.has_result() && !tried {
-        job.write_result(&json!({
-            "job": job.record.id,
-            // Kept for readers of older results, which named the prompt.
-            "artifact": null,
-            "stop": outcome.stop,
-            "stats": outcome.stats,
-            "entries": outcome.entries,
-        }))?;
-    }
     job.save()?;
     Ok(outcome)
+}
+
+fn journal_error(job: &JobDir, error: std::io::Error) -> JobError {
+    JobError::Io(job.checkpoint.path().to_owned(), error)
+}
+
+fn by_hand() -> Pause {
+    Pause {
+        reason: PauseReason::User,
+        resume_at_ms: None,
+        detail: String::new(),
+    }
+}
+
+/// Begin the job's journal, or go on with it. Whether this is the job's
+/// first run.
+fn open_journal(job: &JobDir) -> Result<bool, JobError> {
+    let io = |error| journal_error(job, error);
+    let header = checkpoint_header(&job.record);
+    let begun = job.checkpoint.header().map_err(io)?;
+    if let Some(begun) = &begun
+        && begun.get("identity") != header.get("identity")
+    {
+        return Err(JobError::Mismatch(format!(
+            "job {}'s checkpoint belongs to another modpack or language pair",
+            job.record.id
+        )));
+    }
+    if begun.is_some() {
+        job.checkpoint.resume(header).map_err(io)?;
+        return Ok(false);
+    }
+    job.checkpoint.start(header).map_err(io)?;
+    // A fresh journal starts the conversation over too.
+    TermLog::start(&job.dir).map_err(io)?;
+    Ok(true)
+}
+
+/// Keep the record true to what happens while the run goes on: how many
+/// calls it may make at once, and that a try got through. A failed write
+/// here loses a preference or a label, never a paid row; the record is
+/// written again when the run stops.
+async fn follow(
+    dir: &Path,
+    record: &mut JobRecord,
+    control: &JobControl,
+    mut asked: tokio::sync::watch::Receiver<Option<usize>>,
+) {
+    let mut trying = control.is_trying();
+    loop {
+        tokio::select! {
+            () = control.through(), if trying => {
+                trying = false;
+                record.begun();
+                let _ = write_record(dir, record);
+            }
+            changed = asked.changed() => {
+                // The control outlives its run, so the watch never closes
+                // first.
+                if changed.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                if let Some(limit) = *asked.borrow_and_update()
+                    && record.options.max_concurrent != limit
+                {
+                    record.options.max_concurrent = limit;
+                    let _ = write_record(dir, record);
+                }
+            }
+        }
+    }
+}
+
+/// The parts of one run, and what they share.
+struct Stages<'a> {
+    /// The job as the run found it. The parts write its journal and its
+    /// files; the record is the run's to save.
+    job: JobDir,
+    fresh: bool,
+    crew: Crew<'a>,
+    control: &'a JobControl,
+    told: &'a Told<'a>,
+    events: EventSink<'a>,
+    transport: TransportPolicy,
+    /// The run's meter when it started.
+    before: UsageTotals,
+}
+
+impl Stages<'_> {
+    async fn run(self, source: Source<'_>) -> Result<Ended, JobError> {
+        let Source {
+            files,
+            scenes,
+            pack,
+            words,
+        } = source;
+        let stop = || self.control.is_stopping();
+        let previous = Previous::load(&self.job.dir)?;
+        if !self.fresh {
+            (self.events)(&preparing("memory"));
+            tokio::task::yield_now().await;
+        }
+        let mut replayed = self.replay()?;
+        // A killed run may have left the whole translation behind, and a
+        // finished one always does: nothing of it goes to a translator again.
+        let settled = match self.fresh {
+            true => None,
+            false => result::settled(&self.job, files)?,
+        };
+        let before = match (replayed.state.completed, &settled) {
+            (false, _) => Before::Unfinished,
+            (true, None) => Before::Finished,
+            (true, Some(_)) => Before::Whole,
+        };
+        let stopped = |stop| self.stopped(stop, before);
+        // A row an earlier version keeps counts as installed: its names bind
+        // the new rows, and nothing about it is asked again.
+        let installed = previous
+            .as_ref()
+            .filter(|previous| previous.reused() > 0)
+            .map(|previous| previous.as_installed(files));
+        let open = installed.as_deref().unwrap_or(files);
+        let scenes = context::scenes(files, scenes);
+        let wanted = settled.is_none() && matches!(words, Words::Job { .. });
+        let brief = match self.brief(open, &scenes, pack, wanted).await {
+            Ok(brief) => brief,
+            Err(pause) => return Ok(stopped(self.paused(pause))),
+        };
+        let (glossary, keyed);
+        let mut keeps = None;
+        let (terms, memory): (&dyn TermSource, Option<&TmMemory>) = match words {
+            Words::Ready { terms, memory } => (terms, memory),
+            Words::Job {
+                glossary: given,
+                store,
+                memory,
+            } => {
+                keeps = store;
+                let curated = match &given {
+                    JobGlossary::Fresh { terms, .. }
+                        if self.job.record.options.curate_terms && settled.is_none() =>
+                    {
+                        let brief = brief.as_ref();
+                        let curated = match self.curate(terms, open, &scenes, brief, store).await? {
+                            Ok(curated) => curated,
+                            Err(stop) => return Ok(stopped(stop)),
+                        };
+                        // The journal has its decisions now.
+                        replayed = self.replay()?;
+                        curated
+                    }
+                    _ => Vec::new(),
+                };
+                let Some(kept) = given.keep(&self.job, curated, stop)? else {
+                    return Ok(stopped(self.asked_to_stop()));
+                };
+                glossary = kept;
+                keyed = match memory {
+                    None => None,
+                    Some(memory) => {
+                        (self.events)(&preparing("memory"));
+                        let Some(memory) = TmMemory::new_controlled(memory, glossary.rules(), stop)
+                        else {
+                            return Ok(stopped(self.asked_to_stop()));
+                        };
+                        Some(memory)
+                    }
+                };
+                (&glossary, keyed.as_ref())
+            }
+        };
+        let Replayed {
+            state,
+            cut,
+            counted,
+        } = replayed;
+        let journaled = (!cut).then_some(state.usage);
+        let ended = |outcome| Ended {
+            outcome,
+            before,
+            journaled,
+            counted,
+        };
+        let translated = settled.is_none();
+        let outcome = match settled {
+            Some(outcome) => outcome,
+            None => {
+                self.translate(
+                    files,
+                    &scenes,
+                    brief.as_ref(),
+                    terms,
+                    memory,
+                    previous.as_ref(),
+                    &state,
+                )
+                .await?
+            }
+        };
+        if outcome.stop != Stop::Completed {
+            return Ok(ended(outcome));
+        }
+        if stop() {
+            let stop = self.asked_to_stop();
+            return Ok(ended(LaneOutcome { stop, ..outcome }));
+        }
+        let review = finish::Review::of(self.job.record.options.review, state, translated);
+        let reviewer = self.crew.reviewer.unwrap_or(self.crew.translator);
+        let finishing = Finishing {
+            job: &self.job,
+            files,
+            scenes: &scenes,
+            brief: brief.map(|brief| brief.text()),
+            terms,
+            memory,
+            store: keeps,
+            reviewer,
+            merger: self.crew.merger.unwrap_or(reviewer),
+            control: self.control,
+            events: self.events,
+            transport: &self.transport,
+            requests: &self.told.requests,
+            before: self.before,
+        };
+        Ok(ended(finishing.run(outcome, review).await?))
+    }
+
+    fn replay(&self) -> Result<Replayed, JobError> {
+        let journal = &self.job.checkpoint;
+        let io = |error| journal_error(&self.job, error);
+        let (state, complete) = journal
+            .replay(|| self.control.is_paused() || self.control.is_cancelled())
+            .map_err(io)?;
+        let mut state = state.unwrap_or_default();
+        // An interrupted replay may stop between a submission and its end:
+        // slow mode would ask about, and count, a batch it already collected.
+        // Its open submissions come from the whole journal instead.
+        if !complete {
+            state.remote = journal.open_remote().map_err(io)?;
+        }
+        Ok(Replayed {
+            state,
+            cut: !complete,
+            counted: self.control.meter().totals(),
+        })
+    }
+
+    /// The brief of an earlier run, or, when `wanted`, a new one. One that
+    /// can't be read is none.
+    async fn brief(
+        &self,
+        files: &[LaneFile],
+        scenes: &[Scene],
+        pack: Option<&PackFacts>,
+        wanted: bool,
+    ) -> Result<Option<Brief>, Pause> {
+        let saved = Brief::load(&self.job).ok().flatten();
+        if saved.is_some() || !wanted {
+            return Ok(saved);
+        }
+        let run = BriefRun {
+            files,
+            scenes,
+            pack,
+            model: self.crew.terms.unwrap_or(self.crew.translator),
+            control: self.control,
+            events: self.events,
+            transport: &self.transport,
+        };
+        brief::write(&self.job, run).await
+    }
+
+    /// Curate a fresh job's vocabulary: the rules it adds to the glossary,
+    /// or why the run stops.
+    async fn curate(
+        &self,
+        base: &RunGlossary,
+        files: &[LaneFile],
+        scenes: &[Scene],
+        brief: Option<&Brief>,
+        store: Option<&GlossaryStore>,
+    ) -> Result<Result<Vec<TermRule>, Stop>, JobError> {
+        let mut job = self.job.handle();
+        let curation = curate_job(
+            &mut job,
+            base,
+            CurateRun {
+                files,
+                scenes,
+                brief,
+                model: self.crew.terms.unwrap_or(self.crew.translator),
+                control: self.control,
+                events: self.events,
+                store,
+                transport: self.transport.clone(),
+            },
+        )
+        .await?;
+        Ok(match curation {
+            Some(curation) => Ok(curation.entries.iter().map(LedgerEntry::rule).collect()),
+            None => Err(match job.record.pause {
+                Some(pause) if job.record.state == JobState::Paused => Stop::Paused(pause),
+                _ => self.asked_to_stop(),
+            }),
+        })
+    }
+
+    /// Translate what is left.
+    #[allow(clippy::too_many_arguments)]
+    async fn translate(
+        &self,
+        files: &[LaneFile],
+        scenes: &[Scene],
+        brief: Option<&Brief>,
+        terms: &dyn TermSource,
+        memory: Option<&TmMemory>,
+        previous: Option<&Previous>,
+        state: &CheckpointState,
+    ) -> Result<LaneOutcome, JobError> {
+        let control = self.control;
+        let job = &self.job;
+        // Unreadable, its history stays for the review desk to report.
+        let held = crate::review::Review::new(job).held().unwrap_or_default();
+        let log = TermLog::open(&job.dir);
+        let mut options = job.record.options.clone();
+        if let Some(limit) = control.concurrency() {
+            options.max_concurrent = limit;
+        }
+        let config = LaneConfig {
+            pair: LangPair::new(&job.record.source, &job.record.target),
+            options,
+            transport: self.transport.clone(),
+            session: job.record.id.clone(),
+        };
+        let lane = Lane::new(
+            &config,
+            self.crew.translator,
+            terms,
+            memory,
+            control,
+            self.events,
+            Some(&job.checkpoint),
+            Some(state),
+        )
+        .with_scenes(scenes)
+        .with_brief(brief)
+        .with_terms(self.crew.terms, Some(&log))
+        .with_spent(control.meter().totals().since(&self.before))
+        .with_previous(previous)
+        .with_held(Some(&held));
+        let outcome = {
+            let mut asked = control.watch_concurrency();
+            let ceiling = async {
+                while asked.changed().await.is_ok() {
+                    if let Some(limit) = *asked.borrow_and_update() {
+                        lane.set_ceiling(limit);
+                    }
+                }
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                outcome = lane.run(files) => outcome,
+                () = ceiling => unreachable!("a pending future never resolves"),
+            }
+        };
+        // A try that got nothing leaves the last result standing.
+        let settled = outcome.stop == Stop::Completed;
+        if settled || (outcome.has_result() && !control.is_trying()) {
+            result::write(job, &outcome)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Why the run stops when no part of it says so itself.
+    fn asked_to_stop(&self) -> Stop {
+        if self.control.is_cancelled() {
+            return Stop::Cancelled;
+        }
+        self.paused(by_hand())
+    }
+
+    fn paused(&self, pause: Pause) -> Stop {
+        (self.events)(&LaneEvent::Paused {
+            pause: pause.clone(),
+        });
+        Stop::Paused(pause)
+    }
+
+    /// The end of a run that stopped before its first line.
+    fn stopped(&self, stop: Stop, before: Before) -> Ended {
+        Ended {
+            outcome: LaneOutcome {
+                entries: Vec::new(),
+                stats: Stats::default(),
+                stop,
+            },
+            before,
+            journaled: None,
+            counted: UsageTotals::default(),
+        }
+    }
+}
+
+fn preparing(phase: &'static str) -> LaneEvent {
+    LaneEvent::Preparing {
+        phase,
+        done: None,
+        total: None,
+    }
+}
+
+/// Passes a run's events on. It says from them how far the translation is,
+/// and remembers the last request's number: every part counts on from it.
+struct Told<'a> {
+    sink: EventSink<'a>,
+    requests: AtomicU64,
+    lines: Mutex<Lines>,
+}
+
+#[derive(Default)]
+struct Lines {
+    done: HashMap<String, usize>,
+    total: Option<usize>,
+}
+
+impl<'a> Told<'a> {
+    fn new(sink: EventSink<'a>) -> Self {
+        Told {
+            sink,
+            requests: AtomicU64::new(0),
+            lines: Mutex::default(),
+        }
+    }
+
+    fn hear(&self, event: &LaneEvent) {
+        let stage = match event {
+            LaneEvent::BatchStarted { request_id, .. } => {
+                self.requests.fetch_max(*request_id, Ordering::Relaxed);
+                None
+            }
+            LaneEvent::Progress { file, done, .. } => {
+                let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+                lines.done.insert(file.clone(), *done);
+                let done = lines.done.values().sum();
+                lines.total.map(|total| (Stage::Translate, done, total))
+            }
+            LaneEvent::Plan { total, settled } => {
+                let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+                lines.total = Some(*total);
+                Some((Stage::Translate, *settled, *total))
+            }
+            _ => None,
+        };
+        (self.sink)(event);
+        if let Some((stage, done, total)) = stage {
+            (self.sink)(&LaneEvent::Stage { stage, done, total });
+        }
+    }
 }
 
 /// The export's view of a run: per file, what this run produced (`fresh`,

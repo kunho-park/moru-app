@@ -16,8 +16,8 @@ use moru_core::quality;
 use moru_core::scene::{Scene, SceneKind};
 
 use super::{
-    Bindings, ENTRY_TICKER_INTERVAL, Lane, LaneEvent, PREP_CHUNK, Prepared, Stage,
-    TICKER_TEXT_LIMIT, Wave, WorkerStage,
+    Bindings, ENTRY_TICKER_INTERVAL, Lane, LaneEvent, PREP_CHUNK, Prepared, TICKER_TEXT_LIMIT,
+    Wave, WorkerStage,
 };
 use crate::answer::{Subject, finished};
 use crate::context::continues;
@@ -646,6 +646,7 @@ impl<'a> Lane<'a> {
                         let count = self.fresh.fetch_add(1, Ordering::SeqCst) + 1;
                         if count % ENTRY_TICKER_INTERVAL == 1 {
                             self.emit(LaneEvent::EntryDone {
+                                file: file.rel.to_owned(),
                                 key: key.to_owned(),
                                 source: source.chars().take(TICKER_TEXT_LIMIT).collect(),
                                 translated: text.chars().take(TICKER_TEXT_LIMIT).collect(),
@@ -689,22 +690,6 @@ impl<'a> Lane<'a> {
                     total: file.work_total,
                 });
             }
-        }
-        if matches!(wave, Wave::Names | Wave::Main) {
-            self.translating(prepared);
-        }
-    }
-
-    /// How far the job is through its rows.
-    pub(super) fn translating(&self, prepared: &[Prepared<'_>]) {
-        let total: usize = prepared.iter().map(|file| file.work_total).sum();
-        let pending: usize = prepared.iter().map(|file| file.to_translate.len()).sum();
-        if total > 0 {
-            self.emit(LaneEvent::Stage {
-                stage: Stage::Translate,
-                done: total - pending,
-                total,
-            });
         }
     }
 

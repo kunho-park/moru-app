@@ -29,6 +29,7 @@ use super::{
     Sender, TermLog, TermMessage, post,
 };
 use crate::brief::Brief;
+use crate::budget::Role;
 use crate::caller::Caller;
 use crate::job::{
     JobControl, JobDir, JobError, JobState, LedgerCall, Pause, UsageTotals, write_record,
@@ -298,7 +299,15 @@ async fn curate_chunks(
     // Subscribed before it is read, so a change in between still arrives.
     let mut asked = control.watch_concurrency();
     let ceiling = asked.borrow_and_update().unwrap_or(options.max_concurrent);
-    let caller = Caller::new(job, run.model, control, run.events, &run.transport, ceiling);
+    let caller = Caller::new(
+        job,
+        run.model,
+        Role::Terms,
+        control,
+        run.events,
+        &run.transport,
+        ceiling,
+    );
     let curator = Curator {
         pair,
         base,

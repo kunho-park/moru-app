@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::answer;
 use crate::brief::Brief;
-use crate::budget::RunModel;
+use crate::budget::{Role, RunModel};
 use crate::context;
 use crate::graph::{GraphFile, TranslationGraph};
 use crate::job::{
@@ -49,7 +49,7 @@ use crate::model::fallback::ModelSwitch;
 use crate::model::{BoxFuture, TranslationModel};
 use crate::previous::Previous;
 use crate::prompt::{self, Ask, Line, Passage, Prompts, Row, Tier};
-use crate::review::Held;
+use crate::review::{FindingCategory, Held};
 use crate::rules::{self, Candidate, LabelRules};
 use crate::slow::{Drive, Slow, SlowTask};
 use crate::sources::{TermSource, TmMemory, covering_rule};
@@ -186,7 +186,7 @@ pub struct Stats {
 }
 
 impl Stats {
-    fn of(
+    pub(crate) fn of(
         entries: &[EntryResult],
         files: usize,
         left_out: usize,
@@ -261,10 +261,16 @@ pub enum WorkerStage {
     Unchanged,
     /// The job's label rules, settled before the first wave.
     Rules,
-    /// Getting to know the pack.
+    /// Getting to know the pack before the first row.
     Brief,
-    /// Settling its names.
+    /// Settling the vocabulary.
     Terms,
+    /// Reading the translation over.
+    Review,
+    /// Settling a name reviewers want called something else.
+    Merge,
+    /// Translating again what a check or a reviewer refused.
+    Redo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -352,6 +358,7 @@ pub enum LaneEvent {
         samples: Vec<ReplySample>,
     },
     EntryDone {
+        file: String,
         key: String,
         source: String,
         translated: String,
@@ -360,6 +367,19 @@ pub enum LaneEvent {
         file: String,
         key: String,
         errors: Vec<String>,
+    },
+    /// The review changed a row, from `before` (`None`: it had no
+    /// translation) to `after`. Told again when a name settled later changes
+    /// it once more.
+    Corrected {
+        file: String,
+        key: String,
+        source: String,
+        before: Option<String>,
+        after: String,
+        category: FindingCategory,
+        /// The reviewer's words, in the target language.
+        reason: Option<String>,
     },
     /// Cumulative usage of this run, after every call.
     Usage {
@@ -592,7 +612,7 @@ impl<'a> Lane<'a> {
                 config.transport.backoff_max,
             ),
             config,
-            model: RunModel::new(model, control),
+            model: RunModel::new(model, Role::Translate, control),
             // A remote batch has no first call to warm the cache with.
             warmup: Warmup::new(slow.is_none() && warmup::needed(&model_id)),
             model_id,
@@ -1793,7 +1813,6 @@ impl<'a> Lane<'a> {
             let _ = checkpoint.record_plan(total, settled);
         }
         self.emit(LaneEvent::Plan { total, settled });
-        self.translating(&prepared);
 
         let graph = if total > 0 && self.config.options.use_graph {
             self.preparing("graph", None, None);

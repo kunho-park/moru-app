@@ -6,7 +6,7 @@ use std::sync::{Mutex, PoisonError};
 
 use moru_llm::StopReason;
 
-use crate::budget::RunModel;
+use crate::budget::{Role, RunModel};
 use crate::job::{JobControl, JobDir, Pause, UsageTotals};
 use crate::lane::{EventSink, LaneEvent, TransportPolicy};
 use crate::limiter::AdaptiveLimiter;
@@ -38,6 +38,7 @@ impl<'a> Caller<'a> {
     pub fn new(
         job: &'a JobDir,
         model: &'a dyn TranslationModel,
+        role: Role,
         control: &'a JobControl,
         events: EventSink<'a>,
         policy: &'a TransportPolicy,
@@ -51,7 +52,7 @@ impl<'a> Caller<'a> {
         let meter = control.meter();
         meter.attach(&job.checkpoint);
         Caller {
-            model: RunModel::new(model, control),
+            model: RunModel::new(model, role, control),
             warmup: Warmup::new(warmup::needed(&model_id)),
             model_id,
             job,

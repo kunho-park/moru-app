@@ -5,9 +5,11 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use super::letters::KEPT;
 use super::names::{Mention, mention, says};
 use crate::glossary::{LangPair, TermOrigin, TermRule};
 use crate::placeholder::{Piece, pieces, plain};
+use crate::script::Script;
 
 fn compiled(pattern: &str) -> Regex {
     Regex::new(pattern).expect("pattern compiles")
@@ -118,6 +120,33 @@ fn coloured(text: &str) -> usize {
     words.count()
 }
 
+/// Words of `source` with a capital that a translation in other letters still
+/// has, such as somebody's name. What `terms` keep as it is may stay.
+fn as_written(pair: &LangPair, source: &str, shown: &str, terms: &[TermRule]) -> Vec<String> {
+    static NAME: LazyLock<Regex> = LazyLock::new(|| compiled(r"\b[A-Z][a-z]{2,}\b"));
+    if Script::of(&pair.target).is_none() || Script::of(&pair.source).is_some() {
+        return Vec::new();
+    }
+    let kept: Vec<&str> = terms
+        .iter()
+        .filter(|rule| rule.source == rule.target)
+        .map(|rule| rule.source.as_str())
+        .collect();
+    let is_word = |text: &str, word: &str| {
+        let mut words = text.split(|c: char| !c.is_alphanumeric());
+        words.any(|other| other == word)
+    };
+    let mut left: Vec<String> = Vec::new();
+    for word in NAME.find_iter(shown).map(|word| word.as_str()) {
+        let stays = KEPT.contains(&word.to_lowercase().as_str())
+            || kept.iter().any(|name| is_word(name, word));
+        if !stays && is_word(source, word) && !left.iter().any(|known| known == word) {
+            left.push(word.to_owned());
+        }
+    }
+    left
+}
+
 /// What of `source` its translation may lack, each in a few words for whoever
 /// reads the row. Both are as a file has them; `terms` are the names that
 /// `source` mentions.
@@ -168,5 +197,13 @@ pub fn left_out(
             left.push(format!("{}, in Minecraft {}", rule.source, rule.target));
         }
     }
-    left
+    let mut said: Vec<String> = left
+        .into_iter()
+        .map(|what| format!("maybe left out: {what}"))
+        .collect();
+    let written = as_written(pair, &seen, &shown, terms);
+    if !written.is_empty() {
+        said.push(format!("maybe not translated: {}", written.join(", ")));
+    }
+    said
 }

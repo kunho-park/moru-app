@@ -269,6 +269,7 @@ fn mixed_japanese(text: &str) -> Option<(String, String)> {
 pub fn tidied(pair: &LangPair, source: &str, translated: String) -> String {
     let mut text = spacing::tidy(pair, source, translated);
     if pair.target == "ko_kr" {
+        text = korean::mended(text);
         for (range, right) in korean::particles(&text).into_iter().rev() {
             text.replace_range(range, right);
         }

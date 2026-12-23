@@ -172,26 +172,41 @@ fn words_of_the_source_that_stayed_are_told_from_names_and_commands() {
 #[test]
 fn a_reviewer_is_told_what_a_line_may_have_lost() {
     let pair = LangPair::new("en_us", "ko_kr");
-    let mending = [TermRule::new("Mending", "수선", TermOrigin::Vanilla)];
-    let left =
-        |source: &str, translated: &str| super::left_out(&pair, source, translated, &mending);
+    let terms = [
+        TermRule::new("Mending", "수선", TermOrigin::Vanilla),
+        TermRule::new("Create", "Create", TermOrigin::Extracted),
+    ];
+    let left = |source: &str, translated: &str| super::left_out(&pair, source, translated, &terms);
     for (source, translated, lost) in [
-        ("It doesn't open", "문이 열립니다", "\"n't\""),
+        (
+            "It doesn't open",
+            "문이 열립니다",
+            "maybe left out: \"n't\"",
+        ),
         (
             "Bring a lamp, some rope and a map",
             "등불과 밧줄을 가져오세요",
-            "one of the 3 things it lists",
+            "maybe left out: one of the 3 things it lists",
         ),
         (
             "The &6old&r &6gate&r",
             "&6오래된&r &6&r문",
-            "a coloured word (2 there, 1 here)",
+            "maybe left out: a coloured word (2 there, 1 here)",
         ),
-        ("Did it open?", "문이 열렸습니다", "that it is a question"),
+        (
+            "Did it open?",
+            "문이 열렸습니다",
+            "maybe left out: that it is a question",
+        ),
         (
             "It needs Mending to last",
             "오래 쓰려면 마법이 필요해요",
-            "Mending, in Minecraft 수선",
+            "maybe left out: Mending, in Minecraft 수선",
+        ),
+        (
+            "Old Bram came in",
+            "Bram 영감이 들어왔어",
+            "maybe not translated: Bram",
         ),
     ] {
         assert_eq!(left(source, translated), [lost], "{source}");
@@ -203,6 +218,7 @@ fn a_reviewer_is_told_what_a_line_may_have_lost() {
             "열쇠로 열고 잠급니다",
         ),
         ("&6The &r&6lamp&r", "&6등불&r"),
+        ("Made with Create", "Create로 만들어요"),
     ] {
         assert!(left(source, translated).is_empty(), "{source}");
     }
@@ -452,6 +468,20 @@ fn the_original_in_brackets_goes_unless_the_source_has_brackets_too() {
 }
 
 #[test]
+fn a_page_keeps_the_paragraphs_of_its_source() {
+    let page = "Dear Mira,\n\nthe mill is lost.\nRun!\n";
+    let right = "미라에게\n\n방앗간을 잃었다.\n도망쳐!\n";
+    assert_eq!(
+        tidy("ko_kr", page, "미라에게\n방앗간을 잃었다.\n\n도망쳐!"),
+        right
+    );
+    assert_eq!(tidy("ko_kr", page, right), right);
+    // With another number of them nobody can say which is which.
+    let one = "미라에게 방앗간을 잃었다. 도망쳐!";
+    assert_eq!(tidy("ko_kr", page, one), one);
+}
+
+#[test]
 fn chinese_and_japanese_take_full_width_punctuation() {
     assert_eq!(
         tidy("zh_cn", "Wait, stop! Now?", "等等,停下! 现在?"),
@@ -592,6 +622,7 @@ fn the_games_words_are_names_only_where_they_are_written_as_names() {
 fn a_word_that_only_looks_like_a_wrong_particle_is_left_alone() {
     let pair = LangPair::new("en_us", "ko_kr");
     let tidy = |text: &str| tidied(&pair, "", text.to_owned());
+    assert_eq!(tidy("내 몰래 블록을 부습니다"), "나 몰래 블록을 부숩니다");
     for text in [
         "수은 유출",
         "하은 님",

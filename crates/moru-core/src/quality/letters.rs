@@ -14,7 +14,7 @@ use crate::script::{SIMPLIFIED, Script, TRADITIONAL};
 const NOT_JAPANESE: &str = "们这说时过发对为东车门见长马鸟鱼龙风飞书买卖读语话请谁调谈论记计许设试该详误谢让认识讲经给还进远运选边达级红绿纸线组织终结绝统维缩总绕动务劳势励战戏观欢权难";
 
 /// Words of the source language that any language of the game keeps.
-const KEPT: [&str; 26] = [
+pub(super) const KEPT: [&str; 26] = [
     "mods",
     "modpack",
     "modpacks",

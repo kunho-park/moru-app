@@ -1,6 +1,6 @@
 //! Claude Code as moru runs it, played by `fake.sh`.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 
 use nix::sys::signal::kill;
 use nix::unistd::Pid;
@@ -53,8 +53,7 @@ impl Fake {
     fn alone(status: &str) -> Fake {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("claude");
-        std::fs::write(&program, include_str!("fake.sh")).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stand_in("fake.sh", &program);
         let code = ClaudeCode::with_environment(
             dir.path().join("work"),
             Pick::Program(program),
@@ -109,6 +108,13 @@ impl Fake {
     async fn ask(&self, case: &str) -> AssistantMessage {
         self.client().await.complete(&ask(case)).await
     }
+}
+
+/// `script` of this folder as `program`. A link, as a file written here can't
+/// be run while another test's new process still holds it open.
+fn stand_in(script: &str, program: &Path) {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/claude_code");
+    symlink(folder.join(script), program).unwrap();
 }
 
 fn ask(case: &str) -> Request {
@@ -586,25 +592,11 @@ async fn signing_in_waits_for_the_browser_and_can_be_given_up() {
     );
 }
 
-/// `wsl.exe` as far as moru uses it: runs a program with other paths.
-const WSL: &str = r#"#!/bin/sh
-[ "$1" = --exec ] || exit 9
-shift
-if [ "$1" = wslpath ]; then
-	for last in "$@"; do :; done
-	printf '%s\n' "$last"
-	exit
-fi
-[ "$1" = kill ] && printf '%s\n' "$*" >"${0%/*}/killed"
-exec "$@"
-"#;
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claude_code_inside_wsl_answers_and_ends_too() {
     let fake = Fake::signed_in(PLAN).await;
     let wsl = fake.dir.path().join("wsl.exe");
-    std::fs::write(&wsl, WSL).unwrap();
-    std::fs::set_permissions(&wsl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stand_in("fake-wsl.sh", &wsl);
     let program = Program::Wsl {
         wsl,
         program: fake.dir.path().join("claude").display().to_string(),

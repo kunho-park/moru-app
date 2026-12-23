@@ -1,6 +1,6 @@
 //! Claude Code played by the script moru-llm tests its runner with.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 
 use futures_util::StreamExt;
 use moru_agent::ModelClient;
@@ -24,8 +24,13 @@ struct Fake(TempDir);
 impl Fake {
     fn new(status: &str) -> Fake {
         let fake = Fake(tempfile::tempdir().unwrap());
-        let script = include_str!("../../../../crates/moru-llm/src/claude_code/fake.sh");
-        fake.program("claude", script);
+        // A link, as a file written here can't be run while another test's
+        // new process still holds it open.
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/moru-llm/src/claude_code/fake.sh"
+        );
+        symlink(script, fake.path("claude")).unwrap();
         fake.put("version", "2.1.353 (Claude Code)\n");
         fake.put("status.json", status);
         fake.put(
@@ -41,11 +46,6 @@ impl Fake {
 
     fn put(&self, name: &str, text: &str) {
         fs::write(self.path(name), text).unwrap();
-    }
-
-    fn program(&self, name: &str, script: &str) {
-        self.put(name, script);
-        fs::set_permissions(self.path(name), fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// moru as it starts: with what an earlier start left in its folder.
@@ -296,7 +296,7 @@ async fn a_sign_in_can_be_given_up_before_and_while_it_waits() {
 async fn a_picked_program_is_used_only_when_it_is_claude_code() {
     let fake = Fake::new(PLAN);
     let app = fake.app();
-    fake.program("chat", "#!/bin/sh\necho 'A chat window 1.0'\n");
+    symlink("/bin/echo", fake.path("chat")).unwrap();
     let wrong = app.choose(Some(fake.path("chat"))).await;
     assert_eq!(wrong.unwrap_err().cause, Cause::Failed);
     let missing = app.choose(Some(fake.path("nothing"))).await;

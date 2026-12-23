@@ -522,15 +522,15 @@ async fn every_providers_refusal_is_read_for_what_clears_it() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_codes_refusals_are_read_the_same_way() {
-    use std::os::unix::fs::PermissionsExt;
-
     use moru_llm::claude_code::{ClaudeCode, Pick, model};
 
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("claude");
-    let fake = include_str!("../../moru-llm/src/claude_code/fake.sh");
-    std::fs::write(&program, fake).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fake = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../moru-llm/src/claude_code/fake.sh"
+    );
+    std::os::unix::fs::symlink(fake, &program).unwrap();
     std::fs::write(dir.path().join("version"), "2.1.353 (Claude Code)\n").unwrap();
     let plan = r#"{ "loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "pro" }"#;
     std::fs::write(dir.path().join("status.json"), plan).unwrap();

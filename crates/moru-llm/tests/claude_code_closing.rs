@@ -2,7 +2,7 @@
 //! can run in the process afterwards.
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -39,8 +39,8 @@ async fn hanging(dir: &Path) -> Vec<Pid> {
 async fn closing_ends_every_run_and_starts_no_other() {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("claude");
-    std::fs::write(&program, include_str!("../src/claude_code/fake.sh")).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/claude_code/fake.sh");
+    symlink(script, &program).unwrap();
     std::fs::write(dir.path().join("version"), "2.1.353 (Claude Code)\n").unwrap();
     std::fs::write(
         dir.path().join("status.json"),

@@ -122,7 +122,7 @@ impl Book {
             .filter_map(|(_, naming)| {
                 let target = rendering(naming.most()?)?;
                 let rule = TermRule::new(&naming.thing.name, target, TermOrigin::Extracted);
-                Some(rule.with_scope(&self.scope(&naming.thing)))
+                Some(rule.with_scope(self.scope(&naming.thing)))
             })
             .collect()
     }
@@ -240,7 +240,7 @@ pub(super) fn questions(
         .values()
         .map(|open| {
             TermRule::new(&open.thing.name, &open.thing.name, TermOrigin::Extracted)
-                .with_scope(&book.scope(&open.thing))
+                .with_scope(book.scope(&open.thing))
         })
         .collect();
     let mut mentions = mentions(sheet, &rules);

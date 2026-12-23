@@ -511,8 +511,8 @@ impl<'a> Lane<'a> {
                 .keys()
                 .take_while(|_| !self.stopping())
                 .filter(|key| !agrees(index, file, key))
-                .cloned()
                 .take(MAX_RECONCILE_ROWS - before.len())
+                .cloned()
                 .collect();
             for key in differ {
                 let Some(row) = file.source.get_index_of(&key) else {

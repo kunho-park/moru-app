@@ -58,7 +58,9 @@ use crate::terms::desk::Desk;
 use crate::terms::ledger::LedgerView;
 use crate::terms::{TermLog, TermMessage};
 use crate::throttle::{self, Dropped};
-use crate::translator::{BatchAnswer, CallError, Check, Pace, Translator, WorkerEvents, classify};
+use crate::translator::{
+    BatchAnswer, CallError, Check, OnKept, Pace, Translator, WorkerEvents, classify,
+};
 use crate::warmup::{self, Warmup};
 use waves::{At, BatchJob, BatchResult, Layout};
 
@@ -1006,7 +1008,7 @@ impl<'a> Lane<'a> {
         task: Option<&'t SlowTask<'t>>,
         check: Check<'t>,
         on_call: &'t (dyn Fn(&moru_llm::AssistantMessage) + Send + Sync),
-        on_kept: &'t (dyn Fn(&[(&str, &str)]) + Send + Sync),
+        on_kept: &'t OnKept<'t>,
         slot: &'t dyn Pace,
     ) -> Translator<'t> {
         Translator {
@@ -1694,7 +1696,7 @@ impl<'a> Lane<'a> {
                         found.push("Translation still appears to be in English".to_owned());
                     }
                     None => {
-                        let flaws = self.flaws(file, key, lines, bindings, &ledger, &stop);
+                        let flaws = self.flaws(file, key, lines, bindings, &ledger, stop);
                         let Some(flaws) = flaws else {
                             return false;
                         };

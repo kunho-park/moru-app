@@ -172,6 +172,9 @@ struct Cast {
 /// the run's, counted from one.
 type Fate = Arc<dyn Fn(usize) -> Option<Reply> + Send + Sync>;
 
+/// One model's part in the script.
+type Part = Box<dyn Fn(&Script, &Messages) -> Reply + Send + Sync>;
+
 impl Cast {
     fn new(script: &Script) -> Cast {
         Self::with(script, Arc::new(|_| None))
@@ -180,7 +183,7 @@ impl Cast {
     fn with(script: &Script, fate: Fate) -> Cast {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let stage = Arc::new(Mutex::new(WorkerStage::Translate));
-        let model = |id: &str, answer: Box<dyn Fn(&Script, &Messages) -> Reply + Send + Sync>| {
+        let model = |id: &str, answer: Part| {
             let (script, asked, fate) = (script.clone(), asked.clone(), fate.clone());
             ScriptedModel::new(id, move |messages: &Messages| {
                 let count = {

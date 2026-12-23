@@ -96,7 +96,6 @@ async fn a_duplicate_is_asked_answered_and_reconciled() {
         },
         TermsRun {
             model: Some(&terms_model),
-            ..TermsRun::default()
         },
     )
     .await
@@ -218,7 +217,6 @@ async fn one_name_has_one_answer_for_each_kind_of_thing() {
         },
         TermsRun {
             model: Some(&terms_model),
-            ..TermsRun::default()
         },
     )
     .await
@@ -315,7 +313,6 @@ async fn charge_run(
         },
         TermsRun {
             model: Some(&terms_model),
-            ..TermsRun::default()
         },
     )
     .await

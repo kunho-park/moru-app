@@ -19,6 +19,7 @@ use super::visit::{Lane, Role, Site};
 const SCENE_WHEN: usize = 4;
 const TEXT_WHEN: usize = 3;
 const WHEN_CHARS: usize = 80;
+const TYPED: &str = "typed out letter by letter";
 
 /// What is told of one text. What a whole scene shares goes into `about`, the
 /// rest stands at each text.
@@ -130,6 +131,7 @@ fn messages(kind: Option<&str>) -> &'static str {
         Some("action bar") => "Action bar messages",
         Some("boss bar") => "Boss bar names",
         Some("floating text") => "Floating texts",
+        Some(TYPED) => "Lines typed out letter by letter, with marks where they pause,",
         _ => "Messages",
     }
 }
@@ -169,6 +171,9 @@ impl Teller<'_, '_> {
         };
         if site.unit.lines.iter().flatten().any(clicks) {
             own.push("can be clicked".to_owned());
+        }
+        if self.typed.contains(&at) {
+            own.push(TYPED.to_owned());
         }
         let to = match (&told.shown.to, order(&site.trail)) {
             (Some(to), _) => self.whom(to, told.way.as_ref()),
@@ -249,6 +254,7 @@ impl Teller<'_, '_> {
                 return thing.unwrap_or_else(|| "a name".to_owned());
             }
             Class::Kept => return "put into a message".to_owned(),
+            Class::Typed => return TYPED.to_owned(),
             Class::Holder => {
                 return match self.sidebar_line(at) {
                     Some(line) => format!("on the sidebar, in the line \"{line}\""),
@@ -548,6 +554,18 @@ impl Teller<'_, '_> {
             Together::Storage => "Texts the map keeps in its data and shows later.".to_owned(),
             Together::File => {
                 let sort = match found.source.kind {
+                    Kind::PackMeta => {
+                        return "What the map's resource pack says of itself.".to_owned();
+                    }
+                    Kind::Ending => {
+                        return "What scrolls by after the End, line after line. %1$s is the \
+                                player's name."
+                            .to_owned();
+                    }
+                    Kind::Splashes => {
+                        return "Lines of which one stands across the title screen.".to_owned();
+                    }
+                    Kind::Credits => return "Headings of the credits.".to_owned(),
                     Kind::Structure => "Texts of the building",
                     Kind::Described(_) => "Descriptions in",
                     _ => "Texts in",

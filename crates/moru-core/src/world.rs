@@ -15,6 +15,7 @@ mod place;
 mod plan;
 mod redstone;
 mod region;
+mod resources;
 mod save;
 mod scan;
 mod scenes;
@@ -24,6 +25,7 @@ mod slots;
 #[cfg(test)]
 mod tests;
 mod text;
+mod typed;
 mod visit;
 
 use std::collections::BTreeMap;
@@ -32,15 +34,15 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::progress::ScanError;
 #[cfg(feature = "native")]
 use crate::{
     parsers::Entries,
-    progress::{ControlledScanError, Inventory, Observer},
+    progress::{ControlledScanError, Inventory, Observer, ScanError},
     scene::Scene,
     translated::FileOutput,
 };
-use save::Save;
+#[cfg(feature = "native")]
+use {resources::Resources, save::Save};
 
 pub use copy::Copied;
 pub use plan::{Left, NAMES, ROWS_ROOT, Reason, conflicts, is_rows, refusal};
@@ -84,8 +86,7 @@ pub(crate) struct MapScan {
 #[cfg(feature = "native")]
 pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, ControlledScanError> {
     let save = Save::open(path).map_err(ScanError)?;
-    let (languages, textures) = resources(&save)?;
-    let scanned = scan::scan(&save, &textures, true, observer)?;
+    let scanned = scan::scan(&save, Resources::of(&save)?, true, observer)?;
     Ok(MapScan {
         info: MapInfo {
             name: save.name.clone(),
@@ -93,7 +94,7 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
             regions: scanned.regions,
             chunks: scanned.chunks,
             sources: scanned.plan.counts.clone(),
-            fingerprint: scanned.fingerprint(&languages),
+            fingerprint: scanned.fingerprint(),
             unreadable: scanned.unreadable,
             left: scanned.plan.left,
         },
@@ -103,34 +104,10 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
             .into_iter()
             .map(|lane| (lane.path, lane.rows))
             .collect(),
-        languages,
+        languages: scanned.resources.languages,
         scenes: scanned.scenes,
         documents: scanned.documents,
     })
-}
-
-type Resources = (Vec<(String, Vec<u8>)>, Vec<regex::Regex>);
-
-/// The language files of the world's own resource pack, and the names it
-/// draws in a way of their own.
-fn resources(save: &Save) -> Result<Resources, ScanError> {
-    let Some(index) = scan::resources(save) else {
-        return Ok(Default::default());
-    };
-    let path = &save.files[index].path;
-    let bytes = save
-        .reader()
-        .read(index)
-        .map_err(|error| ScanError(format!("world-changed: {path}: {error}")))?;
-    // The game goes on without a pack it can't open, and so does the map.
-    let Ok(mut pack) = scan::open_pack(bytes) else {
-        return Ok(Default::default());
-    };
-    let languages = scan::languages(path, &pack)
-        .into_iter()
-        .filter_map(|(index, path)| Some((path, scan::read_member(&mut pack, index).ok()?)))
-        .collect();
-    Ok((languages, scan::textured_names(&mut pack)))
 }
 
 /// Write the map at `source` with `files`' translations to `destination`: a
@@ -147,9 +124,9 @@ pub fn translate(
 ) -> Result<Copied, String> {
     let save = Save::open(source)?;
     let destination = copy::disk::place(&save, destination)?;
-    let (_, textures) = resources(&save).map_err(|error| error.0)?;
+    let resources = Resources::of(&save).map_err(|error| error.0)?;
     let scanned =
-        scan::scan(&save, &textures, false, &Inventory).map_err(|error| error.to_string())?;
+        scan::scan(&save, resources, false, &Inventory).map_err(|error| error.to_string())?;
     copy::disk::write(
         &save,
         &scanned,

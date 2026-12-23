@@ -7,7 +7,7 @@ use crate::scene::{Area, BlockKind, Scene, SceneKind, Shown, Unknown};
 
 /// The first chunk of the overworld with these blocks in it, named as
 /// commands do: `repeater[facing=west,delay=4]`.
-fn chunk(blocks: &[([i32; 3], &str)], entities: &str) -> String {
+pub fn chunk(blocks: &[([i32; 3], &str)], entities: &str) -> String {
     let mut sections: BTreeMap<i32, Vec<([i32; 3], &str)>> = BTreeMap::new();
     for (at, block) in blocks {
         sections.entry(at[1] >> 4).or_default().push((*at, block));
@@ -71,7 +71,7 @@ fn state(block: &str) -> String {
     }
 }
 
-fn command(at: [i32; 3], always: bool, command: &str) -> String {
+pub fn command(at: [i32; 3], always: bool, command: &str) -> String {
     let [x, y, z] = at;
     let command = command.replace('\\', "\\\\").replace('"', "\\\"");
     format!(

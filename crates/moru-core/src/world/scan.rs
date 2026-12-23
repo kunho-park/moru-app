@@ -17,12 +17,14 @@ use super::patch::mark;
 use super::place::{Started, Step};
 use super::plan::{FoundIn, Left, Plan, Reason, Settings, SiteRef, Source};
 use super::region::{self, Unread};
+use super::resources::Resources;
 use super::save::{Held, Reader, Save, SaveFile};
 use super::scenes;
 use super::scores::Sidebar;
 use super::sentence::visible;
 use super::slots::Slots;
 use super::text::{Answers, Class, slug};
+use super::typed;
 use super::visit::{Around, Found, Lane, Role, SiteId, Visitor};
 use crate::handlers::Handler;
 use crate::parallel::*;
@@ -61,6 +63,12 @@ pub(super) enum Kind {
     Described(&'static str),
     /// JSON with items in it: recipes, trades, spawners.
     Items,
+    /// Of the world's resource pack: what it says of itself, and the texts
+    /// the game keeps in files.
+    PackMeta,
+    Ending,
+    Splashes,
+    Credits,
 }
 
 /// A file to read: what it is, and the name its rows are listed under.
@@ -116,6 +124,7 @@ impl Unreadable {
 
 pub(super) struct Scanned {
     pub plan: Plan,
+    pub resources: Resources,
     /// Empty unless they were asked for.
     pub scenes: Vec<Scene>,
     /// Of its functions, commands and signs, which stay the same however long
@@ -351,6 +360,26 @@ impl Piece<'_> {
                 })?;
                 Ok(visitor.finish())
             }
+            Kind::Ending | Kind::Splashes => {
+                let mut visitor = new(self.version, Lane::Resources, Role::Shown);
+                let source = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+                let name = resource_key(self.path);
+                let mut at = 0;
+                for (number, line) in (1..).zip(source.split_inclusive('\n')) {
+                    visitor.at_key(&format!("{name}#{number}"));
+                    let map = SourceMap::Direct(0);
+                    visitor.file_line(Text {
+                        text: line,
+                        at,
+                        map,
+                    });
+                    at += line.len();
+                }
+                Ok(visitor.finish())
+            }
+            Kind::PackMeta | Kind::Credits => {
+                self.json(bytes, new(self.version, Lane::Resources, Role::Shown))
+            }
             Kind::FunctionTag
             | Kind::Advancement
             | Kind::Loot
@@ -418,6 +447,14 @@ impl Piece<'_> {
                     None => Ok(()),
                 }
             })(),
+            Kind::PackMeta => root.fields(["pack"]).and_then(|[pack]| {
+                let text = pack.map(|pack| pack.fields(["description"])).transpose()?;
+                let text = text.and_then(|[text]| text);
+                text.map_or(Ok(()), |text| {
+                    visitor.described(text, Lane::Resources, "description")
+                })
+            }),
+            Kind::Credits => visitor.credits(root),
             Kind::Loot => visitor.loot(root),
             Kind::Predicate => visitor.comparing(|visitor| visitor.predicate(root)),
             Kind::Dialog => visitor.dialog(root, Lane::Dialogs),
@@ -445,6 +482,7 @@ impl Piece<'_> {
             });
         let (lane, role) = match self.kind {
             Kind::Player => (Lane::Commands, Role::Follows),
+            Kind::Storage => (Lane::Storage, Role::Shown),
             _ => (Lane::Commands, Role::Shown),
         };
         let mut visitor = Visitor::new(answers, version, lane, role);
@@ -539,7 +577,7 @@ impl Read {
             self.marks
                 .extend(boards.map(|site| mark(b"sign", site.unit.plain().as_bytes())));
         }
-        if !found.sites.is_empty() || !found.wanted.is_empty() {
+        if found.changes() {
             self.touched.push(Touched {
                 document: document.clone(),
                 chunks,
@@ -626,18 +664,21 @@ fn planned(found: &[FoundIn], textures: &[Regex], blind: bool, scened: bool) -> 
         .collect();
     let unread = found.iter().flat_map(|part| &part.found.unread);
     let unread: Vec<&str> = unread.map(|lost| lost.text.as_str()).collect();
-    let slots = Slots::new(
-        found.iter().map(|part| &part.found),
-        functions,
-        &unread.join("\n"),
-    );
+    let unread = unread.join("\n");
+    let slots = Slots::new(found.iter().map(|part| &part.found), functions, &unread);
     let sidebar = Sidebar::of(found, &slots);
     let mut graph = Graph::new(found);
     let groups = scenes::groups(found, &graph, &slots, &sidebar);
     let settings = Settings::of(&groups);
-    let plan = Plan::build(found, textures, blind, &slots, &sidebar, &settings);
+    let typings = typed::typings(found, &groups, |site| {
+        let kept = site.slot.as_ref().filter(|_| site.role == Role::Kept);
+        kept.is_none_or(|slot| slots.shows(slot, &site.unit.plain()))
+    });
+    let spellings = typed::spellings(found, &groups, &slots);
+    let typed = (typings.as_slice(), spellings.as_slice());
+    let plan = Plan::build(found, textures, blind, &slots, &sidebar, &settings, typed);
     let scenes = match scened {
-        true => scenes::scenes(found, &mut graph, &sidebar, &plan, &groups),
+        true => scenes::scenes(found, &mut graph, &sidebar, &plan, &groups, &typings),
         false => Vec::new(),
     };
     (plan, scenes)
@@ -669,7 +710,7 @@ fn turned_off(found: &[FoundIn]) -> Vec<Left> {
 
 pub(super) fn scan<O: Observer>(
     save: &Save,
-    textures: &[Regex],
+    resources: Resources,
     scened: bool,
     observer: &O,
 ) -> Result<Scanned, ControlledScanError> {
@@ -705,14 +746,33 @@ pub(super) fn scan<O: Observer>(
     for (read, listed) in reads.into_iter().zip(&documents) {
         if listed.off { &mut off } else { &mut all }.add(read);
     }
+    if let Some(file) = self::resources(save) {
+        let path = &save.files[file].path;
+        for member in &resources.texts {
+            let document = Document {
+                file,
+                member: Some((member.index, member.name.clone())),
+                kind: member.kind,
+                area: "resources".to_owned(),
+            };
+            if !one(&mut all, &document, path, save.version, &member.bytes) {
+                let full = crate::archive::member_path(path, &member.name);
+                all.unreadable.files.push(full);
+            }
+        }
+    }
     observer.check()?;
     save.verify().map_err(ScanError)?;
-    let (mut plan, scenes) = planned(&all.found, textures, all.unreadable.chunks() > 0, scened);
+    typed::settle(&mut all.found);
+    typed::settle(&mut off.found);
+    let blind = all.unreadable.chunks() > 0;
+    let (mut plan, scenes) = planned(&all.found, &resources.textures, blind, scened);
     if !off.found.is_empty() {
         plan.left.extend(turned_off(&off.found));
     }
     Ok(Scanned {
         plan,
+        resources,
         scenes,
         marks: all.marks,
         touched: all.touched,
@@ -832,7 +892,7 @@ fn region_file<O: Observer>(
     for chunk in chunks {
         match chunk {
             Ok((index, found)) => {
-                if !found.sites.is_empty() || !found.wanted.is_empty() {
+                if found.changes() {
                     touched.push(index);
                 }
                 all.add(found);

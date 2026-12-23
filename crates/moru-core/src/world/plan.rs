@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use regex::Regex;
@@ -12,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use super::place::brief;
 use super::scan::Kind;
 use super::scores::{Sidebar, one_word};
-use super::sentence::{Sentence, refuse, visible};
-use super::slots::Slots;
+use super::sentence::{Sentence, curled, refuse, visible};
+use super::slots::{Goes, Slot, Slots};
 use super::text::{Answer, Answers, Board, Class, Named, NewLine, Refusal, Unit, check, worded};
+use super::typed::{self, Spelling, Typing, is_word, letters_of};
 use super::visit::{Found, Lane, Lost, Role, Site, SiteId};
 use crate::parsers::Entries;
 use crate::translated::RefusedRow;
@@ -54,6 +56,18 @@ pub enum Reason {
     Disabled,
     /// It is the name of whoever has a score, which commands go by.
     Score,
+    /// Each of its letters is a picture of its own in the map's resource pack.
+    Drawn,
+}
+
+impl From<Goes> for Reason {
+    /// Why words that go there stay.
+    fn from(goes: Goes) -> Self {
+        match goes {
+            Goes::Compared => Reason::Stored,
+            _ => Reason::Argument,
+        }
+    }
 }
 
 /// A text a map keeps as it was, whatever is translated.
@@ -109,11 +123,30 @@ pub(super) struct Plan {
     units: IndexMap<Unit, Vec<UnitRows>>,
     /// The meaning of a place that doesn't have the first one.
     groups: HashMap<SiteId, usize>,
+    typed: Vec<Steps>,
+    spelled: Vec<Spelled>,
+    /// Words that stay where they are, whatever is called like them.
+    kept: Vec<SiteId>,
     /// Rows with IDs in their text, by the text without them, and those.
     shapes: HashMap<(Class, bool, String), (RowId, Vec<String>)>,
     pub left: Vec<Left>,
     /// Places with text, by what holds it.
     pub counts: BTreeMap<&'static str, usize>,
+}
+
+/// A line that commands type out, and the places that show a part of it.
+struct Steps {
+    unit: Unit,
+    place: SiteId,
+    loose: bool,
+    steps: Vec<(SiteId, Unit)>,
+}
+
+/// A line that commands put together, and where each of its letters is.
+struct Spelled {
+    unit: Arc<Unit>,
+    letters: Vec<SiteId>,
+    quoted: bool,
 }
 
 /// The document something was found in.
@@ -155,6 +188,7 @@ fn lane_path(lane: Lane, area: &str) -> String {
         Lane::Books => return format!("{ROWS_ROOT}books"),
         Lane::Level => return format!("{ROWS_ROOT}level"),
         Lane::Storage => return format!("{ROWS_ROOT}storage"),
+        Lane::Resources => return format!("{ROWS_ROOT}resources"),
         Lane::Signs => "signs",
         Lane::Displays => "displays",
         Lane::Commands => "commands",
@@ -184,6 +218,7 @@ pub(super) fn source_kind(site: &Site) -> &'static str {
         (_, Lane::Descriptions) => "descriptions",
         (_, Lane::Level) => "level",
         (_, Lane::Storage) => "storage",
+        (_, Lane::Resources) => "resources",
         _ => "command_blocks",
     }
 }
@@ -256,6 +291,14 @@ pub(super) fn prose(text: &str) -> bool {
     worded(text) && (words.count() > 1 || !text.is_ascii())
 }
 
+/// Whether a word looks like a name someone reads: `Mossling`, and neither
+/// `intro` nor `SnowBlower`.
+fn is_named(word: &str) -> bool {
+    let mut chars = word.chars();
+    let lower = |c: char| c.is_lowercase() || matches!(c, '\'' | '-');
+    chars.next().is_some_and(char::is_uppercase) && chars.clone().count() > 1 && chars.all(lower)
+}
+
 impl Plan {
     /// `textures`: names the resource pack looks for. `blind`: some chunks
     /// can't be read.
@@ -266,6 +309,7 @@ impl Plan {
         slots: &Slots<'_>,
         sidebar: &Sidebar,
         settings: &Settings,
+        (typings, spellings): (&[Typing], &[Spelling]),
     ) -> Plan {
         let mut plan = Plan {
             lanes: Vec::new(),
@@ -275,30 +319,96 @@ impl Plan {
             scores: (IndexMap::new(), sidebar.holders.clone()),
             units: IndexMap::new(),
             groups: HashMap::new(),
+            typed: Vec::new(),
+            spelled: Vec::new(),
+            kept: Vec::new(),
             shapes: HashMap::new(),
             left: Vec::new(),
             counts: BTreeMap::new(),
         };
-        // Words passed on that something else than a screen may get.
+        let site = |(document, index): SiteRef| &found[document].found.sites[index];
+        let mut steps: HashSet<SiteRef> = HashSet::new();
+        // Whose pieces can't change places, as they come one after the other.
+        let mut in_order: HashSet<&Unit> = HashSet::new();
+        for typing in typings {
+            let whole = site(typing.whole);
+            in_order.insert(&whole.unit);
+            let own = typing.steps.iter().map(|at| site(*at));
+            plan.typed.push(Steps {
+                unit: whole.unit.clone(),
+                place: whole.id,
+                loose: matches!(whole.role, Role::Loose | Role::Kept),
+                steps: own.map(|step| (step.id, step.unit.clone())).collect(),
+            });
+            steps.extend(&typing.steps);
+        }
+        // Words passed on that something else than a screen may get, and those
+        // of them a person would miss.
         let mut unsure: Vec<Lost> = Vec::new();
+        let mut told_of: Vec<(Lost, Reason)> = Vec::new();
+        // What is no text of its own, as it is a part of a line.
+        let mut parts: HashSet<SiteId> = HashSet::new();
+        for spelling in spellings {
+            for at in &spelling.letters {
+                let Site { id, adds, .. } = site(*at);
+                let letter = adds.as_ref().and_then(|added| added.letter.as_ref());
+                let alone = letter.into_iter().flat_map(|letter| letter.alone.clone());
+                parts.extend(alone.map(|number| SiteId { number, ..*id }));
+            }
+            let first = site(spelling.letters[0]);
+            if let Some(reason) = spelling.stays {
+                let lost = Lost {
+                    text: spelling.unit.shown(),
+                    lane: first.lane,
+                    key: first.key.clone(),
+                    area: found[spelling.letters[0].0].area.clone(),
+                };
+                told_of.push((lost, reason));
+                continue;
+            }
+            plan.spelled.push(Spelled {
+                unit: Arc::new(spelling.unit.clone()),
+                letters: spelling.letters.iter().map(|at| site(*at).id).collect(),
+                quoted: spelling.quoted,
+            });
+        }
         let mut placed: Vec<Placed<'_>> = Vec::new();
         for (document, part) in found.iter().enumerate() {
             for (index, site) in part.found.sites.iter().enumerate() {
-                if site.role == Role::Scored {
+                if matches!(site.role, Role::Scored | Role::Letter) {
                     continue;
                 }
-                if site.role == Role::Kept
-                    && !site.slot.as_ref().is_some_and(|slot| slots.shows(slot))
-                {
-                    if site.passed_on() {
-                        unsure.push(Lost {
+                if parts.contains(&site.id) {
+                    plan.kept.push(site.id);
+                    continue;
+                }
+                if steps.contains(&(document, index)) {
+                    *plan.counts.entry(source_kind(site)).or_default() += 1;
+                    continue;
+                }
+                if let Some(slot) = site.slot.as_ref().filter(|_| site.role == Role::Kept) {
+                    let words = site.unit.plain();
+                    let goes = slots.goes(slot, &words);
+                    // One letter says nothing in any language.
+                    let mute = letters_of(&words) == 1 && !words.contains(is_word);
+                    if goes != Goes::Shown || mute {
+                        plan.kept.push(site.id);
+                        let lost = || Lost {
                             text: site.unit.shown(),
                             lane: site.lane,
                             key: site.key.clone(),
                             area: part.area.clone(),
-                        });
+                        };
+                        let told = prose(&words) || (goes != Goes::Nowhere && is_named(&words));
+                        if site.passed_on() && told {
+                            told_of.push((lost(), goes.into()));
+                        }
+                        // Nothing takes a thing's data for the name of another.
+                        if site.passed_on() && !matches!(slot, Slot::Own(_)) {
+                            unsure.push(lost());
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 placed.push(Placed {
                     site,
@@ -495,6 +605,7 @@ impl Plan {
             .filter(|place| {
                 place.site.compared
                     && place.site.role == Role::Follows
+                    && place.site.unit.class != Class::Typed
                     && !(is_name(&place.site.unit) && place.site.unit.single().is_some())
                     && !shown_units.contains(&place.site.unit)
             })
@@ -516,6 +627,16 @@ impl Plan {
             }
             everywhere.entry(unit).or_default().push(*place);
         }
+        for Spelling { unit, letters, .. } in spellings.iter().filter(|line| line.stays.is_none()) {
+            let (document, index) = letters[0];
+            let place = Placed {
+                site: site(letters[0]),
+                area: &found[document].area,
+                at: (document, index),
+            };
+            *plan.counts.entry(source_kind(place.site)).or_default() += 1;
+            everywhere.entry(unit).or_default().push(place);
+        }
         // Two books with one title are two books.
         let mut books: HashMap<(String, SiteId), usize> = HashMap::new();
         let mut titles: HashMap<String, usize> = HashMap::new();
@@ -524,7 +645,9 @@ impl Plan {
             let Site { lane, key, .. } = places[0].site;
             let texts = || unit.texts();
             let identity = matches!(unit.class, Class::Lore | Class::Title | Class::Name(_));
-            let reason = if texts().any(|text| fixed.contains(text))
+            // The pieces of a line in letters are no texts.
+            let whole = unit.class != Class::Typed;
+            let reason = if (whole && texts().any(|text| fixed.contains(text)))
                 || (is_name(unit) && looked_for.contains(unit.plain().as_str()))
             {
                 Some(Reason::Command)
@@ -572,19 +695,19 @@ impl Plan {
                     _ => key.clone(),
                 };
                 let at: Vec<SiteRef> = own.iter().map(|place| place.at).collect();
-                let moves = places.iter().all(|place| place.site.moves);
+                let moves = places.iter().all(|place| place.site.moves) && !in_order.contains(unit);
                 rows.push(plan.unit_rows(unit, moves, *lane, own[0].area, &key, &at));
             }
             plan.units.insert(unit.clone(), rows);
         }
         plan.left.extend(frozen);
-        plan.keep(&unsure, found);
+        plan.keep(&told_of, found);
         plan
     }
 
     /// List what stays as it is because the map does something with it that
     /// can't be followed.
-    fn keep(&mut self, unsure: &[Lost], found: &[FoundIn]) {
+    fn keep(&mut self, unsure: &[(Lost, Reason)], found: &[FoundIn]) {
         let listed: HashSet<String> = self.left.iter().map(|left| left.text.clone()).collect();
         let mut left: IndexMap<String, Left> = IndexMap::new();
         let mut keep = |text: String, reason, lost: &Lost, area: &str| {
@@ -600,8 +723,8 @@ impl Plan {
                 })
                 .count += 1;
         };
-        for lost in unsure.iter().filter(|lost| prose(&lost.text)) {
-            keep(lost.text.clone(), Reason::Argument, lost, &lost.area);
+        for (lost, reason) in unsure {
+            keep(lost.text.clone(), *reason, lost, &lost.area);
         }
         for part in found {
             for (lost, reason) in &part.found.stays {
@@ -742,6 +865,17 @@ impl Plan {
         translated: &dyn Fn(&str, &str) -> Option<&'t str>,
         unwritable: &HashSet<Unit>,
     ) -> (Answers, Vec<RefusedRow>) {
+        // A line with no spelling at one of its steps has none.
+        let mut unwritable = Cow::Borrowed(unwritable);
+        for typed in &self.typed {
+            let refused = typed
+                .steps
+                .iter()
+                .any(|(_, unit)| unwritable.contains(unit));
+            if refused && !unwritable.contains(&typed.unit) {
+                unwritable.to_mut().insert(typed.unit.clone());
+            }
+        }
         let given = |row: RowId| {
             let (path, key, source) = self.source(row);
             translated(path, key).filter(|text| *text != source)
@@ -858,6 +992,32 @@ impl Plan {
             }
         }
         answers.groups.clone_from(&self.groups);
+        let kept = self.kept.iter().map(|place| (*place, None));
+        answers.apart.extend(kept);
+        for typed in &self.typed {
+            let whole = answers.of(&typed.unit, typed.place, typed.loose);
+            let steps = typed::steps(&typed.unit, whole.as_ref(), &typed.steps);
+            answers.apart.extend(steps);
+        }
+        for line in &self.spelled {
+            let Some(whole) = answers.of(&line.unit, line.letters[0], false) else {
+                continue;
+            };
+            let own = line.unit.lines.iter().flatten();
+            let own = own.map(|part| part.text().unwrap_or_default());
+            let texts = whole.into_iter().flat_map(|run| run.texts);
+            let mut said = String::new();
+            for ((at, own), text) in line.letters.iter().zip(own).zip(texts) {
+                let text = match text {
+                    Some(text) if line.quoted => Some(curled(&said, own, text)),
+                    text => text,
+                };
+                said.push_str(text.as_deref().unwrap_or(own));
+                if let Some(text) = text {
+                    answers.letters.insert(*at, (line.unit.clone(), text));
+                }
+            }
+        }
         refused.sort_by(|a, b| (&a.source_path, &a.key).cmp(&(&b.source_path, &b.key)));
         refused.dedup();
         (answers, refused)
@@ -933,8 +1093,9 @@ fn meanings(
         let mut around: HashSet<&Unit> = setting
             .into_iter()
             .flat_map(|setting| &settings.members[setting])
-            .map(|&(document, site)| &found[document].found.sites[site].unit)
-            .filter(|other| *other != unit)
+            .map(|&(document, site)| &found[document].found.sites[site])
+            .filter(|other| other.role != Role::Letter && other.unit != *unit)
+            .map(|other| &other.unit)
             .collect();
         if around.is_empty() {
             alone.extend(own);
@@ -1035,6 +1196,8 @@ pub(super) fn holds(path: &str, key: &str) -> Option<Holds> {
         (_, "old_prefix" | "old_suffix") => Class::Affix,
         (_, "say" | "me" | "tell" | "teammsg" | "tm") => Class::Chat,
         (_, "words") => Class::Kept,
+        (_, "typed") => Class::Typed,
+        (_, "line") => Class::Line,
         _ => Class::Text,
     };
     Some(Holds {

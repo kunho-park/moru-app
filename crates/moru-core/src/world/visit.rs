@@ -5,8 +5,10 @@
 //! https://minecraft.wiki/w/Entity_format
 //! https://minecraft.wiki/w/Data_component_format
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use super::blocks::{Blocks, Cell, Side, Wired};
 use super::document::{At, Edits, HasEdits, Located, Text};
@@ -15,13 +17,14 @@ use super::nbt::{LIST, Tag};
 use super::patch::mark;
 use super::place::{Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief, option};
 use super::plan::{Reason, prose};
+use super::resources::is_games;
 use super::scores::{Does, Score, is_account, on_a_list};
 use super::sentence::Part;
 use super::slots::{Slot, Use};
 use super::text::{
-    Answer, Answers, Board, Class, Named, NewLine, SIGN_LINES, Unit, hangul, is_tag, slug,
-    unspaced, worded,
+    Answer, Answers, Board, Class, Named, NewLine, SIGN_LINES, Unit, is_tag, slug, worded,
 };
+use super::typed::{self, Added, Element, Kept, Letter, Look, Puts, Spelled, is_word, letters_of};
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value::{self, Kind, Parse};
 
@@ -31,6 +34,12 @@ pub(super) const DIRECT_COMPONENTS: i32 = 4298;
 pub(super) const NEW_COMMANDS: i32 = 1444;
 /// Java 1.20.5, whose heads can only have names of accounts.
 const CHECKED_PROFILES: i32 = 3837;
+/// What the game's ending calls the player.
+const PLAYER: &str = "PLAYERNAME";
+/// In the middle, and how the credits of old have a name below what its owner
+/// did.
+const CENTRED: &str = "[C]";
+const CREDITED: &str = "§f          ";
 /// Deeper than any real item or entity nests.
 const MAX_DEPTH: usize = 96;
 /// As much of a button's words, and of a command, as tells which one it is.
@@ -52,6 +61,7 @@ pub(super) enum Lane {
     Descriptions,
     Level,
     Storage,
+    Resources,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +79,8 @@ pub(super) enum Role {
     /// Whoever has a score: a player reads the name while the sidebar shows
     /// the objective.
     Scored,
+    /// One letter of a line that commands put together.
+    Letter,
 }
 
 /// The document being read, and which of its texts one is: the same every
@@ -106,6 +118,8 @@ pub(super) struct Site {
     pub slot: Option<Slot>,
     /// What a [`Role::Scored`] one has.
     pub score: Option<Score>,
+    /// What a [`Role::Letter`] one is put into.
+    pub adds: Option<Added>,
 }
 
 impl Site {
@@ -173,6 +187,12 @@ pub(super) struct Found {
 type Choose<'c> = dyn FnMut(Vec<Part>, Option<Beside>, bool) -> Option<NewLine> + 'c;
 
 impl Found {
+    /// Whether a translation can change something here.
+    pub fn changes(&self) -> bool {
+        let text = |site: &Site| site.adds.as_ref().is_none_or(|adds| adds.letter.is_some());
+        !self.wanted.is_empty() || self.sites.iter().any(text)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.sites.is_empty()
             && self.wanted.is_empty()
@@ -254,8 +274,8 @@ pub(super) struct Visitor<'a> {
     slot: Option<Slot>,
     /// Scores that were met, as a map mentions some of them on every line.
     scores: HashSet<(String, Score)>,
-    /// What is read is data of the map's own.
-    own: bool,
+    /// What is read is data of the map's own, and what leads to it there.
+    own: Option<Slot>,
 }
 
 impl HasEdits for Visitor<'_> {
@@ -294,7 +314,7 @@ impl<'a> Visitor<'a> {
             printed: Vec::new(),
             slot: None,
             scores: HashSet::new(),
-            own: false,
+            own: None,
         }
     }
 
@@ -531,6 +551,7 @@ impl<'a> Visitor<'a> {
             moves,
             slot: self.slot.clone(),
             score: None,
+            adds: None,
         });
         answer
     }
@@ -547,6 +568,7 @@ impl<'a> Visitor<'a> {
                 };
                 let holder = Use::Holder(objective.to_owned());
                 self.found.uses.push((slot, holder));
+                self.handed_on.push(argument.to_owned());
             }
         }
         if !on_a_list(name) {
@@ -574,6 +596,7 @@ impl<'a> Visitor<'a> {
                 moves: false,
                 slot: None,
                 score: Some(score),
+                adds: None,
             });
         }
         let new = self.answers.and_then(|answers| answers.holders.get(name));
@@ -786,14 +809,17 @@ impl<'a> Visitor<'a> {
             Kind::List => self.nested(|visitor| node.items(&mut |item| visitor.event_fields(item))),
             Kind::Object => self.nested(|visitor| {
                 let [storage, path, interpret] = node.fields(["storage", "nbt", "interpret"])?;
-                if let (Some(storage), Some(path)) = (id_of(&storage)?, id_of(&path)?) {
+                if let Some(path) = id_of(&path)? {
                     let shown = if interpret.is_some_and(N::is_true) {
                         Use::Other
                     } else {
                         Use::Words
                     };
-                    let slot = Slot::stored(&storage, &path);
-                    visitor.found.uses.push((slot, shown));
+                    let slot = match id_of(&storage)? {
+                        Some(storage) => Some(Slot::stored(&storage, &path)),
+                        None => Slot::own(&path),
+                    };
+                    visitor.found.uses.extend(slot.map(|slot| (slot, shown)));
                 }
                 node.members(&mut |key, value| match key {
                     "clickEvent" | "click_event" => {
@@ -1003,34 +1029,58 @@ impl<'a> Visitor<'a> {
 
     pub fn tree<N: Located>(&mut self, node: N, around: Around, id: Option<&str>) -> Parse<()> {
         match node.kind() {
-            Kind::List if self.own && self.typed(node)? => Ok(()),
+            Kind::List if self.own.is_some() && self.typed(node)? => Ok(()),
             Kind::List => {
                 self.nested(|visitor| node.items(&mut |item| visitor.tree(item, around, None)))
             }
             Kind::Object => self.nested(|visitor| visitor.compound(node, around, id)),
-            Kind::String if self.own => self.own_text(node),
+            Kind::String if self.own.is_some() => self.own_text(node),
             _ => Ok(()),
         }
     }
 
-    /// Data a map gives its things and reads again itself. A component in it is
-    /// a text as anywhere, and who reads the rest can't be known.
-    pub fn own_data<N: Located>(&mut self, data: N) -> Parse<()> {
-        let own = std::mem::replace(&mut self.own, true);
+    /// Data a map gives its things and reads again itself, at `slot`. A
+    /// component in it is a text as anywhere.
+    pub fn own_data<N: Located>(&mut self, data: N, slot: Slot) -> Parse<()> {
+        let own = self.own.replace(slot);
         let result = self.tree(data, Around::Other, None);
         self.own = own;
         result
     }
 
+    /// A string in it, which is text only where the map shows it.
     fn own_text<N: Located>(&mut self, node: N) -> Parse<()> {
-        let Some(text) = node.string()?.map(|text| text.into_owned()) else {
+        let (Some(text), Some(slot)) = (node.string()?, self.own.clone()) else {
             return Ok(());
         };
         if is_component(&text) {
             return self.loose(node);
         }
-        self.passed_on(&text);
-        Ok(())
+        if self.role == Role::Follows {
+            if self.compared {
+                self.found.uses.push((slot, Use::Is(text.into_owned())));
+            }
+            return Ok(());
+        }
+        self.in_slot(slot, |visitor| {
+            visitor.string(node, Class::Kept, visitor.lane, "words")
+        })
+    }
+
+    /// What is at `slot` is compared with `node`.
+    pub(super) fn tested<N: Node>(&mut self, node: N, slot: &Slot) -> Parse<()> {
+        match node.kind() {
+            Kind::String => {
+                if let Some(text) = node.string()? {
+                    let is = Use::Is(text.into_owned());
+                    self.found.uses.push((slot.clone(), is));
+                }
+                Ok(())
+            }
+            Kind::List => node.items(&mut |item| self.tested(item, slot)),
+            Kind::Object => node.members(&mut |key, value| self.tested(value, &slot.member(key))),
+            Kind::Other => Ok(()),
+        }
     }
 
     /// Words of the map's that go somewhere nobody can follow.
@@ -1042,43 +1092,298 @@ impl<'a> Visitor<'a> {
     }
 
     /// A line the map types out: a list with a letter in each of its
-    /// components. Another language has other letters, and the map's functions
-    /// may count these, so the line stays, and is told as one.
+    /// components. It keeps as many, as the map's functions may count them.
     fn typed<N: Located>(&mut self, list: N) -> Parse<bool> {
-        let mut line = String::new();
-        let (mut letters, mut words) = (0, 0);
+        let mut nodes = Vec::new();
         list.items(&mut |item| {
-            if matches!(item.kind(), Kind::String | Kind::Object) {
-                let text = match self.plain_text(item, true) {
-                    Ok(text) => text,
-                    Err(_) => said(&item.string()?.unwrap_or_default()).to_owned(),
-                };
-                match letters_of(&text) {
-                    0 => {}
-                    1 => letters += 1,
-                    _ => words += 1,
+            nodes.push(item);
+            Ok(())
+        })?;
+        if nodes.len() < typed::LEAST {
+            return Ok(false);
+        }
+        let mut elements = Vec::with_capacity(nodes.len());
+        for node in &nodes {
+            elements.push(self.element(*node)?);
+        }
+        let signals = match typed::spelled(&elements) {
+            None => return Ok(false),
+            Some(Spelled::Letters) => return Ok(true),
+            Some(Spelled::Line(signals)) => signals,
+        };
+        let mut looks = Vec::with_capacity(nodes.len());
+        for (node, signal) in nodes.iter().zip(&signals) {
+            looks.push(if *signal {
+                Look::default()
+            } else {
+                self.look(*node)?
+            });
+        }
+        let Some(lines) = typed::runs(&elements, &signals, &looks) else {
+            let line = typed::shown(&elements, &signals);
+            if self.role != Role::Follows && worded(&line) {
+                let lost = self.lost(&line);
+                self.found.stays.push((lost, Reason::Drawn));
+            }
+            return Ok(true);
+        };
+        let unit = Unit {
+            class: Class::Typed,
+            lines,
+        };
+        let role = self.role;
+        if role != Role::Follows {
+            self.role = Role::Loose;
+        }
+        let answer = self.unit(&unit, self.lane, "typed", None, false);
+        self.role = role;
+        let texts = answer.into_iter().flatten().flat_map(|run| run.texts);
+        let mut refused = false;
+        for (node, text) in nodes.iter().zip(texts) {
+            if let Some(text) = text {
+                refused |= !self.spell(*node, &text)?;
+            }
+        }
+        if refused {
+            self.found.refused.push(unit);
+        }
+        Ok(true)
+    }
+
+    /// Put `text` where a component has its only one; `false` when that can't
+    /// be written.
+    fn spell<N: Located>(&mut self, node: N, text: &str) -> Parse<bool> {
+        let refused = self.flows(node, true, &mut |parts, beside, _| {
+            let own = |part: &Part| part.text().is_some_and(|text| !text.is_empty());
+            let at = parts.iter().position(own).unwrap_or(0);
+            let mut texts = vec![None; parts.len()];
+            *texts.get_mut(at)? = Some(text.to_owned());
+            beside.is_none().then_some(NewLine {
+                texts,
+                ..NewLine::default()
+            })
+        })?;
+        Ok(refused.is_empty())
+    }
+
+    /// The numbers of the texts that `read` finds.
+    pub(super) fn numbered(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Parse<()>,
+    ) -> Parse<Range<usize>> {
+        let last = self.next.number;
+        read(self)?;
+        Ok(last + 1..self.next.number + 1)
+    }
+
+    /// A command puts `node` into what may be a line. `alone` are the numbers
+    /// of the texts in it.
+    pub(super) fn puts<N: Located>(
+        &mut self,
+        node: N,
+        line: &Kept,
+        puts: Puts,
+        alone: Range<usize>,
+    ) -> Parse<()> {
+        if puts != Puts::First {
+            return self.letter(node, None, line, (puts, alone));
+        }
+        let text = node.string()?.map(Cow::into_owned);
+        let grown = text.as_deref().and_then(|text| line.grown(text));
+        if let Some((puts, was)) = grown {
+            return self.letter(node, Some(&was), line, (puts, alone));
+        }
+        self.begins(&line.to);
+        match node.kind() {
+            Kind::String => self.letter(node, None, line, (puts, alone)),
+            Kind::List => {
+                let mut first = Vec::new();
+                node.items(&mut |item| {
+                    first.push(item);
+                    Ok(())
+                })?;
+                if first.len() >= typed::LEAST {
+                    return Ok(());
                 }
-                line.push_str(&text);
+                let mut first = first.into_iter();
+                first.try_for_each(|node| self.letter(node, None, line, (puts, alone.clone())))
+            }
+            Kind::Object => self.renews(node, &line.to),
+            Kind::Other => Ok(()),
+        }
+    }
+
+    /// A command gives what is at `to` the members of `node`.
+    pub(super) fn renews<N: Located>(&mut self, node: N, to: &str) -> Parse<()> {
+        let dot = if to.ends_with(' ') { "" } else { "." };
+        node.members(&mut |name, value| {
+            let line = Kept {
+                to: format!("{to}{dot}{name}"),
+                name: name.to_owned(),
+                slot: None,
+            };
+            self.puts(value, &line, Puts::First, 0..0)
+        })
+    }
+
+    /// What is kept at `to` is gone.
+    pub(super) fn begins(&mut self, to: &str) {
+        self.added(Unit::of(Class::Typed, ""), to, None, None);
+    }
+
+    /// One letter of a line, or a few. `was` stands for the rest of it when a
+    /// macro has that in the same string.
+    fn letter<N: Located>(
+        &mut self,
+        node: N,
+        was: Option<&str>,
+        line: &Kept,
+        (puts, alone): (Puts, Range<usize>),
+    ) -> Parse<()> {
+        if !matches!(node.kind(), Kind::String | Kind::Object) {
+            return Ok(());
+        }
+        let mut element = self.element(node)?;
+        if let (Some(was), Some(text)) = (was, &mut element.text) {
+            *text = text.replacen(was, "", 1);
+        }
+        let text = element.text.as_deref().unwrap_or_default();
+        let alien = element.broken && element.text.is_none();
+        // Nothing says which of the texts here it is.
+        let lost = alone.is_empty() && (letters_of(text) > 1 || text.contains(is_word));
+        if alien || lost {
+            return Ok(());
+        }
+        let unit = Unit::of(Class::Typed, text);
+        // A component is text wherever it goes, and a string only on a screen.
+        let string = node.string()?.is_some_and(|text| !is_component(&text));
+        let slot = line.slot.clone().filter(|_| string);
+        let look = match element.broken {
+            true => Look::default(),
+            false => self.look(node)?,
+        };
+        let letter = Letter {
+            element,
+            look,
+            puts,
+            alone,
+            quoted: was.is_some(),
+        };
+        let id = self.added(unit, &line.to, Some(letter), slot);
+        let new = self.answers.and_then(|answers| answers.letters.get(&id));
+        if let Some((unit, new)) = new {
+            let new = match (was, puts) {
+                (None, _) => new.clone(),
+                (Some(was), Puts::Before) => format!("{new}{was}"),
+                (Some(was), _) => format!("{was}{new}"),
+            };
+            if !self.spell(node, &new)? {
+                self.found.refused.push(Unit::clone(unit));
+            }
+        }
+        Ok(())
+    }
+
+    fn added(
+        &mut self,
+        unit: Unit,
+        to: &str,
+        letter: Option<Letter>,
+        slot: Option<Slot>,
+    ) -> SiteId {
+        self.next.number += 1;
+        let trail = self.way();
+        self.found.sites.push(Site {
+            id: self.next,
+            unit,
+            lane: self.lane,
+            key: format!("{}.typed", self.key),
+            at: self.at,
+            role: Role::Letter,
+            compared: false,
+            book: self.books,
+            trail,
+            beside: None,
+            moves: false,
+            slot,
+            score: None,
+            adds: Some(Added {
+                to: to.to_owned(),
+                letter,
+            }),
+        });
+        self.next
+    }
+
+    /// An element of a list that may be a line in letters.
+    fn element<N: Located>(&mut self, node: N) -> Parse<Element> {
+        let mut texts = Vec::new();
+        let mut plain = matches!(node.kind(), Kind::String | Kind::Object);
+        let mut read = false;
+        let flows = self.flows(node, true, &mut |parts, beside, _| {
+            read = true;
+            plain &= beside.is_none();
+            for part in parts {
+                match part {
+                    Part::Text { text, .. } if text.is_empty() => {}
+                    Part::Text { text, .. } => texts.push(text),
+                    Part::Value => plain = false,
+                }
+            }
+            None
+        });
+        let broken = flows.is_err() || !read;
+        let text = match texts.len() {
+            _ if broken => node.string()?.map(|text| said(&text).to_owned()),
+            0 if plain => Some(String::new()),
+            1 if plain => texts.pop(),
+            _ => None,
+        };
+        Ok(Element { text, broken })
+    }
+
+    /// What a component has besides its text.
+    fn look<N: Located>(&mut self, node: N) -> Parse<Look> {
+        fn rest<N: Node>(node: N, out: &mut String) -> Parse<()> {
+            match node.kind() {
+                Kind::Object => node.members(&mut |key, value| {
+                    if key == "text" {
+                        return Ok(());
+                    }
+                    let _ = write!(out, "{key}:");
+                    rest(value, out)
+                }),
+                Kind::List => node.items(&mut |item| rest(item, out)),
+                Kind::String => {
+                    let _ = write!(out, "{:?},", node.string()?.unwrap_or_default());
+                    Ok(())
+                }
+                Kind::Other => {
+                    let _ = write!(out, "{},", node.is_true());
+                    Ok(())
+                }
+            }
+        }
+        fn look<N: Node>(node: N) -> Parse<Look> {
+            let mut look = Look::default();
+            if node.kind() == Kind::Object {
+                rest(node, &mut look.rest)?;
+                let [font] = node.fields(["font"])?;
+                look.font = id_of(&font)?;
+            }
+            Ok(look)
+        }
+        if node.kind() != Kind::String {
+            return look(node);
+        }
+        let mut found = Look::default();
+        node.open(self, &mut |_, document| {
+            if document.text.trim_start().starts_with('{') {
+                found = look(document.value(json(document)?))?;
             }
             Ok(())
         })?;
-        // A list of a few Han characters can be one of words.
-        let least = if line.contains(is_word) { 8 } else { 4 };
-        if letters < least || letters < 4 * words || self.role == Role::Follows {
-            return Ok(false);
-        }
-        // Without the spaces of a font of its own.
-        let line = line.replace(|c| matches!(c, '\u{e000}'..='\u{f8ff}'), "");
-        let words: Vec<&str> = line.split_whitespace().collect();
-        // Every letter once, and no space, is an alphabet to look them up in.
-        let mut seen = HashSet::new();
-        let table =
-            matches!(words[..], [word] if word.chars().all(|c| seen.insert(c))) && seen.len() >= 10;
-        if !table {
-            let lost = self.lost(&words.join(" "));
-            self.found.stays.push((lost, Reason::Argument));
-        }
-        Ok(true)
+        Ok(found)
     }
 
     /// Anything the game or a mod keeps: names, signs, books and commands are
@@ -1092,7 +1397,7 @@ impl<'a> Visitor<'a> {
             .map(|id| id.strip_prefix("minecraft:").unwrap_or(id));
         if around == Around::Other {
             let [text] = node.fields(["text"])?;
-            if self.own && text.is_some_and(|text| text.kind() == Kind::String) {
+            if self.own.is_some() && says(text)? {
                 return self.loose(node);
             }
             return self.members(node, around, id);
@@ -1112,8 +1417,24 @@ impl<'a> Visitor<'a> {
 
     fn members<N: Located>(&mut self, node: N, around: Around, id: Option<&str>) -> Parse<()> {
         let [shown] = node.fields(["CustomNameVisible"])?;
+        node.members(&mut |key, value| {
+            let own = self.own.as_ref().map(|own| own.member(key));
+            let own = std::mem::replace(&mut self.own, own);
+            let result = self.member((node, around, id), key, value, shown);
+            self.own = own;
+            result
+        })
+    }
+
+    fn member<N: Located>(
+        &mut self,
+        (node, around, id): (N, Around, Option<&str>),
+        key: &str,
+        value: N,
+        shown: Option<N>,
+    ) -> Parse<()> {
         let encoded = self.encoded();
-        node.members(&mut |key, value| match key {
+        match key {
             "front_text" => self.sign_side(value, id, "front"),
             "back_text" => self.sign_side(value, id, "back"),
             "Text1" | "Text2" | "Text3" | "Text4" => {
@@ -1204,7 +1525,9 @@ impl<'a> Visitor<'a> {
                 (self.role, self.compared) = before;
                 result
             }
-            "data" | "custom_data" | "minecraft:custom_data" => self.own_data(value),
+            "data" | "custom_data" | "minecraft:custom_data" => {
+                self.own_data(value, Slot::Own(Vec::new()))
+            }
             // What a command block printed last, data of plugins, and names
             // nobody sees: of modifiers, and of who a head was made for.
             "LastOutput" | "last_output" | "PublicBukkitValues" | "BukkitValues" | "Attributes"
@@ -1225,7 +1548,7 @@ impl<'a> Visitor<'a> {
                 self.tree(value, Around::Block, None)
             }
             _ => self.tree(value, Around::Other, None),
-        })
+        }
     }
 
     pub fn sign_side<N: Located>(&mut self, side: N, id: Option<&str>, key: &str) -> Parse<()> {
@@ -1363,7 +1686,7 @@ impl<'a> Visitor<'a> {
             "SkullOwner" | "AttributeModifiers" => Ok(()),
             "BlockEntityTag" => self.tree(value, Around::Block, id),
             "EntityTag" => self.tree(value, Around::Entity, None),
-            _ => self.own_data(value),
+            _ => self.own_data(value, Slot::Own(vec![key.to_owned()])),
         })
     }
 
@@ -1412,7 +1735,7 @@ impl<'a> Visitor<'a> {
                 "entity_data" | "bucket_entity_data" => self.tree(*value, Around::Entity, None)?,
                 "block_entity_data" => self.tree(*value, Around::Block, id)?,
                 "lock" => self.comparing(|visitor| visitor.predicate(*value))?,
-                "custom_data" => self.own_data(*value)?,
+                "custom_data" => self.own_data(*value, Slot::Own(Vec::new()))?,
                 "profile" | "attribute_modifiers" => {}
                 _ => self.tree(*value, Around::Other, None)?,
             }
@@ -1847,7 +2170,7 @@ impl<'a> Visitor<'a> {
             Kind::Object => {
                 let [text, id, tag, components, name] =
                     node.fields(["text", "id", "tag", "components", "CustomName"])?;
-                if text.is_some_and(|text| text.kind() == Kind::String) {
+                if says(text)? {
                     return self.loose(node);
                 }
                 if name.is_some() || (id.is_some() && (tag.is_some() || components.is_some())) {
@@ -2006,6 +2329,76 @@ impl<'a> Visitor<'a> {
         result
     }
 
+    // --- files of the resource pack ------------------------------------------------
+
+    /// A line of a text file. The game puts the player's name where the
+    /// ending has `PLAYERNAME`, and a line of old credits after `[C]` in the
+    /// middle.
+    pub fn file_line(&mut self, line: Text<'_>) {
+        let mut line = line.trim();
+        if line.text.starts_with(CENTRED) {
+            line = line.slice(CENTRED.len()..line.text.len());
+        }
+        if is_games(line.text) || line.text.starts_with(CREDITED) {
+            return;
+        }
+        let mut parts = Vec::new();
+        for (index, text) in line.text.split(PLAYER).enumerate() {
+            parts.extend((index > 0).then_some(Part::Value));
+            parts.push(Part::plain(text));
+        }
+        let unit = Unit {
+            class: Class::Line,
+            lines: vec![parts],
+        };
+        let Some(answer) = self.unit(&unit, self.lane, "line", None, true) else {
+            return;
+        };
+        let new = &answer[0];
+        let mut out = String::with_capacity(line.text.len());
+        for place in 0..unit.lines[0].len() {
+            let part = new.order.get(place).copied().unwrap_or(place);
+            match (&unit.lines[0][part], &new.texts[part]) {
+                (Part::Value, _) => out.push_str(PLAYER),
+                (_, Some(text)) => out.push_str(text),
+                (part, None) => out.push_str(part.text().unwrap_or_default()),
+            }
+            let added = new.added.iter().filter(|(at, _)| *at == place);
+            out.extend(added.map(|(_, words)| words.as_str()));
+        }
+        let range = line.at..line.at + line.text.len();
+        self.edits.put(range, out, line.map);
+    }
+
+    /// What a map's credits say of those they name. The names stay.
+    pub fn credits<N: Located>(&mut self, node: N) -> Parse<()> {
+        match node.kind() {
+            Kind::List => self.nested(|visitor| {
+                let mut index = 0;
+                node.items(&mut |item| {
+                    index += 1;
+                    visitor.within(&format!("{index}"), |visitor| visitor.credits(item))
+                })
+            }),
+            Kind::Object => {
+                let [section] = node.fields(["section"])?;
+                if id_of(&section)?.is_some_and(|section| is_games(&section)) {
+                    return Ok(());
+                }
+                self.nested(|visitor| {
+                    node.members(&mut |key, value| match key {
+                        "section" | "discipline" | "title" => visitor.within(key, |visitor| {
+                            visitor.string(value, Class::Line, visitor.lane, "line")
+                        }),
+                        "disciplines" | "titles" => visitor.credits(value),
+                        _ => Ok(()),
+                    })
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
     // --- data pack files ----------------------------------------------------------
 
     /// A component of a data pack file, under the current key.
@@ -2122,6 +2515,7 @@ impl<'a> Visitor<'a> {
                 }
                 None => Ok(()),
             },
+            ("copy_nbt" | "copy_custom_data", ..) => self.copied(node),
             ("set_nbt", ..) => match tag {
                 Some(tag) if tag.kind() == Kind::String => {
                     let label = self.key.clone();
@@ -2135,6 +2529,32 @@ impl<'a> Visitor<'a> {
             },
             _ => Ok(()),
         }
+    }
+
+    /// An item gets what something else has in its data.
+    fn copied<N: Located>(&mut self, node: N) -> Parse<()> {
+        let [source, ops] = node.fields(["source", "ops"])?;
+        let storage = match source.filter(|source| source.kind() == Kind::Object) {
+            Some(source) => id_of(&source.fields::<1>(["source"])?[0])?,
+            None => None,
+        };
+        let Some(ops) = ops.filter(|ops| ops.kind() == Kind::List) else {
+            return Ok(());
+        };
+        ops.items(&mut |op| {
+            let [from, to] = op.fields(["source", "target"])?;
+            let (Some(from), Some(to)) = (id_of(&from)?, id_of(&to)?) else {
+                return Ok(());
+            };
+            let from = match &storage {
+                Some(storage) => Some(Slot::stored(storage, &from)),
+                None => Slot::own(&from),
+            };
+            let to = Slot::own(&format!("tag.{to}"));
+            let copy = from.zip(to).map(|(from, to)| (from, Use::To(to)));
+            self.found.uses.extend(copy);
+            Ok(())
+        })
     }
 
     /// Conditions on items and entities: their names have to match what the
@@ -2158,7 +2578,10 @@ impl<'a> Visitor<'a> {
                     "minecraft:written_book_content"
                     | "written_book_content"
                     | "minecraft:custom_data"
-                    | "custom_data" => visitor.strays(value),
+                    | "custom_data" => match value.kind() {
+                        Kind::String => visitor.strays(value),
+                        _ => visitor.tested(value, &Slot::Own(Vec::new())),
+                    },
                     _ => visitor.predicate(value),
                 })
             }),
@@ -2217,7 +2640,8 @@ enum Read {
 impl Read {
     fn of(text: &str, encoded: bool) -> Read {
         let start = text.trim_start();
-        let object = start.starts_with('{') || (start.starts_with('[') && start.contains('{'));
+        let list = start.starts_with('[');
+        let object = start.starts_with('{') || (list && start.contains('{'));
         if !(object || (encoded && start.starts_with(['"', '[']))) {
             return Read::Plain;
         }
@@ -2225,7 +2649,7 @@ impl Read {
             || (object && value::parse_command(text, 0).is_ok())
         {
             Read::Json
-        } else if encoded && start.starts_with('{') {
+        } else if encoded && (start.starts_with('{') || (list && start.contains("{\""))) {
             Read::Broken
         } else {
             Read::Plain
@@ -2253,19 +2677,18 @@ pub(super) fn arguments(text: &str) -> impl Iterator<Item = &str> {
         .filter_map(|rest| Some(rest.split_once(')')?.0))
 }
 
-/// How many letters and digits there are: none, one, or more.
-fn letters_of(text: &str) -> usize {
-    let letters = text.chars().filter(|c| c.is_alphanumeric());
-    letters.take(2).count()
-}
-
-/// Whether a single character can be a word, as Han and Hangul are.
-fn is_word(c: char) -> bool {
-    unspaced(c) || hangul(c)
-}
-
 fn is_component(text: &str) -> bool {
     text.trim_start().starts_with(['{', '[', '"']) && Read::of(text, true) == Read::Json
+}
+
+/// Whether something with this `text` is a component, and no data of the map's
+/// that has one there.
+fn says<N: Node>(text: Option<N>) -> Parse<bool> {
+    let Some(text) = text.filter(|text| text.kind() == Kind::String) else {
+        return Ok(false);
+    };
+    let text = text.string()?;
+    Ok(text.is_some_and(|text| text.trim_start().starts_with('"') || !is_component(&text)))
 }
 
 /// The first words of a component that isn't valid JSON.
@@ -2317,7 +2740,7 @@ fn below_names(slot: &[u8]) -> bool {
     matches!(slot, b"below_name" | b"belowName" | b"slot_2")
 }
 
-fn id_of<N: Located>(id: &Option<N>) -> Parse<Option<String>> {
+fn id_of<N: Node>(id: &Option<N>) -> Parse<Option<String>> {
     Ok(match id {
         Some(id) => id.string()?.map(|id| id.into_owned()),
         None => None,

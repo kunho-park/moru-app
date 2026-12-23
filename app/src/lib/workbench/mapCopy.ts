@@ -37,6 +37,7 @@ const sources: Record<string, Words> = {
   descriptions: ['데이터팩 설명', 'Data pack descriptions', 'データパックの説明', '数据包描述'],
   level: ['맵 이름·점수판·보스바', 'Map name, scoreboard, boss bars', 'マップ名・スコアボード・ボスバー', '地图名称、记分板、Boss 栏'],
   storage: ['명령어 저장소', 'Command storage', 'コマンドストレージ', '命令存储'],
+  resources: ['리소스팩의 글', 'Texts of the resource pack', 'リソースパックの文言', '资源包中的文本'],
 };
 
 /** Why a text is never translated. */
@@ -50,6 +51,7 @@ const reasons: Record<MapReason, Words> = {
   argument: ['맵이 다른 명령어로 넘기는 문구', 'The map passes it on to other commands', 'マップが別のコマンドに渡す文言', '地图会传给其他命令的文字'],
   disabled: ['맵에서 꺼 둔 데이터팩의 글', 'In a data pack that is turned off', 'オフになっているデータパックの文言', '位于已关闭的数据包中'],
   score: ['점수를 세는 명령어가 쓰는 이름', 'Commands count scores by this name', 'スコアを数えるコマンドが使う名前', '记分命令使用此名称'],
+  drawn: ['글자 하나하나가 그림인 문구', 'Each letter is a picture', '一文字ずつが画像の文言', '每个字母都是图片的文字'],
 };
 
 /** Errors by their code: the cause, and what to do. */
@@ -71,6 +73,7 @@ const lists: Record<string, Words> = {
   books: ['책', 'Books', '本', '书'],
   level: sources.level!,
   storage: sources.storage!,
+  resources: sources.resources!,
   signs: sources.signs!,
   displays: sources.text_displays!,
   commands: sources.command_blocks!,

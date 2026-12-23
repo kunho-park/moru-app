@@ -1,0 +1,204 @@
+//! What a world's own resource pack says, and draws.
+
+use super::*;
+
+const TEXTS: &str = "assets/minecraft/texts";
+
+fn members(pack: Vec<u8>) -> BTreeMap<String, Vec<u8>> {
+    let files = crate::archive::Archive::from_bytes(pack)
+        .unwrap()
+        .files()
+        .unwrap();
+    files
+        .into_iter()
+        .map(|(name, _, bytes)| (name, bytes))
+        .collect()
+}
+
+#[test]
+fn a_maps_ending_and_its_other_files_of_text_are_translated_in_its_pack() {
+    let world = small(3465, "1.20.1", "", "say hi");
+    let mcmeta = r#"{"pack": {"pack_format": 15, "description": ["Old ", {"text": "Castle", "color": "gold"}]}}"#;
+    let ending = "§3So you came back, PLAYERNAME.\r\n\r\n§2The gate is open.\r\n";
+    let splashes = "Mind the moat!\nMade in Sweden!\nAwesome!\n";
+    let credits = r#"[{"section": "Mojang Studios", "titles": [{"title": "Studio Head", "names": ["A. B."]}]},
+        {"section": "Castle Crew", "disciplines": [{"discipline": "", "titles": [{"title": "Stone Masons", "names": ["Ann Example", "Bob"]}]}]}]"#;
+    let pack = zipped(&[
+        ("pack.mcmeta", mcmeta.as_bytes()),
+        (&format!("{TEXTS}/end.txt"), ending.as_bytes()),
+        (&format!("{TEXTS}/splashes.txt"), splashes.as_bytes()),
+        (&format!("{TEXTS}/credits.json"), credits.as_bytes()),
+        (
+            "assets/castle/lang/en_us.json",
+            br#"{"castle.door":"Door"}"#,
+        ),
+        ("assets/minecraft/textures/block/stone.png", b"\x89PNG"),
+    ]);
+    world.file("resources.zip", &pack);
+    let found = scan(&world.root);
+    assert_eq!(
+        listed(&rows(&found)),
+        [
+            ("functions/p/p#f#1.say", "hi"),
+            ("resources#pack.description.styled", "Old <2>Castle"),
+            (
+                "resources#texts_end#1.line.styled",
+                "§3So you came back, %1$s."
+            ),
+            ("resources#texts_end#3.line", "§2The gate is open."),
+            ("resources#texts_splashes#1.line", "Mind the moat!"),
+            ("resources#texts_credits.2.section.line", "Castle Crew"),
+            ("resources#texts_credits.2.1.1.title.line", "Stone Masons"),
+            (
+                "resources.zip!/assets/castle/lang/en_us.json#castle.door",
+                "Door"
+            ),
+        ]
+    );
+    let about = |text: &str| {
+        found
+            .scenes
+            .iter()
+            .any(|scene| scene.about.starts_with(text))
+    };
+    assert!(about("What scrolls by after the End"), "{:?}", found.scenes);
+    assert_eq!(found.map.as_ref().unwrap().sources["resources"], 6);
+
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        let new = match text {
+            "Old <2>Castle" => "오래된 <2>성",
+            "§3So you came back, %1$s." => "%1$s, §3돌아왔구나.",
+            "§2The gate is open." => "§2문이\n열려 있어.",
+            "Mind the moat!" => "해자 조심!",
+            "Castle Crew" => "성을 만든 사람들",
+            "Stone Masons" => "석공",
+            "Door" => "문",
+            _ => return None,
+        };
+        Some(new.to_owned())
+    });
+    let line = crate::world::Refusal::LineBreak.to_string();
+    assert_eq!(refused(&copy), [("texts_end#3.line", line)]);
+    let (before, mut after) = (
+        members(pack),
+        members(std::fs::read(copy.path.join("resources.zip")).unwrap()),
+    );
+    let mut text = |name: &str| String::from_utf8(after.remove(name).unwrap()).unwrap();
+    assert_eq!(
+        text("pack.mcmeta"),
+        mcmeta.replace("Old ", "오래된 ").replace("Castle", "성")
+    );
+    assert_eq!(
+        text(&format!("{TEXTS}/end.txt")),
+        ending.replace(
+            "§3So you came back, PLAYERNAME.",
+            "PLAYERNAME, §3돌아왔구나."
+        )
+    );
+    assert_eq!(
+        text(&format!("{TEXTS}/splashes.txt")),
+        splashes.replace("Mind the moat!", "해자 조심!")
+    );
+    assert_eq!(
+        text(&format!("{TEXTS}/credits.json")),
+        credits
+            .replace("Castle Crew", "성을 만든 사람들")
+            .replace("Stone Masons", "석공")
+    );
+    assert_eq!(
+        text("assets/castle/lang/ko_kr.json"),
+        "{\n    \"castle.door\": \"문\"\n}"
+    );
+    let same = |(name, bytes): (&String, &Vec<u8>)| before[name] == *bytes;
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().all(same));
+}
+
+#[test]
+fn old_credits_are_lines_with_names_that_stay() {
+    let world = small(2586, "1.16.5", "", "say hi");
+    let credits = "[C]§f============\n[C]§eMojang\n[C]§eThe Castle\n\n§7Stone Masons\n§f          Ann Example\n";
+    let name = format!("{TEXTS}/credits.txt");
+    let pack = zipped(&[(&name, credits.as_bytes())]);
+    world.file("resources.zip", &pack);
+    let own = rows(&scan(&world.root));
+    assert_eq!(
+        listed(&own)[1..],
+        [
+            ("resources#texts_credits#3.line", "§eThe Castle"),
+            ("resources#texts_credits#5.line", "§7Stone Masons"),
+        ]
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        Some(
+            text.replace("The Castle", "성")
+                .replace("Stone Masons", "석공"),
+        )
+    });
+    let pack = std::fs::read(copy.path.join("resources.zip")).unwrap();
+    assert_eq!(
+        String::from_utf8(members(pack).remove(&name).unwrap()).unwrap(),
+        credits
+            .replace("The Castle", "성")
+            .replace("Stone Masons", "석공")
+    );
+}
+
+#[test]
+fn a_maps_own_fonts_get_the_letters_a_translation_needs() {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let font = |chars: &str| {
+        format!(
+            "{{\n  \"providers\": [\n    {{\"type\": \"bitmap\", \"file\": \"p:f.png\", \"ascent\": 7, \"chars\": [\"{chars}\"]}}\n  ]\n}}"
+        )
+    };
+    let alphabet = font(letters);
+    let fonts: Vec<(&str, String)> = vec![
+        ("assets/p/font/talk.json", alphabet.clone()),
+        ("assets/minecraft/font/tall.json", alphabet.clone()),
+        // The game's own letters are in it, or below it.
+        ("assets/minecraft/font/default.json", alphabet.clone()),
+        (
+            "assets/p/font/whole.json",
+            alphabet.replace(
+                "\n  ]",
+                ",\n    {\"type\": \"reference\", \"id\": \"minecraft:include/unifont\"}\n  ]",
+            ),
+        ),
+        // Pictures.
+        ("assets/p/font/icons.json", font("ABC")),
+        ("assets/p/font/broken.json", "{\"providers\": [".to_owned()),
+    ];
+    let files: Vec<(&str, &[u8])> = fonts
+        .iter()
+        .map(|(name, font)| (*name, font.as_bytes()))
+        .collect();
+    let reference = "{\"type\":\"reference\",\"id\":\"minecraft:include/unifont\"}";
+    let pages = "{\"type\":\"legacy_unicode\",\"sizes\":\"minecraft:font/glyph_sizes.bin\",\"template\":\"minecraft:font/unicode_page_%s.png\"}";
+    for (version, translation, provider) in [
+        (3465, "안녕", Some(reference)),
+        (3105, "안녕", Some(pages)),
+        // A component couldn't choose a font yet.
+        (2230, "안녕", None),
+        (3465, "Hallo", None),
+        (3465, "Hello", None),
+    ] {
+        let world = small(version, "1", "", "tellraw @a \"Hello\"");
+        world.file("resources.zip", zipped(&files));
+        let copy = copy_to(&world.root, &world.out, "copy", |_, _| {
+            Some(translation.to_owned())
+        });
+        let after = members(std::fs::read(copy.path.join("resources.zip")).unwrap());
+        for (index, (name, font)) in fonts.iter().enumerate() {
+            let expected = match provider.filter(|_| index < 2) {
+                Some(provider) => font.replace("\n  ]", &format!("\n  ,{provider}]")),
+                None => font.clone(),
+            };
+            let written = String::from_utf8(after[*name].clone()).unwrap();
+            assert_eq!(written, expected, "{name} {version} {translation}");
+        }
+        let files = copy.changed;
+        let translated = usize::from(translation != "Hello");
+        assert_eq!(files, translated + usize::from(provider.is_some()));
+    }
+}

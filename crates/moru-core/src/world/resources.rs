@@ -1,0 +1,185 @@
+//! The resource pack in a world: its language files, the few texts the game
+//! has in files of their own, and the fonts a translation needs letters of.
+
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use sha2::{Digest, Sha256};
+
+use super::document::{Edits, Text};
+use super::save::Save;
+use super::scan::{self, Kind};
+use crate::progress::ScanError;
+use crate::structured::datapack::node::Node;
+use crate::structured::datapack::value;
+
+/// A file of the pack with text in it, which is no language file.
+pub(super) struct Member {
+    /// Its index in the pack.
+    pub index: usize,
+    pub name: String,
+    pub kind: Kind,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(super) struct Resources {
+    /// By their whole path, as a scan lists them.
+    pub languages: Vec<(String, Vec<u8>)>,
+    /// Names the pack gives a look of their own.
+    pub textures: Vec<Regex>,
+    pub texts: Vec<Member>,
+}
+
+impl Resources {
+    pub fn of(save: &Save) -> Result<Self, ScanError> {
+        let Some(index) = scan::resources(save) else {
+            return Ok(Resources::default());
+        };
+        let path = &save.files[index].path;
+        let bytes = save
+            .reader()
+            .read(index)
+            .map_err(|error| ScanError(format!("world-changed: {path}: {error}")))?;
+        // The game goes on without a pack it can't open, and so does the map.
+        let Ok(mut pack) = scan::open_pack(bytes) else {
+            return Ok(Resources::default());
+        };
+        let languages = scan::languages(path, &pack)
+            .into_iter()
+            .filter_map(|(index, path)| Some((path, scan::read_member(&mut pack, index).ok()?)))
+            .collect();
+        let texts: Vec<(usize, String, Kind)> = (0..pack.len())
+            .filter_map(|index| {
+                let name = pack.name_for_index(index)?.ok()?;
+                let kind = kind(&name)?;
+                Some((index, name.into_owned(), kind))
+            })
+            .collect();
+        let texts = texts.into_iter().filter_map(|(index, name, kind)| {
+            let bytes = scan::read_member(&mut pack, index).ok()?;
+            Some(Member {
+                index,
+                name,
+                kind,
+                bytes,
+            })
+        });
+        Ok(Resources {
+            languages,
+            texts: texts.collect(),
+            textures: scan::textured_names(&mut pack),
+        })
+    }
+}
+
+fn kind(name: &str) -> Option<Kind> {
+    if name == "pack.mcmeta" {
+        return Some(Kind::PackMeta);
+    }
+    Some(match name.strip_prefix("assets/minecraft/texts/")? {
+        // The credits were lines of text before Java 1.17.
+        "end.txt" | "credits.txt" | "postcredits.txt" => Kind::Ending,
+        "credits.json" => Kind::Credits,
+        "splashes.txt" => Kind::Splashes,
+        _ => return None,
+    })
+}
+
+/// Digests of the lines of the game's own ending and splashes, and of the
+/// headings of its credits, from Java 1.12.2 to 26.4.
+static GAMES: LazyLock<HashSet<u32>> = LazyLock::new(|| {
+    let digests = include_str!("../../assets/vanilla/texts.txt").split_whitespace();
+    let digests = digests.filter_map(|digest| u32::from_str_radix(digest, 16).ok());
+    digests.collect()
+});
+
+/// Whether a line is the game's own: a pack made to change one splash often
+/// has all the others too.
+pub(super) fn is_games(line: &str) -> bool {
+    let digest = Sha256::digest(line.trim().as_bytes());
+    let digest = [digest[0], digest[1], digest[2], digest[3]];
+    GAMES.contains(&u32::from_be_bytes(digest))
+}
+
+// --- fonts -------------------------------------------------------------------------
+
+/// Java 1.16: a component can say which font it is in.
+const FONTS: i32 = 2566;
+/// Java 1.20, whose fonts are made of others.
+const REFERENCES: i32 = 3463;
+/// A font with fewer letters draws pictures.
+const ALPHABET: usize = 20;
+/// The game puts its own letters below what a pack has in these.
+const GAMES_FONTS: [&str; 4] = ["default", "uniform", "alt", "illageralt"];
+
+/// Whether `name` is a font only the pack has: its letters are all there are.
+pub(super) fn is_own_font(name: &str) -> bool {
+    let inside = |rest: &'_ str| -> Option<(String, String)> {
+        let (namespace, rest) = rest.split_once('/')?;
+        let font = rest.strip_prefix("font/")?.strip_suffix(".json")?;
+        Some((namespace.to_owned(), font.to_owned()))
+    };
+    let own = name.strip_prefix("assets/").and_then(inside);
+    own.is_some_and(|(namespace, font)| {
+        namespace != "minecraft"
+            || !(GAMES_FONTS.contains(&font.as_str()) || font.starts_with("include/"))
+    })
+}
+
+/// The font `source` with the game's plain letters behind its own, when any
+/// of `letters` is in none of its pictures: the game would draw a box.
+pub(super) fn with_letters(source: &str, letters: &HashSet<char>, version: i32) -> Option<String> {
+    let plain = if version >= REFERENCES {
+        r#"{"type":"reference","id":"minecraft:include/unifont"}"#
+    } else if version >= FONTS {
+        concat!(
+            r#"{"type":"legacy_unicode","sizes":"minecraft:font/glyph_sizes.bin","#,
+            r#""template":"minecraft:font/unicode_page_%s.png"}"#
+        )
+    } else {
+        return None;
+    };
+    let document = Text::whole(source);
+    let root = document.value(value::parse_json(source, 0).ok()?);
+    let [providers] = root.fields(["providers"]).ok()?;
+    let providers = providers?;
+    let mut own: HashSet<char> = HashSet::new();
+    let mut whole = false;
+    providers
+        .items(&mut |provider| {
+            let [kind, id, chars] = provider.fields(["type", "id", "chars"])?;
+            let text = |node: Option<_>| -> value::Parse<String> {
+                let node: Option<super::document::At<'_>> = node;
+                Ok(match &node {
+                    Some(node) => node.string()?.unwrap_or_default().into_owned(),
+                    None => String::new(),
+                })
+            };
+            whole |= match text(kind)?.trim_start_matches("minecraft:") {
+                "legacy_unicode" | "unihex" => true,
+                "reference" => {
+                    let id = text(id)?;
+                    let id = id.trim_start_matches("minecraft:");
+                    matches!(id, "default" | "uniform" | "include/unifont")
+                }
+                _ => false,
+            };
+            chars.map_or(Ok(()), |chars| {
+                chars.items(&mut |row| {
+                    own.extend(row.string()?.unwrap_or_default().chars());
+                    Ok(())
+                })
+            })
+        })
+        .ok()?;
+    let alphabet = own.iter().filter(|c| c.is_ascii_alphabetic()).count();
+    if whole || alphabet < ALPHABET || letters.is_subset(&own) {
+        return None;
+    }
+    let end = providers.value.range().end - 1;
+    let mut edits = Edits::default();
+    edits.put(end..end, format!(",{plain}"), document.map);
+    edits.write_text(source)
+}

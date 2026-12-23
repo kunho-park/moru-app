@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use super::sentence::Part;
+use super::typed;
 use super::visit::SiteId;
 use crate::font::halves;
 use crate::glossary::miner::name_key_prefix;
@@ -30,9 +32,14 @@ pub(super) enum Class {
     Text,
     /// The rest of a command's line, as chat prints it.
     Chat,
+    /// A line of a text file.
+    Line,
     /// Words a map puts into a text later, with quotes around them that they
     /// must not end.
     Kept,
+    /// A line the map types out, a list with a letter in each element. The
+    /// lines of the unit are its runs, and their pieces the elements.
+    Typed,
 }
 
 /// What has a name.
@@ -152,6 +159,11 @@ pub(super) struct Answers {
     pub units: HashMap<Unit, Vec<Option<Answer>>>,
     /// The group of a place that is not in the first one.
     pub groups: HashMap<SiteId, usize>,
+    /// Places that don't get what their unit gets: a step of a line that is
+    /// typed out, or words that stay as something else than a screen has them.
+    pub apart: HashMap<SiteId, Option<Answer>>,
+    /// What commands put into a line letter by letter, and which line it is.
+    pub letters: HashMap<SiteId, (Arc<Unit>, String)>,
 }
 
 impl Answers {
@@ -162,6 +174,9 @@ impl Answers {
     /// `loose`: a component that may be anything's name takes the name's
     /// translation.
     pub fn of(&self, unit: &Unit, place: SiteId, loose: bool) -> Option<Answer> {
+        if let Some(own) = self.apart.get(&place) {
+            return own.clone();
+        }
         let named = match unit.class {
             Class::Name(of) => Some(of),
             _ => loose.then_some(Named::Item),
@@ -679,6 +694,8 @@ pub enum Refusal {
     /// A piece that does something when it is clicked came back empty.
     Event,
     Selector,
+    /// The name of a function or a file changed.
+    Id,
     ReadsAsCode,
     SameName,
     /// The encoding it has to go into can't hold it.
@@ -725,6 +742,9 @@ impl fmt::Display for Refusal {
             Refusal::Selector => {
                 f.write_str("target selectors (@p, @a) changed; keep them exactly as in the source")
             }
+            Refusal::Id => f.write_str(
+                "the name of a function or a file changed (like quest:talk/intro); keep it exactly as in the source",
+            ),
             Refusal::ReadsAsCode => {
                 f.write_str("text reads as code here; it must stay plain text")
             }
@@ -800,6 +820,7 @@ pub(super) fn check(class: Class, source: &str, text: &str) -> Option<Refusal> {
         | Class::Chat
         | Class::Lore
         | Class::Kept
+        | Class::Line
             if text.contains('\n') && !source.contains('\n') =>
         {
             Some(Refusal::LineBreak)
@@ -811,6 +832,13 @@ pub(super) fn check(class: Class, source: &str, text: &str) -> Option<Refusal> {
         Class::Holder => None,
         // A macro puts it into a string as it is, where that is an escape.
         Class::Kept if text.contains('\\') && !source.contains('\\') => Some(Refusal::ReadsAsCode),
+        Class::Typed => {
+            let new = |signal: &char| text.contains(*signal) && !source.contains(*signal);
+            typed::SIGNALS
+                .iter()
+                .any(new)
+                .then_some(Refusal::ReadsAsCode)
+        }
         Class::Lore if source.contains('\n') && !same_lines(source, text) => {
             Some(Refusal::Lines(source.split('\n').count()))
         }

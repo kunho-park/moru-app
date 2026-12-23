@@ -3,9 +3,11 @@
 mod files;
 mod patch;
 mod pieces;
+mod resources;
 mod sample;
 mod scenes;
 mod scores;
+mod typed;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -389,6 +391,7 @@ fn every_source_of_a_1_20_map_becomes_a_row() {
             ("level#level.name", "§lOld Castle"),
             ("level#bossbar.castle_siege.name", "The Siege"),
             ("storage#castle.lines.first.text", "The storm is near"),
+            ("resources#pack.description", "Castle"),
             (
                 "resources.zip!/assets/quest/lang/en_us.json#quest.done",
                 "Quest complete"
@@ -742,7 +745,7 @@ fn a_name_stays_everywhere_when_one_place_cant_follow() {
         &chest("Pass"),
         "function p:check {name:\"Passport\"}",
     );
-    assert_eq!(left(&world), []);
+    assert_eq!(left(&world), [("Passport".to_owned(), Reason::Argument)]);
 
     // The resource pack draws it by name.
     let world = small(3465, "1.20.1", &chest("Royal Pass"), "");
@@ -795,8 +798,8 @@ fn a_name_no_one_ever_sees_is_no_work() {
         summon("marker", &(name("Door") + ",CustomNameVisible:1b")),
         summon("rabbit", &name("ball_2")),
         summon("rabbit", &name("ballTwo")),
-        format!("data merge entity @s {{{}}}", name("froggit")),
-        r#"data modify entity @s CustomName set value '"froggit"'"#.to_owned(),
+        format!("data merge entity @s {{{}}}", name("mossling")),
+        r#"data modify entity @s CustomName set value '"mossling"'"#.to_owned(),
     ];
     let world = small(3465, "1.20.1", "", &lines.join("\n"));
     let texts = rows(&scan(&world.root));
@@ -1082,6 +1085,49 @@ fn sign_with(lines: [&str; 4], translation: &str) -> (Vec<String>, Vec<String>) 
         .collect();
     let why = refused(&copy).into_iter().map(|(_, why)| why).collect();
     (lines, why)
+}
+
+#[test]
+fn the_name_of_a_function_stays_in_a_message_about_it() {
+    // One row, as a tool says the same of each of its functions.
+    let source = "Run /function p:set_up/doors to go on";
+    let function = [source, &source.replace("doors", "walls")]
+        .map(|text| format!("tellraw @a \"{text}\""))
+        .join("\n");
+    let world = small(3465, "1.20.1", "", &function);
+    let found = scan(&world.root);
+    assert_eq!(
+        listed(&rows(&found)),
+        [("functions/p/p#f#1.tellraw", source)]
+    );
+    for (name, translation, refusal) in [
+        ("kept", "이어서 하려면 /function p:set_up/doors 실행", None),
+        (
+            "changed",
+            "이어서 하려면 /function p:준비/문 실행",
+            Some(crate::world::Refusal::Id),
+        ),
+    ] {
+        let copy = copy_to(&world.root, &world.out, name, |_, _| {
+            Some(translation.to_owned())
+        });
+        let why: Vec<String> = refused(&copy).into_iter().map(|(_, why)| why).collect();
+        assert_eq!(
+            why,
+            refusal
+                .map(|why| why.to_string())
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        let written = std::fs::read_to_string(copy.path.join(function_path(3465))).unwrap();
+        let expected = match refusal {
+            Some(_) => function.clone(),
+            None => function
+                .replace("Run", "이어서 하려면")
+                .replace("to go on", "실행"),
+        };
+        assert_eq!(written, expected);
+    }
 }
 
 #[test]
@@ -1452,6 +1498,20 @@ fn marks_stay_and_words_go_where_there_is_room_for_them() {
 }
 
 #[test]
+fn the_code_of_a_component_is_no_text() {
+    // Data of the map's own with a component below `text`, and a lore with a
+    // quote missing, which the game can't read either.
+    let function = r#"data modify storage p:x timer set value {text:'{"text":"Storm in ","extra":[{"text":"3","color":"red"}]}'}
+data modify entity @s Item.tag.display.Lore append value '["",{"text":"Broken",italic":false}]'"#;
+    let world = small(3700, "1.20.4", "", function);
+    let own = rows(&scan(&world.root));
+    let own: Vec<&str> = own.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(own, ["Storm in <2>3"]);
+    let written = function_with(3700, function, |_, _| Some("눈보라까지 <2>3".to_owned()));
+    assert_eq!(written, function.replace("Storm in ", "눈보라까지 "));
+}
+
+#[test]
 fn an_items_lore_is_one_text_that_keeps_its_lines() {
     let lore = r#"'""','{"text":"9 Sharp Damage"}','""','{"text":"  Forged when the old king,"}','{"text":"  long dead, was young"}'"#;
     let item = |lore: &str| {
@@ -1760,41 +1820,143 @@ execute if entity @s[nbt={SelectedItem:{tag:{kept:{hint:'{"text":"Break the ice"
 }
 
 #[test]
-fn a_line_typed_out_letter_by_letter_is_told_as_a_line() {
-    let typed = |line: &str| {
-        let letters: Vec<String> = line
-            .chars()
-            .map(|c| format!("'{{\"text\":\"{c}\"}}'"))
-            .collect();
-        format!("[{}]", letters.join(","))
-    };
-    let function = format!(
-        "data modify storage p:talk line set value {}
-summon marker ~ ~ ~ {{data:{{lines:[{{speed:2,line:{}}},{{line:{}}}]}}}}
-data modify storage p:talk keys set value {}
-data modify storage p:talk answers set value ['{{\"text\":\"Yes\"}}','{{\"text\":\"No\"}}']
-data modify storage p:talk greeting set value '{{\"text\":\"Good day \\\\[name]\"}}'",
-        // The map puts a name where the game would find an error.
-        typed("* Hi there!").replacen("\"i\"", "\"\\\\[i]\"", 1),
-        // A space of the map's own font between them.
-        typed("Go\u{f801} a\u{f801}way"),
-        typed("Spider Donut"),
-        typed("abcdefghijkl"),
-    );
-    let world = small(3465, "1.20.1", "", &function);
-    let found = scan(&world.root);
-    let texts: Vec<String> = rows(&found).into_iter().map(|row| row.1).collect();
-    assert_eq!(texts, ["Yes", "No"]);
+fn a_word_in_a_maps_data_follows_what_is_done_with_it() {
+    let shown = r#"tellraw @a {"nbt":"data.name","entity":"@e[tag=mob,limit=1]"}"#;
+    let from_storage = r#"tellraw @a {"nbt":"mob.name","storage":"p:x"}"#;
+    let (yes, stored, passed) = (None, Some(Reason::Stored), Some(Reason::Argument));
+    for (commands, reason) in [
+        ([shown, ""], yes),
+        (
+            [
+                shown,
+                r#"execute if data entity @s data{name:"Dummy"} run say no"#,
+            ],
+            yes,
+        ),
+        (
+            [
+                shown,
+                r#"execute if data entity @s data{name:"Mossling"} run say no"#,
+            ],
+            stored,
+        ),
+        ([shown, r#"kill @e[nbt={data:{name:"Mossling"}}]"#], stored),
+        (
+            [
+                shown,
+                r#"$execute if data entity @s data{name:"$(who)"} run say no"#,
+            ],
+            passed,
+        ),
+        (
+            [
+                from_storage,
+                "data modify storage p:x mob set from entity @s data",
+            ],
+            yes,
+        ),
+        (
+            [
+                from_storage,
+                "data modify storage p:x mob.name set from entity @s data.name",
+            ],
+            yes,
+        ),
+        (
+            [
+                r#"tellraw @a {"nbt":"name.data.name","storage":"p:x"}"#,
+                "data modify storage p:x name set from entity @s",
+            ],
+            yes,
+        ),
+        ([shown, "function p:g with entity @s data"], yes),
+        ([shown, "function p:h with entity @s data"], passed),
+        // The words are typed out, and a comma makes them wait.
+        (
+            [
+                r#"title @a actionbar {"nbt":"typed","storage":"p:x"}"#,
+                r#"data modify storage p:x typed set string entity @s data.name 0 1
+execute if data storage p:x {typed:","} run say wait"#,
+            ],
+            yes,
+        ),
+        // Every letter is looked up.
+        (
+            [
+                r#"title @a actionbar {"nbt":"typed","storage":"p:x"}"#,
+                r#"data modify storage p:x typed set string entity @s data.name 0 1
+execute if data storage p:x {typed:"F"} run say f"#,
+            ],
+            stored,
+        ),
+    ] {
+        let summon = r#"summon marker ~ ~ ~ {Tags:["mob"],data:{name:"Mossling",kind:"frog"}}"#;
+        let function = format!("{summon}\n{}", commands.join("\n"));
+        let world = small(3839, "1.20.6", "", &function);
+        let folder = "datapacks/p/data/p/functions";
+        world.file(
+            &format!("{folder}/g.mcfunction"),
+            r#"$tellraw @a "$(name) hops""#,
+        );
+        world.file(&format!("{folder}/h.mcfunction"), "$function p:mob/$(name)");
+        let found = scan(&world.root);
+        let row = rows(&found)
+            .into_iter()
+            .find(|(_, text)| text == "Mossling");
+        assert_eq!(row.is_some(), reason.is_none(), "{function}");
+        let told = left(&world)
+            .into_iter()
+            .find(|(text, _)| text == "Mossling");
+        assert_eq!(told.map(|(_, reason)| reason), reason, "{function}");
+        let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+            Some(
+                if text == "Mossling" {
+                    "이끼돌이"
+                } else {
+                    text
+                }
+                .to_owned(),
+            )
+        });
+        let written = std::fs::read_to_string(copy.path.join(function_path(3839))).unwrap();
+        let expected = match reason {
+            None => function.replace("name:\"Mossling\"", "name:\"이끼돌이\""),
+            Some(_) => function,
+        };
+        assert_eq!(written, expected);
+    }
+    // What a command finds an item by is no name, though one is called so.
+    let function = r#"give @s paper{kind:["Mossling"],display:{Name:'"Mossling"'}}
+execute as @a[nbt={SelectedItem:{tag:{kind:["Mossling"]}}}] run say ribbit"#;
+    let world = small(3465, "1.20.1", "", function);
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        Some(
+            if text == "Mossling" {
+                "이끼돌이"
+            } else {
+                text
+            }
+            .to_owned(),
+        )
+    });
     assert_eq!(
-        left(&world),
-        [
-            "* H\\[i] there!",
-            "Go away",
-            "Spider Donut",
-            "Good day \\[name]"
-        ]
-        .map(|line| (line.to_owned(), Reason::Argument))
+        std::fs::read_to_string(copy.path.join(function_path(3465))).unwrap(),
+        function.replace("'\"Mossling\"'", "'\"이끼돌이\"'")
     );
+    // Nothing ever reads it.
+    let world = small(
+        3839,
+        "1.20.6",
+        "",
+        r#"summon marker ~ ~ ~ {data:{name:"Mossling"}}"#,
+    );
+    assert_eq!((rows(&scan(&world.root)), left(&world)), (vec![], vec![]));
+    // An item is named after it.
+    world.file(
+        "datapacks/p/data/p/item_modifiers/name.json",
+        r#"{"function":"set_name","name":{"nbt":"data.name","entity":"@e[tag=mob]"}}"#,
+    );
+    assert_eq!(rows(&scan(&world.root))[0].1, "Mossling");
 }
 
 #[test]

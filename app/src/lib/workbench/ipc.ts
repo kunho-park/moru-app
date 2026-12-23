@@ -392,6 +392,10 @@ export type TermMessage = {
 };
 export type JobEvent =
   | { event: 'job'; job: Job; control_id: string }
+  /** What everyone on the job goes by: written just now, or by an earlier run. */
+  | ({ event: 'brief' } & Brief)
+  /** What a thing is called from here on. `before`: its name so far, if that was another; `why` in the target language. */
+  | { event: 'named'; source: string; target: string; before: string | null; why: string | null; rows: number }
   | Preparing
   | { event: 'plan'; total: number; settled: number }
   | { event: 'progress'; file: string; done: number; total: number }

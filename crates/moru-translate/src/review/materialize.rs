@@ -5,6 +5,7 @@ use std::path::Path;
 
 use indexmap::IndexMap;
 use moru_core::archive;
+use moru_core::batching::Entries;
 use moru_core::cause::cause;
 use moru_core::handlers::{Handler, handler_for};
 use moru_core::lock::Origin;
@@ -14,7 +15,7 @@ use crate::job::JobState;
 use crate::lane::{EntryResult, EntryStatus, LaneFile};
 use crate::previous::Previous;
 
-use super::storage::{Current, Snapshot, Standing};
+use super::storage::{BaseRow, BaseText, Current, Snapshot, Standing, State};
 use super::{ReviewError, Withheld, WithheldFile, WithheldRow};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub(super) enum Purpose {
 }
 
 const SOURCE_CHANGED: &str = "the source text changed after the translation";
+const TORN: &str = "another line of its text has no translation that can be used";
 
 pub(super) fn outputs(
     snapshot: Snapshot,
@@ -76,6 +78,7 @@ pub(super) fn outputs(
             .then(|| unreadable(Path::new(&record.modpack), &file))
             .flatten();
         let mut left_behind = 0;
+        let torn = torn(&file, &rows, &state, current_source);
         for (key, base) in rows {
             let Current {
                 status,
@@ -114,11 +117,12 @@ pub(super) fn outputs(
                 });
                 continue;
             }
-            if changed {
+            if changed || torn.contains(&key) {
+                let reason = if changed { SOURCE_CHANGED } else { TORN };
                 withheld.rows.push(WithheldRow {
                     id: base.id(&file, &key),
                     status: EntryStatus::Failed,
-                    reasons: vec![SOURCE_CHANGED.to_owned()],
+                    reasons: vec![reason.to_owned()],
                 });
                 continue;
             }
@@ -180,6 +184,32 @@ pub(super) fn outputs(
         return Err(ReviewError::NothingToDeliver(withheld));
     }
     Ok((result, withheld))
+}
+
+/// The lines of texts that can't be delivered whole: half a sentence in
+/// another language is worse than none.
+fn torn(
+    file: &str,
+    rows: &IndexMap<String, BaseRow>,
+    state: &State<'_>,
+    source: Option<&Entries>,
+) -> HashSet<String> {
+    let whole = |text: &BaseText| {
+        text.lines.iter().all(|key| {
+            let base = &rows[key];
+            base.status == EntryStatus::Skipped
+                || source.and_then(|source| source.get(key)) == Some(&base.source)
+                    && state.current(file, key, base).delivered().is_some()
+        })
+    };
+    rows.iter()
+        .filter_map(|(key, base)| {
+            let text = base.text.as_deref()?;
+            (text.lines[0] == *key && !whole(text)).then_some(&text.lines)
+        })
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 pub(super) fn generate(

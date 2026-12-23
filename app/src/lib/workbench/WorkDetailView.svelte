@@ -67,7 +67,7 @@
           ? `${laneName(message.file, locale)} (${num.format(message.done)} / ${num.format(message.total)})`
           : message.event === 'batch_started'
             ? `#${message.request_id} · ${laneName(message.file, locale)}`
-            : base[message.event] ?? message.event,
+            : message.event === 'named' ? `${message.source} → ${message.target}` : base[message.event] ?? message.event,
       };
     });
   });

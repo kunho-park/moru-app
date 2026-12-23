@@ -15,7 +15,8 @@ If a thing has a wrong name wherever it comes up, don't correct its rows: say it
 
 ## Rows
 - A row is `number [what it is] "source"`, with its translation after `now:`. What an automatic check says of it stands after `wrong:`; a check can be mistaken.
-- `=` shows a row that is only there to be read with the others. `5.1`, `5.2`, `5.3` are one text cut into lines.
+- `=` shows a row that is only there to be read with the others.
+- `[3 lines]` is one text that the game shows in 3 lines. Read it as one: its words and their colours may stand in other lines than in the source. A correction of it has as many `\n`, and no line is empty.
 - "Decided names" are binding in every row that means that thing. Names listed "where a row means that thing" are binding there and nowhere else. Only the grammar around a name changes.
 
 ## Tokens
@@ -23,5 +24,5 @@ If a thing has a wrong name wherever it comes up, don't correct its rows: say it
 
 ## Answer
 Only a JSON object with the rows you correct and the names you want changed, and why in a few words of {target}:
-{"rows": {"3": {"kind": "translation", "text": "…", "why": "…"}, "7.2": {"kind": "style", "text": "…", "why": "…"}}, "names": [{"name": "…", "to": "…", "why": "…"}]}
+{"rows": {"3": {"kind": "translation", "text": "…", "why": "…"}, "7": {"kind": "style", "text": "…", "why": "…"}}, "names": [{"name": "…", "to": "…", "why": "…"}]}
 If everything is right: {"rows": {}, "names": []}

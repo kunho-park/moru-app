@@ -82,17 +82,24 @@ impl Format {
         source: &'a [u8],
         mut visit: impl FnMut(&str, Cow<'a, str>, Range<usize>) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut select = |key: &str, value: Cow<'a, str>, span: Range<usize>| {
+        self.strings(source, &mut |key, value, span| {
             if translatable(self, path, key) && !value.trim().is_empty() {
                 visit(key, value, span)?;
             }
             Ok(())
-        };
+        })
+    }
+
+    fn strings<'a>(
+        self,
+        source: &'a [u8],
+        visit: &mut impl FnMut(&str, Cow<'a, str>, Range<usize>) -> Result<(), String>,
+    ) -> Result<(), String> {
         match self {
-            Self::Nbt => nbt::visit(source, &mut select),
-            Self::LegacyText => legacy_text::visit(source, &mut select),
+            Self::Nbt => nbt::visit(source, visit),
+            Self::LegacyText => legacy_text::visit(source, visit),
             Self::LegacySnbt | Self::Snbt | Self::SnbtLocale | Self::Json5 => {
-                text::visit(source, self, &mut select)
+                text::visit(source, self, visit)
             }
         }
     }
@@ -169,6 +176,19 @@ pub(super) fn extract(path: &str, bytes: &[u8]) -> Result<Entries, String> {
         Ok(())
     })?;
     Ok(entries)
+}
+
+pub(super) fn ids(path: &str, bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let format = Format::from_path(path)?;
+    let source = format.source(bytes)?;
+    let mut ids = Vec::new();
+    format.strings(&source, &mut |key, value, _| {
+        if key == "id" || key.ends_with(".id") {
+            ids.push((key.to_owned(), value.into_owned()));
+        }
+        Ok(())
+    })?;
+    Ok(ids)
 }
 
 /// What the quest book needs of a translated slot. A component's segment is

@@ -251,8 +251,14 @@ test('a job shows what it found out, and a finished one its lines, its share of 
     id: 1, at_ms: 1, from: { kind: 'terms' }, to: { kind: 'channel' }, kind: decided ? 'answer' : 'question', term, decided, rows: 3, ledger: 1,
   } });
   asks('Pale King');
-  asks('ember core');
-  expect(flow.work).toMatchObject({ terms: [{ source: 'Ember Core', target: '잔불 코어', rows: 3 }, { source: 'Pale King', target: null, rows: 3 }], decided: 12 });
+  expect(flow.work).toMatchObject({ terms: [{ source: 'Pale King', target: null, rows: 3 }, { source: 'Ember Core', target: '잔불 코어', rows: 0 }], decided: 12 });
+  run({ event: 'named', source: 'Pale King', target: '창백한 왕', before: null, why: '유령 왕', rows: 9 });
+  run({ event: 'named', source: 'Ember Core', target: '잔불 핵', before: '잔불 코어', why: null, rows: 14 });
+  expect(flow.work).toMatchObject({ decided: 13, terms: [
+    { source: 'Ember Core', target: '잔불 핵', before: '잔불 코어', rows: 14 }, { source: 'Pale King', target: '창백한 왕', why: '유령 왕', rows: 9 },
+  ] });
+  run({ event: 'brief', ...brief, told: '다시 쓴 소개예요.' });
+  expect(flow.work!.brief!.about).toBe('다시 쓴 소개예요.');
   const done: Job = { ...job, state: 'completed', now: { state: 'done' }, plan_use: [{ provider: 'claude-code', session: 11.6, week: 0.4 }] };
   send({ event: 'done', id: job.id, result: { job: done, stats: { usage: job.usage }, unsupported_files: [] } as unknown as RunResult });
   await Bun.sleep(5);

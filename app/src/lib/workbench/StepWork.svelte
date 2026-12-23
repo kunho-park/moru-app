@@ -362,7 +362,11 @@
                     <div class="term-row line-arrive">
                       <span class="term-src name-original">{term.source}</span>
                       <span class="term-arrow" aria-hidden="true">→</span>
-                      <span class="term-dst">{term.target ?? '…'}</span>
+                      <span class="term-dst">
+                        {#if term.before}<s class="diff-old">{term.before}</s>{/if}
+                        {term.target ?? '…'}
+                        {#if term.why}<span class="term-why">{term.why}</span>{/if}
+                      </span>
                       {#if term.rows > 0}
                         <span class="term-rows">{fmt(t.stageUnitLines, { n: num.format(term.rows) })}</span>
                       {/if}
@@ -450,7 +454,11 @@
                         <div class="term-row line-arrive">
                           <span class="term-src name-original">{term.source}</span>
                           <span class="term-arrow" aria-hidden="true">→</span>
-                          <span class="term-dst">{term.target ?? '…'}</span>
+                          <span class="term-dst">
+                        {#if term.before}<s class="diff-old">{term.before}</s>{/if}
+                        {term.target ?? '…'}
+                        {#if term.why}<span class="term-why">{term.why}</span>{/if}
+                      </span>
                         </div>
                       {/each}
                     </div>
@@ -665,6 +673,7 @@
   .finish-step :global(.cream-ic) { color: var(--cream); flex: none; }
   .finish-step-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
   .finish-step-text strong { font-size: var(--fs-sm); color: var(--fg); }
+  .term-why { display: block; font-size: var(--fs-xs); font-weight: 400; color: var(--fg-muted); overflow-wrap: anywhere; }
   .placed-files { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 3px; font-size: var(--fs-xs); color: var(--fg-muted); }
   .placed-files li { display: flex; align-items: center; gap: 6px; }
   .placed-files :global(svg) { flex: none; }

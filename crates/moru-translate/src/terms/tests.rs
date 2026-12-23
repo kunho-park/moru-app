@@ -168,7 +168,8 @@ async fn curation_asks_again_for_an_unreadable_answer_and_becomes_ledger_version
     let base = RunGlossary::new(pair(), Vec::new());
     let (model, asked) = curator(vec![
         "I cannot tell.".into(),
-        json!({"1": "폭풍 망치", "2": null}).to_string(),
+        json!({"1": "폭풍 해머", "2": null, "3": "공허의 등불"}).to_string(),
+        json!({"1": "폭풍 망치"}).to_string(),
     ]);
     let events = Mutex::new(Vec::new());
     let sink = |event: &LaneEvent| events.lock().unwrap().push(event.clone());
@@ -202,17 +203,22 @@ async fn curation_asks_again_for_an_unreadable_answer_and_becomes_ledger_version
     let curated = curate_job(&mut job, &base, run()).await.unwrap().unwrap();
     // Each candidate comes with a line that mentions it and who says it.
     let asked = asked.lock().unwrap().clone();
-    assert_eq!(asked.len(), 2);
+    assert_eq!(asked.len(), 3);
     assert!(asked[0].system.contains("A pack about storms."));
-    let line = "1. Storm Hammer — item, in 2 rows: \
+    let line = "1. Storm Hammer — item of mod, in 2 rows: \
         \"Strike twice with the Storm Hammer to call lightning\" (said by Bram)";
     assert!(asked[0].user.contains(line), "{}", asked[0].user);
     assert!(asked[0].user.contains("2. Ender Reactor — in 2 rows:"));
-    assert!(!asked[0].user.contains("Void Lantern"));
-    assert_eq!(curated.usage.calls, 2);
-    assert_eq!(job.record.usage.calls, 2);
-    assert_eq!(curated.entries.len(), 1);
-    assert_eq!(curated.entries[0].rendering.as_deref(), Some("폭풍 망치"));
+    // A name nobody mentions is settled with the others.
+    assert!(asked[0].user.contains("3. Void Lantern — item of mod"));
+    // Then all of them are read over as one table.
+    let table = "## Names\n1. Storm Hammer (item of mod) → 폭풍 해머\n\
+        2. Void Lantern (item of mod) → 공허의 등불";
+    assert!(asked[2].user.ends_with(table), "{}", asked[2].user);
+    assert_eq!(curated.usage.calls, 3);
+    assert_eq!(job.record.usage.calls, 3);
+    let settled = curated.entries.iter().map(|entry| entry.target());
+    assert_eq!(settled.collect::<Vec<_>>(), ["폭풍 망치", "공허의 등불"]);
     // Journaled as the ledger's version 1, kept as the person's rows.
     let state = job.checkpoint.terms(&pair()).unwrap();
     assert!(state.curated);
@@ -223,23 +229,101 @@ async fn curation_asks_again_for_an_unreadable_answer_and_becomes_ledger_version
             .iter()
             .map(|rule| (rule.source.as_str(), rule.origin))
             .collect::<Vec<_>>(),
-        [("Storm Hammer", TermOrigin::Extracted)]
+        [
+            ("Storm Hammer", TermOrigin::Extracted),
+            ("Void Lantern", TermOrigin::Extracted)
+        ]
     );
     let finished = LaneEvent::Stage {
         stage: Stage::Terms,
-        done: 2,
-        total: 2,
+        done: 3,
+        total: 3,
     };
     assert!(events.lock().unwrap().contains(&finished));
     let summary = read_messages(&job.dir).unwrap();
     assert_eq!(summary.len(), 1);
     assert_eq!(summary[0].kind, MessageKind::Curated);
-    assert_eq!((summary[0].rows, summary[0].ledger), (1, 1));
+    assert_eq!((summary[0].rows, summary[0].ledger), (2, 1));
     // Resumed: the journal's result, no call.
     let calls = model.requests().len();
     let again = curate_job(&mut job, &base, run()).await.unwrap().unwrap();
     assert_eq!(again.entries, curated.entries);
     assert_eq!(model.requests().len(), calls);
+}
+
+#[tokio::test]
+async fn two_things_of_one_name_are_asked_about_side_by_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = job(dir.path());
+    let (model, asked) = curator(vec![
+        json!({"1": "서리 랜턴", "2": {"why": "랜턴", "to": "서리 랜턴"}}).to_string(),
+        "{}".into(),
+        json!({"1": {"why": "얼음꽃이라 서리와 구별", "to": "상고대 랜턴"}}).to_string(),
+    ]);
+    let mut lamps = file();
+    lamps.source = [
+        ("block.mod.frost_lantern", "Frost Lantern"),
+        ("block.mod.rime_lantern", "Rime Lantern"),
+        ("tip.rime", "The Rime Lantern never melts in the sun."),
+    ]
+    .into_iter()
+    .map(|(key, text)| (key.to_owned(), text.to_owned()))
+    .collect();
+    let files = [lamps];
+    let control = crate::JobControl::new();
+    let events = Mutex::new(Vec::new());
+    let sink = |event: &LaneEvent| {
+        if let LaneEvent::Named { .. } = event {
+            events.lock().unwrap().push(event.clone());
+        }
+    };
+    let base = RunGlossary::new(pair(), Vec::new());
+    let run = CurateRun {
+        files: &files,
+        scenes: &[],
+        brief: None,
+        model: model.as_ref(),
+        control: &control,
+        events: &sink,
+        store: None,
+        transport: TransportPolicy::default(),
+    };
+    let curated = curate_job(&mut job, &base, run).await.unwrap().unwrap();
+    let targets = curated.entries.iter().map(LedgerEntry::target);
+    assert_eq!(targets.collect::<Vec<_>>(), ["상고대 랜턴", "서리 랜턴"]);
+    let asked = asked.lock().unwrap().clone();
+    let last = "Tell them apart, unless they are one thing.\n\
+        1. Rime Lantern → 서리 랜턴 [like 2]\n   \
+        Rime Lantern — block of mod, in 2 rows: \"The Rime Lantern never melts in the sun.\"\n\
+        2. Frost Lantern → 서리 랜턴 [like 1]\n   Frost Lantern — block of mod";
+    assert!(asked[2].user.ends_with(last), "{}", asked[2].user);
+    // Each name was told when it was settled, and the one again that changed.
+    let named = |source: &str, target: &str, before: Option<&str>, why: Option<&str>, rows| {
+        LaneEvent::Named {
+            source: source.into(),
+            target: target.into(),
+            before: before.map(str::to_owned),
+            why: why.map(str::to_owned),
+            rows,
+        }
+    };
+    let told = [
+        named("Frost Lantern", "서리 랜턴", None, Some("랜턴"), 1),
+        named("Rime Lantern", "서리 랜턴", None, None, 2),
+        named(
+            "Rime Lantern",
+            "상고대 랜턴",
+            Some("서리 랜턴"),
+            Some("얼음꽃이라 서리와 구별"),
+            2,
+        ),
+    ];
+    let events = events.into_inner().unwrap();
+    assert!(
+        told.iter().all(|event| events.contains(event)),
+        "{events:?}"
+    );
+    assert_eq!(events.len(), 3);
 }
 
 #[tokio::test]

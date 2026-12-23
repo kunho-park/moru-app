@@ -6,15 +6,20 @@
 //! a modpack's files: a quest is its title, its text and its tasks, an item
 //! its name and its tooltip.
 
-use std::collections::HashSet;
+mod quests;
+
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use moru_core::glossary::miner::{clean_text, name_key_prefix};
 use moru_core::handlers::Handler;
+use moru_core::lines::{is_spoken, numbered};
 use moru_core::placeholder::plain;
 use moru_core::scene::{RowRef, Scene, SceneKind};
 use regex::Regex;
+
+pub use quests::QuestOrder;
 
 use crate::graph::is_name_entry;
 use crate::lane::LaneFile;
@@ -24,8 +29,9 @@ const MAX_ROWS: usize = 30;
 const MAX_NOTE_CHARS: usize = 40;
 
 /// Every row of `files` in one scene: `known`, which a map's scan made, and
-/// for the rest scenes read from the files.
-pub fn scenes(files: &[LaneFile], known: &[Scene]) -> Vec<Scene> {
+/// for the rest scenes read from the files, quests in the `order` they have
+/// in their book.
+pub fn scenes(files: &[LaneFile], known: &[Scene], order: &QuestOrder) -> Vec<Scene> {
     let mut scenes = known.to_vec();
     let taken: HashSet<(&str, &str)> = known
         .iter()
@@ -40,7 +46,7 @@ pub fn scenes(files: &[LaneFile], known: &[Scene]) -> Vec<Scene> {
             .filter(|(key, _)| !taken.contains(&(file.path.as_str(), *key)))
             .collect();
         if !rows.is_empty() {
-            FileScenes::of(file).read(&rows, &mut scenes);
+            FileScenes::of(file, order).read(&rows, &mut scenes);
         }
     }
     scenes
@@ -54,6 +60,8 @@ struct FileScenes<'f> {
     space: String,
     /// `the mod create`, or the file.
     place: String,
+    /// Where its quests stand, when they are in files of their own.
+    order: Option<&'f QuestOrder>,
 }
 
 /// Rows about one thing.
@@ -61,6 +69,9 @@ struct Subject<'f> {
     kind: SceneKind,
     /// The part of the key that names it.
     stem: String,
+    /// Its chapter in the book and its place there, for a quest whose text
+    /// stands apart; the last for any other.
+    place: (usize, usize),
     rows: Vec<Placed<'f>>,
 }
 
@@ -71,7 +82,7 @@ struct Placed<'f> {
 }
 
 impl<'f> FileScenes<'f> {
-    fn of(file: &'f LaneFile) -> Self {
+    fn of(file: &'f LaneFile, order: &'f QuestOrder) -> Self {
         let handler = Handler::REGISTRY
             .into_iter()
             .find(|handler| handler.name() == file.handler);
@@ -86,15 +97,28 @@ impl<'f> FileScenes<'f> {
             "minecraft" => "the modpack".to_owned(),
             space => format!("the mod {space}"),
         };
+        let apart = handler == Some(Handler::FtbQuests) && quests::has_texts_apart(&path);
         FileScenes {
             file,
             handler,
             space,
             place,
+            order: apart.then_some(order),
         }
     }
 
     fn read(&self, rows: &[(&'f str, &'f str)], scenes: &mut Vec<Scene>) {
+        // A line of several styles is a row for each of its pieces.
+        let mut pieces: HashMap<&str, u64> = HashMap::new();
+        for (line, piece) in rows.iter().filter_map(|(key, _)| piece(key)) {
+            let last = pieces.entry(line).or_default();
+            *last = piece.max(*last);
+        }
+        let place = |key| {
+            let (line, piece) = piece(key)?;
+            let last = pieces.get(line).filter(|last| **last > 0)?;
+            Some(format!("piece {} of {}", piece + 1, last + 1))
+        };
         let mut subjects: IndexMap<(SceneKind, String), Vec<(&'f str, &'f str)>> = IndexMap::new();
         for &(key, text) in rows {
             let (kind, stem) = self.subject(key);
@@ -116,27 +140,41 @@ impl<'f> FileScenes<'f> {
                     // The mod's own order, its name first.
                     rows.sort_by_key(|(key, text)| !is_title(key, text));
                 } else {
-                    rows.sort_by_cached_key(|(key, _)| order(key));
+                    // A quest's own text, then its tasks, as its file has them.
+                    rows.sort_by_cached_key(|(key, _)| {
+                        let read = order(key);
+                        (read[0].0, self.placed(key).1, read)
+                    });
                 }
                 let rows = rows
                     .into_iter()
-                    .map(|(key, text)| Placed {
-                        key,
-                        text,
-                        note: self.note(kind, key, text),
+                    .map(|(key, text)| {
+                        let note = self.note(kind, key, text);
+                        let note = match place(key) {
+                            Some(place) if note.is_empty() => place,
+                            Some(place) => format!("{note}, {place}"),
+                            None => note,
+                        };
+                        Placed { key, text, note }
                     })
                     .collect();
-                Subject { kind, stem, rows }
+                Subject {
+                    kind,
+                    place: self.placed(&stem),
+                    stem,
+                    rows,
+                }
             })
             .collect();
         if self.handler != Some(Handler::Language) {
-            subjects.sort_by_cached_key(|subject| order(&subject.stem));
+            subjects.sort_by_cached_key(|subject| (subject.place, order(&subject.stem)));
         }
         let mut open: Vec<Subject<'f>> = Vec::new();
         for subject in subjects {
             let rows: usize = open.iter().map(|subject| subject.rows.len()).sum();
             let joins = open.last().is_some_and(|last| {
                 last.kind == subject.kind
+                    && last.place.0 == subject.place.0
                     && subject.kind != SceneKind::Dialogue
                     && rows + subject.rows.len() <= MAX_ROWS
             });
@@ -150,11 +188,25 @@ impl<'f> FileScenes<'f> {
         }
     }
 
+    fn placed(&self, key: &str) -> (usize, usize) {
+        self.order
+            .and_then(|order| order.place(key))
+            .map_or((usize::MAX, usize::MAX), |place| (place.chapter, place.at))
+    }
+
     /// The kind of the scene a key's row belongs to, and the part of the key
     /// that every row about the same thing has.
     fn subject(&self, key: &str) -> (SceneKind, String) {
         match self.handler {
             Some(Handler::World) => (SceneKind::World, stem(key)),
+            Some(Handler::FtbQuests) if let Some(order) = self.order => {
+                let quest = order.place(key).and_then(|place| place.quest.as_ref());
+                let stem = match quest {
+                    Some(quest) => format!("quest.{quest}"),
+                    None => key.splitn(3, '.').take(2).collect::<Vec<_>>().join("."),
+                };
+                (SceneKind::Quest, stem)
+            }
             Some(
                 Handler::FtbQuests
                 | Handler::TheVaultQuest
@@ -167,7 +219,7 @@ impl<'f> FileScenes<'f> {
             _ if is_name_kind(key) => (SceneKind::Tooltip, thing(key)),
             _ if ADVANCEMENT_RE.is_match(key) => (SceneKind::Advancement, stem(key)),
             _ if QUEST_TABLE_RE.is_match(key) => (SceneKind::Quest, stem(key)),
-            _ if DIALOGUE_RE.is_match(key) => (SceneKind::Dialogue, stem(key)),
+            _ if is_spoken(key) => (SceneKind::Dialogue, stem(key)),
             _ => (SceneKind::Interface, stem(key)),
         }
     }
@@ -236,7 +288,10 @@ impl<'f> FileScenes<'f> {
                 "Advancements of {}: a title, then what to do for it",
                 self.place
             ),
-            SceneKind::Quest => format!("Quests of the chapter {}", self.chapter()),
+            SceneKind::Quest => match self.chapter(subjects[0].place.0) {
+                Some(chapter) => format!("Quests of the chapter \"{chapter}\""),
+                None => "Quests".to_owned(),
+            },
             SceneKind::Book => self.entry(&rows),
             SceneKind::Dialogue => format!(
                 "Dialogue `{stem}` of {}, one of these lines at a time",
@@ -299,14 +354,18 @@ impl<'f> FileScenes<'f> {
         }
     }
 
-    /// The chapter's title, or what its file is called.
-    fn chapter(&self) -> String {
-        let title = ["title", "name"]
-            .iter()
-            .find_map(|key| self.file.source.get(*key))
-            .map(|title| clean_text(title));
-        let name = title.unwrap_or_else(|| spoken(file_name(&self.file.path)));
-        format!("\"{name}\"")
+    /// The title of the chapter with `number` in a book, or of the one that
+    /// the file is, which else is called what its file is.
+    fn chapter(&self, number: usize) -> Option<String> {
+        let title = |key: &str| self.file.source.get(key).map(|title| clean_text(title));
+        match self.order {
+            Some(order) => title(&format!("chapter.{}.title", order.chapter(number)?)),
+            None => Some(
+                title("title")
+                    .or_else(|| title("name"))
+                    .unwrap_or_else(|| spoken(file_name(&self.file.path))),
+            ),
+        }
     }
 
     /// `Guide book "black book", entry "Soul Energy"`.
@@ -334,16 +393,8 @@ static QUEST_TABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|\.)(?:quest|task|chapter|reward|chapter_group|file)\.[0-9A-F]{8,16}\.")
         .expect("quest table pattern")
 });
-static DIALOGUE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)dialog(?:ue)?s?(?:[./_]|$)|conversation|(?:^|[._])(?:speech|chatter|greetings?|says?)[._]|/\d+$")
-        .expect("dialogue pattern")
-});
 static JSONSEG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"::jsonseg\[(\d+)\]$").expect("jsonseg pattern"));
-/// The number a key ends with, as `[3]`, `/3`, `.3`, `_3` or `tooltip3`.
-static INDEX_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(.*?)(?:\[|[/._:-])?(\d+)\]?$").expect("index pattern"));
-
 /// Last key segments that name a field of a thing rather than a thing.
 const FIELDS: [&str; 29] = [
     "title",
@@ -377,21 +428,18 @@ const FIELDS: [&str; 29] = [
     "line",
 ];
 
-/// `key` without its number, and the number.
-fn numbered(key: &str) -> (&str, Option<u64>) {
-    match INDEX_RE.captures(key) {
-        Some(found) if !found[1].is_empty() => {
-            let base = found.get(1).map_or(key, |base| base.as_str());
-            (base, found[2].parse().ok())
-        }
-        _ => (key, None),
-    }
+/// The line a key's row is a piece of, and which one: `description[3]` and
+/// 1 of `description[3]::jsonseg[1]`.
+fn piece(key: &str) -> Option<(&str, u64)> {
+    let found = JSONSEG_RE.captures(key)?;
+    let line = &key[..found.get(0)?.start()];
+    Some((line, found[1].parse().ok()?))
 }
 
 /// The last segment without its number: `description` of
 /// `quests[0].description[3]::jsonseg[1]`.
 fn field(key: &str) -> String {
-    let base = JSONSEG_RE.find(key).map_or(key, |seg| &key[..seg.start()]);
+    let base = piece(key).map_or(key, |(line, _)| line);
     let (base, _) = numbered(base);
     base.rsplit(['.', '/'])
         .next()
@@ -407,7 +455,7 @@ fn is_title(key: &str, text: &str) -> bool {
 /// What the rows of one thing have in common: the key without its number,
 /// its fields and what tells `glyph_name.x` from `glyph_desc.x`.
 fn stem(key: &str) -> String {
-    let base = JSONSEG_RE.find(key).map_or(key, |seg| &key[..seg.start()]);
+    let base = piece(key).map_or(key, |(line, _)| line);
     let (base, _) = numbered(base);
     let mut segments: Vec<&str> = base.split('.').collect();
     while segments.len() > 1
@@ -459,10 +507,12 @@ fn is_name_kind(key: &str) -> bool {
 fn thing(key: &str) -> String {
     let mut segments = key.split('.');
     let mut thing: Vec<&str> = segments.by_ref().take(3).collect();
-    // `create.item.goggles` begins with the mod.
+    // `create.item.goggles` begins with the mod, and the game's own way is
+    // `attribute.name.create.reach`.
     if thing
         .first()
         .is_some_and(|first| !is_name_kind(&format!("{first}.")))
+        || thing.get(1) == Some(&"name")
     {
         thing.extend(segments.next());
     }
@@ -473,13 +523,7 @@ fn thing(key: &str) -> String {
 /// The reading order of the keys of a structured file, whose own order is
 /// often that of the alphabet: a title before its text, line 2 before 10.
 fn order(key: &str) -> Vec<(u8, String, u64)> {
-    let (base, segment) = match JSONSEG_RE.captures(key) {
-        Some(found) => {
-            let at = found.get(0).map_or(key.len(), |all| all.start());
-            (&key[..at], found[1].parse().unwrap_or(0))
-        }
-        None => (key, 0),
-    };
+    let (base, segment) = piece(key).unwrap_or((key, 0));
     let mut parts: Vec<(u8, String, u64)> = base
         .split('.')
         .map(|part| {
@@ -514,111 +558,6 @@ fn spoken(name: &str) -> String {
 fn words(text: &str) -> usize {
     let seen = plain(text);
     seen.split_whitespace().count()
-}
-
-// --- lines of one text --------------------------------------------------------
-
-/// Words a line does not end with when its sentence does.
-const OPEN_ENDS: [&str; 34] = [
-    "a", "an", "the", "of", "to", "and", "or", "in", "on", "at", "for", "with", "from", "by", "is",
-    "are", "be", "can", "will", "that", "which", "your", "you", "this", "their", "its", "our",
-    "my", "his", "her", "into", "as", "if", "but",
-];
-const SENTENCE_ENDS: [char; 8] = ['.', '!', '?', '…', '。', '！', '？', '"'];
-/// Lines a text without a full stop is cut into at most.
-const MAX_LINES: usize = 12;
-
-/// Whether the text of each row (`key, text`, in reading order) goes on in
-/// the next one, the next line of the same field. A list and whole sentences
-/// are lines of their own.
-pub fn goes_on(rows: &[(&str, &str)]) -> Vec<bool> {
-    let mut on = vec![false; rows.len()];
-    let mut at = 0;
-    while at < rows.len() {
-        // The lines of one field.
-        let mut end = at + 1;
-        while end < rows.len() && follows(rows[end - 1].0, rows[end].0) {
-            end += 1;
-        }
-        if end - at > 1 {
-            let lines: Vec<String> = rows[at..end].iter().map(|row| clean_text(row.1)).collect();
-            for line in 0..lines.len() - 1 {
-                on[at + line] = is_piece(rows[at + line].0) && is_piece(rows[at + line + 1].0)
-                    || is_open(&lines[line], &lines[line + 1])
-                    || is_wrapped(&lines[line..]);
-            }
-        }
-        at = end;
-    }
-    on
-}
-
-/// Whether `next` is the line after `key`, or the next piece of its line.
-fn follows(key: &str, next: &str) -> bool {
-    match (JSONSEG_RE.captures(key), JSONSEG_RE.captures(next)) {
-        (Some(one), Some(other)) => {
-            let part = |found: &regex::Captures<'_>| {
-                let at = found.get(0).map(|all| all.start());
-                (at, found[1].parse::<u64>().ok())
-            };
-            let ((line, at), (then, piece)) = (part(&one), part(&other));
-            line.map(|line| &key[..line]) == then.map(|then| &next[..then])
-                && at.is_some_and(|at| piece == Some(at + 1))
-        }
-        (None, None) => {
-            let ((field, at), (other, then)) = (numbered(key), numbered(next));
-            field == other && at.is_some_and(|at| then == Some(at + 1))
-        }
-        _ => false,
-    }
-}
-
-/// A piece of a line in its own style.
-fn is_piece(key: &str) -> bool {
-    JSONSEG_RE.is_match(key)
-}
-
-/// Whether nobody would stop at the end of `line`.
-fn is_open(line: &str, next: &str) -> bool {
-    let (Some(last), Some(first)) = (line.chars().next_back(), next.chars().next()) else {
-        return false;
-    };
-    if SENTENCE_ENDS.contains(&last) || "：:;；」』)）".contains(last) {
-        return false;
-    }
-    let word = line.rsplit(' ').next().unwrap_or_default().to_lowercase();
-    matches!(last, ',' | '、' | '，')
-        || OPEN_ENDS.contains(&word.as_str())
-        || first.is_lowercase()
-        // Particles that lead on, where there is no case to tell.
-        || line.chars().count() >= 8
-            && "はがをにでとのもへ은는이가을를에의와과고며로的和与與在把".contains(last)
-}
-
-/// Whether the first of `lines` is part of a sentence that ends in a later
-/// one: lines like it, none of them an item of a list, up to a full stop.
-fn is_wrapped(lines: &[String]) -> bool {
-    let runs_on = |line: &str| {
-        let words: Vec<&str> = line.split(' ').collect();
-        let small = |word: &&&str| word.chars().next().is_some_and(char::is_lowercase);
-        !line.ends_with(SENTENCE_ENDS)
-            && !line.contains([':', '：', '|', '='])
-            && !line.starts_with(|c: char| !c.is_alphabetic() && c != '"' && c != '“')
-            && words.len() >= 3
-            && words.iter().filter(small).count() * 3 >= words.len()
-    };
-    if !lines.first().is_some_and(|line| runs_on(line)) {
-        return false;
-    }
-    for line in lines.iter().skip(1).take(MAX_LINES) {
-        if line.ends_with(SENTENCE_ENDS) {
-            return true;
-        }
-        if !runs_on(line) {
-            return false;
-        }
-    }
-    false
 }
 
 #[cfg(test)]

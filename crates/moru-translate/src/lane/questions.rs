@@ -11,11 +11,11 @@ use indexmap::IndexMap;
 use moru_core::quality::{Mention, mention, says};
 
 use super::waves::{At, Layout};
-use super::{Bindings, Lane, Prepared, Wave};
+use super::{Bindings, Lane, LaneEvent, Prepared, Wave};
 use crate::answer;
 use crate::budget::{Role, RunModel};
 use crate::graph::TranslationGraph;
-use crate::job::{LedgerCall, Pause, PauseReason, source_digest};
+use crate::job::{LedgerCall, Pause, PauseReason};
 use crate::model::{self, TranslationModel};
 use crate::prompt::{self, Messages, QuestionsAsk};
 use crate::terms::desk::{Question, Raised, Row, Wait, kind_of};
@@ -365,7 +365,22 @@ impl<'a> Lane<'a> {
                 }
             }
         };
-        let answers = reply.and_then(|text| answers(&text));
+        let answers = reply.and_then(|text| prompt::parse_decisions(&text).ok());
+        let whys: HashMap<String, String> = asked
+            .iter()
+            .enumerate()
+            .filter_map(|(at, question)| {
+                let said = answers.as_ref()?.get(&(at + 1).to_string())?;
+                Some((question.term.clone(), said.first()?.why.clone()?))
+            })
+            .collect();
+        // `None` keeps the source text.
+        let answers: Option<IndexMap<String, Option<String>>> = answers.map(|answers| {
+            let chosen = answers.into_iter();
+            chosen
+                .map(|(id, renderings)| (id, renderings.into_iter().next().map(|one| one.to)))
+                .collect()
+        });
         // Durable before anyone is told; a failed write leaves the questions
         // open and nothing new visible.
         let settled = match self
@@ -381,6 +396,15 @@ impl<'a> Lane<'a> {
         };
         for done in &settled {
             self.post(answer_message(&done.question, &done.entry));
+            let target = done.entry.target();
+            let used = done.question.ranked().first().map(ToString::to_string);
+            self.emit(LaneEvent::Named {
+                source: done.question.term.clone(),
+                target: target.to_owned(),
+                before: used.filter(|used| used != target),
+                why: whys.get(&done.question.term).cloned(),
+                rows: done.question.rows.len(),
+            });
         }
         !self.stopping()
     }
@@ -427,45 +451,39 @@ impl<'a> Lane<'a> {
                 if self.stopping() {
                     return;
                 }
-                let Prepared {
-                    rel,
-                    source,
-                    protected,
-                    translated,
-                    ..
-                } = file;
                 let mut changed = Vec::new();
-                for (key, text) in translated.iter() {
-                    let slot = (protected[key].protected.clone(), kind_of(key));
+                for (key, text) in &file.translated {
+                    let (row, protected) = (file.row(key), &file.protected[key]);
+                    // A name is no text of several lines.
+                    if row.count() > 1 {
+                        continue;
+                    }
+                    let slot = (protected.protected.clone(), kind_of(key));
                     let Some(raw) = duplicates.get(&slot) else {
                         continue;
                     };
-                    let Ok(restored) = answer::finished(
-                        self.pair(),
-                        &bindings.labels,
-                        (key, &source[key]),
-                        &protected[key],
-                        raw,
-                    ) else {
+                    let labels = &bindings.labels;
+                    let Ok(restored) = answer::finished(self.pair(), labels, row, protected, raw)
+                    else {
                         continue;
                     };
-                    let term = moru_core::glossary::miner::clean_text(&source[key]);
+                    let term = moru_core::glossary::miner::clean_text(row.source);
                     if self.ruled_otherwise(key, &term, &restored) {
                         continue;
                     }
                     if restored != *text {
-                        changed.push((key.clone(), source_digest(&source[key]), restored));
+                        changed.extend(row.journaled(&restored));
                     }
                 }
                 // Journaled first: a row the journal never got stays as it was.
                 if let Some(checkpoint) = self.checkpoint
-                    && let Err(error) = checkpoint.record_batch(rel, &changed, false)
+                    && let Err(error) = checkpoint.record_batch(file.rel, &changed, false)
                 {
                     self.journal_failed(&error);
                     return;
                 }
                 for (key, _, restored) in changed {
-                    translated.insert(key, restored);
+                    file.translated.insert(key, restored);
                 }
             }
         }
@@ -473,32 +491,20 @@ impl<'a> Lane<'a> {
         if ledger.is_empty() {
             return;
         }
-        let texts = layout.texts();
-        // A row's own names as the ledger has them now, all in the answer?
-        // Another line of its text may have them.
-        let agrees = |index: usize, file: &Prepared<'_>, key: &str| {
+        // A row's own names as the ledger has them now, all in its answer?
+        let agrees = |file: &Prepared<'_>, key: &str| {
             let source = &file.source[key];
             let decided = ledger.select([(key, source)], || false).unwrap_or_default();
-            if decided.is_empty() {
+            let Some(text) = file.translated.get(key).filter(|_| !decided.is_empty()) else {
                 return true;
-            }
-            let row = file.source.get_index_of(key).expect("a row of the file");
-            let lines = texts.get(&index).and_then(|texts| texts.get(&row));
-            let text = lines
-                .map_or(&[row][..], Vec::as_slice)
-                .iter()
-                .filter_map(|&line| file.source.get_index(line))
-                .filter_map(|(key, _)| file.translated.get(key).or_else(|| file.finals.get(key)))
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(" ");
+            };
             let seen = moru_core::glossary::miner::clean_text(source);
             decided.iter().all(|rule| {
                 mention(&self.pair().source, &seen, rule) != Some(Mention::Firm)
                     || decided
                         .iter()
                         .filter(|other| other.source.eq_ignore_ascii_case(&rule.source))
-                        .any(|other| says(&self.pair().target, &text, &other.target))
+                        .any(|other| says(&self.pair().target, text, &other.target))
                     || self.ruled_otherwise(key, &rule.source, &rule.target)
             })
         };
@@ -510,7 +516,7 @@ impl<'a> Lane<'a> {
                 .translated
                 .keys()
                 .take_while(|_| !self.stopping())
-                .filter(|key| !agrees(index, file, key))
+                .filter(|key| !agrees(file, key))
                 .take(MAX_RECONCILE_ROWS - before.len())
                 .cloned()
                 .collect();
@@ -544,16 +550,15 @@ impl<'a> Lane<'a> {
         let mut kept: IndexMap<usize, Vec<(String, String, String)>> = IndexMap::new();
         for (index, key, text) in before {
             let file = &mut prepared[index];
-            if file.translated.contains_key(&key) && agrees(index, file, &key) {
+            if file.translated.contains_key(&key) && agrees(file, &key) {
                 continue;
             }
-            let source = &file.source[&key];
             // A failed second try is no failure: the row keeps its answer.
             file.to_translate.shift_remove(&key);
             file.entries.retain(|entry| entry.key != key);
             kept.entry(index)
                 .or_default()
-                .push((key.clone(), source_digest(source), text.clone()));
+                .extend(file.row(&key).journaled(&text));
             file.translated.insert(key, text);
         }
         for (index, rows) in kept {
@@ -643,14 +648,4 @@ fn listed(asked: &[Question]) -> String {
         lines.push('\n');
     }
     lines
-}
-
-/// The chosen rendering of each question by its number, `None` to keep the
-/// source text.
-fn answers(text: &str) -> Option<IndexMap<String, Option<String>>> {
-    let decided = prompt::parse_decisions(text).ok()?;
-    let chosen = decided
-        .into_iter()
-        .map(|(id, renderings)| (id, renderings.into_iter().next().map(|one| one.to)));
-    Some(chosen.collect())
 }

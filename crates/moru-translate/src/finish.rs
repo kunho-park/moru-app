@@ -40,27 +40,27 @@ use indexmap::IndexMap;
 use moru_core::glossary::miner::clean_text;
 use moru_core::glossary::{GlossaryStore, LangPair};
 use moru_core::quality::{self, FlawKind, says};
-use moru_core::scene::{Scene, SceneKind};
+use moru_core::scene::Scene;
 use serde::{Deserialize, Serialize};
 
 use crate::budget::Role;
-use crate::context::goes_on;
 use crate::job::{
     CheckpointState, JobControl, JobDir, JobError, Pause, PauseReason, UsageTotals, now_ms,
 };
 use crate::lane::{
-    EntryResult, EntryStatus, EventSink, LaneEvent, LaneFile, LaneOutcome, ReplySample,
-    RequestSample, Stage, Stats, Stop, TransportPolicy, WorkerStage, cut, note_of,
+    EntryResult, EntryStatus, EventSink, LaneEvent, LaneOutcome, ReplySample, RequestSample, Stage,
+    Stats, Stop, TransportPolicy, WorkerStage, cut, note_of,
 };
 use crate::model::{BoxFuture, TranslationModel};
-use crate::prompt::{self, Ask, Passage, style_directives};
-use crate::review::storage::{BaseFiles, Baseline, Edit, Journal, Reviewers, Snapshot};
+use crate::prompt::{self, Ask, Passage, Rendering, style_directives};
+use crate::review::storage::{BaseFiles, Edit, Journal, Reviewers, Snapshot};
 use crate::review::together::Names;
 use crate::review::{FindingCategory, ReviewError};
 use crate::sources::{TermSource, TmMemory};
 use crate::terms::{
     LedgerEntry, MessageKind, Reason, Recipient, Sender, TermLog, TermMessage, post,
 };
+use crate::texts::Texts;
 use agreed::Agreed;
 use calls::{Asked, Call, Calls, NoAnswer, Over, glimpse};
 use names::{Book, Question, Renamed, Renames, Wanted};
@@ -145,8 +145,8 @@ impl Quality {
 /// What the end of a run works with.
 pub(crate) struct Finishing<'a> {
     pub job: &'a JobDir,
-    pub files: &'a [LaneFile],
-    /// Every row of `files`, in scenes.
+    pub texts: &'a Texts<'a>,
+    /// Every row of `texts`, in scenes.
     pub scenes: &'a [Scene],
     /// The pack's brief, as every translator got it.
     pub brief: Option<String>,
@@ -265,7 +265,7 @@ impl Finishing<'_> {
                 .is_some_and(|memory| memory.is_reviewed(&pair, source, text))
         };
         let map = record.options.map;
-        let mut sheet = Sheet::new(&pair, self.files, &files, &state, map, pass.whole, kept);
+        let sheet = Sheet::new(&pair, self.texts, &files, &state, map, pass.whole, kept);
         let together = Names::of(&files, &state);
         let ledger = self.job.ledger()?;
         let labels = self.job.label_rules()?;
@@ -283,9 +283,6 @@ impl Finishing<'_> {
             self.brief.as_deref(),
         );
         let placed = placed(self.scenes, &sheet);
-        for lines in cut_texts(self.scenes, &placed, &sheet) {
-            sheet.join(lines);
-        }
         let work = Work {
             run: &self,
             sheet: &sheet,
@@ -328,18 +325,8 @@ impl Finishing<'_> {
         // The settled rows go into the history at once or not at all.
         let edits: Vec<Edit> = settled
             .changes
-            .into_iter()
-            .map(|(row, change)| {
-                let row = &sheet.rows[row];
-                Edit {
-                    id: row.id(),
-                    baseline: Baseline::of(row.base),
-                    text: change.text,
-                    warnings: change.warnings,
-                    category: Some(change.category),
-                    reason: change.reason,
-                }
-            })
+            .iter()
+            .flat_map(|(&row, change)| sheet.rows[row].edits(change))
             .collect();
         drop(sheet);
         drop(state);
@@ -396,7 +383,7 @@ impl Finishing<'_> {
         let journal = Journal::load(self.job, &self.job.record).map_err(failed)?;
         let state = journal.replay().map_err(failed)?;
         let mut entries = Vec::new();
-        for file in self.files {
+        for file in self.texts.rows {
             let Some(rows) = files.get(&file.path) else {
                 continue;
             };
@@ -462,14 +449,6 @@ impl Finishing<'_> {
         let state = journal.replay().map_err(failed)?;
         let mut quality = Quality {
             unread: pass.map_or(0, |pass| pass.unread),
-            redone: pass.map_or(0, |pass| {
-                pass.redone
-                    .iter()
-                    .filter(|(_, row)| row.text.is_some())
-                    .map(|(_, row)| (&row.file, &row.key))
-                    .collect::<HashSet<_>>()
-                    .len()
-            }),
             names: pass.map_or(0, |pass| pass.named_before + pass.named),
             ..Quality::default()
         };
@@ -479,25 +458,30 @@ impl Finishing<'_> {
             self.job.ledger()?,
             self.job.label_rules()?,
         );
-        let mut sheet = Sheet::new(
+        let sheet = Sheet::new(
             pair,
-            self.files,
+            self.texts,
             files,
             &state,
             self.job.record.options.map,
             true,
             |_, _| false,
         );
-        for lines in cut_texts(self.scenes, &placed(self.scenes, &sheet), &sheet) {
-            sheet.join(lines);
-        }
+        let redone: HashSet<usize> = pass
+            .into_iter()
+            .flat_map(|pass| &pass.redone)
+            .filter(|(_, row)| row.text.is_some())
+            .filter_map(|(_, row)| sheet.find(&row.file, &row.key))
+            .collect();
+        let redone = redone.into_iter().map(|row| sheet.rows[row].at.count());
+        quality.redone = redone.sum();
         let book = Book::read(&sheet, |row| sheet.rows[row].delivered());
         agreed.name(book.rules(&agreed.covered()));
         if !sheet.map {
             let shown = sheet.rows.iter().filter_map(|row| {
                 Some(quality::Line {
-                    key: row.key,
-                    source: row.source(),
+                    key: row.at.key,
+                    source: row.at.source,
                     translated: row.delivered()?,
                 })
             });
@@ -509,32 +493,31 @@ impl Finishing<'_> {
         let mut read_over: Vec<(&str, &str)> = Vec::new();
         let mut corrected: Vec<(&str, &str)> = Vec::new();
         for (at, row) in sheet.rows.iter().enumerate() {
-            if row.base.status == EntryStatus::Skipped {
+            if !row.is_work() {
                 continue;
             }
-            quality.rows += 1;
-            let read = pass.is_some_and(|pass| pass.knows(row.file, row.key));
-            quality.read += usize::from(read);
-            let current = state.current(row.file, row.key, row.base);
-            if let Some((edit, _)) = current.corrected() {
-                let category = edit.category.unwrap_or(FindingCategory::Translation);
+            let (source, count) = (row.at.source, row.at.count());
+            quality.rows += count;
+            let read = pass.is_some_and(|pass| pass.knows(row.at.file, row.at.key));
+            quality.read += if read { count } else { 0 };
+            for &category in &row.corrected {
                 *quality.corrected.entry(category).or_default() += 1;
             }
             let Some(text) = row.delivered() else {
-                quality.kept_source += 1;
+                quality.kept_source += count;
                 continue;
             };
-            let flaws = sheet.flaws(at, &agreed, text, &|_| None, false);
+            let flaws = sheet.flaws(at, &agreed, text);
             let kinds: BTreeSet<FlawKind> = flaws.into_iter().map(|flaw| flaw.kind).collect();
             for kind in kinds {
                 *quality.open.entry(kind).or_default() += 1;
             }
             // What a person wrote is theirs, and what came from elsewhere is
             // remembered there.
-            if read && !current.reviewed() {
-                read_over.push((row.source(), text));
-            } else if row.corrected {
-                corrected.push((row.source(), text));
+            if read && !row.settled {
+                read_over.push((source, text));
+            } else if !row.corrected.is_empty() {
+                corrected.push((source, text));
             }
         }
         if let Some(memory) = self.memory
@@ -563,36 +546,6 @@ fn placed(scenes: &[Scene], sheet: &Sheet<'_>) -> Vec<Placed> {
             (!rows.is_empty()).then_some(Placed { scene, rows })
         })
         .collect()
-}
-
-/// The texts that their files cut into lines, each as its rows in order.
-/// What is said, and what stands about on a map, is whole line by line.
-fn cut_texts(scenes: &[Scene], placed: &[Placed], sheet: &Sheet<'_>) -> Vec<Vec<usize>> {
-    let mut texts = Vec::new();
-    for placed in placed {
-        let scene = &scenes[placed.scene];
-        if matches!(scene.kind, SceneKind::Dialogue | SceneKind::World) {
-            continue;
-        }
-        let row = |&(row, _): &(usize, usize)| &sheet.rows[row];
-        let lines: Vec<(&str, &str)> = placed
-            .rows
-            .iter()
-            .map(|at| (row(at).key, row(at).source()))
-            .collect();
-        let mut text = Vec::new();
-        for (at, on) in goes_on(&lines).into_iter().enumerate() {
-            text.push(placed.rows[at].0);
-            let next = placed.rows.get(at + 1);
-            if !on || next.is_none_or(|next| row(next).file != row(&placed.rows[at]).file) {
-                let text = std::mem::take(&mut text);
-                if text.len() > 1 {
-                    texts.push(text);
-                }
-            }
-        }
-    }
-    texts
 }
 
 /// A review under way.
@@ -685,7 +638,7 @@ impl Work<'_, '_> {
         let mut named = HashSet::new();
         for (&row, change) in &settled.changes {
             let row = &self.sheet.rows[row];
-            let things = renames.in_line(row.key, row.source()).into_iter();
+            let things = renames.in_line(row.at.key, row.at.source).into_iter();
             named.extend(
                 things
                     .filter(|thing| {
@@ -715,9 +668,9 @@ impl Work<'_, '_> {
             shown.insert(index, change.text.clone());
         }
         self.emit(LaneEvent::Corrected {
-            file: row.file.to_owned(),
-            key: row.key.to_owned(),
-            source: row.source().to_owned(),
+            file: row.at.file.to_owned(),
+            key: row.at.key.to_owned(),
+            source: row.at.source.to_owned(),
             before: row.delivered().map(str::to_owned),
             after: change.text,
             category: change.category,
@@ -755,7 +708,7 @@ impl Work<'_, '_> {
                 let rows = || placed.rows.iter().map(|&(row, _)| row);
                 let fresh = |row: usize| {
                     let row = &self.sheet.rows[row];
-                    row.open && (again || !row.corrected)
+                    row.open && (again || row.corrected.is_empty())
                 };
                 let sentences = depth == ReviewDepth::Full
                     && rows().any(|row| fresh(row) && self.sheet.rows[row].name.is_none());
@@ -775,7 +728,7 @@ impl Work<'_, '_> {
                             Reading::Shown
                         };
                         Line {
-                            bytes: row.source().len() + row.text.as_deref().map_or(0, str::len),
+                            bytes: row.at.source.len() + row.text.as_deref().map_or(0, str::len),
                             read,
                         }
                     })
@@ -786,12 +739,17 @@ impl Work<'_, '_> {
 
     fn seen(&self, row: usize) -> String {
         let row = &self.sheet.rows[row];
-        seen(row.source(), row.text.as_deref().unwrap_or_default())
+        seen(row.at.source, row.text.as_deref().unwrap_or_default())
     }
 
     fn is_read(&self, pass: &Pass, row: usize) -> bool {
         let found = &self.sheet.rows[row];
-        pass.has_read(found.file, found.key, &self.seen(row))
+        pass.has_read(found.at.file, found.at.key, &self.seen(row))
+    }
+
+    /// How many rows of its file a row of a scene is.
+    fn count(&self, scene: usize, at: usize) -> usize {
+        self.sheet.rows[self.placed[scene].rows[at].0].at.count()
     }
 
     /// Have every scene read that is not yet; how many rows were not in the
@@ -811,7 +769,9 @@ impl Work<'_, '_> {
                         if *asked && self.is_read(&pass, self.placed[part.scene].rows[*at].0) {
                             *asked = false;
                         }
-                        *left += usize::from(*asked);
+                        if *asked {
+                            *left += self.count(part.scene, *at);
+                        }
                     }
                 }
                 call.retain(|part| part.rows.iter().any(|(_, asked)| *asked));
@@ -885,22 +845,22 @@ impl Work<'_, '_> {
         for part in parts {
             let placed = &self.placed[part.scene];
             let scene = &self.run.scenes[placed.scene];
-            let mut numbers = self.numbers(part, &mut number).into_iter();
             let lines = part.rows.iter().map(|&(at, wanted)| {
                 let (index, in_scene) = placed.rows[at];
                 let row = &self.sheet.rows[index];
                 if !wanted {
                     return match text(index) {
                         Some(text) => prompt::Line::Settled {
-                            source: cut(row.source()),
+                            source: cut(row.at.source),
                             translated: cut(text),
                         },
                         None => prompt::Line::Elsewhere {
-                            source: cut(row.source()),
+                            source: cut(row.at.source),
                         },
                     };
                 }
-                let id = numbers.next().expect("a number for each row asked for");
+                number += 1;
+                let id = number.to_string();
                 let standing = state(index);
                 now.extend(standing.now.map(|now| (id.clone(), now)));
                 if !standing.wrong.is_empty() {
@@ -908,11 +868,11 @@ impl Work<'_, '_> {
                 }
                 asked.push(index);
                 ids.push(id.clone());
-                let shielded = row.shielded();
+                let shielded = row.at.shield();
                 let note = scene.notes.get(in_scene).map_or("", String::as_str);
                 prompt::Line::Row(prompt::Row {
                     id,
-                    key: row.key.to_owned(),
+                    key: row.at.key.to_owned(),
                     note: note_of(note, &shielded),
                     text: shielded.protected.trim().to_owned(),
                 })
@@ -923,11 +883,11 @@ impl Work<'_, '_> {
             });
         }
         let rows = || asked.iter().map(|&row| &self.sheet.rows[row]);
-        let texts: Vec<(&str, &str)> = rows().map(|row| (row.key, row.source())).collect();
+        let texts: Vec<(&str, &str)> = rows().map(|row| (row.at.key, row.at.source)).collect();
         ask.names = prompt::names_in(&self.sheet.pair.source, &agreed.rules(&texts), &texts);
         let mut files: IndexMap<&str, usize> = IndexMap::new();
         for row in rows() {
-            *files.entry(row.file).or_default() += 1;
+            *files.entry(row.at.file).or_default() += 1;
         }
         let call = Call {
             stage,
@@ -939,8 +899,8 @@ impl Work<'_, '_> {
             samples: rows()
                 .take(SAMPLES)
                 .map(|row| RequestSample {
-                    key: glimpse(row.key),
-                    source: glimpse(row.source()),
+                    key: glimpse(row.at.key),
+                    source: glimpse(row.at.source),
                 })
                 .collect(),
             messages: match stage {
@@ -949,37 +909,6 @@ impl Work<'_, '_> {
             },
         };
         Prepared { call, asked, ids }
-    }
-
-    /// The numbers of the rows `part` asks for: one for each text, with
-    /// `3.1` and `3.2` for the lines of one that is cut.
-    fn numbers(&self, part: &Part, number: &mut usize) -> Vec<String> {
-        let placed = &self.placed[part.scene];
-        let row = |at: usize| placed.rows[at].0;
-        // The next line of the same text.
-        let on = |at: usize| {
-            let lines = self.sheet.beside(row(at));
-            let place = lines.iter().position(|&line| line == row(at));
-            place.is_some_and(|place| lines.get(place + 1) == Some(&row(at + 1)))
-        };
-        let mut texts: Vec<Vec<usize>> = Vec::new();
-        for &(at, _) in part.rows.iter().filter(|(_, asked)| *asked) {
-            let last = texts.last().and_then(|text| text.last()).copied();
-            let joined = last.is_some_and(|last| last + 1 == at && on(last));
-            match texts.last_mut() {
-                Some(text) if joined => text.push(at),
-                _ => texts.push(vec![at]),
-            }
-        }
-        let mut ids = Vec::new();
-        for text in texts {
-            *number += 1;
-            match text.len() {
-                1 => ids.push(number.to_string()),
-                lines => ids.extend((1..=lines).map(|line| format!("{number}.{line}"))),
-            }
-        }
-        ids
     }
 
     /// One call of the reading, journaled as soon as its answer is there:
@@ -1026,17 +955,17 @@ impl Work<'_, '_> {
             let mut rows = ReadRows::new();
             for &index in &asked {
                 let row = &self.sheet.rows[index];
-                rows.entry(row.file.to_owned())
+                rows.entry(row.at.file.to_owned())
                     .or_default()
-                    .insert(row.key.to_owned(), self.seen(index));
+                    .insert(row.at.key.to_owned(), self.seen(index));
             }
             let found: Vec<Found> = lines
                 .into_iter()
                 .map(|line| {
                     let row = &self.sheet.rows[asked[line.at]];
                     Found {
-                        file: row.file.to_owned(),
-                        key: row.key.to_owned(),
+                        file: row.at.file.to_owned(),
+                        key: row.at.key.to_owned(),
                         category: line.category,
                         text: line.text,
                         reason: line.reason,
@@ -1067,8 +996,9 @@ impl Work<'_, '_> {
             }
             self.pass().take_read(rows, found, names);
             let read = parts.iter().map(|part| {
-                let asked = part.rows.iter().filter(|(_, asked)| *asked).count();
-                (part.scene, asked)
+                let asked = part.rows.iter().filter(|(_, asked)| *asked);
+                let rows = asked.map(|(at, _)| self.count(part.scene, *at)).sum();
+                (part.scene, rows)
             });
             read.collect()
         })
@@ -1087,7 +1017,7 @@ impl Work<'_, '_> {
                     Err(errors) => (answer.to_owned(), errors),
                 };
                 ReplySample {
-                    key: glimpse(self.sheet.rows[row].key),
+                    key: glimpse(self.sheet.rows[row].at.key),
                     translated: Some(glimpse(&text)),
                     errors,
                 }
@@ -1156,13 +1086,17 @@ impl Work<'_, '_> {
             };
             let mut names = Vec::new();
             let mut entries: Vec<LedgerEntry> = Vec::new();
+            let mut whys = Vec::new();
             for (question, chosen) in questions.iter().zip(chosen) {
+                let why = chosen.as_ref().and_then(|chosen| chosen.why.clone());
+                let chosen = chosen.map(|chosen| chosen.to);
                 let standing = question.standing().map(str::to_owned);
                 let Some(rendering) = chosen.or(standing) else {
                     continue;
                 };
                 names.push(names::key(&question.thing));
                 entries.push(agreed.decide(&question.thing.name, &question.scope, &rendering));
+                whys.push(why);
             }
             let journal = &self.run.job.checkpoint;
             if let Err(error) = journal.record_names(self.sheet.pair, &names, &entries) {
@@ -1170,8 +1104,19 @@ impl Work<'_, '_> {
                 return Ok(());
             }
             self.pass().asked.extend(names);
-            for (question, entry) in questions.iter().zip(&entries) {
+            for ((question, entry), why) in questions.iter().zip(&entries).zip(whys) {
                 self.post(&log, &next_id, question, entry);
+                let target = entry.target();
+                let standing = question.standing().filter(|standing| *standing != target);
+                if let Some(before) = standing {
+                    self.emit(LaneEvent::Named {
+                        source: question.thing.name.clone(),
+                        target: target.to_owned(),
+                        before: Some(before.to_owned()),
+                        why,
+                        rows: question.options.iter().map(|option| option.lines).sum(),
+                    });
+                }
             }
             if let Some(store) = self.run.store {
                 let settled = entries
@@ -1239,7 +1184,7 @@ impl Work<'_, '_> {
         merger: &Asked<'_>,
         questions: &'q [Question],
         decided: &str,
-    ) -> Option<(&'q [Question], Vec<Option<String>>)> {
+    ) -> Option<(&'q [Question], Vec<Option<Rendering>>)> {
         let call = Call {
             stage: WorkerStage::Merge,
             file: "",
@@ -1267,7 +1212,7 @@ impl Work<'_, '_> {
                 .take(SAMPLES)
                 .map(|(question, chosen)| ReplySample {
                     key: glimpse(&question.thing.name),
-                    translated: chosen.clone(),
+                    translated: chosen.as_ref().map(|chosen| chosen.to.clone()),
                     errors: Vec::new(),
                 })
                 .collect();
@@ -1302,7 +1247,7 @@ impl Work<'_, '_> {
         // different things on purpose.
         if !self.sheet.map {
             let settled = |at: usize, thing: &Thing| {
-                let key = self.sheet.rows[at].key;
+                let key = self.sheet.rows[at].at.key;
                 match agreed.fixed(key, &thing.name) {
                     Some(name) => vec![name],
                     None => agreed.settled(key, &thing.name),
@@ -1346,7 +1291,7 @@ impl Work<'_, '_> {
         for (_, answer) in self.pass().redone.iter().filter(|(at, _)| *at == round) {
             if let Some(row) = self.sheet.find(&answer.file, &answer.key)
                 && open.get(&row).is_some_and(|refused| {
-                    refused.asked(self.sheet.rows[row].source()) == answer.asked
+                    refused.asked(self.sheet.rows[row].at.source) == answer.asked
                 })
             {
                 open.remove(&row);
@@ -1377,7 +1322,7 @@ impl Work<'_, '_> {
                         None => row.text.as_deref(),
                     };
                     Line {
-                        bytes: row.source().len() + text.map_or(0, str::len),
+                        bytes: row.at.source.len() + text.map_or(0, str::len),
                         read: match refused {
                             Some(_) => Reading::Alone,
                             None => Reading::Shown,
@@ -1457,9 +1402,9 @@ impl Work<'_, '_> {
                 .map(|index| {
                     let row = &self.sheet.rows[*index];
                     Redone {
-                        file: row.file.to_owned(),
-                        key: row.key.to_owned(),
-                        asked: open[index].asked(row.source()),
+                        file: row.at.file.to_owned(),
+                        key: row.at.key.to_owned(),
+                        asked: open[index].asked(row.at.source),
                         text: texts.remove(index),
                     }
                 })

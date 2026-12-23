@@ -12,6 +12,7 @@ pub mod glossary;
 pub mod golden;
 pub mod handlers;
 pub mod jar;
+pub mod lines;
 pub mod literal;
 pub mod lock;
 pub mod notes;

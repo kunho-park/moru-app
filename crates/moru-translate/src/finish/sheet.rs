@@ -2,28 +2,30 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use moru_core::entry::{TranslationFiller, translation_filler};
 use moru_core::glossary::LangPair;
 use moru_core::glossary::miner::clean_text;
+use moru_core::lines;
 use moru_core::placeholder::{self, Placeholder, ProtectedText};
 use moru_core::quality::{self, Flaw, FlawKind};
 use moru_core::validator::{Validator, check_protected};
 use moru_core::world;
 
 use super::agreed::Agreed;
+use super::settle::Change;
 use crate::answer;
 use crate::graph::is_name_entry;
-use crate::lane::{EntryStatus, LaneFile};
-use crate::review::storage::{BaseFiles, BaseRow, State};
-use crate::review::{RowId, validate};
+use crate::lane::EntryStatus;
+use crate::review::storage::{BaseFiles, BaseRow, Baseline, Current, Edit, State};
+use crate::review::{FindingCategory, RowId, validate};
 use crate::terms::desk::kind_of;
+use crate::texts::{self, Texts};
 
 pub(super) struct Row<'a> {
-    pub file: &'a str,
-    pub key: &'a str,
-    pub base: &'a BaseRow,
+    pub at: texts::Row<'a>,
+    /// What the run left of each row of its file that it is.
+    base: Vec<&'a BaseRow>,
     /// Its translation as it stands, usable or not. One the run gave up on
     /// is as its model answered it.
     pub text: Option<Cow<'a, str>>,
@@ -32,8 +34,10 @@ pub(super) struct Row<'a> {
     /// The review may change it. The pack's own rows, a person's, and, unless
     /// a finished job is read again, the ones kept from elsewhere stay.
     pub open: bool,
-    /// Reviewers corrected it before.
-    pub corrected: bool,
+    /// A person settled it.
+    pub settled: bool,
+    /// Why reviewers corrected it before, for each row of its file they did.
+    pub corrected: Vec<FindingCategory>,
     /// What it names, if it only names something.
     pub name: Option<Thing>,
 }
@@ -48,26 +52,49 @@ pub(super) struct Thing {
 }
 
 impl Row<'_> {
-    pub fn source(&self) -> &str {
-        &self.base.source
-    }
-
     /// The text the game would show, if it has one.
     pub fn delivered(&self) -> Option<&str> {
         self.text
             .as_deref()
             .filter(|text| !text.is_empty())
-            .filter(|_| !matches!(self.status, EntryStatus::Failed | EntryStatus::Pending))
+            .filter(|_| !is_unusable(self.status))
+    }
+
+    /// Whether the job had it to translate.
+    pub fn is_work(&self) -> bool {
+        self.base
+            .iter()
+            .any(|row| row.status != EntryStatus::Skipped)
     }
 
     pub fn id(&self) -> RowId {
-        self.base.id(self.file, self.key)
+        self.base[0].id(self.at.file, self.at.key)
     }
 
-    /// Its source as a model sees it.
-    pub fn shielded(&self) -> ProtectedText {
-        placeholder::shield(self.source())
+    /// The edits that give it `change`: one for each row of its file that is
+    /// another then.
+    pub fn edits(&self, change: &Change) -> Vec<Edit> {
+        let sound = self.status != EntryStatus::Warning && change.warnings.is_empty();
+        let now = self.delivered().filter(|_| sound);
+        let now: Vec<&str> = now.map_or(Vec::new(), |text| text.split('\n').collect());
+        let rows = self.at.split(&change.text).into_iter().flatten();
+        rows.zip(&self.base)
+            .enumerate()
+            .filter(|(at, ((_, _, text), _))| self.base.len() == 1 || now.get(*at) != Some(text))
+            .map(|(_, ((key, _, text), base))| Edit {
+                id: base.id(self.at.file, key),
+                baseline: Baseline::of(base),
+                text: text.to_owned(),
+                warnings: change.warnings.clone(),
+                category: Some(change.category),
+                reason: change.reason.clone(),
+            })
+            .collect()
     }
+}
+
+fn is_unusable(status: EntryStatus) -> bool {
+    matches!(status, EntryStatus::Failed | EntryStatus::Pending)
 }
 
 pub(super) struct Sheet<'a> {
@@ -75,86 +102,81 @@ pub(super) struct Sheet<'a> {
     pub rows: Vec<Row<'a>>,
     /// The job is a map, whose equal names are often different things.
     pub map: bool,
-    /// The lines of each text that its file cuts into rows, by every line.
-    texts: HashMap<usize, Arc<[usize]>>,
     at: HashMap<&'a str, HashMap<&'a str, usize>>,
 }
 
 impl<'a> Sheet<'a> {
-    /// The rows of `files`. `kept(source, text)` tells which of the memory's
+    /// The rows of `texts`. `kept(source, text)` tells which of the memory's
     /// were reviewed before; `whole` opens every row nobody else settled.
     pub fn new(
         pair: &'a LangPair,
-        files: &'a [LaneFile],
+        texts: &'a Texts<'a>,
         base: &'a BaseFiles,
         state: &'a State<'a>,
         map: bool,
         whole: bool,
         kept: impl Fn(&str, &str) -> bool,
     ) -> Self {
+        let files = &texts.files;
         let mut rows = Vec::with_capacity(files.iter().map(|file| file.source.len()).sum());
         let mut at: HashMap<&str, HashMap<&str, usize>> = HashMap::with_capacity(files.len());
-        for file in files {
+        for file in files.iter() {
             let Some(found) = base.get(&file.path) else {
                 continue;
             };
             let keys = at.entry(&file.path).or_default();
-            for key in file.source.keys() {
-                let Some(row) = found.get(key) else {
+            for row in texts.rows_of(file) {
+                let (key, source) = (row.key, row.source);
+                let base: Option<Vec<&BaseRow>> =
+                    row.rows().map(|(key, _)| found.get(key)).collect();
+                let Some(base) = base else {
                     continue;
                 };
-                let current = state.current(&file.path, key, row);
-                let open = !current.reviewed()
-                    && match row.status {
+                let now: Vec<Current<'_>> = row
+                    .rows()
+                    .zip(&base)
+                    .map(|((key, _), base)| state.current(&file.path, key, base))
+                    .collect();
+                let mut row = Row {
+                    at: row,
+                    open: false,
+                    settled: now.iter().any(Current::reviewed),
+                    corrected: now.iter().filter_map(Current::category).collect(),
+                    name: None,
+                    status: worst(now.iter().map(|line| line.status)),
+                    errors: Cow::default(),
+                    text: None,
+                    base,
+                };
+                (row.text, row.errors) = joined(now);
+                let left = worst(row.base.iter().map(|line| line.status));
+                row.open = !row.settled
+                    && match left {
                         EntryStatus::Passed | EntryStatus::Warning | EntryStatus::Failed => true,
                         EntryStatus::Previous => whole,
                         EntryStatus::TmHit => {
-                            whole || !kept(&row.source, current.translated.as_deref().unwrap_or(""))
+                            whole || !kept(source, row.text.as_deref().unwrap_or_default())
                         }
                         EntryStatus::Skipped | EntryStatus::Pending => false,
                     };
-                let names = if map {
-                    file.path == world::NAMES
-                } else {
-                    is_name_entry(key, &row.source)
+                let names = match map {
+                    true => file.path == world::NAMES,
+                    false => row.at.lines.is_empty() && is_name_entry(key, source),
                 };
-                keys.insert(key, rows.len());
-                rows.push(Row {
-                    file: &file.path,
-                    key,
-                    base: row,
-                    status: current.status,
-                    open,
-                    corrected: current.corrected().is_some(),
-                    name: names.then(|| Thing {
-                        name: clean_text(&row.source),
-                        kind: if map { String::new() } else { kind_of(key) },
-                    }),
-                    text: current.translated,
-                    errors: current.errors,
+                row.name = names.then(|| Thing {
+                    name: clean_text(source),
+                    kind: if map { String::new() } else { kind_of(key) },
                 });
+                keys.insert(key, rows.len());
+                rows.push(row);
             }
         }
         Sheet {
             pair,
             rows,
             map,
-            texts: HashMap::new(),
             at,
         }
-    }
-
-    /// `lines` are one text: what the checks look for may be on any of them.
-    pub fn join(&mut self, lines: Vec<usize>) {
-        let lines: Arc<[usize]> = lines.into();
-        for &line in lines.iter() {
-            self.texts.insert(line, Arc::clone(&lines));
-        }
-    }
-
-    /// The other lines of the row's text.
-    pub fn beside(&self, row: usize) -> &[usize] {
-        self.texts.get(&row).map_or(&[], |lines| lines)
     }
 
     pub fn find(&self, file: &str, key: &str) -> Option<usize> {
@@ -169,16 +191,17 @@ impl<'a> Sheet<'a> {
         agreed: &Agreed<'_>,
         answer: &str,
     ) -> Result<String, Vec<String>> {
-        let row = &self.rows[row];
-        let (source, text) = (row.source(), row.shielded());
-        let labels = agreed.labels();
-        if let Ok(done) = answer::finished(self.pair, labels, (row.key, source), &text, answer) {
-            return Ok(done);
-        }
+        let row = self.rows[row].at;
+        let text = row.shield();
+        let why = match answer::finished(self.pair, agreed.labels(), row, &text, answer) {
+            Ok(done) => return Ok(done),
+            Err(why) => why,
+        };
         // Some models write the codes themselves.
-        if placeholder::tokens(answer).next().is_none()
+        if row.lines.is_empty()
+            && placeholder::tokens(answer).next().is_none()
             && validate::preserves_literals(
-                &placeholder::protect(source),
+                &placeholder::protect(row.source),
                 &placeholder::protect(answer),
             )
         {
@@ -186,7 +209,7 @@ impl<'a> Sheet<'a> {
         }
         let mut errors = check_protected(&text.protected, Some(answer));
         if errors.is_empty() {
-            errors.push("its codes are not those of the source".to_owned());
+            errors.push(why);
         }
         Err(errors)
     }
@@ -194,71 +217,26 @@ impl<'a> Sheet<'a> {
     /// `text`, as the row's file has it, with what has only one right form
     /// put right.
     pub fn tidied(&self, row: usize, text: String) -> String {
-        quality::tidied(self.pair, self.rows[row].source(), text)
+        quality::tidied(self.pair, self.rows[row].at.source, text)
     }
 
     /// `text` of the row as a model sees it: the codes it shares with its
     /// source as the source's tokens.
     pub fn shown(&self, row: usize, text: &str) -> String {
-        tokenized(&self.rows[row].shielded(), text)
+        let shielded = self.rows[row].at.shield();
+        tokenized(&shielded, &lines::unframed(&shielded, text))
+    }
+
+    /// What the quality checks find in `text`.
+    pub fn flaws(&self, row: usize, agreed: &Agreed<'_>, text: &str) -> Vec<Flaw> {
+        let row = self.rows[row].at;
+        row.flaws(self.pair, text, &agreed.rules(&[(row.key, row.source)]))
     }
 
     /// What the checks say of `text`, as the row's file would have it.
-    pub fn judge(&self, row: usize, agreed: &Agreed<'_>, text: &str) -> Verdict {
-        self.judge_beside(row, agreed, text, &|_| None, false)
-    }
-
-    /// What the quality checks find in `text` as line `at` of its text.
-    pub fn flaws<'t>(
-        &'t self,
-        at: usize,
-        agreed: &Agreed<'_>,
-        text: &'t str,
-        others: &dyn Fn(usize) -> Option<&'t str>,
-        whole: bool,
-    ) -> Vec<Flaw> {
-        let alone = [at];
-        let lines = Some(self.beside(at)).filter(|lines| !lines.is_empty());
-        let lines = lines.unwrap_or(&alone);
-        let source_of = |line: &usize| (self.rows[*line].key, self.rows[*line].source());
-        let sources: Vec<(&str, &str)> = lines.iter().map(source_of).collect();
-        let texts: Vec<(&str, &str)> = lines
-            .iter()
-            .map(|&line| {
-                let said = match line == at {
-                    true => Some(text),
-                    false => others(line).or_else(|| self.rows[line].delivered()),
-                };
-                (self.rows[line].source(), said.unwrap_or_default())
-            })
-            .collect();
-        quality::flaws_by_line(self.pair, &texts, &agreed.rules(&sources))
-            .into_iter()
-            .filter(|(line, _)| whole || lines[*line] == at)
-            .map(|(_, flaw)| flaw)
-            .collect()
-    }
-
-    /// [`Sheet::judge`] beside what other lines of the row's text become,
-    /// for the text as a `whole` or for this line of it.
-    pub fn judge_beside<'t>(
-        &'t self,
-        at: usize,
-        agreed: &Agreed<'_>,
-        text: &'t str,
-        others: &dyn Fn(usize) -> Option<&'t str>,
-        whole: bool,
-    ) -> Verdict {
-        let row = &self.rows[at];
-        let source = row.source();
-        let issues = validate::check(
-            &Validator::default(),
-            row.base.rule,
-            row.file,
-            row.key,
-            source,
-            text,
-        );
+    pub fn judge(&self, at: usize, agreed: &Agreed<'_>, text: &str) -> Verdict {
+        let row = self.rows[at].at;
+        let issues = validate::check(&Validator::default(), row, text);
         let mut verdict = Verdict::default();
         for issue in issues {
             if issue.blocking {
@@ -270,12 +248,12 @@ impl<'a> Sheet<'a> {
                 });
             }
         }
-        let flaws = self.flaws(at, agreed, text, others, whole);
+        let flaws = self.flaws(at, agreed, text);
         verdict.doubts.extend(flaws.into_iter().map(|flaw| Doubt {
             message: flaw.to_string(),
             kind: Kind::Flaw(flaw),
         }));
-        if translation_filler(&self.pair.target, source, text)
+        if translation_filler(&self.pair.target, row.source, text)
             == Some(TranslationFiller::BlankOrCopied)
         {
             verdict.doubts.push(Doubt {
@@ -287,6 +265,38 @@ impl<'a> Sheet<'a> {
         }
         verdict
     }
+}
+
+/// The one of its lines' `statuses` that a text of several has.
+fn worst(statuses: impl Iterator<Item = EntryStatus>) -> EntryStatus {
+    let rank = |status: &EntryStatus| match status {
+        EntryStatus::Skipped => 0,
+        EntryStatus::TmHit | EntryStatus::Previous => 1,
+        EntryStatus::Passed => 2,
+        EntryStatus::Warning => 3,
+        EntryStatus::Pending => 4,
+        EntryStatus::Failed => 5,
+    };
+    statuses.max_by_key(rank).unwrap_or(EntryStatus::Pending)
+}
+
+/// What a row says and what was found in it, from its lines as they stand.
+fn joined(now: Vec<Current<'_>>) -> (Option<Cow<'_, str>>, Cow<'_, [String]>) {
+    if now.len() == 1 {
+        let line = now.into_iter().next().expect("one of them");
+        return (line.translated, line.errors);
+    }
+    let text: Option<Vec<&str>> = now.iter().map(|line| line.translated.as_deref()).collect();
+    let mut errors: Vec<String> = Vec::new();
+    for error in now.iter().flat_map(|line| line.errors.iter()) {
+        if !errors.contains(error) {
+            errors.push(error.clone());
+        }
+    }
+    (
+        text.map(|text| Cow::Owned(lines::joined(text))),
+        Cow::Owned(errors),
+    )
 }
 
 /// `text` with the codes it shares with `source` as that one's tokens. A

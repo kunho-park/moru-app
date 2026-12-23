@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::job::{JobDir, JobError, JobState, UsageTotals, source_digest, write_atomic};
 use crate::lane::{EntryResult, EntryStatus, LaneFile, LaneOutcome, Stats, Stop};
+use crate::texts;
 
 /// The decision, kept in the job's folder.
 pub const FILE_NAME: &str = "previous.json";
@@ -239,18 +240,14 @@ impl Previous {
                 else {
                     continue;
                 };
-                let offered: Entries = plan
-                    .reuse
-                    .iter()
-                    .filter(|(key, _)| {
-                        rows.get(*key).is_some_and(|text| {
-                            Some(text) == scanned[id].get(*key) && !previous.covers(&file.path, key)
-                        })
-                    })
-                    .map(|(key, text)| (key.clone(), text.clone()))
-                    .collect();
+                let offered = |key: &str| {
+                    let same = rows.get(key) == scanned[id].get(key);
+                    plan.reuse
+                        .get(key)
+                        .filter(|_| same && !previous.covers(&file.path, key))
+                };
                 for (key, text) in passing(target, &file.path, rows, offered) {
-                    let entry = &locked.entries()[&key];
+                    let entry = &locked.entries()[plan.lines.get(&key).unwrap_or(&key)];
                     let row = Row {
                         source: source_digest(&rows[&key]),
                         text,
@@ -314,7 +311,10 @@ impl Previous {
         }
         let mut rows = 0;
         for (file, (new, same)) in files.iter().zip(offered) {
-            let mut kept = passing(&pair.target, &file.path, &file.source, new);
+            // A text can be part new and part as it was.
+            let offered = |key: &str| new.get(key).or_else(|| same.get(key));
+            let passed = passing(&pair.target, &file.path, &file.source, offered);
+            let mut kept: Entries = passed.into_iter().collect();
             kept.extend(same);
             if kept.is_empty() {
                 continue;
@@ -361,6 +361,13 @@ impl Previous {
                 file
             })
             .collect()
+    }
+
+    /// The translation to keep for `row` while its source is still the same:
+    /// of a text, when there is one of every line.
+    pub(crate) fn text(&self, row: texts::Row<'_>) -> Option<String> {
+        self.rows.get(row.file)?;
+        row.whole(|key, source| Some(&self.get(row.file, key, source)?.text))
     }
 
     /// Rows kept, over every file.
@@ -462,38 +469,55 @@ pub fn finish(job: &mut JobDir, files: &[LaneFile], previous: &Previous) -> Resu
 
 /// The offered rows the checks a fresh answer goes through accept: no
 /// broken placeholder or colour code, nothing the writer of `path` refuses,
-/// and no copied or untranslated text.
-fn passing(target: &str, path: &str, sources: &Entries, offered: Entries) -> Vec<(String, String)> {
-    if offered.is_empty() {
+/// and no copied or untranslated text. Of a text that is several rows all
+/// pass or none.
+fn passing<'o>(
+    target: &str,
+    path: &str,
+    rows: &Entries,
+    offered: impl Fn(&str) -> Option<&'o String>,
+) -> Vec<(String, String)> {
+    let (texts, lines) = texts::joined(path, rows);
+    let rule = RowRule::of(path);
+    let mut offers: Vec<(texts::Row<'_>, String)> = Vec::new();
+    let (mut sources, mut translations) = (Entries::new(), Entries::new());
+    for (key, source) in &texts {
+        let row = texts::Row {
+            file: path,
+            rule,
+            key,
+            source,
+            lines: texts::keys(Some(&lines), key),
+        };
+        let text = row.whole(|key, source| Some(placeholder::repair(source, offered(key)?)));
+        let Some(text) = text else {
+            continue;
+        };
+        if let Ok((source, text)) = row.beside(&text) {
+            sources.insert(key.clone(), source.into_owned());
+            translations.insert(key.clone(), text.into_owned());
+        }
+        offers.push((row, text));
+    }
+    if offers.is_empty() {
         return Vec::new();
     }
-    let offered: Entries = offered
-        .into_iter()
-        .map(|(key, text)| {
-            let text = placeholder::repaired(&sources[&key], text);
-            (key, text)
-        })
-        .collect();
-    let originals: Entries = offered
-        .keys()
-        .map(|key| (key.clone(), sources[key].clone()))
-        .collect();
-    let rule = RowRule::of(path);
     let broken: HashSet<String> = Validator::new(None)
-        .validate(&originals, &offered)
+        .validate(&sources, &translations)
         .issues
         .into_iter()
         .filter(|issue| issue.severity == Severity::Error)
         .map(|issue| issue.key)
         .collect();
-    offered
-        .into_iter()
-        .filter(|(key, text)| {
-            let source = &originals[key];
-            !broken.contains(key)
-                && translation_filler(target, source, text).is_none()
-                && rule.refusals(path, key, source, text).is_empty()
-        })
+    let passed = offers.iter().filter(|(row, text)| {
+        !broken.contains(row.key)
+            && translation_filler(target, row.source, text).is_none()
+            && row.refusals(text).is_empty()
+    });
+    passed
+        .filter_map(|(row, text)| row.split(text))
+        .flatten()
+        .map(|(key, _, text)| (key.to_owned(), text.to_owned()))
         .collect()
 }
 

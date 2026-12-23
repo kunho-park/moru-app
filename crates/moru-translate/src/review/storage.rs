@@ -3,14 +3,17 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
+use moru_core::lines;
 use moru_core::output::RowRule;
 use moru_core::placeholder;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::job::{JOB_FILE, JobDir, JobError, JobRecord, RESULT_FILE, source_digest};
 use crate::lane::{EntryResult, EntryStatus};
+use crate::texts::Row;
 
 use super::{FindingCategory, ReviewBatch, ReviewError, ReviewedBy, RowId, validate};
 
@@ -106,9 +109,58 @@ pub(crate) struct BaseRow {
     pub errors: Vec<String>,
     /// What the writer of the row's file takes.
     pub rule: RowRule,
+    /// The text it is a line of, when that is several rows.
+    pub text: Option<Arc<BaseText>>,
+}
+
+/// A text that its file has in several rows ([`moru_core::lines`]), as the
+/// run left it.
+pub(crate) struct BaseText {
+    /// The keys of its lines.
+    pub lines: Vec<String>,
+    /// Another one as soon as a line has another source or translation.
+    digest: String,
+}
+
+/// Tell the lines of each text in the file at `path` of it. One of which only
+/// some lines are the pack's own was translated row by row.
+fn join_lines(path: &str, rows: &mut IndexMap<String, BaseRow>) {
+    let entries = rows
+        .iter()
+        .map(|(key, row)| (key.as_str(), row.source.as_str()));
+    for text in lines::texts(path, entries) {
+        let lines = || text.iter().filter_map(|&at| rows.get_index(at));
+        let own = lines().filter(|(_, row)| row.status == EntryStatus::Skipped);
+        if ![0, text.len()].contains(&own.count()) {
+            continue;
+        }
+        let mut whole = String::new();
+        for (_, row) in lines() {
+            let translated = row.translated.as_deref().unwrap_or_default();
+            whole.extend([row.source.as_str(), "\u{1f}", translated, "\u{1e}"]);
+        }
+        let whole = Arc::new(BaseText {
+            lines: lines().map(|(key, _)| key.clone()).collect(),
+            digest: source_digest(&whole),
+        });
+        for at in text {
+            rows[at].text = Some(Arc::clone(&whole));
+        }
+    }
 }
 
 impl BaseRow {
+    /// The row by itself.
+    pub fn row<'r>(&'r self, file: &'r str, key: &'r str) -> Row<'r> {
+        Row {
+            file,
+            rule: self.rule,
+            key,
+            source: &self.source,
+            lines: &[],
+        }
+    }
+
     pub fn id(&self, file: &str, key: &str) -> RowId {
         RowId {
             file: file.to_owned(),
@@ -179,6 +231,7 @@ impl Snapshot {
                 status: entry.status,
                 errors: entry.errors,
                 rule,
+                text: None,
             };
             if keys.insert(entry.key, row).is_some() {
                 return Err(JobError::Corrupt(path, "duplicate result file/key".to_owned()).into());
@@ -186,6 +239,9 @@ impl Snapshot {
         }
         // What was left out since the run is not part of the job any more.
         files.retain(|file, _| !record.options.leaves_out(file));
+        for (file, rows) in &mut files {
+            join_lines(file, rows);
+        }
         let journal = Journal::load(job, &record)?;
         Ok(Self {
             record,
@@ -208,6 +264,25 @@ pub(crate) struct HeldRow {
     pub text: String,
 }
 
+/// A row with a text of its own to keep.
+fn held_row(state: &State<'_>, file: &str, key: &str, row: &BaseRow) -> Option<HeldRow> {
+    let current = state.current(file, key, row);
+    if current.edit.is_none() {
+        current.delivered()?;
+    }
+    Some(HeldRow {
+        base: EntryResult {
+            file: file.to_owned(),
+            key: key.to_owned(),
+            source_text: row.source.clone(),
+            translated_text: row.translated.clone(),
+            status: row.status,
+            errors: row.errors.clone(),
+        },
+        text: current.translated?.into_owned(),
+    })
+}
+
 impl Held {
     pub(super) fn load(job: &JobDir) -> Result<Self, ReviewError> {
         let mut held = Held::default();
@@ -217,26 +292,23 @@ impl Held {
         let Snapshot { files, journal, .. } = Snapshot::load_reviewable(job)?;
         let state = journal.replay()?;
         for (&file, keys) in &state.files {
+            let Some(rows) = files.get(file) else {
+                continue;
+            };
             for (&key, history) in keys {
-                if let Some(row) = files.get(file).and_then(|rows| rows.get(key))
-                    && let Some(Standing { edit, .. }) = history.standing(row)
-                {
-                    let base = EntryResult {
-                        file: file.to_owned(),
-                        key: key.to_owned(),
-                        source_text: row.source.clone(),
-                        translated_text: row.translated.clone(),
-                        status: row.status,
-                        errors: row.errors.clone(),
-                    };
-                    held.0.entry(file.to_owned()).or_default().insert(
-                        key.to_owned(),
-                        HeldRow {
-                            base,
-                            text: placeholder::repair(&row.source, &edit.text).into_owned(),
-                        },
-                    );
-                }
+                let Some(row) = rows.get(key).filter(|row| history.standing(row).is_some()) else {
+                    continue;
+                };
+                // The other lines of its text stay with it.
+                let lines = row.text.as_deref().map_or(&[][..], |text| &text.lines);
+                let whole = lines
+                    .iter()
+                    .map(|key| held_row(&state, file, key, &rows[key]));
+                let whole: Option<Vec<_>> = whole.collect();
+                let own = || held_row(&state, file, key, row).into_iter().collect();
+                let whole = whole.filter(|lines| !lines.is_empty()).unwrap_or_else(own);
+                let held = held.0.entry(file.to_owned()).or_default();
+                held.extend(whole.into_iter().map(|row| (row.base.key.clone(), row)));
             }
         }
         Ok(held)
@@ -265,15 +337,23 @@ pub(crate) struct Baseline {
 
 impl Baseline {
     pub fn of(row: &BaseRow) -> Self {
+        let line = || row.translated.as_deref().map(source_digest);
         Self {
             status: row.status,
-            text_digest: row.translated.as_deref().map(source_digest),
+            text_digest: row
+                .text
+                .as_ref()
+                .map(|text| text.digest.clone())
+                .or_else(line),
         }
     }
 
     pub fn matches(&self, row: &BaseRow) -> bool {
+        let of_text = |text: &Arc<BaseText>| self.text_digest.as_ref() == Some(&text.digest);
         self.status == row.status
-            && self.text_digest == row.translated.as_deref().map(source_digest)
+            && (row.text.as_ref().is_some_and(of_text)
+                // A line from before its text was one, or a row of its own.
+                || self.text_digest == row.translated.as_deref().map(source_digest))
     }
 }
 
@@ -379,6 +459,22 @@ impl<'a> Current<'a> {
         let Standing { edit, by } = self.edit?;
         Some((edit, by?))
     }
+
+    /// What that was about.
+    pub fn category(&self) -> Option<FindingCategory> {
+        let (edit, _) = self.corrected()?;
+        Some(edit.category.unwrap_or(FindingCategory::Translation))
+    }
+
+    /// The text the game would show.
+    pub fn delivered(&self) -> Option<Cow<'a, str>> {
+        let unusable = matches!(self.status, EntryStatus::Failed | EntryStatus::Pending);
+        let text = self
+            .translated
+            .as_ref()
+            .filter(|text| !unusable && !text.is_empty());
+        text.cloned()
+    }
 }
 
 fn settled(warnings: &[String]) -> EntryStatus {
@@ -428,7 +524,7 @@ impl State<'_> {
             return current;
         };
         if status == EntryStatus::Failed {
-            if validate::only_miscounted(base.rule, file, key, &base.source, text, errors) {
+            if validate::only_miscounted(base.row(file, key), text, errors) {
                 let left: Vec<String> = errors
                     .iter()
                     .filter(|message| !validate::is_miscount(message))
@@ -438,7 +534,12 @@ impl State<'_> {
                 current.errors = Cow::Owned(left);
             }
         } else if status != EntryStatus::Pending {
-            let mut refused = base.rule.refusals(file, key, &base.source, text);
+            let refusals = match base.text {
+                // Its colours may be in another line of the text.
+                Some(_) => RowRule::refusals_of_line,
+                None => RowRule::refusals,
+            };
+            let mut refused = refusals(base.rule, file, key, &base.source, text);
             if !refused.is_empty() {
                 refused.extend(errors.iter().cloned());
                 current.status = EntryStatus::Failed;
@@ -586,7 +687,8 @@ impl Journal {
         Ok(batch)
     }
 
-    pub fn undo(&mut self, batch_id: u64) -> Result<ReviewBatch, ReviewError> {
+    /// `files` tells which rows are lines of one text: they go back together.
+    pub fn undo(&mut self, batch_id: u64, files: &BaseFiles) -> Result<ReviewBatch, ReviewError> {
         let edits = self
             .batch(batch_id)
             .ok_or(ReviewError::UnknownBatch(batch_id))?;
@@ -594,14 +696,20 @@ impl Journal {
         if state.undone.contains(&batch_id) {
             return Err(ReviewError::AlreadyUndone(batch_id));
         }
+        let last = |file: &str, key: &str| {
+            let (id, _) = state.row(file, key)?.edits.last()?;
+            Some(*id)
+        };
         let changed_since: Vec<usize> = edits
             .iter()
             .enumerate()
             .filter(|(_, edit)| {
-                let last = state
-                    .row(&edit.id.file, &edit.id.key)
-                    .and_then(|row| row.edits.last());
-                last.is_none_or(|(id, _)| *id != batch_id)
+                let (file, key) = (edit.id.file.as_str(), edit.id.key.as_str());
+                let row = files.get(file).and_then(|rows| rows.get(key));
+                let text = row.and_then(|row| row.text.as_deref());
+                let lines = text.map_or(&[][..], |text| &text.lines);
+                last(file, key) != Some(batch_id)
+                    || lines.iter().any(|key| last(file, key) > Some(batch_id))
             })
             .map(|(index, _)| index)
             .collect();

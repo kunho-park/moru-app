@@ -315,6 +315,8 @@ const words = {
   terms_model: ['용어', 'Terminology', '用語', '术语'],
   review_model: ['검수', 'Review', '確認', '审校'],
   review_merge_model: ['검수 정리', 'Merge reviews', '確認の統合', '合并审校'],
+  brief: ['모드팩 파악', 'Pack brief', 'Modpack の把握', '整合包概要'],
+  named: ['이름 결정', 'Name settled', '名前の決定', '名称已定'],
   model_switched: ['대체 모델', 'Fallback model', '代替モデル', '备用模型'],
   remote_batches: ['배치 API', 'Batch API', 'バッチ API', '批量 API'],
   summarize_model: ['요약', 'Summarize', '要約', '摘要'],

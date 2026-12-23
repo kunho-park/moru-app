@@ -143,6 +143,7 @@ fn a_page_that_changed_its_macros_keeps_the_source_and_the_rest_is_written() {
             ("pages[1].text", "착륙선에서 $(k:jump) 키를 누르세요."),
             ("pages[2].title", "집으로 돌아가기"),
         ]),
+        &Entries::new(),
     )
     .unwrap();
     assert_eq!(

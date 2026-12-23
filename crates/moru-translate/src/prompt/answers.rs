@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::json_repair;
@@ -144,12 +145,20 @@ pub fn parse_translations(answer: &str) -> Result<IndexMap<String, String>, Pars
     Ok(lines)
 }
 
-/// One rendering of a term, and the meaning it is for when there are two.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One rendering of a term.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rendering {
     pub to: String,
+    /// The meaning it is for when there are two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
+    /// Why it is called so, in a few words for the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
+
+/// A reason stands beside a name, not instead of it.
+const MAX_WHY_CHARS: usize = 60;
 
 /// The decisions of a call on terms by number: its renderings, none for
 /// what is no term. A number that is not there was not decided.
@@ -158,16 +167,14 @@ pub fn parse_decisions(answer: &str) -> Result<IndexMap<String, Vec<Rendering>>,
         .and_then(rows)
         .ok_or_else(|| unreadable(answer))?;
     let one = |value: Value| {
-        let when = match &value {
-            Value::Object(object) => object
-                .get("when")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|when| !when.is_empty())
-                .map(str::to_owned),
-            _ => None,
+        let said = |name: &str| {
+            let said = value.get(name)?.as_str()?;
+            let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!said.is_empty()).then_some(said)
         };
-        text_of(value).map(|to| Rendering { to, when })
+        let when = said("when");
+        let why = said("why").map(|why| why.chars().take(MAX_WHY_CHARS).collect());
+        text_of(value).map(|to| Rendering { to, when, why })
     };
     Ok(rows
         .into_iter()
@@ -178,5 +185,17 @@ pub fn parse_decisions(answer: &str) -> Result<IndexMap<String, Vec<Rendering>>,
             };
             Some((row_id(&key)?, renderings))
         })
+        .collect())
+}
+
+/// What a call that only changes some rows wants changed, by number. An
+/// empty object changes nothing.
+pub fn parse_changes(answer: &str) -> Result<IndexMap<String, Rendering>, ParseError> {
+    if matches!(json_repair::parse(answer), Some(Value::Object(object)) if object.is_empty()) {
+        return Ok(IndexMap::new());
+    }
+    let decisions = parse_decisions(answer)?.into_iter();
+    Ok(decisions
+        .filter_map(|(id, renderings)| Some((id, renderings.into_iter().next()?)))
         .collect())
 }

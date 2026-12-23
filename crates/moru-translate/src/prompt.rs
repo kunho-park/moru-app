@@ -22,7 +22,9 @@ use moru_core::quality::{Mention, mention};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use answers::{ParseError, Rendering, parse_decisions, parse_object, parse_translations};
+pub use answers::{
+    ParseError, Rendering, parse_changes, parse_decisions, parse_object, parse_translations,
+};
 pub use languages::language;
 
 /// Which instructions a model gets. Local models are small: they follow a
@@ -66,6 +68,7 @@ pub struct Messages {
 const TRANSLATE: &str = include_str!("../prompts/translate.md");
 const TRANSLATE_LOCAL: &str = include_str!("../prompts/translate_local.md");
 const TERMS: &str = include_str!("../prompts/terms.md");
+const NAMES: &str = include_str!("../prompts/names.md");
 const QUESTIONS: &str = include_str!("../prompts/questions.md");
 const BRIEF: &str = include_str!("../prompts/brief.md");
 const REVIEW: &str = include_str!("../prompts/review.md");
@@ -201,7 +204,6 @@ fn section(text: &mut String, title: &str, body: &str) {
 /// A row to translate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
-    /// `3`, or `3.1` and `3.2` for two lines of one text.
     pub id: String,
     /// Its key, for whoever watches the calls.
     pub key: String,
@@ -252,42 +254,18 @@ impl Ask {
             })
     }
 
-    /// The same call for only the rows `keep` wants. A row that goes stays
-    /// in sight when it is a line of the same text as one that is kept.
-    pub fn only(&self, keep: impl Fn(&str) -> bool, now: &IndexMap<String, String>) -> Ask {
-        let text_of = |id: &str| id.split_once('.').map(|(text, _)| text.to_owned());
-        let texts: Vec<String> = self
-            .rows()
-            .filter(|row| keep(&row.id))
-            .filter_map(|row| text_of(&row.id))
-            .collect();
-        let line = |line: &Line| match line {
-            Line::Row(row) if !keep(&row.id) => {
-                text_of(&row.id).filter(|text| texts.contains(text))?;
-                Some(match now.get(&row.id) {
-                    Some(translated) => Line::Settled {
-                        source: row.text.clone(),
-                        translated: translated.clone(),
-                    },
-                    None => Line::Elsewhere {
-                        source: row.text.clone(),
-                    },
-                })
-            }
-            line => Some(line.clone()),
-        };
-        let passages = self.passages.iter().filter(|passage| {
-            passage
-                .lines
-                .iter()
-                .any(|line| matches!(line, Line::Row(row) if keep(&row.id)))
-        });
+    /// The same call for only the rows `keep` wants.
+    pub fn only(&self, keep: impl Fn(&str) -> bool) -> Ask {
+        let wanted = |line: &&Line| matches!(line, Line::Row(row) if keep(&row.id));
+        let stays = |line: &&Line| !matches!(line, Line::Row(row) if !keep(&row.id));
+        let passages = self.passages.iter();
+        let passages = passages.filter(|passage| passage.lines.iter().any(|line| wanted(&line)));
         Ask {
             names: self.names.clone(),
             passages: passages
                 .map(|passage| Passage {
                     heading: passage.heading.clone(),
-                    lines: passage.lines.iter().filter_map(line).collect(),
+                    lines: passage.lines.iter().filter(stays).cloned().collect(),
                 })
                 .collect(),
         }
@@ -563,6 +541,9 @@ pub struct TermsAsk<'a> {
     pub style: &'a str,
     /// What the pack is about.
     pub brief: &'a str,
+    /// Names of the game with the candidates' words in them, and how it
+    /// calls them.
+    pub official: &'a str,
     /// Names already decided that the candidates share words with
     /// ([`names`]).
     pub decided: &'a str,
@@ -571,7 +552,11 @@ pub struct TermsAsk<'a> {
 }
 
 pub fn terms(ask: &TermsAsk<'_>) -> Messages {
-    let mut system = filled(TERMS, ask.source, ask.target);
+    settling(TERMS, ask, "Candidates")
+}
+
+fn settling(template: &str, ask: &TermsAsk<'_>, title: &str) -> Messages {
+    let mut system = filled(template, ask.source, ask.target);
     section(
         &mut system,
         &language(ask.target),
@@ -580,12 +565,21 @@ pub fn terms(ask: &TermsAsk<'_>) -> Messages {
     section(&mut system, "What the person asked for", ask.style);
     section(&mut system, "This pack", ask.brief);
     let mut user = String::new();
+    if !ask.official.is_empty() {
+        let _ = writeln!(user, "## Words in Minecraft's own names\n{}", ask.official);
+    }
     if !ask.decided.is_empty() {
         user.push_str(ask.decided);
         user.push('\n');
     }
-    let _ = write!(user, "## Candidates\n{}", ask.candidates.trim_end());
+    let _ = write!(user, "## {title}\n{}", ask.candidates.trim_end());
     Messages { system, user }
+}
+
+/// Read the settled names over as one table, which is what `ask` has for
+/// candidates: a new name for each row that needs one ([`parse_changes`]).
+pub fn names_again(ask: &TermsAsk<'_>) -> Messages {
+    settling(NAMES, ask, "Names")
 }
 
 /// Settle what came out more than one way while the rows were translated.

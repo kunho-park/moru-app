@@ -2,11 +2,16 @@
 //! model's answer and the review screen all ask here, so a row can't pass one
 //! of them and stop another.
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use indexmap::IndexMap;
 
 use super::{datapack, ftb, kubejs, menu, narrative};
 use crate::handlers::{self, Handler};
+use crate::lines;
 use crate::parsers::Entries;
+use crate::placeholder;
 
 /// What the writer of one source file takes for its rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,12 +36,57 @@ impl RowRule {
         })
     }
 
+    /// [`RowRule::refusals`] of a line whose text goes on in others: its
+    /// colours may be there.
+    pub fn refusals_of_line(
+        self,
+        path: &str,
+        key: &str,
+        source: &str,
+        target: &str,
+    ) -> Vec<String> {
+        let (source, target) = (lines::unstyled(source), lines::unstyled(target));
+        self.refusals(path, key, &source, &target)
+    }
+
+    /// [`RowRule::refusals`] of a whole text ([`lines::texts`]) from its
+    /// lines (`key, source, target`): each has to do as a line, and all of
+    /// them have the colours of the source.
+    pub fn refusals_of_text(self, path: &str, text: &[(&str, &str, &str)]) -> Vec<String> {
+        if !self.applies()
+            || text
+                .iter()
+                .all(|(key, source, target)| self.refusals(path, key, source, target).is_empty())
+        {
+            return Vec::new();
+        }
+        let mut refusals: Vec<String> = Vec::new();
+        for (key, source, target) in text {
+            for refusal in self.refusals_of_line(path, key, source, target) {
+                if !refusals.contains(&refusal) {
+                    refusals.push(refusal);
+                }
+            }
+        }
+        let sources: Vec<&str> = text.iter().map(|line| line.1).collect();
+        let targets: Vec<&str> = text.iter().map(|line| line.2).collect();
+        match lines::as_rows(&sources, &targets) {
+            Ok((source, target)) => {
+                let mut colours = Reasons::default();
+                colours.literals(styles(&source), styles(&target));
+                refusals.extend(colours.0);
+            }
+            Err(unlike) => refusals.push(unlike.to_string()),
+        }
+        refusals
+    }
+
     /// Drops the lines of a pack's own translation the writer would refuse,
     /// so they are translated anew. Books are paired page by page, and one
     /// with a page more or less than the source answers to other pages from
     /// some point on: there the refused page takes the ones after it along.
     pub(crate) fn retain_writable(self, path: &str, source: &Entries, existing: &mut Entries) {
-        let refused: Vec<usize> = existing
+        let mut refused: Vec<usize> = existing
             .iter()
             .enumerate()
             .filter(|(_, (key, text))| {
@@ -49,6 +99,18 @@ impl RowRule {
         if refused.is_empty() {
             return;
         }
+        // The lines of a text go or stay together.
+        for text in texts_in(path, source, existing) {
+            let places = || text.iter().filter_map(|line| existing.get_index_of(line.0));
+            if !places().any(|at| refused.contains(&at)) {
+                continue;
+            }
+            refused.retain(|at| !places().any(|line| line == *at));
+            if !self.refusals_of_text(path, &text).is_empty() {
+                refused.extend(places());
+            }
+        }
+        refused.sort_unstable();
         let mut shifted: Vec<(String, usize)> = Vec::new();
         for &at in &refused {
             let (key, _) = existing.get_index(at).expect("an index of this map");
@@ -73,6 +135,27 @@ impl RowRule {
     }
 }
 
+/// The texts of `sources` that are several rows and have a translation of
+/// every line: `key, source, translation` line by line.
+fn texts_in<'t>(
+    path: &str,
+    sources: &'t Entries,
+    translated: &'t Entries,
+) -> Vec<Vec<(&'t str, &'t str, &'t str)>> {
+    let rows = sources
+        .iter()
+        .map(|(key, text)| (key.as_str(), text.as_str()));
+    let line = |at: &usize| {
+        let (key, source) = sources.get_index(*at)?;
+        let target = translated.get(key)?;
+        Some((key.as_str(), source.as_str(), target.as_str()))
+    };
+    lines::texts(path, rows)
+        .into_iter()
+        .filter_map(|text| text.iter().map(line).collect())
+        .collect()
+}
+
 /// The list a key goes through first and its place there: `pages[2].text`.
 fn page_of(key: &str) -> Option<(&str, usize)> {
     let (list, rest) = key.split_once('[')?;
@@ -90,6 +173,15 @@ fn pages(entries: &Entries, list: &str) -> Option<usize> {
         .max()
 }
 
+/// The colours and styles of `text`, in order.
+fn styles(text: &str) -> impl Iterator<Item = &str> {
+    let codes = placeholder::pieces(text).into_iter();
+    codes.filter_map(|piece| match piece {
+        placeholder::Piece::Code(code) if code.starts_with(['§', '&']) => Some(code),
+        _ => None,
+    })
+}
+
 fn refusals(handler: Handler, path: &str, key: &str, source: &str, target: &str) -> Vec<String> {
     let mut reasons = Reasons::default();
     if target == source {
@@ -99,6 +191,8 @@ fn refusals(handler: Handler, path: &str, key: &str, source: &str, target: &str)
         reasons.0.push("translation is empty".to_owned());
         return reasons.0;
     }
+    let (source, target) = placeholder::without_letter_colours(source, target);
+    let (source, target) = (&*source, &*target);
     match handler {
         Handler::Menu => menu::check(path, key, source, target, &mut reasons),
         Handler::Datapack => datapack::check(path, key, source, target, &mut reasons),
@@ -200,16 +294,30 @@ pub(super) struct Picks<'a> {
     handler: Handler,
     path: &'a str,
     translated: &'a Entries,
+    /// Why none of the lines of a text is written, for each line of one that
+    /// is several rows; nothing when all are.
+    texts: HashMap<&'a str, Rc<Vec<String>>>,
     pub(super) taken: usize,
     pub(super) refused: Vec<(String, Vec<String>)>,
 }
 
 impl<'a> Picks<'a> {
-    pub(super) fn new(handler: Handler, path: &'a str, translated: &'a Entries) -> Self {
+    pub(super) fn new(
+        handler: Handler,
+        path: &'a str,
+        translated: &'a Entries,
+        sources: &'a Entries,
+    ) -> Self {
+        let mut texts = HashMap::new();
+        for text in texts_in(path, sources, translated) {
+            let refusals = Rc::new(RowRule(Some(handler)).refusals_of_text(path, &text));
+            texts.extend(text.iter().map(|(key, _, _)| (*key, Rc::clone(&refusals))));
+        }
         Picks {
             handler,
             path,
             translated,
+            texts,
             taken: 0,
             refused: Vec::new(),
         }
@@ -222,7 +330,10 @@ impl<'a> Picks<'a> {
             .translated
             .get(key)
             .filter(|target| target.as_str() != source)?;
-        let reasons = refusals(self.handler, self.path, key, source, target);
+        let reasons = match self.texts.get(key) {
+            Some(refusals) => refusals.to_vec(),
+            None => refusals(self.handler, self.path, key, source, target),
+        };
         if reasons.is_empty() {
             self.taken += 1;
             return Some(target);

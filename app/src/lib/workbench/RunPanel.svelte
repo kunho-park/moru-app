@@ -172,6 +172,8 @@
             {/if}
             {#if message.event === 'preparing' && message.done != null}
               <p class="mono subtle">{wb.number(message.done)}{message.total != null ? ` / ${wb.number(message.total)}` : ''}</p>
+            {:else if message.event === 'named'}
+              <p class="factline">{message.source} → {message.target}</p>
             {:else if message.event === 'plan'}
               <p class="factline">{wb.text.strings} {wb.number(message.total)} · {wb.text.settled} {wb.number(message.settled)}</p>
             {:else if message.event === 'batch_started'}

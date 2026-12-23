@@ -5,11 +5,11 @@
 //! already settled or paid for is in the job's folder, so a run goes on
 //! where the last one ended, whatever ended it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 use moru_core::entry::in_target_language;
@@ -25,7 +25,7 @@ use moru_core::tm::Tm;
 use serde_json::json;
 
 use crate::brief::{self, Brief, BriefRun};
-use crate::context;
+use crate::context::{self, QuestOrder};
 use crate::finish::{self, Finishing};
 use crate::job::{
     CheckpointState, JobControl, JobDir, JobError, JobRecord, JobState, Pause, PauseReason,
@@ -39,10 +39,11 @@ use crate::model::TranslationModel;
 use crate::model::probe::Probe;
 use crate::previous::Previous;
 use crate::result;
-use crate::review::{Review, ReviewError};
+use crate::review::{Held, Review, ReviewError};
 use crate::sources::{TermSource, TmMemory, glossary_version};
 use crate::terms::curate::{CurateRun, curate_job};
 use crate::terms::{LedgerEntry, TermLog};
+use crate::texts::Texts;
 
 /// Extracted game text and paths that cannot be parsed or installed.
 pub fn lane_files(
@@ -476,6 +477,7 @@ async fn pipeline(
             () = follow(dir, record, control, asked) => {
                 unreachable!("it follows until the run ends")
             }
+            () = told.pace() => unreachable!("it goes on until the run ends"),
         }
     };
     let Ended {
@@ -615,6 +617,18 @@ struct Stages<'a> {
     before: UsageTotals,
 }
 
+/// What a run translates, and what it goes by.
+struct LaneRun<'r> {
+    texts: &'r Texts<'r>,
+    scenes: &'r [Scene],
+    brief: Option<&'r Brief>,
+    terms: &'r dyn TermSource,
+    memory: Option<&'r TmMemory>,
+    previous: Option<&'r Previous>,
+    held: &'r Held,
+    state: &'r CheckpointState,
+}
+
 impl Stages<'_> {
     async fn run(self, source: Source<'_>) -> Result<Ended, JobError> {
         let Source {
@@ -643,13 +657,23 @@ impl Stages<'_> {
             (true, Some(_)) => Before::Whole,
         };
         let stopped = |stop| self.stopped(stop, before);
+        // Unreadable, its history stays for the review desk to report.
+        let held = Review::new(&self.job).held().unwrap_or_default();
+        let target = &self.job.record.target;
+        let keeps = |file: &str, key: &str, source: &str| held.contains(file, key, source);
+        let texts = Texts::of(files, target, keeps);
         // A row an earlier version keeps counts as installed: its names bind
         // the new rows, and nothing about it is asked again.
         let installed = previous
             .as_ref()
             .filter(|previous| previous.reused() > 0)
             .map(|previous| previous.as_installed(files));
-        let open = installed.as_deref().unwrap_or(files);
+        let installed = installed
+            .as_deref()
+            .map(|files| Texts::of(files, target, keeps));
+        let open = installed
+            .as_ref()
+            .map_or(&texts.files, |texts| &texts.files);
         let wanted = settled.is_none() && matches!(words, Words::Job { .. });
         // Nor about one the memory answers.
         let remembered = match &words {
@@ -661,7 +685,8 @@ impl Stages<'_> {
             _ => None,
         };
         let open = remembered.as_deref().unwrap_or(open);
-        let scenes = context::scenes(files, scenes);
+        let order = QuestOrder::read(Path::new(&self.job.record.modpack), files);
+        let scenes = context::scenes(&texts.files, scenes, &order);
         let brief = match self.brief(open, &scenes, pack, wanted).await {
             Ok(brief) => brief,
             Err(pause) => return Ok(stopped(self.paused(pause))),
@@ -725,16 +750,17 @@ impl Stages<'_> {
         let outcome = match settled {
             Some(outcome) => outcome,
             None => {
-                self.translate(
-                    files,
-                    &scenes,
-                    brief.as_ref(),
+                let lane = LaneRun {
+                    texts: &texts,
+                    scenes: &scenes,
+                    brief: brief.as_ref(),
                     terms,
                     memory,
-                    previous.as_ref(),
-                    &state,
-                )
-                .await?
+                    previous: previous.as_ref(),
+                    held: &held,
+                    state: &state,
+                };
+                self.translate(lane).await?
             }
         };
         if outcome.stop != Stop::Completed {
@@ -749,7 +775,7 @@ impl Stages<'_> {
         let reviewer = self.crew.reviewer.unwrap_or(self.crew.translator);
         let finishing = Finishing {
             job: &self.job,
-            files,
+            texts: &texts,
             scenes: &scenes,
             brief: brief.map(|brief| brief.text()),
             terms,
@@ -825,7 +851,13 @@ impl Stages<'_> {
         pack: Option<&PackFacts>,
         wanted: bool,
     ) -> Result<Option<Brief>, Pause> {
+        let tell = |brief: &Brief| {
+            (self.events)(&LaneEvent::Brief {
+                brief: brief.clone(),
+            });
+        };
         let saved = Brief::load(&self.job).ok().flatten();
+        saved.iter().for_each(tell);
         if saved.is_some() || !wanted {
             return Ok(saved);
         }
@@ -838,7 +870,9 @@ impl Stages<'_> {
             events: self.events,
             transport: &self.transport,
         };
-        brief::write(&self.job, run).await
+        let brief = brief::write(&self.job, run).await?;
+        brief.iter().for_each(tell);
+        Ok(brief)
     }
 
     /// Curate a fresh job's vocabulary: the rules it adds to the glossary,
@@ -877,21 +911,9 @@ impl Stages<'_> {
     }
 
     /// Translate what is left.
-    #[allow(clippy::too_many_arguments)]
-    async fn translate(
-        &self,
-        files: &[LaneFile],
-        scenes: &[Scene],
-        brief: Option<&Brief>,
-        terms: &dyn TermSource,
-        memory: Option<&TmMemory>,
-        previous: Option<&Previous>,
-        state: &CheckpointState,
-    ) -> Result<LaneOutcome, JobError> {
+    async fn translate(&self, run: LaneRun<'_>) -> Result<LaneOutcome, JobError> {
         let control = self.control;
         let job = &self.job;
-        // Unreadable, its history stays for the review desk to report.
-        let held = Review::new(job).held().unwrap_or_default();
         let log = TermLog::open(&job.dir);
         let mut options = job.record.options.clone();
         if let Some(limit) = control.concurrency() {
@@ -906,19 +928,19 @@ impl Stages<'_> {
         let lane = Lane::new(
             &config,
             self.crew.translator,
-            terms,
-            memory,
+            run.terms,
+            run.memory,
             control,
             self.events,
             Some(&job.checkpoint),
-            Some(state),
+            Some(run.state),
         )
-        .with_scenes(scenes)
-        .with_brief(brief)
+        .with_scenes(run.scenes)
+        .with_brief(run.brief)
         .with_terms(self.crew.terms, Some(&log))
         .with_spent(control.meter().totals().since(&self.before))
-        .with_previous(previous)
-        .with_held(Some(&held));
+        .with_previous(run.previous)
+        .with_held(Some(run.held));
         let outcome = {
             let mut asked = control.watch_concurrency();
             let ceiling = async {
@@ -930,7 +952,7 @@ impl Stages<'_> {
                 std::future::pending::<()>().await;
             };
             tokio::select! {
-                outcome = lane.run(files) => outcome,
+                outcome = lane.run_texts(run.texts) => outcome,
                 () = ceiling => unreachable!("a pending future never resolves"),
             }
         };
@@ -980,14 +1002,39 @@ fn preparing(phase: &'static str) -> LaneEvent {
     }
 }
 
+/// How long one finished line stays before the next is told.
+const LINE_PACE: Duration = Duration::from_millis(200);
+/// Finished lines that wait to be told; when more come, the older ones go.
+const LINES_WAITING: usize = 40;
+
 /// Passes a run's events on. It says from them how far the translation is,
-/// and remembers the last request's number: every part counts on from it.
+/// spreads the finished lines of a call over the time until the next, and
+/// remembers the last request's number: every part counts on from it.
 struct Told<'a> {
     sink: EventSink<'a>,
     /// What the job used so far. Each part only knows its own calls.
     used: Box<dyn Fn() -> UsageTotals + Send + Sync + 'a>,
     requests: AtomicU64,
     lines: Mutex<Lines>,
+    finished: Mutex<Finished>,
+}
+
+/// Finished lines, one after another.
+#[derive(Default)]
+struct Finished {
+    waiting: VecDeque<LaneEvent>,
+    told: Option<tokio::time::Instant>,
+}
+
+impl Finished {
+    fn next(&mut self) -> Option<LaneEvent> {
+        if self.told.is_some_and(|told| told.elapsed() < LINE_PACE) {
+            return None;
+        }
+        let event = self.waiting.pop_front()?;
+        self.told = Some(tokio::time::Instant::now());
+        Some(event)
+    }
 }
 
 #[derive(Default)]
@@ -1003,6 +1050,22 @@ impl<'a> Told<'a> {
             used: Box::new(used),
             requests: AtomicU64::new(0),
             lines: Mutex::default(),
+            finished: Mutex::default(),
+        }
+    }
+
+    fn finished(&self) -> MutexGuard<'_, Finished> {
+        self.finished.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Tells the lines that wait, for as long as it is polled.
+    async fn pace(&self) {
+        loop {
+            tokio::time::sleep(LINE_PACE).await;
+            let next = self.finished().next();
+            if let Some(event) = next {
+                (self.sink)(&event);
+            }
         }
     }
 
@@ -1010,6 +1073,28 @@ impl<'a> Told<'a> {
         if matches!(event, LaneEvent::Usage { .. }) {
             let usage = (self.used)();
             return (self.sink)(&LaneEvent::Usage { usage });
+        }
+        match event {
+            LaneEvent::EntryDone { .. } => {
+                let next = {
+                    let mut finished = self.finished();
+                    finished.waiting.push_back(event.clone());
+                    if finished.waiting.len() > LINES_WAITING {
+                        finished.waiting.pop_front();
+                    }
+                    finished.next()
+                };
+                return next.iter().for_each(self.sink);
+            }
+            // The line as it was is no news any more.
+            LaneEvent::Corrected { file, key, .. } => {
+                let same = |line: &LaneEvent| {
+                    matches!(line, LaneEvent::EntryDone { file: of, key: at, .. }
+                        if of == file && at == key)
+                };
+                self.finished().waiting.retain(|line| !same(line));
+            }
+            _ => {}
         }
         let stage = match event {
             LaneEvent::BatchStarted { request_id, .. } => {

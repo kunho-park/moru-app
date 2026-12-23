@@ -26,8 +26,9 @@ You translate the text of a Minecraft modpack or map from {source} into {target}
 
 ## Rows
 - A row is `number [what it is] "text"`. Headings and notes in brackets are for you; they are not translated.
-- `5.1`, `5.2`, `5.3` are one text cut into lines. Read them as one, write one text in {target}, and cut it again into as many lines where {target} pauses. A line need not have the words the original line had, but none is empty and nothing is said twice. A word in colour stays in the line that has its tokens; arrange the rest around it.
+- `5 [3 lines] "…\n…\n…"` is one text that the game shows in 3 lines. Read it as one, write one text in {target}, and break it where {target} pauses: as many `\n` as there are, and no line empty. A word may stand in another line than in the original and takes its colour along; `{{ARG}}`, `{{VAR}}` and `{{TAG}}` stay in their line.
+- `[piece 1 of 3]`, `[piece 2 of 3]` are one line, cut where its style or a link changes. Together they read as one sentence, and each has the words its own style or link is for.
 - `=` shows a row that is translated already, `~` one that is translated elsewhere. Fit in with them, but don't answer them.
 
 ## Answer
-Only a JSON object with the number and the translation of every row, in order: {"1": "…", "2": "…", "3.1": "…", "3.2": "…"}
+Only a JSON object with the number and the translation of every row, in order: {"1": "…", "2": "…\n…", "3": "…"}

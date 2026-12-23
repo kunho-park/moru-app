@@ -253,9 +253,9 @@ pub(super) fn questions(
                 .and_then(|naming| naming.renderings.values().flatten().min())
                 .or(rows.first())?;
             let row = &sheet.rows[*first];
-            let settled = agreed.settled(row.key, &thing.name);
+            let settled = agreed.settled(row.at.key, &thing.name);
             // Someone else's word stands, and so does one for each meaning.
-            if settled.len() > 1 || agreed.fixed(row.key, &thing.name).is_some() {
+            if settled.len() > 1 || agreed.fixed(row.at.key, &thing.name).is_some() {
                 return None;
             }
             // Rows that only left what was agreed go back to it.
@@ -301,7 +301,7 @@ pub(super) fn questions(
             let examples = rows.iter().map(|&row| &sheet.rows[row]);
             let examples = examples
                 .filter(|row| row.name.is_none())
-                .filter_map(|row| Some((short(row.source()), short(row.delivered()?))))
+                .filter_map(|row| Some((short(row.at.source), short(row.delivered()?))))
                 .take(EXAMPLES)
                 .collect();
             Some(Question {
@@ -324,8 +324,8 @@ fn mentions(sheet: &Sheet<'_>, rules: &[TermRule]) -> HashMap<(String, Vec<Strin
     let index = StaticTerms::new(rules.to_vec());
     let mut found: HashMap<(String, Vec<String>), Vec<usize>> = HashMap::new();
     for (at, row) in sheet.rows.iter().enumerate() {
-        for rule in index.select([(row.key, row.source())]) {
-            if means(sheet.pair.source.as_str(), row.source(), &rule) {
+        for rule in index.select([(row.at.key, row.at.source)]) {
+            if means(sheet.pair.source.as_str(), row.at.source, &rule) {
                 found
                     .entry((rule.source.to_lowercase(), rule.key_scope))
                     .or_default()

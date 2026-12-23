@@ -29,6 +29,13 @@ pub(crate) fn extract(handler: Handler, path: &str, bytes: &[u8]) -> Result<Entr
     }
 }
 
+/// The IDs in a chapter of an FTB quest book, each with where it is
+/// (`quests[3].tasks[0].id`), in the file's order. A file that can't be read
+/// has none.
+pub fn quest_ids(path: &str, bytes: &[u8]) -> Vec<(String, String)> {
+    ftb::ids(path, bytes).unwrap_or_default()
+}
+
 /// A file with its translations written in, and the rows its writer refused:
 /// their slots keep the source text.
 pub(crate) struct Written {
@@ -38,13 +45,15 @@ pub(crate) struct Written {
     pub(crate) refused: Vec<(String, Vec<String>)>,
 }
 
+/// `sources` tells which of the translated rows are lines of one text.
 pub(crate) fn apply(
     handler: Handler,
     path: &str,
     original: &[u8],
     translated: &Entries,
+    sources: &Entries,
 ) -> Result<Written, String> {
-    let mut picks = Picks::new(handler, path, translated);
+    let mut picks = Picks::new(handler, path, translated, sources);
     let contents = match handler {
         Handler::Menu => menu::apply(path, original, &mut picks),
         Handler::Datapack => datapack::apply(path, original, &mut picks),
@@ -72,7 +81,7 @@ fn written(
 ) -> Result<Vec<u8>, String> {
     let Written {
         contents, refused, ..
-    } = apply(handler, path, original, translated)?;
+    } = apply(handler, path, original, translated, &Entries::new())?;
     match refused.first() {
         Some((key, reasons)) => Err(format!("{key}: {}", reasons.join("; "))),
         None => Ok(contents),

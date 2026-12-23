@@ -85,7 +85,6 @@ export class LiveFlow implements Flow {
   #facts = new SvelteMap<string, JobFacts>();
   /** What was written into the game or a map's copy, by job, the newest first. */
   #placed = new SvelteMap<string, string[]>();
-  #factsSoon = new Set<string>();
   #finished = new SvelteMap<string, Finished>();
   #retrying = $state.raw<DoneView['retry']['running']>(null);
   #retried = $state<number | null>(null);
@@ -289,8 +288,14 @@ export class LiveFlow implements Flow {
       if (!heard) this.#progress.set(id, heard = new JobProgress());
       const job = message.event === 'job' ? message.job : this.wb.jobs.find(job => job.id === id);
       if (job) heard.hear(message, this.#stages(job));
-      // The brief is written and names are settled while the run speaks of something else.
-      if (this.#job === id && (message.event === 'term_message' || (message.event === 'stage' && ['brief', 'terms'].includes(message.stage)))) this.#readFacts(id, 2000);
+      const facts = this.#facts.get(id) ?? { brief: null, names: [], decided: 0 };
+      if (message.event === 'brief') this.#facts.set(id, { ...facts, brief: message });
+      else if (message.event === 'named') {
+        const { source, target, before } = message;
+        const others = facts.names.filter(name => name.source !== source);
+        const known = before !== null || others.length < facts.names.length;
+        this.#facts.set(id, { ...facts, names: [{ source, target }, ...others].slice(0, 60), decided: facts.decided + (known ? 0 : 1) });
+      }
       const { progress, at, counts } = heard;
       // Once a percent is often enough.
       if (progress !== null && Math.floor(progress * 100) !== Math.floor((this.#kept[id]?.progress ?? -1) * 100)) {
@@ -313,14 +318,10 @@ export class LiveFlow implements Flow {
     if (this.#stopping?.id === job.id) this.#stopping = null;
     this.#follow(job);
   }
-  /** Once for all that happens until then. */
-  #readFacts(id: string, after: number): void {
-    if (this.#factsSoon.has(id)) return;
-    this.#factsSoon.add(id);
-    setTimeout(() => {
-      this.#factsSoon.delete(id);
-      this.wb.client.call('job_facts', { id }).then(facts => { if (facts) this.#facts.set(id, facts); }, () => {});
-    }, after);
+  /** What a job found out before this window looked at it; the run tells the rest. */
+  async #readFacts(id: string): Promise<void> {
+    const facts = await this.wb.client.call('job_facts', { id }).catch(() => null);
+    if (facts) this.#facts.set(id, facts);
   }
   /** What the brief has for the person; the rest of it is for the models. */
   #brief(id: string): WorkView['brief'] {
@@ -665,7 +666,7 @@ export class LiveFlow implements Flow {
     if (job.now.state === 'done') { void this.#readFinished(id); return; }
     void this.#askPrice(job);
     void this.#askOthers(job);
-    this.#readFacts(id, 0);
+    void this.#readFacts(id);
   }
   get work(): WorkView | null {
     const job = this.#jobAt;

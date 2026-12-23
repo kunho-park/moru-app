@@ -17,13 +17,10 @@ use moru_core::scene::{Scene, SceneKind};
 use regex::Regex;
 
 use super::{
-    Bindings, ENTRY_TICKER_INTERVAL, Lane, LaneEvent, PREP_CHUNK, Prepared, TICKER_TEXT_LIMIT,
-    Wave, WorkerStage,
+    Bindings, Lane, LaneEvent, PREP_CHUNK, Prepared, TICKER_TEXT_LIMIT, Wave, WorkerStage,
 };
 use crate::answer::{self, Subject, finished};
-use crate::context::goes_on;
 use crate::graph::{TranslationGraph, is_name_entry};
-use crate::job::source_digest;
 use crate::prompt::{self, Ask, Line, Passage, Row};
 use crate::rules::LabelRules;
 use crate::terms::ledger::LedgerView;
@@ -59,15 +56,6 @@ struct Placed<'s> {
     scene: &'s Scene,
     /// Each with its note.
     rows: Vec<(At, &'s str)>,
-    /// Whether a row's text goes on in the next one.
-    goes_on: Vec<bool>,
-}
-
-impl Placed<'_> {
-    /// Whether the text of the row at `position` goes on at `next`.
-    fn joins(&self, position: usize, next: usize) -> bool {
-        next == position + 1 && self.goes_on[position]
-    }
 }
 
 impl<'s> Layout<'s> {
@@ -85,53 +73,11 @@ impl<'s> Layout<'s> {
                 Some((At { file, row }, note))
             });
             let rows: Vec<(At, &str)> = rows.collect();
-            // What is said is said one line at a time, and a map's scan
-            // joined what belongs together.
-            let goes_on = match scene.kind {
-                SceneKind::Dialogue | SceneKind::World => vec![false; rows.len()],
-                _ => {
-                    let texts: Vec<(&str, &str)> = rows
-                        .iter()
-                        .map(|(at, _)| row_of(prepared[at.file].source, at.row))
-                        .collect();
-                    let mut on = goes_on(&texts);
-                    for (index, pair) in rows.windows(2).enumerate() {
-                        on[index] &= pair[0].0.file == pair[1].0.file;
-                    }
-                    on
-                }
-            };
-            Placed {
-                scene,
-                rows,
-                goes_on,
-            }
+            Placed { scene, rows }
         });
         Layout {
             scenes: placed.collect(),
         }
-    }
-
-    /// The texts of more than one line, file by file: for each of their rows
-    /// all of them in order.
-    pub fn texts(&self) -> HashMap<usize, HashMap<usize, Vec<usize>>> {
-        let mut texts: HashMap<usize, HashMap<usize, Vec<usize>>> = HashMap::new();
-        for placed in &self.scenes {
-            let mut start = 0;
-            for end in 0..placed.rows.len() {
-                if placed.goes_on[end] {
-                    continue;
-                }
-                let lines = &placed.rows[start..=end];
-                if lines.len() > 1 {
-                    let rows: Vec<usize> = lines.iter().map(|(at, _)| at.row).collect();
-                    let file = texts.entry(lines[0].0.file).or_default();
-                    file.extend(rows.iter().map(|row| (*row, rows.clone())));
-                }
-                start = end + 1;
-            }
-        }
-        texts
     }
 }
 
@@ -165,7 +111,7 @@ enum Place {
 #[derive(Debug, Clone)]
 pub(super) struct Under<'f> {
     pub at: At,
-    pub row: Subject<'f>,
+    pub subject: Subject<'f>,
     /// The rows that get its answer.
     others: Vec<(At, Subject<'f>)>,
 }
@@ -174,7 +120,7 @@ impl<'f> Under<'f> {
     /// The row and those that get its answer.
     fn all(&self) -> impl Iterator<Item = (At, &Subject<'f>)> {
         let others = self.others.iter().map(|(at, row)| (*at, row));
-        std::iter::once((self.at, &self.row)).chain(others)
+        std::iter::once((self.at, &self.subject)).chain(others)
     }
 }
 
@@ -219,7 +165,7 @@ impl<'f> BatchJob<'f> {
     /// The same call without the rows that have an answer in `kept`.
     pub fn rest(&self, kept: &BatchResult) -> BatchJob<'f> {
         let open = |id: &str| !kept.translations.contains_key(id);
-        self.with(self.ask.only(open, &kept.translations), open)
+        self.with(self.ask.only(open), open)
     }
 
     fn with(&self, ask: Ask, keep: impl Fn(&str) -> bool) -> BatchJob<'f> {
@@ -238,8 +184,7 @@ impl<'f> BatchJob<'f> {
         }
     }
 
-    /// What is wrong with the answer `now` has for a row, read with the
-    /// other lines of its text.
+    /// What is wrong with the answer `now` has for a row.
     pub fn judge(
         &self,
         pair: &LangPair,
@@ -247,29 +192,18 @@ impl<'f> BatchJob<'f> {
         id: &str,
         now: &IndexMap<String, String>,
     ) -> Verdict {
-        let text = |id: &str| id.split_once('.').map(|(text, _)| text.to_owned());
-        let whole = text(id);
-        let lines: Vec<(&str, &Subject<'_>, &str)> = self
-            .rows
-            .iter()
-            .filter(|(other, _)| *other == id || whole.is_some() && text(other) == whole)
-            .filter_map(|(other, under)| {
-                Some((other.as_str(), &under.row, now.get(other)?.as_str()))
-            })
-            .collect();
-        match lines.iter().position(|(other, _, _)| *other == id) {
-            Some(at) => {
-                let lines: Vec<_> = lines.iter().map(|&(_, row, text)| (row, text)).collect();
-                answer::judge(pair, labels, &self.terms, &lines, at)
+        match (self.rows.get(id), now.get(id)) {
+            (Some(under), Some(answer)) => {
+                answer::judge(pair, labels, &self.terms, &under.subject, answer)
             }
-            None => Verdict::default(),
+            _ => Verdict::default(),
         }
     }
 
     pub fn texts(&self) -> impl Iterator<Item = (&'f str, &'f str)> + '_ {
         self.rows
             .values()
-            .map(|under| (under.row.key, under.row.source))
+            .map(|under| (under.subject.row.key, under.subject.row.source))
     }
 }
 
@@ -394,7 +328,7 @@ impl<'a> Lane<'a> {
     }
 
     /// The rows of one scene as they are, or, when they are too many for a
-    /// call, cut where no text goes on.
+    /// call, cut.
     fn pieces(
         &self,
         prepared: &[Prepared<'_>],
@@ -410,10 +344,7 @@ impl<'a> Lane<'a> {
         let mut chars = 0;
         for position in asked {
             let length = self.length(prepared, placed.rows[position].0);
-            let goes_on = piece
-                .last()
-                .is_some_and(|&last| placed.joins(last, position));
-            if !piece.is_empty() && !goes_on && !fits(piece.len() + 1, chars + length) {
+            if !piece.is_empty() && !fits(piece.len() + 1, chars + length) {
                 pieces.push(std::mem::take(&mut piece));
                 chars = 0;
             }
@@ -442,11 +373,9 @@ impl<'a> Lane<'a> {
         let subject = |at: At| {
             let file = &prepared[at.file];
             let source: &'f Entries = file.source;
-            let (key, source) = row_of(source, at.row);
+            let (key, _) = row_of(source, at.row);
             Subject {
-                file: file.rel,
-                key,
-                source,
+                row: file.row(key),
                 text: file.protected[key].clone(),
             }
         };
@@ -454,7 +383,6 @@ impl<'a> Lane<'a> {
         for (scene, asked) in &batch.parts {
             let placed = &layout.scenes[*scene];
             let Placed { scene, rows, .. } = placed;
-            let ids = numbers(placed, asked, &mut number);
             let heading = match wave {
                 Wave::Unchanged => format!(
                     "{}. A first try left these rows as they were: translate all but names that stay so",
@@ -473,8 +401,9 @@ impl<'a> Lane<'a> {
                 let source: &'f Entries = file.source;
                 let (key, text) = row_of(source, at.row);
                 lines.push(match shown.how {
-                    How::Asked(index) => {
-                        let id = ids[index].clone();
+                    How::Asked => {
+                        number += 1;
+                        let id = number.to_string();
                         let sent = &file.protected[key];
                         if job.file.is_empty() {
                             file.rel.clone_into(&mut job.file);
@@ -484,7 +413,7 @@ impl<'a> Lane<'a> {
                             id.clone(),
                             Under {
                                 at,
-                                row: subject(at),
+                                subject: subject(at),
                                 others: others.map(|&at| (at, subject(at))).collect(),
                             },
                         );
@@ -528,10 +457,10 @@ impl<'a> Lane<'a> {
         let mut settled = 0;
         let mut shown = Vec::new();
         for position in start.saturating_sub(near)..(end + near + 1).min(rows.len()) {
-            if let Ok(index) = asked.binary_search(&position) {
+            if asked.binary_search(&position).is_ok() {
                 shown.push(Shown {
                     position,
-                    how: How::Asked(index),
+                    how: How::Asked,
                 });
                 continue;
             }
@@ -734,11 +663,10 @@ impl<'a> Lane<'a> {
             let Some(under) = job.rows.get(*id) else {
                 continue;
             };
-            for (_, row) in under.all() {
-                let place = (row.key, row.source);
-                if let Ok(text) = finished(self.pair(), labels, place, &row.text, answer) {
-                    let row = (row.key.to_owned(), source_digest(row.source), text);
-                    files.entry(under.row.file).or_default().push(row);
+            for (_, Subject { row, text }) in under.all() {
+                if let Ok(text) = finished(self.pair(), labels, *row, text, answer) {
+                    let rows = files.entry(row.file).or_default();
+                    rows.extend(row.journaled(&text));
                 }
             }
         }
@@ -776,7 +704,7 @@ impl<'a> Lane<'a> {
         }
         let reconcile = wave == Wave::Reconcile;
         let mut files: IndexMap<usize, Settled> = IndexMap::new();
-        for (id, row) in &job.rows {
+        for (id, under) in &job.rows {
             if result.unsent.contains(id) {
                 continue;
             }
@@ -784,11 +712,10 @@ impl<'a> Lane<'a> {
             let errors = result.failed.get(id);
             let answer = result.translations.get(id);
             let journaled = result.journaled.contains(id);
-            for (at, _) in row.all() {
+            for (at, Subject { row, text }) in under.all() {
                 let settled = files.entry(at.file).or_default();
                 let file = &mut prepared[at.file];
-                let source: &Entries = file.source;
-                let (key, source) = row_of(source, at.row);
+                let (key, source) = (row.key, row.source);
                 file.to_translate.swap_remove(key);
                 let Some(answer) = answer else {
                     // A failed reconcile row keeps its first answer.
@@ -800,13 +727,14 @@ impl<'a> Lane<'a> {
                     }
                     continue;
                 };
-                let text = &file.protected[key];
-                match finished(self.pair(), &bindings.labels, (key, source), text, answer) {
+                match finished(self.pair(), &bindings.labels, *row, text, answer) {
                     _ if reconcile && errors.is_some() => {}
                     Err(_) if reconcile => {}
                     Err(error) => {
                         let mut errors = errors.cloned().unwrap_or_default();
-                        errors.push(error.to_string());
+                        if !errors.contains(&error) {
+                            errors.push(error);
+                        }
                         self.fail(file, key, source, Some(answer.clone()), errors);
                     }
                     Ok(text) => {
@@ -823,18 +751,15 @@ impl<'a> Lane<'a> {
                         }
                         file.translated.insert(key.to_owned(), text.clone());
                         settled.answered.push((key.to_owned(), answer.clone()));
-                        let count = self.fresh.fetch_add(1, Ordering::SeqCst) + 1;
-                        if count % ENTRY_TICKER_INTERVAL == 1 {
-                            settled.done.push(LaneEvent::EntryDone {
-                                file: file.rel.to_owned(),
-                                key: key.to_owned(),
-                                source: source.chars().take(TICKER_TEXT_LIMIT).collect(),
-                                translated: text.chars().take(TICKER_TEXT_LIMIT).collect(),
-                            });
-                        }
+                        self.fresh.fetch_add(1, Ordering::SeqCst);
+                        settled.done.push(LaneEvent::EntryDone {
+                            file: file.rel.to_owned(),
+                            key: key.to_owned(),
+                            source: source.chars().take(TICKER_TEXT_LIMIT).collect(),
+                            translated: text.chars().take(TICKER_TEXT_LIMIT).collect(),
+                        });
                         if !journaled {
-                            let row = (key.to_owned(), source_digest(source), text);
-                            settled.rows[usize::from(spent)].push(row);
+                            settled.rows[usize::from(spent)].extend(row.journaled(&text));
                         }
                     }
                 }
@@ -868,7 +793,7 @@ impl<'a> Lane<'a> {
             if matches!(wave, Wave::Names | Wave::Main) {
                 self.emit(LaneEvent::Progress {
                     file: file.rel.to_owned(),
-                    done: file.work_total - file.to_translate.len(),
+                    done: file.done(),
                     total: file.work_total,
                 });
             }
@@ -890,7 +815,7 @@ impl<'a> Lane<'a> {
         };
         let mut seen = 0;
         for file in prepared.iter_mut() {
-            let mut filled = Vec::new();
+            let (mut filled, mut journaled) = (Vec::new(), Vec::new());
             for key in file.to_translate.keys() {
                 seen += 1;
                 if seen % PREP_CHUNK == 0 {
@@ -900,8 +825,8 @@ impl<'a> Lane<'a> {
                     }
                 }
                 let source = file.source[key].as_str();
-                let text = &file.protected[key];
-                if !is_name_entry(key, source) || !text.placeholders.is_empty() {
+                let (row, protected) = (file.row(key), &file.protected[key]);
+                if !is_name_entry(key, source) || !protected.placeholders.is_empty() {
                     continue;
                 }
                 let name = clean_text(source);
@@ -916,24 +841,20 @@ impl<'a> Lane<'a> {
                 });
                 if let [rule] = &rules[..]
                     && rule.note.is_none()
-                    && let Ok(text) = finished(
-                        self.pair(),
-                        &bindings.labels,
-                        (key, source),
-                        text,
-                        &rule.target,
-                    )
+                    && let Ok(text) =
+                        finished(self.pair(), &bindings.labels, row, protected, &rule.target)
                 {
-                    filled.push((key.clone(), source_digest(source), text));
+                    journaled.extend(row.journaled(&text));
+                    filled.push((key.clone(), text));
                 }
             }
             if filled.is_empty() {
                 continue;
             }
             if let Some(checkpoint) = self.checkpoint {
-                let _ = checkpoint.record_batch(file.rel, &filled, true);
+                let _ = checkpoint.record_batch(file.rel, &journaled, true);
             }
-            for (key, _, text) in filled {
+            for (key, text) in filled {
                 file.to_translate.swap_remove(&key);
                 if let Some(graph) = graph {
                     graph
@@ -957,8 +878,7 @@ struct Shown<'p> {
 }
 
 enum How<'p> {
-    /// By its place among the rows asked for.
-    Asked(usize),
+    Asked,
     Settled(&'p str),
     Elsewhere,
 }
@@ -966,33 +886,6 @@ enum How<'p> {
 fn row_of(source: &Entries, row: usize) -> (&str, &str) {
     let (key, text) = source.get_index(row).expect("a row of the layout");
     (key, text)
-}
-
-/// A number for each row asked for, `3.1` and `3.2` for lines of one text.
-fn numbers(placed: &Placed<'_>, asked: &[usize], number: &mut usize) -> Vec<String> {
-    let mut texts: Vec<Vec<usize>> = Vec::new();
-    for &position in asked {
-        match texts.last_mut() {
-            Some(text)
-                if text
-                    .last()
-                    .is_some_and(|&last| placed.joins(last, position)) =>
-            {
-                text.push(position);
-            }
-            _ => texts.push(vec![position]),
-        }
-    }
-    let mut ids = Vec::with_capacity(asked.len());
-    for text in texts {
-        *number += 1;
-        if text.len() == 1 {
-            ids.push(number.to_string());
-        } else {
-            ids.extend((1..=text.len()).map(|line| format!("{number}.{line}")));
-        }
-    }
-    ids
 }
 
 /// Where `source` at `key` means the same as the same text elsewhere.
@@ -1027,7 +920,11 @@ static MEASURE_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// The scene's note, and what a token of the row stands for where that can
 /// be told: `{{VAR}}` is `{player}`.
 pub(crate) fn note_of(note: &str, text: &ProtectedText) -> String {
-    let mut note = note.to_owned();
+    let mut note = match text.lines() {
+        1 => note.to_owned(),
+        lines if note.is_empty() => format!("{lines} lines"),
+        lines => format!("{note}, {lines} lines"),
+    };
     let mut told: Vec<&str> = Vec::new();
     for value in text.placeholders.iter().rev() {
         let stands_for = match value.kind {

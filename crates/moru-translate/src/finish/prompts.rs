@@ -7,7 +7,9 @@ use serde_json::{Map, Value};
 
 use super::names::Question;
 use crate::json_repair;
-use crate::prompt::{self, Ask, Messages, ParseError, Prompts, QuestionsAsk, Tier, quoted};
+use crate::prompt::{
+    self, Ask, Messages, ParseError, Prompts, QuestionsAsk, Rendering, Tier, quoted,
+};
 use crate::review::FindingCategory;
 
 /// A reason is a note beside a row, not an essay.
@@ -225,16 +227,16 @@ pub(super) fn read_redo(answer: &str, ids: &[String]) -> Result<Vec<(usize, Stri
 pub(super) fn read_settled(
     answer: &str,
     questions: &[Question],
-) -> Result<Vec<Option<String>>, String> {
+) -> Result<Vec<Option<Rendering>>, String> {
     let mut decided = prompt::parse_decisions(answer).map_err(|error| error.to_string())?;
-    let chosen: Vec<Option<String>> = questions
+    let chosen: Vec<Option<Rendering>> = questions
         .iter()
         .enumerate()
         .map(|(index, question)| {
             let said = decided.swap_remove(&(index + 1).to_string())?;
-            let said = said.into_iter().next()?.to;
-            let options = question.options.iter().map(|option| &option.rendering);
-            options.into_iter().find(|option| **option == said).cloned()
+            let mut options = question.options.iter();
+            let known = |said: &Rendering| options.any(|option| option.rendering == said.to);
+            said.into_iter().next().filter(known)
         })
         .collect();
     if chosen.iter().all(Option::is_none) {
@@ -329,11 +331,14 @@ mod tests {
             question("Light", &["빛", "무게"]),
             question("Create", &["크리에이트", "창조"]),
         ];
-        let answer = r#"{"1": "불씨 코어", "2": "하중", "3": null}"#;
-        assert_eq!(
-            read_settled(answer, &questions).unwrap(),
-            [Some("불씨 코어".to_owned()), None, None]
-        );
+        let answer = r#"{"1": {"why": "모드의 핵", "to": "불씨 코어"}, "2": "하중", "3": null}"#;
+        let ember = Rendering {
+            to: "불씨 코어".into(),
+            when: None,
+            why: Some("모드의 핵".into()),
+        };
+        let settled = read_settled(answer, &questions).unwrap();
+        assert_eq!(settled, [Some(ember), None, None]);
         assert!(read_settled("{}", &questions).is_err());
     }
 }

@@ -82,34 +82,6 @@ impl Settled {
     }
 }
 
-/// What the other lines of a text say when one of them changes.
-#[derive(Default)]
-struct Beside<'s> {
-    /// What was accepted for them already.
-    settled: Option<&'s Settled>,
-    /// What they become together with it.
-    texts: Option<&'s HashMap<usize, String>>,
-}
-
-impl<'s> Beside<'s> {
-    fn of(settled: &'s Settled) -> Self {
-        Beside {
-            settled: Some(settled),
-            texts: None,
-        }
-    }
-
-    fn now(&self, line: usize) -> Option<&'s str> {
-        let change = self.settled?.changes.get(&line)?;
-        Some(change.text.as_str())
-    }
-
-    fn then(&self, line: usize) -> Option<&'s str> {
-        let text = self.texts.and_then(|texts| texts.get(&line));
-        text.map(String::as_str).or_else(|| self.now(line))
-    }
-}
-
 /// What a review has to decide with.
 pub(super) struct Desk<'d, 'a> {
     pub sheet: &'d Sheet<'a>,
@@ -142,7 +114,7 @@ impl Desk<'_, '_> {
     pub fn close(&self, pass: &Pass) -> Settled {
         let mut settled = self.settle(pass, ROUNDS);
         for (row, refused) in std::mem::take(&mut settled.refused) {
-            if let Some(Ok(change)) = self.renaming(row, &Beside::of(&settled)) {
+            if let Some(Ok(change)) = self.renaming(row) {
                 settled.changes.insert(row, change);
                 continue;
             }
@@ -175,7 +147,7 @@ impl Desk<'_, '_> {
             .sheet
             .find(&found.file, &found.key)
             .filter(|&row| self.sheet.rows[row].open)?;
-        match self.correct(row, found, &Beside::default())? {
+        match self.correct(row, found)? {
             Ok(change) => Some((row, change)),
             Err(_) => None,
         }
@@ -186,31 +158,22 @@ impl Desk<'_, '_> {
         Some(self.sheet.judge(row, self.agreed, text))
     }
 
-    /// Judge `text` for a row beside the `others` of its text. `Err` holds
-    /// why it is refused.
+    /// Judge `text` for a row. `Err` holds why it is refused.
     fn weigh(
         &self,
         row: usize,
         text: String,
         category: FindingCategory,
         reason: Option<String>,
-        others: &Beside<'_>,
     ) -> Result<Change, Refused> {
-        let (sheet, agreed) = (self.sheet, self.agreed);
-        let now = sheet.rows[row].delivered();
-        let before =
-            now.map(|text| sheet.judge_beside(row, agreed, text, &|line| others.now(line), true));
-        let then = |line: usize| others.then(line);
-        let verdict = sheet.judge_beside(row, agreed, &text, &then, true);
-        let why = verdict.refusals(before.as_ref());
+        let verdict = self.sheet.judge(row, self.agreed, &text);
+        let why = verdict.refusals(self.judged(row).as_ref());
         if why.is_empty() {
-            let warnings = sheet.judge_beside(row, agreed, &text, &then, false);
-            let warnings = warnings.messages();
             return Ok(Change {
                 text,
                 category,
                 reason,
-                warnings,
+                warnings: verdict.messages(),
             });
         }
         Err(Refused {
@@ -227,12 +190,7 @@ impl Desk<'_, '_> {
 
     /// `None` when the correction changes nothing, or is not for its row
     /// alone to decide.
-    fn correct(
-        &self,
-        at: usize,
-        found: &Found,
-        others: &Beside<'_>,
-    ) -> Option<Result<Change, Refused>> {
+    fn correct(&self, at: usize, found: &Found) -> Option<Result<Change, Refused>> {
         let row = &self.sheet.rows[at];
         let (category, reason) = (found.category, found.reason.clone());
         let mut text = match self.sheet.finished(at, self.agreed, &found.text) {
@@ -250,7 +208,7 @@ impl Desk<'_, '_> {
         if let Some(thing) = &row.name {
             // Another name is everybody's question ([`super::names`]): the
             // row follows what came of it.
-            if !self.may_be_called(row.key, thing, &clean_text(&text)) {
+            if !self.may_be_called(row.at.key, thing, &clean_text(&text)) {
                 return None;
             }
         } else {
@@ -259,7 +217,7 @@ impl Desk<'_, '_> {
         if row.text.as_deref() == Some(text.as_str()) {
             return None;
         }
-        let result = self.weigh(at, text, category, reason, others);
+        let result = self.weigh(at, text, category, reason);
         if let Err(refused) = &result
             && category == FindingCategory::Terminology
             && row.delivered().is_some()
@@ -289,9 +247,9 @@ impl Desk<'_, '_> {
     /// `text` with the things it mentions called as they were decided.
     fn with_names(&self, at: usize, mut text: String) -> String {
         let row = &self.sheet.rows[at];
-        for thing in self.renames.in_line(row.key, row.source()) {
+        for thing in self.renames.in_line(row.at.key, row.at.source) {
             if !self.says(&text, &thing.to)
-                && let Some(new) = renamed(&self.sheet.pair.target, row.source(), &text, thing)
+                && let Some(new) = renamed(&self.sheet.pair.target, row.at.source, &text, thing)
             {
                 text = self.sheet.tidied(at, new);
             }
@@ -309,50 +267,8 @@ impl Desk<'_, '_> {
                 last.insert(row, found);
             }
         }
-        // Lines of one text can only be right together: a word may have moved
-        // from one to the next.
-        let texts: HashMap<usize, String> = last
-            .iter()
-            .filter(|(row, _)| {
-                let lines = self.sheet.beside(**row);
-                lines.iter().filter(|line| last.contains_key(line)).count() > 1
-            })
-            .filter_map(|(&row, found)| {
-                let text = self.sheet.finished(row, self.agreed, &found.text).ok()?;
-                Some((row, self.with_names(row, text)))
-            })
-            .collect();
-        for (&row, found) in &last {
-            if settled.has(row) || !texts.contains_key(&row) {
-                continue;
-            }
-            let others = Beside {
-                settled: None,
-                texts: Some(&texts),
-            };
-            let lines = self.sheet.beside(row).iter().filter(|&line| *line != row);
-            let lines = lines.filter_map(|line| Some((*line, *last.get(line)?)));
-            let together: Vec<_> = std::iter::once((row, *found))
-                .chain(lines)
-                .map(|(line, found)| (line, self.correct(line, found, &others)))
-                .collect();
-            if together
-                .iter()
-                .all(|(_, result)| !matches!(result, Some(Err(_))))
-            {
-                for (line, result) in together {
-                    if let Some(result) = result {
-                        settled.put(line, result);
-                    }
-                }
-            }
-        }
         for (row, found) in last {
-            if settled.has(row) {
-                continue;
-            }
-            let result = self.correct(row, found, &Beside::of(settled));
-            if let Some(result) = result {
+            if let Some(result) = self.correct(row, found) {
                 settled.put(row, result);
             }
         }
@@ -367,8 +283,8 @@ impl Desk<'_, '_> {
         let line = |at: usize| {
             let row = &self.sheet.rows[at];
             let text = row.delivered().filter(|_| row.open && row.name.is_none())?;
-            let words = clean_text(row.source()).split(' ').count();
-            (words >= PLAIN_WORDS).then_some((row.source(), text))
+            let words = clean_text(row.at.source).split(' ').count();
+            (words >= PLAIN_WORDS).then_some((row.at.source, text))
         };
         let mut corrected: HashMap<(&str, &str), Change> = HashMap::new();
         for (&at, change) in &settled.changes {
@@ -392,8 +308,7 @@ impl Desk<'_, '_> {
                 reason,
                 ..
             } = change.clone();
-            let result = self.weigh(at, text, category, reason, &Beside::of(settled));
-            if let Ok(change) = result {
+            if let Ok(change) = self.weigh(at, text, category, reason) {
                 settled.changes.insert(at, change);
             }
         }
@@ -406,7 +321,7 @@ impl Desk<'_, '_> {
         }
         for at in 0..self.sheet.rows.len() {
             if !settled.has(at)
-                && let Some(result) = self.renaming(at, &Beside::of(settled))
+                && let Some(result) = self.renaming(at)
             {
                 settled.put(at, result);
             }
@@ -415,7 +330,7 @@ impl Desk<'_, '_> {
 
     /// The row's text with its things called as they are now; `None` when
     /// that changes nothing.
-    fn renaming(&self, at: usize, others: &Beside<'_>) -> Option<Result<Change, Refused>> {
+    fn renaming(&self, at: usize) -> Option<Result<Change, Refused>> {
         let row = &self.sheet.rows[at];
         let map = self.sheet.map;
         let text = row.delivered().filter(|_| row.open)?;
@@ -423,17 +338,17 @@ impl Desk<'_, '_> {
         // text elsewhere may be about something else.
         let things: Vec<&Renamed> = self
             .renames
-            .in_line(row.key, row.source())
+            .in_line(row.at.key, row.at.source)
             .into_iter()
             .filter(|thing| !self.says(text, &thing.to))
-            .filter(|thing| !map || row.name.is_some() || clean_text(row.source()) != thing.name)
+            .filter(|thing| !map || row.name.is_some() || clean_text(row.at.source) != thing.name)
             .collect();
         if things.is_empty() {
             return None;
         }
         let new = self.with_names(at, text.to_owned());
         if new != text {
-            let result = self.weigh(at, new, FindingCategory::Terminology, None, others);
+            let result = self.weigh(at, new, FindingCategory::Terminology, None);
             return Some(result).filter(|result| result.is_ok() || !map);
         }
         if map {
@@ -542,7 +457,7 @@ impl Desk<'_, '_> {
             let Some(refused) = settled
                 .refused
                 .get(&at)
-                .filter(|refused| refused.asked(self.sheet.rows[at].source()) == answer.asked)
+                .filter(|refused| refused.asked(self.sheet.rows[at].at.source) == answer.asked)
                 .cloned()
             else {
                 continue;
@@ -559,8 +474,7 @@ impl Desk<'_, '_> {
                         settled.refused.remove(&at);
                         continue;
                     }
-                    let others = Beside::of(settled);
-                    self.weigh(at, text, refused.category, refused.reason.clone(), &others)
+                    self.weigh(at, text, refused.category, refused.reason.clone())
                 }
                 Err(why) => Err(Refused {
                     tried: Some(answered.clone()),

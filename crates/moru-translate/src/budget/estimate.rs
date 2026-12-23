@@ -5,6 +5,7 @@
 //! are what real runs came to.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::glossary::LangPair;
@@ -13,6 +14,7 @@ use moru_llm::catalog::TokenCost;
 use serde::{Deserialize, Serialize};
 
 use super::Role;
+use crate::context::{self, QuestOrder};
 use crate::finish::ReviewDepth;
 use crate::finish::plan::{self, Line, Reading};
 use crate::graph::is_name_entry;
@@ -21,6 +23,7 @@ use crate::lane::{LaneFile, Stage};
 use crate::previous::Previous;
 use crate::review::Review;
 use crate::terms::{CHUNK_SIZE, MAX_CANDIDATES, curate};
+use crate::texts::{self, Texts};
 
 /// How thorough a run is: which kind of model does what, and how much of the
 /// translation is read over.
@@ -163,7 +166,10 @@ impl Work {
         settled: impl Fn(&str, &str, &str) -> bool,
     ) -> Work {
         let options = JobOptions::default();
-        Self::counted(files, scenes, pair, &options, settled, |_, _| false)
+        let order = QuestOrder::default();
+        Self::counted(files, (scenes, &order), pair, &options, settled, |_, _| {
+            false
+        })
     }
 
     /// The work left in a job: what its earlier runs, an earlier version's
@@ -176,9 +182,10 @@ impl Work {
         let held = Review::new(job).held().unwrap_or_default();
         let finished = crate::result::settled(job, files)?.is_some();
         let pass = state.pass.as_ref().filter(|pass| pass.goes_on());
+        let order = QuestOrder::read(Path::new(&job.record.modpack), files);
         let mut work = Self::counted(
             files,
-            scenes,
+            (scenes, &order),
             &pair,
             &job.record.options,
             |file, key, source| {
@@ -200,13 +207,15 @@ impl Work {
 
     fn counted(
         files: &[LaneFile],
-        scenes: &[Scene],
+        (scenes, order): (&[Scene], &QuestOrder),
         pair: &LangPair,
         options: &JobOptions,
         settled: impl Fn(&str, &str, &str) -> bool,
         read: impl Fn(&str, &str) -> bool,
     ) -> Work {
         let growth = growth(&pair.source, &pair.target);
+        let texts = Texts::of(files, &pair.target, |_, _, _| false);
+        let files = &*texts.files;
         let mut work = Work {
             brief: true,
             growth,
@@ -216,28 +225,29 @@ impl Work {
         let mut unsettled: Vec<(&str, &str)> = Vec::new();
         let mut pending: HashSet<(&str, &str)> = HashSet::new();
         for file in files {
-            for (key, source) in &file.source {
+            for row in texts.rows_of(file) {
+                let (key, source) = (row.key, row.source);
                 let existing = file.existing.get(key).map(String::as_str);
                 if classify_entry(&pair.target, key, source, existing) != EntryAction::Translate {
                     continue;
                 }
                 open.insert((&file.path, key));
                 work.names += usize::from(is_name_entry(key, source));
-                if settled(&file.path, key, source) {
+                if row.rows().all(|(key, text)| settled(row.file, key, text)) {
                     continue;
                 }
-                work.rows += 1;
+                work.rows += row.count();
                 unsettled.push((key, source));
                 pending.insert((&file.path, key));
             }
         }
-        work.candidates = curate::mine(&pair.source, unsettled, &[], || false)
+        work.candidates = curate::candidates(&pair.source, unsettled, &[], true, || false)
             .map_or(0, |mined| mined.len().min(MAX_CANDIDATES));
         let sources: HashMap<&str, &LaneFile> = files
             .iter()
             .map(|file| (file.path.as_str(), file))
             .collect();
-        let scenes = crate::context::scenes(files, scenes);
+        let scenes = context::scenes(files, scenes, order);
         work.batch(&scenes, &sources, &pending, options);
         let lines = scenes.iter().map(|scene| {
             let rows: Vec<(&str, &str, &str)> = scene
@@ -269,8 +279,11 @@ impl Work {
         work.scenes.calls = calls.len();
         for part in calls.iter().flatten() {
             for &(at, asked) in &part.rows {
-                work.scenes.rows += usize::from(asked);
                 let row = scenes[part.scene].rows.get(at);
+                if let Some(row) = row.filter(|_| asked) {
+                    let lines = texts::keys(texts.lines(&row.file), &row.key);
+                    work.scenes.rows += lines.len().max(1);
+                }
                 let source = row.and_then(|row| {
                     sources
                         .get(row.file.as_str())

@@ -15,8 +15,11 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// Minecraft colour and format codes after `§` or `&`, in either case.
-pub const MC_COLOR_CODE: &str = r"(?i:[0-9a-fk-or])";
+use crate::lines::Frame;
+
+/// Minecraft colour and format codes after `§` or `&`: a letter in either
+/// case, or a colour of one's own.
+pub const MC_COLOR: &str = r"(?:#[0-9A-Fa-f]{6}|(?i:[0-9a-fk-or]))";
 
 /// The letters that end a format specifier in `java.util.Formatter`. C's `%i`
 /// and `%p` are not among them, and Minecraft's own formatter reads only `%s`
@@ -40,9 +43,10 @@ pub enum Pattern {
     PercentName,
     /// Java format specifiers: `%s`, `%d`, `%1$s`, `%%`.
     JavaFormat,
-    /// Minecraft colour codes: `§a`, `§r`.
+    /// Minecraft colour codes: `§a`, `§r`, and `§#3AADE4`.
     McColorSection,
-    /// Alternative colour codes: `&a`, `&r`.
+    /// The same as quest books and chat plugins write them: `&a`, `&r`,
+    /// `&#3AADE4`.
     McColorAmpersand,
     /// Named placeholders: `{player}`.
     NamedPlaceholder,
@@ -112,8 +116,8 @@ static PATTERN_REGEXES: LazyLock<[Regex; 9]> = LazyLock::new(|| {
         r"\$\{[^{}]*\}".to_owned(),
         r"%[A-Za-z_]{3,}%".to_owned(),
         format!(r"%(?:\d+\$)?[{JAVA_CONVERSIONS}%]"),
-        format!("§{MC_COLOR_CODE}"),
-        format!("&{MC_COLOR_CODE}"),
+        format!("§{MC_COLOR}"),
+        format!("&{MC_COLOR}"),
         r"\{[^}]+\}".to_owned(),
         format!("{}|<{}|<{}", xml_tags[0], xml_tags[1], xml_tags[2]),
         r"\\[nrt]".to_owned(),
@@ -254,6 +258,8 @@ pub struct ProtectedText {
     /// Placeholders from the LAST position to the first.
     pub placeholders: Vec<Placeholder>,
     shown: Shown,
+    /// Of a text of several lines ([`crate::lines`]), what is around them.
+    frame: Option<Box<Frame>>,
 }
 
 /// What of a text `protected` shows other than tokens.
@@ -394,6 +400,30 @@ impl ProtectedText {
         Ok(result)
     }
 
+    /// How many lines the text has as rows of its file.
+    pub fn lines(&self) -> usize {
+        self.frame.as_ref().map_or(1, |frame| frame.len())
+    }
+
+    pub(crate) fn frame(&self) -> Option<&Frame> {
+        self.frame.as_deref()
+    }
+
+    /// `restored`, a translation of a text of several lines, in the lines of
+    /// its source. `Err` says what a line lacks, for whoever writes it.
+    pub fn laid_out(&self, restored: &str) -> Result<String, String> {
+        let Some(frame) = &self.frame else {
+            return Ok(restored.to_owned());
+        };
+        frame.laid_out(restored).map_err(|unlike| {
+            let mut message = unlike.to_string();
+            for placeholder in &self.placeholders {
+                message = message.replace(&placeholder.original, &placeholder.token);
+            }
+            message
+        })
+    }
+
     /// True when the text is nothing but tokens and whitespace.
     pub fn is_only_placeholders(&self) -> bool {
         if self.placeholders.is_empty() {
@@ -451,10 +481,12 @@ pub fn pieces(text: &str) -> Vec<Piece<'_>> {
     for (start, literal, kind) in spans(text) {
         if literal == PERCENT {
             // One of the two is what shows.
-            bare(&text[copied..=start], &mut out);
+            out.push(Piece::Text(&text[copied..=start]));
             out.push(Piece::Code(&literal[1..]));
         } else {
-            bare(&text[copied..start], &mut out);
+            if start > copied {
+                out.push(Piece::Text(&text[copied..start]));
+            }
             out.push(match kind {
                 Kind::Color | Kind::Reset => Piece::Code(literal),
                 Kind::Arg | Kind::Var => Piece::Value(literal),
@@ -467,23 +499,10 @@ pub fn pieces(text: &str) -> Vec<Piece<'_>> {
         }
         copied = start + literal.len();
     }
-    bare(&text[copied..], &mut out);
-    out
-}
-
-/// Adds a stretch without placeholders to `out`.
-fn bare<'t>(text: &'t str, out: &mut Vec<Piece<'t>>) {
-    let mut copied = 0;
-    for code in HEX_CODE_RE.find_iter(text) {
-        if code.start() > copied {
-            out.push(Piece::Text(&text[copied..code.start()]));
-        }
-        out.push(Piece::Code(code.as_str()));
-        copied = code.end();
-    }
     if copied < text.len() {
         out.push(Piece::Text(&text[copied..]));
     }
+    out
 }
 
 /// `text` as its reader sees it: format codes are gone, and a space stands
@@ -516,14 +535,9 @@ pub fn outline(text: &str) -> String {
     shown.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `&#3AADE4`, the colours quest books and chat plugins add to the game's.
-static HEX_CODE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[§&]#[0-9A-Fa-f]{6}").expect("hex colour pattern compiles"));
-
 /// One or more colour codes in a row.
 static CODES_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"(?:[§&]#[0-9A-Fa-f]{{6}}|[§&]{MC_COLOR_CODE})+"))
-        .expect("colour run pattern compiles")
+    Regex::new(&format!("(?:[§&]{MC_COLOR})+")).expect("colour run pattern compiles")
 });
 
 /// Colour runs a text needs before it can be coloured letter by letter.
@@ -552,8 +566,35 @@ fn letterwise(text: &str) -> Option<String> {
     (coloured >= MIN_LETTER_CODES && !has_placeholder(&bare)).then_some(bare)
 }
 
-/// `translated` with the colour codes of `source`, a letterwise text, spread
-/// evenly over its letters in their order.
+fn is_letterwise(text: &str) -> bool {
+    letterwise(text).is_some()
+}
+
+/// `source` and `target` without their colours when every letter of the
+/// source has its own and the target has no other ones: a translation has
+/// other letters, and so more or fewer codes.
+pub fn without_letter_colours<'t>(
+    source: &'t str,
+    target: &'t str,
+) -> (Cow<'t, str>, Cow<'t, str>) {
+    let as_they_are = (Cow::Borrowed(source), Cow::Borrowed(target));
+    if !is_letterwise(source) {
+        return as_they_are;
+    }
+    let codes = |text: &'t str| CODES_RE.find_iter(text).map(|code| code.as_str());
+    let known: Vec<&str> = codes(source).collect();
+    let mut own = codes(target).peekable();
+    if own.peek().is_none() || !own.all(|code| known.contains(&code)) {
+        return as_they_are;
+    }
+    (
+        CODES_RE.replace_all(source, ""),
+        CODES_RE.replace_all(target, ""),
+    )
+}
+
+/// `translated` in the colours of `source`, a letterwise text: in its one
+/// colour, or with those of a gradient spread evenly over its letters.
 fn spread(source: &str, translated: &str) -> String {
     let codes: Vec<_> = CODES_RE.find_iter(source).collect();
     let closing = codes
@@ -562,21 +603,24 @@ fn spread(source: &str, translated: &str) -> String {
         .map(|last| last.as_str());
     let opening = &codes[..codes.len() - usize::from(closing.is_some())];
     let letters = translated.chars().filter(|c| !c.is_whitespace()).count();
+    let one = opening
+        .iter()
+        .all(|code| code.as_str() == opening[0].as_str());
+    let colours = if one { 1 } else { opening.len() };
     let mut out = String::with_capacity(source.len() + translated.len());
-    let (mut next, mut letter) = (0, 0);
+    let (mut last, mut letter) = (None, 0);
     for c in translated.chars() {
         if !c.is_whitespace() {
-            while next < opening.len() && next * letters <= letter * opening.len() {
-                out.push_str(opening[next].as_str());
-                next += 1;
+            let colour = letter * colours / letters;
+            if last != Some(colour) {
+                out.push_str(opening[colour].as_str());
+                last = Some(colour);
             }
             letter += 1;
         }
         out.push(c);
     }
-    let left = opening[next..].iter().map(|code| code.as_str());
-    let tail: String = left.chain(closing).collect();
-    out.push_str(&tail);
+    out.push_str(closing.unwrap_or_default());
     out
 }
 
@@ -589,8 +633,23 @@ pub fn shield(text: &str) -> ProtectedText {
             protected,
             placeholders: Vec::new(),
             shown: Shown::Letters,
+            frame: None,
         };
     }
+    signed(text)
+}
+
+/// `text`, the lines of `original` as one, with what is around them.
+pub(crate) fn framed(original: String, text: &str, frame: Frame) -> ProtectedText {
+    ProtectedText {
+        original,
+        frame: Some(Box::new(frame)),
+        ..signed(text)
+    }
+}
+
+/// [`protect`], but with percent signs as they show.
+fn signed(text: &str) -> ProtectedText {
     let mut spans = spans(text);
     let percents = spans.iter().filter(|span| span.1 == PERCENT).count();
     // A `%` on its own beside a `%%` could not be told from it on the way
@@ -665,6 +724,7 @@ fn tokenized(text: &str, matches: &[(usize, &str, Kind)], shown: Shown) -> Prote
         protected,
         placeholders,
         shown,
+        frame: None,
     }
 }
 

@@ -321,7 +321,7 @@ async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
             let done = go_on(&reopened, &id, Order::default()).await;
             assert_eq!(done.state, JobState::Completed);
             assert_eq!(done.reasoning_effort, chosen);
-            assert_eq!(stats(&heard)["usage"]["calls"], 1, "one call translates it");
+            let calls = stats(&heard)["usage"]["calls"].as_u64().unwrap() as usize;
             assert_eq!(
                 reopened
                     .open_job(&id)
@@ -331,7 +331,10 @@ async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
                     .compact_short_batches,
                 !legacy
             );
-            assert_eq!(*lock(&sent), vec![chosen.map(|e| json!(e))]);
+            // Who settles the names and who translates: all with what was agreed.
+            let sent = lock(&sent);
+            assert_eq!(*sent, vec![chosen.map(|e| json!(e)); calls]);
+            assert!(calls > 0);
         };
         tokio::select! {
             () = provider => unreachable!(),

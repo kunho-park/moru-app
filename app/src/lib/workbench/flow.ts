@@ -198,7 +198,11 @@ export type LiveLine =
 export type FixCategory = 'format' | 'terminology' | 'style' | 'translation';
 /** A name and its one translation; `target` null while the agents still talk about it. `rows`: where it stands, 0 when that was not
  * counted. */
-export type LiveTerm = { source: string; target: string | null; rows: number };
+export type LiveTerm = {
+  source: string; target: string | null; rows: number;
+  /** What it was called until now, and why it is what it is, in the target language. */
+  before?: string | null; why?: string | null;
+};
 /** A line that is being read or translated now. */
 export type ReadingSample = { stage: StageId; file: string; key: string; source: string };
 export type Crew = { terms: number; translate: number; review: number; redo: number };

@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 
+use indexmap::IndexMap;
 use moru_core::glossary::{LangPair, store::RunGlossary};
 use moru_core::output::{FileOutput, GenerationResult, LeftOut, OutputConfig, RefusedRow};
 use moru_core::placeholder;
@@ -29,7 +30,7 @@ use crate::previous::Previous;
 pub use retranslate::RetranslateCalls;
 pub use storage::Held;
 pub(crate) use storage::lock_job;
-use storage::{BaseFiles, BaseRow, Baseline, Current, Edit, JobStamp, Journal, Snapshot};
+use storage::{BaseFiles, BaseRow, Baseline, Current, Edit, JobStamp, Journal, Snapshot, State};
 pub use terms::ReviewTerm;
 use together::Names;
 
@@ -123,6 +124,10 @@ pub struct PreviewChange {
     pub after: String,
     pub revision: u64,
     pub issues: Vec<ReviewIssue>,
+    /// The other lines of its text when they were translated anew together:
+    /// what commits one of them commits all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
     baseline: Baseline,
 }
 
@@ -375,9 +380,13 @@ impl<'a> Review<'a> {
                 let reviewed = current.reviewed();
                 let edited = current.edit.is_some();
                 let changed = edited && current.translated.as_deref() != base.translated.as_deref();
-                let corrected = current.corrected().map(|(edit, by)| Correction {
+                let category = current.category();
+                let corrected = current.corrected().zip(category);
+                // A line of a corrected text may have stayed as it was.
+                let corrected = corrected.filter(|_| changed || base.text.is_none());
+                let corrected = corrected.map(|((edit, by), category)| Correction {
                     before: base.translated.clone(),
-                    category: edit.category.unwrap_or(FindingCategory::Translation),
+                    category,
                     reason: edit.reason.clone(),
                     model: by.model.clone(),
                 });
@@ -456,11 +465,10 @@ impl<'a> Review<'a> {
                     base,
                     &current,
                     before.replace(find, replacement),
-                    &glossary,
                 ));
             }
         })?;
-        Ok(preview.judged(&files, &state))
+        Ok(preview.judged(&glossary, &files, &state))
     }
 
     pub fn propose_manual(&self, edits: &[ManualEdit]) -> Result<ReviewPreview, ReviewError> {
@@ -476,15 +484,11 @@ impl<'a> Review<'a> {
         for edit in edits {
             let base = matching_row(&files, &edit.id)?;
             let current = state.current(&edit.id.file, &edit.id.key, base);
-            preview.changes.push(change(
-                edit.id.clone(),
-                base,
-                &current,
-                edit.text.clone(),
-                &glossary,
-            ));
+            preview
+                .changes
+                .push(change(edit.id.clone(), base, &current, edit.text.clone()));
         }
-        Ok(preview.judged(&files, &state))
+        Ok(preview.judged(&glossary, &files, &state))
     }
 
     /// Use the lane's batch prompts and protection with a caller-supplied
@@ -578,11 +582,26 @@ impl<'a> Review<'a> {
                 ));
             }
         }
-        let mut saved = Vec::with_capacity(selected.len());
+        let place = |change: &'_ PreviewChange| (change.id.file.clone(), change.id.key.clone());
+        let by_place: HashMap<(String, String), &PreviewChange> = preview
+            .changes
+            .iter()
+            .filter(|change| !change.with.is_empty())
+            .map(|change| (place(change), change))
+            .collect();
+        let mut chosen: IndexMap<&RowId, &PreviewChange> = IndexMap::new();
         for id in selected {
-            let change = by_id.get(id).ok_or(ReviewError::InvalidSelection(
+            let change = *by_id.get(id).ok_or(ReviewError::InvalidSelection(
                 "a selected row is missing from the preview",
             ))?;
+            chosen.insert(&change.id, change);
+            for key in &change.with {
+                if let Some(line) = by_place.get(&(id.file.clone(), key.clone())) {
+                    chosen.insert(&line.id, line);
+                }
+            }
+        }
+        for (id, change) in &chosen {
             let base = matching_row(&files, id)?;
             let current = state.current(&id.file, &id.key, base);
             if current.revision != change.revision
@@ -590,19 +609,26 @@ impl<'a> Review<'a> {
                 || !change.baseline.matches(base)
             {
                 return Err(ReviewError::Conflict {
-                    id: id.clone(),
+                    id: (*id).clone(),
                     reason: "the row changed after preview; generate a new preview",
                 });
             }
-            let issues = validate::candidate(&glossary, &id.file, &id.key, base, &change.after);
+        }
+        let texts: Vec<(&RowId, &str)> = chosen
+            .values()
+            .map(|change| (&change.id, change.after.as_str()))
+            .collect();
+        let issues = validate::changes(&glossary, &files, &state, &texts);
+        let mut saved = Vec::with_capacity(chosen.len());
+        for (change, issues) in chosen.into_values().zip(issues) {
             if issues.iter().any(|issue| issue.blocking) {
                 return Err(ReviewError::InvalidEdit {
-                    id: id.clone(),
+                    id: change.id.clone(),
                     issues,
                 });
             }
             saved.push(Edit {
-                id: id.clone(),
+                id: change.id.clone(),
                 baseline: change.baseline.clone(),
                 text: change.after.clone(),
                 warnings: issues.into_iter().map(|issue| issue.message).collect(),
@@ -632,8 +658,10 @@ impl<'a> Review<'a> {
     /// since. Lane results and later changes to other rows are untouched.
     pub fn undo(&self, batch_id: u64) -> Result<ReviewBatch, ReviewError> {
         let _lock = lock_job(self.job)?;
-        let record = storage::load_record(self.job)?;
-        Journal::load(self.job, &record)?.undo(batch_id)
+        let Snapshot {
+            files, mut journal, ..
+        } = Snapshot::load_reviewable(self.job)?;
+        journal.undo(batch_id, &files)
     }
 
     /// What an export of the current source scan delivers, and what it goes
@@ -724,6 +752,21 @@ impl ReviewPreview {
             term: None,
         }
     }
+
+    /// With what the checks say of its changes, and what a map's names get
+    /// wrong only together.
+    fn judged(mut self, glossary: &RunGlossary, files: &BaseFiles, state: &State<'_>) -> Self {
+        let texts = self.changes.iter();
+        let texts: Vec<(&RowId, &str)> = texts
+            .map(|change| (&change.id, change.after.as_str()))
+            .collect();
+        let issues = validate::changes(glossary, files, state, &texts);
+        for (change, issues) in self.changes.iter_mut().zip(issues) {
+            change.issues = issues;
+        }
+        Names::of(files, state).judge(&mut self);
+        self
+    }
 }
 
 fn matching_row<'a>(files: &'a BaseFiles, id: &RowId) -> Result<&'a BaseRow, ReviewError> {
@@ -770,31 +813,15 @@ fn unique<'a>(ids: impl IntoIterator<Item = &'a RowId>) -> Result<(), ReviewErro
     Ok(())
 }
 
-fn change(
-    id: RowId,
-    base: &BaseRow,
-    current: &Current<'_>,
-    after: String,
-    glossary: &RunGlossary,
-) -> PreviewChange {
-    let after = placeholder::repaired(&base.source, after);
-    let issues = validate::candidate(glossary, &id.file, &id.key, base, &after);
-    validated_change(id, base, current, after, issues)
-}
-
-fn validated_change(
-    id: RowId,
-    base: &BaseRow,
-    current: &Current<'_>,
-    after: String,
-    issues: Vec<ReviewIssue>,
-) -> PreviewChange {
+/// A change to be judged ([`ReviewPreview::judged`]).
+fn change(id: RowId, base: &BaseRow, current: &Current<'_>, after: String) -> PreviewChange {
     PreviewChange {
         id,
         before: current.translated.as_deref().map(str::to_owned),
-        after,
+        after: placeholder::repaired(&base.source, after),
         revision: current.revision,
-        issues,
+        issues: Vec::new(),
+        with: Vec::new(),
         baseline: Baseline::of(base),
     }
 }

@@ -122,16 +122,12 @@ export class JobProgress {
           before: message.before, text: message.after, category: message.category, reason: message.reason });
         break;
       case 'term_message': {
-        const msg = message.message;
-        const source = msg.term.trim();
-        if (source) {
-          // An answer without a word of its own keeps the source's.
-          const target = msg.decided ?? (msg.kind === 'answer' ? source : null);
-          const lower = source.toLocaleLowerCase();
-          this.terms = [{ source, target, rows: msg.rows }, ...this.terms.filter((item) => item.source.toLocaleLowerCase() !== lower)].slice(0, termsKept);
-        }
+        const { kind, term, decided, rows } = message.message;
+        // An answer without a word of its own keeps the source's.
+        if (term.trim() && kind !== 'curated') this.#name({ source: term.trim(), target: decided ?? (kind === 'answer' ? term.trim() : null), rows });
         return;
       }
+      case 'named': this.#name(message); return;
       case 'usage': this.usd = message.usage.cost; return;
       case 'throttled':
         this.slowed = message.until_ms === null && this.atOnce !== null && message.at_once >= this.atOnce
@@ -160,6 +156,11 @@ export class JobProgress {
   /** A question about terms in the middle of the lines does not take the job back. */
   #reach(part: StageId): void {
     if (!this.at || parts.indexOf(part) > parts.indexOf(this.at)) this.at = part;
+  }
+
+  #name({ source, target, rows, before = null, why = null }: LiveTerm): void {
+    const lower = source.toLocaleLowerCase();
+    this.terms = [{ source, target, rows, before, why }, ...this.terms.filter(term => term.source.toLocaleLowerCase() !== lower)].slice(0, termsKept);
   }
 
   #show(line: LiveLine): void {

@@ -1,6 +1,8 @@
 //! Settling a job's names: before a fresh job saves its glossary, mine what
 //! its lines give names to and let the term model settle them, a chunk at a
-//! time, each with the lines that mention it.
+//! time, each with the lines that mention it and what else tells which thing
+//! it is ([`super::evidence`]). Then the model reads all of them over as one
+//! table, and once more those that two things share ([`super::table`]).
 //!
 //! A chunk whose answer cannot be read is asked again, at most twice, and
 //! then skipped: its names are settled by the rows that define them. What is
@@ -8,15 +10,17 @@
 //! to the glossary the job saves, which its memory fingerprint is taken
 //! from, and kept in the person's glossary as `extracted` rows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
+use moru_core::archive;
 use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::glossary::miner::{
-    DEFAULT_MIN_COUNT, TermCandidate, clean_text, mine_candidates_controlled,
+    DEFAULT_MIN_COUNT, PART_OF_NAMES, TermCandidate, clean_text, mine_candidates_controlled,
 };
 use moru_core::glossary::store::RunGlossary;
 use moru_core::glossary::{GlossaryStore, LangPair, TermOrigin, TermRule, vanilla};
@@ -24,6 +28,8 @@ use moru_core::placeholder;
 use moru_core::quality;
 use moru_core::scene::Scene;
 
+use super::evidence::{Evidence, Lists};
+use super::table::{self, Twin};
 use super::{
     CHUNK_RETRIES, CHUNK_SIZE, LedgerEntry, LedgerOrigin, MAX_CANDIDATES, MessageKind, Recipient,
     Sender, TermLog, TermMessage, post,
@@ -32,11 +38,12 @@ use crate::brief::Brief;
 use crate::budget::Role;
 use crate::caller::Caller;
 use crate::job::{
-    JobControl, JobDir, JobError, JobState, LedgerCall, Pause, UsageTotals, write_record,
+    JobControl, JobDir, JobError, JobState, LedgerCall, Pause, ReadNames, UsageTotals,
+    source_digest, write_record,
 };
 use crate::lane::{EventSink, LaneEvent, LaneFile, Stage, TransportPolicy};
 use crate::model::TranslationModel;
-use crate::prompt::{self, Name, Rendering, TermsAsk};
+use crate::prompt::{self, Messages, Name, ParseError, Rendering, TermsAsk};
 use crate::run::checkpoint_header;
 
 /// A rendering no longer than a label rule's.
@@ -44,6 +51,10 @@ const MAX_RENDERING_CHARS: usize = 64;
 const MAX_MEANING_CHARS: usize = 60;
 /// Meanings one word is told apart by at most.
 const MAX_MEANINGS: usize = 3;
+/// Names one call reads over.
+const ROWS_PER_TABLE: usize = 500;
+/// Things of one name that are asked about side by side at most.
+const MAX_ALIKE: usize = 60;
 
 /// What a curation uses besides the job and its unsaved glossary.
 pub struct CurateRun<'a> {
@@ -60,18 +71,31 @@ pub struct CurateRun<'a> {
     pub transport: TransportPolicy,
 }
 
-/// Ranked candidates in `entries` (`key, source`), every one, without the
-/// terms `known` already has. `None` when stopped.
+/// Ranked candidates in `entries` (`key, source`) that somebody mentions,
+/// without the terms `known` already has. `None` when stopped.
 pub fn mine<'a>(
     source_locale: &str,
     entries: impl IntoIterator<Item = (&'a str, &'a str)>,
     known: &[TermRule],
     stop: impl FnMut() -> bool,
 ) -> Option<Vec<TermCandidate>> {
+    candidates(source_locale, entries, known, false, stop)
+}
+
+/// [`mine`], and then the names that only stand `alone`: what a thing is
+/// called is settled here and not in passing.
+pub(crate) fn candidates<'a>(
+    source_locale: &str,
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+    known: &[TermRule],
+    alone: bool,
+    stop: impl FnMut() -> bool,
+) -> Option<Vec<TermCandidate>> {
     let surfaces = known.iter().flat_map(|rule| {
         std::iter::once(rule.source.as_str()).chain(rule.aliases.iter().map(String::as_str))
     });
-    let mut mined = mine_candidates_controlled(entries, surfaces, None, DEFAULT_MIN_COUNT, stop)?;
+    let least = DEFAULT_MIN_COUNT;
+    let mut mined = mine_candidates_controlled(entries, surfaces, None, least, alone, stop)?;
     let game = vanilla::game(source_locale);
     // German writes every noun with a capital.
     let capitals = !source_locale.starts_with("de");
@@ -196,34 +220,49 @@ pub async fn curate_job(
                 .then_some((key.as_str(), text.as_str()))
         })
     });
-    let Some(mined) = mine(&pair.source, pending, base.rules(), || {
+    let mined = candidates(&pair.source, pending, base.rules(), true, || {
         control.is_stopping()
-    }) else {
+    });
+    let Some(mut mined) = mined else {
         return Ok(None);
     };
-    let unsent: Vec<&TermCandidate> = mined
-        .iter()
-        .take(MAX_CANDIDATES)
-        .filter(|candidate| !saved.sent.contains(&candidate.term.to_lowercase()))
-        .collect();
-    let unsent = by_family(&pair.source, unsent);
-    let mut kept = saved.kept;
-    let (outcome, usage) = curate_chunks(job, base, &run, &pair, &unsent).await;
+    mined.truncate(MAX_CANDIDATES);
+    let lists = lists(job, &run).await;
+    let families = by_family(&pair.source, mined.iter().collect());
+    let places = families.iter().enumerate();
+    let places = places.map(|(at, candidate)| (candidate.term.to_lowercase(), at));
+    let places = places.collect();
+    let settling = Settling {
+        job,
+        base,
+        run: &run,
+        pair: &pair,
+        evidence: Evidence::new(
+            run.files,
+            &mined,
+            lists,
+            base.rules(),
+            vanilla::game(&pair.source).as_deref(),
+        ),
+        families,
+        places,
+        sent: &saved.sent,
+        read: &saved.read,
+    };
+    let (outcome, usage) = settling.run(saved.kept).await;
     job.record.usage.add(&usage);
     // A ceiling moved during curation is the job's from now on.
     if let Some(limit) = run.control.concurrency() {
         job.record.options.max_concurrent = limit;
     }
-    match outcome {
-        Ok(more) => kept.extend(more),
+    let kept = match outcome {
+        Ok(kept) => kept,
         Err(None) => return Ok(None),
         Err(Some(pause)) => {
             pause_job(job, pause, control, events)?;
             return Ok(None);
         }
-    }
-    let mut seen = HashSet::new();
-    kept.retain(|entry| seen.insert(entry.key()));
+    };
     job.checkpoint
         .record_ledger(&pair, LedgerCall::Curation, &kept)
         .map_err(io)?;
@@ -283,97 +322,137 @@ fn pause_job(
     Ok(())
 }
 
-/// Curate `unsent` in chunks, concurrently under the job's admission, each
-/// finished chunk journaled as it comes, with what the calls cost. `Err`
-/// when the job stopped before every chunk finished, with the pause of a
-/// provider out of capacity if that is why.
-async fn curate_chunks(
-    job: &JobDir,
-    base: &RunGlossary,
-    run: &CurateRun<'_>,
-    pair: &LangPair,
-    unsent: &[&TermCandidate],
-) -> (Result<Vec<LedgerEntry>, Option<Pause>>, UsageTotals) {
-    let control = run.control;
-    let options = &job.record.options;
-    // Subscribed before it is read, so a change in between still arrives.
-    let mut asked = control.watch_concurrency();
-    let ceiling = asked.borrow_and_update().unwrap_or(options.max_concurrent);
-    let caller = Caller::new(
-        job,
-        run.model,
-        Role::Terms,
-        control,
-        run.events,
-        &run.transport,
-        ceiling,
-    );
-    let curator = Curator {
-        pair,
-        base,
-        style: prompt::style_directives(&pair.target, options.speech_level, options.term_style),
-        brief: run.brief.map(Brief::text).unwrap_or_default(),
-        speakers: speakers(run.files, run.scenes),
-        settled: Mutex::new(Vec::new()),
-    };
-    let chunks: Vec<&[&TermCandidate]> = unsent.chunks(CHUNK_SIZE).collect();
-    let total = unsent.len();
-    let mut kept = Vec::new();
-    let mut done = 0;
-    let stage = |done| {
-        if total > 0 {
-            (run.events)(&LaneEvent::Stage {
-                stage: Stage::Terms,
-                done,
-                total,
-            });
-        }
-    };
-    stage(0);
-    let mut queue = chunks.into_iter();
-    let mut running = FuturesUnordered::new();
-    loop {
-        while !control.is_stopping() && running.len() < caller.limiter.maximum() {
-            let Some(chunk) = queue.next() else {
-                break;
-            };
-            running.push(curator.chunk(&caller, chunk));
-        }
-        let next = tokio::select! {
-            next = running.next() => next,
-            changed = asked.changed() => {
-                // The person moved the ceiling: the next calls follow it,
-                // and the record keeps it, as a lane's run does.
-                if changed.is_ok()
-                    && let Some(limit) = *asked.borrow_and_update()
-                {
-                    caller.limiter.set_maximum(limit);
-                    let mut record = job.record.clone();
-                    record.options.max_concurrent = limit;
-                    let _ = write_record(&job.dir, &record);
-                }
-                continue;
+/// What the mods the job translates count their things among.
+async fn lists(job: &JobDir, run: &CurateRun<'_>) -> Lists {
+    let root = Path::new(&job.record.modpack);
+    let archives = run.files.iter();
+    let archives = archives.filter_map(|file| Some(archive::split_member(&file.path)?.0));
+    let archives: BTreeSet<PathBuf> = archives.map(|archive| root.join(archive)).collect();
+    if archives.is_empty() {
+        return Lists::default();
+    }
+    let control = run.control.clone();
+    let archives = archives.into_iter().collect::<Vec<_>>();
+    let read = move || Lists::read(&archives, || control.is_stopping());
+    tokio::task::spawn_blocking(read).await.unwrap_or_default()
+}
+
+/// The settling of one job's names.
+struct Settling<'a> {
+    job: &'a JobDir,
+    base: &'a RunGlossary,
+    run: &'a CurateRun<'a>,
+    pair: &'a LangPair,
+    evidence: Evidence<'a>,
+    /// All candidates, those that share a word next to each other.
+    families: Vec<&'a TermCandidate>,
+    /// Where each of them is there, by its term in lower case.
+    places: HashMap<String, usize>,
+    /// Those an earlier run had an answer for, in lower case.
+    sent: &'a HashSet<String>,
+    /// What its readings of the settled names renamed, by what they asked.
+    read: &'a HashMap<String, IndexMap<String, Rendering>>,
+}
+
+impl Settling<'_> {
+    /// Settle the candidates in chunks, concurrently under the job's
+    /// admission, each finished chunk journaled as it comes, and read all of
+    /// them over, `kept` from an earlier run among them; with what the calls
+    /// cost. `Err` when the job stopped first, with the pause of a provider
+    /// out of capacity if that is why.
+    async fn run(
+        &self,
+        mut kept: Vec<LedgerEntry>,
+    ) -> (Result<Vec<LedgerEntry>, Option<Pause>>, UsageTotals) {
+        let (job, run) = (self.job, self.run);
+        let control = run.control;
+        let options = &job.record.options;
+        // Subscribed before it is read, so a change in between still arrives.
+        let mut asked = control.watch_concurrency();
+        let ceiling = asked.borrow_and_update().unwrap_or(options.max_concurrent);
+        let caller = Caller::new(
+            job,
+            run.model,
+            Role::Terms,
+            control,
+            run.events,
+            &run.transport,
+            ceiling,
+        );
+        let locale = &self.pair.target;
+        let curator = Curator {
+            settling: self,
+            style: prompt::style_directives(locale, options.speech_level, options.term_style),
+            brief: run.brief.map(Brief::text).unwrap_or_default(),
+            speakers: speakers(run.files, run.scenes),
+            settled: Mutex::new(kept.iter().map(LedgerEntry::rule).collect()),
+        };
+        let open = self.families.iter().copied();
+        let unsent: Vec<&TermCandidate> = open
+            .filter(|candidate| !self.sent.contains(&candidate.term.to_lowercase()))
+            .collect();
+        let total = unsent.len();
+        let mut done = 0;
+        let stage = |done| {
+            if total > 0 {
+                (run.events)(&LaneEvent::Stage {
+                    stage: Stage::Terms,
+                    done,
+                    total,
+                });
             }
         };
-        let Some(finished) = next else {
-            break;
-        };
-        let Some((sent, entries)) = finished else {
-            continue;
-        };
-        // A full disk costs a resumed curation this chunk, never this one.
-        let _ = job.checkpoint.record_curated(pair, &sent, &entries);
-        kept.extend(entries);
-        done += sent.len();
-        stage(done);
+        stage(0);
+        let mut queue = unsent.chunks(CHUNK_SIZE);
+        let mut running = FuturesUnordered::new();
+        loop {
+            while !control.is_stopping() && running.len() < caller.limiter.maximum() {
+                let Some(chunk) = queue.next() else {
+                    break;
+                };
+                running.push(curator.chunk(&caller, chunk));
+            }
+            let next = tokio::select! {
+                next = running.next() => next,
+                changed = asked.changed() => {
+                    // The person moved the ceiling: the next calls follow it,
+                    // and the record keeps it, as a lane's run does.
+                    if changed.is_ok()
+                        && let Some(limit) = *asked.borrow_and_update()
+                    {
+                        caller.limiter.set_maximum(limit);
+                        let mut record = job.record.clone();
+                        record.options.max_concurrent = limit;
+                        let _ = write_record(&job.dir, &record);
+                    }
+                    continue;
+                }
+            };
+            let Some(finished) = next else {
+                break;
+            };
+            let Some((sent, entries)) = finished else {
+                continue;
+            };
+            kept.extend(entries);
+            done += sent;
+            // The last step is reading them over.
+            stage(done.min(total - 1));
+        }
+        drop(running);
+        let mut seen = HashSet::new();
+        kept.retain(|entry| seen.insert(entry.key()));
+        let read = done == total && curator.read_over(&caller, &mut kept).await.is_some();
+        if read {
+            stage(total);
+        }
+        let usage = caller.usage();
+        let pause = caller.pause();
+        if pause.is_some() || !read {
+            return (Err(pause), usage);
+        }
+        (Ok(kept), usage)
     }
-    drop(running);
-    let usage = caller.usage();
-    let pause = caller.pause();
-    if pause.is_some() || done < total {
-        return (Err(pause), usage);
-    }
-    (Ok(kept), usage)
 }
 
 /// `candidates` with those that share a word next to each other, so that one
@@ -430,8 +509,7 @@ fn speakers(files: &[LaneFile], scenes: &[Scene]) -> HashMap<String, String> {
 }
 
 struct Curator<'a> {
-    pair: &'a LangPair,
-    base: &'a RunGlossary,
+    settling: &'a Settling<'a>,
     style: String,
     brief: String,
     speakers: HashMap<String, String>,
@@ -440,63 +518,225 @@ struct Curator<'a> {
 }
 
 impl Curator<'_> {
-    /// One chunk: the candidates it sent (lowercased) and what it kept, or
-    /// `None` when the job stopped before an answer came.
+    /// One chunk: how many candidates it asked about and what they are called,
+    /// or `None` when the job stopped before an answer came.
     async fn chunk(
         &self,
         caller: &Caller<'_>,
         chunk: &[&TermCandidate],
-    ) -> Option<(Vec<String>, Vec<LedgerEntry>)> {
+    ) -> Option<(usize, Vec<LedgerEntry>)> {
+        let Settling { job, pair, .. } = self.settling;
+        let listed = chunk.iter().enumerate();
+        let listed = listed.map(|(at, candidate)| format!("{}. {}", at + 1, self.line(candidate)));
+        let listed = listed.collect::<Vec<_>>().join("\n");
+        let messages = self.asking(prompt::terms, chunk, &listed);
+        let decisions = self.answer(caller, &messages, prompt::parse_decisions);
+        let decisions = decisions.await?.unwrap_or_default();
+        let entries = accept(pair, chunk, &decisions);
         let sent: Vec<String> = chunk.iter().map(|c| c.term.to_lowercase()).collect();
-        let messages = prompt::terms(&TermsAsk {
-            source: &self.pair.source,
-            target: &self.pair.target,
-            style: &self.style,
-            brief: &self.brief,
-            decided: &self.decided(chunk),
-            candidates: &self.listed(chunk),
-        });
-        for _ in 0..=CHUNK_RETRIES {
-            let Ok(answer) = caller.ask(&messages).await? else {
-                continue;
-            };
-            if let Ok(decisions) = prompt::parse_decisions(&answer) {
-                let entries = accept(self.pair, chunk, &decisions);
-                self.settled
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend(entries.iter().map(LedgerEntry::rule));
-                return Some((sent, entries));
-            }
+        // A full disk costs a resumed curation this chunk, never this one.
+        let _ = job.checkpoint.record_curated(pair, &sent, &entries);
+        for entry in &entries {
+            let at = chunk.iter().position(|name| name.term == entry.source);
+            let said = at.and_then(|at| decisions.get(&(at + 1).to_string()));
+            let mut said = said.into_iter().flatten();
+            let why = said.find(|said| said.to.trim() == entry.target() || entry.note.is_none());
+            self.named(entry, None, why.and_then(|said| said.why.clone()));
         }
-        Some((sent, Vec::new()))
+        self.settled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(entries.iter().map(LedgerEntry::rule));
+        Some((chunk.len(), entries))
     }
 
-    /// `1. Ember Core — item, in 14 rows: "…" / "…" (said by Guide)`.
-    fn listed(&self, chunk: &[&TermCandidate]) -> String {
-        let mut lines = String::new();
-        for (index, candidate) in chunk.iter().enumerate() {
-            let _ = write!(lines, "{}. {}", index + 1, candidate.as_line());
-            let said = candidate
-                .contexts
-                .iter()
-                .find_map(|line| self.speakers.get(line));
-            if let Some(said) = said {
-                let _ = write!(lines, " ({said})");
-            }
-            lines.push('\n');
+    /// Tell the person what a thing is called.
+    fn named(&self, entry: &LedgerEntry, before: Option<String>, why: Option<String>) {
+        let term = entry.source.to_lowercase();
+        let place = self.settling.places.get(&term);
+        let rows = place.map_or(0, |&at| self.settling.families[at].count);
+        (self.settling.run.events)(&LaneEvent::Named {
+            source: entry.source.clone(),
+            target: entry.target().to_owned(),
+            before,
+            why,
+            rows,
+        });
+    }
+
+    /// Give settled names the new ones that `names` has for their rows.
+    fn rename(&self, entries: &mut [LedgerEntry], names: &IndexMap<String, Rendering>) {
+        for renamed in table::renamed(self.settling.pair, entries, names) {
+            self.named(&entries[renamed.row], Some(renamed.before), renamed.why);
         }
-        lines
+        let mut settled = self.settled.lock().unwrap_or_else(|e| e.into_inner());
+        *settled = entries.iter().map(LedgerEntry::rule).collect();
+    }
+
+    /// A call about `names`, which `listed` has a row for each of.
+    fn asking(
+        &self,
+        ask: fn(&TermsAsk<'_>) -> Messages,
+        names: &[&TermCandidate],
+        listed: &str,
+    ) -> Messages {
+        let Settling { pair, evidence, .. } = self.settling;
+        ask(&TermsAsk {
+            source: &pair.source,
+            target: &pair.target,
+            style: &self.style,
+            brief: &self.brief,
+            official: &evidence.official(names.iter().map(|name| name.term.as_str())),
+            decided: &self.decided(names),
+            candidates: listed,
+        })
+    }
+
+    /// What `messages` are answered with, `None` within when no answer can be
+    /// read; `None` when the job stopped first.
+    async fn answer<T>(
+        &self,
+        caller: &Caller<'_>,
+        messages: &Messages,
+        read: fn(&str) -> Result<T, ParseError>,
+    ) -> Option<Option<T>> {
+        for _ in 0..=CHUNK_RETRIES {
+            let Ok(answer) = caller.ask(messages).await? else {
+                continue;
+            };
+            if let Ok(answer) = read(&answer) {
+                return Some(Some(answer));
+            }
+        }
+        Some(None)
+    }
+
+    /// The new names a call about the settled ones gives, by row number, or
+    /// gave when the job was stopped behind it. What nobody can read an
+    /// answer to stays as it is. `None` when the job stopped first.
+    async fn new_names(
+        &self,
+        caller: &Caller<'_>,
+        messages: &Messages,
+    ) -> Option<IndexMap<String, Rendering>> {
+        let Settling { job, pair, .. } = self.settling;
+        let asked = source_digest(&messages.user);
+        if let Some(names) = self.settling.read.get(&asked) {
+            return Some(names.clone());
+        }
+        let names = self.answer(caller, messages, prompt::parse_changes).await?;
+        let read = ReadNames {
+            asked,
+            names: names.unwrap_or_default(),
+        };
+        // As with a chunk: a full disk costs only a resumed curation.
+        let _ = job.checkpoint.record_names_read(pair, &read);
+        Some(read.names)
+    }
+
+    /// `Ember Core — item of ember, in 14 rows: "…" / "…" (said by Guide)`.
+    fn line(&self, candidate: &TermCandidate) -> String {
+        let mut line = self.settling.evidence.line(candidate);
+        let mut said = candidate.contexts.iter();
+        if let Some(said) = said.find_map(|line| self.speakers.get(line)) {
+            let _ = write!(line, " ({said})");
+        }
+        line
+    }
+
+    /// Have the settled names read over as one table and give those a new
+    /// name that need one; then ask about the things that still share a name
+    /// with others, side by side. `None` when the job stopped first.
+    async fn read_over(&self, caller: &Caller<'_>, entries: &mut [LedgerEntry]) -> Option<()> {
+        let Settling {
+            families, places, ..
+        } = self.settling;
+        let place = |entry: &LedgerEntry| places.get(&entry.source.to_lowercase()).copied();
+        entries.sort_by_key(|entry| place(entry).unwrap_or(usize::MAX));
+        let candidate = |entry: &LedgerEntry| place(entry).map(|at| families[at]);
+
+        let twins = self.twins(entries);
+        let calls = (0..entries.len()).collect::<Vec<_>>();
+        let calls = calls.chunks(ROWS_PER_TABLE).map(|rows| {
+            let names: Vec<&TermCandidate> = rows
+                .iter()
+                .filter_map(|&row| candidate(&entries[row]))
+                .collect();
+            let listed = rows.iter().map(|&row| {
+                let about = candidate(&entries[row]);
+                let about = about.map(|name| self.settling.evidence.what(name));
+                let about = about.unwrap_or_default();
+                table::line(row, &entries[row], &about, &twins[row])
+            });
+            let listed = listed.collect::<Vec<_>>().join("\n");
+            self.asking(prompt::names_again, &names, &listed)
+        });
+        let calls: Vec<Messages> = calls.collect();
+        let answers = calls.iter().map(|call| self.new_names(caller, call));
+        for names in futures_util::future::join_all(answers).await {
+            self.rename(entries, &names?);
+        }
+
+        let twins = self.twins(entries);
+        let alike: Vec<usize> = (0..entries.len())
+            .filter(|&row| !twins[row].is_empty())
+            .take(MAX_ALIKE)
+            .collect();
+        if alike.is_empty() {
+            return Some(());
+        }
+        let names: Vec<&TermCandidate> = alike
+            .iter()
+            .filter_map(|&row| candidate(&entries[row]))
+            .collect();
+        let listed = alike.iter().map(|&row| {
+            let line = table::line(row, &entries[row], "", &twins[row]);
+            match candidate(&entries[row]) {
+                Some(candidate) => format!("{line}\n   {}", self.line(candidate)),
+                None => line,
+            }
+        });
+        let listed = format!(
+            "These have a name in common with another thing. Tell them apart, unless they are one thing.\n{}",
+            listed.collect::<Vec<_>>().join("\n")
+        );
+        let messages = self.asking(prompt::names_again, &names, &listed);
+        let names = self.new_names(caller, &messages).await?;
+        self.rename(entries, &names);
+        Some(())
+    }
+
+    /// The things that share a name with others, by row.
+    fn twins(&self, entries: &[LedgerEntry]) -> Vec<Vec<Twin>> {
+        let Settling {
+            base,
+            pair,
+            families,
+            ..
+        } = self.settling;
+        let parts: HashSet<&str> = families
+            .iter()
+            .filter(|candidate| candidate.kind.as_deref() == Some(PART_OF_NAMES))
+            .map(|candidate| candidate.term.as_str())
+            .collect();
+        let game = vanilla::game(&pair.source);
+        let known = base.rules().iter().filter(|rule| {
+            rule.origin != TermOrigin::Vanilla
+                || game.as_ref().is_some_and(|game| game.names(&rule.source))
+        });
+        let known = known.map(|rule| (rule.source.as_str(), rule.target.as_str()));
+        table::twins(entries, |source| parts.contains(source), known)
     }
 
     /// The names decided already that are part of a candidate or share a word
     /// with one.
     fn decided(&self, chunk: &[&TermCandidate]) -> String {
-        let game = vanilla::game(&self.pair.source);
+        let Settling { base, pair, .. } = self.settling;
+        let game = vanilla::game(&pair.source);
         let game = game.as_ref();
         let terms = chunk.iter().enumerate();
         let terms = terms.map(|(at, candidate)| (at.to_string(), candidate.term.as_str()));
-        let mut rules = self.base.index().select(terms);
+        let mut rules = base.index().select(terms);
         rules.retain(|rule| {
             rule.origin != TermOrigin::Vanilla
                 || !game.is_some_and(|game| game.is_everyday(&rule.source))
@@ -507,12 +747,14 @@ impl Curator<'_> {
             .map(str::to_lowercase)
             .filter(|word| word.chars().count() > 3 && !game.is_some_and(|game| game.uses(word)))
             .collect();
+        let asked: HashSet<String> = chunk.iter().map(|c| c.term.to_lowercase()).collect();
         let related = |rule: &&TermRule| {
             let mut own = rule.source.split(' ');
-            own.any(|word| words.contains(&word.to_lowercase()))
+            !asked.contains(&rule.source.to_lowercase())
+                && own.any(|word| words.contains(&word.to_lowercase()))
         };
         let settled = self.settled.lock().unwrap_or_else(|e| e.into_inner());
-        let own = self.base.rules().iter();
+        let own = base.rules().iter();
         let own = own.filter(|rule| rule.origin != TermOrigin::Vanilla);
         let family = own.chain(settled.iter()).filter(related);
         rules.extend(family.take(CHUNK_SIZE).cloned());

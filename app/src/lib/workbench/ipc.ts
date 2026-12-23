@@ -412,6 +412,24 @@ export type AutoEvent =
   | { event: 'failed'; id: string; error: string }
   | { event: 'waiting'; job: Job };
 
+/** The recipe a translation follows, by the fast and the strong model of the person's AI: the fast one does it all and
+ * reviewers read what checks flagged; the strong one settles names and reviews every line; or it does it all. */
+export type Preset = 'quick' | 'balanced' | 'best';
+/** An AI that can translate, as this computer has it. `kind`: who pays; `account`: who is signed in, or the
+ * organization that is billed. `models`: what presets use, when it is `ready`. */
+export type AiConnection = {
+  provider: string;
+  kind: 'plan' | 'key' | 'local';
+  state: 'ready' | 'signed_out' | 'expired' | 'not_installed' | 'too_old' | 'needs_consent' | 'offline' | 'failed';
+  account: string | null;
+  detail: string | null;
+  models: { fast: string; strong: string } | null;
+};
+/** What a job waits for that only the person can put right: a price nobody showed them, the cap that was reached, the
+ * AI's credit or sign-in, a model that is gone, the pack's folder, another version of the pack, nothing left to
+ * translate, a refused batch, a full disk, or a run that failed again and again. */
+export type JobNeed = 'approval' | 'budget' | 'credit' | 'sign_in' | 'model' | 'folder' | 'version' | 'nothing' | 'batch' | 'disk' | 'trouble';
+
 /** Where a provider's API account is topped up (`billingPage`). */
 export type BillingPage = `${'anthropic' | 'deepseek' | 'google' | 'groq' | 'huggingface' | 'openai' | 'openrouter' | 'together' | 'xai' | 'zai'}_billing`;
 

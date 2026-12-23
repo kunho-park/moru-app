@@ -1,0 +1,291 @@
+import type {
+  CheckView, ConnectView, Cost, DoneView, Flow, FollowUp, JobCard, LiveLine, NeedView, Offer, PackFacts, PackRow, PacksView, Payer,
+  SignInView, StageView, StartView, Step, WorkView,
+} from './flow';
+import type { AiConnection, JobNeed, ScopeUnit } from './ipc';
+
+// A `Flow` for every state a person can meet, to draw and test the screens without an AI, a pack or a network. The facts
+// are made up; a real one comes from `flow.svelte.ts`.
+
+const minute = 60_000;
+const day = 24 * 60 * minute;
+const now = Date.now();
+
+const facts = (name: string, over: Partial<PackFacts> = {}): PackFacts => ({
+  name, icon: null, version: '4.1.5', minecraft: '1.20.1', loader: 'Fabric', launcher: 'curseforge',
+  path: `C:\\Users\\player\\curseforge\\minecraft\\Instances\\${name}`, map: false, ...over,
+});
+const hollow = facts('Hollow Era II: The Pale King');
+const ruins = facts('The Lost Ruins of Eldoria', {
+  version: null, minecraft: '1.21.4', loader: null, launcher: null, map: true,
+  path: 'C:\\Users\\player\\AppData\\Roaming\\.minecraft\\saves\\The Lost Ruins of Eldoria',
+});
+
+const ai = (provider: string, over: Partial<AiConnection> = {}): AiConnection => ({
+  provider, kind: 'plan', state: 'ready', account: null, detail: null,
+  models: { fast: `${provider}/fast`, strong: `${provider}/strong` }, ...over,
+});
+const claude = ai('claude-code', { account: 'player@example.com', models: { fast: 'claude-code/haiku', strong: 'claude-code/sonnet' } });
+const off = (provider: string, state: AiConnection['state'], over: Partial<AiConnection> = {}) => ai(provider, { state, models: null, ...over });
+
+const key: Payer = { kind: 'key', provider: 'openrouter', account: null };
+const plan: Payer = { kind: 'plan', provider: 'claude-code', account: 'player@example.com' };
+const free: Payer = { kind: 'free', provider: 'ollama', account: null };
+const paid = (low: number, high: number): Cost => ({ payer: key, usd: [low, high], capUsd: high, share: null, unpriced: null });
+const included = (low: number, high: number): Cost => ({ payer: plan, usd: null, capUsd: null, share: [low, high], unpriced: null });
+const nothing: Cost = { payer: free, usd: null, capUsd: null, share: null, unpriced: null };
+
+const card = (over: Partial<JobCard> = {}): JobCard => ({
+  id: 'job-hollow', pack: hollow, target: 'ko_kr', status: 'running', progress: 0.42, lines: { done: 6058, total: 14431 },
+  minutesLeft: [9, 14], resumesAt: null, need: null, unseen: false, applied: false, shared: false, left: 0,
+  changedAt: now - 4 * minute, ...over,
+});
+const finished = card({ status: 'done', progress: 1, minutesLeft: null, lines: { done: 14431, total: 14431 }, applied: true, shared: true });
+
+const row = (id: string, pack: PackFacts, over: Partial<PackRow> = {}): PackRow => ({
+  ...pack, id, launcher: pack.launcher ?? 'curseforge', playedAt: now - 3 * day, state: 'new', applied: false, newLines: null,
+  shared: null, job: null, ...over,
+});
+const site = {
+  pack_id: 'hollow-era-2', version: '1.0.0', modpack_version: '4.1.5', target: 'ko_kr', url: 'https://moru.gg/ko/pack/hollow-era-2',
+  exact: true, lock: null, files: 312, downloads: 1842,
+};
+const packs = [
+  row('hollow', hollow, { state: 'shared', shared: site, playedAt: now - 2 * 60 * minute }),
+  row('sky', facts('All the Sky 10', { version: '2.41', minecraft: '1.21.1', loader: 'NeoForge' }), {
+    state: 'updated', newLines: 1840, playedAt: now - day,
+  }),
+  row('cobble', facts('Cobble Trails - Creature Adventure', { version: '1.6.2', minecraft: '1.21.1', launcher: 'modrinth' })),
+  row('astral', facts('Create: Orbital', { version: '2.1.4', minecraft: '1.18.2', launcher: 'prism' }), {
+    state: 'translated', applied: true, playedAt: now - 5 * day,
+  }),
+  row('valley', facts('Society: Sunny Valley', { version: '4.1.1', loader: 'Forge' }), { playedAt: now - 7 * day }),
+  row('ages', facts('Deep Ages Modern', { version: '0.13.19', loader: 'Forge', launcher: 'prism' }), {
+    state: 'translated', playedAt: now - 14 * day,
+  }),
+];
+const many = Array.from({ length: 142 }, (_, index): PackRow => {
+  const pack = packs[index % packs.length]!;
+  return index < packs.length ? pack : { ...pack, id: `${pack.id}-${index}`, name: `${pack.name} #${index}`, playedAt: now - (index + 2) * day };
+});
+const folders = (['curseforge', 'modrinth', 'prism', 'multimc'] as const).map(launcher => ({
+  launcher, custom: false, problem: null, packs: packs.filter(pack => pack.launcher === launcher).length,
+  path: launcher === 'multimc' ? null : `C:\\Users\\player\\${launcher}`,
+}));
+const library: PacksView = { loading: false, pinned: [], packs, launchers: folders, opening: null, problem: null };
+
+const unit = (id: string, name: string, kind: ScopeUnit['files'][number]['kind'], path: string, lines: number, existing = 0): ScopeUnit => ({
+  ids: [id], root: `mods/${id}.jar!/`, name, files: [{ path, kind, lines, existing }],
+  existing: existing ? [{ from: 'shipped', lines: existing }] : [],
+});
+const units = [
+  unit('ftbquests', 'FTB Quests', 'quests', 'config/ftbquests/quests/chapters/pale_king.snbt', 3912),
+  unit('patchouli', 'Patchouli Books', 'books', 'data/hollow/patchouli_books/guide/en_us/entries/start.json', 4880, 640),
+  unit('simplyblades', 'Simply Blades', 'language', 'assets/simplyblades/lang/en_us.json', 4686),
+  unit('kubejs', 'KubeJS', 'scripts', 'kubejs/client_scripts/tooltips.js', 953),
+  unit('library', 'Library API', 'language', 'assets/library/lang/en_us.json', 48),
+];
+
+const offer = (preset: Offer['preset'], minutes: Offer['minutes'], cost: Cost, slow: Offer['slow'] = null): Offer => ({
+  preset, minutes, cost, slow,
+  models: { translate: 'openrouter/fast', terms: 'openrouter/strong', review: 'openrouter/strong', merge: 'openrouter/strong' },
+});
+const start: StartView = {
+  pack: hollow, source: 'en_us', target: 'ko_kr', lines: 14431, kept: 0, keptFrom: [], existing: 688,
+  kinds: [
+    { kind: 'books', files: 1128, lines: 4880 }, { kind: 'language', files: 214, lines: 4686 },
+    { kind: 'quests', files: 47, lines: 3912 }, { kind: 'scripts', files: 31, lines: 953 },
+  ],
+  unreadable: [], map: null, units, scope: { mods: ['library'] }, leftOut: { mods: 1, files: 1, lines: 48 },
+  offers: [
+    offer('quick', [4, 6], paid(0.09, 0.12), { minutes: [60, 180], cost: paid(0.05, 0.06) }),
+    offer('balanced', [9, 14], paid(0.24, 0.31), { minutes: [60, 180], cost: paid(0.12, 0.16) }),
+    offer('best', [18, 27], paid(0.82, 1.05), { minutes: [60, 180], cost: paid(0.41, 0.53) }),
+  ],
+  chosen: 'balanced', slow: false, apply: true, share: true, speech: 'auto', terms: 'auto', blocked: null, behind: null, problem: null,
+};
+const priced = (minutes: readonly Offer['minutes'][], costs: readonly Cost[]) =>
+  (['quick', 'balanced', 'best'] as const).map((preset, index) => offer(preset, minutes[index]!, costs[index]!));
+
+const stages = (done: number): StageView[] => {
+  const all: Omit<StageView, 'state'>[] = [
+    { id: 'brief', done: 1, total: 1 }, { id: 'terms', done: 428, total: 428 }, { id: 'translate', done: 6058, total: 14431 },
+    { id: 'review', done: 61, total: 480 }, { id: 'redo', done: 0, total: 0 }, { id: 'place', done: 0, total: 1 }, { id: 'share', done: 0, total: 1 },
+  ];
+  return all.map((stage, index) => index < done ? { ...stage, done: stage.total, state: 'done' }
+    : { ...stage, done: index === done ? stage.done : 0, state: index === done ? 'doing' : 'todo' });
+};
+const live: LiveLine[] = [
+  { kind: 'fix', id: 6, file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.12.desc', category: 'terminology',
+    source: 'Bring the Ember Core to the forge to awaken the ancient blade.', before: '잉걸불 핵을 대장간으로 가져와 고대 검을 깨우세요.',
+    text: '잔불 코어를 대장간으로 가져와 고대 검을 깨우세요.', reason: '다른 곳의 이름과 맞췄어요' },
+  { kind: 'fix', id: 5, file: 'mods/create.jar!/assets/create/lang/en_us.json', key: 'tooltip.weight', category: 'translation',
+    source: 'Light: %s kg', before: '빛: %s kg', text: '무게: %s kg', reason: null },
+  { kind: 'line', id: 4, file: 'mods/patchouli.jar!/data/hollow/patchouli_books/guide/en_us/entries/start.json', key: 'pages.0.text',
+    source: 'Glyphs can be combined on a table to compose new spells.', text: '탁자에서 문양을 조합해 새로운 주문을 만들 수 있어요.' },
+  { kind: 'line', id: 3, file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', key: 'item.watcher',
+    source: 'Watcher Claymore', text: '감시자의 클레이모어' },
+];
+const work: WorkView = {
+  job: card(), starting: false, stopping: null, stages: stages(2), at: 'translate',
+  crew: { terms: 0, translate: 6, review: 2, redo: 0 }, atOnce: 15, slowed: null, linesPerMinute: 520,
+  files: [
+    { path: 'config/ftbquests/quests/chapters/pale_king.snbt', done: 214, total: 391 },
+    { path: 'mods/patchouli.jar!/data/hollow/patchouli_books/guide/en_us/entries/start.json', done: 12, total: 88 },
+    { path: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', done: 1844, total: 2510 },
+  ],
+  live, fixes: 48, cost: { ...paid(0.24, 0.31), spentUsd: 0.1 }, switched: {}, waiting: null, pausedBy: null, goesOn: true, need: null,
+  others: [claude], problem: null,
+};
+const idle = { crew: { terms: 0, translate: 0, review: 0, redo: 0 }, linesPerMinute: null, files: [] } as const;
+const waiting = (why: 'limit' | 'network' | 'retry', at: number, sure: boolean, detail: string): Partial<WorkView> => ({
+  ...idle, files: [], job: card({ status: 'waiting', minutesLeft: null, resumesAt: at }),
+  waiting: { why, at, sure, problem: { code: why, detail } },
+});
+const needs = (what: JobNeed, fix: NeedView['fix'], detail: string, cost: Cost | null = null): Partial<WorkView> => ({
+  ...idle, files: [], job: card({ status: 'needs', need: what, minutesLeft: null }),
+  need: { what, fix, cost, lines: 8373, problem: { code: what, detail } },
+});
+
+const followed = (over: Partial<FollowUp> = {}): FollowUp => ({ state: 'done', hold: null, at: null, problem: null, ...over });
+const done: DoneView = {
+  job: finished, place: followed(), share: { ...followed(), url: site.url, anonymous: true },
+  applied: { language: 'ko_kr', resourcePack: 'moru-ko_kr.zip', manualDatapack: false }, restart: false, copy: null,
+  quality: { lines: 14431, reviewed: 14431, corrected: 312, terms: 428, left: 0 }, left: [], unreviewed: false, reviewCost: null,
+  retry: { cost: null, running: null, fixed: null, problem: null }, play: 'start', spentUsd: 0.27, payer: key, problem: null,
+};
+const leftOver = {
+  quality: { lines: 14431, reviewed: 14389, corrected: 312, terms: 428, left: 42 },
+  left: [
+    { file: 'config/ftbquests/quests/chapters/bosses.snbt', lines: 28, reason: 'placeholder' },
+    { file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', lines: 14, reason: 'length' },
+  ],
+  retry: { cost: paid(0.001, 0.01), running: null, fixed: null, problem: null },
+};
+
+type Views = Partial<Pick<Flow, 'connect' | 'packs' | 'check' | 'start' | 'work' | 'done' | 'past' | 'runsWithoutWindow'>>;
+const connected: ConnectView = { found: [claude], using: 'claude-code', signIn: null, trying: null };
+const past = [card(), card({ id: 'job-sky', pack: packs[1]!, status: 'waiting', progress: 0.68, resumesAt: now + 40 * minute }),
+  { ...finished, id: 'job-astral', pack: packs[3]!, changedAt: now - day },
+  { ...finished, id: 'job-ruins', pack: ruins, applied: false, changedAt: now - 3 * day },
+  card({ id: 'job-ages', pack: packs[5]!, status: 'paused', progress: 0.24, changedAt: now - 5 * day })];
+
+function sample(step: Step, views: Views): Flow {
+  const quiet = () => {};
+  const wait = async () => {};
+  return {
+    step, runsWithoutWindow: true, connect: connected, packs: library, check: null, start: null, work: null, done: null, past, ...views,
+    go: quiet, openJob: quiet, findAi: wait, useAi: wait, signIn: wait, cancelSignIn: quiet, saveKey: wait, later: quiet,
+    pickPack: wait, pickFolder: wait, pickMap: wait, drop: wait, findPacks: wait, setLauncherFolder: wait,
+    cancelCheck: quiet, checkAgain: wait, takeShared: wait, translateAnyway: quiet,
+    setLanguages: quiet, choose: quiet, setSlow: quiet, setApply: quiet, setShare: quiet, setScope: wait, setTone: wait, begin: wait,
+    pause: wait, resume: wait, cancel: wait, setGoesOn: wait, setAtOnce: wait, fix: wait, resumeWith: wait,
+    place: wait, takeOut: wait, share: wait, name: wait, play: wait, openSite: wait, openFolder: wait, saveZip: wait, retryLeft: wait, reviewAll: wait,
+  };
+}
+const choosing = (found: ConnectView['found'], signIn: SignInView | null = null, over: Partial<ConnectView> = {}) =>
+  sample('connect', { connect: { found, using: null, signIn, trying: null, ...over }, past: [] });
+const none = [off('claude-code', 'not_installed'), off('openai-codex', 'signed_out'), off('ollama', 'offline', { kind: 'local' })];
+const checked = (view: CheckView) => sample('check', { check: view });
+const started = (over: Partial<StartView>) => sample('start', { start: { ...start, ...over } });
+const working = (over: Partial<WorkView>) => sample('work', { work: { ...work, ...over } });
+const ended = (over: Partial<DoneView>) => sample('done', { done: { ...done, ...over } });
+
+export const flowSamples = {
+  '0-looking': choosing(null),
+  '0-ready': choosing([claude, off('openai-codex', 'signed_out'), ai('ollama', { kind: 'local' })]),
+  '0-organization': choosing([ai('claude-code', { kind: 'key', account: 'Example Studio' }), ...none.slice(1)]),
+  '0-none': choosing(none),
+  '0-local': choosing([ai('ollama', { kind: 'local' }), ...none.slice(0, 2)]),
+  '0-browser': choosing(none, { provider: 'openai-codex', step: 'browser' }),
+  '0-code': choosing(none, { provider: 'openai-codex', step: 'device', url: 'https://auth.openai.com/codex/device', code: 'KQ7M-4ZDP' }),
+  '0-failed': choosing(none, { provider: 'openai-codex', step: 'failed', cause: 'timed-out', detail: 'No answer came back from the browser.' }),
+  '0-plan-small': choosing(none, { provider: 'chatgpt', step: 'failed', cause: 'not-eligible', detail: 'This plan does not include it.' }),
+  '0-cancelled': choosing(none, { provider: 'openai-codex', step: 'cancelled' }),
+  '0-key-trying': choosing(none, null, { trying: { provider: 'openrouter', problem: null } }),
+  '0-key-refused': choosing(none, null, { trying: { provider: 'openrouter', problem: { code: 'key-refused', detail: 'HTTP 401: No auth credentials found' } } }),
+
+  '1-loading': sample('packs', { packs: { ...library, loading: true, packs: [] }, past: [] }),
+  '1-home': sample('packs', {}),
+  '1-active-job': sample('packs', { packs: { ...library, pinned: [card(), { ...finished, id: 'job-sky', pack: packs[1]!, unseen: true }] } }),
+  '1-empty': sample('packs', { packs: { ...library, packs: [] }, past: [] }),
+  '1-unreadable': sample('packs', { packs: {
+    ...library, packs: packs.filter(pack => pack.launcher !== 'curseforge'),
+    launchers: folders.map(folder => folder.launcher === 'curseforge'
+      ? { ...folder, packs: 0, problem: { code: 'unreadable', detail: `Permission denied (os error 13): ${folder.path}` } } : folder),
+  } }),
+  '1-many': sample('packs', { packs: { ...library, packs: many } }),
+  '1-edge': sample('packs', { packs: { ...library, packs: [
+    row('long', facts('The Ultimate Industrial Automation & Magic Adventure Pack — Extended Community Edition v4.12.99-hotfix3',
+      { version: '4.12.99-hotfix3', launcher: 'prism' })),
+    ...packs,
+  ] } }),
+
+  '2-scanning': checked({ pack: hollow, state: 'checking', done: 264, total: 412, found: { language: 214, quests: 47, books: 1128, scripts: 31 } }),
+  '2-found-morugg': checked({ pack: hollow, state: 'shared', shared: site, lines: 14431, taking: null, problem: null }),
+  '2-taking': checked({ pack: hollow, state: 'shared', shared: site, lines: 14431, taking: { bytes: 1_800_000, total: 2_910_000 }, problem: null }),
+  '2-already-done': checked({ pack: hollow, state: 'nothing', why: 'translated', lines: 14431, files: 412, job: { ...finished, applied: false } }),
+  '2-nothing': checked({ pack: hollow, state: 'nothing', why: 'empty', lines: 0, files: 412, job: null }),
+  '2-failed': checked({ pack: hollow, state: 'failed', problem: { code: 'folder-gone', detail: 'No such file or directory (os error 2)' } }),
+
+  '3-start': started({}),
+  '3-start-sub': started({ offers: priced([[4, 6], [9, 14], [18, 27]], [included(0.03, 0.04), included(0.08, 0.1), included(0.22, 0.28)]) }),
+  '3-start-local': started({ offers: priced([[30, 45], [60, 90], [120, 180]], [nothing, nothing, nothing]) }),
+  '3-start-unpriced': started({ offers: [offer('balanced', null, { ...paid(0, 0), usd: null, capUsd: null, unpriced: 'custom/my-model' })] }),
+  '3-start-updated': started({ lines: 1840, kept: 92280, keptFrom: [{ kind: 'job', version: '2.40', rows: 92280 }] }),
+  '3-start-unreadable': started({ unreadable: ['mods/broken-lib-1.2.jar', 'kubejs/client_scripts/hud.js'] }),
+  '3-start-map': started({
+    pack: ruins, lines: 664, existing: 0, kinds: [{ kind: 'world', files: 5, lines: 664 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
+    map: {
+      name: ruins.name, release: '1.21.4', regions: 12, chunks: 8840,
+      sources: { functions: 312, signs: 184, item_names: 96, advancements: 48, book_pages: 24 },
+      unreadable: { compressions: {}, damaged_chunks: 2, files: [] },
+      left: [
+        { text: 'elder_gate_key', reason: 'command', count: 3, place: 'world/functions#story/gate' },
+        { text: 'boss_phase_2', reason: 'stored', count: 1, place: 'world/functions#story/boss' },
+      ],
+    },
+  }),
+  '3-all-left-out': started({ lines: 0, blocked: 'nothing', scope: { kinds: ['language', 'quests', 'books', 'scripts'] }, leftOut: { mods: 5, files: 1420, lines: 14479 } }),
+  '3-no-ai': started({ offers: [], blocked: 'no_ai' }),
+  '3-behind': started({ behind: card() }),
+
+  '4-starting': working({ ...idle, files: [], starting: true, stages: stages(0), at: 'brief', live: [], fixes: 0, job: card({ progress: null, lines: null, minutesLeft: null }) }),
+  '4-working': working({}),
+  '4-wait-slow': working({ slowed: { until: now + 45_000, atOnce: 2 }, crew: { terms: 0, translate: 2, review: 0, redo: 0 } }),
+  '4-queued': working({ ...idle, files: [], live: [], fixes: 0, stages: stages(0), at: null, job: card({ status: 'queued', progress: null, lines: null, minutesLeft: null }) }),
+  '4-wait-limit': working(waiting('limit', now + 3 * 60 * minute, true, 'The usage limit has been reached')),
+  '4-wait-limit-unsure': working(waiting('limit', now + 15 * minute, false, 'The usage limit has been reached')),
+  '4-wait-network': working(waiting('network', now + minute, false, 'error sending request: dns error')),
+  '4-need-signin': working(needs('sign_in', 'sign_in', 'signin-expired: The sign-in is no longer renewed.')),
+  '4-need-credit': working(needs('credit', 'top_up', 'HTTP 402: insufficient credits')),
+  '4-need-price': working(needs('approval', 'see_price', '', paid(0.12, 0.18))),
+  '4-need-budget': working(needs('budget', 'resume', '', paid(0.12, 0.18))),
+  '4-need-folder': working(needs('folder', 'find_folder', 'The pack folder is no longer there.')),
+  '4-need-disk': working(needs('disk', 'resume', 'No space left on device (os error 28)')),
+  '4-need-version': working(needs('version', 'check_again', '')),
+  '4-need-trouble': working(needs('trouble', 'resume', 'HTTP 500: internal error')),
+  '4-paused': working({ ...idle, files: [], job: card({ status: 'paused', minutesLeft: null }) }),
+  '4-paused-limit': working({ ...idle, files: [], pausedBy: 'limit', goesOn: false, job: card({ status: 'paused', minutesLeft: null }) }),
+  '4-finishing': working({ ...idle, files: [], stages: stages(5), at: 'place', job: card({ status: 'finishing', progress: 0.97, minutesLeft: [1, 1], lines: { done: 14431, total: 14431 } }) }),
+
+  '5-done': ended({}),
+  '5-done-running': ended({ place: followed({ state: 'waiting', hold: 'game' }), applied: null, job: { ...finished, applied: false } }),
+  '5-done-unsure': ended({ place: followed({ state: 'waiting', hold: 'game_unsure' }), applied: null, job: { ...finished, applied: false } }),
+  '5-done-restart': ended({ restart: true }),
+  '5-done-map': ended({
+    job: { ...finished, pack: ruins, applied: false }, applied: null, play: null,
+    copy: { directory: `${ruins.path} (한국어)`, path: `${ruins.path} (한국어)`, zip: false },
+    share: { ...followed(), url: 'https://moru.gg/ko/map/the-lost-ruins', anonymous: true },
+    quality: { lines: 664, reviewed: 664, corrected: 29, terms: 64, left: 0 },
+  }),
+  '5-done-partial': ended({ ...leftOver, job: { ...finished, left: 42 } }),
+  '5-done-retrying': ended({ ...leftOver, retry: { ...leftOver.retry, running: { done: 12, total: 42 } } }),
+  '5-done-offline': ended({ share: { ...followed({ state: 'waiting', hold: 'network', at: now + 4 * minute }), url: null, anonymous: true }, job: { ...finished, shared: false } }),
+  '5-done-unnamed': ended({ share: { ...followed({ state: 'waiting', hold: 'name' }), url: null, anonymous: true }, job: { ...finished, shared: false } }),
+  '5-done-not-in-game': ended({
+    place: followed({ state: 'failed', problem: { code: 'apply', detail: 'options.txt could not be written' } }), applied: null, job: { ...finished, applied: false },
+  }),
+  '5-done-taken-out': ended({ place: followed({ state: 'off' }), applied: null, job: { ...finished, applied: false } }),
+  '5-done-2.0': ended({ quality: null, unreviewed: true, reviewCost: paid(0.14, 0.2) }),
+} satisfies Record<string, Flow>;

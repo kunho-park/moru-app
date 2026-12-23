@@ -1,0 +1,395 @@
+import type { Range } from './flowFigures';
+import type {
+  AiConnection, CodexStep, ExistingTranslation, JobNeed, LauncherId, LeftOut, MapInfo, Preset, PreviousPreview, Scope, ScopeUnit,
+  SignInCause, SpeechLevel, TermStyle, TextKind,
+} from './ipc';
+
+// What each step of a translation shows and can do. It holds facts and codes, never words or markup: a screen draws a
+// `Flow`, `flow.svelte.ts` is the one the app runs on, and `flowSamples.ts` has one for every state.
+
+/** The screens in the order a person walks them. */
+export type Step = 'connect' | 'packs' | 'check' | 'start' | 'work' | 'done';
+
+/** A code to put in words, and the raw text behind it, which stays folded. */
+export type Problem = { code: string; detail: string };
+
+export type PackFacts = {
+  name: string;
+  icon: string | null;
+  version: string | null;
+  minecraft: string | null;
+  loader: string | null;
+  launcher: LauncherId | null;
+  path: string;
+  /** A Minecraft map, not a modpack. */
+  map: boolean;
+};
+
+/** Whose account the calls go to. `organization`: it gets the bill, and `account` is its name. */
+export type Payer = { kind: 'free' | 'plan' | 'key' | 'organization'; provider: string; account: string | null };
+export type Cost = {
+  payer: Payer;
+  /** What it will likely come to, in US dollars; null when nothing is billed or a price is not known. */
+  usd: Range | null;
+  /** The most it can come to: what pressing the button agrees to. */
+  capUsd: number | null;
+  /** How much of the plan's limit it takes, 0 to 1, when that is known. */
+  share: Range | null;
+  /** The model whose price nobody knows: neither a figure nor a cap holds. */
+  unpriced: string | null;
+};
+
+// --- 0. the AI ------------------------------------------------------------------------
+
+/** A sign-in under way or how the last one ended. The browser waits for the person, or `code` goes in at `url`. */
+export type SignInView = { provider: string } & (
+  | { step: 'opening' } | CodexStep
+  | { step: 'failed'; cause: SignInCause | null; detail: string }
+  | { step: 'cancelled' }
+);
+export type ConnectView = {
+  /** What was found on this computer, those that work right now first; null while the app looks. */
+  found: AiConnection[] | null;
+  /** The provider new translations use. */
+  using: string | null;
+  signIn: SignInView | null;
+  /** A key or a server is being tried, or what came of it. */
+  trying: { provider: string; problem: Problem | null } | null;
+};
+
+// --- jobs, wherever they show ---------------------------------------------------------
+
+/** Where a job stands. `queued`: its turn comes once another one is through. `finishing`: translated, and going into the
+ * game or to moru.gg. */
+export type JobStatus = 'queued' | 'running' | 'waiting' | 'paused' | 'needs' | 'finishing' | 'done' | 'stopped';
+export type JobCard = {
+  id: string;
+  pack: PackFacts;
+  target: string;
+  status: JobStatus;
+  /** Of the whole job, sharing included, 0 to 1: it only ever grows. Null before its first number. */
+  progress: number | null;
+  /** Lines translated, of all it translates. */
+  lines: { done: number; total: number } | null;
+  minutesLeft: Range | null;
+  /** When it goes on by itself, Unix ms. */
+  resumesAt: number | null;
+  need: JobNeed | null;
+  /** It ended while nobody looked. */
+  unseen: boolean;
+  applied: boolean;
+  shared: boolean;
+  /** What it left untranslated. */
+  left: number;
+  changedAt: number;
+};
+
+// --- 1. what to translate -------------------------------------------------------------
+
+/** `new`: never translated. `shared`: moru.gg has it. `updated`: translated, and the pack is another version now. */
+export type PackState = 'new' | 'shared' | 'updated' | 'translated';
+export type PackRow = PackFacts & {
+  id: string;
+  launcher: LauncherId;
+  playedAt: number | null;
+  state: PackState;
+  /** Its translation is in the game. */
+  applied: boolean;
+  /** New lines in an updated pack, once they were counted. */
+  newLines: number | null;
+  shared: ExistingTranslation | null;
+  /** The newest job on it. */
+  job: JobCard | null;
+};
+export type LauncherFolder = { launcher: LauncherId; path: string | null; custom: boolean; packs: number; problem: Problem | null };
+export type PacksView = {
+  /** The first look at the launchers is still under way. */
+  loading: boolean;
+  /** Jobs that run, wait or need the person, and those that ended while nobody looked. */
+  pinned: JobCard[];
+  /** The last played first. */
+  packs: PackRow[];
+  launchers: LauncherFolder[];
+  /** The pack that is being opened. */
+  opening: string | null;
+  problem: Problem | null;
+};
+
+// --- 2. looking at it -----------------------------------------------------------------
+
+export type CheckView = { pack: PackFacts } & (
+  /** `total`: unknown until the folder was walked. `found`: files with text, by what it is for. */
+  | { state: 'checking'; done: number; total: number | null; found: Partial<Record<TextKind, number>> }
+  /** moru.gg has a translation of this pack. `lines`: what translating it anew would send. */
+  | { state: 'shared'; shared: ExistingTranslation; lines: number; taking: { bytes: number; total: number | null } | 'applying' | null;
+      problem: Problem | null }
+  /** Nothing to translate: a job did all of it, the pack came translated, or it holds no text. */
+  | { state: 'nothing'; why: 'translated' | 'existing' | 'empty'; lines: number; files: number; job: JobCard | null }
+  | { state: 'failed'; problem: Problem }
+);
+
+// --- 3. start -------------------------------------------------------------------------
+
+export type Offer = {
+  preset: Preset;
+  minutes: Range | null;
+  cost: Cost;
+  /** `provider/model` by what it does. */
+  models: { translate: string; terms: string; review: string; merge: string };
+  /** In the provider's batches: about half the price, hours instead of minutes. Null where there are none. */
+  slow: { minutes: Range | null; cost: Cost } | null;
+};
+export type StartView = {
+  pack: PackFacts;
+  source: string;
+  target: string;
+  /** Lines it would send, and lines it keeps: from an earlier job, moru.gg or an older version's folder. */
+  lines: number;
+  kept: number;
+  keptFrom: PreviousPreview['sources'];
+  /** Lines that are in the language already. */
+  existing: number;
+  kinds: { kind: TextKind; files: number; lines: number }[];
+  /** Files that cannot be read or written, by path. */
+  unreadable: string[];
+  map: MapInfo | null;
+  /** The pack by mod and kind, and what is left out of it (`scope.ts` edits it). */
+  units: ScopeUnit[];
+  scope: Scope;
+  leftOut: LeftOut & { mods: number };
+  /** Null while the AI's models are looked up; empty without an AI. */
+  offers: Offer[] | null;
+  chosen: Preset;
+  slow: boolean;
+  /** Into the game; a map always gets its translated copy. */
+  apply: boolean;
+  /** To moru.gg. Null where that cannot be: the example, or a site that is not set. */
+  share: boolean | null;
+  speech: SpeechLevel;
+  terms: TermStyle;
+  /** Why the button does nothing now. */
+  blocked: 'no_ai' | 'nothing' | 'counting' | 'starting' | null;
+  /** The job that goes first. */
+  behind: JobCard | null;
+  problem: Problem | null;
+};
+
+// --- 4. working -----------------------------------------------------------------------
+
+/** The parts of a job, in order. `place`: into the game, or a map's copy. `share`: to moru.gg. */
+export type StageId = 'brief' | 'terms' | 'translate' | 'review' | 'redo' | 'place' | 'share';
+export type StageView = {
+  id: StageId;
+  state: 'todo' | 'doing' | 'done';
+  /** Lines, or scenes for the review; `total` 0 before it is known. */
+  done: number;
+  total: number;
+};
+export type LiveLine =
+  | { kind: 'line'; id: number; file: string; key: string; source: string; text: string }
+  /** What a reviewer or a check changed. `before` null: it had no translation. `reason`: in the target language. */
+  | { kind: 'fix'; id: number; file: string; key: string; source: string; before: string | null; text: string;
+      category: FixCategory; reason: string | null };
+export type FixCategory = 'format' | 'terminology' | 'style' | 'translation';
+export type Crew = { terms: number; translate: number; review: number; redo: number };
+/** What only the person can put right, and the one thing that does. */
+export type NeedView = {
+  what: JobNeed;
+  fix: 'see_price' | 'sign_in' | 'top_up' | 'choose_ai' | 'find_folder' | 'check_again' | 'resume' | 'other_pack';
+  /** What going on comes to; null while it is worked out or when nothing is billed. */
+  cost: Cost | null;
+  lines: number | null;
+  problem: Problem | null;
+};
+export type WorkView = {
+  job: JobCard;
+  /** Nothing is sent yet: the run gets ready. */
+  starting: boolean;
+  /** The person's word is on its way. */
+  stopping: 'pause' | 'cancel' | null;
+  stages: StageView[];
+  /** The stage the run is at. */
+  at: StageId | null;
+  /** Requests out now, by what they do, and the most there may be. */
+  crew: Crew;
+  atOnce: number;
+  /** A provider's limit slows it down until then. */
+  slowed: { until: number | null; atOnce: number } | null;
+  linesPerMinute: number | null;
+  /** Files being worked on (`laneName` names them). */
+  files: { path: string; done: number; total: number }[];
+  /** The newest first. */
+  live: LiveLine[];
+  fixes: number;
+  cost: Cost & { spentUsd: number };
+  /** The model that took over, by what it does. */
+  switched: Partial<Record<'translate' | 'terms' | 'review', string>>;
+  /** What it waits for. `sure`: the provider named the time. */
+  waiting: { why: 'limit' | 'network' | 'retry'; at: number; sure: boolean; problem: Problem | null } | null;
+  /** A limit stopped it, and it was told not to go on by itself. */
+  pausedBy: 'limit' | null;
+  goesOn: boolean;
+  need: NeedView | null;
+  /** AIs that could go on with it now. */
+  others: AiConnection[];
+  problem: Problem | null;
+};
+
+// --- 5. done --------------------------------------------------------------------------
+
+/** How one of the things that follow a translation stands. `off`: not asked for, or taken back. */
+export type FollowUp = {
+  state: 'off' | 'waiting' | 'doing' | 'done' | 'failed';
+  /** What it waits for. `game_unsure`: only the person can say that the game is closed. `name`: it has none to be shared by. */
+  hold: 'game' | 'game_unsure' | 'folder' | 'network' | 'site' | 'name' | null;
+  /** When it is tried again by itself. */
+  at: number | null;
+  problem: Problem | null;
+};
+export type DoneView = {
+  job: JobCard;
+  /** Into the game, or a map's copy. */
+  place: FollowUp;
+  share: FollowUp & { url: string | null; anonymous: boolean };
+  /** What was put into the game: null for a map or before it is there. `worlds`: how many got the datapack. */
+  applied: { language: string | null; resourcePack: string | null; manualDatapack: boolean } | null;
+  /** The game ran while it went in: it has to start again to show it. */
+  restart: boolean;
+  /** A map's copy: the folder that opens. */
+  copy: { directory: string; path: string; zip: boolean } | null;
+  quality: {
+    lines: number;
+    /** Lines a reviewer read, and lines changed after they were first translated. */
+    reviewed: number;
+    corrected: number;
+    /** Names and terms that are the same everywhere. */
+    terms: number | null;
+    /** Lines that stay in the source language. */
+    left: number;
+  } | null;
+  /** What stays in the source language, by file, and why. */
+  left: { file: string; lines: number; reason: string }[];
+  /** Translated by 2.0, or without a full review: a reviewer can still read all of it. */
+  unreviewed: boolean;
+  /** What reviewing it all, or translating what is left again, comes to. */
+  reviewCost: Cost | null;
+  retry: { cost: Cost | null; running: { done: number; total: number | null } | null; fixed: number | null; problem: Problem | null };
+  /** `start`: the launcher starts this very pack. `open`: it only opens. */
+  play: 'start' | 'open' | null;
+  spentUsd: number;
+  payer: Payer;
+  problem: Problem | null;
+};
+
+// --- telling it in words --------------------------------------------------------------
+
+/** What a chat message that asked for a translation came to. */
+export type ChatRun =
+  | { state: 'running' | 'ended'; job: JobCard }
+  /** It costs more than a message may spend unseen: the button starts it. */
+  | { state: 'price'; pack: PackFacts; lines: number; preset: Preset; minutes: Range | null; cost: Cost }
+  | { state: 'refused'; why: 'one_per_message' | 'other_pack' | 'running'; job: JobCard | null }
+  | { state: 'cancelled' };
+
+// --- all of it ------------------------------------------------------------------------
+
+export interface Flow {
+  readonly step: Step;
+  /** The app keeps working with its window closed. Without it the window has to stay open. */
+  readonly runsWithoutWindow: boolean;
+  readonly connect: ConnectView;
+  readonly packs: PacksView;
+  readonly check: CheckView | null;
+  readonly start: StartView | null;
+  readonly work: WorkView | null;
+  readonly done: DoneView | null;
+  /** Every job, the newest first. */
+  readonly past: JobCard[];
+
+  /** Back to the packs, or to the choice of an AI. Whatever runs goes on. */
+  go(step: 'packs' | 'connect'): void;
+  /** Work, or what came of it. */
+  openJob(id: string): void;
+
+  /** Look again for what is signed in, saved or running on this computer. */
+  findAi(): Promise<void>;
+  /** Translate with it from now on. */
+  useAi(provider: string): Promise<void>;
+  signIn(provider: string, how?: 'browser' | 'code'): Promise<void>;
+  cancelSignIn(): void;
+  /** `url`: an OpenAI-compatible server's address. */
+  saveKey(provider: string, key: string, url?: string): Promise<void>;
+  /** Choose one another time. */
+  later(): void;
+
+  /** Open a pack: where it leads is the app's to find out. */
+  pickPack(id: string): Promise<void>;
+  pickFolder(): Promise<void>;
+  /** A map's world folder, or the zip it is shared as. */
+  pickMap(zip: boolean): Promise<void>;
+  /** What was dropped on the window. */
+  drop(paths: readonly string[]): Promise<void>;
+  findPacks(): Promise<void>;
+  setLauncherFolder(launcher: LauncherId, reset: boolean): Promise<void>;
+
+  cancelCheck(): void;
+  checkAgain(): Promise<void>;
+  /** The translation moru.gg has: downloaded, checked and put into the game. */
+  takeShared(): Promise<void>;
+  translateAnyway(): void;
+
+  setLanguages(source: string, target: string): void;
+  choose(preset: Preset): void;
+  setSlow(on: boolean): void;
+  setApply(on: boolean): void;
+  setShare(on: boolean): void;
+  setScope(scope: Scope): Promise<void>;
+  /** For this and later translations. */
+  setTone(speech: SpeechLevel, terms: TermStyle): Promise<void>;
+  /** The one click: translate, review, put into the game and share, up to the cap that shows. */
+  begin(): Promise<void>;
+
+  pause(): Promise<void>;
+  resume(): Promise<void>;
+  /** Give it up; what was translated stays. */
+  cancel(): Promise<void>;
+  setGoesOn(on: boolean): Promise<void>;
+  setAtOnce(requests: number): Promise<void>;
+  /** The need's one action. */
+  fix(): Promise<void>;
+  /** Go on with another AI. */
+  resumeWith(provider: string): Promise<void>;
+
+  /** Put into the game, or share, now. `gameClosed`: the person's own word. */
+  place(gameClosed?: boolean): Promise<void>;
+  takeOut(gameClosed?: boolean): Promise<void>;
+  share(): Promise<void>;
+  /** Share it under this name. */
+  name(name: string): Promise<void>;
+  /** Start the pack in its launcher, or open the launcher. */
+  play(): Promise<void>;
+  openSite(): Promise<void>;
+  openFolder(): Promise<void>;
+  saveZip(): Promise<void>;
+  /** Translate again what stayed in the source language. */
+  retryLeft(): Promise<void>;
+  /** Have all of it reviewed. */
+  reviewAll(): Promise<void>;
+}
+
+// --- how far a job is -----------------------------------------------------------------
+
+/** What each part takes of a job's time, about: the bar moves with the clock, not with the count of parts. */
+const weight: Record<StageId, number> = { brief: 3, terms: 7, translate: 52, review: 30, redo: 5, place: 2, share: 1 };
+
+/** How far along the whole job is, 0 to 1. Every number in it was counted. */
+export function progressOf(stages: readonly StageView[]): number {
+  let all = 0;
+  let sum = 0;
+  for (const { id, state, done, total } of stages) {
+    all += weight[id];
+    if (state === 'done') sum += weight[id];
+    else if (total > 0) sum += weight[id] * Math.min(1, done / total);
+  }
+  return all ? sum / all : 0;
+}

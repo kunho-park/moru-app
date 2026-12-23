@@ -106,7 +106,6 @@ export class LiveFlow implements Flow {
     // A pack the chat opened and checked is the open pack here too.
     wb.onChecked = scan => this.#checked(scan);
     wb.onModels = () => { void this.#recount(); };
-    wb.onReviewed = id => { void this.#readFinished(id); };
   }
 
   /** The window is connected: look at what is there. */

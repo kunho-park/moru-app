@@ -548,7 +548,7 @@ impl Workbench {
     ) -> Result<ReviewBatch, String> {
         let this = self.clone();
         blocking(move || {
-            let _lease = this.lease_to_change(&id)?;
+            let lease = this.lease_to_change(&id)?;
             let job = this.open_job(&id)?;
             let batch = Review::new(&job).commit(&preview, &rows).map_err(detail)?;
             // The change is saved either way; a fix that can't be kept only
@@ -558,6 +558,9 @@ impl Workbench {
             {
                 moru_core::warn!("the reviewed term will not be offered to moru.gg: {error}");
             }
+            // The game, the copy and moru.gg have the lines from before.
+            drop(lease);
+            this.tell_job(&id);
             Ok(batch)
         })
         .await
@@ -579,7 +582,15 @@ impl Workbench {
     }
 
     pub async fn review_undo(&self, id: String, batch: u64) -> Result<ReviewBatch, String> {
-        self.review(id, move |review| review.undo(batch)).await
+        let undone = self
+            .review(id.clone(), move |review| review.undo(batch))
+            .await?;
+        let this = self.clone();
+        blocking(move || {
+            this.tell_job(&id);
+            Ok(undone)
+        })
+        .await
     }
 
     pub async fn export_job(

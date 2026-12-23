@@ -292,6 +292,30 @@ async fn a_review_brings_up_to_date_what_is_in_the_game_and_shares_nothing_kept_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_corrected_line_and_its_undo_are_told_to_the_windows() {
+    let done = Finished::new().await;
+    done.wb.finish_due(now_ms()).await;
+    let changed = Arc::new(Mutex::new(Vec::new()));
+    let seen = changed.clone();
+    react(&done.wb, move |event| {
+        if event["event"] == "job" {
+            lock(&seen).push(event["job"]["publication"]["changed"] == true);
+        }
+    });
+    let id = || done.id.clone();
+    let every = moru_translate::review::ReviewFilter::All;
+    let rows = done.wb.review_rows(id(), every).await.unwrap();
+    let row = serde_json::to_value(&rows[0]).unwrap();
+    let edits = serde_json::from_value(serde_json::json!([{ "id": row["id"], "text": "고친 줄" }]));
+    let preview = done.wb.review_edit(id(), edits.unwrap()).await.unwrap();
+    let rows = vec![serde_json::from_value(row["id"].clone()).unwrap()];
+    let batch = done.wb.review_commit(id(), preview, rows).await.unwrap();
+    assert_eq!(*lock(&changed), [true]);
+    done.wb.review_undo(id(), batch.id).await.unwrap();
+    assert_eq!(lock(&changed).len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn what_is_put_in_by_hand_is_told_as_in_the_game() {
     let done = Finished::with(Order {
         apply: Some(false),

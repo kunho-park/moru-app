@@ -156,8 +156,6 @@ export class WorkbenchState {
   /** Told of every pack that was checked, and of models that changed what one costs. */
   onChecked: (scan: Scan) => void = () => {};
   onModels: () => void = () => {};
-  /** Told of a job whose lines were changed by hand. */
-  onReviewed: (id: string) => void = () => {};
   /** Jobs go on with the window closed. */
   runsWithoutWindow = $state(false);
   takesDrops = $state(false);
@@ -270,7 +268,6 @@ export class WorkbenchState {
       this.#upsert({ ...job, publication: { ...publication, changed: true } });
     }
     this.applies.reviewed(id);
-    this.onReviewed(id);
     window.clearTimeout(this.#refreshTimers.get(id));
     this.#refreshTimers.set(id, window.setTimeout(() => {
       this.#refreshTimers.delete(id);

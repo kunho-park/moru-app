@@ -26,7 +26,7 @@ const words = {
   find: ['찾기', 'Find', '検索', '查找'], replace: ['바꾸기', 'Replace', '置換', '替换'],
   occurrences: ['일치', 'Matches', '一致', '匹配'],
   more: ['더 보기', 'Show more', 'もっと見る', '查看更多'],
-  rows: ['줄', 'rows', '行', '行'],
+  rows: ['{n}줄', '{n} {n|row|rows}', '{n} 行', '{n} 行'],
   shortcuts: ['Space 선택 · Shift+클릭 범위 · Ctrl+A 모두', 'Space select · Shift+click range · Ctrl+A all', 'Space 選択 · Shift+クリック 範囲 · Ctrl+A すべて', '空格选择 · Shift+点击范围 · Ctrl+A 全选'],
   prepare: ['변경 확인', 'Check changes', '変更を確認', '检查更改'],
   retranslating: ['다시 번역 중', 'Retranslating', '再翻訳中', '正在重新翻译'],

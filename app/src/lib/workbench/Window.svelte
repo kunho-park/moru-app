@@ -2,7 +2,7 @@
   import { X } from '@lucide/svelte';
   import type { Snippet } from 'svelte';
   import AnvilMark from './AnvilMark.svelte';
-  import { modal } from './modal';
+  import { modal } from './focus';
 
   let { title, subtitle, closeLabel, close, children, width = 560, locked = false }: {
     title: string;

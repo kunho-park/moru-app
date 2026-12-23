@@ -12,7 +12,7 @@ const words = {
   renderings: ['나온 번역', 'Translations seen', '出てきた訳', '出现的译法'],
   keepSource: ['원문 유지', 'Keep source', '原文のまま', '保留原文'],
   ledger: ['장부 {n}판', 'Ledger v{n}', '台帳 第{n}版', '台账第 {n} 版'],
-  rows: ['{n}줄', '{n} lines', '{n} 行', '{n} 行'],
+  rows: ['{n}줄', '{n} {n|line|lines}', '{n} 行', '{n} 行'],
   curated: ['용어 {n}개 정함', 'Settled {n} terms', '用語を {n} 件決定', '已确定 {n} 个术语'],
   questions: ['질문', 'Questions', '質問', '提问'],
   answers: ['답', 'Answers', '回答', '回答'],

@@ -4,7 +4,7 @@
   import type { JobCard } from './flow';
   import { flowCopy } from './flowCopy';
   import type { Locale } from './ipc';
-  import { modal } from './modal';
+  import { modal } from './focus';
   import PackAvatar from './PackAvatar.svelte';
 
   let {

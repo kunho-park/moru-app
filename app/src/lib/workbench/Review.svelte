@@ -34,6 +34,7 @@
   let t = $derived(reviewCopy(wb.locale));
   let f = $derived(flowCopy(wb.locale));
   let base = $derived(baseCopy(wb.locale));
+  const rowCount = (n: number) => fmt(t.rows, { n: wb.number(n) });
 
   const stateFilters = ['all', 'withheld', 'failed', 'warning', 'edited'] as const;
   type StateFilter = typeof stateFilters[number];
@@ -352,7 +353,7 @@
         <!-- Bulk action bar -->
         <div class={['review-bulk-bar', { 'has-sel': d.selection.size > 0 }]} role="toolbar" aria-label={wb.text.selected}>
           {#if d.selection.size > 0}
-            <strong class="sel-count"><Check size={15} aria-hidden="true" />{wb.number(d.selection.size)} {t.rows}</strong>
+            <strong class="sel-count"><Check size={15} aria-hidden="true" />{rowCount(d.selection.size)}</strong>
           {/if}
           <button type="button" class="btn btn-sm btn-secondary" aria-pressed={mode === 'replace'} disabled={!!d.busy || !d.rows.length}
             onclick={() => toggleTool('replace')}><Search size={14} aria-hidden="true" />{wb.text.replace}</button>
@@ -517,7 +518,7 @@
                     <li class="history-item">
                       <div>
                         <strong>#{wb.number(b.id)}</strong>
-                        <span class="fact-line">{wb.number(b.rows)} {t.rows}</span>
+                        <span class="fact-line">{rowCount(b.rows)}</span>
                       </div>
                       {#if b.undone}
                         <span class="pill">{wb.text.undone}</span>

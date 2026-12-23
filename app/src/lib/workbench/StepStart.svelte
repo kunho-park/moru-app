@@ -9,7 +9,7 @@
   import { loaderLabel } from './launcherCopy';
   import LanguageSelects from './LanguageSelects.svelte';
   import { mapSources, unreadableChunks } from './mapCopy';
-  import { modal } from './modal';
+  import { modal } from './focus';
   import PackAvatar from './PackAvatar.svelte';
   import RawError from './RawError.svelte';
   import ZipNote from './ZipNote.svelte';

@@ -5,7 +5,7 @@
   import { flowCopy } from './flowCopy';
   import type { Job, Locale } from './ipc';
   import MapExport from './MapExport.svelte';
-  import { modal } from './modal';
+  import { modal } from './focus';
   import { jobName, type WorkbenchState } from './state.svelte';
 
   let { wb, job, locale, onClose }: { wb: WorkbenchState; job: Job; locale: Locale; onClose: () => void } = $props();

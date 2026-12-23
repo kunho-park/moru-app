@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { onDestroy, tick, untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import type { Flow } from './flow';
   import { flowCopy } from './flowCopy';
   import type { Locale } from './ipc';
-  import { focusHeading, modal } from './modal';
+  import { keepFocus, modal } from './focus';
   import Notice from './Notice.svelte';
   import type { WorkbenchState } from './state.svelte';
   import type { ThemePreference } from './theme.svelte';
@@ -86,13 +86,13 @@
     onHistoryToggle?.(open);
   }
 
-  const drawer = modal(() => { setChat(false); setHistory(false); });
-
-  // Where the last page had the focus, the next one goes on.
+  // The next page starts at its top.
   $effect(() => {
     void [flow.step, overlay];
-    void tick().then(() => focusHeading());
+    scrollTo({ top: 0 });
   });
+
+  const drawer = modal(() => { setChat(false); setHistory(false); });
 
   function handleBack() {
     if (overlay !== 'none') {
@@ -125,7 +125,7 @@
 <svelte:window onkeydown={onKeydown} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="app-shell" ondragover={refuseDrop} ondrop={refuseDrop}>
+<div class="app-shell" {@attach keepFocus} ondragover={refuseDrop} ondrop={refuseDrop}>
   <TopBar
     {flow}
     {wb}

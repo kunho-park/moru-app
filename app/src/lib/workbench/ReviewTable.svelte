@@ -106,6 +106,8 @@
 
   function reveal(field: HTMLTextAreaElement) {
     field.focus({ preventScroll: true });
+    // Opened from a list beside the table, it can be far away.
+    field.closest('.review-open-editor')?.scrollIntoView({ block: 'nearest' });
   }
 
   function prepare(r: ReviewRow) {
@@ -345,6 +347,7 @@
 
   .review-open-editor {
     grid-column: 1 / -1;
+    scroll-margin-block: calc(var(--chrome-h) + 90px) 24px;
     margin-top: 4px;
     padding: 14px;
     border-radius: var(--radius-card);

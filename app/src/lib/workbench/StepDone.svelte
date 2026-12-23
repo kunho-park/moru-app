@@ -71,7 +71,8 @@
   /** What asks an AI waits until its price shows; without one, pressing works it out again. */
   function waits(kind: NonNullable<typeof action>['kind'] | null): boolean {
     if (!done) return true;
-    if (kind === 'send-fixes' || kind === 'apply-now') return busy;
+    // One thing at a time with the job; the game, its folder and other packs are there all along.
+    if (busy && kind && !['play-game', 'open-launcher', 'open-map-folder', 'other-pack'].includes(kind)) return true;
     const asked = kind === 'retry-left' ? done.retry : kind === 'review' ? done.review : null;
     return asked !== null && !asked.cost && !asked.problem;
   }
@@ -192,7 +193,7 @@
             <FileArchive size={15} aria-hidden="true" />{t.ctaManualExport}
           </button>
           {#if done.applied}
-            <button type="button" class="btn btn-sm btn-ghost" onclick={() => void flow.takeOut()}>
+            <button type="button" class="btn btn-sm btn-ghost" disabled={busy} onclick={() => void flow.takeOut()}>
               <Undo2 size={15} aria-hidden="true" />{t.ctaTakeOut}
             </button>
           {/if}
@@ -312,7 +313,7 @@
                 {#if done.share.problem?.detail}<RawError detail={done.share.problem.detail} label={t.rawDetails} />{/if}
               </div>
             </div>
-            <button type="button" class="btn btn-sm btn-secondary" onclick={() => void flow.share()}>{t.shareRetryNow}</button>
+            <button type="button" class="btn btn-sm btn-secondary" disabled={busy} onclick={() => void flow.share()}>{t.shareRetryNow}</button>
           </div>
         {:else if done.share.state === 'failed'}
           <div class="notice-box is-warn">
@@ -322,7 +323,7 @@
               {#if done.share.problem}<span class="notice-box-sub">{problemText(done.share.problem.code, t, done.share.problem.detail)}</span>{/if}
               {#if done.share.problem}<RawError detail={done.share.problem.detail} label={t.rawDetails} />{/if}
               <div class="action-bar">
-                <button type="button" class="btn btn-sm btn-secondary" onclick={() => void flow.share()}>{t.shareRetryNow}</button>
+                <button type="button" class="btn btn-sm btn-secondary" disabled={busy} onclick={() => void flow.share()}>{t.shareRetryNow}</button>
               </div>
             </div>
           </div>
@@ -345,7 +346,7 @@
               <Globe size={18} aria-hidden="true" />
               <span class="fact-line">{t.shareOffTitle}</span>
             </div>
-            <button type="button" class="btn btn-sm btn-secondary" onclick={() => void flow.share()}>{t.shareNow}</button>
+            <button type="button" class="btn btn-sm btn-secondary" disabled={busy} onclick={() => void flow.share()}>{t.shareNow}</button>
           </div>
         {/if}
 

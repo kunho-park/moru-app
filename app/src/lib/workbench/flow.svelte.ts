@@ -885,6 +885,11 @@ export class LiveFlow implements Flow {
     const job = this.#jobAt;
     if (job?.now.state !== 'done' || this.step !== 'done') return null;
     const { quality, after, publication } = job;
+    // What only waits for its turn is on its way.
+    const going = (step?: StepView): FollowUp => {
+      const now = follow(step);
+      return now.state === 'waiting' && !now.hold ? { ...now, state: 'doing' } : now;
+    };
     const read = this.#finished.get(job.id);
     const files = new Map<string, DoneView['left'][number]>();
     for (const row of read?.left ?? []) {
@@ -897,8 +902,8 @@ export class LiveFlow implements Flow {
     const unread = this.#unread(job);
     const retry = this.#retries.get(job.id) ?? { running: null, fixed: null, problem: null };
     return {
-      job: this.#card(job), place: follow(after?.place), takenOut: job.apply && after?.place.state === 'off',
-      share: { ...follow(after?.share), url: publication?.url ?? job.taken?.url ?? null, anonymous: publication?.anonymous ?? !this.wb.account },
+      job: this.#card(job), place: going(after?.place), takenOut: job.apply && after?.place.state === 'off',
+      share: { ...going(after?.share), url: publication?.url ?? job.taken?.url ?? null, anonymous: publication?.anonymous ?? !this.wb.account },
       applied: read?.applied ?? null, copy: after?.copy ?? null,
       behind: { place: after?.copy ? after.copy.behind ?? false : read?.behind ?? false, share: publication?.changed ?? false },
       takenFrom: job.taken?.url ?? null,

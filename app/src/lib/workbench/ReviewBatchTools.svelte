@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Check, RefreshCw, Search, X } from '@lucide/svelte';
-  import { tick, untrack } from 'svelte';
+  import { untrack } from 'svelte';
   import { createSubscriber, SvelteMap } from 'svelte/reactivity';
   import type { WorkbenchState } from './state.svelte';
   import { rowKey, type Job, type ReviewRow } from './ipc';
@@ -9,6 +9,7 @@
   import { blocked, changeMessages, occurrences, shownText } from './reviewText';
   import { unifyEdits, type NameGroup } from './reviewNames';
   import { modelName } from './providers';
+  import { fmt } from './flowCopy';
   import RetranslatePrice from './RetranslatePrice.svelte';
   import ReviewDiff from './ReviewDiff.svelte';
   import ReviewIssues from './ReviewIssues.svelte';
@@ -72,8 +73,9 @@
       }
     });
     previewLimit = 12; failureLimit = 12;
-    if (d.draft) { await tick(); previewHeading?.focus(); }
   }
+  // Whatever made the preview, a row far down the table too, the person goes on in it.
+  $effect(() => { if (d.draft) previewHeading?.focus(); });
   function lookup() {
     void d.run('preview', async () => {
       terms = await d.client.call('review_terms', {id:d.id, query});
@@ -81,6 +83,7 @@
     });
   }
   function fresh() { d.clearDraft(); previewLimit = 12; failureLimit = 12; }
+  const rowCount = (n: number) => fmt(t.rows, { n: wb.number(n) });
   let picked = $derived([...d.selection.values()]);
 </script>
 {#if mode === 'replace' || mode === 'term'}
@@ -104,7 +107,7 @@
     <section class="tools" aria-label={wb.text.retranslate} aria-busy="true">
       <div class="fields">
         <RefreshCw size={13} aria-hidden="true" />
-        <strong role="status">{t.retranslating} · {d.retranslating.done === null ? '' : `${wb.number(d.retranslating.done)} / `}{wb.number(d.retranslating.rows)} {t.rows}</strong>
+        <strong role="status">{t.retranslating} · {d.retranslating.done === null ? '' : `${wb.number(d.retranslating.done)} / `}{rowCount(d.retranslating.rows)}</strong>
         {#if d.retranslating.switched}<span class="switched" title={d.retranslating.switched}>{wb.text.model_switched} · <strong>{modelName(d.retranslating.switched)}</strong></span>{/if}
         <span class="n">{wb.text.elapsed} {elapsed}</span>
         {#if d.retranslating.control}<button class="control" disabled={d.retranslating.stopping} onclick={() => d.stopRetranslate()}><X size={13} />{d.retranslating.stopping ? t.stopping : t.stop}</button>{/if}
@@ -113,7 +116,7 @@
   {:else}
     <section class="tools" aria-label={wb.text.retranslate}>
       <div class="fields">
-        <strong>{wb.text.retranslate} · {wb.number(d.selection.size)} {t.rows}</strong>
+        <strong>{wb.text.retranslate} · {rowCount(d.selection.size)}</strong>
         <span class="model" title={model}>{model ? modelName(model) : wb.text.noModel}</span>
         {#if !job.is_mock}<RetranslatePrice {wb} {d} rows={picked} />{/if}
         <button class="control primary commit" disabled={!d.selection.size || !!d.busy || job.is_mock || !model} onclick={prepare}>{wb.text.retranslate}</button>
@@ -124,7 +127,7 @@
 {:else if mode === 'unify' && !d.draft}
   <section class="tools" aria-label={t.unify}>
     {#if d.names.length}
-      <div class="fields bar"><strong>{t.unify} · {wb.number(d.names.length)}</strong><span class="n">{wb.number(edits.length)} {t.rows}</span><button class="control" disabled={!!d.busy || !edits.length} onclick={prepare}>{t.prepare}</button></div>
+      <div class="fields bar"><strong>{t.unify} · {wb.number(d.names.length)}</strong><span class="n">{rowCount(edits.length)}</span><button class="control" disabled={!!d.busy || !edits.length} onclick={prepare}>{t.prepare}</button></div>
       <div class="names">{#each d.names as g, i (g.key)}
         {@const head = chosen(g)}
         <div class="name" role="radiogroup" aria-labelledby={`${uid}-${i}`}>
@@ -138,7 +141,7 @@
 {/if}
 {#if d.draft}
   <section class="preview" aria-label={wb.text.preview}>
-    <div class="fields head"><h3 tabindex="-1" bind:this={previewHeading}>{wb.text.preview}{d.draftRows.length ? ` · ${wb.number(d.draftRows.length)} ${t.rows}` : ''}</h3>
+    <div class="fields head"><h3 tabindex="-1" bind:this={previewHeading}>{wb.text.preview}{d.draftRows.length ? ` · ${rowCount(d.draftRows.length)}` : ''}</h3>
       {#if d.draftRows.length && (mode === 'term' || mode === 'replace')}<span>{t.occurrences} {wb.number(affected)}</span>{/if}
       {#if blockedCount}<span class="danger-text">{t.blocked} {wb.number(blockedCount)}</span>{/if}
       {#if d.draftSwitched}<span class="switched" title={d.draftSwitched}>{wb.text.model_switched} · <strong>{modelName(d.draftSwitched)}</strong></span>{/if}
@@ -187,7 +190,7 @@
   .model { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--fg-muted); }
   .switched { padding-inline-start:6px; border-inline-start:2px solid var(--info); color:var(--fg-2); overflow-wrap:anywhere; }
   .examples { display:grid; gap:8px; margin-top:10px; } code { display:block; font:var(--fs-xs)/1.5 var(--font-mono); color:var(--fg-muted); overflow-wrap:anywhere; }
-  .preview { background:var(--surface); } h3 { font-size:var(--fs-sm); font-weight:650; margin:0; }
+  .preview { background:var(--surface); } h3 { font-size:var(--fs-sm); font-weight:650; margin:0; scroll-margin-block-start:calc(var(--chrome-h) + 24px); outline:none; }
   .head { padding-block:4px 8px; background:var(--surface); }
   .failures { margin-top:8px; padding-bottom:8px; border-bottom:1px solid var(--line-soft); }
   .failure { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:6px 12px; }

@@ -499,3 +499,50 @@ fn a_word_that_only_looks_like_a_wrong_particle_is_left_alone() {
         "망치를 들고 열쇠는 두세요"
     );
 }
+
+#[test]
+fn a_coloured_word_said_again_in_another_line_garbles_the_text() {
+    let pair = LangPair::new("en_us", "ko_kr");
+    let long = |lines: &[(&str, &str)]| -> Vec<(usize, String)> {
+        let found = super::flaws_by_line(&pair, lines, &[]);
+        let long = found
+            .into_iter()
+            .filter(|(_, flaw)| flaw.kind == FlawKind::Long);
+        long.map(|(line, flaw)| (line, flaw.about)).collect()
+    };
+    let sources = [
+        "Bring me a &bLamp&f and some",
+        "&9Oil&f to light the",
+        "&6Lighthouse&f.",
+    ];
+    let with = |lines: [&'static str; 3]| -> Vec<(&str, &str)> {
+        sources.into_iter().zip(lines).collect()
+    };
+    let garbled = with([
+        "&b등대&f를 밝히려면",
+        "&9기름&f과 등불을",
+        "&6등대&f로 가져오세요.",
+    ]);
+    let again = [
+        (0, "등대 → Lamp"),
+        (1, "등대 → Oil"),
+        (2, "등대 → Lighthouse"),
+    ];
+    assert_eq!(
+        long(&garbled),
+        again.map(|(line, about)| (line, about.to_owned()))
+    );
+    let right = with(["&b등불&f과", "&9기름&f을 가져와", "&6등대&f를 밝히세요."]);
+    assert_eq!(long(&right), []);
+    let parts = [
+        ("Take &elamp oil&f to fill", "&e등불 기름&f으로"),
+        ("the &eold lamp&f.", "낡은 &e등불&f을 채우세요."),
+    ];
+    assert_eq!(long(&parts), []);
+    // What the source says twice may be there twice.
+    let twice = [
+        ("The &6Mill&f turns, and so", "&6방앗간&f이 돌고"),
+        ("the mill sings.", "방앗간이 노래해요."),
+    ];
+    assert_eq!(long(&twice), []);
+}

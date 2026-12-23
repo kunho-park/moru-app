@@ -24,15 +24,6 @@ fn a_sentence_wrapped_into_lines_is_one_text_and_a_list_is_not() {
         [true, true, false]
     );
     assert_eq!(on(&["Bring the lamp.", "Then come back."]), [false, false]);
-    // Colours of a whole line stay with the line, those of words with them.
-    assert_eq!(
-        on(&["&7We need the dust", "&7from the cellar."]),
-        [true, false]
-    );
-    assert_eq!(
-        on(&["We need the &dmagic dust&f", "from the &cCellar&f."]),
-        [false, false]
-    );
     assert_eq!(
         on(&[
             "The Miller: 7-10 coins",

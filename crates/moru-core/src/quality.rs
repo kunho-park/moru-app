@@ -6,6 +6,7 @@
 
 mod korean;
 mod letters;
+mod lines;
 mod names;
 mod spacing;
 #[cfg(test)]
@@ -38,7 +39,8 @@ pub enum FlawKind {
     Value,
     /// Much shorter than its source: something is left out.
     Short,
-    /// Much longer than its source: something is made up.
+    /// Much longer than its source, or words are there twice: something is
+    /// made up.
     Long,
     /// Changes its way of addressing the reader within one text.
     Register,
@@ -49,7 +51,8 @@ pub enum FlawKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Flaw {
     pub kind: FlawKind,
-    /// The words it is about; of a term, `the name → what it is called`.
+    /// The words it is about; of a term, `the name → what it is called`, and
+    /// of words said twice, `the words → what the line has in colour`.
     pub about: String,
 }
 
@@ -70,7 +73,17 @@ impl fmt::Display for Flaw {
             FlawKind::Script => write!(f, "Written in another language: '{about}'"),
             FlawKind::Value => write!(f, "Missing or changed value: '{about}'"),
             FlawKind::Short => write!(f, "Much shorter than its source: something is left out"),
-            FlawKind::Long => write!(f, "Much longer than its source: something is added"),
+            FlawKind::Long if about.is_empty() => {
+                write!(f, "Much longer than its source: something is added")
+            }
+            FlawKind::Long => {
+                let (twice, own) = about.split_once(" → ").unwrap_or((about, ""));
+                write!(f, "'{twice}' is there twice and once in the source")?;
+                match own {
+                    "" => Ok(()),
+                    _ => write!(f, ": what this line says in colour is '{own}'"),
+                }
+            }
             FlawKind::Register => write!(f, "Changes its tone within one text: {about}"),
             FlawKind::Grammar => write!(f, "Wrong particle: '{about}'"),
         }
@@ -137,7 +150,24 @@ pub fn flaws_by_line(
         let place = translations.iter().position(has);
         place.or_else(|| sources.iter().position(has)).unwrap_or(0)
     };
-    found.into_iter().map(|flaw| (place(&flaw), flaw)).collect()
+    let mut found: Vec<(usize, Flaw)> =
+        found.into_iter().map(|flaw| (place(&flaw), flaw)).collect();
+    // The sentence comes right only if all of its lines may change.
+    if lines.len() > 1
+        && let Some(about) = lines::said_twice(lines)
+    {
+        for (line, source) in sources.iter().enumerate() {
+            let own = lines::styled(source).join(", ");
+            let about = if own.is_empty() {
+                about.clone()
+            } else {
+                format!("{about} → {own}")
+            };
+            let kind = FlawKind::Long;
+            found.push((line, Flaw { kind, about }));
+        }
+    }
+    found
 }
 
 /// Whether a whole sentence came back as it was. A name may stay as it is.

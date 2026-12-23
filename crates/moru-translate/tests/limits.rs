@@ -253,6 +253,13 @@ async fn every_providers_refusal_is_read_for_what_clears_it() {
         ),
         (
             "openai",
+            429,
+            "",
+            r#"{"error":{"message":"Request too large for gpt-4o in organization org-1 on tokens per min (TPM): Limit 30000, Requested 41250. The input or output tokens must be reduced in order to run successfully. Visit https://platform.openai.com/account/rate-limits to learn more.","type":"tokens","param":null,"code":"rate_limit_exceeded"}}"#,
+            Batch,
+        ),
+        (
+            "openai",
             503,
             "",
             r#"{"error":{"message":"The server is currently overloaded with other requests. Sorry about that! You can retry your request.","type":"server_error","param":null,"code":null}}"#,

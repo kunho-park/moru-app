@@ -92,7 +92,7 @@ pub fn classify(message: &AssistantMessage) -> CallError {
             detail: text.chars().take(500).collect(),
         })
     };
-    if limits::content_refused(id, &text) {
+    if limits::content_refused(id, &text) || limits::too_large(&text) {
         return CallError::Output(text);
     }
     match limits::limit(status, id, &text) {

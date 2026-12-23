@@ -1124,7 +1124,6 @@ mod journal {
             },
             TermsRun {
                 model: Some(&terms),
-                ..TermsRun::default()
             },
         )
         .await

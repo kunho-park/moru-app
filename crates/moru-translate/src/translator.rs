@@ -343,6 +343,9 @@ pub trait Pace: Send + Sync {
     fn readmit(&self, retry_after_ms: Option<u64>) -> BoxFuture<'_, bool>;
 }
 
+/// Told of the answers, by their number, that a call's repair leaves alone.
+pub type OnKept<'a> = dyn Fn(&[(&str, &str)]) + Send + Sync + 'a;
+
 pub struct Translator<'a> {
     pub model: &'a dyn TranslationModel,
     pub model_id: &'a str,
@@ -356,7 +359,7 @@ pub struct Translator<'a> {
     pub on_call: &'a (dyn Fn(&AssistantMessage) + Send + Sync),
     /// The answers that stand, by row number, before the others are asked
     /// for again.
-    pub on_kept: &'a (dyn Fn(&[(&str, &str)]) + Send + Sync),
+    pub on_kept: &'a OnKept<'a>,
     /// Without one, a throttled call fails like any the server dropped.
     pub pace: Option<&'a dyn Pace>,
 }

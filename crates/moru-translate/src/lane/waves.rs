@@ -29,6 +29,9 @@ use crate::rules::LabelRules;
 use crate::terms::ledger::LedgerView;
 use crate::translator::Verdict;
 
+/// Batches to send, and for each text's first row the others that say it too.
+type Cut = (Vec<Batch>, HashMap<At, Vec<At>>);
+
 /// Characters of a call that may hold twice as many rows when all of them
 /// are short.
 const COMPACT_CHARS: usize = 2400;
@@ -321,7 +324,7 @@ impl<'a> Lane<'a> {
         prepared: &[Prepared<'_>],
         layout: &Layout<'_>,
         wanted: impl Fn(At) -> bool,
-    ) -> Option<(Vec<Batch>, HashMap<At, Vec<At>>)> {
+    ) -> Option<Cut> {
         let options = &self.config.options;
         let size = options.batch_size.max(1);
         let fits = |rows: usize, chars: usize| {

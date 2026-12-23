@@ -208,6 +208,37 @@ impl<'a> Sheet<'a> {
         self.judge_beside(row, agreed, text, &|_| None, false)
     }
 
+    /// What the quality checks find in `text` as line `at` of its text.
+    pub fn flaws<'t>(
+        &'t self,
+        at: usize,
+        agreed: &Agreed<'_>,
+        text: &'t str,
+        others: &dyn Fn(usize) -> Option<&'t str>,
+        whole: bool,
+    ) -> Vec<Flaw> {
+        let alone = [at];
+        let lines = Some(self.beside(at)).filter(|lines| !lines.is_empty());
+        let lines = lines.unwrap_or(&alone);
+        let source_of = |line: &usize| (self.rows[*line].key, self.rows[*line].source());
+        let sources: Vec<(&str, &str)> = lines.iter().map(source_of).collect();
+        let texts: Vec<(&str, &str)> = lines
+            .iter()
+            .map(|&line| {
+                let said = match line == at {
+                    true => Some(text),
+                    false => others(line).or_else(|| self.rows[line].delivered()),
+                };
+                (self.rows[line].source(), said.unwrap_or_default())
+            })
+            .collect();
+        quality::flaws_by_line(self.pair, &texts, &agreed.rules(&sources))
+            .into_iter()
+            .filter(|(line, _)| whole || lines[*line] == at)
+            .map(|(_, flaw)| flaw)
+            .collect()
+    }
+
     /// [`Sheet::judge`] beside what other lines of the row's text become,
     /// for the text as a `whole` or for this line of it.
     pub fn judge_beside<'t>(
@@ -239,31 +270,11 @@ impl<'a> Sheet<'a> {
                 });
             }
         }
-        let alone = [at];
-        let lines = Some(self.beside(at)).filter(|lines| !lines.is_empty());
-        let lines = lines.unwrap_or(&alone);
-        let source_of = |line: &usize| (self.rows[*line].key, self.rows[*line].source());
-        let sources: Vec<(&str, &str)> = lines.iter().map(source_of).collect();
-        let texts: Vec<(&str, &str)> = lines
-            .iter()
-            .map(|&line| {
-                let said = match line == at {
-                    true => Some(text),
-                    false => others(line).or_else(|| self.rows[line].delivered()),
-                };
-                (self.rows[line].source(), said.unwrap_or_default())
-            })
-            .collect();
-        let flaws = quality::flaws_by_line(self.pair, &texts, &agreed.rules(&sources));
-        verdict.doubts.extend(
-            flaws
-                .into_iter()
-                .filter(|(line, _)| whole || lines[*line] == at)
-                .map(|(_, flaw)| Doubt {
-                    message: flaw.to_string(),
-                    kind: Kind::Flaw(flaw),
-                }),
-        );
+        let flaws = self.flaws(at, agreed, text, others, whole);
+        verdict.doubts.extend(flaws.into_iter().map(|flaw| Doubt {
+            message: flaw.to_string(),
+            kind: Kind::Flaw(flaw),
+        }));
         if translation_filler(&self.pair.target, source, text)
             == Some(TranslationFiller::BlankOrCopied)
         {

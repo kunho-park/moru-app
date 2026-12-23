@@ -1095,3 +1095,63 @@ async fn a_maps_names_stay_apart() {
     );
     assert_eq!(asked, 0);
 }
+
+/// A quest text its file cuts into two lines. Another language says the
+/// thing on the other one.
+#[tokio::test]
+async fn the_lines_of_one_text_are_weighed_together() {
+    const QUEST: &str = "config/ftbquests/quests/chapters/harbor.snbt";
+    const FIRST: &str = "Before the tide comes in, bring the Ember Core";
+    const SECOND: &str = "to Mira and wait for the bell.";
+    let files = [
+        file(MOD, &[("item.ember.core", "Ember Core")]),
+        file(
+            QUEST,
+            &[
+                ("quests[0].description[0]", FIRST),
+                ("quests[0].description[1]", SECOND),
+            ],
+        ),
+    ];
+    let mut script = Script {
+        curated: HashMap::from([("Ember Core", "불씨 핵")]),
+        translated: HashMap::from([
+            ("Ember Core", "불씨 핵"),
+            (FIRST, "밀물이 들어오기 전에 미라에게"),
+            (SECOND, "불씨 핵을 가져다주고 종이 울리길 기다리세요."),
+        ]),
+        ..Script::default()
+    };
+    let run = async |script: &Script| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = new_job(dir.path(), options());
+        let cast = Cast::new(script);
+        cast.finish(&mut job, &files).await;
+        let quality = Quality::load(&job).unwrap().unwrap();
+        let line = |at: usize| row(&job, &format!("quests[0].description[{at}]"));
+        let texts = [0, 1].map(|at| line(at).translated_text.unwrap());
+        (cast.asked(), quality, texts)
+    };
+
+    // The name is in the text: neither line of it is said to miss it.
+    let (asked, quality, _) = run(&script).await;
+    let read = asked.iter().find(|call| call.contains("Correct what"));
+    let read = read.expect("a review reads it");
+    assert!(!read.contains("wrong: "), "{read}");
+    assert!(quality.open.is_empty(), "{quality:?}");
+
+    // Moved to the first line, it leaves the second: right only together.
+    let texts = [
+        "밀물이 들어오기 전에 불씨 핵을",
+        "미라에게 가져다주고 종이 울리길 기다리세요.",
+    ];
+    for (source, text) in [FIRST, SECOND].into_iter().zip(texts) {
+        let was = script.translated[source];
+        let fix = fix("style", text, "말의 순서");
+        script.corrected.insert((source, was), fix);
+    }
+    let (_, quality, now) = run(&script).await;
+    assert_eq!(now, texts);
+    assert_eq!(quality.corrected[&FindingCategory::Style], 2);
+    assert_eq!(quality.redone, 0);
+}

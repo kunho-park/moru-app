@@ -2,13 +2,13 @@
 //! pack or map is about and who speaks how. The lead model writes it once
 //! from a sample, and every translator and reviewer gets the same one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 
 use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::placeholder;
-use moru_core::scene::{Scene, SceneKind};
+use moru_core::scene::{SAID_BY, Scene, SceneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -31,8 +31,8 @@ const SAMPLE_CHARS: usize = 14_000;
 const ROW_CHARS: usize = 300;
 const ROWS_PER_SCENE: usize = 8;
 const MAX_ABOUT_CHARS: usize = 700;
-const MAX_LINE_CHARS: usize = 260;
-const MAX_VOICES: usize = 10;
+const MAX_LINE_CHARS: usize = 200;
+const MAX_VOICES: usize = 14;
 const MAX_RULES: usize = 4;
 const TRIES: usize = 2;
 
@@ -321,16 +321,22 @@ fn sample(run: &BriefRun<'_>, target: &str) -> Option<Sample> {
     let mut first = Vec::new();
     for (kind, scenes) in kinds {
         let most = SAMPLE_CHARS * share(kind) / shares;
-        // Evenly over the job, not only its beginning.
+        // Everybody who talks, and the rest evenly over the job, not only its
+        // beginning.
+        let heard = speakers(&scenes);
         let wanted = (most / 900).clamp(1, scenes.len());
+        let spread = (0..wanted).map(|at| (scenes[at * scenes.len() / wanted], ROWS_PER_SCENE * 2));
         let mut used = 0;
-        for at in 0..wanted {
-            let scene = scenes[at * scenes.len() / wanted];
+        let mut shown: HashSet<&str> = HashSet::new();
+        for (scene, rows) in heard.into_iter().map(|scene| (scene, 2)).chain(spread) {
             if used >= most {
                 break;
             }
+            if !shown.insert(&scene.id) {
+                continue;
+            }
             let mut part = format!("## {}\n", scene.about);
-            for (index, at) in scene.rows.iter().enumerate().take(ROWS_PER_SCENE * 2) {
+            for (index, at) in scene.rows.iter().enumerate().take(rows) {
                 let Some(line) = row(&at.file, &at.key) else {
                     continue;
                 };
@@ -354,6 +360,19 @@ fn sample(run: &BriefRun<'_>, target: &str) -> Option<Sample> {
         }
     }
     Some(Sample { text, rows, first })
+}
+
+/// The first scene of everyone who has lines of their own in `scenes`.
+fn speakers<'s>(scenes: &[&'s Scene]) -> Vec<&'s Scene> {
+    let mut seen = HashSet::new();
+    let first = scenes.iter().copied().filter(|scene| {
+        let who = scene
+            .notes
+            .first()
+            .and_then(|note| note.strip_prefix(SAID_BY));
+        who.is_some_and(|who| seen.insert(who.split([',', ';']).next()))
+    });
+    first.collect()
 }
 
 /// What the pack says about itself, in a few lines.

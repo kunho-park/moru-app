@@ -2,7 +2,7 @@
 //! its lines give names to and let the term model settle them, a chunk at a
 //! time, each with the lines that mention it and what else tells which thing
 //! it is ([`super::evidence`]). Then the model reads all of them over as one
-//! table, and once more those that two things share ([`super::table`]).
+//! table, and once more those that don't go together ([`super::table`]).
 //!
 //! A chunk whose answer cannot be read is asked again, at most twice, and
 //! then skipped: its names are settled by the rows that define them. What is
@@ -26,10 +26,10 @@ use moru_core::glossary::store::RunGlossary;
 use moru_core::glossary::{GlossaryStore, LangPair, TermOrigin, TermRule, vanilla};
 use moru_core::placeholder;
 use moru_core::quality;
-use moru_core::scene::Scene;
+use moru_core::scene::{SAID_BY, Scene};
 
 use super::evidence::{Evidence, Lists};
-use super::table::{self, Twin};
+use super::table::{self, Mark};
 use super::{
     CHUNK_RETRIES, CHUNK_SIZE, LedgerEntry, LedgerOrigin, MAX_CANDIDATES, MessageKind, Recipient,
     Sender, TermLog, TermMessage, post,
@@ -52,9 +52,9 @@ const MAX_MEANING_CHARS: usize = 60;
 /// Meanings one word is told apart by at most.
 const MAX_MEANINGS: usize = 3;
 /// Names one call reads over.
-const ROWS_PER_TABLE: usize = 500;
-/// Things of one name that are asked about side by side at most.
-const MAX_ALIKE: usize = 60;
+pub(crate) const ROWS_PER_TABLE: usize = 500;
+/// Names at most that are asked about once more for what stands against them.
+pub(crate) const MAX_MARKED: usize = 60;
 
 /// What a curation uses besides the job and its unsaved glossary.
 pub struct CurateRun<'a> {
@@ -496,7 +496,7 @@ fn speakers(files: &[LaneFile], scenes: &[Scene]) -> HashMap<String, String> {
     let mut speakers = HashMap::new();
     for scene in scenes {
         for (row, note) in scene.rows.iter().zip(&scene.notes) {
-            if note.starts_with("said by")
+            if note.starts_with(SAID_BY)
                 && let Some(text) = files
                     .get(row.file.as_str())
                     .and_then(|file| file.source.get(&row.key))
@@ -645,8 +645,8 @@ impl Curator<'_> {
     }
 
     /// Have the settled names read over as one table and give those a new
-    /// name that need one; then ask about the things that still share a name
-    /// with others, side by side. `None` when the job stopped first.
+    /// name that need one; then ask, side by side, about those that others
+    /// still speak against. `None` when the job stopped first.
     async fn read_over(&self, caller: &Caller<'_>, entries: &mut [LedgerEntry]) -> Option<()> {
         let Settling {
             families, places, ..
@@ -655,7 +655,7 @@ impl Curator<'_> {
         entries.sort_by_key(|entry| place(entry).unwrap_or(usize::MAX));
         let candidate = |entry: &LedgerEntry| place(entry).map(|at| families[at]);
 
-        let twins = self.twins(entries);
+        let marks = self.marks(entries);
         let calls = (0..entries.len()).collect::<Vec<_>>();
         let calls = calls.chunks(ROWS_PER_TABLE).map(|rows| {
             let names: Vec<&TermCandidate> = rows
@@ -666,7 +666,7 @@ impl Curator<'_> {
                 let about = candidate(&entries[row]);
                 let about = about.map(|name| self.settling.evidence.what(name));
                 let about = about.unwrap_or_default();
-                table::line(row, &entries[row], &about, &twins[row])
+                table::line(row, entries, &about, &marks[row])
             });
             let listed = listed.collect::<Vec<_>>().join("\n");
             self.asking(prompt::names_again, &names, &listed)
@@ -677,27 +677,27 @@ impl Curator<'_> {
             self.rename(entries, &names?);
         }
 
-        let twins = self.twins(entries);
-        let alike: Vec<usize> = (0..entries.len())
-            .filter(|&row| !twins[row].is_empty())
-            .take(MAX_ALIKE)
+        let marks = self.marks(entries);
+        let marked: Vec<usize> = (0..entries.len())
+            .filter(|&row| !marks[row].is_empty())
+            .take(MAX_MARKED)
             .collect();
-        if alike.is_empty() {
+        if marked.is_empty() {
             return Some(());
         }
-        let names: Vec<&TermCandidate> = alike
+        let names: Vec<&TermCandidate> = marked
             .iter()
             .filter_map(|&row| candidate(&entries[row]))
             .collect();
-        let listed = alike.iter().map(|&row| {
-            let line = table::line(row, &entries[row], "", &twins[row]);
+        let listed = marked.iter().map(|&row| {
+            let line = table::line(row, entries, "", &marks[row]);
             match candidate(&entries[row]) {
                 Some(candidate) => format!("{line}\n   {}", self.line(candidate)),
                 None => line,
             }
         });
         let listed = format!(
-            "These have a name in common with another thing. Tell them apart, unless they are one thing.\n{}",
+            "What is marked here is still so. Put it right, unless it has to be so.\n{}",
             listed.collect::<Vec<_>>().join("\n")
         );
         let messages = self.asking(prompt::names_again, &names, &listed);
@@ -706,8 +706,8 @@ impl Curator<'_> {
         Some(())
     }
 
-    /// The things that share a name with others, by row.
-    fn twins(&self, entries: &[LedgerEntry]) -> Vec<Vec<Twin>> {
+    /// What the names around them say against `entries`.
+    fn marks(&self, entries: &[LedgerEntry]) -> Vec<Vec<Mark>> {
         let Settling {
             base,
             pair,
@@ -725,7 +725,12 @@ impl Curator<'_> {
                 || game.as_ref().is_some_and(|game| game.names(&rule.source))
         });
         let known = known.map(|rule| (rule.source.as_str(), rule.target.as_str()));
-        table::twins(entries, |source| parts.contains(source), known)
+        table::marks(
+            &pair.target,
+            entries,
+            |source| parts.contains(source),
+            known,
+        )
     }
 
     /// The names decided already that are part of a candidate or share a word

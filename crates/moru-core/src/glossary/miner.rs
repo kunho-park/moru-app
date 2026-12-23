@@ -473,10 +473,13 @@ impl Found {
                 let (term, _) = self.terms.get_index(id)?;
                 let place = places.entry(id).or_default();
                 place.add(index, rows, lowered == *term);
+                place.begins |= begins_sentence(&lowered, term);
                 place.own += usize::from(own);
             }
         }
         let mut kept: Vec<(Places, TermCandidate)> = Vec::new();
+        // Phrases of one row, which are settled beside a name they share.
+        let mut once: Vec<(Places, TermCandidate)> = Vec::new();
         for (id, (lowered, seen)) in self.terms.into_iter().enumerate() {
             let Some(place) = places.remove(&id) else {
                 continue;
@@ -485,9 +488,11 @@ impl Found {
             let one_word = !seen.name && !family && !lowered.contains(' ');
             let count = if one_word { place.own } else { place.count };
             let mentioned = place.mentions > 0 && count >= min_count.max(1);
-            if !mentioned && !(alone && seen.name) {
+            let phrase = alone && !family && !one_word;
+            if !mentioned && !phrase {
                 continue;
             }
+            let is_name = seen.name;
             let contexts = if family {
                 let shown = seen.names.iter().take(4).cloned().collect::<Vec<_>>();
                 vec![shown.join(", ")]
@@ -505,7 +510,31 @@ impl Found {
                 from_name_key: seen.name,
                 contexts,
             };
-            kept.push((place, candidate));
+            if mentioned || is_name {
+                kept.push((place, candidate));
+            } else {
+                once.push((place, candidate));
+            }
+        }
+        if !once.is_empty() {
+            let known: HashSet<String> = kept
+                .iter()
+                .filter(|(_, name)| name.term.chars().count() > MIN_TERM_CHARS)
+                .map(|(_, name)| name.term.to_lowercase())
+                .collect();
+            let parts: HashSet<&str> = known.iter().flat_map(|name| phrases_in(name)).collect();
+            once.retain(|(place, name)| {
+                let name = name.term.to_lowercase();
+                // `Forge Dark Iron at home.`
+                let rest = name.split_once(' ').map_or("", |(_, rest)| rest);
+                let known_rest = [rest, rest.trim_end_matches('s')]
+                    .iter()
+                    .any(|rest| known.contains(*rest));
+                !(place.begins && known_rest)
+                    && (parts.contains(name.as_str())
+                        || phrases_in(&name).any(|part| known.contains(part)))
+            });
+            kept.append(&mut once);
         }
         kept.sort_by(|(a, left), (b, right)| {
             (b.count, right.from_name_key, &left.term).cmp(&(
@@ -527,6 +556,8 @@ struct Places {
     own: usize,
     /// Rows that say more than the term.
     mentions: usize,
+    /// A sentence begins with it, so its first word may be no part of it.
+    begins: bool,
     /// The rows to show, best first.
     lines: Vec<usize>,
 }
@@ -555,6 +586,27 @@ impl Places {
         self.lines.insert(at, index);
         self.lines.truncate(MAX_CONTEXTS);
     }
+}
+
+/// Whether `row` has `phrase` where a sentence begins.
+fn begins_sentence(row: &str, phrase: &str) -> bool {
+    row.match_indices(phrase).any(|(at, _)| {
+        let before = row[..at].trim_end();
+        !before
+            .ends_with(|c: char| c.is_alphanumeric() || matches!(c, ',' | ')' | '"' | '\'' | '’'))
+    })
+}
+
+/// The parts of `name` that are whole words but not all of them.
+fn phrases_in(name: &str) -> impl Iterator<Item = &str> {
+    let starts = std::iter::once(0).chain(name.match_indices(' ').map(|(at, _)| at + 1));
+    starts.flat_map(move |from| {
+        let rest = &name[from..];
+        let ends = rest.match_indices(' ').map(|(at, _)| at);
+        let ends = ends.chain(std::iter::once(rest.len()));
+        ends.map(move |to| &rest[..to])
+            .filter(move |part| part.len() < name.len())
+    })
 }
 
 /// Whether a name may begin with `c`: a capital, or a letter of a script

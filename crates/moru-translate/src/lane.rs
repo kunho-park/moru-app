@@ -30,6 +30,7 @@ use moru_core::glossary::LangPair;
 use moru_core::glossary::filter::IndexedTerms;
 use moru_core::output::RowRule;
 use moru_core::placeholder::{self, ProtectedText};
+use moru_core::quality;
 use moru_core::scene::Scene;
 use moru_core::validator::{IssueType, Severity, Validator};
 use moru_core::world;
@@ -1383,6 +1384,13 @@ impl<'a> Lane<'a> {
         }
     }
 
+    /// Whether nothing in `source` needs a translation.
+    fn stays(&self, key: &str, source: &str, bindings: &Bindings) -> bool {
+        let ledger = self.desk.view();
+        let terms = self.rules_for(&[(key, source)], bindings, &ledger, || false);
+        quality::stays(source, &terms.unwrap_or_default())
+    }
+
     /// One more try for answers that are blank or the source again and never
     /// had theirs, such as a resumed run's. Reworded English is reported if
     /// still present, but gets no try of its own.
@@ -1403,6 +1411,7 @@ impl<'a> Lane<'a> {
                     !file.retried.contains(*key)
                         && translation_filler(&self.pair().target, &file.source[*key], text)
                             == Some(TranslationFiller::BlankOrCopied)
+                        && !self.stays(key, &file.source[*key], bindings)
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
@@ -1765,6 +1774,8 @@ impl<'a> Lane<'a> {
                     continue;
                 }
                 match translation_filler(&self.pair().target, source, translated) {
+                    Some(TranslationFiller::BlankOrCopied) if self.stays(key, source, bindings) => {
+                    }
                     Some(TranslationFiller::BlankOrCopied) => {
                         found.push("Translation appears unchanged from source".to_owned());
                     }

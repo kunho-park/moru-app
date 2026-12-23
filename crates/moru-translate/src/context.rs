@@ -16,7 +16,7 @@ use moru_core::glossary::miner::{clean_text, name_key_prefix};
 use moru_core::handlers::Handler;
 use moru_core::lines::{is_spoken, numbered};
 use moru_core::placeholder::plain;
-use moru_core::scene::{RowRef, Scene, SceneKind};
+use moru_core::scene::{RowRef, SAID_BY, Scene, SceneKind};
 use regex::Regex;
 
 pub use quests::QuestOrder;
@@ -62,6 +62,8 @@ struct FileScenes<'f> {
     place: String,
     /// Where its quests stand, when they are in files of their own.
     order: Option<&'f QuestOrder>,
+    /// Who talks in it, as far as its keys say.
+    speakers: HashSet<&'f str>,
 }
 
 /// Rows about one thing.
@@ -98,12 +100,15 @@ impl<'f> FileScenes<'f> {
             space => format!("the mod {space}"),
         };
         let apart = handler == Some(Handler::FtbQuests) && quests::has_texts_apart(&path);
+        let spoken = file.source.keys().filter(|key| is_spoken(key));
+        let speakers = spoken.filter_map(|key| speaker(key, &space)).collect();
         FileScenes {
             file,
             handler,
             space,
             place,
             order: apart.then_some(order),
+            speakers,
         }
     }
 
@@ -254,6 +259,14 @@ impl<'f> FileScenes<'f> {
             },
             SceneKind::Advancement if field == "title" || field == "name" => "title".to_owned(),
             SceneKind::Tooltip if is_name_entry(key, text) => "name".to_owned(),
+            SceneKind::Dialogue => {
+                let own = speaker(key, &self.space);
+                // `spouse.farewell/2`, who has a dialogue elsewhere.
+                let first = || key.split(['.', '/']).next();
+                own.or_else(|| first().filter(|first| self.speakers.contains(first)))
+                    .map(|who| format!("{SAID_BY}{}", spoken(who)))
+                    .unwrap_or_default()
+            }
             // The line above it says what the thing is.
             SceneKind::Tooltip if words(text) > 4 => String::new(),
             SceneKind::Tooltip | SceneKind::Interface => self.tail(key),
@@ -386,6 +399,24 @@ impl<'f> FileScenes<'f> {
 
 // --- keys ---------------------------------------------------------------------
 
+/// Who says the line at `key`: `guard` of `guard.dialogue.main/3`, `miller` of
+/// `dialogue.mill.miller.2` in the mod `mill`.
+fn speaker<'k>(key: &'k str, space: &str) -> Option<&'k str> {
+    let segments: Vec<&str> = key.split(['.', '/']).collect();
+    let at = segments.iter().position(|part| SPEECH_RE.is_match(part))?;
+    let after = |steps: usize| segments.get(at + steps).copied();
+    let who = match at.checked_sub(1).map(|at| segments[at]) {
+        Some(who) if who != space => Some(who),
+        Some(_) => after(1),
+        None if after(1) == Some(space) => after(2),
+        None => None,
+    };
+    who.filter(|who| !who.chars().all(|c| c.is_ascii_digit()))
+}
+
+static SPEECH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:dialog(?:ue)?s?|conversations?|speech|chatter)$").expect("speech pattern")
+});
 static ADVANCEMENT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|[.:])advancements?[.:]").expect("advancement pattern"));
 /// FTB Quests' own language tables, `quest.3A…F0.title`.

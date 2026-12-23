@@ -129,6 +129,37 @@ fn copied(pair: &LangPair, source: &str, translated: &str) -> bool {
         && translated.split_whitespace().filter(small).count() >= 2
 }
 
+/// Whether `source` reads the same in every language: codes, addresses,
+/// numbers, and names that `terms` keep as they are.
+pub fn stays(source: &str, terms: &[TermRule]) -> bool {
+    let mut rest = plain(source).into_owned();
+    // A command with what it is about.
+    let first = rest.split_whitespace().next();
+    if first.is_some_and(|word| word.starts_with('/') && values::is_literal(word)) {
+        return true;
+    }
+    let kept = terms.iter().filter(|rule| rule.source == rule.target);
+    for name in kept.flat_map(TermRule::surfaces) {
+        for (at, found) in rest.clone().match_indices(name) {
+            let around = [
+                rest[..at].chars().next_back(),
+                rest[at + found.len()..].chars().next(),
+            ];
+            if around.iter().flatten().all(|c| !c.is_alphanumeric()) {
+                rest.replace_range(at..at + found.len(), &" ".repeat(found.len()));
+            }
+        }
+    }
+    rest.split_whitespace().all(|word| {
+        let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let letters = bare.chars().filter(|c| c.is_alphabetic()).count();
+        // `F102-O`, and a room called `C`.
+        let code = !bare.chars().any(char::is_lowercase)
+            && (letters < 2 || bare.contains(|c: char| c.is_ascii_digit()));
+        code || values::is_literal(word)
+    })
+}
+
 /// How many letters of English one letter says as much as, in the middle of
 /// what mods ship translated.
 fn weight(locale: &str) -> f64 {
@@ -238,6 +269,9 @@ pub fn tidied(pair: &LangPair, source: &str, translated: String) -> String {
         for (range, right) in korean::particles(&text).into_iter().rev() {
             text.replace_range(range, right);
         }
+        if let Some(at) = korean::lost_stop(source, &text) {
+            text.insert(at, '.');
+        }
     }
     text
 }
@@ -265,25 +299,35 @@ pub fn sense(key: &str) -> Option<String> {
 }
 
 /// The rows that say the same as others and are translated another way than
-/// most of those: names of the same kind of thing, and texts long enough to
-/// mean one thing only. Rows of a map are for the caller to leave out, whose
-/// scenes give the same words different meanings.
-pub fn uneven<'a>(rows: impl IntoIterator<Item = Line<'a>>) -> Vec<(usize, Flaw)> {
+/// most of those: names of the same kind of thing, texts long enough to mean
+/// one thing only, and rows of a series, `Row 1` and `Row 2`. In a `map` only
+/// the last ones, since its scenes give the same words different meanings.
+pub fn uneven<'a>(
+    locale: &str,
+    map: bool,
+    rows: impl IntoIterator<Item = Line<'a>>,
+) -> Vec<(usize, Flaw)> {
     const MIN_WORDS: usize = 4;
-    type Readings<'a> = Vec<(&'a str, Vec<usize>)>;
-    let mut groups: HashMap<(String, Option<String>), Readings<'a>> = HashMap::new();
+    /// What is said, without its numbers, and those of each row that says it.
+    type Readings = Vec<(String, Vec<(usize, Vec<String>)>)>;
+    let mut groups: HashMap<(String, Option<String>), Readings> = HashMap::new();
     for (index, row) in rows.into_iter().enumerate() {
+        // Another number bends the word behind it in some languages.
+        let series = !inflects(locale) && row.source.chars().any(|c| c.is_ascii_digit());
         let sense = sense(row.key);
-        if sense.is_none() && row.source.split_whitespace().count() < MIN_WORDS {
+        let long = row.source.split_whitespace().count() >= MIN_WORDS;
+        if !series && (map || sense.is_none() && !long) {
             continue;
         }
-        let readings = groups.entry((row.source.to_owned(), sense)).or_default();
-        match readings
-            .iter_mut()
-            .find(|(text, _)| *text == row.translated)
-        {
-            Some((_, rows)) => rows.push(index),
-            None => readings.push((row.translated, vec![index])),
+        let (source, _) = numberless(row.source, series);
+        if series && !source.chars().any(char::is_alphabetic) {
+            continue;
+        }
+        let (said, numbers) = numberless(row.translated, series);
+        let readings = groups.entry((source, sense)).or_default();
+        match readings.iter_mut().find(|(text, _)| *text == said) {
+            Some((_, rows)) => rows.push((index, numbers)),
+            None => readings.push((said, vec![(index, numbers)])),
         }
     }
     let mut found = Vec::new();
@@ -296,16 +340,45 @@ pub fn uneven<'a>(rows: impl IntoIterator<Item = Line<'a>>) -> Vec<(usize, Flaw)
             .unwrap_or(0);
         for (at, (_, rows)) in readings.iter().enumerate() {
             if at != common {
-                found.extend(rows.iter().map(|&row| {
+                found.extend(rows.iter().map(|(row, numbers)| {
+                    let mut numbers = numbers.iter();
+                    let as_most = readings[common].0.split(NUMBER).collect::<Vec<_>>();
+                    let mut about = as_most[0].to_owned();
+                    for rest in &as_most[1..] {
+                        about.push_str(numbers.next().map_or("…", String::as_str));
+                        about.push_str(rest);
+                    }
                     let flaw = Flaw {
                         kind: FlawKind::Uneven,
-                        about: readings[common].0.to_owned(),
+                        about,
                     };
-                    (row, flaw)
+                    (*row, flaw)
                 }));
             }
         }
     }
     found.sort_by_key(|(row, _)| *row);
     found
+}
+
+const NUMBER: char = '\u{1}';
+
+/// `text` with a mark for each of its numbers if it is one of a `series`, and
+/// those numbers.
+fn numberless(text: &str, series: bool) -> (String, Vec<String>) {
+    if !series {
+        return (text.to_owned(), Vec::new());
+    }
+    let (mut out, mut numbers) = (String::with_capacity(text.len()), Vec::new());
+    let mut rest = text;
+    while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
+        let digits = rest[at..].find(|c: char| !c.is_ascii_digit());
+        let end = digits.map_or(rest.len(), |digits| at + digits);
+        out.push_str(&rest[..at]);
+        out.push(NUMBER);
+        numbers.push(rest[at..end].to_owned());
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    (out, numbers)
 }

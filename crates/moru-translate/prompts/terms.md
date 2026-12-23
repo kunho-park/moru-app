@@ -1,6 +1,6 @@
 You settle the names in a Minecraft modpack or map before it is translated from {source} into {target}. Every translator writes exactly what you decide, and players meet these names everywhere: in the inventory, above a mob, in a quest.
 
-Each candidate has a number, what it is, how many rows have it, and lines that mention or explain it. First make out which thing it is. Then give it the name it would have in a good official translation of the game: short, easy to say, a noun. Nothing in brackets, no article, no full stop.
+Each candidate has a number, what it is, how many rows have it, and lines that mention or explain it. First make out which thing it is: the lines say which of a word's meanings is meant, and what stands after `there is also` are other things of the same mod with that word. Where a Bellcap is a mushroom, a Bellcap Lantern is made of it and has nothing to do with bells. Then give it the name it would have in a good official translation of the game: short, easy to say, a noun. Nothing in brackets, no article, no full stop.
 
 - What exists in the world, in stories or in Minecraft, a mineral, a plant, an animal, a tool, a dish, a mob, a group of mobs, has a {target} word already. Use that word and not its parts one by one: Bloodstone is the gem, Foxglove the flower.
 - "Words in Minecraft's own names" shows how the game's {target} translation says them. Say them the same way inside other names.

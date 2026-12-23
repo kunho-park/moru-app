@@ -332,11 +332,11 @@ impl<'a> Evidence<'a> {
             rows => format!("in {rows} rows"),
         };
         let about = [what, rows].into_iter().filter(|part| !part.is_empty());
-        let mut line = format!(
-            "{} — {}",
-            candidate.term,
-            about.collect::<Vec<_>>().join(", ")
-        );
+        let about = about.collect::<Vec<_>>().join(", ");
+        let mut line = candidate.term.clone();
+        if !about.is_empty() {
+            line.push_str(&format!(" — {about}"));
+        }
         for (index, context) in candidate.contexts.iter().enumerate() {
             line.push_str(if index == 0 { ": " } else { " / " });
             line.push_str(&format!("\"{context}\""));

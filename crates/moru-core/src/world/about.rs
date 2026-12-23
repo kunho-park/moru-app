@@ -13,6 +13,7 @@ use super::scenes::{
 use super::sentence::Part;
 use super::text::{Board, Class, Named};
 use super::visit::{Lane, Role, Site};
+use crate::scene::SAID_BY;
 
 /// Conditions a scene and one of its texts are told with, and how long each
 /// may be.
@@ -156,9 +157,9 @@ impl Teller<'_, '_> {
         let site = self.site(at);
         let mut own = Vec::new();
         if let Some(name) = speaker(site) {
-            own.push(format!("said by {name}"));
+            own.push(format!("{SAID_BY}{name}"));
         } else if says_player(site) {
-            own.push("said by the player".to_owned());
+            own.push(format!("{SAID_BY}the player"));
         }
         let clicks = |part: &Part| {
             matches!(

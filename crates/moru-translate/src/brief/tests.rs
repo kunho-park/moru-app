@@ -125,7 +125,7 @@ fn a_brief_stays_small_enough_for_every_prompt() {
     let answer =
         serde_json::json!({"about": long, "voices": voices, "rules": vec![long.clone(); 9]});
     let brief = Brief::read(&answer.to_string()).unwrap();
-    assert!(brief.text().chars().count() < 5_000);
+    assert!(brief.text().chars().count() < 5_600);
     assert!(brief.about.ends_with('…'));
     assert!(Brief::read(r#"{"about": ""}"#).is_err());
 }

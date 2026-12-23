@@ -1,26 +1,29 @@
 //! The settled names as one table, read once more before anything is
 //! translated with them. It shows what a few names at a time do not: a word
-//! said two ways within a family, and two things with one name, which is
-//! found here without asking anyone.
+//! said two ways within a family, and two things with one name. Both are found
+//! here without asking anyone.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use indexmap::IndexMap;
 use moru_core::glossary::LangPair;
-use moru_core::quality;
+use moru_core::quality::{self, says};
 
 use super::LedgerEntry;
 use super::curate::rendering;
 use crate::prompt::Rendering;
 
-/// Another thing that has the same name.
+/// What the names around it say against a name.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Twin {
-    /// Its row in the table.
-    Row(usize),
-    /// Something named before the table was: by the game, a mod or a person.
-    Fixed(String),
+pub(super) enum Mark {
+    /// The thing in this row has the same name.
+    Like(usize),
+    /// So has something named before the table was: by the game, a mod or a
+    /// person.
+    LikeKnown(String),
+    /// The name in this row is a part of it, and it says that another way.
+    Unlike(usize),
 }
 
 /// `text` as somebody hears it.
@@ -45,43 +48,85 @@ fn thing(name: &str) -> String {
     heard(&one)
 }
 
-/// For each of `entries` the other things of the same name. A word that is
-/// only `part` of names is no thing. `fixed` are the names settled before,
-/// `(source, target)`.
-pub(super) fn twins<'f>(
+/// What stands against each of `entries`. A word that is only `part` of names
+/// is no thing. `fixed` are the names settled before, `(source, target)`.
+pub(super) fn marks<'f>(
+    locale: &str,
     entries: &[LedgerEntry],
     part: impl Fn(&str) -> bool,
     fixed: impl Iterator<Item = (&'f str, &'f str)>,
-) -> Vec<Vec<Twin>> {
+) -> Vec<Vec<Mark>> {
     let mut rows: HashMap<String, Vec<usize>> = HashMap::new();
     for (row, entry) in entries.iter().enumerate() {
         if !part(&entry.source) {
             rows.entry(heard(entry.target())).or_default().push(row);
         }
     }
-    let mut twins = vec![Vec::new(); entries.len()];
+    let mut marks = vec![Vec::new(); entries.len()];
     for rows in rows.values().filter(|rows| rows.len() > 1) {
         for &row in rows {
             let own = thing(&entries[row].source);
             let others = rows.iter().filter(|&&other| other != row);
             let others = others.filter(|&&other| thing(&entries[other].source) != own);
-            twins[row].extend(others.map(|&other| Twin::Row(other)));
+            marks[row].extend(others.map(|&other| Mark::Like(other)));
         }
     }
     for (source, target) in fixed {
         for &row in rows.get(&heard(target)).into_iter().flatten() {
-            let known = Twin::Fixed(source.to_owned());
-            if thing(&entries[row].source) != thing(source) && !twins[row].contains(&known) {
-                twins[row].push(known);
+            let known = Mark::LikeKnown(source.to_owned());
+            if thing(&entries[row].source) != thing(source) && !marks[row].contains(&known) {
+                marks[row].push(known);
             }
         }
     }
-    twins
+    for (row, part) in unlike(locale, entries) {
+        marks[row].push(Mark::Unlike(part));
+    }
+    marks
+}
+
+/// The rows with the name of another row in theirs, `Ember` in `Ember Jar`
+/// or `Emberlink`, that don't say it as that row does.
+fn unlike(locale: &str, entries: &[LedgerEntry]) -> Vec<(usize, usize)> {
+    /// A shorter word is in others by chance.
+    const MIN_CHARS: usize = 4;
+    let mut names: HashMap<String, usize> = HashMap::new();
+    for (row, entry) in entries.iter().enumerate() {
+        let long = entry.source.chars().count() >= MIN_CHARS;
+        // One word with two meanings is said in two ways.
+        if long && entry.note.is_none() {
+            names.insert(entry.source.to_lowercase(), row);
+        }
+    }
+    let mut found = Vec::new();
+    for (row, entry) in entries.iter().enumerate() {
+        let name = entry.source.to_lowercase();
+        let words: Vec<&str> = name.split(' ').collect();
+        let parts = (1..words.len()).flat_map(|length| words.windows(length));
+        let parts = parts.map(|part| part.join(" "));
+        let begins = words.iter().flat_map(|word| {
+            // `Warped` is no `Warp`.
+            let cuts = word.char_indices().skip(MIN_CHARS).map(|(at, _)| at);
+            let cuts = cuts.filter(|&at| word[at..].chars().count() >= MIN_CHARS);
+            cuts.map(|at| word[..at].to_owned())
+        });
+        for part in parts.chain(begins) {
+            if let Some(&part) = names.get(&part)
+                && part != row
+                && !found.contains(&(row, part))
+                && !says(locale, entry.target(), entries[part].target())
+            {
+                found.push((row, part));
+            }
+        }
+    }
+    found
 }
 
 /// Row `row` of the table, numbered from one: `12. Ember Core (item) → 불씨
 /// 핵 [like 7]`. `about` is what the thing is.
-pub(super) fn line(row: usize, entry: &LedgerEntry, about: &str, twins: &[Twin]) -> String {
+pub(super) fn line(row: usize, entries: &[LedgerEntry], about: &str, marks: &[Mark]) -> String {
+    let entry = &entries[row];
     let mut line = format!("{}. {}", row + 1, entry.source);
     let meaning = entry.note.as_deref().unwrap_or_default();
     let about = [about, meaning].into_iter().filter(|part| !part.is_empty());
@@ -90,10 +135,14 @@ pub(super) fn line(row: usize, entry: &LedgerEntry, about: &str, twins: &[Twin])
         let _ = write!(line, " ({about})");
     }
     let _ = write!(line, " → {}", entry.target());
-    for twin in twins.iter().take(2) {
-        let _ = match twin {
-            Twin::Row(other) => write!(line, " [like {}]", other + 1),
-            Twin::Fixed(source) => write!(line, " [like the known {source}]"),
+    for mark in marks.iter().take(2) {
+        let _ = match mark {
+            Mark::Like(other) => write!(line, " [like {}]", other + 1),
+            Mark::LikeKnown(source) => write!(line, " [like the known {source}]"),
+            Mark::Unlike(part) => {
+                let part = &entries[*part];
+                write!(line, " [but {} is {}]", part.source, part.target())
+            }
         };
     }
     line
@@ -172,15 +221,36 @@ mod tests {
             ("Furnaces", "화로"),
             ("Create", "Create"),
         ];
-        let found = twins(&entries, part, fixed.into_iter());
-        assert_eq!(found[0], [Twin::Row(1)]);
-        assert_eq!(found[1], [Twin::Row(0), Twin::Row(2)]);
+        let found = marks("ko_kr", &entries, part, fixed.into_iter());
+        assert_eq!(found[0], [Mark::Like(1)]);
+        assert_eq!(found[1], [Mark::Like(0), Mark::Like(2)]);
         assert_eq!(found[3], []);
-        assert_eq!(found[5][0], Twin::Fixed("Furnace".into()));
+        assert_eq!(found[5][0], Mark::LikeKnown("Furnace".into()));
         assert_eq!(found[6], []);
         assert_eq!(
-            line(0, &entries[0], "item, among gems", &found[0]),
+            line(0, &entries, "item, among gems", &found[0]),
             "1. Frost Shard (item, among gems) → 서리 조각 [like 2]"
+        );
+    }
+
+    #[test]
+    fn a_name_that_says_another_one_in_it_differently_is_found() {
+        let entries = [
+            entry("Ember", "잉걸불"),
+            entry("Ember Jar", "잉걸불 단지"),
+            entry("Emberlink", "불씨 연결기"),
+            entry("Jar of Ember Dust", "불씨 가루 단지"),
+            entry("Warp", "워프"),
+            entry("Warped Oak", "뒤틀린 참나무"),
+        ];
+        let found = marks("ko_kr", &entries, |_| false, std::iter::empty());
+        let unlike: Vec<usize> = (0..found.len())
+            .filter(|&row| !found[row].is_empty())
+            .collect();
+        assert_eq!(unlike, [2, 3]);
+        assert_eq!(
+            line(2, &entries, "block", &found[2]),
+            "3. Emberlink (block) → 불씨 연결기 [but Ember is 잉걸불]"
         );
     }
 

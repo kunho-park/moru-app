@@ -26,10 +26,18 @@ static LITERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("literal pattern compiles")
 });
 
+/// Whether `word` is an address, an ID or a command and nothing else.
+pub(super) fn is_literal(word: &str) -> bool {
+    let bare = word.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '/' | '@'));
+    LITERAL_RE
+        .find(bare)
+        .is_some_and(|found| found.as_str() == bare)
+}
+
 /// English words for amounts, with the amount where it is exact.
 static ENGLISH_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundreds?|thousands?|millions?|billions?|dozens?|half|halves|halved|quarters?|thirds?|double[ds]?|triple[ds]?|quadruple[ds]?|twice|thrice|once|both|pairs?|couple|single|first|second|fourth|fifth|sixth|seventh|eighth|ninth|tenth|zero|[ivx]{2,})\b",
+        r"(?i)\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundreds?|thousands?|millions?|billions?|dozens?|decades?|century|centuries|half|halves|halved|quarters?|thirds?|double[ds]?|triple[ds]?|quadruple[ds]?|twice|thrice|once|both|pairs?|couple|single|first|second|fourth|fifth|sixth|seventh|eighth|ninth|tenth|zero|[ivx]{2,})\b",
     )
     .expect("amount pattern compiles")
 });

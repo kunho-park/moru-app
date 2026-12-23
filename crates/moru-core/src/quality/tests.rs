@@ -1,4 +1,4 @@
-use super::{Flaw, FlawKind, Line, Mention, flaws, mention, says, tidied, uneven};
+use super::{Flaw, FlawKind, Line, Mention, flaws, mention, says, stays, tidied, uneven};
 use crate::glossary::{LangPair, TermOrigin, TermRule};
 
 fn pair(source: &str, target: &str) -> LangPair {
@@ -398,7 +398,45 @@ fn chinese_and_japanese_take_full_width_punctuation() {
     );
     assert_eq!(tidy("zh_cn", "%s%% more, %s", "多%s%%, %s"), "多%s%%, %s");
     assert_eq!(tidy("ko_kr", "One two", "하나  둘"), "하나 둘");
+    // A sentence keeps its full stop; a task has none, whatever its source.
+    assert_eq!(
+        tidy("ko_kr", "Drops from ghosts. ", "유령이 떨어뜨립니다 "),
+        "유령이 떨어뜨립니다. "
+    );
+    assert_eq!(tidy("ko_kr", "Go home.", "집으로 가기"), "집으로 가기");
+    assert_eq!(tidy("ko_kr", "Wait...", "기다리세요"), "기다리세요");
     assert_eq!(tidy("ko_kr", "One  two", "하나  둘"), "하나  둘");
+}
+
+#[test]
+fn a_text_without_words_to_translate_is_known() {
+    let kept = [
+        rule("Lantern Bay", "Lantern Bay"),
+        rule("MiraDev", "MiraDev"),
+        rule("Ember", "잉걸불"),
+    ];
+    for text in [
+        "F102-O",
+        "C",
+        "3 / 8",
+        "> miradev.com",
+        "> youtube.com/@MiraDev",
+        "&6Lantern Bay",
+        "⌆⌅ MiraDev",
+        "/trigger start",
+    ] {
+        assert!(stays(text, &kept), "{text}");
+    }
+    for text in [
+        "Ember",
+        "row 3",
+        "Visit miradev.com",
+        "Lantern Bays",
+        "EXIT",
+        "Room C",
+    ] {
+        assert!(!stays(text, &kept), "{text}");
+    }
 }
 
 // --- the same twice ---------------------------------------------------------
@@ -426,12 +464,29 @@ fn the_same_name_translated_two_ways_is_found_and_other_things_are_not() {
         about: about.to_owned(),
     };
     assert_eq!(
-        uneven(rows),
+        uneven("ko_kr", false, rows),
         [
             (2, expected("저주받은 우리")),
             (7, expected("나에게 가져와요."))
         ]
     );
+    // The scenes of a map give the same words other meanings, but not to one
+    // row of a series.
+    assert!(uneven("ko_kr", true, rows).is_empty());
+    let series = [
+        line("sign.1", "Row 1", "1열"),
+        line("sign.2", "Row 2", "2열"),
+        line("sign.3", "Row 3", "3번 줄"),
+        line("sign.4", "§cRow 4", "§c4열"),
+        line("sign.5", "Level 2: 40 %", "2단계: 40 %"),
+        line("sign.6", "Level 3: 55 %", "레벨 3: 55 %"),
+        line("sign.7", "F-101", "F-101"),
+        line("sign.8", "F-102", "F-102"),
+    ];
+    let found = [(2, expected("3열")), (5, expected("3단계: 55 %"))];
+    assert_eq!(uneven("ko_kr", true, series), found);
+    // `1 дом`, `2 дома`, `5 домов`.
+    assert!(uneven("ru_ru", true, series).is_empty());
 }
 
 #[test]

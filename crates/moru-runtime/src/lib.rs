@@ -69,12 +69,12 @@ fn run_glossary_controlled(
     let (vanilla, version) = match assets::resolve_controlled(data, pair, version, offline, stop) {
         Ok(resolved) => {
             if let Some(notice) = resolved.notice {
-                eprintln!("warning: {notice}");
+                moru_core::warn!("{notice}");
             }
             (Some(resolved.rules), Some(resolved.version))
         }
         Err(assets::LookupError::Unavailable(reason)) => {
-            eprintln!("warning: {reason}; continuing without vanilla terms");
+            moru_core::warn!("{reason}; continuing without vanilla terms");
             (None, None)
         }
         Err(e) => return Err(e.to_string()),

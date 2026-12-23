@@ -236,7 +236,7 @@ pub async fn curate_job(
                 .map(|entry| (entry.source.as_str(), entry.target())),
         )
     {
-        eprintln!("keeping curated terms in the glossary: {error}");
+        moru_core::warn!("keeping curated terms in the glossary: {error}");
     }
     if !mined.is_empty() {
         let log = TermLog::open(&job.dir);

@@ -542,7 +542,7 @@ impl Finishing<'_> {
                 .remember(pair, corrected.into_iter())
                 .and_then(|_| memory.remember_reviewed(pair, read_over.into_iter()))
         {
-            eprintln!("saving translation memory: {error}");
+            moru_core::warn!("saving translation memory: {error}");
         }
         quality.save(self.job)?;
         Ok(self.outcome(outcome, entries, Stop::Completed))
@@ -1179,7 +1179,7 @@ impl Work<'_, '_> {
                     .filter(|entry| entry.key_scope.is_empty())
                     .map(|entry| (&entry.source, entry.target()));
                 if let Err(error) = store.settle_extracted(self.sheet.pair, settled) {
-                    eprintln!("keeping settled names in the glossary: {error}");
+                    moru_core::warn!("keeping settled names in the glossary: {error}");
                 }
             }
         }

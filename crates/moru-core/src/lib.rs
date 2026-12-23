@@ -14,6 +14,7 @@ pub mod handlers;
 pub mod jar;
 pub mod literal;
 pub mod lock;
+pub mod notes;
 pub mod output;
 pub mod parsers;
 pub mod placeholder;

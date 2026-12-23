@@ -229,7 +229,7 @@ pub async fn write(job: &JobDir, run: BriefRun<'_>) -> Result<Option<Brief>, Pau
         return Ok(None);
     };
     if let Err(error) = brief.save(job) {
-        eprintln!("keeping the brief: {error}");
+        moru_core::warn!("keeping the brief: {error}");
     }
     (run.events)(&LaneEvent::Stage {
         stage: Stage::Brief,

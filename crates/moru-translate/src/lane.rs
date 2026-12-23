@@ -934,7 +934,7 @@ impl<'a> Lane<'a> {
                             self.pair(),
                             pending.iter().map(|(k, v)| (k.as_str(), v.as_str())),
                         )
-                        .map_err(|e| eprintln!("translation memory lookup: {e}"))
+                        .map_err(|e| moru_core::warn!("translation memory lookup: {e}"))
                         .ok()
                 })
                 .unwrap_or_default();
@@ -1731,7 +1731,7 @@ impl<'a> Lane<'a> {
                     self.pair(),
                     valid.map(|(key, t)| (file.source[key].as_str(), t.as_str())),
                 ) {
-                    eprintln!("saving translation memory: {error}");
+                    moru_core::warn!("saving translation memory: {error}");
                 }
             }
         }

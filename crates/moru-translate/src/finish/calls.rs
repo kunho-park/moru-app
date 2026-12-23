@@ -133,7 +133,7 @@ impl<'a> Calls<'a> {
     /// The journal could not take an answer: it may only be asked for again
     /// once the journal can.
     pub fn unsaved(&self, error: &std::io::Error) {
-        eprintln!("saving a review answer: {error}");
+        moru_core::warn!("saving a review answer: {error}");
         self.pause(Pause {
             reason: PauseReason::Journal,
             resume_at_ms: None,

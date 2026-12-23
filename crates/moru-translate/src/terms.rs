@@ -145,7 +145,7 @@ pub(crate) fn post(
     if let Some(log) = log
         && let Err(error) = log.append(&message)
     {
-        eprintln!("saving a term message: {error}");
+        moru_core::warn!("saving a term message: {error}");
     }
     events(&LaneEvent::TermMessage {
         message: message.clone(),

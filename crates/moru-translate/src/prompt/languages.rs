@@ -99,7 +99,8 @@ const KOREAN_VOICE: &str = "- Unless the pack's own notes say otherwise, explana
 const KOREAN: &str = "- Leave out what Korean leaves out: 당신, 너, 그것, 그녀, 이것은. The plural -들 only where it matters.
 - No English in Korean words: not `~에 의해`, `~을 가지고 있다`, `~하는 것이 가능하다`, `~되어진다`, `~할 수 있게 해 준다`, but the verb a Korean would use. Short sentences in Korean order, with the condition first.
 - A particle fits the sound before it. After `{{ARG}}` or `{{VAR}}`, which may end either way, write both: `{{ARG}}을(를)`, `{{ARG}}이(가)`, `{{ARG}}(으)로`.
-- Counting: number, then unit, behind the thing: `열쇠 3개`, `늑대 두 마리`.";
+- Counting: number, then unit, behind the thing: `열쇠 3개`, `늑대 두 마리`.
+- How someone died is told as the game tells it: `{{ARG1}}이(가) {{ARG3}}을(를) 사용한 {{ARG2}}에게 살해당했습니다`.";
 const KOREAN_NAMES: &str = "- Write what is only a sound in Hangul as it is pronounced, the names of characters too, but not user names. Do not mix halves: a name is translated whole or written by sound whole, unless that is how players say it. Mods and brands keep their own letters.
 - No hyphens or middle dots; a space between the words of a name (`서리 망치`).";
 

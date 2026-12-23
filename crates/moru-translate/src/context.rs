@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use moru_core::glossary::miner::{clean_text, name_key_prefix};
 use moru_core::handlers::Handler;
-use moru_core::placeholder::plain;
+use moru_core::placeholder::{Piece, pieces, plain};
 use moru_core::scene::{RowRef, Scene, SceneKind};
 use regex::Regex;
 
@@ -530,7 +530,8 @@ const MAX_LINES: usize = 12;
 
 /// Whether the text of each row (`key, text`, in reading order) goes on in
 /// the next one, the next line of the same field. A list and whole sentences
-/// are lines of their own.
+/// are lines of their own, and so are lines that each have words in a colour
+/// of their own: cut anew, the colours would end up on other words.
 pub fn goes_on(rows: &[(&str, &str)]) -> Vec<bool> {
     let mut on = vec![false; rows.len()];
     let mut at = 0;
@@ -546,6 +547,18 @@ pub fn goes_on(rows: &[(&str, &str)]) -> Vec<bool> {
                 on[at + line] = is_piece(rows[at + line].0) && is_piece(rows[at + line + 1].0)
                     || is_open(&lines[line], &lines[line + 1])
                     || is_wrapped(&lines[line..]);
+            }
+            let mut from = at;
+            for line in at..end {
+                if on[line] {
+                    continue;
+                }
+                let text = &rows[from..=line];
+                let styled = text.iter().filter(|(_, text)| has_styled_words(text));
+                if !is_piece(text[0].0) && styled.count() > 1 {
+                    on[from..line].fill(false);
+                }
+                from = line + 1;
             }
         }
         at = end;
@@ -571,6 +584,24 @@ fn follows(key: &str, next: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether the style changes within `text`.
+fn has_styled_words(text: &str) -> bool {
+    let (mut worded, mut coded) = (false, false);
+    for piece in pieces(text) {
+        match piece {
+            Piece::Text(words) if !words.trim().is_empty() => {
+                if coded {
+                    return true;
+                }
+                worded = true;
+            }
+            Piece::Code(_) => coded = worded,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A piece of a line in its own style.

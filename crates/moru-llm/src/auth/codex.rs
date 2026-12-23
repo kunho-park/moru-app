@@ -38,6 +38,8 @@ const DEVICE_FIRST_POLL_MAX_SECONDS: f64 = 5.0;
 /// How long OpenAI keeps a user code.
 const DEVICE_CODE_SECONDS: f64 = 15.0 * 60.0;
 const REVOKE_PATH: &str = "/oauth/revoke";
+/// The person watches a sign-out; it is asked for twice at most.
+const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Identity in a Codex access token (and its id token).
@@ -323,7 +325,7 @@ pub(crate) async fn revoke(
             .post(format!("{origin}{REVOKE_PATH}"))
             .header("content-type", "application/json")
             .body(request.to_string())
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(REVOKE_TIMEOUT)
             .send()
             .await;
         let status = match sent {

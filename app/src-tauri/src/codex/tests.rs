@@ -22,6 +22,7 @@ const USER_CODE: &str = "/api/accounts/deviceauth/usercode";
 const DEVICE_TOKEN: &str = "/api/accounts/deviceauth/token";
 const MODELS: &str = "/codex/models";
 const RESPONSES: &str = "/codex/responses";
+const REVOKE: &str = "/oauth/revoke";
 
 /// An access token of `account`, told apart by `name`.
 fn access(account: &str, name: &str) -> String {
@@ -72,6 +73,7 @@ fn openai(request: &Seen) -> Reply {
             json!({"type": "response.completed", "response": {"id": "r1", "status": "completed",
                 "usage": {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15}}}),
         ]),
+        REVOKE => Reply::json(200, json!({})),
         other => panic!("unexpected request: {other}"),
     }
 }
@@ -139,6 +141,7 @@ fn connected() -> CodexAccount {
         state: CodexState::Connected,
         email: Some("player@example.invalid".into()),
         plan: Some("plus".into()),
+        unsaved: false,
     }
 }
 
@@ -200,9 +203,77 @@ async fn the_browser_signs_in_and_the_login_stays_in_the_keychain() {
     assert!(!shown.contains("refresh-1") && !shown.contains(&access("acct-1", "first")));
 
     assert_eq!(app.logout().await.unwrap(), signed_out());
+    assert_eq!(fake.seen(REVOKE)[0].json()["token"], "refresh-1");
     assert!(secrets.names().is_empty());
     assert_eq!(again.account().await.unwrap(), signed_out());
     assert_eq!(app.catalog().await.err(), Some(NEEDS_SIGN_IN));
+}
+
+#[tokio::test]
+async fn signing_out_says_when_openai_did_not_confirm_it() {
+    let fake = Fake::start(|request| match request.path.as_str() {
+        REVOKE => Reply::json(503, json!({})),
+        _ => openai(request),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = MemoryBackend::new();
+    let app = codex(dir.path(), &secrets, &fake);
+    sign_in(&app, approve).await.unwrap();
+    assert_eq!(app.logout().await, Err(UNREVOKED));
+    // It is gone from here all the same.
+    assert_eq!(app.account().await.unwrap(), signed_out());
+    assert!(secrets.names().is_empty());
+}
+
+/// A keychain that stops taking entries, as one that was locked meanwhile.
+#[derive(Clone)]
+struct Lockable(MemoryBackend, Arc<Mutex<bool>>);
+
+impl SecretBackend for Lockable {
+    fn get(&self, name: &str) -> Result<Option<String>, String> {
+        self.0.get(name)
+    }
+    fn set(&self, name: &str, value: &str) -> Result<(), String> {
+        if *lock(&self.1) {
+            return Err("locked".into());
+        }
+        self.0.set(name, value)
+    }
+    fn delete(&self, name: &str) -> Result<(), String> {
+        self.0.delete(name)
+    }
+}
+
+#[tokio::test]
+async fn a_renewal_the_keychain_refuses_keeps_working_and_is_told() {
+    let fake = Fake::start(|request| match request.path.as_str() {
+        MODELS if request.bearer == Some(access("acct-1", "first")) => {
+            Reply::json(401, json!({"detail": "expired"}))
+        }
+        TOKEN if request.form()["grant_type"] == "refresh_token" => {
+            tokens(&access("acct-1", "second"), "refresh-2")
+        }
+        _ => openai(request),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = Arc::new(Mutex::new(false));
+    let secrets = Lockable(MemoryBackend::new(), Arc::clone(&locked));
+    let app = codex_on(dir.path(), secrets, &fake.origin, 0);
+    sign_in(&app, approve).await.unwrap();
+    *lock(&locked) = true;
+    assert!(app.catalog().await.is_ok());
+    let told = CodexAccount {
+        unsaved: true,
+        ..connected()
+    };
+    assert_eq!(app.account().await.unwrap(), told);
+    assert_eq!(
+        job(&app).await.unwrap().complete(&ask()).await.text(),
+        "나침반"
+    );
+    assert_eq!(fake.seen(TOKEN).len(), 2, "renewed once");
 }
 
 #[tokio::test]

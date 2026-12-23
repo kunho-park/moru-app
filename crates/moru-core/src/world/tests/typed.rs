@@ -58,6 +58,8 @@ fn a_line_in_letters_is_one_text_that_keeps_its_signals() {
         r"\\\\[C]|,| |w|a|i|t|.|.|.|/|%|%",
         "R\u{f801}|u\u{f801}|n\u{f801}|!\u{f801}",
         "G|o| |a|w|a|y",
+        // Only the point has one.
+        "*\u{f801}| |I| |k|n|o|w",
     ];
     let function = |lines: &[&str]| {
         let line = |line: &&str| {
@@ -73,6 +75,7 @@ fn a_line_in_letters_is_one_text_that_keeps_its_signals() {
         ("%1$s, wait...", "%1$s, 잠깐만..."),
         ("Run!", "도망쳐!"),
         ("Go away", "Weg da, du"),
+        ("* I know", "* 알아"),
     ];
     let (own, written) = translated(&function(&lines), &translations);
     let own: Vec<&str> = own.iter().map(|(_, text)| text.as_str()).collect();
@@ -84,6 +87,7 @@ fn a_line_in_letters_is_one_text_that_keeps_its_signals() {
             r"\\\\[C]|,| |잠|깐|만||.|.|.|/|%|%",
             "도\u{f801}|망\u{f801}|쳐\u{f801}|!\u{f801}",
             "We|g| d|a|, |d|u",
+            "*\u{f801}| |알|||아||",
         ]
     );
 }

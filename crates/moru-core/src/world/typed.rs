@@ -431,9 +431,12 @@ pub(super) fn deal(run: &[Part], text: &str) -> Option<Vec<String>> {
 /// `new` with what the elements of `old` have around their letters to move
 /// them: a letter's own when the line has it, the usual one otherwise.
 fn moved(old: &[&str], new: Vec<Cow<'_, str>>) -> Vec<String> {
+    if !old.iter().any(|text| text.contains(spacer)) {
+        return new.into_iter().map(Cow::into_owned).collect();
+    }
     let mut around: HashMap<&str, (&str, &str)> = HashMap::new();
     let mut usual: IndexMap<(&str, &str), usize> = IndexMap::new();
-    for text in old.iter().filter(|text| text.contains(spacer)) {
+    for text in old {
         let core = text.trim_matches(spacer);
         if letters(core) != 1 {
             continue;
@@ -441,12 +444,9 @@ fn moved(old: &[&str], new: Vec<Cow<'_, str>>) -> Vec<String> {
         let start = text.len() - text.trim_start_matches(spacer).len();
         let own = (&text[..start], &text[start + core.len()..]);
         around.insert(core, own);
-        if !core.trim().is_empty() {
+        if core.contains(char::is_alphanumeric) {
             *usual.entry(own).or_default() += 1;
         }
-    }
-    if around.is_empty() {
-        return new.into_iter().map(Cow::into_owned).collect();
     }
     let usual = usual.into_iter().max_by_key(|(_, count)| *count);
     let usual = usual.map_or(("", ""), |(own, _)| own);

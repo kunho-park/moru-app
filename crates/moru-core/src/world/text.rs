@@ -158,8 +158,9 @@ pub(super) struct Answers {
     pub units: HashMap<Unit, Vec<Option<Answer>>>,
     /// The group of a place that is not in the first one.
     pub groups: HashMap<SiteId, usize>,
-    /// Places that show a part of a line a command types out.
-    pub steps: HashMap<SiteId, Option<Answer>>,
+    /// Places that don't get what their unit gets: a step of a line that is
+    /// typed out, or words that stay as something else than a screen has them.
+    pub apart: HashMap<SiteId, Option<Answer>>,
 }
 
 impl Answers {
@@ -170,8 +171,8 @@ impl Answers {
     /// `loose`: a component that may be anything's name takes the name's
     /// translation.
     pub fn of(&self, unit: &Unit, place: SiteId, loose: bool) -> Option<Answer> {
-        if let Some(step) = self.steps.get(&place) {
-            return step.clone();
+        if let Some(own) = self.apart.get(&place) {
+            return own.clone();
         }
         let named = match unit.class {
             Class::Name(of) => Some(of),
@@ -690,6 +691,8 @@ pub enum Refusal {
     /// A piece that does something when it is clicked came back empty.
     Event,
     Selector,
+    /// The name of a function or a file changed.
+    Id,
     ReadsAsCode,
     SameName,
     /// The encoding it has to go into can't hold it.
@@ -736,6 +739,9 @@ impl fmt::Display for Refusal {
             Refusal::Selector => {
                 f.write_str("target selectors (@p, @a) changed; keep them exactly as in the source")
             }
+            Refusal::Id => f.write_str(
+                "the name of a function or a file changed (like quest:talk/intro); keep it exactly as in the source",
+            ),
             Refusal::ReadsAsCode => {
                 f.write_str("text reads as code here; it must stay plain text")
             }

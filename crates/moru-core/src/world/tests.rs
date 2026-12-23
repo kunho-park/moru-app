@@ -1088,6 +1088,49 @@ fn sign_with(lines: [&str; 4], translation: &str) -> (Vec<String>, Vec<String>) 
 }
 
 #[test]
+fn the_name_of_a_function_stays_in_a_message_about_it() {
+    // One row, as a tool says the same of each of its functions.
+    let source = "Run /function p:set_up/doors to go on";
+    let function = [source, &source.replace("doors", "walls")]
+        .map(|text| format!("tellraw @a \"{text}\""))
+        .join("\n");
+    let world = small(3465, "1.20.1", "", &function);
+    let found = scan(&world.root);
+    assert_eq!(
+        listed(&rows(&found)),
+        [("functions/p/p#f#1.tellraw", source)]
+    );
+    for (name, translation, refusal) in [
+        ("kept", "이어서 하려면 /function p:set_up/doors 실행", None),
+        (
+            "changed",
+            "이어서 하려면 /function p:준비/문 실행",
+            Some(crate::world::Refusal::Id),
+        ),
+    ] {
+        let copy = copy_to(&world.root, &world.out, name, |_, _| {
+            Some(translation.to_owned())
+        });
+        let why: Vec<String> = refused(&copy).into_iter().map(|(_, why)| why).collect();
+        assert_eq!(
+            why,
+            refusal
+                .map(|why| why.to_string())
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        let written = std::fs::read_to_string(copy.path.join(function_path(3465))).unwrap();
+        let expected = match refusal {
+            Some(_) => function.clone(),
+            None => function
+                .replace("Run", "이어서 하려면")
+                .replace("to go on", "실행"),
+        };
+        assert_eq!(written, expected);
+    }
+}
+
+#[test]
 fn a_sign_is_one_sentence_broken_to_fit_its_board() {
     // Line for line while it fits.
     assert_eq!(
@@ -1857,6 +1900,17 @@ execute if data storage p:x {typed:"F"} run say f"#,
         };
         assert_eq!(written, expected);
     }
+    // What a command finds an item by is no name, though one is called so.
+    let function = r#"give @s paper{kind:["Froggit"],display:{Name:'"Froggit"'}}
+execute as @a[nbt={SelectedItem:{tag:{kind:["Froggit"]}}}] run say ribbit"#;
+    let world = small(3465, "1.20.1", "", function);
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        Some(if text == "Froggit" { "개구리" } else { text }.to_owned())
+    });
+    assert_eq!(
+        std::fs::read_to_string(copy.path.join(function_path(3465))).unwrap(),
+        function.replace("'\"Froggit\"'", "'\"개구리\"'")
+    );
     // Nothing ever reads it.
     let world = small(
         3839,

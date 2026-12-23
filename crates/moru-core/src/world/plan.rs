@@ -115,6 +115,8 @@ pub(super) struct Plan {
     typed: Vec<Steps>,
     /// Lines that commands put together, and where each of their letters is.
     spelled: Vec<(Unit, Vec<SiteId>)>,
+    /// Words that stay where they are, whatever is called like them.
+    kept: Vec<SiteId>,
     /// Rows with IDs in their text, by the text without them, and those.
     shapes: HashMap<(Class, bool, String), (RowId, Vec<String>)>,
     pub left: Vec<Left>,
@@ -302,6 +304,7 @@ impl Plan {
             groups: HashMap::new(),
             typed: Vec::new(),
             spelled: Vec::new(),
+            kept: Vec::new(),
             shapes: HashMap::new(),
             left: Vec::new(),
             counts: BTreeMap::new(),
@@ -366,6 +369,7 @@ impl Plan {
                     let words = site.unit.plain();
                     let goes = slots.goes(slot, &words);
                     if goes != Goes::Shown {
+                        plan.kept.push(site.id);
                         let lost = || Lost {
                             text: site.unit.shown(),
                             lane: site.lane,
@@ -969,10 +973,12 @@ impl Plan {
             }
         }
         answers.groups.clone_from(&self.groups);
+        let kept = self.kept.iter().map(|place| (*place, None));
+        answers.apart.extend(kept);
         for typed in &self.typed {
             let whole = answers.of(&typed.unit, typed.place, typed.loose);
             let steps = typed::steps(&typed.unit, whole.as_ref(), &typed.steps);
-            answers.steps.extend(steps);
+            answers.apart.extend(steps);
         }
         for (unit, letters) in &self.spelled {
             let whole = letters.first().and_then(|at| answers.of(unit, *at, false));
@@ -984,7 +990,7 @@ impl Plan {
                 };
                 (*at, Some(vec![line]))
             });
-            answers.steps.extend(letters);
+            answers.apart.extend(letters);
         }
         refused.sort_by(|a, b| (&a.source_path, &a.key).cmp(&(&b.source_path, &b.key)));
         refused.dedup();

@@ -28,6 +28,8 @@ export type PackFacts = {
   zip?: { missingMods: number } | null;
 };
 
+/** What the first screen has switches for, each starting where the settings have it. */
+export type Switch = 'apply' | 'share' | 'slow';
 /** Whose account the calls go to. `organization`: it gets the bill, and `account` is its name. */
 export type Payer = { kind: 'free' | 'plan' | 'key' | 'organization'; provider: string; account: string | null };
 export type Cost = {
@@ -406,7 +408,7 @@ export interface Flow {
 
   /** Put into the game, or share, now. `gameClosed`: the person's own word. */
   place(gameClosed?: boolean): Promise<void>;
-  takeOut(gameClosed?: boolean): Promise<void>;
+  takeOut(): Promise<void>;
   share(): Promise<void>;
   /** Share it under this name. */
   name(name: string): Promise<void>;

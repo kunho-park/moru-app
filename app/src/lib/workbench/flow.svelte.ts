@@ -2,7 +2,7 @@ import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
   usualPreset, type ChatRun, type ChatRunOf, type CheckView, type ConnectView, type Cost, type DoneView, type Flow, type FollowUp,
   type JobCard, type JobStatus, type LiveTerm, type NeedView, type Offer, type OtherAi, type PackFacts, type PackRow, type PacksView, type Payer, type Problem,
-  type StageId, type StageView, type StartView, type Step, type WorkView,
+  type StageId, type StageView, type StartView, type Step, type Switch, type WorkView,
 } from './flow';
 import { JobProgress, type KeptProgress } from './flowProgress.svelte';
 import {
@@ -68,9 +68,8 @@ export class LiveFlow implements Flow {
   #shared = new SvelteMap<string, ExistingTranslation | null>();
   #look = $state.raw<Look | null>(null);
   #turn = 0;
-  #slow = $state(false);
-  #apply = $state(true);
-  #share = $state(true);
+  /** What the person switched on the first screen, good while the settings say what they said then. */
+  #switched = $state.raw<Partial<Record<Switch, { on: boolean; usual: boolean }>>>({});
   #counting = $state(false);
   #beginning = $state(false);
   #job = $state<string | null>(null);
@@ -104,9 +103,6 @@ export class LiveFlow implements Flow {
 
   /** The window is connected: look at what is there. */
   ready(): void {
-    this.#apply = this.wb.settings?.auto_apply ?? true;
-    this.#share = this.wb.settings?.auto_upload ?? true;
-    this.#slow = this.wb.settings?.translation.slow ?? false;
     if (this.wb.setup) this.step = 'connect';
     if (this.wb.takesDrops) this.wb.client.call('watch_drops', {}, event => this.#dropped(event)).catch(() => {});
     void this.findAi();
@@ -150,7 +146,8 @@ export class LiveFlow implements Flow {
       if (job && this.step === 'connect') {
         this.openJob(job.id);
         await this.#askOthers(job);
-        if (this.work?.others.some(other => other.ai.provider === provider && other.cost.payer.kind !== 'key')) await this.resumeWith(provider);
+        // What somebody gets a bill for shows its price first.
+        if (this.work?.others.some(other => other.ai.provider === provider && ['free', 'plan'].includes(other.cost.payer.kind))) await this.resumeWith(provider);
         return;
       }
       if (this.step === 'connect') this.step = this.#look?.scan ? 'start' : 'packs';
@@ -579,7 +576,8 @@ export class LiveFlow implements Flow {
     if (!look || !scan || !settings) return null;
     const scope = scan.scope ?? {};
     const offer = this.#offers?.find(offer => offer.preset === this.#chosen);
-    const cost = this.#slow && offer?.slow ? offer.slow.cost : offer?.cost;
+    const slow = this.#on('slow');
+    const cost = slow && offer?.slow ? offer.slow.cost : offer?.cost;
     const kept = look.previous?.reused ?? 0;
     const lines = scan.pending - kept;
     const files = new Map<TextKind, number>();
@@ -592,9 +590,9 @@ export class LiveFlow implements Flow {
       kinds: kindRows(scan.units ?? [], scope).filter(row => files.has(row.kind)).map(({ kind, lines }) => ({ kind, files: files.get(kind) ?? 0, lines })),
       unreadable: scan.unsupported, map: scan.map ?? null, units: scan.units ?? [], scope,
       leftOut: { ...(scan.left_out ?? { files: 0, lines: 0 }), mods: scope.mods?.length ?? 0 },
-      offers: this.#offers, chosen: this.#chosen, slow: this.#slow && Boolean(offer?.slow),
-      apply: look.pack.zip ? null : look.pack.map || this.#apply,
-      share: this.wb.example || !this.wb.webOrigin || look.pack.zip?.missingMods ? null : this.#share,
+      offers: this.#offers, chosen: this.#chosen, slow: slow && Boolean(offer?.slow),
+      apply: look.pack.zip ? null : look.pack.map || this.#on('apply'),
+      share: this.wb.example || !this.wb.webOrigin || look.pack.zip?.missingMods ? null : this.#on('share'),
       speech: settings.translation.speech_level, terms: settings.translation.term_style,
       blocked: !this.#offers?.length ? 'no_ai' : !scan.pending ? 'nothing' : this.#counting ? 'counting' : this.#beginning ? 'starting'
         : cost?.unpriced && settings.translation.budget_usd !== null ? 'limit_unpriced' : null,
@@ -610,9 +608,20 @@ export class LiveFlow implements Flow {
     if (this.#look) void this.checkAgain();
   }
   choose(preset: Preset): void { void this.wb.saveSettingsPatch({ preset }); }
-  setSlow(on: boolean): void { this.#slow = on; }
-  setApply(on: boolean): void { this.#apply = on; }
-  setShare(on: boolean): void { this.#share = on; }
+  #usual(what: Switch): boolean {
+    const { settings } = this.wb;
+    if (what === 'slow') return settings?.translation.slow ?? false;
+    return (what === 'apply' ? settings?.auto_apply : settings?.auto_upload) ?? true;
+  }
+  #on(what: Switch): boolean {
+    const usual = this.#usual(what);
+    const switched = this.#switched[what];
+    return switched?.usual === usual ? switched.on : usual;
+  }
+  #switch(what: Switch, on: boolean): void { this.#switched = { ...this.#switched, [what]: { on, usual: this.#usual(what) } }; }
+  setSlow(on: boolean): void { this.#switch('slow', on); }
+  setApply(on: boolean): void { this.#switch('apply', on); }
+  setShare(on: boolean): void { this.#switch('share', on); }
   async setScope(scope: Scope): Promise<void> {
     const look = this.#look;
     if (!look?.scan) return;
@@ -626,8 +635,7 @@ export class LiveFlow implements Flow {
     finally { this.#counting = false; }
   }
   async setTone(speech: SpeechLevel, terms: TermStyle): Promise<void> {
-    const { settings } = this.wb;
-    if (settings) await this.wb.saveSettingsPatch({ translation: { ...settings.translation, speech_level: speech, term_style: terms } });
+    await this.wb.saveSettingsPatch({ translation: { speech_level: speech, term_style: terms } });
   }
   async begin(): Promise<void> {
     const start = this.start;
@@ -744,18 +752,20 @@ export class LiveFlow implements Flow {
     if (job?.now.state !== 'needs') return;
     const provider = job.crew.translate.split('/', 1)[0] ?? '';
     switch (fixes[job.now.what]) {
-      case 'sign_in': if (isAccount(`${provider}/`)) await this.signIn(provider); else this.go('connect'); break;
+      case 'sign_in': if (isAccount(`${provider}/`)) await this.signIn(provider); else this.#chooseAi(job); break;
       case 'top_up': await this.wb.openBilling(job.crew.translate); break;
-      case 'choose_ai':
-        this.go('connect');
-        this.#wantsAi = job.id;
-        break;
+      case 'choose_ai': this.#chooseAi(job); break;
       case 'other_pack': this.go('packs'); break;
       case 'find_folder':
         await this.#tell(job, async () => { const found = await this.wb.client.call('relocate_job', { id: job.id }); if (found) this.wb.keep(found); });
         break;
       default: await this.resume();
     }
+  }
+  /** The screen comes back to the job once there is an AI. */
+  #chooseAi(job: Job): void {
+    this.go('connect');
+    this.#wantsAi = job.id;
   }
   async resumeWith(provider: string): Promise<void> {
     const job = this.#jobAt;
@@ -823,9 +833,11 @@ export class LiveFlow implements Flow {
   }
   place(gameClosed = false): Promise<void> { return this.#take('place', gameClosed); }
   share(): Promise<void> { return this.#take('share'); }
-  async takeOut(gameClosed = false): Promise<void> {
+  async takeOut(): Promise<void> {
     const job = this.#jobAt;
     if (!job) return;
+    // Pressed again under the words that ask for it, it says that the game is closed.
+    const gameClosed = this.#problem?.code === 'game-unsure';
     await this.#tell(job, async () => {
       const { status } = await this.wb.client.call('undo_apply', { id: job.id, gameClosed });
       if (status === 'undone') return;
@@ -883,11 +895,9 @@ export class LiveFlow implements Flow {
   async reviewAll(): Promise<void> {
     const job = this.#jobAt;
     const quote = job && this.#finished.get(job.id)?.review;
-    const { settings } = this.wb;
-    if (!job || !quote || !settings) return;
-    const order: Order = {
-      capUsd: quote.cap_usd, unpriced: quote.unpriced !== null, apply: settings.auto_apply, share: settings.auto_upload,
-    };
+    if (!job || !quote) return;
+    // Where the translation goes stays as the job has it.
+    const order: Order = { capUsd: quote.cap_usd, unpriced: quote.unpriced !== null };
     await this.#tell(job, async () => {
       this.wb.keep(await this.wb.client.call('review_job', { id: job.id, order }));
       this.step = 'work';

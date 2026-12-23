@@ -187,6 +187,71 @@ test('a job that was given up goes on, and shows a price first only when nobody 
   expect([orders('resume_job').length, flow.work?.job.status]).toEqual([2, 'queued']);
 });
 
+test('a stopped job goes on by itself with an AI that bills nobody, and shows what any other one costs', async () => {
+  const stopped: Job = { ...job, now: { state: 'needs', what: 'sign_in', error: null } };
+  const goesOn = async (kind: AiConnection['kind']) => {
+    const ai: AiConnection = { provider: 'claude-code', kind, state: 'ready', account: 'Acme', detail: null, models: { fast: 'claude-code/haiku', strong: 'claude-code/sonnet' } };
+    const { flow, orders } = await opened([stopped], {
+      ai_connections: () => [ai], use_ai: () => ({ ...settings, translate_model: 'claude-code/sonnet' }),
+      job_ais: () => [{ ...ai, crew: { ...crew, translate: 'claude-code/sonnet' }, quote: { ...quote, pays: kind === 'plan' ? 'plan' : 'money' } }],
+    });
+    flow.openJob(job.id);
+    await flow.fix();
+    await flow.useAi('claude-code');
+    return [orders('resume_job').length, flow.work?.others.map(other => other.cost.payer.kind)];
+  };
+  expect(await goesOn('plan')).toEqual([1, []]);
+  // An organization gets the bill, and nobody saw what it comes to yet.
+  expect(await goesOn('key')).toEqual([0, ['organization']]);
+});
+
+test('a start keeps its switches as the usual ones, and nothing saved later turns them back', async () => {
+  let kept: Settings = settings;
+  const { flow, wb, orders } = await opened([], {
+    start_job: ({ order }) => {
+      const { share, apply } = order as Order;
+      kept = { ...kept, auto_upload: share ?? kept.auto_upload, auto_apply: apply ?? kept.auto_apply };
+      return job;
+    },
+    patch_settings: ({ patch }) => { kept = { ...kept, ...patch as Partial<Settings> }; return kept; },
+  });
+  await flow.pickFolder();
+  flow.setShare(false);
+  await flow.begin();
+  await wb.saveSettingsPatch({ target: 'ja_jp' });
+  expect([kept.auto_upload, wb.settings?.auto_upload]).toEqual([false, false]);
+  expect(orders('patch_settings')).toEqual([{ patch: {} }, { patch: { target: 'ja_jp' } }]);
+});
+
+test('the first screen follows what is switched off in the settings after it was opened', async () => {
+  const { flow, wb } = await opened([], { patch_settings: ({ patch }) => ({ ...wb.settings, ...patch as Partial<Settings> }) });
+  await flow.pickFolder();
+  flow.setApply(false);
+  expect([flow.start?.apply, flow.start?.share]).toEqual([false, true]);
+  await wb.saveSettingsPatch({ auto_upload: false });
+  expect([flow.start?.apply, flow.start?.share]).toEqual([false, false]);
+});
+
+test('reading a finished job over says nothing of where it goes', async () => {
+  const finished: Job = { ...job, state: 'completed', now: { state: 'done' }, auto_publish: false, apply: false };
+  const { flow, orders } = await opened([finished], { review_job: () => ({ ...finished, state: 'running', now: { state: 'queued' } }) });
+  flow.openJob(job.id);
+  await Bun.sleep(1);
+  await flow.reviewAll();
+  expect(orders('review_job')).toEqual([{ id: job.id, order: { capUsd: 3, unpriced: false } }]);
+});
+
+test('taking a translation out again under the words that ask for it says the game is closed', async () => {
+  const finished: Job = { ...job, state: 'completed', now: { state: 'done' }, applied: true };
+  const { flow, orders } = await opened([finished], { undo_apply: ({ gameClosed }) => ({ status: gameClosed ? 'undone' : 'unknown', kept: 0 }) });
+  flow.openJob(job.id);
+  await flow.takeOut();
+  expect(flow.done?.problem?.code).toBe('game-unsure');
+  await flow.takeOut();
+  expect(orders('undo_apply').map(({ gameClosed }) => gameClosed)).toEqual([false, true]);
+  expect(flow.done?.problem).toBeNull();
+});
+
 test('a map that moru.gg has is taken as it is, or only its other lines are translated', async () => {
   const instance = { name: 'Ruins', version: null, minecraft_version: '1.20.1', loader: null, icon: null, map: true };
   const shared = { id: 'ruins-1', name: 'Ruins', version: '1.2', url: 'https://moru.gg/ko/map/ruins', exact: false, lines: 80, of: 100, author: null, downloads: 3 };

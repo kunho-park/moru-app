@@ -293,11 +293,15 @@ export class LiveFlow implements Flow {
     const lines = heard?.counts.translate ?? (quality ? { done: quality.rows - quality.kept_source, total: quality.rows } : null);
     // Putting it into the game and sharing are what is left at the end.
     const progress = over ? 1 : status === 'finishing' ? Math.max(heard?.progress ?? 0, 0.97) : heard?.progress ?? null;
+    const hold = status === 'done'
+      ? (job.after?.place.state === 'waiting' ? job.after.place.hold
+        : job.after?.share.state === 'waiting' ? job.after.share.hold : null)
+      : null;
     return {
       id: job.id, pack: this.#packOf(job), target: job.target, status, progress, lines,
       minutesLeft: status === 'running' ? heard?.minutesLeft ?? null : null,
       resumesAt: now.state === 'waiting' ? now.at_ms : null, need: now.state === 'needs' ? now.what : null,
-      waits: now.state === 'waiting' ? now.why : null, unseen: this.#unseen.has(job.id), applied: job.applied, shared: Boolean(job.publication), left: quality?.kept_source ?? 0,
+      waits: now.state === 'waiting' ? now.why : null, hold, unseen: this.#unseen.has(job.id), applied: job.applied, shared: Boolean(job.publication), left: quality?.kept_source ?? 0,
       changedAt: job.updated_ms,
     };
   }

@@ -138,7 +138,7 @@ const words = {
   // Step 3 — Start
   startTitleFresh: ['{lines}줄을 번역할까요?', 'Translate {lines} {lines|line|lines}?', '{lines} 行を翻訳しますか？', '要翻译 {lines} 行吗？'],
   startTitleUpdated: ['새 {lines}줄만 번역할까요?', 'Translate {lines} new {lines|line|lines}?', '新しい {lines} 行だけ翻訳しますか？', '只翻译新增的 {lines} 行吗？'],
-  startTitleMap: ['맵에서 {lines}줄을 찾았어요', 'Found {lines} {lines|line|lines} in map', 'マップから {lines} 行見つかりました', '在地图中找到 {lines} 行'],
+  startTitleMap: ['맵에서 {lines}줄을 찾았어요', 'Found {lines} {lines|line|lines} in this map', 'マップから {lines} 行見つかりました', '在地图中找到 {lines} 行'],
   startTitleNothing: ['번역할 줄이 남아 있지 않아요', 'No lines left to translate', '翻訳する行が残っていません', '没有剩余可翻译的行'],
   startTitleNoAi: ['번역할 AI를 먼저 연결해 주세요', 'Connect an AI first', '先に AI を接続してください', '请先连接一个 AI'],
   startCtaFresh: ['번역 시작', 'Start translation', '翻訳を始める', '开始翻译'],
@@ -328,7 +328,7 @@ const words = {
   statReviewed: ['검수한 줄', 'Reviewed', '校正済み', '已审校'],
   statCorrected: ['고친 표현', 'Refined', '修正', '优化'],
   statTerms: ['통일된 용어', 'Unified terms', '統一用語', '统一术语'],
-  statLeft: ['원문 유지', 'Kept source', '原文維持', '保留原文'],
+  statLeft: ['원문 유지', 'Kept original', '原文維持', '保留原文'],
   v20ReviewCardTitle: ['한 번에 전체 검수', 'Full-pack review', '全体をまとめて校正', '整包全面审校'],
   retryingProgress: ['원문 {done} / {total}줄 재번역 중…', 'Retrying {done} / {total}…', '原文 {done} / {total} 行を再翻訳中…', '重译中 {done} / {total}…'],
   retryingFixed: ['{n}줄 새로 번역됨', '{n} {n|line|lines} translated', '{n} 行を新しく翻訳', '新翻译 {n} 行'],
@@ -415,7 +415,7 @@ const words = {
   revSideHistory: ['기록', 'History', '履歴', '历史'],
   revAllMods: ['모든 파일 · 모드', 'All files & mods', 'すべてのファイル', '所有文件与模组'],
   revAllKinds: ['모든 종류', 'All kinds', 'すべての種類', '所有类型'],
-  revWithheld: ['원문 유지', 'Kept source', '原文維持', '保留原文'],
+  revWithheld: ['원문 유지', 'Kept original', '原文維持', '保留原文'],
   revPrevLine: ['이전 줄', 'Prev', '前の行', '上一行'],
   revNextLine: ['다음 줄', 'Next', '次の行', '下一行'],
   revLeftCount: ['남은 {n}줄', '{n} left', '残り {n} 行', '剩余 {n} 行'],
@@ -507,12 +507,13 @@ export function jobStatusLabel(status: JobStatus, t: FlowCopy): string {
 }
 
 /** A job in a word or two: what it waits for, when it waits. */
-export function jobLabel({ status, need, waits }: Pick<JobCard, 'status' | 'need' | 'waits'>, t: FlowCopy): string {
-  return need ? t[`waits_${need}`] : waits ? t[`waits_${waits}`] : jobStatusLabel(status, t);
+export function jobLabel({ status, need, waits, hold }: Pick<JobCard, 'status' | 'need' | 'waits' | 'hold'>, t: FlowCopy): string {
+  return need ? t[`waits_${need}`] : waits ? t[`waits_${waits}`] : hold ? t[`hold_${hold}`] : jobStatusLabel(status, t);
 }
 
 export function packStateLabel({ state, applied, job }: Pick<PackRow, 'state' | 'applied' | 'job'>, t: FlowCopy): string {
   if (state === 'open' && job) return jobLabel(job, t);
+  if (job?.hold) return t[`hold_${job.hold}`];
   if (state === 'shared') return t.stateShared;
   if (state === 'updated') return t.stateUpdatedPlain;
   if (state === 'translated') return applied ? t.stateApplied : t.stateTranslated;

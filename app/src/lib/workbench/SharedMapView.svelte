@@ -47,8 +47,15 @@
       {#if !left}{@render take(true)}
       {:else if mostly}{@render take(true)}{@render rest(false)}
       {:else}{@render rest(true)}{@render take(false)}{/if}
-      <button type="button" class="btn btn-ghost" onclick={() => flow.translateAnyway()}>{t.translateAnywayCta}</button>
+      {#if !left}
+        <button type="button" class="btn btn-ghost" onclick={() => flow.translateAnyway()}>{t.translateAnywayCta}</button>
+      {/if}
     </div>
+    {#if left}
+      <div class="quiet-links">
+        <button type="button" class="btn btn-sm btn-ghost" onclick={() => flow.translateAnyway()}>{t.translateAnywayCta}</button>
+      </div>
+    {/if}
   {/if}
 {:else}
   <div class="plate plate-pad facts">
@@ -71,4 +78,5 @@
 
 <style>
   .facts { display: flex; flex-direction: column; gap: 14px; }
+  .quiet-links { display: flex; flex-wrap: wrap; gap: 4px; margin-inline-start: -12px; margin-top: -6px; }
 </style>

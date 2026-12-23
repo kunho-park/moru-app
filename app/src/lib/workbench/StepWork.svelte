@@ -126,8 +126,8 @@
 </script>
 
 {#if work}
-  <main class="stage-wrap is-centered">
-    <div class="split-stage stage-enter">
+  <main class="stage-wrap is-centered work-stage-wrap">
+    <div class="split-stage is-work stage-enter">
       <!-- Left column: whole-run progress, headline, window-close fact, actions, 7-stage spine -->
       <section class={['split-left', { 'is-recovery': recovery.kind !== 'none' }]}>
         <div class="head-stack">
@@ -230,13 +230,19 @@
             </button>
             {#if recovery.kind === 'resume-other'}
               <button type="button" class="btn btn-secondary" onclick={() => void flow.resume()}>{t.ctaCheckNow}</button>
-            {/if}
-            {#if work.job.status !== 'stopped'}
+            {:else if work.job.status !== 'stopped'}
               <button type="button" class="btn btn-danger-ghost" onclick={() => onRequestCancel ? onRequestCancel() : void flow.cancel()}>
                 {t.ctaStop}
               </button>
             {/if}
           </div>
+          {#if recovery.kind === 'resume-other' && work.job.status !== 'stopped'}
+            <div class="quiet-stop">
+              <button type="button" class="btn btn-sm btn-danger-ghost" onclick={() => onRequestCancel ? onRequestCancel() : void flow.cancel()}>
+                <Square size={13} aria-hidden="true" />{t.ctaStop}
+              </button>
+            </div>
+          {/if}
           {#if work.waiting}
             <div class="plate auto-resume-row">
               <div class="switch-row">
@@ -577,6 +583,7 @@
 
 <style>
   .split-left.is-recovery { gap: 14px; }
+  .quiet-stop { display: flex; margin-inline-start: -12px; margin-top: -6px; }
   .head-stack { display: flex; flex-direction: column; gap: 6px; }
   .percent-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px 14px; }
   .percent-row :global(.hero-percent) { min-width: 3.1ch; }
@@ -615,12 +622,12 @@
   .milestone-icon :global(.stage-check) { animation: checkSettle 200ms var(--ease-ui) both; }
   @keyframes checkSettle { from { opacity: 0; transform: scale(0.8); } to { opacity: 1; transform: scale(1); } }
 
-  .alt-ai-panel { display: flex; flex-direction: column; gap: 12px; }
+  .alt-ai-panel { display: flex; flex-direction: column; gap: 12px; flex: none; }
   .alt-heading { margin: 0; font-size: var(--fs-sm); font-weight: 650; color: var(--fg-2); }
   .alt-ai-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-radius: var(--radius-card); background: var(--bg-deep); border: 1px solid var(--line-soft); }
 
-  .workshop-panel { background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-stage); overflow: hidden; display: flex; flex-direction: column; }
-  .workshop-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--line-soft); background: var(--bg-deep); min-height: 52px; }
+  .workshop-panel { background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-stage); overflow: hidden; display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+  .workshop-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--line-soft); background: var(--bg-deep); min-height: 52px; flex: none; }
   .crew-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .crew-badge { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-xs); font-weight: 600; color: var(--fg-2); font-variant-numeric: tabular-nums; }
   .crew-dot { width: 7px; height: 7px; border-radius: var(--radius-full); }
@@ -635,12 +642,12 @@
   .seg-tab:hover { color: var(--fg); }
   .seg-tab.is-active { background: var(--surface-2); color: var(--fg); }
 
-  .active-lanes-strip { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 16px; border-bottom: 1px solid var(--line-soft); }
+  .active-lanes-strip { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 16px; border-bottom: 1px solid var(--line-soft); flex: none; }
   .lane-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: var(--radius-control); background: var(--bg-deep); border: 1px solid var(--line-soft); font-size: var(--fs-xs); color: var(--fg-2); font-variant-numeric: tabular-nums; max-width: 100%; }
   .lane-file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 18ch; }
   .lane-num { min-width: 5.5ch; text-align: end; }
 
-  .stream-list { display: flex; flex-direction: column; }
+  .stream-list { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
   .stream-empty { padding: 28px 20px; text-align: center; font-size: var(--fs-sm); color: var(--fg-muted); }
   .stream-item { padding: 12px 16px; display: flex; flex-direction: column; gap: 5px; border-bottom: 1px solid var(--line-soft); }
   .stream-item:last-child { border-bottom: none; }
@@ -699,12 +706,39 @@
   .line-arrive { animation: lineArrive 180ms var(--ease-ui) both; }
   @keyframes lineArrive { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 
+  @media (min-width: 741px) {
+    .work-stage-wrap {
+      flex: none;
+      height: calc(100dvh - var(--chrome-h));
+      max-height: calc(100dvh - var(--chrome-h));
+      min-height: 0;
+      overflow: hidden;
+    }
+    .split-stage.is-work {
+      height: 100%;
+      max-height: 100%;
+      min-height: 0;
+      align-items: center;
+    }
+    .split-stage.is-work > .split-left,
+    .split-stage.is-work > .split-right {
+      max-height: 100%;
+      min-height: 0;
+    }
+    .split-stage.is-work > .split-left {
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: var(--line-strong) transparent;
+    }
+    .split-stage.is-work > .split-right {
+      overflow: hidden;
+    }
+  }
   @media (max-width: 960px) {
     .milestone-row { padding: 4px 0; }
     .stream-item { padding: 9px 14px; gap: 3px; }
   }
   @media (max-height: 620px) {
-    .stream-list .stream-item:nth-child(n+4) { display: none; }
     .active-lanes-strip { padding: 8px 14px; }
   }
 </style>

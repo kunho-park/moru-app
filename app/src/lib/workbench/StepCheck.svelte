@@ -62,7 +62,7 @@
         {:else if check.state === 'languages'}
           <h1 class="hero-title">{t.languagesTitle}</h1>
           <div class="action-bar">
-            <button type="button" class="btn btn-ghost" onclick={() => flow.go('packs')}>{t.pickOtherPack}</button>
+            <button type="button" class="btn btn-secondary" onclick={() => flow.go('packs')}>{t.pickOtherPack}</button>
           </div>
 
         {:else if check.state === 'shared'}
@@ -112,9 +112,6 @@
               : check.why === 'existing' ? t.nothingExistingTitle
               : t.nothingEmptyTitle}
           </h1>
-          <p class="fact-line">
-            {fmt(t.nothingFacts, { files: num.format(check.files), lines: num.format(check.lines) })}
-          </p>
           {@render problem(check.problem)}
           <div class="commit-block">
             <div class="action-bar">
@@ -184,14 +181,25 @@
 
         {:else if check.state === 'nothing'}
           <div class="stat-grid">
-            <div class="stat-cell">
-              <span class="stat-label">{base.files}</span>
-              <span class="stat-num">{num.format(check.files)}</span>
-            </div>
-            <div class="stat-cell">
-              <span class="stat-label">{base.strings}</span>
-              <span class="stat-num">{num.format(check.lines)}</span>
-            </div>
+            {#if check.fresh}
+              <div class="stat-cell">
+                <span class="stat-label">{t.sharedMapLeft}</span>
+                <span class="stat-num is-ok">{num.format(check.fresh.lines)}</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-label">{t.statLines}</span>
+                <span class="stat-num">{num.format(check.lines)}</span>
+              </div>
+            {:else}
+              <div class="stat-cell">
+                <span class="stat-label">{base.files}</span>
+                <span class="stat-num">{num.format(check.files)}</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-label">{t.statLines}</span>
+                <span class="stat-num">{num.format(check.lines)}</span>
+              </div>
+            {/if}
           </div>
 
         {:else if check.state === 'failed'}

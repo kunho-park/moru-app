@@ -52,9 +52,16 @@
     return items;
   });
 
-  let previewSamples = $derived(done?.samples?.slice(0, 3) ?? []);
   let busy = $derived(done?.place.state === 'doing' || done?.share.state === 'doing');
   let shown = $derived<(string | null | undefined)[]>([action?.kind, action?.secondaryKind]);
+  let priorityShare = $derived(
+    done ? (done.share.state === 'waiting' && done.share.hold === 'name') || done.share.state === 'failed' : false
+  );
+  let hasExtraRightCard = $derived(
+    Boolean(done && (priorityShare || (done.review && !shown.includes('review')) || done.left.length > 0))
+  );
+  let previewSamples = $derived(done?.samples?.slice(0, hasExtraRightCard ? 2 : 3) ?? []);
+  let utilityCount = $derived(done ? 2 + (done.applied ? 1 : 0) + (!done.copy ? 1 : 0) : 0);
 
   async function runAction(kind: NonNullable<typeof action>['kind'] | null) {
     if (!kind || !done) return;
@@ -185,28 +192,32 @@
         {#if shown.includes('retry-left')}{@render cost(done.retry)}{/if}
         {#if shown.includes('review') && done.review}{@render cost(done.review)}{/if}
 
-        <div class="utility-links">
+        <div class={['utility-links', { 'is-quad': utilityCount === 4 }]}>
           <button type="button" class="btn btn-sm btn-ghost" onclick={onOpenReview}>
-            <SearchCheck size={15} aria-hidden="true" />{t.ctaOpenReview}
+            <SearchCheck size={14} aria-hidden="true" />{t.ctaOpenReview}
           </button>
           <button type="button" class="btn btn-sm btn-ghost" onclick={onOpenExport}>
-            <FileArchive size={15} aria-hidden="true" />{t.ctaManualExport}
+            <FileArchive size={14} aria-hidden="true" />{t.ctaManualExport}
           </button>
           {#if done.applied}
             <button type="button" class="btn btn-sm btn-ghost" disabled={busy} onclick={() => void flow.takeOut()}>
-              <Undo2 size={15} aria-hidden="true" />{t.ctaTakeOut}
+              <Undo2 size={14} aria-hidden="true" />{t.ctaTakeOut}
             </button>
           {/if}
           {#if !done.copy}
             <button type="button" class="btn btn-sm btn-ghost" onclick={() => void flow.openFolder()}>
-              <FolderOpen size={15} aria-hidden="true" />{t.ctaOpenFolder}
+              <FolderOpen size={14} aria-hidden="true" />{t.ctaOpenFolder}
             </button>
           {/if}
         </div>
       </section>
 
-      <!-- Right column: non-empty quality receipt, real translated preview lines, moru.gg share -->
+      <!-- Right column: waiting share action first, then stats, preview lines, share receipt -->
       <section class="split-right">
+        {#if priorityShare}
+          {@render shareSection()}
+        {/if}
+
         {#if statCells.length > 0}
           <div class={['stat-grid', statCells.length === 3 ? 'cols-3' : statCells.length === 1 ? 'cols-1' : '']}>
             {#each statCells as cell (cell.key)}
@@ -269,85 +280,8 @@
           </div>
         {/if}
 
-        <!-- moru.gg Share Plate & inline pack rename -->
-        {#if done.share.state === 'done' && done.share.url}
-          <div class="share-plate">
-            <div class="share-url">
-              <Globe size={18} aria-hidden="true" />
-              <div class="share-text">
-                <strong>{t.shareDoneTitle}</strong>
-                <span class="share-url-text" title={done.share.url}>{done.share.url}</span>
-              </div>
-            </div>
-            <div class="action-bar">
-              <button type="button" class="btn btn-sm btn-secondary" onclick={() => void copyShareUrl(done.share.url!)}>
-                <Copy size={14} aria-hidden="true" />{t.shareCopyLink}
-              </button>
-              <button type="button" class="btn btn-sm btn-ghost" onclick={() => void flow.openSite()}>
-                <ExternalLink size={14} aria-hidden="true" />{t.shareOpenSite}
-              </button>
-            </div>
-          </div>
-        {:else if done.share.state === 'doing'}
-          <div class="share-plate" role="status">
-            <div class="share-url">
-              <LoaderCircle size={16} class="spin" aria-hidden="true" />
-              <span class="fact-line">{t.workShareTitle}</span>
-            </div>
-          </div>
-        {:else if done.share.state === 'waiting' && done.share.hold === 'name'}
-          <form class="plate plate-pad rename-plate" onsubmit={submitName}>
-            <div class="eyebrow"><Globe size={16} aria-hidden="true" />moru.gg</div>
-            <strong class="rename-title">{t.shareUnnamedTitle}</strong>
-            <div class="rename-row">
-              <input class="text-input" bind:value={packNameDraft} placeholder={t.shareUnnamedPlaceholder} aria-label={t.shareUnnamedTitle} />
-              <button type="submit" class="btn btn-secondary" disabled={!packNameDraft.trim()}>{t.shareWithName}</button>
-            </div>
-          </form>
-        {:else if done.share.state === 'waiting'}
-          <div class="share-plate">
-            <div class="share-url">
-              <Globe size={18} aria-hidden="true" />
-              <div class="share-text">
-                <span class="sub-copy">{hold(done.share)}</span>
-                {#if done.share.problem?.detail}<RawError detail={done.share.problem.detail} label={t.rawDetails} />{/if}
-              </div>
-            </div>
-            <button type="button" class="btn btn-sm btn-secondary" disabled={busy} onclick={() => void flow.share()}>{t.shareRetryNow}</button>
-          </div>
-        {:else if done.share.state === 'failed'}
-          <div class="notice-box is-warn">
-            <CircleAlert size={18} class="warning-text" aria-hidden="true" />
-            <div class="notice-box-body">
-              <strong class="notice-box-title">{t.shareFailedTitle}</strong>
-              {#if done.share.problem}<span class="notice-box-sub">{problemText(done.share.problem.code, t, done.share.problem.detail)}</span>{/if}
-              {#if done.share.problem}<RawError detail={done.share.problem.detail} label={t.rawDetails} />{/if}
-              <div class="action-bar">
-                <button type="button" class="btn btn-sm btn-secondary" disabled={busy} onclick={() => void flow.share()}>{t.shareRetryNow}</button>
-              </div>
-            </div>
-          </div>
-        {:else if done.takenFrom}
-          <div class="share-plate">
-            <div class="share-url">
-              <Globe size={18} aria-hidden="true" />
-              <div class="share-text">
-                <strong>{t.takenTitle}</strong>
-                <span class="share-url-text" title={done.takenFrom}>{done.takenFrom}</span>
-              </div>
-            </div>
-            <button type="button" class="btn btn-sm btn-ghost" onclick={() => void flow.openSite()}>
-              <ExternalLink size={14} aria-hidden="true" />{t.shareOpenSite}
-            </button>
-          </div>
-        {:else if done.share.state === 'off' && !done.job.pack.zip?.missingMods}
-          <div class="share-plate">
-            <div class="share-url">
-              <Globe size={18} aria-hidden="true" />
-              <span class="fact-line">{t.shareOffTitle}</span>
-            </div>
-            <button type="button" class="btn btn-sm btn-secondary" disabled={busy} onclick={() => void flow.share()}>{t.shareNow}</button>
-          </div>
+        {#if !priorityShare}
+          {@render shareSection()}
         {/if}
 
         <p class="fact-line spent-foot">
@@ -364,6 +298,90 @@
     </div>
   </main>
 {/if}
+
+{#snippet shareSection()}
+  {#if done}
+    {#if done.share.state === 'done' && done.share.url}
+      <div class="share-plate">
+        <div class="share-url">
+          <Globe size={18} aria-hidden="true" />
+          <div class="share-text">
+            <strong>{t.shareDoneTitle}</strong>
+            <span class="share-url-text" title={done.share.url}>{done.share.url}</span>
+          </div>
+        </div>
+        <div class="action-bar">
+          <button type="button" class="btn btn-sm btn-secondary" onclick={() => void copyShareUrl(done.share.url!)}>
+            <Copy size={14} aria-hidden="true" />{t.shareCopyLink}
+          </button>
+          <button type="button" class="btn btn-sm btn-ghost" onclick={() => void flow.openSite()}>
+            <ExternalLink size={14} aria-hidden="true" />{t.shareOpenSite}
+          </button>
+        </div>
+      </div>
+    {:else if done.share.state === 'doing'}
+      <div class="share-plate" role="status">
+        <div class="share-url">
+          <LoaderCircle size={16} class="spin" aria-hidden="true" />
+          <span class="fact-line">{t.workShareTitle}</span>
+        </div>
+      </div>
+    {:else if done.share.state === 'waiting' && done.share.hold === 'name'}
+      <form class="plate plate-pad rename-plate is-priority" onsubmit={submitName}>
+        <div class="eyebrow"><Globe size={16} aria-hidden="true" />moru.gg</div>
+        <strong class="rename-title">{t.shareUnnamedTitle}</strong>
+        <div class="rename-row">
+          <input class="text-input" bind:value={packNameDraft} placeholder={t.shareUnnamedPlaceholder} aria-label={t.shareUnnamedTitle} />
+          <button type="submit" class="btn btn-secondary" disabled={!packNameDraft.trim()}>{t.shareWithName}</button>
+        </div>
+      </form>
+    {:else if done.share.state === 'waiting'}
+      <div class="share-plate">
+        <div class="share-url">
+          <Globe size={18} aria-hidden="true" />
+          <div class="share-text">
+            <span class="sub-copy">{hold(done.share)}</span>
+            {#if done.share.problem?.detail}<RawError detail={done.share.problem.detail} label={t.rawDetails} />{/if}
+          </div>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" disabled={busy} onclick={() => void flow.share()}>{t.shareRetryNow}</button>
+      </div>
+    {:else if done.share.state === 'failed'}
+      <div class="notice-box is-warn">
+        <CircleAlert size={18} class="warning-text" aria-hidden="true" />
+        <div class="notice-box-body">
+          <strong class="notice-box-title">{t.shareFailedTitle}</strong>
+          {#if done.share.problem}<span class="notice-box-sub">{problemText(done.share.problem.code, t, done.share.problem.detail)}</span>{/if}
+          {#if done.share.problem}<RawError detail={done.share.problem.detail} label={t.rawDetails} />{/if}
+          <div class="action-bar">
+            <button type="button" class="btn btn-sm btn-secondary" disabled={busy} onclick={() => void flow.share()}>{t.shareRetryNow}</button>
+          </div>
+        </div>
+      </div>
+    {:else if done.takenFrom}
+      <div class="share-plate">
+        <div class="share-url">
+          <Globe size={18} aria-hidden="true" />
+          <div class="share-text">
+            <strong>{t.takenTitle}</strong>
+            <span class="share-url-text" title={done.takenFrom}>{done.takenFrom}</span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-sm btn-ghost" onclick={() => void flow.openSite()}>
+          <ExternalLink size={14} aria-hidden="true" />{t.shareOpenSite}
+        </button>
+      </div>
+    {:else if done.share.state === 'off' && !done.job.pack.zip?.missingMods}
+      <div class="share-plate">
+        <div class="share-url">
+          <Globe size={18} aria-hidden="true" />
+          <span class="fact-line">{t.shareOffTitle}</span>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" disabled={busy} onclick={() => void flow.share()}>{t.shareNow}</button>
+      </div>
+    {/if}
+  {/if}
+{/snippet}
 
 {#snippet problem(what: Problem)}
   <div class="notice-box is-danger" role="alert">
@@ -404,8 +422,20 @@
   .pack-anchor-name { font-size: var(--fs-md); font-weight: 650; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sub-copy { margin: 0; font-size: var(--fs-base); color: var(--fg-2); line-height: var(--leading-body); }
   .progress-stack { display: flex; flex-direction: column; gap: 8px; max-width: 420px; }
-  .utility-links { display: flex; flex-wrap: wrap; gap: 2px; margin-inline-start: -8px; }
-  .utility-links :global(.btn-ghost) { padding: 0 9px; gap: 6px; }
+  .utility-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 4px;
+    margin-inline-start: -8px;
+  }
+  .utility-links :global(.btn-ghost) { padding: 0 8px; gap: 5px; font-size: var(--fs-xs); font-weight: 560; }
+  .utility-links.is-quad {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, max-content));
+    gap: 2px 16px;
+  }
+  .utility-links.is-quad :global(.btn-ghost) { justify-content: flex-start; }
   .review-card { display: flex; flex-direction: column; gap: 10px; }
   .behind-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sm); color: var(--fg-2); }
   .behind-list li { display: flex; align-items: center; gap: 8px; }
@@ -444,6 +474,11 @@
   .share-url-text { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .rename-plate { display: flex; flex-direction: column; gap: 10px; }
+  .rename-plate.is-priority {
+    border-color: color-mix(in srgb, var(--cream) 45%, var(--line));
+    background: var(--cream-soft);
+  }
+  .rename-plate.is-priority .text-input { background: var(--bg); }
   .rename-title { font-size: var(--fs-base); color: var(--fg); }
   .rename-row { display: flex; flex-wrap: wrap; gap: 8px; }
   .rename-row .text-input { flex: 1 1 200px; }

@@ -96,19 +96,19 @@
     {
       id: { file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.11.desc', source_digest: 'd11' },
       source_text: 'Find the ruined archway east of the camp.',
-      translated_text: '야영지 동쪽의 무너진 아치길을 찾아보세요.',
+      translated_text: '야영지 동쪽의 무너진 석문 아치를 찾아보세요.',
       status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
     },
     {
       id: { file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.12.desc', source_digest: 'd12' },
       source_text: 'Bring the Ember Core to %s to awaken the Pale Blade.',
-      translated_text: '잉걸불 핵을 가져와 창백한 검을 깨우세요.',
+      translated_text: '잉걸불 핵을 가져가 창백한 검을 깨우세요.',
       status: 'failed', errors: ['placeholder {{ARG}} dropped (1x); it must appear exactly as in the source'], revision: 1, reviewed: false, changed: false,
     },
     {
       id: { file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.13.desc', source_digest: 'd13' },
       source_text: 'The forge remembers every oath sworn beneath the ash.',
-      translated_text: '대장간은 재 아래에서 맺은 모든 맹세를 기억해요.',
+      translated_text: '대장간은 잿더미 아래에서 맺은 모든 맹세를 기억해요.',
       status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
     },
     {
@@ -309,9 +309,30 @@
       base = flowSamples['4-working'];
     } else if (id.startsWith('view-review') || id === 'modal-export') {
       base = flowSamples['5-done'];
+    } else if (id === 'drawer-history') {
+      base = { ...flowSamples['1-home'], past: flowSamples['5-done'].past };
     } else {
       base = flowSamples['1-home'];
     }
+
+    const work = base.work && locale === 'en' ? {
+      ...base.work,
+      brief: base.work.brief ? {
+        about: 'A dark-fantasy RPG modpack set in an ash-bound harbor and ancient forge.',
+        voices: [{ who: 'Mira', how: 'Terse and direct' }, { who: 'Guidebook', how: 'Calm, helpful tone' }],
+      } : null,
+      live: base.work.live.map((line) => line.kind === 'fix' && line.reason
+        ? {
+            ...line,
+            reason: line.category === 'terminology' ? 'Matched the pack glossary' : 'Fixed for mechanical context',
+          }
+        : line),
+    } : base.work;
+
+    const done = base.done && locale === 'en' && base.done.copy ? {
+      ...base.done,
+      copy: { ...base.done.copy, directory: base.done.copy.directory.replace('(한국어)', '(Korean)') },
+    } : base.done;
 
     const start = base.start ? {
       ...base.start,
@@ -324,6 +345,8 @@
     return {
       ...base,
       start,
+      work,
+      done,
       go(step) { switchSample(step === 'connect' ? '0-ready' : '1-home'); },
       chatRun: () => chatSample?.run ?? null,
       openJob(jobId) { switchSample(jobId === 'job-hollow' ? '4-working' : '5-done'); },

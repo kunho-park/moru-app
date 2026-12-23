@@ -82,6 +82,8 @@ export type JobCard = {
   need: JobNeed | null;
   /** What it goes on after by itself. */
   waits: 'limit' | 'network' | 'retry' | null;
+  /** What a finished job still waits for (game closed, folder, share name, network). */
+  hold?: FollowUp['hold'];
   /** It ended while nobody looked. */
   unseen: boolean;
   applied: boolean;

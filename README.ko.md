@@ -198,8 +198,11 @@ moru.gg에 올리지 않아요.
 
 - `moru translate 모드팩/폴더 --target ko_kr --model …`로 번역해요. 언어 쌍과 용어집이 같은 검증된 번역은 다시 쓰고, `--no-tm`이면 메모리를
   쓰지 않아요. 맵 폴더나 ZIP을 넣어도 되고, 복사본은 `--out`에 저장해요. `.zip`으로 끝나면 ZIP으로 만들어요.
+  번역이 끝나면 다른 모델이 처음부터 끝까지 읽고 고쳐요. 모델은 `--review-model`로 골라요. `--review flagged`면 검사에 걸린 줄만 읽고,
+  `--review off`면 읽지 않아요. 멈춘 작업은 `moru translate --resume 작업ID`로 이어서 해요.
 - `moru tm import-v1 [tm.sqlite3]`로 1.x의 번역 메모리를 가져와요.
 - `moru review 작업ID list --filter failed`로 손볼 줄을 봐요. `replace`와 `edit`는 미리 보고, `apply`로 저장하고 `undo`로 되돌려요.
+  `moru review 작업ID --all`이면 모델이 끝난 번역을 처음부터 끝까지 읽고 고쳐요.
   `moru review 작업ID export 폴더`는 게임에 넣을 압축 파일을 만들어요.
 - `moru publish 작업ID --name "모드팩 이름"`으로 검수한 파일을 올려요.
 

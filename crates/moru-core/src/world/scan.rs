@@ -13,14 +13,19 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::document::{Edits, Text};
+use super::graph::Graph;
 use super::nbt::Tag;
-use super::plan::{FoundIn, Plan};
+use super::place::Started;
+use super::plan::{FoundIn, Plan, Settings, Source};
 use super::region::{self, Unread};
 use super::save::{Reader, Save};
+use super::scenes;
+use super::slots::Slots;
 use super::text::{Answers, slug};
-use super::visit::{Around, Found, Lane, Role, Visitor};
+use super::visit::{Around, Found, Lane, Role, SiteId, Visitor};
 use crate::handlers::Handler;
 use crate::scanner::{ControlledScanError, Observer, ScanError, ScanPhase};
+use crate::scene::Scene;
 use crate::structured::datapack::command::{self, SourceMap};
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::structure;
@@ -43,6 +48,8 @@ pub(super) enum Kind {
     Player,
     Structure,
     Function,
+    /// Which functions run at once by one name.
+    FunctionTag,
     Advancement,
     Loot,
     Predicate,
@@ -58,10 +65,20 @@ pub(super) enum Kind {
 pub(super) struct Document {
     /// Index into the save's files.
     pub file: usize,
-    /// The member's name, for a zipped data pack.
-    pub member: Option<String>,
+    /// The member's name, for a zipped data pack, and its index there.
+    pub member: Option<(usize, String)>,
     pub kind: Kind,
     pub area: String,
+}
+
+impl Document {
+    pub fn id(&self) -> SiteId {
+        SiteId {
+            file: self.file,
+            member: self.member.as_ref().map_or(0, |(index, _)| *index),
+            ..SiteId::default()
+        }
+    }
 }
 
 /// A document with text or names in it.
@@ -96,6 +113,8 @@ impl Unreadable {
 
 pub(super) struct Scanned {
     pub plan: Plan,
+    /// Empty unless they were asked for.
+    pub scenes: Vec<Scene>,
     pub touched: Vec<Touched>,
     pub unreadable: Unreadable,
     pub regions: usize,
@@ -139,6 +158,7 @@ fn registry(directory: &str, extension: &str) -> Option<Kind> {
         ("function" | "functions", "mcfunction") => Kind::Function,
         ("structure" | "structures", "nbt") => Kind::Structure,
         (_, extension) if extension != "json" => return None,
+        ("tags", _) => Kind::FunctionTag,
         ("advancement" | "advancements", _) => Kind::Advancement,
         ("loot_table" | "loot_tables" | "item_modifier" | "item_modifiers", _) => Kind::Loot,
         ("predicate" | "predicates", _) => Kind::Predicate,
@@ -161,9 +181,36 @@ fn pack_file(pack: &str, inside: &str) -> Option<(Kind, String)> {
     };
     let mut parts = inside.splitn(3, '/');
     let (namespace, directory, path) = (parts.next()?, parts.next()?, parts.next()?);
+    if directory == "tags" && !path.starts_with("function") {
+        return None;
+    }
     let (_, extension) = path.rsplit('/').next()?.rsplit_once('.')?;
     let kind = registry(directory, extension)?;
     Some((kind, format!("{}/{namespace}", slug(pack))))
+}
+
+/// What a data pack's file is called in commands: `quest:talk/intro` for
+/// `data/quest/function/talk/intro.mcfunction`.
+fn resource_id(path: &str) -> String {
+    let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+    let inside = match stem.rfind("/data/") {
+        Some(at) => &stem[at + "/data/".len()..],
+        None => stem.strip_prefix("data/").unwrap_or(stem),
+    };
+    let mut parts = inside.splitn(3, '/');
+    let (Some(first), Some(second), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
+        return String::new();
+    };
+    // Java 1.12 had the registry first in the world's own folder.
+    let namespace = match first {
+        "functions" | "advancements" | "loot_tables" if stem.starts_with("data/") => second,
+        _ => first,
+    };
+    let name = match second {
+        "tags" => name.split_once('/').map_or(name, |(_, name)| name),
+        _ => name,
+    };
+    format!("{namespace}:{name}")
 }
 
 /// What the file at `path` holds; `None` for one without text.
@@ -221,14 +268,30 @@ fn resource_key(path: &str) -> String {
     slug(inside.splitn(3, '/').last().unwrap_or(inside))
 }
 
+fn namespaced(id: &str) -> String {
+    let (tag, id) = match id.strip_prefix('#') {
+        Some(id) => ("#", id),
+        None => ("", id),
+    };
+    if id.contains(':') {
+        format!("{tag}{id}")
+    } else {
+        format!("{tag}minecraft:{id}")
+    }
+}
+
 /// The namespace of a command storage file, in its name or its folder.
-fn storage_key(path: &str) -> String {
+fn storage_namespace(path: &str) -> String {
     let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let namespace = match name.strip_prefix("command_storage_") {
+    match name.strip_prefix("command_storage_") {
         Some(rest) => rest.strip_suffix(".dat").unwrap_or(rest),
         None => folder.rsplit('/').next().unwrap_or(folder),
-    };
-    slug(namespace)
+    }
+    .to_owned()
+}
+
+fn storage_key(path: &str) -> String {
+    slug(&storage_namespace(path))
 }
 
 /// One readable piece of a document: all of it, or one chunk.
@@ -238,32 +301,41 @@ pub(super) struct Piece<'d> {
     pub path: &'d str,
     /// The version of the game the save is played in.
     pub version: i32,
+    /// The document, and the chunk of it.
+    pub id: SiteId,
 }
 
 impl Piece<'_> {
     /// Look through `bytes`, putting in the translations `answers` has.
     pub fn visit(&self, bytes: &[u8], answers: Option<&Answers>) -> Result<(Found, Edits), String> {
-        let new = |version, lane, role| Visitor::new(answers, version, lane, role);
+        let new = |version, lane, role| {
+            let mut visitor = Visitor::new(answers, version, lane, role);
+            visitor.of_document(self.id);
+            visitor
+        };
         match self.kind {
             Kind::Function => {
                 let mut visitor = new(self.version, Lane::Functions, Role::Shown);
                 let source = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
                 let name = resource_key(self.path);
+                visitor.of_function(&resource_id(self.path));
                 command::lines(source, |number, text, map, whole| {
                     if text.starts_with('#') {
                         return Ok(());
                     }
+                    visitor.at_key(&format!("{name}#{number}"));
                     if !whole {
-                        visitor.found.unread.push(text.to_owned());
+                        visitor.unread(text);
                         return Ok(());
                     }
-                    visitor.at_key(&format!("{name}#{number}"));
-                    visitor.command(Text { text, at: 0, map });
+                    let number = u32::try_from(number).unwrap_or(u32::MAX);
+                    visitor.function_line(number, Text { text, at: 0, map });
                     Ok(())
                 })?;
                 Ok(visitor.finish())
             }
-            Kind::Advancement
+            Kind::FunctionTag
+            | Kind::Advancement
             | Kind::Loot
             | Kind::Predicate
             | Kind::Dialog
@@ -281,16 +353,35 @@ impl Piece<'_> {
             at: source.len() - input.len(),
             map: SourceMap::Direct(0),
         };
+        visitor.at_key(&resource_key(self.path));
         let Ok(root) = value::parse_json(document.text, document.at) else {
             // The game may still read it, being more lenient about JSON.
-            visitor.found.unread.push(source.to_owned());
+            visitor.unread(source);
             return Ok(visitor.finish());
         };
         let root = document.value(root);
-        visitor.at_key(&resource_key(self.path));
         let read = match self.kind {
+            Kind::FunctionTag => (|| {
+                let [values] = root.fields(["values"])?;
+                values.map_or(Ok(()), |values| {
+                    values.items(&mut |value| {
+                        let [id] = value.fields(["id"])?;
+                        if let Some(id) = id.unwrap_or(value).string()? {
+                            visitor.start(Started::Function(namespaced(&id)), Some(0));
+                        }
+                        Ok(())
+                    })
+                })
+            })(),
             Kind::Advancement => (|| {
-                let [display, criteria] = root.fields(["display", "criteria"])?;
+                let [display, criteria, rewards] =
+                    root.fields(["display", "criteria", "rewards"])?;
+                if let Some(rewards) = rewards
+                    && let [Some(function)] = rewards.fields(["function"])?
+                    && let Some(id) = function.string()?
+                {
+                    visitor.start(Started::Function(namespaced(&id)), Some(0));
+                }
                 if let Some(display) = display {
                     let [title, description, icon] =
                         display.fields(["title", "description", "icon"])?;
@@ -340,6 +431,7 @@ impl Piece<'_> {
             _ => (Lane::Commands, Role::Shown),
         };
         let mut visitor = Visitor::new(answers, version, lane, role);
+        visitor.of_document(self.id);
         visitor.commands_of(self.version);
         match self.kind {
             Kind::Region { .. } => {}
@@ -353,7 +445,8 @@ impl Piece<'_> {
             Kind::Scoreboard => visitor.scoreboard_file(data()),
             Kind::Storage => {
                 let contents = data();
-                visitor.stored(contents.get(b"contents").unwrap_or(contents))
+                let contents = contents.get(b"contents").unwrap_or(contents);
+                visitor.storage_file(&storage_namespace(self.path), contents)
             }
             Kind::BossBars => visitor.boss_bars(data()),
             Kind::Map => visitor.map(data()),
@@ -411,7 +504,7 @@ impl Read {
         self.documents += other.documents;
     }
 
-    fn keep(&mut self, document: &Document, found: Found, chunks: Vec<usize>) {
+    fn keep(&mut self, document: &Document, path: &str, found: Found, chunks: Vec<usize>) {
         if !found.sites.is_empty() || !found.wanted.is_empty() {
             self.touched.push(Touched {
                 document: document.clone(),
@@ -419,8 +512,33 @@ impl Read {
             });
         }
         if !found.is_empty() {
+            let in_pack = document.member.as_ref().map(|(_, member)| member.as_str());
+            let own = in_pack.unwrap_or(path);
+            let packed = matches!(
+                document.kind,
+                Kind::Function
+                    | Kind::FunctionTag
+                    | Kind::Advancement
+                    | Kind::Loot
+                    | Kind::Predicate
+                    | Kind::Dialog
+                    | Kind::Described(_)
+                    | Kind::Items
+            );
             self.found.push(FoundIn {
                 area: document.area.clone(),
+                source: Source {
+                    kind: document.kind,
+                    id: if packed {
+                        resource_id(own)
+                    } else {
+                        String::new()
+                    },
+                    path: match in_pack {
+                        Some(member) => crate::archive::member_path(path, member),
+                        None => path.to_owned(),
+                    },
+                },
                 found,
             });
         }
@@ -459,9 +577,35 @@ fn documents(save: &Save) -> Vec<(usize, Option<(Kind, String)>)> {
         .collect()
 }
 
+/// The rows of everything that was found, and with `scened` what is read
+/// together.
+fn planned(found: &[FoundIn], textures: &[Regex], blind: bool, scened: bool) -> (Plan, Vec<Scene>) {
+    let functions = found
+        .iter()
+        .filter(|part| part.source.kind == Kind::Function)
+        .map(|part| part.source.id.as_str())
+        .collect();
+    let unread = found.iter().flat_map(|part| &part.found.unread);
+    let unread: Vec<&str> = unread.map(|lost| lost.text.as_str()).collect();
+    let slots = Slots::new(
+        found.iter().map(|part| &part.found),
+        functions,
+        &unread.join("\n"),
+    );
+    let mut graph = Graph::new(found);
+    let groups = scenes::groups(found, &graph, &slots);
+    let plan = Plan::build(found, textures, blind, &slots, &Settings::of(&groups));
+    let scenes = match scened {
+        true => scenes::scenes(found, &mut graph, &plan, &groups),
+        false => Vec::new(),
+    };
+    (plan, scenes)
+}
+
 pub(super) fn scan<O: Observer>(
     save: &Save,
     textures: &[Regex],
+    scened: bool,
     observer: &O,
 ) -> Result<Scanned, ControlledScanError> {
     let documents = documents(save);
@@ -495,9 +639,10 @@ pub(super) fn scan<O: Observer>(
     }
     observer.check()?;
     save.verify().map_err(ScanError)?;
-    let plan = Plan::build(&all.found, textures, all.unreadable.chunks() > 0);
+    let (plan, scenes) = planned(&all.found, textures, all.unreadable.chunks() > 0, scened);
     Ok(Scanned {
         plan,
+        scenes,
         touched: all.touched,
         unreadable: all.unreadable,
         regions: all.regions,
@@ -532,10 +677,12 @@ fn file<O: Observer>(
 
 /// Read a document that isn't a region file; `false` when it can't be.
 fn one(read: &mut Read, document: &Document, path: &str, version: i32, bytes: &[u8]) -> bool {
+    let own = document.member.as_ref().map(|(_, member)| member.as_str());
     let piece = Piece {
         kind: document.kind,
-        path,
+        path: own.unwrap_or(path),
         version,
+        id: document.id(),
     };
     let visited = if is_nbt(document.kind) {
         unpack(bytes).and_then(|(_, nbt)| piece.visit(&nbt, None))
@@ -544,7 +691,7 @@ fn one(read: &mut Read, document: &Document, path: &str, version: i32, bytes: &[
     };
     match visited {
         Ok((found, _)) => {
-            read.keep(document, found, Vec::new());
+            read.keep(document, path, found, Vec::new());
             true
         }
         Err(_) => false,
@@ -577,11 +724,6 @@ fn region_file<O: Observer>(
             }
         }
     }
-    let piece = Piece {
-        kind: document.kind,
-        path,
-        version: save.version,
-    };
     let chunks: Vec<Result<(usize, Found), Unread>> = slots
         .par_iter()
         .with_min_len(16)
@@ -595,6 +737,15 @@ fn region_file<O: Observer>(
                     record.nbt(buffer)
                 }
             });
+            let piece = Piece {
+                kind: document.kind,
+                path,
+                version: save.version,
+                id: SiteId {
+                    chunk: slot.index,
+                    ..document.id()
+                },
+            };
             Ok::<_, ControlledScanError>(nbt.and_then(|nbt| match piece.visit(nbt, None) {
                 Ok((found, _)) => Ok((slot.index, found)),
                 Err(_) => Err(Unread::Damaged),
@@ -609,14 +760,7 @@ fn region_file<O: Observer>(
                 if !found.sites.is_empty() || !found.wanted.is_empty() {
                     touched.push(index);
                 }
-                // Books are told apart by their document, so by their chunk.
-                all.sites.extend(found.sites.into_iter().map(|mut site| {
-                    site.book += index << 32;
-                    site
-                }));
-                all.wanted.extend(found.wanted);
-                all.strays.extend(found.strays);
-                all.unread.extend(found.unread);
+                all.add(found);
             }
             Err(Unread::Damaged) => read.unreadable.damaged_chunks += 1,
             Err(Unread::Compression(compression)) => {
@@ -624,7 +768,7 @@ fn region_file<O: Observer>(
             }
         }
     }
-    read.keep(&document, all, touched);
+    read.keep(&document, path, all, touched);
     Ok(read)
 }
 
@@ -667,7 +811,7 @@ fn pack<O: Observer>(
             let (kind, area) = pack_file(stem, &name)?;
             let document = Document {
                 file: index,
-                member: Some(name.clone()),
+                member: Some((member, name.clone())),
                 kind,
                 area,
             };
@@ -687,7 +831,7 @@ fn pack<O: Observer>(
                 };
                 let full = crate::archive::member_path(path, name);
                 let bytes = read_member(archive, *member);
-                if !bytes.is_ok_and(|bytes| one(&mut read, document, name, save.version, &bytes)) {
+                if !bytes.is_ok_and(|bytes| one(&mut read, document, path, save.version, &bytes)) {
                     read.unreadable.files.push(full);
                 }
                 Ok::<_, ControlledScanError>(read)

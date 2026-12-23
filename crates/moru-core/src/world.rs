@@ -2,16 +2,23 @@
 //! read for every text a player meets, and written as a translated copy. The
 //! save itself is never changed.
 
+mod about;
+mod blocks;
 mod command;
 mod copy;
 mod document;
 mod flow;
+mod graph;
 pub(crate) mod nbt;
+mod place;
 mod plan;
+mod redstone;
 mod region;
 mod save;
 mod scan;
+mod scenes;
 mod sentence;
+mod slots;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -25,6 +32,7 @@ use serde::Serialize;
 use crate::output::FileOutput;
 use crate::parsers::Entries;
 use crate::scanner::{ControlledScanError, Inventory, Observer, ScanError};
+use crate::scene::Scene;
 use save::Save;
 
 pub use copy::Copied;
@@ -54,13 +62,14 @@ pub(crate) struct MapScan {
     pub info: MapInfo,
     pub rows: Vec<(String, Entries)>,
     pub languages: Vec<(String, Vec<u8>)>,
+    pub scenes: Vec<Scene>,
     pub documents: usize,
 }
 
 pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, ControlledScanError> {
     let save = Save::open(path).map_err(ScanError)?;
     let (languages, textures) = resources(&save)?;
-    let scanned = scan::scan(&save, &textures, observer)?;
+    let scanned = scan::scan(&save, &textures, true, observer)?;
     Ok(MapScan {
         info: MapInfo {
             name: save.name.clone(),
@@ -78,6 +87,7 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
             .map(|lane| (lane.path, lane.rows))
             .collect(),
         languages,
+        scenes: scanned.scenes,
         documents: scanned.documents,
     })
 }
@@ -120,7 +130,8 @@ pub fn translate(
     let save = Save::open(source)?;
     let destination = copy::place(&save, destination)?;
     let (_, textures) = resources(&save).map_err(|error| error.0)?;
-    let scanned = scan::scan(&save, &textures, &Inventory).map_err(|error| error.to_string())?;
+    let scanned =
+        scan::scan(&save, &textures, false, &Inventory).map_err(|error| error.to_string())?;
     copy::write(
         &save,
         &scanned,

@@ -4,8 +4,10 @@
 //! https://minecraft.wiki/w/Commands
 
 use super::document::{At, Text};
+use super::place::{Cuboid, Order, Spot, Started, Step, Thing, brief, ticks};
+use super::slots::{Slot, Use};
 use super::text::Class;
-use super::visit::{Around, Lane, NEW_COMMANDS, Visitor, until};
+use super::visit::{Around, DIRECT_COMPONENTS, Lane, NEW_COMMANDS, Visitor, until};
 use crate::structured::datapack::command::after_fragment;
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value::{self, Kind, Parse};
@@ -55,14 +57,53 @@ impl<'a> Arguments<'a> {
             .slice(self.at.min(self.document.text.len())..self.document.text.len())
             .trim()
     }
+
+    /// What was read since `at`, as the command says it.
+    fn since(&self, at: usize) -> String {
+        brief(&self.document.text[at..self.at], CONDITION_CHARS)
+    }
 }
 
+/// A condition longer than this is an NBT test, whose start says enough.
+const CONDITION_CHARS: usize = 160;
+
 /// What `data` reads or writes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Target {
-    Block,
-    Entity,
-    Storage,
+    Block(Option<[i32; 3]>),
+    Entity(String),
+    Storage(String),
+}
+
+/// What powers what is around it.
+fn powers(block: &str) -> bool {
+    let (id, states) = block.split_once('[').unwrap_or((block, ""));
+    match id.strip_prefix("minecraft:").unwrap_or(id) {
+        "redstone_block" | "redstone_torch" | "redstone_wall_torch" => true,
+        "lever" => states.contains("powered=true"),
+        _ => false,
+    }
+}
+
+fn bare(id: &str) -> &str {
+    id.strip_prefix("minecraft:").unwrap_or(id)
+}
+
+/// The ID a command names, with the namespace it can leave out; `None` for
+/// one a macro completes.
+fn named(id: &str) -> Option<String> {
+    let (tag, id) = match id.strip_prefix('#') {
+        Some(id) => ("#", id),
+        None => ("", id),
+    };
+    if id.is_empty() || id.contains("$(") {
+        return None;
+    }
+    Some(if id.contains(':') {
+        format!("{tag}{id}")
+    } else {
+        format!("{tag}minecraft:{id}")
+    })
 }
 
 const EXECUTE: [&str; 14] = [
@@ -86,7 +127,7 @@ impl Visitor<'_> {
     pub(super) fn run(&mut self, document: Text<'_>) -> Parse<()> {
         let mut args = Arguments::new(document);
         let name = args.word()?;
-        let name = name.strip_prefix("minecraft:").unwrap_or(name);
+        let name = bare(name);
         let name = name.strip_prefix('/').unwrap_or(name);
         match name {
             "execute" => self.execute(args),
@@ -98,31 +139,42 @@ impl Visitor<'_> {
                 Ok(())
             }
             "tellraw" => {
-                self.target(&mut args)?;
+                self.addressed(&mut args, "tellraw")?;
                 self.component_argument(args.rest(), name)
             }
             "title" => {
-                self.target(&mut args)?;
-                match args.word()? {
-                    kind @ ("title" | "subtitle" | "actionbar") => {
-                        self.component_argument(args.rest(), kind)
-                    }
-                    _ => Ok(()),
-                }
+                self.addressed(&mut args, "title")?;
+                let kind = match args.word()? {
+                    "title" => "title",
+                    "subtitle" => "subtitle",
+                    "actionbar" => "actionbar",
+                    _ => return Ok(()),
+                };
+                self.order().name = kind;
+                self.component_argument(args.rest(), kind)
             }
-            "say" | "me" | "teammsg" | "tm" => self.chat(args.rest(), name),
+            "say" | "me" | "teammsg" | "tm" => {
+                self.order().name = match name {
+                    "say" => "say",
+                    "me" => "me",
+                    _ => "teammsg",
+                };
+                self.chat(args.rest(), name)
+            }
             "tell" | "msg" | "w" => {
-                self.target(&mut args)?;
+                self.addressed(&mut args, "tell")?;
                 self.chat(args.rest(), "tell")
             }
             "bossbar" => match args.word()? {
                 "add" => {
                     args.skip(1)?;
+                    self.order().name = "bossbar";
                     self.component_argument(args.rest(), name)
                 }
                 "set" => {
                     args.skip(1)?;
                     if args.word()? == "name" {
+                        self.order().name = "bossbar";
                         self.component_argument(args.rest(), name)
                     } else {
                         self.others(args)
@@ -133,10 +185,12 @@ impl Visitor<'_> {
             "team" => match args.word()? {
                 "add" => {
                     args.skip(1)?;
+                    self.order().name = "team";
                     self.component_argument(args.rest(), name)
                 }
                 "modify" => {
                     args.skip(1)?;
+                    self.order().name = "team";
                     match args.word()? {
                         "displayName" => self.component_argument(args.rest(), name),
                         kind @ ("prefix" | "suffix") => self.component_argument(args.rest(), kind),
@@ -145,14 +199,20 @@ impl Visitor<'_> {
                 }
                 _ => self.others(args),
             },
-            "scoreboard" => self.scoreboard(args),
+            "scoreboard" => {
+                self.order().name = "scoreboard";
+                self.scoreboard(args)
+            }
             "dialog" => {
                 if args.word()? != "show" {
                     return self.others(args);
                 }
-                self.target(&mut args)?;
+                self.addressed(&mut args, "dialog")?;
                 let dialog = args.rest();
                 if !dialog.text.starts_with('{') {
+                    if let Some(id) = named(dialog.text) {
+                        self.start(Started::Dialog(id), Some(0));
+                    }
                     return Ok(());
                 }
                 let value = dialog.value(value::parse_command(dialog.text, dialog.at)?);
@@ -160,7 +220,7 @@ impl Visitor<'_> {
                 self.within(name, |visitor| visitor.dialog(value, lane))
             }
             "give" => {
-                self.target(&mut args)?;
+                self.addressed(&mut args, "give")?;
                 self.stack(&mut args)
             }
             "clear" => {
@@ -168,53 +228,234 @@ impl Visitor<'_> {
                 self.comparing(|visitor| visitor.stack(&mut args))
             }
             "replaceitem" => {
+                self.order().name = "item";
                 self.holder(&mut args)?;
                 args.skip(1)?;
                 self.stack(&mut args)
             }
-            "item" => self.item(args),
+            "item" => {
+                self.order().name = "item";
+                self.item(args)
+            }
             "summon" => {
                 let id = args.word()?;
-                args.skip(3)?;
-                self.entity_nbt(args.rest(), Some(id))
+                self.order().name = "summon";
+                let at = self.position(&mut args)?;
+                self.making(at.block(), |visitor| {
+                    visitor.entity_nbt(args.rest(), Some(id))
+                })
             }
             "entitydata" => {
+                let whom = args.peek()?.to_owned();
                 self.target(&mut args)?;
-                self.entity_nbt(args.rest(), None)
+                self.order().name = "data";
+                self.of_entity(whom, |visitor| visitor.entity_nbt(args.rest(), None))
             }
             "blockdata" => {
-                args.skip(3)?;
-                self.block_nbt(args.rest(), None)
+                self.order().name = "data";
+                let at = self.position(&mut args)?;
+                self.switched_on(at, args.rest().text);
+                self.making(at.block(), |visitor| visitor.block_nbt(args.rest(), None))
             }
             "setblock" => {
-                args.skip(3)?;
-                self.block(&mut args)
+                self.order().name = "setblock";
+                let at = self.position(&mut args)?;
+                if let Some(at) = at.block().filter(|_| args.peek().is_ok_and(powers)) {
+                    self.start(Started::Power(Cuboid { from: at, to: at }), Some(0));
+                }
+                self.making(at.block(), |visitor| visitor.block(&mut args))
             }
             "fill" => {
-                args.skip(6)?;
+                self.order().name = "setblock";
+                let corners = [self.position(&mut args)?, self.position(&mut args)?];
+                if let [Spot::At(from), Spot::At(to)] = corners
+                    && args.peek().is_ok_and(powers)
+                {
+                    let size = [0, 1, 2].map(|axis| to[axis] - from[axis]);
+                    self.start(Started::Power(Cuboid::along(from, size)), Some(0));
+                }
                 self.block(&mut args)
             }
             "testfor" => {
                 self.target(&mut args)?;
+                self.tested(&args);
                 self.comparing(|visitor| visitor.entity_nbt(args.rest(), None))
             }
-            "testforblock" => {
+            "testforblock" | "testforblocks" => {
+                self.tested(&Arguments {
+                    at: document.text.len(),
+                    ..args
+                });
+                if name == "testforblocks" {
+                    return Ok(());
+                }
                 args.skip(3)?;
                 self.comparing(|visitor| visitor.block(&mut args))
             }
-            "data" => self.data(args),
-            "loot" => self.loot_command(args),
-            "function" => {
-                args.skip(1)?;
-                let given = args.rest();
-                if given.text.starts_with('{') {
-                    self.strays(given.value(value::parse_command(given.text, given.at)?))
-                } else {
-                    self.others(args)
+            "data" => {
+                self.order().name = "data";
+                self.data(args)
+            }
+            "loot" => {
+                self.order().name = "loot";
+                self.loot_command(args)
+            }
+            "function" => self.function(args),
+            "schedule" => {
+                if args.word()? == "function"
+                    && let Some(id) = named(args.word()?)
+                {
+                    let after = ticks(args.word()?);
+                    self.start(Started::Function(id), after);
                 }
+                Ok(())
+            }
+            "trigger" => {
+                let objective = args.word()?.to_owned();
+                self.start(Started::Trigger(objective), Some(0));
+                Ok(())
+            }
+            "advancement" => {
+                let granted = args.word()? == "grant";
+                self.target(&mut args)?;
+                if granted
+                    && args.word()? == "only"
+                    && let Some(id) = named(args.word()?)
+                {
+                    self.start(Started::Advancement(id), Some(0));
+                }
+                Ok(())
             }
             _ => self.others(args),
         }
+    }
+
+    /// The command being read.
+    pub(super) fn order(&mut self) -> &mut Order {
+        self.changed();
+        self.trail
+            .iter_mut()
+            .rev()
+            .find_map(|step| match step {
+                Step::Order(order) => Some(&mut **order),
+                _ => None,
+            })
+            .expect("a command is read as a step of the way")
+    }
+
+    /// Whom the command `name` is for.
+    fn addressed(&mut self, args: &mut Arguments<'_>, name: &'static str) -> Parse<()> {
+        let whom = args.peek()?.to_owned();
+        self.target(args)?;
+        let area = self.area.take();
+        let order = self.order();
+        order.name = name;
+        order.to = Some(order.runs_as(whom));
+        order.area = order.area.or(area);
+        Ok(())
+    }
+
+    /// The command so far only tests something, which a comparator beside its
+    /// block or the next block of its chain can tell.
+    fn tested(&mut self, args: &Arguments<'_>) {
+        let test = args.since(0);
+        let area = self.area.take();
+        let order = self.order();
+        order.area = order.area.or(area);
+        order.when.push(test);
+    }
+
+    /// `<x> <y> <z>`, from where the command runs.
+    fn position(&mut self, args: &mut Arguments<'_>) -> Parse<Spot> {
+        let base = match self.order().spot {
+            Spot::At(at) => at.map(Some),
+            Spot::Unknown => [None; 3],
+        };
+        let mut at = [0.0; 3];
+        let mut known = true;
+        for (axis, base) in base.into_iter().enumerate() {
+            let word = args.word()?;
+            let place = match word.strip_prefix('~') {
+                Some("") => base,
+                Some(more) => base.zip(more.parse::<f64>().ok()).map(|(at, by)| at + by),
+                None => word.parse().ok(),
+            };
+            match place {
+                Some(place) => at[axis] = place,
+                None => known = false,
+            }
+        }
+        Ok(if known { Spot::At(at) } else { Spot::Unknown })
+    }
+
+    /// Read what a command puts at `at`.
+    fn making(
+        &mut self,
+        at: Option<[i32; 3]>,
+        read: impl FnOnce(&mut Self) -> Parse<()>,
+    ) -> Parse<()> {
+        self.standing = Some((at, String::new()));
+        let result = read(self);
+        self.standing = None;
+        result
+    }
+
+    /// Read what a command does to whomever `selector` finds.
+    fn of_entity(
+        &mut self,
+        selector: String,
+        read: impl FnOnce(&mut Self) -> Parse<()>,
+    ) -> Parse<()> {
+        self.standing = Some((None, selector));
+        let result = read(self);
+        self.standing = None;
+        result
+    }
+
+    /// `{auto:1b}` runs a command block without redstone.
+    fn switched_on(&mut self, at: Spot, nbt: &str) {
+        let on = nbt.replace([' ', '"'], "").to_ascii_lowercase();
+        if let Some(at) = at.block()
+            && ["auto:1", "auto:true"].iter().any(|auto| on.contains(auto))
+        {
+            self.start(Started::Power(Cuboid { from: at, to: at }), Some(0));
+        }
+    }
+
+    fn function(&mut self, mut args: Arguments<'_>) -> Parse<()> {
+        let id = named(args.word()?);
+        let given = args.rest();
+        // Java 1.12 had a condition after the name.
+        if self.version() < NEW_COMMANDS && !given.text.is_empty() {
+            args.skip(1)?;
+            self.target(&mut args)?;
+            let when = brief(given.text, CONDITION_CHARS);
+            self.order().when.push(when);
+        }
+        if let Some(id) = &id {
+            self.start(Started::Function(id.clone()), Some(0));
+        }
+        if given.text.starts_with('{') {
+            let value = given.value(value::parse_command(given.text, given.at)?);
+            return self.given(id.as_deref(), value);
+        }
+        if args.peek()? == "with" {
+            args.skip(1)?;
+            if args.peek()? == "storage" {
+                args.skip(1)?;
+                let storage = args.word()?;
+                let slot = Slot::stored(storage, args.peek()?);
+                self.found.uses.push((
+                    slot,
+                    match id {
+                        Some(id) => Use::Arguments(id),
+                        None => Use::Other,
+                    },
+                ));
+                return self.comparing(|visitor| visitor.path(&mut args));
+            }
+        }
+        self.others(args)
     }
 
     /// Whom a command is for.
@@ -246,11 +487,21 @@ impl Visitor<'_> {
         if argument.text.starts_with('@') {
             return self.selector(argument);
         }
-        if argument.text.contains(['"', '\'', '{']) {
-            match value::parse_command(argument.text, argument.at) {
-                Ok(value) => self.strays(argument.value(value))?,
-                Err(_) => self.found.unread.push(argument.text.to_owned()),
+        let bytes = argument.text.as_bytes();
+        let mut at = 0;
+        // `block{block_state:{…}}`: what is in brackets or quotes is read.
+        while at < bytes.len() {
+            let end = after_fragment(bytes, at, 0).ok_or("unbalanced quotes or brackets")?;
+            if matches!(bytes[at], b'"' | b'\'' | b'{')
+                || (bytes[at] == b'[' && argument.text[at..end].contains(['"', '\'', '{']))
+            {
+                let part = argument.slice(at..end);
+                match value::parse_command(part.text, part.at) {
+                    Ok(value) => self.strays(part.value(value))?,
+                    Err(_) => self.unread(part.text),
+                }
             }
+            at = end;
         }
         Ok(())
     }
@@ -263,11 +514,39 @@ impl Visitor<'_> {
             return self.old_execute(args);
         }
         loop {
+            let from = args.at;
             match args.word()? {
                 "run" => return self.run(args.rest()),
                 "" => return Ok(()),
-                "align" | "anchored" | "in" | "on" | "summon" => args.skip(1)?,
-                "as" | "at" => self.target(&mut args)?,
+                "align" | "anchored" => args.skip(1)?,
+                "in" => {
+                    let dimension = bare(args.word()?).to_owned();
+                    self.order().dimension = Some(dimension);
+                }
+                "on" => {
+                    let relation = args.word()?;
+                    let order = self.order();
+                    let whose = order.runner.as_deref().unwrap_or("@s");
+                    order.runner = Some(format!("the {relation} of {whose}"));
+                }
+                "summon" => {
+                    let id = bare(args.word()?).to_owned();
+                    self.order().runner = Some(id);
+                }
+                word @ ("as" | "at") => {
+                    let whom = args.peek()?.to_owned();
+                    self.target(&mut args)?;
+                    let area = self.area.take();
+                    let order = self.order();
+                    order.area = order.area.or(area);
+                    let whom = order.runs_as(whom);
+                    if word == "as" {
+                        order.runner = Some(whom);
+                    } else {
+                        order.moved = Some(format!("at {}", brief(&whom, CONDITION_CHARS)));
+                        order.spot = Spot::Unknown;
+                    }
+                }
                 "facing" => match args.peek()? {
                     "entity" => {
                         args.skip(1)?;
@@ -276,14 +555,24 @@ impl Visitor<'_> {
                     }
                     _ => args.skip(3)?,
                 },
-                "positioned" => match args.peek()? {
-                    "as" => {
-                        args.skip(1)?;
-                        self.target(&mut args)?;
-                    }
-                    "over" => args.skip(2)?,
-                    _ => args.skip(3)?,
-                },
+                "positioned" => {
+                    let spot = match args.peek()? {
+                        "as" => {
+                            args.skip(1)?;
+                            self.target(&mut args)?;
+                            Spot::Unknown
+                        }
+                        "over" => {
+                            args.skip(2)?;
+                            Spot::Unknown
+                        }
+                        _ => self.position(&mut args)?,
+                    };
+                    let moved = args.since(from);
+                    let order = self.order();
+                    order.spot = spot;
+                    order.moved = Some(moved);
+                }
                 "rotated" => match args.peek()? {
                     "as" => {
                         args.skip(1)?;
@@ -291,9 +580,22 @@ impl Visitor<'_> {
                     }
                     _ => args.skip(2)?,
                 },
-                "if" | "unless" => self.comparing(|visitor| visitor.condition(&mut args))?,
+                word @ ("if" | "unless") => {
+                    self.area = None;
+                    self.comparing(|visitor| visitor.condition(&mut args))?;
+                    let test = args.since(from);
+                    let area = self.area.take().filter(|_| word == "if");
+                    let order = self.order();
+                    order.area = order.area.or(area);
+                    // Words that only mean something beside whom it runs.
+                    let near = test.contains(['~', '^']) || test.contains("distance=");
+                    order.when.push(match &order.moved {
+                        Some(moved) if near => format!("{moved} {test}"),
+                        _ => test,
+                    });
+                }
                 "store" => {
-                    args.skip(1)?;
+                    self.stores_success |= args.word()? == "success";
                     match args.word()? {
                         "block" => args.skip(6)?,
                         "entity" => {
@@ -316,10 +618,26 @@ impl Visitor<'_> {
 
     /// `execute <entity> <x> <y> <z> [detect <x> <y> <z> <block> <data>] <command>`.
     fn old_execute(&mut self, mut args: Arguments<'_>) -> Parse<()> {
+        let whom = args.peek()?.to_owned();
         self.target(&mut args)?;
-        args.skip(3)?;
+        let area = self.area.take();
+        let order = self.order();
+        order.area = order.area.or(area);
+        let whom = order.runs_as(whom);
+        order.moved = Some(format!("at {}", brief(&whom, CONDITION_CHARS)));
+        order.runner = Some(whom);
+        order.spot = Spot::Unknown;
+        let spot = self.position(&mut args)?;
+        self.order().spot = spot;
+        let from = args.at;
         if args.peek()? == "detect" {
             args.skip(6)?;
+            let test = args.since(from);
+            let order = self.order();
+            order.when.push(match &order.moved {
+                Some(moved) => format!("{moved} {test}"),
+                None => test,
+            });
         }
         self.run(args.rest())
     }
@@ -336,7 +654,13 @@ impl Visitor<'_> {
             "blocks" => args.skip(10),
             "biome" => args.skip(4),
             "loaded" => args.skip(3),
-            "dimension" | "function" => args.skip(1),
+            "dimension" => args.skip(1),
+            "function" => {
+                if let Some(id) = named(args.word()?) {
+                    self.start(Started::Function(id), Some(0));
+                }
+                Ok(())
+            }
             "stopwatch" => args.skip(2),
             "entity" => self.target(args),
             "predicate" => match args.next()? {
@@ -358,7 +682,14 @@ impl Visitor<'_> {
                 }
             }
             "data" => {
-                self.data_target(args)?;
+                let target = self.data_target(args)?;
+                let path = args.peek()?;
+                if let Target::Storage(storage) = target
+                    && path.contains(['{', '$'])
+                {
+                    let slot = Slot::stored(&storage, path);
+                    self.found.uses.push((slot, Use::Other));
+                }
                 self.path(args)
             }
             "slots" => {
@@ -472,7 +803,13 @@ impl Visitor<'_> {
     }
 
     fn loot_command(&mut self, mut args: Arguments<'_>) -> Parse<()> {
+        let mut before = "";
         while let Some(argument) = args.next()? {
+            if std::mem::replace(&mut before, argument.text) == "loot"
+                && let Some(id) = named(argument.text).filter(|id| !id.contains(['{', '@']))
+            {
+                self.start(Started::LootTable(id), Some(0));
+            }
             if argument.text.starts_with('{') {
                 let value = value::parse_command(argument.text, argument.at)?;
                 self.loot(argument.value(value))?;
@@ -539,13 +876,20 @@ impl Visitor<'_> {
                 let target = self.data_target(&mut args)?;
                 let given = args.rest();
                 match target {
-                    Target::Block => self.block_nbt(given, None),
-                    Target::Entity => self.entity_nbt(given, None),
-                    Target::Storage if given.text.starts_with('{') => {
-                        let value = value::parse_command(given.text, given.at)?;
-                        self.stored(given.value(value))
+                    Target::Block(at) => {
+                        if let Some(at) = at {
+                            self.switched_on(Spot::in_block(at), given.text);
+                        }
+                        self.making(at, |visitor| visitor.block_nbt(given, None))
                     }
-                    Target::Storage => Ok(()),
+                    Target::Entity(whom) => {
+                        self.of_entity(whom, |visitor| visitor.entity_nbt(given, None))
+                    }
+                    Target::Storage(storage) if given.text.starts_with('{') => {
+                        let value = value::parse_command(given.text, given.at)?;
+                        self.stored(given.value(value), &Slot::stored(&storage, ""))
+                    }
+                    Target::Storage(_) => Ok(()),
                 }
             }
             "modify" => {
@@ -554,6 +898,17 @@ impl Visitor<'_> {
                     return Err("data without a path");
                 };
                 self.comparing(|visitor| visitor.path_filters(path))?;
+                let own = match &target {
+                    Target::Storage(storage) => Some(Slot::stored(storage, path.text)),
+                    _ => None,
+                };
+                // Setting what is there already does nothing, which tells
+                // whether two texts are the same.
+                if self.stores_success
+                    && let Some(own) = &own
+                {
+                    self.found.uses.push((own.clone(), Use::Other));
+                }
                 match args.word()? {
                     "insert" => args.skip(1)?,
                     "append" | "prepend" | "set" | "merge" => {}
@@ -562,11 +917,26 @@ impl Visitor<'_> {
                 match args.word()? {
                     "value" => {
                         let given = args.rest();
+                        if let Target::Block(Some(at)) = target
+                            && path.text == "auto"
+                        {
+                            self.switched_on(Spot::in_block(at), &format!("auto:{}", given.text));
+                        }
                         let value = value::parse_command(given.text, given.at)?;
                         self.set_data(target, path.text, given.value(value))
                     }
-                    "from" | "string" => {
-                        self.data_target(&mut args)?;
+                    from @ ("from" | "string") => {
+                        let source = self.data_target(&mut args)?;
+                        let taken = args.peek()?;
+                        if let Target::Storage(storage) = &source {
+                            let becomes = match own {
+                                _ if from == "string" || taken.contains('{') => Use::Other,
+                                Some(own) => Use::To(own),
+                                None => self.shown_at(&target, path.text),
+                            };
+                            let slot = Slot::stored(storage, taken);
+                            self.found.uses.push((slot, becomes));
+                        }
                         self.comparing(|visitor| visitor.path(&mut args))
                     }
                     _ => Err("an unknown data source"),
@@ -580,20 +950,32 @@ impl Visitor<'_> {
         }
     }
 
+    /// What a plain string becomes at `path` of a block or an entity: words
+    /// on a screen where the game reads any string as a component.
+    fn shown_at(&self, target: &Target, path: &str) -> Use {
+        let names = path_names(path);
+        let last = names.last().map_or("", |name| bare(name));
+        let shown = match last {
+            "text" => matches!(target, Target::Entity(_)),
+            "CustomName" | "custom_name" | "messages" => true,
+            _ => false,
+        };
+        if shown && self.version() >= DIRECT_COMPONENTS {
+            Use::Words
+        } else {
+            Use::Other
+        }
+    }
+
     fn data_target(&mut self, args: &mut Arguments<'_>) -> Parse<Target> {
         Ok(match args.word()? {
-            "block" => {
-                args.skip(3)?;
-                Target::Block
-            }
+            "block" => Target::Block(self.position(args)?.block()),
             "entity" => {
+                let whom = args.peek()?.to_owned();
                 self.target(args)?;
-                Target::Entity
+                Target::Entity(whom)
             }
-            "storage" => {
-                args.skip(1)?;
-                Target::Storage
-            }
+            "storage" => Target::Storage(args.word()?.to_owned()),
             _ => return Err("an unknown data target"),
         })
     }
@@ -628,22 +1010,33 @@ impl Visitor<'_> {
 
     /// A value put at `path`: what it is follows from the last name in it.
     fn set_data(&mut self, target: Target, path: &str, value: At<'_>) -> Parse<()> {
-        if target == Target::Storage {
-            return self.stored(value);
-        }
-        let around = if target == Target::Block {
-            Around::Block
-        } else {
-            Around::Entity
+        let (around, id, at) = match target {
+            Target::Storage(storage) => {
+                return self.stored(value, &Slot::stored(&storage, path));
+            }
+            Target::Block(at) => (Around::Block, String::new(), at),
+            Target::Entity(whom) => (Around::Entity, whom, None),
         };
+        let dimension = self.order().dimension.clone();
+        let thing = Thing {
+            id,
+            block: around == Around::Block,
+            at,
+            dimension,
+            number: self.next_thing(),
+        };
+        self.step(Step::Thing(thing), |visitor| {
+            visitor.set_value(around, path, value)
+        })
+    }
+
+    fn set_value(&mut self, around: Around, path: &str, value: At<'_>) -> Parse<()> {
         let encoded = self.encoded();
         let names = path_names(path);
-        let last = names.last().map_or("", |name| {
-            name.strip_prefix("minecraft:").unwrap_or(name.as_str())
-        });
+        let last = names.last().map_or("", |name| bare(name));
         match last {
             "CustomName" => {
-                let of = if target == Target::Block {
+                let of = if around == Around::Block {
                     "container"
                 } else {
                     "entity"
@@ -656,7 +1049,7 @@ impl Visitor<'_> {
             "Lore" | "lore" => {
                 self.component(value, Class::Lore, encoded, Lane::Items, "item.lore")
             }
-            "text" if target == Target::Entity => {
+            "text" if around == Around::Entity => {
                 self.component(value, Class::Text, encoded, Lane::Displays, "text")
             }
             "front_text" | "back_text" => self.sign_side(value, None, "front"),
@@ -709,7 +1102,13 @@ impl Visitor<'_> {
                     _ => Ok(()),
                 }
             }
-            ("players", _) if old => {
+            ("players", kind) if old => {
+                if kind == "test" {
+                    self.tested(&Arguments {
+                        at: args.document.text.len(),
+                        ..args
+                    });
+                }
                 while let Some(argument) = args.next()? {
                     if argument.text.starts_with('{') {
                         self.comparing(|visitor| visitor.entity_nbt(argument, None))?;
@@ -725,7 +1124,7 @@ impl Visitor<'_> {
 }
 
 /// The names an NBT path goes through, without its filters and indexes.
-fn path_names(path: &str) -> Vec<String> {
+pub(super) fn path_names(path: &str) -> Vec<String> {
     let bytes = path.as_bytes();
     let mut names = Vec::new();
     let mut at = 0;

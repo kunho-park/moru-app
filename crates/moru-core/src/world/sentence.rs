@@ -360,10 +360,11 @@ impl Line {
         (line, text)
     }
 
-    /// What its parts become when its text `source` becomes `target`.
+    /// What its parts become when its text `source` becomes `target`. `marks`
+    /// are the ones its row has, when it has any.
     fn fill(
         &self,
-        styled: bool,
+        marks: Option<&Regex>,
         source: &str,
         target: &str,
     ) -> Result<Vec<(usize, String)>, Refusal> {
@@ -380,10 +381,10 @@ impl Line {
                 .map(|(n, &part)| (part, letters[dealt(n)..dealt(n + 1)].iter().collect()))
                 .collect());
         }
-        let texts = match self.places.as_slice() {
-            _ if styled => split(source, target)?,
-            [] => Vec::new(),
-            _ => vec![Cow::Borrowed(target)],
+        let texts = match (self.places.as_slice(), marks) {
+            (_, Some(marks)) => split(marks, source, target)?,
+            ([], None) => Vec::new(),
+            (_, None) => vec![Cow::Borrowed(target)],
         };
         let last = texts.len().saturating_sub(1);
         Ok(self
@@ -401,7 +402,8 @@ impl Line {
 }
 
 /// The texts between the marks of `target`, for each piece `source` has.
-fn split<'t>(source: &str, target: &'t str) -> Result<Vec<Cow<'t, str>>, Refusal> {
+/// `marks` are the kind the whole row has, which one line alone can't tell.
+fn split<'t>(marks: &Regex, source: &str, target: &'t str) -> Result<Vec<Cow<'t, str>>, Refusal> {
     fn between<'t>(marks: &Regex, text: &'t str) -> (Vec<&'t str>, Vec<&'t str>) {
         let marks_in = marks.find_iter(text);
         let (mut marks, mut texts, mut at) = (Vec::new(), Vec::new(), 0);
@@ -415,7 +417,6 @@ fn split<'t>(source: &str, target: &'t str) -> Result<Vec<Cow<'t, str>>, Refusal
     }
     let value = |mark: &str| mark.starts_with('%') || mark.starts_with("<_value");
     let event = |mark: &str| mark.contains("click:") || mark.contains("hover:");
-    let marks = marks_of(source);
     let ((marks, own), (theirs, new)) = (between(marks, source), between(marks, target));
     if marks != theirs {
         return Err(Refusal::Order);
@@ -425,8 +426,9 @@ fn split<'t>(source: &str, target: &'t str) -> Result<Vec<Cow<'t, str>>, Refusal
     for (at, (own, new)) in own.into_iter().zip(new).enumerate() {
         let mark = at.checked_sub(1).map(|at| marks[at]);
         if own.is_empty() && mark.is_none_or(value) {
-            // Two values in a row, or nothing before the first one.
-            if at == 0 && !value(marks[0]) {
+            // Two values in a row, nothing before the first one, or a line
+            // with nothing at all.
+            if at == 0 && marks.first().is_some_and(|mark| !value(mark)) {
                 before = new;
             } else if !new.trim().is_empty() {
                 return Err(Refusal::NoPlace);
@@ -444,6 +446,30 @@ fn split<'t>(source: &str, target: &'t str) -> Result<Vec<Cow<'t, str>>, Refusal
         texts.push(new);
     }
     Ok(texts)
+}
+
+/// `text` with quotes that end no string: a macro puts it into a command as
+/// it is, inside either kind. Those the source has are fine there.
+fn curled(source: &str, text: String) -> String {
+    if !text.contains(['"', '\'']) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len() + 4);
+    for c in text.chars() {
+        let opens = out
+            .chars()
+            .next_back()
+            .is_none_or(|before| before.is_whitespace() || "([{<“‘".contains(before));
+        out.push(match (c, opens) {
+            ('"' | '\'', _) if source.contains(c) => c,
+            ('"', true) => '“',
+            ('"', false) => '”',
+            ('\'', true) => '‘',
+            ('\'', false) => '’',
+            _ => c,
+        });
+    }
+    out
 }
 
 impl Sentence {
@@ -492,13 +518,14 @@ impl Sentence {
                 if targets.len() != lines.len() {
                     return Err(Refusal::Lines(lines.len()));
                 }
+                let marks = self.styled.then(|| marks_of(source));
                 for ((line, source), target) in lines.iter().zip(sources).zip(targets) {
                     let target = if whole(unit.class) {
                         target
                     } else {
                         target.trim()
                     };
-                    let filled = line.fill(self.styled, source, target)?;
+                    let filled = line.fill(marks, source, target)?;
                     new.extend(
                         filled
                             .into_iter()
@@ -507,8 +534,11 @@ impl Sentence {
                 }
             }
         }
-        for (line, part, text) in new {
+        for (line, part, mut text) in new {
             let old = unit.lines[line][part].text().unwrap_or_default();
+            if unit.class == Class::Kept {
+                text = curled(old, text);
+            }
             if old != text && !(old.trim().is_empty() && text.trim().is_empty()) {
                 answer[line][part] = Some(text);
             }
@@ -538,7 +568,7 @@ pub(super) fn refuse(class: Class, styled: bool, source: &str, text: &str) -> Op
     let marks = marks_of(source);
     let (own, new) = (visible(source), marks.replace_all(text, ""));
     if !matches!(class, Class::Sign(_) | Class::Lore) {
-        return split(source, text)
+        return split(marks, source, text)
             .err()
             .or_else(|| check(class, &own, &new));
     }
@@ -548,7 +578,7 @@ pub(super) fn refuse(class: Class, styled: bool, source: &str, text: &str) -> Op
     let lines = source.split('\n').zip(text.split('\n'));
     let pieces = lines
         .clone()
-        .find_map(|(source, text)| split(source, text).err());
+        .find_map(|(source, text)| split(marks, source, text).err());
     pieces.or_else(|| match class {
         Class::Sign(board) => lines
             .into_iter()

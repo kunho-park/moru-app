@@ -258,8 +258,8 @@ pub(super) struct Visitor<'a> {
     slot: Option<Slot>,
     /// Scores that were met, as a map mentions some of them on every line.
     scores: HashSet<(String, Score)>,
-    /// What is read is data of the map's own.
-    own: bool,
+    /// What is read is data of the map's own, and what leads to it there.
+    own: Option<Slot>,
     /// Where commands of the document add letters.
     adding: HashSet<String>,
 }
@@ -300,7 +300,7 @@ impl<'a> Visitor<'a> {
             printed: Vec::new(),
             slot: None,
             scores: HashSet::new(),
-            own: false,
+            own: None,
             adding: HashSet::new(),
         }
     }
@@ -555,6 +555,7 @@ impl<'a> Visitor<'a> {
                 };
                 let holder = Use::Holder(objective.to_owned());
                 self.found.uses.push((slot, holder));
+                self.handed_on.push(argument.to_owned());
             }
         }
         if !on_a_list(name) {
@@ -795,14 +796,17 @@ impl<'a> Visitor<'a> {
             Kind::List => self.nested(|visitor| node.items(&mut |item| visitor.event_fields(item))),
             Kind::Object => self.nested(|visitor| {
                 let [storage, path, interpret] = node.fields(["storage", "nbt", "interpret"])?;
-                if let (Some(storage), Some(path)) = (id_of(&storage)?, id_of(&path)?) {
+                if let Some(path) = id_of(&path)? {
                     let shown = if interpret.is_some_and(N::is_true) {
                         Use::Other
                     } else {
                         Use::Words
                     };
-                    let slot = Slot::stored(&storage, &path);
-                    visitor.found.uses.push((slot, shown));
+                    let slot = match id_of(&storage)? {
+                        Some(storage) => Some(Slot::stored(&storage, &path)),
+                        None => Slot::own(&path),
+                    };
+                    visitor.found.uses.extend(slot.map(|slot| (slot, shown)));
                 }
                 node.members(&mut |key, value| match key {
                     "clickEvent" | "click_event" => {
@@ -1012,34 +1016,58 @@ impl<'a> Visitor<'a> {
 
     pub fn tree<N: Located>(&mut self, node: N, around: Around, id: Option<&str>) -> Parse<()> {
         match node.kind() {
-            Kind::List if self.own && self.typed(node)? => Ok(()),
+            Kind::List if self.own.is_some() && self.typed(node)? => Ok(()),
             Kind::List => {
                 self.nested(|visitor| node.items(&mut |item| visitor.tree(item, around, None)))
             }
             Kind::Object => self.nested(|visitor| visitor.compound(node, around, id)),
-            Kind::String if self.own => self.own_text(node),
+            Kind::String if self.own.is_some() => self.own_text(node),
             _ => Ok(()),
         }
     }
 
-    /// Data a map gives its things and reads again itself. A component in it is
-    /// a text as anywhere, and who reads the rest can't be known.
-    pub fn own_data<N: Located>(&mut self, data: N) -> Parse<()> {
-        let own = std::mem::replace(&mut self.own, true);
+    /// Data a map gives its things and reads again itself, at `slot`. A
+    /// component in it is a text as anywhere.
+    pub fn own_data<N: Located>(&mut self, data: N, slot: Slot) -> Parse<()> {
+        let own = self.own.replace(slot);
         let result = self.tree(data, Around::Other, None);
         self.own = own;
         result
     }
 
+    /// A string in it, which is text only where the map shows it.
     fn own_text<N: Located>(&mut self, node: N) -> Parse<()> {
-        let Some(text) = node.string()?.map(|text| text.into_owned()) else {
+        let (Some(text), Some(slot)) = (node.string()?, self.own.clone()) else {
             return Ok(());
         };
         if is_component(&text) {
             return self.loose(node);
         }
-        self.passed_on(&text);
-        Ok(())
+        if self.role == Role::Follows {
+            if self.compared {
+                self.found.uses.push((slot, Use::Is(text.into_owned())));
+            }
+            return Ok(());
+        }
+        self.in_slot(slot, |visitor| {
+            visitor.string(node, Class::Kept, visitor.lane, "words")
+        })
+    }
+
+    /// What is at `slot` is compared with `node`.
+    pub(super) fn tested<N: Node>(&mut self, node: N, slot: &Slot) -> Parse<()> {
+        match node.kind() {
+            Kind::String => {
+                if let Some(text) = node.string()? {
+                    let is = Use::Is(text.into_owned());
+                    self.found.uses.push((slot.clone(), is));
+                }
+                Ok(())
+            }
+            Kind::List => node.items(&mut |item| self.tested(item, slot)),
+            Kind::Object => node.members(&mut |key, value| self.tested(value, &slot.member(key))),
+            Kind::Other => Ok(()),
+        }
     }
 
     /// Words of the map's that go somewhere nobody can follow.
@@ -1264,7 +1292,7 @@ impl<'a> Visitor<'a> {
             .map(|id| id.strip_prefix("minecraft:").unwrap_or(id));
         if around == Around::Other {
             let [text] = node.fields(["text"])?;
-            if self.own && text.is_some_and(|text| text.kind() == Kind::String) {
+            if self.own.is_some() && text.is_some_and(|text| text.kind() == Kind::String) {
                 return self.loose(node);
             }
             return self.members(node, around, id);
@@ -1284,8 +1312,24 @@ impl<'a> Visitor<'a> {
 
     fn members<N: Located>(&mut self, node: N, around: Around, id: Option<&str>) -> Parse<()> {
         let [shown] = node.fields(["CustomNameVisible"])?;
+        node.members(&mut |key, value| {
+            let own = self.own.as_ref().map(|own| own.member(key));
+            let own = std::mem::replace(&mut self.own, own);
+            let result = self.member((node, around, id), key, value, shown);
+            self.own = own;
+            result
+        })
+    }
+
+    fn member<N: Located>(
+        &mut self,
+        (node, around, id): (N, Around, Option<&str>),
+        key: &str,
+        value: N,
+        shown: Option<N>,
+    ) -> Parse<()> {
         let encoded = self.encoded();
-        node.members(&mut |key, value| match key {
+        match key {
             "front_text" => self.sign_side(value, id, "front"),
             "back_text" => self.sign_side(value, id, "back"),
             "Text1" | "Text2" | "Text3" | "Text4" => {
@@ -1376,7 +1420,9 @@ impl<'a> Visitor<'a> {
                 (self.role, self.compared) = before;
                 result
             }
-            "data" | "custom_data" | "minecraft:custom_data" => self.own_data(value),
+            "data" | "custom_data" | "minecraft:custom_data" => {
+                self.own_data(value, Slot::Own(Vec::new()))
+            }
             // What a command block printed last, data of plugins, and names
             // nobody sees: of modifiers, and of who a head was made for.
             "LastOutput" | "last_output" | "PublicBukkitValues" | "BukkitValues" | "Attributes"
@@ -1397,7 +1443,7 @@ impl<'a> Visitor<'a> {
                 self.tree(value, Around::Block, None)
             }
             _ => self.tree(value, Around::Other, None),
-        })
+        }
     }
 
     pub fn sign_side<N: Located>(&mut self, side: N, id: Option<&str>, key: &str) -> Parse<()> {
@@ -1535,7 +1581,7 @@ impl<'a> Visitor<'a> {
             "SkullOwner" | "AttributeModifiers" => Ok(()),
             "BlockEntityTag" => self.tree(value, Around::Block, id),
             "EntityTag" => self.tree(value, Around::Entity, None),
-            _ => self.own_data(value),
+            _ => self.own_data(value, Slot::Own(vec![key.to_owned()])),
         })
     }
 
@@ -1584,7 +1630,7 @@ impl<'a> Visitor<'a> {
                 "entity_data" | "bucket_entity_data" => self.tree(*value, Around::Entity, None)?,
                 "block_entity_data" => self.tree(*value, Around::Block, id)?,
                 "lock" => self.comparing(|visitor| visitor.predicate(*value))?,
-                "custom_data" => self.own_data(*value)?,
+                "custom_data" => self.own_data(*value, Slot::Own(Vec::new()))?,
                 "profile" | "attribute_modifiers" => {}
                 _ => self.tree(*value, Around::Other, None)?,
             }
@@ -2294,6 +2340,7 @@ impl<'a> Visitor<'a> {
                 }
                 None => Ok(()),
             },
+            ("copy_nbt" | "copy_custom_data", ..) => self.copied(node),
             ("set_nbt", ..) => match tag {
                 Some(tag) if tag.kind() == Kind::String => {
                     let label = self.key.clone();
@@ -2307,6 +2354,32 @@ impl<'a> Visitor<'a> {
             },
             _ => Ok(()),
         }
+    }
+
+    /// An item gets what something else has in its data.
+    fn copied<N: Located>(&mut self, node: N) -> Parse<()> {
+        let [source, ops] = node.fields(["source", "ops"])?;
+        let storage = match source.filter(|source| source.kind() == Kind::Object) {
+            Some(source) => id_of(&source.fields::<1>(["source"])?[0])?,
+            None => None,
+        };
+        let Some(ops) = ops.filter(|ops| ops.kind() == Kind::List) else {
+            return Ok(());
+        };
+        ops.items(&mut |op| {
+            let [from, to] = op.fields(["source", "target"])?;
+            let (Some(from), Some(to)) = (id_of(&from)?, id_of(&to)?) else {
+                return Ok(());
+            };
+            let from = match &storage {
+                Some(storage) => Some(Slot::stored(storage, &from)),
+                None => Slot::own(&from),
+            };
+            let to = Slot::own(&format!("tag.{to}"));
+            let copy = from.zip(to).map(|(from, to)| (from, Use::To(to)));
+            self.found.uses.extend(copy);
+            Ok(())
+        })
     }
 
     /// Conditions on items and entities: their names have to match what the
@@ -2330,7 +2403,10 @@ impl<'a> Visitor<'a> {
                     "minecraft:written_book_content"
                     | "written_book_content"
                     | "minecraft:custom_data"
-                    | "custom_data" => visitor.strays(value),
+                    | "custom_data" => match value.kind() {
+                        Kind::String => visitor.strays(value),
+                        _ => visitor.tested(value, &Slot::Own(Vec::new())),
+                    },
                     _ => visitor.predicate(value),
                 })
             }),

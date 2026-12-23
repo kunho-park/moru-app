@@ -13,7 +13,7 @@ use super::place::brief;
 use super::scan::Kind;
 use super::scores::{Sidebar, one_word};
 use super::sentence::{Sentence, refuse, visible};
-use super::slots::Slots;
+use super::slots::{Goes, Slot, Slots};
 use super::text::{Answer, Answers, Board, Class, Named, NewLine, Refusal, Unit, check, worded};
 use super::typed::{self, Spelling, Typing, is_word};
 use super::visit::{Found, Lane, Lost, Role, Site, SiteId};
@@ -270,6 +270,14 @@ pub(super) fn prose(text: &str) -> bool {
     worded(text) && (words.count() > 1 || !text.is_ascii())
 }
 
+/// Whether a word looks like a name someone reads: `Froggit`, and neither
+/// `intro` nor `SnowBlower`.
+fn is_named(word: &str) -> bool {
+    let mut chars = word.chars();
+    let lower = |c: char| c.is_lowercase() || matches!(c, '\'' | '-');
+    chars.next().is_some_and(char::is_uppercase) && chars.clone().count() > 1 && chars.all(lower)
+}
+
 impl Plan {
     /// `textures`: names the resource pack looks for. `blind`: some chunks
     /// can't be read.
@@ -324,8 +332,10 @@ impl Plan {
                 (unit.clone(), ids.collect())
             })
             .collect();
-        // Words passed on that something else than a screen may get.
+        // Words passed on that something else than a screen may get, and those
+        // of them a person would miss.
         let mut unsure: Vec<Lost> = Vec::new();
+        let mut told_of: Vec<(Lost, Reason)> = Vec::new();
         let mut placed: Vec<Placed<'_>> = Vec::new();
         for (document, part) in found.iter().enumerate() {
             for (index, site) in part.found.sites.iter().enumerate() {
@@ -336,12 +346,13 @@ impl Plan {
                     // A character that can be a word may be one.
                     let text = site.unit.shown();
                     if text.contains(is_word) && !spelled.contains(&(document, index)) {
-                        unsure.push(Lost {
+                        let lost = Lost {
                             text,
                             lane: site.lane,
                             key: site.key.clone(),
                             area: part.area.clone(),
-                        });
+                        };
+                        told_of.push((lost, Reason::Argument));
                     }
                     continue;
                 }
@@ -349,18 +360,30 @@ impl Plan {
                     *plan.counts.entry(source_kind(site)).or_default() += 1;
                     continue;
                 }
-                if site.role == Role::Kept
-                    && !site.slot.as_ref().is_some_and(|slot| slots.shows(slot))
-                {
-                    if site.passed_on() {
-                        unsure.push(Lost {
+                if let Some(slot) = site.slot.as_ref().filter(|_| site.role == Role::Kept) {
+                    let words = site.unit.plain();
+                    let goes = slots.goes(slot, &words);
+                    if goes != Goes::Shown {
+                        let lost = || Lost {
                             text: site.unit.shown(),
                             lane: site.lane,
                             key: site.key.clone(),
                             area: part.area.clone(),
-                        });
+                        };
+                        let reason = match goes {
+                            Goes::Compared => Reason::Stored,
+                            _ => Reason::Argument,
+                        };
+                        let told = prose(&words) || (goes != Goes::Nowhere && is_named(&words));
+                        if site.passed_on() && told {
+                            told_of.push((lost(), reason));
+                        }
+                        // Nothing takes a thing's data for the name of another.
+                        if site.passed_on() && !matches!(slot, Slot::Own(_)) {
+                            unsure.push(lost());
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 placed.push(Placed {
                     site,
@@ -653,13 +676,13 @@ impl Plan {
             plan.units.insert(unit.clone(), rows);
         }
         plan.left.extend(frozen);
-        plan.keep(&unsure, found);
+        plan.keep(&told_of, found);
         plan
     }
 
     /// List what stays as it is because the map does something with it that
     /// can't be followed.
-    fn keep(&mut self, unsure: &[Lost], found: &[FoundIn]) {
+    fn keep(&mut self, unsure: &[(Lost, Reason)], found: &[FoundIn]) {
         let listed: HashSet<String> = self.left.iter().map(|left| left.text.clone()).collect();
         let mut left: IndexMap<String, Left> = IndexMap::new();
         let mut keep = |text: String, reason, lost: &Lost, area: &str| {
@@ -675,8 +698,8 @@ impl Plan {
                 })
                 .count += 1;
         };
-        for lost in unsure.iter().filter(|lost| prose(&lost.text)) {
-            keep(lost.text.clone(), Reason::Argument, lost, &lost.area);
+        for (lost, reason) in unsure {
+            keep(lost.text.clone(), *reason, lost, &lost.area);
         }
         for part in found {
             for (lost, reason) in &part.found.stays {

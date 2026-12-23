@@ -629,18 +629,15 @@ fn planned(found: &[FoundIn], textures: &[Regex], blind: bool, scened: bool) -> 
         .collect();
     let unread = found.iter().flat_map(|part| &part.found.unread);
     let unread: Vec<&str> = unread.map(|lost| lost.text.as_str()).collect();
-    let slots = Slots::new(
-        found.iter().map(|part| &part.found),
-        functions,
-        &unread.join("\n"),
-    );
+    let unread = unread.join("\n");
+    let slots = Slots::new(found.iter().map(|part| &part.found), functions, &unread);
     let sidebar = Sidebar::of(found, &slots);
     let mut graph = Graph::new(found);
     let groups = scenes::groups(found, &graph, &slots, &sidebar);
     let settings = Settings::of(&groups);
     let typings = typed::typings(found, &groups, |site| {
         let kept = site.slot.as_ref().filter(|_| site.role == Role::Kept);
-        kept.is_none_or(|slot| slots.shows(slot))
+        kept.is_none_or(|slot| slots.shows(slot, &site.unit.plain()))
     });
     let spellings = typed::spellings(found, &groups);
     let typed = (typings.as_slice(), spellings.as_slice());

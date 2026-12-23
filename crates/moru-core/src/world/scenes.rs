@@ -77,7 +77,10 @@ pub(super) fn groups(
         for (index, site) in part.found.sites.iter().enumerate() {
             let read = match site.role {
                 Role::Shown | Role::Loose => true,
-                Role::Kept => site.slot.as_ref().is_some_and(|slot| slots.shows(slot)),
+                Role::Kept => site
+                    .slot
+                    .as_ref()
+                    .is_some_and(|slot| slots.shows(slot, &site.unit.plain())),
                 Role::Letter => true,
                 Role::Scored => sidebar.stands_at((document, index), site),
                 Role::Follows => false,

@@ -743,7 +743,7 @@ fn a_name_stays_everywhere_when_one_place_cant_follow() {
         &chest("Pass"),
         "function p:check {name:\"Passport\"}",
     );
-    assert_eq!(left(&world), []);
+    assert_eq!(left(&world), [("Passport".to_owned(), Reason::Argument)]);
 
     // The resource pack draws it by name.
     let world = small(3465, "1.20.1", &chest("Royal Pass"), "");
@@ -1758,6 +1758,117 @@ execute if entity @s[nbt={SelectedItem:{tag:{kept:{hint:'{"text":"Break the ice"
             .replace("Break the ice", "BREAK THE ICE")
             .replace("say Yes", "say YES")
     );
+}
+
+#[test]
+fn a_word_in_a_maps_data_follows_what_is_done_with_it() {
+    let shown = r#"tellraw @a {"nbt":"data.name","entity":"@e[tag=mob,limit=1]"}"#;
+    let from_storage = r#"tellraw @a {"nbt":"mob.name","storage":"p:x"}"#;
+    let (yes, stored, passed) = (None, Some(Reason::Stored), Some(Reason::Argument));
+    for (commands, reason) in [
+        ([shown, ""], yes),
+        (
+            [
+                shown,
+                r#"execute if data entity @s data{name:"Dummy"} run say no"#,
+            ],
+            yes,
+        ),
+        (
+            [
+                shown,
+                r#"execute if data entity @s data{name:"Froggit"} run say no"#,
+            ],
+            stored,
+        ),
+        ([shown, r#"kill @e[nbt={data:{name:"Froggit"}}]"#], stored),
+        (
+            [
+                shown,
+                r#"$execute if data entity @s data{name:"$(who)"} run say no"#,
+            ],
+            passed,
+        ),
+        (
+            [
+                from_storage,
+                "data modify storage p:x mob set from entity @s data",
+            ],
+            yes,
+        ),
+        (
+            [
+                from_storage,
+                "data modify storage p:x mob.name set from entity @s data.name",
+            ],
+            yes,
+        ),
+        (
+            [
+                r#"tellraw @a {"nbt":"name.data.name","storage":"p:x"}"#,
+                "data modify storage p:x name set from entity @s",
+            ],
+            yes,
+        ),
+        ([shown, "function p:g with entity @s data"], yes),
+        ([shown, "function p:h with entity @s data"], passed),
+        // The words are typed out, and a comma makes them wait.
+        (
+            [
+                r#"title @a actionbar {"nbt":"typed","storage":"p:x"}"#,
+                r#"data modify storage p:x typed set string entity @s data.name 0 1
+execute if data storage p:x {typed:","} run say wait"#,
+            ],
+            yes,
+        ),
+        // Every letter is looked up.
+        (
+            [
+                r#"title @a actionbar {"nbt":"typed","storage":"p:x"}"#,
+                r#"data modify storage p:x typed set string entity @s data.name 0 1
+execute if data storage p:x {typed:"F"} run say f"#,
+            ],
+            stored,
+        ),
+    ] {
+        let summon = r#"summon marker ~ ~ ~ {Tags:["mob"],data:{name:"Froggit",kind:"frog"}}"#;
+        let function = format!("{summon}\n{}", commands.join("\n"));
+        let world = small(3839, "1.20.6", "", &function);
+        let folder = "datapacks/p/data/p/functions";
+        world.file(
+            &format!("{folder}/g.mcfunction"),
+            r#"$tellraw @a "$(name) hops""#,
+        );
+        world.file(&format!("{folder}/h.mcfunction"), "$function p:mob/$(name)");
+        let found = scan(&world.root);
+        let row = rows(&found).into_iter().find(|(_, text)| text == "Froggit");
+        assert_eq!(row.is_some(), reason.is_none(), "{function}");
+        let told = left(&world).into_iter().find(|(text, _)| text == "Froggit");
+        assert_eq!(told.map(|(_, reason)| reason), reason, "{function}");
+        let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+            Some(if text == "Froggit" { "개구리" } else { text }.to_owned())
+        });
+        let written = std::fs::read_to_string(copy.path.join(function_path(3839))).unwrap();
+        let expected = match reason {
+            None => function.replace("name:\"Froggit\"", "name:\"개구리\""),
+            Some(_) => function,
+        };
+        assert_eq!(written, expected);
+    }
+    // Nothing ever reads it.
+    let world = small(
+        3839,
+        "1.20.6",
+        "",
+        r#"summon marker ~ ~ ~ {data:{name:"Froggit"}}"#,
+    );
+    assert_eq!((rows(&scan(&world.root)), left(&world)), (vec![], vec![]));
+    // An item is named after it.
+    world.file(
+        "datapacks/p/data/p/item_modifiers/name.json",
+        r#"{"function":"set_name","name":{"nbt":"data.name","entity":"@e[tag=mob]"}}"#,
+    );
+    assert_eq!(rows(&scan(&world.root))[0].1, "Froggit");
 }
 
 #[test]

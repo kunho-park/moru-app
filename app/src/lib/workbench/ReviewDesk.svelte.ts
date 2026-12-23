@@ -1,5 +1,5 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import { errorText, rowKey, type DesktopClient, type FindingCategory, type Quote, type ReviewBatch, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
+import { errorText, rowKey, type DesktopClient, type FindingCategory, type MapScene, type Quote, type ReviewBatch, type ReviewPlaces, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
 import { blocked, shownText } from './reviewText';
 import { nameGroups } from './reviewNames';
 
@@ -57,6 +57,11 @@ export class ReviewDesk {
       ((r.status === 'failed' || r.status === 'warning') && this.filters.has(r.status))) &&
       (!needle || [r.id.key, r.id.file, r.source_text, r.translated_text].some(t => t?.toLocaleLowerCase().includes(needle))));
   });
+  /** Which mod a file is of and what its text is for; empty until the app looked it up. */
+  places = $state.raw<ReadonlyMap<string, ReviewPlaces['files'][number]>>(new Map());
+  /** A map's scenes, and the one each row is in. */
+  scenes = $state.raw<readonly MapScene[]>([]);
+  sceneOf = $derived(new Map(this.scenes.flatMap((scene, at) => scene.rows.map(row => [`${row.file}\n${row.key}`, at] as const))));
   names = $derived(nameGroups(this.rows));
   lastBatch = $derived(this.batches.findLast(b => !b.undone));
   /** What the job's own reviewers corrected, by what was wrong. */
@@ -91,7 +96,17 @@ export class ReviewDesk {
       this.filters.add('failed'); this.filters.add('warning');
     }
     this.loaded = true;
+    void this.#place([...new Set(rows.map(row => row.id.file))]);
   }
+  async #place(files: string[]) {
+    if (this.places.size) return;
+    const found = await this.client.call('review_places', { id: this.id, files }).catch(() => null);
+    if (!found) return;
+    this.places = new Map(files.flatMap((file, at) => found.files[at] ? [[file, found.files[at]] as const] : []));
+    this.scenes = found.scenes;
+  }
+  /** The scene a map shows the row in, by its number. */
+  sceneAt(row: ReviewRow): number | undefined { return this.sceneOf.get(`${row.id.file}\n${row.id.key}`); }
   #loading: Promise<void> | null = null;
   /** Read the rows once: asked again while they load, the same read answers. */
   ensureLoaded(): Promise<void> {

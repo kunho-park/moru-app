@@ -15,7 +15,7 @@ use moru_web_client::{CancellationToken, WebClient};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::jobs::Scan;
+use crate::jobs::{Scan, keep_places};
 use crate::{
     ExistingTranslation, Job, Selection, VERSION, Workbench, blocking, detail, path_text,
     read_json, write_json,
@@ -228,6 +228,7 @@ impl Workbench {
         self.bind_job_instance(&job, selection)?;
         write_json(&job.dir.join(TAKEN_FILE), &from)?;
         previous::finish(&mut job, &scan.files, rows).map_err(detail)?;
+        keep_places(&job.dir, scan);
         self.begin_taken(&job)?;
         Ok(job.record.id)
     }

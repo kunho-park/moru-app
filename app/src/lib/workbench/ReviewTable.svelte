@@ -4,7 +4,7 @@
   import { flowCopy } from './flowCopy';
   import { rowKey, type Job, type ReviewRow } from './ipc';
   import { laneName } from './laneFiles.svelte';
-  import { mapList } from './mapCopy';
+  import { mapList, sceneName } from './mapCopy';
   import type { ReviewDesk } from './ReviewDesk.svelte';
   import ReviewIssues from './ReviewIssues.svelte';
   import { reviewCopy } from './reviewCopy';
@@ -36,15 +36,21 @@
   let closed = new SvelteSet<string>();
   let anchor = $state('');
 
-  let editingFile = $derived(d.editing ? d.byKey.get(d.editing)?.id.file : undefined);
-  const shut = (file: string) => closed.has(file) && file !== editingFile;
+  /** A map's rows go by the scene they show in. */
+  function groupOf(row: ReviewRow): string {
+    const scene = mapMode ? d.sceneAt(row) : undefined;
+    return scene === undefined ? row.id.file : `scene ${scene}`;
+  }
+  let editing = $derived(d.editing ? d.byKey.get(d.editing) : undefined);
+  const shut = (group: string) => closed.has(group) && !(editing && groupOf(editing) === group);
 
   let groups = $derived.by(() => {
     const m = new Map<string, { row: ReviewRow; pageIdx: number }[]>();
     rows.forEach((row, pageIdx) => {
-      const g = m.get(row.id.file);
+      const group = groupOf(row);
+      const g = m.get(group);
       if (g) g.push({ row, pageIdx });
-      else m.set(row.id.file, [{ row, pageIdx }]);
+      else m.set(group, [{ row, pageIdx }]);
     });
     return m;
   });
@@ -72,7 +78,7 @@
     return counts;
   });
 
-  let visible = $derived(rows.filter((r) => !shut(r.id.file)));
+  let visible = $derived(rows.filter((r) => !shut(groupOf(r))));
   let pageSelected = $derived(visible.length > 0 && visible.every((r) => d.selection.has(rowKey(r.id))));
 
   function neighbours(row: ReviewRow): { prev: ReviewRow | null; next: ReviewRow | null } {
@@ -126,15 +132,17 @@
     <span class="sr-only">{wb.text.edit}</span>
   </div>
 
-  {#each groups as [file, items] (file)}
-    {@const info = fileStats.get(file)}
-    {@const mapScene = mapList(file, wb.locale)}
-    {@const title = mapScene ?? laneName(file, wb.locale)}
+  {#each groups as [group, items] (group)}
+    {@const file = items[0]!.row.id.file}
+    {@const scene = group === file ? undefined : d.scenes[d.sceneAt(items[0]!.row)!]}
+    {@const info = scene ? undefined : fileStats.get(file)}
+    {@const mapScene = (scene && sceneName(scene, wb.locale)) ?? mapList(file, wb.locale)}
+    {@const title = mapScene ?? d.places.get(file)?.name ?? laneName(file, wb.locale)}
     <div class="file-group">
-      <button type="button" class="review-group-head" aria-expanded={!shut(file)}
-        onclick={() => shut(file) ? closed.delete(file) : closed.add(file)}>
+      <button type="button" class="review-group-head" aria-expanded={!shut(group)}
+        onclick={() => shut(group) ? closed.delete(group) : closed.add(group)}>
         <span class="group-left">
-          {#if shut(file)}<ChevronRight size={15} aria-hidden="true" />{:else}<ChevronDown size={15} aria-hidden="true" />{/if}
+          {#if shut(group)}<ChevronRight size={15} aria-hidden="true" />{:else}<ChevronDown size={15} aria-hidden="true" />{/if}
           {#if mapMode || mapScene}<MapPin size={14} class="cream-ic" aria-hidden="true" />{/if}
           <strong>{title}</strong>
           <code class="group-path" title={file}>{file}</code>
@@ -145,7 +153,7 @@
         </span>
       </button>
 
-      {#if !shut(file)}
+      {#if !shut(group)}
         {#each items as { row: r, pageIdx } (rowKey(r.id))}
           {@const key = rowKey(r.id)}
           {@const isOpen = d.editing === key}

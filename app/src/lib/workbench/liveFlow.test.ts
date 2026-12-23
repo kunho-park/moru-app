@@ -2,7 +2,7 @@ import { beforeEach, expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
 import { flowCopy, problemText } from './flowCopy';
-import { donePrimaryAction, workRecoveryAction } from './flowView';
+import { donePrimaryAction, planUseLine, workRecoveryAction } from './flowView';
 import type { AiConnection, DesktopClient, Job, JobAi, JobEvent, JobsEvent, Quote, RunResult, Scan, Settings } from './ipc';
 import { translationDefaults } from './translationDefaults';
 
@@ -222,6 +222,27 @@ test('a map that moru.gg has is taken as it is, or only its other lines are tran
   anew.flow.translateAnyway();
   await anew.flow.begin();
   expect((anew.orders('start_job')[0]!.order as { keep?: string }).keep).toBeUndefined();
+});
+
+test('a job shows what it found out, and a finished one its lines, its share of the plan and why some stayed', async () => {
+  const facts = { brief: { about: 'A fallen kingdom.', voices: [{ who: 'Guide', how: '해요체' }], rules: [] }, names: [{ source: 'Ember Core', target: '잔불 코어' }], decided: 12 };
+  const sample = { kind: 'quest', file: 'a.snbt', key: 'q', source: 'Wake the blade.', text: '검을 깨우세요.' };
+  const open = (key: string, error: string) => ({
+    id: { file: 'a.snbt', key, source_digest: key }, source_text: 'x', translated_text: null, status: 'failed', errors: [error], revision: 0, reviewed: false, changed: false,
+  });
+  const { flow, run, send } = await opened([running], {
+    job_facts: () => facts, job_samples: () => [sample],
+    review_rows: () => [open('a', 'text is too long here (34, at most 32); shorten it'), open('b', 'Model quota exhausted: later')],
+  });
+  flow.openJob(job.id);
+  run({ event: 'job', job: running, control_id: 'c' });
+  await Bun.sleep(5);
+  expect(flow.work).toMatchObject({ brief: { voices: [{ who: 'Guide' }] }, names: [{ target: '잔불 코어' }], decided: 12 });
+  const done: Job = { ...job, state: 'completed', now: { state: 'done' }, plan_use: [{ provider: 'claude-code', session: 11.6, week: 0.4 }] };
+  send({ event: 'done', id: job.id, result: { job: done, stats: { usage: job.usage }, unsupported_files: [] } as unknown as RunResult });
+  await Bun.sleep(5);
+  expect(flow.done).toMatchObject({ samples: [sample], left: [{ file: 'a.snbt', lines: 2, kind: 'length' }] });
+  expect(planUseLine(flow.done!.planUse, flowCopy('ko'))).toBe('5시간 한도의 12% · 주간 한도의 1%');
 });
 
 test('a file the site refuses is named in the words of the language', () => {

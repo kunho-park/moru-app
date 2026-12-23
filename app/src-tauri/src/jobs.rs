@@ -29,6 +29,7 @@ use crate::{FolderPurpose, Job, Lease, Settings, Workbench, blocking, detail, lo
 
 mod after;
 mod budget;
+mod facts;
 #[cfg(test)]
 pub(crate) mod fixtures;
 mod hardcoded;
@@ -36,6 +37,8 @@ mod keeper;
 pub(crate) mod lock;
 mod notices;
 mod order;
+mod places;
+mod plan_use;
 mod preparation;
 mod previous;
 mod quotes;
@@ -45,6 +48,7 @@ mod stamp;
 
 pub use after::FinishStep;
 pub(crate) use after::{AfterView, Finishing};
+pub use facts::{JobFacts, Sample};
 pub(crate) use hardcoded::{
     HardcodedView, short as hardcoded_short, utf16_prefix as hardcoded_utf16_prefix,
 };
@@ -52,6 +56,9 @@ pub use keeper::JobsEvent;
 pub(crate) use keeper::{Keeper, Now};
 pub use order::{Order, SeenPrice};
 pub(crate) use order::{RunCrew, over_usd};
+pub use places::ReviewPlaces;
+pub(crate) use places::keep as keep_places;
+pub(crate) use plan_use::{PlanUse, of as plan_use};
 pub use previous::PreviousPreview;
 pub use quotes::{JobAi, Quote};
 pub use removal::JobDeletion;
@@ -530,7 +537,7 @@ impl Workbench {
             if let Some(term) = &preview.term
                 && let Err(error) = this.propose_reviewed(&job, term, &rows)
             {
-                eprintln!("warning: the reviewed term will not be offered to moru.gg: {error}");
+                moru_core::warn!("the reviewed term will not be offered to moru.gg: {error}");
             }
             Ok(batch)
         })

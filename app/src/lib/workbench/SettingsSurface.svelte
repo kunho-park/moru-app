@@ -211,6 +211,12 @@
                 </button>
               </div>
               <div class="kv-row launcher-row">
+                <div class="launcher-info"><strong>{f.setLogs}</strong></div>
+                <button type="button" class="btn btn-sm btn-secondary" onclick={() => { wb.client.call('open_logs', {}).catch(error => wb.notify('error', error)); }}>
+                  <FolderOpen size={14} aria-hidden="true" />{f.setOpenData}
+                </button>
+              </div>
+              <div class="kv-row launcher-row">
                 <div class="launcher-info">
                   <strong>{f.setCache}</strong>
                   <span class="fact-line">{displayBytes(kept.cache_bytes, wb.locale)}</span>

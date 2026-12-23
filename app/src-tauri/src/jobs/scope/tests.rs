@@ -196,3 +196,29 @@ async fn leaving_everything_out_starts_nothing() {
     assert!(error.contains("left out"), "{error}");
     assert_eq!(now(&wb, &done.id).scope, Some(Scope::default()));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_is_of_the_mod_by_its_own_name_also_in_a_job_from_before() {
+    let temp = tempfile::tempdir().unwrap();
+    write_pack(&temp.path().join("pack"));
+    let server = ModelServer::start().await;
+    let wb = open(temp.path(), &server, LOCAL).await;
+    let id = run(&wb, Order::default()).await.id;
+    let files = [
+        "mods/twilightforest-1.0.jar!/assets/twilightforest/lang/en_us.json",
+        "config/ftbquests/quests/chapters/one.snbt",
+    ];
+    let expected = serde_json::json!([
+        {"name": "The Twilight Forest", "kind": "language"}, {"name": null, "kind": "quests"},
+    ]);
+    let dir = wb.open_job(&id).unwrap().dir;
+    for kept in [true, false] {
+        if !kept {
+            fs::remove_file(dir.join("places.json")).unwrap();
+        }
+        let places = wb.review_places(id.clone(), files.map(str::to_owned).into());
+        let places = serde_json::to_value(places.await.unwrap()).unwrap();
+        assert_eq!(places["files"], expected);
+        assert!(dir.join("places.json").is_file());
+    }
+}

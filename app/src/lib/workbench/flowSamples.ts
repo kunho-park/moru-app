@@ -138,7 +138,14 @@ const work: WorkView = {
     { path: 'mods/patchouli.jar!/data/hollow/patchouli_books/guide/en_us/entries/start.json', done: 12, total: 88 },
     { path: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', done: 1844, total: 2510 },
   ],
-  live, fixes: 48, cost: { ...paid(0.24, 0.31), spentUsd: 0.1 }, switched: {}, waiting: null, pausedBy: null, goesOn: true, need: null,
+  live, fixes: 48,
+  brief: {
+    about: 'A dark fantasy pack about a fallen kingdom. Quests lead through three acts to the Pale King.',
+    voices: [{ who: 'Quests', how: 'Polite sentences ending in -세요, warm and direct.' }, { who: 'The Pale King', how: 'Archaic and threatening, -노라 and -도다.' }],
+    rules: ['Chapter titles are nouns.'],
+  },
+  names: [{ source: 'Ember Core', target: '잔불 코어' }, { source: 'Pale King', target: '창백한 왕' }, { source: 'Watcher Claymore', target: '감시자의 클레이모어' }],
+  decided: 428, cost: { ...paid(0.24, 0.31), spentUsd: 0.1 }, switched: {}, waiting: null, pausedBy: null, goesOn: true, need: null,
   rest: null, others: [], problem: null,
 };
 const idle = { crew: { terms: 0, translate: 0, review: 0, redo: 0 }, linesPerMinute: null, files: [] } as const;
@@ -158,16 +165,24 @@ const others: WorkView['others'] = [
 const followed = (over: Partial<FollowUp> = {}): FollowUp => ({ state: 'done', hold: null, at: null, problem: null, ...over });
 const done: DoneView = {
   job: finished, place: followed(), share: { ...followed(), url: site.url, anonymous: true },
-  applied: { language: 'ko_kr', resourcePack: 'moru-ko_kr.zip', manualDatapack: false }, restart: false, copy: null, takenFrom: null,
+  applied: { language: 'ko_kr', resourcePack: 'moru-ko_kr.zip', manualDatapack: false }, restart: false, copy: null, takenFrom: null, planUse: [],
+  samples: [
+    { kind: 'quest', file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.12.desc',
+      source: 'Bring the Ember Core to the forge to awaken the ancient blade.', text: '잔불 코어를 대장간으로 가져와 고대 검을 깨우세요.' },
+    { kind: 'book', file: 'mods/patchouli.jar!/data/hollow/patchouli_books/guide/en_us/entries/start.json', key: 'pages.0.text',
+      source: 'Glyphs can be combined on a table to compose new spells.', text: '탁자에서 문양을 조합해 새로운 주문을 만들 수 있어요.' },
+    { kind: 'name', file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', key: 'item.watcher',
+      source: 'Watcher Claymore', text: '감시자의 클레이모어' },
+  ],
   quality: { lines: 14431, reviewed: 14431, corrected: 312, terms: 428, left: 0 }, left: [], unreviewed: false, reviewCost: null,
   retry: { cost: null, running: null, fixed: null, problem: null }, play: 'start', spentUsd: 0.27, payer: key, problem: null,
 };
 const leftOver = {
   quality: { lines: 14431, reviewed: 14389, corrected: 312, terms: 428, left: 42 },
   left: [
-    { file: 'config/ftbquests/quests/chapters/bosses.snbt', lines: 28, reason: 'placeholder',
+    { file: 'config/ftbquests/quests/chapters/bosses.snbt', lines: 28, reason: 'placeholder', kind: 'marks' as const,
       first: { file: 'config/ftbquests/quests/chapters/bosses.snbt', key: 'quest.4A.description.0', source_digest: 'a1' } },
-    { file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', lines: 14, reason: 'length',
+    { file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', lines: 14, reason: 'length', kind: 'length' as const,
       first: { file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', key: 'item.simplyblades.moon_edge.tooltip', source_digest: 'b2' } },
   ],
   retry: { cost: paid(0.001, 0.01), running: null, fixed: null, problem: null },

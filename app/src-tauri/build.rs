@@ -99,6 +99,9 @@ fn main() {
             "review_job",
             "job_quote",
             "job_ais",
+            "review_places",
+            "job_facts",
+            "job_samples",
             "retranslate_quote",
             "take_step",
             "relocate_job",
@@ -111,6 +114,7 @@ fn main() {
             "storage",
             "clear_cache",
             "open_data_folder",
+            "open_logs",
             "watch_jobs",
         ]),
     ))

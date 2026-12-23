@@ -6,13 +6,14 @@ import {
 } from './flow';
 import { JobProgress, type KeptProgress } from './flowProgress.svelte';
 import {
-  basename, errorText, signInCause, type AiConnection, type ExistingTranslation, type InstanceMetadata, type Job, type JobAi, type JobNeed,
-  type JobsEvent, type LauncherId, type Order, type Preset, type Quote, type ReviewRow, type RowId, type Scan, type Scope,
+  basename, errorText, signInCause, type AiConnection, type ExistingTranslation, type InstanceMetadata, type Job, type JobAi, type JobFacts, type JobNeed,
+  type JobsEvent, type LauncherId, type Order, type Preset, type Quote, type ReviewRow, type Sample, type Scan, type Scope,
   type ScopePreview, type SpeechLevel, type StepView, type TermStyle, type TextKind,
 } from './ipc';
 import { isAccount, isLocalModel } from './providers';
 import { passingRows } from './publication';
 import { kindRows, leavesOut } from './scope';
+import { openReason } from './reviewText';
 import { readPreference, writePreference, type WorkbenchState } from './state.svelte';
 
 const fixes: Record<JobNeed, NeedView['fix']> = {
@@ -45,6 +46,7 @@ type Finished = {
   left: ReviewRow[];
   review: Quote | null;
   retry: Quote | null;
+  samples: Sample[];
 };
 
 /** The one-click flow on the app itself. Jobs run in the app; this only tells them what the person pressed and shows what
@@ -74,6 +76,8 @@ export class LiveFlow implements Flow {
   #others = new SvelteMap<string, JobAi[]>();
   /** A job that needs an AI while the person chooses one. */
   #wantsAi: string | null = null;
+  #facts = new SvelteMap<string, JobFacts>();
+  #factsSoon = new Set<string>();
   #finished = new SvelteMap<string, Finished>();
   #retrying = $state.raw<DoneView['retry']['running']>(null);
   #retried = $state<number | null>(null);
@@ -253,6 +257,8 @@ export class LiveFlow implements Flow {
       if (!heard) this.#progress.set(id, heard = new JobProgress());
       const job = message.event === 'job' ? message.job : this.wb.jobs.find(job => job.id === id);
       if (job) heard.hear(message, this.#stages(job));
+      // The brief is written and names are settled while the run speaks of something else.
+      if (this.#job === id && (message.event === 'term_message' || (message.event === 'stage' && ['brief', 'terms'].includes(message.stage)))) this.#readFacts(id, 2000);
       const { progress, at, counts } = heard;
       // Once a percent is often enough.
       if (progress !== null && Math.floor(progress * 100) !== Math.floor((this.#kept[id]?.progress ?? -1) * 100)) {
@@ -265,6 +271,15 @@ export class LiveFlow implements Flow {
     this.#progress.get(job.id)?.end();
     if (this.#stopping?.id === job.id) this.#stopping = null;
     this.#follow(job);
+  }
+  /** Once for all that happens until then. */
+  #readFacts(id: string, after: number): void {
+    if (this.#factsSoon.has(id)) return;
+    this.#factsSoon.add(id);
+    setTimeout(() => {
+      this.#factsSoon.delete(id);
+      this.wb.client.call('job_facts', { id }).then(facts => { if (facts) this.#facts.set(id, facts); }, () => {});
+    }, after);
   }
   /** What the open screen makes of a job that changed. */
   #follow(job: Job): void {
@@ -580,6 +595,7 @@ export class LiveFlow implements Flow {
     if (this.step === 'done') { void this.#readFinished(id); return; }
     void this.#askPrice(job);
     void this.#askOthers(job);
+    this.#readFacts(id, 0);
   }
   get work(): WorkView | null {
     const job = this.#jobAt;
@@ -597,6 +613,7 @@ export class LiveFlow implements Flow {
       atOnce: job.max_concurrent, slowed: heard?.slowed ?? null, linesPerMinute: running ? heard?.linesPerMinute ?? null : null,
       files: [...busy].flatMap(path => { const file = heard?.files.get(path); return file ? [{ path, ...file }] : []; }),
       live: heard?.live ?? [], fixes: heard?.fixes ?? 0,
+      brief: this.#facts.get(job.id)?.brief ?? null, names: this.#facts.get(job.id)?.names ?? [], decided: this.#facts.get(job.id)?.decided ?? 0,
       cost: { ...this.#cost(null, model), capUsd: job.budget?.cap_usd ?? null, spentUsd: Math.max(job.usage.cost, heard?.usd ?? 0) },
       switched: heard?.switched ?? {},
       waiting: now.state === 'waiting' ? { why: now.why, at: now.at_ms, sure: now.sure, problem: now.error ? problemOf(now.error) : null } : null,
@@ -682,13 +699,14 @@ export class LiveFlow implements Flow {
     const known = <T>(asked: Promise<T>) => asked.catch(() => null);
     const [play, state] = await Promise.all([known(client.call('play_options', { id })), known(client.call('apply_state', { id }))]);
     const left = await known(this.wb.serial(id, () => client.call('review_rows', { id, filter: 'failed' }))) ?? [];
-    const [review, retry] = await Promise.all([
+    const [review, retry, samples] = await Promise.all([
       this.#unreviewed(job) ? known(client.call('job_quote', { id, scope: null, review: true })) : null,
       left.length && !job.taken ? known(client.call('retranslate_quote', { id, rows: left.map(row => row.id) })) : null,
+      known(client.call('job_samples', { id })),
     ]);
     const applied = state?.applied;
     this.#finished.set(id, {
-      play, left, review, retry,
+      play, left, review, retry, samples: samples ?? [],
       applied: applied ? { language: applied.language, resourcePack: applied.resource_pack, manualDatapack: applied.datapack?.place === 'manual' } : null,
     });
   }
@@ -703,10 +721,12 @@ export class LiveFlow implements Flow {
     const follow = (step: StepView | undefined): FollowUp => ({
       state: step?.state ?? 'off', hold: step?.hold ?? null, at: step?.at_ms ?? null, problem: step?.error ? problemOf(step.error) : null,
     });
-    const files = new Map<string, { lines: number; reason: string; first: RowId }>();
+    const files = new Map<string, DoneView['left'][number]>();
     for (const row of read?.left ?? []) {
-      const file = files.get(row.id.file);
-      files.set(row.id.file, file ? { ...file, lines: file.lines + 1 } : { lines: 1, reason: row.errors[0] ?? '', first: row.id });
+      const { file } = row.id;
+      const same = files.get(file);
+      files.set(file, same ? { ...same, lines: same.lines + 1 }
+        : { file, lines: 1, reason: row.errors[0] ?? '', kind: openReason(row.errors), first: row.id });
     }
     const corrected = Object.values(quality?.corrected ?? {}).reduce((sum, rows) => sum + (rows ?? 0), 0);
     return {
@@ -717,7 +737,7 @@ export class LiveFlow implements Flow {
       quality: quality && {
         lines: quality.rows, reviewed: quality.read, corrected, terms: quality.names || null, left: quality.kept_source,
       },
-      left: [...files].map(([file, { lines, reason, first }]) => ({ file, lines, reason, first })),
+      left: [...files.values()], samples: read?.samples ?? [], planUse: job.plan_use ?? [],
       unreviewed: this.#unreviewed(job), reviewCost: read?.review ? this.#cost(read.review, job.crew.review) : null,
       retry: {
         cost: read?.retry ? this.#cost(read.retry, job.crew.review) : null, running: this.#retrying, fixed: this.#retried, problem: null,

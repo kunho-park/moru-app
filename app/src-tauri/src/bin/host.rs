@@ -311,6 +311,7 @@ enum Command {
     Storage {},
     ClearCache {},
     OpenDataFolder {},
+    OpenLogs {},
     WatchJobs {},
     ResumeJob {
         id: String,
@@ -327,6 +328,16 @@ enum Command {
         review: bool,
     },
     JobAis {
+        id: String,
+    },
+    ReviewPlaces {
+        id: String,
+        files: Vec<String>,
+    },
+    JobFacts {
+        id: String,
+    },
+    JobSamples {
         id: String,
     },
     TakeStep {
@@ -714,6 +725,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         Storage {} => reply.finish(backend.storage().await),
         ClearCache {} => reply.finish(backend.clear_cache().await),
         OpenDataFolder {} => reply.finish(backend.open_data_folder().await),
+        OpenLogs {} => reply.finish(backend.open_logs().await),
         WatchJobs {} => {
             let events = reply.clone();
             reply.finish(backend.watch_jobs(move |event| events.event(event)).await);
@@ -722,6 +734,9 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ReviewJob { id, order } => reply.finish(backend.review_job(id, order).await),
         JobQuote { id, scope, review } => reply.finish(backend.job_quote(id, scope, review).await),
         JobAis { id } => reply.finish(backend.job_ais(id).await),
+        ReviewPlaces { id, files } => reply.finish(backend.review_places(id, files).await),
+        JobFacts { id } => reply.finish(backend.job_facts(id).await),
+        JobSamples { id } => reply.finish(backend.job_samples(id).await),
         TakeStep {
             id,
             step,
@@ -974,6 +989,7 @@ async fn run() -> Result<(), String> {
         data.display()
     );
 
+    backend.keep_log();
     tokio::spawn(backend.clone().keep_going());
     let mut input = BufReader::new(tokio::io::stdin());
     let (out, mut lines) = mpsc::unbounded_channel::<Vec<u8>>();

@@ -22,7 +22,9 @@ use moru_desktop::{
 };
 use moru_desktop::{ClaudeAccount, ClaudeStep, CodexAccount, CodexStep};
 use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
-use moru_desktop::{FinishStep, JobAi, JobScope, JobsEvent, Order, Quote, SeenPrice};
+use moru_desktop::{
+    FinishStep, JobAi, JobFacts, JobScope, JobsEvent, Order, Quote, ReviewPlaces, Sample, SeenPrice,
+};
 use moru_desktop::{LauncherId, LauncherList};
 use moru_desktop::{MapCopy, SharedMap};
 use moru_desktop::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
@@ -116,7 +118,7 @@ impl Shell for NativeShell {
             .body(body)
             .show()
         {
-            eprintln!("warning: a notification was not shown: {error}");
+            moru_core::warn!("a notification was not shown: {error}");
         }
     }
 
@@ -267,6 +269,9 @@ commands! {
     review_job(id: String, order: Order) -> Job;
     job_quote(id: String, scope: Option<Scope>, review: bool) -> Quote;
     job_ais(id: String) -> Vec<JobAi>;
+    review_places(id: String, files: Vec<String>) -> ReviewPlaces;
+    job_facts(id: String) -> JobFacts;
+    job_samples(id: String) -> Vec<Sample>;
     retranslate_quote(id: String, rows: Vec<RowId>) -> Quote;
     take_step(id: String, step: FinishStep, game_closed: bool) -> Job;
     relocate_job(id: String) -> Option<Job>;
@@ -279,6 +284,7 @@ commands! {
     storage() -> Storage;
     clear_cache() -> Storage;
     open_data_folder() -> ();
+    open_logs() -> ();
 }
 
 /// Tells the window about every job until another window asks.
@@ -533,6 +539,7 @@ fn main() -> std::process::ExitCode {
             })();
             let workbench = backend.as_ref().ok().cloned();
             if let Some(workbench) = workbench.clone() {
+                workbench.keep_log();
                 // Jobs go on by themselves from here, whatever the window does.
                 tauri::async_runtime::spawn(workbench.keep_going());
             }
@@ -670,6 +677,9 @@ fn main() -> std::process::ExitCode {
             review_job,
             job_quote,
             job_ais,
+            review_places,
+            job_facts,
+            job_samples,
             retranslate_quote,
             take_step,
             relocate_job,
@@ -682,6 +692,7 @@ fn main() -> std::process::ExitCode {
             storage,
             clear_cache,
             open_data_folder,
+            open_logs,
             watch_jobs,
         ])
         .build(context)

@@ -375,7 +375,7 @@ impl Workbench {
             let waits =
                 After::load(&job.dir).is_some_and(|after| after.share.state == StepState::Todo);
             if waits && let Err(error) = self.drop_step(&job, FinishStep::Share) {
-                eprintln!("warning: {id} may still be shared: {error}");
+                moru_core::warn!("{id} may still be shared: {error}");
             }
         }
     }
@@ -577,6 +577,11 @@ impl Workbench {
             FinishStep::Share => self.share(&job, lease).await,
         };
         lock(&self.0.finishing.doing).remove(&doing);
+        if let Taken::Failed(error) | Taken::Wait(_, Some(error), _) = &taken {
+            self.0.logs.line(format_args!(
+                "job {id}: {kind:?} did not go through: {error}"
+            ));
+        }
         let kept = After::load(&job.dir).map_or(Ok(()), |mut after| {
             if let Taken::Copied(copy) = &taken {
                 after.copy = Some(copy.clone());
@@ -585,7 +590,7 @@ impl Workbench {
             after.save(&job.dir)
         });
         if let Err(error) = kept {
-            eprintln!("warning: how {id} went on could not be saved: {error}");
+            moru_core::warn!("how {id} went on could not be saved: {error}");
         }
         self.tell_job(id);
     }
@@ -676,7 +681,7 @@ impl Workbench {
                 .report_run(job, found.failed, found.unsupported, &found.hardcoded)
                 .await
         {
-            eprintln!("warning: the run's report did not reach moru.gg: {error}");
+            moru_core::warn!("the run's report did not reach moru.gg: {error}");
         }
         Taken::Done
     }
@@ -701,7 +706,7 @@ impl Workbench {
         self.notify_finished(&job, &view);
         after.told = true;
         if let Err(error) = after.save(&job.dir) {
-            eprintln!("warning: that {id} was told could not be saved: {error}");
+            moru_core::warn!("that {id} was told could not be saved: {error}");
         }
     }
 }

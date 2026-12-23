@@ -1,4 +1,4 @@
-import type { Locale, MapInfo, MapReason } from './ipc';
+import type { Locale, MapInfo, MapReason, MapScene } from './ipc';
 
 const index = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 } as const;
 type Words = readonly [string, string, string, string];
@@ -17,7 +17,6 @@ const words = {
   saveZip: ['ZIP으로 저장', 'Save as a ZIP', 'ZIP として保存', '保存为 ZIP'],
   saving: ['번역한 맵 저장 중', 'Saving the translated map', '翻訳したマップを保存中', '正在保存译后地图'],
   saved: ['번역한 맵을 저장했어요', 'Translated map saved', '翻訳したマップを保存しました', '译后地图已保存'],
-  notPublic: ['맵 번역 · 공개 안 함', 'Map · Not published', 'マップの翻訳 · 公開しない', '地图翻译 · 不发布'],
 } satisfies Record<string, Words>;
 
 /** What holds a text, by the names a scan counts under. */
@@ -53,7 +52,8 @@ const reasons: Record<MapReason, Words> = {
 };
 
 /** Errors by their code: the cause, and what to do. */
-const causes: Record<string, Words> = {
+export const mapCauses = {
+  'world-large': ['맵이 손상된 것 같아요. 풀었을 때 크기가 터무니없이 큰 파일이 들어 있어요.', 'This map looks damaged: a file in it would unpack to an impossible size.', 'マップが壊れているようです。展開すると異常に大きくなるファイルが入っています。', '地图似乎已损坏：其中有文件解压后大小异常。'],
   'world-invalid': ['Java 월드가 아니에요. level.dat이 든 폴더나 ZIP을 골라 주세요.', 'This is not a Java world. Choose a folder or ZIP that has level.dat.', 'Java 版のワールドではありません。level.dat のあるフォルダーか ZIP を選んでください。', '这不是 Java 版世界。请选择包含 level.dat 的文件夹或 ZIP。'],
   'world-bedrock': ['베드락 월드예요. Java 에디션 맵을 골라 주세요.', 'This is a Bedrock world. Choose a Java Edition map.', '統合版のワールドです。Java 版のマップを選んでください。', '这是基岩版世界。请选择 Java 版地图。'],
   'world-several': ['월드가 여러 개예요. 번역할 월드 폴더 하나를 골라 주세요.', 'There are several worlds here. Choose one world folder.', 'ワールドが複数あります。翻訳するワールドのフォルダーを 1 つ選んでください。', '这里有多个世界。请选择其中一个世界文件夹。'],
@@ -62,7 +62,7 @@ const causes: Record<string, Words> = {
   'world-changed': ['읽는 동안 맵 파일이 바뀌었어요. 마인크래프트를 닫고 다시 시도해 주세요.', 'The map changed while it was read. Close Minecraft and try again.', '読み込み中にマップのファイルが変わりました。Minecraft を閉じて再試行してください。', '读取期间地图文件发生了变化。请关闭 Minecraft 后重试。'],
   'world-limit': ['맵이 너무 커요. 파일 20만 개, 64GB까지 읽을 수 있어요.', 'The map is too large: up to 200,000 files and 64 GB can be read.', 'マップが大きすぎます。読み込めるのは 20 万ファイル、64 GB までです。', '地图过大。最多可读取 20 万个文件、64 GB。'],
   'world-destination': ['여기에는 저장할 수 없어요. 맵 밖에 있는 다른 폴더를 골라 주세요.', 'The copy can’t be saved here. Choose another folder outside the map.', 'ここには保存できません。マップの外にある別のフォルダーを選んでください。', '无法保存到此处。请选择地图之外的其他文件夹。'],
-};
+} satisfies Record<string, Words>;
 
 /** Lists of a map's rows, by the first part of their path. */
 const lists: Record<string, Words> = {
@@ -120,5 +120,18 @@ export function mapReason(reason: MapReason, locale: Locale): string {
 /** An error's cause and way out, in the person's language; null when it is not about a map. */
 export function mapCause(detail: string, locale: Locale): string | null {
   const code = /^(world-[a-z]+):/.exec(detail)?.[1];
-  return code && Object.hasOwn(causes, code) ? causes[code]![index[locale]] : null;
+  return code && Object.hasOwn(mapCauses, code) ? mapCauses[code as keyof typeof mapCauses][index[locale]] : null;
+}
+
+/** 「표지판 · 120 64 -30」: where a map shows a scene; null when nothing says it. */
+export function sceneName({ shown }: MapScene, locale: Locale): string | null {
+  const place = shown?.[0];
+  if (!place) return null;
+  const holder = Object.hasOwn(sources, place.holder) ? sources[place.holder]![index[locale]] : place.holder;
+  const at = place.at ?? place.block?.at;
+  const world = place.dimension ?? place.block?.dimension;
+  const named = world?.replace('minecraft:', '');
+  const dimension = named && named !== 'overworld' ? Object.hasOwn(dimensions, named) ? dimensions[named]![index[locale]] : named : null;
+  const file = place.file?.split('/').slice(-2).join('/').replace(/\.[^.]+$/, '');
+  return [holder, dimension, at?.join(' ') ?? file].filter(Boolean).join(' · ');
 }

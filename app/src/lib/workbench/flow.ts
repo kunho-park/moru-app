@@ -1,7 +1,8 @@
 import type { Range } from './flowFigures';
+import type { OpenReason } from './reviewText';
 import type {
-  AiConnection, CodexStep, ExistingTranslation, JobNeed, LauncherId, LeftOut, MapInfo, Preset, PreviousPreview, RowId, Scope, ScopeUnit, SharedMap,
-  SignInCause, SpeechLevel, TermStyle, TextKind,
+  AiConnection, Brief, CodexStep, ExistingTranslation, JobNeed, LauncherId, LeftOut, MapInfo, PlanUse, Preset, PreviousPreview, RowId, Sample, Scope,
+  ScopeUnit, SharedMap, SignInCause, SpeechLevel, TermStyle, TextKind,
 } from './ipc';
 
 // What each step of a translation shows and can do. It holds facts and codes, never words or markup: a screen draws a
@@ -222,6 +223,11 @@ export type WorkView = {
   /** The newest first. */
   live: LiveLine[];
   fixes: number;
+  /** What was made out about the pack; null until then. A model wrote it, in English. */
+  brief: Brief | null;
+  /** Names with one translation everywhere, the last settled first, and all there are. */
+  names: { source: string; target: string }[];
+  decided: number;
   cost: Cost & { spentUsd: number };
   /** The model that took over, by what it does. */
   switched: Partial<Record<'translate' | 'terms' | 'review', string>>;
@@ -273,7 +279,10 @@ export type DoneView = {
     left: number;
   } | null;
   /** What stays in the source language, by file, and why. `first`: the row review opens at. */
-  left: { file: string; lines: number; reason: string; first: RowId }[];
+  left: { file: string; lines: number; reason: string; kind: OpenReason; first: RowId }[];
+  /** A few finished lines worth showing. */
+  samples: Sample[];
+  planUse: PlanUse[];
   /** Translated by 2.0, or without a full review: a reviewer can still read all of it. */
   unreviewed: boolean;
   /** What reviewing it all, or translating what is left again, comes to. */

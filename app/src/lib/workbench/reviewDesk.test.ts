@@ -4,6 +4,8 @@ import { compileModule } from 'svelte/compiler';
 import type * as Reactivity from 'svelte/reactivity';
 import { rowKey, type DesktopClient, type Quote, type RetranslateEvent, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
 
+import { sceneName } from './mapCopy';
+
 // Compile runes modules (`*.svelte.ts`) so the real review desk runs here.
 plugin({
   name: 'svelte-runes',
@@ -51,8 +53,24 @@ test('what was changed before is read first, and what the reviewers corrected is
   const fixed = (n: number, category: 'style' | 'terminology'): ReviewRow => ({ ...row(n), corrected: { before: `전 ${n}`, category, reason: null, model: 'ollama/test' } });
   const { desk: d, calls } = desk([row(0), fixed(1, 'style'), fixed(2, 'terminology'), fixed(3, 'style')]);
   await d.reload();
-  expect(calls.map(call => call.command)).toEqual(['review_batches', 'review_rows']);
+  expect(calls.map(call => call.command)).toEqual(['review_batches', 'review_rows', 'review_places']);
   expect([...d.corrected].map(([category, rows]) => [category, rows.length])).toEqual([['style', 2], ['terminology', 1]]);
+});
+
+test('a row is of the mod that names itself, and a map’s rows are in the scene that shows them', async () => {
+  const sign = 'level.dat!/signs/overworld';
+  const listed = [row(0), { ...row(1), id: { file: sign, key: '1_64_1.front', source_digest: 'a' } }, { ...row(2), id: { file: sign, key: '9_64_9.front', source_digest: 'b' } }];
+  const { desk: d } = desk(listed);
+  const read = d.client.call.bind(d.client);
+  Object.assign(d.client, { call: (command: string, args: { files: string[] }) => command !== 'review_places' ? read(command as never, args as never) : Promise.resolve({
+    files: args.files.map(file => file === sign ? { name: null, kind: 'world' } : { name: 'FTB Quests', kind: 'quests' }),
+    scenes: [{ id: 's', kind: 'world', rows: [{ file: sign, key: '9_64_9.front' }], shown: [{ row: 0, holder: 'signs', dimension: 'minecraft:the_nether', at: [9, 64, 9] }] }],
+  }) });
+  await d.reload();
+  await Bun.sleep(0);
+  expect(d.places.get(listed[0]!.id.file)).toEqual({ name: 'FTB Quests', kind: 'quests' });
+  expect(d.rows.map(row => d.sceneAt(row))).toEqual([undefined, undefined, 0]);
+  expect((['ko', 'en'] as const).map(locale => sceneName(d.scenes[0]!, locale))).toEqual(['표지판 · 네더 · 9 64 9', 'Signs · Nether · 9 64 9']);
 });
 
 test('translating rows again asks for more than a press may spend by showing the price first', async () => {

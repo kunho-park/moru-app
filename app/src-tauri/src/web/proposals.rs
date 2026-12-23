@@ -350,7 +350,7 @@ impl Workbench {
                 Ok(None) => continue,
                 Err(error) => {
                     // A review in progress holds the job; the next round asks again.
-                    eprintln!("warning: term proposals of job {id} were not prepared: {error}");
+                    moru_core::warn!("term proposals of job {id} were not prepared: {error}");
                     continue;
                 }
             };
@@ -364,7 +364,7 @@ impl Workbench {
             match blocking(move || this.settle_batch(&job, made_ms, outcome)).await {
                 Ok(term_proposals) => updates.push(ProposalUpdate { id, term_proposals }),
                 Err(error) => {
-                    eprintln!("warning: term proposals of job {id} were not saved: {error}")
+                    moru_core::warn!("term proposals of job {id} were not saved: {error}")
                 }
             }
             if later {

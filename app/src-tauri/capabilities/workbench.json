@@ -29,7 +29,7 @@
     "allow-previous-translation", "allow-chat",
     "allow-chat-reply", "allow-chat-cancel", "allow-update-watch", "allow-update-install",
     "allow-scope-preview", "allow-job-scope", "allow-set-job-scope", "allow-set-auto-resume",
-    "allow-cancel-scan", "allow-shared-packs", "allow-take-existing", "allow-review-job", "allow-job-quote", "allow-job-ais", "allow-retranslate-quote", "allow-take-step", "allow-relocate-job", "allow-shared-map", "allow-take-map",
-    "allow-ai-connections", "allow-use-ai", "allow-play-options", "allow-play", "allow-storage", "allow-clear-cache", "allow-open-data-folder", "allow-watch-jobs"
+    "allow-cancel-scan", "allow-shared-packs", "allow-take-existing", "allow-review-job", "allow-job-quote", "allow-job-ais", "allow-review-places", "allow-job-facts", "allow-job-samples", "allow-retranslate-quote", "allow-take-step", "allow-relocate-job", "allow-shared-map", "allow-take-map",
+    "allow-ai-connections", "allow-use-ai", "allow-play-options", "allow-play", "allow-storage", "allow-clear-cache", "allow-open-data-folder", "allow-open-logs", "allow-watch-jobs"
   ]
 }

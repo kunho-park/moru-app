@@ -113,6 +113,18 @@ impl Chains {
             .flat_map(|role| self.of(role).iter().map(move |member| (role, member)))
     }
 
+    /// The subscriptions it may use.
+    pub(super) fn plans(&self) -> Vec<String> {
+        let mut plans: Vec<String> = self
+            .members()
+            .filter(|(_, (model, _))| pays_for(model) == Pays::Plan)
+            .map(|(_, (model, _))| model.provider.clone())
+            .collect();
+        plans.sort_unstable();
+        plans.dedup();
+        plans
+    }
+
     pub(super) fn pays(&self) -> Pays {
         self.members()
             .map(|(_, (model, _))| pays_for(model))

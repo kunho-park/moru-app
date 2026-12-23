@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::budget::{Chains, Member};
 use super::order::{Approved, LIMIT_UNHELD, NEEDS_APPROVAL, Order, PRICE_UNSEEN, Was, by_hand};
+use super::plan_use::Meters;
 use super::quotes::Pays;
 use super::*;
 use crate::locations::identity::pack_identity;
@@ -495,7 +496,7 @@ impl<'a> Run<'a> {
         // and nothing about it is new.
         if translated.completed {
             if let Err(error) = self.wb.propose_finished(&job) {
-                eprintln!("warning: the job's terms will not be offered to moru.gg: {error}");
+                moru_core::warn!("the job's terms will not be offered to moru.gg: {error}");
             }
             self.wb.begin_after(&job, &translated)?;
         }
@@ -620,6 +621,7 @@ impl Run<'_> {
         let store = GlossaryStore::new(self.wb.0.data.join("glossaries"));
         let dir = job.dir.clone();
         let again = AtomicBool::new(Approved::load(&dir).is_some_and(|approved| approved.again));
+        let meters = Meters::new(chains.plans(), now_ms());
         let outcome = self
             .runtime
             .block_on(moru_translate::run_whole_job(
@@ -634,6 +636,9 @@ impl Run<'_> {
                     memory,
                     control: &self.control,
                     events: &|event| {
+                        if matches!(event, LaneEvent::Usage { .. }) {
+                            meters.look();
+                        }
                         let reads = matches!(
                             event,
                             LaneEvent::Stage {
@@ -662,7 +667,11 @@ impl Run<'_> {
                     merger: model(3),
                 },
             ))
-            .map_err(detail)?;
+            .map_err(detail);
+        if let Err(error) = meters.keep(&dir) {
+            moru_core::warn!("what the job took of the plan was not kept: {error}");
+        }
+        let outcome = outcome?;
         budget::note_reached(job, &self.control)?;
         Ok(Some(Translated {
             completed: outcome.stop == Stop::Completed,
@@ -733,6 +742,7 @@ impl Run<'_> {
         options.left_out.clone_from(&scan.left_out);
         options.minecraft_version.clone_from(&scan.version);
         job.save().map_err(detail)?;
+        keep_places(&job.dir, &scan);
         Ok(Some(scan))
     }
 

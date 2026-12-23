@@ -290,8 +290,9 @@ pub struct UnitFile {
     pub work: FileWork,
 }
 
-/// The folder or archive a scan path belongs to, as the start of the path.
-fn root(path: &str) -> &str {
+/// The folder or archive a scan path belongs to, as the start of the path: a
+/// [`Unit`]'s `root`.
+pub fn root(path: &str) -> &str {
     if let Some(list) = path.strip_prefix(world::ROWS_ROOT) {
         let below = list.find('/').map_or(0, |at| list.len() - at - 1);
         return &path[..path.len() - below];

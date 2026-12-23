@@ -52,31 +52,25 @@
   let termsLoaded = $state(false);
   let termsError = $state<string | null>(null);
 
-  function inferKind(file: string): TextKind {
-    if (file.startsWith('level.dat!/') || file.startsWith('world/')) return 'world';
-    if (/quest|ftbquests/i.test(file)) return 'quests';
-    if (/patchouli|book|guide/i.test(file)) return 'books';
-    if (/kubejs|script/i.test(file)) return 'scripts';
-    if (/fancymenu|menu/i.test(file)) return 'menus';
-    if (/advancement|data\//i.test(file)) return 'data';
-    return 'language';
-  }
+  const kindOf = (file: string): TextKind => d?.places.get(file)?.kind ?? (file.startsWith('level.dat!/') ? 'world' : 'language');
+  /** The mod by the name it gives itself, else the file's own. */
+  const nameOf = (file: string) => d?.places.get(file)?.name ?? mapList(file, wb.locale) ?? laneName(file, wb.locale);
 
   let fileOptions = $derived.by(() => {
     if (!d) return [];
     const counts = new Map<string, number>();
-    for (const r of d.rows) counts.set(r.id.file, (counts.get(r.id.file) ?? 0) + 1);
-    return [...counts.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 120)
-      .map(([file, count]) => ({ file, label: mapList(file, wb.locale) ?? laneName(file, wb.locale), count }));
+    for (const r of d.rows) {
+      const name = nameOf(r.id.file);
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([name, count]) => ({ name, count }));
   });
 
   let kindOptions = $derived.by(() => {
     if (!d) return [];
     const counts = new Map<TextKind, number>();
     for (const r of d.rows) {
-      const k = inferKind(r.id.file);
+      const k = kindOf(r.id.file);
       counts.set(k, (counts.get(k) ?? 0) + 1);
     }
     return [...counts.entries()].sort((a, b) => b[1] - a[1]);
@@ -85,11 +79,13 @@
   let refinedRows = $derived.by(() => {
     if (!d) return [];
     let list = d.filtered;
-    if (fileFilter !== 'all') list = list.filter((r) => r.id.file === fileFilter);
-    if (kindFilter !== 'all') list = list.filter((r) => inferKind(r.id.file) === kindFilter);
+    if (fileFilter !== 'all') list = list.filter((r) => nameOf(r.id.file) === fileFilter);
+    if (kindFilter !== 'all') list = list.filter((r) => kindOf(r.id.file) === kindFilter);
     if (deskTab === 'map') {
-      const mapRows = list.filter((r) => inferKind(r.id.file) === 'world');
-      if (mapRows.length > 0) list = mapRows;
+      // As a player meets them: scene by scene, what is in none at the end.
+      const desk = d;
+      const at = (r: ReviewRow) => desk.sceneAt(r) ?? Infinity;
+      list = list.filter((r) => kindOf(r.id.file) === 'world').toSorted((a, b) => (at(a) < at(b) ? -1 : at(a) > at(b) ? 1 : 0));
     }
     return list;
   });
@@ -280,8 +276,8 @@
       {#if fileOptions.length > 1}
         <select class="select-input" aria-label={f.revAllMods} bind:value={fileFilter} onchange={() => { page = 0; focusIdx = 0; }}>
           <option value="all">{f.revAllMods}</option>
-          {#each fileOptions as opt (opt.file)}
-            <option value={opt.file}>{opt.label} ({wb.number(opt.count)})</option>
+          {#each fileOptions as { name, count } (name)}
+            <option value={name}>{name} ({wb.number(count)})</option>
           {/each}
         </select>
       {/if}

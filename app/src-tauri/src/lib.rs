@@ -9,6 +9,7 @@ mod existing;
 mod jobs;
 mod launchers;
 mod locations;
+mod logs;
 mod maps;
 mod models;
 mod picture_models;
@@ -52,8 +53,9 @@ pub use claude_code::{ClaudeAccount, ClaudePays, ClaudeState, ClaudeStep};
 pub use codex::{CodexAccount, CodexStep};
 pub use existing::ExistingTranslation;
 pub use jobs::{
-    ExportResult, FinishStep, JobAi, JobDeletion, JobEvent, JobResult, JobScope, JobsEvent, Order,
-    PreviousPreview, Quote, ScanEvent, ScanSummary, ScopePreview, SeenPrice,
+    ExportResult, FinishStep, JobAi, JobDeletion, JobEvent, JobFacts, JobResult, JobScope,
+    JobsEvent, Order, PreviousPreview, Quote, ReviewPlaces, Sample, ScanEvent, ScanSummary,
+    ScopePreview, SeenPrice,
 };
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
@@ -407,6 +409,8 @@ pub struct Job {
     taken: Option<Taken>,
     /// It goes into the game it came from by itself.
     apply: bool,
+    /// What it took of the limits of the plans that translated it.
+    plan_use: Vec<jobs::PlanUse>,
 }
 
 /// Each lease's key, with the control of one that is a run.
@@ -426,6 +430,7 @@ struct Inner {
     map_patch: maps::KeptPatch,
     keeper: jobs::Keeper,
     finishing: jobs::Finishing,
+    logs: logs::Logs,
     /// Held while a job is made, so two clicks make one.
     starting: Mutex<()>,
     launcher_gate: Mutex<launchers::MetadataCache>,
@@ -504,6 +509,7 @@ impl Workbench {
             &preferences.settings.claude_path,
         );
         Ok(Self(Arc::new(Inner {
+            logs: logs::Logs::new(&data),
             data,
             environment,
             shell,
@@ -992,6 +998,7 @@ impl Workbench {
             taken: taken::taken(job),
             apply: job.record.options.apply,
             after: self.after_view(job),
+            plan_use: jobs::plan_use(job),
         })
     }
 

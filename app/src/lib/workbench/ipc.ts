@@ -175,6 +175,8 @@ export type Job = {
   taken: { pack_id: string; url: string } | null;
   /** It goes into its game by itself. */
   apply: boolean;
+  /** What it took of a plan's limits, in percent, where its provider says: the person's own use counts too. */
+  plan_use?: PlanUse[];
   created_ms: number;
   updated_ms: number;
 };
@@ -499,6 +501,23 @@ export type AiConnection = {
 export type SharedMap = {
   id: string; name: string; version: string | null; url: string; exact: boolean; lines: number; of: number; author: string | null; downloads: number;
 };
+export type PlanUse = { provider: string; session: number | null; week: number | null };
+/** What everyone who worked on a job was told about its pack, by a model in English; `how` quotes the target language.
+ * `told`: the pack in a sentence for the person, in the target language, where the run wrote one. */
+export type Brief = { about: string; told?: string; voices: Voice[]; rules: string[] };
+/** `name`: who speaks, in the target language, where the run wrote it; `who` is for the models. */
+export type Voice = { who: string; name?: string; how: string };
+export type JobFacts = { brief: Brief | null; names: { source: string; target: string }[]; decided: number };
+/** A finished line worth showing. `dialogue` is a map's, `name` an item, a block or a creature. */
+export type Sample = { kind: 'quest' | 'dialogue' | 'book' | 'name' | 'line'; file: string; key: string; source: string; text: string };
+/** One place a map shows a row (`row` is its place in the scene): what holds it, and where. */
+export type Shown = {
+  row: number; holder: string; dimension?: string; at?: [number, number, number]; back?: boolean; file?: string; line?: number;
+  block?: { dimension: string; at: [number, number, number] }; to?: string;
+};
+export type MapScene = { id: string; kind: string; rows: { file: string; key: string }[]; shown?: Shown[] };
+/** `files`: in the order they were asked for. */
+export type ReviewPlaces = { files: { name: string | null; kind: TextKind }[]; scenes: MapScene[] };
 /** An AI that can go on with a job, and what is left at its price. */
 export type JobAi = AiConnection & { crew: JobCrew; quote: Quote };
 /** What a job waits for that only the person can put right: a price nobody showed them, the cap that was reached, the
@@ -569,6 +588,10 @@ type Commands = {
   /** Read a finished translation over again. */
   review_job: [JobArg & { order: Order }, Job];
   job_quote: [JobArg & { scope: Scope | null; review: boolean }, Quote];
+  /** The mod each of `files` is of and what its text is for, and a map's scenes. */
+  review_places: [JobArg & { files: string[] }, ReviewPlaces];
+  job_facts: [JobArg, JobFacts];
+  job_samples: [JobArg, Sample[]];
   /** Who else here can go on with a job that stopped. */
   job_ais: [JobArg, JobAi[]];
   /** `gameClosed`: the person's own word. */
@@ -588,6 +611,7 @@ type Commands = {
   storage: [Empty, Storage];
   clear_cache: [Empty, Storage];
   open_data_folder: [Empty, null];
+  open_logs: [Empty, null];
   pause_job: [JobArg, null];
   cancel_job: [JobArg, null];
   /** `id` is the run's control id, like `pause_job`'s. */

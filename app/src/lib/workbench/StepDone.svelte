@@ -3,13 +3,12 @@
   import type { Flow } from './flow';
   import { flowCopy, fmt, problemText } from './flowCopy';
   import { price, usd } from './flowFigures';
-  import { donePrimaryAction, formatOfferPrice } from './flowView';
+  import { donePrimaryAction, formatOfferPrice, planUseLine } from './flowView';
   import type { Locale } from './ipc';
   import { laneName } from './laneFiles.svelte';
   import { loaderLabel } from './launcherCopy';
   import PackAvatar from './PackAvatar.svelte';
   import RawError from './RawError.svelte';
-  import { reviewCopy } from './reviewCopy';
 
   let {
     flow,
@@ -26,7 +25,6 @@
   } = $props();
 
   let t = $derived(flowCopy(locale));
-  let rev = $derived(reviewCopy(locale));
   let done = $derived(flow.done);
   let num = $derived(new Intl.NumberFormat(locale));
   let action = $derived(done ? donePrimaryAction(done, locale, t) : null);
@@ -37,11 +35,6 @@
     const p = done.job.pack;
     return [p.version, loaderLabel(p.loader, p.minecraft), p.minecraft ? `MC ${p.minecraft}` : null].filter(Boolean).join(' · ');
   });
-
-  function reasonLabel(reason: string): string {
-    if (Object.hasOwn(rev, reason)) return rev[reason as keyof typeof rev];
-    return reason;
-  }
 
   function runAction(kind: NonNullable<typeof action>['kind'] | NonNullable<typeof action>['secondaryKind']) {
     if (!kind || !done) return;
@@ -235,7 +228,7 @@
               <div class="kv-row">
                 <div class="left-item">
                   <strong title={item.file}>{laneName(item.file, locale)}</strong>
-                  <span class="fact-line">{reasonLabel(item.reason)}</span>
+                  <span class="fact-line">{t[`reason_${item.kind}`]}</span>
                 </div>
                 <span class="pill pill-warn">{num.format(item.lines)}</span>
               </div>
@@ -318,7 +311,7 @@
           {#if done.payer.kind === 'free'}
             {t.spentFree}
           {:else if done.payer.kind === 'plan'}
-            {t.spentPlan}
+            {planUseLine(done.planUse, t) || t.spentPlan}
           {:else}
             {@const p = price(done.spentUsd, locale)}
             {fmt(t.spentFinal, { about: p.about, usd: p.usd })}

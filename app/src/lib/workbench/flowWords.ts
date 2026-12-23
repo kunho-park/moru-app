@@ -1,3 +1,5 @@
+import { mapCauses } from './mapCopy';
+
 // More of the flow's words, in the order of the languages: ko, en, ja, zh-CN.
 
 type Entry = readonly [string, string, string, string];
@@ -21,14 +23,15 @@ export const problemWords = {
   prob_launcher_missing: ['런처를 찾지 못했어요. 런처를 직접 켜 주세요.', 'The launcher was not found. Open it yourself.', 'ランチャーが見つかりません。ご自身で起動してください。', '未找到启动器。请手动打开。'],
   prob_game_running: ['마인크래프트가 켜져 있어요. 게임을 끄고 다시 눌러 주세요.', 'Minecraft is running. Close it and press again.', 'Minecraft が起動中です。終了してからもう一度押してください。', 'Minecraft 正在运行。请关闭后再次点击。'],
   prob_game_unsure: ['마인크래프트가 꺼져 있는지 알 수 없어요. 꺼져 있으면 다시 눌러 주세요.', 'It is not clear whether Minecraft is closed. Press again if it is.', 'Minecraft が終了しているか確認できません。終了していればもう一度押してください。', '无法确认 Minecraft 是否已关闭。如已关闭请再次点击。'],
-  prob_world: ['여기에서 마인크래프트 Java 월드를 찾지 못했어요. 월드 폴더나 맵 ZIP을 골라 주세요.', 'No Minecraft Java world was found here. Choose a world folder or a map ZIP.', 'ここに Minecraft Java のワールドが見つかりません。ワールドフォルダーかマップの ZIP を選んでください。', '此处没有 Minecraft Java 世界。请选择世界文件夹或地图 ZIP。'],
-  prob_world_several: ['월드가 여러 개 들어 있어요. 그중 한 월드의 폴더를 골라 주세요.', 'There is more than one world here. Choose the folder of one of them.', 'ワールドが複数あります。そのうち 1 つのフォルダーを選んでください。', '其中包含多个世界。请选择其中一个世界的文件夹。'],
-  prob_world_open: ['마인크래프트에서 열려 있는 월드예요. 월드에서 나온 뒤 다시 골라 주세요.', 'This world is open in Minecraft. Leave it and choose it again.', 'Minecraft で開いているワールドです。ワールドから出てからもう一度選んでください。', '该世界正在 Minecraft 中打开。请退出世界后重新选择。'],
-  prob_world_old: ['너무 오래된 월드예요. 지금의 마인크래프트에서 한 번 열었다가 다시 골라 주세요.', 'This world is too old. Open it once in a current Minecraft and choose it again.', '古すぎるワールドです。現在の Minecraft で一度開いてからもう一度選んでください。', '该世界过于陈旧。请先用当前版本的 Minecraft 打开一次再选择。'],
-  prob_world_bedrock: ['베드록 에디션 월드는 번역할 수 없어요. Java 에디션 월드를 골라 주세요.', 'Bedrock Edition worlds cannot be translated. Choose a Java Edition world.', '統合版（Bedrock）のワールドは翻訳できません。Java 版のワールドを選んでください。', '无法翻译基岩版世界。请选择 Java 版世界。'],
-  prob_world_large: ['맵이 너무 커서 읽을 수 없어요.', 'This map is too large to read.', 'マップが大きすぎて読み込めません。', '地图过大，无法读取。'],
-  prob_world_changed: ['번역하는 동안 맵이 바뀌었어요. 다시 시도해 주세요.', 'The map changed in the meantime. Try again.', '途中でマップが変わりました。もう一度お試しください。', '期间地图发生了变化。请重试。'],
-  prob_world_destination: ['번역한 맵을 저장하지 못했어요. 남은 공간과 폴더 권한을 확인해 주세요.', 'The translated map could not be saved. Check the free space and the folder permissions.', '翻訳したマップを保存できませんでした。空き容量とフォルダーの権限を確認してください。', '无法保存译后地图。请检查剩余空间和文件夹权限。'],
+  prob_world: mapCauses['world-invalid'],
+  prob_world_several: mapCauses['world-several'],
+  prob_world_open: mapCauses['world-open'],
+  prob_world_old: mapCauses['world-old'],
+  prob_world_bedrock: mapCauses['world-bedrock'],
+  prob_world_large: mapCauses['world-large'],
+  prob_world_limit: mapCauses['world-limit'],
+  prob_world_changed: mapCauses['world-changed'],
+  prob_world_destination: mapCauses['world-destination'],
   prob_signin: ['AI 로그인을 확인하지 못했어요. 다시 로그인해 주세요.', 'The AI sign-in could not be used. Sign in again.', 'AI のログインを確認できませんでした。もう一度ログインしてください。', '无法使用 AI 登录。请重新登录。'],
   prob_refused_program: ['{file} 때문에 moru.gg가 받지 않았어요. 프로그램이나 모드는 올릴 수 없어요.', 'moru.gg did not take it because of {file}. Programs and mods cannot be uploaded.', '{file} が含まれるため moru.gg に受け付けられませんでした。プログラムと Mod はアップロードできません。', '由于包含 {file}，moru.gg 未接受。不能上传程序和模组。'],
   prob_refused_path: ['{file} 파일이 압축 밖의 폴더를 가리켜 moru.gg가 받지 않았어요.', 'moru.gg did not take it: {file} would unpack outside its folder.', '{file} がフォルダーの外に展開されるため、moru.gg に受け付けられませんでした。', '{file} 会解压到文件夹之外，moru.gg 未接受。'],
@@ -46,7 +49,7 @@ export const problemKeys: Record<string, keyof typeof problemWords> = {
   'patch-mismatch': 'prob_patch_mismatch', 'other-pack': 'prob_other_pack', 'launcher-missing': 'prob_launcher_missing',
   'game-running': 'prob_game_running', 'game-unsure': 'prob_game_unsure', 'world-invalid': 'prob_world', 'world-several': 'prob_world_several',
   'world-open': 'prob_world_open', 'world-old': 'prob_world_old', 'world-bedrock': 'prob_world_bedrock', 'world-large': 'prob_world_large',
-  'world-limit': 'prob_world_large', 'world-changed': 'prob_world_changed', 'world-destination': 'prob_world_destination',
+  'world-limit': 'prob_world_limit', 'world-changed': 'prob_world_changed', 'world-destination': 'prob_world_destination',
   'refused-program': 'prob_refused_program', 'refused-path': 'prob_refused_path', 'refused-encrypted': 'prob_refused_encrypted',
   'refused-bomb': 'prob_refused_size', 'refused-size': 'prob_refused_size', 'refused-format': 'prob_refused_format', 'refused-other': 'prob_refused_format',
 };
@@ -62,6 +65,23 @@ export const moreWords = {
   sharedMapTakePart: ['있는 번역만 받기', 'Take what is there', 'ある分だけ受け取る', '只获取现有译文'],
   sharedMapRest: ['남은 {n}줄만 번역', 'Translate the {n} lines left', '残り {n} 行だけ翻訳', '只翻译剩余 {n} 行'],
   sharedMapTaking: ['맵 사본을 만들고 있어요', 'Making the translated copy', 'マップのコピーを作っています', '正在生成地图副本'],
+  // Why a line stayed in the source language
+  reason_no_answer: ['쓸 만한 답이 없었어요', 'No usable answer', '使える答えがなかった', '没有可用的回答'],
+  reason_limit: ['한도에 닿았어요', 'Usage limit reached', '利用上限に到達', '达到额度上限'],
+  reason_credit: ['크레딧이 부족했어요', 'Out of credit', 'クレジット不足', '余额不足'],
+  reason_account: ['계정이 거절됐어요', 'Account refused', 'アカウントが拒否された', '账户被拒绝'],
+  reason_unchanged: ['원문과 같아요', 'Same as the source', '原文と同じ', '与原文相同'],
+  reason_name: ['정해 둔 이름과 달라요', 'A settled name differs', '決めた名前と違う', '与既定名称不一致'],
+  reason_length: ['들어갈 자리보다 길어요', 'Too long for its place', '入る場所より長い', '超出可容纳长度'],
+  reason_lines: ['줄 수가 달라요', 'Line breaks differ', '行数が違う', '行数不一致'],
+  reason_marks: ['서식 기호나 변수가 달라요', 'Codes or placeholders differ', '書式コードや変数が違う', '格式代码或变量不一致'],
+  reason_place: ['이 자리에는 쓸 수 없어요', 'Cannot be written there', 'この場所には書けない', '无法写入此处'],
+  reason_source_changed: ['그사이 원문이 바뀌었어요', 'The source changed', '途中で原文が変わった', '原文已更改'],
+  reason_other: ['검사를 통과하지 못했어요', 'Did not pass a check', '検査を通らなかった', '未通过检查'],
+  // What a job took of a plan
+  planSession: ['5시간 한도의 {n}%', '{n}% of the 5-hour limit', '5 時間枠の {n}%', '5 小时额度的 {n}%'],
+  planWeek: ['주간 한도의 {n}%', '{n}% of the weekly limit', '週間枠の {n}%', '每周额度的 {n}%'],
+  setLogs: ['기록 파일', 'Log files', 'ログファイル', '日志文件'],
   takenTitle: ['moru.gg에서 받은 번역이에요', 'This translation came from moru.gg', 'moru.gg から受け取った翻訳です', '此译文来自 moru.gg'],
   stage_place_map: ['맵 사본 만들기', 'Making the map copy', 'マップのコピー作成', '生成地图副本'],
 } satisfies Record<string, Entry>;

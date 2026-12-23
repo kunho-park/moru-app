@@ -790,7 +790,7 @@ impl Workbench {
                 .open_job(&id)
                 .and_then(|job| this.propose_finished(&job))
             {
-                eprintln!("warning: the job's terms will not be offered to moru.gg: {error}");
+                moru_core::warn!("the job's terms will not be offered to moru.gg: {error}");
             }
             Ok(publication)
         })

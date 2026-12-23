@@ -376,6 +376,13 @@ async fn a_finished_map_goes_to_the_site_and_the_next_person_takes_it() {
             Some("번역 §6The Old Castle§r v1.2")
         ]
     );
+    // Where its rows show is the job's own to say.
+    let files: Vec<String> = vec!["level.dat!/functions/story/story".into()];
+    let places = json!(wb.review_places(job.id.clone(), files).await.unwrap());
+    assert_eq!(places["files"], json!([{"name": null, "kind": "world"}]));
+    let shown = &places["scenes"][0]["shown"][0];
+    assert_eq!(shown["holder"], "functions", "{places}");
+    assert_eq!(places["scenes"][0]["about"], "");
     // It is up as it is: another press sends nothing.
     let receipt = wb.publish_job(job.id.clone()).await.unwrap();
     assert!(!receipt.changed);

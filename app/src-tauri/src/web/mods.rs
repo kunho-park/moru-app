@@ -91,7 +91,7 @@ impl Workbench {
             saved.facts.mods = Some(pending.share(&web, &CancellationToken::new()).await);
             let receipt = dir.join(super::RECEIPT_FILE);
             if let Err(error) = blocking(move || write_json(&receipt, &saved)).await {
-                eprintln!("warning: the mod-pack counts were not kept with the receipt: {error}");
+                moru_core::warn!("the mod-pack counts were not kept with the receipt: {error}");
             }
             lock(&this.0.mod_shares.0).remove(&id);
             drop((lease, publishing));

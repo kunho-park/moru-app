@@ -114,6 +114,12 @@ export function formatOfferPrice(cost: Cost, locale: Locale, t: FlowCopy): { pri
   return { primary: t.priceUnknown, secondary: null };
 }
 
+/** 「5시간 한도의 12% · 주간 한도의 2%」, empty when the provider says nothing of it. */
+export function planUseLine(use: DoneView['planUse'], t: FlowCopy): string {
+  const part = (percent: number | null, words: string) => percent === null ? [] : [fmt(words, { n: Math.max(1, Math.round(percent)) })];
+  return use.flatMap(({ session, week }) => [...part(session, t.planSession), ...part(week, t.planWeek)]).join(' · ');
+}
+
 export function formatCapLine(cost: Cost | null, t: FlowCopy): string | null {
   if (!cost) return null;
   if (cost.unpriced) return fmt(t.capLineUnpriced, { model: cost.unpriced });

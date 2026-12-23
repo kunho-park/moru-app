@@ -553,10 +553,7 @@ impl Workbench {
                     state.fixed = true;
                 })
             {
-                eprintln!(
-                    "warning: {} waits for its next look: {error}",
-                    job.record.id
-                );
+                moru_core::warn!("{} waits for its next look: {error}", job.record.id);
             }
         }
         self.0.keeper.runs.notify_one();
@@ -797,7 +794,7 @@ impl Workbench {
         if let Ok(job) = self.open_job(id)
             && let Err(error) = self.keep_auto(&job, |state| *state = state.after(ended, now))
         {
-            eprintln!("warning: when {id} goes on next could not be saved: {error}");
+            moru_core::warn!("when {id} goes on next could not be saved: {error}");
         }
         {
             let mut said = lock(&keeper.said);
@@ -806,6 +803,7 @@ impl Workbench {
             }
             *said = None;
         }
+        self.log_run(id, through, &result);
         match (&result, through) {
             (Ok(result), true) => {
                 // What was decided about its next run is in the view too.
@@ -831,6 +829,21 @@ impl Workbench {
         true
     }
 
+    fn log_run(&self, id: &str, through: bool, result: &Result<JobResult, String>) {
+        let logs = &self.0.logs;
+        match result {
+            Err(error) => logs.line(format_args!("job {id}: run failed: {error}")),
+            Ok(_) if !through => logs.line(format_args!("job {id}: tried, not let through")),
+            Ok(result) => {
+                let Job { state, pause, .. } = &result.job;
+                let why = pause.as_ref().map_or(String::new(), |pause| {
+                    format!(" ({}) {}", pause.reason.as_str(), pause.detail)
+                });
+                logs.line(format_args!("job {id}: {}{why}", state.as_str()));
+            }
+        }
+    }
+
     /// Say once that the job waits for something only the person can do.
     fn tell_need(&self, id: &str) {
         let Ok(job) = self.open_job(id) else { return };
@@ -842,7 +855,7 @@ impl Workbench {
         }
         self.notify_need(&job, what);
         if let Err(error) = self.keep_auto(&job, |state| state.told = Some(what)) {
-            eprintln!("warning: that {id} was told could not be saved: {error}");
+            moru_core::warn!("that {id} was told could not be saved: {error}");
         }
     }
 

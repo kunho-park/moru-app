@@ -40,17 +40,18 @@
   .update-chip {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     min-width: 0;
-    min-height: 24px;
-    padding: 2px 8px;
-    border: 1px solid var(--sage);
+    min-height: 40px;
+    padding: 0 12px;
+    border: 1px solid color-mix(in srgb, var(--sage) 45%, var(--line));
     border-radius: var(--radius-full);
     background: var(--sage-soft);
-    color: var(--fg);
-    font-size: var(--text-2xs);
-    font-weight: 600;
+    color: var(--ok);
+    font-size: var(--fs-xs);
+    font-weight: 650;
     white-space: nowrap;
+    transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
   }
   .update-chip:hover:not([aria-disabled='true']) { background: var(--sage); color: var(--on-sage); }
   .update-chip[aria-disabled='true'] { border-color: var(--line); background: var(--surface-2); color: var(--fg-muted); cursor: default; }

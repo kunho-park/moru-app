@@ -1,0 +1,72 @@
+<script lang="ts">
+  import { ShieldCheck, Trash2, X } from '@lucide/svelte';
+  import { copy as baseCopy } from './copy';
+  import type { JobCard } from './flow';
+  import { flowCopy } from './flowCopy';
+  import type { Locale } from './ipc';
+  import PackAvatar from './PackAvatar.svelte';
+
+  let {
+    job,
+    locale,
+    busy = false,
+    onConfirm,
+    onCancel,
+  }: {
+    job: JobCard;
+    locale: Locale;
+    busy?: boolean;
+    onConfirm: () => void;
+    onCancel: () => void;
+  } = $props();
+
+  let t = $derived(flowCopy(locale));
+  let base = $derived(baseCopy(locale));
+  const headingId = $props.id();
+
+  function focusCancel(btn: HTMLButtonElement) {
+    btn.focus();
+  }
+</script>
+
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="modal-scrim" onpointerdown={(event) => { if (event.target === event.currentTarget && !busy) onCancel(); }}>
+  <div class="modal-card" role="alertdialog" aria-modal="true" aria-labelledby={headingId}>
+    <header class="drawer-head">
+      <h2 id={headingId} class="drawer-title">{t.deleteModalTitle}</h2>
+      <button type="button" class="icon-control quiet" aria-label={base.close} disabled={busy} onclick={onCancel}>
+        <X size={18} />
+      </button>
+    </header>
+
+    <div class="modal-body">
+      <div class="pack-row-preview">
+        <PackAvatar name={job.pack.name} icon={job.pack.icon} map={job.pack.map} size="sm" />
+        <strong class="name-original truncate" title={job.pack.name}>{job.pack.name}</strong>
+      </div>
+
+      <div class="notice-box is-ok">
+        <ShieldCheck size={19} class="ok-text" aria-hidden="true" />
+        <div class="notice-box-body">
+          <span class="notice-box-sub">{t.deleteModalKeep}</span>
+        </div>
+      </div>
+
+      <p class="fact-line">{t.deleteModalDrop}</p>
+    </div>
+
+    <footer class="modal-foot">
+      <button type="button" class="btn btn-secondary" {@attach focusCancel} disabled={busy} onclick={onCancel}>
+        {base.cancel}
+      </button>
+      <button type="button" class="btn btn-danger" disabled={busy} onclick={onConfirm}>
+        <Trash2 size={16} aria-hidden="true" />{t.deleteConfirmBtn}
+      </button>
+    </footer>
+  </div>
+</div>
+
+<style>
+  .pack-row-preview { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: var(--radius-card); background: var(--surface); border: 1px solid var(--line-soft); }
+  .pack-row-preview strong { font-size: var(--fs-base); color: var(--fg); min-width: 0; }
+</style>

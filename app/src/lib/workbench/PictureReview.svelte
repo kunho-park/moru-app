@@ -8,7 +8,7 @@
   import type { WorkbenchState } from './state.svelte';
   import Window from './Window.svelte';
 
-  let { wb, close }: { wb: WorkbenchState; close: () => void } = $props();
+  let { wb, close, inline = false }: { wb: WorkbenchState; close: () => void; inline?: boolean } = $props();
   type FileItem = { path: string; asset: string };
   type Image = { id: string; width: number; height: number; png: string; file: FileItem };
   type Preview = { token: string; png: string };
@@ -280,8 +280,7 @@
   }
 </script>
 
-<Window title={`${t('title')} · ${t('beta')}`} subtitle={wb.folder ? shownPath(wb.folder) : undefined} closeLabel={wb.text.close}
-  {close} width={1120} locked={busy === 'save' || wb.attaching}>
+{#snippet body()}
   <div class="picture-inspector stack">
     <div class="picture-toolbar">
       {#if wb.connection === 'connected' && wb.folder && !listing && files?.length}
@@ -434,7 +433,16 @@
       </div>
     {/if}
   </div>
-</Window>
+{/snippet}
+
+{#if inline}
+  <div class="plate plate-pad">{@render body()}</div>
+{:else}
+  <Window title={`${t('title')} · ${t('beta')}`} subtitle={wb.folder ? shownPath(wb.folder) : undefined} closeLabel={wb.text.close}
+    {close} width={1120} locked={busy === 'save' || wb.attaching}>
+    {@render body()}
+  </Window>
+{/if}
 
 {#snippet report(issue: Problem)}
   {#if issue.region !== undefined}<strong>{t('region')} {wb.number(issue.region)} · </strong>{/if}{t(issue.word)}
@@ -540,7 +548,7 @@
   .outlines { pointer-events: none; }
   .outline-box { position: absolute; border: 1px solid var(--sage); box-shadow: inset 0 0 0 1px var(--bg-deep), 0 0 0 1px var(--bg-deep); }
   .outline-box.excluded { border-color: var(--cream); border-style: dashed; }
-  .outline-index { position: absolute; top: 0; left: 0; padding: 0 3px; background: var(--sage); color: var(--on-sage); font: 600 var(--text-2xs)/1.2 var(--font-mono); }
+  .outline-index { position: absolute; top: 0; left: 0; padding: 1px 4px; background: var(--sage); color: var(--on-sage); font: 600 var(--fs-xs)/1.2 var(--font-mono); }
   .excluded .outline-index { background: var(--cream); color: var(--on-cream); }
   .inline-check { display: inline-flex; gap: 6px; align-items: center; color: var(--fg-2); }
   .status-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--fg-2); }

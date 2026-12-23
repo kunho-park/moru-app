@@ -54,6 +54,7 @@ pub use lane::{
     Stop, TransportPolicy,
 };
 pub use model::{MockScript, Reply, ScriptedModel, TranslationModel};
+pub use result::finished_files;
 pub use run::{
     Crew, JobGlossary, JobRun, PackFacts, TermsRun, WholeRun, export, file_outputs, lane_files,
     run_job, run_job_with_terms, run_whole_job,

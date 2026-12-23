@@ -40,10 +40,10 @@ fn a_quota_pause_resumes_into_a_locked_export() {
     let data = dir.path().join("data");
     let out = dir.path().join("out");
     let broke = dir.path().join("broke.json");
-    // The jar's batch hits the plan's limit; everything else echoes.
+    // The jar's lines hit the plan's limit; everything else echoes.
     fs::write(
         &broke,
-        r#"{"turns": [{"match": "item.testmod.copper_wand", "error": {"status": 429, "message": "You have hit your usage limit. Try again in 180 min."}}], "then": "echo"}"#,
+        r#"{"turns": [{"match": "Right-click to cast {{COLOR2}}", "error": {"status": 429, "message": "You have hit your usage limit. Try again in 180 min."}}], "then": "echo"}"#,
     )
     .unwrap();
     let echo = dir.path().join("echo.json");
@@ -88,7 +88,7 @@ fn a_quota_pause_resumes_into_a_locked_export() {
         .iter()
         .find(|e| e["event"] == "batch_started" && e["request_id"] == refusal["request_id"])
         .unwrap();
-    assert!(request["file"].as_str().unwrap().contains(".jar!"));
+    assert!(!request["file"].as_str().unwrap().is_empty());
     assert!(request["samples"][0]["source"].is_string());
     assert_eq!(paused["state"], "paused");
     assert_eq!(paused["pause"]["reason"], "quota");
@@ -105,6 +105,9 @@ fn a_quota_pause_resumes_into_a_locked_export() {
     assert_eq!(done["state"], "completed");
     assert_eq!(done["stats"]["pending_entries"], 0);
     assert_eq!(done["stats"]["failed_entries"], 0);
+    // Read over in the same run, every sentence of it.
+    assert_eq!(done["quality"]["unread"], 0);
+    assert!(done["quality"]["read"].as_u64().unwrap() > 0);
 
     let lock_path = done["export"]["lock"].as_str().unwrap();
     assert_eq!(Path::new(lock_path), out.join("moru.lock"));
@@ -325,4 +328,68 @@ fn unusable_server_members_are_never_requested_and_lang_still_exports() {
         // the upload, which the unroutable test origin refuses.
         assert!(error.contains("upload slots"), "{error}");
     }
+}
+
+/// A job from before there was a review is read over in one go: its rows
+/// come from the job, whatever became of the pack.
+#[test]
+fn a_finished_job_is_read_over_and_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (pack, data) = (at("pack"), at("data"));
+    let lang = dir.path().join("pack/kubejs/assets/ember/lang");
+    fs::create_dir_all(&lang).unwrap();
+    let source = r#"{"tooltip.ember.weight": "Light: %s kg", "quest.ember.haul": "Carry the logs home before nightfall."}"#;
+    fs::write(lang.join("en_us.json"), source).unwrap();
+    let script = |name: &str, turns: Value| {
+        let path = at(name);
+        fs::write(&path, json!({"turns": turns, "then": "echo"}).to_string()).unwrap();
+        path
+    };
+    let first = script(
+        "first.json",
+        json!([{"match": "Translate ", "text": r#"{"1": "빛: {{ARG}} kg", "2": "해가 지기 전에 통나무를 집으로 나르세요."}"#}]),
+    );
+    let done = moru(&[
+        "translate",
+        &pack,
+        "--target",
+        "ko_kr",
+        "--model",
+        "test/plain",
+        "--review",
+        "off",
+        "--data-dir",
+        &data,
+        "--mock",
+        &first,
+    ]);
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(done["quality"]["read"], 0);
+    let job = done["job"].as_str().unwrap();
+    fs::remove_dir_all(&pack).unwrap();
+
+    let read = script(
+        "read.json",
+        json!([{"match": "Correct what", "text": r#"{"rows": {"1": {"kind": "translation", "text": "무게: {{ARG}} kg", "why": "무게예요"}}, "names": []}"#}]),
+    );
+    let review = |args: &[&str]| moru(&[&["review", job, "--data-dir", &data], args].concat());
+    let run = ["--all", "--review-model", "test/strong", "--mock", &read];
+    let reviewed = review(&run);
+    assert_eq!(reviewed["state"], "completed", "{reviewed}");
+    assert_eq!(reviewed["quality"]["read"], 2);
+    assert_eq!(reviewed["quality"]["corrected"]["translation"], 1);
+    let weight = || {
+        let rows = review(&["list"]);
+        let rows = rows.as_array().unwrap().iter();
+        let row = rows
+            .clone()
+            .find(|row| row["id"]["key"] == "tooltip.ember.weight");
+        row.unwrap().clone()
+    };
+    assert_eq!(weight()["translated_text"], "무게: %s kg");
+    assert_eq!(weight()["corrected"]["model"], "test/strong");
+    let batch = reviewed["batches"][0]["id"].to_string();
+    review(&["undo", &batch]);
+    assert_eq!(weight()["translated_text"], "빛: %s kg");
 }

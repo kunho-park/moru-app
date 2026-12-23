@@ -109,27 +109,33 @@ fn parts(scene: usize, lines: &[Line]) -> Vec<(Part, usize)> {
     parts
 }
 
-/// A call whose answer was unusable, as two; `None` when it asks about one
-/// row only.
-pub(crate) fn halves(mut call: Vec<Part>) -> Option<(Vec<Part>, Vec<Part>)> {
+/// What to ask after an unusable answer: the call as two, or a row on its
+/// own that was asked with others around it. Nothing when that is what failed.
+pub(crate) fn smaller(mut call: Vec<Part>) -> Vec<Vec<Part>> {
     if call.len() > 1 {
         let second = call.split_off(call.len() / 2);
-        return Some((call, second));
+        return vec![call, second];
     }
-    let Part { scene, rows } = call.pop()?;
+    let Some(Part { scene, rows }) = call.pop() else {
+        return Vec::new();
+    };
+    let part = |rows| vec![Part { scene, rows }];
     let asked: Vec<usize> = rows
         .iter()
         .enumerate()
         .filter(|(_, (_, asked))| *asked)
         .map(|(at, _)| at)
         .collect();
-    let at = *asked.get(asked.len() / 2).filter(|_| asked.len() > 1)?;
+    let [_, _, ..] = asked[..] else {
+        let alone = asked.first().filter(|_| rows.len() > 1);
+        return alone.map(|at| part(vec![rows[*at]])).into_iter().collect();
+    };
+    let at = asked[asked.len() / 2];
     let around = rows[at.saturating_sub(AROUND)..at]
         .iter()
         .map(|(row, _)| (*row, false));
     let second = around.chain(rows[at..].iter().copied()).collect();
-    let part = |rows| vec![Part { scene, rows }];
-    Some((part(rows[..at].to_vec()), part(second)))
+    vec![part(rows[..at].to_vec()), part(second)]
 }
 
 #[cfg(test)]
@@ -207,10 +213,14 @@ mod tests {
         ]);
         let mut read = Vec::new();
         while let Some(call) = open.pop() {
-            match halves(call.clone()) {
-                Some((first, second)) => open.extend([second, first]),
-                None => read.extend(asked(&[call])),
+            let mut calls = smaller(call.clone());
+            // A row is asked about without the others around it last.
+            if calls.is_empty() {
+                assert_eq!(call[0].rows.len(), 1);
+                read.extend(asked(&[call]));
             }
+            calls.reverse();
+            open.extend(calls);
         }
         let every: Vec<_> = (0..9).map(|row| (0, row)).chain([(1, 0)]).collect();
         assert_eq!(read, every);

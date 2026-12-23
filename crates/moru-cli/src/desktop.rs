@@ -1,6 +1,6 @@
-//! Typed desktop forms for the real clap tree. Only explicitly classified local
-//! procedures may enter the worker; connected procedures use the desktop's
-//! account, approval, and publishing policies instead of CLI auth.
+//! Typed desktop forms for the real clap tree. Only explicitly classified
+//! procedures that stay on this computer have one: the app translates, signs
+//! in and publishes in its own screens.
 
 use std::any::TypeId;
 use std::borrow::Cow;
@@ -51,7 +51,6 @@ impl ToolKind {
 pub enum ToolStdin {
     None,
     Json,
-    Secret,
 }
 
 #[derive(Debug, Serialize)]
@@ -82,16 +81,11 @@ pub struct ToolSpec {
     pub stdin: ToolStdin,
 }
 
-#[derive(PartialEq, Eq)]
-enum Route {
-    Worker,
-    Live,
-}
-
-fn route(id: &str) -> Option<Route> {
+/// Whether the desktop offers `id`; `None` for a procedure nobody classified.
+fn offered(id: &str) -> Option<bool> {
     Some(match id {
-        "auth login" | "auth logout" | "auth status" | "llm chat" | "translate"
-        | "review retranslate" | "publish" => Route::Live,
+        "auth login" | "auth logout" | "auth status" | "llm chat" | "translate" | "review all"
+        | "review retranslate" | "publish" | "map scenes" => false,
         "golden check"
         | "placeholder protect"
         | "placeholder restore"
@@ -129,13 +123,9 @@ fn route(id: &str) -> Option<Route> {
         | "review apply"
         | "review batches"
         | "review undo"
-        | "review export" => Route::Worker,
+        | "review export" => true,
         _ => return None,
     })
-}
-
-pub fn is_live(id: &str) -> bool {
-    route(id) == Some(Route::Live)
 }
 
 fn command() -> clap::Command {
@@ -155,7 +145,6 @@ fn command() -> clap::Command {
             })
         })
         .mut_subcommand("review", |sub| sub.arg(pack_root().global(true)))
-        .mut_subcommand("publish", |sub| sub.arg(pack_root()))
         .mut_subcommand("tm", |sub| {
             sub.mut_subcommand("import-v1", |leaf| {
                 leaf.mut_arg("file", |arg| arg.required(true).help("Legacy tm.sqlite3."))
@@ -213,7 +202,10 @@ fn collect<'a>(
 
     let mut children = real_subcommands(command).peekable();
     if children.peek().is_none() {
-        assert!(route(id).is_some(), "unclassified desktop procedure: {id}");
+        if !offered(id).unwrap_or_else(|| panic!("unclassified desktop procedure: {id}")) {
+            inherited.truncate(inherited_len);
+            return;
+        }
         tools.push(ToolSpec {
             id: id.clone(),
             about: command
@@ -227,7 +219,6 @@ fn collect<'a>(
                 .collect(),
             stdin: match id.as_str() {
                 "batch" | "placeholder protect" | "placeholder restore" => ToolStdin::Json,
-                "auth login" | "llm chat" | "publish" => ToolStdin::Secret,
                 _ => ToolStdin::None,
             },
         });
@@ -277,18 +268,9 @@ fn field(id: &str, depth: usize, arg: &Arg) -> ToolField {
             ToolKind::Number
         }
         ArgAction::Set if value_type == TypeId::of::<String>() => {
-            // These three options are interpreted by the command, not clap.
-            match (id, name) {
-                ("translate", "speech_level") => {
-                    choices.extend(["auto", "polite", "banmal", "hage"].map(str::to_owned));
-                }
-                ("translate", "term_style") => {
-                    choices.extend(["auto", "translate", "transliterate"].map(str::to_owned));
-                }
-                ("glossary list", "origin") => {
-                    choices.extend(TermOrigin::ALL.map(|origin| origin.as_str().to_owned()));
-                }
-                _ => {}
+            // Interpreted by the command, not clap.
+            if (id, name) == ("glossary list", "origin") {
+                choices.extend(TermOrigin::ALL.map(|origin| origin.as_str().to_owned()));
             }
             if choices.is_empty() {
                 ToolKind::Text
@@ -334,11 +316,10 @@ fn path_kind(id: &str, name: &str) -> ToolKind {
     match (id, name) {
         (_, "data_dir") | ("golden check", "dir") | ("scan", "cache_dir") => ToolKind::Folder,
         // A map can be the zip it was shared as.
-        (_, "modpack_root") | ("scan", "modpack_path") | ("translate", "modpack") => {
-            ToolKind::FileOrFolder
+        (_, "modpack_root") | ("scan", "modpack_path") => ToolKind::FileOrFolder,
+        ("bench make-pack" | "bench make-map", "dir") | ("export" | "review export", "out") => {
+            ToolKind::OutputFolder
         }
-        ("bench make-pack" | "bench make-map", "dir")
-        | ("export" | "review export" | "translate", "out") => ToolKind::OutputFolder,
         ("agent run", "session")
         | ("export", "zip")
         | ("lock merge" | "glossary export" | "tm export", "out") => ToolKind::SaveFile,
@@ -350,10 +331,8 @@ fn path_kind(id: &str, name: &str) -> ToolKind {
         | ("glossary import", "csv")
         | ("glossary harvest", "source_file" | "target_file")
         | ("tm import" | "tm import-v1", "file")
-        | ("translate", "mock")
         | ("review edit", "edits")
-        | ("review retranslate" | "review apply", "rows")
-        | ("review apply", "preview") => ToolKind::File,
+        | ("review apply", "preview" | "rows") => ToolKind::File,
         _ => panic!("unclassified desktop path for {id}: {name}"),
     }
 }
@@ -361,7 +340,7 @@ fn path_kind(id: &str, name: &str) -> ToolKind {
 /// Build worker arguments from validated fields, never shell text. Path values
 /// must already have been resolved/authorized by the native picker host.
 pub fn argv(id: &str, values: &Map<String, Value>) -> Result<Vec<OsString>, String> {
-    if route(id) != Some(Route::Worker) {
+    if offered(id) != Some(true) {
         return Err("procedure is not available in the local worker".to_owned());
     }
     if id.starts_with("review ") && !values.contains_key("modpack_root") {
@@ -372,8 +351,7 @@ pub fn argv(id: &str, values: &Map<String, Value>) -> Result<Vec<OsString>, Stri
     Ok(args)
 }
 
-/// Use the same schema and clap validation for live handlers, without making
-/// their args usable in the local worker or filling omitted keys/defaults.
+/// The worker's own check of `values`, before anything is asked or made.
 pub fn validate_fields(id: &str, values: &Map<String, Value>) -> Result<(), String> {
     check_id(id, encode(id, values)?)
 }
@@ -519,8 +497,7 @@ fn parse_args<T: Into<OsString> + Clone>(
     args: impl IntoIterator<Item = T>,
 ) -> Result<ArgMatches, String> {
     command.try_get_matches_from_mut(args).map_err(|error| {
-        // Do not reflect values into logs, e.g. a pasted credential or a
-        // private system prompt on a misconfigured live form.
+        // Do not reflect values into logs.
         format!("invalid procedure arguments ({:?})", error.kind())
     })
 }
@@ -580,7 +557,7 @@ pub fn run_worker(args: Vec<OsString>) -> ExitCode {
 fn worker(args: Vec<OsString>) -> Result<ExitCode, String> {
     let mut command = command();
     let mut matches = parse_args(&mut command, args)?;
-    if route(&matched_id(&matches)) != Some(Route::Worker) {
+    if offered(&matched_id(&matches)) != Some(true) {
         return Err("procedure is not available in the local worker".to_owned());
     }
     check_paths(&command, &matches)?;

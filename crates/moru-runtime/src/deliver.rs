@@ -17,13 +17,14 @@ use moru_translate::job::{ModelUsage, RESULT_FILE};
 use moru_translate::review::{Review, ReviewFilter, Withheld};
 use moru_translate::scope::{self, FileWork};
 use moru_translate::{
-    EntryStatus, JobDir, JobRecord, LaneFile, Role, Stats, UsageTotals, glossary_version,
+    EntryStatus, JobDir, JobRecord, LaneFile, Quality, Role, Stats, UsageTotals, glossary_version,
     lane_files,
 };
 use moru_web_client::{
-    CancellationToken, CostStats, FileStats, ModBatchMetadata, ModBatchUpload, ModFiles, ModUpload,
-    Operation, PackFiles, PackMetadata, PackReceipt, PackStats, PackUpload, PublicModel, RoleStats,
-    RunStats, StatsRole, StatsV2, StringStats, WebClient, WebError,
+    AiReviewStats, CancellationToken, CostStats, FileStats, ModBatchMetadata, ModBatchUpload,
+    ModFiles, ModUpload, Operation, PackFiles, PackMetadata, PackReceipt, PackStats, PackUpload,
+    PublicModel, ReviewStats, RoleStats, RunStats, StatsRole, StatsV2, StringStats, WebClient,
+    WebError,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::{Builder, TempDir};
@@ -591,6 +592,7 @@ fn prepare(
                 overrides_folders: folders.into_iter().collect(),
                 ..Default::default()
             }),
+            review: ai_review(job)?,
             run: Some(RunStats {
                 lanes_max: Some(record.options.max_concurrent as u64),
                 ..Default::default()
@@ -619,6 +621,32 @@ fn prepare(
         mods_skipped,
         mods_failed,
     })
+}
+
+/// What the job's own reviewers changed and nobody took back; `None` for a
+/// job they never read.
+fn ai_review(job: &JobDir) -> Result<Option<ReviewStats>, String> {
+    let quality = Quality::load(job).map_err(err)?;
+    if quality.is_none_or(|quality| quality.read == 0) {
+        return Ok(None);
+    }
+    let mut by_kind: BTreeMap<String, u64> = BTreeMap::new();
+    for row in Review::new(job).list(ReviewFilter::All).map_err(err)? {
+        if let Some(correction) = row.corrected {
+            let kind = serde_json::to_value(correction.category).map_err(err)?;
+            let kind = kind.as_str().unwrap_or_default().to_owned();
+            *by_kind.entry(kind).or_default() += 1;
+        }
+    }
+    Ok(Some(ReviewStats {
+        ai_review: Some(AiReviewStats {
+            requested: Some(true),
+            applied: Some(by_kind.values().sum()),
+            by_kind,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }))
 }
 
 /// The job's calls by role and the model each went to: a fallback's count

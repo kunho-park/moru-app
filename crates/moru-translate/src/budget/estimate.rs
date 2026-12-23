@@ -22,7 +22,8 @@ use crate::job::{JobDir, JobError, JobOptions, source_digest};
 use crate::lane::{LaneFile, Stage};
 use crate::previous::Previous;
 use crate::review::Review;
-use crate::terms::{CHUNK_SIZE, MAX_CANDIDATES, curate};
+use crate::terms::curate::{self, MAX_MARKED, ROWS_PER_TABLE};
+use crate::terms::{CHUNK_SIZE, MAX_CANDIDATES};
 use crate::texts::{self, Texts};
 
 /// How thorough a run is: which kind of model does what, and how much of the
@@ -351,16 +352,22 @@ const MENTIONED: f64 = 0.4;
 /// What a call of each part carries beside its rows, in tokens: its
 /// instructions with the brief.
 const TRANSLATE_PROMPT: f64 = 2_300.0;
-const TERMS_PROMPT: f64 = 1_300.0;
+const TERMS_PROMPT: f64 = 1_600.0;
 const REVIEW_PROMPT: f64 = 2_000.0;
 /// The brief: its instructions and at most this much of the pack in, a page
 /// out.
-const BRIEF_PROMPT: f64 = 700.0;
-const BRIEF_SAMPLE: f64 = 1_800.0;
-const BRIEF: f64 = 1_050.0;
-/// One candidate of a curation with its samples, and its rule.
-const CANDIDATE: f64 = 100.0;
-const TERM_ANSWER: f64 = 12.0;
+const BRIEF_PROMPT: f64 = 900.0;
+const BRIEF_SAMPLE: f64 = 2_900.0;
+const BRIEF: f64 = 1_300.0;
+/// One candidate of a curation with its samples, and its name with why.
+const CANDIDATE: f64 = 95.0;
+const TERM_ANSWER: f64 = 31.0;
+/// A settled name in the table that is read over, and what comes back of it:
+/// a few in a hundred get another name.
+const READ_OVER: f64 = 40.0;
+const RENAMED: f64 = 2.0;
+/// Names that are asked about once more, side by side, in a hundred.
+const MARKED: f64 = 0.05;
 /// Some models count English far denser than others.
 const DENSE: f64 = 1.35;
 /// What one row takes beside its text: in an answer, and with the names it
@@ -420,13 +427,16 @@ pub fn estimate(
     }
     if options.curate_terms && work.candidates > 0 {
         let candidates = work.candidates as f64;
-        let calls = (candidates / CHUNK_SIZE as f64).ceil();
+        let marked = (candidates * MARKED).floor().min(MAX_MARKED as f64);
+        let calls = (candidates / CHUNK_SIZE as f64).ceil()
+            + (candidates / ROWS_PER_TABLE as f64).ceil()
+            + marked.min(1.0);
         add(
             Stage::Terms,
             Role::Terms,
             calls,
-            calls * TERMS_PROMPT + candidates * CANDIDATE,
-            candidates * TERM_ANSWER,
+            calls * TERMS_PROMPT + candidates * (CANDIDATE + READ_OVER) + marked * CANDIDATE,
+            candidates * (TERM_ANSWER + RENAMED) + marked * TERM_ANSWER,
         );
     }
     if work.rows > 0 {

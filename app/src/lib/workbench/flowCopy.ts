@@ -43,6 +43,7 @@ const words = {
   connectKeyRefusedTitle: ['키를 확인하지 못했어요', 'Could not verify the key', 'キーを確認できませんでした', '无法验证密钥'],
   startWithAi: ['{name} 시작', 'Start with {name}', '{name} で始める', '使用 {name} 开始'],
   signInWith: ['{name} 로그인', 'Sign in with {name}', '{name} でログイン', '登录 {name}'],
+  signInHere: ['로그인', 'Sign in', 'ログイン', '登录'],
   signInByCode: ['코드로 로그인', 'Sign in with code', 'コードでログイン', '使用代码登录'],
   openCodeBrowser: ['브라우저에서 코드 입력', 'Open code page', 'ブラウザでコードを入力', '在浏览器输入代码'],
   copyCode: ['코드 복사', 'Copy code', 'コードをコピー', '复制代码'],

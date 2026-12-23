@@ -96,7 +96,7 @@
   function pickLabel(item: AiConnection): string | null {
     switch (connectionAction(item)) {
       case 'use': return item.kind === 'local' ? t.priceFree : null;
-      case 'signin': return fmt(t.signInWith, { name: aiDisplayName(item.provider, t, providerName) });
+      case 'signin': return t.signInHere;
       case 'install': return item.state === 'too_old' ? t.updateClaude : t.installClaude;
       case 'again': return t.findAgain;
     }

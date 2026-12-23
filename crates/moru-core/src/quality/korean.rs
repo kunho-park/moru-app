@@ -54,6 +54,16 @@ enum Before<'t> {
     Word(&'t str),
 }
 
+/// Where a sentence ends that has lost the full stop of its source.
+pub(super) fn lost_stop(source: &str, text: &str) -> Option<usize> {
+    const ENDS: [&str; 8] = [
+        "니다", "세요", "아요", "어요", "여요", "해요", "예요", "시오",
+    ];
+    let (source, said) = (source.trim_end(), text.trim_end());
+    let stops = source.ends_with('.') && !source.ends_with("..");
+    (stops && ENDS.iter().any(|end| said.ends_with(end))).then_some(said.len())
+}
+
 /// The text of each particle that is not the one its word takes, and the one
 /// it does take.
 pub(super) fn particles(text: &str) -> Vec<(Range<usize>, &'static str)> {

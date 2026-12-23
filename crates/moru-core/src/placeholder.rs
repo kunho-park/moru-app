@@ -91,10 +91,27 @@ impl Pattern {
     }
 
     fn matches(self, text: &str) -> regex::Matches<'static, '_> {
-        // `/$` closes what a `$(…)` opened; without one, "$5/$10" is a price.
-        let prose = self == Pattern::PatchouliMacro && !text.contains("$(");
+        let prose = match self {
+            // `/$` closes what a `$(…)` opened; without one, "$5/$10" is a
+            // price.
+            Pattern::PatchouliMacro => !text.contains("$("),
+            Pattern::XmlTags => is_shown_tag(text),
+            _ => false,
+        };
         self.regex().find_iter(if prose { "" } else { text })
     }
+}
+
+/// Whether `text` is only a word in angle brackets, `<unnamed>`: a tag with
+/// nothing to format is what the player sees.
+fn is_shown_tag(text: &str) -> bool {
+    let word = text.trim().strip_prefix('<');
+    let word = word.and_then(|rest| rest.strip_suffix('>'));
+    word.is_some_and(|word| {
+        word.chars().all(char::is_alphabetic)
+            && !matches!(word, "reset" | "newline")
+            && (word.len() > 3 || !word.is_ascii())
+    })
 }
 
 static PATTERN_REGEXES: LazyLock<[Regex; 9]> = LazyLock::new(|| {

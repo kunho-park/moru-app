@@ -130,7 +130,8 @@ pub(crate) fn judge(
         return refused(errors);
     }
     let copied = translation_filler(&pair.target, row.source, &translated)
-        == Some(TranslationFiller::BlankOrCopied);
+        == Some(TranslationFiller::BlankOrCopied)
+        && !quality::stays(row.source, terms);
     let flaws = if copied {
         vec!["still as it is in the source: translate it, unless it is a name that stays so".into()]
     } else {

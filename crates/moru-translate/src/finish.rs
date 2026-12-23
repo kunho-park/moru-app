@@ -39,7 +39,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 use moru_core::glossary::miner::clean_text;
 use moru_core::glossary::{GlossaryStore, LangPair};
-use moru_core::quality::{self, FlawKind, says};
+use moru_core::quality::{Flaw, FlawKind, says};
 use moru_core::scene::Scene;
 use serde::{Deserialize, Serialize};
 
@@ -291,6 +291,7 @@ impl Finishing<'_> {
             calls: &calls,
             reviewer: Asked::new(self.reviewer, Role::Review, self.control),
             pass: Mutex::new(pass),
+            uneven: sheet.uneven().into_iter().collect(),
             shown: Mutex::default(),
         };
 
@@ -477,18 +478,9 @@ impl Finishing<'_> {
         quality.redone = redone.sum();
         let book = Book::read(&sheet, |row| sheet.rows[row].delivered());
         agreed.name(book.rules(&agreed.covered()));
-        if !sheet.map {
-            let shown = sheet.rows.iter().filter_map(|row| {
-                Some(quality::Line {
-                    key: row.at.key,
-                    source: row.at.source,
-                    translated: row.delivered()?,
-                })
-            });
-            let uneven = quality::uneven(shown).len();
-            if uneven > 0 {
-                quality.open.insert(FlawKind::Uneven, uneven);
-            }
+        let uneven = sheet.uneven().len();
+        if uneven > 0 {
+            quality.open.insert(FlawKind::Uneven, uneven);
         }
         let mut read_over: Vec<(&str, &str)> = Vec::new();
         let mut corrected: Vec<(&str, &str)> = Vec::new();
@@ -557,6 +549,8 @@ struct Work<'w, 'a> {
     calls: &'w Calls<'w>,
     reviewer: Asked<'w>,
     pass: Mutex<Pass>,
+    /// Rows that say what others do in another way.
+    uneven: HashMap<usize, Flaw>,
     /// The new texts a person was told of, by row.
     shown: Mutex<HashMap<usize, String>>,
 }
@@ -687,7 +681,9 @@ impl Work<'_, '_> {
             return Vec::new();
         };
         if row.delivered().is_some() {
-            return self.sheet.judge(at, agreed, text).messages();
+            let mut said = self.sheet.judge(at, agreed, text).messages();
+            said.extend(self.uneven.get(&at).map(Flaw::to_string));
+            return said;
         }
         match self.sheet.finished(at, agreed, text) {
             Ok(text) => match self.sheet.judge(at, agreed, &text).messages() {

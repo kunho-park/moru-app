@@ -8,7 +8,7 @@ use moru_core::glossary::LangPair;
 use moru_core::glossary::miner::clean_text;
 use moru_core::lines;
 use moru_core::placeholder::{self, Placeholder, ProtectedText};
-use moru_core::quality::{self, Flaw, FlawKind};
+use moru_core::quality::{self, Flaw, FlawKind, Line};
 use moru_core::validator::{Validator, check_protected};
 use moru_core::world;
 
@@ -179,6 +179,27 @@ impl<'a> Sheet<'a> {
         }
     }
 
+    /// The rows that say what others do in another way.
+    pub fn uneven(&self) -> Vec<(usize, Flaw)> {
+        let shown = self.rows.iter().enumerate();
+        let shown = shown.filter_map(|(at, row)| Some((at, row.at, row.delivered()?)));
+        let (places, lines): (Vec<usize>, Vec<Line<'_>>) = shown
+            .map(|(at, row, translated)| {
+                let line = Line {
+                    key: row.key,
+                    source: row.source,
+                    translated,
+                };
+                (at, line)
+            })
+            .unzip();
+        let mut uneven = quality::uneven(&self.pair.target, self.map, lines);
+        for (at, _) in &mut uneven {
+            *at = places[*at];
+        }
+        uneven
+    }
+
     pub fn find(&self, file: &str, key: &str) -> Option<usize> {
         self.at.get(file)?.get(key).copied()
     }
@@ -248,13 +269,15 @@ impl<'a> Sheet<'a> {
                 });
             }
         }
-        let flaws = self.flaws(at, agreed, text);
+        let terms = agreed.rules(&[(row.key, row.source)]);
+        let flaws = row.flaws(self.pair, text, &terms);
         verdict.doubts.extend(flaws.into_iter().map(|flaw| Doubt {
             message: flaw.to_string(),
             kind: Kind::Flaw(flaw),
         }));
         if translation_filler(&self.pair.target, row.source, text)
             == Some(TranslationFiller::BlankOrCopied)
+            && !quality::stays(row.source, &terms)
         {
             verdict.doubts.push(Doubt {
                 kind: Kind::Check("untranslated".to_owned()),

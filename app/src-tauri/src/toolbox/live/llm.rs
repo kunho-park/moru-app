@@ -365,7 +365,9 @@ async fn stream(
                 redact.as_deref(),
             )
         }
-        ApprovedClient::ChatGpt(_) | ApprovedClient::Codex(_) => (model.stream(request), None),
+        ApprovedClient::ChatGpt(_) | ApprovedClient::Codex(_) | ApprovedClient::ClaudeCode(_) => {
+            (model.stream(request), None)
+        }
     };
     let mut text = Redaction::new(key);
     let mut thought = Redaction::new(key);

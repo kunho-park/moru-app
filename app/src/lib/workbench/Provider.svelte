@@ -2,9 +2,9 @@
   import { Check, KeyRound, Search } from '@lucide/svelte';
   import { onMount } from 'svelte';
   import Notice from './Notice.svelte';
-  import { errorDetail, type Model, type ModelUse } from './ipc';
+  import { errorDetail, isClaudeToken, type Model, type ModelUse } from './ipc';
   import type { PlanConnections } from './plans.svelte';
-  import { customProvider, isLocalProvider, localProviders, planProviders, publicProviders, recommendedFirst, recommendedFor } from './providers';
+  import { accountProviders, customProvider, isLocalProvider, localProviders, publicProviders, recommendedFirst, recommendedFor } from './providers';
   import { signInNotice } from './signIn.svelte';
   import type { WorkbenchState } from './state.svelte';
 
@@ -28,7 +28,7 @@
   let localDraft = $state.raw<{ provider: string; name: string } | null>(null);
   let keyDraft = $state.raw<{ provider: string; value: string } | null>(null);
   let busy = $state<'key' | 'catalog' | 'server' | null>(null);
-  let keyResult = $state.raw<{ provider: string; saved: boolean } | null>(null);
+  let keyResult = $state.raw<{ provider: string; problem: 'keyError' | 'claudeTokenKey' | null } | null>(null);
   let record = $state.raw<{ provider: string; models?: Model[]; problem?: string } | null>(null);
   let serverDraft = $state.raw<{ url: string; key: string } | null>(null);
   let serverResult = $state.raw<{ saved: true } | { problem: string } | null>(null);
@@ -36,6 +36,7 @@
   let localModel = $derived(localDraft?.provider === providerId ? localDraft.name : '');
   let current = $derived(record?.provider === providerId ? record : null);
   let plan = $derived(plans.of(providerId));
+  let claude = $derived(plan === plans.claude ? plans.claude : null);
   let models = $derived(plan ? plan.models : current?.models);
   let matches = $derived.by(() => {
     const needle = query.trim().toLowerCase();
@@ -84,8 +85,8 @@
     keyDraft = null;
     busy = 'key';
     keyResult = null;
-    try { await wb.client.call('set_provider_key', { provider: id, key }); keyResult = { provider: id, saved: true }; }
-    catch { keyResult = { provider: id, saved: false }; }
+    try { await wb.client.call('set_provider_key', { provider: id, key }); keyResult = { provider: id, problem: null }; }
+    catch (error) { keyResult = { provider: id, problem: isClaudeToken(error) ? 'claudeTokenKey' : 'keyError' }; }
     finally { busy = null; }
   }
 
@@ -120,7 +121,7 @@
   <label class="field-label">{wb.text.provider}
     <select class="field" value={providerId} disabled={locked} onchange={(event) => setProvider(event.currentTarget.value)}>
       {#if method !== 'local' && method !== 'api'}
-        {#each planProviders as [id, name] (id)}<option value={id}>{name}</option>{/each}
+        {#each accountProviders as [id, name] (id)}<option value={id}>{name}</option>{/each}
       {/if}
       {#if method !== 'api'}
         <optgroup label={wb.text.local}>
@@ -148,8 +149,8 @@
         </button>
       </div>
       {#if keyResult?.provider === providerId}
-        {#if keyResult.saved}<p class="ok-text" role="status">{wb.text.keySaved}</p>
-        {:else}<Notice text={wb.text} notice={{ title: 'keyError' }} />{/if}
+        {#if keyResult.problem}<Notice text={wb.text} notice={{ title: keyResult.problem }} />
+        {:else}<p class="ok-text" role="status">{wb.text.keySaved}</p>{/if}
       {/if}
     {:else}
       <p class="factline">{wb.text.nativeKeyOnly}</p>
@@ -184,16 +185,16 @@
   {#if plan}
     {#if onChoose}
       {#if matches}
-        <p class="factline"><strong>{wb.text.chatGptPlan}</strong>{#if plan.label}<bdi>{plan.label}</bdi>{/if}</p>
+        <p class="factline"><strong>{!claude ? wb.text.chatGptPlan : claude.billed ? wb.text.claudePerUse : wb.text.claudePlan}</strong>{#if plan.label}<bdi>{plan.label}</bdi>{/if}</p>
         <label class="field-label">{wb.text.modelSearch}<input type="search" class="field" bind:value={query} disabled={locked} /></label>
         {@render modelList(matches)}
       {:else if plan.catalog.state === 'error'}
-        <Notice text={wb.text} notice={signInNotice(wb.text, 'chatGptModelsError', plan.catalog.problem)} />
+        <Notice text={wb.text} notice={signInNotice(wb.text, claude ? 'claudeAccountError' : 'chatGptModelsError', plan.catalog.problem)} />
         <div><button class="control" type="button" disabled={locked} onclick={() => plan.refresh()}>{wb.text.refresh}</button></div>
       {:else if plan.catalog.state === 'loading'}
-        <p class="factline" role="status">{wb.text.chatGptModelsLoading}</p>
+        <p class="factline" role="status">{claude ? wb.text.claudeFinding : wb.text.chatGptModelsLoading}</p>
       {:else}
-        <p class="factline">{wb.text.chatGptChooseListed}</p>
+        <p class="factline">{claude ? wb.text.claudeChooseListed : wb.text.chatGptChooseListed}</p>
       {/if}
     {/if}
   {:else if (onChoose || local) && (!custom || savedServer)}

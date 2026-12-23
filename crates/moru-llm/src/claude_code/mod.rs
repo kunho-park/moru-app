@@ -95,6 +95,11 @@ impl ClaudeCode {
         ClaudeCode::on(Computer { vars, home }, work.into(), pick)
     }
 
+    /// Another one on the same computer.
+    pub fn instead(&self, pick: Pick) -> ClaudeCode {
+        ClaudeCode::on(self.0.computer.clone(), self.0.work.clone(), pick)
+    }
+
     fn on(computer: Computer, work: PathBuf, pick: Pick) -> ClaudeCode {
         ClaudeCode(Arc::new(Inner {
             computer,
@@ -108,6 +113,11 @@ impl ClaudeCode {
     /// Looks for the program and asks it who is signed in, now.
     pub async fn status(&self) -> Status {
         self.look(Instant::now()).await.status
+    }
+
+    /// The last look when it was only just taken, else a new one.
+    pub async fn recent_status(&self) -> Status {
+        self.look(lately()).await.status
     }
 
     /// [`ClaudeCode::status`] for code that is not async, wherever it runs.
@@ -193,6 +203,7 @@ impl ClaudeCode {
     }
 
     async fn look_now(&self) -> Found {
+        turn::sweep(&self.0.work);
         let mut status = Status {
             program: None,
             version: None,
@@ -321,8 +332,7 @@ impl ClaudeCode {
     /// The program to run for `account`, as long as it is still the one
     /// signed in.
     async fn program_of(&self, account: &Account) -> Result<Program, Trouble> {
-        let now = Instant::now();
-        let found = self.look(now.checked_sub(HOLDS).unwrap_or(now)).await;
+        let found = self.look(lately()).await;
         let current = found.status.account?;
         if !current.is(account) {
             return Err(Trouble::Switched);
@@ -347,6 +357,12 @@ impl ClaudeCode {
             .checked_sub(crate::auth::now_ms())
             .filter(|wait| *wait > 0)
     }
+}
+
+/// A look taken since then still holds.
+fn lately() -> Instant {
+    let now = Instant::now();
+    now.checked_sub(HOLDS).unwrap_or(now)
 }
 
 fn last_line(text: &str) -> Option<&str> {

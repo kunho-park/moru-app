@@ -142,6 +142,16 @@ enum Command {
         attempt_id: Uuid,
     },
     CodexLogout {},
+    ClaudeAccount {},
+    ClaudeLogin {
+        attempt_id: Uuid,
+    },
+    ClaudeCancel {
+        attempt_id: Uuid,
+    },
+    ClaudeChoose {
+        reset: bool,
+    },
     OpenProviderPage {
         page: ProviderPage,
     },
@@ -516,6 +526,17 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         }
         CodexCancel { attempt_id } => reply.finish(backend.codex_cancel(attempt_id).await),
         CodexLogout {} => reply.finish(backend.codex_logout().await),
+        ClaudeAccount {} => reply.finish(backend.claude_account().await),
+        ClaudeLogin { attempt_id } => {
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .claude_login(attempt_id, move |step| events.event(step))
+                    .await,
+            );
+        }
+        ClaudeCancel { attempt_id } => reply.finish(backend.claude_cancel(attempt_id).await),
+        ClaudeChoose { reset } => reply.finish(backend.claude_choose(reset).await),
         OpenProviderPage { page } => reply.finish(backend.open_provider_page(page).await),
         ToolboxCatalog {} => reply.finish(Ok(backend.toolbox_catalog())),
         ToolboxPick {
@@ -942,6 +963,7 @@ async fn run() -> Result<(), String> {
                     | Command::ToolboxCancel { .. }
                     | Command::ChatgptCancel { .. }
                     | Command::CodexCancel { .. }
+                    | Command::ClaudeCancel { .. }
                     | Command::CancelWebLogin { .. }
                     // The chat waits on these, holding a request of its own.
                     | Command::ChatReply { .. }

@@ -28,7 +28,7 @@ pub struct Account {
     /// `pro`, `max`, `team`, …, as Claude Code names it.
     pub plan: Option<String>,
     pub pays: Pays,
-    /// How it signed in, in Claude Code's own word.
+    /// How it signed in, in Claude Code's own word: `claude.ai`, `api_key`, …
     method: String,
 }
 
@@ -124,6 +124,10 @@ impl Account {
             pays,
             method,
         }))
+    }
+
+    pub fn method(&self) -> &str {
+        &self.method
     }
 
     /// Whether both are the same person's, with the same one paying. The plan

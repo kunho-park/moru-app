@@ -3,6 +3,7 @@
 
 use moru_llm::Model;
 
+use crate::claude_code;
 use crate::models::{free_api, is_local_provider, plan::is_plan, rated};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,8 +161,8 @@ pub(crate) fn delete_jobs(lang: Lang, jobs: &JobsToDelete<'_>) -> (&'static str,
     (title, lines.join("\n"))
 }
 
-/// What a call to `model` costs: nothing on the person's own machine, the
-/// ChatGPT plan, list prices per million tokens, or unknown.
+/// What a call to `model` costs: nothing on the person's own machine, a
+/// plan, list prices per million tokens, or unknown.
 pub(crate) fn price(lang: Lang, model: &Model) -> String {
     if is_local_provider(&model.provider) {
         return lang
@@ -169,14 +170,22 @@ pub(crate) fn price(lang: Lang, model: &Model) -> String {
             .into();
     }
     if is_plan(model) {
-        return lang
-            .pick([
+        let names = if model.provider == claude_code::PROVIDER {
+            [
+                "Claude 요금제",
+                "Claude plan",
+                "Claude プラン",
+                "Claude 套餐",
+            ]
+        } else {
+            [
                 "ChatGPT 요금제",
                 "ChatGPT plan",
                 "ChatGPT プラン",
                 "ChatGPT 套餐",
-            ])
-            .into();
+            ]
+        };
+        return lang.pick(names).into();
     }
     if free_api(model) {
         return lang

@@ -6,11 +6,12 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{CANCELLED, Emit, Fields, ToolStream, check_cancel, json_line};
+use crate::claude_code::{self, ClaudeState};
 use crate::codex::CodexState;
 use crate::models::plan::{CODEX_PROVIDER, is_plan_provider};
 use crate::models::{CHATGPT_PROVIDER, LOCALS, PUBLIC, valid_key};
 use crate::signin::Problem;
-use crate::{ChatGptAccount, CodexStep, Workbench};
+use crate::{ChatGptAccount, ClaudeAccount, CodexStep, Workbench};
 
 pub(super) async fn login(
     wb: &Workbench,
@@ -22,6 +23,23 @@ pub(super) async fn login(
     let provider = fields.required("provider")?;
     let device = fields.flag("device");
     let manual = fields.flag("no_browser");
+    if provider == claude_code::PROVIDER {
+        if fields.flag("api_key") || device || manual || stdin.is_some() {
+            return Err(
+                "Claude Code는 브라우저에서만 로그인해요. API 키를 쓰려면 anthropic을 선택해요."
+                    .into(),
+            );
+        }
+        let (_send, prompts) = mpsc::unbounded_channel();
+        let login = wb.0.claude.login(None, |_| {});
+        let Some(account) = wait(login, prompts, cancel, emit).await? else {
+            emit(ToolStream::Stderr, "Claude Code 로그인을 중단했어요.\n");
+            return Ok(CANCELLED);
+        };
+        let connected = account.state == ClaudeState::Ready;
+        emit_claude(emit, &account)?;
+        return Ok(if connected { 0 } else { 1 });
+    }
     if is_plan_provider(provider) {
         if fields.flag("api_key") || stdin.is_some() {
             return Err("ChatGPT 요금제 연결에는 API 키를 쓰지 않아요. OpenAI API 결제를 쓰려면 openai를 선택해요.".into());
@@ -205,11 +223,13 @@ pub(super) async fn status(
         });
     }
     let mut ok = true;
-    for &provider in [CHATGPT_PROVIDER, CODEX_PROVIDER, "claude", "custom"]
-        .iter()
-        .chain(PUBLIC)
-        .chain(LOCALS)
-    {
+    let accounts = [
+        CHATGPT_PROVIDER,
+        CODEX_PROVIDER,
+        claude_code::PROVIDER,
+        "custom",
+    ];
+    for &provider in accounts.iter().chain(PUBLIC).chain(LOCALS) {
         check_cancel(cancel)?;
         ok &= status_of(wb, provider, emit).await?;
     }
@@ -237,6 +257,8 @@ async fn status_of(wb: &Workbench, provider: &str, emit: Emit<'_>) -> Result<boo
             )?;
             return Ok(false);
         }
+    } else if provider == claude_code::PROVIDER {
+        emit_claude(emit, &wb.0.claude.account().await)?;
     } else if LOCALS.contains(&provider) {
         json_line(
             emit,
@@ -309,6 +331,17 @@ fn emit_plan(emit: Emit<'_>, provider: &str, status: impl Serialize) -> Result<(
     )
 }
 
+fn emit_claude(emit: Emit<'_>, account: &ClaudeAccount) -> Result<(), String> {
+    let status = json!({
+        "provider": claude_code::PROVIDER,
+        "mode": "claude_code",
+        "status": account.state,
+        "pays": account.pays,
+        "organization": account.organization,
+    });
+    json_line(emit, ToolStream::Stdout, &status)
+}
+
 fn emit_key(emit: Emit<'_>, provider: &str, status: &str) -> Result<(), String> {
     json_line(
         emit,
@@ -320,7 +353,10 @@ fn emit_key(emit: Emit<'_>, provider: &str, status: &str) -> Result<(), String> 
 fn unavailable(provider: &str) -> &'static str {
     match provider {
         "claude" | "claude-cli" | "anthropic-subscription" => {
-            "Claude 구독은 공식 Claude 웹에서 사용해요. 모루에 연결해 번역하려면 anthropic과 별도의 Anthropic API 키를 사용해요."
+            "Claude 구독은 이 컴퓨터의 Claude Code로 연결해요. claude-code를 선택해요."
+        }
+        claude_code::PROVIDER => {
+            "Claude Code의 로그인은 Claude Code가 관리해요. 로그아웃하려면 터미널에서 claude auth logout을 실행해요."
         }
         "codex" => {
             "다른 앱의 ChatGPT 로그인을 가져오지 않아요. openai-codex를 선택해 모루에서 로그인해요."

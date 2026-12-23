@@ -2,9 +2,9 @@ import type { Copy, Key } from './copy';
 import { errorDetail, signInCause, type DesktopClient, type Model, type SignInCause } from './ipc';
 import type { Notice } from './state.svelte';
 
-export type SignInAction = 'login' | 'cancel' | 'logout';
+export type SignInAction = 'login' | 'cancel' | 'logout' | 'find';
 /** Where an account stands, whichever sign-in it came by. */
-export type SignInStatus = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'expired' | 'connected';
+export type SignInStatus = 'unavailable' | 'not_installed' | 'too_old' | 'signed_out' | 'signing_in' | 'needs_consent' | 'expired' | 'connected';
 /** `detail`: the app's own words, for the raw text beside the cause. */
 export type SignInProblem = { cause: SignInCause; detail: string };
 export type List<T> = { state: 'idle' | 'loading' } | { state: 'error'; problem: SignInProblem } | { state: 'ready'; items: T[] };
@@ -15,7 +15,8 @@ export const signInText = {
   denied: 'signInDenied', 'timed-out': 'signInTimedOut', cancelled: 'signInCancelled', browser: 'signInNoBrowser', 'in-use': 'signInInUse',
   keychain: 'signInKeychain', storage: 'signInStorage', network: 'signInNetwork', unverified: 'signInUnverified', clock: 'signInClock',
   'not-eligible': 'signInNotEligible', model: 'signInModel', 'wrong-account': 'signInWrongAccount', expired: 'signInExpired',
-  consent: 'signInConsent', changed: 'signInChanged', busy: 'signInBusy', unrevoked: 'signInUnrevoked', failed: 'chatGptSignInError',
+  consent: 'signInConsent', changed: 'signInChanged', busy: 'signInBusy', unrevoked: 'signInUnrevoked',
+  'not-installed': 'signInNotInstalled', 'too-old': 'signInTooOld', failed: 'chatGptSignInError',
 } satisfies Record<SignInCause, Key>;
 
 /** The account's cause `error` names, in the person's language. */
@@ -55,11 +56,17 @@ function problemOf(error: unknown, whenLate: SignInCause = 'failed'): SignInProb
   return { cause: signInCause(error) ?? 'failed', detail: errorDetail(error) };
 }
 
-/** One way of signing in to a ChatGPT plan, as a window follows it. */
+/** What to say went wrong when no cause does. */
+export type SignInTitles = { login: Key; change: Key; account: Key; models: Key };
+
+/** One way of signing in to a plan, as a window follows it. */
 export abstract class SignIn<Answer> {
   abstract readonly provider: string;
   /** Whose account it is, as the person knows it. */
   abstract readonly label: string | null;
+  protected readonly titles: SignInTitles = {
+    login: 'chatGptSignInError', change: 'chatGptActionError', account: 'chatGptAccountError', models: 'chatGptModelsError',
+  };
   /** How long to wait for a sign-in; the app ends its own wait first. */
   protected abstract readonly patience: number;
   account = $state<SignInStatus | null>(null);
@@ -74,9 +81,9 @@ export abstract class SignIn<Answer> {
   models = $derived(this.account === 'connected' && !this.action && this.catalog.state === 'ready' ? this.catalog.items : null);
   /** What stands between the person and the plan's models, with the title to say it under. */
   problem = $derived.by((): (SignInProblem & { title: Key }) | null => {
-    if (this.actionError) return { ...this.actionError, title: this.actionError.action === 'login' ? 'chatGptSignInError' : 'chatGptActionError' };
-    if (this.accountError) return { ...this.accountError, title: 'chatGptAccountError' };
-    return this.catalog.state === 'error' ? { ...this.catalog.problem, title: 'chatGptModelsError' } : null;
+    if (this.actionError) return { ...this.actionError, title: this.actionError.action === 'login' ? this.titles.login : this.titles.change };
+    if (this.accountError) return { ...this.accountError, title: this.titles.account };
+    return this.catalog.state === 'error' ? { ...this.catalog.problem, title: this.titles.models } : null;
   });
   #attempt = $state.raw<Attempt | null>(null);
   #scope = new AbortController();
@@ -158,14 +165,20 @@ export abstract class SignIn<Answer> {
   }
 
   async logout(): Promise<void> {
-    if (this.action || (this.account !== 'connected' && this.account !== 'needs_consent' && this.account !== 'expired')) return;
+    if (this.account !== 'connected' && this.account !== 'needs_consent' && this.account !== 'expired') return;
+    await this.change('logout', () => this.leave());
+  }
+
+  /** Runs `ask`, whose answer is the account from then on. */
+  protected async change(action: 'logout' | 'find', ask: () => Promise<Answer>, ms?: number): Promise<void> {
+    if (this.action) return;
     const signal = this.#advance();
-    this.#begin('logout');
+    this.#begin(action);
     try {
-      const answer = await within(this.leave(), signal);
+      const answer = await within(ask(), signal, ms);
       if (!signal.aborted) this.#settle(signal, answer);
     } catch (error) {
-      if (!signal.aborted) await this.#recheck(signal, { action: 'logout', ...problemOf(error) });
+      if (!signal.aborted) await this.#recheck(signal, { action, ...problemOf(error) });
     }
   }
 

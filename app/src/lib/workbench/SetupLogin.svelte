@@ -2,6 +2,7 @@
   import { ArrowUpRight, Check } from '@lucide/svelte';
   import { onDestroy, tick } from 'svelte';
   import { accountCopy } from './accountCopy';
+  import ClaudeCodeAccount from './ClaudeCodeAccount.svelte';
   import DiscordAccount from './DiscordAccount.svelte';
   import Participation from './Participation.svelte';
   import type { PlanConnections } from './plans.svelte';
@@ -21,14 +22,15 @@
   let account = $derived(accountCopy(wb.locale));
   let probe = $derived(catalog.states.get(provider));
   let name = $derived(providerName(provider));
-  let plan = $derived(plans.of(provider));
+  let claude = $derived(plans.of(provider) === plans.claude ? plans.claude : null);
+  let plan = $derived(claude ? null : plans.of(provider));
   let chatgpt = $derived(provider === chatgptProvider ? plans.chatgpt : null);
   let code = $derived(provider === codexProvider ? plans.codex.code : null);
   let profiles = $derived(chatgpt?.profiles.state === 'ready' ? chatgpt.profiles.items : []);
   let waiting = $derived(!!plan?.action || plan?.account === 'signing_in');
   let problem = $derived(plan?.problem && signInNotice(wb.text, plan.problem.title, plan.problem));
   let key = $state('');
-  let storage = $state<'idle' | 'saving' | 'uncertain' | 'error' | 'saved'>('idle');
+  let storage = $state<'idle' | 'saving' | 'uncertain' | 'error' | 'token' | 'saved'>('idle');
   // A key saved earlier in this setup shows as saved when the step opens again.
   let shown = $derived(storage === 'idle' && catalog.keys.has(provider) ? 'saved' : storage);
   let pending = $state(false);
@@ -72,7 +74,8 @@
   }
   function escape(event: KeyboardEvent) {
     if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
-    if (plan?.ownsLogin(owner)) { event.preventDefault(); plan.cancelLogin(owner); }
+    const waited = claude ?? plan;
+    if (waited?.ownsLogin(owner)) { event.preventDefault(); waited.cancelLogin(owner); }
     else if (wb.signingIn) { event.preventDefault(); wb.cancelSignIn(); }
   }
 </script>
@@ -81,7 +84,9 @@
 
 <div class="login-content">
   <section class="instructions" aria-label={name}>
-    {#if plan}
+    {#if claude}
+      <ClaudeCodeAccount {wb} {claude} {owner} active />
+    {:else if plan}
       <div class="line"><div class="instruction">
         <h2 id={`${id}-plan`} tabindex="-1">{plan.account === 'connected' && !waiting ? copy.signedIn : wb.text.chatGptPlan}</h2>
         {#if plan.ownsLogin(owner)}<p role="status">{code ? wb.text.codexEnterCode : account.chatGptBrowser}</p>
@@ -118,7 +123,7 @@
         {#if wb.client.kind === 'native'}<form onsubmit={(e) => { e.preventDefault(); void saveKey(); }}>
           <input class="field" aria-label={wb.text.apiKey} type="password" autocomplete="off" spellcheck="false" bind:value={key} disabled={pending} />
           <button type="submit" class="control" disabled={pending || !key.trim()}>{shown === 'saving' ? wb.text.saving : wb.text.saveKey}</button></form>
-          <p role="status" class={{ 'ok-text': shown === 'saved' }}>{shown === 'idle' ? copy.keyUnverified : shown === 'saved' ? wb.text.keySaved : shown === 'error' ? wb.text.keyError : shown === 'uncertain' ? copy.saveUnconfirmed : copy.savePending}</p>
+          <p role="status" class={{ 'ok-text': shown === 'saved' }}>{shown === 'idle' ? copy.keyUnverified : shown === 'saved' ? wb.text.keySaved : shown === 'error' ? wb.text.keyError : shown === 'token' ? wb.text.claudeTokenKey : shown === 'uncertain' ? copy.saveUnconfirmed : copy.savePending}</p>
         {:else}<p>{wb.text.nativeKeyOnly}</p>{/if}
         {#if provider === claudeApiProvider}<div><button class="control quiet" type="button" disabled={opening || wb.client.kind !== 'native'} onclick={() => open('anthropic_console')}>{wb.text.claudeConsole}<ArrowUpRight size={13} aria-hidden="true" /></button></div>{/if}
       </div></div>

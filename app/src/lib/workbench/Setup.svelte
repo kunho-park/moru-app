@@ -6,7 +6,7 @@
   import { effortPatch, selectedEfforts, unavailableEffort, type EffortChoice, type EffortDrafts } from './modelEfforts';
   import Notice from './Notice.svelte';
   import { PlanConnections } from './plans.svelte';
-  import { chatgptProvider, isLocalModel, isLocalProvider, isPlan, localProviders, modelName, planProviders, providerName, providerNames, recommendedFor } from './providers';
+  import { accountProviders, chatgptProvider, isAccount, isLocalModel, isLocalProvider, localProviders, modelName, providerName, providerNames, recommendedFor } from './providers';
   import { fallbacksFor } from './roleChains';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { SetupCatalog } from './setupCatalog.svelte';
@@ -39,7 +39,8 @@
   let labels = $derived([wb.text.connection, copy.login, wb.text.models, wb.text.firstTranslation]);
   let provider = $derived.by(() => {
     if (selected) return selected;
-    for (const [id] of planProviders) if (plans.of(id)?.account === 'connected') return id;
+    // An organization's bill is for the person to choose.
+    for (const [id] of accountProviders) if (plans.of(id)?.account === 'connected' && !(id === plans.claude.provider && plans.claude.billed)) return id;
     for (const [id] of localProviders) {
       const probe = catalog.states.get(id);
       if (probe?.state === 'ready' && probe.models.length) return id;
@@ -50,24 +51,24 @@
   // A local runner has nothing to sign in to, so its setup skips the login step.
   let needsLogin = $derived(!isLocalProvider(provider));
   let stages = $derived(labels.map((label, index) => ({ label, index })).filter(({ index }) => index !== 1 || needsLogin));
-  let title = $derived(step !== 1 ? labels[step] : isPlan(provider) ? `${name} · ${copy.login}` : `${name} · ${wb.text.apiKey}`);
-  // On a ChatGPT login step, its sign-in button is the screen's one primary action.
+  let title = $derived(step !== 1 ? labels[step] : isAccount(provider) ? `${name} · ${copy.login}` : `${name} · ${wb.text.apiKey}`);
+  // On a login step, its sign-in button is the screen's one primary action.
   let signInFirst = $derived.by(() => {
     const plan = plans.of(provider);
     return step === 1 && !!plan && !plan.action && (plan.account === 'signed_out' || plan.account === 'needs_consent' || plan.account === 'expired');
   });
   let refreshing = $derived(localProviders.some(([id]) => catalog.states.get(id)?.state === 'checking') ||
-    [plans.chatgpt, plans.codex].some(plan => !plan.account && !plan.accountError));
+    plans.all.some(plan => !plan.account && !plan.accountError));
   let selectedIds = $derived([translation, lead]);
   function listed(id: string) {
-    if (isPlan(id)) return plans.find(id);
+    if (isAccount(id)) return plans.find(id);
     const probe = catalog.states.get(id.split('/', 1)[0]!);
     return probe?.state === 'ready' ? probe.models.find(item => item.id === id) : undefined;
   }
   // Local list endpoints may return names only; exact-model facts carry the runtime capabilities.
   const listedLevels = (id: string) => isLocalProvider(id.split('/', 1)[0]!) ? undefined : listed(id)?.efforts;
   const facts = selectedModelFacts(untrack(() => wb.client), () => step === 2 ? selectedIds.filter(id => id && !listedLevels(id)) : []);
-  const lookingUp = (id: string) => isPlan(id) ? plans.loading(id) : !listedLevels(id) && facts.loading;
+  const lookingUp = (id: string) => isAccount(id) ? plans.loading(id) : !listedLevels(id) && facts.loading;
   const named = (id: string) => modelName(id, listed(id) ?? facts.find(id));
   let savedEfforts: Settings['model_efforts'] = $derived(wb.settings?.model_efforts ?? {});
   let effortRows = $derived(selectedEfforts(selectedIds, savedEfforts, effortEdits, id => listedLevels(id) ?? facts.find(id)?.efforts));

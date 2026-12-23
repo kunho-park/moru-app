@@ -1,7 +1,7 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type { DesktopClient, Model } from './ipc';
-import { errorDetail } from './ipc';
-import { isPlan } from './providers';
+import { errorDetail, isClaudeToken } from './ipc';
+import { isAccount } from './providers';
 
 export const defaultPorts: Record<string, number> = { ollama: 11434, 'lm-studio': 1234, vllm: 8000, 'llama.cpp': 8080, litellm: 4000 };
 export type Probe = { state: 'checking' | 'unknown' | 'unreachable' } | { state: 'ready'; models: Model[] };
@@ -34,16 +34,20 @@ export class SetupCatalog {
 
   close() { this.#scope.abort(); }
 
-  /** Saves `provider`'s key; `uncertain` when the key store has not confirmed it in time. */
-  async saveKey(provider: string, key: string): Promise<'saved' | 'error' | 'uncertain'> {
+  /** Saves `provider`'s key; `uncertain` when the key store has not confirmed it in time, `token` when it is a Claude
+   * sign-in's. */
+  async saveKey(provider: string, key: string): Promise<'saved' | 'error' | 'token' | 'uncertain'> {
     // A confirmation after the wait still marks the key saved.
-    const saved = this.client.call('set_provider_key', { provider, key }).then(() => { this.keys.add(provider); return true; }, () => false);
-    try { return await setupRequest(saved, this.#scope.signal, 20_000) ? 'saved' : 'error'; }
+    const saved = this.client.call('set_provider_key', { provider, key }).then(
+      () => { this.keys.add(provider); return 'saved' as const; },
+      (error) => isClaudeToken(error) ? 'token' as const : 'error' as const,
+    );
+    try { return await setupRequest(saved, this.#scope.signal, 20_000); }
     catch { return 'uncertain'; }
   }
 
   async load(provider: string, refresh = false) {
-    if (isPlan(provider) || this.#scope.signal.aborted) return;
+    if (isAccount(provider) || this.#scope.signal.aborted) return;
     const last = this.states.get(provider);
     if (last && (!refresh || last.state === 'checking')) return;
     this.states.set(provider, { state: 'checking' });

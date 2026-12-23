@@ -471,6 +471,23 @@ async fn work_begun_for_one_account_does_not_go_on_with_another() {
     assert_eq!(refusal(&answer), Some(Refusal::NotInstalled));
 }
 
+#[tokio::test]
+async fn folders_a_crash_left_are_cleared_the_next_day() {
+    let fake = Fake::signed_in(PLAN).await;
+    let turns = fake.dir.path().join("work/turns");
+    for (name, hours) in [("yesterday", 30), ("running", 1)] {
+        std::fs::create_dir_all(turns.join(name)).unwrap();
+        std::fs::write(turns.join(name).join("system.txt"), "").unwrap();
+        let at = std::time::SystemTime::now() - Duration::from_secs(hours * 60 * 60);
+        std::fs::File::open(turns.join(name))
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+    let _ = fake.code.status().await;
+    assert!(!turns.join("yesterday").exists() && turns.join("running").exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_in_a_row_ask_once_who_is_signed_in() {
     let fake = Fake::signed_in(PLAN).await;

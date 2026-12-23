@@ -71,6 +71,13 @@ pub struct ChatGptProfile {
     active: bool,
 }
 
+impl ChatGptProfile {
+    /// Its name, when it is the one in use.
+    pub(crate) fn shown(self) -> Option<String> {
+        self.active.then_some(self.label)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ChatGpt(Arc<Inner>);
 

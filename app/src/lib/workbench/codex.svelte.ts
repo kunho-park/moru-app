@@ -10,6 +10,8 @@ export class CodexConnection extends SignIn<CodexAccount> {
   email = $state<string | null>(null);
   /** The plan as ChatGPT names it, such as `plus`. */
   plan = $state<string | null>(null);
+  /** The renewed sign-in could not be kept: it ends with the app. */
+  unsaved = $state(false);
   label = $derived([this.email, this.plan && this.plan.charAt(0).toUpperCase() + this.plan.slice(1)].filter(Boolean).join(' · ') || null);
   /** While signing in: what the person does next. */
   step = $state.raw<CodexStep | null>(null);
@@ -30,11 +32,13 @@ export class CodexConnection extends SignIn<CodexAccount> {
   protected accept(answer: CodexAccount): SignInStatus {
     this.email = answer.email;
     this.plan = answer.plan;
+    this.unsaved = answer.unsaved;
     return answer.state;
   }
   protected forget(): void {
     this.email = null;
     this.plan = null;
+    this.unsaved = false;
     this.step = null;
   }
 }

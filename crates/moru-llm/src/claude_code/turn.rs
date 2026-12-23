@@ -191,6 +191,22 @@ impl Drop for Folder {
     }
 }
 
+/// No turn takes this long.
+const LEFT_BEHIND: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Removes the folders of turns that moru did not live to clear away.
+pub(super) fn sweep(work: &Path) {
+    let Ok(folders) = std::fs::read_dir(work.join("turns")) else {
+        return;
+    };
+    for folder in folders.flatten() {
+        let changed = folder.metadata().and_then(|about| about.modified());
+        if changed.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LEFT_BEHIND)) {
+            let _ = std::fs::remove_dir_all(folder.path());
+        }
+    }
+}
+
 impl Seat {
     pub(crate) fn account(&self) -> &Account {
         &self.account

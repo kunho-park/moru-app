@@ -14,7 +14,7 @@ use serde::Deserialize;
 use super::keeper::{LOOK, MINUTE_MS};
 use super::preparation::Translated;
 use super::*;
-use crate::apply::{ApplyOutcome, UndoOutcome};
+use crate::apply::{ApplyOutcome, Before, UndoOutcome};
 use crate::locations::REVOKED;
 use crate::web::Unshared;
 use crate::{MapCopy, read_json, write_json};
@@ -330,7 +330,8 @@ impl Workbench {
             job,
             &After {
                 files: Step::when(!options.map),
-                place: Step::when(mine && options.apply),
+                // One that is in the game already is brought up to date there.
+                place: Step::when(mine && (options.apply || self.has_apply(job))),
                 share: Step::when(mine && self.shares(job)),
                 found: Some(Found {
                     failed: run.stats.failed_entries,
@@ -467,7 +468,7 @@ impl Workbench {
         after.save(&job.dir)
     }
 
-    /// The person took the step by hand.
+    /// The step was taken some other way than by itself.
     pub(crate) fn step_done(&self, job: &JobDir, step: FinishStep) -> Result<(), String> {
         let Some(mut after) = After::load(&job.dir) else {
             return Ok(());
@@ -676,23 +677,46 @@ impl Workbench {
             return Ok(Taken::Wait(Hold::Game, None, None));
         };
         let _applying = self.busy(crate::updater::Activity::Applying);
-        if let Some(other) = self.applied_before(job)? {
-            let id = other.record.id.clone();
-            let _lease = self.lease(&id, None)?;
-            match self.undo(&other, game_closed)? {
-                UndoOutcome::Undone { .. } => {
-                    self.drop_step(&other, FinishStep::Place)?;
-                    self.tell_job(&id);
-                }
-                UndoOutcome::Running => return Ok(Taken::Wait(Hold::Game, None, None)),
-                UndoOutcome::Unknown => return Ok(Taken::Wait(Hold::GameUnsure, None, None)),
-            }
+        let Some(before) = self.applied_before(job)? else {
+            return Ok(placed(self.apply(job, game_closed, true)?));
+        };
+        let _lease = self.lease(&before.job.record.id, None)?;
+        match self.undo(&before.job, game_closed)? {
+            UndoOutcome::Undone { .. } => self.drop_step(&before.job, FinishStep::Place)?,
+            UndoOutcome::Running => return Ok(Taken::Wait(Hold::Game, None, None)),
+            UndoOutcome::Unknown => return Ok(Taken::Wait(Hold::GameUnsure, None, None)),
         }
-        Ok(match self.apply(job, game_closed, true)? {
-            ApplyOutcome::Applied { .. } => Taken::Done,
-            ApplyOutcome::Running | ApplyOutcome::OtherJob => Taken::Wait(Hold::Game, None, None),
-            ApplyOutcome::Unknown => Taken::Wait(Hold::GameUnsure, None, None),
-        })
+        let outcome = self.apply(job, game_closed, true);
+        if !matches!(outcome, Ok(ApplyOutcome::Applied { .. }))
+            && let Err(error) = self.put_back(&before, game_closed, outcome.is_err())
+        {
+            moru_core::warn!(
+                "{} did not go back into the game: {error}",
+                before.job.record.id
+            );
+        }
+        self.tell_job(&before.job.record.id);
+        Ok(placed(outcome?))
+    }
+
+    /// The translation that was to take its place did not go in: the game has
+    /// this one again. When it cannot go back now either, it is tried `again`,
+    /// unless the other one is.
+    fn put_back(
+        &self,
+        Before { job, language }: &Before,
+        game_closed: bool,
+        again: bool,
+    ) -> Result<(), String> {
+        let outcome = self.apply(job, game_closed, *language);
+        if matches!(outcome, Ok(ApplyOutcome::Applied { .. })) {
+            return self.step_done(job, FinishStep::Place);
+        }
+        if again && let Some(mut after) = After::load(&job.dir) {
+            after.place = Step::when(true);
+            self.keep_after(job, &after)?;
+        }
+        outcome.map(drop)
     }
 
     async fn share(&self, job: &JobDir, mut lease: Lease) -> Taken {
@@ -732,6 +756,14 @@ impl Workbench {
         if let Err(error) = after.save(&job.dir) {
             moru_core::warn!("that {id} was told could not be saved: {error}");
         }
+    }
+}
+
+fn placed(outcome: ApplyOutcome) -> Taken {
+    match outcome {
+        ApplyOutcome::Applied { .. } => Taken::Done,
+        ApplyOutcome::Running | ApplyOutcome::OtherJob => Taken::Wait(Hold::Game, None, None),
+        ApplyOutcome::Unknown => Taken::Wait(Hold::GameUnsure, None, None),
     }
 }
 

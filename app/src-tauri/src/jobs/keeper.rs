@@ -514,7 +514,7 @@ impl Workbench {
         self.0.keeper.tell(JobsEvent::Placed { id, file });
     }
 
-    pub(super) fn tell_job(&self, id: &str) {
+    pub(crate) fn tell_job(&self, id: &str) {
         if let Ok(job) = self.open_job(id).and_then(|job| self.view(&job, true)) {
             self.0.keeper.tell(JobsEvent::Job { job: &job });
         }

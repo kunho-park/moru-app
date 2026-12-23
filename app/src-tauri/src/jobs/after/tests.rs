@@ -232,6 +232,100 @@ async fn a_newer_translation_takes_the_place_of_the_one_in_the_game() {
     assert!(!done.quests().contains("번역"));
 }
 
+/// What the job translated cannot be read any more, so nothing goes in.
+fn spoil(wb: &Workbench, id: &str) {
+    fs::write(wb.open_job(id).unwrap().dir.join("result.json"), "{").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_translation_that_does_not_go_in_leaves_the_game_the_one_it_had() {
+    let done = Finished::new().await;
+    done.wb.finish_due(now_ms()).await;
+    let newer = run(&done.wb, unpriced()).await;
+    spoil(&done.wb, &newer.id);
+    done.wb.finish_due(now_ms()).await;
+    let place = now(&done.wb, &newer.id).after.unwrap().place;
+    assert_eq!(place.state, "failed", "{place:?}");
+    assert!(!now(&done.wb, &newer.id).applied);
+    assert!(now(&done.wb, &done.id).applied);
+    assert_eq!(done.stand()[0], ("done", None));
+    assert!(done.quests().contains("번역 Punch a tree"));
+    let options = fs::read_to_string(done.pack.join("options.txt")).unwrap();
+    assert!(options.contains("lang:ko_kr"), "{options}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_translation_that_can_not_be_written_again_stays_in_the_game() {
+    let done = Finished::new().await;
+    done.wb.finish_due(now_ms()).await;
+    spoil(&done.wb, &done.id);
+    let again = done.wb.take_step(done.id.clone(), FinishStep::Place, false);
+    assert_eq!(again.await.unwrap().after.unwrap().place.state, "failed");
+    assert!(done.quests().contains("번역 Punch a tree"));
+    // It can still be taken out.
+    let undone = done.wb.undo_apply(done.id.clone(), false).await.unwrap();
+    assert!(matches!(undone, UndoOutcome::Undone { kept: 0 }));
+    assert!(!done.quests().contains("번역"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_brings_up_to_date_what_is_in_the_game_and_shares_nothing_kept_private() {
+    let done = Finished::with(Order {
+        apply: Some(false),
+        share: Some(false),
+        ..Order::default()
+    })
+    .await;
+    done.wb.finish_due(now_ms()).await;
+    assert_eq!(done.stand(), [("off", None), ("off", None)]);
+    let place = done.wb.take_step(done.id.clone(), FinishStep::Place, false);
+    assert!(place.await.unwrap().applied);
+
+    done.server.corrects("Punch a tree", "나무를 주먹으로 쳐요");
+    let review = done.wb.review_job(done.id.clone(), Order::default());
+    review.await.unwrap();
+    assert!(done.wb.run_due(now_ms()).await);
+    done.wb.finish_due(now_ms()).await;
+    assert_eq!(done.stand(), [("done", None), ("off", None)]);
+    assert!(done.quests().contains("나무를 주먹으로 쳐요"));
+    assert!(done.site.registered().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_put_in_by_hand_is_told_as_in_the_game() {
+    let done = Finished::with(Order {
+        apply: Some(false),
+        ..Order::default()
+    })
+    .await;
+    done.wb.finish_due(now_ms()).await;
+    assert_eq!(done.stand()[0], ("off", None));
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let seen = told.clone();
+    react(&done.wb, move |event| {
+        if event["event"] == "job" {
+            let job = &event["job"];
+            lock(&seen).push((
+                job["applied"].clone(),
+                job["after"]["place"]["state"].clone(),
+            ));
+        }
+    });
+    let id = done.id.clone();
+    let applied = done.wb.apply_to_instance(id.clone(), false, false).await;
+    assert!(matches!(applied, Ok(ApplyOutcome::Applied { .. })));
+    let undone = done.wb.undo_apply(id, false).await;
+    assert!(matches!(undone, Ok(UndoOutcome::Undone { .. })));
+    let (yes, no) = (
+        serde_json::json!((true, "done")),
+        serde_json::json!((false, "off")),
+    );
+    assert_eq!(
+        serde_json::json!(*lock(&told)),
+        serde_json::json!([yes, no])
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finished_job_that_translated_more_since_is_delivered_again() {
     let without = |mods: &[&str]| Scope {

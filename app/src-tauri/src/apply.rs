@@ -143,6 +143,13 @@ pub enum ApplyOutcome {
     OtherJob,
 }
 
+/// Another job's translation in the same game.
+pub(crate) struct Before {
+    pub(crate) job: JobDir,
+    /// It set the game's language too.
+    pub(crate) language: bool,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum UndoOutcome {
@@ -229,7 +236,12 @@ impl Workbench {
             let _gate = this.apply_gate()?;
             let _applying = this.busy(crate::updater::Activity::Applying);
             let job = this.open_job(&id)?;
-            this.apply(&job, game_closed, language)
+            let outcome = this.apply(&job, game_closed, language)?;
+            if matches!(outcome, ApplyOutcome::Applied { .. }) {
+                this.step_done(&job, FinishStep::Place)?;
+                this.tell_job(&id);
+            }
+            Ok(outcome)
         })
         .await
     }
@@ -246,6 +258,7 @@ impl Workbench {
             if matches!(outcome, UndoOutcome::Undone { .. }) {
                 // What the person took out stays out.
                 this.drop_step(&job, FinishStep::Place)?;
+                this.tell_job(&id);
             }
             Ok(outcome)
         })
@@ -327,9 +340,19 @@ impl Workbench {
 
     /// The job whose translation is in this job's instance, when it is
     /// another one's.
-    pub(crate) fn applied_before(&self, job: &JobDir) -> Result<Option<JobDir>, String> {
+    pub(crate) fn applied_before(&self, job: &JobDir) -> Result<Option<Before>, String> {
         let grant = self.instance_for(job, &Notes::new(self, job)?)?.grant;
-        self.applied_elsewhere(job, &grant)
+        let Some(other) = self.applied_elsewhere(job, &grant)? else {
+            return Ok(None);
+        };
+        let receipt = self.applied_receipt(&other, &Notes::new(self, &other)?, &grant)?;
+        let language = receipt
+            .and_then(|receipt| receipt.options)
+            .is_some_and(|edit| edit.lang.is_some());
+        Ok(Some(Before {
+            job: other,
+            language,
+        }))
     }
 
     pub(crate) fn apply(
@@ -362,17 +385,15 @@ impl Workbench {
             return Ok(outcome);
         }
         self.check_job_source(job)?;
-        // Applying again first puts the originals back, so the export reads
-        // the instance as it was.
-        if let Some(previous) = self.applied_receipt(job, &notes, &grant)? {
-            revert(&root, &Store::of(job), &previous)?;
-            forget(job, &notes)?;
-        }
+        let previous = self.applied_receipt(job, &notes, &grant)?;
         let held = (stamp(job)?, Review::new(job).revision().map_err(detail)?);
         let stage = tempfile::Builder::new()
             .prefix(".apply-")
             .tempdir_in(&job.dir)
             .map_err(detail)?;
+        // Applied before, the instance is read as it was then: what the game
+        // has stays until there is something to put in its place.
+        let originals = self.lend_originals(job)?;
         let exported = moru_runtime::export_job_with_options(
             job,
             stage.path(),
@@ -383,6 +404,7 @@ impl Workbench {
             &self.export_name(job),
             None,
         )?;
+        drop(originals);
         let file = |kind| {
             exported
                 .files
@@ -395,25 +417,33 @@ impl Workbench {
         let lang = language.then(|| options::game_language(&job.record.target, format <= 2));
         let lock = file(ExportKind::MoruLock).ok_or("The export has no translation record.")?;
         let rows = Rows(Lock::read(lock).map_err(detail)?);
-        let mut plan = Plan::new(&root, game);
-        if let Some(overrides) = file(ExportKind::Overrides) {
-            plan.overrides(overrides, &rows)?;
-        }
-        if let Some(pack) = file(ExportKind::ResourcePack) {
-            plan.resource_pack(pack, &rows)?;
-        }
-        plan.options(lang.as_deref(), format <= 3);
         let nothing = |left_out: Vec<WithheldFile>| {
             let mut withheld = exported.withheld.clone();
             withheld.files.extend(left_out);
             format!("no installable translations in this job: {withheld}")
         };
-        if !plan.installs() {
-            return Err(nothing(plan.left_out));
+        let (overrides, pack) = (file(ExportKind::Overrides), file(ExportKind::ResourcePack));
+        if overrides.is_none() && pack.is_none() {
+            return Err(nothing(Vec::new()));
         }
         // The export took a while: look again right before writing.
         if let Some(outcome) = refusal(game::state(&game_path), game_closed) {
             return Ok(outcome);
+        }
+        if let Some(previous) = previous {
+            revert(&root, &Store::of(job), &previous)?;
+            forget(job, &notes)?;
+        }
+        let mut plan = Plan::new(&root, game);
+        if let Some(overrides) = overrides {
+            plan.overrides(overrides, &rows)?;
+        }
+        if let Some(pack) = pack {
+            plan.resource_pack(pack, &rows)?;
+        }
+        plan.options(lang.as_deref(), format <= 3);
+        if !plan.installs() {
+            return Err(nothing(plan.left_out));
         }
         let store = Store::fresh(job).map_err(detail)?;
         let mut receipt = plan.backup(&store, held)?;

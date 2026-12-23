@@ -956,7 +956,7 @@ fn whoever_settles_names_sees_a_phrase_said_once_beside_the_name_it_shares() {
         ("item.a.key", "Blinding Dungeon Key"),
         ("quest.3", "The way to the Blinding Dungeon is long."),
         ("quest.4", "A Lonely Phrase appears only once."),
-        ("quest.5", "Forge Dark Iron at home."),
+        ("quest.5", "Forge Dark Iron at home. > Melt Dark Iron there"),
     ];
     let mined = |alone| {
         let found =

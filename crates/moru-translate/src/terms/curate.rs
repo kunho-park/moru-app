@@ -52,9 +52,9 @@ const MAX_MEANING_CHARS: usize = 60;
 /// Meanings one word is told apart by at most.
 const MAX_MEANINGS: usize = 3;
 /// Names one call reads over.
-const ROWS_PER_TABLE: usize = 500;
+pub(crate) const ROWS_PER_TABLE: usize = 500;
 /// Names at most that are asked about once more for what stands against them.
-const MAX_MARKED: usize = 60;
+pub(crate) const MAX_MARKED: usize = 60;
 
 /// What a curation uses besides the job and its unsaved glossary.
 pub struct CurateRun<'a> {

@@ -473,7 +473,7 @@ impl Found {
                 let (term, _) = self.terms.get_index(id)?;
                 let place = places.entry(id).or_default();
                 place.add(index, rows, lowered == *term);
-                place.begins |= lowered != *term && lowered.starts_with(term.as_str());
+                place.begins |= begins_sentence(&lowered, term);
                 place.own += usize::from(own);
             }
         }
@@ -492,7 +492,7 @@ impl Found {
             if !mentioned && !phrase {
                 continue;
             }
-            let (is_name, begins) = (seen.name, place.begins);
+            let is_name = seen.name;
             let contexts = if family {
                 let shown = seen.names.iter().take(4).cloned().collect::<Vec<_>>();
                 vec![shown.join(", ")]
@@ -512,7 +512,7 @@ impl Found {
             };
             if mentioned || is_name {
                 kept.push((place, candidate));
-            } else if !begins {
+            } else {
                 once.push((place, candidate));
             }
         }
@@ -523,9 +523,16 @@ impl Found {
                 .map(|(_, name)| name.term.to_lowercase())
                 .collect();
             let parts: HashSet<&str> = known.iter().flat_map(|name| phrases_in(name)).collect();
-            once.retain(|(_, name)| {
+            once.retain(|(place, name)| {
                 let name = name.term.to_lowercase();
-                parts.contains(name.as_str()) || phrases_in(&name).any(|part| known.contains(part))
+                // `Forge Dark Iron at home.`
+                let rest = name.split_once(' ').map_or("", |(_, rest)| rest);
+                let known_rest = [rest, rest.trim_end_matches('s')]
+                    .iter()
+                    .any(|rest| known.contains(*rest));
+                !(place.begins && known_rest)
+                    && (parts.contains(name.as_str())
+                        || phrases_in(&name).any(|part| known.contains(part)))
             });
             kept.append(&mut once);
         }
@@ -549,7 +556,7 @@ struct Places {
     own: usize,
     /// Rows that say more than the term.
     mentions: usize,
-    /// A row begins with it, so its first word may only begin the sentence.
+    /// A sentence begins with it, so its first word may be no part of it.
     begins: bool,
     /// The rows to show, best first.
     lines: Vec<usize>,
@@ -579,6 +586,15 @@ impl Places {
         self.lines.insert(at, index);
         self.lines.truncate(MAX_CONTEXTS);
     }
+}
+
+/// Whether `row` has `phrase` where a sentence begins.
+fn begins_sentence(row: &str, phrase: &str) -> bool {
+    row.match_indices(phrase).any(|(at, _)| {
+        let before = row[..at].trim_end();
+        !before
+            .ends_with(|c: char| c.is_alphanumeric() || matches!(c, ',' | ')' | '"' | '\'' | '’'))
+    })
 }
 
 /// The parts of `name` that are whole words but not all of them.

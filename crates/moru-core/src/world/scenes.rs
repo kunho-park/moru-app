@@ -15,6 +15,7 @@ use super::scan::Kind;
 use super::scores::Sidebar;
 use super::slots::Slots;
 use super::text::{Class, Named};
+use super::typed::Typing;
 use super::visit::{Lane, Role, Site};
 use crate::scene::{Area, BlockKind, CommandBlock, RowRef, Scene, SceneKind, Shown, Unknown};
 
@@ -77,6 +78,7 @@ pub(super) fn groups(
             let read = match site.role {
                 Role::Shown | Role::Loose => true,
                 Role::Kept => site.slot.as_ref().is_some_and(|slot| slots.shows(slot)),
+                Role::Letter => true,
                 Role::Scored => sidebar.stands_at((document, index), site),
                 Role::Follows => false,
             };
@@ -586,6 +588,8 @@ pub(super) struct Teller<'a, 'f> {
     pub called: HashMap<ItemAt, String>,
     /// What each item is called.
     pub items: HashMap<ItemAt, String>,
+    /// Texts that commands type out.
+    pub typed: HashSet<SiteRef>,
 }
 
 /// The scenes of a map: every row in exactly one, in reading order.
@@ -595,6 +599,7 @@ pub(super) fn scenes<'f>(
     sidebar: &Sidebar,
     plan: &Plan,
     groups: &[Group],
+    typings: &[Typing],
 ) -> Vec<Scene> {
     let mut rows: HashMap<SiteRef, Vec<RowId>> = HashMap::new();
     for (row, places) in plan.places.iter().enumerate() {
@@ -617,6 +622,7 @@ pub(super) fn scenes<'f>(
         runners,
         called: HashMap::new(),
         items: HashMap::new(),
+        typed: typings.iter().map(|typing| typing.whole).collect(),
     }
     .with_names();
 

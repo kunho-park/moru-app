@@ -1,0 +1,504 @@
+//! Lines a map types out: a letter in each element of a list, and commands
+//! that each show or add a little more.
+
+use super::scenes::{chunk, command};
+use super::*;
+
+const LIST: &str = "datapacks/p/data/p/functions/f.mcfunction";
+
+/// A list with one component for each part of `line` between its bars.
+fn spelled(line: &str) -> String {
+    let letters = line.split('|');
+    let letters = letters.map(|text| format!("'{{\"text\":\"{text}\"}}'"));
+    format!("[{}]", letters.collect::<Vec<_>>().join(","))
+}
+
+/// `Hi` as `H|i`.
+fn barred(line: &str) -> String {
+    let letters: Vec<String> = line.chars().map(String::from).collect();
+    letters.join("|")
+}
+
+/// The texts of the lists in a function, barred.
+fn lists(function: &str) -> Vec<String> {
+    let texts = |line: &str| {
+        let texts = line.split("{\"text\":\"").skip(1);
+        let texts = texts.map(|rest| rest.split('"').next().unwrap());
+        texts.collect::<Vec<_>>().join("|")
+    };
+    function.lines().map(texts).collect()
+}
+
+/// The rows of a map with only this function, and the function in a copy with
+/// these translations, whose rows have to be those.
+fn translated(function: &str, translations: &[(&str, &str)]) -> (Vec<(String, String)>, String) {
+    let world = small(3465, "1.20.1", "", function);
+    let own = rows(&scan(&world.root));
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        let found = translations.iter().find(|(source, _)| *source == text);
+        Some(found.unwrap_or_else(|| panic!("{text:?}")).1.to_owned())
+    });
+    assert_eq!(copy.refused, []);
+    let read = rows(&scan(&copy.path));
+    let wanted = |(key, text): &(String, String)| {
+        let new = translations.iter().find(|(source, _)| source == text);
+        (key.clone(), new.unwrap().1.to_owned())
+    };
+    assert_eq!(read, own.iter().map(wanted).collect::<Vec<_>>());
+    let written = std::fs::read_to_string(copy.path.join(LIST)).unwrap();
+    (own, written)
+}
+
+#[test]
+fn a_line_in_letters_is_one_text_that_keeps_its_signals() {
+    // `^1` is a pause, `\E2` a face, `\[C]` a name; a space of the map's own
+    // font stands behind each letter of the last.
+    let lines = [
+        r"\\|E|2|*| |H|e|l|l|o|^|1|!|\\n  |*| |H|o|w| |a|r|e| |y|o|u|?|/",
+        r"\\\\[C]|,| |w|a|i|t|.|.|.|/|%|%",
+        "R\u{f801}|u\u{f801}|n\u{f801}|!\u{f801}",
+        "G|o| |a|w|a|y",
+    ];
+    let function = |lines: &[&str]| {
+        let line = |line: &&str| {
+            format!(
+                "data modify storage p:talk line set value {}",
+                spelled(line)
+            )
+        };
+        lines.iter().map(line).collect::<Vec<_>>().join("\n")
+    };
+    let translations = [
+        ("* Hello%1$s!\n* How are you?", "* 안녕%1$s!\n* 요즘 어때?"),
+        ("%1$s, wait...", "%1$s, 잠깐만..."),
+        ("Run!", "도망쳐!"),
+        ("Go away", "Weg da, du"),
+    ];
+    let (own, written) = translated(&function(&lines), &translations);
+    let own: Vec<&str> = own.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(own, translations.map(|(source, _)| source));
+    assert_eq!(
+        lists(&written),
+        [
+            r"\\|E|2|*| |안||녕|||^|1|!|\\n  |*| |요||즘|| ||어||때|||?|/",
+            r"\\\\[C]|,| |잠|깐|만||.|.|.|/|%|%",
+            "도\u{f801}|망\u{f801}|쳐\u{f801}|!\u{f801}",
+            "We|g| d|a|, |d|u",
+        ]
+    );
+}
+
+#[test]
+fn a_line_in_letters_breaks_anew_and_keeps_its_columns() {
+    let function = format!(
+        "data modify storage p:talk line set value {}",
+        spelled(&format!(
+            r"{}|\\n  | | |{}|\\n  |{}|{}|{}|{}",
+            barred("* This is a long"),
+            barred("line."),
+            barred("        "),
+            barred("Yes"),
+            barred("         "),
+            barred("No")
+        ))
+    );
+    let source = "* This is a long\nline.\nYes         No";
+    for (translation, expected) in [
+        // As it was broken.
+        (
+            "* 이건 긴\n문장이야.\n네         아니요",
+            r"*| |이|||건|||| |||긴||||\\n  | | |문|장|이|야|.|\\n  | | | | | | | | |네||| | | | | | | | | |아니|요",
+        ),
+        // On fewer lines than there are, and all of them wider than any was.
+        (
+            "* 이건 정말로 아주 긴 문장이라서 다시 나눠야 해.",
+            r"*| |이|건|| |정||말|로|| |아||주||\\n  | | |긴 |문장|이라|서 |다시|\\n  | | | | | | | | |나||눠||야||| ||해||.||",
+        ),
+    ] {
+        let copy = |_: &str, text: &str| {
+            assert_eq!(text, source);
+            Some(translation.to_owned())
+        };
+        let written = function_with(3465, &function, copy);
+        let written = lists(&written).remove(0);
+        assert_eq!(
+            written.split('|').count(),
+            lists(&function)[0].split('|').count()
+        );
+        assert_eq!(written, expected, "{translation}");
+    }
+}
+
+#[test]
+fn colours_in_a_line_of_letters_are_pieces_and_drawn_letters_stay() {
+    let part = |line: &str, look: &str| {
+        let letter =
+            |c: char| format!("'{{\"text\":\"{c}\"{look}}}'").replace("{c}", &c.to_string());
+        line.chars().map(letter).collect::<Vec<_>>().join(",")
+    };
+    let drawn: Vec<String> = "You idiot"
+        .chars()
+        .map(|c| match c {
+            ' ' => "'{\"text\":\" \"}'".to_owned(),
+            c => format!(
+                "'{{\"text\":\"{c}\",\"font\":\"p:shake/{}\"}}'",
+                c.to_lowercase()
+            ),
+        })
+        .collect();
+    let world = small(
+        3465,
+        "1.20.1",
+        "",
+        &format!(
+            "data modify storage p:t a set value [{},{},{}]\n\
+             data modify storage p:t b set value [{}]\n\
+             data modify storage p:t keys set value {}",
+            part("I am ", ""),
+            part("Rose", ",\"color\":\"red\""),
+            part(" now.", ""),
+            drawn.join(","),
+            spelled(&barred("abcdefghijkl")),
+        ),
+    );
+    assert_eq!(left(&world), [("You idiot".to_owned(), Reason::Drawn)]);
+    let copy = copy_to(&world.root, &world.out, "copy", |key, text| {
+        assert_eq!(
+            (key, text),
+            ("f#1.typed.styled.fixed", "I am <2>Rose<3> now.")
+        );
+        Some("이제 난 <2>장미<3>야.".to_owned())
+    });
+    assert_eq!(refused(&copy), []);
+    let written = std::fs::read_to_string(copy.path.join(LIST)).unwrap();
+    assert_eq!(lists(&written)[0], "이|제| |난| |장||미||야||||.");
+    assert_eq!(written.matches("\"color\":\"red\"").count(), 4);
+    // A character the map would act on.
+    let copy = copy_to(&world.root, &world.out, "signal", |_, _| {
+        Some("나/너는 <2>장미<3>야.".to_owned())
+    });
+    let why = crate::world::Refusal::ReadsAsCode.to_string();
+    assert_eq!(refused(&copy), [("f#1.typed.styled.fixed", why)]);
+}
+
+/// Every text `template` shows in place of `{}`, line by line of `written`:
+/// nothing else in a line may be another.
+fn shown(templates: &[&str], written: &str) -> Vec<String> {
+    let lines = written.lines().enumerate().map(|(at, line)| {
+        let (before, after) = templates[at % templates.len()].split_once("{}").unwrap();
+        let text = line
+            .strip_prefix(before)
+            .and_then(|rest| rest.strip_suffix(after));
+        text.unwrap_or_else(|| panic!("{line}")).to_owned()
+    });
+    lines.collect()
+}
+
+#[test]
+fn commands_that_show_more_and_more_are_one_line() {
+    let grown = |line: &str| -> Vec<String> {
+        let ends = line.char_indices().map(|(at, c)| at + c.len_utf8());
+        ends.map(|end| line[..end].to_owned()).collect()
+    };
+    for (template, source, translation, steps, expected) in [
+        (
+            r#"title @a actionbar {"text":"{}","color":"gold"}"#,
+            "Hello there!",
+            "안녕하세요!",
+            grown("Hello there!"),
+            "안|안|안녕|안녕|안녕하|안녕하|안녕하세|안녕하세|안녕하세요|안녕하세요|안녕하세요|안녕하세요!",
+        ),
+        // Whoever counts to three sees it, and something blinks.
+        (
+            r#"execute as @a[scores={t=1}] run title @s title "{}""#,
+            "Wake up",
+            "Wach endlich auf",
+            ["W_", "Wa", "Wak_", "Wake", "Wake _", "Wake u", "Wake up"]
+                .map(str::to_owned)
+                .to_vec(),
+            "W_|Wa|Wach _|Wach end|Wach endlic_|Wach endlich a|Wach endlich auf",
+        ),
+        // Typed and wiped away again.
+        (
+            "bossbar set p:talk name \"{}\"",
+            "Go on",
+            "계속해",
+            ["G", "Go", "Go ", "Go o", "Go on", "Go o", "Go", "G"]
+                .map(str::to_owned)
+                .to_vec(),
+            "계|계속|계속|계속해|계속해|계속해|계속|계",
+        ),
+        // The name in brackets is there from the start.
+        (
+            r#"tellraw @a ["{}"]"#,
+            "[Guide] Come in!",
+            "[안내자] 들어와!",
+            [
+                "[Guide] C",
+                "[Guide] Com",
+                "[Guide] Come i",
+                "[Guide] Come in!",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            "[안내자] 들|[안내자] 들어|[안내자] 들어와|[안내자] 들어와!",
+        ),
+        // Whole words, one after the other.
+        (
+            r#"title @a subtitle "{}""#,
+            "One of us will not return",
+            "우리 중 한 명은 돌아오지 못한다",
+            [
+                "One",
+                "One of",
+                "One of us",
+                "One of us will",
+                "One of us will not",
+                "One of us will not return",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            "우리 |우리 중 |우리 중 한 |우리 중 한 명은 돌아오지|우리 중 한 명은 돌아오지|우리 중 한 명은 돌아오지 못한다",
+        ),
+        // A colour code, an argument and a letter of many parts are never cut.
+        (
+            r#"$tellraw @a "{}""#,
+            "Stay §cclose, $(who)",
+            "§c$(who), e\u{301}👩‍👧‍👦!",
+            [
+                "S",
+                "Sta",
+                "Stay §cc",
+                "Stay §cclo",
+                "Stay §cclose,",
+                "Stay §cclose, $(who)",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            "§c$(who)|§c$(who),|§c$(who), |§c$(who), e\u{301}|§c$(who), e\u{301}👩‍👧‍👦!|§c$(who), e\u{301}👩‍👧‍👦!",
+        ),
+    ] {
+        let function: Vec<String> = steps
+            .iter()
+            .map(|step| template.replace("{}", step))
+            .collect();
+        let world = small(4440, "1.21.10", "", &function.join("\n"));
+        let own = rows(&scan(&world.root));
+        assert_eq!(own.len(), 1, "{own:?}");
+        assert_eq!(own[0].1, source);
+        let copy = copy_to(&world.root, &world.out, "copy", |_, _| {
+            Some(translation.to_owned())
+        });
+        assert_eq!(copy.refused, []);
+        let written = std::fs::read_to_string(copy.path.join(function_path(4440))).unwrap();
+        assert_eq!(shown(&[template], &written).join("|"), expected);
+    }
+}
+
+#[test]
+fn a_line_is_typed_on_whatever_shows_it() {
+    let steps = ["O", "Op", "Ope", "Open", "Open ", "Open m", "Open me"];
+    for template in [
+        r#"data merge entity @e[tag=door,limit=1] {CustomName:'"{}"'}"#,
+        r#"data modify entity @e[tag=door,limit=1] text set value '{"text":"{}"}'"#,
+        r#"data merge block 1 2 3 {front_text:{messages:['"To the brave:"','"{}"','""','""']}}"#,
+        r#"data merge block 1 2 3 {Text2:'{"text":"{}"}'}"#,
+        r#"team modify door prefix {"text":"{}"}"#,
+        r#"tellraw @a ["",{"text":"[Door] ","color":"gold"},{"text":"{}"}]"#,
+        r#"scoreboard objectives modify door displayname "{}""#,
+    ] {
+        let function: Vec<String> = steps
+            .iter()
+            .map(|step| template.replace("{}", step))
+            .collect();
+        let world = small(3465, "1.20.1", "", &function.join("\n"));
+        let own = rows(&scan(&world.root));
+        assert_eq!(own.len(), 1, "{own:?}");
+        let translation = own[0].1.replace("Open me", "나를 열어 봐");
+        assert_ne!(translation, own[0].1);
+        let copy = copy_to(&world.root, &world.out, "copy", |_, _| {
+            Some(translation.clone())
+        });
+        assert_eq!(copy.refused, []);
+        let written = std::fs::read_to_string(copy.path.join(LIST)).unwrap();
+        assert_eq!(
+            shown(&[template], &written).join("|"),
+            "나|나를|나를 |나를 열|나를 열어|나를 열어 |나를 열어 봐"
+        );
+        let read = rows(&scan(&copy.path));
+        assert_eq!(read, [(read[0].0.clone(), translation)]);
+    }
+}
+
+#[test]
+fn two_lines_at_once_and_one_after_the_other_stay_apart() {
+    let templates = [
+        r#"title @a[team=red] actionbar "{}""#,
+        r#"title @a[team=blue] actionbar "{}""#,
+    ];
+    let at_once = |one: &str, other: &str| {
+        [
+            templates[0].replace("{}", one),
+            templates[1].replace("{}", other),
+        ]
+        .join("\n")
+    };
+    let first: Vec<String> = [
+        ("T", "T"),
+        ("Th", "Th"),
+        ("The", "The"),
+        ("The k", "The l"),
+        ("The key", "The lid"),
+    ]
+    .map(|(one, other)| at_once(one, other))
+    .to_vec();
+    let world = small(3465, "1.20.1", "", &first.join("\n"));
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        Some(match text {
+            "The key" => "열쇠야".to_owned(),
+            "The lid" => "뚜껑인가".to_owned(),
+            other => panic!("{other}"),
+        })
+    });
+    assert_eq!(copy.refused, []);
+    let written = std::fs::read_to_string(copy.path.join(LIST)).unwrap();
+    assert_eq!(
+        shown(&templates, &written).join("|"),
+        "열|뚜|열|뚜껑|열쇠|뚜껑|열쇠야|뚜껑인|열쇠야|뚜껑인가"
+    );
+}
+
+#[test]
+fn a_line_goes_on_in_the_next_function_and_the_next_command_block() {
+    let steps = ["R", "Ru", "Run", "Run a", "Run away"];
+    let show = |step: &str| format!("title @a title \"{step}\"");
+    let world = small(3465, "1.20.1", "", "say hello");
+    let folder = "datapacks/p/data/p/functions";
+    for (at, step) in steps.iter().enumerate() {
+        // Each schedules the next, and the names of the others are numbered.
+        let next = format!(
+            "{}\nschedule function p:run/{} 2t",
+            show(step),
+            ["b", "z", "k", "y", "stop"][at]
+        );
+        let name = ["go", "b", "z", "k", "y"][at];
+        world.file(&format!("{folder}/run/{name}.mcfunction"), &next);
+        let numbered = show(step).replace("title @a title", "title @a subtitle");
+        world.file(&format!("{folder}/step{}.mcfunction", at + 8), &numbered);
+    }
+    let commands: Vec<String> = steps
+        .iter()
+        .enumerate()
+        .map(|(at, step)| {
+            let at = i32::try_from(at).unwrap();
+            command(
+                [1 + at, 1, 1],
+                at > 0,
+                &show(step).replace("title @a", "title @p"),
+            )
+        })
+        .collect();
+    let blocks: Vec<([i32; 3], &str)> = (0..5)
+        .map(|at| {
+            let block = if at == 0 {
+                "command_block[facing=east,conditional=false]"
+            } else {
+                "chain_command_block[facing=east,conditional=false]"
+            };
+            ([1 + at, 1, 1], block)
+        })
+        .collect();
+    let terrain = chunk(&blocks, &commands.join(","));
+    world.region(TERRAIN, &[(0, 2, &terrain)]);
+    let found = scan(&world.root);
+    let own = rows(&found);
+    let texts: Vec<&str> = own.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(texts, ["Run away", "hello"], "{own:?}");
+    let typed = found.scenes.iter().flat_map(|scene| &scene.notes);
+    let typed = typed.filter(|note| note.contains("typed out letter by letter"));
+    assert_eq!(typed.count(), 1);
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        Some(
+            if text == "hello" {
+                "hi"
+            } else {
+                "어서 도망쳐"
+            }
+            .to_owned(),
+        )
+    });
+    let texts: Vec<String> = rows(&scan(&copy.path))
+        .into_iter()
+        .map(|row| row.1)
+        .collect();
+    assert_eq!(texts, ["어서 도망쳐", "hi"]);
+}
+
+#[test]
+fn texts_that_only_begin_alike_are_texts_of_their_own() {
+    let function = |texts: &[&str]| {
+        let lines = texts.iter().map(|text| format!("tellraw @a \"{text}\""));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    for texts in [
+        ["Part I", "Part II", "Part III", "Part IIII"].as_slice(),
+        &["Sword ✪", "Sword ✪✪", "Sword ✪✪✪", "Sword ✪✪✪✪"],
+        &["Floor 1", "Floor 11", "Floor 111", "Floor 1111"],
+        &["V", "VI", "VII", "VIII"],
+        &["Loading", "Loading.", "Loading..", "Loading..."],
+        &[
+            "Find the key",
+            "Find the key in the cave",
+            "Find the key in the cave by the sea",
+            "Find the key in the cave by the sea at night",
+        ],
+        &["No", "Not", "Now", "Nowhere"],
+    ] {
+        let world = small(3465, "1.20.1", "", &function(texts));
+        let own = rows(&scan(&world.root));
+        let own: Vec<&str> = own.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(own, texts);
+    }
+}
+
+#[test]
+fn letters_that_commands_add_are_one_line() {
+    let add = |target: &str, text: &str| {
+        format!(r#"data modify {target} append value '{{"text":"{text}"}}'"#)
+    };
+    let line = |target: &str, text: &str| {
+        let letters = text.chars().map(|c| add(target, &c.to_string()));
+        letters.collect::<Vec<_>>().join("\n")
+    };
+    let own = "entity @e[tag=npc,limit=1] data.line";
+    let function = [
+        line("storage p:talk line", "Who is it?"),
+        "data modify storage p:talk line set value []".to_owned(),
+        line("storage p:talk line", "Go home."),
+        line(own, "Shh, quiet!"),
+        add("storage p:talk keys", "W"),
+        add("storage p:talk keys", "S"),
+    ]
+    .join("\n");
+    let (rows, written) = translated(
+        &function,
+        &[
+            ("Who is it?", "누구세요?"),
+            ("Go home.", "집에 가."),
+            ("Shh, quiet!", "쉿, 조용히!"),
+        ],
+    );
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let letters: String = lists(&written).join("|");
+    assert_eq!(
+        letters,
+        "누||구||세||요|||?||집|에|| ||가||.|쉿|,|| ||조|용||히||!|W|S"
+    );
+    let bare = |text: &str| {
+        let lines = text
+            .lines()
+            .map(|line| line.split("\"text\":\"").next().unwrap().to_owned());
+        lines.collect::<Vec<_>>()
+    };
+    assert_eq!(bare(&written), bare(&function));
+}

@@ -19,9 +19,9 @@ use super::scores::{Does, Score, is_account, on_a_list};
 use super::sentence::Part;
 use super::slots::{Slot, Use};
 use super::text::{
-    Answer, Answers, Board, Class, Named, NewLine, SIGN_LINES, Unit, hangul, is_tag, slug,
-    unspaced, worded,
+    Answer, Answers, Board, Class, Named, NewLine, SIGN_LINES, Unit, is_tag, slug, worded,
 };
+use super::typed::{self, Added, Element, Look, Spelled, is_word, letters_of};
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value::{self, Kind, Parse};
 
@@ -69,6 +69,8 @@ pub(super) enum Role {
     /// Whoever has a score: a player reads the name while the sidebar shows
     /// the objective.
     Scored,
+    /// One letter of a line that commands put together.
+    Letter,
 }
 
 /// The document being read, and which of its texts one is: the same every
@@ -106,6 +108,8 @@ pub(super) struct Site {
     pub slot: Option<Slot>,
     /// What a [`Role::Scored`] one has.
     pub score: Option<Score>,
+    /// What a [`Role::Letter`] one is added to.
+    pub adds: Option<Added>,
 }
 
 impl Site {
@@ -256,6 +260,8 @@ pub(super) struct Visitor<'a> {
     scores: HashSet<(String, Score)>,
     /// What is read is data of the map's own.
     own: bool,
+    /// Where commands of the document add letters.
+    adding: HashSet<String>,
 }
 
 impl HasEdits for Visitor<'_> {
@@ -295,6 +301,7 @@ impl<'a> Visitor<'a> {
             slot: None,
             scores: HashSet::new(),
             own: false,
+            adding: HashSet::new(),
         }
     }
 
@@ -531,6 +538,7 @@ impl<'a> Visitor<'a> {
             moves,
             slot: self.slot.clone(),
             score: None,
+            adds: None,
         });
         answer
     }
@@ -574,6 +582,7 @@ impl<'a> Visitor<'a> {
                 moves: false,
                 slot: None,
                 score: Some(score),
+                adds: None,
             });
         }
         let new = self.answers.and_then(|answers| answers.holders.get(name));
@@ -1042,43 +1051,206 @@ impl<'a> Visitor<'a> {
     }
 
     /// A line the map types out: a list with a letter in each of its
-    /// components. Another language has other letters, and the map's functions
-    /// may count these, so the line stays, and is told as one.
+    /// components. It keeps as many, as the map's functions may count them.
     fn typed<N: Located>(&mut self, list: N) -> Parse<bool> {
-        let mut line = String::new();
-        let (mut letters, mut words) = (0, 0);
+        let mut nodes = Vec::new();
         list.items(&mut |item| {
-            if matches!(item.kind(), Kind::String | Kind::Object) {
-                let text = match self.plain_text(item, true) {
-                    Ok(text) => text,
-                    Err(_) => said(&item.string()?.unwrap_or_default()).to_owned(),
-                };
-                match letters_of(&text) {
-                    0 => {}
-                    1 => letters += 1,
-                    _ => words += 1,
+            nodes.push(item);
+            Ok(())
+        })?;
+        if nodes.len() < typed::LEAST {
+            return Ok(false);
+        }
+        let mut elements = Vec::with_capacity(nodes.len());
+        for node in &nodes {
+            elements.push(self.element(*node)?);
+        }
+        let signals = match typed::spelled(&elements) {
+            None => return Ok(false),
+            Some(Spelled::Letters) => return Ok(true),
+            Some(Spelled::Line(signals)) => signals,
+        };
+        let mut looks = Vec::with_capacity(nodes.len());
+        for (node, signal) in nodes.iter().zip(&signals) {
+            looks.push(if *signal {
+                Look::default()
+            } else {
+                self.look(*node)?
+            });
+        }
+        let Some(lines) = typed::runs(&elements, &signals, &looks) else {
+            let line = typed::shown(&elements, &signals);
+            if self.role != Role::Follows && worded(&line) {
+                let lost = self.lost(&line);
+                self.found.stays.push((lost, Reason::Drawn));
+            }
+            return Ok(true);
+        };
+        let unit = Unit {
+            class: Class::Typed,
+            lines,
+        };
+        let role = self.role;
+        if role != Role::Follows {
+            self.role = Role::Loose;
+        }
+        let answer = self.unit(&unit, self.lane, "typed", None, false);
+        self.role = role;
+        let texts = answer.into_iter().flatten().flat_map(|run| run.texts);
+        let mut refused = false;
+        for (node, text) in nodes.iter().zip(texts) {
+            if let Some(text) = text {
+                refused |= !self.spell(*node, &text)?;
+            }
+        }
+        if refused {
+            self.found.refused.push(unit);
+        }
+        Ok(true)
+    }
+
+    /// Put `text` where a component has its only one; `false` when that can't
+    /// be written.
+    fn spell<N: Located>(&mut self, node: N, text: &str) -> Parse<bool> {
+        let refused = self.flows(node, true, &mut |parts, beside, _| {
+            let own = |part: &Part| part.text().is_some_and(|text| !text.is_empty());
+            let at = parts.iter().position(own).unwrap_or(0);
+            let mut texts = vec![None; parts.len()];
+            *texts.get_mut(at)? = Some(text.to_owned());
+            beside.is_none().then_some(NewLine {
+                texts,
+                ..NewLine::default()
+            })
+        })?;
+        Ok(refused.is_empty())
+    }
+
+    /// A command adds `node` to what the map keeps at `to`; `false` when that
+    /// is no letter.
+    pub(super) fn letter<N: Located>(&mut self, node: N, to: &str) -> Parse<bool> {
+        if !matches!(node.kind(), Kind::String | Kind::Object) {
+            return Ok(false);
+        }
+        let element = self.element(node)?;
+        if !element.is_letter() {
+            return Ok(false);
+        }
+        let look = self.look(node)?;
+        let unit = Unit::of(Class::Typed, element.text.as_deref().unwrap_or_default());
+        self.adding.insert(to.to_owned());
+        if let Some(answer) = self.adds(unit, to, Some((element, look)))
+            && let Some(Some(text)) = answer[0].texts.first()
+        {
+            self.spell(node, text)?;
+        }
+        Ok(true)
+    }
+
+    /// What is kept at `to` begins anew.
+    pub(super) fn begins(&mut self, to: &str) {
+        if self.adding.contains(to) {
+            self.adds(Unit::of(Class::Typed, ""), to, None);
+        }
+    }
+
+    fn adds(&mut self, unit: Unit, to: &str, letter: Option<(Element, Look)>) -> Option<Answer> {
+        self.next.number += 1;
+        let id = self.next;
+        let answer = self
+            .answers
+            .and_then(|answers| answers.of(&unit, id, false));
+        let trail = self.way();
+        self.found.sites.push(Site {
+            id,
+            unit,
+            lane: self.lane,
+            key: format!("{}.typed", self.key),
+            at: self.at,
+            role: Role::Letter,
+            compared: false,
+            book: self.books,
+            trail,
+            beside: None,
+            moves: false,
+            slot: None,
+            score: None,
+            adds: Some(Added {
+                to: to.to_owned(),
+                letter,
+            }),
+        });
+        answer
+    }
+
+    /// An element of a list that may be a line in letters.
+    fn element<N: Located>(&mut self, node: N) -> Parse<Element> {
+        let mut texts = Vec::new();
+        let mut plain = matches!(node.kind(), Kind::String | Kind::Object);
+        let mut read = false;
+        let flows = self.flows(node, true, &mut |parts, beside, _| {
+            read = true;
+            plain &= beside.is_none();
+            for part in parts {
+                match part {
+                    Part::Text { text, .. } if text.is_empty() => {}
+                    Part::Text { text, .. } => texts.push(text),
+                    Part::Value => plain = false,
                 }
-                line.push_str(&text);
+            }
+            None
+        });
+        let broken = flows.is_err() || !read;
+        let text = match texts.len() {
+            _ if broken => node.string()?.map(|text| said(&text).to_owned()),
+            0 if plain => Some(String::new()),
+            1 if plain => texts.pop(),
+            _ => None,
+        };
+        Ok(Element { text, broken })
+    }
+
+    /// What a component has besides its text.
+    fn look<N: Located>(&mut self, node: N) -> Parse<Look> {
+        fn rest<N: Node>(node: N, out: &mut String) -> Parse<()> {
+            match node.kind() {
+                Kind::Object => node.members(&mut |key, value| {
+                    if key == "text" {
+                        return Ok(());
+                    }
+                    let _ = write!(out, "{key}:");
+                    rest(value, out)
+                }),
+                Kind::List => node.items(&mut |item| rest(item, out)),
+                Kind::String => {
+                    let _ = write!(out, "{:?},", node.string()?.unwrap_or_default());
+                    Ok(())
+                }
+                Kind::Other => {
+                    let _ = write!(out, "{},", node.is_true());
+                    Ok(())
+                }
+            }
+        }
+        fn look<N: Node>(node: N) -> Parse<Look> {
+            let mut look = Look::default();
+            if node.kind() == Kind::Object {
+                rest(node, &mut look.rest)?;
+                let [font] = node.fields(["font"])?;
+                look.font = id_of(&font)?;
+            }
+            Ok(look)
+        }
+        if node.kind() != Kind::String {
+            return look(node);
+        }
+        let mut found = Look::default();
+        node.open(self, &mut |_, document| {
+            if document.text.trim_start().starts_with('{') {
+                found = look(document.value(json(document)?))?;
             }
             Ok(())
         })?;
-        // A list of a few Han characters can be one of words.
-        let least = if line.contains(is_word) { 8 } else { 4 };
-        if letters < least || letters < 4 * words || self.role == Role::Follows {
-            return Ok(false);
-        }
-        // Without the spaces of a font of its own.
-        let line = line.replace(|c| matches!(c, '\u{e000}'..='\u{f8ff}'), "");
-        let words: Vec<&str> = line.split_whitespace().collect();
-        // Every letter once, and no space, is an alphabet to look them up in.
-        let mut seen = HashSet::new();
-        let table =
-            matches!(words[..], [word] if word.chars().all(|c| seen.insert(c))) && seen.len() >= 10;
-        if !table {
-            let lost = self.lost(&words.join(" "));
-            self.found.stays.push((lost, Reason::Argument));
-        }
-        Ok(true)
+        Ok(found)
     }
 
     /// Anything the game or a mod keeps: names, signs, books and commands are
@@ -2253,17 +2425,6 @@ pub(super) fn arguments(text: &str) -> impl Iterator<Item = &str> {
         .filter_map(|rest| Some(rest.split_once(')')?.0))
 }
 
-/// How many letters and digits there are: none, one, or more.
-fn letters_of(text: &str) -> usize {
-    let letters = text.chars().filter(|c| c.is_alphanumeric());
-    letters.take(2).count()
-}
-
-/// Whether a single character can be a word, as Han and Hangul are.
-fn is_word(c: char) -> bool {
-    unspaced(c) || hangul(c)
-}
-
 fn is_component(text: &str) -> bool {
     text.trim_start().starts_with(['{', '[', '"']) && Read::of(text, true) == Read::Json
 }
@@ -2317,7 +2478,7 @@ fn below_names(slot: &[u8]) -> bool {
     matches!(slot, b"below_name" | b"belowName" | b"slot_2")
 }
 
-fn id_of<N: Located>(id: &Option<N>) -> Parse<Option<String>> {
+fn id_of<N: Node>(id: &Option<N>) -> Parse<Option<String>> {
     Ok(match id {
         Some(id) => id.string()?.map(|id| id.into_owned()),
         None => None,

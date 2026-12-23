@@ -69,7 +69,7 @@ impl<'a> Arguments<'a> {
 const CONDITION_CHARS: usize = 160;
 
 /// What `data` reads or writes.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
     Block(Option<[i32; 3]>),
     Entity(String),
@@ -944,11 +944,17 @@ impl Visitor<'_> {
                 {
                     self.found.uses.push((own.clone(), Use::Other));
                 }
-                match args.word()? {
-                    "insert" => args.skip(1)?,
-                    "append" | "prepend" | "set" | "merge" => {}
+                let to = format!("{target:?} {}", path.text);
+                let adds = match args.word()? {
+                    "insert" => args.word()? == "-1",
+                    "append" => true,
+                    "set" => {
+                        self.begins(&to);
+                        false
+                    }
+                    "prepend" | "merge" => false,
                     _ => return Err("an unknown way to change data"),
-                }
+                };
                 match args.word()? {
                     "value" => {
                         let given = args.rest();
@@ -957,8 +963,11 @@ impl Visitor<'_> {
                         {
                             self.switched_on(Spot::in_block(at), &format!("auto:{}", given.text));
                         }
-                        let value = value::parse_command(given.text, given.at)?;
-                        self.set_data(target, path.text, given.value(value))
+                        let value = given.value(value::parse_command(given.text, given.at)?);
+                        if adds && self.letter(value, &to)? {
+                            return Ok(());
+                        }
+                        self.set_data(target, path.text, value)
                     }
                     from @ ("from" | "string") => {
                         let source = self.data_target(&mut args)?;
@@ -977,7 +986,12 @@ impl Visitor<'_> {
                     _ => Err("an unknown data source"),
                 }
             }
-            "get" | "remove" => {
+            "remove" => {
+                let target = self.data_target(&mut args)?;
+                self.begins(&format!("{target:?} {}", args.peek()?));
+                self.comparing(|visitor| visitor.path(&mut args))
+            }
+            "get" => {
                 self.data_target(&mut args)?;
                 self.comparing(|visitor| visitor.path(&mut args))
             }

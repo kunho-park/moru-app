@@ -6,6 +6,7 @@ mod pieces;
 mod sample;
 mod scenes;
 mod scores;
+mod typed;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1756,44 +1757,6 @@ execute if entity @s[nbt={SelectedItem:{tag:{kept:{hint:'{"text":"Break the ice"
             .replace("Halt!", "HALT!")
             .replace("Break the ice", "BREAK THE ICE")
             .replace("say Yes", "say YES")
-    );
-}
-
-#[test]
-fn a_line_typed_out_letter_by_letter_is_told_as_a_line() {
-    let typed = |line: &str| {
-        let letters: Vec<String> = line
-            .chars()
-            .map(|c| format!("'{{\"text\":\"{c}\"}}'"))
-            .collect();
-        format!("[{}]", letters.join(","))
-    };
-    let function = format!(
-        "data modify storage p:talk line set value {}
-summon marker ~ ~ ~ {{data:{{lines:[{{speed:2,line:{}}},{{line:{}}}]}}}}
-data modify storage p:talk keys set value {}
-data modify storage p:talk answers set value ['{{\"text\":\"Yes\"}}','{{\"text\":\"No\"}}']
-data modify storage p:talk greeting set value '{{\"text\":\"Good day \\\\[name]\"}}'",
-        // The map puts a name where the game would find an error.
-        typed("* Hi there!").replacen("\"i\"", "\"\\\\[i]\"", 1),
-        // A space of the map's own font between them.
-        typed("Go\u{f801} a\u{f801}way"),
-        typed("Spider Donut"),
-        typed("abcdefghijkl"),
-    );
-    let world = small(3465, "1.20.1", "", &function);
-    let found = scan(&world.root);
-    let texts: Vec<String> = rows(&found).into_iter().map(|row| row.1).collect();
-    assert_eq!(texts, ["Yes", "No"]);
-    assert_eq!(
-        left(&world),
-        [
-            "* H\\[i] there!",
-            "Go away",
-            "Spider Donut",
-            "Good day \\[name]"
-        ]
-        .map(|line| (line.to_owned(), Reason::Argument))
     );
 }
 

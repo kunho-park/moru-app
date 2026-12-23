@@ -175,7 +175,7 @@ export type Scan = LanguagePair & StartEstimate & {
   map?: MapInfo | null;
 };
 /** Why a text of a map is never translated. */
-export type MapReason = 'command' | 'unread_command' | 'stored' | 'texture' | 'unread_chunks' | 'game' | 'argument' | 'disabled' | 'score';
+export type MapReason = 'command' | 'unread_command' | 'stored' | 'texture' | 'unread_chunks' | 'game' | 'argument' | 'disabled' | 'score' | 'drawn';
 /** `count`: how often it stands in the map. `place`: one of them, `<review file>#<key>`. */
 export type MapLeft = { text: string; reason: MapReason; count: number; place: string };
 export type MapInfo = {

@@ -25,6 +25,7 @@ use super::scores::Sidebar;
 use super::sentence::visible;
 use super::slots::Slots;
 use super::text::{Answers, Class, slug};
+use super::typed;
 use super::visit::{Around, Found, Lane, Role, SiteId, Visitor};
 use crate::glossary::vanilla;
 use crate::handlers::Handler;
@@ -637,9 +638,15 @@ fn planned(found: &[FoundIn], textures: &[Regex], blind: bool, scened: bool) -> 
     let mut graph = Graph::new(found);
     let groups = scenes::groups(found, &graph, &slots, &sidebar);
     let settings = Settings::of(&groups);
-    let plan = Plan::build(found, textures, blind, &slots, &sidebar, &settings);
+    let typings = typed::typings(found, &groups, |site| {
+        let kept = site.slot.as_ref().filter(|_| site.role == Role::Kept);
+        kept.is_none_or(|slot| slots.shows(slot))
+    });
+    let spellings = typed::spellings(found, &groups);
+    let typed = (typings.as_slice(), spellings.as_slice());
+    let plan = Plan::build(found, textures, blind, &slots, &sidebar, &settings, typed);
     let scenes = match scened {
-        true => scenes::scenes(found, &mut graph, &sidebar, &plan, &groups),
+        true => scenes::scenes(found, &mut graph, &sidebar, &plan, &groups, &typings),
         false => Vec::new(),
     };
     (plan, scenes)

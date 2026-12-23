@@ -24,6 +24,7 @@ mod slots;
 #[cfg(test)]
 mod tests;
 mod text;
+mod typed;
 mod visit;
 
 use std::collections::BTreeMap;

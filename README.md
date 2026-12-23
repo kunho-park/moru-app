@@ -209,8 +209,9 @@ modpack's:
 A sentence in several colours is one line in review, with a mark where each piece begins (`Find the <2>Golden Key`). A
 translation too long for its sign or page goes back to the model to be shortened. A name that commands look for, as in
 `@e[name="Guide"]`, is translated in the commands too; when one of them can't follow, it stays in the source language and is
-listed with the reason. So is the text of data packs the world has turned off, and a line the map types out letter by letter.
-Selectors, scores, coordinates and IDs never change.
+listed with the reason. So is the text of data packs the world has turned off. A line the map types out letter by letter is one
+line in review, and the translation is typed out in as many steps, with the map's own pauses and sounds. Selectors, scores,
+coordinates and IDs never change.
 
 *Save as a world folder* or *Save as a ZIP* writes a **new** copy named after the map, in which every chunk without translated
 text is byte for byte the original. The map itself is only read. It has to be closed in Minecraft and last saved by 1.2 or later;

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use super::sentence::Part;
+use super::typed;
 use super::visit::SiteId;
 use crate::font::halves;
 use crate::glossary::miner::name_key_prefix;
@@ -33,6 +34,9 @@ pub(super) enum Class {
     /// Words a map puts into a text later, with quotes around them that they
     /// must not end.
     Kept,
+    /// A line the map types out, a list with a letter in each element. The
+    /// lines of the unit are its runs, and their pieces the elements.
+    Typed,
 }
 
 /// What has a name.
@@ -152,6 +156,8 @@ pub(super) struct Answers {
     pub units: HashMap<Unit, Vec<Option<Answer>>>,
     /// The group of a place that is not in the first one.
     pub groups: HashMap<SiteId, usize>,
+    /// Places that show a part of a line a command types out.
+    pub steps: HashMap<SiteId, Option<Answer>>,
 }
 
 impl Answers {
@@ -162,6 +168,9 @@ impl Answers {
     /// `loose`: a component that may be anything's name takes the name's
     /// translation.
     pub fn of(&self, unit: &Unit, place: SiteId, loose: bool) -> Option<Answer> {
+        if let Some(step) = self.steps.get(&place) {
+            return step.clone();
+        }
         let named = match unit.class {
             Class::Name(of) => Some(of),
             _ => loose.then_some(Named::Item),
@@ -811,6 +820,13 @@ pub(super) fn check(class: Class, source: &str, text: &str) -> Option<Refusal> {
         Class::Holder => None,
         // A macro puts it into a string as it is, where that is an escape.
         Class::Kept if text.contains('\\') && !source.contains('\\') => Some(Refusal::ReadsAsCode),
+        Class::Typed => {
+            let new = |signal: &char| text.contains(*signal) && !source.contains(*signal);
+            typed::SIGNALS
+                .iter()
+                .any(new)
+                .then_some(Refusal::ReadsAsCode)
+        }
         Class::Lore if source.contains('\n') && !same_lines(source, text) => {
             Some(Refusal::Lines(source.split('\n').count()))
         }

@@ -32,7 +32,7 @@ use moru_core::world;
 use moru_llm::StopReason;
 use serde::{Deserialize, Serialize};
 
-use crate::budget::RunModel;
+use crate::budget::{Role, RunModel};
 use crate::graph::{GraphFile, SIBLING_CONTEXT_HEADER, TranslationGraph, is_name_entry};
 use crate::job::{
     Checkpoint, CheckpointState, JobControl, JobOptions, Pause, PauseReason, UsageTotals,
@@ -43,7 +43,7 @@ use crate::model::fallback::ModelSwitch;
 use crate::model::{BoxFuture, TranslationModel};
 use crate::previous::Previous;
 use crate::prompt::{self, Prompts, Tier};
-use crate::review::Held;
+use crate::review::{FindingCategory, Held};
 use crate::rules::{self, Candidate, LabelRules};
 use crate::slow::{Drive, Slow, SlowTask};
 use crate::sources::{TermSource, TmMemory, covering_rule};
@@ -179,7 +179,7 @@ pub struct Stats {
 }
 
 impl Stats {
-    fn of(
+    pub(crate) fn of(
         entries: &[EntryResult],
         files: usize,
         left_out: usize,
@@ -254,6 +254,16 @@ pub enum WorkerStage {
     Unchanged,
     /// The job's label rules, settled before the first wave.
     Rules,
+    /// Getting to know the pack before the first row.
+    Brief,
+    /// Settling the vocabulary.
+    Terms,
+    /// Reading the translation over.
+    Review,
+    /// Settling a name reviewers want called something else.
+    Merge,
+    /// Translating again what a check or a reviewer refused.
+    Redo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -341,6 +351,7 @@ pub enum LaneEvent {
         samples: Vec<ReplySample>,
     },
     EntryDone {
+        file: String,
         key: String,
         source: String,
         translated: String,
@@ -349,6 +360,19 @@ pub enum LaneEvent {
         file: String,
         key: String,
         errors: Vec<String>,
+    },
+    /// The review changed a row, from `before` (`None`: it had no
+    /// translation) to `after`. Told again when a name settled later changes
+    /// it once more.
+    Corrected {
+        file: String,
+        key: String,
+        source: String,
+        before: Option<String>,
+        after: String,
+        category: FindingCategory,
+        /// The reviewer's words, in the target language.
+        reason: Option<String>,
     },
     /// Cumulative usage of this run, after every call.
     Usage {
@@ -639,7 +663,7 @@ impl<'a> Lane<'a> {
                 config.transport.backoff_max,
             ),
             config,
-            model: RunModel::new(model, control),
+            model: RunModel::new(model, Role::Translate, control),
             // A remote batch has no first call to warm the cache with.
             warmup: Warmup::new(slow.is_none() && warmup::needed(&model_id)),
             model_id,
@@ -1439,6 +1463,7 @@ impl<'a> Lane<'a> {
                             let count = self.fresh.fetch_add(1, Ordering::SeqCst) + 1;
                             if count % ENTRY_TICKER_INTERVAL == 1 {
                                 self.emit(LaneEvent::EntryDone {
+                                    file: prepared.rel.clone(),
                                     key: key.clone(),
                                     source: source.chars().take(TICKER_TEXT_LIMIT).collect(),
                                     translated: restored.chars().take(TICKER_TEXT_LIMIT).collect(),

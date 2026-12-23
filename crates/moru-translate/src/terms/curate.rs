@@ -23,7 +23,7 @@ use super::{
     CHUNK_RETRIES, CHUNK_SIZE, LedgerEntry, LedgerOrigin, MAX_CANDIDATES, MessageKind, Recipient,
     Sender, TermLog, TermMessage, post,
 };
-use crate::budget::RunModel;
+use crate::budget::{Role, RunModel};
 use crate::job::{
     JobControl, JobDir, JobError, JobState, LedgerCall, Pause, UsageTotals, write_record,
 };
@@ -273,7 +273,7 @@ async fn curate_chunks(
     let meter = control.meter();
     meter.attach(&job.checkpoint);
     let curator = Curator {
-        model: RunModel::new(run.model, control),
+        model: RunModel::new(run.model, Role::Terms, control),
         warmup: Warmup::new(warmup::needed(&model_id)),
         model_id,
         session: &job.record.id,

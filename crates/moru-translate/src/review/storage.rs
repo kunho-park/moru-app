@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::job::{JOB_FILE, JobDir, JobError, JobRecord, RESULT_FILE, source_digest};
 use crate::lane::{EntryResult, EntryStatus};
 
-use super::{ReviewBatch, ReviewError, RowId, validate};
+use super::{FindingCategory, ReviewBatch, ReviewError, ReviewedBy, RowId, validate};
 
 const REVIEW_FILE: &str = "review.json";
 const REVIEW_VERSION: u32 = 1;
@@ -42,7 +42,7 @@ pub(crate) fn lock_job(job: &JobDir) -> Result<File, JobError> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct JobStamp {
+pub(crate) struct JobStamp {
     id: String,
     created_ms: u64,
     modpack: String,
@@ -97,9 +97,9 @@ struct ResultFile {
     entries: Vec<EntryResult>,
 }
 
-pub(super) type BaseFiles = IndexMap<String, IndexMap<String, BaseRow>>;
+pub(crate) type BaseFiles = IndexMap<String, IndexMap<String, BaseRow>>;
 
-pub(super) struct BaseRow {
+pub(crate) struct BaseRow {
     pub source: String,
     pub translated: Option<String>,
     pub status: EntryStatus,
@@ -122,7 +122,7 @@ impl BaseRow {
     }
 }
 
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     pub record: JobRecord,
     pub files: BaseFiles,
     pub journal: Journal,
@@ -195,9 +195,9 @@ impl Snapshot {
     }
 }
 
-/// The rows a person settled in review, as the last run left them. A later
-/// run keeps them so: it neither pays for them again nor changes the result
-/// the review was written over.
+/// The rows review settled, a person's and the job's reviewers', as the last
+/// run left them. A later run keeps them so: it neither pays for them again
+/// nor changes the result the review was written over.
 #[derive(Debug, Default)]
 pub struct Held(HashMap<String, HashMap<String, HeldRow>>);
 
@@ -218,10 +218,8 @@ impl Held {
         let state = journal.replay()?;
         for (&file, keys) in &state.files {
             for (&key, history) in keys {
-                if let Some((_, edit)) = history.edits.last()
-                    && let Some(row) = files.get(file).and_then(|rows| rows.get(key))
-                    && row.matches_source(&edit.id)
-                    && edit.baseline.matches(row)
+                if let Some(row) = files.get(file).and_then(|rows| rows.get(key))
+                    && let Some(Standing { edit, .. }) = history.standing(row)
                 {
                     let base = EntryResult {
                         file: file.to_owned(),
@@ -260,7 +258,7 @@ impl Held {
 /// The part of a lane row that can change even when its source does not:
 /// e.g. resuming a job can turn a pending row into a different translation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Baseline {
+pub(crate) struct Baseline {
     status: EntryStatus,
     text_digest: Option<String>,
 }
@@ -280,18 +278,39 @@ impl Baseline {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Edit {
+pub(crate) struct Edit {
     pub id: RowId,
     pub baseline: Baseline,
     pub text: String,
     pub warnings: Vec<String>,
+    /// Why the job's reviewers changed it; a person says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<FindingCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The job's own reviewers, as the maker of a batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Reviewers {
+    /// `provider/model`.
+    pub model: String,
+    /// The reviewing it came from, which so commits once.
+    pub pass: String,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Event {
-    Commit { edits: Vec<Edit> },
-    Undo { batch_id: u64 },
+    Commit {
+        edits: Vec<Edit>,
+        /// `None`: a person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<Reviewers>,
+    },
+    Undo {
+        batch_id: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -301,7 +320,7 @@ struct SavedJournal {
     events: Vec<Event>,
 }
 
-pub(super) struct Journal {
+pub(crate) struct Journal {
     path: PathBuf,
     saved: SavedJournal,
 }
@@ -309,21 +328,57 @@ pub(super) struct Journal {
 #[derive(Default)]
 struct RowHistory<'a> {
     revision: u64,
-    edits: Vec<(u64, &'a Edit)>,
+    edits: Vec<(u64, Standing<'a>)>,
+}
+
+impl<'a> RowHistory<'a> {
+    /// The edit `row` stands on. One made for another source text waits
+    /// until that comes back. What a person wrote for this source holds
+    /// whatever a run makes of the row; what the reviewers wrote corrected
+    /// one translation and goes with it.
+    fn standing(&self, row: &BaseRow) -> Option<Standing<'a>> {
+        self.edits
+            .iter()
+            .rev()
+            .map(|(_, standing)| *standing)
+            .find(|Standing { edit, by }| {
+                row.matches_source(&edit.id) && (by.is_none() || edit.baseline.matches(row))
+            })
+    }
+}
+
+/// An edit and who made it: `None` for a person.
+#[derive(Clone, Copy)]
+pub(crate) struct Standing<'a> {
+    pub edit: &'a Edit,
+    pub by: Option<&'a Reviewers>,
 }
 
 #[derive(Default)]
-pub(super) struct State<'a> {
+pub(crate) struct State<'a> {
     files: IndexMap<&'a str, IndexMap<&'a str, RowHistory<'a>>>,
     undone: HashSet<u64>,
 }
 
-pub(super) struct Current<'a> {
+pub(crate) struct Current<'a> {
     pub translated: Option<Cow<'a, str>>,
     pub status: EntryStatus,
     pub errors: Cow<'a, [String]>,
     pub revision: u64,
-    pub reviewed: bool,
+    pub edit: Option<Standing<'a>>,
+}
+
+impl<'a> Current<'a> {
+    /// A person settled the row.
+    pub fn reviewed(&self) -> bool {
+        self.edit.is_some_and(|standing| standing.by.is_none())
+    }
+
+    /// The reviewers' edit the row stands on.
+    pub fn corrected(&self) -> Option<(&'a Edit, &'a Reviewers)> {
+        let Standing { edit, by } = self.edit?;
+        Some((edit, by?))
+    }
 }
 
 fn settled(warnings: &[String]) -> EntryStatus {
@@ -339,19 +394,15 @@ impl State<'_> {
         self.files.get(file)?.get(key)
     }
 
-    pub fn reviewed(&self, file: &str, key: &str) -> bool {
-        self.row(file, key).is_some_and(|row| !row.edits.is_empty())
-    }
-
     /// The row as it stands, judged by today's checks whatever version saved
     /// it: a text its file's writer refuses is a failure even where the lane
     /// or a reviewer passed it, and a placeholder that was only miscounted
     /// is none.
     pub fn current<'a>(&'a self, file: &str, key: &str, base: &'a BaseRow) -> Current<'a> {
         let history = self.row(file, key);
-        let edit = history.and_then(|row| row.edits.last());
+        let edit = history.and_then(|row| row.standing(base));
         let (text, status, errors) = match edit {
-            Some((_, edit)) => (
+            Some(Standing { edit, .. }) => (
                 Some(edit.text.as_str()),
                 settled(&edit.warnings),
                 edit.warnings.as_slice(),
@@ -367,7 +418,7 @@ impl State<'_> {
             status,
             errors: Cow::Borrowed(errors),
             revision: history.map_or(0, |row| row.revision),
-            reviewed: edit.is_some(),
+            edit,
         };
         let Some(text) = current
             .translated
@@ -395,30 +446,6 @@ impl State<'_> {
             }
         }
         current
-    }
-
-    pub fn check_bases(&self, base: &BaseFiles) -> Result<(), ReviewError> {
-        for (&file, keys) in &self.files {
-            // Left out since, or gone from the pack: its edits wait with it.
-            let Some(rows) = base.get(file) else {
-                continue;
-            };
-            for (&key, history) in keys {
-                let Some((_, edit)) = history.edits.last() else {
-                    continue;
-                };
-                if !rows
-                    .get(key)
-                    .is_some_and(|row| row.matches_source(&edit.id) && edit.baseline.matches(row))
-                {
-                    return Err(ReviewError::Conflict {
-                        id: edit.id.clone(),
-                        reason: "the translation run changed after review; undo the conflicting batch before reviewing this result",
-                    });
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -462,9 +489,17 @@ impl Journal {
     fn batch(&self, id: u64) -> Option<&[Edit]> {
         let index = usize::try_from(id.checked_sub(1)?).ok()?;
         match self.saved.events.get(index)? {
-            Event::Commit { edits } => Some(edits),
+            Event::Commit { edits, .. } => Some(edits),
             Event::Undo { .. } => None,
         }
+    }
+
+    /// Whether what `pass` settled is in already.
+    pub fn has_pass(&self, pass: &str) -> bool {
+        self.saved
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Commit { by: Some(by), .. } if by.pass == pass))
     }
 
     fn corrupt(&self) -> ReviewError {
@@ -476,7 +511,7 @@ impl Journal {
         for (index, event) in self.saved.events.iter().enumerate() {
             let revision = index as u64 + 1;
             match event {
-                Event::Commit { edits } if !edits.is_empty() => {
+                Event::Commit { edits, by } if !edits.is_empty() => {
                     for edit in edits {
                         let row = state
                             .files
@@ -487,7 +522,8 @@ impl Journal {
                         if row.revision == revision {
                             return Err(self.corrupt());
                         }
-                        row.edits.push((revision, edit));
+                        let by = by.as_ref();
+                        row.edits.push((revision, Standing { edit, by }));
                         row.revision = revision;
                     }
                 }
@@ -520,12 +556,13 @@ impl Journal {
             .iter()
             .enumerate()
             .filter_map(|(index, event)| match event {
-                Event::Commit { edits } => {
+                Event::Commit { edits, by } => {
                     let id = index as u64 + 1;
                     Some(ReviewBatch {
                         id,
                         rows: edits.len(),
                         undone: state.undone.contains(&id),
+                        by: maker(by.as_ref()),
                     })
                 }
                 Event::Undo { .. } => None,
@@ -533,15 +570,20 @@ impl Journal {
             .collect())
     }
 
-    pub fn commit(&mut self, edits: Vec<Edit>) -> Result<ReviewBatch, ReviewError> {
-        let id = self.saved.events.len() as u64 + 1;
-        let rows = edits.len();
-        self.append(Event::Commit { edits })?;
-        Ok(ReviewBatch {
-            id,
-            rows,
+    /// Keep `edits`, a person's or the job's reviewers', as one batch.
+    pub fn commit(
+        &mut self,
+        edits: Vec<Edit>,
+        by: Option<Reviewers>,
+    ) -> Result<ReviewBatch, ReviewError> {
+        let batch = ReviewBatch {
+            id: self.saved.events.len() as u64 + 1,
+            rows: edits.len(),
             undone: false,
-        })
+            by: maker(by.as_ref()),
+        };
+        self.append(Event::Commit { edits, by })?;
+        Ok(batch)
     }
 
     pub fn undo(&mut self, batch_id: u64) -> Result<ReviewBatch, ReviewError> {
@@ -552,25 +594,67 @@ impl Journal {
         if state.undone.contains(&batch_id) {
             return Err(ReviewError::AlreadyUndone(batch_id));
         }
-        for edit in edits {
-            let last = state
-                .row(&edit.id.file, &edit.id.key)
-                .and_then(|row| row.edits.last())
-                .map(|(id, _)| *id);
-            if last != Some(batch_id) {
-                return Err(ReviewError::Conflict {
-                    id: edit.id.clone(),
-                    reason: "a later review batch changed the row",
-                });
-            }
+        let changed_since: Vec<usize> = edits
+            .iter()
+            .enumerate()
+            .filter(|(_, edit)| {
+                let last = state
+                    .row(&edit.id.file, &edit.id.key)
+                    .and_then(|row| row.edits.last());
+                last.is_none_or(|(id, _)| *id != batch_id)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let by = match &self.saved.events[batch_id as usize - 1] {
+            Event::Commit { by, .. } => maker(by.as_ref()),
+            Event::Undo { .. } => ReviewedBy::Person,
+        };
+        let rows = edits.len() - changed_since.len();
+        if let Some(&index) = changed_since.first()
+            && (by == ReviewedBy::Person || rows == 0)
+        {
+            return Err(ReviewError::Conflict {
+                id: edits[index].id.clone(),
+                reason: "a later review batch changed the row",
+            });
         }
-        let rows = edits.len();
-        self.append(Event::Undo { batch_id })?;
+        // What someone made of a row since stands by itself. The history
+        // keeps to its one rule, undone last first, by not having had it.
+        let kept = self.without(batch_id, &changed_since);
+        if let Err(error) = self.append(Event::Undo { batch_id }) {
+            self.put_back(batch_id, kept);
+            return Err(error);
+        }
         Ok(ReviewBatch {
             id: batch_id,
             rows,
             undone: true,
+            by,
         })
+    }
+
+    /// Take the edits at `indexes` out of a batch, and return the ones it had.
+    fn without(&mut self, batch_id: u64, indexes: &[usize]) -> Vec<(usize, Edit)> {
+        let Some(Event::Commit { edits, .. }) = self.saved.events.get_mut(batch_id as usize - 1)
+        else {
+            return Vec::new();
+        };
+        let mut taken: Vec<_> = indexes
+            .iter()
+            .rev()
+            .map(|&index| (index, edits.remove(index)))
+            .collect();
+        taken.reverse();
+        taken
+    }
+
+    fn put_back(&mut self, batch_id: u64, taken: Vec<(usize, Edit)>) {
+        if let Some(Event::Commit { edits, .. }) = self.saved.events.get_mut(batch_id as usize - 1)
+        {
+            for (index, edit) in taken {
+                edits.insert(index, edit);
+            }
+        }
     }
 
     fn append(&mut self, event: Event) -> Result<(), ReviewError> {
@@ -595,5 +679,12 @@ impl Journal {
             return Err(JobError::Io(self.path.clone(), error).into());
         }
         Ok(())
+    }
+}
+
+fn maker(by: Option<&Reviewers>) -> ReviewedBy {
+    match by {
+        Some(_) => ReviewedBy::Ai,
+        None => ReviewedBy::Person,
     }
 }

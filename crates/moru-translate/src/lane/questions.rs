@@ -10,7 +10,7 @@ use moru_core::batching::Entries;
 use serde_json::{Value, json};
 
 use super::{Bindings, Lane, Prepared, Wave};
-use crate::budget::RunModel;
+use crate::budget::{Role, RunModel};
 use crate::graph::TranslationGraph;
 use crate::job::{LedgerCall, Pause, PauseReason, source_digest};
 use crate::model::{self, TranslationModel};
@@ -31,7 +31,7 @@ impl<'a> Lane<'a> {
         model: Option<&'a dyn TranslationModel>,
         log: Option<&'a TermLog>,
     ) -> Self {
-        self.term_model = model.map(|model| RunModel::new(model, self.control));
+        self.term_model = model.map(|model| RunModel::new(model, Role::Terms, self.control));
         self.term_log = log;
         self.next_message = Mutex::new(log.map_or(1, TermLog::next_id));
         self

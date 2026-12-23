@@ -42,6 +42,8 @@ pub const SHARED_VERSION: &str = "shared";
 pub const MANUAL_ORIGIN: &str = "manual";
 /// `origin` of a machine translation cached by a run.
 pub const LOCAL_ORIGIN: &str = "local";
+/// `origin` of one a reviewer model read over; it ranks with the others.
+pub const REVIEWED_ORIGIN: &str = "reviewed";
 /// `origin` of a row merged from moru.gg's shared TM snapshot.
 pub const COMMUNITY_ORIGIN: &str = "community";
 
@@ -366,6 +368,37 @@ impl Tm {
         Ok(self
             .lookup_many(pair, [(key, source)], glossary_version)?
             .shift_remove(key))
+    }
+
+    /// Where the row that says `translated` for `source` came from, one under
+    /// `glossary_version` before a shared one; `None` without such a row.
+    pub fn origin_of(
+        &self,
+        pair: &LangPair,
+        source: &str,
+        translated: &str,
+        glossary_version: &str,
+    ) -> Result<Option<String>, TmError> {
+        let conn = self.conn();
+        let mut select = conn.prepare_cached(
+            "SELECT origin FROM tm_entries
+             WHERE source_lang = ?1 AND target_lang = ?2 AND source_text = ?3
+               AND glossary_version IN (?4, ?5) AND translated_text = ?6
+             ORDER BY glossary_version = ?5 LIMIT 1",
+        )?;
+        Ok(select
+            .query_row(
+                params![
+                    pair.source,
+                    pair.target,
+                    source,
+                    glossary_version,
+                    SHARED_VERSION,
+                    translated
+                ],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Exact match for `source` with no lang key, failures read as a miss —

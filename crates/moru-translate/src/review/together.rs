@@ -18,10 +18,10 @@ struct Name {
 }
 
 /// A map's names as its copy would have them; empty for a modpack.
-pub(super) struct Names(IndexMap<String, Name>);
+pub(crate) struct Names(IndexMap<String, Name>);
 
 impl Names {
-    pub(super) fn of(files: &BaseFiles, state: &State<'_>) -> Self {
+    pub(crate) fn of(files: &BaseFiles, state: &State<'_>) -> Self {
         let rows = files.get(world::NAMES).into_iter().flatten();
         let names = rows.map(|(key, base)| {
             let row = state.current(world::NAMES, key, base);
@@ -37,7 +37,7 @@ impl Names {
 
     /// The rows among `changes`, each with its new text, that the map can't
     /// take beside its other names.
-    pub(super) fn conflicts<'a>(
+    pub(crate) fn conflicts<'a>(
         &self,
         changes: impl Iterator<Item = (&'a RowId, &'a str)>,
     ) -> HashMap<&'a RowId, ReviewIssue> {
@@ -66,7 +66,7 @@ impl Names {
     }
 
     /// Count `text` as what the row is called from here on.
-    pub(super) fn give(&mut self, id: &RowId, text: &str) {
+    pub(crate) fn give(&mut self, id: &RowId, text: &str) {
         if id.file == world::NAMES
             && let Some(name) = self.0.get_mut(&id.key)
         {

@@ -13,11 +13,12 @@ use moru_core::output::{self, FileOutput, OutputConfig, RowRule, mcmeta};
 use moru_core::scanner::{Scanner, minecraft_version, mod_category};
 use moru_core::text::{one_line, prefix};
 use moru_core::world;
-use moru_translate::job::RESULT_FILE;
+use moru_translate::job::{ModelUsage, RESULT_FILE};
 use moru_translate::review::{Review, ReviewFilter, Withheld};
 use moru_translate::scope::{self, FileWork};
 use moru_translate::{
-    EntryStatus, JobDir, JobRecord, LaneFile, Stats, UsageTotals, glossary_version, lane_files,
+    EntryStatus, JobDir, JobRecord, LaneFile, Role, Stats, UsageTotals, glossary_version,
+    lane_files,
 };
 use moru_web_client::{
     CancellationToken, CostStats, FileStats, ModBatchMetadata, ModBatchUpload, ModFiles, ModUpload,
@@ -547,7 +548,7 @@ fn prepare(
         let mut roles = Vec::new();
         let (mut usage, mut cost) = (UsageTotals::default(), None);
         let attempts = job.checkpoint.usage_by_model().map_err(err)?;
-        for (role, name, spent) in spent_by_model(record, attempts) {
+        for (role, name, spent) in spent_by_role(record, attempts) {
             usage.add(&spent);
             let priced = list_price(&name, &spent);
             if let Some(priced) = priced {
@@ -620,16 +621,16 @@ fn prepare(
     })
 }
 
-/// The job's calls by the model each went to, with its role: a fallback's
-/// count for the fallback. A model only the term chain names is the term
-/// model's; every other one translates. Calls the journal names no model
-/// for are the job's model's: attempts journaled before they named it, and
-/// slow-mode batches, which only a chain's first model sends. Its row comes
-/// first, since the site takes the first translation row as the pack's
-/// model.
-fn spent_by_model(
+/// The job's calls by role and the model each went to: a fallback's count
+/// for the fallback. Attempts journaled before they said their role are the
+/// term model's when only its chain names their model, and translations
+/// otherwise. Calls the journal names no model for are the job's model's:
+/// attempts journaled before they named it, and slow-mode batches, which
+/// only a chain's first model sends. Its row comes first, since the site
+/// takes the first translation row as the pack's model.
+fn spent_by_role(
     record: &JobRecord,
-    attempts: Vec<(Option<String>, UsageTotals)>,
+    attempts: Vec<ModelUsage>,
 ) -> Vec<(StatsRole, String, UsageTotals)> {
     let options = &record.options;
     let translates =
@@ -638,25 +639,38 @@ fn spent_by_model(
         options.terms_model.as_deref() == Some(model)
             || options.terms_fallbacks.iter().any(|f| f.model == model)
     };
-    let mut models = vec![(record.model.clone(), UsageTotals::default())];
+    let mut spent = vec![(
+        Role::Translate,
+        record.model.clone(),
+        UsageTotals::default(),
+    )];
     let mut journaled = UsageTotals::default();
-    for (model, usage) in attempts {
+    for ModelUsage { model, role, usage } in attempts {
         journaled.add(&usage);
         let model = model.unwrap_or_else(|| record.model.clone());
-        match models.iter_mut().find(|(name, _)| *name == model) {
-            Some((_, total)) => total.add(&usage),
-            None => models.push((model, usage)),
+        let role = role.unwrap_or(if !translates(&model) && terms(&model) {
+            Role::Terms
+        } else {
+            Role::Translate
+        });
+        match spent
+            .iter_mut()
+            .find(|(of, name, _)| *of == role && *name == model)
+        {
+            Some((_, _, total)) => total.add(&usage),
+            None => spent.push((role, model, usage)),
         }
     }
     // What the record counts beyond the attempts: the slow-mode batches.
-    models[0].1.add(&record.usage.since(&journaled));
-    models
+    spent[0].2.add(&record.usage.since(&journaled));
+    spent
         .into_iter()
-        .map(|(model, usage)| {
-            let role = if !translates(&model) && terms(&model) {
-                StatsRole::Terms
-            } else {
-                StatsRole::Translate
+        .map(|(role, model, usage)| {
+            let role = match role {
+                Role::Translate => StatsRole::Translate,
+                Role::Terms => StatsRole::Terms,
+                Role::Review => StatsRole::Review,
+                Role::Merge => StatsRole::ReviewMerge,
             };
             (role, model, usage)
         })

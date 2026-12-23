@@ -5,9 +5,10 @@ mod artifact;
 mod community;
 mod curseforge;
 mod login;
-mod pack_lock;
+mod maps;
 mod privacy;
 mod stats;
+mod stored;
 mod upload;
 
 use std::collections::{BTreeMap, HashSet};
@@ -25,8 +26,10 @@ pub use artifact::ArtifactKind;
 pub use community::*;
 pub use curseforge::FingerprintMatch;
 pub use login::{DesktopAccount, DesktopLogin};
+pub use maps::*;
 pub use privacy::PublicModel;
 pub use stats::*;
+pub use stored::PackArchive;
 pub use tokio_util::sync::CancellationToken;
 pub use upload::*;
 
@@ -41,8 +44,12 @@ pub enum Operation {
     PutArtifact,
     RegisterPack,
     RegisterMods,
+    RegisterMap,
     Compatible,
+    MapLookup,
     ReadLock,
+    ReadArchive,
+    ReadMapPatch,
     SendReport,
     SubmitTerms,
     ReadProfile,
@@ -59,8 +66,12 @@ impl fmt::Display for Operation {
             Self::PutArtifact => "upload the artifact",
             Self::RegisterPack => "register the pack",
             Self::RegisterMods => "register the mod batch",
+            Self::RegisterMap => "register the map translation",
             Self::Compatible => "look up published packs",
+            Self::MapLookup => "look up published map translations",
             Self::ReadLock => "read the pack's moru.lock",
+            Self::ReadArchive => "download the translation",
+            Self::ReadMapPatch => "download the map translation",
             Self::SendReport => "send the report",
             Self::SubmitTerms => "submit glossary terms",
             Self::ReadProfile => "read the moru profile",
@@ -95,6 +106,8 @@ pub enum WebError {
         reason: &'static str,
     },
     ArtifactChanged,
+    /// The site is older than what was asked of it.
+    NotOffered(Operation),
 }
 
 impl fmt::Display for WebError {
@@ -120,6 +133,7 @@ impl fmt::Display for WebError {
             }
             Self::Protocol { operation, reason } => write!(f, "could not {operation}: {reason}"),
             Self::ArtifactChanged => f.write_str("an upload artifact changed while being sent"),
+            Self::NotOffered(op) => write!(f, "the site cannot {op} yet"),
         }
     }
 }

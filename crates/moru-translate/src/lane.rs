@@ -35,7 +35,6 @@ use moru_core::world;
 use moru_llm::StopReason;
 use serde::{Deserialize, Serialize};
 
-use crate::answer;
 use crate::brief::Brief;
 use crate::budget::{Role, RunModel};
 use crate::context;
@@ -57,9 +56,7 @@ use crate::terms::desk::Desk;
 use crate::terms::ledger::LedgerView;
 use crate::terms::{TermLog, TermMessage};
 use crate::throttle::{self, Dropped};
-use crate::translator::{
-    BatchAnswer, CallError, Check, Pace, Translator, Verdict, WorkerEvents, classify,
-};
+use crate::translator::{BatchAnswer, CallError, Check, Pace, Translator, WorkerEvents, classify};
 use crate::warmup::{self, Warmup};
 use waves::{At, BatchJob, BatchResult, Layout};
 
@@ -512,7 +509,7 @@ impl Pace for Slot<'_, '_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wave {
     Names,
     Main,
@@ -1007,6 +1004,7 @@ impl<'a> Lane<'a> {
         task: Option<&'t SlowTask<'t>>,
         check: Check<'t>,
         on_call: &'t (dyn Fn(&moru_llm::AssistantMessage) + Send + Sync),
+        on_kept: &'t (dyn Fn(&[(&str, &str)]) + Send + Sync),
         slot: &'t dyn Pace,
     ) -> Translator<'t> {
         Translator {
@@ -1020,6 +1018,7 @@ impl<'a> Lane<'a> {
             session: &self.config.session,
             check,
             on_call,
+            on_kept,
             // A round has no slots.
             pace: task.is_none().then_some(slot),
         }
@@ -1043,15 +1042,8 @@ impl<'a> Lane<'a> {
         let mut task = task.or_else(|| self.slow_task());
         Box::pin(async move {
             let policy = &self.config.transport;
-            let check = |id: &str, answer: &str| match job.rows.get(id) {
-                Some(under) => answer::judge(
-                    self.pair(),
-                    &bindings.labels,
-                    &under.row,
-                    &job.terms,
-                    answer,
-                ),
-                None => Verdict::default(),
+            let check = |id: &str, now: &IndexMap<String, String>| {
+                job.judge(self.pair(), &bindings.labels, id, now)
             };
             let mut passed = self.limiter.passed();
             let (mut tries, mut unavailable) = (0, false);
@@ -1089,11 +1081,16 @@ impl<'a> Lane<'a> {
                     first: &first,
                 };
                 let on_call = |message: &moru_llm::AssistantMessage| self.called(message);
+                let kept = Mutex::new(BatchResult::default());
+                let on_kept = |answers: &[(&str, &str)]| {
+                    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+                    *kept = self.keep(job, &bindings.labels, answers);
+                };
                 let slot = Slot {
                     lane: self,
                     permit: Mutex::new(permit),
                 };
-                let translator = self.translator(task.as_ref(), &check, &on_call, &slot);
+                let translator = self.translator(task.as_ref(), &check, &on_call, &on_kept, &slot);
                 let run =
                     translator.run_observed(&job.ask, job.stage, Some(&events), || self.stopping());
                 let result: Result<BatchAnswer, CallError> = tokio::select! {
@@ -1102,6 +1099,7 @@ impl<'a> Lane<'a> {
                     result = run => result,
                 };
                 drop(slot);
+                let kept = kept.into_inner().unwrap_or_else(|e| e.into_inner());
                 let (rate_limited, reached) = match result {
                     Ok(answer) => {
                         // Repairs are new requests. If admission closed after
@@ -1116,6 +1114,7 @@ impl<'a> Lane<'a> {
                             translations: answer.translations,
                             failed: answer.failed,
                             retried: answer.retried,
+                            journaled: kept.journaled,
                             unsent,
                             request: first.get().copied(),
                         };
@@ -1164,8 +1163,18 @@ impl<'a> Lane<'a> {
                     () = tokio::time::sleep(delay) => {}
                     () = self.control.stopped() => return BatchResult::unsent(job),
                 }
+                // The repair failed, not the call before it.
+                if !kept.translations.is_empty() {
+                    let rest = job.rest(&kept);
+                    let rest = self.translate_batch(&rest, bindings, None, task).await;
+                    return kept.merge(rest);
+                }
             }
             let ids: Vec<String> = job.ids().collect();
+            if ids.len() == 1 && !unavailable && job.ask.has_context() {
+                let alone = job.part(&ids);
+                return self.translate_batch(&alone, bindings, None, task).await;
+            }
             if ids.len() == 1 {
                 return BatchResult::refused(
                     job,
@@ -1519,7 +1528,7 @@ impl<'a> Lane<'a> {
                 .collect();
             let none = Bindings::default();
             let (names, _) = self.names_for(&texts, &none, &self.desk.view())?;
-            let mut job = BatchJob::new(WorkerStage::Rules);
+            let mut job = BatchJob::new(None, WorkerStage::Rules);
             job.file = files
                 .first()
                 .map_or(String::new(), |(file, _)| (*file).to_owned());
@@ -1582,6 +1591,7 @@ impl<'a> Lane<'a> {
     async fn finalize(
         &self,
         file: &mut Prepared<'_>,
+        lines: &HashMap<usize, Vec<usize>>,
         bindings: &Bindings,
         store: bool,
         offset: usize,
@@ -1682,12 +1692,11 @@ impl<'a> Lane<'a> {
                         found.push("Translation still appears to be in English".to_owned());
                     }
                     None => {
-                        let row = [(key.as_str(), source.as_str())];
-                        let Some(terms) = self.rules_for(&row, bindings, &ledger) else {
+                        let flaws = self.flaws(file, key, lines, bindings, &ledger, &stop);
+                        let Some(flaws) = flaws else {
                             return false;
                         };
-                        for flaw in quality::flaws(self.pair(), source, translated, &terms) {
-                            let flaw = flaw.to_string();
+                        for flaw in flaws {
                             if !found.contains(&flaw) {
                                 found.push(flaw);
                             }
@@ -1742,6 +1751,43 @@ impl<'a> Lane<'a> {
         file.entries
             .sort_unstable_by_key(|e| file.source.get_index_of(&e.key));
         !stop()
+    }
+
+    /// What the rules find wrong with the row of `key`, read with the other
+    /// `lines` of its text. `None` when stopped.
+    fn flaws(
+        &self,
+        file: &Prepared<'_>,
+        key: &str,
+        lines: &HashMap<usize, Vec<usize>>,
+        bindings: &Bindings,
+        ledger: &LedgerView,
+        stop: impl Fn() -> bool,
+    ) -> Option<Vec<String>> {
+        let row = file.source.get_index_of(key)?;
+        let alone = [row];
+        let rows = lines.get(&row).map_or(&alone[..], Vec::as_slice);
+        let sources: Vec<(&str, &str)> = rows
+            .iter()
+            .filter_map(|&row| file.source.get_index(row))
+            .map(|(key, source)| (key.as_str(), source.as_str()))
+            .collect();
+        let texts: Vec<(&str, &str)> = sources
+            .iter()
+            .filter_map(|&(key, source)| {
+                let text = file.translated.get(key).or_else(|| file.finals.get(key))?;
+                Some((source, text.as_str()))
+            })
+            .collect();
+        // One that failed takes what it has to say with it.
+        if texts.len() < sources.len() {
+            return Some(Vec::new());
+        }
+        let at = rows.iter().position(|&line| line == row)?;
+        let terms = self.rules_for(&sources, bindings, ledger, stop)?;
+        let flaws = quality::flaws_by_line(self.pair(), &texts, &terms);
+        let own = flaws.into_iter().filter(|(line, _)| *line == at);
+        Some(own.map(|(_, flaw)| flaw.to_string()).collect())
     }
 
     // --- run ------------------------------------------------------------------------
@@ -1943,9 +1989,12 @@ impl<'a> Lane<'a> {
         }
         self.preparing("validate", Some(0), Some(rows));
         let mut entries = Vec::new();
-        for file in &mut prepared {
+        let texts = layout.texts();
+        for (index, file) in prepared.iter_mut().enumerate() {
+            let none = HashMap::new();
+            let lines = texts.get(&index).unwrap_or(&none);
             if !self
-                .finalize(file, &bindings, store, entries.len(), rows)
+                .finalize(file, lines, &bindings, store, entries.len(), rows)
                 .await
             {
                 return interrupted();

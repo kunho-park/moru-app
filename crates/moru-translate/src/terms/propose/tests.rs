@@ -13,6 +13,7 @@ fn entry(
         source: source.into(),
         rendering: rendering.map(str::to_owned),
         key_scope: scope.iter().map(|s| (*s).to_owned()).collect(),
+        note: None,
         origin,
         version: 1,
     }

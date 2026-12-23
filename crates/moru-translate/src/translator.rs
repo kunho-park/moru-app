@@ -332,8 +332,9 @@ fn unsent(error: &CallError, admission_closed: bool) -> bool {
     }
 }
 
-/// Judges the answer to a row by the row's number.
-pub type Check<'a> = &'a (dyn Fn(&str, &str) -> Verdict + Send + Sync);
+/// Judges the answer to a row by the row's number, given every answer the
+/// call has so far.
+pub type Check<'a> = &'a (dyn Fn(&str, &IndexMap<String, String>) -> Verdict + Send + Sync);
 
 /// Where a call the provider refused for sending too much at once waits
 /// for its next try.
@@ -353,6 +354,9 @@ pub struct Translator<'a> {
     pub check: Check<'a>,
     /// After every call, once the job's meter counted it.
     pub on_call: &'a (dyn Fn(&AssistantMessage) + Send + Sync),
+    /// The answers that stand, by row number, before the others are asked
+    /// for again.
+    pub on_kept: &'a (dyn Fn(&[(&str, &str)]) + Send + Sync),
     /// Without one, a throttled call fails like any the server dropped.
     pub pace: Option<&'a dyn Pace>,
 }
@@ -390,11 +394,12 @@ impl Translator<'_> {
     }
 
     /// One call: its rows' answers, each with its verdict. A number nobody
-    /// asked for is left out.
+    /// asked for is left out. `now` has the answers of the calls before.
     async fn answers(
         &self,
         call: Call<'_, '_>,
         messages: Messages,
+        mut now: IndexMap<String, String>,
     ) -> Result<IndexMap<String, (String, Verdict)>, CallError> {
         let rows: Vec<&Row> = call.ask.rows().collect();
         let mut shown = ActiveCall::start(
@@ -411,14 +416,17 @@ impl Translator<'_> {
             rows.iter()
                 .map(|row| (row.key.as_str(), answer.get(&row.id).map(String::as_str))),
         );
-        let judged: IndexMap<String, (String, Verdict)> = rows
+        let answered: Vec<&str> = rows
             .iter()
             .filter_map(|row| {
                 let text = answer.swap_remove(&row.id)?;
-                let text = strip_invented_formatting(&row.text, &text);
-                let verdict = (self.check)(&row.id, &text);
-                Some((row.id.clone(), (text, verdict)))
+                now.insert(row.id.clone(), strip_invented_formatting(&row.text, &text));
+                Some(row.id.as_str())
             })
+            .collect();
+        let judged: IndexMap<String, (String, Verdict)> = answered
+            .into_iter()
+            .map(|id| (id.to_owned(), (now[id].clone(), (self.check)(id, &now))))
             .collect();
         let missing = unanswered();
         let errors: Vec<Option<&Vec<String>>> = rows
@@ -448,7 +456,9 @@ impl Translator<'_> {
         admission_closed: impl Fn() -> bool + Sync,
     ) -> Result<BatchAnswer, CallError> {
         let call = Call { ask, stage, events };
-        let mut answers = self.answers(call, self.prompts.translate(ask)).await?;
+        let mut answers = self
+            .answers(call, self.prompts.translate(ask), IndexMap::new())
+            .await?;
         let mut retried = HashSet::new();
         for pass in 0..self.max_refine {
             // By number: what is wrong with it, nothing for a row that was
@@ -470,6 +480,14 @@ impl Translator<'_> {
             if wrong.is_empty() || admission_closed() {
                 break;
             }
+            if pass == 0 {
+                let kept: Vec<(&str, &str)> = answers
+                    .iter()
+                    .filter(|(id, _)| !wrong.contains_key(*id))
+                    .map(|(id, (text, _))| (id.as_str(), text.as_str()))
+                    .collect();
+                (self.on_kept)(&kept);
+            }
             let now: IndexMap<String, String> = answers
                 .iter()
                 .map(|(id, (text, _))| (id.clone(), text.clone()))
@@ -489,7 +507,7 @@ impl Translator<'_> {
                 stage,
                 events,
             };
-            let fixed = match self.answers(call, messages).await {
+            let fixed = match self.answers(call, messages, now).await {
                 Ok(fixed) => fixed,
                 // The answers so far are paid for and stay.
                 Err(error) if unsent(&error, admission_closed()) => break,

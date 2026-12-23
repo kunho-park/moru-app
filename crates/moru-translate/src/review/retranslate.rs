@@ -280,8 +280,8 @@ pub(super) async fn preview(
                     .filter(|rule| ledger.prompts(rule)),
             );
             ask.names = prompt::names_in(&pair.source, &terms, &texts);
-            let check = |id: &str, answer: &str| match asked.get(id) {
-                Some(row) => answer::judge(pair, labels, &row.row, &terms, answer),
+            let check = |id: &str, now: &IndexMap<String, String>| match asked.get(id) {
+                Some(row) => answer::judge(pair, labels, &terms, &[(&row.row, &now[id])], 0),
                 None => Verdict::default(),
             };
             let translator = Translator {
@@ -292,6 +292,7 @@ pub(super) async fn preview(
                 session: &record.id,
                 check: &check,
                 on_call: &on_call,
+                on_kept: &|_| {},
                 pace: Some(&pace),
             };
             let mut answer = match &stopped {

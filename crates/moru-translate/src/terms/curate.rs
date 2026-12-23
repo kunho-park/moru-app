@@ -489,40 +489,39 @@ impl Curator<'_> {
         lines
     }
 
-    /// The names decided already that share a word with a candidate, or are
-    /// mentioned by a line shown with one.
+    /// The names decided already that are part of a candidate or share a word
+    /// with one.
     fn decided(&self, chunk: &[&TermCandidate]) -> String {
-        let texts = chunk.iter().enumerate().flat_map(|(at, candidate)| {
-            std::iter::once(candidate.term.as_str())
-                .chain(candidate.contexts.iter().map(String::as_str))
-                .map(move |text| (at.to_string(), text))
+        let game = vanilla::game(&self.pair.source);
+        let game = game.as_ref();
+        let terms = chunk.iter().enumerate();
+        let terms = terms.map(|(at, candidate)| (at.to_string(), candidate.term.as_str()));
+        let mut rules = self.base.index().select(terms);
+        rules.retain(|rule| {
+            rule.origin != TermOrigin::Vanilla
+                || !game.is_some_and(|game| game.is_everyday(&rule.source))
         });
-        let mut rules = self.base.index().select(texts);
         let words: HashSet<String> = chunk
             .iter()
             .flat_map(|candidate| candidate.term.split(' '))
-            .filter(|word| word.chars().count() > 3)
             .map(str::to_lowercase)
+            .filter(|word| word.chars().count() > 3 && !game.is_some_and(|game| game.uses(word)))
             .collect();
+        let related = |rule: &&TermRule| {
+            let mut own = rule.source.split(' ');
+            own.any(|word| words.contains(&word.to_lowercase()))
+        };
         let settled = self.settled.lock().unwrap_or_else(|e| e.into_inner());
-        rules.extend(
-            settled
-                .iter()
-                .filter(|rule| {
-                    rule.source
-                        .split(' ')
-                        .any(|word| words.contains(&word.to_lowercase()))
-                })
-                .take(CHUNK_SIZE)
-                .cloned(),
-        );
-        let game = vanilla::game(&self.pair.source);
+        let own = self.base.rules().iter();
+        let own = own.filter(|rule| rule.origin != TermOrigin::Vanilla);
+        let family = own.chain(settled.iter()).filter(related);
+        rules.extend(family.take(CHUNK_SIZE).cloned());
         let names: Vec<Name<'_>> = rules
             .iter()
             .map(|rule| Name {
                 rule,
                 kind: (rule.origin == TermOrigin::Vanilla)
-                    .then(|| game.as_ref()?.kind(&rule.source))
+                    .then(|| game?.kind(&rule.source))
                     .flatten(),
                 sure: true,
             })

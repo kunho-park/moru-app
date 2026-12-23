@@ -101,13 +101,13 @@ const KOREAN: &str = "- Leave out what Korean leaves out: 당신, 너, 그것, �
 - A particle fits the sound before it. After `{{ARG}}` or `{{VAR}}`, which may end either way, write both: `{{ARG}}을(를)`, `{{ARG}}이(가)`, `{{ARG}}(으)로`.
 - Counting: number, then unit, behind the thing: `열쇠 3개`, `늑대 두 마리`.";
 const KOREAN_NAMES: &str = "- Write what is only a sound in Hangul as it is pronounced, people's names too. Do not mix halves: a name is translated whole or written by sound whole, unless that is how players say it. Mods and brands keep their own letters.
-- No hyphens or middle dots; a space between the words of a name (`잿불 화로`).";
+- No hyphens or middle dots; a space between the words of a name (`서리 망치`).";
 
 const JAPANESE_VOICE: &str = "- Unless the pack's own notes say otherwise, explanations, quests and guide books are in です・ます, and names, tasks, goals and buttons end in a noun or a plain verb（`灯籠を40個集める`、`保存`）. Dialogue takes the speech its speaker would use, with one first person throughout.";
 const JAPANESE: &str = "- Leave out what Japanese leaves out: あなた、それ、彼、彼女. No 〜することができます where 〜できます or the verb alone will do; no passive that only copies English.
 - 、。！？「」 in full width, digits in half width, no spaces between Japanese words.
 - Counting with the right counter: `鍵を3本`、`オオカミ2匹`.";
-const JAPANESE_NAMES: &str = "- Katakana for what the Japanese game or its players write in katakana, and for what is only a sound; everyday words in kanji (`残り火の核`, not a string of katakana for a plain word). A name is one or the other as a whole where possible. ・ only between the parts of a person's name.";
+const JAPANESE_NAMES: &str = "- Katakana for what the Japanese game or its players write in katakana, and for what is only a sound; everyday words in kanji (`霜の槌`, not a string of katakana for plain words). A name is one or the other as a whole where possible. ・ only between the parts of a person's name.";
 
 const CHINESE_VOICE: &str = "- Unless the pack's own notes say otherwise, the player is 你, never 您, and explanations are plain and short. Tasks, goals and buttons begin with a verb（`收集40盏灯笼`、`保存`）. Dialogue sounds like its speaker.";
 const SIMPLIFIED: &str = "- Simplified characters and the wording of mainland China and of the game's official 简体中文.
@@ -124,10 +124,10 @@ const TRADITIONAL_NAMES: &str = "- Two to five characters where the meaning fits
 const ENGLISH_VOICE: &str = "- Unless the pack's own notes say otherwise, speak to the player as `you`, in plain, lively sentences with contractions. Tasks and goals begin with a verb. Dialogue sounds like its speaker.";
 const ENGLISH: &str = "- Names, titles and buttons in Title Case, everything else in sentence case.
 - Write what the original means, not its order or its honorifics: no `please` for a polite ending, no `it is said that` for a hearsay ending. Supply the subject English needs from the scene.";
-const ENGLISH_NAMES: &str = "- Title Case, two or three words, the way the game names things: `Ember Core`, `Block of Ash`. Translate what the words mean; romanize only what is a name of a person or a place, or only a sound.";
+const ENGLISH_NAMES: &str = "- Title Case, two or three words, the way the game names things: `Frost Hammer`, `Block of Amber`. Translate what the words mean; romanize only what is a name of a person or a place, or only a sound.";
 
 const GERMAN: &str = "- The player is `du`. Buttons and tasks in the infinitive (`Speichern`, `40 Laternen sammeln`), explanations as sentences.
-- Names as German compounds, not English word order (`Glutkern`, not `Glut Kern`); no Title Case. „…“ as quotation marks.
+- Names as German compounds, not English word order (`Frosthammer`, not `Frost Hammer`); no Title Case. „…“ as quotation marks.
 - Word a sentence so that a value the game fills in needs no case or gender.";
 const FRENCH: &str = "- The player is `vous`. Buttons and tasks in the infinitive (`Enregistrer`, `Collecter 40 lanternes`). Only the first word of a title has a capital.
 - A space before `!`, `?`, `:` and `;`, and « … » as quotation marks.
@@ -191,7 +191,7 @@ pub(super) fn name_notes(locale: &str) -> &'static str {
         "zh" => TRADITIONAL_NAMES,
         "en" => ENGLISH_NAMES,
         "de" => {
-            "- German compounds (`Glutkern`), hyphens only where a compound would be hard to read, a capital for each noun."
+            "- German compounds (`Frosthammer`), hyphens only where a compound would be hard to read, a capital for each noun."
         }
         _ => {
             "- The grammar of the language: its word order, its gender, its capitals, in the form a list of items shows."

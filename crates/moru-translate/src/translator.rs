@@ -36,6 +36,8 @@ pub enum CallError {
         /// A throttling refusal, with the provider's wait when it gave one.
         rate_limited: bool,
         retry_after_ms: Option<u64>,
+        /// The server answered, if only with an error of its own.
+        reached: bool,
     },
     /// The model answered, but not in shape: split the batch and ask again.
     Output(String),
@@ -67,6 +69,7 @@ pub fn classify(message: &AssistantMessage) -> CallError {
             message: text,
             rate_limited: false,
             retry_after_ms: None,
+            reached: false,
         };
     }
     // A plan can refuse in the middle of an answer that began with a 200.
@@ -104,6 +107,7 @@ pub fn classify(message: &AssistantMessage) -> CallError {
                 message: text,
                 rate_limited: true,
                 retry_after_ms,
+                reached: true,
             };
         }
         None if limits::account_refused(status, id, &text) => {
@@ -119,6 +123,7 @@ pub fn classify(message: &AssistantMessage) -> CallError {
             retry_after_ms: retry::extract_retry_hint(None, Some(&text), None),
             message: text,
             rate_limited: false,
+            reached: status.is_some(),
         };
     }
     CallError::Output(if text.is_empty() {
@@ -831,6 +836,7 @@ mod tests {
                 message: "Save an API key for anthropic in Settings first.".into(),
                 rate_limited: false,
                 retry_after_ms: None,
+                reached: false,
             }
         );
     }

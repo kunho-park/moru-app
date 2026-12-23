@@ -20,6 +20,7 @@ use crate::terms::desk::{Question, Raised, Row, Wait, kind_of};
 use crate::terms::{
     self, LedgerEntry, MAX_RECONCILE_ROWS, MessageKind, Recipient, Sender, TermLog, TermMessage,
 };
+use crate::throttle::{self, Dropped};
 use crate::translator::{CallError, classify};
 
 impl<'a> Lane<'a> {
@@ -310,21 +311,47 @@ impl<'a> Lane<'a> {
             self.desk.put_back(asked);
             return false;
         }
+        let mut passed = self.limiter.passed();
         let reply = loop {
             let reply = tokio::select! {
                 biased;
                 () = self.control.cancelled() => Err(CallError::Aborted),
                 reply = self.term_call(&messages) => reply,
             };
-            let Err(CallError::Transport {
-                rate_limited: true,
-                retry_after_ms,
-                ..
-            }) = reply
-            else {
-                break reply;
+            let next = match reply {
+                Err(CallError::Transport {
+                    rate_limited: true,
+                    retry_after_ms,
+                    ..
+                }) => self.readmit(permit, retry_after_ms).await,
+                Err(CallError::Transport { reached, .. }) => {
+                    drop(permit);
+                    let policy = &self.config.transport;
+                    match throttle::dropped(&self.limiter, &mut passed, reached, policy) {
+                        Dropped::WithTheRest(delay) => tokio::select! {
+                            permit = self.limiter.acquire_after(delay) => Some(permit),
+                            () = self.control.stopped() => None,
+                        },
+                        // It still counts toward the cap, so a provider that
+                        // keeps failing cannot keep the run asking.
+                        Dropped::Alone(delay) => {
+                            tokio::select! {
+                                () = tokio::time::sleep(delay) => {}
+                                () = self.control.stopped() => {}
+                            }
+                            break None;
+                        }
+                        Dropped::Pause(pause) => {
+                            self.interrupt(pause);
+                            None
+                        }
+                    }
+                }
+                Err(CallError::Quota(_) | CallError::Aborted) => None,
+                Err(CallError::Output(_)) => break None,
+                Ok(text) => break Some(text),
             };
-            match self.readmit(permit, retry_after_ms).await {
+            match next {
                 Some(next) => permit = next,
                 None => {
                     self.desk.put_back(asked);
@@ -332,25 +359,7 @@ impl<'a> Lane<'a> {
                 }
             }
         };
-        drop(permit);
-        let answers = match reply {
-            Ok(text) => prompt::parse_answers(&text).ok(),
-            Err(CallError::Quota(_) | CallError::Aborted) => {
-                self.desk.put_back(asked);
-                return false;
-            }
-            // A failed call still counts toward the cap, so a provider that
-            // keeps failing cannot keep the run asking.
-            Err(CallError::Transport { .. }) => {
-                let delay = self.limiter.record_transport_failure();
-                tokio::select! {
-                    () = tokio::time::sleep(delay) => {}
-                    () = self.control.stopped() => {}
-                }
-                None
-            }
-            Err(CallError::Output(_)) => None,
-        };
+        let answers = reply.and_then(|text| prompt::parse_answers(&text).ok());
         // Durable before anyone is told; a failed write leaves the questions
         // open and nothing new visible.
         let settled = match self

@@ -4,7 +4,7 @@ import {
   type JobCard, type JobStatus, type NeedView, type Offer, type PackFacts, type PackRow, type PacksView, type Payer, type Problem,
   type StageId, type StartView, type Step, type WorkView,
 } from './flow';
-import { JobProgress } from './flowProgress.svelte';
+import { JobProgress, type KeptProgress } from './flowProgress.svelte';
 import {
   basename, errorText, signInCause, type AiConnection, type ExistingTranslation, type InstanceMetadata, type Job, type JobNeed,
   type JobsEvent, type LauncherId, type Order, type Preset, type Quote, type ReviewRow, type RowId, type Scan, type Scope,
@@ -13,7 +13,7 @@ import {
 import { isAccount, isLocalModel } from './providers';
 import { passingRows } from './publication';
 import { kindRows, leavesOut } from './scope';
-import type { WorkbenchState } from './state.svelte';
+import { readPreference, writePreference, type WorkbenchState } from './state.svelte';
 
 const fixes: Record<JobNeed, NeedView['fix']> = {
   approval: 'see_price', budget: 'see_price', credit: 'top_up', sign_in: 'sign_in', model: 'choose_ai', folder: 'find_folder',
@@ -26,6 +26,8 @@ export function problemOf(error: unknown): Problem {
   const code = /^([a-z][a-z-]*[a-z]): /.exec(detail)?.[1];
   return { code: code ?? 'failed', detail };
 }
+
+const progressKey = 'moru:job-progress';
 
 type Look = {
   pack: PackFacts;
@@ -71,7 +73,12 @@ export class LiveFlow implements Flow {
   #retried = $state<number | null>(null);
   #placedWhilePlaying = new SvelteSet<string>();
 
+  /** The app tells what happens from here on; how far a job was before is this window's own to remember. */
+  #kept: Record<string, KeptProgress> = {};
+
   constructor(readonly wb: WorkbenchState) {
+    try { this.#kept = JSON.parse(readPreference(progressKey) ?? '{}'); } catch { /* Counted anew. */ }
+    for (const [id, kept] of Object.entries(this.#kept)) this.#progress.set(id, new JobProgress(kept));
     wb.listeners.add(event => this.#hear(event));
     // A pack the chat opened and checked is the open pack here too.
     wb.onChecked = scan => this.#checked(scan);
@@ -192,7 +199,7 @@ export class LiveFlow implements Flow {
     const stages: StageId[] = ['brief', 'terms', 'translate'];
     if (job.crew.depth !== 'off') stages.push('review', 'redo');
     if (job.apply && !job.is_example) stages.push('place');
-    if (job.auto_publish && !job.is_example) stages.push('share');
+    if (job.auto_publish && !job.is_example && !job.is_map) stages.push('share');
     return stages;
   }
   #status(job: Job): JobStatus {
@@ -234,6 +241,12 @@ export class LiveFlow implements Flow {
       if (!heard) this.#progress.set(id, heard = new JobProgress());
       const job = message.event === 'job' ? message.job : this.wb.jobs.find(job => job.id === id);
       if (job) heard.hear(message, this.#stages(job));
+      const { progress, at, counts } = heard;
+      // Once a percent is often enough.
+      if (progress !== null && Math.floor(progress * 100) !== Math.floor((this.#kept[id]?.progress ?? -1) * 100)) {
+        this.#kept[id] = { progress, at, counts };
+        writePreference(progressKey, JSON.stringify(this.#kept));
+      }
       return;
     }
     const job = event.event === 'done' ? event.result.job : event.job;
@@ -244,6 +257,7 @@ export class LiveFlow implements Flow {
   /** What the open screen makes of a job that changed. */
   #follow(job: Job): void {
     const looked = this.#job === job.id && (this.step === 'work' || this.step === 'done');
+    if (job.now.state === 'done' && delete this.#kept[job.id]) writePreference(progressKey, JSON.stringify(this.#kept));
     if (job.now.state === 'done') {
       if (looked) { this.step = 'done'; void this.#readFinished(job.id); }
       else if (job.after?.files.state === 'done' && !this.#finished.has(job.id) && Date.now() - job.updated_ms < 60_000) this.#unseen.add(job.id);
@@ -441,7 +455,7 @@ export class LiveFlow implements Flow {
       unreadable: scan.unsupported, map: scan.map ?? null, units: scan.units ?? [], scope,
       leftOut: { ...(scan.left_out ?? { files: 0, lines: 0 }), mods: scope.mods?.length ?? 0 },
       offers: this.#offers, chosen: this.#chosen, slow: this.#slow && Boolean(offer?.slow),
-      apply: look.pack.map || this.#apply, share: this.wb.example || !this.wb.webOrigin ? null : this.#share,
+      apply: look.pack.map || this.#apply, share: this.wb.example || look.pack.map || !this.wb.webOrigin ? null : this.#share,
       speech: settings.translation.speech_level, terms: settings.translation.term_style,
       blocked: !this.#offers?.length ? 'no_ai' : !scan.pending ? 'nothing' : this.#counting ? 'counting' : this.#beginning ? 'starting'
         : cost?.unpriced && settings.translation.budget_usd !== null ? 'limit_unpriced' : null,
@@ -536,7 +550,8 @@ export class LiveFlow implements Flow {
         what: now.what, fix: fixes[now.what], cost: quote && this.#cost(quote, model), lines: quote?.lines ?? null,
         problem: now.error ? problemOf(now.error) : null,
       } : null,
-      others: (this.#found ?? []).filter(row => row.state === 'ready' && row.models && row.provider !== model.split('/', 1)[0]),
+      // A job keeps the models it began with; another AI starts a new one.
+      others: [],
       problem: this.#problem,
     };
   }

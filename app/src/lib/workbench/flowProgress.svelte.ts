@@ -15,6 +15,9 @@ export function partOf(batch: Batch): StageId {
   }
 }
 
+/** What is kept of a job's progress while no window is open. */
+export type KeptProgress = { progress: number; at: StageId | null; counts: JobProgress['counts'] };
+
 /** How far one job is, from what its runs say. Its number only grows, also when the job stops and goes on. */
 export class JobProgress {
   progress = $state<number | null>(null);
@@ -36,6 +39,13 @@ export class JobProgress {
   #lines = 0;
   #from: { time: number; progress: number } | null = null;
   #linesFrom: { time: number; done: number } | null = null;
+
+  constructor(kept?: KeptProgress) {
+    if (!kept) return;
+    this.progress = kept.progress;
+    this.at = kept.at;
+    this.counts = kept.counts;
+  }
 
   get crew(): Crew {
     const crew: Crew = { terms: 0, translate: 0, review: 0, redo: 0 };

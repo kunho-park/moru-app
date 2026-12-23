@@ -78,10 +78,10 @@ export class Thread {
   }
 }
 
-function readPreference(key: string): string | null {
+export function readPreference(key: string): string | null {
   try { return localStorage.getItem(key); } catch { return null; }
 }
-function writePreference(key: string, value: string): void {
+export function writePreference(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* UI preferences are optional. */ }
 }
 const localeKey = 'moru:display-language';

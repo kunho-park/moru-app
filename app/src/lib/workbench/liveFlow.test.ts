@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { beforeEach, expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
 import type { DesktopClient, Job, JobEvent, JobsEvent, Quote, RunResult, Scan, Settings } from './ipc';
@@ -14,10 +14,12 @@ plugin({
     });
   },
 });
+const stored = new Map<string, string>();
 const media = { matches: false, addEventListener() {}, removeEventListener() {} };
 Object.assign(globalThis, {
   window: Object.assign(globalThis.window ?? {}, { matchMedia: () => media, setTimeout, clearTimeout }),
   document: globalThis.document ?? { querySelector: () => null },
+  localStorage: { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => { stored.set(key, value); } },
 });
 // Dynamic: the compile plugin above must be registered before these modules load.
 const { WorkbenchState } = await import('./state.svelte');
@@ -44,6 +46,8 @@ const job: Job = {
   auto_publish: true, publication: null, now: { state: 'queued' }, goes_on: true, crew, over_usd: null, quality: null, after: null, taken: null,
   apply: true, applied: false, created_ms: 1, updated_ms: 2,
 };
+
+beforeEach(() => stored.clear());
 
 async function opened(jobs: Job[] = [], answers: Record<string, (args: Record<string, unknown>) => unknown> = {}) {
   const calls: { command: string; args: Record<string, unknown> }[] = [];
@@ -118,6 +122,16 @@ test('how far a job is never goes back, whether it stops, starts over or asks fo
   at({ event: 'stage', stage: 'review', done: 1, total: 20 });
   expect(seen).toEqual(seen.toSorted((a, b) => a - b));
   expect(flow.work?.at).toBe('review');
+});
+
+test('a window opened again shows how far the job was', async () => {
+  const before = await opened([running]);
+  before.run({ event: 'job', job: running, control_id: 'c' });
+  before.run({ event: 'stage', stage: 'translate', done: 60, total: 100 });
+  const { flow } = await opened([running]);
+  flow.openJob(job.id);
+  expect(flow.work?.job).toMatchObject({ progress: before.flow.past[0]?.progress, lines: { done: 60, total: 100 } });
+  expect(flow.work?.job.progress).toBeGreaterThan(0.3);
 });
 
 test('a job that needs a word shows its price, and going on agrees to that price alone', async () => {

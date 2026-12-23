@@ -57,7 +57,10 @@ fn a_patch_makes_the_copy_the_translation_made() {
 
         let applied = apply(&world.root, &patch, &world.out.join("applied")).unwrap();
         assert!(applied.same);
-        assert_eq!((applied.written, applied.unmatched), (patch.translated(), 0));
+        assert_eq!(
+            (applied.written, applied.unmatched),
+            (patch.translated(), 0)
+        );
         let missing = rows
             .iter()
             .filter(|(_, text)| matches!(text.as_str(), "Leave" | "Chest"));

@@ -107,12 +107,16 @@ beforeAll(() => {
 
 	run(join(target, 'debug/moru'), 'bench', 'make-map', at('world'), '--regions', '2', '--chunks', '40');
 	const world = files(at('world'));
-	// Lines of the game's in the map's own resource pack, and one that isn't.
+	// The map's own resource pack: two lines of the game's and one that isn't, an ending, and a font without Korean letters.
 	const lines = { 'block.minecraft.stone': 'Stone', 'item.minecraft.stick': 'Wand of Ruin', 'item.minecraft.bow': 'Bow' };
+	const letters = { type: 'bitmap', file: 'ruins:font/runes.png', height: 8, ascent: 7, chars: ['ABCDEFGHIJKLM', 'NOPQRSTUVWXYZ'] };
+	const text = (name: string, value: unknown): File => [name, Buffer.from(typeof value === 'string' ? value : JSON.stringify(value))];
 	const pack = zip([
-		['pack.mcmeta', Buffer.from('{"pack":{"pack_format":15,"description":"Ruins"}}')],
-		['assets/minecraft/lang/en_us.json', Buffer.from(JSON.stringify(lines))]
-	]);
+		text('pack.mcmeta', { pack: { pack_format: 15, description: 'The ruins of an old castle' } }),
+		text('assets/minecraft/lang/en_us.json', lines),
+		text('assets/minecraft/texts/end.txt', '§3What did you see down there?\n\n§2Only the ruins.\n'),
+		text('assets/ruins/font/runes.json', { providers: [letters] })
+	], false);
 	worlds.folder = zip([...world, ['resources.zip', pack] as File].map(([name, data]) => [`Ruins/${name}`, data]));
 	worlds.top = zip([...world, ['resources.zip', pack]], false);
 	worlds.inside = zip([['Read me.txt', Buffer.from('Have fun')], ['Ruins.zip', worlds.folder]]);
@@ -145,7 +149,10 @@ for (const shape of ['folder', 'top', 'inside']) {
 		const native = cli('map', 'apply', at(`${shape}.zip`), at('ruins.moru-map'), '-o', at(`${copy}.zip`));
 		const steps = new Map<string, [done: number, of: number]>();
 		const made = moru.apply(map, patch, copy, (step, done, of) => void steps.set(step, [done, of]), game);
-		expect(Buffer.from(await made.zip.arrayBuffer()).equals(readFileSync(at(`${copy}.zip`)))).toBe(true);
+		const saved = Buffer.from(await made.zip.arrayBuffer());
+		expect(saved.equals(readFileSync(at(`${copy}.zip`)))).toBe(true);
+		// The letters its font lacks are the game's now; in this one nothing is compressed.
+		if (shape === 'top') expect(saved.includes('minecraft:include/unifont')).toBe(true);
 		expect(made.zip.type).toBe('application/zip');
 		expect(made).toMatchObject({ same: true, written: moru.describe(patch).rows, missing: native.missing });
 		expect([...steps.keys()]).toEqual(['read', 'translate', 'write']);

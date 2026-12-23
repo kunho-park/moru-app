@@ -15,7 +15,7 @@ use std::{
 use flate2::{Compression, Crc, bufread::GzDecoder, write::DeflateEncoder};
 use serde_json::value::RawValue;
 
-use super::{Rule, TITLE, WRITABLE_PAGE, eligible};
+use super::{Picks, eligible};
 use crate::parsers::Entries;
 use crate::world::{
     fields,
@@ -41,14 +41,9 @@ pub(super) fn extract(bytes: &[u8]) -> Result<Entries, String> {
     Ok(entries)
 }
 
-pub(super) fn apply(bytes: &[u8], translated: &Entries) -> Result<Vec<u8>, String> {
+pub(super) fn apply(bytes: &[u8], picks: &mut Picks<'_>) -> Result<Vec<u8>, String> {
     let (header, nbt) = inflate(bytes)?;
-    let patches = visit(&nbt, |key, text| {
-        translated
-            .get(key)
-            .map(String::as_str)
-            .filter(|target| *target != text)
-    })?;
+    let patches = visit(&nbt, |key, text| picks.take(key, text))?;
     if patches.is_empty() {
         return Ok(bytes.to_vec());
     }
@@ -73,6 +68,7 @@ fn visit<'t>(
         key: String::new(),
         select,
         patches: Vec::new(),
+        oversized: false,
     };
     for (index, block) in root
         .get(b"blocks")
@@ -96,6 +92,9 @@ fn visit<'t>(
             });
         }
     }
+    if template.oversized {
+        return Err("a translated text component is longer than the game reads".into());
+    }
     Ok(template.patches)
 }
 
@@ -112,6 +111,8 @@ struct Template<'n, F> {
     key: String,
     select: F,
     patches: Patches,
+    /// A rewritten string outgrew what the game reads.
+    oversized: bool,
 }
 
 impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
@@ -186,14 +187,14 @@ impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
                             if written {
                                 template.component(text, Codec::Legacy);
                             } else {
-                                template.plain(text, WRITABLE_PAGE);
+                                template.plain(text);
                             }
                         });
                     }
                 }
                 if written && let Some(title) = tag.get(b"title") {
                     self.at(format_args!("title"), |template| {
-                        template.plain(title, TITLE);
+                        template.plain(title);
                     });
                 }
             }
@@ -236,14 +237,14 @@ impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
                     if written {
                         template.component(value, template.codec);
                     } else {
-                        template.plain(value, WRITABLE_PAGE);
+                        template.plain(value);
                     }
                 });
             }
         }
         if written && let Some(title) = content.get(b"title").and_then(raw) {
             self.at(format_args!("title"), |template| {
-                template.plain(title, TITLE);
+                template.plain(title);
             });
         }
     }
@@ -326,9 +327,9 @@ impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
                     }
                     let mut edits = Vec::new();
                     for (ordinal, (token, literal)) in tokens.into_iter().enumerate() {
-                        if let Some(target) = self.choose(ordinal + 1, &literal, Rule::Text) {
+                        if let Some(target) = self.choose(ordinal + 1, &literal) {
                             let start = token.as_ptr() as usize - text.as_ptr() as usize;
-                            let json = serde_json::to_string(&target).expect("a JSON string");
+                            let json = serde_json::to_string(target).expect("a JSON string");
                             edits.push((start..start + token.len(), json));
                         }
                     }
@@ -346,11 +347,13 @@ impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
                     rewritten.push_str(&text[at..]);
                     if rewritten.encode_utf16().count() <= MAX_JSON {
                         self.patch(tag.range(), &rewritten);
+                    } else {
+                        self.oversized = true;
                     }
                 } else if !trimmed.starts_with('{')
-                    && let Some(target) = self.choose(1, &text, Rule::Plain)
+                    && let Some(target) = self.choose(1, &text)
                 {
-                    self.patch(tag.range(), &target);
+                    self.patch(tag.range(), target);
                 }
             }
             Codec::Direct => {
@@ -361,8 +364,8 @@ impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
                     Ok(())
                 });
                 for (ordinal, (span, literal)) in leaves.into_iter().enumerate() {
-                    if let Some(target) = self.choose(ordinal + 1, &literal, Rule::Text) {
-                        self.patch(span, &target);
+                    if let Some(target) = self.choose(ordinal + 1, &literal) {
+                        self.patch(span, target);
                     }
                 }
             }
@@ -370,32 +373,30 @@ impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
     }
 
     /// A string that is never a component.
-    fn plain(&mut self, tag: Tag<'_>, rule: Rule) {
+    fn plain(&mut self, tag: Tag<'_>) {
         if let Some(text) = tag.string()
-            && let Some(target) = self.choose(1, &text, rule)
+            && let Some(target) = self.choose(1, &text)
         {
-            self.patch(tag.range(), &target);
+            self.patch(tag.range(), target);
         }
     }
 
     /// Count every literal, offered or not, so later keys stay put.
-    fn choose(&mut self, ordinal: usize, text: &str, rule: Rule) -> Option<String> {
+    fn choose(&mut self, ordinal: usize, text: &str) -> Option<&'t str> {
         if !eligible(text) {
             return None;
         }
         let len = self.key.len();
         write!(self.key, ".{ordinal:04}").expect("writing to a String");
-        let chosen = (self.select)(&self.key, text)
-            .filter(|target| rule.allows(target))
-            .map(str::to_owned);
+        let chosen = (self.select)(&self.key, text);
         self.key.truncate(len);
         chosen
     }
 
-    /// A string past the NBT limit stays as it was.
     fn patch(&mut self, span: Range<usize>, text: &str) {
-        if let Ok(bytes) = nbt::encoded_string(text) {
-            self.patches.push((span, bytes));
+        match nbt::encoded_string(text) {
+            Ok(bytes) => self.patches.push((span, bytes)),
+            Err(_) => self.oversized = true,
         }
     }
 

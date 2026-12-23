@@ -452,7 +452,8 @@ async fn listed_instances_carry_launcher_metadata_and_never_a_path_as_name() {
     assert!(bare.version.is_none() && bare.loader.is_none() && bare.icon.is_none());
     assert_eq!(row(&unix).name, "Unix");
     assert_eq!(row(&drive).name, "Drive");
-    assert_eq!(row(&spoofed).name, "Spoofed");
+    // Without the mark that turns it around, the name reads as it is written.
+    assert_eq!(row(&spoofed).name, "kcap");
     assert!(
         list.instances
             .iter()
@@ -505,9 +506,10 @@ async fn listed_metadata_is_bounded_read_once_and_dropped_with_its_instance() {
         ("Second", Some("2.0"))
     );
 
-    // A file over the metadata limit is skipped, as for a picked folder.
+    // A file over the limit is skipped, as for a picked folder.
     let mut huge = fs::File::create(pack.join("minecraftinstance.json")).unwrap();
-    let pad = "x".repeat(crate::locations::META_LIMIT);
+    let limit = moru_core::scanner::minecraft_version::LAUNCHER_FILE_LIMIT;
+    let pad = "x".repeat(usize::try_from(limit).unwrap());
     write!(huge, r#"{{"name":"Huge","pad":"{pad}"}}"#).unwrap();
     drop(huge);
     assert_eq!(only(&workbench).await.name, "Second");

@@ -1,5 +1,5 @@
 import { SvelteMap } from 'svelte/reactivity';
-import { errorDetail, type ApplyOutcome, type ApplyState, type DesktopClient, type UndoOutcome } from './ipc';
+import { errorDetail, type ApplyOutcome, type ApplyState, type DesktopClient, type UndoOutcome, type Withheld } from './ipc';
 
 /** One job's 「인스턴스에 바로 적용」 as the export window and the completion card show it. */
 export type ApplyEntry = {
@@ -12,9 +12,11 @@ export type ApplyEntry = {
   error: string | null;
   /** After an undo: files changed since applying, left as they are. */
   kept: number | null;
+  /** After an apply: what the instance goes without. */
+  withheld: Withheld | null;
 };
 
-const idle: ApplyEntry = { state: null, loading: false, busy: null, ask: null, error: null, kept: null };
+const idle: ApplyEntry = { state: null, loading: false, busy: null, ask: null, error: null, kept: null, withheld: null };
 
 type Serial = <T>(id: string, task: () => Promise<T>) => Promise<T>;
 /** Told when a job's translation went into its instance or came out. */
@@ -68,7 +70,7 @@ export class InstanceApplies {
 
   async #run<T extends ApplyOutcome | UndoOutcome>(id: string, action: 'apply' | 'undo', call: () => Promise<T>): Promise<T | null> {
     if (this.get(id).busy) return null;
-    this.#patch(id, { busy: action, ask: null, error: null, kept: null });
+    this.#patch(id, { busy: action, ask: null, error: null, kept: null, withheld: null });
     let outcome: T;
     try {
       outcome = await this.#serial(id, call);
@@ -80,6 +82,7 @@ export class InstanceApplies {
       busy: null,
       ask: outcome.status === 'unknown' ? action : null,
       kept: outcome.status === 'undone' ? outcome.kept : null,
+      withheld: outcome.status === 'applied' ? outcome.withheld : null,
     });
     if (outcome.status === 'applied' || outcome.status === 'undone') this.#changed(id, outcome.status === 'applied');
     // Read back what the instance holds now, and whether the game runs there.

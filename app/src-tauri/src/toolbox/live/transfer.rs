@@ -281,13 +281,15 @@ async fn update_pack(
         .await
         .map_err(detail)?;
     let facts = crate::web::PublicationFacts::of(&outcome, web);
-    let publication = wb.validate_receipt(outcome.receipt.pack_id, &outcome.receipt.url, facts)?;
+    let mut publication =
+        wb.validate_receipt(outcome.receipt.pack_id, &outcome.receipt.url, facts)?;
     let this = wb.clone();
     let id = job.record.id.clone();
     let data = selected.data.clone();
     blocking(move || {
         let job = paths::open_job(&this, &data, &id)?;
         write_json(&job.dir.join("publication.json"), &publication)?;
+        publication.withheld = Some(outcome.withheld);
         Ok(publication)
     })
     .await

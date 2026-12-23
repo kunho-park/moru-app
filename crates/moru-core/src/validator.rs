@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use regex::Regex;
 
-use crate::placeholder::{self, MC_COLOR_CODE};
+use crate::placeholder::{self, JAVA_CONVERSIONS, MC_COLOR_CODE};
 
 const MAX_LENGTH_RATIO: f64 = 3.0;
 const MIN_LENGTH_RATIO: f64 = 0.2;
@@ -18,9 +18,9 @@ fn compile(pattern: &str) -> Regex {
 
 static UNRESTORED_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| compile(r"\{\{[A-Z]+\d*\}\}"));
 static JAVA_FORMAT_RE: LazyLock<Regex> =
-    LazyLock::new(|| compile(r"%(?:\d+\$)?[sdifxXobeEgGaAcChHnp]"));
+    LazyLock::new(|| compile(&format!(r"%(?:\d+\$)?[{JAVA_CONVERSIONS}]")));
 static NUMBERED_FORMAT_RE: LazyLock<Regex> =
-    LazyLock::new(|| compile(r"%(\d+)\$[sdifxXobeEgGaAcChHnp]"));
+    LazyLock::new(|| compile(&format!(r"%(\d+)\$[{JAVA_CONVERSIONS}]")));
 static SECTION_COLOR_RE: LazyLock<Regex> = LazyLock::new(|| compile(&format!("§{MC_COLOR_CODE}")));
 static AMPERSAND_COLOR_RE: LazyLock<Regex> =
     LazyLock::new(|| compile(&format!("&{MC_COLOR_CODE}")));

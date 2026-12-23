@@ -1,21 +1,29 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::Path;
 
+use indexmap::IndexMap;
+use moru_core::archive;
+use moru_core::cause::cause;
+use moru_core::handlers::{Handler, handler_for};
 use moru_core::lock::Origin;
-use moru_core::output::{self, FileOutput, GenerationResult, OutputConfig};
+use moru_core::output::{self, FileOutput, GenerationResult, OutputConfig, Route};
 
-use crate::job::{JobState, source_digest};
+use crate::job::JobState;
 use crate::lane::{EntryResult, EntryStatus, LaneFile};
 use crate::previous::Previous;
 
 use super::storage::{Current, Snapshot};
-use super::{ReviewError, RowId, Withheld};
+use super::{ReviewError, Withheld, WithheldFile, WithheldRow};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
     Export,
     Publish,
 }
+
+const SOURCE_CHANGED: &str = "the source text changed after the translation";
 
 pub(super) fn outputs(
     snapshot: Snapshot,
@@ -62,45 +70,73 @@ pub(super) fn outputs(
     let mut withheld = Withheld::default();
     for (file, rows) in files {
         let current_source = by_path.get(file.as_str()).map(|file| &file.source);
+        let missing = current_source
+            .is_none()
+            .then(|| unreadable(Path::new(&record.modpack), &file))
+            .flatten();
+        let mut left_behind = 0;
         for (key, base) in rows {
             let Current {
                 status,
                 translated,
-                reviewed,
+                errors,
                 ..
             } = state.current(&file, &key, &base);
             let unfinished = matches!(status, EntryStatus::Failed | EntryStatus::Pending);
+            let empty = translated.as_deref().is_none_or(str::is_empty);
+            // A file that can't be read any more takes its rows with it.
+            if missing.is_some() {
+                left_behind += usize::from(!unfinished && !empty);
+                continue;
+            }
             // A publication checks every saved row against the approved
             // source inventory, delivered or not; an export checks only what
             // it writes. A newly unsupported or replaced file is not an exclusion.
-            if (publishing || (!unfinished && translated.is_some_and(|text| !text.is_empty())))
-                && current_source.and_then(|source| source.get(&key)) != Some(&base.source)
-            {
+            let changed = current_source.and_then(|source| source.get(&key)) != Some(&base.source);
+            if changed && publishing {
                 return Err(ReviewError::Conflict {
                     id: base.id(&file, &key),
                     reason: "the pack's source changed since translation; translate the current pack before exporting",
                 });
             }
-            if unfinished || translated.is_none_or(str::is_empty) {
-                match status {
-                    EntryStatus::Failed => withheld.failed += 1,
-                    EntryStatus::Skipped => {}
-                    _ => withheld.pending += 1,
-                }
+            if unfinished || empty {
+                let status = match status {
+                    EntryStatus::Skipped => continue,
+                    EntryStatus::Failed => EntryStatus::Failed,
+                    _ => EntryStatus::Pending,
+                };
+                withheld.rows.push(WithheldRow {
+                    id: base.id(&file, &key),
+                    status,
+                    reasons: errors.into_owned(),
+                });
                 continue;
             }
-            let translated_text = if reviewed {
-                translated.map(str::to_owned)
-            } else {
-                base.translated
-            };
+            if changed {
+                withheld.rows.push(WithheldRow {
+                    id: base.id(&file, &key),
+                    status: EntryStatus::Failed,
+                    reasons: vec![SOURCE_CHANGED.to_owned()],
+                });
+                continue;
+            }
+            let text = translated.map(Cow::into_owned);
             entries.push(EntryResult {
                 file: file.clone(),
                 key,
                 source_text: base.source,
-                translated_text,
+                translated_text: text,
                 status,
                 errors: Vec::new(),
+            });
+        }
+        if let Some(reason) = missing
+            && left_behind > 0
+        {
+            withheld.files.push(WithheldFile {
+                file,
+                reason,
+                rows: left_behind,
             });
         }
     }
@@ -123,15 +159,12 @@ pub(super) fn outputs(
             }
         }
     }
-    if publishing {
-        let mut config = OutputConfig::new(&record.modpack, "");
-        config.source_locale = record.source;
-        config.target_locale = record.target;
-        if !check_routes(&config, &result, Purpose::Publish)? {
-            return Err(ReviewError::NotPublishable(
-                "no translated rows can be delivered",
-            ));
-        }
+    let mut config = OutputConfig::new(&record.modpack, "");
+    config.source_locale = record.source;
+    config.target_locale = record.target;
+    let result = routed(&config, result, publishing, &mut withheld);
+    if publishing && result.iter().all(|file| file.fresh.is_empty()) {
+        return Err(ReviewError::NothingToDeliver(withheld));
     }
     Ok((result, withheld))
 }
@@ -155,69 +188,96 @@ pub(super) fn generate(
         return Err(ReviewError::WrongJob);
     }
     let (files, _) = outputs(snapshot, scanned, Purpose::Export, previous)?;
-    check_routes(config, &files, Purpose::Export)?;
     output::generate(config, &files).map_err(ReviewError::Output)
 }
 
-fn route_conflict(file: &FileOutput, key: &str, reason: &'static str) -> ReviewError {
-    ReviewError::Conflict {
-        id: RowId {
-            file: file.source_path.clone(),
-            key: key.to_owned(),
-            source_digest: source_digest(&file.source[key]),
-        },
-        reason,
-    }
+/// Why a job's file is not in the scan any more, when it can't be read. One
+/// that reads, or that its archive no longer holds, was changed by an update.
+fn unreadable(root: &Path, file: &str) -> Option<String> {
+    let error = archive::read_path(root, file).err()?;
+    let dropped = error.kind() == io::ErrorKind::NotFound && error.get_ref().is_some();
+    (!dropped).then(|| cause(&error))
 }
 
-fn check_routes(
+/// The files with a place in the output, one file for each place. Mods can
+/// ship the same path: their lang files merge, each key from one of them, and
+/// only one page or quest book can be there. The file someone reviewed wins.
+fn routed(
     config: &OutputConfig,
-    files: &[FileOutput],
-    purpose: Purpose,
-) -> Result<bool, ReviewError> {
-    let mut destinations = HashMap::new();
-    for file in files.iter().filter(|file| !file.fresh.is_empty()) {
-        let reviewed = file.origins.iter().find_map(|(key, (origin, _))| {
-            (*origin == Origin::Review).then_some((file, key.as_str()))
-        });
-        let Some(destination) = output::file_id(config, &file.source_path, &file.namespace) else {
-            if let Some((file, key)) = reviewed {
-                return Err(route_conflict(
-                    file,
-                    key,
-                    "the review row has no export route",
-                ));
+    files: Vec<FileOutput>,
+    publishing: bool,
+    withheld: &mut Withheld,
+) -> Vec<FileOutput> {
+    let mut places: IndexMap<String, Vec<FileOutput>> = IndexMap::new();
+    for file in files {
+        let place = output::file_id(config, &file.source_path, &file.namespace);
+        let reason = match &place {
+            None => Some("no resource pack or override can carry this file"),
+            // Creator-chosen paths become archive members on other systems.
+            Some(place) if publishing && !portable(&file.source_path, place) => {
+                Some("the file's path is not allowed on every system")
             }
-            if purpose == Purpose::Publish {
-                return Err(ReviewError::NotPublishable(
-                    "a translated source file has no publication route",
-                ));
-            }
+            Some(_) => None,
+        };
+        let Some(place) = place.filter(|_| reason.is_none()) else {
+            leave_out(withheld, file, reason.unwrap_or_default());
             continue;
         };
-        if purpose == Purpose::Publish {
-            // Creator-chosen paths become archive members on other platforms.
-            // Check before the writer opens any path in the staging directory.
-            let safe = moru_core::golden::validate_relative_path;
-            if safe(&file.source_path).is_err() || safe(&destination).is_err() {
-                return Err(ReviewError::NotPublishable(
-                    "a translated file has an unsafe publication path",
-                ));
-            }
-        }
         #[cfg(windows)]
-        let destination = destination.to_lowercase();
-        // The core writer keeps only one source hash per destination in the
-        // lock. Never report a review origin a colliding file can overwrite.
-        if let Some(previous) = destinations.insert(destination, reviewed)
-            && let Some((file, key)) = previous.or(reviewed)
-        {
-            return Err(route_conflict(
-                file,
-                key,
-                "multiple source files share the reviewed export path",
-            ));
+        let place = place.to_lowercase();
+        places.entry(place).or_default().push(file);
+    }
+    let mut routed = Vec::with_capacity(places.len());
+    for mut group in places.into_values() {
+        if group.len() == 1 {
+            routed.append(&mut group);
+            continue;
+        }
+        // Stable: without a reviewed file the first one keeps its place.
+        group.sort_by_key(|file| !reviewed(file));
+        let mut group = group.into_iter();
+        let first = group.next().expect("a place has a file");
+        let merges = output::route_for(&first.source_path) == Route::ResourcePack
+            && matches!(
+                handler_for(&first.source_path),
+                None | Some(Handler::Language)
+            );
+        let mut taken: HashSet<String> = first.full.keys().cloned().collect();
+        routed.push(first);
+        for mut file in group {
+            if !merges {
+                leave_out(withheld, file, "another file of the same path is delivered");
+                continue;
+            }
+            for rows in [&mut file.full, &mut file.fresh, &mut file.source] {
+                rows.retain(|key, _| !taken.contains(key));
+            }
+            file.origins.retain(|key, _| !taken.contains(key));
+            taken.extend(file.full.keys().cloned());
+            routed.push(file);
         }
     }
-    Ok(!destinations.is_empty())
+    routed
+}
+
+fn portable(source_path: &str, place: &str) -> bool {
+    let safe = moru_core::golden::validate_relative_path;
+    safe(source_path).is_ok() && safe(place).is_ok()
+}
+
+fn reviewed(file: &FileOutput) -> bool {
+    file.origins
+        .values()
+        .any(|(origin, _)| *origin == Origin::Review)
+}
+
+/// Only a file with something new in it is missed.
+fn leave_out(withheld: &mut Withheld, file: FileOutput, reason: &str) {
+    if !file.fresh.is_empty() {
+        withheld.files.push(WithheldFile {
+            file: file.source_path,
+            reason: reason.to_owned(),
+            rows: file.fresh.len(),
+        });
+    }
 }

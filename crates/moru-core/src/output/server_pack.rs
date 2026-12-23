@@ -1,7 +1,7 @@
 //! A server function cannot be overridden by a client resource pack. Archive-owned
 //! files ship in a separate vanilla datapack; never modify or redistribute the source jar.
 use std::collections::HashMap;
-use std::{io, path::Path};
+use std::path::Path;
 
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -49,24 +49,16 @@ impl<'a> ServerPackPreflight<'a> {
         self.blocked.contains_key(path)
     }
 
-    pub(super) fn error(&self, path: &str) -> Option<io::Error> {
+    /// Why the world datapack can't hold the file at `path`.
+    pub(super) fn reason(&self, path: &str) -> Option<String> {
         Some(match self.blocked.get(path)? {
-            Blocked::Duplicate(member) => io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Multiple sources define data/{member}; select the active datapack before exporting."
-                ),
-            ),
-            Blocked::UnknownFormat => io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "{path}: The server datapack format is unknown. Select the Minecraft release instead of reusing a resource pack format."
-                ),
-            ),
-            Blocked::IncompatibleFormats => io::Error::new(
-                io::ErrorKind::InvalidData,
-                "The source datapacks declare different formats. Specify their installed Minecraft release.",
-            ),
+            Blocked::Duplicate(member) => format!("several mods or packs define data/{member}"),
+            Blocked::UnknownFormat => {
+                "the Minecraft version is unknown, so its datapack format is too".to_owned()
+            }
+            Blocked::IncompatibleFormats => {
+                "the source datapacks are for different Minecraft versions".to_owned()
+            }
         })
     }
 

@@ -378,9 +378,12 @@ impl<'a> Run<'a> {
         }
         let facts = self.wb.resolve_model(&job.record.model)?;
         // The name the launcher list shows and a publication carries. A pack
-        // without one, such as a vanilla game folder, is never published: its
-        // folders say nothing about it, or name its owner.
-        let name = pack_identity(&folder).name;
+        // without one, such as a vanilla game folder, is published only under
+        // the job's own name: its folders say nothing about it, or name its
+        // owner.
+        let name = pack_identity(&folder)
+            .name
+            .or_else(|| self.wb.given_name(job));
         let upload = upload && name.is_some();
         if name.is_none() && job.record.options.auto_publish {
             job.record.options.auto_publish = false;

@@ -1,10 +1,29 @@
 //! The game release a launcher installed, not the modpack's own version.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+/// The CurseForge app's instance file has every add-on's full record, tens of
+/// megabytes for several hundred mods.
+pub const LAUNCHER_FILE_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// What `T` asks of a launcher's JSON file. It is read as a stream, so the
+/// add-on list and everything else `T` leaves out is skipped, not held.
+pub fn read_launcher_file<T: DeserializeOwned>(file: File) -> Option<T> {
+    if file.metadata().ok()?.len() > LAUNCHER_FILE_LIMIT {
+        return None;
+    }
+    let mut text = BufReader::new(file.take(LAUNCHER_FILE_LIMIT));
+    // An editor may have saved it with a byte-order mark.
+    if text.fill_buf().ok()?.starts_with(b"\xEF\xBB\xBF") {
+        text.consume(3);
+    }
+    serde_json::from_reader(text).ok()
+}
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -66,9 +85,7 @@ pub fn detect(root: &Path) -> Option<String> {
             else {
                 continue;
             };
-            let Ok(meta) =
-                serde_json::from_reader::<_, Metadata>(BufReader::new(file.take(16 * 1024 * 1024)))
-            else {
+            let Some(meta) = read_launcher_file::<Metadata>(file) else {
                 continue;
             };
             let version = match name {
@@ -121,5 +138,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(detect(&game).as_deref(), Some("1.19.2"));
+    }
+
+    /// The app writes `installedAddons` before the fields read here, and a
+    /// file someone corrected in Notepad starts with a byte-order mark.
+    #[test]
+    fn an_instance_file_of_many_megabytes_is_read_to_its_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let addons =
+            format!(r#"{{"addonID":1,"changelog":"{}"}},"#, "x".repeat(1 << 20)).repeat(17);
+        fs::write(
+            tmp.path().join("minecraftinstance.json"),
+            format!("\u{feff}{{\"installedAddons\":[{addons}{{}}],\"gameVersion\":\"1.20.1\"}}"),
+        )
+        .unwrap();
+        assert_eq!(detect(tmp.path()).as_deref(), Some("1.20.1"));
     }
 }

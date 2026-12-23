@@ -641,18 +641,17 @@ impl DirectoryIdentity {
         use std::os::windows::fs::OpenOptionsExt;
         const BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const DIRECTORY: u64 = 0x0010;
-        const REPARSE_POINT: u64 = 0x0400;
 
         let dir = fs::OpenOptions::new()
             .access_mode(0)
             .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
             .open(path)
             .ok()?;
-        let info = winapi_util::file::information(dir).ok()?;
-        if info.file_attributes() & (DIRECTORY | REPARSE_POINT) != DIRECTORY {
+        // False for a junction, true for a folder OneDrive keeps.
+        if !dir.metadata().ok()?.is_dir() {
             return None;
         }
+        let info = winapi_util::file::information(dir).ok()?;
         Some(Self {
             volume: info.volume_serial_number(),
             file: info.file_index(),

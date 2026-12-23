@@ -20,8 +20,9 @@ use moru_core::archive;
 use moru_core::entry::{EntryAction, classify_entry, translation_filler};
 use moru_core::glossary::LangPair;
 use moru_core::lock::{self, Lock, LockEntry, Origin, SourceFile};
-use moru_core::output::{self, OutputConfig};
+use moru_core::output::{self, OutputConfig, RowRule};
 use moru_core::parsers::Entries;
+use moru_core::placeholder;
 use moru_core::validator::{Severity, Validator};
 use serde::{Deserialize, Serialize};
 
@@ -246,7 +247,7 @@ impl Previous {
                     })
                     .map(|(key, text)| (key.clone(), text.clone()))
                     .collect();
-                for (key, text) in passing(target, rows, offered) {
+                for (key, text) in passing(target, &file.path, rows, offered) {
                     let entry = &locked.entries()[&key];
                     let row = Row {
                         source: source_digest(&rows[&key]),
@@ -346,15 +347,24 @@ impl Previous {
 }
 
 /// The offered rows the checks a fresh answer goes through accept: no
-/// broken placeholder or colour code, and no copied or untranslated text.
-fn passing(target: &str, sources: &Entries, offered: Entries) -> Vec<(String, String)> {
+/// broken placeholder or colour code, nothing the writer of `path` refuses,
+/// and no copied or untranslated text.
+fn passing(target: &str, path: &str, sources: &Entries, offered: Entries) -> Vec<(String, String)> {
     if offered.is_empty() {
         return Vec::new();
     }
+    let offered: Entries = offered
+        .into_iter()
+        .map(|(key, text)| {
+            let text = placeholder::repaired(&sources[&key], text);
+            (key, text)
+        })
+        .collect();
     let originals: Entries = offered
         .keys()
         .map(|key| (key.clone(), sources[key].clone()))
         .collect();
+    let rule = RowRule::of(path);
     let broken: HashSet<String> = Validator::new(None)
         .validate(&originals, &offered)
         .issues
@@ -365,7 +375,10 @@ fn passing(target: &str, sources: &Entries, offered: Entries) -> Vec<(String, St
     offered
         .into_iter()
         .filter(|(key, text)| {
-            !broken.contains(key) && translation_filler(target, &originals[key], text).is_none()
+            let source = &originals[key];
+            !broken.contains(key)
+                && translation_filler(target, source, text).is_none()
+                && rule.refusals(path, key, source, text).is_empty()
         })
         .collect()
 }

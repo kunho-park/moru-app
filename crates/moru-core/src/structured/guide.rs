@@ -18,6 +18,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
+use super::Picks;
 use crate::parsers::Entries;
 use crate::parsers::json::{self, Object};
 use crate::placeholder;
@@ -182,21 +183,18 @@ pub(super) fn extract(path: &str, bytes: &[u8]) -> Result<Entries, String> {
         .collect())
 }
 
-pub(super) fn apply(path: &str, original: &[u8], translated: &Entries) -> Result<Vec<u8>, String> {
+pub(super) fn apply(path: &str, original: &[u8], picks: &mut Picks<'_>) -> Result<Vec<u8>, String> {
     if is_meta(path) {
-        return meta_apply(path, original, translated);
+        return meta_apply(path, original, picks);
     }
     let text = utf8(path, original)?;
     let mut out = String::with_capacity(text.len() + text.len() / 2);
     let mut last = 0;
     for slot in slots(text) {
-        let Some(value) = translated.get(&slot.key) else {
+        // Untouched prose keeps its original line breaks.
+        let Some(value) = picks.take(&slot.key, &slot.source) else {
             continue;
         };
-        // Untouched prose keeps its original line breaks.
-        if *value == slot.source {
-            continue;
-        }
         out.push_str(&text[last..slot.range.start]);
         out.push_str(&slot.render(value));
         last = slot.range.end;
@@ -237,20 +235,20 @@ fn meta_extract(path: &str, bytes: &[u8]) -> Result<Entries, String> {
     Ok(entries)
 }
 
-fn meta_apply(path: &str, bytes: &[u8], translated: &Entries) -> Result<Vec<u8>, String> {
+fn meta_apply(path: &str, bytes: &[u8], picks: &mut Picks<'_>) -> Result<Vec<u8>, String> {
     let mut document = meta_load(path, bytes)?;
     for (key, value) in document.iter_mut() {
         match value {
             Value::String(title) => {
-                if let Some(text) = translated.get(key) {
-                    *title = text.clone();
+                if let Some(text) = picks.take(key, title) {
+                    text.clone_into(title);
                 }
             }
             Value::Object(folder) => {
-                if let Some(text) = translated.get(&format!("{key}/name"))
-                    && let Some(Value::String(title)) = folder.get_mut("name")
+                if let Some(Value::String(title)) = folder.get_mut("name")
+                    && let Some(text) = picks.take(&format!("{key}/name"), title)
                 {
-                    *title = text.clone();
+                    text.clone_into(title);
                 }
             }
             _ => {}

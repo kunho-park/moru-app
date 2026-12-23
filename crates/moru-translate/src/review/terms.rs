@@ -71,7 +71,11 @@ impl Review<'_> {
         preview.term = Some(term.clone());
         visit_scope(&snapshot.files, rows, |file, key, base| {
             let current = state.current(file, key, base);
-            let Some(before) = current.translated.filter(|text| text.contains(find)) else {
+            let Some(before) = current
+                .translated
+                .as_deref()
+                .filter(|text| text.contains(find))
+            else {
                 return;
             };
             if find == term.target {
@@ -85,7 +89,7 @@ impl Review<'_> {
                 return;
             };
             let issues =
-                validate::candidate_with_terms(terms, &glossary.pair, key, &base.source, &after);
+                validate::candidate_with_terms(terms, &glossary.pair, file, key, base, &after);
             preview.changes.push(validated_change(
                 base.id(file, key),
                 base,

@@ -172,6 +172,16 @@ fn run_inner(args: ReviewArgs, modpack_root: Option<&Path>) -> Result<ExitCode, 
         }
         ReviewCommand::Batches => print(&review.batches().map_err(err)?),
         ReviewCommand::Undo { batch } => print(&review.undo(batch).map_err(err)?),
-        ReviewCommand::Export { out } => print(&moru_runtime::export_job(&job, &out)?),
+        ReviewCommand::Export { out } => {
+            let exported = moru_runtime::export_job(&job, &out)?;
+            crate::print_withheld(&exported.withheld);
+            print(
+                &exported
+                    .files
+                    .iter()
+                    .map(|(_, path)| path)
+                    .collect::<Vec<_>>(),
+            )
+        }
     }
 }

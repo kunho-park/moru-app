@@ -31,6 +31,9 @@ test('protected tokens are numbered exactly as moru-core numbers them', () => {
   expect(protect('<%s>')).toBe('<{{ARG}}>');
   expect(protect('<b>bold</b> and <color=red>red')).toBe('{{TAG1}}bold{{TAG2}} and {{TAG3}}red');
   expect(protect('Hello ${player} and {player}, $(playername)')).toBe('Hello {{VAR1}} and {{VAR2}}, {{VAR3}}');
+  // `/$` closes a macro; without one it is a price, and `%p` was never a specifier here.
+  expect(protect('$(item)Tiles/$ cost $5')).toBe('{{COLOR}}Tiles{{RESET}} cost $5');
+  expect(protect('$5/$10 · 0.2%p · 25%ige')).toBe('$5/$10 · 0.2%p · 25%ige');
   expect(placeholderTokens('Silk Touch: %1$s').get('{{ARG}}')).toBe('%1$s');
 });
 
@@ -57,6 +60,28 @@ test('diagnostics localize native evidence and name the placeholder the source s
   expect(diagnostic('Translation missing for key: create.tooltip', reviewCopy('en'))).toBe('Missing translation');
   expect(diagnostic('missing translation for this key', reviewCopy('ja'))).toBe('訳文なし');
   expect(diagnostic('unknown response from the provider', t)).toBeNull();
+});
+
+test('what a file\'s writer refuses reads as the literal it names', () => {
+  const t = reviewCopy('ko');
+  expect(diagnostic('markup /$ dropped (1x); it must appear exactly as in the source', t)).toBe('서식 · 링크 /$ · 1× 빠짐');
+  expect(diagnostic('markup $(l:a dropped b) added or duplicated (2x); do not invent markup', t)).toBe('서식 · 링크 $(l:a dropped b) · 2× 추가됨');
+  expect(diagnostic('text is too long here (40, at most 32); shorten it', t)).toBe('글자 수 초과 · 40 / 32');
+  expect(diagnostic('text reads as code here; it must stay plain text', reviewCopy('en'))).toBe('Reads as code');
+  expect(diagnostic('text breaks the line; it must stay on one line', reviewCopy('ja'))).toBe('改行不可');
+  expect(diagnostic('the source text changed after the translation', reviewCopy('zh-CN'))).toBe('原文已更改');
+  // The validator counts the same literals again; its line folds away.
+  expect(issueLines([
+    'markup /$ dropped (1x); it must appear exactly as in the source',
+    'markup §6 dropped (1x); it must appear exactly as in the source',
+    'Placeholder count mismatch for patchouli_macro: source=2, translated=1',
+    'Color code count mismatch: source=1, translated=0',
+    'Placeholder count mismatch for java_format: source=1, translated=0',
+  ], t, '$(item)§6Tiles/$ %s', '실패')).toEqual(['서식 · 링크 /$ · 1× 빠짐', '서식 · 링크 §6 · 1× 빠짐', '자리표시자 %s · 1 → 0']);
+  expect(issueLines([
+    'markup $(k:jump) added or duplicated (1x); do not invent markup',
+    'Extra patchouli_macro placeholders in translation',
+  ], t, 'The Moon has no air.', '실패')).toEqual(['서식 · 링크 $(k:jump) · 1× 추가됨']);
 });
 
 test('a row reads as one line per problem, with the raw catch-alls folded away', () => {

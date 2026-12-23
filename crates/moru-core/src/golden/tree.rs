@@ -30,17 +30,11 @@ pub fn validate_relative_path(path: &str) -> io::Result<()> {
     }
 }
 
+/// A symbolic link or a junction: the name leads somewhere else. The other
+/// reparse points Windows has do not, and OneDrive makes one of every folder
+/// it keeps, the desktop and the documents of most people among them.
 pub fn is_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.is_symlink()
-    }
+    metadata.is_symlink()
 }
 
 /// Resolve a regular file under an explicitly authorized directory, not

@@ -39,6 +39,15 @@ pub(super) fn deflate(bytes: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("could not compress FTB Quests NBT: {error}"))
 }
 
+/// The most bytes an NBT string's length field can count.
+pub(super) const MAX_STRING: usize = u16::MAX as usize;
+
+/// How many bytes `text` takes as Java writes it; UTF-8, which some books
+/// hold instead, never takes more.
+pub(super) fn encoded_len(text: &str) -> usize {
+    mutf8::encode(text).len()
+}
+
 pub(super) fn write_string(
     output: &mut Vec<u8>,
     original: &[u8],

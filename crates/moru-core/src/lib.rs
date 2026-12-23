@@ -5,6 +5,7 @@
 
 pub mod archive;
 pub mod batching;
+pub mod cause;
 pub mod entry;
 pub mod glossary;
 pub mod golden;

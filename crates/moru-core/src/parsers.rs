@@ -24,7 +24,6 @@ pub enum ParserError {
     Read(io::Error),
     /// Content that no recovery step makes valid.
     Syntax(String),
-    Write(io::Error),
 }
 
 impl fmt::Display for ParserError {
@@ -32,7 +31,6 @@ impl fmt::Display for ParserError {
         match self {
             ParserError::Read(error) => write!(f, "Could not read file: {error}"),
             ParserError::Syntax(message) => f.write_str(message),
-            ParserError::Write(error) => write!(f, "Could not write file: {error}"),
         }
     }
 }
@@ -81,11 +79,6 @@ impl Format {
             Format::Json => json::dump_text(original, data),
             Format::Lang => lang::dump_text(data, lang::has_parse_escapes_directive(original)),
         }
-    }
-
-    /// [`Format::dump_text`] written to `path`.
-    pub fn dump(self, path: &Path, original: &str, data: &Entries) -> Result<(), ParserError> {
-        std::fs::write(path, self.dump_text(original, data)).map_err(ParserError::Write)
     }
 }
 

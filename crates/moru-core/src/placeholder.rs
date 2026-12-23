@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -17,11 +18,17 @@ use regex::Regex;
 /// Minecraft colour and format codes after `§` or `&`, in either case.
 pub const MC_COLOR_CODE: &str = r"(?i:[0-9a-fk-or])";
 
+/// The letters that end a format specifier in `java.util.Formatter`. C's `%i`
+/// and `%p` are not among them, and Minecraft's own formatter reads only `%s`
+/// and `%%`, so "0.2%p" and "25%ige" are prose.
+pub const JAVA_CONVERSIONS: &str = "sdfxXobeEgGaAcChHn";
+
 /// The protection patterns, in overlap-priority order: when two patterns
 /// match overlapping spans, the earlier one keeps its match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pattern {
-    /// Patchouli guidebook macros: `$(li)`, `$(l:entry/path)`, `$()`.
+    /// Patchouli guidebook macros: `$(li)`, `$(l:entry/path)`, `$()`, and
+    /// `/$`, which the book turns into `$()` before it reads any command.
     /// First on purpose: the game's parser (`BookTextParser.COMMAND_PATTERN`,
     /// `\$\(([^)]*)\)`) treats the whole span as one atomic command.
     PatchouliMacro,
@@ -73,6 +80,12 @@ impl Pattern {
     fn regex(self) -> &'static Regex {
         &PATTERN_REGEXES[self as usize]
     }
+
+    fn matches(self, text: &str) -> regex::Matches<'static, '_> {
+        // `/$` closes what a `$(…)` opened; without one, "$5/$10" is a price.
+        let prose = self == Pattern::PatchouliMacro && !text.contains("$(");
+        self.regex().find_iter(if prose { "" } else { text })
+    }
 }
 
 static PATTERN_REGEXES: LazyLock<[Regex; 8]> = LazyLock::new(|| {
@@ -90,9 +103,9 @@ static PATTERN_REGEXES: LazyLock<[Regex; 8]> = LazyLock::new(|| {
         format!(r"{tag_name}[{space}]*/>"),
     ];
     let sources = [
-        r"\$\([^)]*\)".to_owned(),
+        r"/\$|\$\([^)]*\)".to_owned(),
         r"\$\{[^{}]*\}".to_owned(),
-        r"%(?:\d+\$)?[sdifxXobeEgGaAcChHnp%]".to_owned(),
+        format!(r"%(?:\d+\$)?[{JAVA_CONVERSIONS}%]"),
         format!("§{MC_COLOR_CODE}"),
         format!("&{MC_COLOR_CODE}"),
         r"\{[^}]+\}".to_owned(),
@@ -188,6 +201,7 @@ fn classify(pattern: Pattern, original: &str) -> Kind {
                 Kind::Color
             }
         }
+        Pattern::PatchouliMacro if original == PATCHOULI_RESET => Kind::Reset,
         Pattern::PatchouliMacro => classify_patchouli(&original[2..original.len() - 1]),
         Pattern::JsTemplate | Pattern::NamedPlaceholder => Kind::Var,
         Pattern::JavaFormat => Kind::Arg,
@@ -247,9 +261,7 @@ pub struct CollapsedArg {
 fn is_positional_arg(literal: &str) -> bool {
     let mut chars = literal.chars();
     chars.next() == Some('%')
-        && chars
-            .next()
-            .is_some_and(|c| "sdifxXobeEgGaAcChHnp".contains(c))
+        && chars.next().is_some_and(|c| JAVA_CONVERSIONS.contains(c))
         && chars.next().is_none()
 }
 
@@ -362,7 +374,7 @@ pub fn protect(text: &str) -> ProtectedText {
     let mut matches: Vec<(usize, &str, Kind)> = Vec::new();
     let mut claimed: Vec<(usize, usize)> = Vec::new();
     for pattern in Pattern::ALL {
-        for found in pattern.regex().find_iter(text) {
+        for found in pattern.matches(text) {
             let (start, end) = (found.start(), found.end());
             if claimed
                 .iter()
@@ -430,7 +442,7 @@ pub fn protect(text: &str) -> ProtectedText {
 pub fn has_placeholder(text: &str) -> bool {
     Pattern::ALL
         .iter()
-        .any(|pattern| pattern.regex().is_match(text))
+        .any(|pattern| pattern.matches(text).next().is_some())
 }
 
 /// Count every pattern's matches on its own (no overlap removal), in
@@ -438,9 +450,99 @@ pub fn has_placeholder(text: &str) -> bool {
 pub fn count_placeholders(text: &str) -> Vec<(Pattern, usize)> {
     Pattern::ALL
         .into_iter()
-        .map(|pattern| (pattern, pattern.regex().find_iter(text).count()))
+        .map(|pattern| (pattern, pattern.matches(text).count()))
         .filter(|&(_, count)| count > 0)
         .collect()
+}
+
+/// The macro a guidebook closes a style with.
+const PATCHOULI_RESET: &str = "/$";
+
+/// Put back the `/$` a translation broke, when only one reading is left: a
+/// lone `$` regains its slash, `/$(li)` the `$` it lost, and prose glued on
+/// in brackets a space (`/$(note)`). A repair counts only if it leaves
+/// exactly the source's macros; any other translation comes back unchanged.
+pub fn repair<'a>(source: &str, target: &'a str) -> Cow<'a, str> {
+    if !source.contains(PATCHOULI_RESET) || !target.contains('$') {
+        return Cow::Borrowed(target);
+    }
+    fn macros(text: &str) -> Vec<&str> {
+        Pattern::PatchouliMacro
+            .matches(text)
+            .map(|m| m.as_str())
+            .collect()
+    }
+    let mut expected = macros(source);
+    if !expected.contains(&PATCHOULI_RESET) {
+        return Cow::Borrowed(target);
+    }
+    let command = |text: &str| {
+        expected
+            .iter()
+            .find(|m| **m != PATCHOULI_RESET && text.starts_with(**m))
+            .map(|m| m.len())
+    };
+    let spaced = !source.contains("/$(");
+    let mut edits: Vec<(Range<usize>, &str)> = Vec::new();
+    let mut lone = false;
+    let mut at = 0;
+    while let Some(found) = target[at..].find('$') {
+        let dollar = at + found;
+        let tail = &target[dollar..];
+        if target[at..dollar].ends_with('/') {
+            at = dollar + 1;
+            if let Some(len) = command(tail) {
+                edits.push((at..at, "$"));
+                at = dollar + len;
+            } else if spaced && tail.starts_with("$(") {
+                edits.push((at..at, " "));
+            }
+        } else if let Some(len) = command(tail) {
+            at = dollar + len;
+        } else {
+            lone = true;
+            let (len, reset) = if tail.starts_with("$()") {
+                (3, PATCHOULI_RESET)
+            } else if tail.starts_with("$(") {
+                (1, "/$ ")
+            } else {
+                (1, PATCHOULI_RESET)
+            };
+            edits.push((dollar..dollar + len, reset));
+            at = dollar + len;
+        }
+    }
+    // A price in the source: a lone `$` in the translation may be that one.
+    let dollars = |text: &str| text.matches('$').count();
+    if edits.is_empty()
+        || (lone && dollars(source) > expected.iter().copied().map(dollars).sum::<usize>())
+    {
+        return Cow::Borrowed(target);
+    }
+    let mut repaired = String::with_capacity(target.len() + edits.len());
+    let mut copied = 0;
+    for (span, text) in edits {
+        repaired.push_str(&target[copied..span.start]);
+        repaired.push_str(text);
+        copied = span.end;
+    }
+    repaired.push_str(&target[copied..]);
+    let mut actual = macros(&repaired);
+    expected.sort_unstable();
+    actual.sort_unstable();
+    if actual == expected {
+        Cow::Owned(repaired)
+    } else {
+        Cow::Borrowed(target)
+    }
+}
+
+/// [`repair`] on an owned text, which it copies only to change it.
+pub fn repaired(source: &str, target: String) -> String {
+    match repair(source, &target) {
+        Cow::Owned(fixed) => fixed,
+        Cow::Borrowed(_) => target,
+    }
 }
 
 #[cfg(test)]

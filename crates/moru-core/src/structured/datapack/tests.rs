@@ -1,4 +1,5 @@
-use super::{accepts, apply, extract, work_only_with_text};
+use super::{accepts, extract, work_only_with_text};
+use crate::handlers::Handler;
 use crate::parsers::Entries;
 
 mod loot;
@@ -6,6 +7,17 @@ mod structure;
 
 const LEGACY_FUNCTION: &str = "data/trail/functions/vault.mcfunction";
 const MODERN_FUNCTION: &str = "datapacks/trail.zip!/data/trail/function/vault.mcfunction";
+
+fn apply(path: &str, bytes: &[u8], translated: &Entries) -> Result<Vec<u8>, String> {
+    crate::structured::written(Handler::Datapack, path, bytes, translated)
+}
+
+/// The file as written, and the refused slots.
+fn partly(path: &str, bytes: &[u8], translated: &Entries) -> (Vec<u8>, Vec<String>) {
+    let written = crate::structured::apply(Handler::Datapack, path, bytes, translated).unwrap();
+    let refused = written.refused.into_iter().map(|(key, _)| key).collect();
+    (written.contents, refused)
+}
 
 fn round_trip(path: &str, source: &str, expected: &str, pairs: &[(&str, &str)]) {
     let entries = extract(path, source.as_bytes()).unwrap();

@@ -1,8 +1,13 @@
-use super::{Entries, accepts, apply, extract, tips_relative};
+use super::{Entries, accepts, extract, tips_relative};
+use crate::handlers::Handler;
 
 const V2_PATH: &str = "config/fancymenu/customization/legacy.txt";
 const V3_PATH: &str = "config/fancymenu/customization/drippy_loading_overlay_layout.txt";
 const TIPS_PATH: &str = "assets/example_pack/tips/intro/mining.json";
+
+fn apply(path: &str, bytes: &[u8], translated: &Entries) -> Result<Vec<u8>, String> {
+    crate::structured::written(Handler::Menu, path, bytes, translated)
+}
 
 fn edits(items: &[(&str, &str)]) -> Entries {
     items
@@ -309,10 +314,49 @@ fn refuses_to_introduce_controls_or_link_targets() {
         "# 안녕하세요",
         "&e안녕하세요",
         "안녕하세요 {",
+        "/say 안녕하세요",
+        "1~2명, 3~4명",
+        " ",
     ] {
+        let error = apply(V3_PATH, source, &edits(&[("element[0].source", target)])).unwrap_err();
         assert!(
-            apply(V3_PATH, source, &edits(&[("element[0].source", target)])).is_err(),
-            "{target}"
+            error.starts_with("element[0].source: "),
+            "{target}: {error}"
         );
     }
+}
+
+#[test]
+fn a_lone_tilde_joiners_and_the_sources_own_marks_are_text() {
+    let layout = |text: &str| {
+        format!(
+            "type = fancymenu_layout\nelement {{\nsource = {text}\nelement_type = text_v2\n}}\n"
+        )
+    };
+    for (source, target) in [
+        ("Wait 10 to 20 minutes", "10~20분 기다리세요"),
+        // Persian joins words with a zero-width non-joiner.
+        ("Play now", "بازی می\u{200c}کنم"),
+    ] {
+        assert_eq!(
+            apply(
+                V3_PATH,
+                layout(source).as_bytes(),
+                &edits(&[("element[0].source", target)])
+            )
+            .unwrap(),
+            layout(target).into_bytes()
+        );
+    }
+    // After a placeholder a dash opens no list, but the part alone looks like one.
+    let greeting = layout("%playername% - welcome back");
+    assert_eq!(
+        apply(
+            V3_PATH,
+            greeting.as_bytes(),
+            &edits(&[("element[0].source", "- 다시 만나서 반가워요")])
+        )
+        .unwrap(),
+        layout("%playername% - 다시 만나서 반가워요").into_bytes()
+    );
 }

@@ -4,10 +4,11 @@
 
 use std::path::{Path, PathBuf};
 
+use moru_core::scanner::minecraft_version::read_launcher_file;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{META_LIMIT, bounded, label};
+use super::{NAME_UNITS, bounded, label, open_file};
 
 /// Where Prism Launcher and MultiMC keep the game inside an instance folder.
 pub(crate) const GAME_DIRS: [&str; 2] = [".minecraft", "minecraft"];
@@ -100,7 +101,7 @@ fn read(root: &Path, home: impl FnOnce() -> Option<PathBuf>) -> PackIdentity {
         } else {
             root
         };
-        label(named.file_name()?.to_str()?).map(str::to_owned)
+        label(named.file_name()?.to_str()?, NAME_UNITS)
     });
     pack
 }
@@ -143,7 +144,7 @@ struct Facts {
 }
 
 fn facts(path: &Path) -> Option<Facts> {
-    serde_json::from_slice(&bounded(path, META_LIMIT).ok()?).ok()
+    read_launcher_file(open_file(path).ok()?)
 }
 
 /// A CurseForge app instance: the version comes from the installed file,
@@ -247,7 +248,7 @@ fn prism_instance(folder: &Path) -> Option<PackIdentity> {
             .unwrap_or_default()
     };
     let mut pack = PackIdentity {
-        name: label(value("name")).map(str::to_owned),
+        name: label(value("name"), NAME_UNITS),
         ..PackIdentity::default()
     };
     if value("ManagedPack").eq_ignore_ascii_case("true") {
@@ -284,7 +285,7 @@ fn prism_instance(folder: &Path) -> Option<PackIdentity> {
 }
 
 fn text(value: &Value) -> Option<String> {
-    value.as_str().and_then(label).map(str::to_owned)
+    value.as_str().and_then(|text| label(text, NAME_UNITS))
 }
 
 /// A version as people read it beside the pack's name: without an archive
@@ -311,7 +312,7 @@ pub(crate) fn version(raw: Option<&str>) -> Option<String> {
             None
         }
     });
-    label(start.map_or(text, |at| &text[at..])).map(str::to_owned)
+    label(start.map_or(text, |at| &text[at..]), NAME_UNITS)
 }
 
 /// A positive id, written as a number or, as Prism does, as text.
@@ -439,17 +440,14 @@ mod tests {
                 Some("forge-47.2.0")
             ]
         );
-        // Another tool's manifest, or a name too long to show, names nothing.
-        write(
-            &export.join(CURSEFORGE_MANIFEST),
+        // Another tool's manifest, or one with an empty name, names nothing.
+        for manifest in [
             json!({"name": "Not a pack"}),
-        );
-        assert_eq!(pack(&export).name.as_deref(), Some("export"));
-        write(
-            &export.join(CURSEFORGE_MANIFEST),
-            json!({"manifestType": "minecraftModpack", "name": "L".repeat(81)}),
-        );
-        assert_eq!(pack(&export).name.as_deref(), Some("export"));
+            json!({"manifestType": "minecraftModpack", "name": " \u{200f}\n"}),
+        ] {
+            write(&export.join(CURSEFORGE_MANIFEST), manifest);
+            assert_eq!(pack(&export).name.as_deref(), Some("export"));
+        }
 
         let modrinth = temp.path().join("modrinth");
         write(
@@ -467,6 +465,53 @@ mod tests {
                 Some("Fabric 0.16.5")
             ]
         );
+    }
+
+    /// A name is cleaned up and, past what moru.gg keeps, cut; never refused.
+    #[test]
+    fn any_name_an_author_typed_names_the_pack() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("The Last War  (Survival) 'Remain'");
+        let war = "The Last War - TaCZ Guns And Adventure (Survival Horror Zombie Apocalypse Modpack) [1.20.1]";
+        for (typed, name) in [
+            (war.to_owned(), war.to_owned()),
+            ("L".repeat(81), "L".repeat(81)),
+            ("L".repeat(200), "L".repeat(200)),
+            ("L".repeat(201), "L".repeat(200)),
+            // The limit counts UTF-16 units and never halves a character.
+            ("👩\u{200d}🚀".repeat(41), "👩\u{200d}🚀".repeat(40)),
+            (
+                " \"Remain\"  [Zombie + SCP]\t'v2'\u{202e}\r\n".to_owned(),
+                "\"Remain\" [Zombie + SCP] 'v2'".to_owned(),
+            ),
+        ] {
+            write(&root.join(CURSEFORGE_INSTANCE), json!({"name": typed}));
+            assert_eq!(pack(&root).name.as_deref(), Some(name.as_str()));
+        }
+        // The folder's own name, with its brackets, quotes and double space.
+        fs::remove_file(root.join(CURSEFORGE_INSTANCE)).unwrap();
+        assert_eq!(
+            pack(&root).name.as_deref(),
+            Some("The Last War (Survival) 'Remain'")
+        );
+    }
+
+    /// Several hundred mods make the CurseForge app's file this large, and it
+    /// can hold the name after the add-ons.
+    #[test]
+    fn a_large_instance_file_is_read_without_its_add_ons() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("pack");
+        let addon = json!({"addonID": 1, "installedFile": {"changelog": "x".repeat(32 * 1024)}});
+        let file = format!(
+            "\u{feff}{{\"installedAddons\":[{}{addon}],\"name\":\"The Last War\",\"gameVersion\":\"1.20.1\"}}",
+            format!("{addon},").repeat(384)
+        );
+        assert!(file.len() > 12 * 1024 * 1024);
+        write(&root.join(CURSEFORGE_INSTANCE), file);
+        let identity = pack(&root);
+        assert_eq!(identity.name.as_deref(), Some("The Last War"));
+        assert_eq!(identity.minecraft_version.as_deref(), Some("1.20.1"));
     }
 
     #[test]

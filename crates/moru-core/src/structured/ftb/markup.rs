@@ -33,21 +33,6 @@ pub(super) fn has_prose(text: &str) -> bool {
     !FORMATTING.is_match(&text[offset..])
 }
 
-pub(super) fn check(source: &str, translated: &str, key: &str) -> Result<(), String> {
-    fn tokens(text: &str) -> impl Iterator<Item = &str> {
-        spans(text).map(|range| &text[range])
-    }
-    if tokens(source).eq(tokens(translated)) {
-        return Ok(());
-    }
-    // Translated word order can move unchanged references around the sentence.
-    let mut expected: Vec<_> = tokens(source).collect();
-    let mut actual: Vec<_> = tokens(translated).collect();
-    expected.sort_unstable();
-    actual.sort_unstable();
-    if expected == actual {
-        Ok(())
-    } else {
-        Err(format!("FTB Quests markup changed in {key}"))
-    }
+pub(super) fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    spans(text).map(|range| &text[range])
 }

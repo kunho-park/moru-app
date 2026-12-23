@@ -64,6 +64,10 @@ const words = {
   mergeFailed: ['검수 정리가 실패해서 제안끼리 표기를 맞추지 못했어요.', 'Merging the reviews failed, so the suggestions may name the same thing differently.', '確認の統合に失敗したため、提案どうしの表記をそろえられませんでした。', '合并审校失败，建议之间的译名未能统一。'],
   stale: ['미리보기 뒤에 바뀐 줄', 'Changed since preview', 'プレビュー後に変更', '预览后已更改'],
   sourceChanged: ['원문이 바뀐 줄', 'Source changed', '原文が変わった行', '原文已更改'],
+  markup: ['서식 · 링크', 'Markup & links', '書式・リンク', '格式与链接'],
+  tooLong: ['글자 수 초과', 'Too long', '文字数オーバー', '超出长度'],
+  readsAsCode: ['코드로 읽히는 글', 'Reads as code', 'コードとして読まれる文', '会被读作代码'],
+  oneLine: ['줄바꿈 불가', 'Must stay on one line', '改行不可', '不能换行'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 export type ReviewCopy = Record<keyof typeof words, string>;
 const columns: Record<Locale, number> = {ko: 0, en: 1, ja: 2, 'zh-CN': 3};

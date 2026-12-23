@@ -46,6 +46,52 @@ fn reordered_numbered_arguments_only_warn() {
 }
 
 #[test]
+fn a_percent_before_a_letter_the_game_never_formats_is_prose() {
+    let kinds = |source: &str, target: &str| -> Vec<IssueType> {
+        Validator::default()
+            .validate(&map(&[("k", source)]), &map(&[("k", target)]))
+            .issues
+            .into_iter()
+            .map(|issue| issue.issue_type)
+            .collect()
+    };
+    assert_eq!(
+        kinds(
+            "Damage grows by 0.2% per level",
+            "레벨마다 피해가 0.2%p 늘어요"
+        ),
+        []
+    );
+    assert_eq!(
+        kinds("A 25% chance to dodge", "Eine 25%ige Chance auszuweichen"),
+        []
+    );
+    // Real specifiers still count, and `%%` stays one.
+    assert_eq!(
+        kinds("%s grows by 0.2%", "0.2%p 늘어요"),
+        [IssueType::PlaceholderCount]
+    );
+    assert_eq!(
+        kinds("Grows by 5%", "%d 늘어요"),
+        [IssueType::PlaceholderCount]
+    );
+    assert_eq!(kinds("Grows by 5%%", "5%%p 늘어요"), []);
+}
+
+#[test]
+fn a_lost_guidebook_reset_is_counted() {
+    let result = Validator::default().validate(
+        &map(&[("k", "$(item)Drones/$ fly")]),
+        &map(&[("k", "$(item)드론은 날아요")]),
+    );
+    assert_eq!(result.errors_count, 1);
+    assert_eq!(
+        result.issues[0].message,
+        "Placeholder count mismatch for patchouli_macro: source=2, translated=1"
+    );
+}
+
+#[test]
 fn colour_and_length_checks() {
     let result = Validator::default().validate(
         &map(&[("a", "§aGreen text"), ("b", "Short"), ("c", "Same text")]),

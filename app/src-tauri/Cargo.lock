@@ -2810,6 +2810,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-javascript",
  "tree-sitter-typescript",
+ "unicode-segmentation",
  "xxhash-rust",
  "zip",
 ]

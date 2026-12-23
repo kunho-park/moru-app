@@ -10,6 +10,7 @@ mod text;
 #[cfg(test)]
 mod tests;
 
+use super::{Picks, Reasons};
 use crate::parsers::Entries;
 use std::{borrow::Cow, fmt::Write as _, ops::Range};
 
@@ -170,24 +171,44 @@ pub(super) fn extract(path: &str, bytes: &[u8]) -> Result<Entries, String> {
     Ok(entries)
 }
 
-pub(super) fn apply(path: &str, bytes: &[u8], translated: &Entries) -> Result<Vec<u8>, String> {
+/// What the quest book needs of a translated slot. A component's segment is
+/// plain text to it: only whole strings carry markup and format limits.
+pub(super) fn check(path: &str, key: &str, source: &str, target: &str, reasons: &mut Reasons) {
+    let Ok(format) = Format::from_path(path) else {
+        return;
+    };
+    if key.contains(JSON_SEGMENT) {
+        return;
+    }
+    reasons.literals(markup::tokens(source), markup::tokens(target));
+    if source_component(format, target).is_some() {
+        reasons.code();
+    }
+    match format {
+        Format::LegacyText if !legacy_text::is_line(target) => reasons.line_break(),
+        Format::LegacySnbt if target.contains(['\r', '\n']) => reasons.line_break(),
+        Format::Nbt => {
+            let length = nbt::encoded_len(target);
+            if length > nbt::MAX_STRING {
+                reasons.too_long(length, nbt::MAX_STRING);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn apply(path: &str, bytes: &[u8], picks: &mut Picks<'_>) -> Result<Vec<u8>, String> {
     let format = Format::from_path(path)?;
     let source = format.source(bytes)?;
     let mut output = Splice::new(&source);
     format.visit(path, &source, |key, value, span| {
         if let Some(component) = source_component(format, &value) {
-            if let Some(rebuilt) = component::apply(&value, component, key, translated)? {
+            if let Some(rebuilt) = component::apply(&value, component, key, picks)? {
                 write_value(format, &source, &mut output, span, &rebuilt, true)?;
             }
         } else if markup::has_prose(&value)
-            && let Some(replacement) = translated.get(key).filter(|s| s.as_str() != value.as_ref())
+            && let Some(replacement) = picks.take(key, &value)
         {
-            markup::check(&value, replacement, key)?;
-            if source_component(format, replacement).is_some() {
-                return Err(format!(
-                    "plain FTB Quests string became a component in {key}"
-                ));
-            }
             write_value(format, &source, &mut output, span, replacement, false)?;
         }
         Ok(())
@@ -227,8 +248,14 @@ fn write_value(
             let original = &source[span.start + 2..span.end];
             nbt::write_string(output.replace(span), original, value)
         }
-        Format::LegacyText => legacy_text::write_line(output.replace(span), value),
-        Format::LegacySnbt => text::write_legacy_string(output.replace(span), value),
+        Format::LegacyText => {
+            output.replace(span).extend_from_slice(value.as_bytes());
+            Ok(())
+        }
+        Format::LegacySnbt => {
+            text::write_legacy_string(output.replace(span), value);
+            Ok(())
+        }
         Format::Snbt | Format::SnbtLocale => {
             text::write_snbt_string(output.replace(span), value, component);
             Ok(())

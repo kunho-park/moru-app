@@ -153,8 +153,15 @@ impl Fixture {
     }
 
     async fn applied(&self, id: &str) -> Applied {
+        let (applied, withheld) = self.applied_without(id).await;
+        assert!(withheld.is_empty(), "{withheld:?}");
+        applied
+    }
+
+    /// Applied, and what the instance goes without.
+    async fn applied_without(&self, id: &str) -> (Applied, Withheld) {
         match self.apply(id).await.unwrap() {
-            ApplyOutcome::Applied { applied } => applied,
+            ApplyOutcome::Applied { applied, withheld } => (applied, withheld),
             other => panic!("not applied: {other:?}"),
         }
     }
@@ -329,86 +336,232 @@ async fn a_game_that_cannot_be_checked_waits_for_the_person() {
     assert_eq!(f.snapshot(), before);
 }
 
+/// The files an apply went without, as `(path, reason, rows)`.
+fn files(withheld: &Withheld) -> Vec<(&str, &str, usize)> {
+    assert!(withheld.rows.is_empty(), "{:?}", withheld.rows);
+    withheld
+        .files
+        .iter()
+        .map(|file| (file.file.as_str(), file.reason.as_str(), file.rows))
+        .collect()
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn links_in_the_instance_are_never_followed() {
     use std::os::unix::fs::symlink;
     let f = Fixture::new();
     let job = f.job("one");
+    let name = f.applied("one").await.resource_pack.unwrap();
+    f.undo("one").await.unwrap();
     let outside = f.root.join("outside");
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("options.txt"), "lang:en_us\n").unwrap();
     let away = snapshot(&outside);
+    let pack_path = format!("resourcepacks/{name}");
 
-    // A resourcepacks folder that leads elsewhere.
+    // A resourcepacks folder that leads elsewhere: everything but the pack.
     symlink(&outside, f.pack.join("resourcepacks")).unwrap();
     let before = f.snapshot();
-    let error = f.apply("one").await.unwrap_err();
-    assert!(
-        error.contains("resourcepacks") && error.contains("link"),
-        "{error}"
+    let (applied, withheld) = f.applied_without("one").await;
+    assert_eq!(
+        files(&withheld),
+        [(
+            pack_path.as_str(),
+            "resourcepacks is a link or not a plain folder or file",
+            1
+        )]
     );
+    assert_eq!((applied.resource_pack, applied.enabled), (None, false));
+    assert_eq!((applied.created, applied.replaced), (0, 2));
+    let options = text(&f.pack.join("options.txt"));
+    assert!(options.contains("lang:ko_kr") && !options.contains(&name));
+    f.undo("one").await.unwrap();
     assert_eq!((f.snapshot(), snapshot(&outside)), (before, away.clone()));
-    no_record(&job);
     fs::remove_file(f.pack.join("resourcepacks")).unwrap();
 
-    // An options.txt that is a link to someone else's file.
+    // An options.txt that is a link to someone else's file is not touched.
     fs::remove_file(f.pack.join("options.txt")).unwrap();
     symlink(outside.join("options.txt"), f.pack.join("options.txt")).unwrap();
     let before = f.snapshot();
-    let error = f.apply("one").await.unwrap_err();
-    assert!(error.contains("options.txt"), "{error}");
+    assert!(!f.state("one").await.can_enable);
+    let applied = f.applied("one").await;
+    assert!(applied.resource_pack.is_some() && !applied.enabled);
+    f.undo("one").await.unwrap();
     assert_eq!((f.snapshot(), snapshot(&outside)), (before, away.clone()));
-    no_record(&job);
     fs::remove_file(f.pack.join("options.txt")).unwrap();
     fs::write(f.pack.join("options.txt"), OPTIONS_TEXT).unwrap();
 
     // A link already sitting where the pack goes.
-    let applied = f.applied("one").await;
-    f.undo("one").await.unwrap();
-    let name = applied.resource_pack.unwrap();
     fs::create_dir(f.pack.join("resourcepacks")).unwrap();
-    symlink(
-        outside.join("options.txt"),
-        f.pack.join("resourcepacks").join(&name),
-    )
-    .unwrap();
+    symlink(outside.join("options.txt"), f.pack.join(&pack_path)).unwrap();
     let before = f.snapshot();
-    let error = f.apply("one").await.unwrap_err();
-    assert!(
-        error.contains(&name) && error.contains("not a plain file"),
-        "{error}"
+    let (_, withheld) = f.applied_without("one").await;
+    assert_eq!(
+        files(&withheld),
+        [(pack_path.as_str(), "not a plain file", 1)]
     );
+    f.undo("one").await.unwrap();
     assert_eq!((f.snapshot(), snapshot(&outside)), (before, away));
     no_record(&job);
 }
 
+/// Folders and files the person may not write or read; none when permissions
+/// do not stop this user (root).
+#[cfg(unix)]
+struct Shut(Vec<PathBuf>);
+
+#[cfg(unix)]
+impl Shut {
+    fn new(paths: &[(PathBuf, u32)]) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let shut = Self(paths.iter().map(|(path, _)| path.clone()).collect());
+        for (path, mode) in paths {
+            fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        let open = paths.iter().any(|(path, _)| {
+            if path.is_dir() {
+                fs::write(path.join("probe"), b"").is_ok()
+            } else {
+                fs::read(path).is_ok()
+            }
+        });
+        if open {
+            eprintln!("skipped: permissions do not apply to this user");
+        }
+        (!open).then_some(shut)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Shut {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for path in &self.0 {
+            let mode = if path.is_dir() { 0o755 } else { 0o644 };
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
-async fn a_failure_partway_puts_everything_back() {
-    use std::os::unix::fs::PermissionsExt;
+async fn a_file_that_cannot_be_read_or_written_is_left_out_and_undo_still_works() {
+    let f = Fixture::new();
+    f.job("one");
+    let before = f.snapshot();
+    // Someone else's chapter, and a language folder nothing may be added to.
+    let Some(shut) = Shut::new(&[
+        (f.pack.join(CHAPTER), 0o200),
+        (f.pack.join("kubejs/assets/pack/lang"), 0o555),
+    ]) else {
+        return;
+    };
+    // A chapter nobody can read can't be exported either; the export says so.
+    let (applied, withheld) = f.applied_without("one").await;
+    assert_eq!(
+        files(&withheld),
+        [
+            (CHAPTER, "access denied", 1),
+            ("kubejs/assets/pack/lang/ko_kr.json", "access denied", 1),
+        ]
+    );
+    assert!(applied.resource_pack.is_some() && applied.enabled);
+    assert_eq!((applied.created, applied.replaced), (1, 0));
+    // The record says the same after a restart, and undoes the rest.
+    assert_eq!(f.state("one").await.applied, Some(applied));
+    assert!(matches!(
+        f.undo("one").await.unwrap(),
+        UndoOutcome::Undone { kept: 0 }
+    ));
+    drop(shut);
+    assert_eq!(f.snapshot(), before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_instance_nothing_can_be_written_to_stays_as_it_was() {
     let f = Fixture::new();
     let job = f.job("one");
     let packs = f.pack.join("resourcepacks");
     fs::create_dir(&packs).unwrap();
-    fs::set_permissions(&packs, fs::Permissions::from_mode(0o555)).unwrap();
-    if fs::write(packs.join("probe"), b"").is_ok() {
-        // Permissions do not stop this user (root): nothing to fail on here.
-        fs::remove_file(packs.join("probe")).unwrap();
-        fs::set_permissions(&packs, fs::Permissions::from_mode(0o755)).unwrap();
-        eprintln!("skipped: folder permissions do not apply to this user");
-        return;
-    }
     let before = f.snapshot();
-    // The overrides land first; the pack then cannot be written.
+    let Some(shut) = Shut::new(&[
+        (packs, 0o555),
+        (f.pack.join("kubejs/assets/pack/lang"), 0o555),
+        (f.pack.join("config/ftbquests/quests/chapters"), 0o555),
+    ]) else {
+        return;
+    };
     let error = f.apply("one").await.unwrap_err();
-    fs::set_permissions(&packs, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(error.contains("resourcepacks/"), "{error}");
+    drop(shut);
+    assert!(
+        error.starts_with(&format!(
+            "no installable translations in this job: {CHAPTER}: access denied; "
+        )),
+        "{error}"
+    );
     assert_eq!(f.snapshot(), before);
     no_record(&job);
     assert!(f.state("one").await.applied.is_none());
     // Nothing is held back: the next apply goes through.
     f.applied("one").await;
+}
+
+/// A row that would break its page's markup stays behind alone, and the
+/// person learns which one it is.
+#[tokio::test]
+async fn a_row_the_writer_refuses_does_not_stop_the_apply() {
+    let f = Fixture::new();
+    let member = "assets/guide/patchouli_books/book/en_us/entries/moon.json";
+    let page = json!({"pages": [{"text": "The Moon is grey."}, {"text": "The Moon has no air."}]});
+    let jar = write_zip(&[NewMember {
+        name: member,
+        data: page.to_string().as_bytes(),
+        deflate: true,
+    }])
+    .unwrap();
+    fs::write(f.pack.join("mods/guide.jar"), jar).unwrap();
+    let job = f.job("one");
+    let file = format!("mods/guide.jar!/{member}");
+    let row = |at: usize, source: &str, text: &str, status: &str| {
+        json!({"file": file, "key": format!("pages[{at}].text"), "source_text": source,
+            "translated_text": text, "errors": [], "status": status})
+    };
+    job.write_result(&json!({
+        "job": "one",
+        "entries": [
+            row(0, "The Moon is grey.", "달은 회색이에요.", "passed"),
+            row(1, "The Moon has no air.", "$(k:jump)로 높이 뛰어요.", "skipped"),
+        ],
+        "stats": moru_translate::Stats { total_entries: 2, ..Default::default() }
+    }))
+    .unwrap();
+    let (applied, withheld) = f.applied_without("one").await;
+    assert_eq!(withheld.count(), 1);
+    assert_eq!(
+        (
+            withheld.rows[0].id.file.as_str(),
+            withheld.rows[0].id.key.as_str()
+        ),
+        (file.as_str(), "pages[1].text")
+    );
+    assert_eq!(
+        withheld.rows[0].reasons,
+        ["markup $(k:jump) added or duplicated (1x); do not invent markup"]
+    );
+    let pack = f
+        .pack
+        .join("resourcepacks")
+        .join(applied.resource_pack.unwrap());
+    let bytes = moru_core::archive::Archive::open(&pack)
+        .unwrap()
+        .read("assets/guide/patchouli_books/book/ko_kr/entries/moon.json")
+        .unwrap()
+        .unwrap();
+    let page: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(page["pages"][0]["text"], "달은 회색이에요.");
+    assert_eq!(page["pages"][1]["text"], "The Moon has no air.");
 }
 
 #[tokio::test]
@@ -538,14 +691,21 @@ async fn exports_read_the_instance_as_it_was_while_applied() {
         "{\n id: \"1000000000000001\"\n quests: [{id:\"1000000000000002\", subtitle:\"Check the new bench\"}]\n}",
     )
     .unwrap();
-    let Err(error) = f.wb.export_into(&job, &exports) else {
-        panic!("a changed chapter was exported");
-    };
-    assert!(error.contains("source changed"), "{error}");
+    let export = f.wb.export_into(&job, &exports).unwrap();
+    let withheld = export.withheld.as_ref().unwrap();
+    assert_eq!(withheld.rows.len(), 1);
+    assert_eq!(withheld.rows[0].id.file, CHAPTER);
+    assert_eq!(
+        withheld.rows[0].reasons,
+        ["the source text changed after the translation"]
+    );
+    let members = archives(&export);
+    assert!(!members["Overrides"].contains_key(CHAPTER));
+    assert_eq!(members["ResourcePack"], before["ResourcePack"]);
 }
 
 /// A plan of an overrides archive holding a world datapack and its note.
-fn datapack_plan(f: &Fixture) -> Plan {
+fn datapack_plan<'a>(f: &Fixture, root: &'a Dir) -> Plan<'a> {
     let archive = f.root.join("overrides.zip");
     let zip = write_zip(&[
         NewMember {
@@ -566,13 +726,13 @@ fn datapack_plan(f: &Fixture) -> Plan {
     ])
     .unwrap();
     fs::write(&archive, zip).unwrap();
-    let root = Dir::open(&f.pack).unwrap();
-    let mut plan = Plan::default();
-    plan.overrides(&archive, &root, "").unwrap();
+    let mut plan = Plan::new(root, "");
+    plan.overrides(&archive, &Rows(Lock::new("en_us", "ko_kr")))
+        .unwrap();
     plan
 }
 
-fn paths(plan: &Plan) -> Vec<&str> {
+fn paths<'a>(plan: &'a Plan<'_>) -> Vec<&'a str> {
     plan.steps.iter().map(|step| step.path.as_str()).collect()
 }
 
@@ -582,7 +742,8 @@ fn a_world_datapack_goes_to_a_global_loader_when_there_is_one() {
     fs::create_dir_all(f.pack.join("config/openloader/data")).unwrap();
     fs::create_dir_all(f.pack.join("saves/World/datapacks")).unwrap();
     fs::write(f.pack.join("saves/World/level.dat"), b"level").unwrap();
-    let plan = datapack_plan(&f);
+    let root = Dir::open(&f.pack).unwrap();
+    let plan = datapack_plan(&f, &root);
     assert_eq!(
         plan.datapack,
         Some(Datapack::Loader {
@@ -609,18 +770,17 @@ fn a_world_datapack_goes_into_each_world_and_undo_takes_it_out() {
     // Not a world: no level.dat.
     fs::create_dir_all(f.pack.join("saves/backups")).unwrap();
     let before = f.snapshot();
-    let mut plan = datapack_plan(&f);
+    let root = Dir::open(&f.pack).unwrap();
+    let mut plan = datapack_plan(&f, &root);
     assert_eq!(plan.datapack, Some(Datapack::Worlds { worlds: 2 }));
     assert_eq!(paths(&plan).len(), 4);
     assert!(paths(&plan).iter().all(|path| {
         path.starts_with("saves/Alpha/datapacks/moru-translation/")
             || path.starts_with("saves/Beta/datapacks/moru-translation/")
     }));
-    let root = Dir::open(&f.pack).unwrap();
-    plan.inspect(&root).unwrap();
     let store = Store::fresh(&job).unwrap();
-    let receipt = plan.backup(&root, &store, 0).unwrap();
-    plan.install(&root).unwrap();
+    let receipt = plan.backup(&store, 0).unwrap();
+    plan.install().unwrap();
     assert_eq!(
         fs::read(
             f.pack
@@ -637,7 +797,8 @@ fn a_world_datapack_goes_into_each_world_and_undo_takes_it_out() {
 #[test]
 fn without_a_loader_or_a_world_the_datapack_waits_for_the_person() {
     let f = Fixture::new();
-    let plan = datapack_plan(&f);
+    let root = Dir::open(&f.pack).unwrap();
+    let plan = datapack_plan(&f, &root);
     assert_eq!(plan.datapack, Some(Datapack::Manual));
     assert!(plan.steps.is_empty());
 }

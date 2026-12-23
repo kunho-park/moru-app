@@ -22,8 +22,9 @@ use moru_web_client::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{nonempty, public_project_id};
+use super::public_project_id;
 use crate::locations::identity::pack_identity;
+use crate::locations::label;
 use crate::{Workbench, blocking, detail, lock, read_json, safe_id, write_json};
 
 #[cfg(test)]
@@ -500,7 +501,7 @@ fn new_batch(job: &JobDir, terms: Vec<Proposal>) -> Batch {
         modpack_version: pack
             .version
             .as_deref()
-            .and_then(|version| nonempty(version, 100)),
+            .and_then(|version| label(version, 100)),
         terms,
     }
 }

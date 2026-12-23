@@ -6,12 +6,15 @@ pub(crate) mod guide;
 mod kubejs;
 pub(crate) mod menu;
 mod narrative;
+mod rules;
 
 use crate::handlers::Handler;
 use crate::parsers::Entries;
 
 pub(crate) use ftb::legacy_ftb_data;
 pub(crate) use kubejs::scan as scan_script;
+pub use rules::RowRule;
+use rules::{Picks, Reasons};
 
 pub(crate) fn extract(handler: Handler, path: &str, bytes: &[u8]) -> Result<Entries, String> {
     match handler {
@@ -25,19 +28,51 @@ pub(crate) fn extract(handler: Handler, path: &str, bytes: &[u8]) -> Result<Entr
     }
 }
 
+/// A file with its translations written in, and the rows its writer refused:
+/// their slots keep the source text.
+pub(crate) struct Written {
+    pub(crate) contents: Vec<u8>,
+    /// How many slots changed.
+    pub(crate) taken: usize,
+    pub(crate) refused: Vec<(String, Vec<String>)>,
+}
+
 pub(crate) fn apply(
     handler: Handler,
     path: &str,
     original: &[u8],
     translated: &Entries,
-) -> Result<Vec<u8>, String> {
-    match handler {
-        Handler::Menu => menu::apply(path, original, translated),
-        Handler::Datapack => datapack::apply(path, original, translated),
-        Handler::FtbQuests => ftb::apply(path, original, translated),
-        Handler::KubeJsDisplayName => kubejs::apply(path, original, translated),
-        Handler::Guide => guide::apply(path, original, translated),
+) -> Result<Written, String> {
+    let mut picks = Picks::new(handler, path, translated);
+    let contents = match handler {
+        Handler::Menu => menu::apply(path, original, &mut picks),
+        Handler::Datapack => datapack::apply(path, original, &mut picks),
+        Handler::FtbQuests => ftb::apply(path, original, &mut picks),
+        Handler::KubeJsDisplayName => kubejs::apply(path, original, &mut picks),
+        Handler::Guide => guide::apply(path, original, &mut picks),
         Handler::Language => unreachable!("language files use the language writer"),
-        _ => narrative::apply(handler, path, original, translated),
+        _ => narrative::apply(handler, path, original, &mut picks),
+    }?;
+    Ok(Written {
+        contents,
+        taken: picks.taken,
+        refused: picks.refused,
+    })
+}
+
+/// What `apply` writes, or the first refused row as its error.
+#[cfg(test)]
+fn written(
+    handler: Handler,
+    path: &str,
+    original: &[u8],
+    translated: &Entries,
+) -> Result<Vec<u8>, String> {
+    let Written {
+        contents, refused, ..
+    } = apply(handler, path, original, translated)?;
+    match refused.first() {
+        Some((key, reasons)) => Err(format!("{key}: {}", reasons.join("; "))),
+        None => Ok(contents),
     }
 }

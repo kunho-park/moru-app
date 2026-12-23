@@ -279,10 +279,11 @@ pub(super) async fn run(
             }
         };
     let export_failed = export_error.is_some()
-        || export
-            .as_ref()
-            .and_then(|value| value["errors"].as_array())
-            .is_some_and(|errors| !errors.is_empty());
+        || export.as_ref().is_some_and(|value| {
+            ["left_out", "refused"]
+                .iter()
+                .any(|list| value[list].as_array().is_some_and(|list| !list.is_empty()))
+        });
     let success = matches!(&stop, Stop::Completed) && stats.failed_entries == 0 && !export_failed;
     json_line(
         emit,
@@ -759,6 +760,7 @@ fn export(
     };
     Ok(json!({
         "directory":output, "resourcepack_files":generated.resourcepack_files, "override_files":generated.override_files,
-        "lock":generated.lock_path, "errors":generated.errors, "skipped_existing":generated.skipped_existing,
+        "lock":generated.lock_path, "left_out":generated.left_out, "refused":generated.refused,
+        "skipped_existing":generated.skipped_existing,
     }))
 }

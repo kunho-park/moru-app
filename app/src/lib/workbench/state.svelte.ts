@@ -8,10 +8,10 @@ import {
   basename, errorDetail,
   type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
   type PublicationEvent,
-  type Locale, type PreviousPreview, type Scan, type Settings, type ExportOptions, type StartEstimate,
+  type Locale, type PreviousPreview, type Scan, type Settings, type ExportOptions, type StartEstimate, type Withheld,
 } from './ipc';
 import { JobRun } from './run.svelte';
-import { passingRows, retriedStats } from './publication';
+import { deliveryProblem, passingRows, retriedStats } from './publication';
 import { ReviewDesk } from './ReviewDesk.svelte';
 import { isReviewRequest } from './reviewCopy';
 import { matchingPacks, packIntent, type PackIntent } from './packIntent';
@@ -187,6 +187,8 @@ export class WorkbenchState {
     return counts ? counts.failed + counts.warning : (this.run?.result?.stats.failed_entries ?? this.run?.failures) || null;
   }
   #lastExports = new SvelteMap<string, ExportResult>();
+  /** What each job's newest export of this session left in the source text. */
+  #exportWithheld = new SvelteMap<string, Withheld>();
   exportHandoffId = $state<string | null>(null);
   dialog = $state.raw<DialogRequest | null>(null);
   setup = $state(false);
@@ -305,10 +307,11 @@ export class WorkbenchState {
       if (rebuilt) {
         // The receipt follows the job's own export record from now on.
         this.#lastExports.delete(id);
+        this.#keepWithheld(id, rebuilt);
         await this.#reloadJob(id);
       }
     } catch (error) {
-      if (!quiet && this.jobId === id) this.notify('error', error);
+      if (!quiet && this.jobId === id) this.notify('error', error, deliveryProblem(this.locale, errorDetail(error)));
     } finally {
       this.#refreshing.delete(id);
       this.exporting.delete(id);
@@ -448,6 +451,23 @@ export class WorkbenchState {
     return directory ? {directory, files: []} : null;
   }
 
+  /** What the job's newest export of this session left in the source text; null before one. */
+  exportWithheld(id: string): Withheld | null {
+    return this.#exportWithheld.get(id) ?? null;
+  }
+
+  #keepWithheld(id: string, exported: ExportResult): void {
+    if (exported.withheld) this.#exportWithheld.set(id, exported.withheld);
+  }
+
+  /** Open the rows a delivery left in the source text in review, alone and picked. */
+  async reviewWithheld(id: string, withheld: Withheld): Promise<void> {
+    if (this.jobId !== id) this.showJob(id);
+    this.close();
+    this.#showPane('review');
+    await this.reviewDesk?.showWithheld(withheld.rows.map(row => row.id));
+  }
+
   exportManifest(id: string): Promise<ExportResult | null> {
     return this.client.call('export_manifest', { id });
   }
@@ -458,6 +478,7 @@ export class WorkbenchState {
     if (result) {
       if (!result.files.length || !result.directory) throw new Error(this.text.exportNoFiles);
       this.#lastExports.set(id, result);
+      this.#keepWithheld(id, result);
       const job = this.jobs.find(item => item.id === id);
       if (job) this.#upsert({...job, export_directory: result.directory, export_automatic: false});
       if (origin?.kind === 'export' && origin.id === id && this.dialog === origin) {
@@ -539,6 +560,7 @@ export class WorkbenchState {
       this.exporting.delete(id);
       this.#threads.delete(id);
       this.#lastExports.delete(id);
+      this.#exportWithheld.delete(id);
       this.#refreshAgain.delete(id);
       this.applies.forget(id);
       const timer = this.#refreshTimers.get(id);
@@ -777,8 +799,8 @@ export class WorkbenchState {
 
   close(): void { this.dialog = null; }
 
-  notify(title: Key, error?: unknown): void {
-    this.notice = error == null ? { title } : { title, detail: errorDetail(error) };
+  notify(title: Key, error?: unknown, cause?: string | null): void {
+    this.notice = error == null ? { title } : { title, cause: cause ?? undefined, detail: errorDetail(error) };
   }
 
   /** `slow`: the start row's 느긋하게 choice for a new job; unset takes the settings default. */
@@ -828,6 +850,7 @@ export class WorkbenchState {
         : await this.client.call('start_job', { ...this.pair, allowUpload, slow }, accept);
       run.finish(result);
       this.#upsert(result.job);
+      if (result.export) this.#keepWithheld(result.job.id, result.export);
       if (result.publication) {
         this.#upsert({ ...result.job, publication: result.publication });
         this.existing.published(result.job.modpack, result.job.target);
@@ -967,7 +990,8 @@ export class WorkbenchState {
     void this.client.call('await_mod_share', { id })
       .then(publication => {
         const job = this.jobs.find(item => item.id === id);
-        if (job && publication) this.#upsert({ ...job, publication });
+        // The saved receipt no longer lists what the upload left behind.
+        if (job && publication) this.#upsert({ ...job, publication: { withheld: job.publication?.withheld, ...publication } });
       })
       .catch(() => this.#reloadJob(id))
       .finally(() => this.#modShares.delete(id));

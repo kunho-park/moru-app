@@ -285,7 +285,8 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
             "resourcepack_files": generated.resourcepack_files,
             "override_files": generated.override_files,
             "lock": generated.lock_path,
-            "errors": generated.errors,
+            "left_out": generated.left_out,
+            "refused": generated.refused,
         })),
     });
     println!(
@@ -293,7 +294,9 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         serde_json::to_string_pretty(&summary).expect("a summary serializes")
     );
     Ok(
-        if generated.is_some_and(|g| g.errors.is_empty()) && outcome.stats.failed_entries == 0 {
+        if generated.is_some_and(|g| g.left_out.is_empty() && g.refused.is_empty())
+            && outcome.stats.failed_entries == 0
+        {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE

@@ -80,10 +80,7 @@ fn lines(mut source: &str, mut offset: usize) -> impl Iterator<Item = (&str, Ran
     })
 }
 
-pub(super) fn write_line(output: &mut Vec<u8>, translated: &str) -> Result<(), String> {
-    if translated.is_empty() || translated.contains(['\r', '\n']) || header(translated).is_some() {
-        return Err("legacy FTB quest text requires one non-empty, non-header line".into());
-    }
-    output.extend_from_slice(translated.as_bytes());
-    Ok(())
+/// A slot is one line of its section; `[title]` would start another.
+pub(super) fn is_line(text: &str) -> bool {
+    !text.contains(['\r', '\n']) && header(text).is_none()
 }

@@ -5,11 +5,13 @@ use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 use moru_core::archive;
+use moru_core::cause::at;
 use moru_core::glossary::LangPair;
 use moru_core::golden::validate_relative_path;
 use moru_core::lock::{self, Modpack, Origin};
-use moru_core::output::{self, FileOutput, OutputConfig, mcmeta};
+use moru_core::output::{self, FileOutput, OutputConfig, RowRule, mcmeta};
 use moru_core::scanner::{Scanner, minecraft_version, mod_category};
+use moru_core::text::{one_line, prefix};
 use moru_translate::job::RESULT_FILE;
 use moru_translate::review::{Review, ReviewFilter, Withheld};
 use moru_translate::{
@@ -64,18 +66,24 @@ impl PackName {
     }
 }
 
-/// The longest base name, in characters and UTF-8 bytes, so the folder and
-/// every file in it stay inside each host's name and path limits. The pack
-/// name gives way first; a version is cut at `VERSION_CHARS`.
-const BASE_CHARS: usize = 64;
-const BASE_BYTES: usize = 160;
-const VERSION_CHARS: usize = 24;
+/// The longest file and folder names before ` Bilingual Overrides.zip`, in the
+/// UTF-16 units Windows counts. Its paths end at 259, and the app's own export
+/// folder below a 20-character account name, the longest there is, takes 108:
+/// 108 + 40 + 1 + 84 + 24 = 257.
+const FILE_UNITS: usize = 84;
+const FOLDER_UNITS: usize = 40;
+/// Linux and macOS end a name at 255 UTF-8 bytes; the longest addition is
+/// ` 원문 병기 덮어쓰기.zip` with 31.
+const NAME_BYTES: usize = 200;
+/// The pack name gives way first; a version only past this.
+const VERSION_UNITS: usize = 24;
 
 /// Export file and folder names in the language the pack translates into:
 /// the game's resource-pack list shows a ZIP's file name.
 struct Names {
-    /// `<pack> 한글패치 <version>`: the folder and the resource pack.
+    /// `<pack> 한글패치 <version>`, for the files and, shorter, their folder.
     base: String,
+    folder: String,
     /// 한글패치 for Korean, else the language's own name.
     language: String,
     overrides: &'static str,
@@ -98,25 +106,24 @@ impl Names {
         } else {
             clean(mcmeta::language_name(&locale).unwrap_or(locale.as_str()))
         };
-        let tail = match pack.version.as_deref().map(clean) {
-            Some(version) if !version.is_empty() => {
-                format!("{language} {}", cut(&version, VERSION_CHARS, BASE_BYTES))
-            }
-            _ => language.clone(),
+        let version = pack.version.as_deref().map(clean).unwrap_or_default();
+        let tail = match cut(&version, VERSION_UNITS, NAME_BYTES) {
+            "" => language.clone(),
+            version => format!("{language} {version}"),
         };
         let name = clean(&pack.name);
-        let name = cut(
-            &name,
-            BASE_CHARS.saturating_sub(tail.chars().count() + 1),
-            BASE_BYTES.saturating_sub(tail.len() + 1),
-        );
-        let base = if name.is_empty() {
-            tail
-        } else {
-            format!("{name} {tail}")
+        let within = |units: usize| {
+            let name = cut(
+                &name,
+                units.saturating_sub(tail.encode_utf16().count() + 1),
+                NAME_BYTES.saturating_sub(tail.len() + 1),
+            );
+            // A long language and version alone can fill a folder's name.
+            portable(cut(&joined(name, &tail), units, NAME_BYTES).to_owned())
         };
         Self {
-            base: portable(base),
+            base: within(FILE_UNITS),
+            folder: within(FOLDER_UNITS),
             language,
             overrides,
             bilingual,
@@ -139,11 +146,8 @@ impl Names {
 
     /// `<namespace> 한글패치.zip`, numbered from ` (2)` while `taken` holds it.
     fn mod_pack(&self, namespace: &str, taken: &mut HashSet<String>) -> String {
-        let stem = format!(
-            "{} {}",
-            cut(namespace, BASE_CHARS, BASE_BYTES),
-            self.language
-        );
+        let namespace = clean(namespace);
+        let stem = joined(cut(&namespace, FILE_UNITS, NAME_BYTES), &self.language);
         let mut n = 1;
         loop {
             let name = portable(numbered(&stem, n) + ".zip");
@@ -155,7 +159,15 @@ impl Names {
     }
 
     fn folder(&self, n: usize) -> String {
-        numbered(&self.base, n)
+        numbered(&self.folder, n)
+    }
+}
+
+fn joined(name: &str, tail: &str) -> String {
+    if name.is_empty() {
+        tail.to_owned()
+    } else {
+        format!("{name} {tail}")
     }
 }
 
@@ -167,40 +179,62 @@ fn numbered(stem: &str, n: usize) -> String {
     }
 }
 
-/// Text every supported host keeps in a file name: characters Windows
-/// reserves, controls and whitespace become single spaces, bidi controls
-/// go, and no dot or space starts or ends it.
+/// Text every supported host keeps in a file name: one line, with a space
+/// for each character Windows reserves and no dot or space at either end.
 fn clean(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
-            continue;
-        }
-        if c.is_whitespace()
-            || c.is_control()
-            || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        {
-            if !out.ends_with(' ') {
-                out.push(' ');
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out.trim_matches([' ', '.']).to_owned()
+    let allowed = text.replace(['<', '>', ':', '"', '/', '\\', '|', '?', '*'], " ");
+    one_line(&allowed).trim_matches([' ', '.']).to_owned()
 }
 
-/// The longest prefix within `chars` characters and `bytes` UTF-8 bytes,
-/// without a dot or space left at its end.
-fn cut(text: &str, chars: usize, bytes: usize) -> &str {
-    let end = text
-        .char_indices()
-        .map(|(start, c)| start + c.len_utf8())
-        .take(chars)
-        .take_while(|&end| end <= bytes)
-        .last()
-        .unwrap_or(0);
-    text[..end].trim_end_matches([' ', '.'])
+/// `text` within `units` and `bytes` ([`prefix`]). What has to go goes in
+/// whole words and whole brackets, and leaves no separator behind.
+fn cut(text: &str, units: usize, bytes: usize) -> &str {
+    let mut kept = prefix(text, units, bytes);
+    if kept.len() == text.len() {
+        return text;
+    }
+    // A name without spaces, or one long word, is cut where the limit falls.
+    if !text[kept.len()..].starts_with(' ')
+        && let Some(space) = kept.rfind(' ')
+        && space >= kept.len() / 2
+    {
+        kept = &kept[..space];
+    }
+    while let Some((at, bracket)) = open_bracket(kept) {
+        kept = match &kept[..at] {
+            // The whole name is in brackets: only the opening one goes.
+            "" => kept[bracket.len_utf8()..].trim_start(),
+            before => before,
+        };
+    }
+    kept.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || (c.is_ascii_punctuation() && !")]}'!".contains(c))
+            || "–—·•".contains(c)
+    })
+}
+
+/// The first bracket nothing closes, and where it stands.
+fn open_bracket(text: &str) -> Option<(usize, char)> {
+    const PAIRS: [(char, char); 8] = [
+        ('(', ')'),
+        ('[', ']'),
+        ('{', '}'),
+        ('（', '）'),
+        ('［', '］'),
+        ('【', '】'),
+        ('「', '」'),
+        ('『', '』'),
+    ];
+    let mut open: Vec<(usize, char, char)> = Vec::new();
+    for (at, c) in text.char_indices() {
+        if let Some(&(_, close)) = PAIRS.iter().find(|(bracket, _)| *bracket == c) {
+            open.push((at, c, close));
+        } else if open.last().is_some_and(|&(_, _, close)| close == c) {
+            open.pop();
+        }
+    }
+    open.first().map(|&(at, bracket, _)| (at, bracket))
 }
 
 /// A Win32 device name keeps its meaning before an extension (`con.x.zip`),
@@ -239,6 +273,7 @@ struct Prepared {
     files: PackFiles,
     namespace_packs: Vec<PathBuf>,
     excluded_source_files: usize,
+    /// Everything that stays in the source language, for a person to open.
     withheld: Withheld,
     /// The review revision a publication reflects; 0 for exports.
     revision: u64,
@@ -284,7 +319,8 @@ fn prepare(
         (lanes, excluded.len())
     };
     let review = Review::new(job);
-    let trees = TempDir::new_in(destination).map_err(err)?;
+    let trees =
+        TempDir::new_in(destination).map_err(|error| err(at(destination.display(), error)))?;
     let mut config = OutputConfig::new(&record.modpack, &trees.path().to_string_lossy());
     config.source_locale.clone_from(&record.source);
     config.target_locale.clone_from(&record.target);
@@ -303,15 +339,15 @@ fn prepare(
         .map(|terms| glossary_version(terms.rules()));
     let model = PublicModel::new(&record.model).ok();
     config.model = model.as_ref().map(|m| m.as_str().to_owned());
-    let (mut rows, withheld, revision) = if publish.is_some() {
+    let (mut rows, mut withheld, revision) = if publish.is_some() {
         // Read before freezing the rows: a change committed in between only
         // makes the receipt look older, never newer than what was sent.
         let revision = review.revision().map_err(err)?;
         let (rows, withheld) = review.publication_outputs(&lanes).map_err(err)?;
         (rows, withheld, revision)
     } else {
-        let rows = review.file_outputs(&lanes).map_err(err)?;
-        (rows, Withheld::default(), 0)
+        let (rows, withheld) = review.file_outputs(&lanes).map_err(err)?;
+        (rows, withheld, 0)
     };
     if let Some(metadata) = publish.as_deref() {
         // These labels are embedded verbatim in the downloadable lock (and
@@ -347,20 +383,23 @@ fn prepare(
         }
     }
     let result = output::generate(&config, &rows).map_err(err)?;
-    if !result.errors.is_empty() {
-        return Err(result.errors.join("\n"));
-    }
+    withheld.extend(&rows, result.refused, result.left_out);
     let resource = !result.resourcepack_files.is_empty();
     let overrides = !result.override_files.is_empty();
     if !resource && !overrides {
-        return Err("no installable translations in this job".into());
+        let mut message = "no installable translations in this job".to_owned();
+        if !withheld.is_empty() {
+            message.push_str(&format!(": {withheld}"));
+        }
+        return Err(message);
     }
     let zip = |present: bool, tree: String, name: &str| -> Result<Option<PathBuf>, String> {
         if !present {
             return Ok(None);
         }
         let path = destination.join(name);
-        output::create_zip_from_directory(Path::new(&tree), &path).map_err(err)?;
+        output::create_zip_from_directory(Path::new(&tree), &path)
+            .map_err(|error| err(at(name, error)))?;
         Ok(Some(path))
     };
     let resource_pack = zip(
@@ -375,21 +414,15 @@ fn prepare(
         .ok_or("the export has no source-backed translation lock")?;
     let lock_path = destination.join(lock::FILE_NAME);
     if let Some(existing) = result.lock_path {
-        fs::rename(existing, &lock_path).map_err(err)?;
+        fs::rename(existing, &lock_path)
     } else {
-        fs::write(&lock_path, lock.to_string()).map_err(err)?;
+        fs::write(&lock_path, lock.to_string())
     }
+    .map_err(|error| err(at(lock::FILE_NAME, error)))?;
 
-    let namespace_packs = if options.per_mod && resource {
-        namespace_archives(
-            Path::new(&config.resourcepack_dir()),
-            &result.resourcepack_files,
-            resource_pack.as_deref().expect("generated resource pack"),
-            destination,
-            names,
-        )?
-    } else {
-        Vec::new()
+    let namespace_packs = match &resource_pack {
+        Some(primary) if options.per_mod => namespace_archives(primary, destination, names)?,
+        _ => Vec::new(),
     };
     // Built before the bilingual rendering below rewrites `rows`.
     let (mod_packs, mods_skipped, mods_failed) = match share {
@@ -408,10 +441,8 @@ fn prepare(
     let (resource_pack_bilingual, overrides_bilingual) = if options.bilingual {
         annotate_bilingual(&mut rows, &lanes);
         config.description = Some(bilingual_description(&config, names));
-        let sibling = output::generate_trees(&config, &rows).map_err(err)?;
-        if !sibling.errors.is_empty() {
-            return Err(sibling.errors.join("\n"));
-        }
+        // The same files as above: what it goes without is already listed.
+        output::generate_trees(&config, &rows).map_err(err)?;
         let resource_pack_bilingual =
             zip(resource, config.resourcepack_dir(), &names.zip(true, false))?;
         let overrides_bilingual = zip(overrides, config.overrides_dir(), &names.zip(true, true))?;
@@ -449,8 +480,13 @@ fn prepare(
         let decided = moru_translate::previous::Previous::load(&job.dir).map_err(err)?;
         let mut previous = 0;
         if let Some(decided) = &decided {
+            let left_out: HashSet<&str> = withheld
+                .files
+                .iter()
+                .map(|file| file.file.as_str())
+                .collect();
             for row in review.list(ReviewFilter::All).map_err(err)? {
-                if row.status != EntryStatus::Previous {
+                if row.status != EntryStatus::Previous || left_out.contains(row.id.file.as_str()) {
                     continue;
                 }
                 let Some(kept) = decided.row(&row.id.file, &row.id.key) else {
@@ -479,7 +515,7 @@ fn prepare(
         metadata.stats = PackStats {
             total_entries: Some(total),
             translated_entries: Some(translated + manual),
-            failed_entries: Some(withheld.failed as u64),
+            failed_entries: Some(withheld.failed() as u64),
             tm_hits: Some(memory),
             coverage_percent: coverage,
             model,
@@ -522,8 +558,8 @@ fn prepare(
                 manual_edits: Some(manual),
                 previous_version: Some(previous),
                 skipped: Some(skipped),
-                failed: Some(withheld.failed as u64),
-                pending: Some(withheld.pending as u64),
+                failed: Some(withheld.failed() as u64),
+                pending: Some(withheld.pending() as u64),
                 coverage_percent: coverage,
                 ..Default::default()
             }),
@@ -615,7 +651,8 @@ fn api_priced(model: &str) -> bool {
         .is_some_and(|m| m.cost.rates.input > 0.0 || m.cost.rates.output > 0.0)
 }
 
-/// The rows' translated display names followed by their source text.
+/// The rows' translated display names followed by their source text, where the
+/// file has room for both.
 fn annotate_bilingual(rows: &mut [FileOutput], lanes: &[LaneFile]) {
     let originals: HashMap<_, _> = lanes
         .iter()
@@ -625,11 +662,12 @@ fn annotate_bilingual(rows: &mut [FileOutput], lanes: &[LaneFile]) {
         let Some(source) = originals.get(row.source_path.as_str()) else {
             continue;
         };
+        let rule = RowRule::of(&row.source_path);
         for (key, value) in &mut row.full {
-            if let Some(annotated) = source
-                .get(key)
-                .and_then(|text| output::bilingual::annotated(key, text, value))
-            {
+            if let Some(annotated) = source.get(key).and_then(|text| {
+                output::bilingual::annotated(key, text, value)
+                    .filter(|both| rule.refusals(&row.source_path, key, text, both).is_empty())
+            }) {
                 if let Some(fresh) = row.fresh.get_mut(key) {
                     fresh.clone_from(&annotated);
                 }
@@ -728,9 +766,6 @@ fn resource_zip(
     zip: &Path,
 ) -> Result<Option<PathBuf>, String> {
     let result = output::generate_trees(config, rows).map_err(err)?;
-    if !result.errors.is_empty() {
-        return Err(result.errors.join("\n"));
-    }
     if result.resourcepack_files.is_empty() {
         return Ok(None);
     }
@@ -834,8 +869,8 @@ fn mod_packs(
         packs.push(ModUpload {
             curseforge_id: identity.project_id,
             curseforge_file_id: Some(identity.file_id),
-            name: (!name.is_empty()).then(|| utf16_prefix(name, 200)),
-            version: (!version.is_empty()).then(|| utf16_prefix(version, 100)),
+            name: (!name.is_empty()).then(|| prefix(name, 200, usize::MAX).to_owned()),
+            version: (!version.is_empty()).then(|| prefix(version, 100, usize::MAX).to_owned()),
             game_versions,
             loader: share.loader.clone(),
             stats: PackStats {
@@ -852,18 +887,6 @@ fn mod_packs(
         });
     }
     Ok((packs, skipped, failed))
-}
-
-/// The longest prefix of `text` within `units` UTF-16 code units, the unit
-/// the site's limits count in.
-fn utf16_prefix(text: &str, units: usize) -> String {
-    let mut used = 0;
-    text.chars()
-        .take_while(|c| {
-            used += c.len_utf16();
-            used <= units
-        })
-        .collect()
 }
 
 /// Register the mod packs in batches the site accepts. A failed batch
@@ -941,99 +964,63 @@ impl PendingMods {
     }
 }
 
-/// Copy the already-compressed, reviewed primary ZIP members into installable
-/// namespace packs, before bilingual rendering changes the staging tree.
-fn namespace_archives(
-    tree: &Path,
-    generated: &[String],
-    primary: &Path,
-    out: &Path,
-    names: &Names,
-) -> Result<Vec<PathBuf>, String> {
-    const MAX_FILES: usize = 100_000;
-    const MAX_NAMESPACES: usize = 4_096;
-    const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
-    const MAX_ASSET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-    if generated.len() > MAX_FILES {
-        return Err("Too many generated assets to split.".into());
-    }
-    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut folded = BTreeSet::new();
-    for file in generated {
-        let relative = Path::new(file).strip_prefix(tree).map_err(err)?;
-        let mut name = relative
-            .to_str()
-            .ok_or("Non-Unicode generated asset.")?
-            .to_owned();
-        if cfg!(windows) {
-            name = name.replace('\\', "/");
-        }
-        if name.len() > 4096 || name.split('/').any(|part| part.len() > 255) {
-            return Err("Generated asset path is too long.".into());
-        }
-        moru_core::golden::validate_relative_path(&name).map_err(err)?;
-        let (ns, _) = name
-            .strip_prefix("assets/")
-            .and_then(|s| s.split_once('/'))
-            .ok_or("Expected a generated asset namespace.")?;
-        if ns.len() > 247
-            || !ns
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
-        {
-            return Err("Invalid Minecraft asset namespace.".into());
-        }
-        if !folded.insert(name.to_lowercase()) {
-            return Err("Case-colliding generated assets.".into());
-        }
-        groups.entry(ns.to_owned()).or_default().push(name);
-        if groups.len() > MAX_NAMESPACES {
-            return Err("Too many generated namespaces.".into());
-        }
-    }
+/// The resource pack `primary` as one pack for each mod namespace. They hold
+/// its compressed members as they are, so nothing can be in one and not in
+/// the other.
+fn namespace_archives(primary: &Path, out: &Path, names: &Names) -> Result<Vec<PathBuf>, String> {
     let mut base =
         zip::ZipArchive::new(BufReader::new(File::open(primary).map_err(err)?)).map_err(err)?;
-    let mut bytes = 0_u64;
+    let metadata = base
+        .index_for_name("pack.mcmeta")
+        .ok_or("the resource pack has no pack.mcmeta")?;
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for index in 0..base.len() {
+        if let Some(Ok(name)) = base.name_for_index(index)
+            && let Some((namespace, _)) = name
+                .strip_prefix("assets/")
+                .and_then(|rest| rest.split_once('/'))
+        {
+            groups.entry(namespace.to_owned()).or_default().push(index);
+        }
+    }
     let mut paths = Vec::with_capacity(groups.len());
     // A pack named like one of its mods keeps its own name; the mod's gets " (2)".
     let mut taken: HashSet<String> = [(false, false), (false, true), (true, false), (true, true)]
         .into_iter()
         .map(|(bilingual, overrides)| names.zip(bilingual, overrides).to_lowercase())
         .collect();
-    for (namespace, mut assets) in groups {
-        assets.sort_unstable();
-        let path = out.join(names.mod_pack(&namespace, &mut taken));
-        let mut zip = zip::ZipWriter::new(File::create_new(&path).map_err(err)?);
-        for name in std::iter::once("pack.mcmeta").chain(assets.iter().map(String::as_str)) {
-            let file = base.by_name(name).map_err(err)?;
-            if !file.is_file() || file.size() > MAX_FILE_BYTES {
-                return Err("Invalid generated asset size.".into());
-            }
-            bytes = bytes
-                .checked_add(file.size())
-                .ok_or("Generated assets are too large.")?;
-            if bytes > MAX_ASSET_BYTES {
-                return Err("Generated assets are too large.".into());
-            }
-            zip.raw_copy_file(file).map_err(err)?;
+    for (namespace, assets) in groups {
+        let name = names.mod_pack(&namespace, &mut taken);
+        let path = out.join(&name);
+        let file = File::create_new(&path).map_err(|error| err(at(&name, error)))?;
+        let mut zip = zip::ZipWriter::new(file);
+        for index in std::iter::once(metadata).chain(assets) {
+            let member = base.by_index_raw(index).map_err(err)?;
+            zip.raw_copy_file(member)
+                .map_err(|error| err(at(&name, error.into())))?;
         }
-        zip.finish().map_err(err)?;
+        zip.finish().map_err(|error| err(at(&name, error.into())))?;
         paths.push(path);
     }
     Ok(paths)
 }
 
-/// Export into a new folder inside `out`, which is created when missing.
-pub fn export_job(job: &JobDir, out: &Path) -> Result<Vec<PathBuf>, String> {
-    fs::create_dir_all(out).map_err(err)?;
-    let files = export_job_with_options(
+/// What an export made, and what it goes without.
+#[derive(Debug)]
+pub struct Exported {
+    pub files: Vec<(ExportKind, PathBuf)>,
+    pub withheld: Withheld,
+}
+
+/// Export into a new folder inside `out`, named after the modpack folder.
+pub fn export_job(job: &JobDir, out: &Path) -> Result<Exported, String> {
+    export_job_with_options(
         job,
         out,
         ManualExportOptions::default(),
         &PackName::folder(job),
         None,
-    )?;
-    Ok(files.into_iter().map(|(_, path)| path).collect())
+    )
 }
 
 /// The files an export or upload carries, by kind, in a fixed order.
@@ -1053,22 +1040,22 @@ fn kinds(files: PackFiles) -> impl Iterator<Item = (ExportKind, PathBuf)> {
 }
 
 /// Exports become visible all at once, in a new folder named like the
-/// pack's files; failure never publishes a partial folder, and choosing a
-/// directory holding someone else's files never overwrites them. A rebuild
-/// of the `previous` folder takes its place when that folder can move, so
-/// the folder people opened keeps its name.
+/// pack's files, inside `out`, which is created when missing. Failure never
+/// publishes a partial folder, and choosing a directory holding someone
+/// else's files never overwrites them. A rebuild of the `previous` folder
+/// takes its place when that folder can move, so the folder people opened
+/// keeps its name.
 pub fn export_job_with_options(
     job: &JobDir,
     out: &Path,
     options: ManualExportOptions,
     pack: &PackName,
     previous: Option<&Path>,
-) -> Result<Vec<(ExportKind, PathBuf)>, String> {
+) -> Result<Exported, String> {
     let names = Names::new(&job.record.target, pack);
-    let stage = Builder::new()
-        .prefix(".moru-")
-        .tempdir_in(out)
-        .map_err(err)?;
+    let stage = fs::create_dir_all(out)
+        .and_then(|()| Builder::new().prefix(".moru-").tempdir_in(out))
+        .map_err(|error| err(at(out.display(), error)))?;
     let prepared = prepare(job, stage.path(), None, options, &names, None)?;
     let files: Vec<_> = kinds(prepared.files)
         .chain(
@@ -1085,13 +1072,17 @@ pub fn export_job_with_options(
     };
     // The rename consumed the old path; do not let TempDir try to remove it.
     let _ = stage.keep();
-    Ok(files
+    let files = files
         .into_iter()
         .map(|(kind, path)| {
             let name = path.file_name().expect("generated export file");
             (kind, target.join(name))
         })
-        .collect())
+        .collect();
+    Ok(Exported {
+        files,
+        withheld: prepared.withheld,
+    })
 }
 
 /// Rename the finished stage to the first free `<base>`, `<base> (2)`, …
@@ -1101,7 +1092,7 @@ fn publish_folder(stage: &Path, out: &Path, names: &Names) -> Result<PathBuf, St
         match output::publish_new_directory(stage, &target) {
             Ok(()) => return Ok(target),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(err(error)),
+            Err(error) => return Err(err(at(target.display(), error))),
         }
     }
     Err("This folder already holds too many exports of the pack.".into())
@@ -1182,8 +1173,8 @@ impl From<String> for PublishError {
 pub struct JobPublication {
     pub receipt: PackReceipt,
     pub excluded_source_files: usize,
-    /// Failed, pending or empty rows left in the source language.
-    pub withheld_rows: usize,
+    /// What the published files leave in the source language.
+    pub withheld: Withheld,
     /// The review revision the published files reflect.
     pub review_revision: u64,
     /// Per-mod sharing's result, once [`PendingMods::share`] ran.
@@ -1256,12 +1247,12 @@ pub async fn publish_job(
             dir,
             upload,
             excluded_source_files,
-            withheld.rows(),
+            withheld,
             revision,
             (mod_packs, mods_skipped, mods_failed),
         ))
     });
-    let (dir, upload, excluded_source_files, withheld_rows, review_revision, mod_packs) = tokio::select! {
+    let (dir, upload, excluded_source_files, withheld, review_revision, mod_packs) = tokio::select! {
         result = staging => result.map_err(err)??,
         () = cancel.cancelled() => return Err("publication cancelled".to_owned().into()),
     };
@@ -1296,7 +1287,7 @@ pub async fn publish_job(
     Ok(JobPublication {
         receipt,
         excluded_source_files,
-        withheld_rows,
+        withheld,
         review_revision,
         mods: None,
         pending_mods,
@@ -1312,7 +1303,7 @@ mod tests {
     use moru_translate::budget::{Attempt, Outcome};
     use moru_translate::job::Fallback;
     use moru_translate::model::fallback::{ChainRole, ModelSwitch, SwitchCause};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     const EXCLUDED_BOOK: NewMember<'static> = NewMember {
         name: "data/alpha/patchouli_books/hidden/en_us/entries/private_book.json",
@@ -1353,6 +1344,14 @@ mod tests {
         let zip = write_zip(&members).unwrap();
         fs::write(pack.join("mods/both.jar"), zip).unwrap();
         fs::write(pack.join(extra), &data[2].2).unwrap();
+        let entries = data.map(|(path,key,_)| json!({
+            "file": if path == extra { path.to_owned() } else { format!("mods/both.jar!/{path}") },
+            "key":key,"source_text":"Read the book","translated_text":"책 읽기","errors":[],"status":"passed"
+        }));
+        finished_job(temp, &pack, &entries)
+    }
+
+    fn finished_job(temp: &TempDir, pack: &Path, entries: &[Value]) -> JobDir {
         let job = JobDir::create(
             &temp.path().join("jobs"),
             JobRecord {
@@ -1370,10 +1369,6 @@ mod tests {
             },
         )
         .unwrap();
-        let entries = data.map(|(path,key,_)| json!({
-            "file": if path == extra { path.to_owned() } else { format!("mods/both.jar!/{path}") },
-            "key":key,"source_text":"Read the book","translated_text":"책 읽기","errors":[],"status":"passed"
-        }));
         let stats = Stats {
             total_entries: entries.len(),
             ..Default::default()
@@ -1381,6 +1376,318 @@ mod tests {
         job.write_result(&json!({"job":"export","entries":entries,"stats":stats}))
             .unwrap();
         job
+    }
+
+    /// One row of a guide: `(source, saved translation, saved status)`.
+    type Page = (&'static str, &'static str, &'static str);
+
+    fn guide_path(entry: &str) -> String {
+        format!("mods/guide.jar!/assets/guide/patchouli_books/book/en_us/entries/{entry}.json")
+    }
+
+    /// A finished job over a mod's guidebook, its rows as an earlier version
+    /// of the app saved them.
+    fn guide_job(temp: &TempDir, book: &[(&str, &[Page])]) -> JobDir {
+        let pack = temp.path().join("pack");
+        fs::create_dir_all(pack.join("mods")).unwrap();
+        let files: Vec<(String, Vec<u8>)> = book
+            .iter()
+            .map(|(entry, pages)| {
+                let pages: Vec<_> = pages
+                    .iter()
+                    .map(|(source, ..)| json!({"type": "patchouli:text", "text": source}))
+                    .collect();
+                let path = guide_path(entry);
+                let member = path.split_once("!/").unwrap().1.to_owned();
+                (member, json!({"pages": pages}).to_string().into_bytes())
+            })
+            .collect();
+        let members: Vec<_> = files
+            .iter()
+            .map(|(name, data)| NewMember {
+                name,
+                data,
+                deflate: false,
+            })
+            .collect();
+        fs::write(pack.join("mods/guide.jar"), write_zip(&members).unwrap()).unwrap();
+        let entries: Vec<_> = book
+            .iter()
+            .flat_map(|(entry, pages)| {
+                pages
+                    .iter()
+                    .enumerate()
+                    .map(move |(at, (source, text, status))| {
+                        json!({
+                            "file": guide_path(entry),
+                            "key": format!("pages[{at}].text"),
+                            "source_text": source,
+                            "translated_text": text,
+                            "errors": [],
+                            "status": status,
+                        })
+                    })
+            })
+            .collect();
+        finished_job(temp, &pack, &entries)
+    }
+
+    /// The page texts of a guide entry inside a delivered resource pack.
+    fn delivered_pages(zip: &Path, entry: &str) -> Option<Vec<String>> {
+        let name = format!("assets/guide/patchouli_books/book/ko_kr/entries/{entry}.json");
+        let bytes = Archive::open(zip).unwrap().read(&name).unwrap()?;
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        let pages = page["pages"].as_array().unwrap();
+        Some(
+            pages
+                .iter()
+                .map(|page| page["text"].as_str().unwrap().to_owned())
+                .collect(),
+        )
+    }
+
+    /// Everything a delivery withheld, as `(entry, key, first reason)`.
+    fn withheld_pages(withheld: &Withheld) -> Vec<(String, &str, &str)> {
+        assert!(withheld.files.is_empty(), "{:?}", withheld.files);
+        withheld
+            .rows
+            .iter()
+            .map(|row| {
+                assert_eq!(row.status, EntryStatus::Failed);
+                let entry = row.id.file.rsplit('/').next().unwrap();
+                (
+                    entry.trim_end_matches(".json").to_owned(),
+                    row.id.key.as_str(),
+                    row.reasons[0].as_str(),
+                )
+            })
+            .collect()
+    }
+
+    /// The same job exported and prepared for publication.
+    fn delivered(job: &JobDir, temp: &TempDir) -> [(PathBuf, Withheld); 2] {
+        let exported = export_job(job, &temp.path().join("exports")).unwrap();
+        let pack = exported
+            .files
+            .into_iter()
+            .find_map(|(kind, path)| (kind == ExportKind::ResourcePack).then_some(path));
+        let stage = temp.path().join("publish");
+        fs::create_dir(&stage).unwrap();
+        let mut metadata = PackMetadata {
+            modpack_name: "Fixture".into(),
+            ..Default::default()
+        };
+        let options = ManualExportOptions::default();
+        let prepared = prepare(job, &stage, Some(&mut metadata), options, &names(), None).unwrap();
+        assert_eq!(
+            metadata.stats.failed_entries,
+            Some(prepared.withheld.failed() as u64)
+        );
+        [
+            (pack.unwrap(), exported.withheld),
+            (prepared.files.resource_pack.unwrap(), prepared.withheld),
+        ]
+    }
+
+    /// Ad Astra's own Korean page has two pages for the English three, so the
+    /// job kept the text of another page, markup and all.
+    #[test]
+    fn a_row_that_changes_markup_stays_behind_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let job = guide_job(
+            &temp,
+            &[(
+                "the_moon",
+                &[
+                    ("The Moon is grey.", "달은 회색이에요.", "passed"),
+                    (
+                        "The Moon has no air.",
+                        "$(k:jump)로 높이 뛰어요.",
+                        "skipped",
+                    ),
+                    (
+                        "Press $(k:jump) to float.",
+                        "$(k:jump)를 눌러 떠올라요.",
+                        "passed",
+                    ),
+                ],
+            )],
+        );
+        for (pack, withheld) in delivered(&job, &temp) {
+            assert_eq!(
+                withheld_pages(&withheld),
+                [(
+                    "the_moon".to_owned(),
+                    "pages[1].text",
+                    "markup $(k:jump) added or duplicated (1x); do not invent markup"
+                )]
+            );
+            assert_eq!(
+                delivered_pages(&pack, "the_moon").unwrap(),
+                [
+                    "달은 회색이에요.",
+                    "The Moon has no air.",
+                    "$(k:jump)를 눌러 떠올라요.",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn every_refused_row_is_named_at_once_and_a_mendable_one_is_mended() {
+        let temp = tempfile::tempdir().unwrap();
+        let link = ("See [Oil](https://a.b/oil).", "오일을 보세요.", "warning");
+        let tile = (
+            "$(item)Aphorism Tiles/$ show text.",
+            "$(item)격언 타일$은 글을 보여 줘요.",
+            "warning",
+        );
+        let job = guide_job(
+            &temp,
+            &[
+                ("entity_filter", &[tile, link]),
+                ("lubricant", &[link]),
+                ("aphorism_tile", &[link, tile]),
+            ],
+        );
+        let reason = "markup https://a.b/oil dropped (1x); it must appear exactly as in the source";
+        let mended = "$(item)격언 타일/$은 글을 보여 줘요.";
+        for (pack, withheld) in delivered(&job, &temp) {
+            assert_eq!(
+                withheld_pages(&withheld),
+                [
+                    ("entity_filter".to_owned(), "pages[1].text", reason),
+                    ("lubricant".to_owned(), "pages[0].text", reason),
+                    ("aphorism_tile".to_owned(), "pages[0].text", reason),
+                ]
+            );
+            assert_eq!(
+                delivered_pages(&pack, "entity_filter").unwrap(),
+                [mended, link.0]
+            );
+            assert_eq!(
+                delivered_pages(&pack, "aphorism_tile").unwrap(),
+                [link.0, mended]
+            );
+            // Nothing of it is translated: the mod's own page stays in place.
+            assert_eq!(delivered_pages(&pack, "lubricant"), None);
+        }
+    }
+
+    #[test]
+    fn a_job_with_nothing_to_install_says_what_stands_in_the_way() {
+        let temp = tempfile::tempdir().unwrap();
+        let page = ("See [Oil](https://a.b/oil).", "오일을 보세요.", "warning");
+        let job = guide_job(&temp, &[("oil", &[page])]);
+        let because = format!(
+            ": {} / pages[0].text: markup https://a.b/oil dropped (1x); it must appear exactly as in the source",
+            guide_path("oil")
+        );
+        let exports = temp.path().join("exports");
+        assert_eq!(
+            export_job(&job, &exports).unwrap_err(),
+            format!("no installable translations in this job{because}")
+        );
+        assert_eq!(fs::read_dir(&exports).unwrap().count(), 0);
+        let mut metadata = PackMetadata {
+            modpack_name: "Fixture".into(),
+            ..Default::default()
+        };
+        let refusal = prepare(
+            &job,
+            temp.path(),
+            Some(&mut metadata),
+            Default::default(),
+            &names(),
+            None,
+        );
+        assert_eq!(
+            refusal.err().unwrap(),
+            format!("no translated rows can be delivered{because}")
+        );
+    }
+
+    /// A mod deleted after its translation, a file nobody may read: the rest
+    /// of the pack is still delivered.
+    #[test]
+    fn a_source_that_cannot_be_read_is_left_out_with_its_cause() {
+        let temp = tempfile::tempdir().unwrap();
+        let job = installable_job(&temp, false);
+        fs::remove_file(Path::new(&job.record.modpack).join("mods/both.jar")).unwrap();
+        let exported = export_job(&job, &temp.path().join("exports")).unwrap();
+        let mut metadata = PackMetadata {
+            modpack_name: "Fixture".into(),
+            ..Default::default()
+        };
+        let published = prepare(
+            &job,
+            temp.path(),
+            Some(&mut metadata),
+            Default::default(),
+            &names(),
+            None,
+        )
+        .unwrap();
+        assert!(published.files.resource_pack.is_none());
+        for (withheld, overrides) in [
+            (
+                &exported.withheld,
+                exported
+                    .files
+                    .iter()
+                    .any(|(kind, _)| *kind == ExportKind::Overrides),
+            ),
+            (&published.withheld, published.files.overrides.is_some()),
+        ] {
+            assert!(overrides);
+            let files: Vec<_> = withheld
+                .files
+                .iter()
+                .map(|file| (file.file.as_str(), file.reason.as_str(), file.rows))
+                .collect();
+            assert_eq!(
+                files,
+                [
+                    (
+                        "mods/both.jar!/assets/alpha/lang/en_us.json",
+                        "not found",
+                        1
+                    ),
+                    ("mods/both.jar!/assets/beta/lang/en_us.json", "not found", 1),
+                ]
+            );
+            assert!(withheld.rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_output_folder_that_cannot_be_used_is_named_with_the_cause() {
+        let temp = tempfile::tempdir().unwrap();
+        let job = installable_job(&temp, false);
+        // Missing folders are made.
+        let deep = temp.path().join("a/b/c");
+        export_job(&job, &deep).unwrap();
+        let file = temp.path().join("taken");
+        fs::write(&file, "").unwrap();
+        let error = export_job(&job, &file.join("exports")).unwrap_err();
+        assert!(
+            error.starts_with(&format!("{}: ", file.join("exports").display())),
+            "{error}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = temp.path().join("locked");
+            fs::create_dir(&locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+            // An administrator writes there all the same.
+            if fs::write(locked.join("probe"), "").is_err() {
+                assert_eq!(
+                    export_job(&job, &locked).unwrap_err(),
+                    format!("{}: access denied", locked.display())
+                );
+            }
+        }
     }
 
     fn pack() -> PackName {
@@ -1418,7 +1725,8 @@ mod tests {
             &pack(),
             None,
         )
-        .unwrap();
+        .unwrap()
+        .files;
         let dir = out.join("FTB Evolution Lite 한글패치 1.4.0");
         assert!(files.iter().all(|(_, p)| p.parent() == Some(dir.as_path())));
         assert_eq!(
@@ -1453,8 +1761,9 @@ mod tests {
         }
         drop(base);
         // The same pack again: a numbered folder beside the first, same file names.
-        let default =
-            export_job_with_options(&job, &out, Default::default(), &pack(), None).unwrap();
+        let default = export_job_with_options(&job, &out, Default::default(), &pack(), None)
+            .unwrap()
+            .files;
         let again = out.join("FTB Evolution Lite 한글패치 1.4.0 (2)");
         assert!(
             default
@@ -1486,8 +1795,9 @@ mod tests {
         assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
 
         // A rebuild of the first folder takes its place and keeps its name.
-        let rebuilt =
-            export_job_with_options(&job, &out, Default::default(), &pack(), Some(&dir)).unwrap();
+        let rebuilt = export_job_with_options(&job, &out, Default::default(), &pack(), Some(&dir))
+            .unwrap()
+            .files;
         assert_eq!(file_names(&rebuilt), file_names(&default));
         assert!(
             rebuilt
@@ -1499,7 +1809,11 @@ mod tests {
 
         // The command line names the folder after the modpack folder.
         let cli = export_job(&job, &temp.path().join("cli")).unwrap();
-        assert!(cli.contains(&temp.path().join("cli/pack 한글패치/pack 한글패치.zip")));
+        assert!(cli.withheld.is_empty());
+        assert!(cli.files.contains(&(
+            ExportKind::ResourcePack,
+            temp.path().join("cli/pack 한글패치/pack 한글패치.zip")
+        )));
     }
 
     #[test]
@@ -1569,16 +1883,6 @@ mod tests {
             "_CON.v2 한글패치 덮어쓰기.zip"
         );
         assert_eq!(all("ko_kr", "???", Some("2.0"))[0], "한글패치 2.0.zip");
-        // A long pack name gives way to the language and version.
-        let long = all("ko_kr", &"가".repeat(200), Some(&"9".repeat(40)));
-        assert_eq!(
-            long[4],
-            format!("{} 한글패치 {}", "가".repeat(34), "9".repeat(24))
-        );
-        assert_eq!(long[4].chars().count(), BASE_CHARS);
-        for name in long {
-            assert!(name.len() <= 255 && validate_relative_path(&name).is_ok());
-        }
 
         // A mod named like the pack, or like a Windows device, keeps a usable name.
         let names = Names::new(
@@ -1600,6 +1904,75 @@ mod tests {
             ja.mod_pack("alpha", &mut HashSet::new()),
             "alpha 日本語.zip"
         );
+    }
+
+    #[test]
+    fn a_long_pack_name_ends_with_a_whole_word_and_leaves_no_bracket_open() {
+        let file = |name: &str, version: &str| {
+            let version = (!version.is_empty()).then(|| version.to_owned());
+            let name = name.to_owned();
+            Names::new("ko_kr", &PackName { name, version }).zip(false, false)
+        };
+        const WAR: &str =
+            "The Last War - TaCZ Guns And Adventure (Survival Horror Zombie Apocalypse)";
+        for (name, version, expected) in [
+            (
+                WAR,
+                "1.20.1-63.0.0",
+                "The Last War - TaCZ Guns And Adventure 한글패치 1.20.1-63.0.0.zip",
+            ),
+            // Short enough: nothing is touched, whatever it looks like.
+            (
+                "Remain [Zombie + SCP Apocalypse (Beta",
+                "",
+                "Remain [Zombie + SCP Apocalypse (Beta 한글패치.zip",
+            ),
+            (
+                "The Longest Modpack Name Anybody Ever Came Up With For Fun - Reforged and Remastered",
+                "1.0",
+                "The Longest Modpack Name Anybody Ever Came Up With For Fun - Reforged and 한글패치 1.0.zip",
+            ),
+            (
+                "(The Longest Modpack Name Anybody Ever Came Up With For Fun, Reforged and Remastered)",
+                "",
+                "The Longest Modpack Name Anybody Ever Came Up With For Fun, Reforged and 한글패치.zip",
+            ),
+        ] {
+            assert_eq!(file(name, version), expected);
+        }
+        // A name without spaces is cut between characters, never inside one.
+        let astronauts = file(&"👩\u{200d}🚀".repeat(40), "2");
+        assert_eq!(
+            astronauts,
+            format!("{} 한글패치 2.zip", "👩\u{200d}🚀".repeat(15))
+        );
+        assert_eq!(
+            file(&"각".repeat(200), &"9".repeat(40)),
+            format!("{} 한글패치 {}.zip", "각".repeat(54), "9".repeat(24))
+        );
+
+        // The app's own export folder below the longest Windows account name.
+        let root = r"C:\Users\\AppData\Local\gg.moru.workbench\jobs\\exports\".len() + 20 + 32;
+        for target in ["ko_kr", "ja_jp", "en_us", "id_id", "xx_yy"] {
+            for name in ["W", "가", "👩\u{200d}🚀", "word "] {
+                let names = Names::new(
+                    target,
+                    &PackName {
+                        name: name.repeat(300),
+                        version: Some("1.20.1-63.0.0-hotfix.2024.12".into()),
+                    },
+                );
+                let folder = names.folder(1);
+                for file in [names.zip(true, true), names.zip(false, false)] {
+                    let units = |text: &str| text.encode_utf16().count();
+                    assert!(root + units(&folder) + 1 + units(&file) <= 259, "{file}");
+                    for name in [&file, &names.folder(1000)] {
+                        assert!(name.len() <= 255, "{name}");
+                        validate_relative_path(name).unwrap();
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1828,11 +2201,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            prepared.withheld,
-            Withheld {
-                failed: 1,
-                pending: 1
-            }
+            (prepared.withheld.failed(), prepared.withheld.pending()),
+            (1, 1)
         );
         assert_eq!(metadata.stats.failed_entries, Some(1));
         assert_eq!(metadata.stats.translated_entries, Some(3));
@@ -1881,6 +2251,7 @@ mod tests {
             None,
         )
         .unwrap()
+        .files
         .into_iter()
         .collect();
         assert_eq!(
@@ -1918,38 +2289,43 @@ mod tests {
         assert!(refusal(&mut metadata).contains("source changed"));
     }
 
+    /// Mods for 1.12 and earlier write their namespace as they like, and a
+    /// device name is only a problem for a file on Windows.
     #[test]
-    fn split_rejects_ambiguous_or_nonportable_member_paths_before_writing() {
+    fn a_namespace_that_makes_no_file_name_still_gets_its_pack() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("tree");
         let primary = temp.path().join("primary.zip");
-        fs::write(&primary, moru_core::archive::write_zip(&[]).unwrap()).unwrap();
-        for (invalid, reason) in [
-            (
-                ["assets/a/lang/X.json", "assets/a/lang/x.json"],
-                "Case-colliding",
-            ),
-            (
-                ["assets/foo/lang/x.json", "assets/Foo/lang/x.json"],
-                "Invalid Minecraft",
-            ),
-            (
-                ["assets/a/lang/x.json", "assets/../wrong.json"],
-                "not a portable",
-            ),
-            (
-                ["assets/a/lang/x.json", "assets/con/lang/x.json"],
-                "not a portable",
-            ),
-        ] {
-            let files = invalid.map(|p| root.join(p).to_str().unwrap().to_owned());
-            assert!(
-                namespace_archives(&root, &files, &primary, temp.path(), &names())
-                    .unwrap_err()
-                    .contains(reason)
-            );
-            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
-        }
+        let members = [
+            "pack.mcmeta",
+            "pack.png",
+            "assets/IC2/lang/ko_kr.lang",
+            "assets/ic2/lang/ko_kr.lang",
+            "assets/con/lang/ko_kr.json",
+        ]
+        .map(|name| NewMember {
+            name,
+            data: name.as_bytes(),
+            deflate: false,
+        });
+        fs::write(&primary, write_zip(&members).unwrap()).unwrap();
+        let packs = namespace_archives(&primary, temp.path(), &names()).unwrap();
+        let mut contents: Vec<_> = packs
+            .iter()
+            .map(|path| {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                (name, Archive::open(path).unwrap().names())
+            })
+            .collect();
+        contents.sort_unstable();
+        let pack = |member: &str| vec!["pack.mcmeta".to_owned(), member.to_owned()];
+        assert_eq!(
+            contents,
+            [
+                ("IC2 한글패치.zip", pack("assets/IC2/lang/ko_kr.lang")),
+                ("con 한글패치.zip", pack("assets/con/lang/ko_kr.json")),
+                ("ic2 한글패치 (2).zip", pack("assets/ic2/lang/ko_kr.lang")),
+            ]
+        );
     }
 
     #[test]
@@ -1997,7 +2373,9 @@ mod tests {
             bilingual: true,
             per_mod: true,
         };
-        let exported = export_job_with_options(&job, &out, every_variant, &pack(), None).unwrap();
+        let exported = export_job_with_options(&job, &out, every_variant, &pack(), None)
+            .unwrap()
+            .files;
         let lock_beside = exported[0].1.parent().unwrap().join(lock::FILE_NAME);
         assert!(exported.contains(&(ExportKind::MoruLock, lock_beside.clone())));
         assert!(lock_beside.is_file());

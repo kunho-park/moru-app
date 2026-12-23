@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use moru_core::jar::HardcodedMod;
 use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
 use moru_runtime::{JobPublication, ModShare, ModShareOutcome};
-use moru_translate::review::Review;
+use moru_translate::review::{Review, Withheld};
 use moru_translate::{JobDir, JobState};
 use moru_web_client::{
     AppReport, CancellationToken, DesktopLogin, DesktopToken, PackMetadata, ReportKind, WebClient,
@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::jobs::check_source;
 use crate::locations::identity::pack_identity;
+use crate::locations::label;
 use crate::prompts::Lang;
 use crate::{
     Environment, Lease, Settings, VERSION, Workbench, blocking, detail, keychain_entry, lock,
@@ -186,6 +187,10 @@ pub struct Publication {
     /// receipt is read; a saved receipt never claims it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sharing: bool,
+    /// What the upload that just ran left in the source language. A saved
+    /// receipt keeps only how many rows, since review moves on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) withheld: Option<Withheld>,
 }
 
 /// What this app knew when it published. None of it is sent to the site.
@@ -214,7 +219,7 @@ impl PublicationFacts {
     pub(crate) fn of(outcome: &JobPublication, web: &WebClient) -> Self {
         Self {
             excluded_source_files: Some(outcome.excluded_source_files),
-            withheld_rows: Some(outcome.withheld_rows),
+            withheld_rows: Some(outcome.withheld.count()),
             review_revision: Some(outcome.review_revision),
             anonymous: Some(!web.signed_in()),
             mods: outcome.mods,
@@ -683,17 +688,15 @@ impl Workbench {
             this.check_job_source(&job)?;
             // The same reader as the launcher list and the start prompt.
             let pack = pack_identity(path);
-            let modpack_name = pack
-                .name
-                .as_deref()
-                .and_then(|name| nonempty(name, 200))
-                .ok_or("The selected modpack does not have a usable name.")?;
+            let modpack_name = pack.name.or_else(|| this.given_name(&job)).ok_or(
+                "The selected modpack does not have a usable name. Rename the job, then publish it.",
+            )?;
             Ok(PackMetadata {
                 modpack_name,
                 modpack_version: pack
                     .version
                     .as_deref()
-                    .and_then(|version| nonempty(version, 100)),
+                    .and_then(|version| label(version, 100)),
                 curseforge_id: public_project_id(pack.curseforge_id),
                 curseforge_file_id: public_project_id(pack.curseforge_file_id),
                 loader: pack
@@ -845,6 +848,7 @@ impl Workbench {
         .await;
         let mut publication =
             result.map_err(|error| format!("{uncertain} Could not save the receipt: {error}"))?;
+        publication.withheld = Some(outcome.withheld);
         // The pack's receipt is kept and returned at once: a crash from here
         // leaves a published job, at most without its mod-pack counts.
         if let (Some(pending), Some(lease)) = (outcome.pending_mods, lease) {
@@ -919,6 +923,7 @@ impl Workbench {
             facts,
             changed: false,
             sharing: false,
+            withheld: None,
         })
     }
 
@@ -1058,11 +1063,6 @@ fn display_text(value: &str, max: usize) -> String {
         })
         .take(max)
         .collect()
-}
-
-fn nonempty(value: &str, max: usize) -> Option<String> {
-    let value = display_text(value, max);
-    (!value.is_empty() && value.encode_utf16().count() <= max).then_some(value)
 }
 
 fn public_project_id(value: Option<u32>) -> Option<u32> {

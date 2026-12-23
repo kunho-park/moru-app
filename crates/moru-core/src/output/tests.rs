@@ -409,7 +409,7 @@ fn loose_locale_overrides_keep_target_only_entries_and_leave_the_instance_alone(
         ],
     )
     .unwrap();
-    assert!(result.errors.is_empty());
+    assert!(result.left_out.is_empty());
     assert_eq!(result.override_files.len(), 2);
     let json = read_json(&result.override_files[0]);
     assert_eq!(json["heading"], "새 제목");
@@ -441,23 +441,190 @@ fn stale_output_trees_are_wiped() {
     assert_eq!(result, GenerationResult::default());
 }
 
+const MOON: &str = r#"{"name":"The Moon","pages":[{"type":"patchouli:spotlight","text":"A dusty rock."},{"title":"The environment","text":"There is $(item)no oxygen$() here."},{"title":"Returning home","text":"Press $(k:jump) in a lander."}]}"#;
+const BOOK: &str = "assets/ad_astra/patchouli_books/astrodux/en_us/entries";
+
+/// Everything one export can meet at once: a row that changed its macros, a
+/// page moru can't parse, a jar that is gone and one that isn't an archive.
 #[test]
-fn a_missing_structured_template_leaves_the_previous_export_untouched() {
+fn one_export_delivers_the_rest_and_lists_every_bad_row_and_file() {
     let tmp = tempfile::tempdir().unwrap();
-    let stale = tmp.path().join("out/resourcepack/x");
-    write(&stale, "");
-    let error = generate(
+    let moon = format!("{BOOK}/the_moon.json");
+    let broken = format!("{BOOK}/broken.json");
+    jar(
+        tmp.path(),
+        "ad_astra.jar",
+        &[(moon.as_str(), MOON), (broken.as_str(), "{\"pages\": }")],
+    );
+    jar(
+        tmp.path(),
+        "m.jar",
+        &[("assets/m/lang/en_us.json", JAR_LANG)],
+    );
+    write(&tmp.path().join("modpack/mods/damaged.jar"), "not a zip");
+    let page = |path: &str, rows: &[(&str, &str)], texts: &[(&str, &str)]| {
+        locked_file(path, rows, texts, "ad_astra")
+    };
+    let moon = format!("mods/ad_astra.jar!/{moon}");
+    let broken = format!("mods/ad_astra.jar!/{broken}");
+    let gone = format!("mods/gone.jar!/{BOOK}/a.json");
+    let damaged = format!("mods/damaged.jar!/{BOOK}/a.json");
+    let files = [
+        page(
+            &moon,
+            &[
+                ("name", "달"),
+                ("pages[0].text", "먼지투성이 바위예요."),
+                ("pages[1].text", "착륙선에서 $(k:jump) 키를 누르세요."),
+            ],
+            &[
+                ("name", "The Moon"),
+                ("pages[0].text", "A dusty rock."),
+                ("pages[1].text", "There is $(item)no oxygen$() here."),
+            ],
+        ),
+        page(&broken, &[("name", "책")], &[("name", "Book")]),
+        page(&gone, &[("name", "책")], &[("name", "Book")]),
+        page(&damaged, &[("name", "책")], &[("name", "Book")]),
+        locked_file(
+            "mods/m.jar!/assets/m/lang/en_us.json",
+            &[("a", "알파")],
+            &[("a", "Alpha")],
+            "m",
+        ),
+    ];
+    let config = config(tmp.path());
+    let result = generate(&config, &files).unwrap();
+
+    assert_eq!(result.resourcepack_files.len(), 2);
+    let written: Value =
+        serde_json::from_str(&fs::read_to_string(&result.resourcepack_files[0]).unwrap()).unwrap();
+    assert_eq!(written["name"], "달");
+    assert_eq!(written["pages"][0]["text"], "먼지투성이 바위예요.");
+    assert_eq!(
+        written["pages"][1]["text"],
+        "There is $(item)no oxygen$() here."
+    );
+
+    let [refused] = result.refused.as_slice() else {
+        panic!("{:?}", result.refused);
+    };
+    assert_eq!(
+        (refused.source_path.as_str(), refused.key.as_str()),
+        (moon.as_str(), "pages[1].text")
+    );
+    assert_eq!(refused.reasons.len(), 3);
+    let left_out: Vec<_> = result
+        .left_out
+        .iter()
+        .map(|file| (file.source_path.as_str(), file.reason.as_str()))
+        .collect();
+    assert_eq!(left_out.len(), 3);
+    assert_eq!(left_out[0].0, broken);
+    assert!(left_out[0].1.starts_with("invalid JSON: "), "{left_out:?}");
+    assert_eq!(left_out[1], (gone.as_str(), "not found"));
+    assert_eq!(left_out[2].0, damaged);
+
+    // The lock claims only what the pack holds.
+    let lock = result.lock.unwrap();
+    assert_eq!(lock.entry_count(), 3);
+    let moon_lock = &lock.files()[&file_id(&config, &moon, "ad_astra").unwrap()];
+    assert!(!moon_lock.entries().contains_key("pages[1].text"));
+}
+
+#[test]
+fn a_file_with_only_refused_rows_never_covers_the_games_own_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let moon = format!("{BOOK}/the_moon.json");
+    jar(tmp.path(), "ad_astra.jar", &[(moon.as_str(), MOON)]);
+    let result = generate(
         &config(tmp.path()),
         &[file(
-            "patchouli_books/b/en_us/e.json",
-            &[("name", "책")],
-            &[("name", "책")],
-            "",
+            &format!("mods/ad_astra.jar!/{moon}"),
+            &[("pages[1].text", "산소가 없어요.")],
+            &[("pages[1].text", "산소가 없어요.")],
+            "ad_astra",
         )],
     )
-    .unwrap_err();
-    assert!(matches!(error, OutputError::Io(e) if e.kind() == io::ErrorKind::NotFound));
-    assert!(stale.exists());
+    .unwrap();
+    assert_eq!(result.refused.len(), 1);
+    assert!(result.resourcepack_files.is_empty() && result.pack_mcmeta.is_none());
+}
+
+/// Two mods can ship the same lang path; a name no disk takes leaves out
+/// both of them and nothing else.
+#[test]
+fn a_file_the_disk_refuses_is_left_out_with_its_cause() {
+    let tmp = tempfile::tempdir().unwrap();
+    let long = format!("assets/{}/lang/en_us.json", "a".repeat(300));
+    for name in ["a.jar", "b.jar"] {
+        jar(tmp.path(), name, &[(long.as_str(), JAR_LANG)]);
+    }
+    jar(
+        tmp.path(),
+        "m.jar",
+        &[("assets/m/lang/en_us.json", JAR_LANG)],
+    );
+    let rows = [("a", "알파")];
+    let texts = [("a", "Alpha")];
+    let result = generate(
+        &config(tmp.path()),
+        &[
+            locked_file(&format!("mods/a.jar!/{long}"), &rows, &texts, "a"),
+            locked_file(&format!("mods/b.jar!/{long}"), &rows, &texts, "a"),
+            locked_file("mods/m.jar!/assets/m/lang/en_us.json", &rows, &texts, "m"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(result.resourcepack_files.len(), 1);
+    let causes: Vec<_> = result
+        .left_out
+        .iter()
+        .map(|file| (&file.source_path[..10], file.reason.as_str()))
+        .collect();
+    assert_eq!(
+        causes,
+        [
+            ("mods/a.jar", "name too long or not allowed"),
+            ("mods/b.jar", "name too long or not allowed"),
+        ]
+    );
+    assert_eq!(result.lock.unwrap().entry_count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_output_folder_that_takes_no_files_is_an_error_naming_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    jar(
+        tmp.path(),
+        "m.jar",
+        &[("assets/m/lang/en_us.json", JAR_LANG)],
+    );
+    let config = config(tmp.path());
+    let pack = Path::new(&config.output_dir).to_owned();
+    fs::create_dir_all(&pack).unwrap();
+    fs::set_permissions(&pack, fs::Permissions::from_mode(0o500)).unwrap();
+    // Root writes anywhere, so there is nothing to see.
+    let blocked = fs::write(pack.join("probe"), "").is_err();
+    let result = generate(
+        &config,
+        &[locked_file(
+            "mods/m.jar!/assets/m/lang/en_us.json",
+            &[("a", "알파")],
+            &[("a", "Alpha")],
+            "m",
+        )],
+    );
+    fs::set_permissions(&pack, fs::Permissions::from_mode(0o700)).unwrap();
+    if blocked {
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.ends_with("moru.lock: access denied") && error.contains("out"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -784,4 +951,27 @@ fn guide_pages_land_in_the_guides_language_folder() {
         fs::read_to_string(out.join(meta_id)).unwrap(),
         "{\n  \"reactor\": {\n    \"name\": \"원자로\",\n    \"icon\": null\n  }\n}\n"
     );
+}
+
+/// How Windows publishes a folder while a virus scanner reads a file in it.
+#[test]
+fn staged_files_move_one_by_one_and_never_into_a_folder_that_is_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stage = tmp.path().join("stage");
+    let target = tmp.path().join("target");
+    write(&stage.join("pack.zip"), "zip");
+    write(&stage.join("nested/moru.lock"), "lock");
+    move_files(&stage, &target).unwrap();
+    assert_eq!(fs::read_to_string(target.join("pack.zip")).unwrap(), "zip");
+    assert_eq!(
+        fs::read_to_string(target.join("nested/moru.lock")).unwrap(),
+        "lock"
+    );
+    assert!(!stage.exists());
+
+    write(&stage.join("pack.zip"), "newer");
+    let taken = move_files(&stage, &target).unwrap_err();
+    assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(target.join("pack.zip")).unwrap(), "zip");
+    assert!(stage.join("pack.zip").exists());
 }

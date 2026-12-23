@@ -89,14 +89,12 @@ mod platform {
 #[cfg(not(unix))]
 mod platform {
     use super::*;
-    use std::fs::{self, Metadata};
+    use crate::golden::is_link;
+    use std::fs;
     use std::path::PathBuf;
 
     #[cfg(windows)]
-    use std::{
-        os::windows::fs::{MetadataExt, OpenOptionsExt},
-        rc::Rc,
-    };
+    use std::{os::windows::fs::OpenOptionsExt, rc::Rc};
 
     pub(in super::super) struct Folder {
         path: PathBuf,
@@ -129,16 +127,6 @@ mod platform {
                     },
             )
             .open(path)
-    }
-
-    fn is_link(metadata: &Metadata) -> bool {
-        #[cfg(windows)]
-        {
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        }
-        #[cfg(not(windows))]
-        metadata.is_symlink()
     }
 
     impl Folder {

@@ -9,6 +9,7 @@ mod tests;
 
 use std::{borrow::Cow, ops::Range};
 
+use super::{Picks, Reasons};
 use crate::parsers::Entries;
 
 const FANCY_ROOT: &str = "config/fancymenu/customization/";
@@ -164,7 +165,22 @@ pub(super) fn extract(path: &str, bytes: &[u8]) -> Result<Entries, String> {
     Ok(entries)
 }
 
-pub(super) fn apply(path: &str, bytes: &[u8], translated: &Entries) -> Result<Vec<u8>, String> {
+/// A translation sits between the source's controls and brings none of its
+/// own. The key tells the style: only a `source` field is Markdown.
+pub(super) fn check(path: &str, key: &str, source: &str, target: &str, reasons: &mut Reasons) {
+    let field = key.split_once(".part[").map_or(key, |(field, _)| field);
+    let style = match format(path) {
+        Some(Format::FancyMenu) if field.ends_with(".source") => Style::Markdown,
+        Some(Format::FancyMenu) => Style::Fancy,
+        _ => Style::Literal,
+    };
+    reasons.invented(
+        prose::controls(source, style),
+        prose::controls(target, style),
+    );
+}
+
+pub(super) fn apply(path: &str, bytes: &[u8], picks: &mut Picks<'_>) -> Result<Vec<u8>, String> {
     let mut edits = Vec::new();
     let mut capacity = bytes.len();
     visit(path, bytes, |key, slot| {
@@ -173,17 +189,9 @@ pub(super) fn apply(path: &str, bytes: &[u8], translated: &Entries) -> Result<Ve
             .then(|| component::Offsets::new(slot.raw, &slot.text));
         for (index, span) in prose::parts(&slot.text, slot.style).enumerate() {
             let id = part_key(key, index);
-            let Some(target) = translated
-                .get(id.as_ref())
-                .filter(|value| value.as_str() != &slot.text[span.clone()])
-            else {
+            let Some(target) = picks.take(&id, &slot.text[span.clone()]) else {
                 continue;
             };
-            if !prose::safe_replacement(target, slot.style) {
-                return Err(format!(
-                    "translation of {id} introduces a control, link or line wrapper"
-                ));
-            }
             let span = if let Some(offsets) = &mut offsets {
                 offsets.span(span)
             } else {
@@ -193,7 +201,7 @@ pub(super) fn apply(path: &str, bytes: &[u8], translated: &Entries) -> Result<Ve
             capacity = capacity - span.len() + target.len();
             edits.push(Edit {
                 span: start + span.start..start + span.end,
-                value: target.as_str(),
+                value: target,
                 json: slot.json,
             });
         }

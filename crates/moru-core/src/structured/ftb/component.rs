@@ -1,4 +1,4 @@
-use super::{BorrowedText, Entries, MAX_DEPTH, Splice, segment_key};
+use super::{BorrowedText, MAX_DEPTH, Picks, Splice, segment_key};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
@@ -80,14 +80,11 @@ pub(super) fn apply(
     text: &str,
     component: &RawValue,
     key: &str,
-    translated: &Entries,
+    picks: &mut Picks<'_>,
 ) -> Result<Option<String>, String> {
     let mut edits = Vec::new();
     visit(component, |index, value, raw| {
-        if let Some(change) = translated
-            .get(&segment_key(key, index))
-            .filter(|change| change.as_str() != value.as_ref())
-        {
+        if let Some(change) = picks.take(&segment_key(key, index), &value) {
             let start = raw.as_ptr().addr() - text.as_ptr().addr();
             edits.push((start..start + raw.len(), change));
         }

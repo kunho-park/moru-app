@@ -1,7 +1,7 @@
 //! Authored loot tables in the shapes of the vanilla generator's output for
 //! 1.20.1 (`set_nbt`), 1.21.1 (flattened components) and 1.21.5 (components).
 
-use super::{apply, extract, round_trip};
+use super::{apply, extract, partly, round_trip};
 use crate::parsers::Entries;
 
 const LEGACY: &str = "mods/harbor.jar!/data/harbor/loot_tables/chests/shipwreck.json";
@@ -402,14 +402,16 @@ fn book_strings_past_their_cap_and_plain_text_that_would_read_as_json_stay_origi
         *value = translation.to_owned();
     }
     assert!(values[0].encode_utf16().count() > 32);
+    let keys: Vec<String> = translated.keys().cloned().collect();
     assert_eq!(
-        apply(FLAT, source.as_bytes(), &translated).unwrap(),
-        source.as_bytes()
+        partly(FLAT, source.as_bytes(), &translated),
+        (source.as_bytes().to_vec(), keys.clone())
     );
     *translated.get_index_mut(0).unwrap().1 = "밀물".to_owned();
     *translated.get_index_mut(2).unwrap().1 = "[줄] 하나".to_owned();
     *translated.get_index_mut(3).unwrap().1 = "쪽".repeat(1024);
-    let bytes = apply(FLAT, source.as_bytes(), &translated).unwrap();
+    let (bytes, refused) = partly(FLAT, source.as_bytes(), &translated);
+    assert_eq!(refused, keys[1..2]);
     assert_eq!(
         std::str::from_utf8(&bytes).unwrap(),
         source

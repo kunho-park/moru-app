@@ -24,11 +24,11 @@ const words = {
   uploading: ['번역을 올리는 중', 'Publishing translation', '翻訳を公開しています', '正在发布翻译'],
   failed: ['번역을 올리지 못했어요.', 'Could not publish the translation.', '翻訳を公開できませんでした。', '未能发布翻译。'],
   notCompleted: ['번역을 마친 작업만 올릴 수 있어요.', 'Only a completed translation can be published.', '翻訳が完了した作業だけを公開できます。', '只能发布已完成的翻译。'],
-  sourceChanged: ['번역한 뒤 모드팩 파일이 바뀌었어요.', 'The modpack files changed after translation.', '翻訳後に Modpack のファイルが変わりました。', '翻译后整合包文件已更改。'],
-  versionChanged: ['번역한 뒤 Minecraft 버전이 바뀌었어요.', 'The Minecraft version changed after translation.', '翻訳後に Minecraft のバージョンが変わりました。', '翻译后 Minecraft 版本已更改。'],
-  nothingToPublish: ['올릴 수 있는 번역 줄이 없어요.', 'There are no translated rows to publish.', '公開できる翻訳行がありません。', '没有可发布的翻译行。'],
+  sourceChanged: ['번역한 뒤 모드팩 파일이 바뀌었어요. 바뀐 모드팩을 번역해 주세요.', 'The modpack files changed after translation. Translate the changed modpack.', '翻訳後に Modpack のファイルが変わりました。変更後の Modpack を翻訳してください。', '翻译后整合包文件已更改。请翻译更改后的整合包。'],
+  versionChanged: ['번역한 뒤 Minecraft 버전이 바뀌었어요. 바뀐 모드팩을 번역해 주세요.', 'The Minecraft version changed after translation. Translate the changed modpack.', '翻訳後に Minecraft のバージョンが変わりました。変更後の Modpack を翻訳してください。', '翻译后 Minecraft 版本已更改。请翻译更改后的整合包。'],
+  nothingToPublish: ['올릴 수 있는 번역 줄이 없어요. 검수에서 실패한 줄을 고쳐 주세요.', 'No translated rows can be published. Fix the failed rows in review.', '公開できる翻訳行がありません。校正で失敗した行を直してください。', '没有可发布的翻译行。请在审校中修正失败的行。'],
   localPathName: ['모드팩 이름이나 버전이 내 컴퓨터의 경로예요.', 'The modpack name or version is a local path.', 'Modpack の名前かバージョンがローカルのパスです。', '整合包名称或版本是本地路径。'],
-  unnamedPack: ['모드팩 이름을 알 수 없어요.', 'The modpack has no known name.', 'Modpack の名前が分かりません。', '无法确定整合包名称。'],
+  unnamedPack: ['모드팩 이름을 알 수 없어요. 작업 이름을 바꾼 뒤 다시 올려 주세요.', 'The modpack has no known name. Rename the job, then publish again.', 'Modpack の名前が分かりません。作業名を変更してから公開し直してください。', '无法确定整合包名称。请重命名任务后重新发布。'],
   retry: ['다시 올리기', 'Retry publishing', 'もう一度公開する', '重试发布'],
   unconfirmed: ['공개 결과를 확인하지 못했어요.', 'Publication could not be confirmed.', '公開結果を確認できませんでした。', '未能确认发布结果。'],
   notOwner: ['이 계정이 올린 게시물이 아니에요.', 'This account did not publish the post.', 'このアカウントが公開した投稿ではありません。', '该帖子不是此账号发布的。'],
@@ -63,6 +63,14 @@ const words = {
   fixedRows: ['고침', 'Fixed', '修正', '已修复'],
   stillFailed: ['남은 실패', 'Still failed', '残りの失敗', '仍失败'],
   stopping: ['멈추는 중', 'Stopping', '停止中', '正在停止'],
+  nothingToInstall: ['넣을 수 있는 번역이 없어요. 검수에서 실패한 줄을 고쳐 주세요.', 'No translation can be installed. Fix the failed rows in review.', '導入できる翻訳がありません。校正で失敗した行を直してください。', '没有可安装的翻译。请在审校中修正失败的行。'],
+  diskFull: ['디스크 공간이 모자라요. 공간을 비운 뒤 다시 시도해 주세요.', 'The disk is full. Free some space, then try again.', 'ディスクの空き容量が足りません。空きを作ってからもう一度お試しください。', '磁盘空间不足。请腾出空间后重试。'],
+  cannotWrite: ['이 위치에 쓸 수 없어요. 다른 폴더를 고르거나 폴더 권한을 확인해 주세요.', 'This location cannot be written to. Choose another folder or check its permissions.', 'この場所には書き込めません。別のフォルダーを選ぶか、権限を確認してください。', '无法写入此位置。请选择其他文件夹或检查权限。'],
+  badPath: ['경로가 너무 길거나 쓸 수 없는 이름이에요. 경로가 짧은 폴더를 골라 주세요.', 'The path is too long or has a name that is not allowed. Choose a folder with a shorter path.', 'パスが長すぎるか、使えない名前です。パスの短いフォルダーを選んでください。', '路径过长或包含不允许的名称。请选择路径更短的文件夹。'],
+  fileInUse: ['다른 프로그램이 파일을 쓰고 있어요. 그 프로그램을 닫고 다시 시도해 주세요.', 'Another program is using the file. Close it, then try again.', '別のプログラムがファイルを使用中です。閉じてからもう一度お試しください。', '其他程序正在使用该文件。请关闭后重试。'],
+  folderGone: ['폴더를 찾을 수 없어요. 폴더를 다시 골라 주세요.', 'The folder cannot be found. Choose it again.', 'フォルダーが見つかりません。もう一度選んでください。', '找不到文件夹。请重新选择。'],
+  folderMoved: ['폴더가 옮겨졌거나 바뀌었어요. 폴더를 다시 골라 주세요.', 'The folder moved or was replaced. Choose it again.', 'フォルダーが移動したか置き換えられました。もう一度選んでください。', '文件夹已移动或被替换。请重新选择。'],
+  insidePack: ['모드팩 폴더 안에는 내보낼 수 없어요. 다른 폴더를 골라 주세요.', 'Exports cannot go inside the modpack folder. Choose another folder.', 'Modpack のフォルダー内には書き出せません。別のフォルダーを選んでください。', '不能导出到整合包文件夹内。请选择其他文件夹。'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 
 const kindWords = {
@@ -161,7 +169,6 @@ export function modShareNote(locale: Locale, receipt?: Publication | null) {
 
 const refusals = [
   [/only (?:a )?completed job/i, 'notCompleted'],
-  [/Minecraft version has changed/, 'versionChanged'],
   [/source files or keys changed|source changed since translation|job or its source changed/, 'sourceChanged'],
   [/no translated rows can be delivered|no installable translations/, 'nothingToPublish'],
   [/not a local path/, 'localPathName'],
@@ -170,10 +177,31 @@ const refusals = [
   [/may already have registered this update/, 'unconfirmed'],
 ] as const satisfies readonly (readonly [RegExp, keyof typeof words])[];
 
+/** What stops an export or an apply as a whole. A file's cause ends the message that names it. */
+const problems = [
+  [/no installable translations/, 'nothingToInstall'],
+  [/Minecraft version has changed/, 'versionChanged'],
+  [/: disk full$/, 'diskFull'],
+  [/: name too long or not allowed$/, 'badPath'],
+  [/: in use by another program$/, 'fileInUse'],
+  // A server's answer may end like these two: the path before them tells a file's apart.
+  [/(?:^(?:\/|\\\\|[A-Z]:\\).*|\.\w+): (?:access denied|read-only location)$/i, 'cannotWrite'],
+  [/^(?:\/|\\\\|[A-Z]:\\).*: not found$/i, 'folderGone'],
+  [/folder moved or (?:was replaced|now points somewhere else)/, 'folderMoved'],
+  [/output directory outside the source modpack/, 'insidePack'],
+] as const satisfies readonly (readonly [RegExp, keyof typeof words])[];
+
+/** Why an export or an apply failed and what to do, for a `Notice`'s `cause`; the raw text, which names
+ * the file, stays in the error details. */
+export function deliveryProblem(locale: Locale, detail?: string | null): string | null {
+  const known = detail ? problems.find(([pattern]) => pattern.test(detail)) : undefined;
+  return known ? words[known[1]][index[locale]] : null;
+}
+
 /** The cause of a known local refusal; the raw text stays in the error details. */
 export function publishRefusal(locale: Locale, detail?: string | null): string | null {
   const known = detail ? refusals.find(([pattern]) => pattern.test(detail)) : undefined;
-  return known ? words[known[1]][index[locale]] : null;
+  return known ? words[known[1]][index[locale]] : deliveryProblem(locale, detail);
 }
 
 /** Save only answers that pass validation; the rest stay failed for another try. */

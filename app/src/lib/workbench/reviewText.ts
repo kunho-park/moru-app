@@ -32,9 +32,9 @@ const space = String.raw`\p{White_Space}`;
 const tag = String.raw`[A-Za-z][\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}:.\-]*`;
 type Kind = 'COLOR' | 'RESET' | 'ARG' | 'VAR' | 'TAG' | 'BR';
 const patterns: [name: string, regex: RegExp, kind: (literal: string) => Kind][] = [
-  ['patchouli_macro', /\$\([^)]*\)/gu, literal => patchouli(literal.slice(2, -1))],
+  ['patchouli_macro', /\/\$|\$\([^)]*\)/gu, literal => literal === '/$' ? 'RESET' : patchouli(literal.slice(2, -1))],
   ['js_template', /\$\{[^{}]*\}/gu, () => 'VAR'],
-  ['java_format', /%(?:\p{Nd}+\$)?[sdifxXobeEgGaAcChHnp%]/gu, () => 'ARG'],
+  ['java_format', /%(?:\p{Nd}+\$)?[sdfxXobeEgGaAcChHn%]/gu, () => 'ARG'],
   // (?i) also folds k with the Kelvin sign.
   ['mc_color_section', /§[0-9a-fk-orA-FK-OR\u212A]/gu, color],
   ['mc_color_ampersand', /&[0-9a-fk-orA-FK-OR\u212A]/gu, color],
@@ -42,6 +42,10 @@ const patterns: [name: string, regex: RegExp, kind: (literal: string) => Kind][]
   ['xml_tags', new RegExp(`<[^>${space}]+>|<${tag}(?:[${space}]+${tag}[${space}]*=[${space}]*(?:"[^"]*"|'[^']*'|[^${space}>]+))+[${space}]*/?>|<${tag}[${space}]*/>`, 'gu'), () => 'TAG'],
   ['special_chars', /\\[nrt]/gu, () => 'BR'],
 ];
+
+// `/$` closes what a `$(…)` opened; without one, "$5/$10" is a price.
+const found = (name: string, regex: RegExp, text: string) =>
+  name === 'patchouli_macro' && !text.includes('$(') ? [] : [...text.matchAll(regex)];
 
 function color(literal: string): Kind {
   return literal[1]?.toLowerCase() === 'r' ? 'RESET' : 'COLOR';
@@ -58,17 +62,17 @@ function patchouli(body: string): Kind {
 
 /** What `placeholder::protect` protects in `text`, in order: earlier patterns win overlaps. */
 function protectedSpans(text: string) {
-  const found: { start: number; literal: string; kind: Kind }[] = [];
+  const spans: { start: number; literal: string; kind: Kind }[] = [];
   const claimed: [number, number][] = [];
-  for (const [, regex, kind] of patterns) {
-    for (const match of text.matchAll(regex)) {
+  for (const [name, regex, kind] of patterns) {
+    for (const match of found(name, regex, text)) {
       const start = match.index, end = start + match[0].length;
       if (claimed.some(([from, to]) => start < to && from < end)) continue;
       claimed.push([start, end]);
-      found.push({ start, literal: match[0], kind: kind(match[0]) });
+      spans.push({ start, literal: match[0], kind: kind(match[0]) });
     }
   }
-  return found.sort((a, b) => a.start - b.start);
+  return spans.sort((a, b) => a.start - b.start);
 }
 
 /** `text` split around its protected literals: odd indices are literals. */
@@ -85,16 +89,16 @@ export function placeholderParts(text: string): string[] {
 
 /** Each token `placeholder::protect` gives `source`, with the literal it stands for. */
 export function placeholderTokens(source: string): Map<string, string> {
-  const found = protectedSpans(source);
+  const spans = protectedSpans(source);
   // A kind is numbered only when it has two or more distinct literals.
   const distinct = new Map<Kind, string[]>();
-  for (const { literal, kind } of found) {
+  for (const { literal, kind } of spans) {
     const seen = distinct.get(kind);
     if (!seen) distinct.set(kind, [literal]);
     else if (!seen.includes(literal)) seen.push(literal);
   }
   const tokens = new Map<string, string>();
-  for (const { literal, kind } of found) {
+  for (const { literal, kind } of spans) {
     const seen = distinct.get(kind)!;
     tokens.set(seen.length === 1 ? `{{${kind}}}` : `{{${kind}${seen.indexOf(literal) + 1}}}`, literal);
   }
@@ -114,10 +118,12 @@ export function shownText(row: Pick<ReviewRow, 'status' | 'source_text' | 'trans
 /** Distinct literals one validator pattern counts in the source. */
 function literals(source: string, name: string): string[] {
   const regex = patterns.find(([pattern]) => pattern === name)?.[1];
-  return regex ? [...new Set(source.match(regex) ?? [])] : [];
+  return regex ? [...new Set(found(name, regex, source).map(match => match[0]))] : [];
 }
 
-const counted = (label: string, found: string[], from: string, to: string) => `${[label, ...found].join(' ')} · ${from} → ${to}`;
+const counted = (label: string, shown: string[], from: string, to: string) => `${[label, ...shown].join(' ')} · ${from} → ${to}`;
+
+const refusedMarkup = /^markup (.+) (dropped|added or duplicated) \((\d+)x\);/;
 
 type Rule = [RegExp, (match: RegExpExecArray, t: ReviewCopy, source: string) => string];
 const rules: Rule[] = [
@@ -149,8 +155,13 @@ const rules: Rule[] = [
   [/^Another operation is still using this job or session\.$/, (_, t) => t.busyJob],
   [/^The selected review text is too large for one request/, (_, t) => t.tooLarge],
   [/: the row changed after preview; generate a new preview$/, (_, t) => t.stale],
-  [/: the source row is missing or has changed$/, (_, t) => t.sourceChanged],
+  [/: the source row is missing or has changed$|^the source text changed after the translation$/, (_, t) => t.sourceChanged],
   [/^(?:Select 1–24 failed or warning rows for AI review|Only current failed or warning rows can be sent for AI review)\.$/, (_, t) => t.noEligible],
+  // What the writer of the row's file refuses, as moru-core's `structured/rules.rs` says it.
+  [refusedMarkup, (m, t) => `${t.markup} ${m[1]} · ${m[3]}× ${m[2] === 'dropped' ? t.dropped : t.extra}`],
+  [/^text is too long here \((\d+), at most (\d+)\); shorten it$/, (m, t) => `${t.tooLong} · ${m[1]} / ${m[2]}`],
+  [/^text reads as code here; it must stay plain text$/, (_, t) => t.readsAsCode],
+  [/^text breaks the line; it must stay on one line$/, (_, t) => t.oneLine],
 ];
 
 /** Translate known native messages; `source` maps protected tokens back to its literals. Unknown provider text stays under details. */
@@ -164,11 +175,19 @@ export function diagnostic(message: string, t: ReviewCopy, source = ''): string 
 
 /** Localized, deduplicated lines for one row's messages, or `fallback` when none is known. */
 export function issueLines(messages: readonly string[], t: ReviewCopy, source: string, fallback: string): string[] {
-  // The restorer's catch-all repeats what a token count already says.
+  // The restorer's catch-all repeats what a token count already says, and a
+  // count repeats the literals the file's writer named.
   const specific = messages.some(m => /^placeholder \S+ (?:dropped|added or duplicated) /.test(m));
+  const named = new Set(messages.flatMap(m => refusedMarkup.exec(m)?.[1] ?? []));
+  const repeats = (message: string) => {
+    const pattern = /^Placeholder count mismatch for (\w+):/.exec(message)?.[1] ??
+      (message.startsWith('Color code count mismatch:') ? 'mc_color_section' : null);
+    return pattern !== null && literals(source, pattern).some(literal => named.has(literal));
+  };
   const lines = new Set<string>();
   for (const message of messages) {
     if (specific && message.startsWith('Placeholder validation failed for original text: ')) continue;
+    if (named.size && (repeats(message) || message.startsWith('Extra '))) continue;
     const line = diagnostic(message, t, source);
     if (line) lines.add(line);
   }

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::tree::{self, blob, case_root, materialize, snapshot, tree_bytes, zip_members};
 use super::{GoldenError, GoldenFile, SectionReport, pairs_value, validate_export_paths};
 use crate::handlers::{self, Handler};
-use crate::output::{self, FileOutput, OutputConfig, OutputError, PACK_ICON, mcmeta};
+use crate::output::{self, FileOutput, OutputConfig, PACK_ICON, mcmeta};
 use crate::parsers::Format;
 use crate::scanner::{self, ScanResult};
 use crate::text;
@@ -325,9 +325,6 @@ fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> 
     let entries = case["tree"]
         .as_array()
         .ok_or_else(|| file.error("export case without tree"))?;
-    let root_str = root
-        .to_str()
-        .ok_or_else(|| file.error("the scratch root is not UTF-8"))?;
     let cfg = &case["config"];
     let under = |field| -> Result<String, GoldenError> {
         let rel = file.str(cfg, field)?;
@@ -358,13 +355,11 @@ fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> 
     validate_export_paths(&config, &files).map_err(|e| io_error(file, e))?;
     materialize(entries, &root).map_err(|e| io_error(file, e))?;
     let mut actual = case.clone();
-    let result = match output::generate(&config, &files) {
-        Err(OutputError::Unsupported { .. }) => Value::Null,
-        // The v1 capture omitted source templates for unported formats.
-        // Refusing an absent template must still leave the output untouched.
-        Err(OutputError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
-        Err(OutputError::Io(error)) => return Err(io_error(file, error)),
-        Ok(result) => {
+    let result = match output::generate(&config, &files).map_err(|e| io_error(file, e))? {
+        // The v1 capture omitted source templates for unported formats, so
+        // those cases have no recorded output to compare with.
+        result if !result.left_out.is_empty() => Value::Null,
+        result => {
             let mut zips = serde_json::Map::new();
             for (name, tree_dir) in [
                 ("resourcepack", config.resourcepack_dir()),
@@ -406,7 +401,7 @@ fn replay_export(file: &GoldenFile, case: &Value) -> Result<Value, GoldenError> 
                 "pack_icon": result.pack_icon.as_deref().map(rel_root),
                 "skipped_existing": result.skipped_existing,
                 "jar_data_losses": result.jar_data_losses.iter().map(|loss| json!([loss.source_path, loss.r#mod, loss.entry_count])).collect::<Vec<_>>(),
-                "errors": result.errors.iter().map(|message| message.replace(root_str, "<root>")).collect::<Vec<_>>(),
+                "errors": [],
                 "output": output,
                 "zips": zips,
             })

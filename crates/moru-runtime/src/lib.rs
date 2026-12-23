@@ -13,7 +13,7 @@ use moru_core::tm::Tm;
 use moru_translate::JobDir;
 
 pub use deliver::{
-    ExportKind, JobPublication, ManualExportOptions, ModShare, ModShareOutcome, PackName,
+    ExportKind, Exported, JobPublication, ManualExportOptions, ModShare, ModShareOutcome, PackName,
     PendingMods, PublishError, export_job, export_job_with_options, publish_job,
 };
 

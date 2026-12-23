@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 
 use flate2::{Compression, GzBuilder, read::GzDecoder, write::GzEncoder};
 
-use super::{apply, extract};
+use super::{apply, extract, partly};
 use crate::parsers::Entries;
 
 const LEGACY: &str = "mods/harbor.jar!/data/harbor/structures/harbor.nbt";
@@ -685,14 +685,19 @@ fn rules_and_unreadable_templates_fail_closed() {
             .count()
             > 32
     );
-    let output = apply(LEGACY, &source, &translated).unwrap();
-    assert_eq!(output, source);
+    assert_eq!(
+        partly(LEGACY, &source, &translated),
+        (source.clone(), vec!["container.1.0.title.0001".to_owned()])
+    );
 
     // An old plain name must not start to read as JSON.
     let old = gzip(&old_signs(&|text: &str| text.to_owned()));
     let mut names = extract(LEGACY, &old).unwrap();
     *names.get_mut("container.1.0.name.0001").unwrap() = "{\"text\":\"열쇠\"}".to_owned();
-    assert_eq!(apply(LEGACY, &old, &names).unwrap(), old);
+    assert_eq!(
+        partly(LEGACY, &old, &names),
+        (old.clone(), vec!["container.1.0.name.0001".to_owned()])
+    );
 
     let nbt = harbor(&|text: &str| text.to_owned());
     assert!(extract(LEGACY, &nbt).is_err(), "uncompressed NBT");

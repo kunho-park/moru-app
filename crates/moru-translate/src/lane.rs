@@ -24,6 +24,7 @@ use moru_core::batching::{self, Entries};
 use moru_core::entry::{EntryAction, TranslationFiller, classify_entry, translation_filler};
 use moru_core::glossary::filter::{IndexedTerms, render_terms_with, rule_note};
 use moru_core::glossary::{LangPair, TermOrigin, TermRule, vanilla};
+use moru_core::output::RowRule;
 use moru_core::placeholder::{self, ProtectedText};
 use moru_core::validator::{self, IssueType, Severity, Validator};
 use serde::{Deserialize, Serialize};
@@ -45,7 +46,7 @@ use crate::sources::{TermSource, TmMemory, covering_rule};
 use crate::terms::desk::Desk;
 use crate::terms::ledger::LedgerView;
 use crate::terms::{TermLog, TermMessage};
-use crate::translator::{BatchAnswer, CallError, Translator, WorkerEvents};
+use crate::translator::{BatchAnswer, CallError, Refusals, Translator, WorkerEvents};
 use crate::warmup::{self, Warmup};
 
 /// Every Nth fresh translation becomes an `entry_done` ticker event.
@@ -421,11 +422,32 @@ impl BatchResult {
 }
 
 /// The per-batch prompt inputs, fixed when the wave starts.
-struct BatchJob {
+struct BatchJob<'a> {
     batch: Entries,
     context: String,
     glossary: String,
     stage: WorkerStage,
+    /// The file's texts, which its writer judges the answers against; `None`
+    /// for calls whose answers are no rows.
+    source: Option<&'a Entries>,
+}
+
+/// What the writer of `file` refuses in a model's answer once its tokens are
+/// restored. A lost token is the placeholder check's to report.
+pub(crate) fn answer_refusals(
+    rule: RowRule,
+    file: &str,
+    key: &str,
+    source: &str,
+    answer: &str,
+) -> Vec<String> {
+    if !rule.applies() {
+        return Vec::new();
+    }
+    match placeholder::protect(source).restore(answer) {
+        Ok(text) => rule.refusals(file, key, source, &placeholder::repaired(source, text)),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// What this run binds beyond the base glossary: the names the graph
@@ -701,6 +723,12 @@ impl<'a> Lane<'a> {
             notes: HashMap::new(),
             stopped: false,
         };
+        let rule = RowRule::of(&file.path);
+        // An older translation this file's writer would refuse is no
+        // translation: the row goes to the model like a new one.
+        let writable = |key: &str, source: &str, text: &str| {
+            rule.refusals(&file.path, key, source, text).is_empty()
+        };
         for start in (0..file.source.len()).step_by(PREP_CHUNK) {
             self.preparing("classify", Some(offset + start), Some(total));
             tokio::task::yield_now().await;
@@ -728,6 +756,7 @@ impl<'a> Lane<'a> {
                         if let Some(row) = self
                             .previous
                             .and_then(|previous| previous.get(&file.path, key, text))
+                            .filter(|row| writable(key, text, &row.text))
                         {
                             if self.config.options.use_graph {
                                 prepared.known.insert(key.clone(), row.text.clone());
@@ -751,7 +780,10 @@ impl<'a> Lane<'a> {
                             prepared
                                 .protected
                                 .insert(key.clone(), placeholder::protect(text));
-                            prepared.translated.insert(key.clone(), hit.text.clone());
+                            prepared.translated.insert(
+                                key.clone(),
+                                placeholder::repair(text, &hit.text).into_owned(),
+                            );
                             if self.config.options.use_graph
                                 && translation_filler(&self.pair().target, text, &hit.text)
                                     .is_none()
@@ -791,7 +823,11 @@ impl<'a> Lane<'a> {
                 })
                 .unwrap_or_default();
             for (key, text) in pending {
-                let Some(found) = hits.swap_remove(key) else {
+                let Some(found) = hits
+                    .swap_remove(key)
+                    .map(|found| placeholder::repaired(text, found))
+                    .filter(|found| writable(key, text, found))
+                else {
                     let protected = placeholder::protect(text);
                     prepared
                         .to_translate
@@ -854,6 +890,7 @@ impl<'a> Lane<'a> {
     fn translator<'t>(
         &'t self,
         task: Option<&'t SlowTask<'t>>,
+        refusals: Refusals<'t>,
         on_call: &'t (dyn Fn(&moru_llm::AssistantMessage) + Send + Sync),
     ) -> Translator<'t> {
         Translator {
@@ -868,6 +905,7 @@ impl<'a> Lane<'a> {
             style: &self.style,
             max_refine: self.config.options.max_refine,
             session: &self.config.session,
+            refusals,
             on_call,
             together: task.is_some(),
         }
@@ -879,7 +917,7 @@ impl<'a> Lane<'a> {
     fn translate_batch<'b>(
         &'b self,
         file: &'b str,
-        job: &'b BatchJob,
+        job: &'b BatchJob<'b>,
         mut first_permit: Option<crate::limiter::Permit<'b>>,
         task: Option<SlowTask<'b>>,
     ) -> BoxFuture<'b, BatchResult> {
@@ -889,6 +927,11 @@ impl<'a> Lane<'a> {
         Box::pin(async move {
             let batch = &job.batch;
             let policy = &self.config.transport;
+            let rule = RowRule::of(file);
+            let refusals = |key: &str, answer: &str| match job.source {
+                Some(source) => answer_refusals(rule, file, key, &source[key], answer),
+                None => Vec::new(),
+            };
             let mut transport = None;
             for attempt in 0..=policy.max_retries {
                 if self.stopping() {
@@ -924,7 +967,7 @@ impl<'a> Lane<'a> {
                     first: &first,
                 };
                 let on_call = |message: &moru_llm::AssistantMessage| self.called(message);
-                let translator = self.translator(task.as_ref(), &on_call);
+                let translator = self.translator(task.as_ref(), &refusals, &on_call);
                 let run = translator.run_observed(
                     &job.context,
                     &job.glossary,
@@ -1028,6 +1071,7 @@ impl<'a> Lane<'a> {
                 context: job.context.clone(),
                 glossary: job.glossary.clone(),
                 stage: job.stage,
+                source: job.source,
             };
             let (left, right) = (half(0..middle), half(middle..batch.len()));
             // The halves count as working before this batch stops counting.
@@ -1193,6 +1237,7 @@ impl<'a> Lane<'a> {
                         } else {
                             WorkerStage::Translate
                         },
+                        source: Some(source_entries),
                     };
                     let answer = self.translate_batch(rel, &job, permit, task).await;
                     Some((job.batch, answer, ledger.version))
@@ -1233,6 +1278,7 @@ impl<'a> Lane<'a> {
                         continue;
                     };
                     match prepared.protected[key].restore(out) {
+                        _ if reconcile && !errors.is_empty() => {}
                         Err(_) if reconcile => {}
                         Err(error) => {
                             let mut errors = errors;
@@ -1246,6 +1292,7 @@ impl<'a> Lane<'a> {
                                 bindings
                                     .labels
                                     .apply(&self.pair().target, key, source, restored);
+                            let restored = placeholder::repaired(source, restored);
                             prepared.translated.insert(key.clone(), restored.clone());
                             settled.push((key.clone(), source_digest(source), restored.clone()));
                             answered.push((key.clone(), out.clone()));
@@ -1679,6 +1726,7 @@ impl<'a> Lane<'a> {
                 context: rules::context(asked),
                 glossary,
                 stage: WorkerStage::Rules,
+                source: None,
             };
             jobs.push((file, job));
         }
@@ -1774,6 +1822,7 @@ impl<'a> Lane<'a> {
         let game = vanilla::game(&self.pair().source);
         let game_text = |key: &str| game.as_ref().is_some_and(|game| game.defines(key));
         let ledger = self.desk.view();
+        let rule = RowRule::of(&file.rel);
         for start in (0..file.translated.len()).step_by(PREP_CHUNK) {
             self.preparing("validate", Some(offset + start), Some(total));
             tokio::task::yield_now().await;
@@ -1823,11 +1872,13 @@ impl<'a> Lane<'a> {
             }
             let mut rows = Vec::new();
             for (key, translated) in part {
-                let mut found = issues.remove(key.as_str()).unwrap_or_default();
                 let source = &file.source[key];
+                let mut found = rule.refusals(&file.rel, key, source, translated);
+                let refused = !found.is_empty();
+                found.extend(issues.remove(key.as_str()).unwrap_or_default());
                 found.extend(bindings.labels.mismatch(key, source, translated));
                 found.extend(file.notes.remove(key.as_str()).unwrap_or_default());
-                if errors.contains(key.as_str()) {
+                if refused || errors.contains(key.as_str()) {
                     self.emit(LaneEvent::EntryFailed {
                         file: file.rel.clone(),
                         key: key.clone(),

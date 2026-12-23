@@ -19,6 +19,10 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test
+      - name: Browser build
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo clippy -p moru-wasm --target wasm32-unknown-unknown -- -D warnings
       - name: Golden check
         run: cargo run -p moru-cli -- golden check
 

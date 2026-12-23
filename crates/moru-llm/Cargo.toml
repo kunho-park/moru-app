@@ -16,7 +16,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 httpdate.workspace = true
 keyring.workspace = true
-regex.workspace = true
+regex = { workspace = true, features = ["perf"] }
 # The Claude subscription path advertises the encodings Claude Code accepts,
 # so the client has to be able to decode all of them.
 reqwest = { workspace = true, features = ["gzip", "brotli", "zstd", "deflate"] }

@@ -224,6 +224,7 @@ pub fn apply_map_patch(map: &Path, patch: &Path, destination: &Path) -> Result<M
         copied,
         unmatched,
         missing,
+        ..
     } = patch::apply(map, &patch, &destination)?;
     Ok(MapPatched {
         path: copied.path,

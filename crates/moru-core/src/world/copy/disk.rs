@@ -11,6 +11,7 @@ use super::{Content, Copied, Result, Stage, archive_copy, translated, wrap};
 use crate::cause::at;
 use crate::output::{FileOutput, publish_new_directory};
 use crate::parallel::*;
+use crate::progress::Inventory;
 use crate::world::save::Save;
 use crate::world::save::disk::LOCK;
 use crate::world::scan::Scanned;
@@ -99,7 +100,7 @@ pub(in crate::world) fn write(
     let root = folder.path().join("copy");
     fs::create_dir(&root).map_err(failed(parent))?;
     let stage = Beside(root.clone());
-    let done = translated(save, scanned, files, &stage, locales)?;
+    let done = translated(save, scanned, files, &stage, locales, &Inventory)?;
 
     if zipped {
         // Unpacked beside the original, the folder must not be the original.
@@ -108,7 +109,8 @@ pub(in crate::world) fn write(
         let mut path = folder.path().join("copy.zip");
         let create = |path: &Path| File::create_new(path).map(io::BufWriter::new);
         let out = create(&path).map_err(failed(&destination))?;
-        archive_copy(save, &stage, &done.changed, &name, out).map_err(failed(&destination))?;
+        archive_copy(save, &stage, &done.changed, &name, out, &Inventory)
+            .map_err(failed(&destination))?;
         if save.outer().is_some() {
             let around = folder.path().join("outer.zip");
             let out = create(&around).map_err(failed(&destination))?;

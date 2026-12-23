@@ -256,6 +256,7 @@ cargo run -p moru-cli -- translate path/to/map.zip --target ko_kr --model anthro
 crates/moru-core/   scanning, parsers, maps, placeholders, batching, validation, export, moru.lock
 crates/moru-translate/  the translation lane: prompts, retries, pause and resume
 crates/moru-cli/    the moru command
+crates/moru-wasm/   shared map translations applied in the browser, on moru.gg
 app/                native Tauri workbench with a Svelte UI
 design/             colour and type tokens shared with moru.gg
 golden/             what 1.4.0 produced for hundreds of inputs; the Rust tests compare against it

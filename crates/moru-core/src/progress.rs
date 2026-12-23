@@ -2,6 +2,7 @@
 //! without a result.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The scan could not start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +60,17 @@ pub struct ScanProgress {
     pub total: Option<usize>,
 }
 
+/// What is being done to a map that gets a shared translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyStep {
+    /// Its files are read for the text in them.
+    Read,
+    /// The files with text are translated.
+    Translate,
+    /// The copy is put together.
+    Write,
+}
+
 pub(crate) trait Observer: Sync {
     const PAIR_ONLY: bool;
     fn check(&self) -> Result<(), ControlledScanError> {
@@ -66,6 +78,33 @@ pub(crate) trait Observer: Sync {
     }
     fn begin(&self, _phase: ScanPhase, _total: Option<usize>) {}
     fn advance(&self) {}
+    /// How many bytes of a map a step has behind it.
+    fn done(&self, _step: CopyStep, _bytes: u64, _of: u64) {}
+}
+
+/// Adds up what the threads of a step have done.
+pub(crate) struct Tally<'o, O> {
+    observer: &'o O,
+    step: CopyStep,
+    of: u64,
+    done: AtomicU64,
+}
+
+impl<'o, O: Observer> Tally<'o, O> {
+    pub fn new(observer: &'o O, step: CopyStep, of: u64) -> Self {
+        observer.done(step, 0, of);
+        Tally {
+            observer,
+            step,
+            of,
+            done: AtomicU64::new(0),
+        }
+    }
+
+    pub fn add(&self, bytes: u64) {
+        let done = self.done.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.observer.done(self.step, done, self.of);
+    }
 }
 
 pub(crate) struct Inventory;

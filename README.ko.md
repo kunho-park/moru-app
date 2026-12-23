@@ -224,6 +224,7 @@ cargo run -p moru-cli -- translate 맵.zip --target ko_kr --model anthropic/clau
 crates/moru-core/   스캔, 파서, 맵, 자리표시자, 배치, 검증, 내보내기, moru.lock
 crates/moru-translate/  번역 레인: 프롬프트, 재시도, 일시정지와 이어하기
 crates/moru-cli/    moru 명령
+crates/moru-wasm/   moru.gg에서 공유된 맵 번역을 브라우저로 적용
 app/                Tauri 네이티브 앱과 Svelte 화면
 design/             moru.gg와 같이 쓰는 색 · 글꼴 토큰
 golden/             1.4.0이 입력 수백 개에 낸 결과. Rust 테스트가 이것과 비교해요

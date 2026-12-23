@@ -6,7 +6,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Cursor;
-use std::sync::Arc;
 
 use regex::Regex;
 use serde::Serialize;
@@ -18,18 +17,17 @@ use super::patch::mark;
 use super::place::{Started, Step};
 use super::plan::{FoundIn, Left, Plan, Reason, Settings, SiteRef, Source};
 use super::region::{self, Unread};
-use super::save::{Reader, Save, SaveFile};
+use super::save::{Held, Reader, Save, SaveFile};
 use super::scenes;
 use super::scores::Sidebar;
 use super::sentence::visible;
 use super::slots::Slots;
 use super::text::{Answers, Class, slug};
 use super::visit::{Around, Found, Lane, Role, SiteId, Visitor};
-use crate::glossary::vanilla;
 use crate::handlers::Handler;
 use crate::parallel::*;
 use crate::parsers::Entries;
-use crate::progress::{ControlledScanError, Observer, ScanError, ScanPhase};
+use crate::progress::{ControlledScanError, CopyStep, Observer, ScanError, ScanPhase, Tally};
 use crate::scene::Scene;
 use crate::structured::datapack::command::{self, SourceMap};
 use crate::structured::datapack::node::Node;
@@ -582,10 +580,10 @@ impl Read {
 }
 
 /// A member name of an opened zip, by index.
-pub(super) type Packed = zip::ZipArchive<Cursor<Arc<[u8]>>>;
+pub(super) type Packed = zip::ZipArchive<Cursor<Held>>;
 
 pub(super) fn open_pack(bytes: Vec<u8>) -> std::io::Result<Packed> {
-    Ok(zip::ZipArchive::new(Cursor::new(Arc::from(bytes)))?)
+    Ok(zip::ZipArchive::new(Cursor::new(Held::from(bytes)))?)
 }
 
 /// A file to read.
@@ -677,6 +675,8 @@ pub(super) fn scan<O: Observer>(
 ) -> Result<Scanned, ControlledScanError> {
     let documents = documents(save);
     observer.begin(ScanPhase::Read, Some(documents.len()));
+    let size = |listed: &Listed| save.files[listed.file].size;
+    let tally = Tally::new(observer, CopyStep::Read, documents.iter().map(size).sum());
     let reads: Vec<Read> = documents
         .par_iter()
         .map_init(
@@ -696,6 +696,7 @@ pub(super) fn scan<O: Observer>(
                     None => pack(save, reader, listed.file, observer)?,
                 };
                 observer.advance();
+                tally.add(size(listed));
                 Ok::<_, ControlledScanError>(read)
             },
         )
@@ -1027,13 +1028,18 @@ pub(super) fn languages(path: &str, archive: &Packed) -> Vec<(usize, String)> {
 
 /// Take the game's own lines out of a language file of `locale`: a pack made
 /// to change a few names often carries every line there is, and players read
-/// the others in their language as it is.
-pub(crate) fn drop_games_lines(path: &str, locale: &str, lines: &mut Entries) {
+/// the others in their language as it is. `games` has those of a language.
+pub(crate) fn drop_games_lines(
+    path: &str,
+    locale: &str,
+    lines: &mut Entries,
+    games: &dyn Fn(&str) -> Option<Entries>,
+) {
     let games = path
         .rsplit_once("/minecraft/lang/")
         .and_then(|(_, name)| name.split_once('.'))
         .filter(|(name, _)| name.eq_ignore_ascii_case(locale))
-        .and_then(|_| vanilla::lang_file(locale));
+        .and_then(|_| games(locale));
     let Some(games) = games else { return };
     let texts: HashSet<&str> = games.values().map(String::as_str).collect();
     let known = lines.values().filter(|text| texts.contains(text.as_str()));

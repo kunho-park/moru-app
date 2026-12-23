@@ -26,6 +26,7 @@ use regex::Regex;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::archive::{self, Archive};
+use crate::glossary::vanilla;
 use crate::handlers::{self, Handler};
 use crate::jar::{self, HardcodedMod, HardcodedVerdict};
 use crate::parsers::{Entries, SUPPORTED_EXTENSIONS};
@@ -1047,7 +1048,7 @@ impl Scanner {
             observer.check()?;
             let mut read = self.parse_member::<O>(Handler::Language, &path, &bytes);
             if let Some(lines) = &mut read.0 {
-                world::drop_games_lines(&path, &self.source_locale, lines);
+                world::drop_games_lines(&path, &self.source_locale, lines, &vanilla::lang_file);
             }
             result
                 .translation_files

@@ -9,7 +9,9 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::io::Read;
+#[cfg(feature = "native")]
+use std::io::Cursor;
+use std::io::{Read, Seek, Write};
 use std::mem::discriminant;
 #[cfg(feature = "native")]
 use std::path::Path;
@@ -23,13 +25,17 @@ use sha2::{Digest, Sha256};
 
 use super::copy::{self, Copied};
 use super::plan::{holds, is_rows, place_key};
-use super::save::Save;
+use super::save::{Save, Storage};
 use super::scan::{self, Scanned};
 use crate::archive::{is_safe_name, split_member};
+#[cfg(feature = "native")]
+use crate::glossary::vanilla;
 use crate::handlers::{extract_language_text, lang_filename_locale};
 use crate::parsers::Entries;
-use crate::progress::Inventory;
+use crate::progress::{Inventory, Observer};
 use crate::translated::{FileOutput, replace_locale_in_path};
+
+pub use crate::progress::CopyStep;
 
 const FORMAT: &str = "moru-map-patch";
 const VERSION: u32 = 1;
@@ -85,6 +91,10 @@ pub struct Patch {
 pub struct Applied {
     #[serde(flatten)]
     pub copied: Copied,
+    /// Whether the patch was made from this very version of the map.
+    pub same: bool,
+    /// Translations of the patch that are in the copy.
+    pub written: usize,
     /// Rows of the patch the map has no place for.
     pub unmatched: usize,
     /// Rows of the map the patch says nothing about.
@@ -252,10 +262,10 @@ struct Open {
 }
 
 impl Open {
-    fn new(save: Save) -> Result<Self> {
+    fn new(save: Save, observer: &impl Observer) -> Result<Self> {
         let (languages, textures) = super::resources(&save).map_err(|error| error.0)?;
         let scanned =
-            scan::scan(&save, &textures, false, &Inventory).map_err(|error| error.to_string())?;
+            scan::scan(&save, &textures, false, observer).map_err(|error| error.to_string())?;
         Ok(Open {
             save,
             scanned,
@@ -263,9 +273,8 @@ impl Open {
         })
     }
 
-    /// The patch as the files an export of this map would have, how many of
-    /// its rows have no place here, and how many rows it leaves out.
-    fn fit(&self, patch: &Patch) -> Result<(Vec<FileOutput>, usize, usize)> {
+    /// `games` has the game's own lines in a language.
+    fn fit(&self, patch: &Patch, games: &GameLines<'_>) -> Result<Fit> {
         let mut files: Vec<FileOutput> = Vec::new();
         for lane in &self.scanned.plan.lanes {
             files.push(FileOutput {
@@ -293,7 +302,7 @@ impl Open {
             let own = own.and_then(|(path, bytes)| entries(path, bytes));
             let mut own = own.unwrap_or_default();
             let mut work = source.clone();
-            scan::drop_games_lines(path, &patch.source, &mut work);
+            scan::drop_games_lines(path, &patch.source, &mut work, games);
             let games = source.iter().filter(|(key, _)| !work.contains_key(*key));
             own.extend(games.map(|(key, text)| (key.clone(), text.clone())));
             said.push(own);
@@ -329,7 +338,8 @@ impl Open {
         // Words that have one translation keep it there.
         let mut left: Vec<(usize, usize)> = places.into_values().flatten().collect();
         left.sort_unstable();
-        if patch.fingerprint != self.scanned.fingerprint(&self.languages) {
+        let same = patch.fingerprint == self.scanned.fingerprint(&self.languages);
+        if !same {
             let kind = |file, key| holds(file, key).map(|row| discriminant(&row.class));
             let mut known: HashMap<_, Vec<usize>> = HashMap::new();
             for (index, row) in patch.rows.iter().enumerate() {
@@ -340,10 +350,10 @@ impl Open {
             }
             left.retain(|&(file, at)| {
                 let output = &files[file];
-                let same = output.source.get_index(at).and_then(|(key, text)| {
+                let alike = output.source.get_index(at).and_then(|(key, text)| {
                     known.get(&(kind(&output.source_path, key)?, digest(text)))
                 });
-                let Some([first, others @ ..]) = same.map(Vec::as_slice) else {
+                let Some([first, others @ ..]) = alike.map(Vec::as_slice) else {
                     return true;
                 };
                 let row = &patch.rows[*first];
@@ -354,7 +364,7 @@ impl Open {
                     return true;
                 }
                 fits.push((file, at, row));
-                for index in same.into_iter().flatten() {
+                for index in alike.into_iter().flatten() {
                     used[*index] = true;
                 }
                 false
@@ -376,8 +386,40 @@ impl Open {
         if files.iter().all(|file| file.fresh.is_empty()) {
             return Err(MISMATCH.into());
         }
-        let unused = used.iter().filter(|used| !**used).count();
-        Ok((files, unused, missing))
+        let rows = patch.rows.iter().zip(&used);
+        Ok(Fit {
+            files,
+            same,
+            translated: rows
+                .filter(|(row, used)| **used && row.text.is_some())
+                .count(),
+            unmatched: used.iter().filter(|used| !**used).count(),
+            missing,
+        })
+    }
+}
+
+type GameLines<'g> = dyn Fn(&str) -> Option<Entries> + 'g;
+
+/// A patch as the files an export of a map would have.
+struct Fit {
+    files: Vec<FileOutput>,
+    same: bool,
+    /// Translations the map has a place for.
+    translated: usize,
+    unmatched: usize,
+    missing: usize,
+}
+
+impl Fit {
+    fn applied(self, copied: Copied) -> Applied {
+        Applied {
+            same: self.same,
+            written: self.translated.saturating_sub(copied.refused.len()),
+            unmatched: self.unmatched,
+            missing: self.missing,
+            copied,
+        }
     }
 }
 
@@ -388,31 +430,54 @@ const MISMATCH: &str =
 /// `destination`, as [`super::translate`] does.
 #[cfg(feature = "native")]
 pub fn apply(source: &Path, patch: &Patch, destination: &Path) -> Result<Applied> {
-    let open = Open::new(Save::open(source)?)?;
+    let open = Open::new(Save::open(source)?, &Inventory)?;
     let destination = copy::disk::place(&open.save, destination)?;
-    let (files, unmatched, missing) = open.fit(patch)?;
+    let fit = open.fit(patch, &vanilla::lang_file)?;
     let locales = (patch.source.as_str(), patch.target.as_str());
-    let copied = copy::disk::write(&open.save, &open.scanned, &files, destination, locales)?;
-    Ok(Applied {
-        copied,
-        unmatched,
-        missing,
-    })
+    let copied = copy::disk::write(&open.save, &open.scanned, &fit.files, destination, locales)?;
+    Ok(fit.applied(copied))
 }
 
 /// [`apply`] in memory: the bytes of a map's zip to those of its copy, with
 /// the world in it called `name`.
+#[cfg(feature = "native")]
 pub fn apply_zip(map: Arc<[u8]>, patch: &Patch, name: &str) -> Result<(Vec<u8>, Applied)> {
-    let open = Open::new(Save::from_zip(Arc::new(map))?)?;
-    let (files, unmatched, missing) = open.fit(patch)?;
+    let mut out = Cursor::new(Vec::new());
+    let (map, games) = (Arc::new(map), &vanilla::lang_file);
+    let applied = apply_to(map, patch, name, &mut out, &|_, _, _| {}, games)?;
+    Ok((out.into_inner(), applied))
+}
+
+/// Passes a step on, and how many bytes of how many it has behind it.
+struct Told<'f>(&'f (dyn Fn(CopyStep, u64, u64) + Sync));
+
+impl Observer for Told<'_> {
+    const PAIR_ONLY: bool = false;
+
+    fn done(&self, step: CopyStep, bytes: u64, of: u64) {
+        (self.0)(step, bytes, of);
+    }
+}
+
+/// [`apply`] for a zip that is wherever it is, into `out` as it is made.
+/// `progress` hears of each step how many bytes are done and of how many.
+/// `games` is asked for the game's own lines in a language when the map
+/// brings some of them.
+pub fn apply_to(
+    map: Arc<dyn Storage>,
+    patch: &Patch,
+    name: &str,
+    out: impl Write + Seek,
+    progress: &(dyn Fn(CopyStep, u64, u64) + Sync),
+    games: &dyn Fn(&str) -> Option<Entries>,
+) -> Result<Applied> {
+    let observer = Told(progress);
+    let open = Open::new(Save::from_zip(map)?, &observer)?;
+    let fit = open.fit(patch, games)?;
     let locales = (patch.source.as_str(), patch.target.as_str());
-    let (bytes, copied) = copy::write_bytes(&open.save, &open.scanned, &files, name, locales)?;
-    let applied = Applied {
-        copied,
-        unmatched,
-        missing,
-    };
-    Ok((bytes, applied))
+    let (save, scanned) = (&open.save, &open.scanned);
+    let copied = copy::write_to(save, scanned, &fit.files, name, locales, out, &observer)?;
+    Ok(fit.applied(copied))
 }
 
 // --- fingerprints -------------------------------------------------------------------
@@ -420,13 +485,18 @@ pub fn apply_zip(map: Arc<[u8]>, patch: &Patch, name: &str) -> Result<(Vec<u8>, 
 /// The fingerprint of the map at `source`, as [`super::MapInfo`] has it.
 #[cfg(feature = "native")]
 pub fn fingerprint(source: &Path) -> Result<String> {
-    let open = Open::new(Save::open(source)?)?;
+    let open = Open::new(Save::open(source)?, &Inventory)?;
     Ok(open.scanned.fingerprint(&open.languages))
 }
 
 /// The fingerprint of the map in the bytes of a zip.
 pub fn fingerprint_zip(map: Arc<[u8]>) -> Result<String> {
-    let open = Open::new(Save::from_zip(Arc::new(map))?)?;
+    fingerprint_of(Arc::new(map))
+}
+
+/// The fingerprint of the map in a zip, wherever that is.
+pub fn fingerprint_of(map: Arc<dyn Storage>) -> Result<String> {
+    let open = Open::new(Save::from_zip(map)?, &Inventory)?;
     Ok(open.scanned.fingerprint(&open.languages))
 }
 

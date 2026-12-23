@@ -22,6 +22,7 @@ native = [
     "dep:tree-sitter",
     "dep:tree-sitter-javascript",
     "dep:tree-sitter-typescript",
+    "regex/perf",
 ]
 
 [dependencies]

@@ -18,6 +18,7 @@ pub mod harvest;
 pub mod miner;
 #[cfg(feature = "native")]
 pub mod store;
+#[cfg(feature = "native")]
 pub mod vanilla;
 
 #[cfg(all(test, feature = "native"))]

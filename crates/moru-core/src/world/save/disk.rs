@@ -274,6 +274,7 @@ impl Save {
             .map(|(from, entry)| SaveFile {
                 path: slashed(&entry.path),
                 size: entry.stamp.len,
+                packed: entry.stamp.len,
                 from,
             })
             .collect();

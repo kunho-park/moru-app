@@ -28,8 +28,9 @@ pub(super) const MAX_FILE: u64 = if cfg!(test) {
     2 * 1024 * 1024 * 1024
 };
 /// Memory set aside for a file before any of it is there: a zip can claim any
-/// size.
+/// size. A larger file gets what so many times its packed bytes may be.
 const MAX_RESERVED: u64 = 16 * 1024 * 1024;
+const RESERVED_RATIO: u64 = 4;
 /// A member this large that unpacks to more than so many times its size was
 /// made to fill a disk. Region files with nothing but padding stay below.
 const LARGE: u64 = 64 * 1024 * 1024;
@@ -53,6 +54,8 @@ type Result<T, E = String> = std::result::Result<T, E>;
 pub(super) struct SaveFile {
     pub path: String,
     pub size: u64,
+    /// Its size in the zip.
+    packed: u64,
     from: usize,
 }
 
@@ -67,7 +70,7 @@ pub trait Storage: Send + Sync {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(usize::try_from(size).map_err(io::Error::other)?)?;
         inner.read_to_end(&mut bytes)?;
-        Ok(Arc::new(Held(Arc::new(bytes))))
+        Ok(Arc::new(Held::from(bytes)))
     }
 
     /// Whether the bytes are still the ones that were chosen.
@@ -87,8 +90,15 @@ impl Storage for Arc<[u8]> {
     }
 }
 
+/// Bytes in memory, once for all their readers.
 #[derive(Clone)]
-struct Held(Arc<Vec<u8>>);
+pub(super) struct Held(Arc<Vec<u8>>);
+
+impl From<Vec<u8>> for Held {
+    fn from(bytes: Vec<u8>) -> Self {
+        Held(Arc::new(bytes))
+    }
+}
 
 impl AsRef<[u8]> for Held {
     fn as_ref(&self) -> &[u8] {
@@ -362,6 +372,7 @@ impl Save {
             files.push(SaveFile {
                 path: inside.to_owned(),
                 size: member.size(),
+                packed: member.compressed_size(),
                 from,
             });
         }
@@ -370,7 +381,7 @@ impl Save {
         files.dedup_by(|later, kept| {
             let same = later.path == kept.path;
             if same {
-                (kept.size, kept.from) = (later.size, later.from);
+                (kept.size, kept.packed, kept.from) = (later.size, later.packed, later.from);
             }
             same
         });
@@ -467,6 +478,12 @@ impl Save {
         }
     }
 
+    /// How much of its zip its files take.
+    pub fn packed(&self) -> u64 {
+        let sizes = self.files.iter().map(|file| file.packed);
+        sizes.fold(0, u64::saturating_add)
+    }
+
     /// The folders of a save that has any, for an exact copy.
     pub fn directories(&self) -> Vec<&Path> {
         match &self.origin {
@@ -501,11 +518,13 @@ impl<'s> Reader<'s> {
     }
 
     pub fn read(&mut self, index: usize) -> io::Result<Vec<u8>> {
-        let size = self.save.files[index].size;
+        let SaveFile { size, packed, .. } = self.save.files[index];
         if size > MAX_FILE {
             return Err(io::Error::other("the file is too large"));
         }
-        let mut bytes = Vec::with_capacity(size.min(MAX_RESERVED) as usize);
+        let reserved = MAX_RESERVED.max(packed.saturating_mul(RESERVED_RATIO));
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size.min(reserved) as usize)?;
         self.copy(index, &mut bytes)?;
         Ok(bytes)
     }

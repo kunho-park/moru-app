@@ -232,11 +232,13 @@ fn a_map_of_things_in_things_is_read_to_its_end() {
             .iter()
             .map(|(path, nest)| (*path, nested(*nest, deep)));
         let texts: Vec<_> = texts.collect();
-        let texts: Vec<_> = texts
+        let mut texts: Vec<_> = texts
             .iter()
             .map(|(path, text)| (*path, text.as_bytes()))
             .collect();
         world.file(&format!("datapacks/deep_{deep}.zip"), zipped(&texts));
+        let words = nested(("", r#"{"a":"#, "\"Deep words\"", "}", ""), 100);
+        texts.push(("assets/p/lang/en_us.json", words.as_bytes()));
         world.file("resources.zip", zipped(&texts));
     }
 
@@ -284,6 +286,7 @@ fn a_map_of_things_in_things_is_read_to_its_end() {
         "Round and round",
         "Deep down",
         "Deep pig",
+        "Deep words",
         "Rider",
     ] {
         let read = found.iter().any(|(_, own)| own.contains(text));

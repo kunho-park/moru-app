@@ -51,6 +51,26 @@ impl<'a> Tag<'a> {
         (self.ty == 3).then(|| i32::from_be_bytes(self.bytes.try_into().expect("int tag")))
     }
 
+    /// Any whole number.
+    pub fn number(self) -> Option<i64> {
+        Some(match self.ty {
+            1 => i64::from(i8::from_be_bytes(self.bytes.try_into().ok()?)),
+            2 => i64::from(i16::from_be_bytes(self.bytes.try_into().ok()?)),
+            3 => i64::from(self.int()?),
+            4 => i64::from_be_bytes(self.bytes.try_into().ok()?),
+            _ => return None,
+        })
+    }
+
+    /// The bytes of an array's numbers.
+    pub fn array(self) -> &'a [u8] {
+        if matches!(self.ty, 7 | 11 | 12) {
+            &self.bytes[4..]
+        } else {
+            &[]
+        }
+    }
+
     pub fn double(self) -> Option<f64> {
         (self.ty == 6).then(|| f64::from_be_bytes(self.bytes.try_into().expect("double tag")))
     }

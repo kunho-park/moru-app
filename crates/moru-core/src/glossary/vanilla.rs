@@ -94,13 +94,65 @@ pub fn lang_file(locale: &str) -> Option<IndexMap<String, String>> {
 /// pieces: firework colours (`Red`), bundle states (`Empty`), pattern blurbs.
 const CONTENT_KINDS: [&str; 6] = ["block", "item", "entity", "effect", "enchantment", "biome"];
 
+/// Kinds whose one-word names are everyday words: `Infested`, `Speed` or
+/// `Plains` in a sentence are hardly ever the game's.
+const EVERYDAY_KINDS: [&str; 3] = ["effect", "enchantment", "biome"];
+
+/// What the game itself calls so is no name anybody uses for it.
+const TECHNICAL: [&str; 4] = [
+    "entity.minecraft.interaction",
+    "entity.minecraft.item",
+    "entity.minecraft.marker",
+    "entity.minecraft.player",
+];
+
+/// Other names of the game that a text uses for something else as often: a
+/// weight is `Light`, the dead are `Drowned`.
+const EVERYDAY: [&str; 30] = [
+    "block.minecraft.air",
+    "block.minecraft.barrier",
+    "block.minecraft.chain",
+    "block.minecraft.conduit",
+    "block.minecraft.crafter",
+    "block.minecraft.dropper",
+    "block.minecraft.fire",
+    "block.minecraft.light",
+    "block.minecraft.observer",
+    "block.minecraft.smoker",
+    "block.minecraft.target",
+    "block.minecraft.vault",
+    "entity.minecraft.breeze",
+    "entity.minecraft.creaking",
+    "entity.minecraft.drowned",
+    "entity.minecraft.giant",
+    "entity.minecraft.guardian",
+    "entity.minecraft.husk",
+    "entity.minecraft.painting",
+    "entity.minecraft.phantom",
+    "entity.minecraft.stray",
+    "item.minecraft.bow",
+    "item.minecraft.brush",
+    "item.minecraft.bundle",
+    "item.minecraft.filled_map",
+    "item.minecraft.lead",
+    "item.minecraft.shield",
+    "item.minecraft.sign",
+    "item.minecraft.stick",
+    "item.minecraft.string",
+];
+
 /// The game's own text in one locale, read from its bundled lang file:
 /// which texts name the game's content and which keys are the game's.
 /// Matching texts rather than derived rules also recognises synced rows,
 /// which carry no key, and rules derived from another game version.
 #[derive(Debug, Default)]
 pub struct Game {
-    names: HashSet<String>,
+    /// Each with what it names; what is listed first in [`CONTENT_KINDS`]
+    /// when it names more than one thing.
+    names: HashMap<String, usize>,
+    everyday: HashSet<String>,
+    /// The words those names are made of, lower case.
+    words: HashSet<String>,
     keys: HashSet<String>,
 }
 
@@ -111,9 +163,20 @@ impl Game {
             let mut parts = key.split('.');
             if let (Some(kind), Some("minecraft"), Some(_), None) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
-                && CONTENT_KINDS.contains(&kind)
+                && !TECHNICAL.contains(&key.as_str())
+                && let Some(kind) = CONTENT_KINDS.iter().position(|known| *known == kind)
             {
-                game.names.insert(text);
+                let words = text.split_whitespace().map(str::to_lowercase);
+                game.words.extend(words);
+                let everyday = EVERYDAY_KINDS.contains(&CONTENT_KINDS[kind])
+                    || EVERYDAY.contains(&key.as_str());
+                if everyday && !text.contains(' ') {
+                    game.everyday.insert(text.clone());
+                }
+                game.names
+                    .entry(text)
+                    .and_modify(|first| *first = kind.min(*first))
+                    .or_insert(kind);
             }
             game.keys.insert(key);
         }
@@ -123,7 +186,24 @@ impl Game {
     /// Whether `text` is the game's name for a block, item, entity, effect,
     /// enchantment or biome, not an interface string such as `Hold`.
     pub fn names(&self, text: &str) -> bool {
-        self.names.contains(text)
+        self.names.contains_key(text)
+    }
+
+    /// What `text` names in the game: `block`, `item`, `mob`, `effect`,
+    /// `enchantment` or `biome`.
+    pub fn kind(&self, text: &str) -> Option<&'static str> {
+        let kind = CONTENT_KINDS[*self.names.get(text)?];
+        Some(if kind == "entity" { "mob" } else { kind })
+    }
+
+    /// Whether the game's name `text` is a word any sentence may use.
+    pub fn is_everyday(&self, text: &str) -> bool {
+        self.everyday.contains(text)
+    }
+
+    /// Whether some name of the game has `word`, in lower case, in it.
+    pub fn uses(&self, word: &str) -> bool {
+        self.words.contains(word)
     }
 
     /// Whether `key` is one of the game's own keys rather than a mod's.
@@ -252,6 +332,7 @@ pub fn build_rules_controlled(
                 origin: TermOrigin::Vanilla,
                 from_mod: false,
                 key_scope: term.key_scope,
+                note: None,
             })
             .collect(),
     )

@@ -13,30 +13,47 @@ pub(super) struct Piece<N> {
     pub node: Option<N>,
 }
 
+/// What a text beside the message is to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Beside {
+    /// It shows under the pointer.
+    Hover,
+    /// The game puts it into a translation of its own.
+    Argument,
+    /// It stands between the names a selector finds.
+    Separator,
+}
+
+type Flow<N> = (Vec<Piece<N>>, Option<Beside>);
+
 /// The message itself, then the texts beside it.
-pub(super) fn read<N: Node>(component: N) -> Parse<Vec<Vec<Piece<N>>>> {
-    let mut beside = vec![component];
+pub(super) fn read<N: Node>(component: N) -> Parse<Vec<Flow<N>>> {
+    let mut beside = vec![(component, None)];
     let mut flows = Vec::new();
-    while let Some(&next) = beside.get(flows.len()) {
+    while let Some(&(next, kind)) = beside.get(flows.len()) {
         let mut flow = Vec::new();
         walk(next, &mut flow, &mut beside)?;
-        flows.push(flow);
+        flows.push((flow, kind));
     }
     Ok(flows)
 }
 
-fn walk<N: Node>(node: N, flow: &mut Vec<Piece<N>>, beside: &mut Vec<N>) -> Parse<()> {
+type Later<N> = Vec<(N, Option<Beside>)>;
+
+fn walk<N: Node>(node: N, flow: &mut Vec<Piece<N>>, beside: &mut Later<N>) -> Parse<()> {
     match node.kind() {
         Kind::String => push(node, None, flow),
         Kind::List => node.items(&mut |item| walk(item, flow, beside)),
         Kind::Object => {
             let parts = component::parts(node)?;
+            let [text] = node.fields(["text"])?;
+            let filled = parts.filled || text.is_some_and(|text| text.kind() == Kind::Other);
             if let Some(text) = parts
                 .text
                 .map_or_else(|| prose(node), |text| Ok(Some(text)))?
             {
                 push(text, event(node)?, flow)?;
-            } else if parts.filled {
+            } else if filled {
                 flow.push(Piece {
                     part: Part::Value,
                     node: None,
@@ -47,15 +64,24 @@ fn walk<N: Node>(node: N, flow: &mut Vec<Piece<N>>, beside: &mut Vec<N>) -> Pars
             }
             if let Some(with) = parts.with {
                 with.items(&mut |item| {
-                    beside.push(item);
+                    beside.push((item, Some(Beside::Argument)));
                     Ok(())
                 })?;
             }
-            beside.extend(parts.separator);
-            beside.extend(parts.hover.into_iter().flatten());
+            let separator = parts.separator.map(|text| (text, Some(Beside::Separator)));
+            beside.extend(separator);
+            let hover = parts.hover.into_iter().flatten();
+            beside.extend(hover.map(|text| (text, Some(Beside::Hover))));
             Ok(())
         }
-        Kind::Other => Ok(()),
+        // A number, or whatever a macro puts there.
+        Kind::Other => {
+            flow.push(Piece {
+                part: Part::Value,
+                node: None,
+            });
+            Ok(())
+        }
     }
 }
 

@@ -210,6 +210,10 @@ pub(super) struct Approved {
     pub(super) over_usd: Option<f64>,
     #[serde(default)]
     pub(super) was: Was,
+    /// Its reviewers are to read again what they read before. Off again once
+    /// they do: a run that stops then goes on with the rest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) again: bool,
 }
 
 /// What a job was before the run the person asked for.
@@ -253,6 +257,7 @@ impl Approved {
             scope: scope.cloned().unwrap_or_default(),
             over_usd: None,
             was: Was::Unfinished,
+            again: false,
         }
     }
 

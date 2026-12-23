@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use moru_core::glossary::{TermOrigin, TermRule};
 use moru_translate::JobState;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::*;
 use crate::jobs::Order;
@@ -87,34 +87,24 @@ fn model(sent: &Mutex<Vec<String>>) -> impl FnMut(&str, &[u8]) -> String + '_ {
         assert_eq!(first, "POST /api/chat HTTP/1.1");
         let request: Value = serde_json::from_slice(body).unwrap();
         let user = request["messages"][1]["content"].as_str().unwrap();
-        let field = |name: &str| {
-            let rest = user.split_once(&format!("[[ ## {name} ## ]]\n")).unwrap().1;
-            rest.split_once("\n\n[[ ## ")
-                .map_or(rest, |(value, _)| value)
-                .to_owned()
-        };
-        let glossary = field("glossary");
+        let names = |line: &&str| line.contains(" → ");
+        let glossary: Vec<&str> = user.lines().filter(names).collect();
         let reading = |term: &str| {
-            let (_, rest) = glossary
-                .split_once(&format!("- **{term}** → **"))
-                .unwrap_or_else(|| panic!("no reading for {term}: {glossary}"));
-            rest.split_once("**").unwrap().0.to_owned()
+            let line = glossary
+                .iter()
+                .find_map(|line| line.strip_prefix(&format!("{term} → ")));
+            line.unwrap_or_else(|| panic!("no reading for {term}: {glossary:?}"))
         };
-        let entries: Map<String, Value> =
-            serde_json::from_str(field("entries").lines().next().unwrap()).unwrap();
-        let translations: Map<String, Value> = entries
-            .keys()
-            .map(|key| {
-                let text = match key.as_str() {
-                    "gui.fixture.ward" => format!("{} 충전", reading("Aether Ward")),
-                    "gui.fixture.kiln" => format!("{} 관리", reading("Rune Kiln")),
-                    other => panic!("unexpected entry {other}"),
-                };
-                (key.clone(), json!(text))
-            })
-            .collect();
-        lock(sent).push(glossary);
-        let content = json!({"translations": translations}).to_string();
+        let content = crate::jobs::fixtures::reply_to(&request, |row| {
+            if row.text.contains("Aether Ward") {
+                format!("{} 충전", reading("Aether Ward"))
+            } else {
+                format!("{} 관리", reading("Rune Kiln"))
+            }
+        });
+        if user.contains("\nTranslate ") {
+            lock(sent).push(glossary.join("\n"));
+        }
         format!(
             "{}\n",
             json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"})
@@ -155,13 +145,10 @@ async fn a_fresh_job_takes_in_community_terms_once_and_the_persons_rows_win() {
             };
             // The person's reading beats the community's, which beats a mined one.
             assert!(
-                glossary.contains("- **Aether Ward** → **에테르 수호막**"),
+                glossary.contains("Aether Ward → 에테르 수호막"),
                 "{glossary}"
             );
-            assert!(
-                glossary.contains("- **Rune Kiln** → **룬 가마**"),
-                "{glossary}"
-            );
+            assert!(glossary.contains("Rune Kiln → 룬 가마"), "{glossary}");
             assert!(
                 !glossary.contains("에테르 결계") && !glossary.contains("룬 화로"),
                 "{glossary}"
@@ -231,7 +218,7 @@ async fn a_resumed_job_keeps_its_saved_glossary_and_reads_nothing() {
         let done = go_on(&wb, &paused.id, Order::default()).await;
         assert_eq!(done.state, JobState::Completed);
         assert_eq!(lock(&calls).len(), 4);
-        assert!(lock(&sent)[0].contains("- **Rune Kiln** → **룬 가마**"));
+        assert!(lock(&sent)[0].contains("Rune Kiln → 룬 가마"));
     };
     tokio::select! {
         () = serve(model_socket, "200 OK", "application/x-ndjson", model(&sent)) => unreachable!(),
@@ -256,13 +243,10 @@ async fn a_failing_site_never_fails_the_job() {
         // The run went on with the person's rows alone.
         let glossary = lock(&sent)[0].clone();
         assert!(
-            glossary.contains("- **Aether Ward** → **에테르 수호막**"),
+            glossary.contains("Aether Ward → 에테르 수호막"),
             "{glossary}"
         );
-        assert!(
-            glossary.contains("- **Rune Kiln** → **룬 화로**"),
-            "{glossary}"
-        );
+        assert!(glossary.contains("Rune Kiln → 룬 화로"), "{glossary}");
         // A failed read waits as long as a finished one.
         assert_eq!(start(&wb).await.state, JobState::Completed);
         assert_eq!(lock(&calls).len(), 1);

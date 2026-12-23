@@ -24,7 +24,7 @@ use moru_core::scene::Scene;
 use moru_core::tm::Tm;
 use serde_json::json;
 
-use crate::brief::Brief;
+use crate::brief::{self, Brief, BriefRun};
 use crate::context;
 use crate::finish::{self, Finishing};
 use crate::job::{
@@ -36,9 +36,11 @@ use crate::lane::{
     Stats, Stop, TransportPolicy,
 };
 use crate::model::TranslationModel;
+use crate::model::probe::Probe;
 use crate::previous::Previous;
 use crate::result;
-use crate::sources::{TermSource, TmMemory};
+use crate::review::{Review, ReviewError};
+use crate::sources::{TermSource, TmMemory, glossary_version};
 use crate::terms::curate::{CurateRun, curate_job};
 use crate::terms::{LedgerEntry, TermLog};
 
@@ -170,6 +172,8 @@ pub async fn run_job_with_terms(
     let source = Source {
         files: run.files,
         scenes: &[],
+        pack: None,
+        again: false,
         words: Words::Ready {
             terms: run.terms,
             memory: run.memory,
@@ -229,6 +233,28 @@ pub struct PackFacts {
     pub mods: Vec<String>,
 }
 
+impl PackFacts {
+    /// What the scan shows. A launcher may know a better `name`, and what
+    /// the pack is about.
+    pub fn of(scan: &ScanResult) -> PackFacts {
+        let folder = || Path::new(&scan.modpack_path).file_name()?.to_str();
+        let name = scan
+            .map
+            .as_ref()
+            .map(|map| map.name.as_str())
+            .or_else(folder);
+        PackFacts {
+            name: name.unwrap_or_default().to_owned(),
+            mods: scan
+                .mods
+                .iter()
+                .filter_map(|jar| jar.name.clone())
+                .collect(),
+            ..PackFacts::default()
+        }
+    }
+}
+
 /// What a whole run works on.
 pub struct WholeRun<'a> {
     /// What the job translates, its scope applied.
@@ -237,6 +263,9 @@ pub struct WholeRun<'a> {
     pub scenes: &'a [Scene],
     /// What the pack says about itself, for its brief.
     pub pack: Option<&'a PackFacts>,
+    /// Have a job that was reviewed before read over once more. One that never
+    /// was, or whose review could not read everything, needs no asking.
+    pub again: bool,
     pub glossary: JobGlossary,
     /// Where curated terms are kept for the person's next jobs.
     pub store: Option<&'a GlossaryStore>,
@@ -262,10 +291,46 @@ pub struct Crew<'a> {
     pub merger: Option<&'a dyn TranslationModel>,
 }
 
+/// The crew of a run nobody asked for just now: each one's first call finds
+/// out whether its provider takes calls again.
+struct Probes<'a> {
+    translator: Probe<&'a dyn TranslationModel>,
+    terms: Option<Probe<&'a dyn TranslationModel>>,
+    reviewer: Option<Probe<&'a dyn TranslationModel>>,
+    merger: Option<Probe<&'a dyn TranslationModel>>,
+}
+
+impl<'a> Probes<'a> {
+    fn of(crew: Crew<'a>, control: &JobControl) -> Self {
+        let probe = |model| Probe::new(model, control.clone());
+        Probes {
+            translator: probe(crew.translator),
+            terms: crew.terms.map(probe),
+            reviewer: crew.reviewer.map(probe),
+            merger: crew.merger.map(probe),
+        }
+    }
+
+    fn crew(&self) -> Crew<'_> {
+        fn member<'p>(
+            probe: &'p Option<Probe<&dyn TranslationModel>>,
+        ) -> Option<&'p dyn TranslationModel> {
+            probe.as_ref().map(|probe| probe as _)
+        }
+        Crew {
+            translator: &self.translator,
+            terms: member(&self.terms),
+            reviewer: member(&self.reviewer),
+            merger: member(&self.merger),
+        }
+    }
+}
+
 /// Run `job` to its end, from wherever it stands: a new one, one that
 /// stopped or was killed in any part, or a finished one whose options ask
-/// for a review it never had. A run that ends early says why in its outcome
-/// and leaves everything it paid for in the job's folder.
+/// for a review. A finished one with nothing left to do stays as it is. A
+/// run that ends early says why in its outcome and leaves everything it paid
+/// for in the job's folder.
 pub async fn run_whole_job(
     job: &mut JobDir,
     run: WholeRun<'_>,
@@ -274,6 +339,8 @@ pub async fn run_whole_job(
     let source = Source {
         files: run.files,
         scenes: run.scenes,
+        pack: run.pack,
+        again: run.again,
         words: Words::Job {
             glossary: run.glossary,
             store: run.store,
@@ -299,10 +366,13 @@ pub fn checkpoint_header(record: &JobRecord) -> serde_json::Value {
 struct Source<'a> {
     files: &'a [LaneFile],
     scenes: &'a [Scene],
+    pack: Option<&'a PackFacts>,
+    again: bool,
     words: Words<'a>,
 }
 
 /// What a run's lines are held to and what it remembers.
+#[allow(clippy::large_enum_variant)] // One a run, handed on once.
 enum Words<'a> {
     Ready {
         terms: &'a dyn TermSource,
@@ -378,11 +448,21 @@ async fn pipeline(
     meter.attach(&job.checkpoint);
     let started = Instant::now();
     let before = meter.totals();
-    let told = Told::new(events);
+    let spent = match fresh {
+        true => UsageTotals::default(),
+        false => job.checkpoint.load().map_or_default(|state| state.usage),
+    };
+    let told = Told::new(events, || {
+        let mut total = spent;
+        total.add(&meter.totals().since(&before));
+        total
+    });
+    let probes = control.is_trying().then(|| Probes::of(crew, control));
     let stages = Stages {
         job: job.handle(),
         fresh,
-        crew,
+        again: source.again,
+        crew: probes.as_ref().map_or(crew, Probes::crew),
         control,
         told: &told,
         events: &|event| told.hear(event),
@@ -524,6 +604,8 @@ struct Stages<'a> {
     /// files; the record is the run's to save.
     job: JobDir,
     fresh: bool,
+    /// Its rows are to be read once more.
+    again: bool,
     crew: Crew<'a>,
     control: &'a JobControl,
     told: &'a Told<'a>,
@@ -538,7 +620,9 @@ impl Stages<'_> {
         let Source {
             files,
             scenes,
+            pack,
             words,
+            ..
         } = source;
         let stop = || self.control.is_stopping();
         let previous = Previous::load(&self.job.dir)?;
@@ -559,6 +643,29 @@ impl Stages<'_> {
             (true, Some(_)) => Before::Whole,
         };
         let stopped = |stop| self.stopped(stop, before);
+        // A row an earlier version keeps counts as installed: its names bind
+        // the new rows, and nothing about it is asked again.
+        let installed = previous
+            .as_ref()
+            .filter(|previous| previous.reused() > 0)
+            .map(|previous| previous.as_installed(files));
+        let open = installed.as_deref().unwrap_or(files);
+        let wanted = settled.is_none() && matches!(words, Words::Job { .. });
+        // Nor about one the memory answers.
+        let remembered = match &words {
+            Words::Job {
+                glossary: JobGlossary::Fresh { terms, .. },
+                memory: Some(memory),
+                ..
+            } if wanted => self.remembered(open, terms, memory),
+            _ => None,
+        };
+        let open = remembered.as_deref().unwrap_or(open);
+        let scenes = context::scenes(files, scenes);
+        let brief = match self.brief(open, &scenes, pack, wanted).await {
+            Ok(brief) => brief,
+            Err(pause) => return Ok(stopped(self.paused(pause))),
+        };
         let (glossary, keyed);
         let mut keeps = None;
         let (terms, memory): (&dyn TermSource, Option<&TmMemory>) = match words {
@@ -573,11 +680,11 @@ impl Stages<'_> {
                     JobGlossary::Fresh { terms, .. }
                         if self.job.record.options.curate_terms && settled.is_none() =>
                     {
-                        let curated =
-                            match self.curate(terms, files, previous.as_ref(), store).await? {
-                                Ok(curated) => curated,
-                                Err(stop) => return Ok(stopped(stop)),
-                            };
+                        let brief = brief.as_ref();
+                        let curated = match self.curate(terms, open, &scenes, brief, store).await? {
+                            Ok(curated) => curated,
+                            Err(stop) => return Ok(stopped(stop)),
+                        };
                         // The journal has its decisions now.
                         replayed = self.replay()?;
                         curated
@@ -618,8 +725,16 @@ impl Stages<'_> {
         let outcome = match settled {
             Some(outcome) => outcome,
             None => {
-                self.translate(files, terms, memory, previous.as_ref(), &state, counted)
-                    .await?
+                self.translate(
+                    files,
+                    &scenes,
+                    brief.as_ref(),
+                    terms,
+                    memory,
+                    previous.as_ref(),
+                    &state,
+                )
+                .await?
             }
         };
         if outcome.stop != Stop::Completed {
@@ -629,14 +744,14 @@ impl Stages<'_> {
             let stop = self.asked_to_stop();
             return Ok(ended(LaneOutcome { stop, ..outcome }));
         }
-        let review = finish::Review::of(self.job.record.options.review, state, translated);
-        let scenes = context::scenes(files, scenes);
+        let depth = self.job.record.options.review;
+        let review = finish::Review::of(depth, state, translated, self.again);
         let reviewer = self.crew.reviewer.unwrap_or(self.crew.translator);
         let finishing = Finishing {
             job: &self.job,
             files,
             scenes: &scenes,
-            brief: brief_text(&self.job),
+            brief: brief.map(|brief| brief.text()),
             terms,
             memory,
             store: keeps,
@@ -649,6 +764,36 @@ impl Stages<'_> {
             before: self.before,
         };
         Ok(ended(finishing.run(outcome, review).await?))
+    }
+
+    /// `files` with the lines the memory answers under `terms` as installed;
+    /// `None` when it answers none.
+    fn remembered(
+        &self,
+        files: &[LaneFile],
+        terms: &RunGlossary,
+        memory: &Tm,
+    ) -> Option<Vec<LaneFile>> {
+        let version = glossary_version(terms.rules());
+        let answers: Vec<Entries> = files
+            .iter()
+            .map(|file| {
+                let open = file.source.iter();
+                let open = open.filter(|(key, _)| !file.existing.contains_key(*key));
+                let open = open.map(|(key, text)| (key.as_str(), text.as_str()));
+                memory.lookup_many(&terms.pair, open, &version)
+            })
+            .collect::<Result<_, _>>()
+            .ok()?;
+        if answers.iter().all(|answers| answers.is_empty()) {
+            return None;
+        }
+        let known = files.iter().zip(answers).map(|(file, answers)| {
+            let mut file = file.clone();
+            file.existing.extend(answers);
+            file
+        });
+        Some(known.collect())
     }
 
     fn replay(&self) -> Result<Replayed, JobError> {
@@ -671,26 +816,49 @@ impl Stages<'_> {
         })
     }
 
+    /// The brief of an earlier run, or, when `wanted`, a new one. One that
+    /// can't be read is none.
+    async fn brief(
+        &self,
+        files: &[LaneFile],
+        scenes: &[Scene],
+        pack: Option<&PackFacts>,
+        wanted: bool,
+    ) -> Result<Option<Brief>, Pause> {
+        let saved = Brief::load(&self.job).ok().flatten();
+        if saved.is_some() || !wanted {
+            return Ok(saved);
+        }
+        let run = BriefRun {
+            files,
+            scenes,
+            pack,
+            model: self.crew.terms.unwrap_or(self.crew.translator),
+            control: self.control,
+            events: self.events,
+            transport: &self.transport,
+        };
+        brief::write(&self.job, run).await
+    }
+
     /// Curate a fresh job's vocabulary: the rules it adds to the glossary,
     /// or why the run stops.
     async fn curate(
         &self,
         base: &RunGlossary,
         files: &[LaneFile],
-        previous: Option<&Previous>,
+        scenes: &[Scene],
+        brief: Option<&Brief>,
         store: Option<&GlossaryStore>,
     ) -> Result<Result<Vec<TermRule>, Stop>, JobError> {
-        // A row an earlier version keeps counts as installed: its names bind
-        // the new rows, and it is not settled again.
-        let installed = previous
-            .filter(|previous| previous.reused() > 0)
-            .map(|previous| previous.as_installed(files));
         let mut job = self.job.handle();
         let curation = curate_job(
             &mut job,
             base,
             CurateRun {
-                files: installed.as_deref().unwrap_or(files),
+                files,
+                scenes,
+                brief,
                 model: self.crew.terms.unwrap_or(self.crew.translator),
                 control: self.control,
                 events: self.events,
@@ -708,20 +876,22 @@ impl Stages<'_> {
         })
     }
 
-    /// Translate what is left. `counted` is the run's meter so far.
+    /// Translate what is left.
+    #[allow(clippy::too_many_arguments)]
     async fn translate(
         &self,
         files: &[LaneFile],
+        scenes: &[Scene],
+        brief: Option<&Brief>,
         terms: &dyn TermSource,
         memory: Option<&TmMemory>,
         previous: Option<&Previous>,
         state: &CheckpointState,
-        counted: UsageTotals,
     ) -> Result<LaneOutcome, JobError> {
         let control = self.control;
         let job = &self.job;
         // Unreadable, its history stays for the review desk to report.
-        let held = crate::review::Review::new(job).held().unwrap_or_default();
+        let held = Review::new(job).held().unwrap_or_default();
         let log = TermLog::open(&job.dir);
         let mut options = job.record.options.clone();
         if let Some(limit) = control.concurrency() {
@@ -743,8 +913,10 @@ impl Stages<'_> {
             Some(&job.checkpoint),
             Some(state),
         )
+        .with_scenes(scenes)
+        .with_brief(brief)
         .with_terms(self.crew.terms, Some(&log))
-        .with_spent(counted.since(&self.before))
+        .with_spent(control.meter().totals().since(&self.before))
         .with_previous(previous)
         .with_held(Some(&held));
         let outcome = {
@@ -765,7 +937,7 @@ impl Stages<'_> {
         // A try that got nothing leaves the last result standing.
         let settled = outcome.stop == Stop::Completed;
         if settled || (outcome.has_result() && !control.is_trying()) {
-            result::write(job, &outcome, lane.artifact())?;
+            result::write(job, &outcome)?;
         }
         Ok(outcome)
     }
@@ -775,7 +947,10 @@ impl Stages<'_> {
         if self.control.is_cancelled() {
             return Stop::Cancelled;
         }
-        let pause = by_hand();
+        self.paused(by_hand())
+    }
+
+    fn paused(&self, pause: Pause) -> Stop {
         (self.events)(&LaneEvent::Paused {
             pause: pause.clone(),
         });
@@ -797,19 +972,6 @@ impl Stages<'_> {
     }
 }
 
-/// The job's brief as its reviewers get it. One that can't be read is none.
-fn brief_text(job: &JobDir) -> Option<String> {
-    let brief = Brief::load(job).ok().flatten()?;
-    let mut text = brief.about;
-    for voice in brief.voices {
-        text.push_str(&format!("\n{}: {}", voice.who, voice.how));
-    }
-    for rule in brief.rules {
-        text.push_str(&format!("\n- {rule}"));
-    }
-    Some(text)
-}
-
 fn preparing(phase: &'static str) -> LaneEvent {
     LaneEvent::Preparing {
         phase,
@@ -822,6 +984,8 @@ fn preparing(phase: &'static str) -> LaneEvent {
 /// and remembers the last request's number: every part counts on from it.
 struct Told<'a> {
     sink: EventSink<'a>,
+    /// What the job used so far. Each part only knows its own calls.
+    used: Box<dyn Fn() -> UsageTotals + Send + Sync + 'a>,
     requests: AtomicU64,
     lines: Mutex<Lines>,
 }
@@ -833,25 +997,25 @@ struct Lines {
 }
 
 impl<'a> Told<'a> {
-    fn new(sink: EventSink<'a>) -> Self {
+    fn new(sink: EventSink<'a>, used: impl Fn() -> UsageTotals + Send + Sync + 'a) -> Self {
         Told {
             sink,
+            used: Box::new(used),
             requests: AtomicU64::new(0),
             lines: Mutex::default(),
         }
     }
 
     fn hear(&self, event: &LaneEvent) {
+        if matches!(event, LaneEvent::Usage { .. }) {
+            let usage = (self.used)();
+            return (self.sink)(&LaneEvent::Usage { usage });
+        }
         let stage = match event {
             LaneEvent::BatchStarted { request_id, .. } => {
                 self.requests.fetch_max(*request_id, Ordering::Relaxed);
                 None
             }
-            LaneEvent::Preparing {
-                phase: "terms",
-                done: Some(done),
-                total: Some(total),
-            } => Some((Stage::Terms, *done, *total)),
             LaneEvent::Progress { file, done, .. } => {
                 let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
                 lines.done.insert(file.clone(), *done);
@@ -918,25 +1082,29 @@ pub fn file_outputs(entries: &[EntryResult], files: &[LaneFile], model: &str) ->
     outputs.into_values().collect()
 }
 
-/// Write the resource pack and overrides for a run, `moru.lock` beside them.
+/// Write the resource pack and the overrides `job` delivers, `moru.lock`
+/// beside them.
 pub fn export(
-    job: &JobRecord,
+    job: &JobDir,
     out: &str,
-    glossary: Option<String>,
-    entries: &[EntryResult],
     files: &[LaneFile],
-) -> std::io::Result<GenerationResult> {
-    let mut config = OutputConfig::new(&job.modpack, out);
-    config.source_locale.clone_from(&job.source);
-    config.target_locale.clone_from(&job.target);
-    config.model = Some(job.model.clone());
-    config.glossary = glossary;
+) -> Result<GenerationResult, ReviewError> {
+    let record = &job.record;
+    let options = &record.options;
+    let pair = LangPair::new(&record.source, &record.target);
+    let mut config = OutputConfig::new(&record.modpack, out);
+    config.source_locale.clone_from(&record.source);
+    config.target_locale.clone_from(&record.target);
+    config.model = Some(record.model.clone());
+    config.glossary = job
+        .load_glossary(&pair)?
+        .map(|terms| glossary_version(terms.rules()));
     config
         .minecraft_version
-        .clone_from(&job.options.minecraft_version);
+        .clone_from(&options.minecraft_version);
     config.pack_format = output::pack_format_for_minecraft_version(
-        job.options.minecraft_version.as_deref(),
+        options.minecraft_version.as_deref(),
         config.pack_format,
     );
-    output::generate(&config, &file_outputs(entries, files, &job.model))
+    Review::new(job).materialize(&config, files)
 }

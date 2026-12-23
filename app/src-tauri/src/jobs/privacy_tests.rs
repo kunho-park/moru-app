@@ -104,41 +104,22 @@ fn model_reply(first: &str, body: &[u8]) -> String {
     assert_eq!(first, "POST /api/chat HTTP/1.1");
     let request: Value = serde_json::from_slice(body).unwrap();
     assert_eq!(request["model"], "fixture");
-    let user = request["messages"][1]["content"].as_str().unwrap();
-    // New jobs curate terms first and may ask about them; nothing to decide here.
-    let desk = if user.contains("[[ ## candidates ## ]]") {
-        Some(json!({"term_rules": []}))
-    } else if user.contains("[[ ## questions ## ]]") {
-        Some(json!({"answers": {}}))
-    } else {
-        None
-    };
-    if let Some(content) = desk {
-        return format!(
-            "{}\n",
-            json!({"model": "fixture", "message": {"role": "assistant", "content": content.to_string()}, "done": true, "done_reason": "stop"})
-        );
-    }
-    let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
-    let entries: Value = serde_json::from_str(entries.lines().next().unwrap()).unwrap();
-    let translations = if entries == json!({"item.fixture.compass": "Trail Compass"}) {
-        json!({"item.fixture.compass": "탐험 나침반"})
-    } else {
-        assert_eq!(entries, json!({"gui.fixture.map": "Open the map"}));
-        json!({"gui.fixture.map": "지도 열기"})
-    };
-    let content = json!({"translations": translations}).to_string();
+    let content = super::fixtures::reply_to(&request, |row| match row.text.as_str() {
+        "Trail Compass" => "탐험 나침반".into(),
+        "Open the map" => "지도 열기".into(),
+        other => panic!("{other} is no text of the pack"),
+    });
     format!(
         "{}\n",
         json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"})
     )
 }
 
-/// Pause every run at its first translation call.
-fn pause_on_batch(wb: &Workbench) -> Heard {
+/// Pause every run as it begins, before anything is sent.
+fn pause_at_once(wb: &Workbench) -> Heard {
     let controls = wb.clone();
     react(wb, move |event| {
-        if event["message"]["event"] == "batch_started" {
+        if event["message"]["event"] == "job" {
             controls.pause_job(event["id"].as_str().unwrap()).unwrap();
         }
     })
@@ -166,7 +147,6 @@ async fn restart_private_job(withdrawn: bool) {
     let pack = temp.path().canonicalize().unwrap().join("fixture");
     let mods = pack.join("mods");
     fs::create_dir_all(&mods).unwrap();
-    // One name-defining entry and one ordinary entry force two separate model waves.
     let mut members = vec![NewMember {
         name: "assets/fixture/lang/en_us.json",
         data: br#"{"item.fixture.compass":"Trail Compass","gui.fixture.map":"Open the map"}"#,
@@ -210,10 +190,9 @@ async fn restart_private_job(withdrawn: bool) {
                 ..Settings::default()
             };
             wb.save_settings(settings.clone()).await.unwrap();
-            let heard = pause_on_batch(&wb);
+            pause_at_once(&wb);
             let paused = run(&wb, sharing(withdrawn)).await;
             assert_eq!(paused.state, JobState::Paused);
-            assert_eq!(stats(&heard)["pending_entries"], 1);
             assert_eq!(paused.auto_publish, withdrawn);
             // Off and on again: what was started before stays here.
             settings.auto_upload = false;
@@ -321,10 +300,9 @@ async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
                 ..Settings::default()
             };
             wb.save_settings(settings.clone()).await.unwrap();
-            let heard = pause_on_batch(&wb);
+            pause_at_once(&wb);
             let paused = run(&wb, Order::default()).await;
             assert_eq!(paused.state, JobState::Paused);
-            assert_eq!(stats(&heard)["pending_entries"], 1);
             let id = paused.id;
             if legacy {
                 let job = wb.open_job(&id).unwrap();
@@ -343,11 +321,7 @@ async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
             let done = go_on(&reopened, &id, Order::default()).await;
             assert_eq!(done.state, JobState::Completed);
             assert_eq!(done.reasoning_effort, chosen);
-            assert_eq!(
-                stats(&heard)["usage"]["calls"],
-                1,
-                "resume didn't repay the first call"
-            );
+            assert_eq!(stats(&heard)["usage"]["calls"], 1, "one call translates it");
             assert_eq!(
                 reopened
                     .open_job(&id)
@@ -357,8 +331,7 @@ async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
                     .compact_short_batches,
                 !legacy
             );
-            // The first run curates its terms before its batch, at the same effort.
-            assert_eq!(*lock(&sent), vec![chosen.map(|e| json!(e)); 3]);
+            assert_eq!(*lock(&sent), vec![chosen.map(|e| json!(e))]);
         };
         tokio::select! {
             () = provider => unreachable!(),
@@ -713,18 +686,10 @@ async fn translating_failed_rows_again_keeps_every_slice_that_finished() {
         assert_eq!(path, "POST /api/chat HTTP/1.1");
         *lock(&calls) += 1;
         let request: Value = serde_json::from_slice(body).unwrap();
-        let user = request["messages"][1]["content"].as_str().unwrap();
-        let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
-        let entries: serde_json::Map<String, Value> =
-            serde_json::from_str(entries.lines().next().unwrap()).unwrap();
-        let translations: serde_json::Map<String, Value> = entries
-            .into_iter()
-            .map(|(key, source)| {
-                let door = source.as_str().unwrap().rsplit(' ').next().unwrap();
-                (key, json!(format!("{door}번 문 열기")))
-            })
-            .collect();
-        let content = json!({"translations": translations}).to_string();
+        let content = super::fixtures::reply_to(&request, |row| {
+            let door = row.text.rsplit(' ').next().unwrap();
+            format!("{door}번 문 열기")
+        });
         format!(
             "{}\n",
             json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"})
@@ -943,21 +908,19 @@ fn failed_doors(wb: &Workbench, root: &Path, id: &str, model: &str, fallbacks: &
 fn door_batch(body: &[u8]) -> (String, String, String) {
     let request: Value = serde_json::from_slice(body).unwrap();
     let user = request["messages"][1]["content"].as_str().unwrap();
-    let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
-    let entries: serde_json::Map<String, Value> =
-        serde_json::from_str(entries.lines().next().unwrap()).unwrap();
-    let (key, source) = entries.into_iter().next().unwrap();
+    let source = moru_translate::prompt::asked(user).remove(0).text;
     let model = request["model"].as_str().unwrap().to_owned();
-    (model, key, source.as_str().unwrap().to_owned())
+    let door = source.rsplit(' ').next().unwrap();
+    (model, format!("gui.fixture.door{door}"), source)
 }
 
 /// The answer translating that door, or the error the provider gives.
-fn door_reply(key: &str, source: &str, error: Option<&str>) -> String {
+fn door_reply(source: &str, error: Option<&str>) -> String {
     if let Some(error) = error {
         return format!("{}\n", json!({ "error": error }));
     }
     let door = source.rsplit(' ').next().unwrap();
-    let content = json!({"translations": {key: format!("{door}번 문 열기")}}).to_string();
+    let content = json!({"1": format!("{door}번 문 열기")}).to_string();
     format!(
         "{}\n",
         json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"})
@@ -1017,7 +980,7 @@ async fn a_retranslation_out_of_quota_hands_the_rest_to_the_review_fallback() {
         let (model, key, source) = door_batch(body);
         lock(&calls).push(format!("{model} {key}"));
         let spent = (model == "reviewer").then_some("insufficient_quota");
-        door_reply(&key, &source, spent)
+        door_reply(&source, spent)
     });
     let scenario = async {
         let (preview, events, switches) = retranslate_failed(&wb, "quota").await;
@@ -1076,7 +1039,7 @@ async fn without_a_review_model_the_jobs_own_chain_moves_on_quota_never_on_a_ref
             ("fixture", "gui.fixture.door3") => Some("insufficient_quota"),
             _ => None,
         };
-        door_reply(&key, &source, error)
+        door_reply(&source, error)
     });
     let scenario = async {
         let (preview, events, switches) = retranslate_failed(&wb, "own").await;
@@ -1151,24 +1114,10 @@ async fn a_folder_without_a_name_is_shared_only_once_the_person_names_it() {
 fn echo_reply(first: &str, body: &[u8]) -> String {
     assert_eq!(first, "POST /api/chat HTTP/1.1");
     let request: Value = serde_json::from_slice(body).unwrap();
-    let user = request["messages"][1]["content"].as_str().unwrap();
-    let content = if user.contains("[[ ## candidates ## ]]") {
-        json!({"term_rules": []})
-    } else if user.contains("[[ ## questions ## ]]") {
-        json!({"answers": {}})
-    } else {
-        let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
-        let entries: serde_json::Map<String, Value> =
-            serde_json::from_str(entries.lines().next().unwrap()).unwrap();
-        let translations: serde_json::Map<String, Value> = entries
-            .into_iter()
-            .map(|(key, source)| (key, format!("번역 {}", source.as_str().unwrap()).into()))
-            .collect();
-        json!({"translations": translations})
-    };
+    let content = super::fixtures::reply_to(&request, |row| format!("번역 {}", row.text));
     format!(
         "{}\n",
-        json!({"model": "fixture", "message": {"role": "assistant", "content": content.to_string()}, "done": true, "done_reason": "stop"})
+        json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"})
     )
 }
 

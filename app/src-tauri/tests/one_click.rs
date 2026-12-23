@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use moru_translate::model::user_fields;
+use moru_translate::prompt;
 use serde_json::{Map, Value, json};
 
 /// The request the app is killed at: it never gets an answer.
@@ -32,7 +32,6 @@ struct World {
     stall: Option<(Part, usize)>,
     stalled: bool,
     translated: Vec<String>,
-    reviews: usize,
     registered: Vec<Value>,
 }
 
@@ -77,14 +76,11 @@ fn serve(mut stream: TcpStream, world: &(Mutex<World>, Condvar), origin: &str) -
     let (method, path, body) = read_request(&stream)?;
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
     let messages = body["messages"].as_array();
-    let system = said(messages.and_then(|all| all.first()));
     let user = said(messages.and_then(|all| all.last()));
     let part = match (method.as_str(), path.as_str()) {
         ("PUT", _) => Some(Part::Upload),
         ("POST", "/api/translations") => Some(Part::Register),
-        _ if system.starts_with("You check a finished translation") => Some(Part::Review),
-        _ if user.contains("[[ ## entries ## ]]") => Some(Part::Translate),
-        _ => None,
+        _ => asks(user),
     };
     let stalls = {
         let mut now = world.0.lock().unwrap();
@@ -112,7 +108,7 @@ fn serve(mut stream: TcpStream, world: &(Mutex<World>, Condvar), origin: &str) -
     }
     let reply = match (method.as_str(), path.as_str()) {
         ("POST", "/api/chat") => {
-            let content = answer(system, user, &mut world.0.lock().unwrap())?;
+            let content = answer(user, &mut world.0.lock().unwrap());
             let done = json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"});
             return respond(&mut stream, 200, &format!("{done}\n"));
         }
@@ -151,31 +147,34 @@ fn said(message: Option<&Value>) -> &str {
         .unwrap_or_default()
 }
 
-fn answer(system: &str, user: &str, world: &mut World) -> Option<String> {
-    let reply = if system.starts_with("You check a finished translation") {
-        world.reviews += 1;
-        json!({"lines": [], "names": []})
-    } else if let Some((_, entries)) = user.split_once("[[ ## entries ## ]]\n") {
-        let entries: Map<String, Value> = serde_json::from_str(entries.lines().next()?).ok()?;
-        let translations: Map<String, Value> = entries
-            .into_iter()
-            .map(|(key, source)| {
-                let source = source.as_str().unwrap_or_default().to_owned();
-                let translated = format!("번역 {source}");
-                world.translated.push(source);
-                (key, translated.into())
-            })
-            .collect();
-        json!({ "translations": translations })
-    } else if user.contains("[[ ## candidates ## ]]") {
-        json!({"term_rules": []})
-    } else if user.contains("[[ ## questions ## ]]") {
-        json!({"answers": {}})
+fn answer(user: &str, world: &mut World) -> String {
+    if asks(user) == Some(Part::Translate) {
+        let rows = prompt::asked(user);
+        world
+            .translated
+            .extend(rows.iter().map(|row| row.text.clone()));
+        prompt::answer(
+            rows.into_iter()
+                .map(|row| (row.id, format!("번역 {}", row.text))),
+        )
+    } else if asks(user) == Some(Part::Review) {
+        json!({"rows": {}, "names": []}).to_string()
     } else {
-        let source = user_fields(user).swap_remove("source")?;
-        json!({ "fixed_translation": format!("번역 {source}") })
-    };
-    Some(reply.to_string())
+        // The brief says little, and nothing about names needs deciding.
+        json!({"about": "A pack for tests."}).to_string()
+    }
+}
+
+/// What a call to the model is for, by the line it ends with.
+fn asks(user: &str) -> Option<Part> {
+    let wanted = user.lines().last()?;
+    if wanted.starts_with("Translate ") {
+        Some(Part::Translate)
+    } else if wanted.starts_with("Correct what has to be corrected") {
+        Some(Part::Review)
+    } else {
+        None
+    }
 }
 
 fn read_request(stream: &TcpStream) -> Option<(String, String, Vec<u8>)> {

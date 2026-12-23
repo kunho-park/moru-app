@@ -150,7 +150,7 @@ fn literals(text: &ProtectedText) -> Vec<&str> {
 
 /// The lane sends labels that bind to exact literals, not just a regex
 /// category. A manual edit has no labels, so compare the literals directly.
-fn preserves_literals(source: &ProtectedText, candidate: &ProtectedText) -> bool {
+pub(crate) fn preserves_literals(source: &ProtectedText, candidate: &ProtectedText) -> bool {
     if source.placeholders.len() != candidate.placeholders.len() {
         return false;
     }

@@ -388,7 +388,7 @@ pub fn finish(job: &mut JobDir, files: &[LaneFile], previous: &Previous) -> Resu
         .start(crate::run::checkpoint_header(&job.record))
         .and_then(|()| journal.record_end(JobState::Completed.as_str(), None, None))
         .map_err(|error| JobError::Io(journal.path().to_owned(), error))?;
-    crate::result::write(job, &outcome, None)?;
+    crate::result::write(job, &outcome)?;
     job.record.state = JobState::Completed;
     job.save()
 }

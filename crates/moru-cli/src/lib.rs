@@ -9,11 +9,13 @@ mod export;
 mod glossary;
 mod llm;
 mod lock;
+mod map;
 mod publish;
 mod review;
 mod scan;
 mod tm;
 mod translate;
+mod whole;
 
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -104,6 +106,11 @@ enum Command {
         #[arg(long)]
         zip: Option<PathBuf>,
     },
+    /// What a map shows, and where.
+    Map {
+        #[command(subcommand)]
+        command: map::MapCommand,
+    },
     /// Inspect, plan against and merge `moru.lock` files.
     Lock {
         #[command(subcommand)]
@@ -140,11 +147,13 @@ enum Command {
         #[command(subcommand)]
         command: tm::TmCommand,
     },
-    /// Translate a modpack or a map as a resumable job, then export the
-    /// resource pack and overrides with moru.lock beside them, or the map's
-    /// translated copy.
+    /// Translate a modpack or a map as a resumable job: settle its names,
+    /// translate it, read it over and correct it. Then export the resource
+    /// pack and overrides with moru.lock beside them, or the map's translated
+    /// copy.
     Translate(translate::TranslateArgs),
-    /// Preview, validate, apply or undo edits to a saved translation.
+    /// Have a saved translation read over by a model (`--all`), or preview,
+    /// validate, apply and undo edits to it.
     Review(review::ReviewArgs),
     /// Publish a completed job's validated, reviewed translation to moru.gg.
     Publish(publish::PublishArgs),
@@ -215,6 +224,7 @@ fn dispatch(
             hardcoded,
         }),
         Command::Export { entries, out, zip } => export::run(&entries, &out, zip.as_deref()),
+        Command::Map { command } => map::run(command),
         Command::Lock { command } => lock::run(command),
         Command::Bench { command } => bench::run(command),
         Command::Llm { command } => llm::run(command),

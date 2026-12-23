@@ -1,7 +1,7 @@
 //! A map through the app: chosen, checked, translated by an ordinary job and
 //! saved as a copy, with nothing of it applied or published anywhere.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -67,31 +67,14 @@ impl Shell for MapShell {
 
 fn reply(_: &str, body: &[u8]) -> String {
     let request: Value = serde_json::from_slice(body).unwrap();
-    let user = request["messages"][1]["content"].as_str().unwrap();
-    let content = if user.contains("[[ ## candidates ## ]]") {
-        json!({"term_rules": []})
-    } else if user.contains("[[ ## questions ## ]]") {
-        json!({"answers": {}})
-    } else {
-        let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
-        let entries: BTreeMap<String, String> =
-            serde_json::from_str(entries.lines().next().unwrap()).unwrap();
-        let translations: BTreeMap<String, &str> = entries
-            .into_iter()
-            .map(|(key, text)| {
-                let translation = match text.as_str() {
-                    "Open the map" => "지도 열기",
-                    "Trail Compass" => "탐험 나침반",
-                    other => panic!("{other} is no text of the map"),
-                };
-                (key, translation)
-            })
-            .collect();
-        json!({"translations": translations})
-    };
+    let content = super::fixtures::reply_to(&request, |row| match row.text.as_str() {
+        "Open the map" => "지도 열기".into(),
+        "Trail Compass" => "탐험 나침반".into(),
+        other => panic!("{other} is no text of the map"),
+    });
     format!(
         "{}\n",
-        json!({"model": "fixture", "message": {"role": "assistant", "content": content.to_string()}, "done": true, "done_reason": "stop"})
+        json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"})
     )
 }
 

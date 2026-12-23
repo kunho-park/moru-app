@@ -1,49 +1,56 @@
-//! Curation, v1's glossary extraction: before a fresh job saves its
-//! glossary, mine term candidates from the lines it still has to translate
-//! and let the term model settle them, 50 at a time.
+//! Settling a job's names: before a fresh job saves its glossary, mine what
+//! its lines give names to and let the term model settle them, a chunk at a
+//! time, each with the lines that mention it.
 //!
-//! Each chunk is one call of v1's `CurateGlossaryTerms` prompt. An answer
-//! that breaks the schema is asked again with the errors as `feedback`, at
-//! most twice; a chunk that still fails is skipped, as v1 skipped it. What
-//! is accepted becomes the job's ledger, version 1: journaled first, then
-//! added to the glossary the job saves, which its memory fingerprint is
-//! taken from, and kept in the person's glossary as `extracted` rows.
+//! A chunk whose answer cannot be read is asked again, at most twice, and
+//! then skipped: its names are settled by the rows that define them. What is
+//! accepted becomes the job's ledger, version 1: journaled first, then added
+//! to the glossary the job saves, which its memory fingerprint is taken
+//! from, and kept in the person's glossary as `extracted` rows.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::Mutex;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use indexmap::IndexMap;
 use moru_core::entry::{EntryAction, classify_entry};
-use moru_core::glossary::miner::{DEFAULT_MIN_COUNT, TermCandidate, mine_candidates_controlled};
+use moru_core::glossary::miner::{
+    DEFAULT_MIN_COUNT, TermCandidate, clean_text, mine_candidates_controlled,
+};
 use moru_core::glossary::store::RunGlossary;
-use moru_core::glossary::{GlossaryStore, LangPair, TermRule};
+use moru_core::glossary::{GlossaryStore, LangPair, TermOrigin, TermRule, vanilla};
 use moru_core::placeholder;
+use moru_core::quality;
+use moru_core::scene::Scene;
 
 use super::{
     CHUNK_RETRIES, CHUNK_SIZE, LedgerEntry, LedgerOrigin, MAX_CANDIDATES, MessageKind, Recipient,
     Sender, TermLog, TermMessage, post,
 };
-use crate::budget::{Role, RunModel};
+use crate::brief::Brief;
+use crate::budget::Role;
+use crate::caller::Caller;
 use crate::job::{
     JobControl, JobDir, JobError, JobState, LedgerCall, Pause, UsageTotals, write_record,
 };
-use crate::lane::{EventSink, LaneEvent, LaneFile, TransportPolicy, glossary_section};
-use crate::limiter::AdaptiveLimiter;
-use crate::model::{self, TranslationModel};
-use crate::prompt::{self, CurateInputs, CuratedRule, Tier};
+use crate::lane::{EventSink, LaneEvent, LaneFile, Stage, TransportPolicy};
+use crate::model::TranslationModel;
+use crate::prompt::{self, Name, Rendering, TermsAsk};
 use crate::run::checkpoint_header;
-use crate::throttle::{self, Dropped};
-use crate::translator::{CallError, classify};
-use crate::warmup::{self, Warmup};
 
 /// A rendering no longer than a label rule's.
 const MAX_RENDERING_CHARS: usize = 64;
-/// v1 sent back at most this much of an error as `feedback`.
-const MAX_FEEDBACK_CHARS: usize = 2000;
+const MAX_MEANING_CHARS: usize = 60;
+/// Meanings one word is told apart by at most.
+const MAX_MEANINGS: usize = 3;
 
 /// What a curation uses besides the job and its unsaved glossary.
 pub struct CurateRun<'a> {
     pub files: &'a [LaneFile],
+    /// The job's scenes, for who says the lines that mention a name.
+    pub scenes: &'a [Scene],
+    pub brief: Option<&'a Brief>,
     /// The term model.
     pub model: &'a dyn TranslationModel,
     pub control: &'a JobControl,
@@ -56,6 +63,7 @@ pub struct CurateRun<'a> {
 /// Ranked candidates in `entries` (`key, source`), every one, without the
 /// terms `known` already has. `None` when stopped.
 pub fn mine<'a>(
+    source_locale: &str,
     entries: impl IntoIterator<Item = (&'a str, &'a str)>,
     known: &[TermRule],
     stop: impl FnMut() -> bool,
@@ -63,7 +71,20 @@ pub fn mine<'a>(
     let surfaces = known.iter().flat_map(|rule| {
         std::iter::once(rule.source.as_str()).chain(rule.aliases.iter().map(String::as_str))
     });
-    mine_candidates_controlled(entries, surfaces, None, DEFAULT_MIN_COUNT, stop)
+    let mut mined = mine_candidates_controlled(entries, surfaces, None, DEFAULT_MIN_COUNT, stop)?;
+    let game = vanilla::game(source_locale);
+    // German writes every noun with a capital.
+    let capitals = !source_locale.starts_with("de");
+    mined.retain(|candidate| {
+        let one_word = !candidate.term.contains(' ');
+        candidate.from_name_key
+            || !one_word
+            || capitals
+                && !game
+                    .as_ref()
+                    .is_some_and(|game| game.uses(&candidate.term.to_lowercase()))
+    });
+    Some(mined)
 }
 
 /// A rendering one line can carry: one trimmed line of at most 64
@@ -77,33 +98,46 @@ pub fn rendering(answer: &str) -> Option<String> {
     fits.then(|| answer.to_owned())
 }
 
-/// What one answer settles: a decision for each candidate of the chunk an
-/// accepted rule names. A rule naming nothing the chunk sent, or with a
-/// rendering no line could carry, is dropped; the first rule for a term
-/// wins. A rendering equal to the term keeps the term as it is.
-pub fn accept(chunk: &[&TermCandidate], rules: &[CuratedRule]) -> Vec<LedgerEntry> {
-    let sent: HashMap<String, &TermCandidate> = chunk
-        .iter()
-        .map(|candidate| (candidate.term.to_lowercase(), *candidate))
-        .collect();
-    let mut decided = HashSet::new();
+/// What one answer settles, by the number each candidate of the chunk had. A
+/// rendering no line could carry is dropped, and with it its candidate; one
+/// equal to the term keeps the term as it is.
+pub fn accept(
+    pair: &LangPair,
+    chunk: &[&TermCandidate],
+    decisions: &IndexMap<String, Vec<Rendering>>,
+) -> Vec<LedgerEntry> {
     let mut accepted = Vec::new();
-    for rule in rules {
-        let Some(target) = rendering(&rule.term_ko) else {
+    for (index, candidate) in chunk.iter().enumerate() {
+        let Some(answers) = decisions.get(&(index + 1).to_string()) else {
             continue;
         };
-        for alias in &rule.aliases {
-            let Some(candidate) = sent.get(&alias.trim().to_lowercase()) else {
+        let mut readings: Vec<(String, Option<String>)> = Vec::new();
+        for answer in answers.iter().take(MAX_MEANINGS) {
+            let target = rendering(&quality::tidied(
+                pair,
+                &candidate.term,
+                answer.to.trim().to_owned(),
+            ));
+            let Some(target) = target else {
                 continue;
             };
-            if !decided.insert(candidate.term.to_lowercase()) {
-                continue;
+            if !readings.iter().any(|(known, _)| *known == target) {
+                let meaning = answer.when.as_deref().map(|when| {
+                    let when = when.split_whitespace().collect::<Vec<_>>().join(" ");
+                    when.chars().take(MAX_MEANING_CHARS).collect()
+                });
+                readings.push((target, meaning));
             }
+        }
+        // One meaning needs no telling apart.
+        let single = readings.len() == 1;
+        for (target, meaning) in readings {
             let keep = target.to_lowercase() == candidate.term.to_lowercase();
             accepted.push(LedgerEntry {
                 source: candidate.term.clone(),
-                rendering: (!keep).then(|| target.clone()),
-                key_scope: rule.key_scope.clone(),
+                rendering: (!keep).then_some(target),
+                key_scope: Vec::new(),
+                note: meaning.filter(|_| !single),
                 origin: LedgerOrigin::Curated,
                 version: 1,
             });
@@ -154,11 +188,6 @@ pub async fn curate_job(
     }
     let events = run.events;
     let control = run.control;
-    events(&LaneEvent::Preparing {
-        phase: "terms",
-        done: None,
-        total: None,
-    });
     let target = &pair.target;
     let pending = run.files.iter().flat_map(|file| {
         file.source.iter().filter_map(|(key, text)| {
@@ -167,7 +196,9 @@ pub async fn curate_job(
                 .then_some((key.as_str(), text.as_str()))
         })
     });
-    let Some(mined) = mine(pending, base.rules(), || control.is_stopping()) else {
+    let Some(mined) = mine(&pair.source, pending, base.rules(), || {
+        control.is_stopping()
+    }) else {
         return Ok(None);
     };
     let unsent: Vec<&TermCandidate> = mined
@@ -175,6 +206,7 @@ pub async fn curate_job(
         .take(MAX_CANDIDATES)
         .filter(|candidate| !saved.sent.contains(&candidate.term.to_lowercase()))
         .collect();
+    let unsent = by_family(&pair.source, unsent);
     let mut kept = saved.kept;
     let (outcome, usage) = curate_chunks(job, base, &run, &pair, &unsent).await;
     job.record.usage.add(&usage);
@@ -198,7 +230,9 @@ pub async fn curate_job(
     if let Some(store) = run.store
         && let Err(error) = store.merge_extracted(
             &pair,
+            // A word with two meanings has no one rendering to keep.
             kept.iter()
+                .filter(|entry| entry.note.is_none())
                 .map(|entry| (entry.source.as_str(), entry.target())),
         )
     {
@@ -261,54 +295,49 @@ async fn curate_chunks(
     unsent: &[&TermCandidate],
 ) -> (Result<Vec<LedgerEntry>, Option<Pause>>, UsageTotals) {
     let control = run.control;
-    let model_id = run.model.id();
     let options = &job.record.options;
     // Subscribed before it is read, so a change in between still arrives.
     let mut asked = control.watch_concurrency();
     let ceiling = asked.borrow_and_update().unwrap_or(options.max_concurrent);
-    let start = match Tier::of_model(&model_id) {
-        Tier::Local => run.transport.local_start,
-        Tier::Default => ceiling,
-    };
-    let meter = control.meter();
-    meter.attach(&job.checkpoint);
+    let caller = Caller::new(
+        job,
+        run.model,
+        Role::Terms,
+        control,
+        run.events,
+        &run.transport,
+        ceiling,
+    );
     let curator = Curator {
-        model: RunModel::new(run.model, Role::Terms, control),
-        warmup: Warmup::new(warmup::needed(&model_id)),
-        model_id,
-        session: &job.record.id,
         pair,
         base,
-        control,
-        limiter: AdaptiveLimiter::new(
-            start,
-            ceiling,
-            run.transport.backoff_base,
-            run.transport.backoff_max,
-        ),
-        policy: &run.transport,
-        job,
-        events: run.events,
-        meter_start: meter.totals(),
-        quota: Mutex::new(None),
+        style: prompt::style_directives(&pair.target, options.speech_level, options.term_style),
+        brief: run.brief.map(Brief::text).unwrap_or_default(),
+        speakers: speakers(run.files, run.scenes),
+        settled: Mutex::new(Vec::new()),
     };
     let chunks: Vec<&[&TermCandidate]> = unsent.chunks(CHUNK_SIZE).collect();
-    let total = chunks.len();
+    let total = unsent.len();
     let mut kept = Vec::new();
     let mut done = 0;
-    (run.events)(&LaneEvent::Preparing {
-        phase: "terms",
-        done: Some(0),
-        total: Some(total),
-    });
+    let stage = |done| {
+        if total > 0 {
+            (run.events)(&LaneEvent::Stage {
+                stage: Stage::Terms,
+                done,
+                total,
+            });
+        }
+    };
+    stage(0);
     let mut queue = chunks.into_iter();
     let mut running = FuturesUnordered::new();
     loop {
-        while !control.is_stopping() && running.len() < curator.limiter.maximum() {
+        while !control.is_stopping() && running.len() < caller.limiter.maximum() {
             let Some(chunk) = queue.next() else {
                 break;
             };
-            running.push(curator.chunk(chunk));
+            running.push(curator.chunk(&caller, chunk));
         }
         let next = tokio::select! {
             next = running.next() => next,
@@ -318,7 +347,7 @@ async fn curate_chunks(
                 if changed.is_ok()
                     && let Some(limit) = *asked.borrow_and_update()
                 {
-                    curator.limiter.set_maximum(limit);
+                    caller.limiter.set_maximum(limit);
                     let mut record = job.record.clone();
                     record.options.max_concurrent = limit;
                     let _ = write_record(&job.dir, &record);
@@ -335,197 +364,168 @@ async fn curate_chunks(
         // A full disk costs a resumed curation this chunk, never this one.
         let _ = job.checkpoint.record_curated(pair, &sent, &entries);
         kept.extend(entries);
-        done += 1;
-        (run.events)(&LaneEvent::Preparing {
-            phase: "terms",
-            done: Some(done),
-            total: Some(total),
-        });
+        done += sent.len();
+        stage(done);
     }
     drop(running);
-    let usage = curator.usage();
-    let quota = curator
-        .quota
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner());
-    if quota.is_some() || done < total {
-        return (Err(quota), usage);
+    let usage = caller.usage();
+    let pause = caller.pause();
+    if pause.is_some() || done < total {
+        return (Err(pause), usage);
     }
     (Ok(kept), usage)
 }
 
+/// `candidates` with those that share a word next to each other, so that one
+/// call settles a family. The order is that of each family's first.
+fn by_family<'c>(
+    source_locale: &str,
+    candidates: Vec<&'c TermCandidate>,
+) -> Vec<&'c TermCandidate> {
+    let game = vanilla::game(source_locale);
+    let mut families: Vec<usize> = (0..candidates.len()).collect();
+    let family = |families: &[usize], mut at: usize| {
+        while families[at] != at {
+            at = families[at];
+        }
+        at
+    };
+    let mut first: HashMap<String, usize> = HashMap::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        for word in candidate.term.split(' ') {
+            let word = word.to_lowercase();
+            // `Sword` or `of the` makes no family.
+            if word.chars().count() < 4 || game.as_ref().is_some_and(|game| game.uses(&word)) {
+                continue;
+            }
+            let other = *first.entry(word).or_insert(index);
+            let (one, other) = (family(&families, index), family(&families, other));
+            families[one.max(other)] = one.min(other);
+        }
+    }
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by_key(|&index| (family(&families, index), index));
+    order.into_iter().map(|index| candidates[index]).collect()
+}
+
+/// Who says a line, by what the line says, where a scene tells.
+fn speakers(files: &[LaneFile], scenes: &[Scene]) -> HashMap<String, String> {
+    let files: HashMap<&str, &LaneFile> = files
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect();
+    let mut speakers = HashMap::new();
+    for scene in scenes {
+        for (row, note) in scene.rows.iter().zip(&scene.notes) {
+            if note.starts_with("said by")
+                && let Some(text) = files
+                    .get(row.file.as_str())
+                    .and_then(|file| file.source.get(&row.key))
+            {
+                speakers.insert(clean_text(text), note.clone());
+            }
+        }
+    }
+    speakers
+}
+
 struct Curator<'a> {
-    /// Metered: each call holds to the job's budget and is counted once.
-    model: RunModel<'a>,
-    model_id: String,
-    session: &'a str,
     pair: &'a LangPair,
     base: &'a RunGlossary,
-    control: &'a JobControl,
-    limiter: AdaptiveLimiter,
-    policy: &'a TransportPolicy,
-    job: &'a JobDir,
-    events: EventSink<'a>,
-    /// The run's meter when curation started.
-    meter_start: UsageTotals,
-    /// The curation prompt's first call goes alone where the provider
-    /// shares its cache only once it answered.
-    warmup: Warmup,
-    /// The provider said the account, or the budget, is out of capacity.
-    quota: Mutex<Option<Pause>>,
+    style: String,
+    brief: String,
+    speakers: HashMap<String, String>,
+    /// What the chunks before settled, for the ones after them.
+    settled: Mutex<Vec<TermRule>>,
 }
 
 impl Curator<'_> {
-    /// What curation's calls used so far.
-    fn usage(&self) -> UsageTotals {
-        self.control.meter().totals().since(&self.meter_start)
-    }
-
     /// One chunk: the candidates it sent (lowercased) and what it kept, or
     /// `None` when the job stopped before an answer came.
-    async fn chunk(&self, chunk: &[&TermCandidate]) -> Option<(Vec<String>, Vec<LedgerEntry>)> {
+    async fn chunk(
+        &self,
+        caller: &Caller<'_>,
+        chunk: &[&TermCandidate],
+    ) -> Option<(Vec<String>, Vec<LedgerEntry>)> {
         let sent: Vec<String> = chunk.iter().map(|c| c.term.to_lowercase()).collect();
-        let candidates = chunk
-            .iter()
-            .map(|candidate| candidate.as_line())
-            .collect::<Vec<_>>()
-            .join("\n");
-        // v1 filtered the glossary by the candidates themselves, keyed by
-        // their position.
-        let texts = chunk
-            .iter()
-            .enumerate()
-            .map(|(i, candidate)| (i.to_string(), candidate.term.as_str()));
-        let existing = glossary_section(self.base.index().select(texts), Vec::new());
-        let mut feedback = String::new();
-        let (mut tries, mut passed) = (0, self.limiter.passed());
-        while tries <= CHUNK_RETRIES {
-            tries += 1;
-            if self.control.is_stopping() {
-                return None;
-            }
-            let mut permit = tokio::select! {
-                permit = self.limiter.acquire() => permit,
-                () = self.control.stopped() => return None,
+        let messages = prompt::terms(&TermsAsk {
+            source: &self.pair.source,
+            target: &self.pair.target,
+            style: &self.style,
+            brief: &self.brief,
+            decided: &self.decided(chunk),
+            candidates: &self.listed(chunk),
+        });
+        for _ in 0..=CHUNK_RETRIES {
+            let Ok(answer) = caller.ask(&messages).await? else {
+                continue;
             };
-            if self.control.is_stopping() {
-                return None;
-            }
-            // Warming the provider's cache, the first chunk goes alone.
-            let _lead = tokio::select! {
-                lead = self.warmup.enter() => lead,
-                () = self.control.stopped() => return None,
-            };
-            if self.control.is_stopping() {
-                return None;
-            }
-            let messages = prompt::curate(&CurateInputs {
-                candidates: &candidates,
-                existing_glossary: &existing,
-                target_lang: &self.pair.target,
-                feedback: &feedback,
-            });
-            let answer = loop {
-                let answer = tokio::select! {
-                    biased;
-                    () = self.control.cancelled() => Err(CallError::Aborted),
-                    answer = self.call(&messages) => answer,
-                };
-                let Err(CallError::Transport {
-                    rate_limited: true,
-                    retry_after_ms,
-                    ..
-                }) = answer
-                else {
-                    break answer;
-                };
-                let next = throttle::readmit(
-                    &self.limiter,
-                    permit,
-                    retry_after_ms,
-                    self.policy,
-                    self.control,
-                    self.events,
-                );
-                match next.await {
-                    Ok(next) => permit = next,
-                    Err(pause) => {
-                        if let Some(pause) = pause {
-                            self.stop_for(pause);
-                        }
-                        return None;
-                    }
-                }
-            };
-            drop(permit);
-            match answer {
-                Ok(text) => match prompt::parse_term_rules(&text) {
-                    Ok(rules) => return Some((sent, accept(chunk, &rules))),
-                    Err(error) => feedback = cut(&error.message),
-                },
-                Err(CallError::Quota(pause)) => {
-                    self.stop_for(pause.without_body());
-                    return None;
-                }
-                Err(CallError::Aborted) => return None,
-                Err(CallError::Transport { reached, .. }) => {
-                    let dropped =
-                        throttle::dropped(&self.limiter, &mut passed, reached, self.policy);
-                    let delay = match dropped {
-                        Dropped::Alone(delay) => delay,
-                        Dropped::WithTheRest(delay) => {
-                            tries -= 1;
-                            delay
-                        }
-                        Dropped::Pause(pause) => {
-                            self.stop_for(pause);
-                            return None;
-                        }
-                    };
-                    tokio::select! {
-                        () = tokio::time::sleep(delay) => {}
-                        () = self.control.stopped() => return None,
-                    }
-                }
-                // v1 sent any failure back as feedback.
-                Err(CallError::Output(message)) => feedback = cut(&message),
+            if let Ok(decisions) = prompt::parse_decisions(&answer) {
+                let entries = accept(self.pair, chunk, &decisions);
+                self.settled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(entries.iter().map(LedgerEntry::rule));
+                return Some((sent, entries));
             }
         }
         Some((sent, Vec::new()))
     }
 
-    /// The first pause stands: it is why the rest never went out.
-    fn stop_for(&self, pause: Pause) {
-        let mut quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
-        quota.get_or_insert(pause);
-        self.control.stop_for_provider();
+    /// `1. Ember Core — item, in 14 rows: "…" / "…" (said by Guide)`.
+    fn listed(&self, chunk: &[&TermCandidate]) -> String {
+        let mut lines = String::new();
+        for (index, candidate) in chunk.iter().enumerate() {
+            let _ = write!(lines, "{}. {}", index + 1, candidate.as_line());
+            let said = candidate
+                .contexts
+                .iter()
+                .find_map(|line| self.speakers.get(line));
+            if let Some(said) = said {
+                let _ = write!(lines, " ({said})");
+            }
+            lines.push('\n');
+        }
+        lines
     }
 
-    async fn call(&self, messages: &prompt::Messages) -> Result<String, CallError> {
-        let request = model::request(&self.model_id, messages, self.session);
-        let message = self.model.get().complete(&request).await;
-        self.warmup.open();
-        // The meter journaled the call's attempts; show curation's total.
-        (self.events)(&LaneEvent::Usage {
-            usage: self.usage(),
+    /// The names decided already that are part of a candidate or share a word
+    /// with one.
+    fn decided(&self, chunk: &[&TermCandidate]) -> String {
+        let game = vanilla::game(&self.pair.source);
+        let game = game.as_ref();
+        let terms = chunk.iter().enumerate();
+        let terms = terms.map(|(at, candidate)| (at.to_string(), candidate.term.as_str()));
+        let mut rules = self.base.index().select(terms);
+        rules.retain(|rule| {
+            rule.origin != TermOrigin::Vanilla
+                || !game.is_some_and(|game| game.is_everyday(&rule.source))
         });
-        for switch in self.model.get().take_switches() {
-            let _ = self.job.checkpoint.record_switch(&switch);
-            (self.events)(&LaneEvent::ModelSwitched { switch });
-        }
-        if matches!(
-            message.stop_reason,
-            moru_llm::StopReason::Error | moru_llm::StopReason::Aborted
-        ) {
-            return Err(classify(&message));
-        }
-        if self.limiter.record_success() {
-            (self.events)(&throttle::shown(&self.limiter));
-        }
-        Ok(message.text())
+        let words: HashSet<String> = chunk
+            .iter()
+            .flat_map(|candidate| candidate.term.split(' '))
+            .map(str::to_lowercase)
+            .filter(|word| word.chars().count() > 3 && !game.is_some_and(|game| game.uses(word)))
+            .collect();
+        let related = |rule: &&TermRule| {
+            let mut own = rule.source.split(' ');
+            own.any(|word| words.contains(&word.to_lowercase()))
+        };
+        let settled = self.settled.lock().unwrap_or_else(|e| e.into_inner());
+        let own = self.base.rules().iter();
+        let own = own.filter(|rule| rule.origin != TermOrigin::Vanilla);
+        let family = own.chain(settled.iter()).filter(related);
+        rules.extend(family.take(CHUNK_SIZE).cloned());
+        let names: Vec<Name<'_>> = rules
+            .iter()
+            .map(|rule| Name {
+                rule,
+                kind: (rule.origin == TermOrigin::Vanilla)
+                    .then(|| game?.kind(&rule.source))
+                    .flatten(),
+                sure: true,
+            })
+            .collect();
+        prompt::names(&names)
     }
-}
-
-fn cut(text: &str) -> String {
-    text.chars().take(MAX_FEEDBACK_CHARS).collect()
 }

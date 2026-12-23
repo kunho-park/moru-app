@@ -91,7 +91,7 @@ fn a_map_job_pauses_resumes_and_ends_in_a_copy() {
     // The account runs dry at the first request about signs.
     fs::write(
         &dry,
-        json!({"turns": [{"match": sign, "error": {"status": 402, "message": "Payment Required: insufficient credits"}}], "then": "echo"}).to_string(),
+        json!({"turns": [{"match": "## A sign", "error": {"status": 402, "message": "Payment Required: insufficient credits"}}], "then": "echo"}).to_string(),
     )
     .unwrap();
     fs::write(&echo, r#"{"then": "echo"}"#).unwrap();

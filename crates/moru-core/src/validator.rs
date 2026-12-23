@@ -304,15 +304,38 @@ fn check_placeholders(issues: &mut Vec<Issue>, key: &str, src: &str, out: &str) 
             ));
         }
     }
+    if let Some(sign) = placeholder::unreadable_format(src, out) {
+        issues.push(issue(
+            IssueType::PlaceholderCount,
+            Severity::Error,
+            key,
+            format!("The game cannot read '{sign}'"),
+            Some(src),
+            Some(out),
+            Some("Write %% for a percent sign".to_owned()),
+        ));
+    }
     if JAVA_FORMAT_RE.is_match(src) && JAVA_FORMAT_RE.is_match(out) {
-        let numbered = |text| -> Vec<String> {
-            NUMBERED_FORMAT_RE
-                .captures_iter(text)
-                .map(|c| c[1].to_owned())
-                .collect()
+        // The values a text shows by their numbers; an unnumbered one is the
+        // next. Numbers exist so that a translation can show them in another
+        // order, but each as often.
+        let values = |text| -> Vec<u32> {
+            let mut next = 0;
+            let mut values: Vec<u32> = JAVA_FORMAT_RE
+                .find_iter(text)
+                .map(|found| match NUMBERED_FORMAT_RE.captures(found.as_str()) {
+                    Some(number) => number[1].parse().unwrap_or(0),
+                    None => {
+                        next += 1;
+                        next
+                    }
+                })
+                .collect();
+            values.sort_unstable();
+            values
         };
-        if numbered(src) != numbered(out) {
-            // Indexed specifiers exist so translations can reorder them.
+        let (had, has) = (values(src), values(out));
+        if had.len() == has.len() && had != has {
             issues.push(issue(
                 IssueType::PlaceholderOrder,
                 Severity::Warning,

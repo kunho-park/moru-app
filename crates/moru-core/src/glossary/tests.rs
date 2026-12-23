@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::community::{self, HttpReply, SnapshotHttp, SnapshotKind, manifest_url};
-use super::filter::{render_terms, select_terms};
+use super::filter::select_terms;
 use super::harvest::{TranslatedTerm, build_term_rules, collect_translated_terms};
 use super::miner::{DEFAULT_MAX_TERMS, DEFAULT_MIN_COUNT, mine_candidates, name_key_prefix};
 use super::*;
@@ -237,19 +237,48 @@ fn aliases_match_whole_words_and_multi_word_phrases() {
         term("네더", "Nether", &[]),
     ];
     assert_eq!(targets(&rules, "a", "Stack of INGOTS"), ["주괴"]);
-    assert_eq!(
-        targets(&rules, "a", "Place an enchanting table here"),
-        ["마법 부여대"]
-    );
+    for text in [
+        "Place an enchanting table here",
+        "Two enchanting tables",
+        "§6Enchanting Table§r",
+        "an &5enchanting &dtable&r",
+        "$(item)Enchanting Tables$(0)",
+    ] {
+        assert_eq!(targets(&rules, "a", text), ["마법 부여대"], "{text}");
+    }
     // Substrings inside a longer word never match.
     assert!(
         targets(
             &rules,
             "a",
-            "Netherite Ingotsmith tablecloth enchanting tables"
+            "Netherite Ingotsmith tablecloth enchanting tabletop"
         )
         .is_empty()
     );
+}
+
+#[test]
+fn names_are_not_put_together_from_two_rows() {
+    let rules = [term("구리 열쇠", "Copper Key", &[])];
+    let picked = select_terms(&rules, [("a", "Copper"), ("b", "Key"), ("c", "copper key")]);
+    assert_eq!(picked.len(), 1);
+    assert!(select_terms(&rules, [("a", "Copper"), ("b", "Key")]).is_empty());
+}
+
+#[test]
+fn plurals_find_their_name_but_never_another_rules() {
+    let rules = [
+        term("하늘딸기", "Sky Berry", &[]),
+        term("상자", "Box", &[]),
+        term("늑대", "Wolf", &[]),
+        term("유리판", "Glass", &[]),
+        term("안경", "Glasses", &[]),
+    ];
+    assert_eq!(targets(&rules, "a", "sky berries"), ["하늘딸기"]);
+    assert_eq!(targets(&rules, "a", "Boxes of wolves"), ["상자", "늑대"]);
+    assert_eq!(targets(&rules, "a", "A pair of glasses"), ["안경"]);
+    let rules = [term("구슬들", "Marbles", &[])];
+    assert_eq!(targets(&rules, "a", "one marble"), ["구슬들"]);
 }
 
 #[test]
@@ -329,7 +358,7 @@ fn pack_sized_index_reuses_scoped_readings_in_glossary_order() {
         [
             ("item.evolution.crystal", "Resonant Crystal Variant 9876"),
             ("effect.evolution.crystal", "Resonant Crystal Variant 9876"),
-            ("item.other.copy", "비Resonant Crystal Variant 1234"),
+            ("item.other.copy", "xResonant Crystal Variant 1234"),
         ],
     );
     assert_eq!(
@@ -383,41 +412,6 @@ fn scope_selection_and_binding_lookup_are_interruptible() {
         filter::IndexedTerms::new_controlled(vec![term("구리", "Copper", &[]); 2000], stop)
             .is_none()
     );
-}
-
-// --- rendering --------------------------------------------------------------
-
-#[test]
-fn rendering_matches_v1() {
-    assert_eq!(
-        render_terms(&[term("주괴", "Ingot", &[])]),
-        "## Term Rules (MUST follow these translations)\n- **Ingot** → **주괴** (스타일: 용어 고정) — user glossary (manual)"
-    );
-    let rendered = render_terms(&[
-        term("시듦", "Wither", &["effect.*"]),
-        term("위더", "Wither", &[]),
-    ]);
-    assert!(rendered.contains("(적용 키: effect.*)"));
-    assert!(rendered.contains("적용 키가 붙은 규칙은"));
-    assert!(
-        rendered.contains("- **Wither** → **위더** (스타일: 용어 고정) — user glossary (manual)")
-    );
-    assert_eq!(render_terms(&[]), "");
-}
-
-#[test]
-fn the_games_rules_read_as_its_own_names() {
-    let mut harvested = TermRule::new("Ingot", "주괴", TermOrigin::Extracted);
-    harvested.from_mod = true;
-    let rendered = render_terms(&[
-        TermRule::new("Diamond", "다이아몬드", TermOrigin::Vanilla),
-        harvested,
-    ]);
-    assert!(
-        rendered
-            .contains("- **Diamond** → **다이아몬드** (스타일: 용어 고정) — Minecraft's own name")
-    );
-    assert!(rendered.contains("— existing mod translation"));
 }
 
 // --- the game's own names ----------------------------------------------------
@@ -914,52 +908,107 @@ fn mine(
     )
 }
 
+fn terms(entries: &[(&str, &str)]) -> Vec<String> {
+    let mut terms: Vec<String> = mine(entries, &[], None)
+        .into_iter()
+        .map(|candidate| candidate.term)
+        .collect();
+    terms.sort();
+    terms
+}
+
 #[test]
-fn name_keys_count_once_and_phrases_need_min_count() {
-    let found = mine(
-        &[("item.mymod.storm_hammer", "Storm hammer")],
-        &[],
-        Some(DEFAULT_MAX_TERMS),
-    );
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].term, "Storm hammer");
-    assert!(found[0].from_name_key);
+fn a_name_counts_once_it_is_mentioned_and_a_phrase_once_it_recurs() {
+    // Only in its own row: nothing can differ from it.
+    assert!(terms(&[("item.mymod.storm_hammer", "Storm hammer")]).is_empty());
     let found = mine(
         &[
-            ("quest.1.desc", "Bring the Void Orb to the altar."),
-            ("quest.2.desc", "The Void Orb hums with power."),
-            ("quest.3.desc", "A Lonely Phrase appears only once."),
+            ("item.mymod.storm_hammer", "Storm hammer"),
+            ("quest.1.desc", "Swing a storm hammer at the gate."),
+            ("quest.2.desc", "Bring the Void Orb to the altar."),
+            ("quest.3.desc", "The Void Orb hums with power."),
+            ("quest.4.desc", "A Lonely Phrase appears only once."),
         ],
         &[],
         Some(DEFAULT_MAX_TERMS),
     );
-    let void = found.iter().find(|c| c.term == "Void Orb").unwrap();
-    assert_eq!(void.count, 2);
-    assert_eq!(void.contexts.len(), 2);
-    assert!(!found.iter().any(|c| c.term == "Lonely Phrase"));
+    let of = |term: &str| found.iter().find(|candidate| candidate.term == term);
+    let hammer = of("Storm hammer").unwrap();
+    assert_eq!((hammer.count, hammer.from_name_key), (2, true));
+    assert_eq!(hammer.kind.as_deref(), Some("item"));
+    assert_eq!(hammer.contexts, ["Swing a storm hammer at the gate."]);
+    let orb = of("Void Orb").unwrap();
+    assert_eq!((orb.count, orb.contexts.len()), (2, 2));
+    assert!(of("Lonely Phrase").is_none());
 }
 
 #[test]
-fn existing_terms_noise_and_sentences_are_excluded() {
+fn settled_names_codes_and_tooltips_are_left_out() {
     let found = mine(
         &[
             ("item.mymod.table", "Enchanting Table"),
+            ("quest.1", "Build an Enchanting Table."),
             ("item.mymod.blade", "§6Frost Blade§r"),
-            ("tooltip.mymod.blade", "The %s Frost Blade cuts {target}."),
+            (
+                "tooltip.mymod.blade",
+                "The %s &bFrost Blade&r cuts {target}.",
+            ),
+            // What explains a thing is not its name, however short.
+            ("item.mymod.blade.tooltip", "Cuts deep"),
+            ("quest.2", "It cuts deep."),
         ],
         &["enchanting table"],
         Some(DEFAULT_MAX_TERMS),
     );
     assert_eq!(found.len(), 1);
     assert_eq!((found[0].term.as_str(), found[0].count), ("Frost Blade", 2));
-    assert!(!found[0].contexts[0].contains('§'));
-    assert!(
-        mine(
-            &[("item.mymod.tooltip", "Right-click to cast a spark.")],
-            &[],
-            None
-        )
-        .is_empty()
+    assert_eq!(found[0].contexts, ["The Frost Blade cuts ."]);
+}
+
+#[test]
+fn names_without_a_key_are_found_by_how_they_are_written() {
+    assert_eq!(
+        terms(&[
+            ("quest.1", "Travel to Ashfall before night."),
+            ("quest.2", "Nobody returns from Ashfall alive."),
+            ("quest.3", "Look for the &6warden's seal&r there."),
+            ("quest.4", "Take the $(item)Pale Lantern$(0) with you."),
+            ("quest.5", "A pale lantern lights the way."),
+            // A capital that a sentence or a title puts there.
+            ("quest.6", "Then go. Then rest."),
+            ("quest.7", "How To Rest Well"),
+        ]),
+        ["Ashfall", "Pale Lantern"]
+    );
+    assert_eq!(
+        terms(&[
+            ("quest.1", "「灯籠の鍵」を探してください。"),
+            ("quest.2", "灯籠の鍵で扉が開きます。"),
+            ("item.mymod.core", "잉걸불 핵"),
+            ("quest.3", "화로에 잉걸불 핵을 넣어요."),
+        ]),
+        ["灯籠の鍵", "잉걸불 핵"]
+    );
+}
+
+#[test]
+fn a_word_many_names_share_is_settled_for_all_of_them() {
+    let found = mine(
+        &[
+            ("entity.mymod.a", "Dread Hound"),
+            ("entity.mymod.b", "Dread Knight"),
+            ("item.mymod.c", "Dread Lord's Crown"),
+            ("item.mymod.d", "Pale Crown"),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].term.as_str(), found[0].count), ("Dread", 3));
+    assert_eq!(found[0].kind.as_deref(), Some("part of names"));
+    assert_eq!(
+        found[0].contexts,
+        ["Dread Hound, Dread Knight, Dread Lord's Crown"]
     );
 }
 
@@ -967,28 +1016,24 @@ fn existing_terms_noise_and_sentences_are_excluded() {
 fn ranking_cap_and_determinism() {
     let entries = [
         ("item.mymod.a", "Alpha Gem"),
+        ("quest.0", "One Alpha Gem will do."),
         (
             "quest.1",
             "Use the Beta Core. The Beta Core glows. Beta Core!",
         ),
         ("quest.2", "Beta Core again and Gamma Stone here."),
-        ("quest.3", "Gamma Stone there."),
+        ("quest.3", "Gamma Stone and Beta Core there."),
     ];
     let terms: Vec<String> = mine(&entries, &[], Some(2))
         .into_iter()
         .map(|c| c.term)
         .collect();
-    assert_eq!(terms, ["Alpha Gem", "Beta Core"]);
-    let names = [
-        ("item.mymod.alpha", "Alpha Gem"),
-        ("item.mymod.beta", "Beta Core"),
-        ("item.mymod.gamma", "Gamma Stone"),
-    ];
-    assert_eq!(mine(&names, &[], None).len(), 3);
+    assert_eq!(terms, ["Beta Core", "Alpha Gem"]);
     let entries = [
         ("quest.a", "Seek the Sunken Shrine."),
         ("quest.b", "The Sunken Shrine sleeps."),
         ("item.mymod.orb", "Void Orb"),
+        ("quest.c", "The Void Orb sleeps too."),
     ];
     let reversed: Vec<(&str, &str)> = entries.iter().rev().copied().collect();
     let first: Vec<(String, usize)> = mine(&entries, &[], None)
@@ -1003,6 +1048,9 @@ fn ranking_cap_and_determinism() {
     assert_eq!(name_key_prefix("item.mymod.orb"), Some("item"));
     assert_eq!(name_key_prefix("mymod:Blocks/stone"), Some("Block"));
     assert_eq!(name_key_prefix("gui.mymod.title"), None);
+    assert!(miner::is_name_key("item.mymod.text_scroll"));
+    assert!(!miner::is_name_key("item.mymod.orb.tooltip"));
+    assert!(!miner::is_name_key("effect.mymod.chill.desc_2"));
 }
 
 // --- store and CSV ----------------------------------------------------------
@@ -1528,4 +1576,24 @@ fn sync_errors_are_reported_not_swallowed() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn speakers_are_names_and_plurals_titles_and_parts_of_names_are_not() {
+    let found = terms(&[
+        ("chat.1", "[Miller]: Who goes there?"),
+        ("chat.2", "[Miller]: Oh, you again."),
+        ("quest.1", "Take a Pale Lamp to the cellar."),
+        (
+            "quest.2",
+            "Two Pale Lamps are better, says the Order of Rust.",
+        ),
+        ("quest.3", "Join the Order of Rust at the mill."),
+        ("quest.4", "Removing Lamps"),
+        ("quest.5", "Removing lamps from a wall is hard."),
+        ("quest.6", "Beware of the Past, for the past is long."),
+        ("gui.mod.item.uses", "Lamp uses left"),
+        ("gui.mod.item.more", "More lamp uses left"),
+    ]);
+    assert_eq!(found, ["Miller", "Order of Rust", "Pale Lamp"]);
 }

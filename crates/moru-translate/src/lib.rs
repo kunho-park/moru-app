@@ -1,7 +1,8 @@
-//! moru's translation lane, ported from v1's Python engine: the prompts v1
-//! sent ([`prompt`]), batch translation with deterministic checks and
-//! repair ([`translator`]), the run itself with its name-first waves and
-//! adaptive admission ([`lane`]), one rendering per recurring label name in
+//! moru's translation lane: what a pack is about ([`brief`]) and what a
+//! player reads together ([`context`]), the prompts ([`prompt`]), batch
+//! translation with deterministic checks and repair ([`translator`]), the run
+//! itself with its waves and adaptive admission ([`lane`]), one rendering per
+//! recurring label name in
 //! a job ([`rules`]), the term desk that curates a job's vocabulary and
 //! settles the questions its lanes raise ([`terms`]), the rows a pack update
 //! keeps from the previous version's translation ([`previous`]), slow
@@ -14,8 +15,10 @@
 //! [`sources::TermSource`] and [`sources::TmMemory`]; the lane never
 //! writes the glossary.
 
+mod answer;
 pub mod brief;
 pub mod budget;
+mod caller;
 pub mod context;
 pub mod finish;
 pub mod golden;
@@ -51,6 +54,7 @@ pub use lane::{
     Stop, TransportPolicy,
 };
 pub use model::{MockScript, Reply, ScriptedModel, TranslationModel};
+pub use result::finished_files;
 pub use run::{
     Crew, JobGlossary, JobRun, PackFacts, TermsRun, WholeRun, export, file_outputs, lane_files,
     run_job, run_job_with_terms, run_whole_job,

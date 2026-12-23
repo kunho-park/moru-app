@@ -1,4 +1,5 @@
-//! Review an existing job. No command changes a translation until `apply`.
+//! Review an existing job: have a model read it over, or change it by hand.
+//! Whatever changes a translation can be undone.
 
 use std::fs::File;
 use std::io::{BufReader, Write};
@@ -6,11 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
+use moru_core::scanner::Scanner;
 use moru_translate::job::JobDir;
 use moru_translate::review::{ManualEdit, Review, ReviewFilter, ReviewPreview, RowId};
+use moru_translate::{Quality, ReviewDepth, Stop, finished_files};
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::json;
 
 use crate::glossary::data_dir;
+use crate::whole::{self, Inputs, RunArgs, model_id};
 
 #[derive(Args)]
 pub struct ReviewArgs {
@@ -24,6 +29,18 @@ pub struct ReviewArgs {
 
 #[derive(Subcommand)]
 enum ReviewCommand {
+    /// Have a model read the finished translation over and correct it, in
+    /// one go. What it changed is one batch that `undo` takes back; what a
+    /// person wrote stays.
+    #[command(long_flag = "all")]
+    All {
+        /// Read every sentence (`full`), or the lines a check doubts
+        /// (`flagged`).
+        #[arg(long, value_parser = whole::depth, default_value = "full")]
+        review: ReviewDepth,
+        #[command(flatten)]
+        run: RunArgs,
+    },
     /// List rows with their stable ID, current text, issues and revision.
     List {
         #[arg(long, default_value = "all", value_parser = filter)]
@@ -78,12 +95,66 @@ fn print<T: Serialize>(value: &T) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Review a finished job over the rows it has: the pack may be another
+/// version by now, or gone.
+fn read_over(
+    data: &Path,
+    job: &mut JobDir,
+    depth: ReviewDepth,
+    args: &RunArgs,
+) -> Result<ExitCode, String> {
+    let files = finished_files(job)
+        .map_err(|e| e.to_string())?
+        .ok_or("this job is not finished: `moru translate --resume` takes it to its end")?;
+    if depth.is_off() {
+        return Err("--review off reads nothing".to_owned());
+    }
+    let record = &mut job.record;
+    record.options.review = depth;
+    if let Some(model) = &args.review_model {
+        let model = model_id(model, "--review-model")?;
+        record.options.review_model = Some(model).filter(|id| *id != record.model);
+    }
+    // What a map's lines belong to is only in the map.
+    let scan = record.options.map.then(|| {
+        Scanner::new(&record.source, &record.target, &[]).scan(Path::new(&record.modpack))
+    });
+    let scenes = match scan {
+        Some(Ok(scan)) => scan.scenes,
+        _ => Vec::new(),
+    };
+    let inputs = Inputs {
+        data,
+        files: &files,
+        scenes: &scenes,
+        pack: None,
+        again: true,
+    };
+    let expected = whole::expect(job, &inputs)?;
+    if !args.json {
+        eprintln!("job {}: about {}", job.record.id, whole::summed(&expected));
+    }
+    let outcome = whole::run(job, &inputs, args)?;
+    print(&json!({
+        "job": job.record.id,
+        "state": job.record.state,
+        "pause": match &outcome.stop { Stop::Paused(pause) => json!(pause), _ => json!(null) },
+        "stats": outcome.stats,
+        "quality": Quality::load(job).map_err(|e| e.to_string())?,
+        "expected": expected,
+        "batches": Review::new(job).batches().map_err(|e| e.to_string())?,
+    }))
+}
+
 pub fn run(args: ReviewArgs) -> Result<ExitCode, String> {
     run_inner(args, None)
 }
 
 pub(crate) fn run_selected(args: ReviewArgs, modpack_root: &Path) -> Result<ExitCode, String> {
-    if matches!(&args.command, ReviewCommand::Retranslate { .. }) {
+    if matches!(
+        &args.command,
+        ReviewCommand::Retranslate { .. } | ReviewCommand::All { .. }
+    ) {
         return Err("Model requests require the desktop connection.".into());
     }
     run_inner(args, Some(modpack_root))
@@ -125,6 +196,11 @@ fn run_inner(args: ReviewArgs, modpack_root: Option<&Path>) -> Result<ExitCode, 
     let review = Review::new(&job);
     let err = |e: moru_translate::review::ReviewError| e.to_string();
     match args.command {
+        ReviewCommand::All { review: depth, run } => {
+            let data = data_dir(args.data_dir.as_deref())?;
+            let mut job = JobDir::open(&root, &args.job).map_err(|e| e.to_string())?;
+            read_over(&data, &mut job, depth, &run)
+        }
         ReviewCommand::List { filter } => print(&review.list(filter).map_err(err)?),
         ReviewCommand::Replace {
             find,

@@ -23,7 +23,6 @@
   const extraIds = [
     '1-update-ready',
     '1-from-v20',
-    '1-drop',
     '4-working-review',
     '4-working-keep-open',
     '5-done-launcher',
@@ -371,7 +370,6 @@
   let overlay = $derived(overlayState ?? defaultOverlay);
   let chatOpen = $derived(chatState ?? selectedId.startsWith('drawer-chat'));
   let historyOpen = $derived(historyState ?? selectedId === 'drawer-history');
-  let dropping = $derived(selectedId === '1-drop');
   let previewUpdate = $derived<UpdateView | null>(
     selectedId === '1-update-ready' ? { phase: 'ready', version: '2.1.2', blocked: null, error: null } : null
   );
@@ -442,7 +440,6 @@
   {overlay}
   {chatOpen}
   {historyOpen}
-  {dropping}
   {previewUpdate}
   onOverlayChange={(next) => (overlayState = next)}
   onChatToggle={(open) => (chatState = open)}

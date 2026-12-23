@@ -5,8 +5,9 @@ use indexmap::IndexMap;
 use moru_core::batching::Entries;
 use moru_core::glossary::{LangPair, TermOrigin, TermRule};
 use moru_translate::job::{JobDir, JobRecord, JobState};
-use moru_translate::model::{messages_of, user_fields};
-use moru_translate::prompt::{Messages, translations_answer};
+use moru_translate::model::messages_of;
+use moru_translate::prompt::{Messages, answer, asked};
+use moru_translate::rules::HEADING;
 use moru_translate::run::TermsRun;
 use moru_translate::{
     JobControl, JobOptions, JobRun, LaneEvent, LaneFile, Reply, ScriptedModel, StaticTerms,
@@ -47,21 +48,16 @@ async fn run(order: [&str; 3]) -> (IndexMap<String, String>, usize, bool) {
     .unwrap();
     // A rules call would name the head 충전; the b rows follow the person.
     let lane = ScriptedModel::new("test/lane", |messages: &Messages| {
-        let fields = user_fields(&messages.user);
-        let entries: IndexMap<String, String> = serde_json::from_str(&fields["entries"]).unwrap();
-        let out = entries
-            .keys()
-            .map(|key| {
-                let text = match key.as_str() {
-                    "a.x" => "차지: 배터리",
-                    "b.y" => "돌진: 창",
-                    "b.z" => "돌진: 뿔",
-                    _ => "충전",
-                };
-                (key.clone(), text.to_owned())
-            })
-            .collect();
-        Reply::text(translations_answer(&out))
+        let rows = asked(&messages.user).into_iter().map(|row| {
+            let text = match row.text.as_str() {
+                "Charge: Battery" => "차지: 배터리",
+                "Charge: Spear" => "돌진: 창",
+                "Charge: Horn" => "돌진: 뿔",
+                _ => "충전",
+            };
+            (row.id, text)
+        });
+        Reply::text(answer(rows))
     });
     let source: Entries = order
         .iter()
@@ -109,7 +105,7 @@ async fn run(order: [&str; 3]) -> (IndexMap<String, String>, usize, bool) {
     let asked = lane
         .requests()
         .iter()
-        .filter(|request| messages_of(request).user.contains("recurring labels"))
+        .filter(|request| messages_of(request).user.contains(HEADING))
         .count();
     let journaled = job
         .checkpoint

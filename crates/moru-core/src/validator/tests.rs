@@ -36,13 +36,17 @@ fn strip_invented_formatting_repairs_only_formatting() {
 }
 
 #[test]
-fn reordered_numbered_arguments_only_warn() {
-    let result = Validator::default().validate(
-        &map(&[("k", "Added %1$s to %2$s")]),
-        &map(&[("k", "%2$s에 %1$s을(를) 더했습니다")]),
-    );
-    assert!(result.is_valid);
-    assert_eq!(result.issues[0].issue_type, IssueType::PlaceholderOrder);
+fn values_may_change_places_but_each_is_shown_as_often() {
+    let issues = |source: &str, target: &str| {
+        let result = Validator::default().validate(&map(&[("k", source)]), &map(&[("k", target)]));
+        assert!(result.is_valid);
+        result.issues
+    };
+    let reordered = "%2$s에 %1$s을(를) 더했습니다";
+    assert!(issues("Added %1$s to %2$s", reordered).is_empty());
+    assert!(issues("Added %s to %s", reordered).is_empty());
+    let twice = issues("Added %s to %s", "%1$s에 %1$s을(를) 더했습니다");
+    assert_eq!(twice[0].issue_type, IssueType::PlaceholderOrder);
 }
 
 #[test]
@@ -66,9 +70,14 @@ fn a_percent_before_a_letter_the_game_never_formats_is_prose() {
         kinds("A 25% chance to dodge", "Eine 25%ige Chance auszuweichen"),
         []
     );
+    // Beside a value the game formats the line, and `%p` breaks it.
+    assert_eq!(
+        kinds("+%s percentage points", "+%s%p"),
+        [IssueType::PlaceholderCount]
+    );
     // Real specifiers still count, and `%%` stays one.
     assert_eq!(
-        kinds("%s grows by 0.2%", "0.2%p 늘어요"),
+        kinds("%s grows by 0.2 points", "0.2% 늘어요"),
         [IssueType::PlaceholderCount]
     );
     assert_eq!(

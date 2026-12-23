@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use moru_core::glossary::GlossaryStore;
 use moru_core::jar::HardcodedMod;
@@ -7,7 +8,7 @@ use moru_translate::budget::Metered;
 use moru_translate::model::fallback::{ChainRole, FallbackModel};
 use moru_translate::model::probe::Probe;
 use moru_translate::previous::{self, Previous};
-use moru_translate::{Crew, PackFacts, PauseReason, Role, Stop, WholeRun};
+use moru_translate::{Crew, LaneEvent, PackFacts, PauseReason, Role, Stage, Stop, WholeRun};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
@@ -158,6 +159,7 @@ impl Workbench {
             }
             Approved {
                 was,
+                again: review,
                 ..this.again(&job, &order, before)?
             }
             .save(&job.dir)?;
@@ -599,6 +601,8 @@ impl Run<'_> {
                 .collect(),
         };
         let store = GlossaryStore::new(self.wb.0.data.join("glossaries"));
+        let dir = job.dir.clone();
+        let again = AtomicBool::new(Approved::load(&dir).is_some_and(|approved| approved.again));
         let outcome = self
             .runtime
             .block_on(moru_translate::run_whole_job(
@@ -607,11 +611,31 @@ impl Run<'_> {
                     files: &scan.files,
                     scenes: &scan.scenes,
                     pack: Some(&facts),
+                    again: again.load(Ordering::Relaxed),
                     glossary,
                     store: Some(&store),
                     memory,
                     control: &self.control,
-                    events: &|event| (self.emit)(JobEvent::Lane(event)),
+                    events: &|event| {
+                        let reads = matches!(
+                            event,
+                            LaneEvent::Stage {
+                                stage: Stage::Review,
+                                ..
+                            }
+                        );
+                        if reads
+                            && again.swap(false, Ordering::Relaxed)
+                            && let Some(approved) = Approved::load(&dir)
+                        {
+                            let _ = Approved {
+                                again: false,
+                                ..approved
+                            }
+                            .save(&dir);
+                        }
+                        (self.emit)(JobEvent::Lane(event))
+                    },
                     transport: TransportPolicy::default(),
                 },
                 Crew {

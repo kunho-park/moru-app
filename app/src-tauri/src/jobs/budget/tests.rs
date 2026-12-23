@@ -57,9 +57,13 @@ fn a_cap_covers_the_dearest_model_that_may_take_the_calls() {
     let cheap = catalog("anthropic", "claude-haiku-4-5");
     let dear = catalog("anthropic", "claude-opus-4-8");
     let (work, options) = (work(400), JobOptions::default());
-    let alone = quote(&chains(&[cheap.clone()], &[cheap.clone()]), &work, &options);
+    let alone = quote(
+        &chains(std::slice::from_ref(&cheap), std::slice::from_ref(&cheap)),
+        &work,
+        &options,
+    );
     let backed = quote(
-        &chains(&[cheap.clone(), dear.clone()], &[cheap.clone()]),
+        &chains(&[cheap.clone(), dear.clone()], std::slice::from_ref(&cheap)),
         &work,
         &options,
     );
@@ -69,13 +73,17 @@ fn a_cap_covers_the_dearest_model_that_may_take_the_calls() {
     // A plan's own calls are free; the paid one behind it still needs a cap.
     let plan = unlisted("chatgpt", "gpt-6-luna");
     let backed = quote(
-        &chains(&[plan.clone(), dear.clone()], &[plan.clone()]),
+        &chains(&[plan.clone(), dear.clone()], std::slice::from_ref(&plan)),
         &work,
         &options,
     );
     assert_eq!((backed.pays, backed.expected_usd), (Pays::Money, Some(0.0)));
     assert!(backed.cap_usd.unwrap() > 0.0);
-    let free = quote(&chains(&[plan.clone()], &[plan]), &work, &options);
+    let free = quote(
+        &chains(std::slice::from_ref(&plan), std::slice::from_ref(&plan)),
+        &work,
+        &options,
+    );
     assert_eq!(
         (free.pays, free.expected_usd, free.cap_usd, free.asks_first),
         (Pays::Plan, None, None, false)
@@ -88,9 +96,12 @@ fn a_model_without_a_price_leaves_the_total_open_and_asks_first() {
     let unknown = unlisted("dashscope", "qwen-plus");
     let (work, options) = (work(50), JobOptions::default());
     for chains in [
-        chains(&[unknown.clone()], &[known.clone()]),
-        chains(&[known.clone(), unknown.clone()], &[known.clone()]),
-        chains(&[known.clone()], &[unknown.clone()]),
+        chains(std::slice::from_ref(&unknown), std::slice::from_ref(&known)),
+        chains(
+            &[known.clone(), unknown.clone()],
+            std::slice::from_ref(&known),
+        ),
+        chains(std::slice::from_ref(&known), std::slice::from_ref(&unknown)),
     ] {
         let quote = quote(&chains, &work, &options);
         assert_eq!(quote.unpriced.as_deref(), Some("dashscope/qwen-plus"));
@@ -106,7 +117,11 @@ fn a_model_without_a_price_leaves_the_total_open_and_asks_first() {
         ("openrouter", "openrouter/free"),
     ] {
         let model = unlisted(provider, id);
-        let quote = quote(&chains(&[model.clone()], &[model]), &work, &options);
+        let quote = quote(
+            &chains(std::slice::from_ref(&model), std::slice::from_ref(&model)),
+            &work,
+            &options,
+        );
         assert_eq!(
             (quote.unpriced, quote.cap_usd),
             (None, None),
@@ -120,7 +135,7 @@ fn a_review_and_its_level_are_in_the_price() {
     let fast = catalog("anthropic", "claude-haiku-4-5");
     let strong = catalog("anthropic", "claude-sonnet-4-6");
     let work = work(400);
-    let mut run = chains(&[fast.clone()], &[fast.clone()]);
+    let mut run = chains(std::slice::from_ref(&fast), std::slice::from_ref(&fast));
     let plain = quote(&run, &work, &JobOptions::default());
     run.review = vec![(strong.clone(), None)];
     run.merge = vec![(strong.clone(), None)];
@@ -139,7 +154,7 @@ fn a_review_and_its_level_are_in_the_price() {
 fn lines_in_batches_cost_half_and_name_no_time() {
     let model = catalog("anthropic", "claude-haiku-4-5");
     let (work, options) = (work(4_000), JobOptions::default());
-    let mut run = chains(&[model.clone()], &[model]);
+    let mut run = chains(std::slice::from_ref(&model), std::slice::from_ref(&model));
     let streamed = quote(&run, &work, &options);
     run.slow = true;
     let slow = quote(&run, &work, &options);
@@ -209,7 +224,7 @@ fn going_on_asks_for_the_rest_on_top_of_what_the_job_spent() {
             .unwrap();
     }
     let model = catalog("anthropic", "claude-haiku-4-5");
-    let run = chains(&[model.clone()], &[model]);
+    let run = chains(std::slice::from_ref(&model), std::slice::from_ref(&model));
     let left = Work::left(&job, &files, &[]).unwrap();
     let rest = run.quote(&left, &job.record.options, None, &Before::of(&job));
     assert_eq!(rest.lines, 2);

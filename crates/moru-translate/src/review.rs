@@ -20,6 +20,7 @@ use moru_core::output::{FileOutput, GenerationResult, LeftOut, OutputConfig, Ref
 use moru_core::placeholder;
 use serde::{Deserialize, Serialize};
 
+use crate::brief::Brief;
 use crate::job::{JobDir, JobError, JobRecord, source_digest};
 use crate::lane::{EntryStatus, LaneFile};
 use crate::model::TranslationModel;
@@ -506,7 +507,18 @@ impl<'a> Review<'a> {
             .label_rules()?
             .with_glossary(Some(glossary.index()));
         let ledger = self.job.ledger()?;
-        retranslate::preview(snapshot, &glossary, &labels, &ledger, selected, model).await
+        // Without a readable brief a row is retranslated with the rest.
+        let brief = Brief::load(self.job).ok().flatten();
+        retranslate::preview(
+            snapshot,
+            &glossary,
+            &labels,
+            &ledger,
+            brief.as_ref(),
+            selected,
+            model,
+        )
+        .await
     }
 
     /// What retranslating `selected` sends, for its approval: the rows with

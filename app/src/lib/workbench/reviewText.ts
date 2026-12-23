@@ -170,6 +170,7 @@ const rules: Rule[] = [
   [/^text is too long for a book page \(/, (_, t) => t.mapPage],
   [/^text must keep its (\d+) lines, blank ones included$/, (m, t) => t.mapLines.replace('{n}', m[1]!)],
   [/^the styled pieces changed order;/, (_, t) => t.mapOrder],
+  [/^every tag and value of the source must be there exactly once,/, (_, t) => t.mapMarks],
   [/^there are words beside a value where the source has none;/, (_, t) => t.mapPlace],
   [/^a piece that can be clicked is empty;/, (_, t) => t.mapEvent],
   [/^target selectors \(@p, @a\) changed;/, (_, t) => t.mapSelector],

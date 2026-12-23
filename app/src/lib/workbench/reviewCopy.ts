@@ -80,6 +80,7 @@ const words = {
   mapPage: ['책 한 쪽보다 긴 글', 'Too long for one book page', '本の 1 ページに収まらない長さ', '超出一页书的长度'],
   mapLines: ['원문의 {n}줄과 줄 나눔이 다름', 'Lines differ from the source’s {n}', '原文の {n} 行と行の分け方が違う', '分行与原文的 {n} 行不同'],
   mapOrder: ['서식 · 값의 순서가 바뀜', 'Styled parts or values out of order', '書式・値の順番が変わった', '格式或数值的顺序有变化'],
+  mapMarks: ['서식 · 값이 빠졌거나 다른 줄로 옮겨짐', 'A styled part or value is missing or on another line', '書式・値が欠けたか別の行に移った', '格式或数值缺失，或移到了别的行'],
   mapPlace: ['값 옆에 글을 넣을 자리가 없음', 'No room for words beside a value', '値の隣に文を入れられない', '数值旁没有可放文字的位置'],
   mapEvent: ['누르는 부분이 비어 있음', 'The clickable part is empty', 'クリックする部分が空', '可点击的部分为空'],
   mapSelector: ['@p 같은 선택자가 바뀜', 'A selector such as @p changed', '@p などのセレクターが変わった', '@p 等选择器有变化'],

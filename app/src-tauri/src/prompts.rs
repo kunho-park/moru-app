@@ -24,7 +24,7 @@ impl Lang {
         }
     }
 
-    pub(crate) fn pick<'a>(self, [ko, en, ja, zh]: [&'a str; 4]) -> &'a str {
+    pub(crate) fn pick(self, [ko, en, ja, zh]: [&str; 4]) -> &str {
         match self {
             Self::Ko => ko,
             Self::En => en,

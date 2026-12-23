@@ -1,6 +1,7 @@
 //! Authored fixtures; no player's save and no published map.
 
 mod sample;
+mod scenes;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -694,10 +695,10 @@ fn a_name_stays_everywhere_when_one_place_cant_follow() {
         )
     };
     for (function, reason) in [
-        // The value is put in when the function runs.
+        // Which command it is comes in when the function runs.
         (
-            "$execute if entity @s[nbt={Item:{tag:{display:{Name:'{\"text\":\"Pass\"}'}},id:$(id)}}] run say hi",
-            Reason::UnreadCommand,
+            "$$(command) @s paper{display:{Name:'{\"text\":\"Pass\"}'}}",
+            Reason::Stored,
         ),
         ("function p:check {name:\"Pass\"}", Reason::Stored),
         (
@@ -1398,6 +1399,66 @@ fn an_items_lore_is_one_text_that_keeps_its_lines() {
         listed(&rows(&scan(&world.root))),
         [("items#stick.lore.styled", "+5 <2>Speed<3> when held\nHeavy"),]
     );
+}
+
+#[test]
+fn a_blank_line_between_marked_ones_stays_blank() {
+    let lore = r#"{id:"minecraft:chest",x:1,y:1,z:1,Items:[{Slot:0b,id:"minecraft:stick",Count:1b,tag:{display:{Lore:['{"text":"Forged long ago"}','""','[{"text":"Damage: "},{"text":"seven","color":"red"}]','[{"text":"Used "},{"score":{"name":"@s","objective":"used"}}]']}}}]}"#;
+    let sign = r#"{id:"minecraft:sign",x:2,y:1,z:1,front_text:{messages:['"Beware"','""','["of the ",{"text":"dog","color":"red"}]','""']}}"#;
+    let world = small(3465, "1.20.1", &format!("{lore},{sign}"), "");
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [
+            (
+                "items#stick.lore.styled",
+                "Forged long ago\n\nDamage: <3>seven\nUsed %1$s"
+            ),
+            (
+                "signs/overworld#2_1_1.front.styled",
+                "Beware\n\nof the <3>dog"
+            ),
+        ]
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        Some(
+            match text.starts_with("Forged") {
+                true => "오래전에 벼린 것\n\n피해: <3>칠\n쓴 횟수 %1$s",
+                false => "조심\n\n무서운 <3>개",
+            }
+            .to_owned(),
+        )
+    });
+    assert_eq!(refused(&copy), []);
+    let text = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
+    for written in [
+        r#"["{\"text\":\"오래전에 벼린 것\"}","\"\"","[{\"text\":\"피해: \"},{\"text\":\"칠\",\"color\":\"red\"}]""#,
+        r#"["\"조심\"","\"\"","[\"무서운 \",{\"text\":\"개\",\"color\":\"red\"}]","\"\""]"#,
+    ] {
+        assert!(text.contains(written), "{text}");
+    }
+    // Words on the blank line have no place to go.
+    let row = ("level.dat!/items", "stick.lore.styled");
+    assert_eq!(
+        super::refusal(row.0, row.1, "One\n\nTwo <2>red", "하나\n더\n둘 <2>빨강"),
+        Some(super::Refusal::Lines(3))
+    );
+}
+
+#[test]
+fn a_maps_own_marks_stay_on_the_lines_without_any() {
+    let lore = r#"{id:"minecraft:chest",x:1,y:1,z:1,Items:[{Slot:0b,id:"minecraft:stick",Count:1b,tag:{display:{Lore:['"Press <1> to jump"','["or ",{"text":"wait","color":"red"}]']}}}]}"#;
+    let world = small(3465, "1.20.1", lore, "");
+    let source = "Press <1> to jump\nor <_3>wait";
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [("items#stick.lore.styled", source)]
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, _| {
+        Some("<1>을 눌러 뛰거나\n아니면 <_3>기다려요".to_owned())
+    });
+    assert_eq!(refused(&copy), []);
+    let text = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
+    assert!(text.contains(r#"\"<1>을 눌러 뛰거나\""#), "{text}");
 }
 
 #[test]

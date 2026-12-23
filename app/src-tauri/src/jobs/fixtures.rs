@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use moru_core::archive::{NewMember, write_zip};
-use moru_translate::model::user_fields;
+use moru_translate::prompt::{self, Asked};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -239,37 +239,17 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
         Answer::HangUp => return None,
     }
     let request: Value = serde_json::from_slice(&body).ok()?;
-    let messages = request["messages"].as_array()?;
-    let system = messages.first()?["content"].as_str()?;
-    let user = messages.last()?["content"].as_str()?;
-    let content = if system.starts_with("You check a finished translation") {
-        reviewed(&state, user)
-    } else if system.starts_with("You translate single lines") {
-        let lines =
-            asked(user).map(|(id, source)| json!({"id": id, "text": format!("번역 {source}")}));
-        json!({ "lines": lines.collect::<Vec<_>>() })
-    } else if user.contains("[[ ## candidates ## ]]") {
-        json!({"term_rules": []})
-    } else if user.contains("[[ ## questions ## ]]") {
-        json!({"answers": {}})
-    } else if let Some((_, entries)) = user.split_once("[[ ## entries ## ]]\n") {
-        let entries: Map<String, Value> = serde_json::from_str(entries.lines().next()?).ok()?;
-        let translations: Map<String, Value> = entries
-            .into_iter()
-            .map(|(key, source)| {
-                let source = source.as_str().unwrap_or_default().to_owned();
-                let translated = format!("번역 {source}");
-                lock(&state.lines).push(source);
-                (key, translated.into())
-            })
-            .collect();
-        json!({ "translations": translations })
-    } else {
-        // A line asked again alone, with what was wrong.
-        let source = user_fields(user).swap_remove("source")?;
-        json!({ "fixed_translation": format!("번역 {source}") })
+    let rows = prompt::asked(request["messages"][1]["content"].as_str()?);
+    let mut content = reply_to(&request, |row| {
+        // A line asked again has what was wrong with it.
+        if row.now.is_none() {
+            lock(&state.lines).push(row.text.clone());
+        }
+        format!("번역 {}", row.text)
+    });
+    if content.starts_with("{\"names\"") || content.starts_with("{\"rows\"") {
+        content = reviewed(&state, &rows);
     }
-    .to_string();
     if ollama {
         let reply = json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"});
         return respond(
@@ -295,24 +275,35 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
     respond(&mut stream, 200, "text/event-stream", &reply).await
 }
 
-/// The lines a review call wants an answer for: their number and source.
-fn asked(user: &str) -> impl Iterator<Item = (u64, String)> {
-    user.lines().filter_map(|line| {
-        let line: Vec<Value> = serde_json::from_str(line).ok()?;
-        Some((line.first()?.as_u64()?, line.get(1)?.as_str()?.to_owned()))
-    })
+/// What a model makes of a call: `text` for every row it has to translate. Its
+/// reviewers find nothing wrong, and it decides nothing about names.
+pub(crate) fn reply_to(request: &Value, mut text: impl FnMut(&Asked) -> String) -> String {
+    let user = request["messages"][1]["content"].as_str().unwrap();
+    let rows = prompt::asked(user);
+    let wanted = user.lines().last().unwrap_or_default();
+    if wanted.starts_with("Translate ") || wanted.starts_with("These rows are translated") {
+        let rows: Vec<(String, String)> =
+            rows.iter().map(|row| (row.id.clone(), text(row))).collect();
+        prompt::answer(rows)
+    } else if wanted.starts_with("Correct what has to be corrected") {
+        json!({"rows": {}, "names": []}).to_string()
+    } else {
+        // What a brief says, and no name decided.
+        json!({"about": "A pack for tests."}).to_string()
+    }
 }
 
-fn reviewed(state: &ServerState, user: &str) -> Value {
+fn reviewed(state: &ServerState, rows: &[Asked]) -> String {
     let corrects = *lock(&state.corrects);
-    let lines: Vec<Value> = asked(user)
-        .filter_map(|(id, source)| {
-            let (_, text) = corrects.filter(|(wrong, _)| *wrong == source).unzip();
-            lock(&state.reviewed).push(source);
-            text.map(|text| json!({"id": id, "kind": "style", "text": text, "why": "말투"}))
-        })
-        .collect();
-    json!({"lines": lines, "names": []})
+    let mut lines = Map::new();
+    for row in rows {
+        if let Some((_, text)) = corrects.filter(|(wrong, _)| *wrong == row.text) {
+            let line = json!({"kind": "style", "text": text, "why": "말투"});
+            lines.insert(row.id.clone(), line);
+        }
+        lock(&state.reviewed).push(row.text.clone());
+    }
+    json!({"rows": lines, "names": []}).to_string()
 }
 
 async fn respond(

@@ -164,6 +164,7 @@ impl Fixture {
             source: source.into(),
             rendering: Some(target.into()),
             key_scope: Vec::new(),
+            note: None,
             origin,
             version: 1,
         };

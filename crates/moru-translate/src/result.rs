@@ -7,6 +7,9 @@ use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::time::Instant;
 
+use indexmap::IndexMap;
+use moru_core::batching::Entries;
+use moru_core::handlers::{Handler, handler_for};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -25,7 +28,6 @@ struct Front {
 struct Written<'a> {
     front: Front,
     job: &'a str,
-    artifact: Option<&'a str>,
     stop: &'a Stop,
     stats: &'a Stats,
     entries: Vec<&'a EntryResult>,
@@ -42,6 +44,14 @@ struct Stored {
 #[derive(Deserialize)]
 struct StoredStop {
     state: String,
+}
+
+impl Stored {
+    fn is_complete(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|stop| stop.state == "completed")
+    }
 }
 
 fn read(job: &JobDir) -> Result<Option<Stored>, JobError> {
@@ -65,11 +75,7 @@ fn read(job: &JobDir) -> Result<Option<Stored>, JobError> {
 /// Keep `outcome` as the job's result. Rows of the files the job leaves out
 /// for now stay as the run before had them: what review made of them still
 /// holds when they come back.
-pub(crate) fn write(
-    job: &JobDir,
-    outcome: &LaneOutcome,
-    artifact: Option<&str>,
-) -> Result<(), JobError> {
+pub(crate) fn write(job: &JobDir, outcome: &LaneOutcome) -> Result<(), JobError> {
     let options = &job.record.options;
     let covered: HashSet<&str> = outcome
         .entries
@@ -93,7 +99,6 @@ pub(crate) fn write(
             scope: scope_of(options),
         },
         job: &job.record.id,
-        artifact,
         stop: &outcome.stop,
         stats: &outcome.stats,
         entries: outcome.entries.iter().chain(&left).collect(),
@@ -107,7 +112,7 @@ pub(crate) fn settled(job: &JobDir, files: &[LaneFile]) -> Result<Option<LaneOut
     let Some(stored) = read(job)? else {
         return Ok(None);
     };
-    if stored.stop.is_none_or(|stop| stop.state != "completed") {
+    if !stored.is_complete() {
         return Ok(None);
     }
     let mut rows: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
@@ -179,6 +184,39 @@ fn digest_of<'a>(entries: impl IntoIterator<Item = &'a EntryResult>) -> String {
 fn scope_of(options: &JobOptions) -> String {
     let scope = serde_json::to_string(&(&options.scope, &options.left_out.jars));
     source_digest(&scope.expect("a scope serializes"))
+}
+
+/// The files of a finished job as its last run left them, for a review of
+/// what was translated whatever became of the pack since. `None` before a run
+/// came to its end.
+pub fn finished_files(job: &JobDir) -> Result<Option<Vec<LaneFile>>, JobError> {
+    let Some(stored) = read(job)?.filter(Stored::is_complete) else {
+        return Ok(None);
+    };
+    let mut files: IndexMap<String, LaneFile> = IndexMap::new();
+    for entry in stored.entries {
+        if job.record.options.leaves_out(&entry.file) {
+            continue;
+        }
+        let file = files.entry(entry.file).or_insert_with_key(|path| LaneFile {
+            path: path.clone(),
+            handler: handler_for(path)
+                .unwrap_or(Handler::Language)
+                .name()
+                .to_owned(),
+            // Only an export asks for it, and reads the pack then.
+            namespace: String::new(),
+            source: Entries::new(),
+            existing: Entries::new(),
+        });
+        if entry.status == EntryStatus::Skipped
+            && let Some(text) = entry.translated_text
+        {
+            file.existing.insert(entry.key.clone(), text);
+        }
+        file.source.insert(entry.key, entry.source_text);
+    }
+    Ok(Some(files.into_values().collect()))
 }
 
 /// [`digest_of`] the job's result as its scope is now; `None` without one.
@@ -287,7 +325,7 @@ mod tests {
         let mut job = job(dir.path());
         let (a, b) = ("config/a.json", "config/b.json");
         let both = outcome(vec![row(a, "one", "하나"), row(b, "two", "둘")]);
-        write(&job, &both, None).unwrap();
+        write(&job, &both).unwrap();
         let whole = digest(&job).unwrap().unwrap();
 
         // `b` is left out: what is delivered is another thing, run or not.
@@ -297,7 +335,7 @@ mod tests {
         });
         let less = digest(&job).unwrap().unwrap();
         assert_ne!(less, whole);
-        write(&job, &outcome(vec![row(a, "one", "하나")]), None).unwrap();
+        write(&job, &outcome(vec![row(a, "one", "하나")])).unwrap();
         assert_eq!(digest(&job).unwrap().unwrap(), less);
         assert!(settled(&job, &[file(a, &["one"])]).unwrap().is_some());
 
@@ -331,7 +369,7 @@ mod tests {
         }))
         .unwrap();
         let old = digest(&job).unwrap().unwrap();
-        write(&job, &outcome(rows), None).unwrap();
+        write(&job, &outcome(rows)).unwrap();
         assert_eq!(digest(&job).unwrap().unwrap(), old);
     }
 }

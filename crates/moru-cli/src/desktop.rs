@@ -84,8 +84,8 @@ pub struct ToolSpec {
 /// Whether the desktop offers `id`; `None` for a procedure nobody classified.
 fn offered(id: &str) -> Option<bool> {
     Some(match id {
-        "auth login" | "auth logout" | "auth status" | "llm chat" | "translate"
-        | "review retranslate" | "publish" => false,
+        "auth login" | "auth logout" | "auth status" | "llm chat" | "translate" | "review all"
+        | "review retranslate" | "publish" | "map scenes" => false,
         "golden check"
         | "placeholder protect"
         | "placeholder restore"

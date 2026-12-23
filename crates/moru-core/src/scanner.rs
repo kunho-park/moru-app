@@ -1162,6 +1162,7 @@ impl Scanner {
                 .push(file(path, Handler::Language, xxh3_64(&bytes), read));
         }
         result.map = Some(scan.info);
+        result.scenes = scan.scenes;
         let mark = Instant::now();
         observer.begin(ScanPhase::Pair, Some(result.translation_files.len()));
         self.build_file_pairs(&mut result, &overrides::EnabledPacks::new(), observer)?;

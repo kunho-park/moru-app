@@ -528,7 +528,7 @@ export class LiveFlow implements Flow {
       atOnce: job.max_concurrent, slowed: heard?.slowed ?? null, linesPerMinute: running ? heard?.linesPerMinute ?? null : null,
       files: [...busy].flatMap(path => { const file = heard?.files.get(path); return file ? [{ path, ...file }] : []; }),
       live: heard?.live ?? [], fixes: heard?.fixes ?? 0,
-      cost: { ...this.#cost(null, model), capUsd: job.budget?.cap_usd ?? null, spentUsd: job.usage.cost + (running ? heard?.usd ?? 0 : 0) },
+      cost: { ...this.#cost(null, model), capUsd: job.budget?.cap_usd ?? null, spentUsd: Math.max(job.usage.cost, heard?.usd ?? 0) },
       switched: heard?.switched ?? {},
       waiting: now.state === 'waiting' ? { why: now.why, at: now.at_ms, sure: now.sure, problem: now.error ? problemOf(now.error) : null } : null,
       pausedBy: now.state === 'paused' && now.why && now.why !== 'user' ? 'limit' : null, goesOn: job.goes_on,

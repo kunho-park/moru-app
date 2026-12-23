@@ -453,26 +453,10 @@ async fn translator(server: TcpListener, calls: Arc<Mutex<usize>>) {
         assert_eq!(first, "POST /api/chat HTTP/1.1");
         *calls.lock().unwrap() += 1;
         let body: Value = serde_json::from_slice(&body).unwrap();
-        let user = body["messages"][1]["content"].as_str().unwrap();
-        let content = if user.contains("[[ ## candidates ## ]]") {
-            json!({"term_rules": []})
-        } else if user.contains("[[ ## questions ## ]]") {
-            json!({"answers": {}})
-        } else if let Some((_, entries)) = user.split_once("[[ ## entries ## ]]\n") {
-            let entries: Value = serde_json::from_str(entries.lines().next().unwrap()).unwrap();
-            let translations: serde_json::Map<String, Value> = entries
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(|key| (key.clone(), Value::from("지도 열기")))
-                .collect();
-            json!({"translations": translations})
-        } else {
-            json!({"lines": [], "names": []})
-        };
+        let content = crate::jobs::fixtures::reply_to(&body, |_| "지도 열기".into());
         let reply = format!(
             "{}\n",
-            json!({"model": "fixture", "message": {"role": "assistant", "content": content.to_string()}, "done": true, "done_reason": "stop"})
+            json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"})
         );
         respond(&mut socket, &reply).await;
     }

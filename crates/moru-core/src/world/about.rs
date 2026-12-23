@@ -441,7 +441,8 @@ impl Teller<'_, '_> {
         }
         if facts.iter().any(|facts| facts.what == "title") && together != Together::Book {
             about.push_str(
-                " A title fits about 20 Latin or 13 full-width characters, a subtitle twice that.",
+                " A title fits about 20 Latin, 15 Korean or 13 full-width characters, \
+                 a subtitle twice that.",
             );
         }
         // What a page or a name is called stands at it even when it is alone.
@@ -526,7 +527,10 @@ impl Teller<'_, '_> {
                     Some(title) => format!("The {sort} \"{title}\""),
                     None => format!("A {sort}"),
                 };
-                format!("{sort}: 14 lines a page, of about 19 Latin or 12 full-width characters.")
+                format!(
+                    "{sort}: 14 lines a page, of about 19 Latin, 14 Korean or 12 full-width \
+                     characters."
+                )
             }
             Together::Items => format!(
                 "Items {}. The text below a name keeps its number of lines.",
@@ -583,13 +587,16 @@ impl Teller<'_, '_> {
         if !boards.is_empty() {
             let hanging = boards.iter().filter(|board| board.hanging).count();
             about.push_str(match hanging {
-                0 => ". A sign has 4 lines of about 15 Latin or 10 full-width characters",
+                0 => {
+                    ". A sign has 4 lines of about 15 Latin, 11 Korean or 10 full-width characters"
+                }
                 some if some == boards.len() => {
-                    ". A hanging sign has 4 lines of about 10 Latin or 6 full-width characters"
+                    ". A hanging sign has 4 lines of about 10 Latin, 7 Korean or 6 full-width \
+                     characters"
                 }
                 _ => {
-                    ". A sign has 4 lines of about 15 Latin or 10 full-width characters, \
-                     a hanging one of 10 or 6"
+                    ". A sign has 4 lines of about 15 Latin, 11 Korean or 10 full-width \
+                     characters, a hanging one of 10, 7 or 6"
                 }
             });
         }

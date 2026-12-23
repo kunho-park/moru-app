@@ -7,6 +7,7 @@ pub mod archive;
 pub mod batching;
 pub mod cause;
 pub mod entry;
+mod font;
 pub mod glossary;
 pub mod golden;
 pub mod handlers;

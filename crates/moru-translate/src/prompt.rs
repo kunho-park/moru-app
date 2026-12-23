@@ -68,6 +68,7 @@ const TRANSLATE_LOCAL: &str = include_str!("../prompts/translate_local.md");
 const TERMS: &str = include_str!("../prompts/terms.md");
 const QUESTIONS: &str = include_str!("../prompts/questions.md");
 const BRIEF: &str = include_str!("../prompts/brief.md");
+const REVIEW: &str = include_str!("../prompts/review.md");
 
 fn filled(template: &str, source: &str, target: &str) -> String {
     template
@@ -76,7 +77,7 @@ fn filled(template: &str, source: &str, target: &str) -> String {
         .replace("{target}", &language(target))
 }
 
-/// The instructions a job's translation calls share.
+/// The instructions a job's translation calls share, or its review's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompts {
     system: String,
@@ -86,14 +87,20 @@ pub struct Prompts {
 
 impl Prompts {
     pub fn new(tier: Tier, source: &str, target: &str) -> Prompts {
-        let mut system = filled(
-            match tier {
-                Tier::Default => TRANSLATE,
-                Tier::Local => TRANSLATE_LOCAL,
-            },
-            source,
-            target,
-        );
+        let task = match tier {
+            Tier::Default => TRANSLATE,
+            Tier::Local => TRANSLATE_LOCAL,
+        };
+        Self::of(task, tier, source, target)
+    }
+
+    /// For the calls that read a finished translation over ([`Prompts::review`]).
+    pub fn reviewing(tier: Tier, source: &str, target: &str) -> Prompts {
+        Self::of(REVIEW, tier, source, target)
+    }
+
+    fn of(task: &str, tier: Tier, source: &str, target: &str) -> Prompts {
+        let mut system = filled(task, source, target);
         section(
             &mut system,
             &language(target),
@@ -148,20 +155,27 @@ impl Prompts {
         now: &IndexMap<String, String>,
         wrong: &IndexMap<String, Vec<String>>,
     ) -> Messages {
-        let mut user = ask.names.clone();
-        ask.render(&mut user, |id| {
-            let mut lines = String::new();
-            if let Some(now) = now.get(id) {
-                let _ = write!(lines, "\n   now: {}", quoted(now));
-            }
-            for problem in wrong.get(id).into_iter().flatten() {
-                let _ = write!(lines, "\n   wrong: {problem}");
-            }
-            Some(lines)
-        });
+        let mut user = ask.as_it_stands(now, wrong);
         let _ = write!(
             user,
             "\nThese rows are translated, but something is wrong with each. Write the whole row again in {}, right this time. Where a remark is mistaken, answer with what stands now.",
+            self.target
+        );
+        self.messages(user)
+    }
+
+    /// Read the rows of `ask` over, with the translation `now` has of each
+    /// and what checks say is `wrong` with it.
+    pub fn review(
+        &self,
+        ask: &Ask,
+        now: &IndexMap<String, String>,
+        wrong: &IndexMap<String, Vec<String>>,
+    ) -> Messages {
+        let mut user = ask.as_it_stands(now, wrong);
+        let _ = write!(
+            user,
+            "\nCorrect what has to be corrected in {}, and nothing else.",
             self.target
         );
         self.messages(user)
@@ -300,6 +314,27 @@ impl Ask {
         }
     }
 
+    /// The call's names and rows, each with its translation and what is wrong
+    /// with that.
+    fn as_it_stands(
+        &self,
+        now: &IndexMap<String, String>,
+        wrong: &IndexMap<String, Vec<String>>,
+    ) -> String {
+        let mut user = self.names.clone();
+        self.render(&mut user, |id| {
+            let mut lines = String::new();
+            if let Some(now) = now.get(id) {
+                let _ = write!(lines, "\n   now: {}", quoted(now));
+            }
+            for problem in wrong.get(id).into_iter().flatten() {
+                let _ = write!(lines, "\n   wrong: {problem}");
+            }
+            Some(lines)
+        });
+        user
+    }
+
     fn render(&self, out: &mut String, after: impl Fn(&str) -> Option<String>) {
         let mut said = HashSet::new();
         for passage in &self.passages {
@@ -352,7 +387,7 @@ fn once<'t>(heading: &'t str, said: &mut HashSet<&'t str>) -> String {
 }
 
 /// A text on one line, whatever is in it.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     serde_json::to_string(text).expect("a string always serializes")
 }
 

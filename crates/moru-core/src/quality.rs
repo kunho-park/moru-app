@@ -21,7 +21,7 @@ use crate::glossary::miner::{is_name_key, name_key_prefix};
 use crate::glossary::{LangPair, TermRule};
 use crate::placeholder::plain;
 
-pub use names::{Mention, mention, says};
+pub use names::{Mention, inflects, mention, says};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

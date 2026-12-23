@@ -1021,7 +1021,7 @@ static MEASURE_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// The scene's note, and what a token of the row stands for where that can
 /// be told: `{{VAR}}` is `{player}`.
-fn note_of(note: &str, text: &ProtectedText) -> String {
+pub(crate) fn note_of(note: &str, text: &ProtectedText) -> String {
     let mut note = note.to_owned();
     let mut told: Vec<&str> = Vec::new();
     for value in text.placeholders.iter().rev() {
@@ -1050,7 +1050,7 @@ fn note_of(note: &str, text: &ProtectedText) -> String {
 }
 
 /// A line beside the rows, as its reader sees it, cut to size.
-fn cut(text: &str) -> String {
+pub(crate) fn cut(text: &str) -> String {
     let seen = placeholder::outline(text);
     match seen.char_indices().nth(SHOWN_CHARS) {
         Some((end, _)) => format!("{}…", &seen[..end]),

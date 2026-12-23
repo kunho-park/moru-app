@@ -281,7 +281,7 @@ mod tests {
         let mut job = job(dir.path());
         let (a, b) = ("config/a.json", "config/b.json");
         let both = outcome(vec![row(a, "one", "하나"), row(b, "two", "둘")]);
-        write(&job, &both, None).unwrap();
+        write(&job, &both).unwrap();
         let whole = digest(&job).unwrap().unwrap();
 
         // `b` is left out: what is delivered is another thing, run or not.
@@ -291,7 +291,7 @@ mod tests {
         });
         let less = digest(&job).unwrap().unwrap();
         assert_ne!(less, whole);
-        write(&job, &outcome(vec![row(a, "one", "하나")]), None).unwrap();
+        write(&job, &outcome(vec![row(a, "one", "하나")])).unwrap();
         assert_eq!(digest(&job).unwrap().unwrap(), less);
         assert!(settled(&job, &[file(a, &["one"])]).unwrap().is_some());
 
@@ -325,7 +325,7 @@ mod tests {
         }))
         .unwrap();
         let old = digest(&job).unwrap().unwrap();
-        write(&job, &outcome(rows), None).unwrap();
+        write(&job, &outcome(rows)).unwrap();
         assert_eq!(digest(&job).unwrap().unwrap(), old);
     }
 }

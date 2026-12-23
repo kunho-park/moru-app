@@ -5,25 +5,33 @@
 use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
-use moru_core::glossary::miner::{clean_text, name_key_prefix};
+use moru_core::glossary::miner::clean_text;
 use moru_core::glossary::{TermOrigin, TermRule};
+use moru_core::quality::{self, Mention, says};
 
 use super::agreed::Agreed;
-use super::pass::Renaming;
-use super::prompts::{Choice, Question};
-use super::sheet::Sheet;
+use super::sheet::{Sheet, Thing};
+use crate::review::together::Names;
 use crate::sources::StaticTerms;
 use crate::terms::curate::rendering;
+use crate::terms::desk::kind_scope;
 
 /// Lines a question quotes, and how much of each.
 const EXAMPLES: usize = 3;
 const EXAMPLE_CHARS: usize = 160;
 
-/// What the rows call one thing, by its name in lower case.
-#[derive(Debug, Default)]
+/// A thing as the job tells it from others: its name in lower case and what
+/// kind of thing it is.
+pub(super) type Key = (String, String);
+
+pub(super) fn key(thing: &Thing) -> Key {
+    (thing.name.to_lowercase(), thing.kind.clone())
+}
+
+/// What the rows call one thing.
+#[derive(Debug)]
 pub(super) struct Naming {
-    /// As the pack spells it first.
-    pub name: String,
+    pub thing: Thing,
     /// Each rendering with the rows that have it, first seen first.
     pub renderings: IndexMap<String, Vec<usize>>,
 }
@@ -41,143 +49,248 @@ impl Naming {
 
 /// The names of the job's own rows.
 #[derive(Debug, Default)]
-pub(super) struct Book(IndexMap<String, Naming>);
+pub(super) struct Book {
+    things: IndexMap<Key, Naming>,
+    /// The kinds of thing each name names.
+    kinds: HashMap<String, Vec<String>>,
+}
 
 impl Book {
     /// `text` gives what a row says now, if the game would show it.
     pub fn read<'t>(sheet: &Sheet<'_>, text: impl Fn(usize) -> Option<&'t str>) -> Book {
         let mut book = Book::default();
         for (index, row) in sheet.rows.iter().enumerate() {
-            let Some(name) = &row.name else {
+            let Some(thing) = &row.name else {
                 continue;
             };
+            let key = key(thing);
+            let kinds = book.kinds.entry(key.0.clone()).or_default();
+            if !kinds.contains(&key.1) {
+                kinds.push(key.1.clone());
+            }
             let Some(called) = text(index).map(clean_text).filter(|text| !text.is_empty()) else {
                 continue;
             };
             // Left as it was, a name says nothing about its translation.
-            if called.eq_ignore_ascii_case(name) {
+            if called.eq_ignore_ascii_case(&thing.name) {
                 continue;
             }
-            let naming = book.0.entry(name.to_lowercase()).or_default();
-            if naming.name.is_empty() {
-                naming.name.clone_from(name);
-            }
+            let naming = book.things.entry(key).or_insert_with(|| Naming {
+                thing: thing.clone(),
+                renderings: IndexMap::new(),
+            });
             naming.renderings.entry(called).or_default().push(index);
         }
         book
     }
 
-    pub fn get(&self, name: &str) -> Option<&Naming> {
-        self.0.get(&name.to_lowercase())
+    pub fn get(&self, thing: &Thing) -> Option<&Naming> {
+        self.things.get(&key(thing))
+    }
+
+    /// The one thing called `name`, `None` when several kinds of things are.
+    pub fn thing(&self, name: &str) -> Option<Thing> {
+        let lowered = name.to_lowercase();
+        let kind = match self.kinds.get(&lowered).map(Vec::as_slice) {
+            None => String::new(),
+            Some([kind]) => kind.clone(),
+            Some(_) => return None,
+        };
+        Some(match self.things.get(&(lowered, kind.clone())) {
+            Some(naming) => naming.thing.clone(),
+            None => Thing {
+                name: name.to_owned(),
+                kind,
+            },
+        })
+    }
+
+    /// Where a name for `thing` holds: everywhere, or only on the keys of
+    /// its kind when other things are called the same.
+    pub fn scope(&self, thing: &Thing) -> Vec<String> {
+        match self.kinds.get(&thing.name.to_lowercase()) {
+            Some(kinds) if kinds.len() > 1 => kind_scope(&thing.kind, std::iter::empty()),
+            _ => Vec::new(),
+        }
     }
 
     /// The names as rules, where nothing else covers them yet.
     pub fn rules(&self, covered: &HashSet<String>) -> Vec<TermRule> {
-        self.0
+        self.things
             .iter()
-            .filter(|(name, _)| !covered.contains(*name))
+            .filter(|((name, _), _)| !covered.contains(name))
             .filter_map(|(_, naming)| {
                 let target = rendering(naming.most()?)?;
-                Some(TermRule::new(&naming.name, target, TermOrigin::Extracted))
+                let rule = TermRule::new(&naming.thing.name, target, TermOrigin::Extracted);
+                Some(rule.with_scope(&self.scope(&naming.thing)))
             })
             .collect()
     }
 
-    /// Names the rows themselves do not agree on.
+    /// Things the rows themselves do not agree on.
     fn uneven(&self) -> impl Iterator<Item = &Naming> {
-        self.0.values().filter(|naming| naming.renderings.len() > 1)
+        self.things
+            .values()
+            .filter(|naming| naming.renderings.len() > 1)
     }
 
-    /// Those of them nothing else covers, and what most rows call them.
-    pub fn uneven_names(&self, covered: &HashSet<String>) -> Vec<(String, String)> {
+    /// Those of them, and what each is called: as it was `agreed`, or as most
+    /// rows have it.
+    pub fn uneven_names(
+        &self,
+        agreed: impl Fn(usize, &Thing) -> Vec<String>,
+    ) -> Vec<(Thing, String)> {
         self.uneven()
-            .filter(|naming| !covered.contains(&naming.name.to_lowercase()))
-            .filter_map(|naming| Some((naming.name.clone(), rendering(naming.most()?)?)))
+            .filter_map(|naming| {
+                let first = *naming.renderings.values().flatten().min()?;
+                let to = match &agreed(first, &naming.thing)[..] {
+                    [] => rendering(naming.most()?)?,
+                    [name] => name.clone(),
+                    // One for each of its meanings.
+                    _ => return None,
+                };
+                Some((naming.thing.clone(), to))
+            })
             .collect()
     }
 }
 
+/// A name somebody wants a thing to have.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Wanted {
+    pub thing: Thing,
+    pub rendering: String,
+    pub reason: Option<String>,
+}
+
+/// One thing whose name has to be settled.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Question {
+    pub thing: Thing,
+    pub scope: Vec<String>,
+    /// What it is called now comes before what was only suggested.
+    pub options: Vec<Choice>,
+    /// Lines that mention it, each with its translation.
+    pub examples: Vec<(String, String)>,
+}
+
+impl Question {
+    /// The name most lines use as it is, the first of equals.
+    pub fn standing(&self) -> Option<&str> {
+        let most = self.options.iter().map(|option| option.lines).max()?;
+        self.options
+            .iter()
+            .find(|option| option.lines == most)
+            .map(|option| option.rendering.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Choice {
+    pub rendering: String,
+    /// How many lines use it.
+    pub lines: usize,
+    /// Why reviewers suggested it.
+    pub reasons: Vec<String>,
+}
+
 /// The names somebody has to decide: those of `wanted` that would change
 /// something, and those the rows call by several names. Not the ones that
-/// are settled elsewhere or were `asked` about before.
+/// are settled elsewhere or were `asked` about before. What a map could not
+/// tell from its other names (`together`) is no choice.
 pub(super) fn questions(
     sheet: &Sheet<'_>,
     book: &Book,
     agreed: &Agreed<'_>,
-    wanted: &[Renaming],
-    asked: &HashSet<String>,
+    together: &Names,
+    wanted: Vec<Wanted>,
+    asked: &HashSet<Key>,
 ) -> Vec<Question> {
     struct Open {
-        name: String,
+        thing: Thing,
         options: IndexMap<String, Vec<String>>,
     }
-    let mut open: IndexMap<String, Open> = IndexMap::new();
-    for renaming in wanted {
-        let name = clean_text(&renaming.name);
-        let (Some(wanted), false) = (rendering(&renaming.rendering), name.is_empty()) else {
+    let open_for = |thing: &Thing| Open {
+        thing: thing.clone(),
+        options: IndexMap::new(),
+    };
+    let mut open: IndexMap<Key, Open> = IndexMap::new();
+    for wanted in wanted {
+        let Some(rendering) = rendering(&wanted.rendering) else {
             continue;
         };
-        let slot = open.entry(name.to_lowercase()).or_insert_with(|| Open {
-            name,
-            options: IndexMap::new(),
-        });
-        let reasons = slot.options.entry(wanted).or_default();
-        reasons.extend(renaming.reason.clone());
+        let slot = open
+            .entry(key(&wanted.thing))
+            .or_insert_with(|| open_for(&wanted.thing));
+        let reasons = slot.options.entry(rendering).or_default();
+        reasons.extend(wanted.reason);
     }
     // A map gives equal names to different things on purpose.
     if !sheet.map {
         for naming in book.uneven() {
-            open.entry(naming.name.to_lowercase())
-                .or_insert_with(|| Open {
-                    name: naming.name.clone(),
-                    options: IndexMap::new(),
-                });
+            open.entry(key(&naming.thing))
+                .or_insert_with(|| open_for(&naming.thing));
         }
     }
-    open.retain(|name, _| !asked.contains(name));
+    open.retain(|key, _| !asked.contains(key));
     if open.is_empty() {
         return Vec::new();
     }
-    let mentions = mentions(sheet, open.values().map(|open| open.name.as_str()));
-    open.into_iter()
-        .filter_map(|(lowered, Open { name, options })| {
-            let rows = mentions.get(&lowered)?;
-            let naming = book.get(&lowered);
+    let rules: Vec<TermRule> = open
+        .values()
+        .map(|open| {
+            TermRule::new(&open.thing.name, &open.thing.name, TermOrigin::Extracted)
+                .with_scope(&book.scope(&open.thing))
+        })
+        .collect();
+    let mut mentions = mentions(sheet, &rules);
+    open.into_values()
+        .zip(rules)
+        .filter_map(|(Open { thing, options }, rule)| {
+            let rows = mentions.remove(&(rule.source.to_lowercase(), rule.key_scope.clone()))?;
+            let naming = book.get(&thing);
             let first = naming
                 .and_then(|naming| naming.renderings.values().flatten().min())
                 .or(rows.first())?;
-            let key = sheet.rows[*first].key;
-            if agreed.is_fixed(key, &name) {
+            let row = &sheet.rows[*first];
+            let settled = agreed.settled(row.key, &thing.name);
+            // Someone else's word stands, and so does one for each meaning.
+            if settled.len() > 1 || agreed.fixed(row.key, &thing.name).is_some() {
                 return None;
             }
-            let mut choices: IndexMap<String, Choice> = IndexMap::new();
+            // Rows that only left what was agreed go back to it.
+            if options.is_empty() && !settled.is_empty() {
+                return None;
+            }
             let used = |rendering: &str| {
-                rows.iter()
-                    .filter(|&&row| {
-                        let row = &sheet.rows[row];
-                        row.delivered().is_some_and(|text| text.contains(rendering))
-                    })
+                let rows = rows.iter().map(|&row| &sheet.rows[row]);
+                rows.filter_map(|row| row.delivered())
+                    .filter(|text| says(&sheet.pair.target, text, rendering))
                     .count()
             };
+            let choice = |rendering: &str| Choice {
+                lines: used(rendering),
+                rendering: rendering.to_owned(),
+                reasons: Vec::new(),
+            };
+            let mut choices: IndexMap<String, Choice> = IndexMap::new();
             let now = naming
                 .into_iter()
-                .flat_map(|naming| naming.renderings.keys().cloned())
-                .chain(agreed.settled(key, &name));
-            for rendering in now {
-                choices.entry(rendering.clone()).or_insert_with(|| Choice {
-                    lines: used(&rendering),
-                    rendering,
-                    reasons: Vec::new(),
-                });
-            }
-            for (rendering, reasons) in options {
+                .flat_map(|naming| naming.renderings.keys());
+            for rendering in now.chain(&settled) {
                 choices
                     .entry(rendering.clone())
-                    .or_insert_with(|| Choice {
-                        lines: used(&rendering),
-                        rendering,
-                        reasons: Vec::new(),
-                    })
+                    .or_insert_with(|| choice(rendering));
+            }
+            let id = row.name.is_some().then(|| row.id());
+            for (rendering, reasons) in options {
+                let named = id.iter().map(|id| (id, rendering.as_str()));
+                if !together.conflicts(named).is_empty() {
+                    continue;
+                }
+                choices
+                    .entry(rendering.clone())
+                    .or_insert_with(|| choice(&rendering))
                     .reasons
                     .extend(reasons);
             }
@@ -185,21 +298,15 @@ pub(super) fn questions(
             if choices.len() < 2 {
                 return None;
             }
-            let examples = rows
-                .iter()
-                .map(|&row| &sheet.rows[row])
+            let examples = rows.iter().map(|&row| &sheet.rows[row]);
+            let examples = examples
                 .filter(|row| row.name.is_none())
+                .filter_map(|row| Some((short(row.source()), short(row.delivered()?))))
                 .take(EXAMPLES)
-                .map(|row| {
-                    let source: String = row.source().chars().take(EXAMPLE_CHARS).collect();
-                    let text = row.delivered().unwrap_or("");
-                    let text: String = text.chars().take(EXAMPLE_CHARS).collect();
-                    format!("{source} → {text}")
-                })
                 .collect();
             Some(Question {
-                kind: name_key_prefix(key).unwrap_or("name").to_lowercase(),
-                name,
+                scope: rule.key_scope,
+                thing,
                 options: choices.into_values().collect(),
                 examples,
             })
@@ -207,55 +314,64 @@ pub(super) fn questions(
         .collect()
 }
 
-/// The rows whose source mentions each of `names`, by the name in lower case.
-fn mentions<'n>(
-    sheet: &Sheet<'_>,
-    names: impl Iterator<Item = &'n str>,
-) -> HashMap<String, Vec<usize>> {
-    let index = StaticTerms::new(
-        names
-            .map(|name| TermRule::new(name, name, TermOrigin::Manual))
-            .collect(),
-    );
-    let mut found: HashMap<String, Vec<usize>> = HashMap::new();
+fn short(text: &str) -> String {
+    clean_text(text).chars().take(EXAMPLE_CHARS).collect()
+}
+
+/// The rows that surely mean the thing each of `rules` is about, by its name
+/// in lower case and where it holds.
+fn mentions(sheet: &Sheet<'_>, rules: &[TermRule]) -> HashMap<(String, Vec<String>), Vec<usize>> {
+    let index = StaticTerms::new(rules.to_vec());
+    let mut found: HashMap<(String, Vec<String>), Vec<usize>> = HashMap::new();
     for (at, row) in sheet.rows.iter().enumerate() {
         for rule in index.select([(row.key, row.source())]) {
-            found
-                .entry(rule.source.to_lowercase())
-                .or_default()
-                .push(at);
+            if means(sheet.pair.source.as_str(), row.source(), &rule) {
+                found
+                    .entry((rule.source.to_lowercase(), rule.key_scope))
+                    .or_default()
+                    .push(at);
+            }
         }
     }
     found
 }
 
-/// A name that is called something else from now on.
+/// Whether `source` surely means the thing `rule` is about, and not only a
+/// word of its name.
+fn means(source_locale: &str, source: &str, rule: &TermRule) -> bool {
+    quality::mention(source_locale, &clean_text(source), rule) == Some(Mention::Firm)
+}
+
+/// A thing that is called something else from now on.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Renamed {
     pub name: String,
+    /// The keys it is called so on; everywhere when empty.
+    pub scope: Vec<String>,
     /// What lines may call it so far, the longest first.
     pub from: Vec<String>,
     pub to: String,
 }
 
 /// The renamed things a line can mention, found by its source.
+#[derive(Default)]
 pub(super) struct Renames {
+    source_locale: String,
     index: StaticTerms,
-    by_name: HashMap<String, Renamed>,
+    by_name: HashMap<(String, Vec<String>), Renamed>,
 }
 
 impl Renames {
-    pub fn new(renamed: Vec<Renamed>) -> Self {
+    pub fn new(source_locale: &str, renamed: Vec<Renamed>) -> Self {
+        let rules = renamed.iter().map(|thing| {
+            TermRule::new(&thing.name, &thing.to, TermOrigin::Extracted).with_scope(&thing.scope)
+        });
         Renames {
-            index: StaticTerms::new(
-                renamed
-                    .iter()
-                    .map(|renamed| TermRule::new(&renamed.name, &renamed.to, TermOrigin::Extracted))
-                    .collect(),
-            ),
+            source_locale: source_locale.to_owned(),
+            index: StaticTerms::new(rules.collect()),
             by_name: renamed
                 .into_iter()
-                .map(|renamed| (renamed.name.to_lowercase(), renamed))
+                .map(|thing| ((thing.name.to_lowercase(), thing.scope.clone()), thing))
                 .collect(),
         }
     }
@@ -264,43 +380,52 @@ impl Renames {
         self.by_name.is_empty()
     }
 
-    /// The renamed things `source` mentions.
+    /// The renamed things `source` surely means.
     pub fn in_line(&self, key: &str, source: &str) -> Vec<&Renamed> {
         if self.is_empty() {
             return Vec::new();
         }
         self.index
             .select([(key, source)])
-            .iter()
-            .filter_map(|rule| self.by_name.get(&rule.source.to_lowercase()))
+            .into_iter()
+            .filter(|rule| means(&self.source_locale, source, rule))
+            .filter_map(|rule| {
+                self.by_name
+                    .get(&(rule.source.to_lowercase(), rule.key_scope))
+            })
             .collect()
     }
 }
 
-/// `text` with every old rendering of `renamed` replaced, when it is clear
-/// where they are. `None` when the line has none of them, or when what looks
-/// like one may be something else.
-pub(super) fn renamed(source: &str, text: &str, renamed: &Renamed) -> Option<String> {
-    let mentioned = count(&source.to_lowercase(), &renamed.name.to_lowercase());
-    for from in &renamed.from {
-        // One syllable is part of too many words, and a rendering inside the
-        // new one would be doubled.
-        if from.chars().count() < 2 || renamed.to.contains(from.as_str()) {
+/// `text` in the language of `target` with every old rendering of `thing`
+/// replaced, when it is clear where they are. `None` when the line has none
+/// of them, or when what looks like one may be something else.
+pub(super) fn renamed(target: &str, source: &str, text: &str, thing: &Renamed) -> Option<String> {
+    let mentioned = count(&source.to_lowercase(), &thing.name.to_lowercase());
+    for from in &thing.from {
+        if text == from.as_str() {
+            return Some(thing.to.clone());
+        }
+        // One syllable is part of too many words, a rendering inside the new
+        // one would be doubled, and in some languages the sentence bends
+        // the word.
+        if from.chars().count() < 2 || thing.to.contains(from.as_str()) || quality::inflects(target)
+        {
             continue;
         }
         let places: Vec<usize> = text
             .match_indices(from.as_str())
             .map(|(at, _)| at)
-            .filter(|&at| begins_word(text, at))
+            .filter(|&at| begins_word(target, text, at))
             .collect();
         if places.is_empty() || places.len() > mentioned.max(1) {
             continue;
         }
-        let mut out = String::with_capacity(text.len() + renamed.to.len());
+        let mut out = String::with_capacity(text.len() + thing.to.len());
         let mut done = 0;
         for at in places {
             out.push_str(&text[done..at]);
-            out.push_str(&renamed.to);
+            out.push_str(&thing.to);
             done = at + from.len();
         }
         out.push_str(&text[done..]);
@@ -313,8 +438,13 @@ fn count(text: &str, needle: &str) -> usize {
     text.match_indices(needle).count()
 }
 
-/// Whether nothing of the same word stands before `at`.
-fn begins_word(text: &str, at: usize) -> bool {
+/// Whether nothing of the same word stands before `at`, as far as the
+/// language of `target` lets one tell.
+fn begins_word(target: &str, text: &str, at: usize) -> bool {
+    if !target.starts_with("ko") {
+        // No spaces between words to go by.
+        return true;
+    }
     let before = text[..at].chars().next_back();
     // A colour code's letter is no part of the word after it.
     let coded = text[..at]
@@ -332,6 +462,7 @@ mod tests {
     fn ember(from: &[&str]) -> Renamed {
         Renamed {
             name: "Ember Core".into(),
+            scope: Vec::new(),
             from: from.iter().map(|from| (*from).to_owned()).collect(),
             to: "불씨 코어".into(),
         }
@@ -340,6 +471,8 @@ mod tests {
     #[test]
     fn a_renamed_thing_is_only_replaced_where_it_surely_is() {
         let core = ember(&["잉걸불 핵", "핵"]);
+        let renamed =
+            |source: &str, text: &str, thing: &Renamed| renamed("ko_kr", source, text, thing);
         assert_eq!(
             renamed(
                 "Bring me an §6Ember Core§r.",
@@ -359,23 +492,49 @@ mod tests {
             renamed("Ember Core", "잉걸불 핵은 잉걸불 핵이다", &core),
             None
         );
-        // One syllable, inside a word, or nowhere.
-        assert_eq!(renamed("Ember Core", "핵", &core), None);
+        // One syllable in a sentence, inside a word, or nowhere.
+        assert_eq!(renamed("Ember Core", "핵 하나", &core), None);
         assert_eq!(renamed("Ember Core", "대잉걸불 핵", &core), None);
         assert_eq!(renamed("Ember Core", "중심부", &core), None);
         // Replacing a part of the new name would double the rest.
-        assert_eq!(renamed("Ember Core", "불씨", &ember(&["불씨"])), None);
+        assert_eq!(renamed("Ember Core", "불씨 하나", &ember(&["불씨"])), None);
+    }
+
+    #[test]
+    fn a_language_that_bends_its_words_only_has_whole_rows_replaced() {
+        let core = Renamed {
+            name: "Ember Core".into(),
+            scope: Vec::new(),
+            from: vec!["Glutherz".into()],
+            to: "Glutkern".into(),
+        };
+        let renamed = |target, text| renamed(target, "Ember Core", text, &core);
+        assert_eq!(renamed("de_de", "Glutherz").as_deref(), Some("Glutkern"));
+        assert_eq!(renamed("de_de", "Hole des Glutherzens Asche"), None);
+        // Without spaces nothing tells where a word begins, and nothing in
+        // it changes.
+        let core = Renamed {
+            from: vec!["残り火の心".into()],
+            to: "残り火の核".into(),
+            ..core
+        };
+        let text = super::renamed("ja_jp", "the Ember Core", "その残り火の心を運べ", &core);
+        assert_eq!(text.as_deref(), Some("その残り火の核を運べ"));
     }
 
     #[test]
     fn the_rendering_most_rows_have_names_a_thing() {
-        let mut naming = Naming::default();
+        let thing = Thing {
+            name: "Ember Core".into(),
+            kind: "object".into(),
+        };
+        let mut naming = Naming {
+            thing,
+            renderings: IndexMap::new(),
+        };
         for (row, rendering) in ["핵", "코어", "코어", "핵"].into_iter().enumerate() {
-            naming
-                .renderings
-                .entry(rendering.to_owned())
-                .or_default()
-                .push(row);
+            let rows = naming.renderings.entry(rendering.to_owned()).or_default();
+            rows.push(row);
         }
         assert_eq!(naming.most(), Some("핵"));
         naming.renderings["코어"].push(9);

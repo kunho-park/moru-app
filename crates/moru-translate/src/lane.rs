@@ -16,6 +16,8 @@
 mod questions;
 mod waves;
 
+pub(crate) use waves::{cut, note_of};
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

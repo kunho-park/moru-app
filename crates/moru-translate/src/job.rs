@@ -18,8 +18,9 @@
 //! `remote_end` (slow mode, [`crate::slow`]: a submission to the provider's
 //! batch endpoint journaled before it goes out, the batch id the provider
 //! gave it, and how it ended — one without an end may be out and billed; a
-//! collected one carries what it cost), `pass`, `read`, `redone` and
-//! `pass_end` (the review, [`crate::finish`]) and `end` (the run stopped).
+//! collected one carries what it cost), `pass`, `read`, `read_end`,
+//! `redone`, `settled` and `pass_end` (the review, [`crate::finish`]) and
+//! `end` (the run stopped).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -1178,10 +1179,10 @@ pub struct LedgerRecord {
     pub call: LedgerCall,
     #[serde(default)]
     pub entries: Vec<LedgerEntry>,
-    /// The names a [`LedgerCall::Review`] was asked about, those it left as
-    /// they were included.
+    /// The names a [`LedgerCall::Review`] was asked about, each with the kind
+    /// of thing it names, those it left as they were included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub asked: Vec<String>,
+    pub asked: Vec<(String, String)>,
 }
 
 /// A `curated` record: one finished chunk of a curation still under way.
@@ -1538,7 +1539,7 @@ impl Checkpoint {
     pub(crate) fn record_names(
         &self,
         pair: &LangPair,
-        asked: &[String],
+        asked: &[(String, String)],
         entries: &[LedgerEntry],
     ) -> io::Result<()> {
         self.append(Self::record(
@@ -1949,7 +1950,7 @@ impl Checkpoint {
                     }
                     state.terms.extend(line);
                 }
-                Some("pass" | "read" | "redone" | "pass_end") => {
+                Some("pass" | "read" | "read_end" | "redone" | "settled" | "pass_end") => {
                     Pass::replay(&mut state.pass, record);
                 }
                 Some("end")

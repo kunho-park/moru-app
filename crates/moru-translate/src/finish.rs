@@ -28,8 +28,6 @@ pub(crate) mod plan;
 mod prompts;
 mod settle;
 mod sheet;
-#[cfg(test)]
-mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -38,23 +36,24 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, MutexGuard};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use moru_core::glossary::miner::clean_text;
 use moru_core::glossary::{GlossaryStore, LangPair};
-use moru_core::quality::{self, FlawKind};
-use moru_core::scene::Scene;
+use moru_core::quality::{self, FlawKind, says};
+use moru_core::scene::{Scene, SceneKind};
 use serde::{Deserialize, Serialize};
 
 use crate::budget::Role;
+use crate::context::goes_on;
 use crate::job::{
     CheckpointState, JobControl, JobDir, JobError, Pause, PauseReason, UsageTotals, now_ms,
 };
 use crate::lane::{
     EntryResult, EntryStatus, EventSink, LaneEvent, LaneFile, LaneOutcome, ReplySample,
-    RequestSample, Stage, Stats, Stop, TransportPolicy, WorkerStage,
+    RequestSample, Stage, Stats, Stop, TransportPolicy, WorkerStage, cut, note_of,
 };
 use crate::model::{BoxFuture, TranslationModel};
-use crate::prompt::style_directives;
+use crate::prompt::{self, Ask, Passage, style_directives};
 use crate::review::storage::{BaseFiles, Baseline, Edit, Journal, Reviewers, Snapshot};
 use crate::review::together::Names;
 use crate::review::{FindingCategory, ReviewError};
@@ -64,12 +63,12 @@ use crate::terms::{
 };
 use agreed::Agreed;
 use calls::{Asked, Call, Calls, NoAnswer, Over, glimpse};
-use names::{Book, Renamed, Renames};
+use names::{Book, Question, Renamed, Renames, Wanted};
 use pass::{Found, Pass, PassRecord, ReadRows, Redone, Renaming, seen};
 use plan::{Line, Part, Reading};
-use prompts::{Block, Frame, Question, Shown};
+use prompts::Frame;
 use settle::{Change, Desk, ROUNDS, Refused, Settled};
-use sheet::Sheet;
+use sheet::{Sheet, Thing};
 
 const QUALITY_FILE: &str = "quality.json";
 /// Names one call of the merge model settles.
@@ -109,7 +108,8 @@ pub struct Quality {
     pub corrected: BTreeMap<FindingCategory, usize>,
     /// Rows translated again because a check or a reviewer refused them.
     pub redone: usize,
-    /// Things that got one name for every line after being called several.
+    /// Things that got another name in some line, so that every line calls
+    /// them the same.
     #[serde(default)]
     pub names: usize,
     /// Rows that keep their source text.
@@ -166,30 +166,30 @@ pub(crate) enum Review {
     /// comes after it is left.
     None(Option<Pass>),
     Continue(Pass),
-    /// `whole`: of a job that was finished before, so kept rows are read too.
-    New {
-        earlier: Option<Pass>,
-        whole: bool,
-    },
+    New(Pass),
 }
 
 impl Review {
     /// `translated`: this run had something to translate, so there may be
-    /// rows no review has seen.
-    pub fn of(depth: ReviewDepth, state: CheckpointState, translated: bool) -> Review {
+    /// rows no review has seen. `again`: the person wants everything read
+    /// once more.
+    pub fn of(depth: ReviewDepth, state: CheckpointState, translated: bool, again: bool) -> Review {
         let CheckpointState {
             pass, completed, ..
         } = state;
-        if depth.is_off() {
-            return Review::None(pass);
-        }
+        let new = |whole, earlier| {
+            let id = format!("{:x}", now_ms());
+            Review::New(Pass::begun(&id, whole, again, earlier))
+        };
         match pass {
+            pass if depth.is_off() => Review::None(pass),
             Some(pass) if !pass.over => Review::Continue(pass),
-            Some(pass) if !pass.closed && !translated => Review::None(Some(pass)),
-            earlier => Review::New {
-                earlier,
-                whole: completed && !translated,
+            Some(pass) if !again && !translated => match pass.unread {
+                0 => Review::None(Some(pass)),
+                // It could not read everything, and now reads the rest.
+                _ => new(pass.whole, Some(pass)),
             },
+            earlier => new(again || (completed && !translated), earlier),
         }
     }
 }
@@ -217,26 +217,21 @@ impl Finishing<'_> {
         let Snapshot { files, journal, .. } = Snapshot::load(self.job).map_err(failed)?;
         let pair = LangPair::new(&record.source, &record.target);
         let (mut pass, fresh) = match review {
-            Review::None(None) => return self.conclude(outcome, &files, &pair, None),
-            Review::None(Some(pass)) => {
-                return self.conclude(outcome, &files, &pair, Some((&pass, 0)));
-            }
+            Review::None(pass) => return self.conclude(outcome, &files, &pair, pass.as_ref()),
             Review::Continue(pass) => (pass, false),
-            Review::New { earlier, whole } => {
-                let id = format!("{:x}", now_ms());
-                (Pass::begun(&id, whole, earlier), true)
-            }
+            Review::New(pass) => (pass, true),
         };
         if journal.has_pass(&pass.id) {
             // It was settled before the run stopped.
-            let unread = Quality::load(self.job)?.map_or(0, |quality| quality.unread);
+            let outcome = self.conclude(outcome, &files, &pair, Some(&pass))?;
             self.over(&mut pass)?;
-            return self.conclude(outcome, &files, &pair, Some((&pass, unread)));
+            return Ok(outcome);
         }
         if fresh {
             let begun = PassRecord::Begun {
                 id: &pass.id,
                 whole: pass.whole,
+                again: pass.again,
             };
             self.journal(&begun)?;
         }
@@ -274,15 +269,14 @@ impl Finishing<'_> {
         let mut agreed = Agreed::new(&record.source, glossary, ledger, labels);
         let book = Book::read(&sheet, |row| sheet.rows[row].delivered());
         agreed.name(book.rules(&agreed.covered()));
+        let options = &record.options;
+        let style = style_directives(&record.target, options.speech_level, options.term_style);
         let frame = Frame::new(
+            &self.reviewer.id(),
             &record.source,
             &record.target,
-            self.brief.clone(),
-            &style_directives(
-                &record.target,
-                record.options.speech_level,
-                record.options.term_style,
-            ),
+            &style,
+            self.brief.as_deref(),
         );
         let placed = placed(self.scenes, &sheet);
         let work = Work {
@@ -306,14 +300,13 @@ impl Finishing<'_> {
             }
             std::future::pending::<()>().await;
         };
-        let (settled, unread) = {
+        let settled = {
             let steps = work.steps(&mut agreed, &book, &together);
             tokio::select! {
                 settled = steps => settled?,
                 () = ceiling => unreachable!("a pending future never resolves"),
             }
-        }
-        .map_or((None, 0), |(settled, unread)| (Some(settled), unread));
+        };
         let mut pass = work.pass.into_inner().unwrap_or_else(|e| e.into_inner());
         let Some(settled) = settled else {
             let stop = self.stopped(&calls);
@@ -321,6 +314,10 @@ impl Finishing<'_> {
             return self.interrupted(outcome, &files, stop);
         };
 
+        self.journal(&PassRecord::Settled {
+            unread: pass.unread,
+            named: pass.named,
+        })?;
         // The settled rows go into the history at once or not at all.
         let edits: Vec<Edit> = settled
             .changes
@@ -347,7 +344,7 @@ impl Finishing<'_> {
             let mut journal = journal;
             journal.commit(edits, Some(by)).map_err(failed)?;
         }
-        let outcome = self.conclude(outcome, &files, &pair, Some((&pass, unread)))?;
+        let outcome = self.conclude(outcome, &files, &pair, Some(&pass))?;
         self.over(&mut pass)?;
         Ok(outcome)
     }
@@ -450,15 +447,15 @@ impl Finishing<'_> {
         outcome: LaneOutcome,
         files: &BaseFiles,
         pair: &LangPair,
-        pass: Option<(&Pass, usize)>,
+        pass: Option<&Pass>,
     ) -> Result<LaneOutcome, JobError> {
         let entries = self.delivered(files)?;
         let failed = |error| job_error(self.job, error);
         let journal = Journal::load(self.job, &self.job.record).map_err(failed)?;
         let state = journal.replay().map_err(failed)?;
         let mut quality = Quality {
-            unread: pass.map_or(0, |(_, unread)| unread),
-            redone: pass.map_or(0, |(pass, _)| {
+            unread: pass.map_or(0, |pass| pass.unread),
+            redone: pass.map_or(0, |pass| {
                 pass.redone
                     .iter()
                     .filter(|(_, row)| row.text.is_some())
@@ -466,7 +463,7 @@ impl Finishing<'_> {
                     .collect::<HashSet<_>>()
                     .len()
             }),
-            names: pass.map_or(0, |(pass, _)| pass.asked.len()),
+            names: pass.map_or(0, |pass| pass.named_before + pass.named),
             ..Quality::default()
         };
         let mut agreed = Agreed::new(
@@ -486,17 +483,26 @@ impl Finishing<'_> {
         );
         let book = Book::read(&sheet, |row| sheet.rows[row].delivered());
         agreed.name(book.rules(&agreed.covered()));
+        if !sheet.map {
+            let shown = sheet.rows.iter().filter_map(|row| {
+                Some(quality::Line {
+                    key: row.key,
+                    source: row.source(),
+                    translated: row.delivered()?,
+                })
+            });
+            let uneven = quality::uneven(shown).len();
+            if uneven > 0 {
+                quality.open.insert(FlawKind::Uneven, uneven);
+            }
+        }
         let mut remembered: (Vec<(&str, &str)>, Vec<(&str, &str)>) = (Vec::new(), Vec::new());
         for row in &sheet.rows {
             if row.base.status == EntryStatus::Skipped {
                 continue;
             }
             quality.rows += 1;
-            let read = pass.is_some_and(|(pass, _)| {
-                pass.read
-                    .get(row.file)
-                    .is_some_and(|keys| keys.contains_key(row.key))
-            });
+            let read = pass.is_some_and(|pass| pass.knows(row.file, row.key));
             quality.read += usize::from(read);
             let current = state.current(row.file, row.key, row.base);
             if let Some((edit, _)) = current.corrected() {
@@ -507,7 +513,7 @@ impl Finishing<'_> {
                 quality.kept_source += 1;
                 continue;
             };
-            let rules = agreed.rules(row.key, row.source());
+            let rules = agreed.rules(&[(row.key, row.source())]);
             let kinds: BTreeSet<FlawKind> = quality::flaws(pair, row.source(), text, &rules)
                 .into_iter()
                 .map(|flaw| flaw.kind)
@@ -558,12 +564,25 @@ struct Work<'w, 'a> {
     run: &'w Finishing<'a>,
     sheet: &'w Sheet<'w>,
     placed: &'w [Placed],
-    frame: &'w Frame,
+    frame: &'w Frame<'w>,
     calls: &'w Calls<'w>,
     reviewer: Asked<'w>,
     pass: Mutex<Pass>,
     /// The new texts a person was told of, by row.
     shown: Mutex<HashMap<usize, String>>,
+}
+
+/// A call ready to go out, with the rows it asks about and their numbers.
+struct Prepared<'c> {
+    call: Call<'c>,
+    asked: Vec<usize>,
+    ids: Vec<String>,
+}
+
+/// How a row stands that a call asks about, as a model sees it.
+struct Standing {
+    now: Option<String>,
+    wrong: Vec<String>,
 }
 
 /// How far the scenes are read.
@@ -588,23 +607,31 @@ impl Work<'_, '_> {
         self.run.control.is_stopping() || matches!(self.calls.ended(), Some(Over::Paused(_)))
     }
 
-    /// Everything up to the settled rows, and how many rows were to be read
-    /// and were not. `None` when the run stopped first.
+    /// Everything up to the settled rows. `None` when the run stopped first.
     async fn steps(
         &self,
         agreed: &mut Agreed<'_>,
         book: &Book,
         together: &Names,
-    ) -> Result<Option<(Settled, usize)>, JobError> {
-        let unread = self.read(agreed, book, together).await;
+    ) -> Result<Option<Settled>, JobError> {
+        let known = self.pass().all_read;
+        let unread = match known {
+            Some(unread) => unread,
+            None => self.read(agreed, book, together).await,
+        };
         if self.stops() {
             return Ok(None);
         }
-        self.settle_names(agreed, book).await?;
+        if known.is_none() && !self.calls.is_closed() {
+            self.run.journal(&PassRecord::AllRead { unread })?;
+            self.pass().all_read = Some(unread);
+        }
+        self.settle_names(agreed, book, together).await?;
         if self.stops() {
             return Ok(None);
         }
-        let renames = Renames::new(self.renamed(agreed, book));
+        let locale = &self.sheet.pair.source;
+        let renames = Renames::new(locale, self.renamed(agreed, book));
         let desk = Desk {
             sheet: self.sheet,
             agreed,
@@ -619,10 +646,26 @@ impl Work<'_, '_> {
             }
         }
         let settled = desk.close(&self.pass());
+        let mut named = HashSet::new();
+        for (&row, change) in &settled.changes {
+            let row = &self.sheet.rows[row];
+            let things = renames.in_line(row.key, row.source()).into_iter();
+            named.extend(
+                things
+                    .filter(|thing| {
+                        let has = |text: &str| says(&self.sheet.pair.target, text, &thing.to);
+                        has(&change.text) && !row.delivered().is_some_and(has)
+                    })
+                    .map(|thing| (thing.name.as_str(), thing.scope.as_slice())),
+            );
+        }
+        let named = named.len();
         for (&row, change) in &settled.changes {
             self.show(row, change.clone());
         }
-        Ok(Some((settled, unread)))
+        let mut pass = self.pass();
+        (pass.unread, pass.named) = (unread, named);
+        Ok(Some(settled))
     }
 
     /// Tell the person about a changed row, once for each text it gets.
@@ -639,7 +682,7 @@ impl Work<'_, '_> {
             file: row.file.to_owned(),
             key: row.key.to_owned(),
             source: row.source().to_owned(),
-            before: row.text.as_deref().map(str::to_owned),
+            before: row.delivered().map(str::to_owned),
             after: change.text,
             category: change.category,
             reason: change.reason,
@@ -649,32 +692,34 @@ impl Work<'_, '_> {
     // --- reading ----------------------------------------------------------------------
 
     /// What the checks say of a row as it is, for the reviewer who reads it.
-    fn doubts(&self, agreed: &Agreed<'_>, row: usize) -> Vec<String> {
-        let found = &self.sheet.rows[row];
-        match found.text.as_deref().filter(|text| !text.is_empty()) {
-            Some(text) => {
-                let verdict = self.sheet.judge(row, agreed, text);
-                let mut messages = verdict.messages();
-                if messages.is_empty() && found.delivered().is_none() {
-                    messages.extend(found.errors.iter().cloned());
-                }
-                messages
-            }
-            None => vec!["It has no translation yet".to_owned()],
+    fn doubts(&self, agreed: &Agreed<'_>, at: usize) -> Vec<String> {
+        let row = &self.sheet.rows[at];
+        let Some(text) = row.text.as_deref().filter(|text| !text.is_empty()) else {
+            return Vec::new();
+        };
+        if row.delivered().is_some() {
+            return self.sheet.judge(at, agreed, text).messages();
+        }
+        match self.sheet.finished(at, agreed, text) {
+            Ok(text) => match self.sheet.judge(at, agreed, &text).messages() {
+                said if said.is_empty() => row.errors.to_vec(),
+                said => said,
+            },
+            Err(why) => why,
         }
     }
 
     /// The rows reviewers are to read, scene by scene.
     fn lines(&self, agreed: &Agreed<'_>) -> Vec<Vec<Line>> {
         let depth = self.run.job.record.options.review;
-        let whole = self.pass().whole;
+        let again = self.pass().again;
         self.placed
             .iter()
             .map(|placed| {
                 let rows = || placed.rows.iter().map(|&(row, _)| row);
                 let fresh = |row: usize| {
                     let row = &self.sheet.rows[row];
-                    row.open && (whole || !row.corrected)
+                    row.open && (again || !row.corrected)
                 };
                 let sentences = depth == ReviewDepth::Full
                     && rows().any(|row| fresh(row) && self.sheet.rows[row].name.is_none());
@@ -751,7 +796,7 @@ impl Work<'_, '_> {
         }
         progress(&scenes);
 
-        let none = Renames::new(Vec::new());
+        let none = Renames::default();
         let desk = Desk {
             sheet: self.sheet,
             agreed,
@@ -785,88 +830,127 @@ impl Work<'_, '_> {
         scenes.left.values().sum()
     }
 
-    /// The rows `call` asks about, as it numbers them.
-    fn asked(&self, call: &[Part]) -> Vec<usize> {
-        call.iter()
-            .flat_map(|part| {
-                part.rows
-                    .iter()
-                    .filter(|(_, asked)| *asked)
-                    .map(|&(at, _)| self.placed[part.scene].rows[at].0)
-            })
-            .collect()
-    }
-
-    /// A call over the lines of `parts` as it is sent and shown. `text` is
-    /// what a line says now, `why` what is said about one that is asked for.
+    /// A call over the lines of `parts` as it is sent and shown. `state` says
+    /// how a row stands that is asked for, `text` what another one is
+    /// translated as.
     fn call<'t>(
         &'t self,
         stage: WorkerStage,
         agreed: &Agreed<'_>,
         parts: &[Part],
+        state: impl Fn(usize) -> Standing,
         text: impl Fn(usize) -> Option<&'t str>,
-        why: impl Fn(usize) -> Vec<String>,
-    ) -> Call<'t> {
-        let mut terms = IndexSet::new();
-        let mut files: IndexMap<&str, usize> = IndexMap::new();
-        let (mut samples, mut rows) = (Vec::new(), 0);
-        let blocks: Vec<Block<'_>> = parts
-            .iter()
-            .map(|part| {
-                let placed = &self.placed[part.scene];
-                let scene = &self.run.scenes[placed.scene];
-                let lines = part.rows.iter().map(|&(at, asked)| {
-                    let (index, in_scene) = placed.rows[at];
-                    let row = &self.sheet.rows[index];
-                    for rule in agreed.rules(row.key, row.source()) {
-                        terms.insert(format!("{} = {}", rule.source, rule.target));
-                    }
-                    let mut notes: Vec<String> = match scene.notes.get(in_scene) {
-                        Some(note) => Some(note.clone()).filter(|note| !note.is_empty()),
-                        // Without a word on its rows, their keys say most.
-                        None => Some(row.key.to_owned()),
-                    }
-                    .into_iter()
-                    .collect();
-                    if asked {
-                        rows += 1;
-                        *files.entry(row.file).or_default() += 1;
-                        if samples.len() < SAMPLES {
-                            samples.push(RequestSample {
-                                key: glimpse(row.key),
-                                source: glimpse(row.source()),
-                            });
-                        }
-                        notes.extend(why(index));
-                    }
-                    Shown {
-                        asked,
-                        source: row.source(),
-                        text: text(index),
-                        note: notes.join("; "),
-                    }
-                });
-                Block {
-                    about: &scene.about,
-                    lines: lines.collect(),
+    ) -> Prepared<'t> {
+        let mut asked: Vec<usize> = Vec::new();
+        let mut ids: Vec<String> = Vec::new();
+        let mut number = 0;
+        let (mut now, mut wrong) = (IndexMap::new(), IndexMap::new());
+        let mut ask = Ask::default();
+        for part in parts {
+            let placed = &self.placed[part.scene];
+            let scene = &self.run.scenes[placed.scene];
+            let mut numbers = self.numbers(part, &mut number).into_iter();
+            let lines = part.rows.iter().map(|&(at, wanted)| {
+                let (index, in_scene) = placed.rows[at];
+                let row = &self.sheet.rows[index];
+                if !wanted {
+                    return match text(index) {
+                        Some(text) => prompt::Line::Settled {
+                            source: cut(row.source()),
+                            translated: cut(text),
+                        },
+                        None => prompt::Line::Elsewhere {
+                            source: cut(row.source()),
+                        },
+                    };
                 }
-            })
-            .collect();
-        let user = prompts::message(terms, blocks);
-        let messages = match stage {
-            WorkerStage::Redo => self.frame.redo(user),
-            _ => self.frame.review(user),
-        };
-        Call {
+                let id = numbers.next().expect("a number for each row asked for");
+                let standing = state(index);
+                now.extend(standing.now.map(|now| (id.clone(), now)));
+                if !standing.wrong.is_empty() {
+                    wrong.insert(id.clone(), standing.wrong);
+                }
+                asked.push(index);
+                ids.push(id.clone());
+                let shielded = row.shielded();
+                let note = scene.notes.get(in_scene).map_or("", String::as_str);
+                prompt::Line::Row(prompt::Row {
+                    id,
+                    key: row.key.to_owned(),
+                    note: note_of(note, &shielded),
+                    text: shielded.protected.trim().to_owned(),
+                })
+            });
+            ask.passages.push(Passage {
+                heading: scene.about.clone(),
+                lines: lines.collect(),
+            });
+        }
+        let rows = || asked.iter().map(|&row| &self.sheet.rows[row]);
+        let texts: Vec<(&str, &str)> = rows().map(|row| (row.key, row.source())).collect();
+        ask.names = prompt::names_in(&self.sheet.pair.source, &agreed.rules(&texts), &texts);
+        let mut files: IndexMap<&str, usize> = IndexMap::new();
+        for row in rows() {
+            *files.entry(row.file).or_default() += 1;
+        }
+        let call = Call {
             stage,
             file: files
                 .into_iter()
                 .max_by_key(|(_, rows)| *rows)
                 .map_or("", |(file, _)| file),
-            rows,
-            samples,
-            messages,
+            rows: asked.len(),
+            samples: rows()
+                .take(SAMPLES)
+                .map(|row| RequestSample {
+                    key: glimpse(row.key),
+                    source: glimpse(row.source()),
+                })
+                .collect(),
+            messages: match stage {
+                WorkerStage::Redo => self.frame.redo(&ask, &now, &wrong),
+                _ => self.frame.review(&ask, &now, &wrong),
+            },
+        };
+        Prepared { call, asked, ids }
+    }
+
+    /// The numbers of the rows `part` asks for: one for each text, with
+    /// `3.1` and `3.2` for the lines of one that is cut.
+    fn numbers(&self, part: &Part, number: &mut usize) -> Vec<String> {
+        let placed = &self.placed[part.scene];
+        let row = |at: usize| &self.sheet.rows[placed.rows[at].0];
+        let lines: Vec<(&str, &str)> = (0..placed.rows.len())
+            .map(|at| (row(at).key, row(at).source()))
+            .collect();
+        let apart = matches!(
+            self.run.scenes[placed.scene].kind,
+            SceneKind::Dialogue | SceneKind::World
+        );
+        let on = if apart {
+            vec![false; lines.len()]
+        } else {
+            goes_on(&lines)
+        };
+        let mut texts: Vec<Vec<usize>> = Vec::new();
+        for &(at, _) in part.rows.iter().filter(|(_, asked)| *asked) {
+            let last = texts.last().and_then(|text| text.last()).copied();
+            let joined = last
+                .is_some_and(|last| last + 1 == at && row(last).file == row(at).file && on[last]);
+            match texts.last_mut() {
+                Some(text) if joined => text.push(at),
+                _ => texts.push(vec![at]),
+            }
         }
+        let mut ids = Vec::new();
+        for text in texts {
+            *number += 1;
+            match text.len() {
+                1 => ids.push(number.to_string()),
+                lines => ids.extend((1..=lines).map(|line| format!("{number}.{line}"))),
+            }
+        }
+        ids
     }
 
     /// One call of the reading, journaled as soon as its answer is there:
@@ -878,20 +962,27 @@ impl Work<'_, '_> {
         parts: Vec<Part>,
     ) -> BoxFuture<'f, Vec<(usize, usize)>> {
         Box::pin(async move {
-            let asked = self.asked(&parts);
-            let call = self.call(
+            let Prepared { call, asked, ids } = self.call(
                 WorkerStage::Review,
                 desk.agreed,
                 &parts,
-                |row| self.sheet.rows[row].text.as_deref(),
-                |row| self.doubts(desk.agreed, row),
+                |row| {
+                    let text = self.sheet.rows[row].text.as_deref();
+                    Standing {
+                        now: text
+                            .filter(|text| !text.is_empty())
+                            .map(|text| self.sheet.shown(row, text)),
+                        wrong: self.doubts(desk.agreed, row),
+                    }
+                },
+                |row| self.sheet.rows[row].delivered(),
             );
             let answer = self.calls.ask(&self.reviewer, call, |text| {
-                let (lines, names) = prompts::read_review(text, asked.len())?;
+                let (lines, names) = prompts::read_review(text, &ids)?;
                 let shown = lines
                     .iter()
-                    .map(|line| (asked[line.id - 1], line.text.as_str()));
-                let samples = self.replies(shown);
+                    .map(|line| (asked[line.at], line.text.as_str()));
+                let samples = self.replies(desk.agreed, shown);
                 Ok(((lines, names), samples))
             });
             let (lines, names) = match answer.await {
@@ -920,7 +1011,7 @@ impl Work<'_, '_> {
             let found: Vec<Found> = lines
                 .into_iter()
                 .map(|line| {
-                    let row = &self.sheet.rows[asked[line.id - 1]];
+                    let row = &self.sheet.rows[asked[line.at]];
                     Found {
                         file: row.file.to_owned(),
                         key: row.key.to_owned(),
@@ -961,13 +1052,23 @@ impl Work<'_, '_> {
         })
     }
 
-    fn replies<'t>(&self, lines: impl Iterator<Item = (usize, &'t str)>) -> Vec<ReplySample> {
+    fn replies<'t>(
+        &self,
+        agreed: &Agreed<'_>,
+        lines: impl Iterator<Item = (usize, &'t str)>,
+    ) -> Vec<ReplySample> {
         lines
             .take(SAMPLES)
-            .map(|(row, text)| ReplySample {
-                key: glimpse(self.sheet.rows[row].key),
-                translated: Some(glimpse(text)),
-                errors: Vec::new(),
+            .map(|(row, answer)| {
+                let (text, errors) = match self.sheet.finished(row, agreed, answer) {
+                    Ok(text) => (text, Vec::new()),
+                    Err(errors) => (answer.to_owned(), errors),
+                };
+                ReplySample {
+                    key: glimpse(self.sheet.rows[row].key),
+                    translated: Some(glimpse(&text)),
+                    errors,
+                }
             })
             .collect()
     }
@@ -976,48 +1077,56 @@ impl Work<'_, '_> {
 
     /// What reviewers want called something else: what they said so of, and
     /// the name rows they corrected.
-    fn wanted(&self) -> Vec<Renaming> {
+    fn wanted(&self, agreed: &Agreed<'_>, book: &Book) -> Vec<Wanted> {
         let pass = self.pass();
-        let mut wanted = pass.names.clone();
-        // On a map each name is its own.
-        if self.sheet.map {
-            return wanted;
-        }
-        for found in &pass.found {
-            let Some(row) = self.sheet.find(&found.file, &found.key) else {
-                continue;
-            };
-            let row = &self.sheet.rows[row];
-            let (Some(name), true) = (&row.name, row.open) else {
-                continue;
-            };
-            let called = clean_text(&found.text);
-            if row.text.as_deref().map(clean_text).as_ref() != Some(&called) {
-                wanted.push(Renaming {
-                    name: name.clone(),
-                    rendering: called,
-                    reason: found.reason.clone(),
-                });
-            }
-        }
-        wanted
+        let said = pass.names.iter().filter_map(|name| {
+            Some(Wanted {
+                // Which of several things of that name they mean, they
+                // don't say.
+                thing: book.thing(&clean_text(&name.name))?,
+                rendering: name.rendering.clone(),
+                reason: name.reason.clone(),
+            })
+        });
+        let corrected = pass.found.iter().filter_map(|found| {
+            let at = self.sheet.find(&found.file, &found.key)?;
+            let row = &self.sheet.rows[at];
+            let thing = row.name.as_ref().filter(|_| row.open)?;
+            let text = self.sheet.finished(at, agreed, &found.text).ok()?;
+            let called = clean_text(&text);
+            (row.delivered().map(clean_text).as_ref() != Some(&called)).then(|| Wanted {
+                thing: thing.clone(),
+                rendering: called,
+                reason: found.reason.clone(),
+            })
+        });
+        said.chain(corrected).collect()
     }
 
     /// Have the names decided that lines are called differently by, once for
     /// the whole job.
-    async fn settle_names(&self, agreed: &mut Agreed<'_>, book: &Book) -> Result<(), JobError> {
-        let wanted = self.wanted();
+    async fn settle_names(
+        &self,
+        agreed: &mut Agreed<'_>,
+        book: &Book,
+        together: &Names,
+    ) -> Result<(), JobError> {
+        let wanted = self.wanted(agreed, book);
         let asked = self.pass().asked.clone();
-        let questions = names::questions(self.sheet, book, agreed, &wanted, &asked);
+        let questions = names::questions(self.sheet, book, agreed, together, wanted, &asked);
         if questions.is_empty() || self.calls.is_closed() {
             return Ok(());
         }
         let merger = Asked::new(self.run.merger, Role::Merge, self.run.control);
         let log = TermLog::open(&self.run.job.dir);
         let next_id = Mutex::new(log.next_id());
-        let mut running: FuturesUnordered<_> = questions
+        let calls: Vec<(&[Question], String)> = questions
             .chunks(NAMES_PER_CALL)
-            .map(|questions| self.settle_call(&merger, questions))
+            .map(|questions| (questions, self.beside(agreed, questions)))
+            .collect();
+        let mut running: FuturesUnordered<_> = calls
+            .iter()
+            .map(|(questions, decided)| self.settle_call(&merger, questions, decided))
             .collect();
         while let Some(answer) = running.next().await {
             let Some((questions, chosen)) = answer else {
@@ -1030,8 +1139,8 @@ impl Work<'_, '_> {
                 let Some(rendering) = chosen.or(standing) else {
                     continue;
                 };
-                names.push(question.name.to_lowercase());
-                entries.push(agreed.decide(&question.name, &rendering));
+                names.push(names::key(&question.thing));
+                entries.push(agreed.decide(&question.thing.name, &question.scope, &rendering));
             }
             let journal = &self.run.job.checkpoint;
             if let Err(error) = journal.record_names(self.sheet.pair, &names, &entries) {
@@ -1043,7 +1152,10 @@ impl Work<'_, '_> {
                 self.post(&log, &next_id, question, entry);
             }
             if let Some(store) = self.run.store {
-                let settled = entries.iter().map(|entry| (&entry.source, entry.target()));
+                let settled = entries
+                    .iter()
+                    .filter(|entry| entry.key_scope.is_empty())
+                    .map(|entry| (&entry.source, entry.target()));
                 if let Err(error) = store.settle_extracted(self.sheet.pair, settled) {
                     eprintln!("keeping settled names in the glossary: {error}");
                 }
@@ -1052,6 +1164,22 @@ impl Work<'_, '_> {
         agreed.refresh();
         agreed.name(book.rules(&agreed.covered()));
         Ok(())
+    }
+
+    /// The names decided already in the lines `questions` quote.
+    fn beside(&self, agreed: &Agreed<'_>, questions: &[Question]) -> String {
+        let texts: Vec<(&str, &str)> = questions
+            .iter()
+            .flat_map(|question| &question.examples)
+            .map(|(source, _)| ("", source.as_str()))
+            .collect();
+        let mut rules = agreed.rules(&texts);
+        rules.retain(|rule| {
+            !questions
+                .iter()
+                .any(|question| question.thing.name.eq_ignore_ascii_case(&rule.source))
+        });
+        prompt::names_in(&self.sheet.pair.source, &rules, &texts)
     }
 
     /// Say in the job's conversation what was decided.
@@ -1067,7 +1195,7 @@ impl Work<'_, '_> {
                 to: Recipient::Channel,
                 kind: MessageKind::Answer,
                 reason: Some(Reason::Duplicate),
-                term: question.name.clone(),
+                term: question.thing.name.clone(),
                 renderings: Some(
                     question
                         .options
@@ -1088,6 +1216,7 @@ impl Work<'_, '_> {
         &self,
         merger: &Asked<'_>,
         questions: &'q [Question],
+        decided: &str,
     ) -> Option<(&'q [Question], Vec<Option<String>>)> {
         let call = Call {
             stage: WorkerStage::Merge,
@@ -1097,7 +1226,7 @@ impl Work<'_, '_> {
                 .iter()
                 .take(SAMPLES)
                 .map(|question| RequestSample {
-                    key: glimpse(&question.name),
+                    key: glimpse(&question.thing.name),
                     source: question
                         .options
                         .iter()
@@ -1106,7 +1235,7 @@ impl Work<'_, '_> {
                         .join(" / "),
                 })
                 .collect(),
-            messages: self.frame.settle(questions),
+            messages: self.frame.settle(questions, decided),
         };
         let answer = self.calls.ask(merger, call, |text| {
             let chosen = prompts::read_settled(text, questions)?;
@@ -1115,7 +1244,7 @@ impl Work<'_, '_> {
                 .zip(&chosen)
                 .take(SAMPLES)
                 .map(|(question, chosen)| ReplySample {
-                    key: glimpse(&question.name),
+                    key: glimpse(&question.thing.name),
                     translated: chosen.clone(),
                     errors: Vec::new(),
                 })
@@ -1133,34 +1262,49 @@ impl Work<'_, '_> {
     /// The things whose name is another one in some line than it is now.
     fn renamed(&self, agreed: &Agreed<'_>, book: &Book) -> Vec<Renamed> {
         let pass = self.pass();
-        let mut renamed: IndexMap<String, Renamed> = IndexMap::new();
-        for name in &pass.asked {
-            if let Some((name, to)) = agreed.decided(name) {
+        let mut renamed: IndexMap<names::Key, Renamed> = IndexMap::new();
+        for key in &pass.asked {
+            let (name, kind) = key.clone();
+            let scope = book.scope(&Thing { name, kind });
+            if let Some(entry) = agreed.decided(&key.0, &scope) {
                 let thing = Renamed {
-                    from: agreed.before(&name).into_iter().collect(),
-                    name,
-                    to,
+                    name: entry.source.clone(),
+                    from: agreed.before(&entry.source).into_iter().collect(),
+                    to: entry.target().to_owned(),
+                    scope,
                 };
-                renamed.insert(thing.name.to_lowercase(), thing);
+                renamed.insert(key.clone(), thing);
             }
         }
-        // Nobody was asked about these: most lines decide.
+        // Nobody has to be asked about these. A map gives equal names to
+        // different things on purpose.
         if !self.sheet.map {
-            for (name, to) in book.uneven_names(&agreed.covered()) {
-                renamed.entry(name.to_lowercase()).or_insert(Renamed {
-                    name,
+            let settled = |at: usize, thing: &Thing| {
+                let key = self.sheet.rows[at].key;
+                match agreed.fixed(key, &thing.name) {
+                    Some(name) => vec![name],
+                    None => agreed.settled(key, &thing.name),
+                }
+            };
+            for (thing, to) in book.uneven_names(settled) {
+                renamed.entry(names::key(&thing)).or_insert(Renamed {
+                    scope: book.scope(&thing),
+                    name: thing.name,
                     from: Vec::new(),
                     to,
                 });
             }
         }
         for wanted in &pass.names {
-            if let Some(thing) = renamed.get_mut(&clean_text(&wanted.name).to_lowercase()) {
-                thing.from.push(wanted.rendering.clone());
+            if let Some(thing) = book.thing(&clean_text(&wanted.name))
+                && let Some(renamed) = renamed.get_mut(&names::key(&thing))
+            {
+                renamed.from.push(wanted.rendering.clone());
             }
         }
-        for thing in renamed.values_mut() {
-            if let Some(naming) = book.get(&thing.name) {
+        for ((name, kind), thing) in &mut renamed {
+            let (name, kind) = (name.clone(), kind.clone());
+            if let Some(naming) = book.get(&Thing { name, kind }) {
                 thing.from.extend(naming.renderings.keys().cloned());
             }
             let to = &thing.to;
@@ -1249,33 +1393,29 @@ impl Work<'_, '_> {
         changes: &'f BTreeMap<usize, Change>,
     ) -> BoxFuture<'f, usize> {
         Box::pin(async move {
-            let asked = self.asked(&parts);
-            let call = self.call(
+            let Prepared { call, asked, ids } = self.call(
                 WorkerStage::Redo,
                 agreed,
                 &parts,
-                |row| match (open.get(&row), changes.get(&row)) {
-                    (Some(refused), _) => refused.tried.as_deref(),
-                    (None, Some(change)) => Some(change.text.as_str()),
-                    (None, None) => self.sheet.rows[row].text.as_deref(),
+                |row| Standing {
+                    now: open[&row].tried.clone(),
+                    wrong: open[&row].why.clone(),
                 },
-                |row| {
-                    let why = open.get(&row).map(|refused| refused.why.clone());
-                    why.unwrap_or_default()
+                |row| match changes.get(&row) {
+                    Some(change) => Some(change.text.as_str()),
+                    None => self.sheet.rows[row].delivered(),
                 },
             );
             let answer = self.calls.ask(&self.reviewer, call, |text| {
-                let lines = prompts::read_redo(text, asked.len())?;
-                let shown = lines
-                    .iter()
-                    .map(|line| (asked[line.id - 1], line.text.as_str()));
-                let samples = self.replies(shown);
+                let lines = prompts::read_redo(text, &ids)?;
+                let shown = lines.iter().map(|(at, text)| (asked[*at], text.as_str()));
+                let samples = self.replies(agreed, shown);
                 Ok((lines, samples))
             });
             let mut texts: HashMap<usize, String> = match answer.await {
                 Ok(lines) => lines
                     .into_iter()
-                    .map(|line| (asked[line.id - 1], line.text))
+                    .map(|(at, text)| (asked[at], text))
                     .collect(),
                 Err(NoAnswer::Unsent) => return 0,
                 Err(NoAnswer::Unusable(_)) => match plan::halves(parts) {

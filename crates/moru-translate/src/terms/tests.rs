@@ -1000,7 +1000,8 @@ mod ceiling {
             driver
         );
         let curated = curated.unwrap().unwrap();
-        assert_eq!(curated.usage.calls, 20);
+        // The names, and the word they share.
+        assert_eq!(curated.usage.calls, 21);
         assert!(curated.entries.is_empty());
         // Kept for resume, as a lane keeps it.
         assert_eq!(job.record.options.max_concurrent, 4);

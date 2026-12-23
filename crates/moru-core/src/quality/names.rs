@@ -184,8 +184,9 @@ pub fn says(locale: &str, text: &str, rendering: &str) -> bool {
     names.peek().is_some() && names.all(|name| name.chars().count() <= 3 || has(&name))
 }
 
-/// Languages that write a word another way in a sentence than in a list.
-fn inflects(locale: &str) -> bool {
+/// Whether the language of `locale` writes a word another way in a sentence
+/// than in a list.
+pub fn inflects(locale: &str) -> bool {
     let language = locale.split('_').next().unwrap_or(locale);
     !matches!(
         language,

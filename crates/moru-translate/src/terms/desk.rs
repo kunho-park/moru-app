@@ -176,7 +176,10 @@ pub(crate) fn kind_of(key: &str) -> String {
 
 /// Where a duplicate's decision holds: the keys of its kind, or for keys
 /// that name nothing, exactly the rows it was asked about.
-fn kind_scope<'r>(kind: &str, rows: impl Iterator<Item = &'r (String, String)>) -> Vec<String> {
+pub(crate) fn kind_scope<'r>(
+    kind: &str,
+    rows: impl Iterator<Item = &'r (String, String)>,
+) -> Vec<String> {
     match kind {
         "" => normalize_key_scope(rows.map(|(_, key)| key.as_str())),
         "object" => vec!["block.*".to_owned(), "item.*".to_owned()],

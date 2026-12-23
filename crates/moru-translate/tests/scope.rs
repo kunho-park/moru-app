@@ -1,23 +1,21 @@
 //! What a job leaves out: what the scan says about it, and that no run,
 //! review or export of the job touches it until it is put back.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use indexmap::IndexMap;
 use moru_core::archive::{NewMember, write_zip};
 use moru_core::scanner::{ScanResult, Scanner};
 use moru_translate::job::{JobDir, JobRecord, JobState, now_ms};
-use moru_translate::model::{echo, messages_of, user_fields};
-use moru_translate::prompt::Messages;
+use moru_translate::model::{echo, messages_of};
+use moru_translate::prompt::{Messages, answer, asked};
 use moru_translate::review::{ManualEdit, Review, ReviewFilter};
 use moru_translate::scope::{self, Existing, Origin, Parted, Unit};
 use moru_translate::{
     EntryStatus, JobControl, JobOptions, JobRun, LaneOutcome, Reply, Scope, ScriptedModel,
     StaticTerms, Stop, TextKind, TransportPolicy, lane_files, run_job,
 };
-use serde_json::json;
 
 const MODEL: &str = "test/echo";
 /// A map's `level.dat` that says 1.20.1 and nothing else.
@@ -166,12 +164,8 @@ fn sent(model: &ScriptedModel) -> BTreeSet<String> {
     model
         .requests()
         .iter()
-        .filter_map(|request| user_fields(&messages_of(request).user).swap_remove("entries"))
-        .flat_map(|entries| {
-            serde_json::from_str::<IndexMap<String, String>>(&entries)
-                .unwrap()
-                .into_values()
-        })
+        .flat_map(|request| asked(&messages_of(request).user))
+        .map(|row| row.text)
         .collect()
 }
 
@@ -297,16 +291,11 @@ async fn a_map_is_left_out_list_by_list_and_keeps_the_name_a_person_gave() {
     // Both keys come back as one name, which the command can't tell apart.
     let alike = || {
         ScriptedModel::new(MODEL, |messages: &Messages| {
-            let entries = user_fields(&messages.user).swap_remove("entries").unwrap();
-            let entries: BTreeMap<String, String> = serde_json::from_str(&entries).unwrap();
-            let translations: BTreeMap<_, _> = entries
-                .into_iter()
-                .map(|(key, text)| match text.as_str() {
-                    "Open the map" => (key, "지도 열기"),
-                    _ => (key, "빨간 열쇠"),
-                })
-                .collect();
-            Reply::text(json!({ "translations": translations }).to_string())
+            let rows = asked(&messages.user).into_iter();
+            Reply::text(answer(rows.map(|row| match row.text.as_str() {
+                "Open the map" => (row.id, "지도 열기"),
+                _ => (row.id, "빨간 열쇠"),
+            })))
         })
     };
     let functions = Scope {

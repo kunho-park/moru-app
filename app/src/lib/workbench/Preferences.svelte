@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { Cable, Check, ChevronRight, MessageSquare, SlidersHorizontal, X } from '@lucide/svelte';
+  import { Cable, Check, ChevronRight, MessageSquare, Plus, SlidersHorizontal, X } from '@lucide/svelte';
   import { tick, untrack } from 'svelte';
   import { locales, roles } from './copy';
+  import { flowCopy } from './flowCopy';
   import { errorDetail, errorText, type Connections, type Model, type ModelRole, type PresetChoice, type Settings, type SpeechLevel, type TermStyle, type TranslationDefaults } from './ipc';
   import ModelEfforts from './ModelEfforts.svelte';
   import { selectedEfforts, type EffortChoice } from './modelEfforts';
-  import Participation from './Participation.svelte';
   import { PlanConnections } from './plans.svelte';
   import Provider from './Provider.svelte';
   import ProviderAccounts from './ProviderAccounts.svelte';
@@ -15,16 +15,25 @@
   import { settingsCopy } from './settingsCopy';
   import { accountCause } from './signIn.svelte';
   import Stepper from './Stepper.svelte';
-  import { autoConcurrency, compactDefault, fixedBudget, isDefaultTuning, limits, translationDefaults, type Tuning } from './translationDefaults';
   import type { WorkbenchState } from './state.svelte';
+  import type { ThemeMode, ThemePreference } from './theme.svelte';
+  import { autoConcurrency, compactDefault, fixedBudget, isDefaultTuning, limits, translationDefaults, type Tuning } from './translationDefaults';
 
-  let { wb, settings, mode }: { wb: WorkbenchState; settings: Settings; mode: 'models' | 'settings' | 'translation' } = $props();
-  // Every role; an empty one uses its default (용어 → 번역, 검수 정리 → 검수, 요약 → 대화).
+  let { wb, settings, theme, mode }: {
+    wb: WorkbenchState;
+    settings: Settings;
+    theme: ThemePreference;
+    mode: 'models' | 'ai' | 'settings' | 'translation';
+  } = $props();
+
   const shownRoles: ModelRole[] = ['lead_model', 'translate_model', 'terms_model', 'review_model', 'review_merge_model', 'summarize_model'];
   const builtIns = ['cheap', 'balanced', 'quality', 'local_only'] as const;
+  const themeChoices: ThemeMode[] = ['dark', 'light', 'system'];
+  const speechLevels: SpeechLevel[] = ['auto', 'polite', 'banmal', 'hage'];
+  const termStyles: TermStyle[] = ['auto', 'translate', 'transliterate'];
+
   let provider = $state(untrack(() => settings.translate_model.split('/')[0] || 'ollama'));
   let role = $state<ModelRole>('translate_model');
-  /** What the picker sets: the role's own model or one of its fallbacks. */
   let slot = $state<'model' | 0 | 1>('model');
   let picking = $state(false);
   let pending = $state(0);
@@ -32,21 +41,22 @@
   let presetName = $state('');
   let kept = $state<number | null>(null);
   let compactionDraft = $state('');
+  let newSkipMod = $state('');
+
   type GeneralPatch = Partial<Pick<Settings, 'ui_locale'>>;
   let pendingGeneral = $state.raw<GeneralPatch | null>(null);
-  // Translation settings show a change at once and save in order: the last
-  // one wins, and a failed save puts back what is stored.
   let tuningDraft = $state.raw<Tuning | null>(null);
   let tuning: Tuning = $derived(tuningDraft ?? { translation: settings.translation, compact_short_batches: settings.compact_short_batches });
-  const speechLevels: SpeechLevel[] = ['auto', 'polite', 'banmal', 'hage'];
-  const termStyles: TermStyle[] = ['auto', 'translate', 'transliterate'];
   let saved = $state(false);
   let problem = $state<string | null>(null);
+
   const id = $props.id();
   const pickerHeading = `${id}-picker`;
   const plans = untrack(() => new PlanConnections(wb.client));
   const signInOwner = Symbol();
+
   let copy = $derived(settingsCopy[wb.locale]);
+  let f = $derived(flowCopy(wb.locale));
   const headings = {
     ko: ['컨텍스트', '입력 / 출력 · 100만 토큰당', '정보 없음'],
     en: ['Context', 'Input / output · per 1M tokens', 'Unavailable'],
@@ -56,16 +66,14 @@
   let columns = $derived(headings[wb.locale]);
   let usd = $derived(new Intl.NumberFormat(wb.locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }));
   let busy = $derived(pending > 0);
-  let roleIds = $derived(shownRoles.flatMap(key => [settings[key], ...chain(key)]));
-  // model_facts accepts at most 12 ids.
+  let roleIds = $derived(shownRoles.flatMap((key) => [settings[key], ...chain(key)]));
   const facts = selectedModelFacts(untrack(() => wb.client),
-    () => mode === 'models' ? [...new Set([...roleIds, ...settings.approved_chat_models])].slice(0, 12) : []);
+    () => (mode === 'models' || mode === 'ai') ? [...new Set([...roleIds, ...settings.approved_chat_models])].slice(0, 12) : []);
   const factFor = (model: string) => isPlan(model) ? plans.find(model) : facts.find(model);
   const lookingUp = (model: string) => isPlan(model) ? plans.loading(model) : facts.loading;
   const named = (model: string) => modelName(model, factFor(model));
-  // 자동 is a share of the chat model's window; with none known it never comes.
   let windowUnknown = $derived(!!settings.lead_model && !lookingUp(settings.lead_model) && factFor(settings.lead_model)?.context_tokens == null);
-  let effortRows = $derived(selectedEfforts(roleIds, settings.model_efforts, {}, model => factFor(model)?.efforts));
+  let effortRows = $derived(selectedEfforts(roleIds, settings.model_efforts, {}, (model) => factFor(model)?.efforts));
   let numberRows = $derived([['batch_size', copy.batchSize], ['max_batch_chars', copy.batchChars], ['max_refine', copy.repairs]] as const);
   const watchAccounts = () => untrack(() => plans.mount());
 
@@ -82,18 +90,16 @@
     return settings.fallbacks?.[key] ?? [];
   }
 
-  /** Why the open slot cannot take `model`, as the picker's tag; save checks the same. */
   function refusal(model: Model): string | null {
     if (slot !== 'model') {
       const primary = settings[role];
-      if (model.id === primary || chain(role).some((id, at) => id === model.id && at !== slot)) return copy.chosen;
+      if (model.id === primary || chain(role).some((mid, at) => mid === model.id && at !== slot)) return copy.chosen;
       if (primary && isLocalModel(primary) !== isLocalModel(model.id)) return isLocalModel(primary) ? copy.localOnlyTag : copy.cloudOnlyTag;
     }
     if (role === 'lead_model' && (model.tool_calls === false || (model.context_tokens != null && model.context_tokens < 65_536))) return copy.chatNeeds;
     return null;
   }
 
-  /** Whether a role's model answers now, in the words of its status column. */
   function routeState(model: string, key: ModelRole): string {
     if (!model) return '—';
     const fact = factFor(model);
@@ -102,7 +108,6 @@
     if (!connections) return '—';
     const source = model.split('/', 1)[0]!;
     if (isLocalModel(model)) return connections.local.some(([runner]) => runner === source) ? copy.connected : copy.notRunning;
-    // The server may need no key, so its address is what makes it usable.
     if (source === customProvider) return settings.custom_server ? copy.connected : copy.needsAddress;
     return connections.keys.includes(source) ? copy.connected : copy.needsKey;
   }
@@ -116,7 +121,6 @@
     void closePicker();
     if (slot === 'model') {
       if (value === settings[role]) return;
-      // Fallbacks stay on the model's side: a new local model drops cloud ones and the other way.
       void save({ [role]: value, fallbacks: fallbacksFor(settings.fallbacks, { [role]: value }) });
     } else {
       const next = [...chain(role)];
@@ -172,12 +176,11 @@
     document.getElementById(pickerHeading)?.focus();
   }
 
-  async function usePlan(id: string) {
-    // Select synchronously for the account row; keep focus on its cancel action during sign-in.
-    provider = id;
-    picking = true;
+  async function usePlan(pid: string) {
+    provider = pid;
+    if (mode === 'models') picking = true;
     await tick();
-    const plan = plans.of(id);
+    const plan = plans.of(pid);
     if (plan?.account === 'connected' && !plan.action) document.getElementById(pickerHeading)?.focus();
   }
 
@@ -207,7 +210,18 @@
     if (tuningDraft === next) tuningDraft = null;
   }
 
-  // Like the job defaults, the switch shows its new position while it saves.
+  function addSkipMod(event: SubmitEvent) {
+    event.preventDefault();
+    const mod = newSkipMod.trim().toLowerCase();
+    if (!mod || tuning.translation.skip_mods.includes(mod)) { newSkipMod = ''; return; }
+    newSkipMod = '';
+    void tune({ skip_mods: [...tuning.translation.skip_mods, mod] });
+  }
+
+  function removeSkipMod(mod: string) {
+    void tune({ skip_mods: tuning.translation.skip_mods.filter((item) => item !== mod) });
+  }
+
   let existingDraft = $state<boolean | null>(null);
   async function flipExisting() {
     const next = !(existingDraft ?? settings.check_existing);
@@ -224,72 +238,180 @@
 }} />
 
 <div class="preferences">
-  {#if mode === 'models'}
-    <section aria-labelledby={`${id}-roles`} {@attach watchAccounts} {@attach () => { void loadConnections(); }}>
+  {#if mode === 'settings'}
+    <section class="plate plate-pad" aria-labelledby={`${id}-general`}>
       <div class="section-heading">
-        <SlidersHorizontal size={16} strokeWidth={1.5} aria-hidden="true" />
-        <h3 id={`${id}-roles`}>{copy.roles}</h3><span class="count">{wb.number(shownRoles.length)}</span>
+        <h3 id={`${id}-general`}>{copy.general}</h3>
         {@render status()}
       </div>
+
+      <label class="general-row">
+        <span>{wb.text.language}</span>
+        <select class="select-input" value={pendingGeneral?.ui_locale ?? settings.ui_locale} disabled={busy}
+          onchange={(event) => changeGeneral({ ui_locale: event.currentTarget.value as Settings['ui_locale'] })}>
+          {#each Object.entries(locales) as [code, label] (code)}<option value={code}>{label}</option>{/each}
+        </select>
+      </label>
+
+      <div class="general-row">
+        <span>{f.appearance}</span>
+        <div class="chip-row" role="radiogroup" aria-label={f.appearance}>
+          {#each themeChoices as choice (choice)}
+            <button type="button" role="radio" aria-checked={theme.mode === choice}
+              class={['chip-btn', { 'is-active': theme.mode === choice }]}
+              onclick={() => theme.set(choice)}>
+              {choice === 'dark' ? f.themeDark : choice === 'light' ? f.themeLight : f.themeSystem}
+            </button>
+          {/each}
+        </div>
+      </div>
+    </section>
+    {@render saveProblem()}
+
+  {:else if mode === 'ai'}
+    <section class="plate plate-pad" aria-labelledby={`${id}-accounts`} {@attach watchAccounts}>
+      <div class="section-heading">
+        <Cable size={16} strokeWidth={1.6} aria-hidden="true" />
+        <h3 id={`${id}-accounts`}>{copy.accounts}</h3>
+        {@render status()}
+      </div>
+      <div class="account-rows">
+        {#each [plans.chatgpt, plans.codex] as plan (plan.provider)}
+          <ProviderAccounts {wb} {plan} owner={signInOwner} active={provider.trim() === plan.provider} disabled={busy}
+            onPick={() => usePlan(plan.provider)} onCodex={codexInstead} />
+        {/each}
+      </div>
+    </section>
+
+    <section class="plate plate-pad" aria-label={wb.text.apiKey}>
+      <div class="section-heading">
+        <h3>{wb.text.apiKey} · {wb.text.customServer}</h3>
+      </div>
+      <Provider {wb} {plans} bind:provider method="api" disabled={busy} />
+    </section>
+
+    {#if settings.approved_chat_models.length > 0}
+      <section class="plate plate-pad" aria-labelledby={`${id}-approvals`}>
+        <div class="section-heading">
+          <MessageSquare size={16} strokeWidth={1.6} aria-hidden="true" />
+          <h3 id={`${id}-approvals`}>{copy.approvals}</h3>
+          <span class="pill">{wb.number(settings.approved_chat_models.length)}</span>
+        </div>
+        <ul class="approvals">
+          {#each settings.approved_chat_models as model (model)}
+            <li>
+              <span class="approved"><strong>{named(model)}</strong><small>{providerName(model)}</small></span>
+              <button class="btn btn-sm btn-ghost" type="button" disabled={busy}
+                onclick={() => save({ approved_chat_models: settings.approved_chat_models.filter((item) => item !== model) })}>
+                {copy.revoke}
+              </button>
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
+    {@render saveProblem()}
+
+  {:else if mode === 'models'}
+    <section class="plate plate-pad" aria-labelledby={`${id}-roles`} {@attach watchAccounts} {@attach () => { void loadConnections(); }}>
+      <div class="section-heading">
+        <SlidersHorizontal size={16} strokeWidth={1.6} aria-hidden="true" />
+        <h3 id={`${id}-roles`}>{copy.roles}</h3>
+        <span class="pill">{wb.number(shownRoles.length)}</span>
+        {@render status()}
+      </div>
+
       <div class="presets" role="group" aria-label={copy.presets}>
         {#each builtIns as preset (preset)}
-          <button class="chip" type="button" disabled={busy} onclick={() => applyPreset({ built_in: preset })}>
-            {preset === 'cheap' ? copy.cheap : preset === 'balanced' ? copy.balanced : preset === 'quality' ? copy.quality : copy.localOnly}</button>
+          <button class="chip-btn" type="button" disabled={busy} onclick={() => applyPreset({ built_in: preset })}>
+            {preset === 'cheap' ? copy.cheap : preset === 'balanced' ? copy.balanced : preset === 'quality' ? copy.quality : copy.localOnly}
+          </button>
         {/each}
         {#each Object.keys(settings.presets ?? {}) as name (name)}
-          <span class="saved-preset"><button class="chip" type="button" disabled={busy} onclick={() => applyPreset({ saved: name })}>{name}</button>
+          <span class="saved-preset">
+            <button class="chip-btn" type="button" disabled={busy} onclick={() => applyPreset({ saved: name })}>{name}</button>
             <button class="icon-control quiet" type="button" aria-label={`${copy.deletePreset}: ${name}`} disabled={busy}
-              onclick={() => command(() => wb.client.call('delete_model_preset', { name }))}><X size={13} aria-hidden="true" /></button></span>
+              onclick={() => command(() => wb.client.call('delete_model_preset', { name }))}>
+              <X size={14} aria-hidden="true" />
+            </button>
+          </span>
         {/each}
-        <form class="save-preset" onsubmit={(event) => { event.preventDefault(); const name = presetName.trim(); if (name) void command(() => wb.client.call('save_model_preset', { name })).then(() => { presetName = ''; }); }}>
+        <form class="save-preset" onsubmit={(event) => {
+          event.preventDefault();
+          const name = presetName.trim();
+          if (name) void command(() => wb.client.call('save_model_preset', { name })).then(() => { presetName = ''; });
+        }}>
           <input class="field" aria-label={copy.presetName} placeholder={copy.presetName} maxlength="40" bind:value={presetName} disabled={busy} />
-          <button class="control quiet" type="submit" disabled={busy || !presetName.trim()}>{copy.savePreset}</button>
+          <button class="btn btn-sm btn-secondary" type="submit" disabled={busy || !presetName.trim()}>{copy.savePreset}</button>
         </form>
         {#if kept}<small role="status">{copy.presetKept.replace('{n}', wb.number(kept))}</small>{/if}
       </div>
+
       <div class={['role-inspector', { picking }]}>
-        <table><thead><tr><th>{copy.roles}</th><th>{wb.text.provider}</th><th>{copy.model}</th><th class="numeric">{columns[0]}</th><th class="numeric">{columns[1]}</th><th class="fallbacks">{copy.fallback}</th><th>{copy.status}</th></tr></thead><tbody>
-          {#each shownRoles as key (key)}
-            {@const value = settings[key]}
-            {@const fact = value ? factFor(value) : undefined}
-            {@const onDevice = isLocalModel(value)}
-            {@const stand = chain(key)}
-            <tr class={{ active: picking && role === key }}>
-              <th scope="row">{wb.text[roles[key]]}</th>
-              <td>{value ? providerName(value) : ''}</td>
-              <td><button class="model-trigger" type="button" id={`${id}-${key}`} aria-expanded={picking && role === key}
-                disabled={busy} onclick={() => picking && role === key ? closePicker() : openPicker(key)}>
-                <span>{value ? named(value) : key === 'terms_model' ? copy.sameAsTranslate : key === 'review_merge_model' ? copy.sameAsReview : key === 'summarize_model' ? copy.sameAsLead : wb.text.noModel}</span><ChevronRight size={14}/></button></td>
-              <td class="numeric amount" title={value && fact?.context_tokens == null ? columns[2] : undefined}>{!value ? '' : fact?.context_tokens == null ? '—' : wb.number(fact.context_tokens)}</td>
-              <td class="numeric" title={value && !onDevice && (fact?.input_usd_per_m == null || fact.output_usd_per_m == null) ? columns[2] : undefined}>
-                {#if value}
-                  {#if onDevice}<span class="amount">{usd.format(0)}</span> · {copy.local}
-                  {:else if fact?.input_usd_per_m == null || fact.output_usd_per_m == null}—
-                  {:else}<span class="amount">{usd.format(fact.input_usd_per_m)}</span> / <span class="amount">{usd.format(fact.output_usd_per_m)}</span>{/if}
-                {/if}
-              </td>
-              <td class="fallbacks" title={stand.join('\n') || undefined}>{stand.length ? stand.map(named).join(' · ') : '—'}</td>
-              <td class={['state', { ok: routeState(value, key) === copy.connected }]}>{routeState(value, key)}</td>
-            </tr>
-          {/each}
-        </tbody></table>
+        <div class="role-table-wrap">
+          <table class="role-table">
+            <thead>
+              <tr>
+                <th>{copy.roles}</th>
+                <th>{wb.text.provider}</th>
+                <th>{copy.model}</th>
+                <th class="num col-hide-sm">{columns[0]}</th>
+                <th class="num col-hide-sm">{columns[1]}</th>
+                <th class="col-hide-sm">{copy.fallback}</th>
+                <th>{copy.status}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each shownRoles as key (key)}
+                {@const value = settings[key]}
+                {@const fact = value ? factFor(value) : undefined}
+                {@const onDevice = isLocalModel(value)}
+                {@const stand = chain(key)}
+                <tr class={{ active: picking && role === key }}>
+                  <th scope="row">{wb.text[roles[key]]}</th>
+                  <td>{value ? providerName(value) : '—'}</td>
+                  <td>
+                    <button class="model-trigger" type="button" id={`${id}-${key}`} aria-expanded={picking && role === key}
+                      disabled={busy} onclick={() => picking && role === key ? closePicker() : openPicker(key)}>
+                      <span>{value ? named(value) : key === 'terms_model' ? copy.sameAsTranslate : key === 'review_merge_model' ? copy.sameAsReview : key === 'summarize_model' ? copy.sameAsLead : wb.text.noModel}</span>
+                      <ChevronRight size={14} />
+                    </button>
+                  </td>
+                  <td class="num col-hide-sm">{!value ? '—' : fact?.context_tokens == null ? '—' : wb.number(fact.context_tokens)}</td>
+                  <td class="num col-hide-sm">
+                    {#if value}
+                      {#if onDevice}{usd.format(0)} · {copy.local}
+                      {:else if fact?.input_usd_per_m == null || fact.output_usd_per_m == null}—
+                      {:else}{usd.format(fact.input_usd_per_m)} / {usd.format(fact.output_usd_per_m)}{/if}
+                    {:else}—{/if}
+                  </td>
+                  <td class="fallbacks col-hide-sm" title={stand.join('\n') || undefined}>{stand.length ? stand.map(named).join(' · ') : '—'}</td>
+                  <td class={['state', { ok: routeState(value, key) === copy.connected }]}>{routeState(value, key)}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+
         {#if picking}
           <section class="picker" id={`${id}-inspector`} aria-labelledby={pickerHeading}>
             <header>
               <h4 id={pickerHeading} tabindex="-1">{wb.text[roles[role]]} · {slot === 'model' ? copy.model : copy.fallbackSlot.replace('{n}', wb.number(slot + 1))}</h4>
-              <button type="button" class="icon-control quiet" aria-label={wb.text.close} onclick={closePicker}><X size={15} aria-hidden="true" /></button>
+              <button type="button" class="icon-control quiet" aria-label={wb.text.close} onclick={closePicker}><X size={16} /></button>
             </header>
             {#if settings[role]}
               <div class="slots" role="group" aria-label={copy.fallback}>
-                <button class="chip" type="button" aria-pressed={slot === 'model'} onclick={() => openPicker(role)}>{copy.model}</button>
+                <button class="chip-btn" type="button" aria-pressed={slot === 'model'} onclick={() => openPicker(role)}>{copy.model}</button>
                 {#each chain(role) as fallback, index (fallback)}
-                  <span class="saved-preset"><button class="chip" type="button" aria-pressed={slot === index} title={fallback}
-                    onclick={() => openPicker(role, index === 0 ? 0 : 1)}>{copy.fallbackSlot.replace('{n}', wb.number(index + 1))} · {named(fallback)}</button>
+                  <span class="saved-preset">
+                    <button class="chip-btn" type="button" aria-pressed={slot === index} title={fallback}
+                      onclick={() => openPicker(role, index === 0 ? 0 : 1)}>{copy.fallbackSlot.replace('{n}', wb.number(index + 1))} · {named(fallback)}</button>
                     <button class="icon-control quiet" type="button" aria-label={`${copy.removeFallback}: ${named(fallback)}`} disabled={busy}
-                      onclick={() => removeFallback(role, index)}><X size={13} aria-hidden="true" /></button></span>
+                      onclick={() => removeFallback(role, index)}><X size={14} /></button>
+                  </span>
                 {/each}
                 {#if chain(role).length < 2}
-                  <button class="chip" type="button" aria-pressed={slot === chain(role).length}
+                  <button class="chip-btn" type="button" aria-pressed={slot === chain(role).length}
                     onclick={() => openPicker(role, chain(role).length === 0 ? 0 : 1)}>{copy.addFallback}</button>
                 {/if}
               </div>
@@ -298,13 +420,16 @@
               <div class="general-row compaction">
                 <span>{copy.compaction}</span>
                 <span class="tuning-controls">
-                  <select class="field" value={settings.compaction?.lead_model ? 'tokens' : 'auto'} disabled={busy}
+                  <select class="select-input" value={settings.compaction?.lead_model ? 'tokens' : 'auto'} disabled={busy}
                     onchange={(event) => setCompaction(event.currentTarget.value === 'auto' ? null : 100_000)}>
-                    <option value="auto" disabled={windowUnknown}>{copy.compactionAuto}{windowUnknown ? ` · ${copy.windowUnknown}` : ''}</option><option value="tokens">{copy.compactionTokens}</option>
+                    <option value="auto" disabled={windowUnknown}>{copy.compactionAuto}{windowUnknown ? ` · ${copy.windowUnknown}` : ''}</option>
+                    <option value="tokens">{copy.compactionTokens}</option>
                   </select>
                   {#if settings.compaction?.lead_model}
-                    <input class="field tokens" type="number" min="8" max="1000" step="1" aria-label={`${copy.compaction} · ${copy.compactionUnit}`} bind:value={compactionDraft} disabled={busy}
-                      onchange={() => { const k = Math.round(Number(compactionDraft)); if (k >= 8 && k <= 1000) setCompaction(k * 1000); }} /><small>{copy.compactionUnit}</small>
+                    <input class="field tokens" type="number" min="8" max="1000" step="1" aria-label={`${copy.compaction} · ${copy.compactionUnit}`}
+                      bind:value={compactionDraft} disabled={busy}
+                      onchange={() => { const k = Math.round(Number(compactionDraft)); if (k >= 8 && k <= 1000) setCompaction(k * 1000); }} />
+                    <small>{copy.compactionUnit}</small>
                   {/if}
                 </span>
               </div>
@@ -312,52 +437,29 @@
             <Provider {wb} {plans} bind:provider {columns} disabled={busy} selected={slot === 'model' ? settings[role] : chain(role)[slot]}
               use={slot === 'model' ? roleUse(role) : null} onChoose={chooseModel} unavailable={refusal} />
             {#if slot === 'model' && settings[role]}
-              <button class="control quiet" type="button" disabled={busy} onclick={() => chooseModel('')}>{role === 'terms_model' ? copy.sameAsTranslate : role === 'review_merge_model' ? copy.sameAsReview : role === 'summarize_model' ? copy.sameAsLead : wb.text.noModel}</button>
+              <button class="btn btn-sm btn-ghost" type="button" disabled={busy} onclick={() => chooseModel('')}>
+                {role === 'terms_model' ? copy.sameAsTranslate : role === 'review_merge_model' ? copy.sameAsReview : role === 'summarize_model' ? copy.sameAsLead : wb.text.noModel}
+              </button>
             {/if}
           </section>
         {/if}
       </div>
+
       <ModelEfforts {wb} rows={effortRows} loading={lookingUp} name={named} disabled={busy} choose={chooseEffort} />
-      {@render saveProblem()}
     </section>
-    {#if settings.approved_chat_models.length}
-      <section aria-labelledby={`${id}-approvals`}>
-        <div class="section-heading">
-          <MessageSquare size={16} strokeWidth={1.5} aria-hidden="true" />
-          <h3 id={`${id}-approvals`}>{copy.approvals}</h3><span class="count">{wb.number(settings.approved_chat_models.length)}</span>
-        </div>
-        <ul class="approvals">
-          {#each settings.approved_chat_models as model (model)}
-            <li><span class="approved"><strong>{named(model)}</strong><small>{providerName(model)}</small></span>
-              <button class="control quiet" type="button" disabled={busy}
-                onclick={() => save({ approved_chat_models: settings.approved_chat_models.filter(item => item !== model) })}>{copy.revoke}</button></li>
-          {/each}
-        </ul>
-      </section>
-    {/if}
-    <section class="accounts" aria-labelledby={`${id}-accounts`}>
-      <div class="section-heading"><Cable size={16} strokeWidth={1.5} aria-hidden="true" /><h3 id={`${id}-accounts`}>{copy.accounts}</h3></div>
-      <div class="account-rows">
-        {#each [plans.chatgpt, plans.codex] as plan (plan.provider)}
-          <ProviderAccounts {wb} {plan} owner={signInOwner} active={provider.trim() === plan.provider} disabled={busy} onPick={() => usePlan(plan.provider)} onCodex={codexInstead} />
-        {/each}
-      </div>
-    </section>
+    {@render saveProblem()}
+
   {:else if mode === 'translation'}
     {@const chosen = tuning.translation}
-    <section aria-labelledby={`${id}-tuning`}>
+    <section class="plate plate-pad" aria-labelledby={`${id}-tuning`}>
       <div class="section-heading">
-        <h3 id={`${id}-tuning`}>{copy.newJobs}</h3>{@render status()}
-        <button class="control quiet" type="button" disabled={isDefaultTuning(tuning)} onclick={() => tune(translationDefaults, compactDefault)}>{copy.reset}</button>
+        <h3 id={`${id}-tuning`}>{copy.newJobs}</h3>
+        {@render status()}
+        <button class="btn btn-sm btn-ghost" type="button" disabled={isDefaultTuning(tuning)} onclick={() => tune(translationDefaults, compactDefault)}>
+          {copy.reset}
+        </button>
       </div>
-      <div class="general-row">
-        <span>{copy.concurrency}{@render range('max_concurrent')}</span>
-        <span class="tuning-controls">
-          <label class="check-label"><input type="checkbox" checked={chosen.max_concurrent === null}
-            onchange={(event) => tune({ max_concurrent: event.currentTarget.checked ? null : autoConcurrency })} />{copy.auto}</label>
-          {@render stepper('max_concurrent', copy.concurrency, chosen.max_concurrent ?? autoConcurrency, chosen.max_concurrent === null)}
-        </span>
-      </div>
+
       <div class="general-row">
         <span>{copy.budget}<small>${wb.number(limits.budget_usd[0])}–${wb.number(limits.budget_usd[1])}</small></span>
         <span class="tuning-controls">
@@ -366,48 +468,68 @@
           {@render stepper('budget_usd', copy.budget, chosen.budget_usd ?? fixedBudget, chosen.budget_usd === null)}
         </span>
       </div>
+
+      <div class="general-row">
+        <span>{copy.concurrency}{@render range('max_concurrent')}</span>
+        <span class="tuning-controls">
+          <label class="check-label"><input type="checkbox" checked={chosen.max_concurrent === null}
+            onchange={(event) => tune({ max_concurrent: event.currentTarget.checked ? null : autoConcurrency })} />{copy.auto}</label>
+          {@render stepper('max_concurrent', copy.concurrency, chosen.max_concurrent ?? autoConcurrency, chosen.max_concurrent === null)}
+        </span>
+      </div>
+
       {#each numberRows as [key, label] (key)}
         <div class="general-row"><span>{label}{@render range(key)}</span>{@render stepper(key, label, chosen[key], false)}</div>
       {/each}
+
       <label class="general-row"><span>{copy.speech}</span>
-        <select class="field" value={chosen.speech_level} onchange={(event) => tune({ speech_level: event.currentTarget.value as SpeechLevel })}>
+        <select class="select-input" value={chosen.speech_level} onchange={(event) => tune({ speech_level: event.currentTarget.value as SpeechLevel })}>
           {#each speechLevels as level (level)}<option value={level}>{copy[level]}</option>{/each}
         </select>
       </label>
+
       <label class="general-row"><span>{copy.termStyle}</span>
-        <select class="field" value={chosen.term_style} onchange={(event) => tune({ term_style: event.currentTarget.value as TermStyle })}>
+        <select class="select-input" value={chosen.term_style} onchange={(event) => tune({ term_style: event.currentTarget.value as TermStyle })}>
           {#each termStyles as style (style)}<option value={style}>{copy[style]}</option>{/each}
         </select>
       </label>
+
+      {@render toggle('auto-resume', copy.autoResume, chosen.auto_resume, () => tune({ auto_resume: !chosen.auto_resume }), null)}
+      {@render toggle('slow', copy.slow, chosen.slow, () => tune({ slow: !chosen.slow }), copy.slowNote)}
       {@render toggle('names', copy.namesFirst, chosen.use_graph, () => tune({ use_graph: !chosen.use_graph }), null)}
       {@render toggle('memory', copy.memory, !chosen.no_tm, () => tune({ no_tm: !chosen.no_tm }), null)}
       {@render toggle('curate', copy.curateTerms, chosen.curate_terms, () => tune({ curate_terms: !chosen.curate_terms }), null)}
       {@render toggle('questions', copy.termQuestions, chosen.term_questions, () => tune({ term_questions: !chosen.term_questions }), null)}
       {@render toggle('previous', copy.reusePrevious, chosen.reuse_previous, () => tune({ reuse_previous: !chosen.reuse_previous }), null)}
-      {@render toggle('slow', copy.slow, chosen.slow, () => tune({ slow: !chosen.slow }), copy.slowNote)}
       {@render toggle('compact', copy.compact, tuning.compact_short_batches, () => tune({}, !tuning.compact_short_batches),
         copy.compactFact.replace('{n}', wb.number(2 * chosen.batch_size)))}
-    </section>
-    <section aria-labelledby={`${id}-before`}>
-      <div class="section-heading"><h3 id={`${id}-before`}>{copy.beforeTranslating}</h3></div>
       {@render toggle('existing', copy.findExisting, existingDraft ?? settings.check_existing, flipExisting, null)}
     </section>
-    {@render saveProblem()}
-  {:else}
-    <section aria-labelledby={`${id}-general`}>
-      <div class="section-heading"><h3 id={`${id}-general`}>{copy.general}</h3>{@render status()}</div>
-      <label class="general-row"><span>{wb.text.language}</span>
-        <select class="field" value={pendingGeneral?.ui_locale ?? settings.ui_locale} disabled={busy}
-          onchange={(event) => changeGeneral({ ui_locale: event.currentTarget.value as Settings['ui_locale'] })}>
-          {#each Object.entries(locales) as [code, label] (code)}<option value={code}>{label}</option>{/each}
-        </select>
-      </label>
-      <div class="general-row">
-        <span>moru.gg · {wb.text.discord}<small>{wb.account?.name || wb.text.signedOut}</small></span>
-        <button class="control quiet" type="button" onclick={() => wb.openSettings('account')}>{copy.manage}<ChevronRight size={14} aria-hidden="true" /></button>
+
+    <section class="plate plate-pad" aria-labelledby={`${id}-skip-mods`}>
+      <div class="section-heading">
+        <h3 id={`${id}-skip-mods`}>{copy.skipMods}</h3>
+        <span class="pill">{wb.number(chosen.skip_mods.length)}</span>
       </div>
+      <form class="skip-form" onsubmit={addSkipMod}>
+        <input class="text-input mono" bind:value={newSkipMod} placeholder={copy.modId} aria-label={copy.modId} autocomplete="off" spellcheck="false" />
+        <button type="submit" class="btn btn-sm btn-secondary" disabled={!newSkipMod.trim()}>
+          <Plus size={15} aria-hidden="true" />{copy.addMod}
+        </button>
+      </form>
+      {#if chosen.skip_mods.length > 0}
+        <div class="chip-row">
+          {#each chosen.skip_mods as mod (mod)}
+            <span class="pill mono">
+              {mod}
+              <button type="button" class="mod-del" aria-label={`${copy.removeMod}: ${mod}`} onclick={() => removeSkipMod(mod)}>
+                <X size={13} aria-hidden="true" />
+              </button>
+            </span>
+          {/each}
+        </div>
+      {/if}
     </section>
-    <Participation {wb} />
     {@render saveProblem()}
   {/if}
 </div>
@@ -428,77 +550,106 @@
 {#snippet toggle(name: string, label: string, on: boolean, flip: () => void, detail: string | null)}
   <div class="general-row">
     <label for={`${id}-${name}`}>{label}{#if detail}<small id={`${id}-${name}-detail`}>{detail}</small>{/if}</label>
-    <button id={`${id}-${name}`} type="button" class="batch-switch" role="switch" aria-label={label}
+    <button id={`${id}-${name}`} type="button" class="switch-btn" role="switch" aria-label={label}
       aria-describedby={detail ? `${id}-${name}-detail` : undefined} aria-checked={on} onclick={flip}></button>
   </div>
 {/snippet}
 
 {#snippet saveProblem()}
   {#if problem !== null}
-    <div role="alert" class="danger-text">{accountCause(wb.text, problem) ?? copy.saveError}
-      <details class="detail-text"><summary>{wb.text.raw}</summary><pre class="raw-error mono">{errorDetail(problem)}</pre></details>
+    <div role="alert" class="notice-box is-danger">
+      <div class="notice-box-body">
+        <strong class="notice-box-title">{accountCause(wb.text, problem) ?? copy.saveError}</strong>
+        <details class="detail-text"><summary>{wb.text.raw}</summary><pre class="raw-error mono">{errorDetail(problem)}</pre></details>
+      </div>
     </div>
   {/if}
 {/snippet}
 
 <style>
-  .preferences { display: grid; min-width: 0; gap: var(--space-6); container-type: inline-size; }
-  .section-heading, .feedback, .picker header { display: flex; align-items: center; gap: var(--space-2); }
-  .section-heading { margin-bottom: var(--space-2); color: var(--cream); }
-  .section-heading h3 { color: var(--fg); font-weight: 650; font-size: var(--text-base); }
+  .preferences { display: flex; flex-direction: column; min-width: 0; gap: 16px; container-type: inline-size; }
+  .section-heading, .feedback, .picker header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .section-heading { margin-bottom: 12px; color: var(--cream); }
+  .section-heading h3 { margin: 0; color: var(--fg); font-weight: 650; font-size: var(--fs-md); }
   .section-heading .feedback { margin-inline-start: auto; }
-  .section-heading .control { min-height: 28px; padding-block: 2px; font-size: var(--text-xs); }
-  .tuning-controls { display: flex; flex: none; align-items: center; gap: var(--space-3); }
-  .tuning-controls .check-label { align-items: center; min-height: 32px; color: var(--fg-2); cursor: pointer; }
+  .feedback, small { color: var(--fg-muted); font-size: var(--fs-xs); }
+  .tuning-controls { display: flex; flex: none; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .tuning-controls .check-label { align-items: center; min-height: 40px; color: var(--fg-2); cursor: pointer; font-size: var(--fs-sm); }
   .tuning-controls .check-label input { margin-top: 0; }
-  .count, .feedback, small { color: var(--fg-muted); font-size: var(--text-xs); }
-  .count { font-variant-numeric: tabular-nums; }
-  .role-inspector { position: relative; min-width: 0; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--bg); }
-  .picker { position: absolute; inset: 0 0 auto auto; z-index: 2; min-width: 0; min-height: 100%; width: min(476px, 100%); box-sizing: border-box; padding: 16px; display: grid; align-content: start; gap: var(--space-3); background: var(--surface); border-inline-start: 1px solid var(--line-strong); box-shadow: var(--shadow-pop); }
-  .picker header { justify-content: space-between; }
-  h4 { font-size: var(--text-sm); font-weight: 650; }
-  table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: var(--text-sm); }
-  th, td { text-align: start; padding: 8px 12px; border-bottom: 1px solid var(--line-soft); overflow-wrap: anywhere; }
-  tbody tr { height: 52px; }
-  thead th { background: var(--surface); font-size: var(--text-xs); font-weight: 500; color: var(--fg-muted); }
-  .numeric { text-align: end; font-variant-numeric: tabular-nums; color: var(--fg-muted); font-size: var(--text-xs); }
-  .amount { white-space: nowrap; }
-  table th:first-child { width: 16%; }
-  table th:nth-child(3) { width: 30%; }
-  table th:nth-child(5) { width: max(14ch, 14%); }
-  @container (max-width: 720px) { th, td { padding-inline: 6px; } }
-  @container (max-width: 720px) { .numeric, .fallbacks { display: none; } table th:first-child { width: 22%; } table th:nth-child(3) { width: 42%; } }
-  .presets, .slots { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: var(--space-2); }
+
+  .presets, .slots { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 12px; }
   .saved-preset { display: inline-flex; align-items: center; }
-  .chip { min-height: 28px; padding: 2px 10px; color: var(--fg-2); background: var(--surface-2); border-radius: var(--radius-control); font-size: var(--text-xs); }
-  .chip[aria-pressed='true'] { color: var(--bg-deep); background: var(--cream); }
-  .save-preset { display: inline-flex; gap: 4px; margin-inline-start: auto; }
-  .save-preset .field { width: 9rem; min-height: 28px; font-size: var(--text-xs); }
-  .fallbacks, .state { color: var(--fg-muted); font-size: var(--text-xs); }
-  .state.ok { color: var(--ok); }
-  .compaction .tokens { width: 5.5rem; }
-  tbody tr:last-child > * { border-bottom: 0; }
-  tr.active { background: var(--surface); }
-  .model-trigger { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 4px; min-height: 36px; border: 1px solid var(--line); border-radius: var(--radius-control); padding: 3px 8px; background: var(--bg-deep); text-align: start; }
+  .save-preset { display: inline-flex; gap: 6px; margin-inline-start: auto; }
+  .save-preset .field { width: 10rem; }
+
+  .role-inspector { position: relative; min-width: 0; }
+  .role-table-wrap { overflow-x: auto; border: 1px solid var(--line-soft); border-radius: var(--radius-card); background: var(--bg); }
+  .role-table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
+  .role-table th, .role-table td { text-align: start; padding: 10px 12px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }
+  .role-table thead th { background: var(--bg-deep); font-size: var(--fs-xs); font-weight: 600; color: var(--fg-muted); white-space: nowrap; }
+  .role-table tbody th[scope='row'], .role-table tbody td:last-child { white-space: nowrap; }
+  .role-table tbody tr:last-child > * { border-bottom: none; }
+  .role-table tr.active { background: var(--surface-2); }
+  .role-table .num { text-align: end; font-variant-numeric: tabular-nums; color: var(--fg-muted); font-size: var(--fs-xs); white-space: nowrap; }
+  .fallbacks, .state { color: var(--fg-muted); font-size: var(--fs-xs); }
+  .state.ok { color: var(--ok); font-weight: 600; }
+
+  .model-trigger {
+    width: 100%;
+    min-width: 140px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-height: 40px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-control);
+    padding: 4px 10px;
+    background: var(--bg-deep);
+    color: var(--fg);
+  }
   .model-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .model-trigger :global(svg) { flex: none; transform: rotate(90deg); }
-  .model-trigger[aria-expanded='true'] { outline: 2px solid var(--cream); }
-  .approvals { border-block: 1px solid var(--line); }
-  .approvals li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-height: 44px; padding: var(--space-1); }
-  .approvals li + li { border-top: 1px solid var(--line-soft); }
+  .model-trigger[aria-expanded='true'] { border-color: var(--cream); }
+
+  .picker {
+    position: absolute;
+    inset: 0 0 auto auto;
+    z-index: 5;
+    min-width: 0;
+    min-height: 100%;
+    width: min(480px, 100%);
+    padding: 16px;
+    display: grid;
+    align-content: start;
+    gap: 12px;
+    background: var(--surface);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-stage);
+    box-shadow: var(--shadow-pop);
+  }
+  .picker header { justify-content: space-between; }
+  h4 { margin: 0; font-size: var(--fs-base); font-weight: 650; }
+  .compaction .tokens { width: 5.5rem; }
+
+  .approvals { list-style: none; margin: 0; padding: 0; }
+  .approvals li { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 6px 0; border-top: 1px solid var(--line-soft); }
+  .approvals li:first-child { border-top: none; }
   .approved { display: grid; min-width: 0; overflow-wrap: anywhere; }
-  .approved strong { font-size: var(--text-sm); font-weight: 600; }
-  .account-rows { border-block: 1px solid var(--line); }
-  .account-rows :global(section.record-card) { padding: var(--space-3) var(--space-1); margin: 0; border: 0; border-radius: 0; background: transparent; }
-  .account-rows :global(.factline), .account-rows :global(.control) { font-size: var(--text-xs); }
-  .general-row { display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); min-height: 44px; padding-block: var(--space-2); border-top: 1px solid var(--line-soft); }
-  .general-row > span { min-width: 0; overflow-wrap: anywhere; }
-  .general-row select { width: auto; min-width: 110px; }
-  .general-row small { display: block; }
-  .batch-switch { width: 44px; height: 44px; flex: none; display: grid; align-items: center; justify-items: start; }
-  .batch-switch::after { content: ''; width: 29px; height: 17px; border-radius: 99px; background: var(--bg-deep); border: 1px solid var(--line-strong); grid-area: 1/1; }
-  .batch-switch::before { content: ''; width: 11px; height: 11px; border-radius: 50%; background: var(--fg-muted); grid-area: 1/1; z-index: 1; margin-inline-start: 3px; }
-  .batch-switch[aria-checked='true']::after { background: var(--sage); border-color: var(--sage); }
-  .batch-switch[aria-checked='true']::before { background: var(--on-sage); margin-inline-start: 15px; }
-  @media (forced-colors: active) { .batch-switch::before { background: ButtonText; forced-color-adjust: none; } }
+  .approved strong { font-size: var(--fs-sm); font-weight: 600; }
+  .account-rows { display: flex; flex-direction: column; gap: 12px; }
+
+  .general-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 50px; padding: 8px 0; border-top: 1px solid var(--line-soft); flex-wrap: wrap; }
+  .general-row:first-of-type { border-top: none; }
+  .general-row > span, .general-row > label { min-width: 0; font-size: var(--fs-sm); color: var(--fg); }
+  .general-row small { display: block; margin-top: 2px; }
+
+  .skip-form { display: flex; gap: 8px; margin-bottom: 10px; }
+  .skip-form .text-input { flex: 1; min-height: 40px; }
+  .mod-del { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: var(--radius-full); color: var(--fg-muted); }
+  .mod-del:hover { color: var(--danger); background: var(--danger-soft); }
+
+  @container (max-width: 720px) {
+    .col-hide-sm { display: none; }
+  }
 </style>

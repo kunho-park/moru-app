@@ -1,20 +1,33 @@
 <script lang="ts">
   import { Check, ChevronDown } from '@lucide/svelte';
   import { onDestroy } from 'svelte';
+  import { flowCopy } from './flowCopy';
   import { errorDetail } from './ipc';
   import { settingsCopy } from './settingsCopy';
   import type { WorkbenchState } from './state.svelte';
 
   let { wb }: { wb: WorkbenchState } = $props();
-  const rows = [['auto_upload', 'share'], ['propose_terms', 'propose'], ['report_errors', 'errors'], ['report_untranslatable', 'unsupported']] as const;
+  const rows = [
+    ['auto_upload', 'share'],
+    ['share_mods', 'shareMods'],
+    ['propose_terms', 'propose'],
+    ['report_errors', 'errors'],
+    ['report_untranslatable', 'unsupported'],
+  ] as const;
   type Key = typeof rows[number][0];
   const heading = $props.id();
   let copy = $derived(settingsCopy[wb.locale]);
+  let f = $derived(flowCopy(wb.locale));
   let pending = $state.raw<{ key: Key; value: boolean } | null>(null);
   let saved = $state(false);
   let problem = $state<string | null>(null);
   let mounted = true;
   onDestroy(() => { mounted = false; });
+
+  function labelFor(label: typeof rows[number][1]): string {
+    if (label === 'shareMods') return f.setShareMods;
+    return copy[label];
+  }
 
   async function change(key: Key) {
     if (!wb.settings || pending) return;
@@ -36,16 +49,24 @@
   <header>
     <h3 id={heading}>{copy.participation}</h3>
     <span class="feedback" role="status">
-      {#if pending}{wb.text.saving}{:else if saved}<Check size={13} aria-hidden="true" />{wb.text.saved}{/if}
+      {#if pending}{wb.text.saving}{:else if saved}<Check size={14} aria-hidden="true" />{wb.text.saved}{/if}
     </span>
   </header>
   {#if wb.settings}
     <div class="options">
       {#each rows as [key, label] (key)}
-        <button class="option" type="button" role="switch" aria-checked={pending?.key === key ? pending.value : wb.settings[key]}
-          aria-disabled={!!pending} onclick={() => change(key)}>
-          <span>{copy[label]}</span><span class="switch" aria-hidden="true"></span>
-        </button>
+        <div class="switch-row">
+          <span class="switch-label">{labelFor(label)}</span>
+          <button
+            class="switch-btn"
+            type="button"
+            role="switch"
+            aria-label={labelFor(label)}
+            aria-checked={pending?.key === key ? pending.value : wb.settings[key]}
+            disabled={!!pending}
+            onclick={() => change(key)}
+          ></button>
+        </div>
       {/each}
     </div>
     <details>
@@ -67,26 +88,20 @@
 
 <style>
   .participation { min-width: 0; }
-  header, .option, summary, .feedback { display: flex; align-items: center; gap: var(--space-2); }
-  header { justify-content: space-between; margin-bottom: var(--space-2); }
-  h3 { font-size: var(--text-base); font-weight: 650; }
-  .feedback, details { color: var(--fg-muted); font-size: var(--text-xs); }
-  .options { border-block: 1px solid var(--line); }
-  .option { width: 100%; min-height: 44px; justify-content: space-between; padding: var(--space-2) var(--space-1); color: var(--fg-2); text-align: start; }
-  .option + .option { border-top: 1px solid var(--line-soft); }
-  .option:hover { background: var(--surface-2); }
-  .option:focus-visible { outline-offset: -2px; }
-  .option[aria-disabled='true'] { cursor: progress; }
-  .switch { display: flex; align-items: center; width: 29px; height: 17px; padding: 2px; flex: none; color: var(--fg-muted); border: 1px solid var(--line-strong); border-radius: 99px; background: var(--bg-deep); }
-  .switch::after { content: ''; width: 11px; height: 11px; border-radius: 50%; background: currentColor; }
-  [aria-checked='true'] .switch { justify-content: flex-end; color: var(--on-sage); background: var(--sage); border-color: var(--sage); }
-  details { margin-top: var(--space-2); }
-  summary { width: fit-content; min-height: 44px; cursor: pointer; list-style: none; }
+  header, summary, .feedback { display: flex; align-items: center; gap: 8px; }
+  header { justify-content: space-between; margin-bottom: 8px; }
+  h3 { margin: 0; font-size: var(--fs-md); font-weight: 650; }
+  .feedback, details { color: var(--fg-muted); font-size: var(--fs-xs); }
+  .options { border-block: 1px solid var(--line-soft); }
+  .options .switch-row { padding-inline: 0; }
+  .options .switch-row + .switch-row { border-top: 1px solid var(--line-soft); }
+  details { margin-top: 8px; }
+  summary { width: fit-content; min-height: 40px; cursor: pointer; list-style: none; }
   summary::-webkit-details-marker { display: none; }
   details:not([open]) summary :global(svg) { transform: rotate(-90deg); }
   .site { color: var(--fg-subtle); }
-  dl { display: grid; gap: var(--space-1); }
-  dl div { display: flex; gap: var(--space-2); }
-  dt { flex: none; min-width: 3em; color: var(--fg-2); }
-  @media (forced-colors: active) { .switch { border-color: ButtonText; } .switch::after { background: ButtonText; } }
+  dl { display: grid; gap: 6px; margin: 6px 0 0; }
+  dl div { display: flex; gap: 10px; }
+  dt { flex: none; min-width: 3.5em; color: var(--fg-2); font-weight: 600; }
+  dd { margin: 0; }
 </style>

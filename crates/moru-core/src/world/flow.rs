@@ -3,6 +3,7 @@
 //! a word, the arguments of a translation.
 
 use super::sentence::Part;
+use super::visit::TOO_DEEP;
 use crate::structured::datapack::component;
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value::{Kind, Parse};
@@ -32,13 +33,14 @@ pub(super) enum Beside {
 
 type Flow<N> = (Vec<Piece<N>>, Option<Beside>);
 
-/// The message itself, then the texts beside it.
-pub(super) fn read<N: Node>(component: N) -> Parse<Vec<Flow<N>>> {
+/// The message itself, then the texts beside it, of a component that has no
+/// more than `room` others around the innermost.
+pub(super) fn read<N: Node>(component: N, room: usize) -> Parse<Vec<Flow<N>>> {
     let mut beside = vec![(component, None)];
     let mut flows = Vec::new();
     while let Some(&(next, kind)) = beside.get(flows.len()) {
         let mut flow = Vec::new();
-        walk(next, &mut flow, &mut beside)?;
+        walk(next, room, &mut flow, &mut beside)?;
         flows.push((flow, kind));
     }
     Ok(flows)
@@ -46,11 +48,17 @@ pub(super) fn read<N: Node>(component: N) -> Parse<Vec<Flow<N>>> {
 
 type Later<N> = Vec<(N, Option<Beside>)>;
 
-fn walk<N: Node>(node: N, flow: &mut Vec<Piece<N>>, beside: &mut Later<N>) -> Parse<()> {
+fn walk<N: Node>(
+    node: N,
+    room: usize,
+    flow: &mut Vec<Piece<N>>,
+    beside: &mut Later<N>,
+) -> Parse<()> {
+    let inside = room.checked_sub(1).ok_or(TOO_DEEP)?;
     match node.kind() {
         Kind::String => push(node, None, flow),
         // The first one is what the others inherit from.
-        Kind::List => walk_list(node, 1, flow, beside),
+        Kind::List => walk_list(node, 1, inside, flow, beside),
         Kind::Object => {
             let parts = component::parts(node)?;
             let [text] = node.fields(["text"])?;
@@ -68,7 +76,7 @@ fn walk<N: Node>(node: N, flow: &mut Vec<Piece<N>>, beside: &mut Later<N>) -> Pa
                 });
             }
             if let Some(extra) = parts.extra {
-                walk_list(extra, 0, flow, beside)?;
+                walk_list(extra, 0, inside, flow, beside)?;
             }
             if let Some(with) = parts.with {
                 with.items(&mut |item| {
@@ -98,13 +106,14 @@ fn walk<N: Node>(node: N, flow: &mut Vec<Piece<N>>, beside: &mut Later<N>) -> Pa
 fn walk_list<N: Node>(
     list: N,
     free: usize,
+    room: usize,
     flow: &mut Vec<Piece<N>>,
     beside: &mut Later<N>,
 ) -> Parse<()> {
     let mut index = 0;
     list.elements(&mut |element, item| {
         let before = flow.len();
-        walk(item, flow, beside)?;
+        walk(item, room, flow, beside)?;
         if let [piece] = &mut flow[before..] {
             piece.place = (index >= free).then_some((list, element));
         }

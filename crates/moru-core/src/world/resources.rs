@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use super::document::{Edits, Text};
 use super::save::Save;
 use super::scan::{self, Kind};
+use crate::archive::member_path;
 use crate::scanner::ScanError;
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value;
@@ -30,6 +31,8 @@ pub(super) struct Resources {
     /// Names the pack gives a look of their own.
     pub textures: Vec<Regex>,
     pub texts: Vec<Member>,
+    /// Those of both that can't be read, or the pack itself, by whole path.
+    pub unreadable: Vec<String>,
 }
 
 impl Resources {
@@ -44,12 +47,18 @@ impl Resources {
             .map_err(|error| ScanError(format!("world-changed: {path}: {error}")))?;
         // The game goes on without a pack it can't open, and so does the map.
         let Ok(mut pack) = scan::open_pack(bytes) else {
-            return Ok(Resources::default());
+            return Ok(Resources {
+                unreadable: vec![path.clone()],
+                ..Resources::default()
+            });
         };
-        let languages = scan::languages(path, &pack)
-            .into_iter()
-            .filter_map(|(index, path)| Some((path, scan::read_member(&mut pack, index).ok()?)))
-            .collect();
+        let mut found = Resources::default();
+        for (index, path) in scan::languages(path, &pack) {
+            match scan::read_member(&mut pack, index) {
+                Ok(bytes) => found.languages.push((path, bytes)),
+                Err(_) => found.unreadable.push(path),
+            }
+        }
         let texts: Vec<(usize, String, Kind)> = (0..pack.len())
             .filter_map(|index| {
                 let name = pack.name_for_index(index)?.ok()?;
@@ -57,35 +66,37 @@ impl Resources {
                 Some((index, name.into_owned(), kind))
             })
             .collect();
-        let texts = texts.into_iter().filter_map(|(index, name, kind)| {
-            let bytes = scan::read_member(&mut pack, index).ok()?;
-            Some(Member {
-                index,
-                name,
-                kind,
-                bytes,
-            })
-        });
-        Ok(Resources {
-            languages,
-            texts: texts.collect(),
-            textures: scan::textured_names(&mut pack),
-        })
+        for (index, name, kind) in texts {
+            match scan::read_member(&mut pack, index) {
+                Ok(bytes) => found.texts.push(Member {
+                    index,
+                    name,
+                    kind,
+                    bytes,
+                }),
+                Err(_) => found.unreadable.push(member_path(path, &name)),
+            }
+        }
+        found.textures = scan::textured_names(&mut pack);
+        Ok(found)
     }
 }
 
 fn kind(name: &str) -> Option<Kind> {
-    Some(match name {
-        "pack.mcmeta" => Kind::PackMeta,
-        "assets/minecraft/texts/end.txt" | "assets/minecraft/texts/postcredits.txt" => Kind::Ending,
-        "assets/minecraft/texts/credits.json" => Kind::Credits,
-        "assets/minecraft/texts/splashes.txt" => Kind::Splashes,
+    if name == "pack.mcmeta" {
+        return Some(Kind::PackMeta);
+    }
+    Some(match name.strip_prefix("assets/minecraft/texts/")? {
+        // The credits were lines of text before Java 1.17.
+        "end.txt" | "credits.txt" | "postcredits.txt" => Kind::Ending,
+        "credits.json" => Kind::Credits,
+        "splashes.txt" => Kind::Splashes,
         _ => return None,
     })
 }
 
 /// Digests of the lines of the game's own ending and splashes, and of the
-/// names of its credits' sections, from Java 1.12.2 to 26.4.
+/// headings of its credits, from Java 1.12.2 to 26.4.
 static GAMES: LazyLock<HashSet<u32>> = LazyLock::new(|| {
     let digests = include_str!("../../assets/vanilla/texts.txt").split_whitespace();
     let digests = digests.filter_map(|digest| u32::from_str_radix(digest, 16).ok());

@@ -300,6 +300,21 @@ fn commands_that_show_more_and_more_are_one_line() {
 }
 
 #[test]
+fn letters_that_draw_a_bar_are_no_line() {
+    let line = |letters: &str| {
+        format!(
+            "data modify storage p:x line set value {}",
+            spelled(&barred(letters))
+        )
+    };
+    let lines = ["FFFF200000", "0123456789", "Ooooh", "zzzz..."].map(line);
+    let world = small(3465, "1.20.1", "", &lines.join("\n"));
+    let own = rows(&scan(&world.root));
+    let own: Vec<&str> = own.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(own, ["Ooooh", "zzzz..."]);
+}
+
+#[test]
 fn a_line_pauses_where_its_translation_does() {
     // Each function waits before the next letter, and longer after a stop.
     let steps = [
@@ -558,4 +573,186 @@ fn letters_that_commands_add_are_one_line() {
         lines.collect::<Vec<_>>()
     };
     assert_eq!(bare(&written), bare(&function));
+}
+
+/// Functions that each do one of `steps`, run the next with what `p:x` holds,
+/// and show that by `shows`.
+fn chain(steps: &[String], shows: &str) -> World {
+    let world = small(3578, "1.20.2", "", "");
+    let path = |name: &str| format!("datapacks/p/data/p/functions/{name}.mcfunction");
+    for (at, step) in steps.iter().enumerate() {
+        let next = match at + 1 {
+            next if next < steps.len() => format!("function p:talk{next} with storage p:x"),
+            _ => String::new(),
+        };
+        let lines = format!("{step}\n{shows}\n{next}");
+        world.file(&path(&format!("talk{at}")), &lines);
+    }
+    world.file(&path("show"), "$title @a actionbar \"$(line)\"");
+    world
+}
+
+/// The commands of a [`chain`], as a copy has them.
+fn done(copy: &Copied, steps: usize) -> Vec<String> {
+    let step = |at: usize| {
+        let path = format!("datapacks/p/data/p/functions/talk{at}.mcfunction");
+        let function = std::fs::read_to_string(copy.path.join(path)).unwrap();
+        function.lines().next().unwrap().to_owned()
+    };
+    (0..steps).map(step).collect()
+}
+
+const IN_A_LIST: &str = r#"tellraw @a {"storage":"p:x","nbt":"line[]","separator":""}"#;
+const IN_A_STRING: &str = "function p:show with storage p:x";
+
+#[test]
+fn a_line_has_the_letter_it_begins_with() {
+    let component = [
+        r#"data modify storage p:x line set value ['{"text":"~"}']"#,
+        r#"data modify storage p:x line append value '{"text":"~"}'"#,
+    ];
+    let string = [
+        r#"data modify storage p:x line set value ["~"]"#,
+        r#"data modify storage p:x line insert -1 value "~""#,
+    ];
+    let own = [
+        r#"data modify storage p:x line set value "~""#,
+        r#"$data modify storage p:x line set value "$(line)~""#,
+    ];
+    let merged = [r#"data merge storage p:x {line:["~"],at:0}"#, string[1]];
+    let backwards = [
+        r#"data modify storage p:x line set value "~""#,
+        r#"$data modify storage p:x line set value "~$(line)""#,
+    ];
+    let front = [
+        string[0],
+        r#"data modify storage p:x line prepend value "~""#,
+    ];
+    for ([first, more], shows, back) in [
+        (component, IN_A_LIST, false),
+        (string, IN_A_LIST, false),
+        (merged, IN_A_LIST, false),
+        (own, IN_A_STRING, false),
+        (front, IN_A_LIST, true),
+        (backwards, IN_A_STRING, true),
+    ] {
+        let steps = |line: &[&str]| -> Vec<String> {
+            let mut letters = line.to_vec();
+            if back {
+                letters.reverse();
+            }
+            let step = |(at, letter): (usize, &&str)| {
+                let command = if at == 0 { first } else { more };
+                command.replace('~', letter)
+            };
+            letters.iter().enumerate().map(step).collect()
+        };
+        let source = ["G", "o", "o", "d", " ", "n", "i", "g", "h", "t", "."];
+        let world = chain(&steps(&source), shows);
+        let own = rows(&scan(&world.root));
+        let texts: Vec<&str> = own.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(texts, ["Good night."], "{first} {:?}", left(&world));
+        let copy = copy_to(&world.root, &world.out, "copy", |_, _| {
+            Some("안녕히 주무세요.".to_owned())
+        });
+        assert_eq!(copy.refused, []);
+        let wanted = ["안", "녕", "히", " ", "", "주", "무", "세", "요", "", "."];
+        assert_eq!(done(&copy, source.len()), steps(&wanted));
+    }
+}
+
+#[test]
+fn a_line_ends_where_the_map_clears_it() {
+    let add = |letter: char| {
+        format!(r#"data modify storage p:x line append value '{{"text":"{letter}"}}'"#)
+    };
+    for clear in [
+        "data remove storage p:x line",
+        "data modify storage p:x line set value []",
+        "data modify storage p:x line set from storage p:x none",
+        "data merge storage p:x {line:[]}",
+    ] {
+        let first = "Who is it?".chars().map(add);
+        let next = "Go home!".chars().map(add);
+        let steps: Vec<String> = first.chain([clear.to_owned()]).chain(next).collect();
+        let world = chain(&steps, IN_A_LIST);
+        let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+            let new = match text {
+                "Who is it?" => "누구?",
+                "Go home!" => "집으로 돌아가란 말이야!",
+                _ => panic!("{text:?}"),
+            };
+            Some(new.to_owned())
+        });
+        let letters = done(&copy, steps.len()).join("\n");
+        let letters = lists(&letters).concat();
+        assert_eq!(letters, "누구?집으로 돌아가란 말이야!", "{clear}");
+    }
+}
+
+#[test]
+fn a_signal_is_put_in_front_of_a_line() {
+    // `{"text":"\"}`, which only the map can read.
+    let signal = r#"data modify storage p:x line prepend value '{"text":"\\"}'"#;
+    let add = |letter: char| {
+        format!(r#"data modify storage p:x line append value '{{"text":"{letter}"}}'"#)
+    };
+    let mut steps: Vec<String> = "Go home!".chars().map(add).collect();
+    steps.push(signal.to_owned());
+    let world = chain(&steps, IN_A_LIST);
+    assert_eq!(left(&world), []);
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        assert_eq!(text, "Go home!");
+        Some("집에 가!".to_owned())
+    });
+    let written = done(&copy, steps.len());
+    assert_eq!(written[8], signal);
+    assert_eq!(lists(&written[..8].join("\n")).concat(), "집에 가!");
+}
+
+#[test]
+fn a_line_stays_when_the_map_needs_its_letters() {
+    let letters = |command: &str| -> Vec<String> {
+        let letters = "Good night.".chars();
+        letters
+            .map(|c| command.replace('~', &c.to_string()))
+            .collect()
+    };
+    let mut own = letters(r#"$data modify storage p:x line set value "$(line)~""#);
+    own[0] = r#"data modify storage p:x line set value "G""#.to_owned();
+    let line = || vec![("Good night.".to_owned(), Reason::Stored)];
+    // It knows from the text when all of it is there.
+    let shows = r#"execute if data storage p:x {line:"Good night."} run say hi"#;
+    let world = chain(&own, &format!("{IN_A_STRING}\n{shows}"));
+    assert_eq!(left(&world), line());
+    // Each letter in a font of its own, which draws no other.
+    let mut drawn =
+        letters(r#"data modify storage p:x line append value '{"text":"~","font":"p:~"}'"#);
+    drawn[4] = r#"data modify storage p:x line append value '{"text":" "}'"#.to_owned();
+    let world = chain(&drawn, IN_A_LIST);
+    assert_eq!(left(&world), [("Good night.".to_owned(), Reason::Drawn)]);
+    // Quotes would end the string a macro puts the line into.
+    let world = chain(&own, IN_A_STRING);
+    let copy = copy_to(&world.root, &world.out, "copy", |_, _| {
+        Some(r#"He said "bye"."#.to_owned())
+    });
+    let written = done(&copy, own.len()).concat();
+    let written: String = written
+        .split("data modify storage p:x line set value \"")
+        .map(|rest| rest.trim_start_matches("$(line)").trim_end_matches('$'))
+        .map(|rest| rest.trim_end_matches('"'))
+        .collect();
+    assert_eq!(written, "He said “bye”.");
+}
+
+#[test]
+fn what_a_map_adds_that_is_no_line_is_read_on_its_own() {
+    let add = |text: &str| format!(r#"data modify storage p:x list append value "{text}""#);
+    let texts = ["W", "S", "Iron sword", "금", "은"].map(add);
+    let shows = r#"tellraw @a {"storage":"p:x","nbt":"list[]"}"#;
+    let world = chain(&texts, shows);
+    let own = rows(&scan(&world.root));
+    let own: Vec<&str> = own.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(own, ["Iron sword", "금", "은"]);
+    assert_eq!(left(&world), []);
 }

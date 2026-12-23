@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use super::sentence::Part;
 use super::typed;
@@ -161,6 +162,8 @@ pub(super) struct Answers {
     /// Places that don't get what their unit gets: a step of a line that is
     /// typed out, or words that stay as something else than a screen has them.
     pub apart: HashMap<SiteId, Option<Answer>>,
+    /// What commands put into a line letter by letter, and which line it is.
+    pub letters: HashMap<SiteId, (Arc<Unit>, String)>,
 }
 
 impl Answers {

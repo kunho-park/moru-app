@@ -163,7 +163,8 @@ pub(super) struct Renamed {
 }
 
 /// Whether the `fault` found with row `row` can be there: nothing has the
-/// same name unless a mark says so, and a family has a word in common.
+/// same name unless a mark says so, and a family has a word in common. A mod
+/// or a person that keeps its letters is of no family.
 fn is_there(fault: &str, row: usize, entries: &[LedgerEntry], marks: &[Mark]) -> bool {
     let unlike = |mark: &Mark| matches!(mark, Mark::Unlike(_));
     let words = |row: usize| -> HashSet<String> {
@@ -175,7 +176,8 @@ fn is_there(fault: &str, row: usize, entries: &[LedgerEntry], marks: &[Mark]) ->
         "family" => {
             let own = words(row);
             let mut others = (0..entries.len()).filter(|&other| other != row);
-            marks.iter().any(unlike) || others.any(|other| !own.is_disjoint(&words(other)))
+            entries[row].rendering.is_some()
+                && (marks.iter().any(unlike) || others.any(|other| !own.is_disjoint(&words(other))))
         }
         _ => true,
     }
@@ -306,6 +308,20 @@ mod tests {
             line(2, &entries, " — block", &found[2], ""),
             "3. Emberlink — block → 불씨 연결기 [but Ember is 잉걸불]"
         );
+    }
+
+    #[test]
+    fn a_name_in_its_own_letters_follows_no_family() {
+        let pair = LangPair::new("en_us", "ko_kr");
+        let mut entries = [
+            entry("Ember", "잉걸불"),
+            entry("Ember Works", "Ember Works"),
+        ];
+        let marks = marks("ko_kr", &entries, |_| false, std::iter::empty());
+        let answer = r#"{"2": {"fault": "family", "to": "잉걸불 Works"}}"#;
+        let names = crate::prompt::parse_changes(answer).unwrap();
+        let renamed = renamed(&pair, &mut entries, &marks, std::iter::empty(), &names);
+        assert_eq!(renamed, []);
     }
 
     #[test]

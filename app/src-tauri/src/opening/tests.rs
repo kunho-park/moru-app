@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use moru_core::archive::{NewMember, write_zip};
+use moru_translate::job::now_ms;
 use serde_json::{Value, json};
 
 use super::*;
 use crate::InstanceMetadata;
 use crate::jobs::Order;
-use crate::jobs::fixtures::{ModelServer, open, run, write_pack};
+use crate::jobs::fixtures::{ModelServer, Site, Told, open, open_told, run, write_pack};
 use crate::jobs::map_tests::LEVEL;
 
 const LOCAL: &str = "ollama/fixture";
@@ -219,4 +220,31 @@ async fn only_one_thing_is_opened_at_a_time() {
     let token = lock(&heard).unwrap();
     let error = wb.open_dropped(token).await.unwrap_err();
     assert!(error.starts_with("drop-several: "), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_translation_of_a_pack_that_is_one_file_comes_without_a_game() {
+    let temp = tempfile::tempdir().unwrap();
+    let pack = temp.path().canonicalize().unwrap().join("pack");
+    write_pack(&pack);
+    let trail = json!({"manifestType": "minecraftModpack", "name": "Trail", "version": "1.2"});
+    fs::write(pack.join("manifest.json"), trail.to_string()).unwrap();
+    let (server, site) = (ModelServer::start().await, Site::start().await);
+    let told = Told::default();
+    let wb = open_told(temp.path(), &server, "ollama/fixture", told, Some(&site)).await;
+    let made = run(&wb, Order::default()).await;
+    wb.finish_due(now_ms()).await;
+    let made = wb.open_job(&made.id).unwrap();
+    let record = wb.auto_folder(&made).unwrap().join("moru.lock");
+    site.offers(fs::read(record).unwrap());
+    assert!(wb.settings().auto_apply);
+
+    let file = pack.join("Trail 1.2.zip");
+    zip(&pack, &file, "", &[("manifest.json", trail)]);
+    wb.open_path(&file).unwrap();
+    let [source, target] = ["en_us", "ko_kr"].map(str::to_owned);
+    let taken = wb.take_existing("fixture-pack".into(), source, target, |_| {});
+    let after = json!(taken.await.unwrap().after);
+    assert_eq!(after["files"]["state"], "done", "{after}");
+    assert_eq!(after["place"]["state"], "off", "{after}");
 }

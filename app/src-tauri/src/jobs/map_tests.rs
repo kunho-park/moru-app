@@ -371,6 +371,9 @@ async fn a_finished_map_goes_to_the_site_and_the_next_person_takes_it() {
     assert_eq!(listed["rows"], 3);
     let patch = moru_core::world::patch::Patch::read(patch).unwrap();
     assert_eq!(patch.map, "The Old Castle", "not the folder's name");
+    // Which server of this computer translated it is nobody else's business.
+    assert_eq!(patch.model.as_deref(), Some("open/local"));
+    assert_eq!(listed["model"], "open/local");
     let texts: Vec<_> = patch.rows.iter().map(|row| row.text.as_deref()).collect();
     assert_eq!(
         texts,

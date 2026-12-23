@@ -130,7 +130,7 @@ impl Workbench {
                     .and_then(|instance| instance.name.as_deref());
                 let same_pack = Path::new(&job.record.modpack) == folder
                     || name
-                        .zip(pack.name.as_deref())
+                        .zip(pack.called())
                         .is_some_and(|(a, b)| same_name(a, b));
                 same_pack.then_some((job, instance))
             })
@@ -282,9 +282,8 @@ impl Workbench {
             let same_pack = match (pack.curseforge_id, other.curseforge_id) {
                 (Some(mine), Some(theirs)) => mine == theirs,
                 _ => other
-                    .name
-                    .as_deref()
-                    .zip(pack.name.as_deref())
+                    .called()
+                    .zip(pack.called())
                     .is_some_and(|(a, b)| same_name(a, b)),
             };
             let made_for = version(other.version.as_deref())?;

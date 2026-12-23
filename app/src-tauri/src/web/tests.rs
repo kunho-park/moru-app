@@ -715,6 +715,10 @@ async fn reviewed_changes_after_publishing_update_the_same_pack_only_when_offere
         let id = job.record.id.clone();
         tokio::spawn(async move { wb.publish_job(id).await })
     };
+    let named = fixture
+        .wb
+        .rename_job(job.record.id.clone(), "Fixture".into());
+    named.await.unwrap();
 
     let first = publish(&fixture);
     let first = first.await.unwrap().unwrap();
@@ -879,13 +883,15 @@ fn every_launcher_loader_form_files_under_its_kind() {
 }
 
 #[tokio::test]
-async fn a_vanilla_game_folder_is_published_only_under_the_jobs_own_name() {
+async fn a_folders_own_name_is_never_published() {
     // The installed app: the QA host only ever opens its own fixture.
     let mut fixture = Fixture::new(None);
     let root = fixture.pack.parent().unwrap().to_owned();
     let games = [
         "AppData/Roaming/.minecraft",
         "Library/Application Support/minecraft",
+        "Kim's folder",
+        "Kim's other folder/.minecraft",
     ];
     for (n, game) in games.into_iter().enumerate() {
         let pack = root.join(game);
@@ -893,7 +899,7 @@ async fn a_vanilla_game_folder_is_published_only_under_the_jobs_own_name() {
         let job = JobDir::create(
             &fixture.wb.jobs_dir(),
             JobRecord {
-                id: format!("vanilla-{n}"),
+                id: format!("unnamed-{n}"),
                 modpack: pack.to_str().unwrap().into(),
                 source: "en_us".into(),
                 target: "ko_kr".into(),

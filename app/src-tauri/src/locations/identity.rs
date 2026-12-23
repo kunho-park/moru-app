@@ -40,7 +40,11 @@ const OS_DIRS: [&str; 6] = [
 
 #[derive(Debug, Default)]
 pub(crate) struct PackIdentity {
+    /// What its launcher or its own files call it.
     pub(crate) name: Option<String>,
+    /// What its folder is called. It may say who uses this computer, so it
+    /// stays here.
+    pub(crate) folder: Option<String>,
     pub(crate) version: Option<String>,
     pub(crate) minecraft_version: Option<String>,
     /// As the launcher writes it: `neoforge-21.1.172`, `Forge 47.2.0`.
@@ -49,6 +53,13 @@ pub(crate) struct PackIdentity {
     pub(crate) curseforge_file_id: Option<u32>,
     /// What it is about, in its author's words.
     pub(crate) summary: Option<String>,
+}
+
+impl PackIdentity {
+    /// What the pack goes by on this computer.
+    pub(crate) fn called(&self) -> Option<&str> {
+        self.name.as_deref().or(self.folder.as_deref())
+    }
 }
 
 /// The folders launchers keep these files in, seen from a pack folder: the
@@ -78,9 +89,8 @@ pub(crate) fn pack_identity(root: &Path) -> PackIdentity {
 }
 
 /// The first source found wins: a CurseForge app instance, a CurseForge
-/// export, a Modrinth index, then a Prism or MultiMC instance. A pack none of
-/// them names goes by its folder, a game folder by its instance folder; a
-/// vanilla game folder has no name.
+/// export, a Modrinth index, then a Prism or MultiMC instance. A game folder
+/// goes by its instance folder; a vanilla one has no name at all.
 fn read(root: &Path, home: impl FnOnce() -> Option<PathBuf>) -> PackIdentity {
     let [own, dot, plain, parent] = folders(root, home);
     let inside = [own.as_deref(), dot.as_deref(), plain.as_deref()];
@@ -98,14 +108,12 @@ fn read(root: &Path, home: impl FnOnce() -> Option<PathBuf>) -> PackIdentity {
         .or_else(|| first(&inside, modrinth_index))
         .or_else(|| first(&[own.as_deref(), parent.as_deref()], prism_instance))
         .unwrap_or_default();
-    pack.name = pack.name.or_else(|| {
-        let named = if is_game_dir(root) {
-            parent.as_deref()?
-        } else {
-            root
-        };
-        label(named.file_name()?.to_str()?, NAME_UNITS)
-    });
+    let named = if is_game_dir(root) {
+        parent.as_deref()
+    } else {
+        Some(root)
+    };
+    pack.folder = named.and_then(|named| label(named.file_name()?.to_str()?, NAME_UNITS));
     pack
 }
 
@@ -176,7 +184,7 @@ fn curseforge_instance(folder: &Path) -> Option<PackIdentity> {
             .or_else(|| id(&file["projectId"]))
             .or_else(|| id(&facts.project_id)),
         curseforge_file_id: id(&file["id"]).or_else(|| id(&facts.file_id)),
-        summary: None,
+        ..PackIdentity::default()
     })
 }
 
@@ -198,7 +206,7 @@ fn curseforge_manifest(folder: &Path) -> Option<PackIdentity> {
         loader: loader.and_then(|loader| text(&loader["id"])),
         curseforge_id: id(&facts.project_id),
         curseforge_file_id: id(&facts.file_id),
-        summary: None,
+        ..PackIdentity::default()
     })
 }
 
@@ -456,7 +464,11 @@ mod tests {
             json!({"manifestType": "minecraftModpack", "name": " \u{200f}\n"}),
         ] {
             write(&export.join(CURSEFORGE_MANIFEST), manifest);
-            assert_eq!(pack(&export).name.as_deref(), Some("export"));
+            let pack = pack(&export);
+            assert_eq!(
+                (pack.name.as_deref(), pack.called()),
+                (None, Some("export"))
+            );
         }
 
         let modrinth = temp.path().join("modrinth");
@@ -501,7 +513,7 @@ mod tests {
         // The folder's own name, with its brackets, quotes and double space.
         fs::remove_file(root.join(CURSEFORGE_INSTANCE)).unwrap();
         assert_eq!(
-            pack(&root).name.as_deref(),
+            pack(&root).called(),
             Some("The Last War (Survival) 'Remain'")
         );
     }
@@ -530,13 +542,13 @@ mod tests {
         let instance = temp.path().join("Prism Folder");
         let game = instance.join(".minecraft");
         fs::create_dir_all(game.join("mods")).unwrap();
-        // Without launcher files the instance folder names the pack.
-        assert_eq!(pack(&game).name.as_deref(), Some("Prism Folder"));
+        // Without launcher files the pack goes by its instance folder.
+        assert_eq!(pack(&game).called(), Some("Prism Folder"));
         assert_eq!(
-            read(&instance.join("minecraft"), || None).name.as_deref(),
+            read(&instance.join("minecraft"), || None).called(),
             Some("Prism Folder")
         );
-        assert_eq!(read(Path::new("/.minecraft"), || None).name, None);
+        assert_eq!(read(Path::new("/.minecraft"), || None).called(), None);
 
         write(
             &instance.join(PRISM_CONFIG),
@@ -581,7 +593,7 @@ mod tests {
             fs::create_dir_all(game.join("mods")).unwrap();
             write(&game.parent().unwrap().join(PRISM_CONFIG), "name=alice\n");
             let identity = read(&game, || Some(home.clone()));
-            assert_eq!(identity.name, None, "{}", game.display());
+            assert_eq!(identity.called(), None, "{}", game.display());
         }
         // Anywhere but the home folder the same layout is a launcher instance.
         assert_eq!(

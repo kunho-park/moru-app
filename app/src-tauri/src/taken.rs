@@ -197,6 +197,8 @@ impl Workbench {
             return Err(GONE.into());
         }
         let map = selection.metadata.map;
+        // A pack that came as a file has no game.
+        let game = self.zip_of(&selection.path).is_none();
         let now = now_ms();
         let id = Uuid::new_v4().simple().to_string();
         let _lease = self.lease(&id, None)?;
@@ -213,7 +215,7 @@ impl Workbench {
                     scope: Some(Scope::default()),
                     map,
                     // All a map's translation comes to is its copy.
-                    apply: map || self.settings().auto_apply,
+                    apply: map || (game && self.settings().auto_apply),
                     ..JobOptions::default()
                 },
                 // Nothing shows it before all of it is there.

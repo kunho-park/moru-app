@@ -213,12 +213,15 @@ fn write_patch(job: &JobDir, name: Option<&str>, destination: &Path) -> Result<M
     } = Translated::read(job)?;
     let refused = take_refused(&mut files);
     withheld.extend(&files, refused, Vec::new());
+    // Whoever takes the patch reads it: a server or a file of this computer
+    // that translated stays unnamed.
+    let model = PublicModel::new(&record.model).ok();
     let patch = Patch::new(
         name.unwrap_or(&info.name),
         info.release.as_deref(),
         &info.fingerprint,
         (&record.source, &record.target),
-        Some(&record.model),
+        model.as_ref().map(PublicModel::as_str),
         &files,
     )?;
     let bytes = patch.write()?;

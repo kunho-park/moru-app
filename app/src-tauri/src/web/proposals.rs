@@ -235,10 +235,9 @@ impl Workbench {
             && self.publishes(job)
     }
 
-    /// Published, or approved to publish when it finished.
+    /// Published, or about to be by itself.
     fn publishes(&self, job: &JobDir) -> bool {
-        (job.record.options.auto_publish && self.settings().auto_upload)
-            || self.receipt(job).is_ok_and(|receipt| receipt.is_some())
+        self.shares(job) || self.receipt(job).is_ok_and(|receipt| receipt.is_some())
     }
 
     /// A job completed or got published: its picks go with the next batch,

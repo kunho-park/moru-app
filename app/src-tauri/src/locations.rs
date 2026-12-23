@@ -248,7 +248,7 @@ pub(crate) fn metadata_stamp(root: &Path) -> MetadataStamp {
 pub(crate) fn instance_metadata(root: &Path) -> InstanceMetadata {
     let pack = identity::pack_identity(root);
     InstanceMetadata {
-        name: pack.name,
+        name: pack.called().map(str::to_owned),
         version: pack.version,
         minecraft_version: pack.minecraft_version,
         loader: pack.loader,

@@ -561,6 +561,23 @@ async fn nothing_is_offered_or_looked_up_with_the_setting_off() {
 }
 
 #[tokio::test]
+async fn sharing_switched_off_and_on_again_leaves_an_earlier_jobs_terms_here() {
+    let mut fixture = Fixture::new(true).await;
+    let job = fixture.finished_job();
+    for auto_upload in [false, true] {
+        let settings = Settings {
+            auto_upload,
+            ..Settings::default()
+        };
+        fixture.wb.save_settings(settings).await.unwrap();
+    }
+    fixture.wb.propose_finished(&job).unwrap();
+    assert!(!job.dir.join(FILE).exists());
+    assert_eq!(fixture.wb.send_term_proposals().await.unwrap(), []);
+    fixture.silent();
+}
+
+#[tokio::test]
 async fn a_private_job_sends_nothing_until_it_is_published() {
     let mut fixture = Fixture::new(true).await;
     let job = fixture.job(false);

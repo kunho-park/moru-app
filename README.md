@@ -198,8 +198,9 @@ moru.gg, whose mod page shows the count.
 `/map` takes a world folder or the zip it is shared as. The text goes through the same glossary, checks and review as a
 modpack's:
 
-- signs, written books and book-and-quills, item names and lore wherever an item can be (chests, nested shulker boxes and
-  bundles, item frames, mobs, villager trades, players' inventories), names of mobs and containers, text displays
+- signs, written books with their authors and book-and-quills, item names and lore wherever an item can be (chests, nested
+  shulker boxes and bundles, item frames, mobs, villager trades, players' inventories), names of mobs and containers, text
+  displays
 - what commands show or name (`tellraw`, `title`, `bossbar`, `scoreboard`, `team`, `say`, `give`, `summon`, `setblock`, `data`,
   `dialog` …) in command blocks, command block minecarts and functions
 - the map's data packs, the language files in its `resources.zip`, its name, scoreboard and the names on the sidebar, boss bars
@@ -208,8 +209,8 @@ modpack's:
 A sentence in several colours is one line in review, with a mark where each piece begins (`Find the <2>Golden Key`). A
 translation too long for its sign or page goes back to the model to be shortened. A name that commands look for, as in
 `@e[name="Guide"]`, is translated in the commands too; when one of them can't follow, it stays in the source language and is
-listed with the reason. So is the text of data packs the world has turned off. Selectors, scores, coordinates and IDs never
-change.
+listed with the reason. So is the text of data packs the world has turned off, and a line the map types out letter by letter.
+Selectors, scores, coordinates and IDs never change.
 
 *Save as a world folder* or *Save as a ZIP* writes a **new** copy named after the map, in which every chunk without translated
 text is byte for byte the original. The map itself is only read. It has to be closed in Minecraft and last saved by 1.2 or later;

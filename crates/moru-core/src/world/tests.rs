@@ -332,6 +332,7 @@ fn every_source_of_a_1_20_map_becomes_a_row() {
             ("names#item.castle_map", "Castle Map"),
             ("names#entity.gate_keeper", "Gate Keeper"),
             ("names#item.golden_key.compared", "Golden Key"),
+            ("names#entity.mira", "Mira"),
             ("names#entity.night_watch", "Night Watch"),
             ("names#entity.old_guide.compared", "Old Guide"),
             ("names#item.rusty_blade", "Rusty Blade"),
@@ -417,6 +418,7 @@ fn every_source_of_a_1_21_map_becomes_a_row() {
         listed(&rows(&scan)),
         [
             ("names#container.lost_property", "Lost Property"),
+            ("names#entity.mira", "Mira"),
             ("names#item.old_lamp", "Old Lamp"),
             ("names#item.torn_page", "Torn Page"),
             ("names#item.vault_key.compared", "Vault Key"),
@@ -564,6 +566,7 @@ fn only_the_chunks_with_text_are_written_again() {
         ("\\\"Shop\\\"", "\\\"SHOP\\\""),
         ("Closed today", "CLOSED TODAY"),
         ("Old Diary", "OLD DIARY"),
+        ("Mira", "MIRA"),
         ("Day one.\\\\nIt rained.", "DAY ONE.\\\\nIT RAINED."),
         ("Day two", "DAY TWO"),
         ("The gate was shut.", "THE GATE WAS SHUT."),
@@ -677,8 +680,17 @@ fn small(version: i32, release: &str, blocks: &str, function: &str) -> World {
             &format!("{{DataVersion:{version},block_entities:[{blocks}]}}"),
         )],
     );
-    world.file("datapacks/p/data/p/functions/f.mcfunction", function);
+    world.file(function_path(version), function);
     world
+}
+
+/// Java 1.21 renamed the folder.
+fn function_path(version: i32) -> &'static str {
+    if version < 3953 {
+        "datapacks/p/data/p/functions/f.mcfunction"
+    } else {
+        "datapacks/p/data/p/function/f.mcfunction"
+    }
 }
 
 fn left(world: &World) -> Vec<(String, Reason)> {
@@ -932,7 +944,7 @@ fn function_with(
 ) -> String {
     let world = small(version, "1", "", source);
     let copy = copy_to(&world.root, &world.out, "copy", translation);
-    std::fs::read_to_string(copy.path.join("datapacks/p/data/p/functions/f.mcfunction")).unwrap()
+    std::fs::read_to_string(copy.path.join(function_path(version))).unwrap()
 }
 
 #[test]
@@ -998,7 +1010,7 @@ fn line_breaks_and_continued_lines_keep_the_file_whole() {
         "\u{feff}# x\r\n\ttellraw @a {\"text\":\"하나\\n둘\"}\r\nkill @e[type=pig]\r\n"
     );
     // Before 1.21.5 SNBT has no spelling for it, so the text stays.
-    let give = "give @s written_book{title:\"T\",author:\"A\",pages:['{\"text\":\"One\"}']}";
+    let give = "give @s written_book{title:\"T\",author:\"A_1\",pages:['{\"text\":\"One\"}']}";
     assert!(function_with(3465, give, two).contains(r#"{"text":"하나\\n둘"}"#));
     assert_eq!(function_with(3465, "say One", two), "say One");
     // A command over several lines is one command.
@@ -1390,7 +1402,7 @@ fn marks_stay_and_words_go_where_there_is_room_for_them() {
         3465,
         "1.20.1",
         r#"{id:"minecraft:sign",x:1,y:1,z:1,front_text:{messages:['["Press ",{"text":"Start","color":"red"}]','"now"','""','""']}},
-           {id:"minecraft:lectern",x:2,y:1,z:1,Book:{id:"minecraft:written_book",Count:1b,tag:{title:"T",author:"A",pages:['["One",{"text":"Two","bold":true}]']}}}"#,
+           {id:"minecraft:lectern",x:2,y:1,z:1,Book:{id:"minecraft:written_book",Count:1b,tag:{title:"T",author:"A_1",pages:['["One",{"text":"Two","bold":true}]']}}}"#,
         "",
     );
     assert_eq!(
@@ -1569,6 +1581,262 @@ fn a_maps_own_marks_stay_on_the_lines_without_any() {
     assert_eq!(refused(&copy), []);
     let text = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
     assert!(text.contains(r#"\"<1>을 눌러 뛰거나\""#), "{text}");
+}
+
+#[test]
+fn who_wrote_a_book_is_read_with_it() {
+    let book = |slot: usize, title: &str, author: &str| {
+        format!(
+            r#"{{Slot:{slot}b,id:"minecraft:written_book",Count:1b,tag:{{title:"{title}",author:"{author}",pages:['"Day one"']}}}}"#
+        )
+    };
+    let books = [
+        book(0, "Diary", "The High Priest"),
+        book(1, "Letter", "Doctor"),
+        // Those who sign a book in the game are the same in any language.
+        book(2, "Credits", "Miner_64"),
+        book(3, "Notes", "RedMiner"),
+    ];
+    let world = small(
+        3465,
+        "1.20.1",
+        &format!(
+            r#"{{id:"minecraft:chest",x:1,y:1,z:1,Items:[{}]}}"#,
+            books.join(",")
+        ),
+        r#"execute if entity @s[nbt={SelectedItem:{tag:{author:"The High Priest"}}}] run say Amen
+give @s written_book{title:"Psalm",author:"The High Priest",pages:['"Sing"']}"#,
+    );
+    world.file(
+        "datapacks/p/data/p/loot_tables/prayer.json",
+        r#"{"pools":[{"rolls":1,"entries":[{"type":"item","name":"written_book","functions":[
+          {"function":"set_book_cover","title":"Prayer","author":"The High Priest"}]}]}]}"#,
+    );
+    let found = scan(&world.root);
+    let names: Vec<_> = rows(&found)
+        .into_iter()
+        .filter(|(key, _)| key.starts_with("names#"))
+        .collect();
+    assert_eq!(
+        listed(&names),
+        [
+            ("names#entity.doctor", "Doctor"),
+            ("names#entity.the_high_priest.compared", "The High Priest"),
+        ]
+    );
+    // Below the title, in the first of the books.
+    let priest = "entity.the_high_priest.compared";
+    let book = found.scenes.iter().find(|scene| {
+        let mut rows = scene.rows.iter();
+        rows.any(|row| row.key == priest)
+    });
+    let book = book.unwrap();
+    let keys: Vec<&str> = book.rows.iter().map(|row| row.key.as_str()).collect();
+    assert_eq!(keys, ["psalm.title", priest, "psalm.page.1"]);
+    assert_eq!(book.notes, ["title", "the author of a book", "page 1"]);
+
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        (text == "The High Priest").then(|| "대제사장".to_owned())
+    });
+    assert_eq!(refused(&copy), []);
+    let read = |path: &str| std::fs::read(copy.path.join(path)).unwrap();
+    let chunk = chunk_text(&read(TERRAIN), 0);
+    let function = String::from_utf8(read("datapacks/p/data/p/functions/f.mcfunction")).unwrap();
+    let loot = String::from_utf8(read("datapacks/p/data/p/loot_tables/prayer.json")).unwrap();
+    for (text, times) in [(&chunk, 1), (&function, 2), (&loot, 1)] {
+        assert_eq!(text.matches("대제사장").count(), times, "{text}");
+        assert!(!text.contains("Priest"), "{text}");
+    }
+    for author in ["Doctor", "Miner_64", "RedMiner"] {
+        assert!(chunk.contains(&format!("author:{author:?}")), "{chunk}");
+    }
+}
+
+#[test]
+fn a_head_nobody_named_says_whose_it_is() {
+    let head = |slot: usize, tag: &str| {
+        format!(r#"{{Slot:{slot}b,id:"minecraft:player_head",Count:1b,tag:{{{tag}}}}}"#)
+    };
+    let heads = [
+        head(
+            0,
+            r#"SkullOwner:{Id:[I;1,2,3,4],Name:"Fisher Folk",Properties:{textures:[{Value:"eyJ0"}]}}"#,
+        ),
+        // The game looks these up.
+        head(1, r#"SkullOwner:"Ravager""#),
+        head(2, r#"SkullOwner:{Name:"Miner_64"}"#),
+        // A player's, as they got it from the game.
+        head(
+            3,
+            r#"SkullOwner:{Name:"Mira",Properties:{textures:[{Value:"eyJ0",Signature:"c2ln"}]}}"#,
+        ),
+        head(4, r#"SkullOwner:"Farmer Folk",display:{Name:'"Mask"'}"#),
+    ];
+    let chest = format!(
+        r#"{{id:"minecraft:chest",x:1,y:1,z:1,Items:[{}]}}"#,
+        heads.join(",")
+    );
+    let function = r#"clear @a player_head{SkullOwner:{Name:"Fisher Folk"}}"#;
+    let world = small(3465, "1.20.1", &chest, function);
+    assert_eq!(left(&world), [("Ravager".to_owned(), Reason::Game)]);
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [
+            ("names#item.fisher_folk.compared", "Fisher Folk"),
+            ("names#item.mask", "Mask"),
+        ]
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        (text == "Fisher Folk").then(|| "어부".to_owned())
+    });
+    let read = |path: &str| std::fs::read(copy.path.join(path)).unwrap();
+    assert!(chunk_text(&read(TERRAIN), 0).contains(r#"Name:"어부""#));
+    assert_eq!(
+        String::from_utf8(read(function_path(3465))).unwrap(),
+        function.replace("Fisher Folk", "어부")
+    );
+
+    // Java 1.20.5 takes no name an account can't have.
+    let world = small(
+        3839,
+        "1.20.6",
+        r#"{id:"minecraft:barrel",x:2,y:1,z:1,Items:[
+          {Slot:0b,id:"minecraft:player_head",count:1,components:{"minecraft:profile":{name:"Ravager",properties:[{name:"textures",value:"eyJ0"}]}}}]}"#,
+        "",
+    );
+    assert_eq!(left(&world), [("Ravager".to_owned(), Reason::Game)]);
+}
+
+#[test]
+fn a_maps_own_data_is_read_as_far_as_it_is_text() {
+    let named = r#"display:{Name:'{"text":"Frozen Shard"}'}"#;
+    let blocks = [
+        format!(
+            r#"{{id:"minecraft:chest",x:1,y:1,z:1,Items:[
+              {{Slot:0b,id:"minecraft:paper",Count:1b,tag:{{{named},
+                kept:{{name:'{{"text":"Frozen Shard"}}',hint:'{{"text":"Break the ice"}}',told:"Nobody came back",kind:"cold_things"}}}}}}]}}"#
+        ),
+        // Every mob that can come out, not only the next.
+        r#"{id:"minecraft:mob_spawner",x:2,y:1,z:1,SpawnData:{entity:{id:"minecraft:zombie",CustomName:'"Gate Guard"'}},
+            SpawnPotentials:[{weight:1,data:{entity:{id:"minecraft:zombie",CustomName:'"Gate Guard"'}}},
+              {weight:1,data:{entity:{id:"minecraft:zombie",CustomName:'"Tower Guard"'}}}]}"#
+            .to_owned(),
+    ];
+    let function = r#"summon marker ~ ~ ~ {data:{talk:'{"text":"Who goes there?"}'}}
+data modify entity @e[type=marker,limit=1] data.talk set value '{"text":"Halt!"}'
+execute if entity @s[nbt={SelectedItem:{tag:{kept:{hint:'{"text":"Break the ice"}'}}}}] run say Yes"#;
+    let world = small(3465, "1.20.1", &blocks.join(","), function);
+    assert_eq!(
+        left(&world),
+        [("Nobody came back".to_owned(), Reason::Argument)]
+    );
+    let scenes = scan(&world.root).scenes;
+    let of_items = scenes
+        .iter()
+        .find(|scene| scene.about.starts_with("Texts the map keeps in its data"));
+    assert_eq!(of_items.unwrap().rows.len(), 1);
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(loud(text)));
+    assert_eq!(refused(&copy), []);
+    let read = |path: &str| std::fs::read(copy.path.join(path)).unwrap();
+    let chunk = chunk_text(&read(TERRAIN), 0);
+    for (text, times) in [
+        ("FROZEN SHARD", 2),
+        ("BREAK THE ICE", 1),
+        ("Nobody came back", 1),
+        ("cold_things", 1),
+        ("GATE GUARD", 2),
+        ("TOWER GUARD", 1),
+    ] {
+        assert_eq!(chunk.matches(text).count(), times, "{text} in {chunk}");
+    }
+    assert_eq!(
+        String::from_utf8(read(function_path(3465))).unwrap(),
+        function
+            .replace("Who goes there?", "WHO GOES THERE?")
+            .replace("Halt!", "HALT!")
+            .replace("Break the ice", "BREAK THE ICE")
+            .replace("say Yes", "say YES")
+    );
+}
+
+#[test]
+fn a_line_typed_out_letter_by_letter_is_told_as_a_line() {
+    let typed = |line: &str| {
+        let letters: Vec<String> = line
+            .chars()
+            .map(|c| format!("'{{\"text\":\"{c}\"}}'"))
+            .collect();
+        format!("[{}]", letters.join(","))
+    };
+    let function = format!(
+        "data modify storage p:talk line set value {}
+summon marker ~ ~ ~ {{data:{{lines:[{{speed:2,line:{}}},{{line:{}}}]}}}}
+data modify storage p:talk keys set value {}
+data modify storage p:talk answers set value ['{{\"text\":\"Yes\"}}','{{\"text\":\"No\"}}']
+data modify storage p:talk greeting set value '{{\"text\":\"Good day \\\\[name]\"}}'",
+        // The map puts a name where the game would find an error.
+        typed("* Hi there!").replacen("\"i\"", "\"\\\\[i]\"", 1),
+        // A space of the map's own font between them.
+        typed("Go\u{f801} a\u{f801}way"),
+        typed("Spider Donut"),
+        typed("abcdefghijkl"),
+    );
+    let world = small(3465, "1.20.1", "", &function);
+    let found = scan(&world.root);
+    let texts: Vec<String> = rows(&found).into_iter().map(|row| row.1).collect();
+    assert_eq!(texts, ["Yes", "No"]);
+    assert_eq!(
+        left(&world),
+        [
+            "* H\\[i] there!",
+            "Go away",
+            "Spider Donut",
+            "Good day \\[name]"
+        ]
+        .map(|line| (line.to_owned(), Reason::Argument))
+    );
+}
+
+#[test]
+fn a_newer_game_doesnt_look_into_the_old_folders() {
+    for (version, release, texts) in [
+        (
+            3839,
+            "1.20.6",
+            ["From the new folder", "From the old folder"].as_slice(),
+        ),
+        (3953, "1.21", &["From the new folder"]),
+    ] {
+        let world = World::new(version, release, "");
+        let pack = "datapacks/p/data/p";
+        world.file(
+            &format!("{pack}/functions/f.mcfunction"),
+            "say From the old folder",
+        );
+        world.file(
+            &format!("{pack}/function/f.mcfunction"),
+            "say From the new folder",
+        );
+        let zip = zipped(&[
+            (
+                "data/z/advancements/a.json",
+                br#"{"display":{"title":"From the old folder"}}"#,
+            ),
+            (
+                "data/z/advancement/a.json",
+                br#"{"display":{"title":"From the new folder"}}"#,
+            ),
+        ]);
+        world.file("datapacks/z.zip", zip);
+        let mut found: Vec<String> = rows(&scan(&world.root))
+            .into_iter()
+            .map(|row| row.1)
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, texts, "{release}");
+        assert_eq!(left(&world), []);
+    }
 }
 
 #[test]

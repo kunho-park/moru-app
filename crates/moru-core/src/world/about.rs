@@ -208,6 +208,7 @@ impl Teller<'_, '_> {
             Some(Beside::Hover) => return "tooltip".to_owned(),
             Some(Beside::Argument) => return "put into another text".to_owned(),
             Some(Beside::Separator) => return "put between names".to_owned(),
+            Some(Beside::Author) => return "the author of a book".to_owned(),
             None => {}
         }
         let last = site.key.rsplit('.').next().unwrap_or_default();
@@ -544,9 +545,7 @@ impl Teller<'_, '_> {
                 format!("The dialog screen {}, from top to bottom.", found.source.id)
             }
             Together::Level => "What the scoreboard, teams and boss bars show.".to_owned(),
-            Together::Storage => {
-                "Texts the map keeps in command storage and shows later.".to_owned()
-            }
+            Together::Storage => "Texts the map keeps in its data and shows later.".to_owned(),
             Together::File => {
                 let sort = match found.source.kind {
                     Kind::Structure => "Texts of the building",

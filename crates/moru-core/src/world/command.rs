@@ -1069,7 +1069,9 @@ impl Visitor<'_> {
         let encoded = self.encoded();
         let names = path_names(path);
         let last = names.last().map_or("", |name| bare(name));
+        let own = |name: &String| matches!(bare(name), "data" | "custom_data");
         match last {
+            _ if around == Around::Entity && names.iter().any(own) => self.own_data(value),
             "CustomName" if around == Around::Block => self.name(value, "container", false),
             "CustomName" => {
                 let hidden = self.names_a_tag(value, None)?;
@@ -1106,11 +1108,16 @@ impl Visitor<'_> {
         let old = self.version() < NEW_COMMANDS;
         match (args.word()?, args.word()?) {
             ("objectives", "add") => {
-                args.skip(2)?;
-                if old {
-                    return self.old_objective(args.rest());
+                let id = args.word()?;
+                let criterion = args.next()?;
+                match criterion {
+                    Some(last) if args.rest().text.is_empty() => {
+                        self.untitled(id, last);
+                        Ok(())
+                    }
+                    _ if old => self.old_objective(args.rest()),
+                    _ => self.component_argument(args.rest(), "objective"),
                 }
-                self.component_argument(args.rest(), "objective")
             }
             ("objectives", "modify") => {
                 args.skip(1)?;
@@ -1124,10 +1131,7 @@ impl Visitor<'_> {
             }
             ("objectives", "setdisplay") => {
                 let slot = args.word()?;
-                let objective = args.word()?;
-                if slot.starts_with("sidebar") && !objective.is_empty() {
-                    self.found.sidebar.push(objective.to_owned());
-                }
+                self.displayed(slot.as_bytes(), args.word()?);
                 Ok(())
             }
             ("teams", "join") => {

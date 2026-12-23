@@ -7,6 +7,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use super::blocks::{Cell, Runs, Side};
+use super::flow::Beside;
 use super::graph::{Edge, Graph, Node, Place, Way, line};
 use super::place::{Cuboid, Step, Thing, brief};
 use super::plan::{FoundIn, Plan, RowId, Settings, SiteRef, source_kind, spatial};
@@ -167,14 +168,19 @@ impl Sorted {
         let document = at.0;
         let region = matches!(part.source.kind, Kind::Region { .. });
         let own_item = item(site).map(|item| (document, site.id.chunk, item.number));
+        let book = (document, site.id.chunk, site.book);
         match site.unit.class {
             Class::Page | Class::Quill => {
-                let book = (document, site.id.chunk, site.book);
                 return self.books.entry(book).or_default().push(at);
             }
             Class::Title if site.lane == Lane::Books => {
-                let book = (document, site.id.chunk, site.book);
                 return self.books.entry(book).or_default().insert(0, at);
+            }
+            _ if site.beside == Some(Beside::Author) => {
+                let texts = self.books.entry(book).or_default();
+                let title = |at: &SiteRef| part.found.sites[at.1].unit.class == Class::Title;
+                let below = usize::from(texts.first().is_some_and(title));
+                return texts.insert(below, at);
             }
             Class::Lore => {
                 let holder = match (region, outermost(site)) {
@@ -192,7 +198,8 @@ impl Sorted {
             }
             _ => {}
         }
-        if region {
+        // What a thing keeps in its data isn't read where it stands.
+        if region && (by_command(site) || site.role != Role::Loose) {
             let Some(place) = site.at else { return };
             if by_command(site) {
                 let block = (part.area.clone(), place);
@@ -212,7 +219,7 @@ impl Sorted {
             Kind::Dialog => (1, format!("{}/{id}", part.area), Together::Dialog),
             Kind::Described(field) => (2, format!("{}/{field}", part.area), Together::File),
             Kind::Level | Kind::Scoreboard | Kind::BossBars => (4, String::new(), Together::Level),
-            Kind::Storage => (5, part.source.path.clone(), Together::Storage),
+            Kind::Storage | Kind::Region { .. } => (5, part.source.path.clone(), Together::Storage),
             _ => (3, part.source.path.clone(), Together::File),
         };
         let file = self.files.entry((order, key)).or_default();

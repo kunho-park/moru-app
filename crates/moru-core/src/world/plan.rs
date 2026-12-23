@@ -251,7 +251,7 @@ fn ambiguous(unit: &Unit) -> bool {
 }
 
 /// Whether a string reads as something for a person, and not as an ID.
-fn prose(text: &str) -> bool {
+pub(super) fn prose(text: &str) -> bool {
     let words = text.split_whitespace().filter(|word| worded(word));
     worded(text) && (words.count() > 1 || !text.is_ascii())
 }
@@ -290,12 +290,14 @@ impl Plan {
                 if site.role == Role::Kept
                     && !site.slot.as_ref().is_some_and(|slot| slots.shows(slot))
                 {
-                    unsure.push(Lost {
-                        text: site.unit.shown(),
-                        lane: site.lane,
-                        key: site.key.clone(),
-                        area: part.area.clone(),
-                    });
+                    if site.passed_on() {
+                        unsure.push(Lost {
+                            text: site.unit.shown(),
+                            lane: site.lane,
+                            key: site.key.clone(),
+                            area: part.area.clone(),
+                        });
+                    }
                     continue;
                 }
                 placed.push(Placed {
@@ -602,6 +604,9 @@ impl Plan {
             keep(lost.text.clone(), Reason::Argument, lost, &lost.area);
         }
         for part in found {
+            for (lost, reason) in &part.found.stays {
+                keep(lost.text.clone(), *reason, lost, &part.area);
+            }
             for lost in &part.found.strays {
                 if prose(&lost.text) && !lost.text.trim_start().starts_with(['{', '[', '"']) {
                     keep(lost.text.clone(), Reason::Argument, lost, &part.area);

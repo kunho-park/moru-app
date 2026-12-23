@@ -160,6 +160,10 @@ fn dimension(path: &str) -> Option<(String, (i64, i64))> {
     Some((area, at))
 }
 
+/// Java 1.21, whose data packs have `function` where there was `functions`,
+/// and so for every folder. The game doesn't look into the old ones.
+const NEW_FOLDERS: i32 = 3953;
+
 /// What a data pack's file is, by its registry.
 fn registry(directory: &str, extension: &str) -> Option<Kind> {
     Some(match (directory, extension) {
@@ -182,7 +186,7 @@ fn registry(directory: &str, extension: &str) -> Option<Kind> {
 
 /// A file of the data pack `pack`: `data/<namespace>/<registry>/<path>`,
 /// maybe in an overlay's folder.
-fn pack_file(pack: &str, inside: &str) -> Option<(Kind, String)> {
+fn pack_file(pack: &str, inside: &str, version: i32) -> Option<(Kind, String)> {
     let inside = match inside.strip_prefix("data/") {
         Some(rest) => rest,
         None => &inside[inside.find("/data/")? + "/data/".len()..],
@@ -190,6 +194,13 @@ fn pack_file(pack: &str, inside: &str) -> Option<(Kind, String)> {
     let mut parts = inside.splitn(3, '/');
     let (namespace, directory, path) = (parts.next()?, parts.next()?, parts.next()?);
     if directory == "tags" && !path.starts_with("function") {
+        return None;
+    }
+    let old = match directory {
+        "tags" => path.starts_with("functions/"),
+        _ => directory.ends_with('s'),
+    };
+    if old && version >= NEW_FOLDERS {
         return None;
     }
     let (_, extension) = path.rsplit('/').next()?.rsplit_once('.')?;
@@ -221,8 +232,8 @@ fn resource_id(path: &str) -> String {
     format!("{namespace}:{name}")
 }
 
-/// What the file at `path` holds; `None` for one without text.
-fn kind_of(path: &str) -> Option<(Kind, String)> {
+/// What the file at `path` holds; `None` for one without text the game reads.
+fn kind_of(path: &str, version: i32) -> Option<(Kind, String)> {
     if let Some((area, at)) = dimension(path) {
         return Some((Kind::Region { at }, area));
     }
@@ -255,7 +266,7 @@ fn kind_of(path: &str) -> Option<(Kind, String)> {
     }
     if let Some(rest) = path.strip_prefix("datapacks/") {
         let (pack, inside) = rest.split_once('/')?;
-        return pack_file(pack, inside);
+        return pack_file(pack, inside, version);
     }
     // Java 1.12 kept functions, advancements and loot tables in the world.
     let (directory, rest) = path.strip_prefix("data/")?.split_once('/')?;
@@ -468,10 +479,14 @@ impl Piece<'_> {
 
 type Unpacked<'b> = (Option<&'b [u8]>, Cow<'b, [u8]>);
 
+/// The game has no limit of its own for these. A scoreboard keeps the scores
+/// of every mob there ever was, near 100 MiB in a map of many.
+const MAX_NBT: usize = 256 * 1024 * 1024;
+
 /// A `.dat` or `.nbt` file's gzip header, when it has one, and its NBT.
 pub(super) fn unpack(bytes: &[u8]) -> Result<Unpacked<'_>, String> {
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        let (header, nbt) = structure::inflate(bytes)?;
+        let (header, nbt) = structure::inflate(bytes, MAX_NBT)?;
         Ok((Some(header), Cow::Owned(nbt)))
     } else {
         Ok((None, Cow::Borrowed(bytes)))
@@ -593,7 +608,7 @@ fn documents(save: &Save) -> Vec<Listed> {
             let pack = inside.map(|inside| inside.split('/').next().unwrap_or(inside));
             let zipped = pack == inside
                 && pack.is_some_and(|pack| pack.to_ascii_lowercase().ends_with(".zip"));
-            let kind = kind_of(path);
+            let kind = kind_of(path, save.version);
             (zipped || kind.is_some()).then(|| Listed {
                 file,
                 kind,
@@ -867,7 +882,7 @@ fn pack<O: Observer>(
     let members: Vec<(usize, String, Document)> = (0..archive.len())
         .filter_map(|member| {
             let name = archive.name_for_index(member)?.ok()?.into_owned();
-            let (kind, area) = pack_file(stem, &name)?;
+            let (kind, area) = pack_file(stem, &name, save.version)?;
             let document = Document {
                 file: index,
                 member: Some((member, name.clone())),

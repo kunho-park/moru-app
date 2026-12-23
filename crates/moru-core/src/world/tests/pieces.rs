@@ -76,7 +76,7 @@ fn a_value_moves_and_words_may_follow_it() {
 fn pieces_move_in_every_place_a_text_can_be_in() {
     // In a sign's strings, a command of a command block, and a book.
     let sign = r#"{id:"minecraft:sign",x:1,y:1,z:1,front_text:{messages:['["",{"text":"To "},{"text":"the hill","color":"gold"},{"text":" by "},{"text":"night","color":"blue"}]','""','""','""']}}"#;
-    let block = r#"{id:"minecraft:command_block",x:2,y:1,z:1,Command:"/give @p written_book{title:\"T\",author:\"A\",pages:['[\"\",{\"text\":\"Bring \"},{\"text\":\"bread\",\"bold\":true},\" to \",{\"selector\":\"@p\"}]']}"}"#;
+    let block = r#"{id:"minecraft:command_block",x:2,y:1,z:1,Command:"/give @p written_book{title:\"T\",author:\"A_1\",pages:['[\"\",{\"text\":\"Bring \"},{\"text\":\"bread\",\"bold\":true},\" to \",{\"selector\":\"@p\"}]']}"}"#;
     let world = small(3465, "1.20.1", &[sign, block].join(","), "");
     let copy = copy_to(&world.root, &world.out, "copy", |key, text| {
         Some(match text {
@@ -90,7 +90,7 @@ fn pieces_move_in_every_place_a_text_can_be_in() {
     let text = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
     let sign = r#"["",{"text":"꼭 "},{"text":"밤","color":"blue"},{"text":"에 "},{"text":"언덕","color":"gold"}]"#;
     assert!(text.contains(&format!("{sign:?}")), "{text}");
-    let block = r#"/give @p written_book{title:"T",author:"A",pages:['["",{"text":"꼭 "},{"selector":"@p"}," 님께 ",{"text":"빵","bold":true},"을"]']}"#;
+    let block = r#"/give @p written_book{title:"T",author:"A_1",pages:['["",{"text":"꼭 "},{"selector":"@p"}," 님께 ",{"text":"빵","bold":true},"을"]']}"#;
     assert!(text.contains(&format!("{block:?}")), "{text}");
 
     // Components that are NBT themselves, where a list of mixed ones wraps
@@ -309,7 +309,7 @@ fn a_page_in_many_letters_keeps_what_is_written_below_it() {
     let page = |text: [&str; 4]| {
         let [a, b, c, d] = text;
         format!(
-            r#"give @p written_book{{title:"T",author:"A",pages:['[{{"text":"{a}"}},{{"text":"{b}"}},{{"text":"{c}"}},{{"text":"{d}"}}]']}}"#
+            r#"give @p written_book{{title:"T",author:"A_1",pages:['[{{"text":"{a}"}},{{"text":"{b}"}},{{"text":"{c}"}},{{"text":"{d}"}}]']}}"#
         )
     };
     let (written, _) = function(

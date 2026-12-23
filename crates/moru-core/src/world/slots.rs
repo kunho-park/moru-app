@@ -14,6 +14,8 @@ pub(super) enum Slot {
     Argument { function: String, name: String },
     /// The names on the way through a storage, without the indexes of lists.
     Stored { storage: String, path: Vec<String> },
+    /// The ID of an objective without a title, which stands for it.
+    Title(String),
 }
 
 /// Stands for a name a macro puts in.
@@ -52,6 +54,7 @@ impl Slot {
         match self {
             Slot::Argument { function, .. } => function,
             Slot::Stored { storage, .. } => storage,
+            Slot::Title(objective) => objective,
         }
     }
 }
@@ -188,6 +191,7 @@ fn below<'s>(used: &Slot, slot: &'s Slot) -> Option<&'s [String]> {
                 .all(|(a, b)| a == b || a == ANY || b == ANY)
                 .then_some(rest)
         }
+        (Slot::Title(used), Slot::Title(objective)) => (used == objective).then_some(&[]),
         _ => None,
     }
 }

@@ -28,7 +28,7 @@ const MAX_JSON: usize = 32_767;
 type Patches = Vec<(Range<usize>, Vec<u8>)>;
 
 pub(super) fn extract(bytes: &[u8]) -> Result<Entries, String> {
-    let (_, nbt) = inflate(bytes)?;
+    let (_, nbt) = inflate(bytes, MAX_NBT)?;
     let mut entries = Entries::new();
     visit(&nbt, |key, text| {
         entries.insert(key.to_owned(), text.to_owned());
@@ -38,7 +38,7 @@ pub(super) fn extract(bytes: &[u8]) -> Result<Entries, String> {
 }
 
 pub(super) fn apply(bytes: &[u8], picks: &mut Picks<'_>) -> Result<Vec<u8>, String> {
-    let (header, nbt) = inflate(bytes)?;
+    let (header, nbt) = inflate(bytes, MAX_NBT)?;
     let patches = visit(&nbt, |key, text| picks.take(key, text))?;
     if patches.is_empty() {
         return Ok(bytes.to_vec());
@@ -429,19 +429,19 @@ fn splice(nbt: &[u8], mut patches: Patches) -> Vec<u8> {
 
 /// The member's header, kept byte for byte, and the inflated NBT. The game
 /// reads structure templates only as gzip.
-pub(crate) fn inflate(bytes: &[u8]) -> Result<(&[u8], Vec<u8>), String> {
-    let header = header_len(bytes).ok_or("a structure template must be gzip-compressed NBT")?;
+pub(crate) fn inflate(bytes: &[u8], limit: usize) -> Result<(&[u8], Vec<u8>), String> {
+    let header = header_len(bytes).ok_or("the file must be gzip-compressed NBT")?;
     let mut decoder = GzDecoder::new(bytes);
     let mut nbt = Vec::new();
     (&mut decoder)
-        .take(MAX_NBT as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut nbt)
-        .map_err(|error| format!("invalid structure gzip: {error}"))?;
-    if nbt.len() > MAX_NBT {
-        return Err("a structure template inflates past 64 MiB".into());
+        .map_err(|error| format!("invalid gzip: {error}"))?;
+    if nbt.len() > limit {
+        return Err(format!("the file inflates past {} MiB", limit >> 20));
     }
     if !decoder.get_ref().is_empty() {
-        return Err("unexpected bytes after the structure's gzip stream".into());
+        return Err("unexpected bytes after the gzip stream".into());
     }
     Ok((&bytes[..header], nbt))
 }

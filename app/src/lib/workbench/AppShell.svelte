@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { FolderDown } from '@lucide/svelte';
-  import { onDestroy, untrack } from 'svelte';
-  import type { ChatRun, Flow, JobCard } from './flow';
+  import { onDestroy, tick, untrack } from 'svelte';
+  import type { Flow } from './flow';
   import { flowCopy } from './flowCopy';
-  import type { Locale, UpdateView } from './ipc';
+  import type { Locale } from './ipc';
+  import { focusHeading, modal } from './modal';
+  import Notice from './Notice.svelte';
   import type { WorkbenchState } from './state.svelte';
   import type { ThemePreference } from './theme.svelte';
   import DropArea from './DropArea.svelte';
@@ -19,15 +20,9 @@
     overlay?: PageOverlay;
     chatOpen?: boolean;
     historyOpen?: boolean;
-    previewUpdate?: UpdateView | null;
-    showV20Notice?: boolean;
-    chatSample?: { user: string; reply: string; run: ChatRun } | null;
     onOverlayChange?: (next: PageOverlay) => void;
     onChatToggle?: (open: boolean) => void;
     onHistoryToggle?: (open: boolean) => void;
-    onRequestExport?: (job: JobCard | null) => void;
-    onRequestDelete?: (job: JobCard) => void;
-    onToast?: (message: string) => void;
     stepContent?: Snippet;
     overlayContent?: Snippet<[PageOverlay]>;
     drawerContent?: Snippet<['chat' | 'history']>;
@@ -43,7 +38,6 @@
     overlay = $bindable<PageOverlay>('none'),
     chatOpen = $bindable(false),
     historyOpen = $bindable(false),
-    previewUpdate = null,
     onOverlayChange,
     onChatToggle,
     onHistoryToggle,
@@ -92,6 +86,14 @@
     onHistoryToggle?.(open);
   }
 
+  const drawer = modal(() => { setChat(false); setHistory(false); });
+
+  // Where the last page had the focus, the next one goes on.
+  $effect(() => {
+    void [flow.step, overlay];
+    void tick().then(() => focusHeading());
+  });
+
   function handleBack() {
     if (overlay !== 'none') {
       setOverlay('none');
@@ -102,11 +104,9 @@
 
   function onKeydown(event: KeyboardEvent) {
     if (!interactive || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-    if (event.key === 'Escape' && !document.querySelector('dialog[open]')) {
-      if (chatOpen) { event.preventDefault(); setChat(false); return; }
-      if (historyOpen) { event.preventDefault(); setHistory(false); return; }
-      if (overlay !== 'none') { event.preventDefault(); setOverlay('none'); return; }
-    }
+    // A dialog on top closes itself.
+    if (document.querySelector('dialog[open]')) return;
+    if (event.key === 'Escape' && overlay !== 'none') { event.preventDefault(); setOverlay('none'); return; }
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && !event.repeat) {
       const key = event.key.toLowerCase();
       if (key === ',') { event.preventDefault(); setOverlay(overlay === 'settings' ? 'none' : 'settings'); }
@@ -133,13 +133,15 @@
     {overlay}
     {chatOpen}
     {historyOpen}
-    {previewUpdate}
     onBack={handleBack}
     onToggleChat={() => setChat(!chatOpen)}
     onToggleHistory={() => setHistory(!historyOpen)}
     onOpenSettings={() => setOverlay(overlay === 'settings' ? 'none' : 'settings')}
-    onPreviewInstall={() => showToast(t.v20BannerTitle)}
   />
+
+  {#if wb.notice && !chatOpen}
+    <div class="shell-notice"><Notice text={wb.text} notice={wb.notice} dismiss={() => (wb.notice = null)} /></div>
+  {/if}
 
   {#if overlay !== 'none' && overlayContent}
     <main class={['stage-wrap', { 'is-wide': overlay === 'review' || overlay === 'settings' || overlay === 'detail' }]}>
@@ -150,14 +152,14 @@
   {/if}
 
   {#if (chatOpen || historyOpen) && drawerContent}
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="scrim" onpointerdown={(event) => { if (event.target === event.currentTarget) { setChat(false); setHistory(false); } }}>
+    <dialog class="scrim" aria-label={chatOpen ? t.chatTitle : t.pastWork} {@attach drawer}
+      onpointerdown={(event) => { if (event.target === event.currentTarget) { setChat(false); setHistory(false); } }}>
       {#if chatOpen}
         {@render drawerContent('chat')}
       {:else if historyOpen}
         {@render drawerContent('history')}
       {/if}
-    </div>
+    </dialog>
   {/if}
 
   {#if modalContent}

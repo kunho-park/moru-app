@@ -2,7 +2,7 @@
   import { Check, ChevronLeft, ChevronRight, Search, Trash2, X } from '@lucide/svelte';
   import { copy as baseCopy } from './copy';
   import type { Flow, JobCard } from './flow';
-  import { flowCopy, fmt, jobStatusLabel } from './flowCopy';
+  import { flowCopy, fmt, jobLabel } from './flowCopy';
   import { formatRelativeTime } from './flowView';
   import type { Locale } from './ipc';
   import PackAvatar from './PackAvatar.svelte';
@@ -11,11 +11,13 @@
     flow,
     locale,
     onClose,
+    onOpenJob,
     onRequestDelete,
   }: {
     flow: Flow;
     locale: Locale;
     onClose: () => void;
+    onOpenJob: (id: string) => void;
     onRequestDelete: (job: JobCard) => void;
   } = $props();
 
@@ -50,7 +52,7 @@
   }
 </script>
 
-<div class="drawer" role="dialog" aria-modal="true" aria-label={t.pastWork}>
+<div class="drawer">
   <header class="drawer-head">
     <h2 class="drawer-title">{t.pastWork}</h2>
     <button type="button" class="icon-control quiet" aria-label={base.close} onclick={onClose}>
@@ -76,14 +78,14 @@
           {@const active = job.status !== 'queued' && job.status !== 'done'}
           {@const pct = job.progress != null ? Math.round(job.progress * 100) : null}
           <div class="history-row" role="listitem">
-            <button type="button" class="history-open" onclick={() => { flow.openJob(job.id); onClose(); }}>
+            <button type="button" class="history-open" onclick={() => onOpenJob(job.id)}>
               <PackAvatar name={job.pack.name} icon={job.pack.icon} map={job.pack.map} size="sm" />
               <div class="history-info">
                 <div class="history-top">
                   <strong class="name-original truncate" title={job.pack.name}>{job.pack.name}</strong>
                   <span class={['pill', statusTone(job)]}>
                     {#if job.status === 'done'}<Check size={12} aria-hidden="true" />{/if}
-                    {jobStatusLabel(job.status, t)}
+                    {jobLabel(job, t)}
                   </span>
                 </div>
                 <div class="fact-line">
@@ -127,10 +129,10 @@
             })}
           </span>
           <div class="action-bar">
-            <button type="button" class="btn btn-sm btn-secondary" disabled={safePage === 0} onclick={() => (page = safePage - 1)}>
+            <button type="button" class="btn btn-sm btn-secondary" aria-label={base.previous} disabled={safePage === 0} onclick={() => (page = safePage - 1)}>
               <ChevronLeft size={15} />
             </button>
-            <button type="button" class="btn btn-sm btn-secondary" disabled={safePage >= totalPages - 1} onclick={() => (page = safePage + 1)}>
+            <button type="button" class="btn btn-sm btn-secondary" aria-label={base.next} disabled={safePage >= totalPages - 1} onclick={() => (page = safePage + 1)}>
               <ChevronRight size={15} />
             </button>
           </div>

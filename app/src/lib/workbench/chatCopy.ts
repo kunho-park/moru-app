@@ -31,7 +31,7 @@ const words = {
   statusFailed: ['실패', 'Failed', '失敗', '失败'],
   statusRefused: ['실행 안 함', 'Not run', '実行しない', '未执行'],
   packs: ['모드팩 {n}', 'Modpacks: {n}', 'Modpack {n}', '整合包 {n}'],
-  lines: ['{n}줄', '{n} lines', '{n} 行', '{n} 行'],
+  lines: ['{n}줄', '{n} {n|line|lines}', '{n} 行', '{n} 行'],
   left: ['남은 {n}줄', '{n} left', '残り {n} 行', '剩余 {n} 行'],
   proposed: ['제안 {n}줄', 'Proposed: {n}', '提案 {n} 行', '建议 {n} 行'],
   terms: ['용어 {n}', 'Terms: {n}', '用語 {n}', '术语 {n}'],

@@ -4,6 +4,7 @@
   import type { JobCard } from './flow';
   import { flowCopy } from './flowCopy';
   import type { Locale } from './ipc';
+  import { modal } from './modal';
   import PackAvatar from './PackAvatar.svelte';
 
   let {
@@ -24,14 +25,13 @@
   let base = $derived(baseCopy(locale));
   const headingId = $props.id();
 
-  function focusCancel(btn: HTMLButtonElement) {
-    btn.focus();
-  }
+  const question = modal(() => { if (!busy) onCancel(); });
 </script>
 
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="modal-scrim" onpointerdown={(event) => { if (event.target === event.currentTarget && !busy) onCancel(); }}>
-  <div class="modal-card" role="alertdialog" aria-modal="true" aria-labelledby={headingId}>
+<!-- svelte-ignore a11y_autofocus -->
+<dialog class="modal-scrim" role="alertdialog" aria-labelledby={headingId} {@attach question}
+  onpointerdown={(event) => { if (event.target === event.currentTarget && !busy) onCancel(); }}>
+  <div class="modal-card">
     <header class="drawer-head">
       <h2 id={headingId} class="drawer-title">{t.deleteModalTitle}</h2>
       <button type="button" class="icon-control quiet" aria-label={base.close} disabled={busy} onclick={onCancel}>
@@ -56,7 +56,7 @@
     </div>
 
     <footer class="modal-foot">
-      <button type="button" class="btn btn-secondary" {@attach focusCancel} disabled={busy} onclick={onCancel}>
+      <button type="button" class="btn btn-secondary" autofocus disabled={busy} onclick={onCancel}>
         {base.cancel}
       </button>
       <button type="button" class="btn btn-danger" disabled={busy} onclick={onConfirm}>
@@ -64,7 +64,7 @@
       </button>
     </footer>
   </div>
-</div>
+</dialog>
 
 <style>
   .pack-row-preview { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: var(--radius-card); background: var(--surface); border: 1px solid var(--line-soft); }

@@ -53,7 +53,7 @@
       overlay = 'settings';
       wb.close();
     } else if (wb.dialog?.kind === 'export') {
-      exportOpen = true;
+      openExport();
       wb.close();
     } else if (wb.dialog?.kind === 'pictures') {
       showPictures = true;
@@ -75,6 +75,18 @@
     overlay = wb.pane === 'review' ? 'review' : 'detail';
     wb.pane = 'lanes';
   });
+
+  let exportJob = $derived(wb.job?.state === 'completed' ? wb.job : null);
+  function openExport() {
+    if (wb.job?.state === 'completed') exportOpen = true;
+    else wb.notify('noFinishedJob');
+  }
+  function openJob(id: string) {
+    overlay = 'none';
+    chatOpen = false;
+    historyOpen = false;
+    flow.openJob(id);
+  }
 
   async function confirmDelete() {
     if (!deleteTarget) return;
@@ -104,7 +116,7 @@
         onDismissV20={() => { v20Dismissed = true; localStorage.setItem(olderJobsKey, '1'); }}
         onInspect={() => (overlay = 'detail')}
         onOpenReview={() => (overlay = 'review')}
-        onOpenExport={() => (exportOpen = true)}
+        onOpenExport={openExport}
         onToast={(msg) => shell?.showToast(msg)}
       />
     {/snippet}
@@ -114,7 +126,7 @@
         <SettingsSurface
           {wb}
           {theme}
-          onOpenExport={() => (exportOpen = true)}
+          onOpenExport={openExport}
           onOpenPictures={() => (showPictures = true)}
           onOpenToolbox={() => (showToolbox = true)}
           onOpenSetup={() => { overlay = 'none'; flow.go('connect'); }}
@@ -132,9 +144,9 @@
 
     {#snippet drawerContent(which)}
       {#if which === 'chat'}
-        <ChatDrawer {flow} {wb} locale={wb.locale} onClose={() => (chatOpen = false)} />
+        <ChatDrawer {flow} {wb} locale={wb.locale} onClose={() => (chatOpen = false)} onOpenJob={openJob} />
       {:else}
-        <HistoryDrawer {flow} locale={wb.locale} onClose={() => (historyOpen = false)} onRequestDelete={(job) => (deleteTarget = job)} />
+        <HistoryDrawer {flow} locale={wb.locale} onClose={() => (historyOpen = false)} onOpenJob={openJob} onRequestDelete={(job) => (deleteTarget = job)} />
       {/if}
     {/snippet}
 
@@ -143,9 +155,8 @@
         <DeleteJobModal job={deleteTarget} locale={wb.locale} busy={wb.deleting}
           onConfirm={() => void confirmDelete()} onCancel={() => (deleteTarget = null)} />
       {/if}
-      {#if exportOpen}
-        <ManualExportModal {wb} locale={wb.locale} sampleJob={flow.done?.job ?? null}
-          onClose={() => (exportOpen = false)} onExportSample={() => shell?.showToast(wb.text.saved)} />
+      {#if exportOpen && exportJob}
+        <ManualExportModal {wb} job={exportJob} locale={wb.locale} onClose={() => (exportOpen = false)} />
       {/if}
       {#if showPictures}
         <PictureReview {wb} close={() => (showPictures = false)} />

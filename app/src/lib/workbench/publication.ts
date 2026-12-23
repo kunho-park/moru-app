@@ -9,7 +9,6 @@ const words = {
   prepare: ['올리기…', 'Publish…', '公開する…', '发布…'],
   published: ['번역을 올렸어요', 'Translation published', '翻訳を公開しました', '翻译已发布'],
   opening: ['브라우저 여는 중', 'Opening browser', 'ブラウザーを開いています', '正在打开浏览器'],
-  withheld: ['원문 유지 {count}줄', 'Source text kept: {count} rows', '原文のまま：{count} 行', '保留原文：{count} 行'],
   account: ['Discord 계정 (선택)', 'Discord account (optional)', 'Discord アカウント（任意）', 'Discord 账号（可选）'],
   submit: ['번역 공개하기', 'Publish translation', '翻訳を公開する', '发布翻译'],
   failed: ['번역을 올리지 못했어요.', 'Could not publish the translation.', '翻訳を公開できませんでした。', '未能发布翻译。'],

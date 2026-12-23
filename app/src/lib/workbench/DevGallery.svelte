@@ -1,12 +1,14 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import AppShell from './AppShell.svelte';
-  import ChatDrawer, { type ChatSample } from './ChatDrawer.svelte';
+  import ChatDrawer from './ChatDrawer.svelte';
+  import { ToolCard } from './chatTools.svelte';
   import DeleteJobModal from './DeleteJobModal.svelte';
-  import type { Flow, JobCard } from './flow';
+  import type { ChatRun, Flow, JobCard } from './flow';
   import { flowSamples } from './flowSamples';
   import FlowSteps from './FlowSteps.svelte';
   import HistoryDrawer from './HistoryDrawer.svelte';
-  import type { DesktopClient, Job, Locale, ReviewBatch, ReviewRow, ReviewTerm, Settings, SettingsPatch, UpdateView } from './ipc';
+  import type { DesktopClient, Job, Locale, ReviewBatch, ReviewRow, ReviewTerm, Settings, SettingsPatch } from './ipc';
   import ManualExportModal from './ManualExportModal.svelte';
   import Review from './Review.svelte';
   import { ReviewDesk } from './ReviewDesk.svelte';
@@ -15,13 +17,12 @@
   import { ThemePreference } from './theme.svelte';
   import type { PageOverlay } from './TopBar.svelte';
   import { translationDefaults } from './translationDefaults';
-  import WorkDetailView, { type LogEntry } from './WorkDetailView.svelte';
+  import WorkDetailView from './WorkDetailView.svelte';
 
   const params = new URLSearchParams(location.search);
   const sampleKeys = Object.keys(flowSamples) as (keyof typeof flowSamples)[];
 
   const extraIds = [
-    '1-update-ready',
     '1-from-v20',
     '4-working-review',
     '4-working-keep-open',
@@ -166,15 +167,6 @@
     { id: 1, rows: 14, undone: false },
     { id: 2, rows: 6, undone: false },
     { id: 3, rows: 2, undone: true },
-  ];
-
-  const sampleLogs: LogEntry[] = [
-    { id: 6, time: '21:14:08', kind: 'batch', tag: '배치', message: 'pale_king.snbt · 배치 #48 완료 (32줄)', detail: '1.8s' },
-    { id: 5, time: '21:14:04', kind: 'warn', tag: '경고', message: '제공자 요청 한도 감지 · 동시 6개로 조정', detail: 'HTTP 429' },
-    { id: 4, time: '21:13:51', kind: 'batch', tag: '배치', message: 'simplyblades/lang/en_us.json · 1,844 / 2,510' },
-    { id: 3, time: '21:12:10', kind: 'stage', tag: '단계', message: '번역 시작 · 총 14,431줄 (이전 번역 0줄)' },
-    { id: 2, time: '21:11:24', kind: 'stage', tag: '단계', message: '용어 정리 완료 · 428개 용어 확정' },
-    { id: 1, time: '21:11:02', kind: 'stage', tag: '단계', message: '모드팩 파악 완료 · 412개 파일' },
   ];
 
   // Dev-only mock desktop client so Review Desk and Settings render cleanly without Tauri.
@@ -333,6 +325,7 @@
       ...base,
       start,
       go(step) { switchSample(step === 'connect' ? '0-ready' : '1-home'); },
+      chatRun: () => chatSample?.run ?? null,
       openJob(jobId) { switchSample(jobId === 'job-hollow' ? '4-working' : '5-done'); },
       async useAi() { switchSample('1-home'); },
       later() { switchSample('1-home'); },
@@ -359,6 +352,9 @@
       async share() { switchSample('5-done'); },
       async name() { switchSample('5-done'); },
       async retryLeft() { switchSample('5-done-retrying'); },
+      async sendFixes() { switchSample('5-done'); },
+      async findFolder() { switchSample('5-done'); },
+      async translateFresh() { switchSample('4-working'); },
       async reviewAll() { switchSample('4-working-review'); },
     };
   }
@@ -373,11 +369,7 @@
   let overlay = $derived(overlayState ?? defaultOverlay);
   let chatOpen = $derived(chatState ?? selectedId.startsWith('drawer-chat'));
   let historyOpen = $derived(historyState ?? selectedId === 'drawer-history');
-  let previewUpdate = $derived<UpdateView | null>(
-    selectedId === '1-update-ready' ? { phase: 'ready', version: '2.1.2', blocked: null, error: null } : null
-  );
-
-  let chatSample = $derived.by((): ChatSample | null => {
+  let chatSample = $derived.by((): { user: string; reply: string; run: ChatRun } | null => {
     const runningJob = flowSamples['4-working'].work!.job;
     if (selectedId === 'drawer-chat') {
       return {
@@ -408,6 +400,20 @@
       };
     }
     return null;
+  });
+
+  // The chat draws what is in the thread, here as in the app.
+  $effect(() => {
+    const said = chatSample;
+    untrack(() => {
+      wb.thread.entries = [];
+      if (!said) return;
+      const card = new ToolCard('start_translation', {});
+      card.run = { price: true };
+      wb.thread.text('user', said.user);
+      wb.thread.text('assistant', said.reply);
+      wb.thread.tool(card);
+    });
   });
 
   let activeDelete = $derived(deleteModal ?? (selectedId === 'modal-delete' ? flow.past[2] ?? flow.past[0] ?? null : null));
@@ -443,7 +449,6 @@
   {overlay}
   {chatOpen}
   {historyOpen}
-  {previewUpdate}
   onOverlayChange={(next) => (overlayState = next)}
   onChatToggle={(open) => (chatState = open)}
   onHistoryToggle={(open) => (historyState = open)}
@@ -515,7 +520,6 @@
         {wb}
         {locale}
         initialTab={selectedId === 'view-log' ? 'log' : 'lanes'}
-        {sampleLogs}
         onToast={(msg) => shell?.showToast(msg)}
       />
     {/if}
@@ -523,10 +527,9 @@
 
   {#snippet drawerContent(which)}
     {#if which === 'chat'}
-      <ChatDrawer {flow} {wb} {locale} sample={chatSample} onClose={() => (chatState = false)}
-        onStartFromChat={() => { chatState = false; switchSample('4-working'); }} />
+      <ChatDrawer {flow} {wb} {locale} onClose={() => (chatState = false)} onOpenJob={(id) => flow.openJob(id)} />
     {:else}
-      <HistoryDrawer {flow} {locale} onClose={() => (historyState = false)} onRequestDelete={(job) => (deleteModal = job)} />
+      <HistoryDrawer {flow} {locale} onClose={() => (historyState = false)} onOpenJob={(id) => flow.openJob(id)} onRequestDelete={(job) => (deleteModal = job)} />
     {/if}
   {/snippet}
 
@@ -536,9 +539,8 @@
         onCancel={() => { deleteModal = null; if (selectedId === 'modal-delete') switchSample('1-home'); }} />
     {/if}
     {#if activeExport}
-      <ManualExportModal {wb} {locale} sampleJob={flow.done?.job ?? flow.past[0] ?? null}
-        onClose={() => { exportModal = false; if (selectedId === 'modal-export') switchSample('5-done'); }}
-        onExportSample={() => shell?.showToast('번역 파일을 내보냈어요')} />
+      <ManualExportModal {wb} job={sampleJob} {locale}
+        onClose={() => { exportModal = false; if (selectedId === 'modal-export') switchSample('5-done'); }} />
     {/if}
   {/snippet}
 </AppShell>

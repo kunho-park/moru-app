@@ -1,14 +1,14 @@
 <script lang="ts">
-  import { ArrowLeft, History, MessageSquare, Minus, RefreshCw, Settings, Square, X } from '@lucide/svelte';
+  import { ArrowLeft, History, Languages, MessageSquare, Minus, Settings, Square, X } from '@lucide/svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import AnvilMark from './AnvilMark.svelte';
+  import { locales } from './copy';
   import type { Flow, PackFacts } from './flow';
   import { flowCopy } from './flowCopy';
-  import type { Locale, UpdateView } from './ipc';
+  import type { Locale } from './ipc';
   import PackAvatar from './PackAvatar.svelte';
   import type { WorkbenchState } from './state.svelte';
   import UpdateChip from './UpdateChip.svelte';
-  import { updateChip, updateCopy } from './appUpdate';
 
   export type PageOverlay = 'none' | 'settings' | 'review' | 'detail';
 
@@ -19,12 +19,10 @@
     overlay = 'none',
     chatOpen = false,
     historyOpen = false,
-    previewUpdate = null,
     onBack,
     onToggleChat,
     onToggleHistory,
     onOpenSettings,
-    onPreviewInstall,
   }: {
     flow: Flow;
     wb: WorkbenchState;
@@ -32,12 +30,10 @@
     overlay?: PageOverlay;
     chatOpen?: boolean;
     historyOpen?: boolean;
-    previewUpdate?: UpdateView | null;
     onBack: () => void;
     onToggleChat: () => void;
     onToggleHistory: () => void;
     onOpenSettings: () => void;
-    onPreviewInstall?: () => void;
   } = $props();
 
   let t = $derived(flowCopy(locale));
@@ -65,7 +61,6 @@
   const railOrder = ['check', 'start', 'work', 'done'] as const;
   let railIndex = $derived(railStep ? railOrder.indexOf(railStep) : -1);
   let liveJob = $derived(flow.past.find((job) => job.status === 'running' || job.status === 'finishing' || job.status === 'waiting' || job.status === 'needs'));
-  let previewChip = $derived(previewUpdate ? updateChip(previewUpdate, false, updateCopy(locale)) : null);
 </script>
 
 <header class="topbar" data-titlebar data-tauri-drag-region={customWindow ? true : undefined}>
@@ -104,13 +99,15 @@
   </div>
 
   <div class="topbar-right">
-    {#if previewChip}
-      <button type="button" class="update-pill" aria-disabled={previewChip.waiting} onclick={() => onPreviewInstall?.()}>
-        <RefreshCw size={14} strokeWidth={1.8} aria-hidden="true" />
-        <span>{previewUpdate?.version ? `${previewUpdate.version} · ` : ''}{previewChip.label}</span>
-      </button>
-    {:else}
-      <UpdateChip {wb} />
+    <UpdateChip {wb} />
+    {#if flow.step === 'connect' && overlay === 'none' && wb.settings}
+      <!-- The first screen may be in a language the person does not read. -->
+      <label class="lang-pick">
+        <Languages size={17} strokeWidth={1.6} aria-hidden="true" />
+        <select aria-label={wb.text.language} value={locale} onchange={(event) => void wb.setLanguage(event.currentTarget.value as Locale)}>
+          {#each Object.entries(locales) as [code, name] (code)}<option value={code}>{name}</option>{/each}
+        </select>
+      </label>
     {/if}
     <button type="button" class={['chrome-btn', { 'is-active': chatOpen }]} aria-expanded={chatOpen} onclick={onToggleChat} title={t.chatOpen}>
       <MessageSquare size={17} strokeWidth={1.6} aria-hidden="true" />
@@ -227,22 +224,10 @@
   .chrome-btn:active { transform: scale(0.97); }
   .chrome-btn.is-active { background: var(--surface-2); color: var(--fg); }
 
-  .update-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 40px;
-    padding: 0 12px;
-    border-radius: var(--radius-full);
-    background: var(--sage-soft);
-    border: 1px solid color-mix(in srgb, var(--sage) 45%, var(--line));
-    color: var(--ok);
-    font-size: var(--fs-xs);
-    font-weight: 650;
-    white-space: nowrap;
-  }
-  .update-pill:hover:not([aria-disabled='true']) { background: var(--sage); color: var(--on-sage); }
-  .update-pill[aria-disabled='true'] { background: var(--surface-2); border-color: var(--line); color: var(--fg-muted); cursor: default; }
+  .lang-pick { position: relative; display: inline-flex; align-items: center; gap: 7px; min-height: 40px; padding-inline-start: 10px; border-radius: var(--radius-control); color: var(--fg-2); font-size: var(--fs-sm); font-weight: 520; }
+  .lang-pick:hover { background: var(--surface); color: var(--fg); }
+  .lang-pick select { min-height: 40px; padding: 0 8px 0 0; border: 0; border-radius: var(--radius-control); background: transparent; color: inherit; font: inherit; }
+  .lang-pick option { background: var(--surface); color: var(--fg); }
 
   .live-dot { width: 7px; height: 7px; border-radius: var(--radius-full); background: var(--sage); flex: none; }
   .live-dot.is-warn { background: var(--warn); }

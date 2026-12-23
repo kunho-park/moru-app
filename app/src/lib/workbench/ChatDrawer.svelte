@@ -6,7 +6,7 @@
   import { actions, commandDetail, matchCommands, resolveCommand, shortcuts, type Command } from './commands';
   import { copy as baseCopy } from './copy';
   import type { ChatRun, Flow } from './flow';
-  import { flowCopy, fmt, jobStatusLabel } from './flowCopy';
+  import { flowCopy, fmt, jobLabel } from './flowCopy';
   import { duration } from './flowFigures';
   import { chatPriceButtonLabel } from './flowView';
   import type { Locale } from './ipc';
@@ -14,22 +14,18 @@
   import PackAvatar from './PackAvatar.svelte';
   import type { WorkbenchState } from './state.svelte';
 
-  export type ChatSample = { user: string; reply: string; run: ChatRun };
-
   let {
     flow,
     wb,
     locale,
-    sample = null,
     onClose,
-    onStartFromChat,
+    onOpenJob,
   }: {
     flow: Flow;
     wb: WorkbenchState;
     locale: Locale;
-    sample?: ChatSample | null;
     onClose: () => void;
-    onStartFromChat?: (run: ChatRun) => void;
+    onOpenJob: (id: string) => void;
   } = $props();
 
   let t = $derived(flowCopy(locale));
@@ -42,7 +38,6 @@
   let menuClosed = $state(false);
   let composing = false;
   let compositionEnded = -Infinity;
-  let sampleOver = $state(false);
 
   const byId = new Map(actions.map((action) => [action[0], action]));
   let menu = $derived(menuClosed ? [] : matchCommands(message, wb.commands));
@@ -82,7 +77,7 @@
   }
 </script>
 
-<div class="drawer" role="dialog" aria-modal="true" aria-label={t.chatTitle}>
+<div class="drawer">
   <header class="drawer-head">
     <h2 class="drawer-title">{t.chatTitle}</h2>
     <button type="button" class="icon-control quiet" aria-label={base.close} onclick={onClose}>
@@ -94,18 +89,12 @@
     {#if wb.notice}
       <Notice text={wb.text} notice={wb.notice} dismiss={() => (wb.notice = null)} />
     {/if}
+    {#if !wb.chats && wb.settings}
+      <button type="button" class="btn btn-secondary" onclick={() => { onClose(); flow.go('connect'); }}>{t.startCtaConnectAi}</button>
+    {/if}
 
     <div class="chat-log" role="log" aria-label={base.messages}>
-      {#if sample && wb.thread.entries.length === 0}
-        <article class="chat-msg is-user">
-          <div class="chat-bubble">{sample.user}</div>
-        </article>
-        <article class="chat-msg">
-          <div class="chat-byline"><AnvilMark class="anvil-sm" /><span>moru</span></div>
-          {#if sample.reply}<div class="chat-bubble">{sample.reply}</div>{/if}
-          {@render runCard(sampleOver ? { state: 'cancelled' } : sample.run, () => (sampleOver = true))}
-        </article>
-      {:else if wb.thread.entries.length === 0}
+      {#if wb.thread.entries.length === 0}
         <div class="empty-chat">
           <p>{t.chatEmptyHint}</p>
           <button type="button" class="btn btn-sm btn-secondary" onclick={() => { message = base.examplePrompt; }}>
@@ -153,9 +142,11 @@
     {/if}
 
     <form class="chat-composer" onsubmit={(event) => { event.preventDefault(); send(); }}>
+      <!-- svelte-ignore a11y_autofocus -->
       <input
         type="text"
         class="text-input"
+        autofocus
         bind:value={message}
         placeholder={t.chatPlaceholder}
         aria-label={t.chatPlaceholder}
@@ -181,7 +172,7 @@
         <strong class="name-original truncate" title={run.job.pack.name}>{run.job.pack.name}</strong>
         <span class={['pill', run.state === 'ended' ? 'pill-sage' : 'pill-cream']}>
           {#if run.state === 'ended'}<Check size={12} aria-hidden="true" />{/if}
-          {jobStatusLabel(run.job.status, t)}
+          {jobLabel(run.job, t)}
         </span>
       </div>
       {#if pct !== null}
@@ -195,7 +186,7 @@
         </p>
       {/if}
       <div class="action-bar">
-        <button type="button" class="btn btn-sm btn-primary" onclick={() => { flow.openJob(run.job.id); onClose(); }}>
+        <button type="button" class="btn btn-sm btn-primary" onclick={() => onOpenJob(run.job.id)}>
           {t.chatOpenScreen}
         </button>
         {#if run.state === 'running'}
@@ -213,14 +204,14 @@
         <strong class="name-original truncate" title={run.pack.name}>{run.pack.name}</strong>
       </div>
       <p class="fact-line">
-        <span>{cText.lines.replace('{n}', num.format(run.lines))}</span>
+        <span>{fmt(cText.lines, { n: num.format(run.lines) })}</span>
         {#if run.minutes}
           <span class="fact-dot" aria-hidden="true"></span>
           <span>{duration(run.minutes, locale)}</span>
         {/if}
       </p>
       <div class="action-bar">
-        <button type="button" class="btn btn-sm btn-primary btn-block" onclick={() => { onStartFromChat?.(run); void flow.begin(); }}>
+        <button type="button" class="btn btn-sm btn-primary btn-block" onclick={() => void flow.begin()}>
           {chatPriceButtonLabel(run, locale, t)}
         </button>
         <button type="button" class="btn btn-sm btn-ghost" onclick={dismiss}>
@@ -241,7 +232,7 @@
         {#if run.job}
           <p class="notice-box-sub name-original">{run.job.pack.name}</p>
           <div class="action-bar">
-            <button type="button" class="btn btn-sm btn-secondary" onclick={() => { flow.openJob(run.job!.id); onClose(); }}>
+            <button type="button" class="btn btn-sm btn-secondary" onclick={() => onOpenJob(run.job!.id)}>
               {t.chatOpenActive}
             </button>
           </div>

@@ -14,21 +14,19 @@
   import { TermRecord } from './termRecord.svelte';
   import { limits } from './translationDefaults';
 
-  export type LogEntry = { id: number; time: string; kind: 'stage' | 'batch' | 'warn'; tag: string; message: string; detail?: string };
+  type LogEntry = { id: number; time: string; kind: 'stage' | 'batch' | 'warn'; tag: string; message: string; detail?: string };
 
   let {
     flow,
     wb,
     locale,
     initialTab = 'lanes',
-    sampleLogs = [],
     onToast,
   }: {
     flow: Flow;
     wb: WorkbenchState;
     locale: Locale;
     initialTab?: 'lanes' | 'log' | 'terms';
-    sampleLogs?: LogEntry[];
     onToast?: (msg: string) => void;
   } = $props();
 
@@ -47,10 +45,8 @@
     if (wb.jobId) untrack(() => void rec.load());
   });
 
-  // Derive structured log rows from wb.run.log when live, else fall back to provided sample logs.
   let liveLogs = $derived.by((): LogEntry[] => {
-    if (!wb.run?.log.length) return sampleLogs;
-    return wb.run.log.slice(-200).reverse().map(({ sequence, time, message }) => {
+    return (wb.run?.log ?? []).slice(-200).reverse().map(({ sequence, time, message }) => {
       const ts = wb.time(time);
       if (message.event === 'preparing' || message.event === 'plan' || message.event === 'job') {
         return { id: sequence, time: ts, kind: 'stage', tag: f.logFilterStage, message: message.event === 'preparing' ? message.phase : base[message.event] };
@@ -74,9 +70,8 @@
 
   let shownLogs = $derived(logFilter === 'all' ? liveLogs : liveLogs.filter((row) => row.kind === logFilter));
 
-  function saveLog() {
-    if (wb.job) { void wb.saveJobLog(wb.job); return; }
-    onToast?.(base.saved);
+  async function saveLog() {
+    if (wb.job && await wb.saveJobLog(wb.job)) onToast?.(base.saved);
   }
 </script>
 
@@ -167,7 +162,7 @@
           </button>
         {/each}
       </div>
-      <button type="button" class="btn btn-sm btn-secondary" onclick={saveLog}>
+      <button type="button" class="btn btn-sm btn-secondary" disabled={!wb.job} onclick={saveLog}>
         <Download size={15} aria-hidden="true" />{f.logSave}
       </button>
     </div>

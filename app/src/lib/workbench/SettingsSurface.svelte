@@ -1,6 +1,7 @@
 <script lang="ts">
   import { BookOpen, Cable, Cpu, FolderOpen, Globe, HardDrive, Image as ImageIcon, Keyboard, Languages, Share2, SlidersHorizontal, Wrench } from '@lucide/svelte';
   import { untrack } from 'svelte';
+  import { actions, shortcuts } from './commands';
   import DiscordAccount from './DiscordAccount.svelte';
   import { flowCopy } from './flowCopy';
   import GlossaryTerms from './GlossaryTerms.svelte';
@@ -52,15 +53,6 @@
     ['models', Cpu],
     ['translation', Languages],
     ['storage', HardDrive],
-  ] as const;
-
-  const shortcuts = [
-    ['2', 'review'],
-    ['E', 'export'],
-    ['U', 'publish'],
-    ['.', 'pause'],
-    ['M', 'models'],
-    [',', 'settings'],
   ] as const;
 
   const launcherOrder: LauncherId[] = ['curseforge', 'modrinth', 'prism', 'multimc'];
@@ -247,10 +239,10 @@
         <section class="plate plate-pad sub-section">
           <h2 class="section-title shortcut-head"><Keyboard size={17} aria-hidden="true" />{sc.shortcuts}</h2>
           <div class="kv-list">
-            {#each shortcuts as [key, label] (key)}
+            {#each actions.filter(([id]) => shortcuts[id]) as [id, , label] (id)}
               <div class="kv-row">
                 <span class="kv-key">{wb.text[label]}</span>
-                <kbd class="kbd">Ctrl / ⌘ + {key}</kbd>
+                <kbd class="kbd">Ctrl / ⌘ + {shortcuts[id]}</kbd>
               </div>
             {/each}
           </div>

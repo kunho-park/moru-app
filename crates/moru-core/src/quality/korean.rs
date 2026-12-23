@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use super::Registers;
 use crate::placeholder::{Piece, pieces};
 
 /// Particles as `after a consonant`, `after a vowel`, `for either`, the last
@@ -268,11 +269,18 @@ fn is_polite(word: &str) -> bool {
     formal || POLITE.iter().any(|end| word.ends_with(end))
 }
 
-/// A polite and a plain sentence end in one text, when it has both. A quote
+/// `말랐다`, `갔다`: no noun ends like a past.
+fn is_past(word: &str) -> bool {
+    word.strip_suffix('다')
+        .and_then(|stem| stem.chars().next_back())
+        .is_some_and(|c| is_syllable(c) && (c as u32 - '가' as u32) % 28 == 20)
+}
+
+/// The first polite and the first plain end of a sentence in `text`. A quote
 /// may well speak another way than the text around it.
-pub(super) fn mixed_register(text: &str) -> Option<(String, String)> {
+pub(super) fn registers(text: &str) -> Registers<'_> {
     if text.contains(['"', '“', '”', '「', '\'', '‘', '’']) {
-        return None;
+        return (None, None);
     }
     let (mut polite, mut plain) = (None, None);
     for sentence in text.split_inclusive(['.', '!', '?', '\n', '。', '…']) {
@@ -283,9 +291,9 @@ pub(super) fn mixed_register(text: &str) -> Option<(String, String)> {
             .unwrap_or_default();
         if is_polite(word) {
             polite.get_or_insert(word);
-        } else if PLAIN.iter().any(|end| word.ends_with(end)) {
+        } else if is_past(word) || PLAIN.iter().any(|end| word.ends_with(end)) {
             plain.get_or_insert(word);
         }
     }
-    Some((polite?.to_owned(), plain?.to_owned()))
+    (polite, plain)
 }

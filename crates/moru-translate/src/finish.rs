@@ -28,6 +28,7 @@ pub(crate) mod plan;
 mod prompts;
 mod settle;
 mod sheet;
+mod tone;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -70,6 +71,7 @@ use plan::{Line, Part, Reading};
 use prompts::Frame;
 use settle::{Change, Desk, ROUNDS, Refused, Settled};
 use sheet::{Sheet, Thing};
+use tone::Voices;
 
 const QUALITY_FILE: &str = "quality.json";
 /// Names one call of the merge model settles.
@@ -287,6 +289,7 @@ impl Finishing<'_> {
             self.brief.as_deref(),
         );
         let placed = placed(self.scenes, &sheet);
+        let voices = Voices::of(&sheet, self.scenes, &placed);
         let work = Work {
             run: &self,
             sheet: &sheet,
@@ -299,6 +302,8 @@ impl Finishing<'_> {
                 .uneven(|row| sheet.rows[row].delivered())
                 .into_iter()
                 .collect(),
+            strays: voices.strays(&pair.target, |row| sheet.rows[row].delivered()),
+            voices,
             shown: Mutex::default(),
         };
 
@@ -499,10 +504,18 @@ impl Finishing<'_> {
         quality.redone = redone.sum();
         let book = Book::read(&sheet, |row| sheet.rows[row].delivered());
         agreed.name(book.rules(&agreed.covered()));
-        let uneven = sheet.uneven(|row| sheet.rows[row].delivered()).len();
-        if uneven > 0 {
-            quality.open.insert(FlawKind::Uneven, uneven);
-        }
+        let delivered = |row: usize| sheet.rows[row].delivered();
+        let voices = Voices::of(&sheet, self.scenes, &placed(self.scenes, &sheet));
+        let apart = [
+            (FlawKind::Uneven, sheet.uneven(delivered).len()),
+            (
+                FlawKind::Register,
+                voices.strays(&pair.target, delivered).len(),
+            ),
+        ];
+        quality
+            .open
+            .extend(apart.into_iter().filter(|(_, rows)| *rows > 0));
         let mut read_over: Vec<(&str, &str)> = Vec::new();
         let mut corrected: Vec<(&str, &str)> = Vec::new();
         for (at, row) in sheet.rows.iter().enumerate() {
@@ -574,6 +587,9 @@ struct Work<'w, 'a> {
     pass: Mutex<Pass>,
     /// Rows that say what others do in another way.
     uneven: HashMap<usize, Flaw>,
+    voices: Voices,
+    /// Rows that talk another way than the rest of their voice, and how.
+    strays: HashMap<usize, String>,
     /// The new texts a person was told of, by row.
     shown: Mutex<HashMap<usize, String>>,
 }
@@ -644,6 +660,7 @@ impl Work<'_, '_> {
             book,
             renames: &renames,
             together,
+            voices: &self.voices,
         };
         for round in 1..=ROUNDS {
             self.redo(&desk, round).await;
@@ -653,10 +670,7 @@ impl Work<'_, '_> {
         }
         let mut settled = desk.close(&self.pass());
         settled.declined = desk.declined(&self.pass(), &settled);
-        let text = |row: usize| match settled.changes.get(&row) {
-            Some(change) => Some(change.text.as_str()),
-            None => self.sheet.rows[row].delivered(),
-        };
+        let text = |row: usize| settled.text(self.sheet, row);
         let unmet = names::unmet(self.sheet, book, desk.agreed, &self.pass().names, text);
         settled.declined.extend(unmet);
         let mut named = HashSet::new();
@@ -713,6 +727,7 @@ impl Work<'_, '_> {
         if row.delivered().is_some() {
             let mut said = self.sheet.judge(at, agreed, text).messages();
             said.extend(self.uneven.get(&at).map(Flaw::to_string));
+            said.extend(self.strays.get(&at).cloned());
             said.extend(self.sheet.left_out(at, agreed, text));
             return said;
         }
@@ -826,6 +841,7 @@ impl Work<'_, '_> {
             book,
             renames: &none,
             together,
+            voices: &self.voices,
         };
         let desk = &desk;
         let mut queue = calls.into_iter();

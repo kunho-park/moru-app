@@ -1342,6 +1342,47 @@ async fn rows_of_a_series_end_alike() {
     assert_eq!(quality.open, BTreeMap::new());
 }
 
+/// A guide that is polite on most of its pages is so on all of them, also
+/// where a reviewer sees nothing wrong with a page.
+#[tokio::test]
+async fn a_guide_talks_one_way_on_all_its_pages() {
+    let rows = [
+        ("1", "The mill turns.", "방앗간이 돕니다."),
+        ("2", "The dam holds.", "둑이 버팁니다."),
+        ("3", "The weir leaks.", "보가 샙니다."),
+        ("4", "The wheel creaks.", "바퀴가 삐걱거립니다."),
+        ("5", "The grain is dry.", "곡식이 말랐다."),
+        ("6", "The flour is fine.", "밀가루가 곱습니다."),
+    ];
+    let keys: Vec<String> = rows
+        .iter()
+        .map(|(at, ..)| format!("mill.guide.page.text.{at}"))
+        .collect();
+    let sources: Vec<(&str, &str)> = keys
+        .iter()
+        .zip(rows)
+        .map(|(key, (_, source, _))| (key.as_str(), source))
+        .collect();
+    let files = [file("mods/mill.jar!/assets/mill/lang/en_us.json", &sources)];
+    let mut script = Script {
+        translated: rows
+            .iter()
+            .map(|(_, source, text)| (*source, *text))
+            .collect(),
+        ..Script::default()
+    };
+    let (dry, stray) = (rows[4].1, rows[4].2);
+    script.again.insert((dry, stray), "곡식이 말랐습니다.");
+    let root = tempfile::tempdir().unwrap();
+    let mut job = new_job(root.path(), options());
+    Cast::new(&script).finish(&mut job, &files).await;
+    let shown = shown_rows(&job);
+    assert_eq!(shown[&keys[4]].as_deref(), Some("곡식이 말랐습니다."));
+    let quality = Quality::load(&job).unwrap().unwrap();
+    assert_eq!(quality.open, BTreeMap::new());
+    assert_eq!(quality.redone, 1);
+}
+
 /// Reviewers who ask for this and that, right and wrong, and a merge model
 /// that sides with some of them: what they want is done, or on record with
 /// why not.

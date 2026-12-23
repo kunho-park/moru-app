@@ -553,7 +553,13 @@ async fn a_pack_emptied_since_its_check_says_so_and_lets_go_of_the_job() {
     fs::remove_file(lang).unwrap();
     let job = run(&wb, sharing(true)).await;
     assert!(
-        matches!(&job.now, Now::Needs { what: keeper::Need::Nothing, .. }),
+        matches!(
+            &job.now,
+            Now::Needs {
+                what: keeper::Need::Nothing,
+                ..
+            }
+        ),
         "{:?}",
         job.now
     );
@@ -610,7 +616,13 @@ async fn a_pack_that_changes_version_while_a_run_prepares_gets_nothing_sent() {
     });
     let job = run(&wb, Order::default()).await;
     assert!(
-        matches!(&job.now, Now::Needs { what: keeper::Need::Version, .. }),
+        matches!(
+            &job.now,
+            Now::Needs {
+                what: keeper::Need::Version,
+                ..
+            }
+        ),
         "{:?}",
         job.now
     );
@@ -1116,7 +1128,10 @@ async fn a_folder_without_a_name_is_shared_only_once_the_person_names_it() {
         assert!(done.auto_publish);
         wb.finish_due(now_ms()).await;
         let share = now(&wb, &done.id).after.unwrap().share;
-        assert_eq!((share.state, share.hold), ("waiting", Some(after::Hold::Name)));
+        assert_eq!(
+            (share.state, share.hold),
+            ("waiting", Some(after::Hold::Name))
+        );
         // Waiting longer names nothing.
         wb.finish_due(now_ms() + 1_000_000_000).await;
         assert!(now(&wb, &done.id).publication.is_none());
@@ -1214,7 +1229,11 @@ async fn the_bundled_tutorial_translates_and_saves_its_export() {
             ("done", "off", "off")
         );
         let export = wb.export_manifest(done.id).await.unwrap().unwrap();
-        assert!(export.files.iter().any(|file| file.ends_with(".zip")), "{:?}", export.files);
+        assert!(
+            export.files.iter().any(|file| file.ends_with(".zip")),
+            "{:?}",
+            export.files
+        );
     };
     tokio::select! {
         () = serve(model, "200 OK", "application/x-ndjson", echo_reply) => unreachable!(),

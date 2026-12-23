@@ -194,7 +194,11 @@ async fn a_packs_archive_is_written_out_and_a_missing_one_is_none() {
         download
             .reply_raw("307 Temporary Redirect", &[("Location", &object)], b"")
             .await;
-        storage.request().await.reply_raw("200 OK", &[], &body).await;
+        storage
+            .request()
+            .await
+            .reply_raw("200 OK", &[], &body)
+            .await;
         let missing = site.request().await;
         assert_eq!(missing.target, "/api/packs/pack-1/download?kind=overrides");
         missing

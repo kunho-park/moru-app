@@ -7,8 +7,8 @@ mod recommend;
 mod roles;
 
 pub use connections::ModelPair;
-pub(crate) use presets::check_saved as check_saved_presets;
 pub use presets::{PresetChoice, PresetResult, SavedPreset};
+pub(crate) use presets::{check_saved as check_saved_presets, is_fast};
 pub use roles::{Connections, Role};
 pub(crate) use roles::{compaction, fallbacks};
 
@@ -475,9 +475,9 @@ impl Workbench {
     }
 
     pub(crate) async fn provider_key(&self, provider: &str) -> Result<String, String> {
-        self.lookup_provider_key(provider)
-            .await?
-            .ok_or_else(|| format!("key-missing: Save an API key for {provider} in Settings first."))
+        self.lookup_provider_key(provider).await?.ok_or_else(|| {
+            format!("key-missing: Save an API key for {provider} in Settings first.")
+        })
     }
 
     pub(crate) async fn provider_key_ready(&self, provider: &str) -> Result<bool, String> {

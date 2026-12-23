@@ -5,7 +5,7 @@ pub use moru_core::glossary::filter::IndexedTerms as StaticTerms;
 use moru_core::glossary::harvest::{Harvest, translated_term};
 use moru_core::glossary::store::RunGlossary;
 use moru_core::glossary::{LangPair, TermRule};
-use moru_core::tm::{LOCAL_ORIGIN, Tm};
+use moru_core::tm::{LOCAL_ORIGIN, MANUAL_ORIGIN, REVIEWED_ORIGIN, Tm};
 use sha2::{Digest, Sha256};
 
 /// Only unanimous name translations in the installed pack become bindings.
@@ -174,6 +174,31 @@ impl TmMemory {
             LOCAL_ORIGIN,
             &[] as &[&str],
         )
+    }
+
+    /// [`TmMemory::remember`] for translations a reviewer read.
+    pub(crate) fn remember_reviewed<'a>(
+        &self,
+        pair: &LangPair,
+        translations: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<usize, moru_core::tm::TmError> {
+        self.tm.store_many(
+            pair,
+            translations,
+            &self.glossary_version,
+            REVIEWED_ORIGIN,
+            &[] as &[&str],
+        )
+    }
+
+    /// Whether `translated` was read by a reviewer when it was stored, or
+    /// written by a person. An unreadable memory remembers nothing.
+    pub(crate) fn is_reviewed(&self, pair: &LangPair, source: &str, translated: &str) -> bool {
+        self.tm
+            .origin_of(pair, source, translated, &self.glossary_version)
+            .is_ok_and(|origin| {
+                origin.is_some_and(|origin| origin == REVIEWED_ORIGIN || origin == MANUAL_ORIGIN)
+            })
     }
 }
 

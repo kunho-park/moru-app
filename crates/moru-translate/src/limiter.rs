@@ -25,6 +25,8 @@ struct State {
     maximum: usize,
     active: usize,
     successes: u32,
+    /// Every call that got through.
+    passed: u64,
     failures: u32,
     /// The first transport failure since the last success.
     failing_since: Option<Instant>,
@@ -82,6 +84,7 @@ impl AdaptiveLimiter {
                 maximum,
                 active: 0,
                 successes: 0,
+                passed: 0,
                 failures: 0,
                 failing_since: None,
                 opens_at: None,
@@ -130,6 +133,12 @@ impl AdaptiveLimiter {
             .map_or(Duration::ZERO, |since| since.elapsed())
     }
 
+    /// Calls that got through so far. A call that fails while this stands
+    /// still met what every other call meets.
+    pub fn passed(&self) -> u64 {
+        self.lock().passed
+    }
+
     /// How long until a throttling provider takes calls again.
     pub fn opens_in(&self) -> Option<Duration> {
         self.lock().opens_in()
@@ -161,12 +170,19 @@ impl AdaptiveLimiter {
         }
     }
 
+    /// A slot once `wait` is over.
+    pub async fn acquire_after(&self, wait: Duration) -> Permit<'_> {
+        tokio::time::sleep(wait).await;
+        self.acquire().await
+    }
+
     /// Returns whether what a throttled run shows changed: this was its
     /// first call to get through again, or it earned a slot back.
     pub fn record_success(&self) -> bool {
         let mut state = self.lock();
         let was_refused = state.failing_since.take().is_some();
         state.failures = 0;
+        state.passed += 1;
         let mut grew = false;
         if state.limit < state.maximum {
             state.successes += 1;

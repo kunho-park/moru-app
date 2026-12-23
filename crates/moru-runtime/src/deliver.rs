@@ -13,11 +13,12 @@ use moru_core::output::{self, FileOutput, OutputConfig, RowRule, mcmeta};
 use moru_core::scanner::{Scanner, minecraft_version, mod_category};
 use moru_core::text::{one_line, prefix};
 use moru_core::world;
-use moru_translate::job::RESULT_FILE;
+use moru_translate::job::{ModelUsage, RESULT_FILE};
 use moru_translate::review::{Review, ReviewFilter, Withheld};
 use moru_translate::scope::{self, FileWork};
 use moru_translate::{
-    EntryStatus, JobDir, JobRecord, LaneFile, Stats, UsageTotals, glossary_version, lane_files,
+    EntryStatus, JobDir, JobRecord, LaneFile, Role, Stats, UsageTotals, glossary_version,
+    lane_files,
 };
 use moru_web_client::{
     CancellationToken, CostStats, FileStats, ModBatchMetadata, ModBatchUpload, ModFiles, ModUpload,
@@ -309,9 +310,11 @@ fn prepare(
         }
         .into());
     }
+    // A job from before the pack's own files could be read for it knows no
+    // version to compare.
     if publish.is_some()
-        && minecraft_version::detect(root)
-            .is_some_and(|version| Some(&version) != record.options.minecraft_version.as_ref())
+        && let Some(translated) = &record.options.minecraft_version
+        && minecraft_version::detect(root).is_some_and(|version| version != *translated)
     {
         return Err(
             "The Minecraft version has changed. Translate the updated pack before publishing."
@@ -545,7 +548,7 @@ fn prepare(
         let mut roles = Vec::new();
         let (mut usage, mut cost) = (UsageTotals::default(), None);
         let attempts = job.checkpoint.usage_by_model().map_err(err)?;
-        for (role, name, spent) in spent_by_model(record, attempts) {
+        for (role, name, spent) in spent_by_role(record, attempts) {
             usage.add(&spent);
             let priced = list_price(&name, &spent);
             if let Some(priced) = priced {
@@ -618,16 +621,16 @@ fn prepare(
     })
 }
 
-/// The job's calls by the model each went to, with its role: a fallback's
-/// count for the fallback. A model only the term chain names is the term
-/// model's; every other one translates. Calls the journal names no model
-/// for are the job's model's: attempts journaled before they named it, and
-/// slow-mode batches, which only a chain's first model sends. Its row comes
-/// first, since the site takes the first translation row as the pack's
-/// model.
-fn spent_by_model(
+/// The job's calls by role and the model each went to: a fallback's count
+/// for the fallback. Attempts journaled before they said their role are the
+/// term model's when only its chain names their model, and translations
+/// otherwise. Calls the journal names no model for are the job's model's:
+/// attempts journaled before they named it, and slow-mode batches, which
+/// only a chain's first model sends. Its row comes first, since the site
+/// takes the first translation row as the pack's model.
+fn spent_by_role(
     record: &JobRecord,
-    attempts: Vec<(Option<String>, UsageTotals)>,
+    attempts: Vec<ModelUsage>,
 ) -> Vec<(StatsRole, String, UsageTotals)> {
     let options = &record.options;
     let translates =
@@ -636,25 +639,38 @@ fn spent_by_model(
         options.terms_model.as_deref() == Some(model)
             || options.terms_fallbacks.iter().any(|f| f.model == model)
     };
-    let mut models = vec![(record.model.clone(), UsageTotals::default())];
+    let mut spent = vec![(
+        Role::Translate,
+        record.model.clone(),
+        UsageTotals::default(),
+    )];
     let mut journaled = UsageTotals::default();
-    for (model, usage) in attempts {
+    for ModelUsage { model, role, usage } in attempts {
         journaled.add(&usage);
         let model = model.unwrap_or_else(|| record.model.clone());
-        match models.iter_mut().find(|(name, _)| *name == model) {
-            Some((_, total)) => total.add(&usage),
-            None => models.push((model, usage)),
+        let role = role.unwrap_or(if !translates(&model) && terms(&model) {
+            Role::Terms
+        } else {
+            Role::Translate
+        });
+        match spent
+            .iter_mut()
+            .find(|(of, name, _)| *of == role && *name == model)
+        {
+            Some((_, _, total)) => total.add(&usage),
+            None => spent.push((role, model, usage)),
         }
     }
     // What the record counts beyond the attempts: the slow-mode batches.
-    models[0].1.add(&record.usage.since(&journaled));
-    models
+    spent[0].2.add(&record.usage.since(&journaled));
+    spent
         .into_iter()
-        .map(|(model, usage)| {
-            let role = if !translates(&model) && terms(&model) {
-                StatsRole::Terms
-            } else {
-                StatsRole::Translate
+        .map(|(role, model, usage)| {
+            let role = match role {
+                Role::Translate => StatsRole::Translate,
+                Role::Terms => StatsRole::Terms,
+                Role::Review => StatsRole::Review,
+                Role::Merge => StatsRole::ReviewMerge,
             };
             (role, model, usage)
         })
@@ -2113,6 +2129,43 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_on_another_game_version_is_not_published_unless_the_job_never_knew_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = installable_job(&temp, true);
+        fs::write(
+            Path::new(&job.record.modpack).join("manifest.json"),
+            br#"{"manifestType":"minecraftModpack","minecraft":{"version":"1.21.1"}}"#,
+        )
+        .unwrap();
+        let publish = |job: &JobDir| {
+            let mut metadata = PackMetadata {
+                modpack_name: "Fixture".into(),
+                ..PackMetadata::default()
+            };
+            let options = ManualExportOptions::default();
+            prepare(
+                job,
+                temp.path(),
+                Some(&mut metadata),
+                options,
+                &names(),
+                None,
+            )
+            .map(|_| ())
+        };
+        job.record.options.minecraft_version = Some("1.20.1".into());
+        assert!(
+            publish(&job)
+                .unwrap_err()
+                .contains("Minecraft version has changed")
+        );
+        // 2.0 could not read every launcher's files, so this is news to the
+        // job and not a change of the pack.
+        job.record.options.minecraft_version = None;
+        assert_eq!(publish(&job), Ok(()));
+    }
+
+    #[test]
     fn newly_unsupported_saved_rows_and_all_excluded_jobs_cannot_publish() {
         let temp = tempfile::tempdir().unwrap();
         let job = installable_job(&temp, true);
@@ -2136,13 +2189,6 @@ mod tests {
         metadata.modpack_version = Some(r"C:\Users\local\instance".into());
         assert!(publish(&mut metadata).contains("not a local path"));
         metadata.modpack_version = None;
-        fs::write(
-            root.join("manifest.json"),
-            br#"{"manifestType":"minecraftModpack","minecraft":{"version":"1.21.1"}}"#,
-        )
-        .unwrap();
-        assert!(publish(&mut metadata).contains("Minecraft version has changed"));
-        fs::remove_file(root.join("manifest.json")).unwrap();
         fs::write(
             root.join("mods/both.jar"),
             write_zip(&[EXCLUDED_BOOK]).unwrap(),

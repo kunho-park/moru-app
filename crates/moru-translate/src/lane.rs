@@ -32,7 +32,7 @@ use moru_core::world;
 use moru_llm::StopReason;
 use serde::{Deserialize, Serialize};
 
-use crate::budget::RunModel;
+use crate::budget::{Role, RunModel};
 use crate::graph::{GraphFile, SIBLING_CONTEXT_HEADER, TranslationGraph, is_name_entry};
 use crate::job::{
     Checkpoint, CheckpointState, JobControl, JobOptions, Pause, PauseReason, UsageTotals,
@@ -43,14 +43,14 @@ use crate::model::fallback::ModelSwitch;
 use crate::model::{BoxFuture, TranslationModel};
 use crate::previous::Previous;
 use crate::prompt::{self, Prompts, Tier};
-use crate::review::Held;
+use crate::review::{FindingCategory, Held};
 use crate::rules::{self, Candidate, LabelRules};
 use crate::slow::{Drive, Slow, SlowTask};
 use crate::sources::{TermSource, TmMemory, covering_rule};
 use crate::terms::desk::Desk;
 use crate::terms::ledger::LedgerView;
 use crate::terms::{TermLog, TermMessage};
-use crate::throttle;
+use crate::throttle::{self, Dropped};
 use crate::translator::{
     BatchAnswer, CallError, Pace, Refusals, Translator, WorkerEvents, classify,
 };
@@ -179,7 +179,7 @@ pub struct Stats {
 }
 
 impl Stats {
-    fn of(
+    pub(crate) fn of(
         entries: &[EntryResult],
         files: usize,
         left_out: usize,
@@ -254,6 +254,16 @@ pub enum WorkerStage {
     Unchanged,
     /// The job's label rules, settled before the first wave.
     Rules,
+    /// Getting to know the pack before the first row.
+    Brief,
+    /// Settling the vocabulary.
+    Terms,
+    /// Reading the translation over.
+    Review,
+    /// Settling a name reviewers want called something else.
+    Merge,
+    /// Translating again what a check or a reviewer refused.
+    Redo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -341,6 +351,7 @@ pub enum LaneEvent {
         samples: Vec<ReplySample>,
     },
     EntryDone {
+        file: String,
         key: String,
         source: String,
         translated: String,
@@ -349,6 +360,19 @@ pub enum LaneEvent {
         file: String,
         key: String,
         errors: Vec<String>,
+    },
+    /// The review changed a row, from `before` (`None`: it had no
+    /// translation) to `after`. Told again when a name settled later changes
+    /// it once more.
+    Corrected {
+        file: String,
+        key: String,
+        source: String,
+        before: Option<String>,
+        after: String,
+        category: FindingCategory,
+        /// The reviewer's words, in the target language.
+        reason: Option<String>,
     },
     /// Cumulative usage of this run, after every call.
     Usage {
@@ -639,7 +663,7 @@ impl<'a> Lane<'a> {
                 config.transport.backoff_max,
             ),
             config,
-            model: RunModel::new(model, control),
+            model: RunModel::new(model, Role::Translate, control),
             // A remote batch has no first call to warm the cache with.
             warmup: Warmup::new(slow.is_none() && warmup::needed(&model_id)),
             model_id,
@@ -1052,7 +1076,9 @@ impl<'a> Lane<'a> {
 
     /// One guarded module call. Output failures split the batch; transport
     /// failures shrink admission and retry the same batch, since splitting
-    /// would double the load that caused them.
+    /// would double the load that caused them. Only a batch whose own tries
+    /// are spent is split for them too, so one row a server chokes on fails
+    /// alone; a server out of reach pauses the run ([`throttle::dropped`]).
     fn translate_batch<'b>(
         &'b self,
         file: &'b str,
@@ -1071,8 +1097,9 @@ impl<'a> Lane<'a> {
                 Some(source) => answer_refusals(rule, file, key, &source[key], answer),
                 None => Vec::new(),
             };
-            let mut transport = None;
-            for attempt in 0..=policy.max_retries {
+            let mut passed = self.limiter.passed();
+            let (mut tries, mut unavailable) = (0, false);
+            loop {
                 if self.stopping() {
                     return BatchResult::unsent(batch);
                 }
@@ -1125,7 +1152,7 @@ impl<'a> Lane<'a> {
                     result = run => result,
                 };
                 drop(slot);
-                match result {
+                let (rate_limited, reached) = match result {
                     Ok((translations, failed)) => {
                         // Repairs are new requests. If admission closed after
                         // a partial reply, retain usable paid rows and leave
@@ -1150,52 +1177,52 @@ impl<'a> Lane<'a> {
                     Err(CallError::Transport {
                         rate_limited: true, ..
                     }) if task.is_none() => return BatchResult::unsent(batch),
-                    Err(CallError::Transport { rate_limited, .. }) => {
-                        transport = Some(rate_limited)
-                    }
-                    Err(CallError::Output(_)) => transport = None,
-                }
-                let Some(rate_limited) = transport else {
-                    break;
+                    Err(CallError::Transport {
+                        rate_limited,
+                        reached,
+                        ..
+                    }) => (rate_limited, reached),
+                    Err(CallError::Output(_)) => break,
                 };
-                let delay = self.limiter.record_transport_failure();
-                if rate_limited && self.limiter.failing_for() >= policy.capacity_give_up {
-                    // A round's requests, throttled one by one with nothing
-                    // getting through.
-                    self.interrupt(Pause {
-                        reason: PauseReason::RateLimit,
-                        resume_at_ms: None,
-                        detail: String::new(),
-                    });
-                    return BatchResult::unsent(batch);
-                }
-                if attempt == policy.max_retries {
-                    break;
-                }
+                let dropped = throttle::dropped(&self.limiter, &mut passed, reached, policy);
+                let delay = match dropped {
+                    Dropped::WithTheRest(delay) => delay,
+                    Dropped::Alone(delay) => {
+                        tries += 1;
+                        if tries > policy.max_retries {
+                            unavailable = true;
+                            break;
+                        }
+                        delay
+                    }
+                    Dropped::Pause(pause) => {
+                        self.interrupt(Pause {
+                            // A round's requests, throttled one by one.
+                            reason: if rate_limited {
+                                PauseReason::RateLimit
+                            } else {
+                                pause.reason
+                            },
+                            ..pause
+                        });
+                        return BatchResult::unsent(batch);
+                    }
+                };
                 // Back off without holding a slot.
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
                     () = self.control.stopped() => return BatchResult::unsent(batch),
                 }
             }
-            if transport.is_some() {
-                return BatchResult {
-                    failed: batch
-                        .keys()
-                        .map(|key| {
-                            (
-                                key.clone(),
-                                vec!["provider unavailable after retries".into()],
-                            )
-                        })
-                        .collect(),
-                    ..BatchResult::default()
-                };
-            }
             if batch.len() == 1 {
                 let key = batch.keys().next().cloned().unwrap_or_default();
+                let error = if unavailable {
+                    "provider unavailable after retries"
+                } else {
+                    "no usable model answer"
+                };
                 return BatchResult {
-                    failed: IndexMap::from([(key, vec!["no usable model answer".into()])]),
+                    failed: IndexMap::from([(key, vec![error.into()])]),
                     ..BatchResult::default()
                 };
             }
@@ -1436,6 +1463,7 @@ impl<'a> Lane<'a> {
                             let count = self.fresh.fetch_add(1, Ordering::SeqCst) + 1;
                             if count % ENTRY_TICKER_INTERVAL == 1 {
                                 self.emit(LaneEvent::EntryDone {
+                                    file: prepared.rel.clone(),
                                     key: key.clone(),
                                     source: source.chars().take(TICKER_TEXT_LIMIT).collect(),
                                     translated: restored.chars().take(TICKER_TEXT_LIMIT).collect(),

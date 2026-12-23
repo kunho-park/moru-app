@@ -6,8 +6,9 @@ use std::collections::HashSet;
 use std::mem;
 
 use moru_core::scanner::normalize_mod_id;
+use moru_translate::budget::Work;
 use moru_translate::previous::{self, Previous, Source};
-use moru_translate::scope::{FileWork, Unit};
+use moru_translate::scope::Unit;
 use moru_translate::{LeftOut, Scope};
 
 use super::*;
@@ -21,6 +22,7 @@ pub(crate) struct Scanned {
     folder: PathBuf,
     pair: LangPair,
     pub(super) scan: Scan,
+    pub(super) scope: Scope,
     /// What an earlier version's translation keeps, over the whole pack.
     previous: Option<Previous>,
 }
@@ -48,10 +50,13 @@ pub struct ScopePreview {
     files: usize,
     entries: usize,
     existing: usize,
+    /// Lines to translate, those an earlier version keeps included.
     pending: usize,
     left_out: LeftView,
-    offers: Vec<super::quotes::Offer>,
+    /// What an earlier version's translation keeps of them.
     previous: Option<PreviousPreview>,
+    /// What translating the rest comes to with each preset.
+    offers: Vec<super::quotes::Offer>,
 }
 
 /// A job's pack by mod and kind, with what the job leaves out of it.
@@ -62,19 +67,6 @@ pub struct JobScope {
     left_out: LeftView,
     /// Lines a resumed run would send with this choice.
     pending: usize,
-}
-
-impl ScanWork {
-    fn add(&mut self, work: &FileWork) {
-        let bytes = work.bytes + work.lines * LINE_FRAMING;
-        self.existing += work.existing;
-        self.pending += work.lines;
-        self.batches += work
-            .lines
-            .div_ceil(DEFAULT_BATCH_SIZE)
-            .max(bytes.div_ceil(DEFAULT_MAX_BATCH_CHARS));
-        self.bytes += bytes;
-    }
 }
 
 impl Scan {
@@ -91,18 +83,19 @@ impl Scan {
         let parted =
             moru_translate::scope::part(&self.mods, &self.target, &mut options, files, unsupported);
         let left: HashSet<&str> = parted.left.iter().map(|file| file.path.as_str()).collect();
-        let mut work = ScanWork {
-            entries: parted.files.iter().map(|file| file.source.len()).sum(),
-            ..ScanWork::default()
+        let mut lines = Lines {
+            all: parted.files.iter().map(|file| file.source.len()).sum(),
+            ..Lines::default()
         };
         for unit in &self.units {
             for file in &unit.files {
                 if left.is_empty() || !left.contains([&*unit.root, &*file.path].concat().as_str()) {
-                    work.add(&file.work);
+                    lines.existing += file.work.existing;
+                    lines.pending += file.work.lines;
                 }
             }
         }
-        self.work = work;
+        self.lines = lines;
         self.files = parted.files;
         self.unsupported = parted.unsupported;
         self.left = parted.left;
@@ -118,21 +111,16 @@ impl Scan {
 
 impl Workbench {
     /// `scan` as the start page keeps it, with the scope it starts from.
-    pub(super) fn keep_scanned(
-        &self,
-        folder: PathBuf,
-        pair: LangPair,
-        mut scan: Scan,
-    ) -> (Scanned, Scope) {
+    pub(super) fn keep_scanned(&self, folder: PathBuf, pair: LangPair, mut scan: Scan) -> Scanned {
         let scope = self.first_scope(&folder, &pair, &scan);
         scan.rescope(Some(&scope));
-        let scanned = Scanned {
+        Scanned {
             folder,
             pair,
             scan,
+            scope,
             previous: None,
-        };
-        (scanned, scope)
+        }
     }
 
     /// What a new job of the pack leaves out unless the person says
@@ -182,38 +170,34 @@ impl Workbench {
         blocking(move || {
             let mut kept = lock(&this.0.scanned);
             let scanned = this.scanned(&mut kept, &folder, &pair)?;
-            let scope = scope.normalized();
-            scanned.scan.rescope(Some(&scope));
-            let (files, entries, existing, pending) = scanned.scan.counts();
-            let offers = this.offers(&scanned.scan, &scanned.pair);
-            Ok(ScopePreview {
-                files,
-                entries,
-                existing,
-                pending,
-                left_out: (&scanned.scan.left_out).into(),
-                offers,
-                previous: this.previous_preview(scanned),
-                scope,
-            })
+            scanned.scope = scope.normalized();
+            scanned.scan.rescope(Some(&scanned.scope));
+            Ok(this.preview(scanned))
         })
         .await
     }
 
-    /// What the earlier translation in `scanned` keeps of its scope; `None`
-    /// when it keeps nothing.
-    fn previous_preview(&self, scanned: &mut Scanned) -> Option<PreviousPreview> {
-        let previous = scanned.previous.as_ref()?;
-        scanned.scan.leave_out(previous, &scanned.pair.target);
-        let (reused, translate) = (scanned.scan.work.reused, scanned.scan.work.pending);
-        (reused > 0).then(|| {
-            PreviousPreview::new(
-                reused,
-                translate,
-                previous.sources.clone(),
-                self.offers(&scanned.scan, &scanned.pair),
-            )
-        })
+    fn preview(&self, scanned: &Scanned) -> ScopePreview {
+        let scan = &scanned.scan;
+        let (files, entries, existing, pending) = scan.counts();
+        let previous = scanned.previous.as_ref();
+        ScopePreview {
+            scope: scanned.scope.clone(),
+            files,
+            entries,
+            existing,
+            pending,
+            left_out: (&scan.left_out).into(),
+            previous: previous.and_then(|previous| {
+                let reused = scan.kept_by(previous, &scanned.pair.target);
+                (reused > 0).then(|| PreviousPreview {
+                    reused,
+                    translate: pending - reused,
+                    sources: previous.sources.clone(),
+                })
+            }),
+            offers: self.offers(scan, &scanned.pair, previous),
+        }
     }
 
     /// The kept scan of `folder`, made now when the last one was of another
@@ -231,7 +215,7 @@ impl Workbench {
             let scan = self
                 .scan_current(folder, pair, None, None, &|_| {})?
                 .expect("uninterrupted scan");
-            *kept = Some(self.keep_scanned(folder.to_owned(), pair.clone(), scan).0);
+            *kept = Some(self.keep_scanned(folder.to_owned(), pair.clone(), scan));
         }
         Ok(kept.as_mut().expect("kept above"))
     }
@@ -242,13 +226,13 @@ impl Workbench {
         folder: &Path,
         pair: &LangPair,
         sources: &[Source],
-    ) -> Result<Option<PreviousPreview>, String> {
+    ) -> Result<Option<ScopePreview>, String> {
         let mut kept = lock(&self.0.scanned);
         let scanned = self.scanned(&mut kept, folder, pair)?;
         let naming = previous::naming(&path_text(folder), pair, scanned.scan.version.as_deref());
         // Over the whole pack, so what is put back later finds its rows too.
         scanned.previous = Previous::decide(sources, scanned.scan.everything(), &naming, || false);
-        Ok(self.previous_preview(scanned))
+        Ok(Some(self.preview(scanned)).filter(|preview| preview.previous.is_some()))
     }
 
     /// The pack of a job that is not running, by mod and kind.
@@ -258,11 +242,10 @@ impl Workbench {
             let _lease = this.lease(&id, None)?;
             let job = this.open_job(&id)?;
             let scan = this.scan_job(&job, job.record.options.scope.as_ref())?;
-            let left = this.rest_of(&job, &scan)?;
             Ok(JobScope {
+                pending: lines_left(&job, &scan)?,
                 scope: job.record.options.scope.unwrap_or_default(),
                 left_out: (&scan.left_out).into(),
-                pending: left.pending,
                 units: scan.units,
             })
         })
@@ -291,9 +274,7 @@ impl Workbench {
             }
             let scan = this.scan_job(&job, Some(&scope))?;
             require_files(&scan)?;
-            if job.record.state == JobState::Completed
-                && this.rest_of(&job, &scan)?.pending > 0
-            {
+            if job.record.state == JobState::Completed && lines_left(&job, &scan)? > 0 {
                 return Err(NEEDS_RUN.into());
             }
             job.record.options.scope = Some(scope);
@@ -313,19 +294,12 @@ impl Workbench {
             .scan_current(folder, &pair, scope, None, &|_| {})?
             .expect("uninterrupted scan"))
     }
+}
 
-    /// What a run of `job` over `scan` would still send.
-    fn rest_of(&self, job: &JobDir, scan: &Scan) -> Result<ScanWork, String> {
-        let previous = Previous::load(&job.dir)
-            .map_err(detail)?
-            .unwrap_or_default();
-        let journal = job
-            .checkpoint
-            .exists()
-            .then(|| job.checkpoint.load())
-            .flatten();
-        Ok(scan.rest(job, &previous, journal.as_ref()))
-    }
+/// Lines a run of `job` over `scan` would still send.
+fn lines_left(job: &JobDir, scan: &Scan) -> Result<usize, String> {
+    let work = Work::left(job, &scan.files, &scan.scenes).map_err(detail)?;
+    Ok(work.rows)
 }
 
 #[cfg(test)]

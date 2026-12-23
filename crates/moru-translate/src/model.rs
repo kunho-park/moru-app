@@ -441,17 +441,29 @@ pub fn echo(messages: &Messages) -> Reply {
     )
 }
 
-/// Shares one scripted model between a job and the test that inspects it.
-impl TranslationModel for Arc<ScriptedModel> {
+/// One connected model for several roles of a job.
+impl<T: TranslationModel + ?Sized> TranslationModel for Arc<T> {
     fn id(&self) -> String {
-        self.as_ref().id()
+        (**self).id()
     }
 
     fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage> {
-        self.as_ref().complete(request)
+        (**self).complete(request)
+    }
+
+    fn take_switches(&self) -> Vec<fallback::ModelSwitch> {
+        (**self).take_switches()
     }
 
     fn ceiling_usd(&self, request: &Request) -> f64 {
-        self.as_ref().ceiling_usd(request)
+        (**self).ceiling_usd(request)
+    }
+
+    fn metered(&self) -> bool {
+        (**self).metered()
+    }
+
+    fn batches(&self) -> Option<Arc<dyn crate::slow::RemoteBatches>> {
+        (**self).batches()
     }
 }

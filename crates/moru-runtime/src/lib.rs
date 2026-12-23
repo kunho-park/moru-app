@@ -9,7 +9,7 @@ pub mod originals;
 
 use std::path::{Path, PathBuf};
 
-use moru_core::glossary::{GlossaryStore, LangPair, TermRule, store::RunGlossary};
+use moru_core::glossary::{GlossaryStore, LangPair, store::RunGlossary};
 use moru_core::tm::Tm;
 use moru_translate::JobDir;
 
@@ -18,6 +18,7 @@ pub use deliver::{
     PendingMods, PublishError, export_job, export_job_with_options, publish_job,
 };
 pub use map::{MapExport, export_map, map_copy_path};
+pub use moru_translate::JobGlossary;
 
 pub fn default_data_dir() -> Result<PathBuf, String> {
     let env = |name: &str| {
@@ -99,25 +100,12 @@ pub fn job_glossary_controlled(
     files: &[moru_translate::LaneFile],
     stop: impl Fn() -> bool,
 ) -> Result<Option<RunGlossary>, String> {
-    match prepare_job_glossary_controlled(data, job, offline, files, &stop)? {
-        None => Ok(None),
-        Some(JobGlossary::Saved(saved)) => Ok(Some(saved)),
-        Some(JobGlossary::Fresh { terms, version }) => {
-            save_job_glossary_controlled(job, terms, version.as_deref(), Vec::new(), &stop)
-        }
-    }
-}
-
-/// A job's glossary before a run saves it.
-pub enum JobGlossary {
-    /// What an earlier run of the job saved, verbatim: its memory key.
-    Saved(RunGlossary),
-    /// A fresh job's: the person's, the game's and the pack's own terms,
-    /// not saved until its curation adds what it decided.
-    Fresh {
-        terms: RunGlossary,
-        version: Option<String>,
-    },
+    let Some(glossary) = prepare_job_glossary_controlled(data, job, offline, files, &stop)? else {
+        return Ok(None);
+    };
+    glossary
+        .keep(job, Vec::new(), stop)
+        .map_err(|error| error.to_string())
 }
 
 /// The saved glossary on resume; otherwise the fresh one, unsaved. The names
@@ -166,25 +154,6 @@ pub fn prepare_job_glossary_controlled<'a>(
         .index()
         .prepare(&stop)
         .then_some(JobGlossary::Fresh { terms, version }))
-}
-
-/// Add what curation decided to a fresh glossary and save it as the job's:
-/// from here on its fingerprint keys the job's memory.
-pub fn save_job_glossary_controlled(
-    job: &JobDir,
-    mut terms: RunGlossary,
-    version: Option<&str>,
-    curated: Vec<TermRule>,
-    stop: impl Fn() -> bool,
-) -> Result<Option<RunGlossary>, String> {
-    terms.append_harvested(curated);
-    if !terms.index().prepare(&stop) {
-        return Ok(None);
-    }
-    let saved = job
-        .save_glossary_controlled(terms.rules(), version, &stop)
-        .map_err(|e| e.to_string())?;
-    Ok(saved.then_some(terms))
 }
 
 #[cfg(test)]
@@ -292,9 +261,10 @@ mod tests {
         )
         .unwrap();
         let pair = LangPair::new("zz_zz", "ko_kr");
-        let Some(JobGlossary::Fresh { terms, version }) =
-            prepare_job_glossary_controlled(dir.path(), &job, true, &[], || false).unwrap()
-        else {
+        let fresh = prepare_job_glossary_controlled(dir.path(), &job, true, &[], || false)
+            .unwrap()
+            .unwrap();
+        let JobGlossary::Fresh { terms, .. } = &fresh else {
             panic!("a new job has no saved glossary");
         };
         assert!(!job.dir.join("glossary.json").exists());
@@ -304,10 +274,7 @@ mod tests {
             "폭풍 망치",
             TermOrigin::Extracted,
         )];
-        let saved =
-            save_job_glossary_controlled(&job, terms, version.as_deref(), curated, || false)
-                .unwrap()
-                .unwrap();
+        let saved = fresh.keep(&job, curated, || false).unwrap().unwrap();
         let after = moru_translate::glossary_version(saved.rules());
         assert_ne!(before, after);
         let tm = open_memory(dir.path()).unwrap();

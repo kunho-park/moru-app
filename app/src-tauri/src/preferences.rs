@@ -105,7 +105,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::jobs::Preset;
+    use moru_translate::Preset;
 
     /// The names 2.0.1 accepts; it refuses the file for any other.
     const V2_0: [&str; 21] = [
@@ -164,9 +164,8 @@ mod tests {
         saved.write(&path).unwrap();
 
         let file: Value = read_json(&path).unwrap().unwrap();
-        let names = |value: &Value| -> Vec<String> {
-            value.as_object().unwrap().keys().cloned().collect()
-        };
+        let names =
+            |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
         for name in names(&file["settings"]) {
             assert!(V2_0.contains(&name.as_str()), "{name} belongs in LATER");
         }

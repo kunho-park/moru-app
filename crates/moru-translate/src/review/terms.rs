@@ -66,7 +66,6 @@ impl Review<'_> {
             ));
         }
         let state = snapshot.journal.replay()?;
-        state.check_bases(&snapshot.files)?;
         let mut preview = ReviewPreview::new(&snapshot.record);
         preview.term = Some(term.clone());
         visit_scope(&snapshot.files, rows, |file, key, base| {

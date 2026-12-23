@@ -23,7 +23,7 @@ use super::{
     CHUNK_RETRIES, CHUNK_SIZE, LedgerEntry, LedgerOrigin, MAX_CANDIDATES, MessageKind, Recipient,
     Sender, TermLog, TermMessage, post,
 };
-use crate::budget::RunModel;
+use crate::budget::{Role, RunModel};
 use crate::job::{
     JobControl, JobDir, JobError, JobState, LedgerCall, Pause, UsageTotals, write_record,
 };
@@ -32,7 +32,7 @@ use crate::limiter::AdaptiveLimiter;
 use crate::model::{self, TranslationModel};
 use crate::prompt::{self, CurateInputs, CuratedRule, Tier};
 use crate::run::checkpoint_header;
-use crate::throttle;
+use crate::throttle::{self, Dropped};
 use crate::translator::{CallError, classify};
 use crate::warmup::{self, Warmup};
 
@@ -273,7 +273,7 @@ async fn curate_chunks(
     let meter = control.meter();
     meter.attach(&job.checkpoint);
     let curator = Curator {
-        model: RunModel::new(run.model, control),
+        model: RunModel::new(run.model, Role::Terms, control),
         warmup: Warmup::new(warmup::needed(&model_id)),
         model_id,
         session: &job.record.id,
@@ -398,7 +398,9 @@ impl Curator<'_> {
             .map(|(i, candidate)| (i.to_string(), candidate.term.as_str()));
         let existing = glossary_section(self.base.index().select(texts), Vec::new());
         let mut feedback = String::new();
-        for _ in 0..=CHUNK_RETRIES {
+        let (mut tries, mut passed) = (0, self.limiter.passed());
+        while tries <= CHUNK_RETRIES {
+            tries += 1;
             if self.control.is_stopping() {
                 return None;
             }
@@ -466,8 +468,20 @@ impl Curator<'_> {
                     return None;
                 }
                 Err(CallError::Aborted) => return None,
-                Err(CallError::Transport { .. }) => {
-                    let delay = self.limiter.record_transport_failure();
+                Err(CallError::Transport { reached, .. }) => {
+                    let dropped =
+                        throttle::dropped(&self.limiter, &mut passed, reached, self.policy);
+                    let delay = match dropped {
+                        Dropped::Alone(delay) => delay,
+                        Dropped::WithTheRest(delay) => {
+                            tries -= 1;
+                            delay
+                        }
+                        Dropped::Pause(pause) => {
+                            self.stop_for(pause);
+                            return None;
+                        }
+                    };
                     tokio::select! {
                         () = tokio::time::sleep(delay) => {}
                         () = self.control.stopped() => return None,

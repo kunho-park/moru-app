@@ -649,11 +649,9 @@ impl Workbench {
 
     async fn prepare_publication(&self, job: &JobDir) -> Result<PackMetadata, Unshared> {
         if self.is_example(job) || self.is_mock(job) {
-            return Err(
-                "Tutorial and scripted test jobs cannot be published."
-                    .to_owned()
-                    .into(),
-            );
+            return Err("Tutorial and scripted test jobs cannot be published."
+                .to_owned()
+                .into());
         }
         if job.record.state != JobState::Completed {
             return Err("Only completed jobs can be published.".to_owned().into());

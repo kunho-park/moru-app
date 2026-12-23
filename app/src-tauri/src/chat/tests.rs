@@ -441,7 +441,8 @@ fn lang(pack: &Path, entries: Value) {
     fs::write(lang.join("en_us.json"), entries.to_string()).unwrap();
 }
 
-/// A local Ollama model that translates every entry it is sent.
+/// A local Ollama model that translates every entry it is sent and finds
+/// nothing wrong with it.
 async fn translator(server: TcpListener, calls: Arc<Mutex<usize>>) {
     loop {
         let (mut socket, _) = server.accept().await.unwrap();
@@ -454,8 +455,7 @@ async fn translator(server: TcpListener, calls: Arc<Mutex<usize>>) {
             json!({"term_rules": []})
         } else if user.contains("[[ ## questions ## ]]") {
             json!({"answers": {}})
-        } else {
-            let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
+        } else if let Some((_, entries)) = user.split_once("[[ ## entries ## ]]\n") {
             let entries: Value = serde_json::from_str(entries.lines().next().unwrap()).unwrap();
             let translations: serde_json::Map<String, Value> = entries
                 .as_object()
@@ -464,6 +464,8 @@ async fn translator(server: TcpListener, calls: Arc<Mutex<usize>>) {
                 .map(|key| (key.clone(), Value::from("지도 열기")))
                 .collect();
             json!({"translations": translations})
+        } else {
+            json!({"lines": [], "names": []})
         };
         let reply = format!(
             "{}\n",
@@ -592,13 +594,9 @@ async fn a_path_is_refused_and_a_path_shaped_id_attaches_nothing() {
         ScriptedTurn::text("I can only attach installed packs."),
     ]);
     let log = Arc::new(Mutex::new(Vec::new()));
-    converse(
-        &wb,
-        &model,
-        window(&wb, log.clone(), act(None)),
-    )
-    .await
-    .unwrap();
+    converse(&wb, &model, window(&wb, log.clone(), act(None)))
+        .await
+        .unwrap();
 
     let log = log.lock().unwrap().clone();
     assert_eq!(log.len(), 3, "{log:?}");
@@ -647,13 +645,9 @@ async fn text_from_a_pack_reaches_the_model_only_as_escaped_data() {
         ScriptedTurn::text("One row failed."),
     ]);
     let log = Arc::new(Mutex::new(Vec::new()));
-    converse(
-        &wb,
-        &model,
-        window(&wb, log, act(Some("demo".into()))),
-    )
-    .await
-    .unwrap();
+    converse(&wb, &model, window(&wb, log, act(Some("demo".into()))))
+        .await
+        .unwrap();
 
     let text = result_text(&model, 1);
     assert!(!text.contains('<') && !text.contains('>'), "{text}");

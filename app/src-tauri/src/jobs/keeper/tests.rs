@@ -1,13 +1,12 @@
 use std::collections::BTreeSet;
 
-use super::super::budget::RunBudget;
 use super::super::fixtures::{
     Answer, Heard, ModelServer, Refusal, Told, events, go_on, listen, open, open_told, run,
     unpriced, write_pack,
 };
 use super::super::order::{Approved, LIMIT_UNHELD, NEEDS_APPROVAL, PRICE_UNSEEN};
+use super::super::quotes::Pays;
 use super::*;
-use crate::jobs::ScanWork;
 
 /// Bills money at a price nobody knows.
 const PAID: &str = "custom/fixture";
@@ -274,7 +273,10 @@ async fn the_switches_decide_the_jobs_own_before_the_settings() {
     let limit = Now::Paused {
         why: Some(PauseReason::Quota),
     };
-    assert_eq!((paused.job().now, paused.job().goes_on), (limit.clone(), false));
+    assert_eq!(
+        (paused.job().now, paused.job().goes_on),
+        (limit.clone(), false)
+    );
     assert_eq!(paused.after(HOUR_MS).await, (false, 0));
 
     // On for this job, off again, then on.
@@ -366,35 +368,41 @@ async fn a_reached_cap_waits_for_a_new_one() {
 
 #[test]
 fn a_run_holds_to_the_cap_that_was_shown_whatever_it_costs_now() {
-    let budget = |cap: Option<f64>, unknown: bool| RunBudget {
-        work: ScanWork::default(),
-        estimate: None,
-        spent: 1.5,
-        unpriced_model: unknown.then(|| "custom/fixture".to_owned()),
-        cap,
+    let quote = |cap_usd: Option<f64>, unknown: bool| Quote {
+        lines: 10,
+        pays: if cap_usd.is_some() {
+            Pays::Money
+        } else {
+            Pays::Plan
+        },
+        expected_usd: None,
+        cap_usd,
+        spent_usd: 1.5,
+        unpriced: unknown.then(|| "custom/fixture".to_owned()),
+        minutes: None,
+        asks_first: false,
     };
     let shown = |cap_usd, unpriced| Approved::new(SeenPrice { cap_usd, unpriced }, None);
 
     // What is left is thought to cost more now: the cap stays, and it says so.
     let mut approved = shown(Some(2.0), false);
-    let held = approved.hold(budget(Some(9.0), false)).unwrap();
-    assert_eq!(held.budget().cap_usd(), Some(2.0));
+    assert_eq!(approved.hold(&quote(Some(9.0), false)), Ok(Some(2.0)));
     assert_eq!(approved.over_usd, Some(9.0));
-    let held = approved.hold(budget(Some(1.8), false)).unwrap();
-    assert_eq!((held.cap, approved.over_usd), (Some(2.0), None));
+    assert_eq!(approved.hold(&quote(Some(1.8), false)), Ok(Some(2.0)));
+    assert_eq!(approved.over_usd, None);
     // Nothing bills any more: nothing to hold.
-    assert_eq!(approved.hold(budget(None, false)).unwrap().cap, None);
+    assert_eq!(approved.hold(&quote(None, false)), Ok(None));
 
     // Money nobody was told about: a model without a price, or a run that
     // was free when it was started.
     for (mut approved, now) in [
-        (shown(Some(2.0), false), budget(Some(2.0), true)),
-        (shown(None, false), budget(Some(0.1), false)),
+        (shown(Some(2.0), false), quote(Some(2.0), true)),
+        (shown(None, false), quote(Some(0.1), false)),
     ] {
-        assert_eq!(approved.hold(now).err().as_deref(), Some(NEEDS_APPROVAL));
+        assert_eq!(approved.hold(&now), Err(NEEDS_APPROVAL.into()));
     }
     let mut unpriced = shown(None, true);
-    assert_eq!(unpriced.hold(budget(Some(3.0), true)).unwrap().cap, Some(3.0));
+    assert_eq!(unpriced.hold(&quote(Some(3.0), true)), Ok(Some(3.0)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

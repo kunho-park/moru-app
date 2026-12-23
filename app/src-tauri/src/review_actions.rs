@@ -43,21 +43,17 @@ impl Workbench {
         Ok(models)
     }
 
-    /// `models` as `role`'s chain, each connecting when the chain first
-    /// calls it, at the reasoning level `settings` gives it. Every call is
-    /// held to `control`'s budget.
+    /// `members` as `role`'s chain, each connecting when the chain first
+    /// calls it. Every call is held to `control`'s budget.
     pub(crate) fn lazy_chain(
         &self,
         role: ChainRole,
-        models: Vec<Model>,
-        settings: &Settings,
+        members: Vec<(Model, Option<Effort>)>,
         control: &JobControl,
     ) -> FallbackModel {
-        let mut members = models
+        let mut members = members
             .into_iter()
-            .map(|model| -> Box<dyn TranslationModel> {
-                let id = format!("{}/{}", model.provider, model.id);
-                let effort = settings.model_efforts.get(&id).copied();
+            .map(|(model, effort)| -> Box<dyn TranslationModel> {
                 let lazy = Lazy {
                     wb: self.clone(),
                     bill: Client::with_http_client(
@@ -333,8 +329,7 @@ mod tests {
         let standby = wb.resolve_model("ollama/standby").unwrap();
         let chain = wb.lazy_chain(
             ChainRole::Review,
-            vec![keyless, standby],
-            &Settings::default(),
+            vec![(keyless, None), (standby, None)],
             &JobControl::new(),
         );
         let messages = moru_translate::prompt::Messages {

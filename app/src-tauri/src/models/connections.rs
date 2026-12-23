@@ -15,9 +15,7 @@ pub struct ModelPair {
 
 impl Workbench {
     pub(crate) fn model_pair(&self, provider: &str) -> Option<ModelPair> {
-        let family = FAMILIES
-            .iter()
-            .find(|family| family.provider == provider)?;
+        let family = FAMILIES.iter().find(|family| family.provider == provider)?;
         let first = |models: &[&str]| {
             models
                 .iter()

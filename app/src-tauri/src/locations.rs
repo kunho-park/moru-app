@@ -23,7 +23,8 @@ use crate::{
 
 pub(crate) mod identity;
 
-pub(crate) const REVOKED: &str = "The folder moved or was replaced. Choose the original folder again.";
+pub(crate) const REVOKED: &str =
+    "The folder moved or was replaced. Choose the original folder again.";
 const NOTE_LIMIT: usize = 64 * 1024;
 /// The longest pack name moru.gg keeps, in UTF-16 units.
 pub(crate) const NAME_UNITS: usize = 200;
@@ -622,8 +623,8 @@ impl Workbench {
         let path = grant.checked()?;
         let map = Path::new(&job.record.modpack);
         // A map's copy goes beside it; a zip is known by the folder it is in.
-        let beside = job.record.options.map
-            && (path.parent() == map.parent() || Some(path) == map.parent());
+        let beside =
+            job.record.options.map && (path.parent() == map.parent() || Some(path) == map.parent());
         if (!manual && path.parent() != Some(job.dir.join("exports").as_path()))
             || (manual
                 && (path.starts_with(map)

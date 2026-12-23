@@ -409,7 +409,12 @@ impl Voice<'_> {
     fn aloud(&self, run: &mut Said) {
         if !run.aloud {
             run.aloud = true;
-            run.replay(|message| self.keeper.tell(JobsEvent::Run { id: self.id, message }));
+            run.replay(|message| {
+                self.keeper.tell(JobsEvent::Run {
+                    id: self.id,
+                    message,
+                })
+            });
         }
     }
 }
@@ -546,7 +551,10 @@ impl Workbench {
                     state.fixed = true;
                 })
             {
-                eprintln!("warning: {} waits for its next look: {error}", job.record.id);
+                eprintln!(
+                    "warning: {} waits for its next look: {error}",
+                    job.record.id
+                );
             }
         }
         self.0.keeper.runs.notify_one();

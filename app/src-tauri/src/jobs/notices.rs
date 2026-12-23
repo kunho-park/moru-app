@@ -60,7 +60,12 @@ fn placed(lang: Lang, step: &StepView, map: bool) -> Option<&'static str> {
     let words = match (step.state, step.hold) {
         ("off", _) => return None,
         ("done", _) if map => ["번역본 저장됨", "Copy saved", "翻訳版を保存", "已保存译本"],
-        ("done", _) => ["게임에 넣었어요", "In the game", "ゲームに適用済み", "已放入游戏"],
+        ("done", _) => [
+            "게임에 넣었어요",
+            "In the game",
+            "ゲームに適用済み",
+            "已放入游戏",
+        ],
         ("waiting", Some(Hold::Game)) => [
             "게임을 끄면 넣어요",
             "Goes in when the game closes",

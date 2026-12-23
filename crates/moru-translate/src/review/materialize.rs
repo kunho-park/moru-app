@@ -14,7 +14,7 @@ use crate::job::JobState;
 use crate::lane::{EntryResult, EntryStatus, LaneFile};
 use crate::previous::Previous;
 
-use super::storage::{Current, Snapshot};
+use super::storage::{Current, Snapshot, Standing};
 use super::{ReviewError, Withheld, WithheldFile, WithheldRow};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,7 +43,6 @@ pub(super) fn outputs(
         ));
     }
     let state = journal.replay()?;
-    state.check_bases(&files)?;
     let by_path: HashMap<_, _> = scanned
         .iter()
         .map(|file| (file.path.as_str(), file))
@@ -67,6 +66,8 @@ pub(super) fn outputs(
     }
 
     let mut entries = Vec::new();
+    // Whose text a changed row has now, by file and key.
+    let mut makers: HashMap<String, HashMap<String, (Origin, Option<String>)>> = HashMap::new();
     let mut withheld = Withheld::default();
     for (file, rows) in files {
         let current_source = by_path.get(file.as_str()).map(|file| &file.source);
@@ -80,6 +81,7 @@ pub(super) fn outputs(
                 status,
                 translated,
                 errors,
+                edit,
                 ..
             } = state.current(&file, &key, &base);
             let unfinished = matches!(status, EntryStatus::Failed | EntryStatus::Pending);
@@ -121,6 +123,16 @@ pub(super) fn outputs(
                 continue;
             }
             let text = translated.map(Cow::into_owned);
+            if let Some(Standing { by, .. }) = edit {
+                let maker = match by {
+                    Some(by) => (Origin::Model, Some(by.model.clone())),
+                    None => (Origin::Review, None),
+                };
+                makers
+                    .entry(file.clone())
+                    .or_default()
+                    .insert(key.clone(), maker);
+            }
             entries.push(EntryResult {
                 file: file.clone(),
                 key,
@@ -149,9 +161,10 @@ pub(super) fn outputs(
         .map(|entry| (entry.file.as_str(), entry.key.as_str()))
         .collect();
     for file in &mut result {
+        let mut makers = makers.remove(&file.source_path).unwrap_or_default();
         for (key, origin) in &mut file.origins {
-            if state.reviewed(&file.source_path, key) {
-                *origin = (Origin::Review, None);
+            if let Some(maker) = makers.remove(key) {
+                *origin = maker;
             } else if kept.contains(&(file.source_path.as_str(), key.as_str()))
                 && let Some(row) = previous.and_then(|p| p.row(&file.source_path, key))
             {

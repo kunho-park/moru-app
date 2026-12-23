@@ -172,6 +172,15 @@ pub(crate) const FAMILIES: &[Family] = &[
     },
 ];
 
+/// Whether `id` is one of its provider's fast models.
+pub(crate) fn is_fast(id: &str) -> bool {
+    id.split_once('/').is_some_and(|(provider, model)| {
+        FAMILIES
+            .iter()
+            .any(|family| family.provider == provider && family.cheap.contains(&model))
+    })
+}
+
 /// A ChatGPT plan has no table: its models are the account's. The
 /// catalog's API prices for the same names order them, the account's own
 /// order breaking ties; a plan model with no price counts as mid.

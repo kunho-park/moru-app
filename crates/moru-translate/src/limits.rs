@@ -81,6 +81,16 @@ pub(crate) fn content_refused(id: u32, text: &str) -> bool {
     retry::is(id, Flag::CONTENT_BLOCKED) || CONTENT_REFUSED.is_match(text)
 }
 
+/// One request that alone takes more than a minute may hold: it comes with a
+/// rate limit's status, and no waiting makes it fit.
+static TOO_LARGE: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(r"(?i)\brequest too large\b|\btokens must be reduced\b|\breduce your message size\b")
+});
+
+pub(crate) fn too_large(text: &str) -> bool {
+    TOO_LARGE.is_match(text)
+}
+
 /// A refused key in words: Gemini answers one with a plain 400.
 static KEY_REFUSED: LazyLock<Regex> = LazyLock::new(|| {
     pattern(

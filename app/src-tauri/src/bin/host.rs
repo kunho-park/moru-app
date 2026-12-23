@@ -276,6 +276,8 @@ enum Command {
     JobQuote {
         id: String,
         scope: Option<Scope>,
+        #[serde(default)]
+        review: bool,
     },
     TakeStep {
         id: String,
@@ -612,7 +614,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         }
         ResumeJob { id, order } => reply.finish(backend.resume_job(id, order).await),
         ReviewJob { id, order } => reply.finish(backend.review_job(id, order).await),
-        JobQuote { id, scope } => reply.finish(backend.job_quote(id, scope).await),
+        JobQuote { id, scope, review } => reply.finish(backend.job_quote(id, scope, review).await),
         TakeStep {
             id,
             step,
@@ -972,7 +974,10 @@ mod tests {
         let Command::StartJob { order, .. } = request.command else {
             panic!("a start");
         };
-        assert_eq!((order.share, order.price.cap_usd), (Some(false), Some(0.31)));
+        assert_eq!(
+            (order.share, order.price.cap_usd),
+            (Some(false), Some(0.31))
+        );
         assert!(serde_json::from_str::<Request>(r#"{"command":"start_job","args":{"source":"en_us","target":"ko_kr","order":{"cap_usd":9}}}"#).is_err());
         assert!(
             serde_json::from_str::<Request>(r#"{"command":"workspace_state","args":{}}"#).is_ok()

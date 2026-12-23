@@ -202,9 +202,7 @@ impl Step {
 
     /// Whether it is to be taken at `now` without the person.
     fn due(&self, now: u64) -> bool {
-        self.state == StepState::Todo
-            && self.next_ms <= now
-            && !self.hold.is_some_and(Hold::asks)
+        self.state == StepState::Todo && self.next_ms <= now && !self.hold.is_some_and(Hold::asks)
     }
 
     fn view(&self, doing: bool) -> StepView {
@@ -248,7 +246,11 @@ impl After {
 
     /// Whether anything of it comes by itself still.
     fn is_open(&self) -> bool {
-        !self.told || self.steps().iter().any(|step| step.state == StepState::Todo)
+        !self.told
+            || self
+                .steps()
+                .iter()
+                .any(|step| step.state == StepState::Todo)
     }
 }
 

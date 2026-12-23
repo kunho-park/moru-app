@@ -45,8 +45,12 @@ pub(crate) struct ModelServer {
 #[derive(Default)]
 struct ServerState {
     answer: Mutex<Answer>,
-    /// Source lines answered, in order.
+    /// Source lines translated, in order.
     lines: Mutex<Vec<String>>,
+    /// Source lines a reviewer was asked about, in order.
+    reviewed: Mutex<Vec<String>>,
+    /// What a reviewer makes of a source line; it leaves every other alone.
+    corrects: Mutex<Option<(&'static str, &'static str)>>,
     requests: AtomicUsize,
 }
 
@@ -73,6 +77,18 @@ impl ModelServer {
         std::mem::take(&mut *lock(&self.state.lines))
             .into_iter()
             .collect()
+    }
+
+    /// The source lines its reviewers read since the last call.
+    pub(crate) fn take_reviewed(&self) -> BTreeSet<String> {
+        std::mem::take(&mut *lock(&self.state.reviewed))
+            .into_iter()
+            .collect()
+    }
+
+    /// From now on its reviewers turn `source`'s translation into `text`.
+    pub(crate) fn corrects(&self, source: &'static str, text: &'static str) {
+        *lock(&self.state.corrects) = Some((source, text));
     }
 
     /// Requests it got, refused ones included.
@@ -114,9 +130,15 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
         Answer::HangUp => return None,
     }
     let request: Value = serde_json::from_slice(&body).ok()?;
-    let user = request["messages"].as_array()?.last()?["content"].as_str()?;
-    let content = if let Ok(review) = serde_json::from_str::<Value>(user) {
-        reviewed(&state, review["rows"].as_array()?)
+    let messages = request["messages"].as_array()?;
+    let system = messages.first()?["content"].as_str()?;
+    let user = messages.last()?["content"].as_str()?;
+    let content = if system.starts_with("You check a finished translation") {
+        reviewed(&state, user)
+    } else if system.starts_with("You translate single lines") {
+        let lines =
+            asked(user).map(|(id, source)| json!({"id": id, "text": format!("번역 {source}")}));
+        json!({ "lines": lines.collect::<Vec<_>>() })
     } else if user.contains("[[ ## candidates ## ]]") {
         json!({"term_rules": []})
     } else if user.contains("[[ ## questions ## ]]") {
@@ -164,22 +186,24 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
     respond(&mut stream, 200, "text/event-stream", &reply).await
 }
 
-/// A reviewer's suggestions, short where the file takes no more; a merge
-/// changes none of them.
-fn reviewed(state: &ServerState, rows: &[Value]) -> Value {
-    rows.iter()
-        .enumerate()
-        .filter(|(_, row)| row.get("suggestion").is_none())
-        .map(|(n, row)| {
-            lock(&state.lines).push(row["key"].as_str().unwrap_or_default().to_owned());
-            let source = row["source"].as_str().unwrap_or_default();
-            let after = match row.get("refused") {
-                Some(_) => "짧게".to_owned(),
-                None => format!("번역 {source}"),
-            };
-            json!({"row": n, "category": "format", "after": after})
+/// The lines a review call wants an answer for: their number and source.
+fn asked(user: &str) -> impl Iterator<Item = (u64, String)> {
+    user.lines().filter_map(|line| {
+        let line: Vec<Value> = serde_json::from_str(line).ok()?;
+        Some((line.first()?.as_u64()?, line.get(1)?.as_str()?.to_owned()))
+    })
+}
+
+fn reviewed(state: &ServerState, user: &str) -> Value {
+    let corrects = *lock(&state.corrects);
+    let lines: Vec<Value> = asked(user)
+        .filter_map(|(id, source)| {
+            let (_, text) = corrects.filter(|(wrong, _)| *wrong == source).unzip();
+            lock(&state.reviewed).push(source);
+            text.map(|text| json!({"id": id, "kind": "style", "text": text, "why": "말투"}))
         })
-        .collect()
+        .collect();
+    json!({"lines": lines, "names": []})
 }
 
 async fn respond(
@@ -279,10 +303,7 @@ pub(crate) async fn open_told(
             model_origin: Some(server.origin.clone()),
             web_origin: None,
         },
-        Arc::new(FixtureShell {
-            folder: pack,
-            told,
-        }),
+        Arc::new(FixtureShell { folder: pack, told }),
     )
     .unwrap();
     // These runs are about something else: their pair counts as just synced.

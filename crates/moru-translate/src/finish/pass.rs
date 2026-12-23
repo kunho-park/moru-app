@@ -1,0 +1,224 @@
+//! One reviewing of a job, as its journal holds it. Every answer is a record
+//! before anything is done with it, and what becomes of the rows is worked
+//! out from the records and the rows as they were: a run that stopped
+//! anywhere goes on from here, asks nothing twice and comes to the same end.
+
+use std::collections::{HashMap, HashSet};
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::review::FindingCategory;
+
+/// What of a row was read: its source text and the translation it had then.
+pub(super) fn seen(source: &str, text: &str) -> String {
+    use std::fmt::Write;
+
+    let mut digest = Sha256::new();
+    digest.update(source);
+    digest.update([0x1f]);
+    digest.update(text);
+    let mut out = String::with_capacity(12);
+    for byte in &digest.finalize()[..6] {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// The rows of one call, each with what was read of it ([`seen`]).
+pub(crate) type ReadRows = IndexMap<String, IndexMap<String, String>>;
+
+/// A reviewer's correction of one row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Found {
+    pub file: String,
+    pub key: String,
+    pub category: FindingCategory,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// A name a reviewer wants called something else everywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Renaming {
+    pub name: String,
+    pub rendering: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// A refused row, translated once more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Redone {
+    pub file: String,
+    pub key: String,
+    /// What it was asked with: the source, and what was wrong with what.
+    pub asked: String,
+    /// `None` when no usable answer came.
+    pub text: Option<String>,
+}
+
+/// A step of a review, as it is journaled.
+pub(crate) enum PassRecord<'a> {
+    /// `whole`: it reads the kept rows too, not only the run's own.
+    Begun { id: &'a str, whole: bool },
+    /// One call's answer.
+    Read {
+        rows: &'a ReadRows,
+        found: &'a [Found],
+        names: &'a [Renaming],
+    },
+    /// One call of a round of redoing.
+    Redone { round: u8, rows: &'a [Redone] },
+    /// Everything it settled is in the job's review and result.
+    Over { id: &'a str },
+}
+
+impl PassRecord<'_> {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            PassRecord::Begun { .. } => "pass",
+            PassRecord::Read { .. } => "read",
+            PassRecord::Redone { .. } => "redone",
+            PassRecord::Over { .. } => "pass_end",
+        }
+    }
+
+    pub(crate) fn fields(&self) -> Value {
+        match self {
+            PassRecord::Begun { id, whole } => json!({ "id": id, "whole": whole }),
+            PassRecord::Read { rows, found, names } => {
+                let mut fields = json!({ "rows": rows });
+                if !found.is_empty() {
+                    fields["found"] = json!(found);
+                }
+                if !names.is_empty() {
+                    fields["names"] = json!(names);
+                }
+                fields
+            }
+            PassRecord::Redone { round, rows } => json!({ "round": round, "rows": rows }),
+            PassRecord::Over { id } => json!({ "id": id }),
+        }
+    }
+}
+
+/// The last reviewing of a job, read back from its journal.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Pass {
+    pub(super) id: String,
+    pub(super) whole: bool,
+    /// Rows somebody read, those of earlier reviews included unless this one
+    /// reads everything again.
+    pub(super) read: HashMap<String, HashMap<String, String>>,
+    pub(super) found: Vec<Found>,
+    pub(super) names: Vec<Renaming>,
+    /// Names somebody was asked to settle.
+    pub(crate) asked: HashSet<String>,
+    /// By round.
+    pub(super) redone: Vec<(u8, Redone)>,
+    pub(super) over: bool,
+    /// The run it was over in came to its end too: the next review is new.
+    pub(super) closed: bool,
+}
+
+impl Pass {
+    pub(super) fn begun(id: &str, whole: bool, earlier: Option<Pass>) -> Pass {
+        Pass {
+            id: id.to_owned(),
+            whole,
+            read: earlier
+                .filter(|_| !whole)
+                .map(|pass| pass.read)
+                .unwrap_or_default(),
+            ..Pass::default()
+        }
+    }
+
+    /// Whether what `file` and `key` have now was read.
+    pub(super) fn has_read(&self, file: &str, key: &str, seen: &str) -> bool {
+        self.read
+            .get(file)
+            .and_then(|keys| keys.get(key))
+            .is_some_and(|read| read == seen)
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        !self.over
+    }
+
+    /// Whether somebody read `key` of `file`, whatever it said then.
+    pub(crate) fn knows(&self, file: &str, key: &str) -> bool {
+        self.read
+            .get(file)
+            .is_some_and(|keys| keys.contains_key(key))
+    }
+
+    /// Take in one journal record. A field another build wrote its own way
+    /// costs that field, never the review.
+    pub(crate) fn replay(pass: &mut Option<Pass>, mut record: Map<String, Value>) {
+        fn field<T: serde::de::DeserializeOwned + Default>(
+            record: &mut Map<String, Value>,
+            name: &str,
+        ) -> T {
+            record
+                .remove(name)
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default()
+        }
+        let kind: String = field(&mut record, "t");
+        if kind == "pass" {
+            let (id, whole): (String, bool) =
+                (field(&mut record, "id"), field(&mut record, "whole"));
+            *pass = Some(Pass::begun(&id, whole, pass.take()));
+            return;
+        }
+        let Some(pass) = pass else {
+            return;
+        };
+        match kind.as_str() {
+            "read" => pass.take_read(
+                field(&mut record, "rows"),
+                field(&mut record, "found"),
+                field(&mut record, "names"),
+            ),
+            "redone" => {
+                let round = field(&mut record, "round");
+                pass.take_redone(round, field(&mut record, "rows"));
+            }
+            "pass_end" => pass.over = true,
+            _ => {}
+        }
+    }
+
+    pub(super) fn take_read(&mut self, rows: ReadRows, found: Vec<Found>, names: Vec<Renaming>) {
+        let mut again = HashSet::new();
+        for (file, keys) in rows {
+            let read = self.read.entry(file.clone()).or_default();
+            for (key, seen) in keys {
+                if read.insert(key.clone(), seen).is_some() {
+                    again.insert((file.clone(), key));
+                }
+            }
+        }
+        // Whoever reads a row again reads what became of it since.
+        if !again.is_empty() {
+            self.found
+                .retain(|found| !again.contains(&(found.file.clone(), found.key.clone())));
+        }
+        self.found.extend(found);
+        self.names.extend(names);
+    }
+
+    pub(super) fn take_redone(&mut self, round: u8, rows: Vec<Redone>) {
+        self.redone.extend(rows.into_iter().map(|row| (round, row)));
+    }
+
+    /// The run it was part of ended with nothing left to do.
+    pub(crate) fn run_completed(&mut self) {
+        self.closed = self.over;
+    }
+}

@@ -274,7 +274,14 @@ fn rejects_wrong_shapes_paths_and_nonprocedures() {
 fn a_procedure_of_the_apps_own_never_enters_the_worker() {
     for args in [
         &["auth", "login", "openai", "--device"][..],
-        &["llm", "chat", "--provider=custom", "--model=fixture", "--", "--help"],
+        &[
+            "llm",
+            "chat",
+            "--provider=custom",
+            "--model=fixture",
+            "--",
+            "--help",
+        ],
         &["translate", "--resume=fixture"],
         &["review", "fixture", "retranslate", "rows.json"],
         &["publish", "--name=Fixture", "fixture"],

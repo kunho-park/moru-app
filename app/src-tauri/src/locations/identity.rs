@@ -26,6 +26,7 @@ pub(super) const FILES: [&str; 5] = [
     PRISM_COMPONENTS,
 ];
 pub(super) const FOLDERS: usize = 4;
+const SUMMARY_UNITS: usize = 500;
 /// Folders a vanilla game folder sits in: they say nothing about a pack, and
 /// the home folder names its owner.
 const OS_DIRS: [&str; 6] = [
@@ -46,6 +47,8 @@ pub(crate) struct PackIdentity {
     pub(crate) loader: Option<String>,
     pub(crate) curseforge_id: Option<u32>,
     pub(crate) curseforge_file_id: Option<u32>,
+    /// What it is about, in its author's words.
+    pub(crate) summary: Option<String>,
 }
 
 /// The folders launchers keep these files in, seen from a pack folder: the
@@ -127,6 +130,7 @@ fn is_game_dir(path: &Path) -> bool {
 #[serde(default, rename_all = "camelCase")]
 struct Facts {
     name: Value,
+    summary: Value,
     version: Value,
     version_id: Value,
     manifest_type: Value,
@@ -172,6 +176,7 @@ fn curseforge_instance(folder: &Path) -> Option<PackIdentity> {
             .or_else(|| id(&file["projectId"]))
             .or_else(|| id(&facts.project_id)),
         curseforge_file_id: id(&file["id"]).or_else(|| id(&facts.file_id)),
+        summary: None,
     })
 }
 
@@ -193,6 +198,7 @@ fn curseforge_manifest(folder: &Path) -> Option<PackIdentity> {
         loader: loader.and_then(|loader| text(&loader["id"])),
         curseforge_id: id(&facts.project_id),
         curseforge_file_id: id(&facts.file_id),
+        summary: None,
     })
 }
 
@@ -215,6 +221,10 @@ fn modrinth_index(folder: &Path) -> Option<PackIdentity> {
         version: version(facts.version_id.as_str()),
         minecraft_version: text(&dependencies["minecraft"]),
         loader,
+        summary: facts
+            .summary
+            .as_str()
+            .and_then(|text| label(text, SUMMARY_UNITS)),
         ..PackIdentity::default()
     })
 }

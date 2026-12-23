@@ -2,13 +2,14 @@
 //! click was. Nothing asks again after it, and nothing in the job goes past
 //! it, however the job goes on.
 
-use moru_translate::ReviewDepth;
+use moru_translate::budget::{Role as Work, Strength};
 use moru_translate::job::Fallback;
+use moru_translate::{Pause, PauseReason, ReviewDepth};
 use serde::Deserialize;
 
-use super::budget::RunBudget;
+use super::quotes::{Pays, Quote};
 use super::*;
-use crate::models::{ModelPair, Role, fallbacks};
+use crate::models::{ModelPair, Role, fallbacks, is_fast};
 use crate::{read_json, write_json};
 
 const APPROVED_FILE: &str = "approved.json";
@@ -21,32 +22,6 @@ pub(super) const NEEDS_APPROVAL: &str =
 /// The person's own limit cannot hold for a model nobody knows the price of.
 pub(super) const LIMIT_UNHELD: &str =
     "limit-unpriced: The spending limit cannot hold for a model without a known price.";
-
-/// The recipe a run follows, by the fast and the strong model of the
-/// person's AI.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Preset {
-    /// The fast model does it all; reviewers read what checks flagged.
-    Quick,
-    /// The strong model settles the names and reviews every line the fast
-    /// one translated.
-    #[default]
-    Balanced,
-    /// The strong model does it all.
-    Best,
-}
-
-impl Preset {
-    pub(crate) const ALL: [Preset; 3] = [Preset::Quick, Preset::Balanced, Preset::Best];
-
-    fn depth(self) -> ReviewDepth {
-        match self {
-            Preset::Quick => ReviewDepth::Flagged,
-            Preset::Balanced | Preset::Best => ReviewDepth::Full,
-        }
-    }
-}
 
 /// The choices a start comes with; one left out is the person's usual.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -95,28 +70,22 @@ impl RunCrew {
         let fast =
             named(&settings.translate_model).or_else(|| pair.map(|pair| pair.fast.clone()))?;
         let strong = named(&settings.review_model)
-            .or_else(|| pair.map(|pair| pair.strong.clone()))
+            .or_else(|| {
+                // The translator they named may be the stronger one itself.
+                let pair = pair.filter(|pair| fast == pair.fast || is_fast(&fast))?;
+                Some(pair.strong.clone())
+            })
             .unwrap_or_else(|| fast.clone());
-        let depth = settings.review.unwrap_or(preset.depth());
-        Some(match preset {
-            Preset::Quick => RunCrew {
-                translate: fast.clone(),
-                terms: fast.clone(),
-                review: fast.clone(),
-                merge: fast,
-                depth,
-            },
-            Preset::Balanced | Preset::Best => RunCrew {
-                translate: if preset == Preset::Best {
-                    strong.clone()
-                } else {
-                    fast
-                },
-                terms: named(&settings.terms_model).unwrap_or_else(|| strong.clone()),
-                merge: named(&settings.review_merge_model).unwrap_or_else(|| strong.clone()),
-                review: strong,
-                depth,
-            },
+        let of = |work, own: &str| match preset.model(work) {
+            Strength::Fast => fast.clone(),
+            Strength::Strong => named(own).unwrap_or_else(|| strong.clone()),
+        };
+        Some(RunCrew {
+            translate: of(Work::Translate, ""),
+            terms: of(Work::Terms, &settings.terms_model),
+            review: of(Work::Review, ""),
+            merge: of(Work::Merge, &settings.review_merge_model),
+            depth: settings.review.unwrap_or(preset.review()),
         })
     }
 
@@ -126,7 +95,11 @@ impl RunCrew {
         let review = options.review_model.as_ref().unwrap_or(&record.model);
         RunCrew {
             translate: record.model.clone(),
-            terms: options.terms_model.as_ref().unwrap_or(&record.model).clone(),
+            terms: options
+                .terms_model
+                .as_ref()
+                .unwrap_or(&record.model)
+                .clone(),
             review: review.clone(),
             merge: options.merge_model.as_ref().unwrap_or(review).clone(),
             depth: options.review,
@@ -231,13 +204,44 @@ pub(super) struct Approved {
     /// A model's price was unknown, so nothing caps the total.
     pub(super) unpriced: bool,
     pub(super) scope: Scope,
-    /// The conservative estimate of the run's own scan, when it is above the
-    /// cap: the run goes on, and stops there.
+    /// The cap the run's own scan would have asked for, when that is more:
+    /// the run goes on, and stops at the one they saw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) over_usd: Option<f64>,
-    /// The job was finished before this run, which only reviews it again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) again: bool,
+    #[serde(default)]
+    pub(super) was: Was,
+}
+
+/// What a job was before the run the person asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Was {
+    #[default]
+    Unfinished,
+    /// Finished: the run only reads it over.
+    Whole,
+    /// Finished, with more to translate since.
+    Wider,
+}
+
+impl Was {
+    /// Where calling the run off leaves the job: nothing takes a finished
+    /// translation from the person.
+    pub(super) fn called_off(self) -> (JobState, Option<Pause>) {
+        match self {
+            Was::Unfinished => (JobState::Cancelled, None),
+            Was::Whole => (JobState::Completed, None),
+            Was::Wider => (JobState::Paused, Some(by_hand())),
+        }
+    }
+}
+
+pub(super) fn by_hand() -> Pause {
+    Pause {
+        reason: PauseReason::User,
+        resume_at_ms: None,
+        detail: String::new(),
+    }
 }
 
 impl Approved {
@@ -248,7 +252,7 @@ impl Approved {
             unpriced: price.unpriced,
             scope: scope.cloned().unwrap_or_default(),
             over_usd: None,
-            again: false,
+            was: Was::Unfinished,
         }
     }
 
@@ -260,18 +264,19 @@ impl Approved {
         write_json(&dir.join(APPROVED_FILE), self)
     }
 
-    /// `budget` under what was agreed to: the cap the person saw, whatever
-    /// the rest is thought to cost now. An error when the run could spend
+    /// The cap a run that asks for `quote` holds to: the one the person saw,
+    /// whatever the rest is thought to cost now. An error when it could spend
     /// money nobody showed them a price for.
-    pub(super) fn hold(&mut self, budget: RunBudget) -> Result<RunBudget, String> {
-        let unseen = budget.unpriced_model.is_some() || self.cap_usd.is_none();
-        if budget.bills() && unseen && !self.unpriced {
+    pub(super) fn hold(&mut self, quote: &Quote) -> Result<Option<f64>, String> {
+        let unseen = quote.unpriced.is_some() || self.cap_usd.is_none();
+        if quote.pays == Pays::Money && unseen && !self.unpriced {
             return Err(NEEDS_APPROVAL.into());
         }
-        let wanted = budget.cap;
-        let cap = wanted.and(self.cap_usd.or(wanted));
-        self.over_usd = wanted.filter(|wanted| cap.is_some_and(|cap| *wanted > cap));
-        Ok(RunBudget { cap, ..budget })
+        let cap = quote.cap_usd.and(self.cap_usd.or(quote.cap_usd));
+        self.over_usd = quote
+            .cap_usd
+            .filter(|wanted| cap.is_some_and(|cap| *wanted > cap));
+        Ok(cap)
     }
 
     /// Whether the job still leaves out all it did when it was approved.

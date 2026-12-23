@@ -10,17 +10,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::glossary::LangPair;
 use moru_core::lock::{self, Lock};
 use moru_core::scanner::ScanProgress;
 use moru_translate::previous::{self, Kind, Previous, Source, Taken};
-use moru_translate::{JobControl, JobDir, JobRecord, JobState};
+use moru_translate::{JobControl, JobDir, JobRecord, JobState, LaneFile};
 use moru_web_client::{CancellationToken, WebClient};
 use serde::Serialize;
 use tokio::runtime::Handle;
 
-use super::quotes::Offer;
-use super::{Scan, ScanWork};
+use super::{Scan, ScopePreview};
 use crate::existing::{release, same_release};
 use crate::locations::identity::{PackIdentity, pack_identity, version};
 use crate::{InstanceMetadata, VERSION, Workbench, blocking, canonical_dir, path_text, safe_id};
@@ -35,58 +35,47 @@ const LOCK_KEPT: Duration = Duration::from_secs(600);
 
 static LAST_LOCK: Mutex<Option<(String, Instant, Lock)>> = Mutex::new(None);
 
-/// What the start row says about an earlier translation before anything is spent.
+/// What the start page says about an earlier translation.
 #[derive(Debug, Serialize)]
 pub struct PreviousPreview {
     /// Lines kept from it.
-    reused: usize,
+    pub(super) reused: usize,
     /// Lines still for the model.
-    translate: usize,
+    pub(super) translate: usize,
     /// Where the kept lines come from, in the order tried.
-    sources: Vec<Taken>,
-    /// What the rest comes to with each preset.
-    offers: Vec<Offer>,
-}
-
-impl PreviousPreview {
-    pub(super) fn new(
-        reused: usize,
-        translate: usize,
-        sources: Vec<Taken>,
-        offers: Vec<Offer>,
-    ) -> Self {
-        Self {
-            reused,
-            translate,
-            sources,
-            offers,
-        }
-    }
+    pub(super) sources: Vec<Taken>,
 }
 
 impl Scan {
-    /// Leave the rows `previous` keeps out of the lines to send and the
-    /// estimate.
-    pub(crate) fn leave_out(&mut self, previous: &Previous, target: &str) {
-        if previous.reused() == 0 {
-            return;
-        }
-        self.work = ScanWork::of_kept(&self.files, target, &|| false, |file, key, text| {
-            previous.get(file, key, text).is_some()
-        })
-        .expect("never stopped");
+    /// Lines to translate that `previous` keeps.
+    pub(super) fn kept_by(&self, previous: &Previous, target: &str) -> usize {
+        let kept = |file: &LaneFile, key: &str, text: &str| {
+            previous.get(&file.path, key, text).is_some()
+                && classify_entry(
+                    target,
+                    key,
+                    text,
+                    file.existing.get(key).map(String::as_str),
+                ) == EntryAction::Translate
+        };
+        self.files
+            .iter()
+            .flat_map(|file| file.source.iter().map(move |(key, text)| (file, key, text)))
+            .filter(|(file, key, text)| kept(file, key, text))
+            .count()
     }
 }
 
 impl Workbench {
-    /// The start row's preview for the selected pack, which `folder` must
-    /// still be: `None` when nothing would be kept.
+    /// The start page's numbers with what an earlier version's translation
+    /// keeps of the selected pack, which `folder` must still be: `None` when
+    /// it keeps nothing.
     pub async fn previous_translation(
         &self,
         folder: String,
         source: String,
         target: String,
-    ) -> Result<Option<PreviousPreview>, String> {
+    ) -> Result<Option<ScopePreview>, String> {
         let pair = super::pair(source, target)?;
         let selection = self.selection()?;
         if path_text(&selection.path) != folder {

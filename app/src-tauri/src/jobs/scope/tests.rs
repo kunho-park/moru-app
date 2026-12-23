@@ -40,9 +40,11 @@ fn leaving(scope: Scope) -> Order {
 /// The translated lines, those left out and how much of the pack is done.
 async fn figures(wb: &Workbench, id: &str) -> (usize, usize) {
     let rows = wb.review_rows(id.into(), ReviewFilter::All).await.unwrap();
-    let translated = rows
-        .iter()
-        .filter(|row| row.translated_text.as_deref().is_some_and(|text| text.starts_with("번역")));
+    let translated = rows.iter().filter(|row| {
+        row.translated_text
+            .as_deref()
+            .is_some_and(|text| text.starts_with("번역"))
+    });
     (translated.count(), now(wb, id).left_out.lines)
 }
 
@@ -135,7 +137,10 @@ async fn a_finished_job_widened_after_a_restart_sends_only_what_was_added() {
     assert_eq!(refused.err().as_deref(), Some(NEEDS_RUN));
     let job = now(&wb, &id);
     assert_eq!((job.state, job.left_out.lines), (JobState::Completed, 3));
-    let quote = wb.job_quote(id.clone(), Some(wider.clone())).await.unwrap();
+    let quote = wb
+        .job_quote(id.clone(), Some(wider.clone()), false)
+        .await
+        .unwrap();
     assert_eq!(quote.lines, 2);
 
     let done = go_on(&wb, &id, leaving(wider)).await;

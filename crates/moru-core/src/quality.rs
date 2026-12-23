@@ -37,12 +37,7 @@ pub struct Flaw {
 
 /// What is wrong with `translated` as far as rules can tell. `terms` are the
 /// agreed ones that `source` mentions.
-pub fn flaws(
-    _pair: &LangPair,
-    _source: &str,
-    _translated: &str,
-    _terms: &[TermRule],
-) -> Vec<Flaw> {
+pub fn flaws(_pair: &LangPair, _source: &str, _translated: &str, _terms: &[TermRule]) -> Vec<Flaw> {
     Vec::new()
 }
 

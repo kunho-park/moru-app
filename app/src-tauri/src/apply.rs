@@ -296,8 +296,8 @@ impl Workbench {
         if job.record.state != JobState::Completed {
             state.blocked = Some(Blocked::NotCompleted);
         }
-        state.other_job = state.applied.is_none()
-            && self.applied_elsewhere(job, &instance.grant)?.is_some();
+        state.other_job =
+            state.applied.is_none() && self.applied_elsewhere(job, &instance.grant)?.is_some();
         let root = open_root(&instance.grant)?;
         let game = game_folder(&root).map_err(detail)?;
         state.game = game::state(&path.join(game));

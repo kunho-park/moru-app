@@ -173,8 +173,14 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
             after["copy"],
             json!({"directory": path_text(&beside), "path": path_text(&beside), "zip": false})
         );
-        assert_eq!((&after["files"]["state"], &after["share"]["state"]), (&json!("off"), &json!("off")));
-        assert_eq!(fs::read_to_string(beside.join(FUNCTION)).unwrap(), translated);
+        assert_eq!(
+            (&after["files"]["state"], &after["share"]["state"]),
+            (&json!("off"), &json!("off"))
+        );
+        assert_eq!(
+            fs::read_to_string(beside.join(FUNCTION)).unwrap(),
+            translated
+        );
         assert!(lock(&shell.opened).is_empty(), "nothing opens by itself");
         wb.open_export_folder(id.clone()).await.unwrap();
         assert_eq!(lock(&shell.opened).pop(), Some(beside));

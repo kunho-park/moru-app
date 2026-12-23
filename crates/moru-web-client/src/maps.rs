@@ -149,13 +149,9 @@ impl WebClient {
         run(cancel, async {
             map.metadata.validate()?;
             let mut scratch = vec![0; artifact::FILE_CHUNK];
-            let Some(patch) = artifact::prepare(
-                ArtifactKind::MapPatch,
-                None,
-                Some(&map.patch),
-                &mut scratch,
-            )
-            .await?
+            let Some(patch) =
+                artifact::prepare(ArtifactKind::MapPatch, None, Some(&map.patch), &mut scratch)
+                    .await?
             else {
                 return Err(WebError::NoArtifacts);
             };

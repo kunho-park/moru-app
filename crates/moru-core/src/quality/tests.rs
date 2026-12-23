@@ -482,6 +482,24 @@ fn a_page_keeps_the_paragraphs_of_its_source() {
 }
 
 #[test]
+fn how_a_text_talks_shows_at_the_end_of_its_sentences() {
+    for (locale, text, polite) in [
+        ("ko_kr", "&6등불&r을 켜세요!", Some(true)),
+        ("ko_kr", "둑이 버팁니다.", Some(true)),
+        ("ko_kr", "곡식이 말랐다.", Some(false)),
+        ("ko_kr", "한번 튕겨 봐!", Some(false)),
+        // A name, and one way first and then the other.
+        ("ko_kr", "판다", None),
+        ("ko_kr", "말랐다. 켜세요!", None),
+        ("ja_jp", "灯りをつけてください。", Some(true)),
+        ("ja_jp", "灯りは消えていた。", None),
+        ("en_us", "Light it!", None),
+    ] {
+        assert_eq!(super::is_polite(locale, text), polite, "{text}");
+    }
+}
+
+#[test]
 fn chinese_and_japanese_take_full_width_punctuation() {
     assert_eq!(
         tidy("zh_cn", "Wait, stop! Now?", "等等,停下! 现在?"),

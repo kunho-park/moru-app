@@ -16,6 +16,7 @@ pub mod literal;
 pub mod lock;
 pub mod notes;
 pub mod output;
+pub mod pack_zip;
 pub mod parsers;
 pub mod placeholder;
 pub mod quality;

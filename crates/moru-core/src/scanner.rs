@@ -228,6 +228,33 @@ pub const PACK_ROOTS: [(&str, &str); 6] = [
     ("paxi/datapacks", "datapacks"),
 ];
 
+/// Whether a scan of a modpack may read `path`, one below the pack: what a
+/// copy of a pack cannot go without.
+pub fn reads(path: &str) -> bool {
+    const FOLDERS: [&str; 7] = [
+        "config",
+        "configureddefaults",
+        "kubejs",
+        "patchouli_books",
+        "data",
+        "assets",
+        "resources",
+    ];
+    if path == "options.txt" {
+        return true;
+    }
+    if path.ends_with('/') || path.split('/').any(walk::is_hidden) {
+        return false;
+    }
+    let below = |root: &str| {
+        let rest = path.strip_prefix(root)?.strip_prefix('/')?;
+        Some(rest)
+    };
+    below("mods").is_some_and(|jar| jar.ends_with(".jar") && !jar.contains('/'))
+        || FOLDERS.iter().any(|root| below(root).is_some())
+        || PACK_ROOTS.iter().any(|(root, _)| below(root).is_some())
+}
+
 /// Whether a file is a source or target translation file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LangType {

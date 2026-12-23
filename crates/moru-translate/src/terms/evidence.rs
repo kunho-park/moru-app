@@ -1,7 +1,7 @@
 //! What tells which thing a name is, beside the lines that mention it: what
 //! its mod counts the thing among, the row that explains it, the things
-//! named after the same word, and how the game's own translation says the
-//! words it is made of. Who sees only `Frostcap` takes it for weather.
+//! named after the same word, what it is made of, and how the game's own
+//! translation says its words. Who sees only `Frostcap` takes it for weather.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek};
@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use moru_core::archive::Archive;
 use moru_core::glossary::miner::{TermCandidate, clean_text, is_name_key, name_key_prefix};
 use moru_core::glossary::vanilla::Game;
-use moru_core::glossary::{TermOrigin, TermRule};
+use moru_core::glossary::{LangPair, TermOrigin, TermRule};
+use moru_core::scanner::declared_mods;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -23,6 +24,8 @@ const MAX_OTHERS: usize = 2;
 /// Names of the game shown for one of their words.
 const MAX_EXAMPLES: usize = 3;
 const MAX_EXPLAINED_CHARS: usize = 110;
+/// What is shown of a recipe.
+const MAX_PARTS: usize = 4;
 /// A word this short ties no names together.
 const MIN_WORD_CHARS: usize = 4;
 /// Words in names of the game that name nothing.
@@ -70,39 +73,68 @@ const RULES: [&str; 9] = [
     "needs",
 ];
 
-/// What the mods of a pack count their things among, by the things' IDs.
+/// What the mods of a pack say beside their texts.
 #[derive(Debug, Default)]
-pub(super) struct Lists(BTreeMap<String, Vec<String>>);
+pub(super) struct Mods {
+    /// What they count a thing among, by its ID.
+    lists: BTreeMap<String, Vec<String>>,
+    /// What a thing is made of, by its ID.
+    made: HashMap<String, String>,
+    /// What the mods that the pack's texts name are called in the target
+    /// language, by their names in lower case. `None` when their own files
+    /// don't say.
+    names: HashMap<String, Option<String>>,
+}
 
 #[derive(Deserialize)]
 struct Tag {
     values: Vec<Value>,
 }
 
-impl Lists {
-    /// Read from the data of the mods at `archives`. One that can't be read
-    /// says nothing.
-    pub fn read(archives: &[PathBuf], stop: impl Fn() -> bool) -> Lists {
-        let mut lists = Lists::default();
+impl Mods {
+    /// Read from the data of the mods at `archives`, and the names of those
+    /// at `jars`: what is about one of the `wanted` names. One that can't be
+    /// read says nothing.
+    pub fn read(
+        archives: &[PathBuf],
+        jars: &[PathBuf],
+        wanted: &HashSet<String>,
+        pair: &LangPair,
+        stop: impl Fn() -> bool,
+    ) -> Mods {
+        let mut mods = Mods::default();
+        let ids: HashSet<String> = wanted.iter().map(|name| id_of(name)).collect();
         for path in archives.iter().take_while(|_| !stop()) {
             if let Ok(mut archive) = Archive::open(path) {
-                lists.take(&mut archive);
+                mods.take(&mut archive, &ids);
             }
         }
-        lists
+        for path in jars.iter().take_while(|_| !stop()) {
+            if let Ok(mut archive) = Archive::open(path) {
+                mods.name(&mut archive, wanted, pair);
+            }
+        }
+        mods
     }
 
-    fn take<R: Read + Seek>(&mut self, archive: &mut Archive<R>) {
+    fn take<R: Read + Seek>(&mut self, archive: &mut Archive<R>, wanted: &HashSet<String>) {
         let mut bytes = Vec::new();
         for member in archive.members() {
-            let Some((space, list)) = list_of(&member.name) else {
+            let list = list_of(&member.name);
+            if list.is_none() && !recipe_of(&member.name).is_some_and(|id| wanted.contains(id)) {
+                continue;
+            }
+            let read = archive.read_index_into(member.index, &mut bytes, MAX_TAG_BYTES);
+            if read.is_err() {
+                continue;
+            }
+            let Some((space, list)) = list else {
+                if let Some((id, made)) = serde_json::from_slice(&bytes).ok().and_then(made) {
+                    self.made.entry(id).or_insert(made);
+                }
                 continue;
             };
-            let read = archive.read_index_into(member.index, &mut bytes, MAX_TAG_BYTES);
-            let Some(tag) = read
-                .ok()
-                .and_then(|()| serde_json::from_slice::<Tag>(&bytes).ok())
-            else {
+            let Ok(tag) = serde_json::from_slice::<Tag>(&bytes) else {
                 continue;
             };
             for value in &tag.values {
@@ -110,7 +142,7 @@ impl Lists {
                 let Some(id) = id.filter(|id| !id.starts_with('#')) else {
                     continue;
                 };
-                let lists = self.0.entry(id.to_owned()).or_default();
+                let lists = self.lists.entry(id.to_owned()).or_default();
                 if let Some(shown) = shown(space, list, id)
                     && lists.len() < MAX_LISTS
                     && !lists.contains(&shown)
@@ -121,9 +153,134 @@ impl Lists {
         }
     }
 
-    fn of(&self, id: &str) -> &[String] {
-        self.0.get(id).map_or(&[], Vec::as_slice)
+    /// The names a jar goes by, and what its own files call it.
+    fn name<R: Read + Seek>(
+        &mut self,
+        archive: &mut Archive<R>,
+        wanted: &HashSet<String>,
+        pair: &LangPair,
+    ) {
+        for name in declared_mods(archive).into_values().flatten() {
+            let known = name.to_lowercase();
+            if wanted.contains(&known) {
+                let own = own_name(archive, &name, pair);
+                self.names.entry(known).or_insert(own);
+            }
+        }
     }
+
+    fn lists(&self, id: &str) -> &[String] {
+        self.lists.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// What `candidate` is called when it is a mod: as its own files say, or
+    /// else in its own letters. A thing of the same name needs one of its own,
+    /// and `The Something` is as often a place one goes to.
+    pub fn called(&self, candidate: &TermCandidate) -> Option<String> {
+        if candidate.from_name_key {
+            return None;
+        }
+        match self.names.get(&candidate.term.to_lowercase())? {
+            Some(own) => Some(own.clone()),
+            None => (!candidate.term.starts_with("The ")).then(|| candidate.term.clone()),
+        }
+    }
+}
+
+/// `natures_compass`, as the ID of `nature's compass` is made.
+fn id_of(name: &str) -> String {
+    let letters = name.chars().filter(|c| !matches!(c, '\'' | '’'));
+    letters.map(|c| if c == ' ' { '_' } else { c }).collect()
+}
+
+/// `lamp` of `data/skies/recipes/crafting/lamp.json`.
+fn recipe_of(member: &str) -> Option<&str> {
+    let (_, rest) = member.strip_prefix("data/")?.split_once('/')?;
+    let rest = ["recipes/", "recipe/"]
+        .iter()
+        .find_map(|folder| rest.strip_prefix(folder))?;
+    rest.strip_suffix(".json")?.rsplit('/').next()
+}
+
+/// The ID of what a recipe makes, and what of: `crafted from glass, stick`.
+fn made(recipe: Value) -> Option<(String, String)> {
+    fn id(value: &Value) -> Option<&str> {
+        let named = |field: &str| value.get(field)?.as_str();
+        value
+            .as_str()
+            .or_else(|| named("item"))
+            .or_else(|| named("id"))
+            .or_else(|| named("tag"))
+    }
+    fn gather(value: &Value, parts: &mut Vec<String>) {
+        if let Some(id) = id(value) {
+            // `forge:ingots/copper` are copper ingots.
+            let path = id.split_once(':').map_or(id, |(_, path)| path);
+            let words: Vec<&str> = path.split('/').rev().collect();
+            let part = words.join(" ").replace('_', " ");
+            if parts.len() < MAX_PARTS && !parts.contains(&part) {
+                parts.push(part);
+            }
+            return;
+        }
+        match value {
+            Value::Array(values) => values.iter().for_each(|value| gather(value, parts)),
+            Value::Object(values) => values.values().for_each(|value| gather(value, parts)),
+            _ => {}
+        }
+    }
+    let result = recipe.get("result").and_then(id);
+    let result = result.or_else(|| id(recipe.get("results")?.get(0)?))?;
+    let mut parts = Vec::new();
+    for field in ["key", "ingredients", "ingredient", "base", "addition"] {
+        if let Some(value) = recipe.get(field) {
+            gather(value, &mut parts);
+        }
+    }
+    let kind = recipe.get("type").and_then(Value::as_str)?;
+    let kind = kind.rsplit([':', '/']).next()?.replace('_', " ");
+    let how = match kind.starts_with("crafting") {
+        true => "crafted".to_owned(),
+        false => format!("made by {kind}"),
+    };
+    (!parts.is_empty()).then(|| {
+        (
+            result.to_owned(),
+            format!("{how} from {}", parts.join(", ")),
+        )
+    })
+}
+
+/// What a mod's language files call the mod `name` in the target language of
+/// `pair`: its tab in the inventory or its book is named after it.
+fn own_name<R: Read + Seek>(
+    archive: &mut Archive<R>,
+    name: &str,
+    pair: &LangPair,
+) -> Option<String> {
+    let ending = format!("/lang/{}.json", pair.source);
+    let files: Vec<String> = archive
+        .members()
+        .into_iter()
+        .filter(|member| member.name.starts_with("assets/") && member.name.ends_with(&ending))
+        .map(|member| member.name.clone())
+        .collect();
+    let mut texts = |path: &str| -> Option<HashMap<String, Value>> {
+        serde_json::from_slice(&archive.read(path).ok()??).ok()
+    };
+    files.iter().find_map(|path| {
+        let folder = path.strip_suffix(&format!("{}.json", pair.source))?;
+        let target = texts(&format!("{folder}{}.json", pair.target))?;
+        let source = texts(path)?;
+        let mut called: Vec<(&String, String)> = source
+            .iter()
+            .filter(|(_, text)| text.as_str().is_some_and(|text| clean_text(text) == name))
+            .filter_map(|(key, _)| Some((key, clean_text(target.get(key)?.as_str()?))))
+            .filter(|(_, text)| !text.is_empty())
+            .collect();
+        called.sort();
+        called.into_iter().next().map(|(_, text)| text)
+    })
 }
 
 /// `forge` and `gems/moonstone` of `data/forge/tags/items/gems/moonstone.json`.
@@ -233,7 +390,7 @@ impl Official {
 }
 
 pub(super) struct Evidence<'a> {
-    lists: Lists,
+    mods: Mods,
     /// The key that gives a name, by the name in lower case.
     keys: HashMap<String, &'a str>,
     /// The row that explains the thing a key names.
@@ -248,7 +405,7 @@ impl<'a> Evidence<'a> {
     pub fn new(
         files: &'a [LaneFile],
         candidates: &[TermCandidate],
-        lists: Lists,
+        mods: Mods,
         rules: &[TermRule],
         game: Option<&Game>,
     ) -> Self {
@@ -291,14 +448,14 @@ impl<'a> Evidence<'a> {
                 && !game.is_some_and(|game| game.uses(word))
         };
         let mut others: HashMap<String, Vec<String>> = HashMap::new();
-        for id in lists.0.keys() {
+        for id in mods.lists.keys() {
             let name = id.split_once(':').map_or(id.as_str(), |(_, name)| name);
             for word in name.split('_').filter(|word| rare(word)) {
                 others.entry(word.to_owned()).or_default().push(id.clone());
             }
         }
         Evidence {
-            lists,
+            mods,
             keys,
             explained,
             others,
@@ -319,9 +476,13 @@ impl<'a> Evidence<'a> {
             if !what.is_empty() {
                 what.push_str(&format!(" of {}", space.replace('_', " ")));
             }
-            let lists = self.lists.of(&format!("{space}:{name}"));
+            let id = format!("{space}:{name}");
+            let lists = self.mods.lists(&id);
             if !lists.is_empty() {
                 what.push_str(&format!(", among {}", lists.join(", ")));
+            }
+            if let Some(made) = self.mods.made.get(&id) {
+                what.push_str(&format!(", {made}"));
             }
         }
         what
@@ -367,7 +528,7 @@ impl<'a> Evidence<'a> {
             if name == term || self.keys.contains_key(&name) {
                 continue;
             }
-            let lists = self.lists.of(id);
+            let lists = self.mods.lists(id);
             others.push(match lists {
                 [] => (true, name),
                 lists => (false, format!("{name} ({})", lists.join(", "))),
@@ -425,10 +586,45 @@ mod tests {
                 r#"{"values": ["skies:frostcap_oven"]}"#,
             ),
             tag("data/skies/tags/items/broken.json", "{"),
+            tag(
+                "data/skies/recipes/crafting/frostcap_oven.json",
+                r##"{"type": "minecraft:crafting_shaped", "pattern": ["#A"],
+                    "key": {"#": {"item": "skies:frostcap"}, "A": {"tag": "forge:ingots/iron"}},
+                    "result": {"item": "skies:frostcap_oven"}}"##,
+            ),
+            tag(
+                "fabric.mod.json",
+                r#"{"id": "skies", "name": "Wide Skies"}"#,
+            ),
+            tag(
+                "assets/skies/lang/en_us.json",
+                r#"{"itemGroup.skies": "Wide Skies", "item.skies.lamp": "Lamp"}"#,
+            ),
+            tag(
+                "assets/skies/lang/ko_kr.json",
+                r#"{"itemGroup.skies": "넓은 하늘", "item.skies.lamp": ""}"#,
+            ),
         ]);
         std::fs::write(&path, jar.unwrap()).unwrap();
         let missing = dir.path().join("gone.jar");
-        let lists = Lists::read(&[missing, path], || false);
+        let jars = [missing, path];
+        let wanted = ["frostcap oven", "wide skies"].map(str::to_owned);
+        let pair = LangPair::new("en_us", "ko_kr");
+        let read = |pair: &LangPair| {
+            Mods::read(&jars, &jars, &HashSet::from(wanted.clone()), pair, || false)
+        };
+        let mods = read(&pair);
+        let in_a_line = |term: &str| TermCandidate {
+            from_name_key: false,
+            ..candidate(term, "")
+        };
+        let skies = in_a_line("Wide Skies");
+        assert_eq!(mods.called(&skies).as_deref(), Some("넓은 하늘"));
+        // Nobody knows another name for it, and a thing is no mod.
+        let german = read(&LangPair::new("en_us", "de_de"));
+        assert_eq!(german.called(&skies).as_deref(), Some("Wide Skies"));
+        assert_eq!(mods.called(&candidate("Wide Skies", "item")), None);
+        assert_eq!(mods.called(&in_a_line("Frostcap Oven")), None);
         let rows = [
             ("block.skies.frostcap_oven", "Frostcap Oven"),
             ("item.skies.sunstone", "Sunstone"),
@@ -459,11 +655,12 @@ mod tests {
             rule("Gold Nugget", "금 조각"),
             rule("Hold", "누르기"),
         ];
-        let evidence = Evidence::new(&files, &candidates, lists, &rules, game.as_deref());
+        let evidence = Evidence::new(&files, &candidates, mods, &rules, game.as_deref());
         assert_eq!(
             candidates.each_ref().map(|name| evidence.line(name)),
             [
-                "Frostcap Oven — block of skies, in 2 rows: \"Find a Frostcap Oven.\"; \
+                "Frostcap Oven — block of skies, crafted from frostcap, iron ingots, \
+                 in 2 rows: \"Find a Frostcap Oven.\"; \
                  there is also frostcap mushroom (mushrooms)",
                 "Sunstone — item of skies, among gems, in 2 rows: \"Find a Sunstone.\"; \
                  explained: \"It is warm to the touch.\"",

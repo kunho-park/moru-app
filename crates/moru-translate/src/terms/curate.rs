@@ -28,7 +28,7 @@ use moru_core::placeholder;
 use moru_core::quality;
 use moru_core::scene::{SAID_BY, Scene};
 
-use super::evidence::{Evidence, Lists};
+use super::evidence::{Evidence, Mods};
 use super::table::{self, Mark};
 use super::{
     CHUNK_RETRIES, CHUNK_SIZE, LedgerEntry, LedgerOrigin, MAX_CANDIDATES, MessageKind, Recipient,
@@ -229,7 +229,22 @@ pub async fn curate_job(
         return Ok(None);
     };
     mined.truncate(MAX_CANDIDATES);
-    let lists = lists(job, &run).await;
+    let mods = mods(job, &run, &pair, &mined).await;
+    let mut names: Vec<LedgerEntry> = Vec::new();
+    mined.retain(|candidate| {
+        let Some(called) = mods.called(candidate) else {
+            return true;
+        };
+        names.push(LedgerEntry {
+            source: candidate.term.clone(),
+            rendering: (called != candidate.term).then_some(called),
+            key_scope: Vec::new(),
+            note: None,
+            origin: LedgerOrigin::Curated,
+            version: 1,
+        });
+        false
+    });
     let families = by_family(&pair.source, mined.iter().collect());
     let places = families.iter().enumerate();
     let places = places.map(|(at, candidate)| (candidate.term.to_lowercase(), at));
@@ -242,12 +257,13 @@ pub async fn curate_job(
         evidence: Evidence::new(
             run.files,
             &mined,
-            lists,
+            mods,
             base.rules(),
             vanilla::game(&pair.source).as_deref(),
         ),
         families,
         places,
+        names: &names,
         sent: &saved.sent,
         read: &saved.read,
     };
@@ -258,7 +274,10 @@ pub async fn curate_job(
         job.record.options.max_concurrent = limit;
     }
     let kept = match outcome {
-        Ok(kept) => kept,
+        Ok(mut kept) => {
+            kept.extend(names);
+            kept
+        }
         Err(None) => return Ok(None),
         Err(Some(pause)) => {
             pause_job(job, pause, control, events)?;
@@ -324,18 +343,25 @@ fn pause_job(
     Ok(())
 }
 
-/// What the mods the job translates count their things among.
-async fn lists(job: &JobDir, run: &CurateRun<'_>) -> Lists {
+/// What the mods the job translates say of the things in `mined`, and what
+/// those of the pack that are among them are called.
+async fn mods(job: &JobDir, run: &CurateRun<'_>, pair: &LangPair, mined: &[TermCandidate]) -> Mods {
     let root = Path::new(&job.record.modpack);
     let archives = run.files.iter();
     let archives = archives.filter_map(|file| Some(archive::split_member(&file.path)?.0));
     let archives: BTreeSet<PathBuf> = archives.map(|archive| root.join(archive)).collect();
-    if archives.is_empty() {
-        return Lists::default();
+    let jars = std::fs::read_dir(root.join("mods")).into_iter().flatten();
+    let jars = jars.filter_map(|jar| Some(jar.ok()?.path()));
+    let mut jars: Vec<PathBuf> = jars.filter(|jar| jar.is_file()).collect();
+    jars.sort();
+    if archives.is_empty() && jars.is_empty() {
+        return Mods::default();
     }
-    let control = run.control.clone();
+    let wanted = mined.iter().map(|candidate| candidate.term.to_lowercase());
+    let wanted: HashSet<String> = wanted.collect();
+    let (control, pair) = (run.control.clone(), pair.clone());
     let archives = archives.into_iter().collect::<Vec<_>>();
-    let read = move || Lists::read(&archives, || control.is_stopping());
+    let read = move || Mods::read(&archives, &jars, &wanted, &pair, || control.is_stopping());
     tokio::task::spawn_blocking(read).await.unwrap_or_default()
 }
 
@@ -350,6 +376,8 @@ struct Settling<'a> {
     families: Vec<&'a TermCandidate>,
     /// Where each of them is there, by its term in lower case.
     places: HashMap<String, usize>,
+    /// The mods among the names, which nobody has to be asked about.
+    names: &'a [LedgerEntry],
     /// Those an earlier run had an answer for, in lower case.
     sent: &'a HashSet<String>,
     /// What its readings of the settled names renamed, by what they asked.
@@ -387,7 +415,12 @@ impl Settling<'_> {
             style: prompt::style_directives(locale, options.speech_level, options.term_style),
             brief: run.brief.map(Brief::text).unwrap_or_default(),
             speakers: speakers(run.files, run.scenes),
-            settled: Mutex::new(kept.iter().map(LedgerEntry::rule).collect()),
+            settled: Mutex::new(
+                kept.iter()
+                    .chain(self.names)
+                    .map(LedgerEntry::rule)
+                    .collect(),
+            ),
         };
         let open = self.families.iter().copied();
         let unsent: Vec<&TermCandidate> = open
@@ -577,7 +610,8 @@ impl Curator<'_> {
             self.named(&entries[renamed.row], Some(renamed.before), renamed.why);
         }
         let mut settled = self.settled.lock().unwrap_or_else(|e| e.into_inner());
-        *settled = entries.iter().map(LedgerEntry::rule).collect();
+        let names = entries.iter().chain(self.settling.names);
+        *settled = names.map(LedgerEntry::rule).collect();
     }
 
     /// A call about `names`, which `listed` has a row for each of.

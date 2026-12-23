@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::brief::Brief;
 use crate::budget::{Role, RunModel};
-use crate::context;
+use crate::context::{self, QuestOrder};
 use crate::graph::{GraphFile, TranslationGraph};
 use crate::job::{
     Checkpoint, CheckpointState, JobControl, JobOptions, Pause, PauseReason, UsageTotals,
@@ -1940,7 +1940,7 @@ impl<'a> Lane<'a> {
         if self.prepare_terms(&prepared).is_none() {
             return interrupted();
         }
-        let scenes = context::scenes(&texts.files, self.scenes);
+        let scenes = context::scenes(&texts.files, self.scenes, &QuestOrder::default());
         let layout = Layout::of(&prepared, &scenes);
         let mut bindings = Bindings::default();
         if let Some(graph) = &graph {

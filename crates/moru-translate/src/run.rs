@@ -25,7 +25,7 @@ use moru_core::tm::Tm;
 use serde_json::json;
 
 use crate::brief::{self, Brief, BriefRun};
-use crate::context;
+use crate::context::{self, QuestOrder};
 use crate::finish::{self, Finishing};
 use crate::job::{
     CheckpointState, JobControl, JobDir, JobError, JobRecord, JobState, Pause, PauseReason,
@@ -685,7 +685,8 @@ impl Stages<'_> {
             _ => None,
         };
         let open = remembered.as_deref().unwrap_or(open);
-        let scenes = context::scenes(&texts.files, scenes);
+        let order = QuestOrder::read(Path::new(&self.job.record.modpack), files);
+        let scenes = context::scenes(&texts.files, scenes, &order);
         let brief = match self.brief(open, &scenes, pack, wanted).await {
             Ok(brief) => brief,
             Err(pause) => return Ok(stopped(self.paused(pause))),

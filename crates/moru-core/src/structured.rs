@@ -29,6 +29,13 @@ pub(crate) fn extract(handler: Handler, path: &str, bytes: &[u8]) -> Result<Entr
     }
 }
 
+/// The IDs in a chapter of an FTB quest book, each with where it is
+/// (`quests[3].tasks[0].id`), in the file's order. A file that can't be read
+/// has none.
+pub fn quest_ids(path: &str, bytes: &[u8]) -> Vec<(String, String)> {
+    ftb::ids(path, bytes).unwrap_or_default()
+}
+
 /// A file with its translations written in, and the rows its writer refused:
 /// their slots keep the source text.
 pub(crate) struct Written {

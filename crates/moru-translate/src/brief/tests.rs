@@ -47,7 +47,7 @@ async fn written(
     files: &[LaneFile],
     model: &ScriptedModel,
 ) -> Result<Option<Brief>, Pause> {
-    let scenes = context::scenes(files, &[]);
+    let scenes = context::scenes(files, &[], &context::QuestOrder::default());
     let (control, transport) = (JobControl::new(), TransportPolicy::default());
     let run = BriefRun {
         files,

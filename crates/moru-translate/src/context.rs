@@ -6,6 +6,8 @@
 //! a modpack's files: a quest is its title, its text and its tasks, an item
 //! its name and its tooltip.
 
+mod quests;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -17,6 +19,8 @@ use moru_core::placeholder::plain;
 use moru_core::scene::{RowRef, Scene, SceneKind};
 use regex::Regex;
 
+pub use quests::QuestOrder;
+
 use crate::graph::is_name_entry;
 use crate::lane::LaneFile;
 
@@ -25,8 +29,9 @@ const MAX_ROWS: usize = 30;
 const MAX_NOTE_CHARS: usize = 40;
 
 /// Every row of `files` in one scene: `known`, which a map's scan made, and
-/// for the rest scenes read from the files.
-pub fn scenes(files: &[LaneFile], known: &[Scene]) -> Vec<Scene> {
+/// for the rest scenes read from the files, quests in the `order` they have
+/// in their book.
+pub fn scenes(files: &[LaneFile], known: &[Scene], order: &QuestOrder) -> Vec<Scene> {
     let mut scenes = known.to_vec();
     let taken: HashSet<(&str, &str)> = known
         .iter()
@@ -41,7 +46,7 @@ pub fn scenes(files: &[LaneFile], known: &[Scene]) -> Vec<Scene> {
             .filter(|(key, _)| !taken.contains(&(file.path.as_str(), *key)))
             .collect();
         if !rows.is_empty() {
-            FileScenes::of(file).read(&rows, &mut scenes);
+            FileScenes::of(file, order).read(&rows, &mut scenes);
         }
     }
     scenes
@@ -55,6 +60,8 @@ struct FileScenes<'f> {
     space: String,
     /// `the mod create`, or the file.
     place: String,
+    /// Where its quests stand, when they are in files of their own.
+    order: Option<&'f QuestOrder>,
 }
 
 /// Rows about one thing.
@@ -62,6 +69,9 @@ struct Subject<'f> {
     kind: SceneKind,
     /// The part of the key that names it.
     stem: String,
+    /// Its chapter in the book and its place there, for a quest whose text
+    /// stands apart; the last for any other.
+    place: (usize, usize),
     rows: Vec<Placed<'f>>,
 }
 
@@ -72,7 +82,7 @@ struct Placed<'f> {
 }
 
 impl<'f> FileScenes<'f> {
-    fn of(file: &'f LaneFile) -> Self {
+    fn of(file: &'f LaneFile, order: &'f QuestOrder) -> Self {
         let handler = Handler::REGISTRY
             .into_iter()
             .find(|handler| handler.name() == file.handler);
@@ -87,11 +97,13 @@ impl<'f> FileScenes<'f> {
             "minecraft" => "the modpack".to_owned(),
             space => format!("the mod {space}"),
         };
+        let apart = handler == Some(Handler::FtbQuests) && quests::has_texts_apart(&path);
         FileScenes {
             file,
             handler,
             space,
             place,
+            order: apart.then_some(order),
         }
     }
 
@@ -128,7 +140,11 @@ impl<'f> FileScenes<'f> {
                     // The mod's own order, its name first.
                     rows.sort_by_key(|(key, text)| !is_title(key, text));
                 } else {
-                    rows.sort_by_cached_key(|(key, _)| order(key));
+                    // A quest's own text, then its tasks, as its file has them.
+                    rows.sort_by_cached_key(|(key, _)| {
+                        let read = order(key);
+                        (read[0].0, self.placed(key).1, read)
+                    });
                 }
                 let rows = rows
                     .into_iter()
@@ -142,17 +158,23 @@ impl<'f> FileScenes<'f> {
                         Placed { key, text, note }
                     })
                     .collect();
-                Subject { kind, stem, rows }
+                Subject {
+                    kind,
+                    place: self.placed(&stem),
+                    stem,
+                    rows,
+                }
             })
             .collect();
         if self.handler != Some(Handler::Language) {
-            subjects.sort_by_cached_key(|subject| order(&subject.stem));
+            subjects.sort_by_cached_key(|subject| (subject.place, order(&subject.stem)));
         }
         let mut open: Vec<Subject<'f>> = Vec::new();
         for subject in subjects {
             let rows: usize = open.iter().map(|subject| subject.rows.len()).sum();
             let joins = open.last().is_some_and(|last| {
                 last.kind == subject.kind
+                    && last.place.0 == subject.place.0
                     && subject.kind != SceneKind::Dialogue
                     && rows + subject.rows.len() <= MAX_ROWS
             });
@@ -166,11 +188,25 @@ impl<'f> FileScenes<'f> {
         }
     }
 
+    fn placed(&self, key: &str) -> (usize, usize) {
+        self.order
+            .and_then(|order| order.place(key))
+            .map_or((usize::MAX, usize::MAX), |place| (place.chapter, place.at))
+    }
+
     /// The kind of the scene a key's row belongs to, and the part of the key
     /// that every row about the same thing has.
     fn subject(&self, key: &str) -> (SceneKind, String) {
         match self.handler {
             Some(Handler::World) => (SceneKind::World, stem(key)),
+            Some(Handler::FtbQuests) if let Some(order) = self.order => {
+                let quest = order.place(key).and_then(|place| place.quest.as_ref());
+                let stem = match quest {
+                    Some(quest) => format!("quest.{quest}"),
+                    None => key.splitn(3, '.').take(2).collect::<Vec<_>>().join("."),
+                };
+                (SceneKind::Quest, stem)
+            }
             Some(
                 Handler::FtbQuests
                 | Handler::TheVaultQuest
@@ -252,7 +288,10 @@ impl<'f> FileScenes<'f> {
                 "Advancements of {}: a title, then what to do for it",
                 self.place
             ),
-            SceneKind::Quest => format!("Quests of the chapter {}", self.chapter()),
+            SceneKind::Quest => match self.chapter(subjects[0].place.0) {
+                Some(chapter) => format!("Quests of the chapter \"{chapter}\""),
+                None => "Quests".to_owned(),
+            },
             SceneKind::Book => self.entry(&rows),
             SceneKind::Dialogue => format!(
                 "Dialogue `{stem}` of {}, one of these lines at a time",
@@ -315,14 +354,18 @@ impl<'f> FileScenes<'f> {
         }
     }
 
-    /// The chapter's title, or what its file is called.
-    fn chapter(&self) -> String {
-        let title = ["title", "name"]
-            .iter()
-            .find_map(|key| self.file.source.get(*key))
-            .map(|title| clean_text(title));
-        let name = title.unwrap_or_else(|| spoken(file_name(&self.file.path)));
-        format!("\"{name}\"")
+    /// The title of the chapter with `number` in a book, or of the one that
+    /// the file is, which else is called what its file is.
+    fn chapter(&self, number: usize) -> Option<String> {
+        let title = |key: &str| self.file.source.get(key).map(|title| clean_text(title));
+        match self.order {
+            Some(order) => title(&format!("chapter.{}.title", order.chapter(number)?)),
+            None => Some(
+                title("title")
+                    .or_else(|| title("name"))
+                    .unwrap_or_else(|| spoken(file_name(&self.file.path))),
+            ),
+        }
     }
 
     /// `Guide book "black book", entry "Soul Energy"`.
@@ -464,10 +507,12 @@ fn is_name_kind(key: &str) -> bool {
 fn thing(key: &str) -> String {
     let mut segments = key.split('.');
     let mut thing: Vec<&str> = segments.by_ref().take(3).collect();
-    // `create.item.goggles` begins with the mod.
+    // `create.item.goggles` begins with the mod, and the game's own way is
+    // `attribute.name.create.reach`.
     if thing
         .first()
         .is_some_and(|first| !is_name_kind(&format!("{first}.")))
+        || thing.get(1) == Some(&"name")
     {
         thing.extend(segments.next());
     }

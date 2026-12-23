@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 
 use indexmap::IndexMap;
 use moru_core::batching::Entries;
@@ -12,7 +13,7 @@ use moru_llm::{AssistantMessage, StopReason};
 
 use crate::answer::{self, Subject};
 use crate::brief::Brief;
-use crate::context;
+use crate::context::{self, QuestOrder};
 use crate::job::{JobControl, JobRecord, PauseReason};
 use crate::lane::{LaneFile, TransportPolicy, cut, note_of};
 use crate::limiter::AdaptiveLimiter;
@@ -271,6 +272,8 @@ pub(super) async fn preview(
     let state = journal.replay()?;
     let mut preview = ReviewPreview::new(&record);
     let joined = joined(&files, selected)?;
+    let sources = joined.values().map(|(sources, _)| sources);
+    let order = QuestOrder::read(Path::new(&record.modpack), sources);
     let Selection { rows, literal } = selection(&record.target, &files, &joined, selected);
     let literal = literal.into_iter().map(|id| RetranslateFailure {
         id: id.clone(),
@@ -303,7 +306,7 @@ pub(super) async fn preview(
     for (file, rows) in rows {
         let base = &files[file];
         let (sources, lines) = &joined[file];
-        let scenes = context::scenes(std::slice::from_ref(sources), &[]);
+        let scenes = context::scenes(std::slice::from_ref(sources), &[], &order);
         let current = |key: &str| {
             let source = sources.source.get(key)?;
             let row = texts::Row {

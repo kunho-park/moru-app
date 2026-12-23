@@ -40,10 +40,7 @@ pub(crate) fn read_job(job: &JobDir) -> Result<File, JobError> {
 
 // Keep the lock file at a stable path; closing the handle, including on
 // process exit, releases the OS lock. Never replace or unlink the lock file.
-fn hold(
-    job: &JobDir,
-    take: impl Fn(&File) -> Result<(), TryLockError>,
-) -> Result<File, JobError> {
+fn hold(job: &JobDir, take: impl Fn(&File) -> Result<(), TryLockError>) -> Result<File, JobError> {
     let path = job.dir.join("review.lock");
     let file = OpenOptions::new()
         .read(true)

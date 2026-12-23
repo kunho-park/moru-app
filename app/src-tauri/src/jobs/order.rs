@@ -327,6 +327,12 @@ pub(super) fn approved_ms(job: &JobDir) -> u64 {
     Approved::load(&job.dir).map_or(0, |approved| approved.at_ms)
 }
 
+/// Whether `job` was finished and its reviewers are to read all of it again.
+pub(crate) fn reads_again(job: &JobDir) -> bool {
+    matches!(job.record.state, JobState::Running | JobState::Paused)
+        && Approved::load(&job.dir).is_some_and(|approved| approved.again)
+}
+
 /// What an unfinished job may cost by its run's own scan, when that is more
 /// than was agreed to.
 pub(crate) fn over_usd(job: &JobDir) -> Option<f64> {

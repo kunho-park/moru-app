@@ -181,6 +181,8 @@ export type Job = {
   taken: { pack_id: string; url: string } | null;
   /** It goes into its game by itself. */
   apply: boolean;
+  /** It was finished, and its reviewers read all of it once more. */
+  again?: boolean;
   /** What it took of a plan's limits, in percent, where its provider says: the person's own use counts too. */
   plan_use?: PlanUse[];
   created_ms: number;
@@ -206,7 +208,8 @@ export type StepView = {
   hold: 'game' | 'game_unsure' | 'folder' | 'network' | 'site' | 'name' | null;
   at_ms: number | null; error: string | null;
 };
-export type After = Record<FinishStep, StepView> & { copy: { directory: string; path: string; zip: boolean } | null };
+/** `behind`: lines changed since the copy was made. */
+export type After = Record<FinishStep, StepView> & { copy: { directory: string; path: string; zip: boolean; behind?: boolean } | null };
 /** What a button that starts a run says about it. `cap_usd` holds for everything the job spends, `spent_usd` of it is
  * spent. `asks_first`: more than a chat message may start unseen. */
 export type Quote = {
@@ -574,6 +577,8 @@ type Commands = {
   choose_launcher_root: [{launcher: LauncherId; reset: boolean}, LauncherList];
   select_launcher_instance: [{id: string}, string];
   selected_instance: [Empty, InstanceMetadata | null];
+  /** The language the open pack is written in; null where its files do not say. */
+  pack_language: [Empty, string | null];
   scan_selected: [LanguagePair, Scan, { done: number; total: number | null; found: Partial<Record<TextKind, number>> }?];
   cancel_scan: [Empty, null];
   picture_list: [Empty, {path:string; asset:string}[]];

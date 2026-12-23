@@ -330,7 +330,7 @@ async fn what_is_put_in_by_hand_is_told_as_in_the_game() {
 async fn a_window_that_reads_the_rows_stands_in_the_way_of_nothing() {
     let done = Finished::new().await;
     let path = done.wb.open_job(&done.id).unwrap().dir.join("review.lock");
-    let options = || File::options().read(true).write(true).create(true).open(&path);
+    let options = || File::options().create(true).append(true).open(&path);
     let reading = options().unwrap();
     reading.lock_shared().unwrap();
     done.wb.finish_due(now_ms()).await;
@@ -346,6 +346,31 @@ async fn a_window_that_reads_the_rows_stands_in_the_way_of_nothing() {
     drop(changing);
     done.wb.finish_due(now_ms()).await;
     assert_eq!(done.stand()[0], ("done", None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_pack_got_since_costs_and_sends_its_own_lines_alone() {
+    let done = Finished::new().await;
+    done.wb.finish_due(now_ms()).await;
+    let quote = || done.wb.job_quote(done.id.clone(), None, false);
+    assert_eq!(quote().await.unwrap().lines, 0);
+    let lang = done.pack.join("kubejs/assets/trail/lang");
+    fs::create_dir_all(&lang).unwrap();
+    fs::write(
+        lang.join("en_us.json"),
+        r#"{"trail.fork":"The path forks"}"#,
+    )
+    .unwrap();
+    assert_eq!(quote().await.unwrap().lines, 1);
+
+    done.server.take_lines();
+    let more = go_on(&done.wb, &done.id, Order::default()).await;
+    assert_eq!(more.state, JobState::Completed);
+    let sent = done.server.take_lines();
+    assert_eq!(sent, BTreeSet::from(["The path forks".to_owned()]));
+    done.wb.finish_due(now_ms()).await;
+    assert_eq!(done.stand(), [("done", None), ("done", None)]);
+    assert!(done.quests().contains("번역 Punch a tree"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -170,7 +170,8 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
         assert_eq!(after["place"]["state"], "done");
         assert_eq!(
             after["copy"],
-            json!({"directory": path_text(&beside), "path": path_text(&beside), "zip": false})
+            json!({"directory": path_text(&beside), "path": path_text(&beside), "zip": false,
+                "behind": false})
         );
         assert_eq!(
             (&after["files"]["state"], &after["share"]["state"]),
@@ -310,8 +311,14 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
             text: "짧게".into(),
         };
         let rows = vec![edit.id.clone()];
+        wb.finish_due(now_ms()).await;
+        let behind = |id: &str| json!(now(&wb, id).after)["copy"]["behind"].clone();
+        assert_eq!(behind(&id), false);
         let preview = wb.review_edit(id.clone(), vec![edit]).await.unwrap();
-        wb.review_commit(id, preview, rows).await.unwrap();
+        wb.review_commit(id.clone(), preview, rows).await.unwrap();
+        assert_eq!(behind(&id), true);
+        let placed = wb.take_step(id.clone(), FinishStep::Place, false).await;
+        assert_eq!(json!(placed.unwrap().after)["copy"]["behind"], false);
         let copy = moru_runtime::export_map(&job, &root.join("after"), &|_| ()).unwrap();
         assert!(copy.withheld.is_empty(), "{:?}", copy.withheld);
         assert_eq!(

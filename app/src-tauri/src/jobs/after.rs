@@ -119,6 +119,18 @@ pub(crate) struct Copied {
     directory: String,
     path: String,
     zip: bool,
+    /// What the job delivered then.
+    #[serde(default)]
+    stamp: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct CopyView {
+    directory: String,
+    path: String,
+    zip: bool,
+    /// Lines of the job changed since.
+    behind: bool,
 }
 
 /// How one step stands, for a person.
@@ -137,7 +149,7 @@ pub(crate) struct AfterView {
     pub(super) files: StepView,
     pub(super) place: StepView,
     pub(super) share: StepView,
-    copy: Option<Copied>,
+    copy: Option<CopyView>,
 }
 
 /// What a step came to.
@@ -425,7 +437,12 @@ impl Workbench {
             files: view(&after.files, FinishStep::Files),
             place: view(&after.place, FinishStep::Place),
             share: view(&after.share, FinishStep::Share),
-            copy: after.copy.clone(),
+            copy: after.copy.as_ref().map(|copy| CopyView {
+                directory: copy.directory.clone(),
+                path: copy.path.clone(),
+                zip: copy.zip,
+                behind: copy.stamp.is_some() && stamp(job).is_ok_and(|now| now != copy.stamp),
+            }),
         })
     }
 
@@ -669,6 +686,7 @@ impl Workbench {
                     directory,
                     path,
                     zip,
+                    stamp: stamp(&job)?,
                 }));
             }
             this.put_into_game(&job, game_closed)

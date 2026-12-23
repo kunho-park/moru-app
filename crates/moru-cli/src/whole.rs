@@ -235,6 +235,16 @@ fn say(event: &LaneEvent, json_lines: bool) {
             let stage = serde_json::to_value(stage).expect("a stage serializes");
             writeln!(stderr, "{}: {done}/{total}", stage.as_str().unwrap_or("?"))
         }
+        LaneEvent::Brief { brief } if !brief.told.is_empty() => writeln!(stderr, "{}", brief.told),
+        LaneEvent::Named {
+            source,
+            target,
+            why,
+            ..
+        } => match why {
+            Some(why) => writeln!(stderr, "named {source}: {target} ({why})"),
+            None => writeln!(stderr, "named {source}: {target}"),
+        },
         LaneEvent::EntryFailed { file, key, errors } => {
             writeln!(stderr, "failed {file} {key}: {}", errors.join("; "))
         }

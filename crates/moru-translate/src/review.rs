@@ -29,6 +29,7 @@ use crate::previous::Previous;
 
 pub use retranslate::RetranslateCalls;
 pub use storage::Held;
+pub use storage::IN_USE;
 pub(crate) use storage::lock_job;
 use storage::{BaseFiles, BaseRow, Baseline, Current, Edit, JobStamp, Journal, Snapshot, State};
 pub use terms::ReviewTerm;
@@ -648,7 +649,7 @@ impl<'a> Review<'a> {
     }
 
     pub fn batches(&self) -> Result<Vec<ReviewBatch>, ReviewError> {
-        let _lock = lock_job(self.job)?;
+        let _lock = storage::read_job(self.job)?;
         let record = storage::load_record(self.job)?;
         Journal::load(self.job, &record)?.batches()
     }
@@ -674,7 +675,7 @@ impl<'a> Review<'a> {
         let previous = Previous::load(&self.job.dir)?;
         // An export needs the lane's result; missing, it is an error, not an empty pack.
         let snapshot = {
-            let _lock = lock_job(self.job)?;
+            let _lock = storage::read_job(self.job)?;
             Snapshot::load(self.job)?
         };
         materialize::outputs(
@@ -692,7 +693,7 @@ impl<'a> Review<'a> {
         &self,
         files: &[LaneFile],
     ) -> Result<(Vec<FileOutput>, Withheld), ReviewError> {
-        let _lock = lock_job(self.job)?;
+        let _lock = storage::read_job(self.job)?;
         let previous = Previous::load(&self.job.dir)?;
         materialize::outputs(
             Snapshot::load(self.job)?,
@@ -723,13 +724,13 @@ impl<'a> Review<'a> {
         config: &OutputConfig,
         files: &[LaneFile],
     ) -> Result<GenerationResult, ReviewError> {
-        let _lock = lock_job(self.job)?;
+        let _lock = storage::read_job(self.job)?;
         let previous = Previous::load(&self.job.dir)?;
         materialize::generate(Snapshot::load(self.job)?, config, files, previous.as_ref())
     }
 
     fn snapshot(&self) -> Result<Snapshot, ReviewError> {
-        let _lock = lock_job(self.job)?;
+        let _lock = storage::read_job(self.job)?;
         Snapshot::load_reviewable(self.job)
     }
 

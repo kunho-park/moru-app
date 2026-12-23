@@ -4,6 +4,8 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 use moru_core::lines;
@@ -20,9 +22,28 @@ use super::{FindingCategory, ReviewBatch, ReviewError, ReviewedBy, RowId, valida
 const REVIEW_FILE: &str = "review.json";
 const REVIEW_VERSION: u32 = 1;
 
+/// What a job says that somebody else is working on.
+pub const IN_USE: &str = "the job is in use; wait for the translation or review action to finish";
+/// Reading a job and saving a line of it take a moment, which is waited out. A
+/// run takes longer.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// To change the job: nobody else reads or changes it meanwhile.
+pub(crate) fn lock_job(job: &JobDir) -> Result<File, JobError> {
+    hold(job, File::try_lock)
+}
+
+/// To read the job: others may read it too, and nobody changes it.
+pub(crate) fn read_job(job: &JobDir) -> Result<File, JobError> {
+    hold(job, File::try_lock_shared)
+}
+
 // Keep the lock file at a stable path; closing the handle, including on
 // process exit, releases the OS lock. Never replace or unlink the lock file.
-pub(crate) fn lock_job(job: &JobDir) -> Result<File, JobError> {
+fn hold(
+    job: &JobDir,
+    take: impl Fn(&File) -> Result<(), TryLockError>,
+) -> Result<File, JobError> {
     let path = job.dir.join("review.lock");
     let file = OpenOptions::new()
         .read(true)
@@ -31,16 +52,19 @@ pub(crate) fn lock_job(job: &JobDir) -> Result<File, JobError> {
         .truncate(false)
         .open(&path)
         .map_err(|error| JobError::Io(path.clone(), error))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(JobError::Io(
-            path,
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "the job is in use; wait for the translation or review action to finish",
-            ),
-        )),
-        Err(TryLockError::Error(error)) => Err(JobError::Io(path, error)),
+    let asked = Instant::now();
+    loop {
+        match take(&file) {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if asked.elapsed() < PATIENCE => {
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(TryLockError::WouldBlock) => {
+                let error = io::Error::new(io::ErrorKind::WouldBlock, IN_USE);
+                return Err(JobError::Io(path, error));
+            }
+            Err(TryLockError::Error(error)) => return Err(JobError::Io(path, error)),
+        }
     }
 }
 
@@ -181,7 +205,7 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    // Call under the job lock so the result and job metadata are coherent.
+    // Call while the job is held so the result and job metadata are coherent.
     pub fn load(job: &JobDir) -> Result<Self, ReviewError> {
         Self::load_with(job, false)
     }

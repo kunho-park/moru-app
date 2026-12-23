@@ -327,6 +327,28 @@ async fn what_is_put_in_by_hand_is_told_as_in_the_game() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_window_that_reads_the_rows_stands_in_the_way_of_nothing() {
+    let done = Finished::new().await;
+    let path = done.wb.open_job(&done.id).unwrap().dir.join("review.lock");
+    let options = || File::options().read(true).write(true).create(true).open(&path);
+    let reading = options().unwrap();
+    reading.lock_shared().unwrap();
+    done.wb.finish_due(now_ms()).await;
+    assert_eq!(done.stand(), [("done", None), ("done", None)]);
+    drop(reading);
+
+    // Someone who changes it is waited for, however long that takes.
+    let place = || done.wb.take_step(done.id.clone(), FinishStep::Place, false);
+    let changing = options().unwrap();
+    changing.lock().unwrap();
+    let waits = place().await.unwrap().after.unwrap().place;
+    assert_eq!((waits.state, waits.hold), ("waiting", None), "{waits:?}");
+    drop(changing);
+    done.wb.finish_due(now_ms()).await;
+    assert_eq!(done.stand()[0], ("done", None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_finished_job_that_translated_more_since_is_delivered_again() {
     let without = |mods: &[&str]| Scope {
         mods: mods.iter().map(|id| (*id).to_owned()).collect(),

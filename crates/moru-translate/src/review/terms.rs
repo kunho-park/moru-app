@@ -21,7 +21,7 @@ impl Review<'_> {
     /// Readings the job's batches were prompted with, never the game's
     /// interface strings its glossary keeps only for the record.
     pub fn terms(&self, query: &str) -> Result<Vec<ReviewTerm>, ReviewError> {
-        let _lock = storage::lock_job(self.job)?;
+        let _lock = storage::read_job(self.job)?;
         let glossary = self.glossary(&storage::load_record(self.job)?)?;
         let query = query.trim().to_lowercase();
         let mut seen = std::collections::HashSet::new();

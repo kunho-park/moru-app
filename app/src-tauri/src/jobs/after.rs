@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 use moru_core::jar::HardcodedMod;
 use moru_runtime::PublishError;
+use moru_translate::review::IN_USE;
 use moru_web_client::{RefusalReason, WebError};
 use serde::Deserialize;
 
@@ -602,6 +603,11 @@ impl Workbench {
             FinishStep::Share => self.share(&job, lease).await,
         };
         lock(&self.0.finishing.doing).remove(&doing);
+        // Somebody works on the job right now: the step is taken at the next look.
+        if matches!(&taken, Taken::Failed(error) if error.contains(IN_USE)) {
+            self.tell_job(id);
+            return;
+        }
         if let Taken::Failed(error) | Taken::Wait(_, Some(error), _) = &taken {
             self.0.logs.line(format_args!(
                 "job {id}: {kind:?} did not go through: {error}"

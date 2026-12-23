@@ -1219,14 +1219,25 @@ fn a_source_file_that_cannot_be_read_is_left_out_of_every_delivery() {
 }
 
 #[test]
-fn contention_returns_busy_and_dropping_the_file_releases_the_lock() {
+fn readers_share_a_job_and_a_run_keeps_it_from_them() {
     let fixture = Fixture::new(&[]);
     let review = Review::new(&fixture.job);
-    let lock = lock_job(&fixture.job).unwrap();
+    let reading = super::storage::read_job(&fixture.job).unwrap();
+    assert!(review.list(ReviewFilter::All).unwrap().is_empty());
+    // Whoever changes it waits for a read to end.
+    std::thread::scope(|threads| {
+        let changing = threads.spawn(|| lock_job(&fixture.job).map(drop));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!changing.is_finished());
+        drop(reading);
+        changing.join().unwrap().unwrap();
+    });
+
+    let run = lock_job(&fixture.job).unwrap();
     assert!(
         matches!(review.list(ReviewFilter::All), Err(ReviewError::Job(JobError::Io(_, error))) if error.kind() == io::ErrorKind::WouldBlock)
     );
-    drop(lock);
+    drop(run);
     assert!(review.list(ReviewFilter::All).unwrap().is_empty());
 }
 

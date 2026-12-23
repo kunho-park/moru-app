@@ -1135,6 +1135,8 @@ async fn the_lines_of_one_text_are_weighed_together() {
 
     // The name is in the text: neither line of it is said to miss it.
     let (asked, quality, _) = run(&script).await;
+    let again = |call: &String| call.contains("did not use a decided name");
+    assert!(!asked.iter().any(again), "{asked:#?}");
     let read = asked.iter().find(|call| call.contains("Correct what"));
     let read = read.expect("a review reads it");
     assert!(!read.contains("wrong: "), "{read}");

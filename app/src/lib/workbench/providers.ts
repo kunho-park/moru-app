@@ -35,9 +35,6 @@ export const isLocalModel = (id: string) => isLocalProvider(id.split('/', 1)[0]!
 export const isPlan = (id: string) => planProviders.some(([provider]) => provider === id.split('/', 1)[0]);
 /** A provider, or a `provider/model` id, whose models a signed-in account lists. */
 export const isAccount = (id: string) => accountProviders.some(([provider]) => provider === id.split('/', 1)[0]);
-/** A translate model with a batch endpoint for slow mode: an API key on Anthropic's or OpenAI's own route
- * (`moru_llm::batch::Route`); the app's `anthropic` and `openai` providers are API keys only. */
-export const hasBatchRoute = (model: string) => /^(anthropic|openai)\//.test(model);
 export const providerNames = new Map<string, string>([...accountProviders, ...localProviders, ...publicProviders, [customProvider, 'Custom']]);
 
 /** Display name of a provider, given its id or a `provider/model` id. */

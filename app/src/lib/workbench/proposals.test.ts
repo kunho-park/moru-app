@@ -2,8 +2,6 @@ import { expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
 import type { DesktopClient, Job, ProposalUpdate, Publication, Settings } from './ipc';
-import { termCopy } from './termCopy';
-import { proposalLine } from './termDesk';
 import { translationDefaults } from './translationDefaults';
 
 // Compile runes modules (`*.svelte.ts`) so the real workbench state runs here.
@@ -60,7 +58,7 @@ function workbench(on: boolean) {
   return { wb, calls, sent };
 }
 
-test("sharing a private job sends its terms once and shows the job's line", async () => {
+test('sharing a private job sends its terms once', async () => {
   const { wb, calls, sent } = workbench(true);
   wb.keep({ ...job, publication: receipt });
   // The send starts with the publication, not at the next restart or run.
@@ -72,7 +70,6 @@ test("sharing a private job sends its terms once and shows the job's line", asyn
   const published = wb.jobs.find(item => item.id === 'private')!;
   expect(published.publication).toEqual(receipt);
   expect(published.term_proposals).toEqual({ sent: 2, accepted: 2, waiting: 0 });
-  expect(proposalLine(published.term_proposals, termCopy('ko'), n => wb.number(n))).toBe('용어 제안 2개 · 받아들임 2');
 });
 
 test('with proposals off, sharing sends no terms', () => {

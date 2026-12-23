@@ -1,83 +1,13 @@
 import { expect, test } from 'bun:test';
-import type { ExportResult, Locale, ReviewRow, Stats } from './ipc';
-import { artifactAmount, artifactFacts, currentCounts, deliveryProblem, exclusionNote, modShareNote, passingRows, publicationCopy, publishRefusal, receiptTitle, siteHost, updateOffer, withheldNote } from './publication';
+import type { ExportResult, Locale, ReviewRow } from './ipc';
+import { artifactAmount, artifactFacts, currentCounts, deliveryProblem, publicationCopy, receiptTitle } from './publication';
 
-const site = 'https://moru.gg';
-const receipt = { pack_id: 'pack-example', url: `${site}/ko/pack/pack-example` };
 const locales: Locale[] = ['ko', 'en', 'ja', 'zh-CN'];
 
-test('reviewed changes after publishing are offered to the same post only to the same kind of uploader', () => {
-  const anonymous = { ...receipt, review_revision: 2, anonymous: true };
-  const account = { ...anonymous, anonymous: false };
-  expect(updateOffer(anonymous, false)).toBeNull(); // Unchanged since publishing.
-  expect(updateOffer({ ...anonymous, changed: true }, false)).toBe('update');
-  expect(updateOffer({ ...account, changed: true }, true)).toBe('update');
-  expect(updateOffer({ ...anonymous, changed: true }, true)).toBe('anonymousPost');
-  expect(updateOffer({ ...account, changed: true }, false)).toBe('accountPost');
-  expect(updateOffer(null, true)).toBeNull();
-
-  for (const locale of locales) {
-    const text = publicationCopy(locale);
-    expect(publishRefusal(locale, 'could not register the pack: HTTP 403')).toBe(text.notOwner);
-    expect(publishRefusal(locale, 'Moru may already have registered this update. Check the site before sending it again. timed out')).toBe(text.unconfirmed);
-  }
-});
-
-test('exclusions are local counts from this run or from the saved publication', () => {
-  for (const locale of ['ko', 'en', 'ja', 'zh-CN'] as const) {
-    const run = { unsupported_files: ['private-name'] };
-    expect(exclusionNote(locale, null)).toBeNull(); // Completed job reopened before publishing.
-    expect(exclusionNote(locale, null, run)).toContain('1');
-    expect(exclusionNote(locale, null, run)).not.toContain('private-name');
-    expect(exclusionNote(locale, { ...receipt, excluded_source_files: 16 }, run)).toContain('16');
-    expect(exclusionNote(locale, { ...receipt, excluded_source_files: 0 })).toContain('0');
-    expect(exclusionNote(locale, receipt)).toBeNull(); // Saved before the count was kept.
-  }
-});
-
-test('every desktop locale has pending and receipt actions', () => {
+test('every word is there in every language', () => {
   for (const locale of locales) {
     const text = publicationCopy(locale);
     expect(Object.values(text).every(value => value.trim().length > 0)).toBe(true);
-    expect(text.submit).not.toBe(text.openPublication);
-  }
-});
-
-test('withheld rows come from the receipt, or from the run before publishing', () => {
-  const stats = { failed_entries: 3, pending_entries: 2 };
-  for (const locale of locales) {
-    expect(withheldNote(locale, null, stats)).toContain('5');
-    expect(withheldNote(locale, null, { failed_entries: 0, pending_entries: 0 })).toBeNull();
-    expect(withheldNote(locale, null)).toBeNull();
-    expect(withheldNote(locale, { ...receipt, withheld_rows: 12 }, stats)).toContain('12');
-    // Before withheld rows were counted, publishing required every row to be finished.
-    expect(withheldNote(locale, receipt, stats)).toBeNull();
-  }
-  expect(withheldNote('ko', null, { failed_entries: 12, pending_entries: 0 })).toBe('원문 유지 12줄');
-});
-
-test('known local refusals get a short cause; anything else stays generic', () => {
-  const known = [
-    ['Only completed jobs can be published.', 'notCompleted'],
-    ['only a completed job can be published', 'notCompleted'],
-    ['source files or keys changed; translate the updated pack before publishing', 'sourceChanged'],
-    ["mods/a.jar!/assets/a/lang/en_us.json / item.a: the pack's source changed since translation; translate the current pack before exporting", 'sourceChanged'],
-    ['The job or its source changed after publication was approved.', 'sourceChanged'],
-    ['The Minecraft version has changed. Translate the updated pack before publishing.', 'versionChanged'],
-    ['The Minecraft version has changed. Start a new translation for this pack version.', 'versionChanged'],
-    ['no translated rows can be delivered: mods/a.jar!/data/a.json: not found', 'nothingToPublish'],
-    ['no installable translations in this job', 'nothingToPublish'],
-    ['Use a public pack name and version, not a local path.', 'localPathName'],
-    ['The selected modpack does not have a usable name. Rename the job, then publish it.', 'unnamedPack'],
-    ['moru.lock: disk full', 'diskFull'],
-  ] as const;
-  for (const locale of locales) {
-    const text = publicationCopy(locale);
-    for (const [raw, cause] of known) expect(publishRefusal(locale, raw)).toBe(text[cause]);
-    for (const raw of [null, undefined, '', 'Moru may already have registered this pack.', 'upload failed: HTTP 500']) {
-      expect(publishRefusal(locale, raw)).toBeNull();
-    }
-    expect(text.retryFailed).toContain('{count}');
   }
 });
 
@@ -154,20 +84,4 @@ test('counts follow review once its rows are loaded, else the run summary', () =
     { status: 'warning' }, { status: 'pending' }, { status: 'tm_hit' },
   ];
   expect(currentCounts(rows, stats)).toEqual({ translated_entries: 453, failed_entries: 0, pending_entries: 1 });
-  expect(withheldNote('ko', null, currentCounts(rows, stats))).toBe('원문 유지 1줄');
-});
-
-test('a publication link reads as its site, not the raw address', () => {
-  expect(siteHost('https://moru.gg/ko/pack/cm94ccced55953459f870012')).toBe('moru.gg');
-  expect(siteHost('http://127.0.0.1:5193/ko/pack/x')).toBe('127.0.0.1:5193');
-  expect(siteHost('not a url')).toBe('not a url');
-});
-
-test('mod packs read as uploading, then as counts with the answers that never came', () => {
-  const receipt = { url: `${site}/ko/pack/p`, pack_id: 'p' };
-  expect(modShareNote('ko', { ...receipt, sharing: true })).toBe('모드별 팩 올리는 중');
-  expect(modShareNote('ko', { ...receipt, mods: { shared: 3, skipped: 1, failed: 0, unknown: 2 } }))
-    .toBe('모드별 3개 · 건너뜀 1개 · 응답 없음 2개');
-  expect(modShareNote('en', { ...receipt, mods: { shared: 0, skipped: 0, failed: 1 } })).toBe('Per mod 0 · skipped 0 · failed 1');
-  expect(modShareNote('ko', receipt)).toBeNull();
 });

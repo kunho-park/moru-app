@@ -1,5 +1,5 @@
 import type { Locale, SignInCause, TextKind, JobNeed } from './ipc';
-import type { FixCategory, FollowUp, JobStatus, PackState, StageId } from './flow';
+import type { FixCategory, JobStatus, PackState, StageId } from './flow';
 import { moreWords, problemKeys, problemWords } from './flowWords';
 
 const col: Record<Locale, number> = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 };
@@ -28,10 +28,8 @@ const words = {
   // Step 0 — Connect AI (never uses "모델" on main path)
   connectTitle: ['어떤 AI로 번역할까요?', 'Which AI should translate?', 'どの AI で翻訳しますか？', '要使用哪个 AI 进行翻译？'],
   connectLooking: ['AI 찾는 중', 'Checking AIs', 'AI を検索中', '正在查找 AI'],
-  connectReadySub: ['바로 시작 가능', 'Ready to start', 'すぐ開始できます', '立即可用'],
   connectOrgSub: ['조직 계정 · 사용량별 과금', 'Organization · pay per use', '組織アカウント · 従量課金', '组织账户 · 按量计费'],
   connectNoneSub: ['로그인 · API 키 · 로컬 서버', 'Sign in · API key · Local server', 'ログイン · API キー · ローカル', '登录 · API 密钥 · 本地服务'],
-  connectLocalSub: ['무료 · 로컬 실행', 'Free · Local', '無料 · ローカル実行', '免费 · 本机运行'],
   connectBrowserTitle: ['브라우저에서 로그인해 주세요', 'Sign in in your browser', 'ブラウザでログインしてください', '请在浏览器中登录'],
   connectBrowserSub: ['브라우저 응답 대기 중', 'Waiting for browser', 'ブラウザの応答待ち', '等待浏览器响应'],
   connectCodeTitle: ['브라우저에 코드를 입력해 주세요', 'Enter this code in your browser', 'ブラウザにコードを入力してください', '请在浏览器中输入代码'],
@@ -42,7 +40,6 @@ const words = {
   connectKeyTryingTitle: ['연결 확인 중', 'Checking connection', '接続を確認中', '正在验证连接'],
   connectKeyRefusedTitle: ['키를 확인하지 못했어요', 'Could not verify the key', 'キーを確認できませんでした', '无法验证密钥'],
   startWithAi: ['{name} 시작', 'Start with {name}', '{name} で始める', '使用 {name} 开始'],
-  useThisAi: ['이 AI 쓰기', 'Use this AI', 'この AI を使う', '使用此 AI'],
   signInWith: ['{name} 로그인', 'Sign in with {name}', '{name} でログイン', '登录 {name}'],
   signInByCode: ['코드로 로그인', 'Sign in with code', 'コードでログイン', '使用代码登录'],
   openCodeBrowser: ['브라우저에서 코드 입력', 'Open code page', 'ブラウザでコードを入力', '在浏览器输入代码'],
@@ -413,7 +410,6 @@ const words = {
   // Review desk additions
   revTabFocus: ['확인할 줄', 'Needs a look', '要確認', '待核对'],
   revTabTable: ['전체 표', 'All lines', '一覧表', '全部表格'],
-  revTabLines: ['번역 줄', 'Lines', '翻訳行', '译文行'],
   revTabMap: ['맵 장면', 'Map scenes', 'マップ場面', '地图场景'],
   revTabPictures: ['이미지 글자', 'Picture text', '画像の文字', '图片文字'],
   revSideTerms: ['용어', 'Terms', '用語', '术语'],
@@ -435,7 +431,6 @@ const words = {
   revKeyboardHint: ['↑↓ 이동 · Enter 편집 · Ctrl+Z 되돌리기', '↑↓ move · Enter edit · Ctrl+Z undo', '↑↓ 移動 · Enter 編集 · Ctrl+Z 戻す', '↑↓ 移动 · Enter 编辑 · Ctrl+Z 撤销'],
   revMatchedTerms: ['이 줄의 용어', 'Terms in this line', 'この行の用語', '此行术语'],
   revNoMatchedTerms: ['겹치는 용어 없음', 'No matching terms', '一致する用語なし', '无匹配术语'],
-  revMapContext: ['주변 문맥', 'Surrounding lines', '前後の文脈', '上下文'],
 
   // Work detail / Run log
   detailTabLanes: ['진행 레인', 'Active lanes', '進行レーン', '实时通道'],
@@ -573,15 +568,6 @@ export function kindLabel(kind: TextKind, baseCopy: Record<string, string>): str
     world: baseCopy.kindWorld ?? kind,
   };
   return map[kind];
-}
-
-export function followUpHoldNote(hold: FollowUp['hold'], t: FlowCopy): string | null {
-  if (hold === 'game') return t.placeWaitGame;
-  if (hold === 'game_unsure') return t.placeWaitUnsure;
-  if (hold === 'network' || hold === 'site') return t.shareWaitOffline;
-  if (hold === 'name') return t.shareUnnamedTitle;
-  if (hold === 'folder') return t.prob_folder_gone;
-  return null;
 }
 
 export function aiDisplayName(provider: string, t: FlowCopy, fallbackName: (id: string) => string): string {

@@ -166,6 +166,45 @@ fn words_of_the_source_that_stayed_are_told_from_names_and_commands() {
 }
 
 #[test]
+fn a_reviewer_is_told_what_a_line_may_have_lost() {
+    let pair = LangPair::new("en_us", "ko_kr");
+    let mending = [TermRule::new("Mending", "수선", TermOrigin::Vanilla)];
+    let left =
+        |source: &str, translated: &str| super::left_out(&pair, source, translated, &mending);
+    for (source, translated, lost) in [
+        ("It doesn't open", "문이 열립니다", "\"n't\""),
+        (
+            "Bring a lamp, some rope and a map",
+            "등불과 밧줄을 가져오세요",
+            "one of the 3 things it lists",
+        ),
+        (
+            "The &6old&r &6gate&r",
+            "&6오래된&r &6&r문",
+            "a coloured word (2 there, 1 here)",
+        ),
+        ("Did it open?", "문이 열렸습니다", "that it is a question"),
+        (
+            "It needs Mending to last",
+            "오래 쓰려면 마법이 필요해요",
+            "Mending, in Minecraft 수선",
+        ),
+    ] {
+        assert_eq!(left(source, translated), [lost], "{source}");
+    }
+    for (source, translated) in [
+        ("Not enough rope", "밧줄이 부족합니다"),
+        (
+            "With a key, you can open and lock it",
+            "열쇠로 열고 잠급니다",
+        ),
+        ("&6The &r&6lamp&r", "&6등불&r"),
+    ] {
+        assert!(left(source, translated).is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn letters_of_a_third_language_are_no_translation() {
     assert_eq!(
         found("ko_kr", "Open the gate", "대문을 打开해요", &[]),
@@ -220,7 +259,23 @@ fn numbers_and_commands_have_to_be_there() {
         found("ko_kr", "Press F3 for more", "F4를 눌러요", &[]).len(),
         2
     );
+    assert_eq!(
+        found(
+            "ko_kr",
+            "_Gears_ add _Stress_",
+            "톱니는 _부하_를 더해요",
+            &[]
+        ),
+        value("_…_ around the words")
+    );
     for (target, source, translated) in [
+        ("ko_kr", "_Gears_ add _Stress_", "_톱니_는 _부하_를 더해요"),
+        (
+            "ko_kr",
+            "Use snake_case_names, 3 * 4",
+            "이름은 스네이크로, 3 x 4",
+        ),
+        ("ko_kr", "*Laughs* You!", "*웃음* 너!"),
         ("ko_kr", "Bring forty lanterns", "등불 40개를 가져와요"),
         ("ko_kr", "Takes 3 keys", "열쇠가 세 개 필요해요"),
         ("ko_kr", "Holds 100,000 FE", "10만 FE를 담아요"),
@@ -503,7 +558,7 @@ fn the_games_words_are_names_only_where_they_are_written_as_names() {
     );
     assert_eq!(
         of("Go through the Drowned Gate", "Drowned"),
-        Some(Mention::Loose)
+        Some(Mention::Part)
     );
     // Who speaks is a name wherever the line begins.
     let guide = TermRule::new("Guide", "안내인", TermOrigin::Extracted);

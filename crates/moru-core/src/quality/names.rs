@@ -13,6 +13,9 @@ use crate::literal::{Class, class};
 pub enum Mention {
     /// The word is there, and may just be the word.
     Loose,
+    /// One word of the game's in a longer name: `Drowned` in `the Drowned
+    /// Gate`, which that name may say in its own way.
+    Part,
     /// One word of the game's, written like a name: `Mending` in a sentence.
     Likely,
     /// This is the thing.
@@ -109,7 +112,7 @@ fn sureness(source_locale: &str, text: &str, range: &Range<usize>, rule: &TermRu
     } else if !game {
         Mention::Firm
     } else if in_other_name(text, range) {
-        Mention::Loose
+        Mention::Part
     } else {
         Mention::Likely
     }

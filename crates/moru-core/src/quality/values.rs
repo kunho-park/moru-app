@@ -34,6 +34,13 @@ pub(super) fn is_literal(word: &str) -> bool {
         .is_some_and(|found| found.as_str() == bare)
 }
 
+/// `_Rotates_ it`, `**bold**`: marks that a mod's tooltips and guides colour
+/// the words between.
+static EMPHASIS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^\w*_])(_|\*{1,2})[^\s*_](?:[^*_\n]*[^\s*_])?(_|\*{1,2})(?:[^\d*_]|$)")
+        .expect("emphasis pattern compiles")
+});
+
 /// English words for amounts, with the amount where it is exact.
 static ENGLISH_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -222,6 +229,15 @@ pub(super) fn changed(pair: &LangPair, source: &str, translated: &str, flaws: &m
             about: about.to_owned(),
         });
     };
+    let marks = |text: &str| text.chars().filter(|c| matches!(c, '_' | '*')).count();
+    if EMPHASIS_RE.is_match(source) && marks(translated) < marks(source) {
+        let mark = if source.contains('_') {
+            "_…_"
+        } else {
+            "*…*"
+        };
+        flaw(&format!("{mark} around the words"));
+    }
     let mut literals = Vec::new();
     for found in LITERAL_RE.find_iter(source) {
         let literal = found

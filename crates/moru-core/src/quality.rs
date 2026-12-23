@@ -5,6 +5,7 @@
 //! rule cannot be sure of it leaves alone.
 
 mod korean;
+mod left_out;
 mod letters;
 mod names;
 mod spacing;
@@ -21,6 +22,8 @@ use crate::glossary::miner::{is_name_key, name_key_prefix};
 use crate::glossary::{LangPair, TermRule};
 use crate::placeholder::plain;
 
+pub use left_out::left_out;
+pub use letters::is_mixed;
 pub use names::{Mention, inflects, mention, says};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

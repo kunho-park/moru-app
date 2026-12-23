@@ -49,11 +49,20 @@ static LITERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("quoted literal pattern compiles")
 });
 
+/// Whether a name has letters of a third language, `ナ` in a Korean one.
+pub fn is_mixed(pair: &LangPair, source: &str, name: &str) -> bool {
+    let mut flaws = Vec::new();
+    foreign(pair, source, name, &mut flaws);
+    flaws.iter().any(|flaw| flaw.kind == FlawKind::Script)
+}
+
 pub(super) fn foreign(pair: &LangPair, source: &str, translated: &str, flaws: &mut Vec<Flaw>) {
     let own = Script::of(&pair.target);
     let given = Script::of(&pair.source);
     let mut run = String::new();
     let mut script = None;
+    let mut before = None;
+    let ours = |script: Option<Script>| script.is_some_and(|script| belongs(script, own));
     // One more turn than letters ends the last run.
     for c in translated.chars().map(Some).chain([None]) {
         let next = c.and_then(Script::of_char);
@@ -61,8 +70,10 @@ pub(super) fn foreign(pair: &LangPair, source: &str, translated: &str, flaws: &m
             run.extend(c);
             continue;
         }
+        // One letter alone may be a sign; in a word it is a slip.
+        let slip = || ours(before) || ours(next);
         if let Some(script) = script
-            && run.chars().count() >= 2
+            && (run.chars().count() >= 2 || slip())
             && !belongs(script, own)
         {
             let copied = source.contains(&run);
@@ -80,6 +91,7 @@ pub(super) fn foreign(pair: &LangPair, source: &str, translated: &str, flaws: &m
         }
         run.clear();
         run.extend(c);
+        before = script;
         script = next;
     }
     if let Some(about) = wrong_characters(&pair.target, source, translated) {

@@ -254,6 +254,17 @@ impl<'a> Sheet<'a> {
         row.flaws(self.pair, text, &agreed.rules(&[(row.key, row.source)]))
     }
 
+    /// What `text` may lack of its source ([`quality::left_out`]).
+    pub fn left_out(&self, row: usize, agreed: &Agreed<'_>, text: &str) -> Vec<String> {
+        let row = self.rows[row].at;
+        let terms = agreed.rules(&[(row.key, row.source)]);
+        let left = quality::left_out(self.pair, row.source, text, &terms);
+        let said = left
+            .into_iter()
+            .map(|what| format!("maybe left out: {what}"));
+        said.collect()
+    }
+
     /// What the checks say of `text`, as the row's file would have it.
     pub fn judge(&self, at: usize, agreed: &Agreed<'_>, text: &str) -> Verdict {
         let row = self.rows[at].at;

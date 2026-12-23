@@ -683,6 +683,7 @@ impl Work<'_, '_> {
         if row.delivered().is_some() {
             let mut said = self.sheet.judge(at, agreed, text).messages();
             said.extend(self.uneven.get(&at).map(Flaw::to_string));
+            said.extend(self.sheet.left_out(at, agreed, text));
             return said;
         }
         match self.sheet.finished(at, agreed, text) {

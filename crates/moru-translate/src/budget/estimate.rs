@@ -175,7 +175,7 @@ impl Work {
         let previous = Previous::load(&job.dir)?;
         let held = Review::new(job).held().unwrap_or_default();
         let finished = crate::result::settled(job, files)?.is_some();
-        let pass = state.pass.as_ref().filter(|pass| pass.is_open());
+        let pass = state.pass.as_ref().filter(|pass| pass.goes_on());
         let mut work = Self::counted(
             files,
             scenes,

@@ -1074,18 +1074,15 @@ mod journal {
         assert_eq!(desk.view().version, 1);
     }
 
-    fn labels() -> LaneFile {
-        let labels = ["Fuel", "Heat", "Core"];
-        let rows = labels
-            .iter()
-            .map(|label| (format!("tip.{label}"), format!("Ender Reactor: {label}")));
-        LaneFile {
-            path: "a/lang/en_us.json".into(),
+    fn labels() -> Vec<LaneFile> {
+        let file = |label: &str| LaneFile {
+            path: format!("{label}/lang/en_us.json"),
             handler: "language".into(),
             namespace: "mod".into(),
-            source: rows.collect(),
+            source: [(format!("tip.{label}"), format!("Ender Reactor: {label}"))].into(),
             existing: Entries::new(),
-        }
+        };
+        ["Fuel", "Heat", "Core"].map(file).into()
     }
 
     /// Runs `job` with a translator that calls the reactor something else
@@ -1147,7 +1144,7 @@ mod journal {
             max_refine: 0,
             ..JobOptions::default()
         };
-        let files = [labels()];
+        let files = labels();
         job.checkpoint.fail("ledger", true);
         let (outcome, messages) = run(&mut job, &files).await;
         assert!(matches!(

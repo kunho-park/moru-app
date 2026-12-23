@@ -433,3 +433,69 @@ fn the_same_name_translated_two_ways_is_found_and_other_things_are_not() {
         ]
     );
 }
+
+#[test]
+fn a_text_in_lines_misses_a_name_only_when_no_line_has_it() {
+    let pair = LangPair::new("en_us", "ko_kr");
+    let terms = [rule("Ember Core", "잉걸불 핵")];
+    let by_line = |lines: &[(&str, &str)]| -> Vec<(usize, FlawKind)> {
+        let found = super::flaws_by_line(&pair, lines, &terms);
+        found
+            .into_iter()
+            .map(|(line, flaw)| (line, flaw.kind))
+            .collect()
+    };
+    let moved = [
+        ("Put the 340 lamps and", "잉걸불 핵 옆에"),
+        ("the Ember Core away.", "등불 340개를 두세요."),
+    ];
+    assert_eq!(by_line(&moved), []);
+    let lost = [
+        ("Put the 340 lamps and", "불씨 옆에"),
+        ("the Ember Core away.", "등불을 두세요."),
+    ];
+    assert_eq!(by_line(&lost), [(1, FlawKind::Term), (0, FlawKind::Value)]);
+}
+
+#[test]
+fn the_games_words_are_names_only_where_they_are_written_as_names() {
+    let vanilla = |source: &str| TermRule::new(source, "", TermOrigin::Vanilla);
+    let of = |text: &str, source: &str| mention("en_us", text, &vanilla(source));
+    assert_eq!(
+        of("It needs Mending to last", "Mending"),
+        Some(Mention::Likely)
+    );
+    assert_eq!(
+        of("We are mending the roof", "Mending"),
+        Some(Mention::Loose)
+    );
+    assert_eq!(
+        of("Go through the Drowned Gate", "Drowned"),
+        Some(Mention::Loose)
+    );
+    // Who speaks is a name wherever the line begins.
+    let guide = TermRule::new("Guide", "안내인", TermOrigin::Extracted);
+    assert_eq!(
+        mention("en_us", "[Guide]: Come in!", &guide),
+        Some(Mention::Firm)
+    );
+}
+
+#[test]
+fn a_word_that_only_looks_like_a_wrong_particle_is_left_alone() {
+    let pair = LangPair::new("en_us", "ko_kr");
+    let tidy = |text: &str| tidied(&pair, "", text.to_owned());
+    for text in [
+        "수은 유출",
+        "하은 님",
+        "바닷가 마을",
+        "가을을 지나",
+        "아말감과 액체수은",
+    ] {
+        assert_eq!(tidy(text), text);
+    }
+    assert_eq!(
+        tidy("망치을 들고 열쇠은 두세요"),
+        "망치를 들고 열쇠는 두세요"
+    );
+}

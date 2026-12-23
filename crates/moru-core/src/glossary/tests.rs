@@ -1577,3 +1577,23 @@ fn sync_errors_are_reported_not_swallowed() {
         .is_err()
     );
 }
+
+#[test]
+fn speakers_are_names_and_plurals_titles_and_parts_of_names_are_not() {
+    let found = terms(&[
+        ("chat.1", "[Miller]: Who goes there?"),
+        ("chat.2", "[Miller]: Oh, you again."),
+        ("quest.1", "Take a Pale Lamp to the cellar."),
+        (
+            "quest.2",
+            "Two Pale Lamps are better, says the Order of Rust.",
+        ),
+        ("quest.3", "Join the Order of Rust at the mill."),
+        ("quest.4", "Removing Lamps"),
+        ("quest.5", "Removing lamps from a wall is hard."),
+        ("quest.6", "Beware of the Past, for the past is long."),
+        ("gui.mod.item.uses", "Lamp uses left"),
+        ("gui.mod.item.more", "More lamp uses left"),
+    ]);
+    assert_eq!(found, ["Miller", "Order of Rust", "Pale Lamp"]);
+}

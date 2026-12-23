@@ -741,3 +741,18 @@ fn plain_is_what_a_reader_sees() {
         assert_eq!(whole, text);
     }
 }
+
+#[test]
+fn values_in_their_own_order_need_no_numbers() {
+    let text = protect("Added %s to %s");
+    assert_eq!(text.restore("{{ARG1}} + {{ARG2}}").unwrap(), "%s + %s");
+    assert_eq!(text.restore("{{ARG2}}에 {{ARG1}}").unwrap(), "%2$s에 %1$s");
+}
+
+#[test]
+fn an_outline_shows_where_a_value_goes() {
+    assert_eq!(
+        outline("&6Light&r: %s kg\nHold {key}"),
+        "Light: … kg Hold …"
+    );
+}

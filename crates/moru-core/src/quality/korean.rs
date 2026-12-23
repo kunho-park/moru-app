@@ -29,10 +29,11 @@ const EITHER: [(&str, usize); 9] = [
 ];
 
 /// Words that end like a vowel with a wrong particle and are none: `마을`,
-/// and what a verb such as 짓다, 잇다 or 모으다 becomes, `지을` and `모은`.
-const NOT_PARTICLES: [&str; 20] = [
+/// `수은`, and what a verb such as 짓다, 잇다 or 모으다 becomes, `지을` and
+/// `모은`.
+const NOT_PARTICLES: [&str; 21] = [
     "가을", "마을", "노을", "고을", "지을", "이을", "나을", "부을", "그을", "저을", "자을", "모을",
-    "지은", "이은", "나은", "부은", "그은", "저은", "자은", "모은",
+    "수은", "지은", "이은", "나은", "부은", "그은", "저은", "자은", "모은",
 ];
 
 /// How a word sounds at its end.
@@ -145,6 +146,11 @@ fn wrong(before: Before<'_>, rest: &str, joined: bool) -> Option<(usize, &'stati
         .into_iter()
         .find(|(form, _)| rest.starts_with(form))?;
     let right = choose(pair, end);
+    // Two syllables are more often a word or a person of their own.
+    let syllables = word.chars().rev().take_while(|c| is_syllable(*c)).count();
+    if matches!(form, "을" | "은") && syllables == 1 {
+        return None;
+    }
     let last = word.chars().next_back()?;
     let whole: String = [last, form.chars().next()?].iter().collect();
     let known = NOT_PARTICLES.contains(&whole.as_str());

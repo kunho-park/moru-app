@@ -541,7 +541,9 @@ impl<'a> Lane<'a> {
                     || after > 0 && position - asked[after - 1] <= far
             };
             if let Some(translated) = file.translated.get(key).or_else(|| file.finals.get(key)) {
-                if settled < MAX_SETTLED && close(near) && translated != source {
+                let locale = &self.pair().target;
+                let real = translation_filler(locale, source, translated).is_none();
+                if settled < MAX_SETTLED && close(near) && real {
                     settled += 1;
                     shown.push(Shown {
                         position,
@@ -1055,5 +1057,23 @@ pub(crate) fn cut(text: &str) -> String {
     match seen.char_indices().nth(SHOWN_CHARS) {
         Some((end, _)) => format!("{}…", &seen[..end]),
         None => seen,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_label_says_what_its_value_is_measured_in() {
+        let note = |note: &str, text: &str| note_of(note, &placeholder::shield(text));
+        assert_eq!(
+            note("gui.light", "Light: %s kg"),
+            "gui.light, a value in kg"
+        );
+        assert_eq!(note("", "Range: 12 m"), "a value in m");
+        assert_eq!(note("gui.left", "Left: %s"), "gui.left");
+        assert_eq!(note("", "Wait %d more"), "{{ARG}} is a number");
+        assert_eq!(note("", "Hello {player}"), "{{VAR}} is {player}");
     }
 }

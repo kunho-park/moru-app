@@ -75,17 +75,20 @@ impl Resources {
 }
 
 fn kind(name: &str) -> Option<Kind> {
-    Some(match name {
-        "pack.mcmeta" => Kind::PackMeta,
-        "assets/minecraft/texts/end.txt" | "assets/minecraft/texts/postcredits.txt" => Kind::Ending,
-        "assets/minecraft/texts/credits.json" => Kind::Credits,
-        "assets/minecraft/texts/splashes.txt" => Kind::Splashes,
+    if name == "pack.mcmeta" {
+        return Some(Kind::PackMeta);
+    }
+    Some(match name.strip_prefix("assets/minecraft/texts/")? {
+        // The credits were lines of text before Java 1.17.
+        "end.txt" | "credits.txt" | "postcredits.txt" => Kind::Ending,
+        "credits.json" => Kind::Credits,
+        "splashes.txt" => Kind::Splashes,
         _ => return None,
     })
 }
 
 /// Digests of the lines of the game's own ending and splashes, and of the
-/// names of its credits' sections, from Java 1.12.2 to 26.4.
+/// headings of its credits, from Java 1.12.2 to 26.4.
 static GAMES: LazyLock<HashSet<u32>> = LazyLock::new(|| {
     let digests = include_str!("../../assets/vanilla/texts.txt").split_whitespace();
     let digests = digests.filter_map(|digest| u32::from_str_radix(digest, 16).ok());

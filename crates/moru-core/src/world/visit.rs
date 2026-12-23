@@ -34,6 +34,10 @@ pub(super) const NEW_COMMANDS: i32 = 1444;
 const CHECKED_PROFILES: i32 = 3837;
 /// What the game's ending calls the player.
 const PLAYER: &str = "PLAYERNAME";
+/// In the middle, and how the credits of old have a name below what its owner
+/// did.
+const CENTRED: &str = "[C]";
+const CREDITED: &str = "§f          ";
 /// Deeper than any real item or entity nests.
 const MAX_DEPTH: usize = 96;
 /// As much of a button's words, and of a command, as tells which one it is.
@@ -2231,10 +2235,14 @@ impl<'a> Visitor<'a> {
     // --- files of the resource pack ------------------------------------------------
 
     /// A line of a text file. The game puts the player's name where the
-    /// ending has `PLAYERNAME`.
+    /// ending has `PLAYERNAME`, and a line of old credits after `[C]` in the
+    /// middle.
     pub fn file_line(&mut self, line: Text<'_>) {
-        let line = line.trim();
-        if is_games(line.text) {
+        let mut line = line.trim();
+        if line.text.starts_with(CENTRED) {
+            line = line.slice(CENTRED.len()..line.text.len());
+        }
+        if is_games(line.text) || line.text.starts_with(CREDITED) {
             return;
         }
         let mut parts = Vec::new();

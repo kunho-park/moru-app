@@ -115,6 +115,36 @@ fn a_maps_ending_and_its_other_files_of_text_are_translated_in_its_pack() {
 }
 
 #[test]
+fn old_credits_are_lines_with_names_that_stay() {
+    let world = small(2586, "1.16.5", "", "say hi");
+    let credits = "[C]§f============\n[C]§eMojang\n[C]§eThe Castle\n\n§7Stone Masons\n§f          Ann Example\n";
+    let name = format!("{TEXTS}/credits.txt");
+    let pack = zipped(&[(&name, credits.as_bytes())]);
+    world.file("resources.zip", &pack);
+    let own = rows(&scan(&world.root));
+    assert_eq!(
+        listed(&own)[1..],
+        [
+            ("resources#texts_credits#3.line", "§eThe Castle"),
+            ("resources#texts_credits#5.line", "§7Stone Masons"),
+        ]
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        Some(
+            text.replace("The Castle", "성")
+                .replace("Stone Masons", "석공"),
+        )
+    });
+    let pack = std::fs::read(copy.path.join("resources.zip")).unwrap();
+    assert_eq!(
+        String::from_utf8(members(pack).remove(&name).unwrap()).unwrap(),
+        credits
+            .replace("The Castle", "성")
+            .replace("Stone Masons", "석공")
+    );
+}
+
+#[test]
 fn a_maps_own_fonts_get_the_letters_a_translation_needs() {
     let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let font = |chars: &str| {

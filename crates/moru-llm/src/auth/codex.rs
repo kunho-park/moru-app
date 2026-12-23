@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+use super::device::{PollOutcome, poll_device_code};
 use super::engine::{self, Ctx, Exchange, Phase, Vars, jwt_claims};
 use super::rules::{AuthRule, Login, OAuthCodeLogin};
 use super::state::private_file;
@@ -34,7 +35,9 @@ const DEVICE_REDIRECT_PATH: &str = "/deviceauth/callback";
 const DEVICE_VERIFICATION_PATH: &str = "/codex/device";
 const DEVICE_SAFETY_MARGIN_SECONDS: f64 = 3.0;
 const DEVICE_FIRST_POLL_MAX_SECONDS: f64 = 5.0;
-const DEVICE_MAX_POLLS: usize = 120;
+/// How long OpenAI keeps a user code.
+const DEVICE_CODE_SECONDS: f64 = 15.0 * 60.0;
+const REVOKE_PATH: &str = "/oauth/revoke";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Identity in a Codex access token (and its id token).
@@ -140,12 +143,7 @@ async fn device_login(
         Some(value) => engine::resolve_value(ctx, value).await?,
         None => return Err(AuthError::Invalid("the Codex rule has no client id".into())),
     };
-    let token_url = engine::template(
-        &engine::resolve_value(ctx, &login.token.url).await?,
-        &Vars::new(),
-    );
-    let origin = engine::origin(&token_url)
-        .ok_or_else(|| AuthError::Invalid(format!("bad Codex token URL {token_url}")))?;
+    let origin = issuer(ctx, login).await?;
     (options.on_progress)("requesting a device code");
     let response = ctx
         .http
@@ -187,83 +185,158 @@ async fn device_login(
     });
     (options.on_progress)("waiting for the device sign-in");
 
-    for poll in 0..DEVICE_MAX_POLLS {
-        let wait = if poll == 0 {
-            interval.min(DEVICE_FIRST_POLL_MAX_SECONDS)
-        } else {
-            interval
-        };
-        tokio::time::sleep(options.pacing.seconds(wait)).await;
-        let response = ctx
-            .http
-            .post(format!("{origin}{DEVICE_TOKEN_PATH}"))
-            .header("content-type", "application/json")
-            .body(json!({"device_auth_id": device_auth_id, "user_code": user_code}).to_string())
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| http("Codex device token polling", None, error.to_string()))?;
-        let status = response.status().as_u16();
+    let first = interval.min(DEVICE_FIRST_POLL_MAX_SECONDS);
+    tokio::time::sleep(options.pacing.seconds(first)).await;
+    let approved = poll_device_code(
+        options.pacing,
+        Some(interval),
+        Some(DEVICE_CODE_SECONDS),
+        || poll_device(ctx, &origin, &device_auth_id, &user_code),
+    )
+    .await?;
+    let (Some(code), Some(verifier)) = (
+        approved["authorization_code"].as_str(),
+        approved["code_verifier"].as_str(),
+    ) else {
+        return Err(AuthError::Invalid(
+            "the Codex device token response is missing the authorization code".into(),
+        ));
+    };
+    (options.on_progress)("exchanging the authorization code");
+    let redirect_uri = format!("{origin}{DEVICE_REDIRECT_PATH}");
+    let vars: Vars = BTreeMap::from([
+        ("code", Some(code.to_owned())),
+        ("redirect_uri", Some(redirect_uri.clone())),
+        ("code_verifier", Some(verifier.to_owned())),
+        ("client_id", Some(client_id.clone())),
+    ]);
+    let response = engine::post_token_request(
+        ctx,
+        &login.token,
+        &[
+            ("grant_type", Some("authorization_code".into())),
+            ("client_id", Some(client_id)),
+            ("code", Some(code.to_owned())),
+            ("redirect_uri", Some(redirect_uri)),
+            ("code_verifier", Some(verifier.to_owned())),
+        ],
+        &vars,
+        &[],
+        "token exchange",
+        false,
+    )
+    .await?;
+    let credentials =
+        engine::map_credentials(ctx.provider, &login.credential, &response.body, None)?;
+    profile_hook(
+        ctx.provider,
+        credentials,
+        &Exchange {
+            phase: Phase::Login,
+            raw: &response.body,
+            stored: None,
+        },
+    )
+}
+
+/// Asks once whether the code was entered. The person may still be typing it,
+/// so nothing short of a real refusal ends the wait: not a dropped
+/// connection, a busy server or a proxy's timeout.
+async fn poll_device(
+    ctx: &Ctx<'_>,
+    origin: &str,
+    device_auth_id: &str,
+    user_code: &str,
+) -> PollOutcome<Value> {
+    let sent = ctx
+        .http
+        .post(format!("{origin}{DEVICE_TOKEN_PATH}"))
+        .header("content-type", "application/json")
+        .body(json!({"device_auth_id": device_auth_id, "user_code": user_code}).to_string())
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await;
+    let Ok(response) = sent else {
+        return PollOutcome::Pending;
+    };
+    match response.status().as_u16() {
+        200..=299 => match engine::json_body(response).await {
+            Ok(body) => PollOutcome::Complete(body),
+            Err(_) => PollOutcome::Pending,
+        },
         // OpenAI answers 403/404 while the user has not approved yet.
-        if status == 403 || status == 404 {
-            continue;
-        }
-        let body = engine::json_body(response).await.unwrap_or(Value::Null);
-        if !(200..300).contains(&status) {
-            return Err(http(
+        403 | 404 | 408 | 425 | 500..=599 => PollOutcome::Pending,
+        429 => PollOutcome::SlowDown {
+            retry_after: crate::retry::retry_after_ms_from_headers(response.headers())
+                .map(|ms| ms as f64 / 1_000.0),
+        },
+        status => {
+            let body = engine::json_body(response).await.unwrap_or(Value::Null);
+            PollOutcome::Failed(http(
                 "Codex device token polling",
                 Some(status),
                 body.to_string(),
-            ));
+            ))
         }
-        let (Some(code), Some(verifier)) = (
-            body["authorization_code"].as_str(),
-            body["code_verifier"].as_str(),
-        ) else {
-            return Err(AuthError::Invalid(
-                "the Codex device token response is missing the authorization code".into(),
-            ));
-        };
-        (options.on_progress)("exchanging the authorization code");
-        let redirect_uri = format!("{origin}{DEVICE_REDIRECT_PATH}");
-        let vars: Vars = BTreeMap::from([
-            ("code", Some(code.to_owned())),
-            ("redirect_uri", Some(redirect_uri.clone())),
-            ("code_verifier", Some(verifier.to_owned())),
-            ("client_id", Some(client_id.clone())),
-        ]);
-        let response = engine::post_token_request(
-            ctx,
-            &login.token,
-            &[
-                ("grant_type", Some("authorization_code".into())),
-                ("client_id", Some(client_id.clone())),
-                ("code", Some(code.to_owned())),
-                ("redirect_uri", Some(redirect_uri)),
-                ("code_verifier", Some(verifier.to_owned())),
-            ],
-            &vars,
-            &[],
-            "token exchange",
-            false,
-        )
-        .await?;
-        let credentials =
-            engine::map_credentials(ctx.provider, &login.credential, &response.body, None)?;
-        return profile_hook(
-            ctx.provider,
-            credentials,
-            &Exchange {
-                phase: Phase::Login,
-                raw: &response.body,
-                stored: None,
-                token_url: &token_url,
-            },
-        );
     }
-    Err(AuthError::Timeout(
-        "the Codex device sign-in was not approved in time".into(),
-    ))
+}
+
+/// The server `login` gets its tokens from.
+async fn issuer(ctx: &Ctx<'_>, login: &OAuthCodeLogin) -> Result<String, AuthError> {
+    let token_url = engine::template(
+        &engine::resolve_value(ctx, &login.token.url).await?,
+        &Vars::new(),
+    );
+    engine::origin(&token_url)
+        .ok_or_else(|| AuthError::Invalid(format!("bad Codex token URL {token_url}")))
+}
+
+/// Ends the login at OpenAI, as the Codex CLI's own sign-out does: a copy of
+/// its refresh token would go on working otherwise.
+pub(crate) async fn revoke(
+    ctx: &Ctx<'_>,
+    rule: &AuthRule,
+    credentials: &OAuthCredentials,
+) -> Result<(), AuthError> {
+    let Some(Login::OAuthCode(login)) = &rule.login else {
+        return Err(AuthError::Invalid("the Codex rule has no login".into()));
+    };
+    let origin = issuer(ctx, login).await?;
+    let request = if credentials.refresh.is_empty() {
+        json!({"token": credentials.access, "token_type_hint": "access_token"})
+    } else {
+        let client_id = match &login.client_id {
+            Some(value) => engine::resolve_value(ctx, value).await?,
+            None => return Err(AuthError::Invalid("the Codex rule has no client id".into())),
+        };
+        json!({
+            "token": credentials.refresh,
+            "token_type_hint": "refresh_token",
+            "client_id": client_id,
+        })
+    };
+    let mut failure = None;
+    for wait in [Duration::ZERO, Duration::from_millis(500)] {
+        tokio::time::sleep(wait).await;
+        let sent = ctx
+            .http
+            .post(format!("{origin}{REVOKE_PATH}"))
+            .header("content-type", "application/json")
+            .body(request.to_string())
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await;
+        let status = match sent {
+            Ok(response) if response.status().is_success() => return Ok(()),
+            Ok(response) => Some(response.status().as_u16()),
+            Err(_) => None,
+        };
+        failure = Some(http("Codex sign-out", status, String::new()));
+        if !matches!(status, None | Some(408 | 429 | 500..=599)) {
+            break;
+        }
+    }
+    Err(failure.expect("asked at least once"))
 }
 
 fn http(what: &str, status: Option<u16>, body: String) -> AuthError {

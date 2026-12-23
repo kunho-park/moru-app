@@ -9,8 +9,9 @@ use futures_util::{Stream, StreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use tokio::sync::mpsc;
 
-use crate::auth::{CredentialSource, ResolvedCredential, claude};
+use crate::auth::{CredentialSource, ResolvedCredential};
 use crate::catalog::{Model, Protocol};
+use crate::claude_code::{self, Seat};
 use crate::cost::now_ms;
 use crate::event::{DoneReason, ErrorReason, Event};
 use crate::http::{Failure, Frame, FrameReader};
@@ -26,6 +27,8 @@ pub struct Client {
     effort_policy: EffortPolicy,
     /// A login looked up (and refreshed) before every request.
     source: Option<Arc<dyn CredentialSource>>,
+    /// The person's Claude Code, which answers in place of a server.
+    seat: Option<Seat>,
 }
 
 impl Client {
@@ -41,6 +44,14 @@ impl Client {
             api_key,
             effort_policy: EffortPolicy::ProtocolDefault,
             source: None,
+            seat: None,
+        }
+    }
+
+    pub(crate) fn for_claude_code(model: Model, seat: Seat) -> Self {
+        Client {
+            seat: Some(seat),
+            ..Client::new(model, None)
         }
     }
 
@@ -62,6 +73,11 @@ impl Client {
 
     pub fn model(&self) -> &Model {
         &self.model
+    }
+
+    /// The Claude Code account behind the answers, when they come from there.
+    pub fn claude_code(&self) -> Option<&claude_code::Account> {
+        self.seat.as_ref().map(Seat::account)
     }
 
     /// The fixed API key, when no login supplies the token.
@@ -103,9 +119,13 @@ impl Client {
             return 0.0;
         };
         let output = output_of(&wire, &self.model, request);
+        let own = match &self.seat {
+            Some(_) => claude_code::OVERHEAD_TOKENS,
+            None => 0,
+        };
         crate::cost::ceiling_usd(
             cost,
-            crate::cost::prompt_token_bound(request),
+            crate::cost::prompt_token_bound(request) + own,
             output,
             request.cache_retention == crate::types::CacheRetention::Long,
             Some(now_ms()),
@@ -164,14 +184,17 @@ impl Client {
         let key = Some(credential.token).filter(|token| !token.is_empty());
         let mut prepared = Prepared::new(&self.model, request, key, self.effort_policy);
         prepared.account_id = credential.account_id;
-        prepared.device_id = credential.device_id;
         let started_ms = now_ms();
-        let mut decoder = wire::decoder(&prepared, started_ms);
+        let mut decoder = match &self.seat {
+            Some(seat) => seat.decoder(&self.model, started_ms),
+            None => wire::decoder(&prepared, started_ms),
+        };
         match wire::build(&prepared) {
             Ok(wire) => {
                 let job = Job {
                     http: self.http.clone(),
                     protocol: self.model.protocol.clone(),
+                    seat: self.seat.clone(),
                     wire,
                     sender,
                 };
@@ -268,6 +291,7 @@ impl Stream for EventStream {
 struct Job {
     http: reqwest::Client,
     protocol: Protocol,
+    seat: Option<Seat>,
     wire: WireRequest,
     sender: mpsc::UnboundedSender<Event>,
 }
@@ -277,6 +301,7 @@ impl Job {
         let Job {
             http,
             protocol,
+            seat,
             wire,
             sender,
         } = self;
@@ -285,12 +310,30 @@ impl Job {
             return;
         }
         let mut events = Vec::new();
+        let answer = async {
+            match &seat {
+                Some(seat) => {
+                    claude_code::drive(seat, &wire, decoder.as_mut(), &sender, &mut events).await
+                }
+                None => {
+                    drive(
+                        &http,
+                        &protocol,
+                        &wire,
+                        decoder.as_mut(),
+                        &sender,
+                        &mut events,
+                    )
+                    .await
+                }
+            }
+        };
         // A dropped stream ends the request at once, also while the provider
         // has not answered: dropping `drive` closes the connection.
         let outcome = tokio::select! {
             biased;
             () = sender.closed() => return,
-            outcome = drive(&http, &protocol, &wire, decoder.as_mut(), &sender, &mut events) => outcome,
+            outcome = answer => outcome,
         };
         let last = match outcome {
             Ok(()) => match decoder.end(&mut events) {
@@ -334,15 +377,10 @@ async fn drive(
             headers.insert(name, value);
         }
     }
-    let mut body = wire.body.to_string();
-    if *protocol == Protocol::AnthropicMessages {
-        // The billing line's attestation hashes the exact bytes sent.
-        claude::attest(&mut body);
-    }
     let response = http
         .post(&wire.url)
         .headers(headers)
-        .body(body)
+        .body(wire.body.to_string())
         .send()
         .await
         .map_err(|error| Some(transport_failure(&error)))?;
@@ -378,7 +416,7 @@ async fn drive(
 
 /// Decodes buffered frames and forwards their events. `Ok(true)` once the
 /// protocol's terminal event arrived.
-fn feed(
+pub(crate) fn feed(
     decoder: &mut dyn Decoder,
     frames: &mut Vec<Frame>,
     sender: &mpsc::UnboundedSender<Event>,

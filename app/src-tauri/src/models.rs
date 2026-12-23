@@ -16,6 +16,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use moru_agent::ModelClient;
 use moru_agent::model::EventBoxStream;
+use moru_llm::auth::is_claude_token;
 use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
 use moru_llm::catalog::{InputKind, Thinking};
 use moru_llm::{AssistantMessage, Block, Client, Effort, Event, Model, Protocol, Request, catalog};
@@ -650,7 +651,7 @@ pub(crate) fn is_public_provider(provider: &str) -> bool {
 pub(crate) fn valid_key(key: &str) -> bool {
     (8..=4096).contains(&key.len())
         && key.bytes().all(|byte| byte.is_ascii_graphic())
-        && !moru_llm::auth::claude::is_oauth_token(key)
+        && !is_claude_token(key)
         && !key.starts_with("ya29.")
         && !key.starts_with("eyJ")
 }

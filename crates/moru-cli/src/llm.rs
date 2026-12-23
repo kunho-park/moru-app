@@ -88,10 +88,9 @@ fn tokens(value: Option<u64>) -> String {
 }
 
 fn models(provider: Option<&str>) -> Result<ExitCode, String> {
-    let catalog = catalog();
     let ids: Vec<String> = match provider {
         Some(id) => {
-            if catalog.models(id).is_none() {
+            if registry::models(id).is_none() {
                 let known = registry::providers().into_iter().find(|info| info.id == id);
                 return match known {
                     Some(info) => {
@@ -106,15 +105,14 @@ fn models(provider: Option<&str>) -> Result<ExitCode, String> {
             }
             vec![id.to_owned()]
         }
-        None => catalog.provider_ids().map(str::to_owned).collect(),
+        None => catalog().provider_ids().map(str::to_owned).collect(),
     };
     println!(
         "{:<56} {:<24} {:>6} {:>6} {:>9} {:>9} {:>9} {:>9}  reasoning",
         "provider/model", "protocol", "ctx", "out", "$in/M", "$out/M", "$cache/M", "$write/M"
     );
     for id in ids {
-        for model in catalog
-            .models(&id)
+        for model in registry::models(&id)
             .unwrap_or_default()
             .iter()
             .filter(|m| m.is_chat())

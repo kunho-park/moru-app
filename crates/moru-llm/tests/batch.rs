@@ -1004,9 +1004,6 @@ fn only_an_api_key_on_a_provider_route_has_a_batch_endpoint() {
     assert!(
         BatchClient::for_client(&Client::new(anthropic.clone(), Some(anthropic_key()))).is_some()
     );
-    // A Claude subscription token, or no key at all.
-    let subscription = ["sk", "ant", "oat01", "subscription"].join("-");
-    assert!(BatchClient::for_client(&Client::new(anthropic.clone(), Some(subscription))).is_none());
     assert!(BatchClient::for_client(&Client::new(anthropic, None)).is_none());
     // An aggregator, and a subscription's own route.
     for provider in ["openrouter", "openai-codex"] {

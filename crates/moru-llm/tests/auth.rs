@@ -18,12 +18,13 @@ use tokio::sync::mpsc;
 
 use moru_llm::auth::rules::{AuthRule, Login, Refresh, RuleValue, auth_rule};
 use moru_llm::auth::secret::{MemoryBackend, SecretBackend};
+use moru_llm::auth::state::{LoginMeta, ProviderState, State};
 use moru_llm::auth::{
-    AuthError, AuthPrompt, AuthStore, KeySource, LoginOptions, OAuthCredentials, Pacing,
-    SourceStatus, claude, pkce,
+    AuthError, AuthPrompt, AuthStore, KeySource, LoginOptions, LoginSummary, LoginSupport,
+    OAuthCredentials, Pacing, SourceStatus, pkce,
 };
 use moru_llm::wire::openai_codex;
-use moru_llm::{Event, Message, Request, Tool, UserContent};
+use moru_llm::{Event, Message, RegistryError, Request, UserContent};
 
 // --- a routing mock server
 
@@ -280,16 +281,10 @@ fn options(prompts: mpsc::UnboundedSender<AuthPrompt>) -> LoginOptions {
     }
 }
 
-fn anthropic_token_reply(access: &str, refresh: &str) -> Reply {
+fn codex_tokens(access: &str, refresh: &str) -> Reply {
     json_reply(
         200,
-        json!({
-            "access_token": access,
-            "refresh_token": refresh,
-            "expires_in": 3600,
-            "account": {"uuid": "acct-1", "email_address": "player@example.com"},
-            "organization": {"uuid": "org-1", "name": "Max plan"},
-        }),
+        json!({"access_token": access, "refresh_token": refresh, "expires_in": 3600}),
     )
 }
 
@@ -297,15 +292,21 @@ fn anthropic_token_reply(access: &str, refresh: &str) -> Reply {
 
 #[tokio::test]
 async fn pkce_round_trip_stores_the_login() {
-    let mock = Mock::start(|_, _| anthropic_token_reply("sk-ant-oat01-fresh", "refresh-1")).await;
+    let access = codex_access("acct-1", 3600);
+    let answer = access.clone();
+    let mock = Mock::start(move |_, _| codex_tokens(&answer, "refresh-1")).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let secrets = MemoryBackend::new();
-    let store = store(dir.path(), &secrets, vec![rule_at("anthropic", &mock.base)]);
+    let store = store(
+        dir.path(),
+        &secrets,
+        vec![rule_at("openai-codex", &mock.base)],
+    );
 
     let (prompts, mut prompt_rx) = mpsc::unbounded_channel();
     let login = tokio::spawn({
         let store = store.clone();
-        async move { store.login("anthropic", options(prompts)).await }
+        async move { store.login("openai-codex", options(prompts)).await }
     });
     let prompt = prompt_rx
         .recv()
@@ -319,11 +320,9 @@ async fn pkce_round_trip_stores_the_login() {
     );
     assert_eq!(params["response_type"], "code");
     assert_eq!(params["code_challenge_method"], "S256");
-    assert_eq!(params["code"], "true");
-    assert_eq!(params["client_id"], "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
-    assert!(params["scope"].contains("user:inference"));
+    assert!(params["scope"].contains("offline_access"));
     let redirect = params["redirect_uri"].clone();
-    assert!(redirect.starts_with("http://localhost:") && redirect.ends_with("/callback"));
+    assert!(redirect.starts_with("http://localhost:") && redirect.ends_with("/auth/callback"));
 
     // The browser comes back to the loopback callback.
     let page = reqwest::get(format!(
@@ -337,32 +336,34 @@ async fn pkce_round_trip_stores_the_login() {
     assert_eq!(summary.email.as_deref(), Some("player@example.com"));
     assert_eq!(summary.account_id.as_deref(), Some("acct-1"));
 
-    let token = &mock.requests("/v1/oauth/token")[0];
-    assert_eq!(token.header("content-type"), Some("application/json"));
-    let body = token.json();
+    let body = mock.requests("/oauth/token")[0].form();
     assert_eq!(body["grant_type"], "authorization_code");
     assert_eq!(body["code"], "the-code");
-    assert_eq!(body["redirect_uri"], redirect.as_str());
-    assert_eq!(body["state"], params["state"].as_str());
-    let verifier = body["code_verifier"].as_str().expect("verifier");
-    assert_eq!(pkce::challenge(verifier), params["code_challenge"]);
+    assert_eq!(body["redirect_uri"], redirect);
+    assert_eq!(
+        pkce::challenge(&body["code_verifier"]),
+        params["code_challenge"]
+    );
 
     // Tokens went to the keychain, the rest to the state file.
-    assert_eq!(secrets.names(), vec!["login/anthropic"]);
+    assert_eq!(secrets.names(), vec!["login/openai-codex"]);
     let state = std::fs::read_to_string(store.state_path()).expect("state file");
     assert!(state.contains("player@example.com"));
-    assert!(!state.contains("sk-ant-oat01-fresh"));
-    let resolved = store.access_token("anthropic").await.expect("token");
-    assert_eq!(resolved.token, "sk-ant-oat01-fresh");
-    assert!(resolved.device_id.is_some());
+    assert!(!state.contains(&access) && !state.contains("refresh-1"));
+    let resolved = store.access_token("openai-codex").await.expect("token");
+    assert_eq!(resolved.token, access);
 }
 
 #[tokio::test]
 async fn a_callback_with_the_wrong_state_is_refused() {
-    let mock = Mock::start(|_, _| anthropic_token_reply("sk-ant-oat01-fresh", "refresh-1")).await;
+    let mock = Mock::start(|_, _| codex_tokens(&codex_access("acct-1", 3600), "refresh-1")).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let secrets = MemoryBackend::new();
-    let store = store(dir.path(), &secrets, vec![rule_at("anthropic", &mock.base)]);
+    let store = store(
+        dir.path(),
+        &secrets,
+        vec![rule_at("openai-codex", &mock.base)],
+    );
 
     let (prompts, mut prompt_rx) = mpsc::unbounded_channel();
     let (paste, pasted) = mpsc::unbounded_channel();
@@ -370,7 +371,7 @@ async fn a_callback_with_the_wrong_state_is_refused() {
     login_options.manual_input = Some(pasted);
     let login = tokio::spawn({
         let store = store.clone();
-        async move { store.login("anthropic", login_options).await }
+        async move { store.login("openai-codex", login_options).await }
     });
     let prompt = prompt_rx.recv().await.expect("prompt");
     let params = query(&prompt.url);
@@ -389,16 +390,195 @@ async fn a_callback_with_the_wrong_state_is_refused() {
         !login.is_finished(),
         "a forged callback must not end the login"
     );
-    assert!(mock.requests("/v1/oauth/token").is_empty());
+    assert!(mock.requests("/oauth/token").is_empty());
 
     let genuine = reqwest::get(format!("{redirect}?code=genuine&state={}", params["state"]))
         .await
         .expect("callback");
     assert_eq!(genuine.status(), 200);
     login.await.expect("task").expect("login");
-    let exchanges = mock.requests("/v1/oauth/token");
+    let exchanges = mock.requests("/oauth/token");
     assert_eq!(exchanges.len(), 1);
-    assert_eq!(exchanges[0].json()["code"], "genuine");
+    assert_eq!(exchanges[0].form()["code"], "genuine");
+}
+
+/// Codex by device code, against `mock`.
+async fn device_login(mock: &Mock) -> Result<LoginSummary, AuthError> {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = store(
+        dir.path(),
+        &MemoryBackend::new(),
+        vec![rule_at("openai-codex", &mock.base)],
+    );
+    let (prompts, _prompts) = mpsc::unbounded_channel();
+    let options = LoginOptions {
+        prefer_device: true,
+        ..options(prompts)
+    };
+    store.login("openai-codex", options).await
+}
+
+#[tokio::test]
+async fn a_device_sign_in_outlives_a_bad_connection() {
+    let mock = Mock::start(|seen, index| match (seen.path.as_str(), index) {
+        ("/api/accounts/deviceauth/usercode", _) => json_reply(
+            200,
+            json!({"device_auth_id": "dev-1", "user_code": "ABCD-1234", "interval": "1"}),
+        ),
+        ("/api/accounts/deviceauth/token", 0) => json_reply(503, json!({})),
+        ("/api/accounts/deviceauth/token", 1) => json_reply(429, json!({})),
+        ("/api/accounts/deviceauth/token", 2) => json_reply(408, json!({})),
+        // A proxy's own page in place of the answer.
+        ("/api/accounts/deviceauth/token", 3) => Reply {
+            status: 200,
+            content_type: "text/html",
+            body: "<html>".into(),
+            delay: Duration::ZERO,
+        },
+        ("/api/accounts/deviceauth/token", 4) => json_reply(403, json!({})),
+        ("/api/accounts/deviceauth/token", _) => json_reply(
+            200,
+            json!({"authorization_code": "device-code", "code_verifier": "verifier"}),
+        ),
+        ("/oauth/token", _) => codex_tokens(&codex_access("acct-1", 3600), "refresh-1"),
+        _ => json_reply(404, json!({})),
+    })
+    .await;
+    let summary = device_login(&mock).await.expect("signed in after all");
+    assert_eq!(summary.account_id.as_deref(), Some("acct-1"));
+    assert_eq!(mock.requests("/api/accounts/deviceauth/token").len(), 6);
+
+    // A real refusal still ends it at once.
+    let mock = Mock::start(|seen, _| match seen.path.as_str() {
+        "/api/accounts/deviceauth/usercode" => json_reply(
+            200,
+            json!({"device_auth_id": "dev-1", "user_code": "ABCD-1234", "interval": "1"}),
+        ),
+        _ => json_reply(400, json!({"error": "invalid_request"})),
+    })
+    .await;
+    assert!(matches!(
+        device_login(&mock).await.err(),
+        Some(AuthError::Http {
+            status: Some(400),
+            ..
+        })
+    ));
+    assert_eq!(mock.requests("/api/accounts/deviceauth/token").len(), 1);
+}
+
+/// A keychain that can be read but not written while it is locked.
+#[derive(Clone, Default)]
+struct Lockable(MemoryBackend, Arc<std::sync::atomic::AtomicBool>);
+
+impl Lockable {
+    fn lock(&self, locked: bool) {
+        self.1.store(locked, Ordering::SeqCst);
+    }
+}
+
+impl SecretBackend for Lockable {
+    fn get(&self, name: &str) -> Result<Option<String>, String> {
+        self.0.get(name)
+    }
+
+    fn set(&self, name: &str, value: &str) -> Result<(), String> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err("locked".into());
+        }
+        self.0.set(name, value)
+    }
+
+    fn delete(&self, name: &str) -> Result<(), String> {
+        self.0.delete(name)
+    }
+}
+
+#[tokio::test]
+async fn renewed_tokens_outlive_a_keychain_that_does_not_take_them() {
+    // Each refresh token works once, as OpenAI's do.
+    let next = Arc::new(Mutex::new("refresh-0".to_owned()));
+    let mock = Mock::start(move |seen, index| {
+        let form = seen.form();
+        let mut next = next.lock().expect("token");
+        if form["refresh_token"] != *next {
+            return json_reply(401, json!({"error": {"code": "refresh_token_reused"}}));
+        }
+        *next = format!("refresh-{}", index + 1);
+        // Already run out, so every use renews.
+        json_reply(
+            200,
+            json!({"access_token": codex_access("acct-codex", index as i64), "refresh_token": *next, "expires_in": 1}),
+        )
+    })
+    .await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let keychain = Lockable::default();
+    let open = || {
+        AuthStore::builder()
+            .secrets(keychain.clone())
+            .data_dir(dir.path())
+            .home(None)
+            .env(env(&[]))
+            .rule(rule_at("openai-codex", &mock.base))
+            .build()
+            .expect("store")
+    };
+    let store = open();
+    store
+        .store_login("openai-codex", &expired_codex("refresh-0"))
+        .expect("store login");
+    assert_eq!(store.unsaved("openai-codex"), None);
+
+    keychain.lock(true);
+    for _ in 0..2 {
+        store.access_token("openai-codex").await.expect("renewed");
+    }
+    assert!(matches!(
+        store.unsaved("openai-codex"),
+        Some(AuthError::Keychain(reason)) if reason == "locked"
+    ));
+    let meta = store.login_meta("openai-codex").expect("readable");
+    assert!(!meta.expect("still signed in").refused);
+
+    // Unlocked, the next renewal is saved, and a new start goes on with it.
+    keychain.lock(false);
+    store.access_token("openai-codex").await.expect("renewed");
+    assert_eq!(store.unsaved("openai-codex"), None);
+    open().access_token("openai-codex").await.expect("renewed");
+    assert_eq!(mock.requests("/oauth/token").len(), 4);
+}
+
+#[tokio::test]
+async fn signing_out_ends_the_login_at_openai() {
+    for (status, confirmed) in [(200, true), (400, false), (503, false)] {
+        let mock = Mock::start(move |_, _| json_reply(status, json!({}))).await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let secrets = MemoryBackend::new();
+        let store = store(
+            dir.path(),
+            &secrets,
+            vec![rule_at("openai-codex", &mock.base)],
+        );
+        store
+            .store_login("openai-codex", &expired_codex("refresh-1"))
+            .expect("store login");
+        let ended = store.sign_out("openai-codex").await.expect("signed out");
+        assert_eq!(ended, confirmed, "{status}");
+        // Gone from here whatever OpenAI said.
+        assert!(secrets.names().is_empty());
+        assert_eq!(store.login_meta("openai-codex").expect("readable"), None);
+        let asked = mock.requests("/oauth/revoke");
+        // A server that is only busy is asked once more.
+        assert_eq!(asked.len(), if status == 503 { 2 } else { 1 });
+        let body = asked[0].json();
+        assert_eq!(body["token"], "refresh-1");
+        assert_eq!(body["token_type_hint"], "refresh_token");
+        assert_eq!(body["client_id"], "app_EMoamEEZ73f0CkXaXp7hrann");
+        // Nobody to sign out is no failure.
+        assert!(store.sign_out("openai-codex").await.expect("signed out"));
+        assert_eq!(mock.requests("/oauth/revoke").len(), asked.len());
+    }
 }
 
 #[tokio::test]
@@ -888,23 +1068,24 @@ async fn codex_lists_the_accounts_own_models() {
     assert_eq!(refused.message, "Workspace is not authorized.");
 }
 
-const TOOL_STREAM: &str = concat!(
-    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
-    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"_lookup\",\"input\":{}}}\n\n",
-    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"term\\\":\\\"Diamond\\\"}\"}}\n\n",
-    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":7}}\n\n",
-    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+const COMPASS_STREAM: &str = concat!(
+    "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+    "data: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
+    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"나침반\"}\n\n",
+    "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"나침반\"}]}}\n\n",
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3,\"total_tokens\":15}}}\n\n",
 );
 
 #[tokio::test]
 async fn an_expired_login_is_refreshed_before_the_request() {
-    let mock = Mock::start(|seen, _| match seen.path.as_str() {
-        "/v1/oauth/token" => anthropic_token_reply("sk-ant-oat01-new", "refresh-2"),
-        "/v1/messages" => Reply {
+    let access = codex_access("acct-codex", 3600);
+    let answer = access.clone();
+    let mock = Mock::start(move |seen, _| match seen.path.as_str() {
+        "/oauth/token" => codex_tokens(&answer, "refresh-2"),
+        "/codex/responses" => Reply {
             status: 200,
             content_type: "text/event-stream",
-            body: TOOL_STREAM.into(),
+            body: COMPASS_STREAM.into(),
             delay: Duration::ZERO,
         },
         _ => json_reply(404, json!({})),
@@ -912,34 +1093,22 @@ async fn an_expired_login_is_refreshed_before_the_request() {
     .await;
     let dir = tempfile::tempdir().expect("temp dir");
     let secrets = MemoryBackend::new();
-    let store = store(dir.path(), &secrets, vec![rule_at("anthropic", &mock.base)]);
+    let store = store(
+        dir.path(),
+        &secrets,
+        vec![rule_at("openai-codex", &mock.base)],
+    );
     store
-        .store_login(
-            "anthropic",
-            &OAuthCredentials {
-                access: "sk-ant-oat01-old".into(),
-                refresh: "refresh-1".into(),
-                expires_ms: now_ms() - 1_000,
-                account_id: Some("acct-1".into()),
-                ..OAuthCredentials::default()
-            },
-        )
+        .store_login("openai-codex", &expired_codex("refresh-1"))
         .expect("store login");
 
     let client = store
-        .client("anthropic", "claude-sonnet-5")
+        .client("openai-codex", "gpt-6-luna")
         .base_url(&mock.base)
         .build()
         .expect("client");
     let request = Request {
-        system: vec!["Translate Minecraft text into Korean.".into()],
-        messages: vec![Message::User(UserContent::Text("Diamond Sword".into()))],
-        tools: Some(vec![Tool {
-            name: "lookup".into(),
-            description: "Look a term up in the glossary.".into(),
-            parameters: json!({"type": "object", "properties": {"term": {"type": "string"}}}),
-            strict: None,
-        }]),
+        messages: vec![Message::User(UserContent::Text("Compass".into()))],
         ..Request::default()
     };
     let mut stream = client.stream(&request);
@@ -952,146 +1121,73 @@ async fn an_expired_login_is_refreshed_before_the_request() {
         }
     }
     let message = done.expect("finished");
-    let call = message.tool_calls().next().expect("tool call");
-    assert_eq!(
-        call.name, "lookup",
-        "Claude Code's tool prefix is taken off"
-    );
+    assert_eq!(message.text(), "나침반");
 
-    // The refresh came first, with Claude Code's refresh headers.
-    let refresh = &mock.requests("/v1/oauth/token")[0];
-    assert_eq!(refresh.header("anthropic-beta"), Some(claude::OAUTH_BETA));
-    assert_eq!(
-        refresh.header("user-agent"),
-        Some(
-            format!(
-                "anthropic-sdk-typescript/{} userOAuthProvider",
-                claude::SDK_VERSION
-            )
-            .as_str()
-        )
-    );
-    let body = refresh.json();
-    assert_eq!(body["grant_type"], "refresh_token");
-    assert_eq!(body["refresh_token"], "refresh-1");
-
-    // The model request carries the new token and Claude Code's fingerprint.
-    let sent = &mock.requests("/v1/messages")[0];
+    // The refresh came first, and the request carries its token.
+    let refresh = &mock.requests("/oauth/token")[0];
+    let form = refresh.form();
+    assert_eq!(form["grant_type"], "refresh_token");
+    assert_eq!(form["refresh_token"], "refresh-1");
+    let sent = &mock.requests("/codex/responses")[0];
     assert!(sent.at >= refresh.at);
-    assert_eq!(sent.method, "POST");
-    assert_eq!(sent.query, "beta=true");
     assert_eq!(
         sent.header("authorization"),
-        Some("Bearer sk-ant-oat01-new")
+        Some(format!("Bearer {access}").as_str())
     );
-    assert_eq!(sent.header("x-api-key"), None);
-    assert_eq!(
-        sent.header("user-agent"),
-        Some(claude::user_agent().as_str())
-    );
-    assert_eq!(sent.header("x-app"), Some("cli"));
-    let betas = sent.header("anthropic-beta").expect("betas");
-    assert!(betas.starts_with("claude-code-20250219,oauth-2025-04-20"));
-    assert!(!betas.contains("context-1m"));
-    let body = sent.json();
-    let system = body["system"].as_array().expect("system");
-    let billing = system[0]["text"].as_str().expect("billing line");
-    assert!(billing.starts_with("x-anthropic-billing-header: cc_version="));
-    assert!(
-        !billing.contains("cch=00000"),
-        "the attestation is filled in"
-    );
-    assert_eq!(system[1]["text"], claude::SYSTEM_INSTRUCTION);
-    assert_eq!(system[2]["text"], "Translate Minecraft text into Korean.");
-    assert_eq!(body["tools"][0]["name"], "_lookup");
-    let user: Value =
-        serde_json::from_str(body["metadata"]["user_id"].as_str().expect("user id")).expect("json");
-    assert_eq!(user["account_uuid"], "acct-1");
-    assert_eq!(user["device_id"].as_str().map(str::len), Some(64));
     // The new tokens were stored.
-    assert_eq!(
-        store.access_token("anthropic").await.expect("token").token,
-        "sk-ant-oat01-new"
-    );
+    let stored = store.access_token("openai-codex").await.expect("token");
+    assert_eq!(stored.token, access);
 }
 
 #[tokio::test]
-async fn cli_logins_are_used_in_place_and_written_back() {
-    let mock =
-        Mock::start(|_, _| anthropic_token_reply("sk-ant-oat01-rotated", "cli-refresh-2")).await;
+async fn the_codex_clis_login_is_used_in_place_and_written_back() {
+    let rotated = codex_access("acct-cli", 7200);
+    let answer = rotated.clone();
+    let mock = Mock::start(move |_, _| codex_tokens(&answer, "cli-refresh-2")).await;
     let home = tempfile::tempdir().expect("home");
     let data = tempfile::tempdir().expect("data");
-    // Claude Code with CLAUDE_CONFIG_DIR, expired; Codex at its default path.
-    let claude_dir = home.path().join("claude-config");
-    std::fs::create_dir_all(&claude_dir).expect("mkdir");
-    let claude_file = claude_dir.join(".credentials.json");
-    std::fs::write(
-        &claude_file,
-        json!({
-            "claudeAiOauth": {
-                "accessToken": "sk-ant-oat01-cli",
-                "refreshToken": "cli-refresh-1",
-                "expiresAt": now_ms() - 1_000,
-                "scopes": ["user:inference"],
-                "subscriptionType": "max",
-            },
-            "mcpOAuth": {"server": {"token": "keep me"}},
-        })
-        .to_string(),
-    )
-    .expect("write");
     let codex_dir = home.path().join(".codex");
     std::fs::create_dir_all(&codex_dir).expect("mkdir");
-    let codex_token = codex_access("acct-cli", 3600);
-    std::fs::write(
-        codex_dir.join("auth.json"),
-        json!({"OPENAI_API_KEY": null, "tokens": {"access_token": codex_token, "refresh_token": "codex-r", "account_id": "acct-cli"}})
-            .to_string(),
-    )
-    .expect("write");
-
-    let claude_config = claude_dir.to_string_lossy().into_owned();
+    let codex_file = codex_dir.join("auth.json");
+    let signed_in = |access: &str| {
+        let login = json!({
+            "OPENAI_API_KEY": null,
+            "tokens": {"access_token": access, "refresh_token": "cli-refresh-1", "account_id": "acct-cli"},
+            "kept": "as it was",
+        });
+        std::fs::write(&codex_file, login.to_string()).expect("write");
+    };
     let store = AuthStore::builder()
         .secrets(MemoryBackend::new())
         .data_dir(data.path())
         .home(Some(home.path().to_owned()))
-        .env(env(&[("CLAUDE_CONFIG_DIR", &claude_config)]))
-        .rule(rule_at("anthropic", &mock.base))
+        .env(env(&[]))
+        .rule(rule_at("openai-codex", &mock.base))
         .build()
         .expect("store");
 
-    assert!(matches!(
-        store.status("anthropic").active(),
-        Some(SourceStatus::CliLogin {
-            cli: "Claude Code",
-            ..
-        })
-    ));
-    let resolved = store.access_token("anthropic").await.expect("claude token");
-    assert_eq!(resolved.token, "sk-ant-oat01-rotated");
-    // The rotated grant went back into Claude Code's file, other keys intact.
-    let document: Value =
-        serde_json::from_str(&std::fs::read_to_string(&claude_file).expect("read")).expect("json");
-    let oauth = &document["claudeAiOauth"];
-    assert_eq!(oauth["accessToken"], "sk-ant-oat01-rotated");
-    assert_eq!(oauth["refreshToken"], "cli-refresh-2");
-    assert!(oauth["expiresAt"].as_u64().expect("expiry") > now_ms() + 3_500_000);
-    assert_eq!(oauth["subscriptionType"], "max");
-    assert_eq!(document["mcpOAuth"]["server"]["token"], "keep me");
-
-    // A fresh Codex login is used as it is, without a network call.
-    let codex = store
-        .access_token("openai-codex")
-        .await
-        .expect("codex token");
-    assert_eq!(codex.token, codex_token);
+    // A fresh login is used as it is, without a network call.
+    let fresh = codex_access("acct-cli", 3600);
+    signed_in(&fresh);
+    let codex = store.access_token("openai-codex").await.expect("token");
+    assert_eq!(codex.token, fresh);
     assert_eq!(codex.account_id.as_deref(), Some("acct-cli"));
     let status = store.status("openai-codex");
     assert!(matches!(
         status.active(),
         Some(SourceStatus::CliLogin { cli: "Codex CLI", email: Some(email), .. }) if email == "player@example.com"
     ));
-    assert_eq!(mock.requests("/v1/oauth/token").len(), 1);
+    assert!(mock.requests("/oauth/token").is_empty());
+
+    // One that ran out is renewed in the CLI's own file, other keys intact.
+    signed_in(&codex_access("acct-cli", -60));
+    let codex = store.access_token("openai-codex").await.expect("token");
+    assert_eq!(codex.token, rotated);
+    let document: Value =
+        serde_json::from_str(&std::fs::read_to_string(&codex_file).expect("read")).expect("json");
+    assert_eq!(document["tokens"]["access_token"], rotated);
+    assert_eq!(document["tokens"]["refresh_token"], "cli-refresh-2");
+    assert_eq!(document["kept"], "as it was");
 
     // CODEX_HOME moves the file; without one at the new place there is no login.
     let elsewhere = home.path().join("codex-home");
@@ -1153,6 +1249,60 @@ async fn api_keys_are_stored_but_the_environment_wins() {
     assert!(secrets.names().is_empty());
 }
 
+#[tokio::test]
+async fn a_claude_plan_is_never_signed_in_to_here() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let secrets = MemoryBackend::new();
+    // What an earlier version left: a login it made with Claude Code's client.
+    secrets
+        .set(
+            "login/anthropic",
+            r#"{"access":"sk-ant-oat01-old","refresh":"r"}"#,
+        )
+        .expect("secret");
+    let left = State {
+        version: 1,
+        providers: [(
+            "anthropic".to_owned(),
+            ProviderState {
+                login: Some(LoginMeta {
+                    expires_ms: now_ms() + 3_600_000,
+                    email: Some("player@example.com".into()),
+                    ..LoginMeta::default()
+                }),
+                ..ProviderState::default()
+            },
+        )]
+        .into(),
+    };
+    std::fs::write(
+        dir.path().join("auth.json"),
+        serde_json::to_vec(&left).expect("json"),
+    )
+    .expect("write");
+    let store = store(dir.path(), &secrets, Vec::new());
+    assert!(secrets.names().is_empty(), "its tokens are forgotten");
+    assert!(!store.has_login("anthropic"));
+    assert_eq!(store.status("anthropic").active(), None);
+
+    // Nor is there a way to a new one, or to a token pasted as a key.
+    assert_eq!(store.login_support("anthropic"), LoginSupport::ApiKey);
+    let refused = store.login("anthropic", LoginOptions::default()).await;
+    assert!(matches!(
+        refused,
+        Err(AuthError::Unsupported { reason, .. }) if reason.contains("claude-code")
+    ));
+    let token = ["sk", "ant", "oat01", "pasted"].join("-");
+    assert!(matches!(
+        store.set_api_key("anthropic", &token),
+        Err(AuthError::Invalid(reason)) if reason.contains("claude-code")
+    ));
+    assert!(matches!(
+        moru_llm::client("anthropic", "claude-haiku-5-5").api_key(token).build(),
+        Err(RegistryError::Credential { message, .. }) if message.contains("claude-code")
+    ));
+}
+
 #[test]
 fn google_oauth_is_refused_and_antigravity_goes_through_agy() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1169,10 +1319,6 @@ fn google_oauth_is_refused_and_antigravity_goes_through_agy() {
         store.login_support("google"),
         moru_llm::auth::LoginSupport::ApiKey
     );
-    assert!(matches!(
-        store.login_support("anthropic"),
-        moru_llm::auth::LoginSupport::Subscription { .. }
-    ));
     assert!(matches!(
         store.login_support("github-copilot"),
         moru_llm::auth::LoginSupport::Unavailable { .. }

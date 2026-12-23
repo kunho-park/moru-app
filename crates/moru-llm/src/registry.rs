@@ -7,13 +7,18 @@
 //! OpenAI-compatible URL) have no catalog rows; their models are whatever the
 //! server serves, so any id resolves to an unlisted model on the server's
 //! protocol.
+//!
+//! `claude-code` is no server at all but the person's own program
+//! ([`crate::claude_code`]); it is looked for, and asked who is signed in,
+//! when a client is built.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::auth::AuthStore;
+use crate::auth::{AuthStore, CLAUDE_TOKEN, default_data_dir, is_claude_token};
 use crate::catalog::{Model, Protocol, catalog};
+use crate::claude_code::{self, ClaudeCode, Pick};
 use crate::client::Client;
 
 /// The provider id for "an OpenAI-compatible server at this URL".
@@ -173,7 +178,14 @@ pub struct ProviderInfo {
 pub fn providers() -> Vec<ProviderInfo> {
     let env: EnvLookup = Arc::new(|name: &str| std::env::var(name).ok());
     let mut ids: Vec<String> = catalog().provider_ids().map(str::to_owned).collect();
-    for local in ["ollama", "lm-studio", "vllm", "llama.cpp", "litellm"] {
+    for local in [
+        "ollama",
+        "lm-studio",
+        "vllm",
+        "llama.cpp",
+        "litellm",
+        claude_code::PROVIDER,
+    ] {
         if !ids.iter().any(|id| id == local) {
             ids.push(local.to_owned());
         }
@@ -198,9 +210,27 @@ fn dominant_route(models: &[Model]) -> Option<(Protocol, String)> {
         .map(|((protocol, base_url), _)| (Protocol::parse(&protocol), base_url))
 }
 
+/// The models moru can list for `provider`; none for a server that has its
+/// own.
+pub fn models(provider: &str) -> Option<&'static [Model]> {
+    if provider == claude_code::PROVIDER {
+        return Some(claude_code::models());
+    }
+    catalog().models(provider)
+}
+
+/// `id` (`provider/model`) with the model's full name in place of a short one,
+/// for whatever outlives today: `claude-code/haiku` is another model next year.
+pub fn full_name(id: &str) -> String {
+    id.split_once('/')
+        .filter(|(provider, _)| *provider == claude_code::PROVIDER)
+        .and_then(|(provider, name)| Some(format!("{provider}/{}", claude_code::model(name)?.id)))
+        .unwrap_or_else(|| id.to_owned())
+}
+
 fn provider_info(id: &str, env: &EnvLookup) -> ProviderInfo {
     let rule = catalog().rule(id);
-    let models = catalog().models(id).unwrap_or_default();
+    let models = models(id).unwrap_or_default();
     let local = local_server(id, env);
     let route = dominant_route(models);
     ProviderInfo {
@@ -216,7 +246,9 @@ fn provider_info(id: &str, env: &EnvLookup) -> ProviderInfo {
             .filter(|url| !url.is_empty())
             .or_else(|| route.map(|route| route.1)),
         env_vars: rule.map(|rule| rule.env_vars.clone()).unwrap_or_default(),
-        keyless: local.is_some() || rule.is_some_and(|rule| rule.keyless),
+        keyless: local.is_some()
+            || id == claude_code::PROVIDER
+            || rule.is_some_and(|rule| rule.keyless),
         model_count: models.len(),
     }
 }
@@ -272,6 +304,12 @@ impl ClientBuilder {
 
     /// The model this builder resolves to, without a credential check.
     pub fn resolve_model(&self) -> Result<Model, RegistryError> {
+        if self.provider == claude_code::PROVIDER {
+            return claude_code::model(&self.model).ok_or_else(|| RegistryError::UnknownModel {
+                provider: self.provider.clone(),
+                model: self.model.clone(),
+            });
+        }
         let catalog = catalog();
         let local = local_server(&self.provider, &self.env);
         let rule = catalog.rule(&self.provider);
@@ -314,8 +352,30 @@ impl ClientBuilder {
         Ok(model)
     }
 
+    /// The person's Claude Code with `model`, if it is ready.
+    fn claude_code(&self, model: Model) -> Result<Client, RegistryError> {
+        let failed = |message: String| RegistryError::Credential {
+            provider: self.provider.clone(),
+            message,
+        };
+        let data = match &self.auth {
+            Some(store) => Some(store.data_dir().to_owned()),
+            None => default_data_dir(&self.env, std::env::home_dir().as_deref()),
+        }
+        .ok_or_else(|| failed("no data directory: set MORU_DATA_DIR".into()))?;
+        let code = ClaudeCode::new(data.join(claude_code::PROVIDER), Pick::Installed);
+        let account = code
+            .status_blocking()
+            .account
+            .map_err(|trouble| failed(trouble.to_string()))?;
+        Ok(code.client(model, account))
+    }
+
     pub fn build(self) -> Result<Client, RegistryError> {
         let model = self.resolve_model()?;
+        if model.protocol == Protocol::ClaudeCode {
+            return self.claude_code(model);
+        }
         let rule = catalog().rule(&self.provider);
         let env_vars = rule.map(|rule| rule.env_vars.clone()).unwrap_or_default();
         let from_env = || {
@@ -338,6 +398,12 @@ impl ClientBuilder {
             {
                 return Ok(Client::with_credential_source(model, source));
             }
+        }
+        if key.as_deref().is_some_and(is_claude_token) {
+            return Err(RegistryError::Credential {
+                provider: self.provider,
+                message: CLAUDE_TOKEN.into(),
+            });
         }
         let keyless = local_server(&self.provider, &self.env).is_some()
             || rule.is_some_and(|rule| rule.keyless);

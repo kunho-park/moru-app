@@ -22,11 +22,13 @@ use super::rules::{
     OAuthCodeLogin, Refresh, RefreshRequest, RuleValue, StateKind, TokenRequest, Userinfo,
 };
 use super::{
-    AuthError, AuthPrompt, EnvLookup, LoginOptions, NEVER_EXPIRES, OAuthCredentials, claude, codex,
-    now_ms, pkce,
+    AuthError, AuthPrompt, EnvLookup, LoginOptions, NEVER_EXPIRES, OAuthCredentials, codex, now_ms,
+    pkce,
 };
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a device code is waited for when the provider does not say.
+const DEVICE_CODE_SECONDS: f64 = 15.0 * 60.0;
 const XAI_DISCOVERY_URL: &str = "https://auth.x.ai/.well-known/openid-configuration";
 
 /// What every engine call needs.
@@ -53,7 +55,7 @@ pub enum RefreshReason {
     Unauthorized,
 }
 
-const AFTER_EXCHANGE_HOOKS: [&str; 2] = ["openai-codex-profile", "anthropic-identity"];
+const AFTER_EXCHANGE_HOOKS: [&str; 1] = ["openai-codex-profile"];
 const VALUE_HOOKS: [&str; 1] = ["xai-token-endpoint"];
 
 /// The omp hooks a rule needs that moru has not ported.
@@ -520,8 +522,6 @@ pub(crate) struct Exchange<'a> {
     pub phase: Phase,
     pub raw: &'a Value,
     pub stored: Option<&'a OAuthCredentials>,
-    /// The token endpoint the credentials came from.
-    pub token_url: &'a str,
 }
 
 async fn after_exchange(
@@ -533,7 +533,6 @@ async fn after_exchange(
     match hook {
         None => Ok(credentials),
         Some("openai-codex-profile") => codex::profile_hook(ctx.provider, credentials, &exchange),
-        Some("anthropic-identity") => Ok(claude::identity_hook(ctx, credentials, &exchange).await),
         Some(other) => Err(AuthError::Unsupported {
             provider: ctx.provider.to_owned(),
             reason: format!("it needs omp's `{other}` hook, which moru has not ported"),
@@ -673,7 +672,6 @@ pub(crate) async fn login_oauth_code(
         ("base", base),
         ("auth", auth),
     ]);
-    let token_url = template(&resolve_value(ctx, &rule.token.url).await?, &token_vars);
     let response = post_token_request(
         ctx,
         &rule.token,
@@ -701,7 +699,6 @@ pub(crate) async fn login_oauth_code(
             phase: Phase::Login,
             raw: &response.body,
             stored: None,
-            token_url: &token_url,
         },
     )
     .await
@@ -779,14 +776,14 @@ pub(crate) async fn login_device_code(
     // Resolve the endpoint once: it may come from discovery.
     let token_url = template(&resolve_value(ctx, &rule.token.url).await?, &poll_vars);
     let token_request = TokenRequest {
-        url: RuleValue::literal(token_url.clone()),
+        url: RuleValue::literal(token_url),
         ..rule.token.clone()
     };
     let provider = ctx.provider;
     let body = poll_device_code(
         options.pacing,
         number_at(&device.body, fields.interval.as_deref()),
-        number_at(&device.body, fields.expires_in.as_deref()),
+        number_at(&device.body, fields.expires_in.as_deref()).or(Some(DEVICE_CODE_SECONDS)),
         || {
             let token_request = &token_request;
             let poll_vars = &poll_vars;
@@ -812,7 +809,9 @@ pub(crate) async fn login_device_code(
                 .await
                 {
                     Ok(response) => response,
-                    Err(error) => return PollOutcome::Failed(error),
+                    // The person may still be typing the code: a connection
+                    // that drops does not end the wait.
+                    Err(_) => return PollOutcome::Pending,
                 };
                 let error = response.body.get("error").and_then(Value::as_str);
                 if response.ok() && error.is_none() {
@@ -827,6 +826,8 @@ pub(crate) async fn login_device_code(
                     Some("access_denied") => PollOutcome::Failed(AuthError::Denied(format!(
                         "{provider} device authorization was denied"
                     ))),
+                    _ if response.status == 429 => PollOutcome::SlowDown { retry_after: None },
+                    _ if matches!(response.status, 408 | 425 | 500..=599) => PollOutcome::Pending,
                     other => {
                         let description = response
                             .body
@@ -856,7 +857,6 @@ pub(crate) async fn login_device_code(
             phase: Phase::Login,
             raw: &body,
             stored: None,
-            token_url: &token_url,
         },
     )
     .await
@@ -974,7 +974,6 @@ pub(crate) async fn refresh(
         ("redirect_uri", client.redirect_uri),
         ("base", client.base),
         ("auth", client.auth),
-        ("claude_code_sdk_version", Some(claude::SDK_VERSION.into())),
         (
             "refresh_reason",
             Some(
@@ -986,7 +985,6 @@ pub(crate) async fn refresh(
             ),
         ),
     ]);
-    let token_url = template(&resolve_value(ctx, &token.url).await?, &vars);
     let response = post_token_request(
         ctx,
         token,
@@ -1029,7 +1027,6 @@ pub(crate) async fn refresh(
             phase: Phase::Refresh,
             raw: &response.body,
             stored: Some(credentials),
-            token_url: &token_url,
         },
     )
     .await?;
@@ -1068,22 +1065,27 @@ mod tests {
 
     #[test]
     fn credentials_map_from_paths_and_claims() {
-        let rule = super::super::rules::auth_rule("anthropic").expect("rule");
-        let Some(Login::OAuthCode(login)) = &rule.login else {
-            panic!("oauth-code");
-        };
+        let map: CredentialMap = serde_json::from_value(json!({
+            "access": {"path": "access_token"},
+            "refresh": {"path": "refresh_token"},
+            "expires": {"mode": "seconds", "path": "expires_in", "skewMs": 300_000},
+            "accountId": {"path": "account.uuid"},
+            "email": {"path": "account.email_address"},
+            "orgName": {"path": "organization.name"}
+        }))
+        .expect("a map");
         let body = json!({
-            "access_token": "sk-ant-oat01-a",
+            "access_token": "a",
             "refresh_token": "r",
             "expires_in": 3600,
             "account": {"uuid": "acct", "email_address": "a@b.c"},
             "organization": {"uuid": "org", "name": "Org"}
         });
         let before = now_ms();
-        let credentials =
-            map_credentials("anthropic", &login.credential, &body, None).expect("map");
-        assert_eq!(credentials.access, "sk-ant-oat01-a");
+        let credentials = map_credentials("example", &map, &body, None).expect("map");
+        assert_eq!(credentials.access, "a");
         assert_eq!(credentials.account_id.as_deref(), Some("acct"));
+        assert_eq!(credentials.email.as_deref(), Some("a@b.c"));
         assert_eq!(credentials.org_name.as_deref(), Some("Org"));
         // One hour minus the rule's five-minute skew.
         assert!(credentials.expires_ms >= before + 3_300_000);
@@ -1091,8 +1093,8 @@ mod tests {
 
         // A refresh without a new refresh token keeps the old one.
         let refreshed = map_credentials(
-            "anthropic",
-            &login.credential,
+            "example",
+            &map,
             &json!({"access_token": "b", "expires_in": 60}),
             Some(&credentials),
         )
@@ -1104,7 +1106,6 @@ mod tests {
     fn hooks_moru_lacks_are_named() {
         let rules = super::super::rules::auth_rules();
         assert!(missing_hooks(&rules["openai-codex"]).is_empty());
-        assert!(missing_hooks(&rules["anthropic"]).is_empty());
         assert!(missing_hooks(&rules["xai-oauth"]).is_empty());
         assert_eq!(missing_hooks(&rules["kimi-code"]), vec!["kimi-fingerprint"]);
         assert_eq!(

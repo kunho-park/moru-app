@@ -11,7 +11,7 @@ use super::plan::{FoundIn, SiteRef};
 use super::scan::Kind;
 use super::slots::Slots;
 use super::text::worded;
-use super::visit::{Role, Site};
+use super::visit::Site;
 
 /// What becomes of someone's score at a place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,8 +65,7 @@ impl Sidebar {
         let passed: HashSet<&str> = found
             .iter()
             .flat_map(|part| {
-                let kept = part.found.sites.iter();
-                let kept = kept.filter(|site| site.role == Role::Kept);
+                let kept = part.found.sites.iter().filter(|site| site.passed_on());
                 let strays = part.found.strays.iter().map(|stray| stray.text.as_str());
                 kept.filter_map(|site| site.unit.single()).chain(strays)
             })
@@ -197,6 +196,15 @@ fn completes(pattern: &str, word: &str) -> Option<bool> {
 /// Whether an account can have this name.
 fn could_be_a_player(name: &str) -> bool {
     (3..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Whether `name` is an account's by its looks, `miner_64` or `RedMiner`: one
+/// that is the same in every language. A plain word can be anybody's.
+pub(super) fn is_account(name: &str) -> bool {
+    let capital = |b: u8| b.is_ascii_uppercase();
+    could_be_a_player(name)
+        && (name.bytes().any(|b| b.is_ascii_digit() || b == b'_')
+            || (name.bytes().skip(1).any(capital) && !name.bytes().all(capital)))
 }
 
 /// Whether a list would show `name` as words: `#` keeps it off, and a mob is

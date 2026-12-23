@@ -26,6 +26,8 @@ pub(super) enum Beside {
     Argument,
     /// It stands between the names a selector finds.
     Separator,
+    /// Who wrote the book, below its title.
+    Author,
 }
 
 type Flow<N> = (Vec<Piece<N>>, Option<Beside>);

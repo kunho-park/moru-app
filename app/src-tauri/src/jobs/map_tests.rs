@@ -254,16 +254,17 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
             .await
             .unwrap();
         let lists: Vec<&str> = scan.units.iter().map(|unit| unit.root.as_str()).collect();
-        assert_eq!(lists, ["level.dat!/books", "level.dat!/functions/"]);
+        let [title, pages] = ["level.dat!/names", "level.dat!/books"];
+        assert_eq!(lists, [title, pages, "level.dat!/functions/"]);
 
-        // The books stay out. The limit stops the rest, which goes on by
+        // The book stays out. The limit stops the rest, which goes on by
         // itself under the one approval.
         server.answers(Answer::Refuse(Refusal {
             status: 429,
             body: r#"{"error":{"message":"The usage limit has been reached","type":"usage_limit_reached"}}"#,
         }));
         let scope = Scope {
-            files: BTreeSet::from(["level.dat!/books".to_owned()]),
+            files: BTreeSet::from([title, pages].map(str::to_owned)),
             ..Scope::default()
         };
         let paused = run(
@@ -281,7 +282,8 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
         server.answers(Answer::Echo);
         assert!(wb.run_due(at_ms).await);
         let job = now(&wb, &id);
-        assert_eq!((job.state, job.left_out.lines), (JobState::Completed, 2));
+        // Its title, who wrote it and its page.
+        assert_eq!((job.state, job.left_out.lines), (JobState::Completed, 3));
         assert_eq!(
             server.take_lines(),
             BTreeSet::from(["Open the map".to_owned()])
@@ -317,6 +319,7 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
             story
                 .replace("Open the map", "번역 Open the map")
                 .replace("The Long Road to the Old Castle", "짧게")
+                .replace("Mira", "번역 Mira")
                 .replace("Turn back", "번역 Turn back")
         );
         assert_eq!(

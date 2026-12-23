@@ -49,6 +49,7 @@ const reasons: Record<MapReason, Words> = {
   argument: ['맵이 다른 명령어로 넘기는 문구', 'The map passes it on to other commands', 'マップが別のコマンドに渡す文言', '地图会传给其他命令的文字'],
   disabled: ['맵에서 꺼 둔 데이터팩의 글', 'In a data pack that is turned off', 'オフになっているデータパックの文言', '位于已关闭的数据包中'],
   score: ['점수를 세는 명령어가 쓰는 이름', 'Commands count scores by this name', 'スコアを数えるコマンドが使う名前', '记分命令使用此名称'],
+  drawn: ['글자 하나하나가 그림인 문구', 'Each letter is a picture', '一文字ずつが画像の文言', '每个字母都是图片的文字'],
 };
 
 /** Errors by their code: the cause, and what to do. */

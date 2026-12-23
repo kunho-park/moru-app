@@ -152,7 +152,7 @@ fn only_names_players_can_read_are_told() {
       {Name:"Elsewhere now",Objective:"other",Score:3}]"##;
     for slot in ["slot_1", "sidebar", "sidebar.team.red", "slot_7"] {
         let slots = format!("DisplaySlots:{{{slot}:\"hud\"}}");
-        let world = scored(3955, &format!("{slots},{scores}"), "");
+        let world = scored(3839, &format!("{slots},{scores}"), "");
         // Who may be a player is called what players call themselves.
         assert_eq!(left(&world), [("Mira".to_owned(), Reason::Score)], "{slot}");
         let names: Vec<_> = rows(&scan(&world.root))
@@ -168,7 +168,7 @@ fn only_names_players_can_read_are_told() {
         r#"list:"hud",below_name:"hud""#,
         "",
     ] {
-        let world = scored(3955, &format!("DisplaySlots:{{{slots}}},{scores}"), "");
+        let world = scored(3839, &format!("DisplaySlots:{{{slots}}},{scores}"), "");
         assert_eq!(left(&world), [], "{slots}");
         let names: Vec<_> = rows(&scan(&world.root))
             .into_iter()
@@ -178,12 +178,125 @@ fn only_names_players_can_read_are_told() {
     }
     // A command can call it something else.
     let world = scored(
-        3955,
+        3839,
         r#"Objectives:[],DisplaySlots:{sidebar:"hud"}"#,
         "scoreboard players set line_1 hud 1\nscoreboard players display name line_1 hud \"Its text\"",
     );
     assert_eq!(left(&world), []);
     assert_eq!(rows(&scan(&world.root)).len(), 1);
+}
+
+#[test]
+fn a_scoreboard_with_the_scores_of_a_long_life_is_read() {
+    use std::io::{Read, Write};
+
+    let world = board();
+    let mut nbt = Vec::new();
+    flate2::read::GzDecoder::new(&world.read("data/scoreboard.dat")[..])
+        .read_to_end(&mut nbt)
+        .unwrap();
+    // What mobs left behind, in one piece.
+    let many = 70 * 1024 * 1024;
+    nbt.pop();
+    nbt.extend([7, 0, 4]);
+    nbt.extend(b"mobs");
+    nbt.extend(i32::try_from(many).unwrap().to_be_bytes());
+    nbt.resize(nbt.len() + many, 0);
+    nbt.push(0);
+    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    packed.write_all(&nbt).unwrap();
+    world.file("data/scoreboard.dat", packed.finish().unwrap());
+
+    let found = scan(&world.root);
+    assert_eq!(found.map.as_ref().unwrap().unreadable.files, [""; 0]);
+    assert!(rows(&found).iter().any(|(_, text)| text == "Kills"));
+}
+
+#[test]
+fn an_objective_without_a_title_gets_one_where_players_read_its_id() {
+    let titles = |world: &World| -> Vec<String> {
+        let rows = rows(&scan(&world.root)).into_iter();
+        rows.map(|(_, text)| text).collect()
+    };
+    let made = r#"scoreboard objectives add Deaths deathCount
+tellraw @a {"text":"","clickEvent":{"action":"run_command","value":"/scoreboard objectives add Deaths deathCount"}}
+scoreboard objectives add Hidden dummy"#;
+    let board = |slots: &str| {
+        format!(
+            r#"Objectives:[{{Name:"Deaths",DisplayName:'"Deaths"'}},{{Name:"Hidden",DisplayName:'"Hidden"'}},
+               {{Name:"Named",DisplayName:'"Its name"'}}],DisplaySlots:{{{slots}}},
+               Teams:[{{Name:"Reds",DisplayName:'"Reds"'}}]"#
+        )
+    };
+    // Only numbers show in the list of players.
+    for (slots, shows, titled) in [
+        (r#"slot_1:"Deaths""#, "", true),
+        (r#"below_name:"Deaths""#, "", true),
+        (
+            "",
+            "\nscoreboard objectives setdisplay sidebar.team.red Deaths",
+            true,
+        ),
+        (
+            "",
+            "\nscoreboard objectives setdisplay belowName Deaths",
+            true,
+        ),
+        ("", "\nscoreboard objectives setdisplay list Deaths", false),
+        (r#"slot_0:"Deaths""#, "", false),
+    ] {
+        let world = scored(3465, &board(slots), &format!("{made}{shows}"));
+        let expected: &[&str] = match titled {
+            true => &["Deaths", "Its name"],
+            false => &["Its name"],
+        };
+        assert_eq!(titles(&world), expected, "{slots}{shows}");
+        assert_eq!(left(&world), []);
+        if !titled {
+            continue;
+        }
+        let copy = copy_to(
+            &world.root,
+            &world.out,
+            "copy",
+            some(&[("Deaths", "죽은 \"횟수\"")]),
+        );
+        assert_eq!(refused(&copy), []);
+        let function = copied(&copy, FUNCTION);
+        for made in [
+            r#"add Deaths deathCount "죽은 \"횟수\"""#,
+            r#"add Deaths deathCount \"죽은 \\\"횟수\\\"\""}}"#,
+        ] {
+            assert!(function.contains(made), "{function}");
+        }
+        assert!(function.contains("add Hidden dummy"), "{function}");
+        let board = gzipped_text(&std::fs::read(copy.path.join("data/scoreboard.dat")).unwrap());
+        assert!(
+            board.contains("횟수") && board.contains("Hidden"),
+            "{board}"
+        );
+    }
+
+    // Java 1.12 takes the rest of the line, 32 characters of it.
+    let function =
+        "scoreboard objectives add Kills dummy\nscoreboard objectives setdisplay sidebar Kills";
+    let world = scored(
+        1343,
+        r#"Objectives:[{Name:"Kills",DisplayName:"Kills"}]"#,
+        function,
+    );
+    assert_eq!(titles(&world), ["Kills"]);
+    let copy = copy_to(
+        &world.root,
+        &world.out,
+        "copy",
+        some(&[("Kills", "처치한 수")]),
+    );
+    assert_eq!(refused(&copy), []);
+    assert_eq!(
+        copied(&copy, FUNCTION),
+        function.replacen("dummy", "dummy 처치한 수", 1)
+    );
 }
 
 #[test]
@@ -198,7 +311,7 @@ fn a_name_on_the_sidebar_stays_when_one_place_cant_follow() {
         // Nobody can tell what this does.
         "some_mod:rank \"Red_wins hud",
     ] {
-        let world = scored(3955, "Objectives:[]", &format!("{shown}{function}"));
+        let world = scored(3839, "Objectives:[]", &format!("{shown}{function}"));
         let found = scan(&world.root);
         assert!(rows(&found).iter().all(|(_, text)| text != "Red_wins"));
         let kept = found.map.unwrap().left;
@@ -211,7 +324,7 @@ fn a_name_on_the_sidebar_stays_when_one_place_cant_follow() {
     }
     // A macro that makes other names has nothing to do with this one.
     let world = scored(
-        3955,
+        3839,
         "Objectives:[]",
         &format!("{shown}$scoreboard players add Blue_$(n) hud 1"),
     );
@@ -223,7 +336,7 @@ fn a_name_on_the_sidebar_stays_when_one_place_cant_follow() {
     assert_eq!(left(&world), [("Blue_$(n)".to_owned(), Reason::Score)]);
     // What only a macro gives a score is told as the map passes it on.
     let world = scored(
-        3955,
+        3839,
         "Objectives:[]",
         "scoreboard objectives setdisplay sidebar hud
 $scoreboard players add $(who) hud 1
@@ -242,7 +355,7 @@ function p:f with storage p:x next",
         "$scoreboard objectives setdisplay sidebar $(page)\nfunction p:g {page:\"page_1\"}",
     ] {
         let function = format!("{shows}\nscoreboard players set Lives page_1 3");
-        let world = scored(3955, "Objectives:[]", &function);
+        let world = scored(3839, "Objectives:[]", &function);
         let names = rows(&scan(&world.root));
         assert!(names.iter().any(|(_, text)| text == "Lives"), "{shows}");
     }

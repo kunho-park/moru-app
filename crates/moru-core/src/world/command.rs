@@ -69,11 +69,21 @@ impl<'a> Arguments<'a> {
 const CONDITION_CHARS: usize = 160;
 
 /// What `data` reads or writes.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
     Block(Option<[i32; 3]>),
     Entity(String),
     Storage(String),
+}
+
+impl Target {
+    /// Where the map keeps what is at `path`, unless the game does.
+    fn slot(&self, path: &str) -> Option<Slot> {
+        match self {
+            Target::Storage(storage) => Some(Slot::stored(storage, path)),
+            _ => Slot::own(path),
+        }
+    }
 }
 
 /// What powers what is around it.
@@ -301,11 +311,11 @@ impl Visitor<'_> {
             }
             "testfor" => {
                 self.target(&mut args)?;
-                self.tested(&args);
+                self.asks(&args);
                 self.comparing(|visitor| visitor.entity_nbt(args.rest(), None))
             }
             "testforblock" | "testforblocks" => {
-                self.tested(&Arguments {
+                self.asks(&Arguments {
                     at: document.text.len(),
                     ..args
                 });
@@ -380,7 +390,7 @@ impl Visitor<'_> {
 
     /// The command so far only tests something, which a comparator beside its
     /// block or the next block of its chain can tell.
-    fn tested(&mut self, args: &Arguments<'_>) {
+    fn asks(&mut self, args: &Arguments<'_>) {
         let test = args.since(0);
         let area = self.area.take();
         let order = self.order();
@@ -464,19 +474,14 @@ impl Visitor<'_> {
         }
         if args.peek()? == "with" {
             args.skip(1)?;
-            if args.peek()? == "storage" {
-                args.skip(1)?;
-                let storage = args.word()?;
-                let slot = Slot::stored(storage, args.peek()?);
-                self.found.uses.push((
-                    slot,
-                    match id {
-                        Some(id) => Use::Arguments(id),
-                        None => Use::Other,
-                    },
-                ));
-                return self.comparing(|visitor| visitor.path(&mut args));
-            }
+            let source = self.data_target(&mut args)?;
+            let becomes = match id {
+                Some(id) => Use::Arguments(id),
+                None => Use::Other,
+            };
+            let slot = source.slot(args.peek()?);
+            self.found.uses.extend(slot.map(|slot| (slot, becomes)));
+            return self.path(&mut args, &source);
         }
         self.others(args)
     }
@@ -718,14 +723,7 @@ impl Visitor<'_> {
             }
             "data" => {
                 let target = self.data_target(args)?;
-                let path = args.peek()?;
-                if let Target::Storage(storage) = target
-                    && path.contains(['{', '$'])
-                {
-                    let slot = Slot::stored(&storage, path);
-                    self.found.uses.push((slot, Use::Other));
-                }
-                self.path(args)
+                self.path(args, &target)
             }
             "slots" => {
                 self.carrier(args)?;
@@ -771,11 +769,6 @@ impl Visitor<'_> {
             let close = after_fragment(bytes, at, 0).ok_or("unbalanced brackets")?;
             let components = self.component_list(item.slice(at + 1..close - 1))?;
             self.item_component_list(&components, Some(&id))?;
-            for (key, value) in &components {
-                if key.ends_with("custom_data") {
-                    self.strays(*value)?;
-                }
-            }
             at = close;
         }
         if bytes.get(at) == Some(&b'{') {
@@ -932,11 +925,8 @@ impl Visitor<'_> {
                 let Some(path) = args.next()? else {
                     return Err("data without a path");
                 };
-                self.comparing(|visitor| visitor.path_filters(path))?;
-                let own = match &target {
-                    Target::Storage(storage) => Some(Slot::stored(storage, path.text)),
-                    _ => None,
-                };
+                self.path_filters(path, &target)?;
+                let own = target.slot(path.text);
                 // Setting what is there already does nothing, which tells
                 // whether two texts are the same.
                 if self.stores_success
@@ -944,11 +934,17 @@ impl Visitor<'_> {
                 {
                     self.found.uses.push((own.clone(), Use::Other));
                 }
-                match args.word()? {
-                    "insert" => args.skip(1)?,
-                    "append" | "prepend" | "set" | "merge" => {}
+                let to = format!("{target:?} {}", path.text);
+                let adds = match args.word()? {
+                    "insert" => args.word()? == "-1",
+                    "append" => true,
+                    "set" => {
+                        self.begins(&to);
+                        false
+                    }
+                    "prepend" | "merge" => false,
                     _ => return Err("an unknown way to change data"),
-                }
+                };
                 match args.word()? {
                     "value" => {
                         let given = args.rest();
@@ -957,29 +953,54 @@ impl Visitor<'_> {
                         {
                             self.switched_on(Spot::in_block(at), &format!("auto:{}", given.text));
                         }
-                        let value = value::parse_command(given.text, given.at)?;
-                        self.set_data(target, path.text, given.value(value))
+                        let value = given.value(value::parse_command(given.text, given.at)?);
+                        if adds && self.letter(value, &to)? {
+                            return Ok(());
+                        }
+                        self.set_data(target, path.text, value)
                     }
                     from @ ("from" | "string") => {
                         let source = self.data_target(&mut args)?;
                         let taken = args.peek()?;
-                        if let Target::Storage(storage) = &source {
-                            let becomes = match own {
-                                _ if from == "string" || taken.contains('{') => Use::Other,
-                                Some(own) => Use::To(own),
-                                None => self.shown_at(&target, path.text),
-                            };
-                            let slot = Slot::stored(storage, taken);
-                            self.found.uses.push((slot, becomes));
+                        match (source.slot(taken), own) {
+                            (Some(slot), Some(own)) => {
+                                let becomes = match from {
+                                    "from" => Use::To(own),
+                                    _ => Use::Piece(own),
+                                };
+                                self.found.uses.push((slot, becomes));
+                            }
+                            (Some(slot), None) => {
+                                let becomes = self.shown_at(&target, path.text);
+                                self.found.uses.push((slot, becomes));
+                            }
+                            // A whole thing, with what the map gave it in it.
+                            (None, Some(own)) if holds_own(taken) => {
+                                let inside = [
+                                    own.member("data"),
+                                    own.member("tag"),
+                                    own.member("components").member("minecraft:custom_data"),
+                                ];
+                                let whole = Slot::Own(Vec::new());
+                                let copies = inside.map(|to| (whole.clone(), Use::To(to)));
+                                self.found.uses.extend(copies);
+                            }
+                            (None, _) => {}
                         }
-                        self.comparing(|visitor| visitor.path(&mut args))
+                        self.path(&mut args, &source)
                     }
                     _ => Err("an unknown data source"),
                 }
             }
-            "get" | "remove" => {
-                self.data_target(&mut args)?;
-                self.comparing(|visitor| visitor.path(&mut args))
+            "remove" => {
+                let target = self.data_target(&mut args)?;
+                self.begins(&format!("{target:?} {}", args.peek()?));
+                self.path(&mut args, &target)
+            }
+            // The length of a text, at most.
+            "get" => {
+                let target = self.data_target(&mut args)?;
+                self.path(&mut args, &target)
             }
             _ => Err("an unknown data argument"),
         }
@@ -1015,15 +1036,16 @@ impl Visitor<'_> {
         })
     }
 
-    fn path(&mut self, args: &mut Arguments<'_>) -> Parse<()> {
+    /// A path into `target` that a command goes by.
+    fn path(&mut self, args: &mut Arguments<'_>, target: &Target) -> Parse<()> {
         match args.next()? {
-            Some(path) => self.path_filters(path),
+            Some(path) => self.path_filters(path, target),
             None => Ok(()),
         }
     }
 
     /// `Items[{tag:{display:{Name:'…'}}}].Count`: the NBT a path selects by.
-    fn path_filters(&mut self, path: Text<'_>) -> Parse<()> {
+    fn path_filters(&mut self, path: Text<'_>, target: &Target) -> Parse<()> {
         let bytes = path.text.as_bytes();
         let mut at = 0;
         while at < bytes.len() {
@@ -1035,8 +1057,16 @@ impl Visitor<'_> {
             let end = after_fragment(bytes, at, 0).ok_or("unbalanced brackets")?;
             if let Some(start) = filter {
                 let filter = path.slice(start..if start == at { end } else { end - 1 });
+                let slot = target.slot(&path.text[..at]);
+                // A macro may ask for anything.
+                if let Some(slot) = slot.clone().filter(|_| filter.text.contains("$(")) {
+                    self.found.uses.push((slot, Use::Other));
+                }
                 let value = value::parse_command(filter.text, filter.at)?;
-                self.pattern(filter.value(value))?;
+                if let Some(slot) = slot {
+                    self.tested(filter.value(value), &slot)?;
+                }
+                self.comparing(|visitor| visitor.pattern(filter.value(value)))?;
             }
             at = end;
         }
@@ -1069,7 +1099,10 @@ impl Visitor<'_> {
         let encoded = self.encoded();
         let names = path_names(path);
         let last = names.last().map_or("", |name| bare(name));
+        let own = |name: &String| matches!(bare(name), "data" | "custom_data");
+        let own = around == Around::Entity && names.iter().any(own);
         match last {
+            _ if let Some(slot) = Slot::own(path).filter(|_| own) => self.own_data(value, slot),
             "CustomName" if around == Around::Block => self.name(value, "container", false),
             "CustomName" => {
                 let hidden = self.names_a_tag(value, None)?;
@@ -1106,11 +1139,16 @@ impl Visitor<'_> {
         let old = self.version() < NEW_COMMANDS;
         match (args.word()?, args.word()?) {
             ("objectives", "add") => {
-                args.skip(2)?;
-                if old {
-                    return self.old_objective(args.rest());
+                let id = args.word()?;
+                let criterion = args.next()?;
+                match criterion {
+                    Some(last) if args.rest().text.is_empty() => {
+                        self.untitled(id, last);
+                        Ok(())
+                    }
+                    _ if old => self.old_objective(args.rest()),
+                    _ => self.component_argument(args.rest(), "objective"),
                 }
-                self.component_argument(args.rest(), "objective")
             }
             ("objectives", "modify") => {
                 args.skip(1)?;
@@ -1124,10 +1162,7 @@ impl Visitor<'_> {
             }
             ("objectives", "setdisplay") => {
                 let slot = args.word()?;
-                let objective = args.word()?;
-                if slot.starts_with("sidebar") && !objective.is_empty() {
-                    self.found.sidebar.push(objective.to_owned());
-                }
+                self.displayed(slot.as_bytes(), args.word()?);
                 Ok(())
             }
             ("teams", "join") => {
@@ -1153,7 +1188,7 @@ impl Visitor<'_> {
             }
             ("players", kind) => {
                 if old && kind == "test" {
-                    self.tested(&Arguments {
+                    self.asks(&Arguments {
                         at: args.document.text.len(),
                         ..args
                     });
@@ -1177,6 +1212,25 @@ impl Visitor<'_> {
             _ => self.others(args),
         }
     }
+}
+
+/// Whether `path` leads to an item, or a thing as a whole.
+fn holds_own(path: &str) -> bool {
+    const ITEMS: [&str; 9] = [
+        "SelectedItem",
+        "Inventory",
+        "EnderItems",
+        "Items",
+        "HandItems",
+        "ArmorItems",
+        "equipment",
+        "Item",
+        "item",
+    ];
+    let names = path_names(path);
+    names
+        .last()
+        .is_none_or(|last| ITEMS.contains(&last.as_str()))
 }
 
 /// The names an NBT path goes through, without its filters and indexes.

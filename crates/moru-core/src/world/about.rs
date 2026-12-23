@@ -19,6 +19,7 @@ use super::visit::{Lane, Role, Site};
 const SCENE_WHEN: usize = 4;
 const TEXT_WHEN: usize = 3;
 const WHEN_CHARS: usize = 80;
+const TYPED: &str = "typed out letter by letter";
 
 /// What is told of one text. What a whole scene shares goes into `about`, the
 /// rest stands at each text.
@@ -130,6 +131,7 @@ fn messages(kind: Option<&str>) -> &'static str {
         Some("action bar") => "Action bar messages",
         Some("boss bar") => "Boss bar names",
         Some("floating text") => "Floating texts",
+        Some(TYPED) => "Lines typed out letter by letter, with marks where they pause,",
         _ => "Messages",
     }
 }
@@ -170,6 +172,9 @@ impl Teller<'_, '_> {
         if site.unit.lines.iter().flatten().any(clicks) {
             own.push("can be clicked".to_owned());
         }
+        if self.typed.contains(&at) {
+            own.push(TYPED.to_owned());
+        }
         let to = match (&told.shown.to, order(&site.trail)) {
             (Some(to), _) => self.whom(to, told.way.as_ref()),
             (None, Some(order)) if matches!(order.name, "say" | "me") => self.whom("@a", None),
@@ -208,6 +213,7 @@ impl Teller<'_, '_> {
             Some(Beside::Hover) => return "tooltip".to_owned(),
             Some(Beside::Argument) => return "put into another text".to_owned(),
             Some(Beside::Separator) => return "put between names".to_owned(),
+            Some(Beside::Author) => return "the author of a book".to_owned(),
             None => {}
         }
         let last = site.key.rsplit('.').next().unwrap_or_default();
@@ -248,6 +254,7 @@ impl Teller<'_, '_> {
                 return thing.unwrap_or_else(|| "a name".to_owned());
             }
             Class::Kept => return "put into a message".to_owned(),
+            Class::Typed => return TYPED.to_owned(),
             Class::Holder => {
                 return match self.sidebar_line(at) {
                     Some(line) => format!("on the sidebar, in the line \"{line}\""),
@@ -544,9 +551,7 @@ impl Teller<'_, '_> {
                 format!("The dialog screen {}, from top to bottom.", found.source.id)
             }
             Together::Level => "What the scoreboard, teams and boss bars show.".to_owned(),
-            Together::Storage => {
-                "Texts the map keeps in command storage and shows later.".to_owned()
-            }
+            Together::Storage => "Texts the map keeps in its data and shows later.".to_owned(),
             Together::File => {
                 let sort = match found.source.kind {
                     Kind::Structure => "Texts of the building",

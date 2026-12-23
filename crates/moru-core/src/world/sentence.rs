@@ -13,6 +13,7 @@ use super::text::{
     Answer, Board, Class, Refusal, Unit, check, fit_sign, hangul, same_lines, speaker, unspaced,
     worded,
 };
+use super::typed;
 
 /// A piece of a component.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -34,6 +35,18 @@ impl Part {
         }
     }
 
+    /// What the map acts on in a line it types out, and no one reads.
+    pub fn signal() -> Self {
+        Part::Text {
+            text: String::new(),
+            event: Some(SIGNAL),
+        }
+    }
+
+    pub fn is_signal(&self) -> bool {
+        matches!(self, Part::Text { event, .. } if *event == Some(SIGNAL))
+    }
+
     pub fn text(&self) -> Option<&str> {
         match self {
             Part::Text { text, .. } => Some(text),
@@ -41,6 +54,8 @@ impl Part {
         }
     }
 }
+
+const SIGNAL: &str = "signal";
 
 /// `<2>` begins the second piece with text, `<click:2>` one that does
 /// something, and `%1$s` stands for a value.
@@ -93,6 +108,15 @@ struct Said {
 enum Form {
     Face(Face),
     Lines(Vec<Line>),
+    Typed(Typed),
+}
+
+/// A line in letters: its text is that of these runs, and what is blank
+/// around it stays.
+struct Typed {
+    runs: Vec<usize>,
+    lead: String,
+    trail: String,
 }
 
 /// How a line's text is spread over its parts.
@@ -122,6 +146,9 @@ impl Unit {
     pub fn sentences(&self) -> Vec<Sentence> {
         if matches!(self.class, Class::Sign(_) | Class::Lore) {
             return self.lined();
+        }
+        if self.class == Class::Typed {
+            return vec![self.typed()];
         }
         let parts = self.lines[0].as_slice();
         paragraphs(parts, self.class == Class::Text)
@@ -164,6 +191,56 @@ impl Unit {
         let last = lines.iter().rposition(shown).map_or(0, |last| last + 1);
         let lines = lines.into_iter().take(last).skip(first).collect();
         vec![Sentence::of(lines, styled)]
+    }
+
+    /// A line in letters, with a mark for what the map fills in and for the
+    /// signals between its words.
+    fn typed(&self) -> Sentence {
+        let mut marks = Marks::among(self.lines.iter().flatten());
+        let text_of = |run: &[Part]| match &run[0] {
+            Part::Text { .. } if !run[0].is_signal() => Some(typed::said(run)),
+            _ => None,
+        };
+        let said: Vec<Option<String>> = self.lines.iter().map(|run| text_of(run)).collect();
+        let shown = |at: &usize| match &said[*at] {
+            Some(said) => !said.trim().is_empty(),
+            None => !self.lines[*at][0].is_signal(),
+        };
+        let first = (0..said.len()).find(shown).unwrap_or(0);
+        let last = (0..said.len()).rfind(shown).map_or(0, |last| last + 1);
+        let mut text = String::new();
+        let mut runs = Vec::new();
+        let mut before = None;
+        for (index, said) in said.iter().enumerate().take(last).skip(first) {
+            if said.as_ref().is_some_and(String::is_empty) {
+                continue;
+            }
+            // Whether a text and a text, or a mark and a mark, meet.
+            let meets = before.replace(said.is_some()) == Some(said.is_some());
+            let Some(said) = said else {
+                if !meets {
+                    text.push_str(&marks.value());
+                }
+                continue;
+            };
+            marks.texts += 1;
+            if meets {
+                text.push_str(&marks.text(None));
+            }
+            text.push_str(said);
+            runs.push(index);
+        }
+        let trail = text.split_off(text.trim_end().len());
+        let lead = text[..text.len() - text.trim_start().len()].to_owned();
+        text.drain(..lead.len());
+        Sentence {
+            text,
+            styled: marks.values > 0 || runs.len() > 1,
+            fixed: false,
+            swaps: Vec::new(),
+            said: None,
+            form: Form::Typed(Typed { runs, lead, trail }),
+        }
     }
 
     /// A message, and who says it.
@@ -527,7 +604,7 @@ impl Filled {
 /// was, and what both begin or end with stays in its piece, like a rule above
 /// a title or the points behind it. The rest is dealt out by how much of it
 /// each piece had.
-fn dealt(old: &[&str], text: &str) -> Vec<String> {
+pub(super) fn dealt(old: &[&str], text: &str) -> Vec<String> {
     let new = letters(text);
     let mut own = Vec::new();
     let mut ends = Vec::with_capacity(old.len());
@@ -574,16 +651,24 @@ fn dealt(old: &[&str], text: &str) -> Vec<String> {
 }
 
 /// `text` in characters as they are drawn, a format code with the one it goes
-/// before.
-fn letters(text: &str) -> Vec<&str> {
+/// before and an argument whole.
+pub(super) fn letters(text: &str) -> Vec<&str> {
     let mut letters = Vec::new();
     let (mut start, mut in_code) = (0, false);
+    let mut argument = 0;
     for (at, letter) in text.grapheme_indices(true) {
+        if at < argument {
+            continue;
+        }
         if in_code || letter == "§" {
             in_code = !in_code;
             continue;
         }
-        let end = at + letter.len();
+        let mut end = at + letter.len();
+        if letter == "$" && text[end..].starts_with('(') {
+            end += text[end..].find(')').map_or(0, |close| close + 1);
+            argument = end;
+        }
         letters.push(&text[start..end]);
         start = end;
     }
@@ -736,8 +821,10 @@ impl Sentence {
     /// Whether a translation could want its pieces in another order, or words
     /// after its last value.
     pub fn rearranges(&self) -> bool {
-        let Form::Lines(lines) = &self.form else {
-            return false;
+        let lines = match &self.form {
+            Form::Lines(lines) => lines,
+            Form::Typed(_) => return self.styled,
+            Form::Face(_) => return false,
         };
         let marks = marks_of(&self.text);
         let line = |text: &str| {
@@ -825,6 +912,7 @@ impl Sentence {
         let mut new = Vec::new();
         match &self.form {
             Form::Face(face) => face.fill(unit, target, &mut new)?,
+            Form::Typed(typed) => return typed.fill(unit, source, target, answer),
             Form::Lines(lines) => {
                 let split = |text| -> Vec<&str> {
                     if lines.len() > 1 {
@@ -882,6 +970,42 @@ impl Sentence {
         let head = said.before.len() + said.name.len() + said.between.len();
         let line = &new.as_deref().unwrap_or(old)[head..];
         *new = Some(format!("{}{name}{}{line}", said.before, said.between));
+    }
+}
+
+impl Typed {
+    fn fill(
+        &self,
+        unit: &Unit,
+        source: &str,
+        target: &str,
+        answer: &mut Answer,
+    ) -> Result<(), Refusal> {
+        let marks = marks_of(source);
+        let (own_marks, own) = between(marks, source);
+        // Which run each of the source's cuts is.
+        let mut runs = self.runs.iter();
+        let runs: Vec<Option<&usize>> = (0..own.len())
+            .map(|cut| holds_text(&own_marks, &own, cut).then(|| runs.next()))
+            .map(Option::flatten)
+            .collect();
+        for cut in split(marks, source, target.trim(), true)? {
+            let Some(&run) = runs[cut.from] else { continue };
+            let mut text = cut.text.into_owned();
+            if self.runs.first() == Some(&run) {
+                text.insert_str(0, &self.lead);
+            }
+            if self.runs.last() == Some(&run) {
+                text.push_str(&self.trail);
+            }
+            let parts = &unit.lines[run];
+            let new = typed::deal(parts, &text).ok_or(Refusal::NoPlace)?;
+            let slots = answer[run].texts.iter_mut().zip(parts);
+            for ((slot, old), new) in slots.zip(new) {
+                *slot = (old.text() != Some(&new)).then_some(new);
+            }
+        }
+        Ok(())
     }
 }
 

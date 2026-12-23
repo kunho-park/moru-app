@@ -61,6 +61,7 @@ fn scene(file: &LaneFile, rows: Vec<RowRef>) -> Scene {
         },
         rows,
         about: format!("{} ({})", file.path, file.handler),
+        notes: Vec::new(),
         shown: Vec::new(),
     }
 }

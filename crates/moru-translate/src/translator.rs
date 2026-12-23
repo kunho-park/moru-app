@@ -69,7 +69,8 @@ pub fn classify(message: &AssistantMessage) -> CallError {
             retry_after_ms: None,
         };
     }
-    let status = message.error_status;
+    // A plan can refuse in the middle of an answer that began with a 200.
+    let status = message.error_status.filter(|status| *status >= 400);
     let id = message.error_id.unwrap_or(0);
     // The one call that tried was refused: the run ends on it.
     if model::probe::is_closed(message) {

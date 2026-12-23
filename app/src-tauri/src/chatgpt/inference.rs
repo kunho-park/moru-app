@@ -909,7 +909,9 @@ fn blocked_content() -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use moru_llm::{Tool, ToolResult};
+    use moru_llm::{Protocol, Tool, ToolResult};
+    use moru_translate::PauseReason;
+    use moru_translate::translator::{CallError, classify};
     use reqwest::header::HeaderValue;
     use serde_json::Map;
 
@@ -1217,6 +1219,27 @@ mod tests {
                 !cause.is_empty(),
                 "{code}"
             );
+        }
+    }
+
+    #[test]
+    fn a_job_waits_for_a_refusal_that_ends_a_started_answer() {
+        for (code, reason) in [
+            (USAGE_LIMIT, PauseReason::Quota),
+            ("invalid_token", PauseReason::AccountRefused),
+        ] {
+            let mut turn = AssistantMessage::new(Protocol::OpenAiResponses, "chatgpt", "fixture");
+            let refusal = provider_failure(
+                Some(StatusCode::OK),
+                &HeaderMap::new(),
+                &json!({"error": {"code": code}}),
+                |_| false,
+            );
+            plan::fail(&mut turn, refusal);
+            let CallError::Quota(pause) = classify(&turn) else {
+                panic!("{code} is no batch's own problem");
+            };
+            assert_eq!(pause.reason, reason, "{code}");
         }
     }
 

@@ -22,6 +22,8 @@ pub(super) enum Class {
     Affix,
     /// What an item, an entity or a container is called.
     Name(Named),
+    /// Whoever has a score, one word in a command.
+    Holder,
     Lore,
     /// Any other component: messages, titles, displays.
     Text,
@@ -142,6 +144,8 @@ pub(super) type Answer = Vec<NewLine>;
 pub(super) struct Answers {
     /// By what has the name, in the order of [`Named`].
     pub names: HashMap<String, [Option<String>; 3]>,
+    /// Whoever has a score, as commands write it.
+    pub holders: HashMap<String, String>,
     /// The same words can have another translation where they mean something
     /// else: one answer for each group of places.
     pub units: HashMap<Unit, Vec<Option<Answer>>>,
@@ -314,6 +318,8 @@ const PAGE_WIDTH: u32 = 114;
 const PAGE_LINES: usize = 14;
 const TITLE_UNITS: usize = 32;
 const AFFIX_UNITS: usize = 16;
+/// Of a name with a score, before Java 1.18.
+const HOLDER_UNITS: usize = 40;
 /// A book and quill's page.
 const QUILL_UNITS: usize = 1024;
 
@@ -755,11 +761,26 @@ pub(super) fn check(class: Class, source: &str, text: &str) -> Option<Refusal> {
             length,
             limit: AFFIX_UNITS,
         }),
-        Class::Title | Class::Affix | Class::Name(_) | Class::Chat | Class::Lore | Class::Kept
+        Class::Holder if length > HOLDER_UNITS => Some(Refusal::TooLong {
+            length,
+            limit: HOLDER_UNITS,
+        }),
+        Class::Title
+        | Class::Affix
+        | Class::Name(_)
+        | Class::Holder
+        | Class::Chat
+        | Class::Lore
+        | Class::Kept
             if text.contains('\n') && !source.contains('\n') =>
         {
             Some(Refusal::LineBreak)
         }
+        // A selector, a name no list shows, everyone.
+        Class::Holder if text.trim_start().starts_with(['@', '#']) || text.trim() == "*" => {
+            Some(Refusal::ReadsAsCode)
+        }
+        Class::Holder => None,
         // A macro puts it into a string as it is, where that is an escape.
         Class::Kept if text.contains('\\') && !source.contains('\\') => Some(Refusal::ReadsAsCode),
         Class::Lore if source.contains('\n') && !same_lines(source, text) => {

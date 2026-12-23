@@ -5,6 +5,7 @@
 
 use super::document::{At, Text};
 use super::place::{Cuboid, Order, Spot, Started, Step, Thing, brief, option, ticks};
+use super::scores::Does;
 use super::slots::{Slot, Use};
 use super::text::Class;
 use super::visit::{Around, DIRECT_COMPONENTS, Lane, NEW_COMMANDS, Visitor, until};
@@ -202,8 +203,25 @@ impl Visitor<'_> {
                         _ => Ok(()),
                     }
                 }
+                "join" => {
+                    args.skip(1)?;
+                    self.team_members(args)
+                }
+                "leave" => self.team_members(args),
                 _ => self.others(args),
             },
+            // Java 1.12: who gets the results of a block's or a mob's commands.
+            "stats" => {
+                match args.word()? {
+                    "block" => args.skip(3)?,
+                    _ => self.target(&mut args)?,
+                }
+                if args.word()? == "set" {
+                    args.skip(1)?;
+                    self.score(&mut args, Does::Gives)?;
+                }
+                Ok(())
+            }
             "scoreboard" => {
                 self.order().name = "scoreboard";
                 self.scoreboard(args)
@@ -234,7 +252,7 @@ impl Visitor<'_> {
             }
             "replaceitem" => {
                 self.order().name = "item";
-                self.holder(&mut args)?;
+                self.carrier(&mut args)?;
                 args.skip(1)?;
                 self.stack(&mut args)
             }
@@ -471,8 +489,27 @@ impl Visitor<'_> {
         }
     }
 
+    /// Who joins or leaves a team.
+    fn team_members(&mut self, mut args: Arguments<'_>) -> Parse<()> {
+        while let Some(who) = args.next()? {
+            self.holder(who, "", Does::Joins)?;
+        }
+        Ok(())
+    }
+
+    /// Whose score, and in which objective.
+    fn score(&mut self, args: &mut Arguments<'_>, does: Does) -> Parse<()> {
+        match args.next()? {
+            Some(who) => {
+                let objective = args.word()?;
+                self.holder(who, objective, does)
+            }
+            None => Ok(()),
+        }
+    }
+
     /// `block <x> <y> <z>` or `entity <selector>`.
-    fn holder(&mut self, args: &mut Arguments<'_>) -> Parse<()> {
+    fn carrier(&mut self, args: &mut Arguments<'_>) -> Parse<()> {
         match args.word()? {
             "block" => args.skip(3),
             "entity" => self.target(args),
@@ -608,10 +645,7 @@ impl Visitor<'_> {
                             args.skip(3)?;
                         }
                         "storage" => args.skip(4)?,
-                        "score" => {
-                            self.target(&mut args)?;
-                            args.skip(1)?;
-                        }
+                        "score" => self.score(&mut args, Does::Gives)?,
                         "bossbar" => args.skip(2)?,
                         _ => return Err("an unknown place to store"),
                     }
@@ -676,14 +710,10 @@ impl Visitor<'_> {
                 _ => Ok(()),
             },
             "score" => {
-                self.target(args)?;
-                args.skip(1)?;
+                self.score(args, Does::Asks)?;
                 match args.word()? {
                     "matches" => args.skip(1),
-                    _ => {
-                        self.target(args)?;
-                        args.skip(1)
-                    }
+                    _ => self.score(args, Does::Asks),
                 }
             }
             "data" => {
@@ -698,11 +728,11 @@ impl Visitor<'_> {
                 self.path(args)
             }
             "slots" => {
-                self.holder(args)?;
+                self.carrier(args)?;
                 args.skip(1)
             }
             "items" => {
-                self.holder(args)?;
+                self.carrier(args)?;
                 args.skip(1)?;
                 match args.next()? {
                     Some(item) => self.item_argument(item).map(|_| ()),
@@ -787,13 +817,13 @@ impl Visitor<'_> {
             "replace" => false,
             _ => return Err("an unknown item argument"),
         };
-        self.holder(&mut args)?;
+        self.carrier(&mut args)?;
         args.skip(1)?;
         if !modify {
             match args.word()? {
                 "with" => return self.stack(&mut args),
                 "from" => {
-                    self.holder(&mut args)?;
+                    self.carrier(&mut args)?;
                     args.skip(1)?;
                 }
                 _ => return Err("an unknown item source"),
@@ -1092,10 +1122,27 @@ impl Visitor<'_> {
                     _ => Ok(()),
                 }
             }
+            ("objectives", "setdisplay") => {
+                let slot = args.word()?;
+                let objective = args.word()?;
+                if slot.starts_with("sidebar") && !objective.is_empty() {
+                    self.found.sidebar.push(objective.to_owned());
+                }
+                Ok(())
+            }
+            ("teams", "join") => {
+                args.skip(1)?;
+                self.team_members(args)
+            }
+            ("teams", "leave") => self.team_members(args),
             ("players", "display") => {
                 let kind = args.word()?;
-                self.target(&mut args)?;
-                args.skip(1)?;
+                let names = kind == "name" && {
+                    let mut args = args;
+                    args.skip(2)?;
+                    !args.rest().text.is_empty()
+                };
+                self.score(&mut args, if names { Does::Covers } else { Does::Asks })?;
                 match kind {
                     "name" => self.component_argument(args.rest(), "score"),
                     "numberformat" if args.word()? == "fixed" => {
@@ -1104,13 +1151,20 @@ impl Visitor<'_> {
                     _ => Ok(()),
                 }
             }
-            ("players", kind) if old => {
-                if kind == "test" {
+            ("players", kind) => {
+                if old && kind == "test" {
                     self.tested(&Arguments {
                         at: args.document.text.len(),
                         ..args
                     });
                 }
+                let gives = matches!(kind, "set" | "add" | "remove" | "enable" | "operation");
+                self.score(&mut args, if gives { Does::Gives } else { Does::Asks })?;
+                if kind == "operation" {
+                    let swaps = args.word()? == "><";
+                    self.score(&mut args, if swaps { Does::Gives } else { Does::Asks })?;
+                }
+                // Java 1.12 matches NBT after the number.
                 while let Some(argument) = args.next()? {
                     if argument.text.starts_with('{') {
                         self.comparing(|visitor| visitor.entity_nbt(argument, None))?;

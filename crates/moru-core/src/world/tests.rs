@@ -5,6 +5,7 @@ mod patch;
 mod pieces;
 mod sample;
 mod scenes;
+mod scores;
 
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -176,7 +176,7 @@ jar나 ZIP에서 나온 서버 문구는 `overrides/moru-world-datapacks/`의 �
   아이템 이름과 설명, 몹과 상자 이름, 글자 표시
 - 명령 블록 · 명령 블록이 든 광산 수레 · 함수에서 명령어가 보여 주거나 이름 붙이는 글(`tellraw`, `title`, `bossbar`, `scoreboard`,
   `team`, `say`, `give`, `summon`, `setblock`, `data`, `dialog` …)
-- 맵의 데이터팩, `resources.zip`의 언어 파일, 맵 이름, 점수판, 보스바, 명령어 저장소
+- 맵의 데이터팩, `resources.zip`의 언어 파일, 맵 이름, 점수판과 화면 옆에 뜨는 이름, 보스바, 명령어 저장소
 
 색이 여러 개인 문장도 검수에서는 한 줄이고, 조각이 시작하는 자리에 표시가 있어요(`Find the <2>Golden Key`). 표지판이나 책 페이지에
 다 들어가지 않는 번역은 모델이 줄여서 다시 써요. `@e[name="Guide"]`처럼 명령어가 찾는 이름은 명령어에서도 함께 바꾸고, 함께 바꿀 수 없는

@@ -41,7 +41,7 @@ fn shared_as(world: &World, translation: impl Fn(&str, &str) -> Option<String>) 
 
 #[test]
 fn a_patch_makes_the_copy_the_translation_made() {
-    for world in [castle(), vault()] {
+    for world in [castle(), vault(), scores::board()] {
         let before = files_below(&world.root);
         let rows = rows(&scan(&world.root));
         // One row without a translation, and one that reads the same.

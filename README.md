@@ -202,7 +202,8 @@ modpack's:
   bundles, item frames, mobs, villager trades, players' inventories), names of mobs and containers, text displays
 - what commands show or name (`tellraw`, `title`, `bossbar`, `scoreboard`, `team`, `say`, `give`, `summon`, `setblock`, `data`,
   `dialog` …) in command blocks, command block minecarts and functions
-- the map's data packs, the language files in its `resources.zip`, its name, scoreboard, boss bars and command storage
+- the map's data packs, the language files in its `resources.zip`, its name, scoreboard and the names on the sidebar, boss bars
+  and command storage
 
 A sentence in several colours is one line in review, with a mark where each piece begins (`Find the <2>Golden Key`). A
 translation too long for its sign or page goes back to the model to be shortened. A name that commands look for, as in

@@ -21,6 +21,7 @@ use super::plan::{FoundIn, Left, Plan, Reason, Settings, SiteRef, Source};
 use super::region::{self, Unread};
 use super::save::{Reader, Save, SaveFile};
 use super::scenes;
+use super::scores::Sidebar;
 use super::sentence::visible;
 use super::slots::Slots;
 use super::text::{Answers, Class, slug};
@@ -617,11 +618,13 @@ fn planned(found: &[FoundIn], textures: &[Regex], blind: bool, scened: bool) -> 
         functions,
         &unread.join("\n"),
     );
+    let sidebar = Sidebar::of(found, &slots);
     let mut graph = Graph::new(found);
-    let groups = scenes::groups(found, &graph, &slots);
-    let plan = Plan::build(found, textures, blind, &slots, &Settings::of(&groups));
+    let groups = scenes::groups(found, &graph, &slots, &sidebar);
+    let settings = Settings::of(&groups);
+    let plan = Plan::build(found, textures, blind, &slots, &sidebar, &settings);
     let scenes = match scened {
-        true => scenes::scenes(found, &mut graph, &plan, &groups),
+        true => scenes::scenes(found, &mut graph, &sidebar, &plan, &groups),
         false => Vec::new(),
     };
     (plan, scenes)

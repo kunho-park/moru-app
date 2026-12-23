@@ -18,6 +18,7 @@ mod region;
 mod save;
 mod scan;
 mod scenes;
+mod scores;
 mod sentence;
 mod slots;
 #[cfg(test)]

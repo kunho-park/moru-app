@@ -12,6 +12,7 @@ use super::blocks::{Blocks, Cell, Side, Wired};
 use super::document::{At, Edits, HasEdits, Located, Text};
 use super::flow::{self, Beside};
 use super::nbt::{LIST, Tag};
+use super::patch::mark;
 use super::place::{Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief};
 use super::sentence::Part;
 use super::slots::{Slot, Use};
@@ -113,6 +114,8 @@ pub(super) struct CommandAt {
     pub says: String,
     /// What the command tests, when that is all it does.
     pub test: Option<(Vec<String>, Option<Cuboid>)>,
+    /// Tells its command from any other.
+    pub mark: u128,
 }
 
 /// What reading a document turned up.
@@ -921,7 +924,8 @@ impl<'a> Visitor<'a> {
                 {
                     let at = *at;
                     let [auto] = node.fields(["auto"])?;
-                    let says = value.string()?.map(|says| brief(&says, COMMAND_CHARS));
+                    let command = value.string()?.unwrap_or_default();
+                    let command = command.trim().trim_start_matches('/');
                     let test = self
                         .ran
                         .take()
@@ -931,8 +935,9 @@ impl<'a> Visitor<'a> {
                         at,
                         cell: Cell::Other,
                         always: auto.is_some_and(N::is_true),
-                        says: says.unwrap_or_default(),
+                        says: brief(command, COMMAND_CHARS),
                         test,
+                        mark: mark(b"comm", command.as_bytes()),
                     });
                 }
                 result

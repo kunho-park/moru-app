@@ -2,6 +2,7 @@
 //! the same in many places is one row. A name that a command looks for is
 //! translated in the command too, or, when one place can't follow, nowhere.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use indexmap::IndexMap;
@@ -858,8 +859,26 @@ const STYLED: &str = ".styled";
 /// Ends the key of a name that commands tell apart from others.
 const COMPARED: &str = ".compared";
 
+/// Where a row stands, by its list and key, without the words the map has for
+/// it: names, items and books are called by what they say.
+pub(super) fn place_key<'k>(path: &str, key: &'k str) -> Cow<'k, str> {
+    let lane = path.strip_prefix(ROWS_ROOT).unwrap_or_default();
+    match lane {
+        "names" => Cow::Borrowed(key.split('.').next().unwrap_or(key)),
+        "items" | "books" => {
+            let place = key.split_once('.').map_or(key, |(_, place)| place);
+            // `lore~2.0001`: the second lore of a thing of this name.
+            let parts = place
+                .split('.')
+                .map(|part| part.split('~').next().unwrap_or(part));
+            Cow::Owned(parts.collect::<Vec<_>>().join("."))
+        }
+        _ => Cow::Borrowed(key),
+    }
+}
+
 /// What a row holds, by its list and key, and whether it has marks.
-fn class_of(path: &str, key: &str) -> Option<(Class, bool)> {
+pub(super) fn class_of(path: &str, key: &str) -> Option<(Class, bool)> {
     let lane = path.strip_prefix(ROWS_ROOT)?.split('/').next()?;
     let key = key.trim_end_matches('~');
     let (key, styled) = match key.strip_suffix(STYLED) {

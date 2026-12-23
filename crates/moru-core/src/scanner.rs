@@ -832,7 +832,7 @@ struct Outcome {
     hardcoded: Option<HardcodedMod>,
 }
 
-fn entries_for(
+pub(crate) fn entries_for(
     handler: Handler,
     name: &str,
     bytes: &[u8],

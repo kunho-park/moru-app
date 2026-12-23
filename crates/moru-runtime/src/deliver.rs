@@ -59,10 +59,23 @@ impl PackName {
     /// The modpack folder's own name, without a version.
     pub fn folder(job: &JobDir) -> Self {
         let path = Path::new(&job.record.modpack);
-        // A map's zip, or the folder it was unpacked into, can be called anything.
-        let map = job.record.options.map.then(|| world::cover(path)).flatten();
+        if job.record.options.map {
+            return Self::map(path);
+        }
         Self {
-            name: map
+            name: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            version: None,
+        }
+    }
+
+    /// A map's own name: its zip, or the folder that was unpacked into, can
+    /// be called anything.
+    pub fn map(path: &Path) -> Self {
+        Self {
+            name: world::cover(path)
                 .map(|cover| cover.name)
                 .or_else(|| Some(path.file_name()?.to_string_lossy().into_owned()))
                 .unwrap_or_default(),

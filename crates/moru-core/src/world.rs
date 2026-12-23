@@ -10,6 +10,7 @@ mod document;
 mod flow;
 mod graph;
 pub(crate) mod nbt;
+pub mod patch;
 mod place;
 mod plan;
 mod redstone;
@@ -55,6 +56,9 @@ pub struct MapInfo {
     pub unreadable: Unreadable,
     /// Text that stays in the source language whatever is translated.
     pub left: Vec<Left>,
+    /// Tells this map's text from any other's, whoever has played it: `1-` and
+    /// 32 hex digits, or nothing for a map without text.
+    pub fingerprint: String,
 }
 
 /// A map as rows: its own text, and its resource pack's language files.
@@ -77,6 +81,7 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
             regions: scanned.regions,
             chunks: scanned.chunks,
             sources: scanned.plan.counts.clone(),
+            fingerprint: scanned.fingerprint(&languages),
             unreadable: scanned.unreadable,
             left: scanned.plan.left,
         },

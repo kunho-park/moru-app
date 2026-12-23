@@ -4,7 +4,7 @@
 //! https://minecraft.wiki/w/Java_Edition_level_format
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -15,13 +15,14 @@ use serde::Serialize;
 use super::document::{Edits, Text};
 use super::graph::Graph;
 use super::nbt::Tag;
-use super::place::Started;
+use super::patch::mark;
+use super::place::{Started, Step};
 use super::plan::{FoundIn, Plan, Settings, Source};
 use super::region::{self, Unread};
 use super::save::{Reader, Save};
 use super::scenes;
 use super::slots::Slots;
-use super::text::{Answers, slug};
+use super::text::{Answers, Class, slug};
 use super::visit::{Around, Found, Lane, Role, SiteId, Visitor};
 use crate::handlers::Handler;
 use crate::scanner::{ControlledScanError, Observer, ScanError, ScanPhase};
@@ -115,6 +116,9 @@ pub(super) struct Scanned {
     pub plan: Plan,
     /// Empty unless they were asked for.
     pub scenes: Vec<Scene>,
+    /// Of its functions, commands and signs, which stay the same however long
+    /// someone plays.
+    pub marks: BTreeSet<u128>,
     pub touched: Vec<Touched>,
     pub unreadable: Unreadable,
     pub regions: usize,
@@ -487,6 +491,8 @@ pub(super) fn is_nbt(kind: Kind) -> bool {
 #[derive(Default)]
 struct Read {
     found: Vec<FoundIn>,
+    /// Of the text play doesn't change: see [`Scanned::marks`].
+    marks: BTreeSet<u128>,
     touched: Vec<Touched>,
     unreadable: Unreadable,
     regions: usize,
@@ -497,6 +503,7 @@ struct Read {
 impl Read {
     fn add(&mut self, other: Read) {
         self.found.extend(other.found);
+        self.marks.extend(other.marks);
         self.touched.extend(other.touched);
         self.unreadable.add(other.unreadable);
         self.regions += other.regions;
@@ -505,6 +512,16 @@ impl Read {
     }
 
     fn keep(&mut self, document: &Document, path: &str, found: Found, chunks: Vec<usize>) {
+        if matches!(document.kind, Kind::Region { .. }) {
+            let commands = found.commands.iter();
+            let commands = commands.filter(|command| !command.says.is_empty());
+            self.marks.extend(commands.map(|command| command.mark));
+            let boards = found.sites.iter().filter(|site| {
+                matches!(site.unit.class, Class::Sign(_)) && matches!(*site.trail, [Step::Thing(_)])
+            });
+            self.marks
+                .extend(boards.map(|site| mark(b"sign", site.unit.plain().as_bytes())));
+        }
         if !found.sites.is_empty() || !found.wanted.is_empty() {
             self.touched.push(Touched {
                 document: document.clone(),
@@ -643,6 +660,7 @@ pub(super) fn scan<O: Observer>(
     Ok(Scanned {
         plan,
         scenes,
+        marks: all.marks,
         touched: all.touched,
         unreadable: all.unreadable,
         regions: all.regions,
@@ -684,6 +702,9 @@ fn one(read: &mut Read, document: &Document, path: &str, version: i32, bytes: &[
         version,
         id: document.id(),
     };
+    if document.kind == Kind::Function {
+        read.marks.insert(mark(b"func", bytes));
+    }
     let visited = if is_nbt(document.kind) {
         unpack(bytes).and_then(|(_, nbt)| piece.visit(&nbt, None))
     } else {

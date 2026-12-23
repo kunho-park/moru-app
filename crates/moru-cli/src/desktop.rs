@@ -86,12 +86,15 @@ pub struct ToolSpec {
 enum Route {
     Worker,
     Live,
+    /// Only for the terminal: the app has screens of its own for it.
+    Terminal,
 }
 
 fn route(id: &str) -> Option<Route> {
     Some(match id {
         "auth login" | "auth logout" | "auth status" | "llm chat" | "translate"
         | "review retranslate" | "publish" => Route::Live,
+        "map scenes" | "map patch" | "map apply" | "map fingerprint" => Route::Terminal,
         "golden check"
         | "placeholder protect"
         | "placeholder restore"
@@ -213,24 +216,27 @@ fn collect<'a>(
 
     let mut children = real_subcommands(command).peekable();
     if children.peek().is_none() {
-        assert!(route(id).is_some(), "unclassified desktop procedure: {id}");
-        tools.push(ToolSpec {
-            id: id.clone(),
-            about: command
-                .get_long_about()
-                .or_else(|| command.get_about())
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-            fields: inherited
-                .iter()
-                .map(|&(depth, arg)| field(id, depth, arg))
-                .collect(),
-            stdin: match id.as_str() {
-                "batch" | "placeholder protect" | "placeholder restore" => ToolStdin::Json,
-                "auth login" | "llm chat" | "publish" => ToolStdin::Secret,
-                _ => ToolStdin::None,
-            },
-        });
+        let route = route(id);
+        assert!(route.is_some(), "unclassified desktop procedure: {id}");
+        if route != Some(Route::Terminal) {
+            tools.push(ToolSpec {
+                id: id.clone(),
+                about: command
+                    .get_long_about()
+                    .or_else(|| command.get_about())
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+                fields: inherited
+                    .iter()
+                    .map(|&(depth, arg)| field(id, depth, arg))
+                    .collect(),
+                stdin: match id.as_str() {
+                    "batch" | "placeholder protect" | "placeholder restore" => ToolStdin::Json,
+                    "auth login" | "llm chat" | "publish" => ToolStdin::Secret,
+                    _ => ToolStdin::None,
+                },
+            });
+        }
     } else {
         let prefix_len = id.len();
         for child in children {

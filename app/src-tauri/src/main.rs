@@ -101,11 +101,7 @@ impl Shell for NativeShell {
     }
 
     fn notify(&self, title: &str, body: &str, job: &str) {
-        let watched = self
-            .0
-            .get_webview_window("main")
-            .is_some_and(|window| window.is_focused().unwrap_or(false));
-        if watched {
+        if window::watched(&self.0) {
             return;
         }
         if let Err(error) = self

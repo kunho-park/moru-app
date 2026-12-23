@@ -100,7 +100,9 @@ test('one press sends what showed, and the screen follows the job to its end', a
 
   run({ event: 'job', job: running, control_id: 'c' });
   expect([flow.work?.starting, flow.work?.job.status]).toEqual([true, 'running']);
-  run({ event: 'batch_started', request_id: 1, file: 'a.json', key: 'k', entries: 5, stage: 'translate', samples: [] });
+  run({ event: 'batch_started', request_id: 1, file: 'a.json', key: 'k', entries: 5, stage: 'translate',
+    samples: [{ key: 'k', source: 'Gather {{COLOR1}}{{ARG}} logs{{RESET}} and{{BR}}rest.' }] });
+  expect(flow.work?.reading.map(line => line.source)).toEqual(['Gather … logs and rest.']);
   run({ event: 'stage', stage: 'translate', done: 40, total: 100 });
   run({ event: 'corrected', file: 'a.json', key: 'k', source: 'Ore', before: '광물', after: '광석', category: 'terminology', reason: null });
   expect(flow.work).toMatchObject({ starting: false, at: 'translate', crew: { translate: 1 }, fixes: 1, job: { lines: { done: 40, total: 100 } } });

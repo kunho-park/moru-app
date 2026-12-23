@@ -29,7 +29,7 @@
     inset: 0;
     z-index: 60;
     padding: 18px;
-    background: color-mix(in srgb, var(--bg-deep) 82%, transparent);
+    background: color-mix(in srgb, var(--bg-deep) 93%, transparent);
     pointer-events: none;
   }
   .drop-frame {

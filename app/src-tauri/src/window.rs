@@ -2,6 +2,7 @@
 //! closed and jobs go on.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use moru_desktop::{DropEvent, Workbench};
 use tauri::menu::{Menu, MenuItem};
@@ -11,9 +12,22 @@ use tauri::{AppHandle, DragDropEvent, Manager, Window, WindowEvent};
 const MAIN: &str = "main";
 const TRAY: &str = "moru";
 
+/// The window is closed and only its jobs are here. The window itself says so
+/// some time later.
+static AWAY: AtomicBool = AtomicBool::new(false);
+
+/// Whether the person has the window in front of them.
+pub fn watched(app: &AppHandle) -> bool {
+    !AWAY.load(Ordering::Relaxed)
+        && app
+            .get_webview_window(MAIN)
+            .is_some_and(|window| window.is_focused().unwrap_or(false))
+}
+
 /// Show the window, in front of whatever else is open.
 pub fn bring_back(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN) {
+        AWAY.store(false, Ordering::Relaxed);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -42,6 +56,7 @@ pub fn on_event(window: &Window, event: &WindowEvent, workbench: &Workbench) {
 /// Close the window and leave the jobs going. The tray icon has it back, and
 /// so has a click on a notification or starting moru again.
 fn leave_working(window: &Window, workbench: &Workbench, job: &str) {
+    AWAY.store(true, Ordering::Relaxed);
     let _ = window.hide();
     let app = window.app_handle();
     // On Linux the library for it panics when the system has none.

@@ -3,6 +3,9 @@ import { progressOf, type Crew, type LiveLine, type LiveTerm, type ReadingSample
 import type { Range } from './flowFigures';
 import type { JobEvent, PrepPhase } from './ipc';
 
+/** A line on its way to a model has names for its codes; a person reads the words. */
+const shown = (text: string) => text.replace(/\{\{(?:ARG|VAR)\d*\}\}/g, '…').replace(/\{\{BR\d*\}\}/g, ' ').replace(/\{\{[A-Z]+\d*\}\}/g, '');
+
 const linesKept = 60;
 const termsKept = 24;
 const parts: StageId[] = ['brief', 'terms', 'translate', 'review', 'redo', 'place', 'share'];
@@ -101,7 +104,7 @@ export class JobProgress {
             stage: part,
             file: message.file,
             key: sample.key,
-            source: sample.source,
+            source: shown(sample.source),
           }));
         }
         this.#reach(part);
@@ -122,7 +125,8 @@ export class JobProgress {
         const msg = message.message;
         const source = msg.term.trim();
         if (source) {
-          const target = msg.decided ?? null;
+          // An answer without a word of its own keeps the source's.
+          const target = msg.decided ?? (msg.kind === 'answer' ? source : null);
           const lower = source.toLocaleLowerCase();
           this.terms = [{ source, target, rows: msg.rows }, ...this.terms.filter((item) => item.source.toLocaleLowerCase() !== lower)].slice(0, termsKept);
         }

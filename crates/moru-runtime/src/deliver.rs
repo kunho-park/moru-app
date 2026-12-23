@@ -309,9 +309,11 @@ fn prepare(
         }
         .into());
     }
+    // A job from before the pack's own files could be read for it knows no
+    // version to compare.
     if publish.is_some()
-        && minecraft_version::detect(root)
-            .is_some_and(|version| Some(&version) != record.options.minecraft_version.as_ref())
+        && let Some(translated) = &record.options.minecraft_version
+        && minecraft_version::detect(root).is_some_and(|version| version != *translated)
     {
         return Err(
             "The Minecraft version has changed. Translate the updated pack before publishing."
@@ -2113,6 +2115,43 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_on_another_game_version_is_not_published_unless_the_job_never_knew_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = installable_job(&temp, true);
+        fs::write(
+            Path::new(&job.record.modpack).join("manifest.json"),
+            br#"{"manifestType":"minecraftModpack","minecraft":{"version":"1.21.1"}}"#,
+        )
+        .unwrap();
+        let publish = |job: &JobDir| {
+            let mut metadata = PackMetadata {
+                modpack_name: "Fixture".into(),
+                ..PackMetadata::default()
+            };
+            let options = ManualExportOptions::default();
+            prepare(
+                job,
+                temp.path(),
+                Some(&mut metadata),
+                options,
+                &names(),
+                None,
+            )
+            .map(|_| ())
+        };
+        job.record.options.minecraft_version = Some("1.20.1".into());
+        assert!(
+            publish(&job)
+                .unwrap_err()
+                .contains("Minecraft version has changed")
+        );
+        // 2.0 could not read every launcher's files, so this is news to the
+        // job and not a change of the pack.
+        job.record.options.minecraft_version = None;
+        assert_eq!(publish(&job), Ok(()));
+    }
+
+    #[test]
     fn newly_unsupported_saved_rows_and_all_excluded_jobs_cannot_publish() {
         let temp = tempfile::tempdir().unwrap();
         let job = installable_job(&temp, true);
@@ -2136,13 +2175,6 @@ mod tests {
         metadata.modpack_version = Some(r"C:\Users\local\instance".into());
         assert!(publish(&mut metadata).contains("not a local path"));
         metadata.modpack_version = None;
-        fs::write(
-            root.join("manifest.json"),
-            br#"{"manifestType":"minecraftModpack","minecraft":{"version":"1.21.1"}}"#,
-        )
-        .unwrap();
-        assert!(publish(&mut metadata).contains("Minecraft version has changed"));
-        fs::remove_file(root.join("manifest.json")).unwrap();
         fs::write(
             root.join("mods/both.jar"),
             write_zip(&[EXCLUDED_BOOK]).unwrap(),

@@ -37,10 +37,18 @@ const MAX_RULES: usize = 4;
 const TRIES: usize = 2;
 
 /// How someone, or a kind of text, sounds in the target language.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Voice {
+    /// For the models: in English, or as the lines call a speaker.
     pub who: String,
     pub how: String,
+    /// `who` for the person, in the target language; like `tone`, empty when
+    /// nobody said.
+    #[serde(default)]
+    pub name: String,
+    /// `how` for the person, in a few words of the target language.
+    #[serde(default)]
+    pub tone: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +60,10 @@ pub struct Brief {
     /// What holds everywhere, such as how chapter titles are written.
     #[serde(default)]
     pub rules: Vec<String>,
+    /// What the pack is, for the person: a sentence in the target language,
+    /// empty when nobody wrote one.
+    #[serde(default)]
+    pub told: String,
 }
 
 /// What writing a brief uses besides the job.
@@ -123,9 +135,12 @@ impl Brief {
                 .unwrap_or_default(),
             voices: items("voices")
                 .filter_map(|voice| {
+                    let said = |name: &str, most| line(voice.get(name)?, most);
                     Some(Voice {
-                        who: line(voice.get("who")?, 80)?,
-                        how: line(voice.get("how")?, MAX_LINE_CHARS)?,
+                        who: said("who", 80)?,
+                        how: said("how", MAX_LINE_CHARS)?,
+                        name: said("name", 80).unwrap_or_default(),
+                        tone: said("tone", 80).unwrap_or_default(),
                     })
                 })
                 .take(MAX_VOICES)
@@ -134,8 +149,12 @@ impl Brief {
                 .filter_map(|rule| line(rule, MAX_LINE_CHARS))
                 .take(MAX_RULES)
                 .collect(),
+            told: object
+                .get("told")
+                .and_then(|told| line(told, MAX_LINE_CHARS))
+                .unwrap_or_default(),
         };
-        if brief == Brief::default() {
+        if brief.text().is_empty() {
             return Err(ParseError {
                 message: "the answer has no brief".to_owned(),
             });

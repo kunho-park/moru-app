@@ -21,8 +21,8 @@ use moru_translate::review::{
     FindingCategory, ManualEdit, Review, ReviewFilter, ReviewRow, ReviewedBy,
 };
 use moru_translate::{
-    Budget, Crew, EntryStatus, JobControl, JobDir, JobGlossary, JobOptions, JobRecord, JobState,
-    LaneEvent, LaneFile, LaneOutcome, PauseReason, Quality, Reply, ReviewDepth, Role,
+    Brief, Budget, Crew, EntryStatus, JobControl, JobDir, JobGlossary, JobOptions, JobRecord,
+    JobState, LaneEvent, LaneFile, LaneOutcome, PauseReason, Quality, Reply, ReviewDepth, Role,
     ScriptedModel, Stage, Stop, TermMessage, TransportPolicy, UsageTotals, WholeRun, run_whole_job,
 };
 use serde_json::{Value, json};
@@ -57,6 +57,10 @@ struct Script {
     chosen: Answers<&'static str, &'static str>,
     /// The next translation of a line after a refused one.
     again: Answers<(&'static str, &'static str), &'static str>,
+    /// What all of them have to know, as the lead model writes it.
+    brief: &'static str,
+    /// How long a call takes.
+    takes: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -194,13 +198,20 @@ impl Cast {
                     asked.push(messages.user.clone());
                     asked.len()
                 };
-                fate(count).unwrap_or_else(|| answer(&script, messages).costing(100, 10, 0.001))
+                let answered = || answer(&script, messages).costing(100, 10, 0.001);
+                fate(count).unwrap_or_else(|| answered().after(script.takes))
             })
         };
-        let now = stage.clone();
+        let (now, asks) = (stage.clone(), stage.clone());
         Cast {
             translator: model("test/translator", Box::new(Script::translate)),
-            terms: model("test/terms", Box::new(Script::curate)),
+            terms: model(
+                "test/terms",
+                Box::new(move |script, messages| match *asks.lock().unwrap() {
+                    WorkerStage::Brief => Reply::text(script.brief),
+                    _ => script.curate(messages),
+                }),
+            ),
             reviewer: model(
                 "test/reviewer",
                 Box::new(move |script, messages| match *now.lock().unwrap() {
@@ -393,6 +404,7 @@ fn script() -> Script {
             ),
             ((HAUL, HAULED), "통나무 %s개를 집으로 나르고 쉬세요."),
         ]),
+        ..Script::default()
     }
 }
 
@@ -535,6 +547,13 @@ async fn one_start_brings_a_pack_to_a_settled_translation() {
     let last = decided.last().unwrap();
     assert_eq!(last.term, "Ember Core");
     assert_eq!(last.decided, Some(Some("불씨 심장".to_owned())));
+    assert_eq!(
+        named(&heard),
+        [
+            ("Sunken Forge", "가라앉은 대장간", None),
+            ("Ember Core", "불씨 심장", Some("불씨 핵")),
+        ]
+    );
 
     // Every request on the screen ends, and no two share a number.
     let mut open = HashSet::new();
@@ -570,7 +589,8 @@ async fn one_start_brings_a_pack_to_a_settled_translation() {
     };
     let by_role: [u64; 4] = [Role::Translate, Role::Terms, Role::Review, Role::Merge].map(of);
     assert_eq!(by_role.iter().sum::<u64>(), calls);
-    assert_eq!(by_role[1], 1);
+    // Names are settled, and read over.
+    assert_eq!(by_role[1], 2);
     assert_eq!(by_role[3], 1);
     assert!((job.record.usage.cost - calls as f64 * 0.001).abs() < 1e-9);
 
@@ -582,6 +602,97 @@ async fn one_start_brings_a_pack_to_a_settled_translation() {
         kept.iter()
             .any(|rule| rule.source == "Sunken Forge" && rule.target == "가라앉은 대장간")
     );
+}
+
+/// Each name as the person hears of it, and what the thing was called until
+/// then.
+fn named(heard: &[LaneEvent]) -> Vec<(&str, &str, Option<&str>)> {
+    let named = heard.iter().filter_map(|event| match event {
+        LaneEvent::Named {
+            source,
+            target,
+            before,
+            ..
+        } => Some((source.as_str(), target.as_str(), before.as_deref())),
+        _ => None,
+    });
+    named.collect()
+}
+
+/// While a long call runs, the person still sees what is known: what the
+/// brief says, each name, and the finished lines one after another.
+#[tokio::test(start_paused = true)]
+async fn what_is_known_is_told_while_the_calls_take_their_time() {
+    const TAKES: Duration = Duration::from_secs(5);
+    let texts: Vec<(String, String)> = (0..27)
+        .map(|n| {
+            (
+                format!("note.{n}"),
+                format!("The smith wrote down lesson {n}."),
+            )
+        })
+        .collect();
+    let texts: Vec<(&str, &str)> = texts
+        .iter()
+        .map(|(key, text)| (key.as_str(), text.as_str()))
+        .collect();
+    let mut files = pack();
+    files.push(file("kubejs/assets/notes/lang/en_us.json", &texts));
+    let script = Script {
+        brief: r#"{"about": "A smithy under the sea.", "voices": [{"who": "The smith",
+            "name": "대장장이", "how": "Gruff, -게"}], "rules": [], "told": "바다 밑 대장간 이야기예요."}"#,
+        takes: TAKES,
+        ..script()
+    };
+    let options = JobOptions {
+        batch_size: 40,
+        ..options()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut job = new_job(root.path(), options);
+    let cast = Cast::new(&script);
+    let heard = Mutex::new(Vec::new());
+    let started = tokio::time::Instant::now();
+    let hear = |event: &LaneEvent| {
+        let at = started.elapsed();
+        heard.lock().unwrap().push((at, event.clone()));
+    };
+    let outcome = cast.run(&mut job, &files, &JobControl::new(), &hear).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    let heard = heard.into_inner().unwrap();
+
+    let briefs = |heard: &[(Duration, LaneEvent)]| -> Vec<Brief> {
+        let briefs = heard.iter().filter_map(|(_, event)| match event {
+            LaneEvent::Brief { brief } => Some(brief.clone()),
+            _ => None,
+        });
+        briefs.collect()
+    };
+    let brief = Brief::load(&job).unwrap().unwrap();
+    assert_eq!(brief.told, "바다 밑 대장간 이야기예요.");
+    assert_eq!(brief.voices[0].name, "대장장이");
+    assert_eq!(briefs(&heard), std::slice::from_ref(&brief));
+
+    let lines: Vec<(Duration, &str)> = heard
+        .iter()
+        .filter_map(|(at, event)| match event {
+            LaneEvent::EntryDone { key, .. } => Some((*at, key.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(lines.len() > 20, "{lines:?}");
+    // The first at the moment its call ended.
+    assert_eq!(lines[0].0.as_millis() % TAKES.as_millis(), 0, "{lines:?}");
+    let mut pace = lines.windows(2).map(|two| two[1].0 - two[0].0);
+    assert!(pace.all(|gap| gap >= Duration::from_millis(200)));
+
+    // Going on with the job later, the brief is news again and no name is.
+    let heard = Mutex::new(Vec::new());
+    let hear = |event: &LaneEvent| {
+        heard.lock().unwrap().push((Duration::ZERO, event.clone()));
+    };
+    cast.run(&mut job, &files, &JobControl::new(), &hear).await;
+    assert_eq!(briefs(&heard.into_inner().unwrap()), [brief]);
 }
 
 /// What `calls` asked about: each row with the translation it had, and the

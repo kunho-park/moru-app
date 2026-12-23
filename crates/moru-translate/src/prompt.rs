@@ -22,7 +22,9 @@ use moru_core::quality::{Mention, mention};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use answers::{ParseError, Rendering, parse_decisions, parse_object, parse_translations};
+pub use answers::{
+    ParseError, Rendering, parse_changes, parse_decisions, parse_object, parse_translations,
+};
 pub use languages::language;
 
 /// Which instructions a model gets. Local models are small: they follow a
@@ -66,6 +68,7 @@ pub struct Messages {
 const TRANSLATE: &str = include_str!("../prompts/translate.md");
 const TRANSLATE_LOCAL: &str = include_str!("../prompts/translate_local.md");
 const TERMS: &str = include_str!("../prompts/terms.md");
+const NAMES: &str = include_str!("../prompts/names.md");
 const QUESTIONS: &str = include_str!("../prompts/questions.md");
 const BRIEF: &str = include_str!("../prompts/brief.md");
 const REVIEW: &str = include_str!("../prompts/review.md");
@@ -538,6 +541,9 @@ pub struct TermsAsk<'a> {
     pub style: &'a str,
     /// What the pack is about.
     pub brief: &'a str,
+    /// Names of the game with the candidates' words in them, and how it
+    /// calls them.
+    pub official: &'a str,
     /// Names already decided that the candidates share words with
     /// ([`names`]).
     pub decided: &'a str,
@@ -546,7 +552,11 @@ pub struct TermsAsk<'a> {
 }
 
 pub fn terms(ask: &TermsAsk<'_>) -> Messages {
-    let mut system = filled(TERMS, ask.source, ask.target);
+    settling(TERMS, ask, "Candidates")
+}
+
+fn settling(template: &str, ask: &TermsAsk<'_>, title: &str) -> Messages {
+    let mut system = filled(template, ask.source, ask.target);
     section(
         &mut system,
         &language(ask.target),
@@ -555,12 +565,21 @@ pub fn terms(ask: &TermsAsk<'_>) -> Messages {
     section(&mut system, "What the person asked for", ask.style);
     section(&mut system, "This pack", ask.brief);
     let mut user = String::new();
+    if !ask.official.is_empty() {
+        let _ = writeln!(user, "## Words in Minecraft's own names\n{}", ask.official);
+    }
     if !ask.decided.is_empty() {
         user.push_str(ask.decided);
         user.push('\n');
     }
-    let _ = write!(user, "## Candidates\n{}", ask.candidates.trim_end());
+    let _ = write!(user, "## {title}\n{}", ask.candidates.trim_end());
     Messages { system, user }
+}
+
+/// Read the settled names over as one table, which is what `ask` has for
+/// candidates: a new name for each row that needs one ([`parse_changes`]).
+pub fn names_again(ask: &TermsAsk<'_>) -> Messages {
+    settling(NAMES, ask, "Names")
 }
 
 /// Settle what came out more than one way while the rows were translated.

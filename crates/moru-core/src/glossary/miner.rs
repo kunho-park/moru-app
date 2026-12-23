@@ -94,6 +94,8 @@ const MAX_CONTEXT_CHARS: usize = 90;
 const MAX_CONTEXTS: usize = 2;
 /// Names that have to share a word before the word is settled on its own.
 const MIN_FAMILY: usize = 3;
+/// What a [`TermCandidate`] is that is only a word of several names.
+pub const PART_OF_NAMES: &str = "part of names";
 
 /// The name-key prefix word in `key` (`item`, `block`, … as written), or
 /// `None` when the key does not name game content.
@@ -193,17 +195,18 @@ where
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    mine_candidates_controlled(entries, existing, max_terms, min_count, || false)
+    mine_candidates_controlled(entries, existing, max_terms, min_count, false, || false)
         .expect("not stopped")
 }
 
 /// [`mine_candidates`] that checks `stop` between entries; `None` when it
-/// said stop.
+/// said stop. `alone` keeps the names nobody mentions too, last.
 pub fn mine_candidates_controlled<'a, K, V>(
     entries: impl IntoIterator<Item = (K, V)>,
     existing: impl IntoIterator<Item = &'a str>,
     max_terms: Option<usize>,
     min_count: usize,
+    alone: bool,
     mut stop: impl FnMut() -> bool,
 ) -> Option<Vec<TermCandidate>>
 where
@@ -227,7 +230,7 @@ where
     }
     found.families();
     found.join_plurals();
-    found.rank(&rows, max_terms, min_count, stop)
+    found.rank(&rows, max_terms, min_count, alone, stop)
 }
 
 /// What a pass over the rows finds, by its lower-case form.
@@ -380,7 +383,7 @@ impl Found {
         for ((_, lowered), (word, names)) in shared {
             if names.len() >= MIN_FAMILY && !self.settled.contains(&lowered) {
                 let family = self.terms.entry(lowered).or_insert_with(|| Seen {
-                    kind: Some("part of names".to_owned()),
+                    kind: Some(PART_OF_NAMES.to_owned()),
                     ..Seen::new(&word)
                 });
                 if !family.name {
@@ -417,12 +420,14 @@ impl Found {
         }
     }
 
-    /// The candidates somebody mentions, with where.
+    /// The candidates somebody mentions, with where, and names that stand
+    /// `alone` if they are wanted.
     fn rank(
         self,
         rows: &[String],
         max_terms: Option<usize>,
         min_count: usize,
+        alone: bool,
         mut stop: impl FnMut() -> bool,
     ) -> Option<Vec<TermCandidate>> {
         // Each term, and its plural where that is not another one.
@@ -476,7 +481,8 @@ impl Found {
             let family = !seen.name && !seen.names.is_empty();
             let one_word = !seen.name && !family && !lowered.contains(' ');
             let count = if one_word { place.own } else { place.count };
-            if place.mentions == 0 || count < min_count.max(1) {
+            let mentioned = place.mentions > 0 && count >= min_count.max(1);
+            if !mentioned && !(alone && seen.name) {
                 continue;
             }
             let contexts = if family {

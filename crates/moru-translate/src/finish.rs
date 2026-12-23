@@ -52,7 +52,7 @@ use crate::lane::{
     Stats, Stop, TransportPolicy, WorkerStage, cut, note_of,
 };
 use crate::model::{BoxFuture, TranslationModel};
-use crate::prompt::{self, Ask, Passage, style_directives};
+use crate::prompt::{self, Ask, Passage, Rendering, style_directives};
 use crate::review::storage::{BaseFiles, Edit, Journal, Reviewers, Snapshot};
 use crate::review::together::Names;
 use crate::review::{FindingCategory, ReviewError};
@@ -1086,13 +1086,17 @@ impl Work<'_, '_> {
             };
             let mut names = Vec::new();
             let mut entries: Vec<LedgerEntry> = Vec::new();
+            let mut whys = Vec::new();
             for (question, chosen) in questions.iter().zip(chosen) {
+                let why = chosen.as_ref().and_then(|chosen| chosen.why.clone());
+                let chosen = chosen.map(|chosen| chosen.to);
                 let standing = question.standing().map(str::to_owned);
                 let Some(rendering) = chosen.or(standing) else {
                     continue;
                 };
                 names.push(names::key(&question.thing));
                 entries.push(agreed.decide(&question.thing.name, &question.scope, &rendering));
+                whys.push(why);
             }
             let journal = &self.run.job.checkpoint;
             if let Err(error) = journal.record_names(self.sheet.pair, &names, &entries) {
@@ -1100,8 +1104,19 @@ impl Work<'_, '_> {
                 return Ok(());
             }
             self.pass().asked.extend(names);
-            for (question, entry) in questions.iter().zip(&entries) {
+            for ((question, entry), why) in questions.iter().zip(&entries).zip(whys) {
                 self.post(&log, &next_id, question, entry);
+                let target = entry.target();
+                let standing = question.standing().filter(|standing| *standing != target);
+                if let Some(before) = standing {
+                    self.emit(LaneEvent::Named {
+                        source: question.thing.name.clone(),
+                        target: target.to_owned(),
+                        before: Some(before.to_owned()),
+                        why,
+                        rows: question.options.iter().map(|option| option.lines).sum(),
+                    });
+                }
             }
             if let Some(store) = self.run.store {
                 let settled = entries
@@ -1169,7 +1184,7 @@ impl Work<'_, '_> {
         merger: &Asked<'_>,
         questions: &'q [Question],
         decided: &str,
-    ) -> Option<(&'q [Question], Vec<Option<String>>)> {
+    ) -> Option<(&'q [Question], Vec<Option<Rendering>>)> {
         let call = Call {
             stage: WorkerStage::Merge,
             file: "",
@@ -1197,7 +1212,7 @@ impl Work<'_, '_> {
                 .take(SAMPLES)
                 .map(|(question, chosen)| ReplySample {
                     key: glimpse(&question.thing.name),
-                    translated: chosen.clone(),
+                    translated: chosen.as_ref().map(|chosen| chosen.to.clone()),
                     errors: Vec::new(),
                 })
                 .collect();

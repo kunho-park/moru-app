@@ -15,7 +15,7 @@ use crate::prompt::{
 };
 
 pub const PROMPTS_FILE: &str = "prompts.json";
-const SECTIONS: [&str; 4] = ["translate", "terms", "questions", "brief"];
+const SECTIONS: [&str; 5] = ["translate", "terms", "names", "questions", "brief"];
 
 fn text<'v>(value: &'v Value, field: &str) -> &'v str {
     value[field].as_str().unwrap_or_default()
@@ -106,23 +106,27 @@ fn translate(case: &Value) -> Messages {
 /// What the engine says for `case` of `section` today.
 pub fn said(section: &str, case: &Value) -> Value {
     let (source, target) = (text(case, "source"), text(case, "target"));
+    let style = style(case);
+    let names = TermsAsk {
+        source,
+        target,
+        style: &style,
+        brief: text(case, "brief"),
+        official: text(case, "official"),
+        decided: text(case, "decided"),
+        candidates: text(case, "candidates"),
+    };
     let messages = match section {
         "translate" => translate(case),
-        "terms" => prompt::terms(&TermsAsk {
-            source,
-            target,
-            style: &style(case),
-            brief: text(case, "brief"),
-            decided: text(case, "decided"),
-            candidates: text(case, "candidates"),
-        }),
+        "terms" => prompt::terms(&names),
+        "names" => prompt::names_again(&names),
         "questions" => prompt::questions(&QuestionsAsk {
             source,
             target,
             decided: text(case, "decided"),
             questions: text(case, "questions"),
         }),
-        _ => prompt::brief(source, target, &style(case), text(case, "sample")),
+        _ => prompt::brief(source, target, &style, text(case, "sample")),
     };
     json!({"system": messages.system, "user": messages.user})
 }

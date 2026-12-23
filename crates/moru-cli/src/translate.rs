@@ -34,7 +34,7 @@ pub struct TranslateArgs {
     #[arg(long)]
     model: Option<String>,
     /// Who settles the names before the first line, `provider/model`
-    /// (default: the translating model).
+    /// (default: the reviewing model).
     #[arg(long)]
     terms_model: Option<String>,
     /// How much of the finished translation is read over before the job is
@@ -100,6 +100,12 @@ fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
         let id = id.as_deref().map(|id| model_id(id, option)).transpose()?;
         Ok::<_, String>(id.filter(|id| *id != model))
     };
+    let review_model = other(&args.run.review_model, "--review-model")?;
+    let terms_model = match args.terms_model {
+        Some(_) => other(&args.terms_model, "--terms-model")?,
+        // A wrong name is wrong in every line that has it.
+        None => review_model.clone(),
+    };
     let modpack =
         std::fs::canonicalize(modpack).map_err(|e| format!("{}: {e}", modpack.display()))?;
     let options = JobOptions {
@@ -116,9 +122,9 @@ fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
         map: world::holds_save(&modpack)?,
         curate_terms: true,
         term_questions: true,
-        terms_model: other(&args.terms_model, "--terms-model")?,
+        terms_model,
         review: args.review,
-        review_model: other(&args.run.review_model, "--review-model")?,
+        review_model,
         ..JobOptions::default()
     };
     let now = now_ms();

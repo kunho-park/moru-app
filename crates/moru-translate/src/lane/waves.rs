@@ -17,8 +17,7 @@ use moru_core::scene::{Scene, SceneKind};
 use regex::Regex;
 
 use super::{
-    Bindings, ENTRY_TICKER_INTERVAL, Lane, LaneEvent, PREP_CHUNK, Prepared, TICKER_TEXT_LIMIT,
-    Wave, WorkerStage,
+    Bindings, Lane, LaneEvent, PREP_CHUNK, Prepared, TICKER_TEXT_LIMIT, Wave, WorkerStage,
 };
 use crate::answer::{self, Subject, finished};
 use crate::graph::{TranslationGraph, is_name_entry};
@@ -752,15 +751,13 @@ impl<'a> Lane<'a> {
                         }
                         file.translated.insert(key.to_owned(), text.clone());
                         settled.answered.push((key.to_owned(), answer.clone()));
-                        let count = self.fresh.fetch_add(1, Ordering::SeqCst) + 1;
-                        if count % ENTRY_TICKER_INTERVAL == 1 {
-                            settled.done.push(LaneEvent::EntryDone {
-                                file: file.rel.to_owned(),
-                                key: key.to_owned(),
-                                source: source.chars().take(TICKER_TEXT_LIMIT).collect(),
-                                translated: text.chars().take(TICKER_TEXT_LIMIT).collect(),
-                            });
-                        }
+                        self.fresh.fetch_add(1, Ordering::SeqCst);
+                        settled.done.push(LaneEvent::EntryDone {
+                            file: file.rel.to_owned(),
+                            key: key.to_owned(),
+                            source: source.chars().take(TICKER_TEXT_LIMIT).collect(),
+                            translated: text.chars().take(TICKER_TEXT_LIMIT).collect(),
+                        });
                         if !journaled {
                             settled.rows[usize::from(spent)].extend(row.journaled(&text));
                         }

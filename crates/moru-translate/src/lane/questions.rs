@@ -11,7 +11,7 @@ use indexmap::IndexMap;
 use moru_core::quality::{Mention, mention, says};
 
 use super::waves::{At, Layout};
-use super::{Bindings, Lane, Prepared, Wave};
+use super::{Bindings, Lane, LaneEvent, Prepared, Wave};
 use crate::answer;
 use crate::budget::{Role, RunModel};
 use crate::graph::TranslationGraph;
@@ -365,7 +365,22 @@ impl<'a> Lane<'a> {
                 }
             }
         };
-        let answers = reply.and_then(|text| answers(&text));
+        let answers = reply.and_then(|text| prompt::parse_decisions(&text).ok());
+        let whys: HashMap<String, String> = asked
+            .iter()
+            .enumerate()
+            .filter_map(|(at, question)| {
+                let said = answers.as_ref()?.get(&(at + 1).to_string())?;
+                Some((question.term.clone(), said.first()?.why.clone()?))
+            })
+            .collect();
+        // `None` keeps the source text.
+        let answers: Option<IndexMap<String, Option<String>>> = answers.map(|answers| {
+            let chosen = answers.into_iter();
+            chosen
+                .map(|(id, renderings)| (id, renderings.into_iter().next().map(|one| one.to)))
+                .collect()
+        });
         // Durable before anyone is told; a failed write leaves the questions
         // open and nothing new visible.
         let settled = match self
@@ -381,6 +396,15 @@ impl<'a> Lane<'a> {
         };
         for done in &settled {
             self.post(answer_message(&done.question, &done.entry));
+            let target = done.entry.target();
+            let used = done.question.ranked().first().map(ToString::to_string);
+            self.emit(LaneEvent::Named {
+                source: done.question.term.clone(),
+                target: target.to_owned(),
+                before: used.filter(|used| used != target),
+                why: whys.get(&done.question.term).cloned(),
+                rows: done.question.rows.len(),
+            });
         }
         !self.stopping()
     }
@@ -624,14 +648,4 @@ fn listed(asked: &[Question]) -> String {
         lines.push('\n');
     }
     lines
-}
-
-/// The chosen rendering of each question by its number, `None` to keep the
-/// source text.
-fn answers(text: &str) -> Option<IndexMap<String, Option<String>>> {
-    let decided = prompt::parse_decisions(text).ok()?;
-    let chosen = decided
-        .into_iter()
-        .map(|(id, renderings)| (id, renderings.into_iter().next().map(|one| one.to)));
-    Some(chosen.collect())
 }

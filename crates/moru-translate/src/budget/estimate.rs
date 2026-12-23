@@ -235,7 +235,7 @@ impl Work {
                 pending.insert((&file.path, key));
             }
         }
-        work.candidates = curate::mine(&pair.source, unsettled, &[], || false)
+        work.candidates = curate::candidates(&pair.source, unsettled, &[], true, || false)
             .map_or(0, |mined| mined.len().min(MAX_CANDIDATES));
         let sources: HashMap<&str, &LaneFile> = files
             .iter()

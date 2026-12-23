@@ -13,9 +13,11 @@
 
 pub mod curate;
 pub(crate) mod desk;
+mod evidence;
 pub mod ledger;
 pub mod log;
 pub mod propose;
+mod table;
 
 use std::sync::Mutex;
 use std::time::Duration;

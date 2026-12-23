@@ -65,7 +65,6 @@ use crate::warmup::{self, Warmup};
 use waves::{At, BatchJob, BatchResult, Layout};
 
 /// Every Nth fresh translation becomes an `entry_done` ticker event.
-const ENTRY_TICKER_INTERVAL: u64 = 5;
 const TICKER_TEXT_LIMIT: usize = 120;
 /// Upper bound on rows examined between control checks / executor yields.
 const PREP_CHUNK: usize = 128;
@@ -358,6 +357,27 @@ pub enum LaneEvent {
         reason: Option<WorkerFailure>,
         samples: Vec<ReplySample>,
     },
+    /// What everyone who works on the job goes by from here on: written just
+    /// now, or by an earlier run of it.
+    Brief {
+        #[serde(flatten)]
+        brief: Brief,
+    },
+    /// What a thing is called from here on: decided, or decided anew.
+    Named {
+        /// As the pack spells it.
+        source: String,
+        target: String,
+        /// What it was called so far, if that was another name.
+        before: Option<String>,
+        /// Why, in a few words of the target language.
+        why: Option<String>,
+        /// Rows that mention it.
+        rows: usize,
+    },
+    /// A row whose translation passed the checks. A whole run tells them one
+    /// after another, the first at once and then at a steady pace; what
+    /// comes in faster is left out.
     EntryDone {
         file: String,
         key: String,

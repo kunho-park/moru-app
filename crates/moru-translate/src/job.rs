@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use indexmap::IndexMap;
 use moru_core::glossary::{LangPair, TermRule, store::RunGlossary};
 use moru_llm::Effort;
 use regex::Regex;
@@ -42,7 +43,7 @@ use tokio_util::sync::CancellationToken;
 use crate::budget::{Attempt, Budget, Meter, Role};
 use crate::finish::ReviewDepth;
 use crate::finish::pass::{Pass, PassRecord};
-use crate::prompt::{SpeechLevel, TermStyle};
+use crate::prompt::{Rendering, SpeechLevel, TermStyle};
 use crate::rules::{LabelRule, LabelRules};
 use crate::scope::{LeftOut, Scope};
 use crate::terms::{Ledger, LedgerEntry};
@@ -1196,6 +1197,18 @@ pub struct CuratedRecord {
     /// What the chunk kept; nothing when it gave up.
     #[serde(default)]
     pub entries: Vec<LedgerEntry>,
+    /// Of a call that read the settled names over instead, its answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<ReadNames>,
+}
+
+/// New names for rows of a table of settled ones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadNames {
+    /// [`source_digest`] of what the call asked.
+    pub asked: String,
+    /// By row number.
+    pub names: IndexMap<String, Rendering>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1224,6 +1237,8 @@ pub struct TermsState {
     pub sent: HashSet<String>,
     /// What those chunks kept.
     pub kept: Vec<LedgerEntry>,
+    /// What an unfinished curation's readings renamed, by what they asked.
+    pub read: HashMap<String, IndexMap<String, Rendering>>,
     /// Answer calls the job has made.
     pub answer_calls: usize,
 }
@@ -1240,6 +1255,10 @@ impl TermsState {
                     if !state.curated {
                         state.sent.extend(record.terms.iter().cloned());
                         state.kept.extend(record.entries.iter().cloned());
+                        let read = record.read.iter();
+                        state
+                            .read
+                            .extend(read.map(|read| (read.asked.clone(), read.names.clone())));
                     }
                 }
                 TermsLine::Ledger(record) if ours(&record.source, &record.target) => {
@@ -1248,6 +1267,7 @@ impl TermsState {
                             state.curated = true;
                             state.sent.clear();
                             state.kept.clear();
+                            state.read.clear();
                         }
                         LedgerCall::Answer => state.answer_calls += 1,
                         LedgerCall::Settle | LedgerCall::Review => {}
@@ -1490,6 +1510,15 @@ impl Checkpoint {
                 "terms": terms,
                 "entries": entries,
             }),
+        ))
+    }
+
+    /// The answer of a call that read the settled names over, for a curation
+    /// that may yet be interrupted.
+    pub fn record_names_read(&self, pair: &LangPair, read: &ReadNames) -> io::Result<()> {
+        self.append(Self::record(
+            "curated",
+            json!({ "source": pair.source, "target": pair.target, "read": read }),
         ))
     }
 

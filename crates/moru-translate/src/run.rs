@@ -5,11 +5,11 @@
 //! already settled or paid for is in the job's folder, so a run goes on
 //! where the last one ended, whatever ended it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 use moru_core::entry::in_target_language;
@@ -477,6 +477,7 @@ async fn pipeline(
             () = follow(dir, record, control, asked) => {
                 unreachable!("it follows until the run ends")
             }
+            () = told.pace() => unreachable!("it goes on until the run ends"),
         }
     };
     let Ended {
@@ -849,7 +850,13 @@ impl Stages<'_> {
         pack: Option<&PackFacts>,
         wanted: bool,
     ) -> Result<Option<Brief>, Pause> {
+        let tell = |brief: &Brief| {
+            (self.events)(&LaneEvent::Brief {
+                brief: brief.clone(),
+            });
+        };
         let saved = Brief::load(&self.job).ok().flatten();
+        saved.iter().for_each(tell);
         if saved.is_some() || !wanted {
             return Ok(saved);
         }
@@ -862,7 +869,9 @@ impl Stages<'_> {
             events: self.events,
             transport: &self.transport,
         };
-        brief::write(&self.job, run).await
+        let brief = brief::write(&self.job, run).await?;
+        brief.iter().for_each(tell);
+        Ok(brief)
     }
 
     /// Curate a fresh job's vocabulary: the rules it adds to the glossary,
@@ -992,14 +1001,39 @@ fn preparing(phase: &'static str) -> LaneEvent {
     }
 }
 
+/// How long one finished line stays before the next is told.
+const LINE_PACE: Duration = Duration::from_millis(200);
+/// Finished lines that wait to be told; when more come, the older ones go.
+const LINES_WAITING: usize = 40;
+
 /// Passes a run's events on. It says from them how far the translation is,
-/// and remembers the last request's number: every part counts on from it.
+/// spreads the finished lines of a call over the time until the next, and
+/// remembers the last request's number: every part counts on from it.
 struct Told<'a> {
     sink: EventSink<'a>,
     /// What the job used so far. Each part only knows its own calls.
     used: Box<dyn Fn() -> UsageTotals + Send + Sync + 'a>,
     requests: AtomicU64,
     lines: Mutex<Lines>,
+    finished: Mutex<Finished>,
+}
+
+/// Finished lines, one after another.
+#[derive(Default)]
+struct Finished {
+    waiting: VecDeque<LaneEvent>,
+    told: Option<tokio::time::Instant>,
+}
+
+impl Finished {
+    fn next(&mut self) -> Option<LaneEvent> {
+        if self.told.is_some_and(|told| told.elapsed() < LINE_PACE) {
+            return None;
+        }
+        let event = self.waiting.pop_front()?;
+        self.told = Some(tokio::time::Instant::now());
+        Some(event)
+    }
 }
 
 #[derive(Default)]
@@ -1015,6 +1049,22 @@ impl<'a> Told<'a> {
             used: Box::new(used),
             requests: AtomicU64::new(0),
             lines: Mutex::default(),
+            finished: Mutex::default(),
+        }
+    }
+
+    fn finished(&self) -> MutexGuard<'_, Finished> {
+        self.finished.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Tells the lines that wait, for as long as it is polled.
+    async fn pace(&self) {
+        loop {
+            tokio::time::sleep(LINE_PACE).await;
+            let next = self.finished().next();
+            if let Some(event) = next {
+                (self.sink)(&event);
+            }
         }
     }
 
@@ -1022,6 +1072,28 @@ impl<'a> Told<'a> {
         if matches!(event, LaneEvent::Usage { .. }) {
             let usage = (self.used)();
             return (self.sink)(&LaneEvent::Usage { usage });
+        }
+        match event {
+            LaneEvent::EntryDone { .. } => {
+                let next = {
+                    let mut finished = self.finished();
+                    finished.waiting.push_back(event.clone());
+                    if finished.waiting.len() > LINES_WAITING {
+                        finished.waiting.pop_front();
+                    }
+                    finished.next()
+                };
+                return next.iter().for_each(self.sink);
+            }
+            // The line as it was is no news any more.
+            LaneEvent::Corrected { file, key, .. } => {
+                let same = |line: &LaneEvent| {
+                    matches!(line, LaneEvent::EntryDone { file: of, key: at, .. }
+                        if of == file && at == key)
+                };
+                self.finished().waiting.retain(|line| !same(line));
+            }
+            _ => {}
         }
         let stage = match event {
             LaneEvent::BatchStarted { request_id, .. } => {

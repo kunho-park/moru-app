@@ -32,6 +32,7 @@ use crate::jar::{self, HardcodedMod, HardcodedVerdict};
 use crate::parsers::{Entries, SUPPORTED_EXTENSIONS};
 use crate::structured::RowRule;
 use crate::text;
+use crate::scene::Scene;
 use crate::world::{self, MapInfo};
 use cache::{ArchiveRecord, MemberRecord, ScanCache, Stamp};
 use walk::NamePattern;
@@ -286,6 +287,8 @@ pub struct ScanResult {
     pub hardcoded: Vec<HardcodedMod>,
     /// What was scanned, when it is a map and not a modpack.
     pub map: Option<MapInfo>,
+    /// What a map knows of where its rows show; empty for a modpack.
+    pub scenes: Vec<Scene>,
     language_resolution: HashMap<usize, overrides::Resolution>,
 }
 
@@ -1071,6 +1074,7 @@ impl Scanner {
             total_paired: 0,
             hardcoded: Vec::new(),
             map: None,
+            scenes: Vec::new(),
             language_resolution: HashMap::new(),
         }
     }

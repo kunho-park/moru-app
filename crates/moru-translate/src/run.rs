@@ -11,8 +11,10 @@ use moru_core::lock::Origin;
 use moru_core::output::{self, FileOutput, GenerationResult, OutputConfig};
 use moru_core::parsers::Entries;
 use moru_core::scanner::ScanResult;
+use moru_core::scene::Scene;
 use serde_json::json;
 
+use crate::finish::Reviewers;
 use crate::job::{
     JobControl, JobDir, JobError, JobRecord, JobState, UsageTotals, identity, write_record,
 };
@@ -163,6 +165,42 @@ pub async fn run_job_with_terms(
     run: JobRun<'_>,
     terms: TermsRun<'_>,
 ) -> Result<LaneOutcome, JobError> {
+    let crew = Crew {
+        terms,
+        ..Crew::default()
+    };
+    run_whole_job(job, run, crew).await
+}
+
+/// What a run has besides its translators.
+#[derive(Clone, Copy, Default)]
+pub struct Crew<'a> {
+    pub terms: TermsRun<'a>,
+    pub reviewers: Reviewers<'a>,
+    /// What the scan knows of where a map's rows show.
+    pub scenes: &'a [Scene],
+    /// What the pack says about itself, for its brief.
+    pub pack: Option<&'a PackFacts>,
+}
+
+/// What a pack or map says about itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackFacts {
+    pub name: String,
+    pub summary: Option<String>,
+    pub loader: Option<String>,
+    /// The names its mods declare for people.
+    pub mods: Vec<String>,
+}
+
+/// Run (or resume) `job` to its end: brief, terms, translation, and the
+/// review its options ask for ([`crate::finish`]).
+pub async fn run_whole_job(
+    job: &mut JobDir,
+    run: JobRun<'_>,
+    crew: Crew<'_>,
+) -> Result<LaneOutcome, JobError> {
+    let terms = crew.terms;
     let _guard = crate::review::lock_job(job)?;
     // Subscribed before it is read, so a change in between still arrives.
     let mut asked = run.control.watch_concurrency();

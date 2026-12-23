@@ -304,6 +304,13 @@ pub enum LaneEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         total: Option<usize>,
     },
+    /// Which part of the work the run is at, and how far it is through it:
+    /// scenes read for the review, rows for the rest.
+    Stage {
+        stage: Stage,
+        done: usize,
+        total: usize,
+    },
     /// The run's scope: entries needing a translation, and how many were
     /// settled without the model.
     Plan {
@@ -389,6 +396,21 @@ pub enum LaneEvent {
     RemoteUnverified {
         batches: usize,
     },
+}
+
+/// The parts of a run, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// Getting to know the pack: [`crate::brief`].
+    Brief,
+    /// Settling the vocabulary.
+    Terms,
+    Translate,
+    /// Reviewers read the result scene by scene.
+    Review,
+    /// What checks and reviewers refused is translated again.
+    Redo,
 }
 
 pub type EventSink<'a> = &'a (dyn Fn(&LaneEvent) + Send + Sync);

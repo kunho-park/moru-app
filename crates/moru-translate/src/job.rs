@@ -38,6 +38,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::budget::{Attempt, Budget, Meter};
+use crate::finish::ReviewDepth;
 use crate::prompt::{SpeechLevel, TermStyle};
 use crate::rules::{LabelRule, LabelRules};
 use crate::scope::{LeftOut, Scope};
@@ -263,6 +264,29 @@ pub struct JobOptions {
     /// copy of the map, and moru.gg has no place for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub map: bool,
+    /// How much of the result reviewers read again before the job is done
+    /// ([`crate::finish`]). Jobs before desktop 2.1 never did.
+    #[serde(default, skip_serializing_if = "ReviewDepth::is_off")]
+    pub review: ReviewDepth,
+    /// The reviewers' model, `provider/model`, when it is not the
+    /// translation model, with its reasoning level and its fallbacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_effort: Option<Effort>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_fallbacks: Vec<Fallback>,
+    /// The same for the model that settles what reviewers disagree on, when
+    /// it is not the reviewers'.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_effort: Option<Effort>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merge_fallbacks: Vec<Fallback>,
+    /// The finished translation goes into the instance the job came from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub apply: bool,
 }
 
 /// A model a job may move to, with the reasoning level it was approved at.
@@ -300,6 +324,14 @@ impl Default for JobOptions {
             scope: None,
             left_out: LeftOut::default(),
             map: false,
+            review: ReviewDepth::Off,
+            review_model: None,
+            review_effort: None,
+            review_fallbacks: Vec::new(),
+            merge_model: None,
+            merge_effort: None,
+            merge_fallbacks: Vec::new(),
+            apply: false,
         }
     }
 }

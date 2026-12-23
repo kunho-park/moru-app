@@ -13,7 +13,10 @@
 //! [`sources::TermSource`] and [`sources::TmMemory`]; the lane never
 //! writes the glossary.
 
+pub mod brief;
 pub mod budget;
+pub mod context;
+pub mod finish;
 pub mod golden;
 pub mod graph;
 pub mod job;
@@ -36,6 +39,8 @@ pub mod translator;
 mod warmup;
 
 pub use budget::{Budget, Meter, Metered};
+pub use brief::Brief;
+pub use finish::{Quality, ReviewDepth, Reviewers};
 pub use job::{
     JobBudget, JobControl, JobDir, JobOptions, JobRecord, JobState, Pause, PauseReason, UsageTotals,
 };
@@ -44,7 +49,9 @@ pub use lane::{
     TransportPolicy,
 };
 pub use model::{MockScript, Reply, ScriptedModel, TranslationModel};
-pub use run::{JobRun, export, file_outputs, lane_files, run_job, run_job_with_terms};
+pub use run::{
+    Crew, JobRun, export, file_outputs, lane_files, run_job, run_job_with_terms, run_whole_job,
+};
 pub use scope::{LeftOut, Scope, TextKind};
 pub use slow::{Item, RemoteBatches};
 pub use sources::{StaticTerms, TermSource, TmMemory, glossary_version};

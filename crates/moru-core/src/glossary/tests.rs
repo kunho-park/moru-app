@@ -972,7 +972,10 @@ fn names_without_a_key_are_found_by_how_they_are_written() {
             ("quest.1", "Travel to Ashfall before night."),
             ("quest.2", "Nobody returns from Ashfall alive."),
             ("quest.3", "Look for the &6warden's seal&r there."),
-            ("quest.4", "Take the $(item)Pale Lantern$(0) with you."),
+            (
+                "quest.4",
+                "Take the $(item)Pale Lantern/$(0)Pale Lamp with you."
+            ),
             ("quest.5", "A pale lantern lights the way."),
             // A capital that a sentence or a title puts there.
             ("quest.6", "Then go. Then rest."),

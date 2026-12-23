@@ -325,7 +325,10 @@ impl Found {
             }
         }
         for found in HIGHLIGHT_RE.captures_iter(raw) {
-            let marked = found[1].trim().trim_end_matches([':', ',', '.']);
+            let marked = found[1].trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | ',' | '.' | '/' | '-' | '=' | '(' | '[')
+            });
+            let marked = marked.trim_start();
             // A coloured sentence, or a word coloured for effect, is no name.
             if is_name_value(marked) && marked.chars().next().is_some_and(names_begin_with) {
                 self.mark(marked);

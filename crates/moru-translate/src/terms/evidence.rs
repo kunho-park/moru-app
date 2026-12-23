@@ -161,12 +161,14 @@ fn shown(space: &str, list: &str, id: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" / ").replace('_', " "))
 }
 
-/// The mod and the thing a name key is about: `aether` and `moonstone` of
-/// `item.aether.moonstone`.
+/// The mod and the thing a name key is about: `skies` and `lamp` of
+/// `item.skies.lamp` and `attribute.name.skies.lamp`.
 fn thing(key: &str) -> Option<(&str, &str)> {
     let kind = |part: &str| name_key_prefix(&format!("{part}.")).is_some();
     let mut parts = key.split('.');
-    let (first, second, name) = (parts.next()?, parts.next()?, parts.next()?);
+    let first = parts.next()?;
+    let mut parts = parts.skip_while(|part| *part == "name");
+    let (second, name) = (parts.next()?, parts.next()?);
     if kind(first) {
         Some((second, name))
     } else {
@@ -199,9 +201,11 @@ impl Official {
         Official(words)
     }
 
-    /// The words of `names` in names of the game, a line each.
+    /// The words of `names` in names of the game, a line each and every name
+    /// once.
     fn listed<'n>(&self, names: impl Iterator<Item = &'n str>) -> String {
         let mut seen = HashSet::new();
+        let mut shown = HashSet::new();
         let mut lines = String::new();
         for word in names.flat_map(|name| name.split(' ')) {
             let word = word.to_lowercase();
@@ -212,10 +216,13 @@ impl Official {
             let Some(examples) = examples.filter(|_| seen.insert(word.clone())) else {
                 continue;
             };
-            let examples = examples.iter();
-            let examples = examples.map(|(source, target)| format!("{source} → {target}"));
-            lines.push_str(&examples.collect::<Vec<_>>().join(", "));
-            lines.push('\n');
+            let new = examples.iter().filter(|name| shown.insert(*name));
+            let new = new.map(|(source, target)| format!("{source} → {target}"));
+            let new = new.collect::<Vec<_>>();
+            if !new.is_empty() {
+                lines.push_str(&new.join(", "));
+                lines.push('\n');
+            }
         }
         lines
     }
@@ -227,7 +234,8 @@ pub(super) struct Evidence<'a> {
     keys: HashMap<String, &'a str>,
     /// The row that explains the thing a key names.
     explained: HashMap<&'a str, String>,
-    /// The things named after a word that is not the game's, by the word.
+    /// The things named after a word that only one name has and that is not
+    /// the game's, by the word.
     others: HashMap<String, Vec<String>>,
     official: Official,
 }
@@ -267,13 +275,22 @@ impl<'a> Evidence<'a> {
                 }
             }
         }
+        // Names with a word in common are settled side by side and tell of
+        // it themselves; a word that only one has needs the mod's IDs.
+        let mut had: HashMap<&str, usize> = HashMap::new();
+        for word in wanted.iter().flat_map(|name| name.split(' ')) {
+            *had.entry(word).or_default() += 1;
+        }
+        let rare = |word: &str| {
+            word.len() >= MIN_WORD_CHARS
+                && had.get(word) == Some(&1)
+                && !game.is_some_and(|game| game.uses(word))
+        };
         let mut others: HashMap<String, Vec<String>> = HashMap::new();
         for id in lists.0.keys() {
             let name = id.split_once(':').map_or(id.as_str(), |(_, name)| name);
-            for word in name.split('_') {
-                if word.len() >= MIN_WORD_CHARS && !game.is_some_and(|game| game.uses(word)) {
-                    others.entry(word.to_owned()).or_default().push(id.clone());
-                }
+            for word in name.split('_').filter(|word| rare(word)) {
+                others.entry(word.to_owned()).or_default().push(id.clone());
             }
         }
         Evidence {
@@ -289,8 +306,11 @@ impl<'a> Evidence<'a> {
     /// among gems`.
     pub fn what(&self, candidate: &TermCandidate) -> String {
         let key = self.keys.get(&candidate.term.to_lowercase());
-        let thing = key.and_then(|key| thing(key));
         let mut what = candidate.kind.clone().unwrap_or_default();
+        if key.is_some_and(|key| key.starts_with("tag.")) {
+            return format!("group of {what}s");
+        }
+        let thing = key.and_then(|key| thing(key));
         if let Some((space, name)) = thing {
             if !what.is_empty() {
                 what.push_str(&format!(" of {}", space.replace('_', " ")));
@@ -409,6 +429,8 @@ mod tests {
             ("block.skies.frostcap_oven", "Frostcap Oven"),
             ("item.skies.sunstone", "Sunstone"),
             ("item.skies.sunstone.desc", "It is warm to the touch."),
+            ("tag.item.skies.warm", "Warm Things"),
+            ("attribute.name.skies.warmth", "Warmth"),
         ];
         let files = [LaneFile {
             path: "mods/skies.jar!/assets/skies/lang/en_us.json".into(),
@@ -423,6 +445,8 @@ mod tests {
         let candidates = [
             candidate("Frostcap Oven", "block"),
             candidate("Sunstone", "item"),
+            candidate("Warm Things", "item"),
+            candidate("Warmth", "attribute"),
         ];
         let game = vanilla::game("en_us");
         let rule = |source: &str, target: &str| TermRule::new(source, target, TermOrigin::Vanilla);
@@ -439,9 +463,12 @@ mod tests {
                  there is also frostcap mushroom (mushrooms)",
                 "Sunstone — item of skies, among gems, in 2 rows: \"Find a Sunstone.\"; \
                  explained: \"It is warm to the touch.\"",
+                "Warm Things — group of items, in 2 rows: \"Find a Warm Things.\"",
+                "Warmth — attribute of skies, in 2 rows: \"Find a Warmth.\"",
             ]
         );
-        let words = ["Dark Metal Nuggets", "Hold"];
+        // Each of the game's names once, whichever word brings it up.
+        let words = ["Dark Metal Nuggets", "Hold", "Golden Nugget", "Gold Hammer"];
         assert_eq!(
             evidence.official(words.into_iter()),
             "Iron Nugget → 철 조각, Gold Nugget → 금 조각\n"

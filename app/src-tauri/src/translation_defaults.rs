@@ -76,7 +76,7 @@ impl Default for TranslationDefaults {
             no_tm: job.no_tm,
             speech_level: job.speech_level,
             term_style: job.term_style,
-            // On for every new job (owner, 2026-11-26); old jobs never had them.
+            // On for every new job; old jobs never had them.
             curate_terms: true,
             term_questions: true,
             reuse_previous: true,

@@ -25,6 +25,15 @@ test('every changed setting shows once, in settings order', () => {
   expect(tuningFacts({ ...defaults, translation: { ...translationDefaults, batch_size: 12 } }, 'en', String)).toEqual(['Lines/request: 12']);
 });
 
+test('the mods left out from the start are no choice of the person’s, any other list is', () => {
+  const skipping = (skip_mods: string[]): Tuning => ({ ...defaults, translation: { ...translationDefaults, skip_mods } });
+  expect(isDefaultTuning(skipping(translationDefaults.skip_mods.toReversed()))).toBe(true);
+  for (const [mods, fact] of [[[], '빼는 모드 0'], [[...translationDefaults.skip_mods, 'create'], '빼는 모드 11']] as const) {
+    expect(isDefaultTuning(skipping([...mods]))).toBe(false);
+    expect(tuningFacts(skipping([...mods]), 'ko', number)).toEqual([fact]);
+  }
+});
+
 test('an explicit ceiling equal to the automatic one still counts as a choice', () => {
   const tuning: Tuning = { ...defaults, translation: { ...translationDefaults, max_concurrent: 15 } };
   expect(isDefaultTuning(tuning)).toBe(false);

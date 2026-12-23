@@ -9,10 +9,11 @@ use std::ops::Range;
 use indexmap::IndexMap;
 
 use super::place::{Step, order};
-use super::plan::{FoundIn, SiteRef};
+use super::plan::{FoundIn, Reason, SiteRef};
 use super::scan::Kind;
 use super::scenes::{Group, Together};
 use super::sentence::{Part, dealt, letters as drawn};
+use super::slots::{Goes, Slot, Slots};
 use super::text::{Answer, Class, Unit, hangul, unspaced};
 use super::visit::{Role, Site, SiteId};
 use crate::font::halves;
@@ -41,13 +42,6 @@ pub(super) struct Element {
     pub text: Option<String>,
     /// Not a component the game can read, so nothing else can go there.
     pub broken: bool,
-}
-
-impl Element {
-    pub fn is_letter(&self) -> bool {
-        let text = self.text.as_deref().map(bare);
-        text.is_some_and(|text| text.trim().is_empty() || letters(&text) == 1)
-    }
 }
 
 /// What a component has besides its text.
@@ -525,23 +519,93 @@ fn moved(old: &[&str], new: Vec<Cow<'_, str>>) -> Vec<String> {
 
 // --- commands that each add a letter ----------------------------------------------------
 
-/// A letter a command adds to what it keeps.
+/// What a command does to something that may be a line, put together letter
+/// by letter.
 #[derive(Clone, Debug)]
 pub(super) struct Added {
     /// Where the map keeps it.
     pub to: String,
-    /// `None` for a command that begins anew there.
-    pub letter: Option<(Element, Look)>,
+    /// What it puts there; `None` when all that was there is gone.
+    pub letter: Option<Letter>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Letter {
+    pub element: Element,
+    pub look: Look,
+    pub puts: Puts,
+    /// The numbers of the texts it is when it is no part of a line.
+    pub alone: Range<usize>,
+    /// It is in a string that a macro completes with what was there.
+    pub quoted: bool,
+}
+
+/// Where a letter goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Puts {
+    /// It is there from the start.
+    First,
+    Behind,
+    Before,
 }
 
 /// A line that commands put together, letter by letter.
 pub(super) struct Spelling {
     pub unit: Unit,
+    /// Why it stays as it is.
+    pub stays: Option<Reason>,
     pub letters: Vec<SiteRef>,
+    pub quoted: bool,
 }
 
-pub(super) fn spellings(found: &[FoundIn], groups: &[Group]) -> Vec<Spelling> {
+/// Something of the map's that a command puts words into.
+pub(super) struct Kept {
+    /// The target and the path, as commands have them.
+    pub to: String,
+    /// The last name of the path.
+    pub name: String,
+    pub slot: Option<Slot>,
+}
+
+impl Kept {
+    /// Where a macro puts a letter that keeps the rest, as `"$(line)!"` does,
+    /// and what stands for the rest.
+    pub fn grown(&self, text: &str) -> Option<(Puts, String)> {
+        let was = format!("$({})", self.name);
+        let behind = text.strip_prefix(&was).map(|new| (Puts::Behind, new));
+        let before = || text.strip_suffix(&was).map(|new| (Puts::Before, new));
+        let (puts, new) = behind.or_else(before)?;
+        (letters(new) == 1).then_some((puts, was))
+    }
+}
+
+/// Whether the path `to` is `other` or goes on from there.
+fn leads_through(to: &str, other: &str) -> bool {
+    let rest = to.strip_prefix(other);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+}
+
+/// Forget what commands put where no other adds a letter.
+pub(super) fn settle(found: &mut [FoundIn]) {
+    let adds = |site: &Site| {
+        let added = site.adds.as_ref()?;
+        let letter = added.letter.as_ref()?;
+        (letter.puts != Puts::First).then(|| added.to.clone())
+    };
+    let sites = found.iter().flat_map(|part| &part.found.sites);
+    let lines: HashSet<String> = sites.filter_map(adds).collect();
+    for part in found {
+        part.found.sites.retain(|site| match &site.adds {
+            Some(Added { to, letter: None }) => lines.iter().any(|line| leads_through(line, to)),
+            Some(Added { to, .. }) => lines.contains(to),
+            None => true,
+        });
+    }
+}
+
+pub(super) fn spellings(found: &[FoundIn], groups: &[Group], slots: &Slots<'_>) -> Vec<Spelling> {
     let site = |(document, index): SiteRef| &found[document].found.sites[index];
+    let letter = |at: &SiteRef| site(*at).adds.as_ref()?.letter.as_ref();
     let all: HashSet<SiteRef> = sites(found).filter(|at| site(*at).adds.is_some()).collect();
     let mut taken: HashSet<SiteRef> = HashSet::new();
     let mut spellings = Vec::new();
@@ -552,34 +616,48 @@ pub(super) fn spellings(found: &[FoundIn], groups: &[Group]) -> Vec<Spelling> {
         let mut open: IndexMap<&str, Vec<SiteRef>> = IndexMap::new();
         let mut done = Vec::new();
         for at in order.into_iter().filter(|at| !taken.contains(at)) {
-            let Some(added) = &site(at).adds else {
+            let Some(Added { to, .. }) = &site(at).adds else {
                 continue;
             };
-            let run = open.entry(&added.to).or_default();
-            if added.letter.is_some() {
-                run.push(at);
-            } else {
-                done.push(std::mem::take(run));
+            let Some(letter) = letter(&at) else {
+                let over = open.iter_mut().filter(|(line, _)| leads_through(line, to));
+                done.extend(over.map(|(_, run)| std::mem::take(run)));
+                continue;
+            };
+            let run = open.entry(to).or_default();
+            match letter.puts {
+                Puts::Before => run.insert(0, at),
+                _ => run.push(at),
             }
         }
         for run in done.into_iter().chain(open.into_values()) {
-            let letters = run
-                .iter()
-                .filter_map(|at| site(*at).adds.as_ref()?.letter.clone());
-            let (elements, looks): (Vec<Element>, Vec<Look>) = letters.unzip();
+            let letters = || run.iter().filter_map(letter);
+            let elements: Vec<Element> = letters().map(|one| one.element.clone()).collect();
             let Some(Spelled::Line(signals)) = spelled(&elements) else {
                 continue;
             };
-            if let Some(lines) = runs(&elements, &signals, &looks) {
-                taken.extend(&run);
-                spellings.push(Spelling {
-                    unit: Unit {
-                        class: Class::Typed,
-                        lines,
-                    },
-                    letters: run,
-                });
-            }
+            let looks: Vec<Look> = letters().map(|one| one.look.clone()).collect();
+            let line = shown(&elements, &signals);
+            // A string is a text only where that is all the map does with it.
+            let goes = run.iter().filter_map(|at| site(*at).slot.as_ref());
+            let goes = goes.map(|slot| slots.goes(slot, &line));
+            let unshown = goes.filter(|goes| *goes != Goes::Shown).last();
+            let lines = runs(&elements, &signals, &looks);
+            let stays = match (unshown, &lines) {
+                (Some(goes), _) => Some(goes.into()),
+                (None, None) => Some(Reason::Drawn),
+                (None, Some(_)) => None,
+            };
+            taken.extend(&run);
+            spellings.push(Spelling {
+                unit: Unit {
+                    class: Class::Typed,
+                    lines: lines.unwrap_or_else(|| vec![vec![Part::plain(&line)]]),
+                },
+                stays,
+                quoted: letters().any(|one| one.quoted),
+                letters: run,
+            });
         }
     }
     spellings

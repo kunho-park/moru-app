@@ -5,8 +5,10 @@
 //! https://minecraft.wiki/w/Entity_format
 //! https://minecraft.wiki/w/Data_component_format
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use super::blocks::{Blocks, Cell, Side, Wired};
 use super::document::{At, Edits, HasEdits, Located, Text};
@@ -22,7 +24,7 @@ use super::slots::{Slot, Use};
 use super::text::{
     Answer, Answers, Board, Class, Named, NewLine, SIGN_LINES, Unit, is_tag, slug, worded,
 };
-use super::typed::{self, Added, Element, Look, Spelled, is_word, letters_of};
+use super::typed::{self, Added, Element, Kept, Letter, Look, Puts, Spelled, is_word, letters_of};
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value::{self, Kind, Parse};
 
@@ -116,7 +118,7 @@ pub(super) struct Site {
     pub slot: Option<Slot>,
     /// What a [`Role::Scored`] one has.
     pub score: Option<Score>,
-    /// What a [`Role::Letter`] one is added to.
+    /// What a [`Role::Letter`] one is put into.
     pub adds: Option<Added>,
 }
 
@@ -185,6 +187,12 @@ pub(super) struct Found {
 type Choose<'c> = dyn FnMut(Vec<Part>, Option<Beside>, bool) -> Option<NewLine> + 'c;
 
 impl Found {
+    /// Whether a translation can change something here.
+    pub fn changes(&self) -> bool {
+        let text = |site: &Site| site.adds.as_ref().is_none_or(|adds| adds.letter.is_some());
+        !self.wanted.is_empty() || self.sites.iter().any(text)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.sites.is_empty()
             && self.wanted.is_empty()
@@ -268,8 +276,6 @@ pub(super) struct Visitor<'a> {
     scores: HashSet<(String, Score)>,
     /// What is read is data of the map's own, and what leads to it there.
     own: Option<Slot>,
-    /// Where commands of the document add letters.
-    adding: HashSet<String>,
 }
 
 impl HasEdits for Visitor<'_> {
@@ -309,7 +315,6 @@ impl<'a> Visitor<'a> {
             slot: None,
             scores: HashSet::new(),
             own: None,
-            adding: HashSet::new(),
         }
     }
 
@@ -1161,43 +1166,135 @@ impl<'a> Visitor<'a> {
         Ok(refused.is_empty())
     }
 
-    /// A command adds `node` to what the map keeps at `to`; `false` when that
-    /// is no letter.
-    pub(super) fn letter<N: Located>(&mut self, node: N, to: &str) -> Parse<bool> {
-        if !matches!(node.kind(), Kind::String | Kind::Object) {
-            return Ok(false);
-        }
-        let element = self.element(node)?;
-        if !element.is_letter() {
-            return Ok(false);
-        }
-        let look = self.look(node)?;
-        let unit = Unit::of(Class::Typed, element.text.as_deref().unwrap_or_default());
-        self.adding.insert(to.to_owned());
-        if let Some(answer) = self.adds(unit, to, Some((element, look)))
-            && let Some(Some(text)) = answer[0].texts.first()
-        {
-            self.spell(node, text)?;
-        }
-        Ok(true)
+    /// The numbers of the texts that `read` finds.
+    pub(super) fn numbered(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Parse<()>,
+    ) -> Parse<Range<usize>> {
+        let last = self.next.number;
+        read(self)?;
+        Ok(last + 1..self.next.number + 1)
     }
 
-    /// What is kept at `to` begins anew.
+    /// A command puts `node` into what may be a line. `alone` are the numbers
+    /// of the texts in it.
+    pub(super) fn puts<N: Located>(
+        &mut self,
+        node: N,
+        line: &Kept,
+        puts: Puts,
+        alone: Range<usize>,
+    ) -> Parse<()> {
+        if puts != Puts::First {
+            return self.letter(node, None, line, (puts, alone));
+        }
+        let text = node.string()?.map(Cow::into_owned);
+        let grown = text.as_deref().and_then(|text| line.grown(text));
+        if let Some((puts, was)) = grown {
+            return self.letter(node, Some(&was), line, (puts, alone));
+        }
+        self.begins(&line.to);
+        match node.kind() {
+            Kind::String => self.letter(node, None, line, (puts, alone)),
+            Kind::List => {
+                let mut first = Vec::new();
+                node.items(&mut |item| {
+                    first.push(item);
+                    Ok(())
+                })?;
+                if first.len() >= typed::LEAST {
+                    return Ok(());
+                }
+                let mut first = first.into_iter();
+                first.try_for_each(|node| self.letter(node, None, line, (puts, alone.clone())))
+            }
+            Kind::Object => self.renews(node, &line.to),
+            Kind::Other => Ok(()),
+        }
+    }
+
+    /// A command gives what is at `to` the members of `node`.
+    pub(super) fn renews<N: Located>(&mut self, node: N, to: &str) -> Parse<()> {
+        let dot = if to.ends_with(' ') { "" } else { "." };
+        node.members(&mut |name, value| {
+            let line = Kept {
+                to: format!("{to}{dot}{name}"),
+                name: name.to_owned(),
+                slot: None,
+            };
+            self.puts(value, &line, Puts::First, 0..0)
+        })
+    }
+
+    /// What is kept at `to` is gone.
     pub(super) fn begins(&mut self, to: &str) {
-        if self.adding.contains(to) {
-            self.adds(Unit::of(Class::Typed, ""), to, None);
-        }
+        self.added(Unit::of(Class::Typed, ""), to, None, None);
     }
 
-    fn adds(&mut self, unit: Unit, to: &str, letter: Option<(Element, Look)>) -> Option<Answer> {
+    /// One letter of a line, or a few. `was` stands for the rest of it when a
+    /// macro has that in the same string.
+    fn letter<N: Located>(
+        &mut self,
+        node: N,
+        was: Option<&str>,
+        line: &Kept,
+        (puts, alone): (Puts, Range<usize>),
+    ) -> Parse<()> {
+        if !matches!(node.kind(), Kind::String | Kind::Object) {
+            return Ok(());
+        }
+        let mut element = self.element(node)?;
+        if let (Some(was), Some(text)) = (was, &mut element.text) {
+            *text = text.replacen(was, "", 1);
+        }
+        let text = element.text.as_deref().unwrap_or_default();
+        let alien = element.broken && element.text.is_none();
+        // Nothing says which of the texts here it is.
+        let lost = alone.is_empty() && (letters_of(text) > 1 || text.contains(is_word));
+        if alien || lost {
+            return Ok(());
+        }
+        let unit = Unit::of(Class::Typed, text);
+        // A component is text wherever it goes, and a string only on a screen.
+        let string = node.string()?.is_some_and(|text| !is_component(&text));
+        let slot = line.slot.clone().filter(|_| string);
+        let look = match element.broken {
+            true => Look::default(),
+            false => self.look(node)?,
+        };
+        let letter = Letter {
+            element,
+            look,
+            puts,
+            alone,
+            quoted: was.is_some(),
+        };
+        let id = self.added(unit, &line.to, Some(letter), slot);
+        let new = self.answers.and_then(|answers| answers.letters.get(&id));
+        if let Some((unit, new)) = new {
+            let new = match (was, puts) {
+                (None, _) => new.clone(),
+                (Some(was), Puts::Before) => format!("{new}{was}"),
+                (Some(was), _) => format!("{was}{new}"),
+            };
+            if !self.spell(node, &new)? {
+                self.found.refused.push(Unit::clone(unit));
+            }
+        }
+        Ok(())
+    }
+
+    fn added(
+        &mut self,
+        unit: Unit,
+        to: &str,
+        letter: Option<Letter>,
+        slot: Option<Slot>,
+    ) -> SiteId {
         self.next.number += 1;
-        let id = self.next;
-        let answer = self
-            .answers
-            .and_then(|answers| answers.of(&unit, id, false));
         let trail = self.way();
         self.found.sites.push(Site {
-            id,
+            id: self.next,
             unit,
             lane: self.lane,
             key: format!("{}.typed", self.key),
@@ -1208,14 +1305,14 @@ impl<'a> Visitor<'a> {
             trail,
             beside: None,
             moves: false,
-            slot: None,
+            slot,
             score: None,
             adds: Some(Added {
                 to: to.to_owned(),
                 letter,
             }),
         });
-        answer
+        self.next
     }
 
     /// An element of a list that may be a line in letters.

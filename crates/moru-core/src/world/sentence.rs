@@ -781,18 +781,17 @@ fn split<'t>(
     Ok(cuts)
 }
 
-/// `text` with quotes that end no string: a macro puts it into a command as
-/// it is, inside either kind. Those the source has are fine there.
-fn curled(source: &str, text: String) -> String {
+/// `text`, which goes on after `before`, with quotes that end no string: a
+/// macro puts it into a command as it is, inside either kind. Those the source
+/// has are fine there.
+pub(super) fn curled(before: &str, source: &str, text: String) -> String {
     if !text.contains(['"', '\'']) {
         return text;
     }
     let mut out = String::with_capacity(text.len() + 4);
     for c in text.chars() {
-        let opens = out
-            .chars()
-            .next_back()
-            .is_none_or(|before| before.is_whitespace() || "([{<“‘".contains(before));
+        let last = out.chars().next_back().or(before.chars().next_back());
+        let opens = last.is_none_or(|before| before.is_whitespace() || "([{<“‘".contains(before));
         out.push(match (c, opens) {
             ('"' | '\'', _) if source.contains(c) => c,
             ('"', true) => '“',
@@ -955,7 +954,7 @@ impl Sentence {
         for (line, part, mut text) in new {
             let old = unit.lines[line][part].text().unwrap_or_default();
             if unit.class == Class::Kept {
-                text = curled(old, text);
+                text = curled("", old, text);
             }
             let answer = &mut answer[line];
             let blank = old.trim().is_empty() && text.trim().is_empty();

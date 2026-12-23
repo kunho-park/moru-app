@@ -578,7 +578,7 @@ impl Read {
             self.marks
                 .extend(boards.map(|site| mark(b"sign", site.unit.plain().as_bytes())));
         }
-        if !found.sites.is_empty() || !found.wanted.is_empty() {
+        if found.changes() {
             self.touched.push(Touched {
                 document: document.clone(),
                 chunks,
@@ -675,7 +675,7 @@ fn planned(found: &[FoundIn], textures: &[Regex], blind: bool, scened: bool) -> 
         let kept = site.slot.as_ref().filter(|_| site.role == Role::Kept);
         kept.is_none_or(|slot| slots.shows(slot, &site.unit.plain()))
     });
-    let spellings = typed::spellings(found, &groups);
+    let spellings = typed::spellings(found, &groups, &slots);
     let typed = (typings.as_slice(), spellings.as_slice());
     let plan = Plan::build(found, textures, blind, &slots, &sidebar, &settings, typed);
     let scenes = match scened {
@@ -761,6 +761,8 @@ pub(super) fn scan<O: Observer>(
     }
     observer.check()?;
     save.verify().map_err(ScanError)?;
+    typed::settle(&mut all.found);
+    typed::settle(&mut off.found);
     let blind = all.unreadable.chunks() > 0;
     let (mut plan, scenes) = planned(&all.found, &resources.textures, blind, scened);
     if !off.found.is_empty() {
@@ -888,7 +890,7 @@ fn region_file<O: Observer>(
     for chunk in chunks {
         match chunk {
             Ok((index, found)) => {
-                if !found.sites.is_empty() || !found.wanted.is_empty() {
+                if found.changes() {
                     touched.push(index);
                 }
                 all.add(found);

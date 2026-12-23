@@ -8,6 +8,7 @@ use super::place::{Cuboid, Order, Spot, Started, Step, Thing, brief, option, tic
 use super::scores::Does;
 use super::slots::{Slot, Use};
 use super::text::Class;
+use super::typed::{Kept, Puts};
 use super::visit::{Around, DIRECT_COMPONENTS, Lane, NEW_COMMANDS, Visitor, until};
 use crate::structured::datapack::command::after_fragment;
 use crate::structured::datapack::node::Node;
@@ -77,6 +78,11 @@ enum Target {
 }
 
 impl Target {
+    /// What is at `path`, for telling it from anything else.
+    fn at(&self, path: &str) -> String {
+        format!("{self:?} {path}")
+    }
+
     /// Where the map keeps what is at `path`, unless the game does.
     fn slot(&self, path: &str) -> Option<Slot> {
         match self {
@@ -903,6 +909,8 @@ impl Visitor<'_> {
             "merge" => {
                 let target = self.data_target(&mut args)?;
                 let given = args.rest();
+                let to = target.at("");
+                let lines = given.text.starts_with('{') && !matches!(target, Target::Block(_));
                 match target {
                     Target::Block(at) => {
                         if let Some(at) = at {
@@ -918,7 +926,12 @@ impl Visitor<'_> {
                         self.stored(given.value(value), &Slot::stored(&storage, ""))
                     }
                     Target::Storage(_) => Ok(()),
+                }?;
+                if lines {
+                    let value = value::parse_command(given.text, given.at)?;
+                    self.renews(given.value(value), &to)?;
                 }
+                Ok(())
             }
             "modify" => {
                 let target = self.data_target(&mut args)?;
@@ -934,15 +947,17 @@ impl Visitor<'_> {
                 {
                     self.found.uses.push((own.clone(), Use::Other));
                 }
-                let to = format!("{target:?} {}", path.text);
-                let adds = match args.word()? {
-                    "insert" => args.word()? == "-1",
-                    "append" => true,
-                    "set" => {
-                        self.begins(&to);
-                        false
-                    }
-                    "prepend" | "merge" => false,
+                let to = target.at(path.text);
+                let puts = match args.word()? {
+                    "insert" => match args.word()? {
+                        "0" => Some(Puts::Before),
+                        "-1" => Some(Puts::Behind),
+                        _ => None,
+                    },
+                    "append" => Some(Puts::Behind),
+                    "prepend" => Some(Puts::Before),
+                    "set" => Some(Puts::First),
+                    "merge" => None,
                     _ => return Err("an unknown way to change data"),
                 };
                 match args.word()? {
@@ -954,12 +969,20 @@ impl Visitor<'_> {
                             self.switched_on(Spot::in_block(at), &format!("auto:{}", given.text));
                         }
                         let value = given.value(value::parse_command(given.text, given.at)?);
-                        if adds && self.letter(value, &to)? {
-                            return Ok(());
-                        }
-                        self.set_data(target, path.text, value)
+                        let read = |visitor: &mut Self| visitor.set_data(target, path.text, value);
+                        let alone = self.numbered(read)?;
+                        let Some(puts) = puts else { return Ok(()) };
+                        let line = Kept {
+                            to,
+                            name: path_names(path.text).pop().unwrap_or_default(),
+                            slot: own,
+                        };
+                        self.puts(value, &line, puts, alone)
                     }
                     from @ ("from" | "string") => {
+                        if puts == Some(Puts::First) {
+                            self.begins(&to);
+                        }
                         let source = self.data_target(&mut args)?;
                         let taken = args.peek()?;
                         match (source.slot(taken), own) {
@@ -994,7 +1017,7 @@ impl Visitor<'_> {
             }
             "remove" => {
                 let target = self.data_target(&mut args)?;
-                self.begins(&format!("{target:?} {}", args.peek()?));
+                self.begins(&target.at(args.peek()?));
                 self.path(&mut args, &target)
             }
             // The length of a text, at most.

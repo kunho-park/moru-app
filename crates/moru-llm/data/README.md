@@ -1,7 +1,7 @@
 # Vendored catalog data
 
-Both files are copied byte for byte from [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT, see
-`THIRD_PARTY_NOTICES` at the repository root), commit `6b96042` (2026-11-24):
+Both files come from [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT, see `THIRD_PARTY_NOTICES` at the repository
+root), commit `6b96042` (2026-11-24):
 
 | file | omp path | what it holds |
 |---|---|---|
@@ -10,15 +10,16 @@ Both files are copied byte for byte from [oh-my-pi](https://github.com/can1357/o
 
 They are compiled into the crate (`include_str!`), so builds never read outside the repository.
 
-moru skips omp's `anthropic` login: `src/auth/rules.rs` drops it as it loads, because only Claude Code may use a Claude
-plan (`src/claude_code`).
+`models.json` is a plain copy. `rules.json` lacks omp's `anthropic` login, which signs in with Claude Code's own client:
+only Claude Code may use a Claude plan, so moru runs that program instead (`src/claude_code`).
 
 ## Refreshing
 
 ```sh
 OMP=path/to/oh-my-pi    # git clone https://github.com/can1357/oh-my-pi and check out the commit to follow
 cp "$OMP/packages/catalog/src/models.json" crates/moru-llm/data/
-cp "$OMP/packages/catalog/src/compat/rules.json" crates/moru-llm/data/
+jq -c 'del(.auth.providers[] | select(.id == "anthropic"))' "$OMP/packages/catalog/src/compat/rules.json" \
+  > crates/moru-llm/data/rules.json
 ```
 
 Update the commit above, then run `cargo test -p moru-llm`. The protocol fixtures in `tests/fixtures/` record what

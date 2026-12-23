@@ -295,16 +295,7 @@ static RULES: LazyLock<BTreeMap<String, AuthRule>> = LazyLock::new(|| {
     file.auth
         .providers
         .into_iter()
-        .map(|mut rule| {
-            // omp signs in with Claude Code's own client. Only Claude Code may:
-            // moru runs that program instead (`crate::claude_code`).
-            if rule.id == ANTHROPIC {
-                rule.login = None;
-                rule.refresh = None;
-                rule.oauth_token_env.clear();
-            }
-            (rule.id.clone(), rule)
-        })
+        .map(|rule| (rule.id.clone(), rule))
         .collect()
 });
 

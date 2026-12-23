@@ -191,7 +191,8 @@ pub(super) struct Save {
     /// The data version its level.dat was written by; 0 before Java 1.9.
     pub version: i32,
     pub release: Option<String>,
-    /// Data packs the world has turned off, as `level.dat` lists them.
+    /// Files and folders in `datapacks/` that the world has turned off. The
+    /// game loads all others, also those it doesn't know yet.
     pub disabled_packs: Vec<String>,
     /// Members of the zip whose names would lead out of a folder.
     pub unsafe_names: Vec<String>,
@@ -672,13 +673,17 @@ impl Save {
             .and_then(Tag::int)
             .unwrap_or_default();
         save.release = saved_by(data);
-        save.disabled_packs = data
-            .get(b"DataPacks")
-            .and_then(|packs| packs.get(b"Disabled"))
+        let packs = data.get(b"DataPacks");
+        let listed = |list: &[u8]| {
+            let names = packs.and_then(|packs| packs.get(list));
+            let names = names.into_iter().flat_map(Tag::list);
+            names.filter_map(Tag::string).collect::<Vec<_>>()
+        };
+        let enabled = listed(b"Enabled");
+        save.disabled_packs = listed(b"Disabled")
             .into_iter()
-            .flat_map(Tag::list)
-            .filter_map(Tag::string)
-            .map(|name| name.into_owned())
+            .filter(|name| !enabled.contains(name))
+            .filter_map(|name| Some(name.strip_prefix("file/")?.to_owned()))
             .collect();
         Ok(save)
     }

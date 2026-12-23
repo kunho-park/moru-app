@@ -2057,32 +2057,83 @@ fn a_decorated_game_version_is_read_plain() {
 }
 
 #[test]
-fn a_disabled_data_pack_is_no_work() {
+fn a_disabled_data_pack_is_no_work_but_told() {
+    // The game loads a pack it doesn't know yet, and one that is on both
+    // lists.
     let world = World::new(
         3465,
         "1.20.1",
-        r#",DataPacks:{Enabled:["vanilla","file/on"],Disabled:["file/off","file/off.zip"]}"#,
+        r#",DataPacks:{Enabled:["vanilla","file/on","file/both"],Disabled:["bundle","file/off","file/off.zip","file/both"]}"#,
     );
-    let function = |text: &str| format!("tellraw @a \"{text}\"");
+    let function = |text: &str| format!("# Says\ntellraw @a {text}");
+    let give =
+        "\ngive @p paper{display:{Name:'\"Pass\"'}}\nclear @p paper{display:{Name:'\"Pass\"'}}";
+    let file = "data/a/functions/f.mcfunction";
+    for (pack, text) in [("on", "Loaded"), ("both", "Loaded too"), ("new", "Found")] {
+        let text = function(&format!("\"{text}\""));
+        world.file(&format!("datapacks/{pack}/{file}"), text);
+    }
     world.file(
-        "datapacks/on/data/a/functions/f.mcfunction",
-        function("Loaded"),
-    );
-    world.file(
-        "datapacks/off/data/a/functions/f.mcfunction",
-        function("Not loaded"),
+        &format!("datapacks/off/{file}"),
+        function(r#"["Not ",{"text":"loaded","color":"red"}]"#) + give,
     );
     world.file(
         "datapacks/off.zip",
-        zipped(&[(
-            "data/a/functions/f.mcfunction",
-            function("Not loaded").as_bytes(),
-        )]),
+        zipped(&[
+            (file, function("\"Nor here\"").as_bytes()),
+            ("data/a/loot_tables/broken.json", b"\xff"),
+        ]),
     );
+    // What it compares and can't be read there is nothing to the rest.
+    world.region(
+        TERRAIN,
+        &[(
+            0,
+            2,
+            r#"{DataVersion:3465,block_entities:[{id:"minecraft:chest",x:1,y:1,z:1,CustomName:'"Pass"'}]}"#,
+        )],
+    );
+    let scan = scan(&world.root);
     assert_eq!(
-        listed(&rows(&scan(&world.root))),
-        [("functions/on/a#f#1.tellraw", "Loaded")]
+        listed(&rows(&scan)),
+        [
+            ("names#container.pass", "Pass"),
+            ("functions/both/a#f#2.tellraw", "Loaded too"),
+            ("functions/new/a#f#2.tellraw", "Found"),
+            ("functions/on/a#f#2.tellraw", "Loaded"),
+        ]
     );
+    let map = scan.map.unwrap();
+    assert_eq!(map.unreadable.files, [""; 0]);
+    let told = |text: &str, count, place: &str| super::Left {
+        text: text.to_owned(),
+        reason: Reason::Disabled,
+        count,
+        place: place.to_owned(),
+    };
+    assert_eq!(
+        map.left,
+        [
+            told("Pass", 1, "datapacks/off/data/a/functions/f.mcfunction#3"),
+            told(
+                "Nor here",
+                1,
+                "datapacks/off.zip!/data/a/functions/f.mcfunction#2"
+            ),
+            told(
+                "Not loaded",
+                1,
+                "datapacks/off/data/a/functions/f.mcfunction#2"
+            ),
+        ]
+    );
+
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(loud(text)));
+    for file in ["datapacks/off.zip", &format!("datapacks/off/{file}")] {
+        let copied = std::fs::read(copy.path.join(file)).unwrap();
+        assert_eq!(copied, world.read(file), "{file}");
+    }
+    assert_eq!(copy.left.len(), 3);
 }
 
 #[test]

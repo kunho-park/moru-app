@@ -62,7 +62,8 @@ pub struct Left {
     pub reason: Reason,
     /// How often it stands in the map.
     pub count: usize,
-    /// One of the places, as rows are named.
+    /// One of the places, as rows are named. In a data pack that is off, the
+    /// file and the line of a function.
     pub place: String,
 }
 

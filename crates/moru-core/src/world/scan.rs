@@ -13,14 +13,15 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::document::{Edits, Text};
-use super::graph::Graph;
+use super::graph::{Graph, line};
 use super::nbt::Tag;
 use super::patch::mark;
 use super::place::{Started, Step};
-use super::plan::{FoundIn, Plan, Settings, Source};
+use super::plan::{FoundIn, Left, Plan, Reason, Settings, SiteRef, Source};
 use super::region::{self, Unread};
-use super::save::{Reader, Save};
+use super::save::{Reader, Save, SaveFile};
 use super::scenes;
+use super::sentence::visible;
 use super::slots::Slots;
 use super::text::{Answers, Class, slug};
 use super::visit::{Around, Found, Lane, Role, SiteId, Visitor};
@@ -571,27 +572,32 @@ pub(super) fn open_pack(bytes: Vec<u8>) -> std::io::Result<Packed> {
     Ok(zip::ZipArchive::new(Cursor::new(Arc::from(bytes)))?)
 }
 
+/// A file to read.
+struct Listed {
+    /// Index into the save's files.
+    file: usize,
+    /// `None` for a zipped data pack, which holds many documents.
+    kind: Option<(Kind, String)>,
+    /// It is in a data pack the world has turned off.
+    off: bool,
+}
+
 /// Every document of the save, in an order that stays the same.
-fn documents(save: &Save) -> Vec<(usize, Option<(Kind, String)>)> {
-    let off = |pack: &str| {
-        save.disabled_packs
-            .iter()
-            .any(|name| name.strip_prefix("file/") == Some(pack))
-    };
+fn documents(save: &Save) -> Vec<Listed> {
     save.files
         .iter()
         .enumerate()
-        .filter_map(|(index, file)| {
-            if let Some(rest) = file.path.strip_prefix("datapacks/") {
-                let pack = rest.split('/').next().unwrap_or(rest);
-                if off(pack) {
-                    return None;
-                }
-                if pack == rest && pack.to_ascii_lowercase().ends_with(".zip") {
-                    return Some((index, None));
-                }
-            }
-            kind_of(&file.path).map(|kind| (index, Some(kind)))
+        .filter_map(|(file, SaveFile { path, .. })| {
+            let inside = path.strip_prefix("datapacks/");
+            let pack = inside.map(|inside| inside.split('/').next().unwrap_or(inside));
+            let zipped = pack == inside
+                && pack.is_some_and(|pack| pack.to_ascii_lowercase().ends_with(".zip"));
+            let kind = kind_of(path);
+            (zipped || kind.is_some()).then(|| Listed {
+                file,
+                kind,
+                off: pack.is_some_and(|pack| save.disabled_packs.iter().any(|off| off == pack)),
+            })
         })
         .collect()
 }
@@ -621,6 +627,30 @@ fn planned(found: &[FoundIn], textures: &[Regex], blind: bool, scened: bool) -> 
     (plan, scenes)
 }
 
+/// The texts of data packs the game doesn't load, by the file they are in.
+fn turned_off(found: &[FoundIn]) -> Vec<Left> {
+    let (plan, _) = planned(found, &[], false, false);
+    let place = |(document, index): SiteRef| {
+        let FoundIn { source, found, .. } = &found[document];
+        match line(&found.sites[index].trail) {
+            Some(line) => format!("{}#{line}", source.path),
+            None => source.path.clone(),
+        }
+    };
+    let rows = plan.places.iter().enumerate();
+    let rows = rows.map(|(row, places)| Left {
+        text: visible(plan.source(row).2).into_owned(),
+        reason: Reason::Disabled,
+        count: places.len(),
+        place: places.first().map(|at| place(*at)).unwrap_or_default(),
+    });
+    let left = plan.left.iter().map(|left| Left {
+        reason: Reason::Disabled,
+        ..left.clone()
+    });
+    rows.chain(left).collect()
+}
+
 pub(super) fn scan<O: Observer>(
     save: &Save,
     textures: &[Regex],
@@ -633,32 +663,35 @@ pub(super) fn scan<O: Observer>(
         .par_iter()
         .map_init(
             || save.reader(),
-            |reader, (index, kind)| {
+            |reader, listed| {
                 observer.check()?;
-                let read = match kind {
+                let read = match &listed.kind {
                     Some((kind, area)) => {
                         let document = Document {
-                            file: *index,
+                            file: listed.file,
                             member: None,
                             kind: *kind,
                             area: area.clone(),
                         };
                         file(save, reader, document, observer)?
                     }
-                    None => pack(save, reader, *index, observer)?,
+                    None => pack(save, reader, listed.file, observer)?,
                 };
                 observer.advance();
                 Ok::<_, ControlledScanError>(read)
             },
         )
         .collect::<Result<_, _>>()?;
-    let mut all = Read::default();
-    for read in reads {
-        all.add(read);
+    let (mut all, mut off) = (Read::default(), Read::default());
+    for (read, listed) in reads.into_iter().zip(&documents) {
+        if listed.off { &mut off } else { &mut all }.add(read);
     }
     observer.check()?;
     save.verify().map_err(ScanError)?;
-    let (plan, scenes) = planned(&all.found, textures, all.unreadable.chunks() > 0, scened);
+    let (mut plan, scenes) = planned(&all.found, textures, all.unreadable.chunks() > 0, scened);
+    if !off.found.is_empty() {
+        plan.left.extend(turned_off(&off.found));
+    }
     Ok(Scanned {
         plan,
         scenes,

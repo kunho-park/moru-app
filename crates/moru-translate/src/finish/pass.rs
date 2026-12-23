@@ -180,6 +180,12 @@ impl Pass {
         !self.over
     }
 
+    /// Whether it still has rows to read: it is under way, or its money ran
+    /// out first.
+    pub(crate) fn goes_on(&self) -> bool {
+        self.is_open() || self.unread > 0
+    }
+
     /// Whether somebody read `key` of `file`, whatever it said then.
     pub(crate) fn knows(&self, file: &str, key: &str) -> bool {
         self.read

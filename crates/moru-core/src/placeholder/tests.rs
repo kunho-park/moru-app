@@ -741,3 +741,16 @@ fn plain_is_what_a_reader_sees() {
         assert_eq!(whole, text);
     }
 }
+
+#[test]
+fn values_numbered_in_their_own_order_stay_as_the_source_writes_them() {
+    let protected = protect("Charge: %s / %s");
+    assert_eq!(
+        protected.restore("충전량: {{ARG1}} / {{ARG2}}").unwrap(),
+        "충전량: %s / %s"
+    );
+    assert_eq!(
+        protected.restore("전체 {{ARG2}} 중 {{ARG1}}").unwrap(),
+        "전체 %2$s 중 %1$s"
+    );
+}

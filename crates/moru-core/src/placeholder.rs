@@ -306,7 +306,7 @@ impl ProtectedText {
     }
 
     /// Rewrite per-occurrence `{{ARGk}}` numbering over a collapsed `{{ARG}}`
-    /// into indexed literals (`%k$s`). Returns the rewritten text and the
+    /// into indexed literals (`%k$s`) where the order changed. Returns the rewritten text and the
     /// consumed token, or `None` when the numbering is absent or incomplete.
     fn resolve_collapsed_arg(&self, translated: &str) -> Option<(String, String)> {
         let collapsed = self.collapsed_positional_arg()?;
@@ -323,9 +323,18 @@ impl ProtectedText {
             return None;
         }
         let conversion = collapsed.literal.chars().nth(1).expect("specifier char");
+        // Numbered in the source's own order says nothing the plain form
+        // doesn't, and the file stays as the source writes it.
+        let moved = !numbered
+            .iter()
+            .is_sorted_by_key(|form| translated.find(form.as_str()));
         let mut result = translated.to_owned();
         for (index, form) in numbered.iter().enumerate() {
-            result = result.replace(form.as_str(), &format!("%{}${conversion}", index + 1));
+            let literal = match moved {
+                true => format!("%{}${conversion}", index + 1),
+                false => collapsed.literal.clone(),
+            };
+            result = result.replace(form.as_str(), &literal);
         }
         Some((result, collapsed.token))
     }

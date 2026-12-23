@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
-use rayon::prelude::*;
 use regex::Regex;
 use serde::Serialize;
 
@@ -28,8 +27,9 @@ use super::text::{Answers, Class, slug};
 use super::visit::{Around, Found, Lane, Role, SiteId, Visitor};
 use crate::glossary::vanilla;
 use crate::handlers::Handler;
+use crate::parallel::*;
 use crate::parsers::Entries;
-use crate::scanner::{ControlledScanError, Observer, ScanError, ScanPhase};
+use crate::progress::{ControlledScanError, Observer, ScanError, ScanPhase};
 use crate::scene::Scene;
 use crate::structured::datapack::command::{self, SourceMap};
 use crate::structured::datapack::node::Node;

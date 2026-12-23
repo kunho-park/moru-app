@@ -1,31 +1,26 @@
 //! A Java save as it was chosen: a world folder, or the zip a map is shared
 //! as, with the save in a folder of it or in a zip of its own. Reading it
-//! never writes into it; a folder is read under Minecraft's own session lock,
-//! and nothing is taken from files that change meanwhile.
+//! never writes into it, and nothing is taken from files that change
+//! meanwhile. What only a disk has is in [`disk`].
 //! https://minecraft.wiki/w/Java_Edition_level_format
 
 use std::{
-    fs::{self, File, Metadata},
-    io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
-    time::SystemTime,
+    io::{self, Cursor, Read, Seek, Write},
+    path::Path,
+    sync::Arc,
 };
 
 use flate2::read::MultiGzDecoder;
 
 use super::{nbt::Tag, region};
 use crate::archive::is_safe_name;
-use crate::cause::at;
-use crate::golden::is_link;
+
+#[cfg(feature = "native")]
+pub(super) mod disk;
 
 const LEVEL: &str = "level.dat";
-pub(super) const LOCK: &str = "session.lock";
-/// What Minecraft has written into the lock since 1.16.
-const LOCKED: &[u8] = "☃".as_bytes();
 const MAX_ENTRIES: usize = 200_000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-const MAX_DEPTH: usize = 48;
 /// One file of a save in memory; a region file at its largest is far below.
 pub(super) const MAX_FILE: u64 = if cfg!(test) {
     4 * 1024 * 1024
@@ -42,12 +37,6 @@ const MAX_RATIO: u64 = 400;
 /// Zips in a zip that may hold the save, and folders above it in one.
 const MAX_INNER: usize = 4;
 const MAX_ABOVE: usize = 5;
-/// How far below a chosen folder the save is looked for, and in how many
-/// folders.
-const MAX_BELOW: usize = 3;
-const MAX_FOLDERS: usize = 256;
-const MAX_LEVEL: u64 = 64 * 1024 * 1024;
-const MAX_ICON: u64 = 1024 * 1024;
 
 const CHANGED: &str =
     "world-changed: The save changed while it was read. Close Minecraft and try again.";
@@ -57,52 +46,7 @@ const BEDROCK: &str =
     "world-bedrock: This is a Bedrock world. moru translates Java Edition worlds.";
 const TOO_LARGE: &str = "world-limit: A world can have at most 200,000 files and 64 GiB.";
 
-// POSIX fcntl locks are process-scoped. Don't acquire and release overlapping
-// descriptors for the same lock file from different app threads.
-static OPERATION: Mutex<()> = Mutex::new(());
-
 type Result<T, E = String> = std::result::Result<T, E>;
-
-/// What tells a file apart from what replaces it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Stamp {
-    len: u64,
-    modified: SystemTime,
-    directory: bool,
-    #[cfg(unix)]
-    inode: (u64, u64),
-}
-
-impl Stamp {
-    fn new(meta: &Metadata) -> io::Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        if !ordinary(meta) {
-            return Err(io::Error::other(
-                "a world can't hold links or special files",
-            ));
-        }
-        Ok(Self {
-            len: meta.len(),
-            modified: meta.modified()?,
-            directory: meta.is_dir(),
-            #[cfg(unix)]
-            inode: (meta.dev(), meta.ino()),
-        })
-    }
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct Entry {
-    path: PathBuf,
-    stamp: Stamp,
-}
-
-struct Session {
-    file: File,
-    stamp: Stamp,
-    content: Vec<u8>,
-}
 
 /// One file, by its path inside the save.
 #[derive(Debug)]
@@ -112,75 +56,80 @@ pub(super) struct SaveFile {
     from: usize,
 }
 
-/// A zip, on the disk or in memory.
-#[derive(Clone, Debug)]
-pub(super) enum Zipped {
-    File(PathBuf),
-    Memory(Arc<[u8]>),
+/// Where the bytes of a zip are: in a file, in memory, or wherever a caller
+/// can read them from, such as the file a browser was given.
+pub trait Storage: Send + Sync {
+    /// A reader of its own for each thread.
+    fn open(&self) -> io::Result<Box<dyn Stream>>;
+
+    /// Put the `size` bytes of a zip that is in this one where this one is.
+    fn keep(&self, inner: &mut dyn Read, size: u64) -> io::Result<Arc<dyn Storage>> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(usize::try_from(size).map_err(io::Error::other)?)?;
+        inner.read_to_end(&mut bytes)?;
+        Ok(Arc::new(Held(Arc::new(bytes))))
+    }
+
+    /// Whether the bytes are still the ones that were chosen.
+    fn unchanged(&self) -> bool {
+        true
+    }
 }
 
 /// What a zip is read from.
-pub(super) enum Stream {
-    File(BufReader<File>),
-    Memory(Cursor<Arc<[u8]>>),
-}
+pub trait Stream: Read + Seek + Send {}
 
-pub(super) type Archive = zip::ZipArchive<Stream>;
+impl<T: Read + Seek + Send> Stream for T {}
 
-impl Read for Stream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Stream::File(file) => file.read(buf),
-            Stream::Memory(bytes) => bytes.read(buf),
-        }
+impl Storage for Arc<[u8]> {
+    fn open(&self) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(Cursor::new(self.clone())))
     }
 }
 
-impl Seek for Stream {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        match self {
-            Stream::File(file) => file.seek(to),
-            Stream::Memory(bytes) => bytes.seek(to),
-        }
+#[derive(Clone)]
+struct Held(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
     }
 }
 
-impl Zipped {
-    pub fn open(&self) -> io::Result<Archive> {
-        Ok(zip::ZipArchive::new(match self {
-            Zipped::File(path) => Stream::File(BufReader::new(File::open(path)?)),
-            Zipped::Memory(bytes) => Stream::Memory(Cursor::new(bytes.clone())),
-        })?)
+impl Storage for Held {
+    fn open(&self) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(Cursor::new(self.clone())))
     }
 }
 
-/// The zip in a zip that holds the save, unpacked.
-struct Inner {
-    /// Its number and name in the zip around it.
+pub(super) type Archive = zip::ZipArchive<Box<dyn Stream>>;
+
+impl dyn Storage + '_ {
+    pub(super) fn archive(&self) -> io::Result<Archive> {
+        Ok(zip::ZipArchive::new(self.open()?)?)
+    }
+}
+
+/// The zip with a save in it.
+struct Zipped {
+    zip: Arc<dyn Storage>,
+    /// The folder the save lies in, with its slash; empty at the top.
+    prefix: String,
+    /// The zip that was chosen, when the save's own is in it.
+    outer: Option<Outer>,
+}
+
+struct Outer {
+    zip: Arc<dyn Storage>,
+    /// The number and the name of the save's own zip in it.
     member: usize,
     name: String,
-    /// Gone from the disk with this.
-    _file: Option<tempfile::TempPath>,
 }
 
 enum Origin {
-    Folder {
-        // Drop the operating-system lock before releasing the in-process guard.
-        session: Option<Session>,
-        _guard: MutexGuard<'static, ()>,
-        stamp: Stamp,
-        entries: Vec<Entry>,
-        root: PathBuf,
-    },
-    Zip {
-        zip: Zipped,
-        /// The folder the save lies in, with its slash; empty at the top.
-        prefix: String,
-        /// The zip that was chosen, when the save's own is in it.
-        outer: Option<(Zipped, Inner)>,
-        /// The chosen file, and what it was.
-        chosen: Option<(PathBuf, Stamp)>,
-    },
+    #[cfg(feature = "native")]
+    Folder(disk::Folder),
+    Zip(Zipped),
 }
 
 pub(super) struct Save {
@@ -198,85 +147,21 @@ pub(super) struct Save {
     pub unsafe_names: Vec<String>,
 }
 
-/// Where in a chosen folder or zip the save is.
-enum Place {
-    Folder(PathBuf),
-    Zip {
-        zip: Zipped,
-        prefix: String,
-        outer: Option<(Zipped, Inner)>,
-    },
-}
-
-/// Whether `path` is a save or holds exactly one: what decides between
-/// reading a map and reading a modpack. An error names the worlds when there
-/// are several.
-pub fn holds_save(path: &Path) -> Result<bool> {
-    Ok(locate(path)?.is_some())
-}
-
-/// What a map is called and looks like, known before its text is read.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Cover {
-    pub name: String,
-    /// The game version that last saved it.
-    pub release: Option<String>,
-    /// Its picture in the game's world list, a PNG file.
-    pub icon: Option<Vec<u8>>,
-}
-
-/// The cover of the map at `path`; `None` when there is no single save.
-pub fn cover(path: &Path) -> Option<Cover> {
-    let place = locate(path).ok()??;
-    Some(Cover {
-        name: place.name(path),
-        release: place.release(),
-        icon: place.file("icon.png", MAX_ICON),
-    })
-}
-
-/// The game version that last saved the world at `path`.
-pub fn release(path: &Path) -> Option<String> {
-    locate(path).ok()??.release()
-}
-
-impl Place {
-    /// The save's folder name, or the zip's when it has no folder.
+impl Zipped {
+    /// The save's folder name, or that of the zip at `path` when it has no
+    /// folder.
     fn name(&self, path: &Path) -> String {
-        match self {
-            Place::Folder(root) => root
-                .file_name()
+        match self.prefix.trim_end_matches('/').rsplit('/').next() {
+            Some(folder) if !folder.is_empty() => folder.to_owned(),
+            _ => self
+                .outer
+                .as_ref()
+                .map_or(path, |outer| Path::new(&outer.name))
+                .file_stem()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            Place::Zip { prefix, outer, .. } => zipped_name(path, outer.as_ref(), prefix),
         }
-    }
-
-    /// A small file of the save.
-    fn file(&self, name: &str, limit: u64) -> Option<Vec<u8>> {
-        let mut bytes = Vec::new();
-        let read = match self {
-            Place::Folder(root) => File::open(root.join(name))
-                .ok()?
-                .take(limit + 1)
-                .read_to_end(&mut bytes),
-            Place::Zip { zip, prefix, .. } => zip
-                .open()
-                .ok()?
-                .by_name(&format!("{prefix}{name}"))
-                .ok()?
-                .take(limit + 1)
-                .read_to_end(&mut bytes),
-        };
-        (read.ok()? as u64 <= limit).then_some(bytes)
-    }
-
-    fn release(&self) -> Option<String> {
-        let level = self.file(LEVEL, MAX_LEVEL)?;
-        let mut nbt = Vec::new();
-        region::bounded(MultiGzDecoder::new(level.as_slice()), &mut nbt).ok()?;
-        saved_by(Tag::root(&nbt).ok()?.get(b"Data")?)
     }
 }
 
@@ -297,18 +182,6 @@ fn saved_by(data: Tag<'_>) -> Option<String> {
     named.then(|| plain.to_owned())
 }
 
-fn zipped_name(path: &Path, outer: Option<&(Zipped, Inner)>, prefix: &str) -> String {
-    match prefix.trim_end_matches('/').rsplit('/').next() {
-        Some(folder) if !folder.is_empty() => folder.to_owned(),
-        _ => outer
-            .map_or(path, |(_, inner)| Path::new(&inner.name))
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-    }
-}
-
 /// Whether a zip with this file in it is a modpack: its worlds are part of
 /// it.
 fn of_a_modpack(name: &str) -> bool {
@@ -324,77 +197,18 @@ fn of_a_modpack(name: &str) -> bool {
     FILES.contains(&name) || above.any(|folder| FOLDERS.contains(&folder))
 }
 
-/// The folders in one that may hold a world of its own, sorted. A modpack
-/// can carry a world; it is still a modpack.
-fn below(folder: &Path) -> Vec<PathBuf> {
-    const OF_A_MODPACK: [&str; 6] = [
-        "mods",
-        "config",
-        "kubejs",
-        "resourcepacks",
-        "saves",
-        "versions",
-    ];
-    if OF_A_MODPACK.iter().any(|name| folder.join(name).is_dir()) {
-        return Vec::new();
-    }
-    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-    let mut folders: Vec<PathBuf> = entries
-        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    folders.sort_unstable();
-    folders
-}
-
-/// `None` when nothing here is a save.
-fn locate(path: &Path) -> Result<Option<Place>> {
-    let Ok(meta) = fs::metadata(path) else {
-        return Ok(None);
-    };
-    if meta.is_dir() {
-        if path.join(LEVEL).is_file() {
-            return Ok(Some(Place::Folder(path.to_owned())));
-        }
-        let mut folders = vec![path.to_owned()];
-        for _ in 0..MAX_BELOW {
-            folders = folders.iter().flat_map(|path| below(path)).collect();
-            folders.truncate(MAX_FOLDERS);
-            let mut found = folders.iter().filter(|path| path.join(LEVEL).is_file());
-            match (found.next(), found.next()) {
-                (None, _) => {}
-                (Some(one), None) => return Ok(Some(Place::Folder(one.clone()))),
-                _ => {
-                    folders.retain(|path| path.join(LEVEL).is_file());
-                    return Err(several(folders.iter().map(|path| {
-                        path.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned()
-                    })));
-                }
-            }
-        }
-        return Ok(None);
-    }
-    if !meta.is_file() || !is_zip(path) {
-        return Ok(None);
-    }
-    locate_zipped(Zipped::File(path.to_owned()))
-}
-
 fn is_zip(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
 }
 
-fn locate_zipped(zip: Zipped) -> Result<Option<Place>> {
-    let Ok(mut archive) = zip.open() else {
+/// `None` when the zip is none, or holds no save.
+fn locate_zipped(zip: Arc<dyn Storage>) -> Result<Option<Zipped>> {
+    let Ok(mut archive) = zip.archive() else {
         return Ok(None);
     };
     if let Some(prefix) = locate_among(&archive)? {
-        return Ok(Some(Place::Zip {
+        return Ok(Some(Zipped {
             zip,
             prefix,
             outer: None,
@@ -416,25 +230,28 @@ fn locate_zipped(zip: Zipped) -> Result<Option<Place>> {
     }
     let mut found = Vec::new();
     for (member, name) in inner {
-        let Ok((unpacked, file)) = unpack(&zip, &mut archive, member) else {
+        let Ok(unpacked) = unpack(&*zip, &mut archive, member) else {
             continue;
         };
-        let Ok(own) = unpacked.open() else { continue };
+        let Ok(own) = unpacked.archive() else {
+            continue;
+        };
         if let Some(prefix) = locate_among(&own)? {
-            let inner = Inner {
-                member,
-                name,
-                _file: file,
-            };
-            found.push(Place::Zip {
+            found.push(Zipped {
                 zip: unpacked,
                 prefix,
-                outer: Some((zip.clone(), inner)),
+                outer: Some(Outer {
+                    zip: zip.clone(),
+                    member,
+                    name,
+                }),
             });
         }
     }
     if found.len() > 1 {
-        return Err(several(found.iter().map(|place| place.name(Path::new("")))));
+        return Err(several(
+            found.iter().map(|zipped| zipped.name(Path::new(""))),
+        ));
     }
     Ok(found.pop())
 }
@@ -468,32 +285,20 @@ fn locate_among(archive: &Archive) -> Result<Option<String>> {
 
 /// A zip of its own out of `outer`, kept where that one is.
 fn unpack(
-    outer: &Zipped,
+    outer: &dyn Storage,
     archive: &mut Archive,
     member: usize,
-) -> io::Result<(Zipped, Option<tempfile::TempPath>)> {
-    let mut member = archive.by_index(member)?;
+) -> io::Result<Arc<dyn Storage>> {
+    let member = archive.by_index(member)?;
     let size = member.size();
     if size > MAX_BYTES || absurd(size, member.compressed_size()) {
         return Err(io::Error::other("the zip in it is too large"));
     }
-    let mut source = (&mut member).take(size + 1);
-    let done = |written: u64| match written == size {
-        true => Ok(()),
-        false => Err(io::Error::other("the zip in it is damaged")),
-    };
-    match outer {
-        Zipped::File(_) => {
-            let mut file = tempfile::NamedTempFile::new()?;
-            done(io::copy(&mut source, &mut file)?)?;
-            let path = file.into_temp_path();
-            Ok((Zipped::File(path.to_path_buf()), Some(path)))
-        }
-        Zipped::Memory(_) => {
-            let mut bytes = Vec::with_capacity(size.min(MAX_RESERVED) as usize);
-            done(io::copy(&mut source, &mut bytes)?)?;
-            Ok((Zipped::Memory(bytes.into()), None))
-        }
+    let mut source = member.take(size + 1);
+    let unpacked = outer.keep(&mut source, size)?;
+    match source.limit() {
+        1 => Ok(unpacked),
+        _ => Err(io::Error::other("the zip in it is damaged")),
     }
 }
 
@@ -511,68 +316,17 @@ fn several(names: impl Iterator<Item = String>) -> String {
 }
 
 impl Save {
-    pub fn open(path: &Path) -> Result<Self> {
-        match locate(path)? {
-            Some(Place::Folder(root)) => Self::open_folder(&root),
-            Some(place) => {
-                let unreadable =
-                    |error: io::Error| format!("world-invalid: {}", at(path.display(), error));
-                let path = path.canonicalize().map_err(|_| NOT_A_SAVE)?;
-                let stamp = metadata(&path).map_err(unreadable)?;
-                Self::open_zip(place, Some((path, stamp)))
-            }
-            None => Err(NOT_A_SAVE.into()),
-        }
+    /// The save in a zip that is no file.
+    pub fn from_zip(zip: Arc<dyn Storage>) -> Result<Self> {
+        let zipped = locate_zipped(zip)?.ok_or(NOT_A_SAVE)?;
+        Self::open_zip(zipped, Path::new(""))
     }
 
-    /// The save in the bytes of a zip.
-    pub fn from_zip(bytes: Arc<[u8]>) -> Result<Self> {
-        let place = locate_zipped(Zipped::Memory(bytes))?.ok_or(NOT_A_SAVE)?;
-        Self::open_zip(place, None)
-    }
-
-    fn open_folder(root: &Path) -> Result<Self> {
-        let guard = OPERATION.lock().unwrap_or_else(|error| error.into_inner());
-        let root = root.canonicalize().map_err(|_| NOT_A_SAVE)?;
-        let stamp = metadata(&root).map_err(|_| NOT_A_SAVE)?;
-        let session = session(&root.join(LOCK))?;
-        let entries = inventory(&root)?;
-        let mut files: Vec<SaveFile> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| !entry.stamp.directory)
-            .map(|(from, entry)| SaveFile {
-                path: slashed(&entry.path),
-                size: entry.stamp.len,
-                from,
-            })
-            .collect();
-        // Paths sort by their folders' names, but files are found by their
-        // whole path: `region-old/` comes before `region/` there.
-        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let name = root
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let origin = Origin::Folder {
-            session,
-            _guard: guard,
-            stamp,
-            entries,
-            root,
-        };
-        Self::with_level(origin, files, name, Vec::new())
-    }
-
-    fn open_zip(place: Place, chosen: Option<(PathBuf, Stamp)>) -> Result<Self> {
-        let path = chosen.as_ref().map(|(path, _)| path.clone());
-        let name = place.name(&path.unwrap_or_default());
-        let Place::Zip { zip, prefix, outer } = place else {
-            return Err(NOT_A_SAVE.into());
-        };
+    /// `path` is what the chosen zip is called.
+    fn open_zip(zipped: Zipped, path: &Path) -> Result<Self> {
+        let name = zipped.name(path);
         let unreadable = |error: io::Error| format!("world-invalid: {name}: {error}");
-        let mut archive = zip.open().map_err(unreadable)?;
+        let mut archive = zipped.zip.archive().map_err(unreadable)?;
         let mut files: Vec<SaveFile> = Vec::new();
         let mut unsafe_names = Vec::new();
         let mut bytes = 0u64;
@@ -588,7 +342,7 @@ impl Save {
                     continue;
                 }
             };
-            let Some(inside) = name.strip_prefix(prefix.as_str()) else {
+            let Some(inside) = name.strip_prefix(zipped.prefix.as_str()) else {
                 continue;
             };
             if member.is_dir() || inside.is_empty() {
@@ -620,13 +374,7 @@ impl Save {
             }
             same
         });
-        let origin = Origin::Zip {
-            zip,
-            prefix,
-            outer,
-            chosen,
-        };
-        Self::with_level(origin, files, name, unsafe_names)
+        Self::with_level(Origin::Zip(zipped), files, name, unsafe_names)
     }
 
     fn with_level(
@@ -697,89 +445,46 @@ impl Save {
 
     /// Whether every file is still the one that was listed.
     pub fn verify(&self) -> Result<()> {
-        match &self.origin {
-            Origin::Folder {
-                stamp,
-                entries,
-                root,
-                session,
-                ..
-            } => {
-                let current = inventory(root).map_err(|_| CHANGED)?;
-                let same = metadata(root).is_ok_and(|root| root == *stamp)
-                    && current == *entries
-                    && session.as_ref().is_none_or(|session| {
-                        session
-                            .file
-                            .metadata()
-                            .and_then(|meta| Stamp::new(&meta))
-                            .is_ok_and(|stamp| stamp == session.stamp)
-                    });
-                if same { Ok(()) } else { Err(CHANGED.into()) }
+        let unchanged = match &self.origin {
+            #[cfg(feature = "native")]
+            Origin::Folder(folder) => folder.unchanged(),
+            Origin::Zip(Zipped { zip, outer, .. }) => {
+                outer.as_ref().map_or(zip, |outer| &outer.zip).unchanged()
             }
-            Origin::Zip { chosen, .. } => {
-                let same = |(path, stamp): &(PathBuf, Stamp)| {
-                    metadata(path).is_ok_and(|now| now == *stamp)
-                };
-                match chosen.as_ref().is_none_or(same) {
-                    true => Ok(()),
-                    false => Err(CHANGED.into()),
-                }
-            }
+        };
+        match unchanged {
+            true => Ok(()),
+            false => Err(CHANGED.into()),
         }
-    }
-
-    pub fn is_zip(&self) -> bool {
-        matches!(self.origin, Origin::Zip { .. })
     }
 
     /// The zip with the save and the folder in it that is the save.
-    pub fn zip(&self) -> Option<(&Zipped, &str)> {
+    pub fn zip(&self) -> Option<(&dyn Storage, &str)> {
         match &self.origin {
-            Origin::Zip { zip, prefix, .. } => Some((zip, prefix)),
-            Origin::Folder { .. } => None,
-        }
-    }
-
-    /// The zip around the save's own, and which of its members that is.
-    pub fn outer(&self) -> Option<(&Zipped, usize)> {
-        match &self.origin {
-            Origin::Zip {
-                outer: Some((zip, inner)),
-                ..
-            } => Some((zip, inner.member)),
-            _ => None,
+            #[cfg(feature = "native")]
+            Origin::Folder(_) => None,
+            Origin::Zip(Zipped { zip, prefix, .. }) => Some((&**zip, prefix)),
         }
     }
 
     /// The folders of a save that has any, for an exact copy.
-    pub fn directories(&self) -> impl Iterator<Item = &Path> {
-        let entries = match &self.origin {
-            Origin::Folder { entries, .. } => entries.as_slice(),
-            Origin::Zip { .. } => &[],
-        };
-        entries
-            .iter()
-            .filter(|entry| entry.stamp.directory)
-            .map(|entry| entry.path.as_path())
-    }
-
-    /// Where a file of a world folder lies, and when it was changed.
-    pub fn on_disk(&self, file: &SaveFile) -> Option<(PathBuf, &Path, SystemTime)> {
+    pub fn directories(&self) -> Vec<&Path> {
         match &self.origin {
-            Origin::Folder { entries, root, .. } => {
-                let entry = &entries[file.from];
-                Some((root.join(&entry.path), &entry.path, entry.stamp.modified))
-            }
-            Origin::Zip { .. } => None,
+            #[cfg(feature = "native")]
+            Origin::Folder(folder) => folder.directories().collect(),
+            Origin::Zip(_) => Vec::new(),
         }
     }
 
-    /// A copy never goes into the save it is made from.
-    pub fn holds(&self, folder: &Path) -> bool {
+    /// The zip around the save's own, and which of its members that is.
+    pub fn outer(&self) -> Option<(&dyn Storage, usize)> {
         match &self.origin {
-            Origin::Folder { root, .. } => folder.starts_with(root),
-            Origin::Zip { .. } => false,
+            #[cfg(feature = "native")]
+            Origin::Folder(_) => None,
+            Origin::Zip(Zipped { outer, .. }) => {
+                let outer = outer.as_ref()?;
+                Some((&*outer.zip, outer.member))
+            }
         }
     }
 }
@@ -809,34 +514,12 @@ impl<'s> Reader<'s> {
     pub fn copy(&mut self, index: usize, out: &mut impl Write) -> io::Result<()> {
         let file = &self.save.files[index];
         let written = match &self.save.origin {
-            Origin::Folder {
-                entries,
-                root,
-                session,
-                ..
-            } => {
-                let entry = &entries[file.from];
-                // Another descriptor for the lock would release it on closing.
-                if let Some(session) = session.as_ref().filter(|_| file.path == LOCK) {
-                    return out.write_all(&session.content);
-                }
-                let mut open = open_read(&root.join(&entry.path))?;
-                let same = |open: &File| -> io::Result<()> {
-                    if Stamp::new(&open.metadata()?)? == entry.stamp {
-                        Ok(())
-                    } else {
-                        Err(io::Error::other("the file changed while it was read"))
-                    }
-                };
-                same(&open)?;
-                let written = io::copy(&mut (&mut open).take(file.size + 1), out)?;
-                same(&open)?;
-                written
-            }
-            Origin::Zip { zip, .. } => {
+            #[cfg(feature = "native")]
+            Origin::Folder(folder) => folder.copy(file, out)?,
+            Origin::Zip(Zipped { zip, .. }) => {
                 let archive = match &mut self.archive {
                     Some(archive) => archive,
-                    none => none.insert(zip.open()?),
+                    none => none.insert(zip.archive()?),
                 };
                 let member = archive.by_index(file.from)?;
                 io::copy(&mut member.take(file.size + 1), out)?
@@ -847,138 +530,4 @@ impl<'s> Reader<'s> {
         }
         Ok(())
     }
-}
-
-fn slashed(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    if cfg!(windows) {
-        text.replace('\\', "/")
-    } else {
-        text.into_owned()
-    }
-}
-
-/// Hold the lock Minecraft holds while a world is open. Before 1.16 the file
-/// only had a time in it, and a save without one was never opened here.
-fn session(path: &Path) -> Result<Option<Session>> {
-    let failed = |error: io::Error| format!("world-open: {}", at(path.display(), error));
-    let stamp = match metadata(path) {
-        Ok(stamp) => stamp,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(failed(error)),
-    };
-    if stamp.directory || stamp.len != LOCKED.len() as u64 {
-        return Ok(None);
-    }
-    let mut file = open_read(path).map_err(failed)?;
-    lock_session(&file).map_err(|_| {
-        "world-open: Minecraft has this world open. Close it and try again.".to_owned()
-    })?;
-    let mut content = Vec::new();
-    (&mut file)
-        .take(LOCKED.len() as u64 + 1)
-        .read_to_end(&mut content)
-        .map_err(failed)?;
-    Ok(Some(Session {
-        file,
-        stamp,
-        content,
-    }))
-}
-
-fn inventory(root: &Path) -> Result<Vec<Entry>> {
-    fn walk(
-        root: &Path,
-        relative: &Path,
-        depth: usize,
-        entries: &mut Vec<Entry>,
-        bytes: &mut u64,
-    ) -> Result<()> {
-        if depth > MAX_DEPTH {
-            return Err("world-limit: A world's folders can nest 48 deep.".into());
-        }
-        let folder = root.join(relative);
-        let failed =
-            |path: &Path, error: io::Error| format!("world-invalid: {}", at(path.display(), error));
-        for entry in fs::read_dir(&folder).map_err(|error| failed(&folder, error))? {
-            let entry = entry.map_err(|error| failed(&folder, error))?;
-            let path = relative.join(entry.file_name());
-            let stamp = metadata(&entry.path()).map_err(|error| failed(&path, error))?;
-            if entries.len() >= MAX_ENTRIES {
-                return Err(TOO_LARGE.into());
-            }
-            if stamp.directory {
-                walk(root, &path, depth + 1, entries, bytes)?;
-            } else {
-                *bytes = bytes.saturating_add(stamp.len);
-                if *bytes > MAX_BYTES {
-                    return Err(TOO_LARGE.into());
-                }
-            }
-            entries.push(Entry { path, stamp });
-        }
-        Ok(())
-    }
-    let mut entries = Vec::new();
-    walk(root, Path::new(""), 0, &mut entries, &mut 0)?;
-    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    Ok(entries)
-}
-
-fn metadata(path: &Path) -> io::Result<Stamp> {
-    Stamp::new(&fs::symlink_metadata(path)?)
-}
-
-fn ordinary(meta: &Metadata) -> bool {
-    !is_link(meta) && (meta.is_file() || meta.is_dir())
-}
-
-#[cfg(unix)]
-fn open_read(path: &Path) -> io::Result<File> {
-    use rustix::fs::{Mode, OFlags, open};
-    Ok(File::from(open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?))
-}
-
-#[cfg(windows)]
-fn open_read(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const SHARE_READ_WRITE: u32 = 3;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(OPEN_REPARSE_POINT)
-        .share_mode(SHARE_READ_WRITE)
-        .open(path)?;
-    if !ordinary(&file.metadata()?) {
-        return Err(io::Error::other("not an ordinary file"));
-    }
-    Ok(file)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn open_read(path: &Path) -> io::Result<File> {
-    File::open(path)
-}
-
-#[cfg(unix)]
-fn lock_session(file: &File) -> io::Result<()> {
-    // Java NIO uses fcntl, not flock (std::fs::File::try_lock on Unix).
-    Ok(rustix::fs::fcntl_lock(
-        file,
-        rustix::fs::FlockOperation::NonBlockingLockShared,
-    )?)
-}
-
-#[cfg(windows)]
-fn lock_session(file: &File) -> io::Result<()> {
-    file.try_lock_shared().map_err(Into::into)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn lock_session(_: &File) -> io::Result<()> {
-    Ok(())
 }

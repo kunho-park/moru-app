@@ -3,6 +3,7 @@
 pub(crate) mod datapack;
 mod ftb;
 pub(crate) mod guide;
+#[cfg(feature = "native")]
 mod kubejs;
 pub(crate) mod menu;
 mod narrative;
@@ -11,16 +12,18 @@ mod rules;
 use crate::handlers::Handler;
 use crate::parsers::Entries;
 
-pub(crate) use ftb::legacy_ftb_data;
-pub(crate) use kubejs::scan as scan_script;
+#[cfg(feature = "native")]
 pub use rules::RowRule;
 use rules::{Picks, Reasons};
+#[cfg(feature = "native")]
+pub(crate) use {ftb::legacy_ftb_data, kubejs::scan as scan_script};
 
 pub(crate) fn extract(handler: Handler, path: &str, bytes: &[u8]) -> Result<Entries, String> {
     match handler {
         Handler::Menu => menu::extract(path, bytes),
         Handler::Datapack => datapack::extract(path, bytes),
         Handler::FtbQuests => ftb::extract(path, bytes),
+        #[cfg(feature = "native")]
         Handler::KubeJsDisplayName => kubejs::extract(path, bytes),
         Handler::Guide => guide::extract(path, bytes),
         Handler::World => unreachable!("a map's rows are not a file"),
@@ -49,6 +52,7 @@ pub(crate) fn apply(
         Handler::Menu => menu::apply(path, original, &mut picks),
         Handler::Datapack => datapack::apply(path, original, &mut picks),
         Handler::FtbQuests => ftb::apply(path, original, &mut picks),
+        #[cfg(feature = "native")]
         Handler::KubeJsDisplayName => kubejs::apply(path, original, &mut picks),
         Handler::Guide => guide::apply(path, original, &mut picks),
         Handler::World => unreachable!("a map is written as a copy of its save"),

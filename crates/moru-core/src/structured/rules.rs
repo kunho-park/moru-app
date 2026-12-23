@@ -4,7 +4,9 @@
 
 use indexmap::IndexMap;
 
-use super::{datapack, ftb, kubejs, menu, narrative};
+#[cfg(feature = "native")]
+use super::kubejs;
+use super::{datapack, ftb, menu, narrative};
 use crate::handlers::{self, Handler};
 use crate::parsers::Entries;
 
@@ -103,6 +105,7 @@ fn refusals(handler: Handler, path: &str, key: &str, source: &str, target: &str)
         Handler::Menu => menu::check(path, key, source, target, &mut reasons),
         Handler::Datapack => datapack::check(path, key, source, target, &mut reasons),
         Handler::FtbQuests => ftb::check(path, key, source, target, &mut reasons),
+        #[cfg(feature = "native")]
         Handler::KubeJsDisplayName => kubejs::check(source, target, &mut reasons),
         Handler::World => {
             let refusal = crate::world::refusal(path, key, source, target);

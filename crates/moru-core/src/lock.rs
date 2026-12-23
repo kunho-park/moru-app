@@ -10,9 +10,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs;
 use std::io;
-use std::path::Path;
+#[cfg(feature = "native")]
+use std::{fs, path::Path};
 
 use serde_json::{Map, Value};
 use xxhash_rust::xxh3::xxh3_64;
@@ -309,6 +309,7 @@ impl Lock {
     }
 
     /// Reads a `moru.lock` file, or a folder holding one.
+    #[cfg(feature = "native")]
     pub fn read(path: &Path) -> Result<Lock, LockError> {
         let bytes = if path.is_dir() {
             match fs::read(path.join(FILE_NAME)) {

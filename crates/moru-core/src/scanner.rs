@@ -13,7 +13,6 @@ pub mod overrides;
 pub mod walk;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -30,6 +29,7 @@ use crate::archive::{self, Archive};
 use crate::handlers::{self, Handler};
 use crate::jar::{self, HardcodedMod, HardcodedVerdict};
 use crate::parsers::{Entries, SUPPORTED_EXTENSIONS};
+pub(crate) use crate::progress::{Inventory, Observer};
 use crate::scene::Scene;
 use crate::structured::RowRule;
 use crate::text;
@@ -37,75 +37,8 @@ use crate::world::{self, MapInfo};
 use cache::{ArchiveRecord, MemberRecord, ScanCache, Stamp};
 use walk::NamePattern;
 
-/// The scan could not start.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScanError(pub String);
-
-impl fmt::Display for ScanError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ScanError {}
-
-/// Desktop scans can end without an inventory. Interruption is not a
-/// malformed pack and must never be reported as a parsing failure.
-#[derive(Debug)]
-pub enum ControlledScanError {
-    Interrupted,
-    Scan(ScanError),
-}
-
-impl fmt::Display for ControlledScanError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Interrupted => f.write_str("scan interrupted"),
-            Self::Scan(error) => error.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for ControlledScanError {}
-
-impl From<ScanError> for ControlledScanError {
-    fn from(value: ScanError) -> Self {
-        Self::Scan(value)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScanPhase {
-    /// Directory entries visited; total is not known before traversal.
-    Walk,
-    /// Loose files and archives read (including validated cache hits).
-    Read,
-    /// Inventory files classified into source/target pairs.
-    Pair,
-    /// Language table groups resolved, one per namespace/format.
-    Overlay,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScanProgress {
-    pub phase: ScanPhase,
-    pub done: usize,
-    pub total: Option<usize>,
-}
-
-pub(crate) trait Observer: Sync {
-    const PAIR_ONLY: bool;
-    fn check(&self) -> Result<(), ControlledScanError> {
-        Ok(())
-    }
-    fn begin(&self, _phase: ScanPhase, _total: Option<usize>) {}
-    fn advance(&self) {}
-}
-
-pub(crate) struct Inventory;
-impl Observer for Inventory {
-    const PAIR_ONLY: bool = false;
-}
+pub use crate::handlers::PACK_ROOTS;
+pub use crate::progress::{ControlledScanError, ScanError, ScanPhase, ScanProgress};
 
 struct Controlled<'a, C, P> {
     interrupted: &'a C,
@@ -184,16 +117,6 @@ const EXCLUDED_JAR_DIRS: [&str; 16] = [
     "\\worldgen\\",
     "\\dimension\\",
     "\\dimension_type\\",
-];
-
-/// `(relative root, file_type)` for every place a pack can be installed.
-pub const PACK_ROOTS: [(&str, &str); 6] = [
-    ("resourcepacks", "resourcepacks"),
-    ("openloader/resources", "resourcepacks"),
-    ("paxi/resourcepacks", "resourcepacks"),
-    ("datapacks", "datapacks"),
-    ("openloader/data", "datapacks"),
-    ("paxi/datapacks", "datapacks"),
 ];
 
 /// Whether a file is a source or target translation file.

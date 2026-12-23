@@ -24,6 +24,16 @@ pub enum Handler {
     Language,
 }
 
+/// `(relative root, file_type)` for every place a pack can be installed.
+pub const PACK_ROOTS: [(&str, &str); 6] = [
+    ("resourcepacks", "resourcepacks"),
+    ("openloader/resources", "resourcepacks"),
+    ("paxi/resourcepacks", "resourcepacks"),
+    ("datapacks", "datapacks"),
+    ("openloader/data", "datapacks"),
+    ("paxi/datapacks", "datapacks"),
+];
+
 /// The last path component.
 pub fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -143,6 +153,14 @@ pub fn handler_for(path: &str) -> Option<Handler> {
         .find(|handler| handler.can_handle(path))
 }
 
+/// A Minecraft locale code (`[a-z0-9_]+`).
+pub fn is_locale(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// `xx_yy`: two lowercase ASCII letters, `_`, two more.
 pub fn is_locale_part(part: &str) -> bool {
     let bytes = part.as_bytes();
@@ -207,7 +225,7 @@ fn ftb_object_text_locale(path: &str) -> Option<std::ops::Range<usize>> {
         return None;
     }
     let locale = parts.next()?;
-    if !crate::glossary::store::is_locale(locale)
+    if !is_locale(locale)
         || !parts.next()?.eq_ignore_ascii_case("text")
         || parts.next()?.is_empty()
         || !parts.next()?.eq_ignore_ascii_case("ftbquests")

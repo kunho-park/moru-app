@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use super::{
     LangPair, TermOrigin, TermRule, csv, filter, is_key_scope_pattern, normalize_key_scope, vanilla,
 };
+pub use crate::handlers::is_locale;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -49,13 +50,6 @@ impl fmt::Display for StoreError {
 }
 
 impl std::error::Error for StoreError {}
-
-pub fn is_locale(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
 
 fn check_pair(pair: &LangPair) -> Result<(), StoreError> {
     for locale in [&pair.source, &pair.target] {

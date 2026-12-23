@@ -66,6 +66,7 @@ impl Format {
         }
     }
 
+    #[cfg(feature = "native")]
     pub fn parse(self, path: &Path) -> Result<Entries, ParserError> {
         let bytes = std::fs::read(path).map_err(ParserError::Read)?;
         self.parse_text(&crate::text::decode(&bytes))

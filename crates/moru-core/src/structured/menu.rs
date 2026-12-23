@@ -75,7 +75,7 @@ pub(crate) fn tips_relative(path: &str) -> Option<&str> {
 fn resource_pack_child(path: &str) -> Option<&str> {
     let configured = path.strip_prefix("config/");
     let path = configured.unwrap_or(path);
-    crate::scanner::PACK_ROOTS
+    crate::handlers::PACK_ROOTS
         .into_iter()
         .find_map(|(root, kind)| {
             let known = configured.is_none()

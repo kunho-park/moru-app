@@ -5,9 +5,9 @@
 //! Nothing is ever unpacked to disk: the central directory says what is
 //! inside, and only the members someone asks for are decompressed.
 
-use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read, Seek, Write};
-use std::path::Path;
+use std::io::{self, Cursor, Read, Seek, Write};
+#[cfg(feature = "native")]
+use std::{fs::File, io::BufReader, path::Path};
 
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -76,6 +76,7 @@ pub struct MemberInfo {
     pub is_dir: bool,
 }
 
+#[cfg(feature = "native")]
 impl Archive<BufReader<File>> {
     pub fn open(path: &Path) -> io::Result<Self> {
         Archive::new(BufReader::new(File::open(path)?))
@@ -200,6 +201,7 @@ impl<R: Read + Seek> Archive<R> {
 }
 
 /// Selecting a pack is not permission to read through links to files outside it.
+#[cfg(feature = "native")]
 pub(crate) fn confined_path(root: &Path, candidate: &Path) -> io::Result<std::path::PathBuf> {
     let root = root.canonicalize()?;
     let resolved = candidate.canonicalize()?;
@@ -215,6 +217,7 @@ pub(crate) fn confined_path(root: &Path, candidate: &Path) -> io::Result<std::pa
 
 /// The bytes behind a scan path: a file below `root`, or a member of an
 /// archive below `root`. Absolute paths are taken as they are.
+#[cfg(feature = "native")]
 pub fn read_path(root: &Path, path: &str) -> io::Result<Vec<u8>> {
     let resolve = |name: &str| {
         let input = Path::new(name);
@@ -272,6 +275,7 @@ impl Overlay {
 }
 
 /// [`read_path`], with `overlay` answering for the loose files it holds.
+#[cfg(feature = "native")]
 pub fn read_path_over(root: &Path, path: &str, overlay: Option<&Overlay>) -> io::Result<Vec<u8>> {
     match overlay.and_then(|overlay| overlay.read(path)) {
         Some(read) => read,

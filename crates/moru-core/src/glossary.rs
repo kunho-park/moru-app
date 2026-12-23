@@ -10,15 +10,17 @@
 //! from a pack's own translations, [`vanilla`] derives rules from the game's
 //! lang files and [`community`] pulls moru.gg's published snapshots.
 
+#[cfg(feature = "native")]
 pub mod community;
 pub mod csv;
 pub mod filter;
 pub mod harvest;
 pub mod miner;
+#[cfg(feature = "native")]
 pub mod store;
 pub mod vanilla;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests;
 
 use std::fmt;
@@ -28,6 +30,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 pub use filter::select_terms;
+#[cfg(feature = "native")]
 pub use store::GlossaryStore;
 
 /// A source → target language pair, as Minecraft locale codes (`en_us`).

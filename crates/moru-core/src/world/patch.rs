@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::mem::discriminant;
+#[cfg(feature = "native")]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,10 +26,10 @@ use super::plan::{holds, is_rows, place_key};
 use super::save::Save;
 use super::scan::{self, Scanned};
 use crate::archive::{is_safe_name, split_member};
-use crate::handlers::{Handler, lang_filename_locale};
-use crate::output::{FileOutput, replace_locale_in_path};
+use crate::handlers::{extract_language_text, lang_filename_locale};
 use crate::parsers::Entries;
-use crate::scanner::{Inventory, entries_for};
+use crate::progress::Inventory;
+use crate::translated::{FileOutput, replace_locale_in_path};
 
 const FORMAT: &str = "moru-map-patch";
 const VERSION: u32 = 1;
@@ -281,7 +282,9 @@ impl Open {
             if !locale.is_some_and(|locale| locale.eq_ignore_ascii_case(&patch.source)) {
                 continue;
             }
-            let entries = |path: &str, bytes| entries_for(Handler::Language, path, bytes).0;
+            let entries = |path: &str, bytes: &[u8]| {
+                extract_language_text(path, &crate::text::decode(bytes)).ok()
+            };
             let Some(source) = entries(path, bytes) else {
                 continue;
             };
@@ -383,12 +386,13 @@ const MISMATCH: &str =
 
 /// Write a copy of the map at `source` with a patch's translations to
 /// `destination`, as [`super::translate`] does.
+#[cfg(feature = "native")]
 pub fn apply(source: &Path, patch: &Patch, destination: &Path) -> Result<Applied> {
     let open = Open::new(Save::open(source)?)?;
-    let destination = copy::place(&open.save, destination)?;
+    let destination = copy::disk::place(&open.save, destination)?;
     let (files, unmatched, missing) = open.fit(patch)?;
     let locales = (patch.source.as_str(), patch.target.as_str());
-    let copied = copy::write(&open.save, &open.scanned, &files, destination, locales)?;
+    let copied = copy::disk::write(&open.save, &open.scanned, &files, destination, locales)?;
     Ok(Applied {
         copied,
         unmatched,
@@ -399,7 +403,7 @@ pub fn apply(source: &Path, patch: &Patch, destination: &Path) -> Result<Applied
 /// [`apply`] in memory: the bytes of a map's zip to those of its copy, with
 /// the world in it called `name`.
 pub fn apply_zip(map: Arc<[u8]>, patch: &Patch, name: &str) -> Result<(Vec<u8>, Applied)> {
-    let open = Open::new(Save::from_zip(map)?)?;
+    let open = Open::new(Save::from_zip(Arc::new(map))?)?;
     let (files, unmatched, missing) = open.fit(patch)?;
     let locales = (patch.source.as_str(), patch.target.as_str());
     let (bytes, copied) = copy::write_bytes(&open.save, &open.scanned, &files, name, locales)?;
@@ -414,6 +418,7 @@ pub fn apply_zip(map: Arc<[u8]>, patch: &Patch, name: &str) -> Result<(Vec<u8>, 
 // --- fingerprints -------------------------------------------------------------------
 
 /// The fingerprint of the map at `source`, as [`super::MapInfo`] has it.
+#[cfg(feature = "native")]
 pub fn fingerprint(source: &Path) -> Result<String> {
     let open = Open::new(Save::open(source)?)?;
     Ok(open.scanned.fingerprint(&open.languages))
@@ -421,7 +426,7 @@ pub fn fingerprint(source: &Path) -> Result<String> {
 
 /// The fingerprint of the map in the bytes of a zip.
 pub fn fingerprint_zip(map: Arc<[u8]>) -> Result<String> {
-    let open = Open::new(Save::from_zip(map)?)?;
+    let open = Open::new(Save::from_zip(Arc::new(map))?)?;
     Ok(open.scanned.fingerprint(&open.languages))
 }
 

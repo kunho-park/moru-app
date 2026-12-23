@@ -16,8 +16,8 @@ use super::sentence::{Sentence, refuse, visible};
 use super::slots::Slots;
 use super::text::{Answer, Answers, Board, Class, Named, NewLine, Refusal, Unit, check, worded};
 use super::visit::{Found, Lane, Lost, Role, Site, SiteId};
-use crate::output::RefusedRow;
 use crate::parsers::Entries;
+use crate::translated::RefusedRow;
 
 /// Before the name of a list of rows: they are in the save, not in a file.
 pub const ROWS_ROOT: &str = "level.dat!/";

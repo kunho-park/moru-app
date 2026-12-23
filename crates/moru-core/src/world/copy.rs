@@ -1,14 +1,11 @@
-//! The translated copy of a save, as a folder or a zip. It is put together
-//! beside its place and moved there whole, so nothing is ever replaced and a
-//! copy that fails leaves nothing behind.
+//! The translated copy of a save: what changes in it, and the zip of it. The
+//! copies that go to the disk are in [`disk`].
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use rayon::prelude::*;
 use serde::Serialize;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -20,10 +17,13 @@ use super::scan::{self, Kind, Piece, Scanned, Touched, beside, external_file, is
 use super::text::{Answers, Unit};
 use super::visit::Found;
 use crate::archive;
-use crate::cause::at;
-use crate::output::{FileOutput, RefusedRow};
+use crate::parallel::*;
 use crate::parsers::json;
 use crate::structured::datapack::structure;
+use crate::translated::{FileOutput, RefusedRow, language_file, replace_locale_in_path};
+
+#[cfg(feature = "native")]
+pub(super) mod disk;
 
 type Result<T, E = String> = std::result::Result<T, E>;
 /// New contents, by their path in the save.
@@ -50,144 +50,33 @@ pub struct Copied {
 }
 
 /// Where changed files wait for the rest of the copy.
-pub(super) enum Stage {
-    Folder(PathBuf),
-    Memory(Mutex<BTreeMap<String, Vec<u8>>>),
+trait Stage: Sync {
+    fn store(&self, path: &str, bytes: Vec<u8>) -> Result<()>;
+    fn content(&self, path: &str) -> Content;
+    fn clear(&self) -> Result<()>;
 }
+
+#[derive(Default)]
+struct InMemory(Mutex<BTreeMap<String, Vec<u8>>>);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-impl Stage {
+impl Stage for InMemory {
     fn store(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
-        match self {
-            Stage::Folder(root) => {
-                let target = create_parent(root, path)?;
-                fs::write(&target, bytes).map_err(failed(&target))
-            }
-            Stage::Memory(files) => {
-                lock(files).insert(path.to_owned(), bytes);
-                Ok(())
-            }
-        }
+        lock(&self.0).insert(path.to_owned(), bytes);
+        Ok(())
     }
 
     fn content(&self, path: &str) -> Content {
-        match self {
-            Stage::Folder(root) => Content::File(root.join(path)),
-            Stage::Memory(files) => Content::Bytes(lock(files).remove(path).unwrap_or_default()),
-        }
+        Content::Bytes(lock(&self.0).remove(path).unwrap_or_default())
     }
 
     fn clear(&self) -> Result<()> {
-        match self {
-            Stage::Folder(root) => fs::remove_dir_all(root)
-                .and_then(|()| fs::create_dir(root))
-                .map_err(failed(root)),
-            Stage::Memory(files) => {
-                lock(files).clear();
-                Ok(())
-            }
-        }
+        lock(&self.0).clear();
+        Ok(())
     }
-}
-
-/// Where `path` goes below `root`, its folder made.
-fn create_parent(root: &Path, path: &str) -> Result<PathBuf> {
-    let target = root.join(path);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(failed(&target))?;
-    }
-    Ok(target)
-}
-
-fn failed(path: &Path) -> impl Fn(io::Error) -> String + '_ {
-    move |error| format!("world-destination: {}", at(path.display(), error))
-}
-
-/// Where the copy goes, when nothing is in its way.
-pub(super) fn place(save: &Save, destination: &Path) -> Result<PathBuf> {
-    let parent = destination
-        .parent()
-        .map(|parent| match parent.as_os_str().is_empty() {
-            // A name alone is in the current folder.
-            true => Path::new("."),
-            false => parent,
-        })
-        .and_then(|parent| parent.canonicalize().ok())
-        .ok_or("world-destination: The folder for the copy doesn't exist.")?;
-    if save.holds(&parent) {
-        return Err("world-destination: The copy can't go into the world it is made from.".into());
-    }
-    let destination = parent.join(destination.file_name().unwrap_or_default());
-    if destination.symlink_metadata().is_ok() {
-        return Err(format!(
-            "world-destination: There is already something at {}.",
-            destination.display()
-        ));
-    }
-    Ok(destination)
-}
-
-/// `destination`, from [`place`], ending in `.zip` makes a zip, anything else
-/// a world folder.
-pub(super) fn write(
-    save: &Save,
-    scanned: &Scanned,
-    files: &[FileOutput],
-    destination: PathBuf,
-    locales: (&str, &str),
-) -> Result<Copied> {
-    let parent = destination.parent().unwrap_or(&destination);
-    let zipped = destination
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
-    let mut stage = tempfile::Builder::new();
-    stage.prefix(".moru-world-");
-    // It becomes the copy, which is as open to others as any new folder.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        stage.permissions(fs::Permissions::from_mode(0o777));
-    }
-    let folder = stage.tempdir_in(parent).map_err(failed(parent))?;
-    // A folder deeper than the worlds beside it, where the game doesn't list
-    // what may be half of one.
-    let root = folder.path().join("copy");
-    fs::create_dir(&root).map_err(failed(parent))?;
-    let stage = Stage::Folder(root.clone());
-    let done = translated(save, scanned, files, &stage, locales)?;
-
-    if zipped {
-        // Unpacked beside the original, the folder must not be the original.
-        let name = destination.file_stem().unwrap_or_default();
-        let name = name.to_string_lossy();
-        let mut path = folder.path().join("copy.zip");
-        let create = |path: &Path| File::create_new(path).map(io::BufWriter::new);
-        let out = create(&path).map_err(failed(&destination))?;
-        archive_copy(save, &stage, &done.changed, &name, out).map_err(failed(&destination))?;
-        if save.outer().is_some() {
-            let around = folder.path().join("outer.zip");
-            let out = create(&around).map_err(failed(&destination))?;
-            wrap(save, Content::File(path), out).map_err(failed(&destination))?;
-            path = around;
-        }
-        save.verify()?;
-        File::open(&path)
-            .and_then(|zip| zip.sync_all())
-            .and_then(|()| tempfile::TempPath::try_from_path(path))
-            .and_then(|zip| {
-                zip.persist_noclobber(&destination)
-                    .map_err(|error| error.error)
-            })
-            .map_err(failed(&destination))?;
-    } else {
-        folder_copy(save, &root, &done.changed)?;
-        save.verify()?;
-        crate::output::publish_new_directory(&root, &destination).map_err(failed(&destination))?;
-    }
-    Ok(done.copied(destination, save, scanned))
 }
 
 /// The translated copy of a save in memory, as the zip it was.
@@ -199,7 +88,7 @@ pub(super) fn write_bytes(
     locales: (&str, &str),
 ) -> Result<(Vec<u8>, Copied)> {
     let unwritable = |error: io::Error| format!("world-destination: {error}");
-    let stage = Stage::Memory(Mutex::default());
+    let stage = InMemory::default();
     let done = translated(save, scanned, files, &stage, locales)?;
     let mut out = Cursor::new(Vec::new());
     archive_copy(save, &stage, &done.changed, name, &mut out).map_err(unwritable)?;
@@ -239,7 +128,7 @@ fn translated(
     save: &Save,
     scanned: &Scanned,
     files: &[FileOutput],
-    stage: &Stage,
+    stage: &dyn Stage,
     locales: (&str, &str),
 ) -> Result<Done> {
     let rows: BTreeMap<&str, &FileOutput> = files
@@ -277,7 +166,12 @@ struct Written {
 }
 
 /// Write every file with translated text into `stage`.
-fn rewrite(save: &Save, scanned: &Scanned, answers: &Answers, stage: &Stage) -> Result<Written> {
+fn rewrite(
+    save: &Save,
+    scanned: &Scanned,
+    answers: &Answers,
+    stage: &dyn Stage,
+) -> Result<Written> {
     // A zipped data pack is one file with many documents.
     let mut files: BTreeMap<usize, Vec<&Touched>> = BTreeMap::new();
     for touched in &scanned.touched {
@@ -495,6 +389,7 @@ fn pack(
 
 enum Content {
     Bytes(Vec<u8>),
+    #[cfg(feature = "native")]
     File(PathBuf),
     /// A file of the save, by its index.
     Same(usize),
@@ -504,7 +399,8 @@ impl Content {
     fn size(&self, save: Option<&Save>) -> io::Result<u64> {
         Ok(match self {
             Content::Bytes(bytes) => bytes.len() as u64,
-            Content::File(path) => fs::metadata(path)?.len(),
+            #[cfg(feature = "native")]
+            Content::File(path) => std::fs::metadata(path)?.len(),
             Content::Same(index) => save.map_or(0, |save| save.files[*index].size),
         })
     }
@@ -593,7 +489,7 @@ fn wrap(save: &Save, inner: Content, out: impl Write + Seek) -> io::Result<()> {
     };
     let mut inner = Some(inner);
     let mut writer = ZipWriter::new(out);
-    copy_members(&mut outer.open()?, &mut writer, &mut |index, name| {
+    copy_members(&mut outer.archive()?, &mut writer, &mut |index, name| {
         let content = inner.take_if(|_| index == member);
         (name.to_owned(), content)
     })?;
@@ -627,7 +523,8 @@ impl Fresh {
         writer.start_file(&self.name, options)?;
         match (self.content, reader) {
             (Content::Bytes(bytes), _) => writer.write_all(&bytes),
-            (Content::File(path), _) => io::copy(&mut File::open(path)?, writer).map(drop),
+            #[cfg(feature = "native")]
+            (Content::File(path), _) => io::copy(&mut std::fs::File::open(path)?, writer).map(drop),
             (Content::Same(index), Some(reader)) => reader.copy(index, writer),
             (Content::Same(_), None) => Err(io::Error::other("a file of no save")),
         }
@@ -640,7 +537,7 @@ impl Fresh {
 fn languages(
     save: &Save,
     files: &[FileOutput],
-    stage: &Stage,
+    stage: &dyn Stage,
     (source, target): (&str, &str),
     dropped: &mut BTreeSet<String>,
 ) -> Result<Option<String>> {
@@ -673,7 +570,7 @@ fn languages(
             }
         };
         let original = text(member)?.ok_or_else(|| format!("world-changed: {member}"))?;
-        let name = crate::output::replace_locale_in_path(member, source, target, true);
+        let name = replace_locale_in_path(member, source, target, true);
         let existing = text(&name)?;
         let written = if name.ends_with(".json") {
             // Only what is translated: a line in the source language would
@@ -684,7 +581,7 @@ fn languages(
             lines.extend(translated.map(|(key, text)| (key.clone(), text.as_str().into())));
             json::to_pretty(&lines.into(), 4)
         } else {
-            crate::output::language_file(&name, &original, existing.as_deref(), &file.full)
+            language_file(&name, &original, existing.as_deref(), &file.full)
                 .ok_or_else(|| format!("{member}: not a language file"))?
         };
         contents.insert(name, written.into_bytes());
@@ -708,71 +605,11 @@ fn languages(
     Ok(Some(path.clone()))
 }
 
-/// Fill `stage` with everything the translation left alone.
-fn folder_copy(save: &Save, stage: &Path, changed: &HashSet<String>) -> Result<()> {
-    if save.is_zip() {
-        return unzip(save, stage, changed);
-    }
-    for folder in save.directories() {
-        let target = stage.join(folder);
-        fs::create_dir_all(&target).map_err(failed(&target))?;
-    }
-    (0..save.files.len())
-        .into_par_iter()
-        .map_init(
-            || save.reader(),
-            |reader, index| {
-                let file = &save.files[index];
-                let (source, relative, modified) = save.on_disk(file).expect("a folder's file");
-                let target = stage.join(relative);
-                if !changed.contains(&file.path) {
-                    // The lock is ours to read; anyone else would let go of it.
-                    if file.path == super::save::LOCK {
-                        let bytes = reader.read(index).map_err(failed(&target))?;
-                        fs::write(&target, bytes).map_err(failed(&target))?;
-                    } else {
-                        let length = fs::copy(&source, &target).map_err(failed(&target))?;
-                        if length != file.size {
-                            return Err(format!("world-changed: {}", file.path));
-                        }
-                    }
-                }
-                // Players sort by it, and it says when a map was made.
-                let _ = File::options()
-                    .write(true)
-                    .open(&target)
-                    .and_then(|file| file.set_modified(modified));
-                Ok(())
-            },
-        )
-        .collect()
-}
-
-fn unzip(save: &Save, stage: &Path, changed: &HashSet<String>) -> Result<()> {
-    (0..save.files.len())
-        .into_par_iter()
-        .map_init(
-            || save.reader(),
-            |reader, index| {
-                let file = &save.files[index];
-                if changed.contains(&file.path) {
-                    return Ok(());
-                }
-                let target = create_parent(stage, &file.path)?;
-                let mut out = File::create(&target).map_err(failed(&target))?;
-                reader
-                    .copy(index, &mut out)
-                    .map_err(|error| format!("world-changed: {}: {error}", file.path))
-            },
-        )
-        .collect()
-}
-
 /// The copy as a zip: the save's own members with the changed ones in place,
 /// or the world folder packed. The world in it is the folder `folder`.
 fn archive_copy(
     save: &Save,
-    stage: &Stage,
+    stage: &dyn Stage,
     changed: &HashSet<String>,
     folder: &str,
     out: impl Write + Seek,
@@ -792,7 +629,7 @@ fn archive_copy(
             } else {
                 format!("{above}{folder}/")
             };
-            (all, _) = members(archive.insert(zip.open()?), &mut |_, name| {
+            (all, _) = members(archive.insert(zip.archive()?), &mut |_, name| {
                 let Some(inside) = name.strip_prefix(prefix) else {
                     return (name.to_owned(), None);
                 };
@@ -847,7 +684,7 @@ fn archive_copy(
     while all.peek().is_some() {
         let packed: Vec<Packed> = all
             .by_ref()
-            .take(2 * rayon::current_num_threads())
+            .take(2 * current_num_threads())
             .collect::<Vec<_>>()
             .into_par_iter()
             .map_init(

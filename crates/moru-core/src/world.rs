@@ -27,20 +27,28 @@ mod text;
 mod visit;
 
 use std::collections::BTreeMap;
+#[cfg(feature = "native")]
 use std::path::Path;
 
 use serde::Serialize;
 
-use crate::output::FileOutput;
-use crate::parsers::Entries;
-use crate::scanner::{ControlledScanError, Inventory, Observer, ScanError};
-use crate::scene::Scene;
+use crate::progress::ScanError;
+#[cfg(feature = "native")]
+use crate::{
+    parsers::Entries,
+    progress::{ControlledScanError, Inventory, Observer},
+    scene::Scene,
+    translated::FileOutput,
+};
 use save::Save;
 
 pub use copy::Copied;
 pub use plan::{Left, NAMES, ROWS_ROOT, Reason, conflicts, is_rows, refusal};
-pub use save::{Cover, cover, holds_save, release};
+#[cfg(feature = "native")]
+pub use save::disk::{Cover, cover, holds_save, release};
+pub use save::{Storage, Stream};
 pub use scan::Unreadable;
+#[cfg(feature = "native")]
 pub(crate) use scan::drop_games_lines;
 pub use text::Refusal;
 
@@ -64,6 +72,7 @@ pub struct MapInfo {
 }
 
 /// A map as rows: its own text, and its resource pack's language files.
+#[cfg(feature = "native")]
 pub(crate) struct MapScan {
     pub info: MapInfo,
     pub rows: Vec<(String, Entries)>,
@@ -72,6 +81,7 @@ pub(crate) struct MapScan {
     pub documents: usize,
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, ControlledScanError> {
     let save = Save::open(path).map_err(ScanError)?;
     let (languages, textures) = resources(&save)?;
@@ -127,6 +137,7 @@ fn resources(save: &Save) -> Result<Resources, ScanError> {
 /// zip when its name ends in `.zip`, a world folder otherwise. It must not
 /// exist yet, and the source is read again, so rows whose text changed since
 /// have to be left out by the caller.
+#[cfg(feature = "native")]
 pub fn translate(
     source: &Path,
     files: &[FileOutput],
@@ -135,11 +146,11 @@ pub fn translate(
     target_locale: &str,
 ) -> Result<Copied, String> {
     let save = Save::open(source)?;
-    let destination = copy::place(&save, destination)?;
+    let destination = copy::disk::place(&save, destination)?;
     let (_, textures) = resources(&save).map_err(|error| error.0)?;
     let scanned =
         scan::scan(&save, &textures, false, &Inventory).map_err(|error| error.to_string())?;
-    copy::write(
+    copy::disk::write(
         &save,
         &scanned,
         files,

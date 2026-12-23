@@ -226,7 +226,7 @@
 
   .lang-pick { position: relative; display: inline-flex; align-items: center; gap: 7px; min-height: 40px; padding-inline-start: 10px; border-radius: var(--radius-control); color: var(--fg-2); font-size: var(--fs-sm); font-weight: 520; }
   .lang-pick:hover { background: var(--surface); color: var(--fg); }
-  .lang-pick select { min-height: 40px; padding: 0 8px 0 0; border: 0; border-radius: var(--radius-control); background: transparent; color: inherit; font: inherit; }
+  .lang-pick select { appearance: none; min-height: 40px; padding: 0 10px 0 0; border: 0; border-radius: var(--radius-control); background: transparent; color: inherit; font: inherit; }
   .lang-pick option { background: var(--surface); color: var(--fg); }
 
   .live-dot { width: 7px; height: 7px; border-radius: var(--radius-full); background: var(--sage); flex: none; }

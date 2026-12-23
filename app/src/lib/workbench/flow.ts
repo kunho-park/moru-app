@@ -298,6 +298,8 @@ export type DoneView = {
   takenFrom: string | null;
   /** A map's copy: the folder that opens. */
   copy: { directory: string; path: string; zip: boolean } | null;
+  /** What came of a modpack ZIP, for the person to put into the pack themselves, and where each goes. Empty where moru does it. */
+  files: { name: string; to: 'resourcepacks' | 'pack' }[];
   /** Lines changed since it went where it is used: what still has the old ones. */
   behind: { place: boolean; share: boolean };
   quality: {

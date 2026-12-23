@@ -55,6 +55,7 @@ type Finished = {
   samples: Sample[];
   /** What is in the game has other lines than the job by now. */
   behind: boolean;
+  files: DoneView['files'];
 };
 /** What something would cost, or why nobody can say. */
 type Priced = { quote: Quote; problem: null } | { quote: null; problem: Problem };
@@ -864,15 +865,20 @@ export class LiveFlow implements Flow {
       asked.then(quote => ({ quote, problem: null }), error => ({ quote: null, problem: problemOf(error) }));
     const [play, state] = await Promise.all([known(client.call('play_options', { id })), known(client.call('apply_state', { id }))]);
     const left = await known(this.wb.serial(id, () => client.call('review_rows', { id, filter: 'failed' }))) ?? [];
-    const [review, retry, samples] = await Promise.all([
+    const pack = this.#packOf(job);
+    const [review, retry, samples, saved] = await Promise.all([
       this.#unread(job) ? priced(client.call('job_quote', { id, scope: null, review: !this.#readsRest(job) })) : null,
       left.length && !job.taken ? priced(client.call('retranslate_quote', { id, rows: left.map(row => row.id) })) : null,
       known(client.call('job_samples', { id })),
+      pack.zip && !pack.map ? known(client.call('export_manifest', { id })) : null,
     ]);
     const applied = state?.applied;
+    const kinds = Object.entries(saved?.kinds ?? {});
     this.#finished.set(id, {
       play, left, review, retry, samples: samples ?? this.#finished.get(id)?.samples ?? [], behind: applied?.behind ?? false,
       applied: applied ? { language: applied.language, resourcePack: applied.resource_pack, manualDatapack: applied.datapack?.place === 'manual' } : null,
+      files: ([['resource_pack', 'resourcepacks'], ['overrides', 'pack']] as const)
+        .flatMap(([kind, to]) => kinds.filter(([, of]) => of === kind).map(([file]) => ({ name: basename(file), to }))),
     });
   }
   /** Whether its reviewers were kept from reading some of it, and only that is left to read. */
@@ -909,7 +915,7 @@ export class LiveFlow implements Flow {
       share: { ...going(after?.share), url: publication?.url ?? job.taken?.url ?? null, anonymous: publication?.anonymous ?? !this.wb.account },
       applied: read?.applied ?? null, copy: after?.copy ?? null,
       behind: { place: after?.copy ? after.copy.behind ?? false : read?.behind ?? false, share: publication?.changed ?? false },
-      takenFrom: job.taken?.url ?? null,
+      takenFrom: job.taken?.url ?? null, files: read?.files ?? [],
       quality: quality && {
         lines: quality.rows, reviewed: quality.read, corrected, terms: quality.names || null, left: quality.kept_source,
       },

@@ -68,7 +68,7 @@
     {#if showBack}
       <button type="button" class="back-btn" onclick={onBack}>
         <ArrowLeft size={16} strokeWidth={1.8} aria-hidden="true" />
-        <span>{t.backToPacks}</span>
+        <span>{overlay === 'none' || flow.step === 'packs' ? t.backToPacks : t.back}</span>
       </button>
       {#if activePack && overlay === 'none'}
         <span class="crumb-pack">

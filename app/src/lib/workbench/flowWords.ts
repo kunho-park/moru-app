@@ -96,6 +96,8 @@ export const moreWords = {
   pricing: ['비용 계산 중', 'Estimating cost', '費用を計算中', '正在计算费用'],
   capLineRefused: ['단가 미확인 ({model}) · 상한 US{cap} 적용 불가', 'Price unknown ({model}) · exceeds US{cap} limit rule', '単価不明 ({model}) · 上限 US{cap} を適用できません', '单价未知 ({model}) · 无法应用上限 US{cap}'],
   // Corrected lines that are not where the translation is used yet
+  back: ['뒤로', 'Back', '戻る', '返回'],
+  packFolder: ['모드팩 폴더', 'Modpack folder', 'Modpack フォルダー', '整合包文件夹'],
   ctaSendFixes: ['고친 줄 반영하기', 'Apply edited lines', '直した行を反映する', '应用已修改的行'],
   behindTitle: ['고친 줄을 아직 반영하지 않았어요', 'Edited lines not applied yet', '直した行はまだ反映されていません', '已修改的行尚未应用'],
   behindGame: ['게임 · 고치기 전 번역', 'In game · older translation', 'ゲーム · 修正前の翻訳', '游戏内 · 修改前的译文'],

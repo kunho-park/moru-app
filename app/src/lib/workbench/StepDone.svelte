@@ -61,7 +61,7 @@
     Boolean(done && (priorityShare || (done.review && !shown.includes('review')) || done.left.length > 0))
   );
   let previewSamples = $derived(done?.samples?.slice(0, hasExtraRightCard ? 2 : 3) ?? []);
-  let utilityCount = $derived(done ? 2 + (done.applied ? 1 : 0) + (!done.copy ? 1 : 0) : 0);
+  let utilityCount = $derived(done ? 2 + (done.applied ? 1 : 0) + (!shown.includes('open-map-folder') ? 1 : 0) : 0);
 
   async function runAction(kind: NonNullable<typeof action>['kind'] | null) {
     if (!kind || !done) return;
@@ -136,6 +136,16 @@
         {/if}
         {#if done.copy}
           <p class="sub-copy">{fmt(t.mapCopySaved, { dir: done.copy.directory })}</p>
+        {:else if done.files.length > 0}
+          <ul class="behind-list">
+            {#each done.files as file (file.name)}
+              <li class="saved-file">
+                <FileArchive size={15} aria-hidden="true" />
+                <span class="name-original">{file.name}</span>
+                <span class="saved-to">→ {file.to === 'pack' ? t.packFolder : 'resourcepacks/'}</span>
+              </li>
+            {/each}
+          </ul>
         {:else if done.place.state === 'done' && done.applied}
           <p class="sub-copy">
             {done.applied.resourcePack
@@ -204,7 +214,7 @@
               <Undo2 size={14} aria-hidden="true" />{t.ctaTakeOut}
             </button>
           {/if}
-          {#if !done.copy}
+          {#if !shown.includes('open-map-folder')}
             <button type="button" class="btn btn-sm btn-ghost" onclick={() => void flow.openFolder()}>
               <FolderOpen size={14} aria-hidden="true" />{t.ctaOpenFolder}
             </button>
@@ -439,6 +449,9 @@
   .review-card { display: flex; flex-direction: column; gap: 10px; }
   .behind-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sm); color: var(--fg-2); }
   .behind-list li { display: flex; align-items: center; gap: 8px; }
+  .behind-list li.saved-file { flex-wrap: wrap; column-gap: 8px; row-gap: 0; }
+  .saved-file .name-original { min-width: 0; overflow-wrap: anywhere; }
+  .saved-to { color: var(--fg-muted); white-space: nowrap; }
   .left-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .left-item strong { font-size: var(--fs-sm); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

@@ -175,7 +175,7 @@ const others: WorkView['others'] = [
 const followed = (over: Partial<FollowUp> = {}): FollowUp => ({ state: 'done', hold: null, at: null, problem: null, ...over });
 const done: DoneView = {
   job: finished, place: followed(), takenOut: false, share: { ...followed(), url: site.url, anonymous: true },
-  applied: { language: 'ko_kr', resourcePack: 'moru-ko_kr.zip', manualDatapack: false }, copy: null, behind: { place: false, share: false }, takenFrom: null, planUse: [],
+  applied: { language: 'ko_kr', resourcePack: 'moru-ko_kr.zip', manualDatapack: false }, copy: null, files: [], behind: { place: false, share: false }, takenFrom: null, planUse: [],
   samples: [
     { file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.12.desc', kind: 'quests',
       source: 'Bring the Ember Core to the forge to awaken the ancient blade.', text: '잔불 코어를 대장간에 가져가 고대의 검을 깨우세요.', corrected: true },
@@ -373,6 +373,7 @@ export const flowSamples = {
     place: followed({ state: 'failed', problem: { code: 'apply', detail: 'options.txt could not be written' } }), applied: null, job: { ...finished, applied: false },
   }),
   '5-done-zip': ended({ place: followed({ state: 'off' }), applied: null, play: null,
+    files: [{ name: 'Hollow Era II 한글패치 4.1.5.zip', to: 'resourcepacks' }, { name: 'Hollow Era II 한글패치 4.1.5 덮어쓰기.zip', to: 'pack' }],
     job: { ...finished, applied: false, pack: { ...finished.pack, launcher: null, zip: { missingMods: 0 } } } }),
   '5-done-taken-out': ended({ place: followed({ state: 'off' }), takenOut: true, applied: null, job: { ...finished, applied: false } }),
   '5-done-2.0': ended({ quality: null, older: true, review: { rest: false, cost: paid(0.14, 0.2), problem: null } }),

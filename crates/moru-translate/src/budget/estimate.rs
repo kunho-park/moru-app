@@ -214,9 +214,8 @@ impl Work {
         };
         let mut open: HashSet<(&str, &str)> = HashSet::new();
         let mut unsettled: Vec<(&str, &str)> = Vec::new();
+        let mut pending: HashSet<(&str, &str)> = HashSet::new();
         for file in files {
-            let (mut rows, mut bytes) = (0usize, 0usize);
-            let mut said: HashSet<&str> = HashSet::new();
             for (key, source) in &file.source {
                 let existing = file.existing.get(key).map(String::as_str);
                 if classify_entry(&pair.target, key, source, existing) != EntryAction::Translate {
@@ -229,16 +228,8 @@ impl Work {
                 }
                 work.rows += 1;
                 unsettled.push((key, source));
-                // Equal texts of a file are asked for once.
-                if said.insert(source) {
-                    rows += 1;
-                    bytes += source.len();
-                    work.tokens += tokens(source);
-                }
+                pending.insert((&file.path, key));
             }
-            work.batches += rows
-                .div_ceil(options.batch_size.max(1))
-                .max(bytes.div_ceil(options.max_batch_chars.max(1)));
         }
         work.candidates = curate::mine(&pair.source, unsettled, &[], || false)
             .map_or(0, |mined| mined.len().min(MAX_CANDIDATES));
@@ -247,6 +238,7 @@ impl Work {
             .map(|file| (file.path.as_str(), file))
             .collect();
         let scenes = crate::context::scenes(files, scenes);
+        work.batch(&scenes, &sources, &pending, options);
         let lines = scenes.iter().map(|scene| {
             let rows: Vec<(&str, &str, &str)> = scene
                 .rows
@@ -291,6 +283,52 @@ impl Work {
     }
 }
 
+impl Work {
+    /// Count the translators' calls: whole scenes in reading order as long as
+    /// they fit, each text once, and the names other rows mention before the
+    /// rest.
+    fn batch(
+        &mut self,
+        scenes: &[Scene],
+        sources: &HashMap<&str, &LaneFile>,
+        pending: &HashSet<(&str, &str)>,
+        options: &JobOptions,
+    ) {
+        let (most, chars) = (options.batch_size.max(1), options.max_batch_chars.max(1));
+        let mut said: HashSet<&str> = HashSet::new();
+        let (mut calls, mut open) = (0, (0, 0));
+        for scene in scenes {
+            let mut rows = (0, 0);
+            for row in &scene.rows {
+                let Some(text) = sources
+                    .get(row.file.as_str())
+                    .and_then(|file| file.source.get(&row.key))
+                    .filter(|_| pending.contains(&(row.file.as_str(), row.key.as_str())))
+                    .filter(|text| said.insert(text))
+                else {
+                    continue;
+                };
+                rows = (rows.0 + 1, rows.1 + text.chars().count());
+                self.tokens += tokens(text);
+            }
+            if open.0 > 0 && (open.0 + rows.0 > most || open.1 + rows.1 > chars) {
+                calls += 1;
+                open = (0, 0);
+            }
+            // A scene too long for one call goes out in several.
+            open = (open.0 + rows.0, open.1 + rows.1);
+            while open.0 > most || open.1 > chars {
+                calls += 1;
+                open = (open.0.saturating_sub(most), open.1.saturating_sub(chars));
+            }
+        }
+        calls += usize::from(open.0 > 0);
+        self.batches = calls + (self.names as f64 * MENTIONED / most as f64).ceil() as usize;
+    }
+}
+
+/// Names that other rows mention, which go out in calls of their own.
+const MENTIONED: f64 = 0.4;
 /// What a call of each part carries beside its rows, in tokens: its
 /// instructions with the brief, and the terms its rows mention.
 const TRANSLATE_PROMPT: f64 = 2_600.0;

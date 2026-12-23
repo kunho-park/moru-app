@@ -144,6 +144,39 @@ pub(super) fn is_pack_root(root: &str) -> bool {
     root == "resourcepacks" || LOADER_PACK_ROOTS.contains(&root)
 }
 
+/// The layer an active asset file belongs to and its path below `assets/`,
+/// which names the same resource in every layer. `None` for a pack that is
+/// installed but not selected.
+pub(super) fn mounted<'a>(
+    file: &'a TranslationFile,
+    enabled: &EnabledPacks,
+) -> Option<(usize, &'a str)> {
+    let path = file.input_path.as_str();
+    if let Some(asset) = path.strip_prefix("resources/") {
+        return Some((OVERLAY, asset));
+    }
+    let (layer, member) = if let Some((archive, member)) = archive::split_member(path) {
+        let layer = if file.file_type == "mod" {
+            MOD
+        } else {
+            enabled.get_index_of(archive)? + FIRST_PACK
+        };
+        (layer, member)
+    } else if let Some(member) = path.strip_prefix("kubejs/") {
+        (OVERLAY, member)
+    } else {
+        enabled
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, folder))| **folder)
+            .find_map(|(index, (pack, _))| {
+                let member = path.strip_prefix(pack.as_str())?.strip_prefix('/')?;
+                Some((index + FIRST_PACK, member))
+            })?
+    };
+    Some((layer, member.strip_prefix("assets/")?))
+}
+
 /// Exact language resource location and its mount. Other handlers and
 /// config language tables cannot draw from this stack.
 pub(super) fn asset_language(path: &str) -> Option<(&str, &str, &str, &'static str)> {
@@ -167,6 +200,28 @@ pub(super) fn asset_language(path: &str) -> Option<(&str, &str, &str, &'static s
         locale,
         format,
     ))
+}
+
+/// KubeJS mounts `kubejs/assets` and Resource Loader `resources` over every
+/// mod, below the selected packs, whether or not options.txt names them.
+const ALWAYS_ON: [&str; 2] = ["kubejs", "resources"];
+
+/// The language table an always-on folder holds, as [`asset_language`] names it.
+fn always_on_language(path: &str) -> Option<(&str, &str, &'static str)> {
+    if let Some((mount, namespace, locale, format)) = asset_language(path) {
+        return ALWAYS_ON
+            .contains(&mount)
+            .then_some((namespace, locale, format));
+    }
+    // Resource Loader's folder is an assets folder itself.
+    let (namespace, file) = path.strip_prefix("resources/")?.split_once("/lang/")?;
+    let (locale, extension) = file.rsplit_once('.')?;
+    let format = match extension.to_ascii_lowercase().as_str() {
+        "json" => "json",
+        "lang" => "lang",
+        _ => return None,
+    };
+    (!namespace.contains('/') && !locale.contains('/')).then_some((namespace, locale, format))
 }
 
 pub(crate) fn is_config_pack_lang_member(path: &str) -> bool {
@@ -199,10 +254,16 @@ pub(super) struct Resolution {
     pub overlay_targets: Vec<(usize, Row)>,
 }
 
+/// Layer priorities: mod assets, the always-on folders, then the selected
+/// packs in their order. Only the packs also replace source text.
+const MOD: usize = 0;
+const OVERLAY: usize = 1;
+const FIRST_PACK: usize = 2;
+
 #[derive(Clone, Copy)]
 struct Layer {
     file: usize,
-    /// Zero for built-in mod assets; `None` for an unselected pack.
+    /// `None` for an unselected pack.
     priority: Option<usize>,
 }
 
@@ -241,15 +302,29 @@ pub(super) fn resolve<'a>(
         if file.handler != Handler::Language || file.entries.as_ref().is_none_or(|e| e.is_empty()) {
             continue;
         }
+        if let Some((namespace, locale, format)) = always_on_language(&file.input_path) {
+            // Its own source texts stay a pair of their own.
+            if locale.eq_ignore_ascii_case(target_locale) {
+                slots
+                    .entry((namespace, format))
+                    .or_default()
+                    .targets
+                    .push(Layer {
+                        file: index,
+                        priority: Some(OVERLAY),
+                    });
+            }
+            continue;
+        }
         let Some((mount, namespace, locale, format)) = asset_language(&file.input_path) else {
             continue;
         };
         let priority = if file.file_type == "mod"
             && archive::split_member(&file.input_path).is_some_and(|(jar, _)| jar == mount)
         {
-            Some(0)
+            Some(MOD)
         } else if let Some(index) = enabled.get_index_of(mount) {
-            Some(index + 1)
+            Some(index + FIRST_PACK)
         } else if mount
             .rsplit_once('/')
             .is_some_and(|(parent, _)| is_pack_root(parent))
@@ -328,7 +403,7 @@ pub(super) fn resolve<'a>(
             .get_index(target.entry)
             .unwrap();
         current.clone_from(replacement);
-        applied[priority - 1] += 1;
+        applied[priority - FIRST_PACK] += 1;
     }
     let summary = enabled
         .keys()
@@ -399,9 +474,9 @@ fn resolve_slot(
                 observer.check()?;
             }
             let owner = owners.get(key.as_str());
-            if layer.priority == Some(0)
+            if layer.priority == Some(MOD)
                 && let Some(&Owner::Active(row, priority)) = owner
-                && priority > 0
+                && priority > MOD
                 && entries(row.file)
                     .get_index(row.entry)
                     .is_some_and(|(_, ov)| ov != value)

@@ -814,11 +814,12 @@ async fn scanned(f: &Fixture, target: &str) -> Scanned {
 async fn scanned_from(f: &Fixture, source: &str, target: &str) -> Scanned {
     let (wb, pack) = (f.wb.clone(), f.pack.clone());
     let pair = moru_core::glossary::LangPair::new(source, target);
-    let scan = tokio::task::spawn_blocking(move || wb.scan_current(&pack, &pair, None, &|_| {}))
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let scan =
+        tokio::task::spawn_blocking(move || wb.scan_current(&pack, &pair, None, None, &|_| {}))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     let mut files: Vec<_> = scan
         .files
         .iter()

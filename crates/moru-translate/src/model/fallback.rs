@@ -1,11 +1,11 @@
 //! A role's model and the ones that stand in for it. A job, or a review
 //! run, keeps calling its first model until the route itself fails: the
-//! account is out of quota, the key is refused, the model is gone, or
-//! throttling has refused every call for as long as the lane waits before
-//! it pauses. Those would pause or stop the run, so the chain moves to the
-//! next model instead, for the rest of the run; a resumed run starts from
-//! the first model again. A model that would not connect is passed over
-//! the same way ([`unconnected`]).
+//! account is out of quota or credit, the key is refused, the model is
+//! gone, or throttling has refused every call for longer than a per-minute
+//! window lasts. Those would pause, stop or stall the run, so the chain
+//! moves to the next model instead, for the rest of the run; a resumed run
+//! starts from the first model again. A model that would not connect is
+//! passed over the same way ([`unconnected`]).
 //!
 //! The chain only routes calls. Each member meters its own attempts, so a
 //! failed attempt's usage is never folded into the answer that follows it.
@@ -14,12 +14,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use moru_llm::retry::{self, Flag};
 use moru_llm::{AssistantMessage, Protocol, Request, StopReason};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::{BoxFuture, TranslationModel, retarget};
+use crate::job::PauseReason;
+use crate::limits;
 use crate::translator::{CallError, classify};
 
 /// Why a chain moved to its next model.
@@ -32,8 +33,8 @@ pub enum SwitchCause {
     Auth,
     /// The provider no longer serves the model.
     ModelGone,
-    /// Throttled or overloaded with nothing getting through for as long as
-    /// the lane waits before it pauses.
+    /// Throttled or overloaded with nothing getting through for longer than
+    /// a per-minute window lasts.
     Capacity,
     /// The model would not connect: its key or sign-in is missing, or it
     /// refuses its settings.
@@ -69,16 +70,6 @@ pub struct ModelSwitch {
 static MODEL_GONE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)model_not_found|\bno such model\b|\bunknown model\b|\bno endpoints found\b|\bnot found for api version\b|\bmodel\b[^\n]{0,120}\b(?:not found|does not exist|doesn't exist|no longer (?:available|supported)|decommissioned|deprecated|retired)\b",
-    )
-    .expect("a valid pattern")
-});
-
-/// A provider declining what this request says: a moderation flag, a
-/// content filter or a refusal. The next batch may go through on the same
-/// route, so it is the call's problem, whatever status it came with.
-static CONTENT_REFUSED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)content_policy_violation|\bcontent[ _-]?(?:policy|filter)|\bmoderation\b|\brefusal\b|\bflagged[ _]input\b|\b(?:input|prompt|request|content) (?:was|has been|is) flagged\b",
     )
     .expect("a valid pattern")
 });
@@ -131,28 +122,23 @@ fn failure(message: &AssistantMessage) -> Option<Failure> {
     if is_unconnected(message) {
         return Some(Failure::Route(SwitchCause::Unconnected));
     }
-    // Before the route checks: a refusal comes as a 403 and may carry
-    // transient flags, yet no other model is needed for the next batch.
     let text = message.error_message.as_deref().unwrap_or("");
-    if retry::is(message.error_id.unwrap_or(0), Flag::CONTENT_BLOCKED)
-        || CONTENT_REFUSED.is_match(text)
-    {
-        return Some(Failure::Call);
-    }
     Some(match classify(message) {
-        CallError::Quota(_) => Failure::Route(SwitchCause::Quota),
+        CallError::Quota(pause) => Failure::Route(match pause.reason {
+            PauseReason::AccountRefused => SwitchCause::Auth,
+            _ => SwitchCause::Quota,
+        }),
         CallError::Transport { .. } => Failure::Transport,
         CallError::Aborted => return None,
-        CallError::Output(_) => {
-            let id = message.error_id.unwrap_or(0);
-            if retry::is(id, Flag::AUTH_FAILED) || matches!(message.error_status, Some(401 | 403)) {
-                Failure::Route(SwitchCause::Auth)
-            } else if message.error_status == Some(404) || MODEL_GONE.is_match(text) {
-                Failure::Route(SwitchCause::ModelGone)
-            } else {
-                Failure::Call
-            }
+        // Declined for what it says, the next batch may go through on the
+        // same route, whatever status and words it came with.
+        CallError::Output(_) if limits::content_refused(message.error_id.unwrap_or(0), text) => {
+            Failure::Call
         }
+        CallError::Output(_) if message.error_status == Some(404) || MODEL_GONE.is_match(text) => {
+            Failure::Route(SwitchCause::ModelGone)
+        }
+        CallError::Output(_) => Failure::Call,
     })
 }
 
@@ -172,8 +158,8 @@ pub struct FallbackModel {
     /// Only ever moves forward within a run.
     active: AtomicUsize,
     state: Mutex<State>,
-    /// How long transport failures may last before the chain moves on: the
-    /// lane's own wait before it pauses.
+    /// How long transport failures may last before the chain moves on
+    /// ([`crate::TransportPolicy::capacity_give_up`]).
     give_up: Duration,
 }
 

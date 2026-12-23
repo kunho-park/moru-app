@@ -1,89 +1,35 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use moru_llm::{AssistantMessage, Effort, Model, Request, Usage, cost::calculate_usage_cost};
 use moru_translate::model::BoxFuture;
 use moru_translate::model::fallback::{self, ChainRole, FallbackModel};
 use moru_translate::review::{
-    AiReview, AiReviewCalls, AiReviewPlan, Review, ReviewModels, ReviewPreview, ReviewTerm, RowId,
+    AiReview, AiReviewCalls, AiReviewEnd, AiReviewEvent, AiReviewPlan, Review, ReviewModels,
+    ReviewPreview, ReviewTerm, RowId,
 };
-use moru_translate::{JobOptions, JobRecord, TranslationModel, TransportPolicy};
+use moru_translate::{JobControl, JobOptions, JobRecord, TranslationModel, TransportPolicy};
 use serde::Serialize;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::models::{ApprovedClient, Role, fallbacks, is_chatgpt, is_local_provider, rated};
 use crate::prompts::{Lang, count, price, unpriced, usd};
-use crate::{Settings, Workbench, blocking, detail, lock};
+use crate::{Settings, Workbench, blocking, detail};
 
 /// The instructions, style notes and JSON around one request's rows.
 const REQUEST_OVERHEAD: u64 = 2 * 1024;
 /// One review or merge call, from the request to its last word.
 const CALL_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// Sent once the person approves a review queue. The rest of the queue
-/// passes it back and goes without asking.
+/// What the window hears of a review queue under way.
 #[derive(Serialize)]
-pub struct AiReviewApproval {
-    approval: Uuid,
-}
-
-/// A job's approved review queue: these rows, each sent once, to the paid
-/// models its question named. Kept in memory only, so a restart asks again.
-struct Approval {
-    token: Uuid,
-    /// `provider/model` of each paid model the question named.
-    models: HashSet<String>,
-    rows: HashSet<RowId>,
-}
-
-#[derive(Default)]
-pub(crate) struct ReviewApprovals(Mutex<HashMap<String, Approval>>);
-
-impl ReviewApprovals {
-    /// Whether `token` is the job's approval, of `rows` and of every one of
-    /// the paid `models`.
-    fn covers<'a>(
-        &self,
-        job: &str,
-        token: Uuid,
-        mut models: impl Iterator<Item = &'a String>,
-        rows: &[RowId],
-    ) -> bool {
-        lock(&self.0).get(job).is_some_and(|approval| {
-            approval.token == token
-                && models.all(|model| approval.models.contains(model))
-                && rows.iter().all(|row| approval.rows.contains(row))
-        })
-    }
-
-    /// A new queue replaces the job's earlier approval.
-    fn grant(&self, job: &str, models: HashSet<String>, rows: HashSet<RowId>) -> Uuid {
-        let token = Uuid::new_v4();
-        lock(&self.0).insert(
-            job.to_owned(),
-            Approval {
-                token,
-                models,
-                rows,
-            },
-        );
-        token
-    }
-
-    fn sent(&self, job: &str, rows: &[RowId]) {
-        if let Some(approval) = lock(&self.0).get_mut(job) {
-            for row in rows {
-                approval.rows.remove(row);
-            }
-        }
-    }
-
-    /// A deleted job's queue goes with it.
-    pub(crate) fn forget(&self, job: &str) {
-        lock(&self.0).remove(job);
-    }
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ReviewAiEvent<'a> {
+    /// It runs: the id [`Workbench::pause_job`] and
+    /// [`Workbench::cancel_job`] take.
+    Control { control_id: &'a str },
+    #[serde(untagged)]
+    Queue(AiReviewEvent<'a>),
 }
 
 impl Workbench {
@@ -104,39 +50,35 @@ impl Workbench {
         .await
     }
 
-    /// One run of a review queue: `queue` is what is left of it, in the
-    /// order its runs take the rows, and `rows` its start, the first of
-    /// which one run takes; `approval` the token an earlier run of the queue
-    /// returned. The result names the rows the run reviewed.
+    /// Review `rows`, or without them every flagged row nobody has looked
+    /// at, to the end of the queue. One question covers all of it; then it
+    /// goes on until it is through, its control stops it, or the account
+    /// behind the model is out. What it finds is saved before `emit` hears
+    /// of it.
     pub async fn review_ai(
         &self,
         id: String,
-        rows: Vec<RowId>,
-        queue: Vec<RowId>,
-        approval: Option<Uuid>,
-        emit: impl Fn(AiReviewApproval) + Send + Sync,
-    ) -> Result<AiReview, String> {
-        let _lease = self.lease(&id, None)?;
-        // The approval counts the queue's runs from its start; this run is
-        // the first of them.
-        if !queue.starts_with(&rows) {
-            return Err("The rows are not the start of the review queue.".into());
-        }
+        rows: Option<Vec<RowId>>,
+        emit: impl Fn(ReviewAiEvent<'_>) + Send + Sync,
+    ) -> Result<AiReviewEnd, String> {
+        let control = JobControl::new();
+        let token = Uuid::new_v4();
+        let _lease = self.lease(&id, Some((token, control.clone())))?;
         let this = self.clone();
-        let (job, selected) = (id.clone(), rows.clone());
+        let job = id.clone();
         let (plan, record) = blocking(move || {
             let job = this.open_job(&job)?;
             if this.is_mock(&job) {
                 return Err("A scripted test job cannot send review rows to a live model.".into());
             }
             let plan = Review::new(&job)
-                .plan_ai_review(&selected)
+                .plan_ai_review(rows.as_deref())
                 .map_err(detail)?;
             Ok((plan, job.record))
         })
         .await?;
-        // The run's chains as the settings have them now, each model at its
-        // reasoning level then; a change reaches the next run.
+        // The queue's chains as the settings have them now, each model at
+        // its reasoning level then; a change reaches the next queue.
         let settings = self.settings();
         let [reviewer, merger] = review_chains(&settings, &record);
         let same = reviewer == merger;
@@ -147,14 +89,9 @@ impl Workbench {
         } else {
             Some(self.resolve_chain(&merger)?)
         };
-        let merges = plan.may_merge();
-        let chains = [&reviewer[..], merger.as_deref().unwrap_or(&reviewer)];
-        self.approve_queue(&id, chains, merges, &rows, queue, approval, &emit)
+        let calls = plan.calls();
+        self.approve_review([&reviewer, merger.as_deref().unwrap_or(&reviewer)], &calls)
             .await?;
-        let paid = chains
-            .into_iter()
-            .flatten()
-            .any(|model| !is_local_provider(&model.provider));
         // A local model's chain is local too.
         let concurrency = if is_local_provider(&reviewer[0].provider) {
             1
@@ -168,91 +105,61 @@ impl Workbench {
         // person has approved this queue, its count and destination models:
         // each model connects when its chain first calls it.
         let reviewer = self.lazy_chain(ChainRole::Review, reviewer, &settings);
-        // A run of one chunk never calls the merge model: it gets no chain.
+        // A queue that never merges gives the merge model no chain.
         let merger = merger
-            .filter(|_| merges)
+            .filter(|_| !calls.merges.is_empty())
             .map(|merger| self.lazy_chain(ChainRole::ReviewMerge, merger, &settings));
-        let review = plan
-            .run(ReviewModels {
-                reviewer: &reviewer,
-                merger: merger
-                    .as_ref()
-                    .map_or(&reviewer as &dyn TranslationModel, |merger| merger),
-                concurrency,
-                timeout: CALL_TIMEOUT,
-            })
-            .await?;
-        if paid {
-            self.0.review_approvals.sent(&id, &review.rows);
-        }
-        Ok(review)
+        emit(ReviewAiEvent::Control {
+            control_id: &format!("{id}:{token}"),
+        });
+        let models = ReviewModels {
+            reviewer: &reviewer,
+            merger: merger
+                .as_ref()
+                .map_or(&reviewer as &dyn TranslationModel, |merger| merger),
+            concurrency,
+            timeout: CALL_TIMEOUT,
+            transport: TransportPolicy::default(),
+        };
+        let events = |event: AiReviewEvent<'_>| emit(ReviewAiEvent::Queue(event));
+        Ok(plan.run(models, &control, &events).await)
     }
 
-    /// Paid models ask once per review queue, with the whole queue's calls
-    /// and every model of the chains it calls; later runs carry the token
-    /// that approval returned. A new queue, a paid model the question did
-    /// not name, or a restart asks again. Only a paid model the queue calls
-    /// asks: local chains never do, nor a paid merge chain behind a local
-    /// reviewer while the queue needs no merge. `merges`: this run may call
-    /// the merge chain.
-    #[allow(clippy::too_many_arguments)]
-    async fn approve_queue(
+    /// What AI reviews of the job found, for the rows still as they were.
+    pub async fn review_ai_saved(&self, id: String) -> Result<Option<AiReview>, String> {
+        self.review(id, |review| review.ai_saved()).await
+    }
+
+    /// Drop the suggestions for `rows`; returns the ones left.
+    pub async fn review_ai_dismiss(
         &self,
-        job: &str,
-        [reviewer, merger]: [&[Model]; 2],
-        merges: bool,
-        rows: &[RowId],
-        queue: Vec<RowId>,
-        token: Option<Uuid>,
-        emit: &(impl Fn(AiReviewApproval) + Sync),
-    ) -> Result<(), String> {
-        let paid = |chain: &[Model]| -> Vec<String> {
-            chain
-                .iter()
-                .filter(|model| !is_local_provider(&model.provider))
-                .map(|model| format!("{}/{}", model.provider, model.id))
-                .collect()
-        };
-        let (mut named, merge) = (paid(reviewer), paid(merger));
-        if named.is_empty() && merge.is_empty() {
-            return Ok(());
-        }
-        let approvals = &self.0.review_approvals;
-        // What this run may call: the reviewer's chain, and the merge chain
-        // when it merges.
-        let needed = named.iter().chain(if merges { &merge[..] } else { &[] });
-        if token.is_some_and(|token| approvals.covers(job, token, needed, rows)) {
-            return Ok(());
-        }
-        let this = self.clone();
-        let id = job.to_owned();
-        // In the order the window sends the queue: the order its runs take it.
-        let (queue, calls) = blocking(move || {
-            let job = this.open_job(&id)?;
-            let calls = Review::new(&job).ai_review_calls(&queue).map_err(detail)?;
-            Ok((queue, calls))
+        id: String,
+        rows: Vec<RowId>,
+    ) -> Result<Option<AiReview>, String> {
+        self.review(id, move |review| {
+            review.dismiss_ai(&rows)?;
+            review.ai_saved()
         })
-        .await?;
-        if named.is_empty() && calls.merges.is_empty() {
+        .await
+    }
+
+    /// Paid models ask once for the whole queue, with its calls and every
+    /// model of the chains it calls. Local chains never do, nor a paid merge
+    /// chain behind a local reviewer while no run needs a merge.
+    async fn approve_review(
+        &self,
+        [reviewer, merger]: [&[Model]; 2],
+        calls: &AiReviewCalls,
+    ) -> Result<(), String> {
+        let paid = |chain: &[Model]| chain.iter().any(|m| !is_local_provider(&m.provider));
+        let asks = (!calls.reviews.is_empty() && paid(reviewer))
+            || (!calls.merges.is_empty() && paid(merger));
+        if !asks {
             return Ok(());
         }
-        let (title, message) = consent(
-            Lang::of(&self.settings().ui_locale),
-            [reviewer, merger],
-            &calls,
-        );
-        self.approve(title, message).await?;
-        // The question names the merge chain only when the queue merges.
-        if !calls.merges.is_empty() {
-            named.extend(merge);
-        }
-        let token = approvals.grant(
-            job,
-            named.into_iter().collect(),
-            queue.into_iter().collect(),
-        );
-        emit(AiReviewApproval { approval: token });
-        Ok(())
+        let lang = Lang::of(&self.settings().ui_locale);
+        let (title, message) = consent(lang, [reviewer, merger], calls);
+        self.approve(title, message).await
     }
 
     /// A chain's models, its own first: that one must resolve, and a
@@ -474,7 +381,8 @@ fn consent(
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use moru_llm::Protocol;
     use moru_translate::job::{Fallback, source_digest};
@@ -486,7 +394,8 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::{Environment, FolderPurpose, Settings, Shell, ToolPickKind};
+    use crate::jobs::fixtures::{Answer, ModelServer, open};
+    use crate::{Environment, FolderPurpose, Settings, Shell, ToolPickKind, lock};
 
     /// Gives one answer to every approval and keeps what it was asked.
     struct Prompts {
@@ -625,10 +534,9 @@ mod tests {
         .await
         .unwrap();
         let job = flagged_job(&wb, &root.join("pack"), 1);
-        let approvals = Mutex::new(Vec::new());
         let error = wb
-            .review_ai("demo".into(), vec![row(0)], vec![row(0)], None, |event| {
-                lock(&approvals).push(event.approval)
+            .review_ai("demo".into(), Some(vec![row(0)]), |_| {
+                panic!("it was declined")
             })
             .await
             .unwrap_err();
@@ -641,7 +549,7 @@ mod tests {
                     .to_owned()
             )]
         );
-        assert!(lock(&approvals).is_empty());
+        assert!(Review::new(&job).ai_saved().unwrap().is_none());
         assert!(Review::new(&job).batches().unwrap().is_empty());
     }
 
@@ -670,38 +578,21 @@ mod tests {
         .await
         .unwrap();
         flagged_job(&wb, &pack, 2);
-        let approvals = Mutex::new(Vec::new());
-        // A run is the start of its queue, the part the approval counts first.
-        let error = wb
-            .review_ai(
-                "demo".into(),
-                vec![row(1)],
-                vec![row(0), row(1)],
-                None,
-                |_| {},
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error, "The rows are not the start of the review queue.");
-        let (review, request) = tokio::join!(
-            wb.review_ai(
-                "demo".into(),
-                vec![row(1)],
-                vec![row(1), row(0)],
-                None,
-                |event| { lock(&approvals).push(event.approval) }
-            ),
+        let (end, request) = tokio::join!(
+            wb.review_ai("demo".into(), Some(vec![row(1)]), |_| {}),
             answer_once(
                 &listener,
                 200,
                 r#"[{"row":0,"category":"style","after":null}]"#
             ),
         );
-        let review = review.unwrap();
-        assert_eq!(review.findings.len(), 1);
+        assert_eq!(end.unwrap().reviewed, 1);
         assert!(request.contains("menu.01") && !request.contains("menu.00"));
         assert_eq!(shell.asked(), 0);
-        assert!(lock(&approvals).is_empty());
+        // Read and fine as it is: kept, and not a suggestion.
+        let saved = wb.review_ai_saved("demo".into()).await.unwrap().unwrap();
+        assert_eq!(saved.rows, [row(1)]);
+        assert!(!saved.findings[0].changed && saved.preview.changes.is_empty());
     }
 
     /// A chain of one model.
@@ -709,156 +600,73 @@ mod tests {
         std::slice::from_ref(model)
     }
 
-    #[tokio::test]
-    async fn paid_reviews_ask_once_per_queue_and_again_for_another_model_or_a_restart() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn five_hundred_rows_take_one_question_and_a_second_start_sends_only_the_rest() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let shell = Prompts::new(true);
-        let wb = native(&root, shell.clone());
-        wb.save_settings(Settings {
-            ui_locale: "en".into(),
-            ..Settings::default()
-        })
-        .await
-        .unwrap();
-        flagged_job(&wb, &root.join("pack"), 30);
-        let queue: Vec<_> = (0..30).map(row).collect();
-        let whole = || queue.clone();
-        let tokens = Mutex::new(Vec::new());
-        let emit = |event: AiReviewApproval| lock(&tokens).push(event.approval);
-        let last = || *lock(&tokens).last().unwrap();
-        let plus = wb.resolve_model("dashscope/qwen-plus").unwrap();
-        let plus = one(&plus);
+        let server = ModelServer::start().await;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let questions = asked.clone();
+        let confirm = move || {
+            questions.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        std::fs::create_dir(root.join("pack")).unwrap();
+        let wb = open(&root, &server, "custom/fixture", confirm.clone()).await;
+        let mut settings = wb.settings();
+        settings.translation.max_concurrent = Some(4);
+        wb.save_settings(settings).await.unwrap();
+        flagged_job(&wb, &root.join("pack"), 500);
+        // The reviewer answers one call of the second run with nonsense, and
+        // the person stops it soon after.
+        server.answers(Answer::Garble("menu.100"));
+        let control = Mutex::new(String::new());
+        let seen = Mutex::new((0, 0));
+        let end = wb
+            .review_ai("demo".into(), None, |event| match event {
+                ReviewAiEvent::Control { control_id } => *lock(&control) = control_id.to_owned(),
+                ReviewAiEvent::Queue(AiReviewEvent::Progress { done, total, .. }) => {
+                    *lock(&seen) = (done, total);
+                    if done >= 200 {
+                        let _ = wb.pause_job(&lock(&control));
+                    }
+                }
+                ReviewAiEvent::Queue(_) => {}
+            })
+            .await
+            .unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!((end.failed, end.reviewed + end.left), (24, 476));
+        assert!(end.left > 0 && end.stopped.is_none());
+        assert_eq!(*lock(&seen), (end.reviewed + 24, 500));
+        assert_eq!(server.take_lines().len(), end.reviewed);
 
-        // The first request asks once, with the whole queue's numbers: two
-        // reviewer calls in one run, and the merge after them.
-        wb.approve_queue("demo", [plus, plus], true, &queue, whole(), None, &emit)
-            .await
-            .unwrap();
-        assert_eq!(
-            lock(&shell.asked)[0].1,
-            "Review 30 lines with qwen-plus?\ndashscope/qwen-plus · 2 requests · Price unknown\nMerge reviews dashscope/qwen-plus · 1 requests · Price unknown"
-        );
-        // The rest of the queue goes on the token without asking.
-        wb.approve_queue(
-            "demo",
-            [plus, plus],
-            false,
-            &queue[24..],
-            whole(),
-            Some(last()),
-            &emit,
-        )
-        .await
-        .unwrap();
-        assert_eq!((shell.asked(), lock(&tokens).len()), (1, 1));
-        // The approval covers each row once.
-        wb.0.review_approvals.sent("demo", &queue[..24]);
-        wb.approve_queue(
-            "demo",
-            [plus, plus],
-            false,
-            &queue[..1],
-            whole(),
-            Some(last()),
-            &emit,
-        )
-        .await
-        .unwrap();
-        assert_eq!(shell.asked(), 2);
-        // A new queue asks again.
-        wb.approve_queue(
-            "demo",
-            [plus, plus],
-            false,
-            &queue[..1],
-            whole(),
-            None,
-            &emit,
-        )
-        .await
-        .unwrap();
-        assert_eq!(shell.asked(), 3);
-        // So does another model, even with the queue's token, a merge
-        // model included.
-        let max = wb.resolve_model("dashscope/qwen-max").unwrap();
-        let max = one(&max);
-        wb.approve_queue(
-            "demo",
-            [plus, max],
-            true,
-            &queue,
-            whole(),
-            Some(last()),
-            &emit,
-        )
-        .await
-        .unwrap();
-        assert_eq!(shell.asked(), 4);
-        assert!(
-            lock(&shell.asked)[3]
-                .1
-                .ends_with("Merge reviews dashscope/qwen-max · 1 requests · Price unknown")
-        );
-        // A restart forgets every approval.
-        let restarted = native(&root, shell.clone());
-        restarted
-            .approve_queue(
-                "demo",
-                [plus, max],
-                true,
-                &queue,
-                whole(),
-                Some(last()),
-                &emit,
-            )
-            .await
-            .unwrap();
-        assert_eq!((shell.asked(), lock(&tokens).len()), (5, 5));
-        // Local models never ask; a paid merge model behind a local reviewer
-        // asks when the queue needs a merge, and only then.
-        let local = Model::unlisted("lm-studio", "reviewer", Protocol::OpenAiCompletions, "");
-        let local = one(&local);
-        restarted
-            .approve_queue("demo", [local, local], true, &queue, whole(), None, &emit)
-            .await
-            .unwrap();
-        assert_eq!((shell.asked(), lock(&tokens).len()), (5, 5));
-        restarted
-            .approve_queue(
-                "demo",
-                [local, max],
-                false,
-                &queue[..1],
-                queue[..3].to_vec(),
-                None,
-                &emit,
-            )
-            .await
-            .unwrap();
-        assert_eq!((shell.asked(), lock(&tokens).len()), (5, 5));
-        restarted
-            .approve_queue(
-                "demo",
-                [local, max],
-                false,
-                &queue[..1],
-                whole(),
-                None,
-                &emit,
-            )
-            .await
-            .unwrap();
-        assert_eq!(shell.asked(), 6);
-        assert!(
-            lock(&shell.asked)[5]
-                .1
-                .contains("lm-studio/reviewer · 2 requests · Local · $0")
-        );
+        // After a restart the suggestions are there, and only the rest goes.
+        drop(wb);
+        server.answers(Answer::Echo);
+        let wb = open(&root, &server, "custom/fixture", confirm).await;
+        let kept = wb.review_ai_saved("demo".into()).await.unwrap().unwrap();
+        assert_eq!(kept.preview.changes.len(), end.reviewed);
+        let rest = wb.review_ai("demo".into(), None, |_| {}).await.unwrap();
+        assert_eq!((rest.reviewed, rest.failed), (500 - end.reviewed, 0));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        let sent = server.take_lines();
+        assert_eq!(sent.len(), rest.reviewed);
+        assert!(kept.rows.iter().all(|id| !sent.contains(&id.key)));
+
+        // Both queues' suggestions apply at once.
+        let all = wb.review_ai_saved("demo".into()).await.unwrap().unwrap();
+        let rows: Vec<_> = (0..500).map(row).collect();
+        let batch = wb.review_commit("demo".into(), all.preview, rows);
+        assert_eq!(batch.await.unwrap().rows, 500);
+        assert!(wb.review_ai_saved("demo".into()).await.unwrap().is_none());
+        // No later start finds anything to pay for.
+        assert!(wb.review_ai("demo".into(), None, |_| {}).await.is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
-    async fn a_paid_model_the_question_did_not_name_asks_again() {
+    async fn only_a_paid_model_the_queue_calls_asks() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let shell = Prompts::new(true);
@@ -869,97 +677,26 @@ mod tests {
         })
         .await
         .unwrap();
-        // Between two halves of 20, a line no request can carry: two runs
-        // of one call each, and no merge.
-        let job = flagged_job(&wb, &root.join("pack"), 40);
-        let huge = "Once upon a time. ".repeat(2_000);
-        let mut entries: Vec<Value> = (0..40).map(|n| json!({"file":"demo.json","key":row(n).key,"source_text":"Hello %s","translated_text":"안녕","status":"failed","errors":["Missing argument"]})).collect();
-        entries.insert(
-            20,
-            json!({"file":"demo.json","key":"menu.huge","source_text":huge,"translated_text":"옛날 옛적에","status":"failed","errors":[]}),
-        );
-        job.write_result(&json!({"job":"demo","entries":entries}))
-            .unwrap();
-        let mut queue: Vec<_> = (0..40).map(row).collect();
-        queue.insert(
-            20,
-            RowId {
-                key: "menu.huge".into(),
-                source_digest: source_digest(&huge),
-                ..row(0)
-            },
-        );
-        let tokens = Mutex::new(Vec::new());
-        let emit = |event: AiReviewApproval| lock(&tokens).push(event.approval);
-        let last = || *lock(&tokens).last().unwrap();
-        let [plus, max, turbo] = ["qwen-plus", "qwen-max", "qwen-turbo"]
-            .map(|id| wb.resolve_model(&format!("dashscope/{id}")).unwrap());
-        let (plus, turbo) = (one(&plus), one(&turbo));
-        wb.approve_queue(
-            "demo",
-            [plus, turbo],
-            false,
-            &queue[..20],
-            queue.clone(),
-            None,
-            &emit,
-        )
-        .await
-        .unwrap();
+        let local = Model::unlisted("lm-studio", "reviewer", Protocol::OpenAiCompletions, "");
+        let max = wb.resolve_model("dashscope/qwen-max").unwrap();
+        let (local, max) = (one(&local), one(&max));
+        let alone = AiReviewCalls {
+            rows: 3,
+            reviews: vec![2_000],
+            merges: Vec::new(),
+        };
+        let merging = AiReviewCalls {
+            rows: 30,
+            reviews: vec![10_000, 5_000],
+            merges: vec![3_000],
+        };
+        wb.approve_review([local, local], &merging).await.unwrap();
+        wb.approve_review([local, max], &alone).await.unwrap();
+        assert_eq!(shell.asked(), 0);
+        wb.approve_review([local, max], &merging).await.unwrap();
         assert_eq!(
             lock(&shell.asked)[0].1,
-            "Review 41 lines with qwen-plus?\ndashscope/qwen-plus · 2 requests · Price unknown"
-        );
-        // The reviewer's chain gained a fallback since: that answer does not
-        // cover it, and the next question names it with its price.
-        let chain = [plus[0].clone(), max];
-        wb.approve_queue(
-            "demo",
-            [&chain, turbo],
-            false,
-            &queue[..20],
-            queue.clone(),
-            Some(last()),
-            &emit,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            lock(&shell.asked)[1].1,
-            "Review 41 lines with qwen-plus?\ndashscope/qwen-plus · 2 requests · Price unknown\nFallback dashscope/qwen-max · Price unknown"
-        );
-        // Named, it goes on the token.
-        wb.approve_queue(
-            "demo",
-            [&chain, turbo],
-            false,
-            &queue[..20],
-            queue.clone(),
-            Some(last()),
-            &emit,
-        )
-        .await
-        .unwrap();
-        assert_eq!(shell.asked(), 2);
-        // With the long line fixed, the 40 make one run that merges: the
-        // merge model no question named asks first.
-        queue.remove(20);
-        wb.approve_queue(
-            "demo",
-            [&chain, turbo],
-            true,
-            &queue,
-            queue.clone(),
-            Some(last()),
-            &emit,
-        )
-        .await
-        .unwrap();
-        assert_eq!(shell.asked(), 3);
-        assert!(
-            lock(&shell.asked)[2]
-                .1
-                .ends_with("\nMerge reviews dashscope/qwen-turbo · 1 requests · Price unknown")
+            "Review 30 lines with reviewer?\nlm-studio/reviewer · 2 requests · Local · $0\nMerge reviews dashscope/qwen-max · 1 requests · Price unknown"
         );
     }
 
@@ -979,10 +716,7 @@ mod tests {
             .insert(Role::ReviewModel, vec!["dashscope/qwen-max".into()]);
         wb.save_settings(settings).await.unwrap();
         flagged_job(&wb, &root.join("pack"), 1);
-        let error = wb
-            .review_ai("demo".into(), vec![row(0)], vec![row(0)], None, |_| {})
-            .await
-            .unwrap_err();
+        let error = wb.review_ai("demo".into(), None, |_| {}).await.unwrap_err();
         assert_eq!(error, "Cancelled by the user.");
         assert_eq!(
             lock(&shell.asked)[0].1,
@@ -1050,8 +784,13 @@ mod tests {
             .insert(Role::ReviewModel, vec!["ollama/standby".into()]);
         wb.save_settings(settings).await.unwrap();
         flagged_job(&wb, &pack, 1);
-        let (review, (refused, answered)) = tokio::join!(
-            wb.review_ai("demo".into(), vec![row(0)], vec![row(0)], None, |_| {}),
+        let found = Mutex::new(None);
+        let (end, (refused, answered)) = tokio::join!(
+            wb.review_ai("demo".into(), None, |event| {
+                if let ReviewAiEvent::Queue(AiReviewEvent::Found { review }) = event {
+                    *lock(&found) = Some(review.clone());
+                }
+            }),
             async {
                 let refused = answer_once(&listener, 402, "insufficient credit").await;
                 let answered = answer_once(
@@ -1063,7 +802,8 @@ mod tests {
                 (refused, answered)
             },
         );
-        let review = review.unwrap();
+        assert!(end.unwrap().stopped.is_none());
+        let review = lock(&found).take().unwrap();
         assert!(refused.contains("\"reviewer\"") && answered.contains("\"standby\""));
         assert_eq!(review.model, "ollama/reviewer");
         assert_eq!(review.preview.changes[0].after, "안녕 %s");
@@ -1123,54 +863,6 @@ mod tests {
                 to: "ollama/standby".into(),
                 cause: SwitchCause::Unconnected,
             }]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_queue_is_counted_in_the_order_it_is_sent() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let shell = Prompts::new(true);
-        let wb = native(&root, shell.clone());
-        wb.save_settings(Settings {
-            ui_locale: "en".into(),
-            ..Settings::default()
-        })
-        .await
-        .unwrap();
-        let job = flagged_job(&wb, &root.join("pack"), 24);
-        // Listed first: a row whose answer alone fills a reviewer call.
-        let source = "Once upon a time. ".repeat(200);
-        let mut entries = vec![
-            json!({"file":"demo.json","key":"menu.long","source_text":source,"translated_text":"옛날 옛적에. ".repeat(500),"status":"failed","errors":[]}),
-        ];
-        entries.extend((0..24).map(|n| json!({"file":"demo.json","key":row(n).key,"source_text":"Hello %s","translated_text":"안녕","status":"failed","errors":["Missing argument"]})));
-        job.write_result(&json!({"job":"demo","entries":entries}))
-            .unwrap();
-        let long = RowId {
-            key: "menu.long".into(),
-            source_digest: source_digest(&source),
-            ..row(0)
-        };
-        // The window sends it between the others, so it splits their chunk.
-        let mut queue: Vec<_> = (0..24).map(row).collect();
-        queue.insert(12, long);
-        let plus = wb.resolve_model("dashscope/qwen-plus").unwrap();
-        let ignore = |_: AiReviewApproval| {};
-        wb.approve_queue(
-            "demo",
-            [one(&plus), one(&plus)],
-            true,
-            &queue,
-            queue.clone(),
-            None,
-            &ignore,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            lock(&shell.asked)[0].1,
-            "Review 25 lines with qwen-plus?\ndashscope/qwen-plus · 3 requests · Price unknown\nMerge reviews dashscope/qwen-plus · 1 requests · Price unknown"
         );
     }
 

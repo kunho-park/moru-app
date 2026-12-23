@@ -1,12 +1,14 @@
 import { chatCopy, type ChatWord } from './chatCopy';
 import {
   basename, errorDetail,
-  type ExportOptions, type Job, type LanguagePair, type ReviewPreview, type ReviewRow, type ReviewTerm, type Scan, type ToolReply, type Withheld,
+  type ExportOptions, type Job, type LanguagePair, type ReviewPreview, type ReviewRow, type ReviewTerm, type Scan, type ToolReply,
+  type LeftOut, type Scope, type ScopeUnit, type Withheld,
 } from './ipc';
 import { matchingPacks } from './packIntent';
 import { chatgptProvider, hasBatchRoute, isLocalProvider } from './providers';
 import type { ReviewDesk } from './ReviewDesk.svelte';
 import { blocked } from './reviewText';
+import { findUnits, kindRows, kindWords, pickKind, pickUnit, textKinds, unitName, unitRows } from './scope';
 import type { JobRun } from './run.svelte';
 import { estimate, unpricedApi, jobName, type SettingsPage, type Thread, type WorkbenchState } from './state.svelte';
 import { withheldCount } from './withheld';
@@ -147,7 +149,7 @@ function checkFacts(scan: Scan) {
   return {
     source: scan.source, target: scan.target, files: scan.files, lines: scan.entries, translated: scan.existing,
     left: scan.pending, unsupported_files: scan.unsupported.length, manual_review: scan.manual_review.length,
-    minecraft: scan.minecraft_version,
+    minecraft: scan.minecraft_version, left_out: scan.left_out?.files ? scan.left_out : undefined,
   };
 }
 
@@ -162,7 +164,10 @@ function jobFacts(wb: WorkbenchState, job: Job) {
   return {
     name: jobName(job), state: wb.jobStatus(job), source: job.source, target: job.target, model: job.model,
     version: job.instance?.version ?? null, published: job.publication ? !job.publication.changed || 'changed since' : false,
-    example: job.is_example || undefined, scripted: job.is_mock || undefined,
+    example: job.is_example || undefined, scripted: job.is_mock || undefined, left_out: job.left_out?.files ? job.left_out : undefined,
+    waits_for: job.pause?.reason,
+    ai_review: wb.reviewDesk?.id === job.id && wb.reviewDesk.aiRun ? { done: wb.reviewDesk.aiRun.done, total: wb.reviewDesk.aiRun.total } : undefined,
+    resumes_by_itself: job.auto_resume?.at_ms ? new Date(job.auto_resume.at_ms).toISOString() : undefined,
   };
 }
 
@@ -264,6 +269,19 @@ function resolveRows(desk: ReviewDesk, refs: readonly RowRef[]): ReviewRow[] | s
 
 function refs(value: unknown): RowRef[] | null {
   return Array.isArray(value) ? value.filter((row): row is RowRef => typeof row?.file === 'string' && typeof row?.key === 'string') : null;
+}
+
+/** The pack a message is about, by mod and kind, with what is left out of it; a string says why there is none. */
+async function contents(wb: WorkbenchState, turn: Turn): Promise<{ units: ScopeUnit[]; scope: Scope } | string> {
+  if (!turn.job) {
+    const scan = wb.checked;
+    if (!scan) return turn.folder ? 'Check the pack first with check_pack.' : noPack;
+    return { units: scan.units ?? [], scope: scan.scope ?? {} };
+  }
+  const job = wb.jobs.find(item => item.id === turn.job);
+  if (!job) return noJob;
+  if (wb.jobRunning(job)) return 'The job is running. What it translates can change once it pauses or finishes.';
+  return wb.jobScope(job.id);
 }
 
 /** Run one tool call of `turn`; any throw becomes the failure the model reads. */
@@ -484,35 +502,44 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       return desk.problem ? failed(desk.problem) : declined;
     }
     case 'ai_review': {
+      const running = wb.reviewDesk?.id === turn.job ? wb.reviewDesk : null;
+      if (args.stop === true) {
+        if (!running?.aiRun) return failed('No AI review of this job is running.');
+        await running.stopAI();
+        return done({ stopping: true, note: 'Requests already sent come back first; every finished suggestion is kept.' });
+      }
       const desk = await deskFor(wb, turn);
       if (typeof desk === 'string') return failed(desk);
       if (!job || job.is_mock) return failed('A scripted test job cannot send rows to a model.');
       const model = wb.settings?.review_model || wb.settings?.translate_model || job.model;
       const picked = refs(args.rows);
+      desk.selection.clear();
       if (picked) {
         const rows = resolveRows(desk, picked);
         if (typeof rows === 'string') return failed(rows);
-        desk.selection.clear();
         for (const row of rows) desk.select(row, true);
-        desk.requestAI();
-      } else if (!desk.aiQueue || desk.aiDone >= desk.aiTotal) {
-        desk.selection.clear();
-        desk.requestAI();
       }
+      desk.requestAI();
       if (!desk.aiNext.length) {
         desk.aiConsent = false;
         return done({ reviewed: 0, note: 'No failed or warning rows are waiting for AI review.' });
       }
       wb.doCommand('review');
-      await desk.reviewAI(model);
-      const result = desk.aiResult;
-      if (!result) return desk.aiError ? failed(desk.aiError) : declined;
+      const finished = desk.reviewAI(model);
+      // Once the person approved, a long review goes on without this message.
+      let approved: number | null = null;
+      while (desk.aiRun && (approved === null || Date.now() - approved < 45_000)) {
+        if (desk.aiRun.control) approved ??= Date.now();
+        await Promise.race([finished, wait(250)]);
+      }
+      const { aiRun: run, aiEnd: end } = desk;
+      if (!run && !end) return desk.aiError ? failed(desk.aiError) : declined;
       const suggestions = Object.fromEntries([...desk.aiGroups].map(([category, changes]) => [category, changes.length]));
-      const total = Object.values(suggestions).reduce((sum, n) => sum + n, 0);
-      card.summary = count('proposed', total);
+      card.summary = count('proposed', Object.values(suggestions).reduce((sum, n) => sum + n, 0));
       return done({
-        model: result.model, reviewed: desk.aiAttempted, suggestions, unchanged: result.findings.filter(finding => !finding.changed).length,
-        left: desk.aiTotal - desk.aiDone, where: 'The review panel shows the suggestions; the person applies them there.',
+        model: desk.aiModel, running: Boolean(run), reviewed: end ? end.reviewed : run!.done - run!.failed, failed: (end ?? run!).failed,
+        left: end ? end.left : run!.total - run!.done, stopped_by: end?.stopped?.reason, suggestions,
+        where: 'The review panel shows the suggestions; the person applies them there.',
       });
     }
     case 'glossary_terms': {
@@ -604,6 +631,44 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       if (turn.stopped) return failed(stoppedFor[turn.stopped]);
       card.summary = answer ?? t.skipped;
       return done(answer === null ? { answer: null, note: 'The person skipped the question.' } : { answer });
+    }
+    case 'pack_contents': {
+      const pack = await contents(wb, turn);
+      if (typeof pack === 'string') return failed(pack);
+      const query = text(args.query)?.trim().toLocaleLowerCase();
+      const rows = unitRows(pack.units, pack.scope)
+        .filter(({ unit }) => !query || [unitName(unit), unit.root, ...unit.ids].some(name => name.toLocaleLowerCase().includes(query)));
+      card.summary = count('mods', rows.length);
+      return done({
+        total: rows.length,
+        mods: rows.slice(0, 40).map(({ unit, lines, existing, out }) => ({
+          id: unit.ids[0] ?? unit.root, name: unitName(unit), lines, already_translated: existing, left_out: out === 'none' ? undefined : out,
+        })),
+        kinds: kindRows(pack.units, pack.scope).map(({ kind, lines, existing, out }) => (
+          { kind, lines, already_translated: existing, left_out: out === 'none' ? undefined : out })),
+      });
+    }
+    case 'leave_out': {
+      const pack = await contents(wb, turn);
+      if (typeof pack === 'string') return failed(pack);
+      const names = Array.isArray(args.mods) ? args.mods.filter((name): name is string => typeof name === 'string') : [];
+      const kinds = textKinds.filter(kind => Array.isArray(args.kinds) && args.kinds.includes(kind));
+      const { found, unknown } = findUnits(pack.units, names);
+      if (unknown.length) return failed(`Not in this pack: ${unknown.slice(0, 5).join(', ')}. pack_contents finds its mods.`);
+      const out = args.put_back !== true;
+      let { scope } = pack;
+      for (const unit of found) scope = pickUnit(pack.units, scope, unit, out);
+      for (const kind of kinds) scope = pickKind(scope, kind, out);
+      const stale = gone();
+      if (stale) return stale;
+      let left: LeftOut | undefined;
+      if (job) left = (await wb.setJobScope(job.id, scope)).left_out;
+      else {
+        if (!await wb.leaveOut(scope)) return failed(wb.notice?.detail ?? 'The choice was not kept.');
+        left = wb.checked?.left_out;
+      }
+      card.summary = wb.text.leftOut.replace('{n}', wb.number(left?.lines ?? 0));
+      return done({ left_out: left, lines_to_translate: job ? undefined : wb.checked?.pending });
     }
     default:
       return failed(`The app has no tool named ${card.tool}.`);
@@ -706,6 +771,11 @@ export function cardDetail(wb: WorkbenchState, card: ToolCard): string | null {
     case 'retranslate_rows': case 'ai_review':
       return Array.isArray(args.rows) ? t.lines.replace('{n}', wb.number(args.rows.length)) : filter;
     case 'add_term': return `${quote(args.source)} → ${quote(args.target)}`;
+    case 'pack_contents': return quote(args.query);
+    case 'leave_out': return [
+      ...Array.isArray(args.mods) ? args.mods.map(name => clip(text(name), 60)) : [],
+      ...textKinds.filter(kind => Array.isArray(args.kinds) && args.kinds.includes(kind)).map(kind => wb.text[kindWords[kind]]),
+    ].join(' · ');
     case 'open_window': {
       const names: Record<string, string> = {
         review: wb.text.review, export: wb.text.export, publish: wb.text.publish, account: wb.text.account,
@@ -723,7 +793,7 @@ const labels: Record<string, ChatWord> = {
   list_rows: 'list_rows', propose_edits: 'propose_edits', propose_replace: 'propose_replace',
   retranslate_rows: 'retranslate_rows', ai_review: 'ai_review', glossary_terms: 'glossary_terms', add_term: 'add_term',
   open_window: 'open_window', export: 'export', publish: 'publish', ask_person: 'ask_person',
-  apply_to_instance: 'apply_to_instance', undo_apply: 'undo_apply',
+  apply_to_instance: 'apply_to_instance', undo_apply: 'undo_apply', pack_contents: 'pack_contents', leave_out: 'leave_out',
 };
 
 /** The tool's name in the person's language. */

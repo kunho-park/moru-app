@@ -462,7 +462,7 @@ async fn worker_replies_follow_the_actual_request_not_the_last_active_file() {
     assert_eq!(right["samples"][0]["source"], "A garden gate");
     assert_eq!(refused["request_id"], right["request_id"]);
     assert_eq!(refused["status"], "error");
-    assert_eq!(refused["reason"], "quota");
+    assert_eq!(refused["reason"], "credit");
     assert_eq!(refused["samples"], serde_json::json!([]));
     assert_eq!(partial["request_id"], left["request_id"]);
     assert_eq!(partial["status"], "partial");
@@ -781,7 +781,7 @@ async fn quota_errors_pause_with_the_providers_resume_time() {
     let model = Arc::new(ScriptedModel::new("test/broke", |_: &Messages| {
         Reply::error(
             Some(429),
-            "insufficient_quota: You exceeded your current quota. Please retry in 37s.",
+            "You have hit your usage limit. Try again in 37 minutes.",
         )
     }));
     let control = JobControl::new();
@@ -807,13 +807,189 @@ async fn quota_errors_pause_with_the_providers_resume_time() {
     };
     assert_eq!(pause.reason, PauseReason::Quota);
     let resume_at = pause.resume_at_ms.unwrap();
-    assert!(resume_at >= before + 37_000 && resume_at <= now_ms() + 37_000);
+    let wait = 37 * 60_000;
+    assert!(resume_at >= before + wait && resume_at <= now_ms() + wait);
     // The account is out: nothing else was tried, nothing marked failed.
     assert_eq!(model.requests().len(), 1);
     assert_eq!(outcome.stats.failed_entries, 0);
     let record = JobDir::open(dir.path(), &job.record.id).unwrap().record;
     assert_eq!(record.state, JobState::Paused);
     assert_eq!(record.pause.unwrap().reason, PauseReason::Quota);
+}
+
+fn throttled(wait_ms: u64) -> Reply {
+    Reply::error(
+        Some(429),
+        format!("rate_limit_error: exceeds the rate limit per minute retry-after-ms={wait_ms}"),
+    )
+}
+
+fn quest_file(lines: impl Iterator<Item = String>) -> Vec<LaneFile> {
+    vec![LaneFile {
+        path: "kubejs/assets/quests/lang/en_us.json".into(),
+        handler: "language".into(),
+        namespace: "quests".into(),
+        source: lines
+            .enumerate()
+            .map(|(n, line)| (format!("quest.line.{n}"), line))
+            .collect(),
+        existing: IndexMap::new(),
+    }]
+}
+
+async fn run_quests(
+    files: &[LaneFile],
+    model: &ScriptedModel,
+    max_concurrent: usize,
+    events: &(dyn Fn(&LaneEvent) + Send + Sync),
+) -> moru_translate::LaneOutcome {
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "ja_jp"),
+        options: JobOptions {
+            max_concurrent,
+            batch_size: 2,
+            ..plain_options()
+        },
+        transport: quick_transport(),
+        session: "s".to_owned(),
+    };
+    let (control, terms) = (JobControl::new(), StaticTerms::default());
+    let lane = Lane::new(&config, model, &terms, None, &control, events, None, None);
+    lane.run(files).await
+}
+
+/// An account that takes three calls a window, as a new one's low rate
+/// limit does.
+#[tokio::test]
+async fn a_low_rate_limit_slows_the_run_and_every_line_is_translated() {
+    let window = Duration::from_millis(40);
+    let taken: Mutex<Vec<std::time::Instant>> = Mutex::default();
+    let model = ScriptedModel::new("test/new-account", move |messages: &Messages| {
+        let mut taken = taken.lock().unwrap();
+        taken.retain(|at| at.elapsed() < window);
+        if taken.len() == 3 {
+            return throttled(10);
+        }
+        taken.push(std::time::Instant::now());
+        echo(messages)
+    });
+    let paces = Mutex::new(Vec::new());
+    let events = |event: &LaneEvent| {
+        if let LaneEvent::Throttled { until_ms, at_once } = event {
+            paces.lock().unwrap().push((until_ms.is_some(), *at_once));
+        }
+    };
+    let files = quest_file((0..60).map(|n| format!("Bring {n} logs")));
+    let outcome = run_quests(&files, &model, 8, &events).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert_eq!(outcome.stats.translated_entries, 60, "{:?}", outcome.stats);
+
+    // Slower with each burst it refused, and told so; it never ran at full
+    // speed into the limit call after call.
+    let paces = paces.into_inner().unwrap();
+    assert_eq!(paces[0], (true, 4), "{paces:?}");
+    assert!(paces.contains(&(true, 1)), "{paces:?}");
+    assert!(paces.iter().any(|(waiting, _)| !waiting), "{paces:?}");
+    let sent = user_messages(&model);
+    let batches: HashSet<_> = sent.iter().collect();
+    assert_eq!(batches.len(), 30);
+    assert!(sent.len() < 90, "{} calls", sent.len());
+}
+
+/// A batch whose answer dropped a placeholder: the repair is refused once.
+fn refusing_the_first_repair(refusal: Reply) -> ScriptedModel {
+    let repairs = Mutex::new(0);
+    ScriptedModel::new("test/repair", move |messages: &Messages| {
+        let fields = user_fields(&messages.user);
+        if let Some(entries) = fields.get("entries") {
+            let entries: IndexMap<String, String> = serde_json::from_str(entries).unwrap();
+            let answers: IndexMap<String, String> = entries
+                .into_iter()
+                .map(|(key, value)| (key, format!("訳 {}", drop_first_token(&value))))
+                .collect();
+            return Reply::text(json!({ "translations": answers }).to_string());
+        }
+        let mut repairs = repairs.lock().unwrap();
+        *repairs += 1;
+        if *repairs == 1 {
+            return refusal.clone();
+        }
+        Reply::text(json!({ "fixed_translation": format!("訳 {}", fields["source"]) }).to_string())
+    })
+}
+
+fn batches_sent(model: &ScriptedModel) -> usize {
+    user_messages(model)
+        .iter()
+        .filter(|user| user_fields(user).contains_key("entries"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_throttled_repair_waits_and_keeps_its_batchs_answers() {
+    let files = quest_file(
+        ["Bring %s logs", "Find a village"]
+            .map(String::from)
+            .into_iter(),
+    );
+    let model = refusing_the_first_repair(throttled(5));
+    let outcome = run_quests(&files, &model, 1, &|_| {}).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert_eq!(outcome.stats.translated_entries, 2, "{:?}", outcome.entries);
+    assert_eq!(batches_sent(&model), 1);
+}
+
+#[tokio::test]
+async fn an_account_out_of_credit_mid_repair_keeps_the_lines_it_paid_for() {
+    let files = quest_file(
+        ["Bring %s logs", "Find a village"]
+            .map(String::from)
+            .into_iter(),
+    );
+    let model = refusing_the_first_repair(Reply::error(
+        Some(400),
+        "Your credit balance is too low to access the Anthropic API.",
+    ));
+    let outcome = run_quests(&files, &model, 1, &|_| {}).await;
+    let Stop::Paused(pause) = &outcome.stop else {
+        panic!("not paused: {:?}", outcome.stop);
+    };
+    assert_eq!(
+        (pause.reason, pause.resume_at_ms),
+        (PauseReason::Credit, None)
+    );
+    assert_eq!(outcome.stats.translated_entries, 1, "{:?}", outcome.entries);
+    assert_eq!(outcome.stats.pending_entries, 1);
+    assert_eq!(model.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_sign_in_refused_mid_run_pauses_instead_of_failing_the_rest() {
+    let files = quest_file((0..10).map(|n| format!("Bring {n} logs")));
+    let calls = Mutex::new(0);
+    let model = ScriptedModel::new("test/expired", move |messages: &Messages| {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        if *calls <= 2 {
+            echo(messages)
+        } else {
+            Reply::error(Some(401), "signin-expired: Sign in with ChatGPT again")
+        }
+    });
+    let outcome = run_quests(&files, &model, 1, &|_| {}).await;
+    let Stop::Paused(pause) = &outcome.stop else {
+        panic!("not paused: {:?}", outcome.stop);
+    };
+    assert_eq!(
+        (pause.reason, pause.resume_at_ms),
+        (PauseReason::AccountRefused, None)
+    );
+    // The app's own code for what is wrong stays; a provider's words never do.
+    assert_eq!(pause.detail, "signin-expired");
+    assert_eq!(outcome.stats.translated_entries, 4);
+    assert_eq!(outcome.stats.failed_entries, 0);
+    assert_eq!(outcome.stats.pending_entries, 6);
+    assert_eq!(model.requests().len(), 3);
 }
 
 #[tokio::test]
@@ -829,7 +1005,7 @@ async fn throttling_that_never_lifts_pauses_resumably() {
         },
         // Backoff 5 ms then 10 ms: the third refusal comes after the window.
         transport: TransportPolicy {
-            capacity_give_up: Duration::from_millis(8),
+            throttle_give_up: Duration::from_millis(8),
             ..quick_transport()
         },
         session: "s".to_owned(),
@@ -848,7 +1024,8 @@ async fn throttling_that_never_lifts_pauses_resumably() {
         panic!("not paused: {:?}", outcome.stop);
     };
     assert_eq!(pause.reason, PauseReason::RateLimit);
-    assert!(pause.resume_at_ms.is_some());
+    // No wait it named came true, so there is no time to promise.
+    assert_eq!(pause.resume_at_ms, None);
     // Retried the same batch with backoff, never split, nothing failed.
     let users = user_messages(&model);
     assert!(users.len() >= 2 && users.iter().all(|u| *u == users[0]));

@@ -114,6 +114,7 @@ pub(super) async fn run(
 
     let this = wb.clone();
     let job_data = data.clone();
+    let left_out = scan.left_out.clone();
     let job = blocking(move || {
         paths::validate_data(&job_data)?;
         let mut job = if resume {
@@ -127,6 +128,7 @@ pub(super) async fn run(
             create_job(&job_data, record, example, mock_digest.as_deref())?
         };
         job.record.options.no_tm |= no_tm;
+        job.record.options.left_out = left_out;
         Ok(job)
     })
     .await?;
@@ -418,7 +420,7 @@ impl Input {
                     .take()
                     .or_else(|| minecraft_version::detect(&source))
             };
-            Scan::from_result(&scan, version)
+            Scan::from_result(&scan, version, record.options.scope.as_ref())
         };
         check_cancel(cancel)?;
         if !scan.files.iter().any(|file| !file.source.is_empty()) {

@@ -5,14 +5,18 @@ use moru_core::glossary::store::RunGlossary;
 use moru_core::handlers::{Handler, handler_for};
 use moru_core::output::RowRule;
 use moru_core::placeholder::{self, ProtectedText};
+use moru_llm::{AssistantMessage, StopReason};
 
-use crate::lane::{answer_refusals, glossary_section};
-use crate::model::TranslationModel;
+use crate::job::{JobControl, PauseReason};
+use crate::lane::{TransportPolicy, answer_refusals, glossary_section};
+use crate::limiter::AdaptiveLimiter;
+use crate::model::{BoxFuture, TranslationModel};
 use crate::prompt::{Prompts, Tier, style_directives};
 use crate::rules::LabelRules;
 use crate::terms::Ledger;
 use crate::terms::ledger::LedgerView;
-use crate::translator::{CallError, Translator};
+use crate::throttle;
+use crate::translator::{CallError, Pace, Translator};
 
 use super::storage::{BaseFiles, BaseRow, Snapshot};
 use super::{RetranslateFailure, ReviewError, ReviewPreview, RowId, change, matching_row};
@@ -97,6 +101,32 @@ fn batch_entries(rows: &IndexMap<&str, Candidate<'_>>) -> Entries {
         .collect()
 }
 
+/// Calls one after another, at the pace a busy provider asks for. Whoever
+/// stops the retranslation drops it, wait and all.
+struct InTurn {
+    limiter: AdaptiveLimiter,
+    policy: TransportPolicy,
+    control: JobControl,
+}
+
+impl Pace for InTurn {
+    fn readmit(&self, retry_after_ms: Option<u64>) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let permit = self.limiter.acquire().await;
+            throttle::readmit(
+                &self.limiter,
+                permit,
+                retry_after_ms,
+                &self.policy,
+                &self.control,
+                &|_| {},
+            )
+            .await
+            .is_ok()
+        })
+    }
+}
+
 /// Retranslate the selected rows as the lane would: the job's glossary,
 /// label rules and term decisions in every prompt, and the label heads put
 /// back after.
@@ -123,7 +153,17 @@ pub(super) async fn preview(
     let prompts = Prompts::new(Tier::of_model(&model_id), &record.source, &record.target);
     let options = &record.options;
     let style = style_directives(&record.target, options.speech_level, options.term_style);
-    let on_call = |_: &moru_llm::AssistantMessage| {};
+    let policy = TransportPolicy::default();
+    let pace = InTurn {
+        limiter: AdaptiveLimiter::new(1, 1, policy.backoff_base, policy.backoff_max),
+        policy,
+        control: JobControl::new(),
+    };
+    let on_call = |message: &AssistantMessage| {
+        if !matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
+            pace.limiter.record_success();
+        }
+    };
     let mut stopped: Option<String> = None;
     for (file, rows) in candidates {
         let rule = RowRule::of(file);
@@ -141,6 +181,7 @@ pub(super) async fn preview(
             session: &record.id,
             refusals: &refusals,
             on_call: &on_call,
+            pace: Some(&pace),
             together: false,
         };
         let handler = handler_for(file).unwrap_or(Handler::Language).name();
@@ -231,7 +272,14 @@ pub(super) async fn preview(
 
 fn call_error(error: CallError) -> String {
     match error {
-        CallError::Quota(pause) => format!("Model quota exhausted: {}", pause.detail),
+        CallError::Quota(pause) => {
+            let what = match pause.reason {
+                PauseReason::Credit => "credit exhausted",
+                PauseReason::AccountRefused => "account refused",
+                _ => "quota exhausted",
+            };
+            format!("Model {what}: {}", pause.detail)
+        }
         CallError::Transport { message, .. } => format!("Model request unavailable: {message}"),
         CallError::Output(message) => format!("Model response could not be read: {message}"),
         CallError::Aborted => "Model request was cancelled".to_owned(),

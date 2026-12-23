@@ -1347,6 +1347,204 @@ fn hardcoded_reading_stops_with_the_scan() {
 }
 
 #[test]
+fn each_mod_jar_with_text_comes_with_its_ids_and_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path().join("modpack");
+    let text = ("assets/demo/lang/en_us.json", LANG);
+    for (file, metadata) in [
+        (
+            "forge.jar",
+            (
+                "META-INF/mods.toml",
+                "[[mods]]\nmodId=\"twilightforest\"\ndisplayName=\"The Twilight Forest\"\n",
+            ),
+        ),
+        (
+            "fabric.jar",
+            ("fabric.mod.json", r#"{"id":"create","name":"${name}"}"#),
+        ),
+        ("bare.jar", ("notes.txt", "")),
+    ] {
+        zip(&modpack.join("mods").join(file), &[metadata, text]);
+    }
+    zip(
+        &modpack.join("mods/library.jar"),
+        &[("fabric.mod.json", r#"{"id":"library"}"#)],
+    );
+    let options = ScanOptions {
+        cache_dir: Some(tmp.path().join("cache")),
+    };
+    let scanner = Scanner::new("en_us", "ko_kr", &[]);
+    for _ in 0..2 {
+        let (result, _) = scanner.scan_with(&modpack, &options).unwrap();
+        let mods: Vec<(&str, &str, Option<&str>)> = result
+            .mods
+            .iter()
+            .map(|jar| (jar.path.as_str(), jar.ids[0].as_str(), jar.name.as_deref()))
+            .collect();
+        assert_eq!(
+            mods,
+            [
+                ("mods/bare.jar", "demo", None),
+                ("mods/fabric.jar", "create", None),
+                (
+                    "mods/forge.jar",
+                    "twilightforest",
+                    Some("The Twilight Forest")
+                ),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_mods_own_target_files_leave_only_the_lines_they_lack() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path();
+    zip(
+        &modpack.join("mods/forest-1.0.jar"),
+        &[
+            (
+                "assets/forest/lang/en_us.json",
+                r#"{"block.oak":"Oak","block.root":"Root"}"#,
+            ),
+            // Hand-edited: a comment, a link and a trailing comma at once.
+            (
+                "assets/forest/lang/ko_kr.json",
+                "{\n  // https://example.net/forest\n  \"block.oak\": \"참나무 // 숲\",\n  \"block.root\": \"뿌리\",\n}",
+            ),
+            (
+                "assets/forest_extra/lang/en_us.json",
+                r#"{"item.map":"Map","item.key":"Key"}"#,
+            ),
+            (
+                "assets/forest_extra/lang/ko_kr.json",
+                r#"{"item.map":"지도"}"#,
+            ),
+        ],
+    );
+    let result = scan(modpack, &[]);
+    let complete = result.target_entries(pair_for(
+        &result,
+        "mods/forest-1.0.jar!/assets/forest/lang/en_us.json",
+    ));
+    assert_eq!(complete["block.oak"], "참나무 // 숲");
+    assert_eq!(complete["block.root"], "뿌리");
+    let partial = result.target_entries(pair_for(
+        &result,
+        "mods/forest-1.0.jar!/assets/forest_extra/lang/en_us.json",
+    ));
+    assert_eq!(partial["item.map"], "지도");
+    assert!(!partial.contains_key("item.key"));
+}
+
+#[test]
+fn target_lines_in_always_on_folders_count_for_the_mods_they_translate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path();
+    zip(
+        &modpack.join("mods/demo.jar"),
+        &[
+            (
+                "assets/demo/lang/en_us.json",
+                r#"{"a":"Apple","b":"Bread","c":"Cake"}"#,
+            ),
+            (
+                "assets/demo/lang/en_us.lang",
+                "item.demo.wand.name=Wand\nitem.demo.rod.name=Rod\n",
+            ),
+        ],
+    );
+    write(
+        &modpack.join("kubejs/assets/demo/lang/ko_kr.json"),
+        r#"{"a":"사과","b":"빵"}"#,
+    );
+    write(
+        &modpack.join("resources/demo/lang/ko_kr.lang"),
+        "item.demo.wand.name=지팡이\n",
+    );
+    zip(
+        &modpack.join("resourcepacks/Patch.zip"),
+        &[("assets/demo/lang/ko_kr.json", r#"{"b":"식빵"}"#)],
+    );
+    options(&modpack.join("options.txt"), &["file/Patch.zip"]);
+    let result = scan(modpack, &[]);
+    let modern = result.target_entries(pair_for(
+        &result,
+        "mods/demo.jar!/assets/demo/lang/en_us.json",
+    ));
+    assert_eq!(modern["a"], "사과");
+    assert_eq!(modern["b"], "식빵", "a selected pack is above KubeJS");
+    assert!(!modern.contains_key("c"));
+    let legacy = result.target_entries(pair_for(
+        &result,
+        "mods/demo.jar!/assets/demo/lang/en_us.lang",
+    ));
+    assert_eq!(legacy["item.demo.wand.name"], "지팡이");
+    assert!(!legacy.contains_key("item.demo.rod.name"));
+}
+
+#[test]
+fn book_pages_in_a_selected_pack_are_the_mods_translation() {
+    const PAGE: &str = "assets/botania/patchouli_books/lexicon/en_us/entries/basics/pool.json";
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path();
+    let page = |name: &str, text: &str| {
+        format!(r#"{{"name":"{name}","pages":[{{"type":"patchouli:text","text":"{text}"}}]}}"#)
+    };
+    zip(
+        &modpack.join("mods/botania.jar"),
+        &[
+            (PAGE, &page("Mana Pool", "It stores mana.")),
+            (
+                "assets/ae2/ae2guide/index.md",
+                "# Start\n\nCables carry channels.\n",
+            ),
+        ],
+    );
+    let translated = PAGE.replace("en_us", "ko_kr");
+    zip(
+        &modpack.join("resourcepacks/Low.zip"),
+        &[
+            (&translated, &page("낮은 팩", "낮은 팩의 쪽이에요.")),
+            (
+                "assets/ae2/ae2guide/_ko_kr/index.md",
+                "# 시작\n\n케이블이 채널을 옮겨요.\n",
+            ),
+        ],
+    );
+    write(
+        &modpack.join("resourcepacks/High").join(&translated),
+        &page("마나 연못", "마나를 저장해요."),
+    );
+    let source = format!("mods/botania.jar!/{PAGE}");
+    let guide = "mods/botania.jar!/assets/ae2/ae2guide/index.md";
+    let work = |result: &ScanResult| {
+        result
+            .all_translation_pairs()
+            .map(|pair| pair.source_path.clone())
+            .collect::<BTreeSet<_>>()
+    };
+
+    // Installed but not selected: the game shows none of it.
+    let off = scan(modpack, &[]);
+    assert!(off.target_entries(pair_for(&off, &source)).is_empty());
+    assert!(work(&off).contains(guide));
+
+    options(&modpack.join("options.txt"), &["file/Low.zip", "file/High"]);
+    let on = scan(modpack, &[]);
+    let pair = pair_for(&on, &source);
+    assert_eq!(
+        pair.target_path.as_deref(),
+        Some(format!("resourcepacks/High/{translated}").as_str())
+    );
+    let existing = on.target_entries(pair);
+    assert_eq!(existing["name"], "마나 연못");
+    assert_eq!(existing["pages[0].text"], "마나를 저장해요.");
+    assert!(!work(&on).contains(guide));
+}
+
+#[test]
 fn guide_pages_already_in_the_target_language_are_not_work() {
     let tmp = tempfile::tempdir().unwrap();
     let modpack = tmp.path().join("modpack");

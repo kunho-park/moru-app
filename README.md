@@ -102,6 +102,8 @@ a chat model, `/` commands and a few fixed phrases such as `<pack> 번역해줘`
 - Once a pack is checked, the app asks moru.gg whether it is already translated into the target language. Only the pack's
   CurseForge id (or its launcher name), its version and the language are sent. A match replaces the start row with
   *On moru.gg · v1.11.0 · Files: 2 · Downloads: 1,234*; *Translate anyway* brings the start row back.
+- A job can leave out mods or kinds of text (*translate it without Create*), and lines a mod or a resource pack already
+  translates are never sent. A job remembers what it leaves out; put something back and only that is translated.
 - *Settings → Translation* sets new jobs' defaults: concurrent requests, batch size, repair passes, names first, translation
   memory, speech level, term style and short-line batching (up to 60 short strings from one file per request). While a
   translation runs, *Concurrent n / [− m +]* changes the ceiling at once.
@@ -128,6 +130,9 @@ a chat model, `/` commands and a few fixed phrases such as `<pack> 번역해줘`
   - Local models have no API charges. OpenRouter's [free variants](https://openrouter.ai/docs/guides/routing/model-variants/free)
     and [free router](https://openrouter.ai/docs/guides/routing/routers/free-router) count as free.
   - Anthropic and DeepSeek routes send the first batch alone so the prompt cache is written once, then fan out.
+- **Limits:** a rate limit only slows a job down. A used-up plan window or daily quota pauses it, and it goes on by itself
+  once the limit lifts, also after the app was closed, inside the budget and the parts you approved. Turn that off in the
+  settings or for one job. *Out of credit* is different: API credit is separate from a subscription and needs a top-up.
 - **Slow · Batch API:** with Anthropic or OpenAI API keys, the work can go through the provider's batch API at batch rates.
   A submission can take up to 24 hours. Pausing stops new submissions; batches already sent may still be billed, and *Resume*
   collects them. A submission whose reply was lost is looked up before anything is sent again.
@@ -136,11 +141,11 @@ a chat model, `/` commands and a few fixed phrases such as `<pack> 번역해줘`
 
 *Review* starts from failed and flagged lines. A translation its file can't take, such as a guidebook page that lost a link,
 counts as failed. Select rows to preview a replacement, apply a glossary change or ask the model for suggestions; apply all
-or only the ones you want, and undo restores the previous text. AI review checks up to 96 lines at a time in parallel parts
-of 24, and the *Merge reviews* model joins their suggestions. *Retranslate N failed lines* on the completion card
-retranslates only those lines and keeps the ones that pass validation. *Review → Unify names* picks one rendering per
-recurring name without a model call. Issues appear in the app's language, with placeholders as the source writes them
-(`%1$s`).
+or only the ones you want, and undo restores the previous text. AI review goes through every flagged line on one approval,
+and the *Merge reviews* model joins its suggestions. They are kept in the job as they arrive: stop it or close the app, and
+the next review sends only the lines that are left. *Retranslate N failed lines* on the completion card retranslates only
+those lines and keeps the ones that pass validation. *Review → Unify names* picks one rendering per recurring name without a
+model call. Issues appear in the app's language, with placeholders as the source writes them (`%1$s`).
 
 ### Export, apply and publish
 

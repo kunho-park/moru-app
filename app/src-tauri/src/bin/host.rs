@@ -13,6 +13,7 @@ use moru_desktop::{Environment, FolderPurpose, Settings, Shell, Workbench, loopb
 use moru_desktop::{PictureMode, PictureRegion, WorldChange};
 use moru_desktop::{PresetChoice, Role};
 use moru_desktop::{ProviderPage, ToolPickKind, ToolStream};
+use moru_translate::Scope;
 use moru_translate::review::{ManualEdit, ReviewFilter, ReviewPreview, ReviewTerm, RowId};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -243,7 +244,26 @@ enum Command {
         allow_upload: bool,
         #[serde(default)]
         slow: Option<bool>,
+        #[serde(default)]
+        scope: Option<Scope>,
     },
+    ScopePreview {
+        source: String,
+        target: String,
+        scope: Scope,
+    },
+    JobScope {
+        id: String,
+    },
+    SetJobScope {
+        id: String,
+        scope: Scope,
+    },
+    SetAutoResume {
+        id: String,
+        on: Option<bool>,
+    },
+    WatchAutoResume {},
     ResumeJob {
         id: String,
         #[serde(default)]
@@ -310,9 +330,14 @@ enum Command {
     },
     ReviewAi {
         id: String,
+        rows: Option<Vec<RowId>>,
+    },
+    ReviewAiSaved {
+        id: String,
+    },
+    ReviewAiDismiss {
+        id: String,
         rows: Vec<RowId>,
-        queue: Vec<RowId>,
-        approval: Option<Uuid>,
     },
     ExportJob {
         id: String,
@@ -560,13 +585,30 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             target,
             allow_upload,
             slow,
+            scope,
         } => {
             let events = reply.clone();
             reply.finish(
                 backend
-                    .start_job(source, target, allow_upload, slow, move |event| {
+                    .start_job(source, target, allow_upload, slow, scope, move |event| {
                         events.event(event)
                     })
+                    .await,
+            );
+        }
+        ScopePreview {
+            source,
+            target,
+            scope,
+        } => reply.finish(backend.scope_preview(source, target, scope).await),
+        JobScope { id } => reply.finish(backend.job_scope(id).await),
+        SetJobScope { id, scope } => reply.finish(backend.set_job_scope(id, scope).await),
+        SetAutoResume { id, on } => reply.finish(backend.set_auto_resume(id, on).await),
+        WatchAutoResume {} => {
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .watch_auto_resume(move |event| events.event(event))
                     .await,
             );
         }
@@ -617,19 +659,16 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             find,
             rows,
         } => reply.finish(backend.review_term_replace(id, term, find, rows).await),
-        ReviewAi {
-            id,
-            rows,
-            queue,
-            approval,
-        } => {
+        ReviewAi { id, rows } => {
             let events = reply.clone();
             reply.finish(
                 backend
-                    .review_ai(id, rows, queue, approval, move |event| events.event(event))
+                    .review_ai(id, rows, move |event| events.event(event))
                     .await,
             );
         }
+        ReviewAiSaved { id } => reply.finish(backend.review_ai_saved(id).await),
+        ReviewAiDismiss { id, rows } => reply.finish(backend.review_ai_dismiss(id, rows).await),
         ExportJob { id, options } => reply.finish(backend.export_job(id, options).await),
         ExportManifest { id } => reply.finish(backend.export_manifest(id).await),
         RefreshExport { id } => reply.finish(backend.refresh_export(id).await),

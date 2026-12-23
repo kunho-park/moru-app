@@ -41,6 +41,9 @@ const words = {
   answer: ['답', 'Answer', '回答', '回答'],
   statusCancelled: ['중단됨', 'Stopped', '中断', '已中止'],
   stoppedLeft: ['다른 대화로 옮김', 'Moved to another conversation', '別の会話に移動', '已切换到其他对话'],
+  pack_contents: ['모드팩 내용', 'Pack contents', 'Modpack の内容', '整合包内容'],
+  leave_out: ['번역할 부분 고르기', 'Choose what to translate', '翻訳する部分を選ぶ', '选择翻译范围'],
+  mods: ['모드 {n}', 'Mods: {n}', 'Mod {n}', '模组 {n}'],
   stoppedPack: ['모드팩·언어가 바뀜', 'Pack or languages changed', 'Modpack・言語が変更', '整合包或语言已更改'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 

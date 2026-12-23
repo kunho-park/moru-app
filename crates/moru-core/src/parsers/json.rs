@@ -4,9 +4,10 @@
 //! Mod authors ship hand-edited JSON, so reading is lenient in the ways
 //! real files need: a byte-order mark is ignored, tabs read as spaces (a
 //! raw tab inside a string would otherwise reject the file), and when the
-//! text does not parse, trailing commas and then `//` comments are removed
-//! before trying again. A key given twice keeps its first position and its
-//! last value, as Minecraft's own loader ends up with the last value.
+//! text does not parse, trailing commas, then `//` comments, then both at
+//! once are removed before trying again. A key given twice keeps its first
+//! position and its last value, as Minecraft's own loader ends up with the
+//! last value.
 
 use std::sync::LazyLock;
 
@@ -32,9 +33,45 @@ fn as_object(value: Value) -> Object {
     }
 }
 
+/// `content` without its comments; a `//` inside a string, such as a link,
+/// is text.
+fn without_comments(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut chars = content.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quoted => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            '"' => quoted = !quoted,
+            '/' if !quoted && chars.peek() == Some(&'/') => {
+                while chars.next_if(|&c| c != '\n').is_some() {}
+                continue;
+            }
+            '/' if !quoted && chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// The document as an object: as written, then without trailing commas,
-/// then without `//` comments. A non-object root sits under `_root`, a
-/// metadata key, so it yields no entries.
+/// then without `//` comments, then without either. A non-object root sits
+/// under `_root`, a metadata key, so it yields no entries.
 pub fn load_json_content(content: &str) -> Result<Object, serde_json::Error> {
     let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let content = content.replace('\t', " ");
@@ -46,7 +83,11 @@ pub fn load_json_content(content: &str) -> Result<Object, serde_json::Error> {
         return Ok(as_object(value));
     }
     let cleaned = COMMENT_RE.replace_all(&content, "");
-    serde_json::from_str(&cleaned).map(as_object)
+    if let Ok(value) = serde_json::from_str(&cleaned) {
+        return Ok(as_object(value));
+    }
+    let bare = without_comments(&content);
+    serde_json::from_str(&TRAILING_COMMA_RE.replace_all(&bare, "${1}${2}")).map(as_object)
 }
 
 /// String leaves under dotted / indexed keys, metadata subtrees pruned.
@@ -227,6 +268,13 @@ mod tests {
         assert_eq!(
             parse_text("{\n  // note\n  \"a\": \"x\" // tail\n}").unwrap(),
             entries(&[("a", "x")])
+        );
+        assert_eq!(
+            parse_text(
+                "{ /* \"old\": */\n  \"a\": \"see \\\"https://x.net\\\"\", // a link, kept\n  \"b\": \"y\", // tail\n}"
+            )
+            .unwrap(),
+            entries(&[("a", "see \"https://x.net\""), ("b", "y")])
         );
         assert!(matches!(
             parse_text("{\"a\": }"),

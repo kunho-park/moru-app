@@ -3,6 +3,7 @@
 //! ([`fallback`]).
 
 pub mod fallback;
+pub mod probe;
 
 use std::collections::VecDeque;
 use std::pin::Pin;

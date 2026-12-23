@@ -8,6 +8,7 @@ use moru_llm::{Effort, Model, Request};
 use moru_translate::job::{CheckpointState, source_digest};
 use moru_translate::previous::Previous;
 use moru_translate::prompt::{Messages, Prompts, Tier, TranslateInputs};
+use moru_translate::review::Review;
 use moru_translate::terms::{LedgerOrigin, MAX_RECONCILE_ROWS};
 use moru_translate::{Budget, JobBudget, JobControl, JobDir, JobOptions, PauseReason};
 use std::borrow::Cow;
@@ -126,16 +127,20 @@ impl ScanWork {
 }
 
 impl Scan {
-    /// The lines a run still sends: what an earlier version's translation
-    /// keeps and what the job's journal already paid for need no model.
+    /// The lines a run of `job` still sends: what an earlier version's
+    /// translation keeps, what review settled and what the job's journal
+    /// already paid for need no model.
     pub(super) fn rest(
         &self,
-        target: &str,
+        job: &JobDir,
         previous: &Previous,
         journal: Option<&CheckpointState>,
     ) -> ScanWork {
+        let target = &job.record.target;
+        let held = Review::new(job).held().unwrap_or_default();
         ScanWork::of_kept(&self.files, target, &|| false, |file, key, text| {
             previous.get(file, key, text).is_some()
+                || held.contains(file, key, text)
                 || journal.is_some_and(|state| {
                     !state.entries.is_empty()
                         && state.matches(file, key, &source_digest(text)).is_some()
@@ -567,7 +572,7 @@ pub(crate) fn run_budget(
         .exists()
         .then(|| job.checkpoint.load())
         .flatten();
-    let work = scan.rest(&job.record.target, previous, journal.as_ref());
+    let work = scan.rest(job, previous, journal.as_ref());
     let spent = journal.as_ref().map_or(0.0, |state| state.usage.cost);
     let cap = models.active_models().any(priced_api).then(|| {
         let kept = job.budget();
@@ -626,7 +631,7 @@ pub(crate) fn note_left(
         return Ok(());
     };
     let journal = job.checkpoint.load();
-    let work = scan.rest(&job.record.target, previous, journal.as_ref());
+    let work = scan.rest(job, previous, journal.as_ref());
     // The resume curates only while the job has no glossary saved.
     let terms = TermWork {
         chunks: if TermWork::curates(job) {

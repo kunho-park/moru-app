@@ -7,7 +7,7 @@ use moru_core::batching::{DEFAULT_BATCH_SIZE, DEFAULT_MAX_BATCH_CHARS};
 use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::glossary::{LangPair, store::is_locale};
 use moru_core::scanner::{
-    ControlledScanError, ScanOptions, ScanProgress, ScanResult, Scanner, minecraft_version,
+    ControlledScanError, ModJar, ScanOptions, ScanProgress, ScanResult, Scanner, minecraft_version,
 };
 use moru_translate::job::now_ms;
 use moru_translate::model::fallback::ModelSwitch;
@@ -15,9 +15,10 @@ use moru_translate::review::{
     ManualEdit, RetranslateFailure, Review, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow,
     RowId, Withheld,
 };
+use moru_translate::scope::Unit;
 use moru_translate::{
-    JobControl, JobDir, JobOptions, JobRecord, JobRun, JobState, LaneEvent, LaneFile, Stats,
-    TermMessage, TmMemory, TranslationModel, TransportPolicy,
+    JobControl, JobDir, JobOptions, JobRecord, JobRun, JobState, LaneEvent, LaneFile, LeftOut,
+    Scope, Stats, TermMessage, TmMemory, TranslationModel, TransportPolicy,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -30,19 +31,27 @@ use crate::{
     lock, path_text,
 };
 
+mod auto;
 mod budget;
+#[cfg(test)]
+pub(crate) mod fixtures;
 mod hardcoded;
 pub(crate) mod lock;
 mod preparation;
 mod previous;
 mod removal;
+mod scope;
 
+pub use auto::AutoEvent;
+pub(crate) use auto::{AutoResume, AutoView};
 pub(crate) use hardcoded::{
     HardcodedView, short as hardcoded_short, utf16_prefix as hardcoded_utf16_prefix,
 };
 pub use previous::PreviousPreview;
 pub use removal::JobDeletion;
 pub(crate) use removal::sweep_deleted;
+pub use scope::{JobScope, ScopePreview};
+pub(crate) use scope::{LeftView, Scanned};
 
 #[derive(Serialize)]
 pub struct ScanSummary {
@@ -61,6 +70,11 @@ pub struct ScanSummary {
     estimate: StartEstimate,
     /// Mods whose classes hold display text no language file reaches.
     hardcoded: Vec<HardcodedView>,
+    /// The whole pack by mod and kind; the numbers above are without what
+    /// `scope` leaves out.
+    units: Vec<Unit>,
+    scope: Scope,
+    left_out: LeftView,
 }
 
 /// What the start row shows a new job with today's settings may cost: the
@@ -143,12 +157,21 @@ pub enum RetranslateEvent {
 
 type Emit<'a> = &'a (dyn for<'event> Fn(JobEvent<'event>) + Send + Sync);
 
+#[derive(Default)]
 pub(crate) struct Scan {
+    /// What a job translates; `left` is what it leaves out.
     pub(crate) files: Vec<LaneFile>,
+    pub(crate) left: Vec<LaneFile>,
+    pub(crate) left_out: LeftOut,
     pub(crate) unsupported: Vec<String>,
+    left_unsupported: Vec<String>,
     pub(crate) manual_review: Vec<String>,
     pub(crate) version: Option<String>,
     pub(crate) hardcoded: Vec<moru_core::jar::HardcodedMod>,
+    /// The whole pack by mod and kind, and what a scope names its mods by.
+    units: Vec<Unit>,
+    mods: Vec<ModJar>,
+    target: String,
     work: ScanWork,
 }
 
@@ -167,10 +190,6 @@ struct ScanWork {
 }
 
 impl ScanWork {
-    fn of(files: &[LaneFile], target_locale: &str, stop: &impl Fn() -> bool) -> Option<Self> {
-        Self::of_kept(files, target_locale, stop, |_, _, _| false)
-    }
-
     /// The work when `kept(file, key, source)` lines need no model.
     fn of_kept(
         files: &[LaneFile],
@@ -231,30 +250,40 @@ impl ScanWork {
 }
 
 impl Scan {
-    pub(crate) fn from_result(scan: &ScanResult, version: Option<String>) -> Self {
-        Self::from_result_controlled(scan, version, &|| false).expect("uninterrupted scan")
+    pub(crate) fn from_result(
+        scan: &ScanResult,
+        version: Option<String>,
+        scope: Option<&Scope>,
+    ) -> Self {
+        Self::from_result_controlled(scan, version, scope, &|| false).expect("uninterrupted scan")
     }
 
     fn from_result_controlled(
         scan: &ScanResult,
         version: Option<String>,
+        scope: Option<&Scope>,
         stop: &impl Fn() -> bool,
     ) -> Option<Self> {
         let (files, unsupported) =
             moru_translate::run::lane_files_controlled(scan, version.as_deref(), stop)?;
-        let work = ScanWork::of(&files, &scan.target_locale, stop)?;
+        let units = moru_translate::scope::units(scan, &files, stop)?;
         let manual_review = scan
             .manual_review()
             .map(|(path, note)| format!("{path}: {note}"))
             .collect();
-        Some(Self {
+        let mut scanned = Self {
             files,
             unsupported,
             manual_review,
             version,
             hardcoded: scan.hardcoded.clone(),
-            work,
-        })
+            units,
+            mods: scan.mods.clone(),
+            target: scan.target_locale.clone(),
+            ..Self::default()
+        };
+        scanned.rescope(scope);
+        Some(scanned)
     }
 
     /// Files, source lines, lines with a real translation, and lines to translate.
@@ -441,24 +470,30 @@ impl Workbench {
         let this = self.clone();
         blocking(move || {
             let scan = this
-                .scan_current(&selection.path, &pair, None, &|_| {})?
+                .scan_current(&selection.path, &pair, None, None, &|_| {})?
                 .expect("uninterrupted scan");
+            let (scanned, scope) = this.keep_scanned(selection.path.clone(), pair.clone(), scan);
+            let scan = &scanned.scan;
             let (files, entries, existing, pending) = scan.counts();
-            let estimate = this.start_estimate(&scan, &pair);
-            Ok(ScanSummary {
+            let summary = ScanSummary {
                 folder: path_text(&selection.path),
-                source: pair.source,
-                target: pair.target,
+                source: pair.source.clone(),
+                target: pair.target.clone(),
                 files,
                 entries,
                 existing,
                 pending,
-                unsupported: scan.unsupported,
-                minecraft_version: scan.version,
-                manual_review: scan.manual_review,
-                estimate,
+                unsupported: scan.unsupported.clone(),
+                minecraft_version: scan.version.clone(),
+                manual_review: scan.manual_review.clone(),
+                estimate: this.start_estimate(scan, &pair),
                 hardcoded: hardcoded::views(&scan.hardcoded),
-            })
+                units: scan.units.clone(),
+                left_out: (&scan.left_out).into(),
+                scope,
+            };
+            *lock(&this.0.scanned) = Some(scanned);
+            Ok(summary)
         })
         .await
     }
@@ -512,6 +547,7 @@ impl Workbench {
         &self,
         folder: &Path,
         pair: &LangPair,
+        scope: Option<&Scope>,
         control: Option<&JobControl>,
         progress: &(impl Fn(ScanProgress) + Sync),
     ) -> Result<Option<Scan>, String> {
@@ -558,6 +594,7 @@ impl Workbench {
         Ok(Scan::from_result_controlled(
             &scan,
             minecraft_version::detect(folder),
+            scope,
             &stop,
         ))
     }
@@ -655,6 +692,15 @@ impl Workbench {
                 Lang::En => format!(" · {kept} lines kept from the previous translation"),
                 Lang::Ja => format!(" · 前の翻訳から {kept} 行を再利用"),
                 Lang::Zh => format!(" · 沿用上一版译文 {kept} 行"),
+            });
+        }
+        if scan.left_out.lines > 0 {
+            let left = count(scan.left_out.lines);
+            counts.push_str(&match lang {
+                Lang::Ko => format!(" · 뺀 줄 {left}"),
+                Lang::En => format!(" · {left} lines left out"),
+                Lang::Ja => format!(" · 除外 {left} 行"),
+                Lang::Zh => format!(" · 排除 {left} 行"),
             });
         }
         // The figure the start row and the budget pause card show, from the
@@ -1038,7 +1084,11 @@ fn pair(source: String, target: String) -> Result<LangPair, String> {
 
 fn require_files(scan: &Scan) -> Result<(), String> {
     if !scan.files.iter().any(|file| !file.source.is_empty()) {
-        return Err("No supported source entries were found for this language pair.".into());
+        return Err(if scan.left.is_empty() {
+            "No supported source entries were found for this language pair.".into()
+        } else {
+            "Everything in this pack is left out of the translation.".into()
+        });
     }
     Ok(())
 }
@@ -1068,7 +1118,7 @@ mod tests {
         let result = Scanner::new("en_us", "ko_kr", &[])
             .scan(root.path())
             .unwrap();
-        Scan::from_result(&result, None)
+        Scan::from_result(&result, None, None)
     }
 
     #[test]

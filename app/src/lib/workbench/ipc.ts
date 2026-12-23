@@ -24,6 +24,10 @@ export type TranslationDefaults = {
   budget_usd: number | null;
   /** 느긋하게 · 배치 API: new jobs send their lane calls to the provider's batch endpoint where the route has one. */
   slow: boolean;
+  /** Mods every new job leaves out, by declared id. */
+  skip_mods: string[];
+  /** Paused by a limit that lifts by itself, a job goes on without being asked. */
+  auto_resume: boolean;
 };
 /** A role's saved assignments; an empty model is the role's default. */
 export type SavedPreset = { roles: Partial<Record<ModelRole, string>>; fallbacks: Partial<Record<ModelRole, string[]>> };
@@ -65,7 +69,9 @@ export type InstanceMetadata = {name:string|null; version:string|null; minecraft
 export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
 export type ChatGptProfile = { id: string; label: string; active: boolean };
 export type Usage = { calls: number; input: number; output: number; cache_read: number; cache_write: number; cost: number };
-export type Pause = { reason: 'user' | 'quota' | 'rate_limit' | 'journal' | 'budget' | 'batch_refused' | 'batch_unknown' | 'unreachable'; resume_at_ms: number | null; detail: string };
+/** `quota` reopens by itself, `rate_limit` is per-minute throttling that never let up, `credit` needs a top-up,
+ * `account_refused`: the key or the sign-in was refused. */
+export type Pause = { reason: 'user' | 'quota' | 'rate_limit' | 'credit' | 'account_refused' | 'journal' | 'budget' | 'batch_refused' | 'batch_unknown' | 'unreachable'; resume_at_ms: number | null; detail: string };
 /** A paid job's cap and, once the budget paused it, what is left: `[expected, conservative]` dollars. */
 export type JobBudget = { cap_usd: number; priced_only?: boolean; reached?: boolean; left_rows?: number; left_usd?: [number, number] };
 export type Job = {
@@ -100,6 +106,11 @@ export type Job = {
   applied: boolean;
   /** Terms offered to moru.gg's shared glossary; absent before the backend knew them. */
   term_proposals?: TermProposals | null;
+  /** What it leaves out; null in jobs from before there was a choice. */
+  scope?: Scope | null;
+  left_out?: LeftOut;
+  /** How it goes on by itself; null unless a limit that lifts by itself paused it. */
+  auto_resume?: AutoResume | null;
   created_ms: number;
   updated_ms: number;
 };
@@ -143,6 +154,10 @@ export type Scan = LanguagePair & StartEstimate & {
   /** Mods whose classes hold display text no language file reaches; the biggest first. */
   hardcoded?: Hardcoded[];
   minecraft_version: string | null;
+  /** The whole pack by mod and kind; the numbers above are without what `scope` leaves out. */
+  units?: ScopeUnit[];
+  scope?: Scope;
+  left_out?: LeftOut;
 };
 export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; efforts?:readonly ModelEffort[] };
 export type ExportOptions = { bilingual: boolean; per_mod: boolean };
@@ -209,6 +224,8 @@ export type Stats = {
   /** Lines kept from an earlier version's translation; absent before 0.1.8. */
   previous_version?: number;
   skipped_entries: number;
+  /** Lines of the parts the job leaves out; none of the counts above include them. */
+  left_out_entries?: number;
   pending_entries: number;
   usage: Usage;
   duration_seconds: number;
@@ -260,7 +277,7 @@ export type JobEvent =
   | { event: 'batch_started'; request_id: number; file: string; key: string; entries: number;
       stage: 'translate' | 'missing' | 'refine' | 'unchanged' | 'rules'; samples: {key: string; source: string}[] }
   | { event: 'batch_finished'; request_id: number; status: 'success' | 'partial' | 'error' | 'cancelled';
-      reason: 'validation' | 'quota' | 'budget' | 'transport' | 'output' | null; samples: {key: string; translated: string | null; errors: string[]}[] }
+      reason: 'validation' | 'quota' | 'credit' | 'account_refused' | 'budget' | 'transport' | 'output' | null; samples: {key: string; translated: string | null; errors: string[]}[] }
   | { event: 'entry_done'; key: string; source: string; translated: string }
   | { event: 'entry_failed'; file: string; key: string; errors: string[] }
   | { event: 'usage'; usage: Usage }
@@ -273,6 +290,8 @@ export type JobEvent =
   /** Whether calls wait for budget room: holds are out and the cap is near. */
   | { event: 'budget_wait'; waiting: boolean }
   | { event: 'submit_wait'; until_ms: number | null }
+  /** The provider's rate limit slowed the run: calls go again at `until_ms`, `at_once` at a time. */
+  | { event: 'throttled'; until_ms: number | null; at_once: number }
   /** A stopped run left batches tied to the job only by size and time running, never cancelled. */
   | { event: 'remote_unverified'; batches: number };
 /** A tool call of the chat model. The window runs it with the calls its buttons make and answers with
@@ -314,12 +333,54 @@ export type ReviewBatch = { id: number; rows: number; undone: boolean };
 export type PictureRegion = { rect: { x: number; y: number; width:number; height:number }; source: string; translation: string };
 
 export type ReviewTerm = {source:string; target:string; key_scope:string[]};
-/** `rows`: the rows this run reviewed, the first of those sent. `switches`: the models the reviewer's chain, then
- * the merge model's, moved to for the rest of the run, oldest first. */
+/** What AI review found, a run's or all that was kept. `rows`: the rows a reviewer answered for, suggestion or not.
+ * `switches`: the models the reviewer's chain, then the merge model's, moved to since the run before, oldest first. */
 export type AiReview = {model:string; merge_model:string|null; merge_error:string|null; rows:RowId[]; preview:ReviewPreview; findings:{id:RowId; category:'format'|'terminology'|'style'|'translation'; changed:boolean}[];
   switches:{role:'review'|'review_merge'; from:string; to:string; cause:'quota'|'auth'|'model_gone'|'capacity'|'unconnected'}[]};
-/** Sent when the person approves a review queue; the rest of the queue passes it back. */
-export type AiReviewApproval = {approval:string};
+/** A review queue under way, once it is approved: `control_id` is what `pause_job` (calls already out come back) and
+ * `cancel_job` (they are dropped) take; `found` is a run that ended and was kept. */
+export type AiReviewEvent =
+  | { event: 'control'; control_id: string }
+  | { event: 'progress'; done: number; total: number; failed: number; usage: Usage }
+  | { event: 'found'; review: AiReview }
+  | { event: 'throttled'; until_ms: number | null; at_once: number };
+/** `left`: rows nothing was sent for. `stopped`: what ended the queue early; null when the person did, or nothing. */
+export type AiReviewEnd = { reviewed: number; failed: number; left: number; usage: Usage; stopped: Pause | null };
+
+/** What a file's text is for. */
+export type TextKind = 'language' | 'quests' | 'books' | 'scripts' | 'menus' | 'data';
+/** What a job leaves out: mods by declared id, kinds of text, and scan paths, where one ending in `/` is everything
+ * below it. Everything else in the pack is translated, also what an update adds. */
+export type Scope = { mods?: string[]; kinds?: TextKind[]; files?: string[] };
+export type ScopeFile = { path: string; kind: TextKind; lines: number; existing: number };
+/** A mod jar, or one of the pack's own folders and archives, with the text in it. `root` starts the scan path of each
+ * of its `files`; `ids` is empty for the pack's own places. `lines` a run would translate, `existing` ones are in the
+ * target language already, and `existing` of the unit says where from: beside the source, a resource pack, a folder
+ * the game loads, or the source file itself. */
+export type ScopeUnit = {
+  ids: string[]; root: string; name: string | null; files: ScopeFile[];
+  existing: { from: 'shipped' | 'pack' | 'folder' | 'in_place'; name?: string; lines: number }[];
+};
+export type LeftOut = { files: number; lines: number };
+export type ScopePreview = StartEstimate & Pick<Scan, 'files' | 'entries' | 'existing' | 'pending'> & {
+  scope: Scope; left_out: LeftOut; previous: PreviousPreview | null;
+};
+/** `pending`: lines a resumed run would send with this choice. */
+export type JobScope = { scope: Scope; units: ScopeUnit[]; left_out: LeftOut; pending: number };
+/** `at_ms`: when it goes on by itself (Unix ms); null while it is off or waits for the person. `probing`: the provider
+ * named no time, so that is when it asks again. `needs_approval`: the run would go past what was approved, so the
+ * person resumes it once. `error`: why the last try never reached the provider. */
+export type AutoResume = { on: boolean; at_ms: number | null; probing: boolean; needs_approval: boolean; error: string | null };
+/** A job going on by itself: its run from the start once a call got through, then how it ended; `waiting`: nothing
+ * got through and the job waits as before. */
+export type AutoEvent =
+  | { event: 'run'; id: string; message: JobEvent | PublicationEvent }
+  | { event: 'done'; id: string; result: RunResult }
+  | { event: 'failed'; id: string; error: string }
+  | { event: 'waiting'; job: Job };
+
+/** Where a provider's API account is topped up (`billingPage`). */
+export type BillingPage = `${'anthropic' | 'deepseek' | 'google' | 'groq' | 'huggingface' | 'openai' | 'openrouter' | 'together' | 'xai' | 'zai'}_billing`;
 
 type Empty = Record<string, never>;
 type JobArg = { id: string };
@@ -330,7 +391,7 @@ type Commands = {
   chatgpt_login: [{attemptId: string; profile?: string | null; newAccount?: boolean}, ChatGptAccount];
   chatgpt_cancel: [{attemptId: string}, ChatGptAccount];
   chatgpt_logout: [Empty, ChatGptAccount];
-  open_provider_page: [{page:'anthropic_console' | 'chatgpt_usage'}, null];
+  open_provider_page: [{page:'anthropic_console' | 'chatgpt_usage' | BillingPage}, null];
   toolbox_catalog: [Empty, ToolSpec[]];
   toolbox_pick: [{id: string; field: string; asFolder?: boolean}, ToolPickerResult | null];
   toolbox_run: [{runId: string; id: string; values: Record<string, unknown>; stdin: string | null}, ToolResult, ToolEvent];
@@ -363,7 +424,7 @@ type Commands = {
   apply_model_preset: [{ preset: PresetChoice; roles: ModelRole[] | null }, { settings: Settings; kept: ModelRole[] }];
   save_model_preset: [{ name: string }, Settings];
   delete_model_preset: [{ name: string }, Settings];
-  start_job: [LanguagePair & { allowUpload: boolean; slow?: boolean }, RunResult, JobEvent | PublicationEvent];
+  start_job: [LanguagePair & { allowUpload: boolean; slow?: boolean; scope?: Scope }, RunResult, JobEvent | PublicationEvent];
   resume_job: [JobArg & { allowUpload: boolean }, RunResult, JobEvent | PublicationEvent];
   pause_job: [JobArg, null];
   cancel_job: [JobArg, null];
@@ -378,7 +439,12 @@ type Commands = {
   review_undo: [JobArg & { batch: number }, ReviewBatch];
   review_terms: [JobArg & {query:string}, ReviewTerm[]];
   review_term_replace: [JobArg & {term:ReviewTerm;find:string;rows:RowId[]|null}, ReviewPreview];
-  review_ai: [JobArg & {rows:RowId[]; queue:RowId[]; approval:string|null}, AiReview, AiReviewApproval];
+  /** The whole queue under one approval. `rows: null`: every failed or warning row nobody has looked at. */
+  review_ai: [JobArg & { rows: RowId[] | null }, AiReviewEnd, AiReviewEvent];
+  /** What reviews found and kept, for the rows still as they were read. */
+  review_ai_saved: [JobArg, AiReview | null];
+  /** Drops the suggestions for `rows`, which still count as read; answers with the ones left. */
+  review_ai_dismiss: [JobArg & { rows: RowId[] }, AiReview | null];
   export_manifest: [JobArg, ExportResult | null];
   refresh_export: [JobArg, ExportResult | null];
   export_job: [JobArg & { options?: ExportOptions }, ExportResult | null];
@@ -416,6 +482,16 @@ type Commands = {
   update_watch: [Empty, UpdateView | null, UpdateView];
   /** Restarts into the new version; while work runs it returns what it waits for. */
   update_install: [Empty, UpdateView];
+  /** The attached pack's numbers with `scope` left out of it. */
+  scope_preview: [LanguagePair & { scope: Scope }, ScopePreview];
+  /** The pack of a job that is not running, by mod and kind. */
+  job_scope: [JobArg, JobScope];
+  /** For the job's next run: a finished job waits for it, paused. */
+  set_job_scope: [JobArg & { scope: Scope }, Job];
+  /** `on: null` follows the settings. */
+  set_auto_resume: [JobArg & { on: boolean | null }, Job];
+  /** Answers once another window watches instead. */
+  watch_auto_resume: [Empty, null, AutoEvent];
 };
 
 type Cmd = keyof Commands;

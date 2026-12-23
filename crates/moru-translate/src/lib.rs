@@ -20,15 +20,18 @@ pub mod job;
 mod json_repair;
 pub mod lane;
 pub mod limiter;
+mod limits;
 pub mod model;
 pub mod previous;
 pub mod prompt;
 pub mod review;
 pub mod rules;
 pub mod run;
+pub mod scope;
 pub mod slow;
 pub mod sources;
 pub mod terms;
+mod throttle;
 pub mod translator;
 mod warmup;
 
@@ -42,6 +45,7 @@ pub use lane::{
 };
 pub use model::{MockScript, Reply, ScriptedModel, TranslationModel};
 pub use run::{JobRun, export, file_outputs, lane_files, run_job, run_job_with_terms};
+pub use scope::{LeftOut, Scope, TextKind};
 pub use slow::{Item, RemoteBatches};
 pub use sources::{StaticTerms, TermSource, TmMemory, glossary_version};
 pub use terms::TermMessage;

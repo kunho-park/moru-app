@@ -234,7 +234,7 @@ async fn chatting_with_a_local_model_sends_without_a_prompt() {
         assert!(first.starts_with("POST /api/chat "), "{first}");
         let body: Value = serde_json::from_slice(&body).unwrap();
         // Every tool goes with the message; none takes a path.
-        assert_eq!(body["tools"].as_array().unwrap().len(), 21);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 23);
         let user = body["messages"].as_array().unwrap().last().unwrap()["content"]
             .as_str()
             .unwrap()
@@ -368,18 +368,25 @@ async fn start(wb: Workbench, runs: Runs) -> Value {
     let approved = Mutex::new(Some(approved));
     let asked = AtomicBool::new(false);
     let mut run = tokio::spawn(async move {
-        wb.start_job("en_us".into(), "ko_kr".into(), false, None, move |event| {
-            if let JobEvent::Preparing {
-                phase: "approval", ..
-            } = event
-            {
-                asked.store(true, Ordering::SeqCst);
-            } else if asked.load(Ordering::SeqCst)
-                && let Some(approved) = approved.lock().unwrap().take()
-            {
-                let _ = approved.send(());
-            }
-        })
+        wb.start_job(
+            "en_us".into(),
+            "ko_kr".into(),
+            false,
+            None,
+            None,
+            move |event| {
+                if let JobEvent::Preparing {
+                    phase: "approval", ..
+                } = event
+                {
+                    asked.store(true, Ordering::SeqCst);
+                } else if asked.load(Ordering::SeqCst)
+                    && let Some(approved) = approved.lock().unwrap().take()
+                {
+                    let _ = approved.send(());
+                }
+            },
+        )
         .await
     });
     if answered.await.is_ok() {

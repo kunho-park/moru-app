@@ -25,11 +25,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use moru_core::glossary::{LangPair, TermRule, store::RunGlossary};
 use moru_llm::Effort;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -39,6 +40,7 @@ use tokio_util::sync::CancellationToken;
 use crate::budget::{Attempt, Budget, Meter};
 use crate::prompt::{SpeechLevel, TermStyle};
 use crate::rules::{LabelRule, LabelRules};
+use crate::scope::{LeftOut, Scope};
 use crate::terms::{Ledger, LedgerEntry};
 
 pub const CHECKPOINT_VERSION: u64 = 1;
@@ -109,9 +111,15 @@ impl JobState {
 pub enum PauseReason {
     /// The user asked.
     User,
-    /// The provider account is out of capacity: credit, a daily quota, a
-    /// subscription window.
+    /// A plan's or a quota's window is used up: a day's, a month's, a
+    /// subscription's five hours. It reopens by itself.
     Quota,
+    /// The provider account needs a top-up, or a plan that serves the
+    /// model: no time clears it.
+    Credit,
+    /// The key, the sign-in or the account behind the model was refused:
+    /// the person has to put it right.
+    AccountRefused,
     /// Throttled with nothing getting through for longer than a per-minute
     /// window lasts.
     RateLimit,
@@ -140,6 +148,8 @@ impl PauseReason {
         match self {
             PauseReason::User => "user",
             PauseReason::Quota => "quota",
+            PauseReason::Credit => "credit",
+            PauseReason::AccountRefused => "account_refused",
             PauseReason::RateLimit => "rate_limit",
             PauseReason::Journal => "journal",
             PauseReason::Budget => "budget",
@@ -158,6 +168,23 @@ pub struct Pause {
     /// The provider's error, for logs.
     #[serde(default)]
     pub detail: String,
+}
+
+impl Pause {
+    /// The pause as a streaming run keeps it: a provider's error body is no
+    /// part of a public job. Only moru's own code for a sign-in that was
+    /// refused stays (`signin-expired`), for the window to word.
+    pub(crate) fn without_body(mut self) -> Pause {
+        static SIGN_IN: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\bsignin-[a-z]+(?:-[a-z]+)*\b").expect("a valid pattern")
+        });
+        self.detail = Some(self.reason)
+            .filter(|reason| *reason == PauseReason::AccountRefused)
+            .and_then(|_| SIGN_IN.find(&self.detail))
+            .map(|code| code.as_str().to_owned())
+            .unwrap_or_default();
+        self
+    }
 }
 
 /// Translation settings are fixed for the life of a job, except how many
@@ -225,6 +252,13 @@ pub struct JobOptions {
     /// as usual.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub slow: bool,
+    /// What the person left out ([`crate::scope`]), changed between runs;
+    /// `None` in jobs from before there was a choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Scope>,
+    /// What the last scan found in it, kept with every run.
+    #[serde(default, skip_serializing_if = "LeftOut::is_empty")]
+    pub left_out: LeftOut,
 }
 
 /// A model a job may move to, with the reasoning level it was approved at.
@@ -259,6 +293,8 @@ impl Default for JobOptions {
             fallbacks: Vec::new(),
             terms_fallbacks: Vec::new(),
             slow: false,
+            scope: None,
+            left_out: LeftOut::default(),
         }
     }
 }
@@ -326,6 +362,38 @@ pub struct JobRecord {
     pub usage: UsageTotals,
     pub created_ms: u64,
     pub updated_ms: u64,
+}
+
+impl JobRecord {
+    /// A run of the job is under way.
+    pub(crate) fn begun(&mut self) {
+        self.state = JobState::Running;
+        self.pause = None;
+        self.updated_ms = now_ms();
+    }
+
+    /// How a run left the job. One that only tried ([`JobControl::is_trying`])
+    /// leaves it paused as it was; just what the provider says anew about the
+    /// account counts, and a time that proved wrong goes.
+    pub(crate) fn ended(&mut self, state: JobState, pause: Option<Pause>, tried: bool) {
+        if !tried {
+            self.state = state;
+            self.pause = pause;
+            self.updated_ms = now_ms();
+            return;
+        }
+        let nothing_new = |pause: &Pause| {
+            matches!(
+                pause.reason,
+                PauseReason::User | PauseReason::RateLimit | PauseReason::Unreachable
+            )
+        };
+        if let Some(news) = pause.filter(|pause| !nothing_new(pause)) {
+            self.pause = Some(news);
+        } else if let Some(pause) = &mut self.pause {
+            pause.resume_at_ms = pause.resume_at_ms.filter(|at| *at > now_ms());
+        }
+    }
 }
 
 /// A job's directory: `<root>/<id>/`.
@@ -702,6 +770,10 @@ struct ControlInner {
     /// No cap until a paid approval sets one.
     budget: Mutex<Budget>,
     meter: Meter,
+    /// Nobody asked for the run just now ([`JobControl::unattended`]).
+    unattended: bool,
+    /// The provider let a call of it through.
+    through: CancellationToken,
 }
 
 impl Default for ControlInner {
@@ -714,6 +786,8 @@ impl Default for ControlInner {
             stopped,
             concurrency: watch::Sender::default(),
             budget: Mutex::default(),
+            unattended: false,
+            through: CancellationToken::new(),
         }
     }
 }
@@ -725,6 +799,28 @@ impl JobControl {
 
     pub fn new() -> Self {
         JobControl::default()
+    }
+
+    /// The control of a run that goes on by itself. Until a call gets
+    /// through ([`JobControl::let_through`]) it only tries: its job stays
+    /// paused on disk as it was, and so it is left when nothing does.
+    pub fn unattended() -> Self {
+        JobControl {
+            inner: Arc::new(ControlInner {
+                unattended: true,
+                ..ControlInner::default()
+            }),
+        }
+    }
+
+    /// An unattended run nothing of which has got through yet.
+    pub fn is_trying(&self) -> bool {
+        self.inner.unattended && !self.inner.through.is_cancelled()
+    }
+
+    /// The provider takes calls again: the run is like any other from here.
+    pub fn let_through(&self) {
+        self.inner.through.cancel();
     }
 
     pub fn pause(&self) {
@@ -765,6 +861,11 @@ impl JobControl {
 
     pub fn cancelled(&self) -> tokio_util::sync::WaitForCancellationFuture<'_> {
         self.inner.cancel.cancelled()
+    }
+
+    /// Returns once [`JobControl::let_through`] was called.
+    pub(crate) fn through(&self) -> tokio_util::sync::WaitForCancellationFuture<'_> {
+        self.inner.through.cancelled()
     }
 
     /// Ask the run for another ceiling on provider calls at once. The next

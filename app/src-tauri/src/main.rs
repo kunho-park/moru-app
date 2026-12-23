@@ -16,6 +16,7 @@ use moru_desktop::{
     JobDeletion, JobEvent, JobResult, Publication, ScanSummary, Settings, Shell, Workbench,
     WorkspaceState,
 };
+use moru_desktop::{AutoEvent, JobScope, ReviewAiEvent, ScopePreview};
 use moru_desktop::{
     ChatGptAccount, ChatGptProfile, ProviderPage, ToolEvent, ToolPick, ToolPickKind, ToolResult,
     ToolStream,
@@ -27,9 +28,11 @@ use moru_desktop::{
     WorldScan,
 };
 use moru_desktop::{UpdateView, Updates};
+use moru_translate::Scope;
 use moru_translate::TermMessage;
 use moru_translate::review::{
-    AiReview, ManualEdit, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow, ReviewTerm, RowId,
+    AiReview, AiReviewEnd, ManualEdit, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow,
+    ReviewTerm, RowId,
 };
 use tauri::ipc::{Channel, InvokeResponseBody, JavaScriptChannelId};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
@@ -214,6 +217,24 @@ commands! {
     previous_translation(folder: String, source: String, target: String) -> Option<moru_desktop::PreviousPreview>;
     chat_reply(call: Uuid, reply: ToolReply) -> ();
     chat_cancel(turn: Uuid) -> ();
+    scope_preview(source: String, target: String, scope: Scope) -> ScopePreview;
+    job_scope(id: String) -> JobScope;
+    set_job_scope(id: String, scope: Scope) -> Job;
+    set_auto_resume(id: String, on: Option<bool>) -> Job;
+    review_ai_saved(id: String) -> Option<AiReview>;
+    review_ai_dismiss(id: String, rows: Vec<RowId>) -> Option<AiReview>;
+}
+
+/// Looks after jobs that go on by themselves until another window asks.
+#[tauri::command]
+async fn watch_auto_resume(
+    backend: State<'_, DesktopState>,
+    on_event: Channel,
+) -> Result<(), String> {
+    backend
+        .ready()?
+        .watch_auto_resume(move |event: AutoEvent<'_>| send_json(&on_event, &event))
+        .await
 }
 
 #[tauri::command]
@@ -248,6 +269,7 @@ async fn start_job(
     target: String,
     allow_upload: Option<bool>,
     slow: Option<bool>,
+    scope: Option<Scope>,
     on_event: Channel,
 ) -> Result<JobResult, String> {
     backend
@@ -257,6 +279,7 @@ async fn start_job(
             target,
             allow_upload.unwrap_or(false),
             slow,
+            scope,
             move |event| send_job(&on_event, &event),
         )
         .await
@@ -278,6 +301,10 @@ async fn resume_job(
 }
 
 fn send_job(channel: &Channel, event: &JobEvent<'_>) {
+    send_json(channel, event);
+}
+
+fn send_json(channel: &Channel, event: &impl serde::Serialize) {
     if let Ok(body) = serde_json::to_string(event) {
         // The window may close; don't discard an already paid batch or its checkpoint.
         let _ = channel.send(InvokeResponseBody::Json(body));
@@ -316,17 +343,15 @@ async fn review_retranslate(
 #[tauri::command]
 async fn review_ai(
     backend: State<'_, DesktopState>,
-    webview: tauri::Webview,
     id: String,
-    rows: Vec<RowId>,
-    queue: Vec<RowId>,
-    approval: Option<Uuid>,
-    on_event: Option<JavaScriptChannelId>,
-) -> Result<AiReview, String> {
-    // Without a listener the queue's approval never comes back: each request asks.
+    rows: Option<Vec<RowId>>,
+    on_event: Channel,
+) -> Result<AiReviewEnd, String> {
     backend
         .ready()?
-        .review_ai(id, rows, queue, approval, listener(webview, on_event))
+        .review_ai(id, rows, move |event: ReviewAiEvent<'_>| {
+            send_json(&on_event, &event)
+        })
         .await
 }
 
@@ -547,6 +572,13 @@ fn main() -> std::process::ExitCode {
             chat_cancel,
             update_watch,
             update_install,
+            scope_preview,
+            job_scope,
+            set_job_scope,
+            set_auto_resume,
+            watch_auto_resume,
+            review_ai_saved,
+            review_ai_dismiss,
         ])
         .run(context)
         .expect("starting the moru desktop window");

@@ -19,14 +19,15 @@ use crate::job::{Pause, PauseReason, now_ms};
 use crate::lane::{
     EventSink, LaneEvent, ReplySample, RequestSample, WorkerFailure, WorkerStage, WorkerStatus,
 };
-use crate::model::{self, TranslationModel};
+use crate::limits::{self, Limit};
+use crate::model::{self, BoxFuture, TranslationModel};
 use crate::prompt::{self, Prompts, RefineInputs, TranslateInputs};
 
 /// Why a model call gave no usable answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallError {
-    /// The provider account, or the job's budget, is out of capacity; the
-    /// job stops resumably.
+    /// The provider account is out of capacity or refused, or the job's
+    /// budget is spent; the job stops resumably.
     Quota(Pause),
     /// The server could not serve the call now (timeout, dropped connection,
     /// 429, 5xx): retry the same batch with less load, never split it.
@@ -41,45 +42,12 @@ pub enum CallError {
     Aborted,
 }
 
-/// Account-capacity phrases (v1 `_QUOTA_MARKERS`): only time or a top-up
-/// clears these.
-const QUOTA_MARKERS: [&str; 12] = [
-    "insufficient_quota",
-    "credit balance is too low",
-    "insufficient credit",
-    "insufficient balance",
-    "insufficient_balance",
-    "payment required",
-    "perday",
-    "per day",
-    "per_day",
-    "daily",
-    "usage limit",
-    "사용량 한도",
-];
-
-/// Throttling phrases (v1 `_RATE_MARKERS`): the window may reopen by itself.
-const RATE_MARKERS: [&str; 6] = [
-    "rate limit",
-    "rate_limit",
-    "too many requests",
-    "resource_exhausted",
-    "resource exhausted",
-    "quota",
-];
-
 /// Statuses meaning "retry later", never "your request was wrong".
 const TRANSPORT_STATUS: [u16; 8] = [408, 409, 425, 429, 500, 502, 503, 504];
 
-/// How long to wait before trying the provider again: its own hint, else
-/// moru-llm's backoff for the kind of limit it reported.
-fn retry_after_ms(text: &str) -> Option<u64> {
-    retry::extract_retry_hint(None, Some(text), None)
-}
-
-/// Sorts a failed call into quota, transport and output failures, the way
-/// v1's `provider_limit` and `is_transport_error` did, with moru-llm's
-/// classification for what LiteLLM's exception types used to say.
+/// Sorts a failed call: what the account behind it is out of
+/// ([`crate::limits`]), a failure on the way there, or an answer the batch
+/// itself is to blame for.
 pub fn classify(message: &AssistantMessage) -> CallError {
     if message.stop_reason == StopReason::Aborted {
         return CallError::Aborted;
@@ -101,43 +69,55 @@ pub fn classify(message: &AssistantMessage) -> CallError {
             retry_after_ms: None,
         };
     }
-    let lower = text.to_lowercase();
     let status = message.error_status;
     let id = message.error_id.unwrap_or(0);
-    if message.provider == "chatgpt"
-        && text
-            .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')'))
-            .any(|field| field == "code=subscription_sharing_usage_limit_exceeded")
-    {
+    // The one call that tried was refused: the run ends on it.
+    if model::probe::is_closed(message) {
+        let throttled = matches!(limits::limit(status, id, &text), Some(Limit::Throttled(_)));
         return CallError::Quota(Pause {
-            reason: PauseReason::Quota,
-            resume_at_ms: retry_after_ms(&text).map(|delay| now_ms().saturating_add(delay)),
-            detail: text.chars().take(500).collect(),
+            reason: if throttled {
+                PauseReason::RateLimit
+            } else {
+                PauseReason::Unreachable
+            },
+            resume_at_ms: None,
+            detail: String::new(),
         });
     }
-    let quota = status == Some(402)
-        || QUOTA_MARKERS.iter().any(|marker| lower.contains(marker))
-        || retry::is_billing_cap_usage_limit(status, Some(&text));
-    if quota {
-        let wait = retry_after_ms(&text)
-            .unwrap_or_else(|| retry::rate_limit_backoff_ms(retry::parse_rate_limit_reason(&text)));
-        return CallError::Quota(Pause {
-            reason: PauseReason::Quota,
-            resume_at_ms: Some(now_ms() + wait),
+    let out = |reason, reopens_ms: Option<u64>| {
+        CallError::Quota(Pause {
+            reason,
+            resume_at_ms: reopens_ms.map(|wait| now_ms().saturating_add(wait)),
             detail: text.chars().take(500).collect(),
-        });
+        })
+    };
+    if limits::content_refused(id, &text) {
+        return CallError::Output(text);
     }
-    let rate_limited = status == Some(429)
-        || retry::is(id, Flag::USAGE_LIMIT)
-        || RATE_MARKERS.iter().any(|marker| lower.contains(marker));
+    match limits::limit(status, id, &text) {
+        Some(Limit::Credit) => return out(PauseReason::Credit, None),
+        // Without a time from the provider there is none to show.
+        Some(Limit::Window(reopens_ms)) => return out(PauseReason::Quota, reopens_ms),
+        Some(Limit::Throttled(retry_after_ms)) => {
+            return CallError::Transport {
+                message: text,
+                rate_limited: true,
+                retry_after_ms,
+            };
+        }
+        None if limits::account_refused(status, id, &text) => {
+            return out(PauseReason::AccountRefused, None);
+        }
+        None => {}
+    }
     // An empty answer is the batch's problem, as it was in v1.
     let transient = !retry::is(id, Flag::EMPTY_RESPONSE)
         && (retry::is(id, Flag::TRANSIENT) || retry::is(id, Flag::TIMEOUT));
-    if rate_limited || transient || status.is_some_and(|s| TRANSPORT_STATUS.contains(&s)) {
+    if transient || status.is_some_and(|s| TRANSPORT_STATUS.contains(&s)) {
         return CallError::Transport {
-            message: text.clone(),
-            rate_limited,
-            retry_after_ms: retry_after_ms(&text),
+            retry_after_ms: retry::extract_retry_hint(None, Some(&text), None),
+            message: text,
+            rate_limited: false,
         };
     }
     CallError::Output(if text.is_empty() {
@@ -214,10 +194,12 @@ impl<'a> ActiveCall<'a> {
     fn receive<T>(&mut self, result: Result<T, CallError>) -> Result<T, CallError> {
         result.inspect_err(|error| {
             let reason = match error {
-                CallError::Quota(pause) if pause.reason == PauseReason::Budget => {
-                    WorkerFailure::Budget
-                }
-                CallError::Quota(_) => WorkerFailure::Quota,
+                CallError::Quota(pause) => match pause.reason {
+                    PauseReason::Budget => WorkerFailure::Budget,
+                    PauseReason::Credit => WorkerFailure::Credit,
+                    PauseReason::AccountRefused => WorkerFailure::AccountRefused,
+                    _ => WorkerFailure::Quota,
+                },
                 CallError::Transport { .. } => WorkerFailure::Transport,
                 CallError::Output(_) => WorkerFailure::Output,
                 CallError::Aborted => return, // Drop emits cancelled.
@@ -296,20 +278,30 @@ impl Drop for ActiveCall<'_> {
     }
 }
 
-/// A repair call that never went out: admission closed while it waited, or
-/// the job's budget refused it. The batch keeps what it already paid for;
-/// the refusal's pause is raised by whoever saw the call
+/// A repair call nobody took: admission closed while it waited, or the
+/// job's budget or the provider's account is out. The batch keeps what it
+/// already paid for; the refusal's pause is raised by whoever saw the call
 /// ([`Translator::on_call`]).
 fn unsent(error: &CallError, admission_closed: bool) -> bool {
     match error {
-        CallError::Aborted => admission_closed,
-        CallError::Quota(pause) => pause.reason == PauseReason::Budget,
+        CallError::Quota(_) => true,
+        CallError::Aborted
+        | CallError::Transport {
+            rate_limited: true, ..
+        } => admission_closed,
         _ => false,
     }
 }
 
 /// What is wrong with an answer by its key, once its tokens are all there.
 pub type Refusals<'a> = &'a (dyn Fn(&str, &str) -> Vec<String> + Send + Sync);
+
+/// Where a call the provider refused for sending too much at once waits
+/// for its next try.
+pub trait Pace: Send + Sync {
+    /// `false` when the run ends first: the refusal stands.
+    fn readmit(&self, retry_after_ms: Option<u64>) -> BoxFuture<'_, bool>;
+}
 
 pub struct Translator<'a> {
     pub model: &'a dyn TranslationModel,
@@ -325,6 +317,8 @@ pub struct Translator<'a> {
     pub refusals: Refusals<'a>,
     /// After every call, once the job's meter counted it.
     pub on_call: &'a (dyn Fn(&AssistantMessage) + Send + Sync),
+    /// Without one, a throttled call fails like any the server dropped.
+    pub pace: Option<&'a dyn Pace>,
     /// Send each repair pass's calls at once rather than one after another.
     pub together: bool,
 }
@@ -345,12 +339,26 @@ type Repaired = (IndexMap<String, Vec<String>>, bool);
 impl Translator<'_> {
     async fn call(&self, messages: prompt::Messages) -> Result<String, CallError> {
         let request = model::request(self.model_id, &messages, self.session);
-        let message = self.model.complete(&request).await;
-        (self.on_call)(&message);
-        if message.stop_reason == StopReason::Error || message.stop_reason == StopReason::Aborted {
-            return Err(classify(&message));
+        loop {
+            let message = self.model.complete(&request).await;
+            (self.on_call)(&message);
+            if !matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
+                return Ok(message.text());
+            }
+            let error = classify(&message);
+            // The same call again, so what its batch already has stands.
+            if let CallError::Transport {
+                rate_limited: true,
+                retry_after_ms,
+                ..
+            } = &error
+                && let Some(pace) = self.pace
+                && pace.readmit(*retry_after_ms).await
+            {
+                continue;
+            }
+            return Err(error);
         }
-        Ok(message.text())
     }
 
     async fn translate(
@@ -736,7 +744,7 @@ mod tests {
     use moru_llm::{AssistantMessage, Protocol, StopReason};
 
     use super::{CallError, classify};
-    use crate::job::PauseReason;
+    use crate::job::{PauseReason, now_ms};
 
     fn error(status: Option<u16>, text: &str) -> AssistantMessage {
         let mut message = AssistantMessage::new(Protocol::OpenAiCompletions, "p", "m");
@@ -746,31 +754,42 @@ mod tests {
         message
     }
 
+    /// What the desktop's own sign-ins write into their error text.
     #[test]
-    fn quota_pauses_with_a_resume_time() {
-        let CallError::Quota(pause) = classify(&error(
-            Some(429),
-            "You exceeded your current quota: insufficient_quota",
-        )) else {
-            panic!("not a quota");
+    fn a_plans_limit_reopens_when_its_error_says_and_else_at_no_known_time() {
+        let reopens = |text: &str| {
+            let before = now_ms();
+            let CallError::Quota(pause) = classify(&error(Some(429), text)) else {
+                panic!("a plan limit must pause the job: {text}")
+            };
+            assert_eq!(pause.reason, PauseReason::Quota, "{text}");
+            pause.resume_at_ms.map(|at| (at - before) / 1000)
         };
-        assert_eq!(pause.reason, PauseReason::Quota);
-        assert!(pause.resume_at_ms.is_some());
+        assert_eq!(
+            reopens("code=subscription_sharing_usage_limit_exceeded"),
+            None
+        );
+        let limit = "You have hit your ChatGPT usage limit (plus plan).";
+        assert_eq!(reopens(limit), None);
+        assert_eq!(
+            reopens(&format!("{limit} Try again in ~83 min.")),
+            Some(4980)
+        );
+        assert_eq!(
+            reopens(&format!(
+                "{limit} Try again in ~83 min. retry-after-ms=4981000"
+            )),
+            Some(4981)
+        );
+        // Three minutes are worth waiting out rather than pausing.
         assert!(matches!(
-            classify(&error(Some(402), "Payment Required")),
-            CallError::Quota(_)
+            classify(&error(Some(429), &format!("{limit} Try again in ~3 min."))),
+            CallError::Transport {
+                rate_limited: true,
+                retry_after_ms: Some(180_000),
+                ..
+            }
         ));
-    }
-
-    #[test]
-    fn chatgpt_plan_limits_do_not_invent_a_reset_time() {
-        let mut failure = error(Some(429), "code=subscription_sharing_usage_limit_exceeded");
-        failure.provider = "chatgpt".into();
-        let CallError::Quota(pause) = classify(&failure) else {
-            panic!("a plan limit must pause the job")
-        };
-        assert_eq!(pause.reason, PauseReason::Quota);
-        assert_eq!(pause.resume_at_ms, None);
     }
 
     #[test]

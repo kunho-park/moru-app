@@ -31,6 +31,7 @@ export const settingsCopy = {
     off: '끔', pickOnExport: '내보낼 때 선택',
     jobTerms: '작업 용어', termSearch: '용어 찾기', keyScope: '키 범위', editTerms: '용어집 편집', noTerms: '용어 없음', termsLocked: '번역 중',
     termsLoading: '용어 읽는 중', termsError: '용어를 읽지 못했어요.',
+    autoResume: '한도가 풀리면 이어서 번역', skipMods: '늘 빼는 모드', skipModsFact: '빼는 모드 {n}', modId: '모드 ID', addMod: '모드 추가', removeMod: '모드 빼기 취소',
   },
   en: {
     participation: 'Contribute to moru', share: 'Auto-publish validated translation packs', errors: 'Report failed translation counts', unsupported: 'Report untranslatable text',
@@ -62,6 +63,7 @@ export const settingsCopy = {
     off: 'Off', pickOnExport: 'Chosen when exporting',
     jobTerms: 'Job terms', termSearch: 'Find a term', keyScope: 'Key scope', editTerms: 'Edit glossary', noTerms: 'No terms', termsLocked: 'Translating',
     termsLoading: 'Reading terms', termsError: 'Could not read the terms.',
+    autoResume: 'Continue when the limit lifts', skipMods: 'Mods always left out', skipModsFact: 'Mods left out: {n}', modId: 'Mod ID', addMod: 'Add mod', removeMod: 'Translate this mod again',
   },
   ja: {
     participation: 'moru への参加', share: '検証済み翻訳パックを自動公開', errors: '翻訳の失敗件数を報告', unsupported: '翻訳できない文言を報告',
@@ -93,6 +95,7 @@ export const settingsCopy = {
     off: 'オフ', pickOnExport: '書き出し時に選択',
     jobTerms: '作業の用語', termSearch: '用語を検索', keyScope: 'キーの範囲', editTerms: '用語集を編集', noTerms: '用語なし', termsLocked: '翻訳中',
     termsLoading: '用語を読み込み中', termsError: '用語を読み込めませんでした。',
+    autoResume: '制限の解除後に再開', skipMods: '常に除外する Mod', skipModsFact: '除外する Mod {n}', modId: 'Mod ID', addMod: 'Mod を追加', removeMod: 'Mod の除外を解除',
   },
   'zh-CN': {
     participation: '参与 moru', share: '自动发布已验证的翻译包', errors: '报告翻译失败项数', unsupported: '报告无法翻译的文字',
@@ -124,5 +127,6 @@ export const settingsCopy = {
     off: '关闭', pickOnExport: '导出时选择',
     jobTerms: '任务术语', termSearch: '查找术语', keyScope: '键范围', editTerms: '编辑术语表', noTerms: '没有术语', termsLocked: '翻译中',
     termsLoading: '正在读取术语', termsError: '无法读取术语。',
+    autoResume: '限制解除后继续翻译', skipMods: '始终排除的模组', skipModsFact: '排除的模组 {n}', modId: '模组 ID', addMod: '添加模组', removeMod: '取消排除模组',
   },
 } satisfies Record<Locale, Record<string, string>>;

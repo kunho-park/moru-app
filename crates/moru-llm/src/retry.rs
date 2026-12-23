@@ -1329,8 +1329,14 @@ re!(
 );
 re!(
     TRY_AGAIN,
-    r"(?i)try again in\s+~?\s*([0-9.]+)\s*(ms|sec|s|minutes?|mins?|m|hours?|hrs?|h)\b"
+    r"(?i)try again (?:in|after)\s+~?\s*([0-9.]+)\s*(ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b"
 );
+// OpenAI and Groq write a longer wait in several units: 7m12s, 1h2m24.2s.
+re!(
+    TRY_AGAIN_COMPOUND,
+    r"(?i)try again (?:in|after)\s+~?\s*((?:\d+(?:\.\d+)?(?:ms|[dhms])){2,})"
+);
+re!(DURATION_PART, r"(?i)(\d+(?:\.\d+)?)(ms|[dhms])");
 re!(
     WILL_RESET_IN,
     r"(?i)(?:will\s+)?resets?\s+in\s+~?\s*([0-9.]+)\s*(ms|sec|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b"
@@ -1341,7 +1347,12 @@ re!(
 );
 re!(
     WILL_RESET_AT,
-    r"(?i)(?:will\s+)?reset at\s+([0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)"
+    r#"(?i)\bresets?(?:[ _](?:at|on))?["':=]*\s*["']?([0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)"#
+);
+// Anthropic's spend limits.
+re!(
+    REGAIN_ACCESS,
+    r"(?i)regain access on\s+([0-9]{4}-[0-9]{2}-[0-9]{2})\s+at\s+([0-9]{2}:[0-9]{2})\s+UTC"
 );
 re!(
     CN_RESET_AT,
@@ -1363,7 +1374,7 @@ re!(HAS_OFFSET, r"(?i)(?:Z|[+-][0-9]{2}:?[0-9]{2})$");
 fn unit_to_ms(unit: &str) -> Option<f64> {
     Some(match unit.to_lowercase().as_str() {
         "ms" => 1.0,
-        "s" | "sec" => 1000.0,
+        "s" | "sec" | "secs" | "second" | "seconds" => 1000.0,
         "m" | "min" | "mins" | "minute" | "minutes" => 60_000.0,
         "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000.0,
         "d" | "day" | "days" => 86_400_000.0,
@@ -1492,6 +1503,20 @@ pub fn extract_retry_hint(
                 consider((at - now) as f64, &mut longest_naive);
             }
         }
+    }
+    if let Some(at) = REGAIN_ACCESS
+        .captures(body)
+        .and_then(|c| parse_iso_ms(&format!("{}T{}:00Z", &c[1], &c[2])))
+        .filter(|at| *at > now)
+    {
+        consider((at - now) as f64, &mut longest);
+    }
+    if let Some(wait) = TRY_AGAIN_COMPOUND.captures(body).and_then(|c| c.get(1)) {
+        let total = DURATION_PART
+            .captures_iter(wait.as_str())
+            .filter_map(|part| Some(number(&part, 1) * unit_to_ms(&part[2])?))
+            .sum();
+        consider(total, &mut longest);
     }
     if !has_structured {
         if let Some(captures) = RESET_IN_HR_MIN.captures(body) {

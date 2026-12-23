@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -184,12 +184,76 @@ impl Snapshot {
                 return Err(JobError::Corrupt(path, "duplicate result file/key".to_owned()).into());
             }
         }
+        // What was left out since the run is not part of the job any more.
+        files.retain(|file, _| !record.options.leaves_out(file));
         let journal = Journal::load(job, &record)?;
         Ok(Self {
             record,
             files,
             journal,
         })
+    }
+}
+
+/// The rows a person settled in review, as the last run left them. A later
+/// run keeps them so: it neither pays for them again nor changes the result
+/// the review was written over.
+#[derive(Debug, Default)]
+pub struct Held(HashMap<String, HashMap<String, HeldRow>>);
+
+#[derive(Debug)]
+pub(crate) struct HeldRow {
+    pub base: EntryResult,
+    /// The text review gave it.
+    pub text: String,
+}
+
+impl Held {
+    pub(super) fn load(job: &JobDir) -> Result<Self, ReviewError> {
+        let mut held = Held::default();
+        if Journal::revision(job)? == 0 {
+            return Ok(held);
+        }
+        let Snapshot { files, journal, .. } = Snapshot::load_reviewable(job)?;
+        let state = journal.replay()?;
+        for (&file, keys) in &state.files {
+            for (&key, history) in keys {
+                if let Some((_, edit)) = history.edits.last()
+                    && let Some(row) = files.get(file).and_then(|rows| rows.get(key))
+                    && row.matches_source(&edit.id)
+                    && edit.baseline.matches(row)
+                {
+                    let base = EntryResult {
+                        file: file.to_owned(),
+                        key: key.to_owned(),
+                        source_text: row.source.clone(),
+                        translated_text: row.translated.clone(),
+                        status: row.status,
+                        errors: row.errors.clone(),
+                    };
+                    held.0.entry(file.to_owned()).or_default().insert(
+                        key.to_owned(),
+                        HeldRow {
+                            base,
+                            text: placeholder::repair(&row.source, &edit.text).into_owned(),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(held)
+    }
+
+    pub(crate) fn get(&self, file: &str, key: &str, source: &str) -> Option<&HeldRow> {
+        self.0
+            .get(file)?
+            .get(key)
+            .filter(|row| row.base.source_text == source)
+    }
+
+    /// Whether a run keeps the row whose source text is `source`.
+    pub fn contains(&self, file: &str, key: &str, source: &str) -> bool {
+        self.get(file, key, source).is_some()
     }
 }
 
@@ -335,13 +399,16 @@ impl State<'_> {
 
     pub fn check_bases(&self, base: &BaseFiles) -> Result<(), ReviewError> {
         for (&file, keys) in &self.files {
+            // Left out since, or gone from the pack: its edits wait with it.
+            let Some(rows) = base.get(file) else {
+                continue;
+            };
             for (&key, history) in keys {
                 let Some((_, edit)) = history.edits.last() else {
                     continue;
                 };
-                if !base
-                    .get(file)
-                    .and_then(|rows| rows.get(key))
+                if !rows
+                    .get(key)
                     .is_some_and(|row| row.matches_source(&edit.id) && edit.baseline.matches(row))
                 {
                     return Err(ReviewError::Conflict {

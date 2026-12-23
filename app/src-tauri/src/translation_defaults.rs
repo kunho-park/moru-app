@@ -5,6 +5,22 @@ use moru_translate::JobOptions;
 use moru_translate::prompt::{SpeechLevel, TermStyle};
 use serde::{Deserialize, Serialize};
 
+/// Libraries, optimisation mods and author tooling, whose text only the
+/// pack's author reads (v1's list), by the id each one's jar declares.
+const SKIP_MODS: [&str; 10] = [
+    "jade",
+    "modernfix",
+    "craftpresence",
+    "kiwi",
+    "clumps",
+    "sodium",
+    "entityculling",
+    "fancymenu",
+    "chunky",
+    "bookshelf",
+];
+const MAX_SKIP_MODS: usize = 500;
+
 /// Provider calls at once a person may ask for, before a job and while it runs.
 pub(crate) const MAX_CONCURRENT: usize = 32;
 const MIN_BATCH_CHARS: usize = 1_000;
@@ -40,6 +56,12 @@ pub struct TranslationDefaults {
     /// batch endpoint at the batch price, where the translation model's
     /// route has one. The start row can change it for one job.
     pub slow: bool,
+    /// 번역하지 않을 모드: a new job leaves these out until the person puts
+    /// one back for the pack.
+    pub skip_mods: Vec<String>,
+    /// 한도가 풀리면 이어서 번역: a job its provider's limit paused goes on by
+    /// itself. A job's own switch overrides it.
+    pub auto_resume: bool,
 }
 
 impl Default for TranslationDefaults {
@@ -60,6 +82,8 @@ impl Default for TranslationDefaults {
             reuse_previous: true,
             budget_usd: None,
             slow: false,
+            skip_mods: SKIP_MODS.map(str::to_owned).to_vec(),
+            auto_resume: true,
         }
     }
 }
@@ -79,6 +103,11 @@ impl TranslationDefaults {
             || self
                 .budget_usd
                 .is_some_and(|usd| !(1..=MAX_BUDGET_USD).contains(&usd))
+            || self.skip_mods.len() > MAX_SKIP_MODS
+            || self
+                .skip_mods
+                .iter()
+                .any(|id| id.trim().is_empty() || id.len() > 128)
         {
             return Err("Translation settings are out of range.".into());
         }
@@ -141,7 +170,10 @@ mod tests {
                 "max_concurrent": null, "batch_size": 30, "max_batch_chars": 8000, "max_refine": 2,
                 "use_graph": true, "no_tm": false, "speech_level": "auto", "term_style": "auto",
                 "curate_terms": true, "term_questions": true, "reuse_previous": true,
-                "budget_usd": null, "slow": false
+                "budget_usd": null, "slow": false,
+                "skip_mods": ["jade", "modernfix", "craftpresence", "kiwi", "clumps", "sodium",
+                    "entityculling", "fancymenu", "chunky", "bookshelf"],
+                "auto_resume": true
             })
         );
     }
@@ -208,6 +240,10 @@ mod tests {
             },
             TranslationDefaults {
                 budget_usd: Some(MAX_BUDGET_USD + 1),
+                ..valid.clone()
+            },
+            TranslationDefaults {
+                skip_mods: vec![" ".into()],
                 ..valid.clone()
             },
         ] {

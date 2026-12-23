@@ -1,0 +1,283 @@
+//! A pack with several mods and a loopback model server that echoes lines
+//! until it is told otherwise, for tests of whole runs.
+
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use moru_core::archive::{NewMember, write_zip};
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use url::Url;
+
+use super::privacy_tests::FixtureShell;
+use super::*;
+use crate::Environment;
+
+/// How the server answers its next requests.
+#[derive(Clone, Default)]
+pub(crate) enum Answer {
+    #[default]
+    Echo,
+    Refuse(Refusal),
+    /// It takes the request and never answers.
+    Silence,
+    /// It closes the connection.
+    HangUp,
+    /// Nonsense for a review call that asks about this key.
+    Garble(&'static str),
+}
+
+#[derive(Clone)]
+pub(crate) struct Refusal {
+    pub(crate) status: u16,
+    pub(crate) body: &'static str,
+}
+
+/// An OpenAI-compatible server: `custom/…` models are paid ones to the app,
+/// so each run asks for approval; `ollama/…` ones are local and never do.
+pub(crate) struct ModelServer {
+    pub(crate) origin: Url,
+    state: Arc<ServerState>,
+}
+
+#[derive(Default)]
+struct ServerState {
+    answer: Mutex<Answer>,
+    /// Source lines answered, in order.
+    lines: Mutex<Vec<String>>,
+    requests: AtomicUsize,
+}
+
+impl ModelServer {
+    pub(crate) async fn start() -> Self {
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let origin = Url::parse(&format!("http://{}", socket.local_addr().unwrap())).unwrap();
+        let state = Arc::new(ServerState::default());
+        let shared = state.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = socket.accept().await {
+                tokio::spawn(answer(stream, shared.clone()));
+            }
+        });
+        Self { origin, state }
+    }
+
+    pub(crate) fn answers(&self, answer: Answer) {
+        *lock(&self.state.answer) = answer;
+    }
+
+    /// The source lines it translated since the last call.
+    pub(crate) fn take_lines(&self) -> BTreeSet<String> {
+        std::mem::take(&mut *lock(&self.state.lines))
+            .into_iter()
+            .collect()
+    }
+
+    /// Requests it got, refused ones included.
+    pub(crate) fn requests(&self) -> usize {
+        self.state.requests.load(Ordering::SeqCst)
+    }
+}
+
+async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
+    let mut request = BufReader::new(&mut stream);
+    let mut first = String::new();
+    request.read_line(&mut first).await.ok()?;
+    let mut length = 0;
+    loop {
+        let mut header = String::new();
+        if request.read_line(&mut header).await.ok()? == 0 || header == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().ok()?;
+        }
+    }
+    let mut body = vec![0; length];
+    request.read_exact(&mut body).await.ok()?;
+    let ollama = first.starts_with("POST /api/chat ");
+    if !ollama && !first.starts_with("POST /v1/chat/completions ") {
+        return respond(&mut stream, 404, "application/json", "{}").await;
+    }
+    state.requests.fetch_add(1, Ordering::SeqCst);
+    let mode = lock(&state.answer).clone();
+    match mode {
+        Answer::Echo | Answer::Garble(_) => {}
+        Answer::Refuse(Refusal { status, body }) => {
+            return respond(&mut stream, status, "application/json", body).await;
+        }
+        Answer::Silence => std::future::pending().await,
+        Answer::HangUp => return None,
+    }
+    let request: Value = serde_json::from_slice(&body).ok()?;
+    let user = request["messages"].as_array()?.last()?["content"].as_str()?;
+    let content = if let Ok(review) = serde_json::from_str::<Value>(user) {
+        reviewed(&state, review["rows"].as_array()?)
+    } else if user.contains("[[ ## candidates ## ]]") {
+        json!({"term_rules": []})
+    } else if user.contains("[[ ## questions ## ]]") {
+        json!({"answers": {}})
+    } else {
+        let (_, entries) = user.split_once("[[ ## entries ## ]]\n")?;
+        let entries: Map<String, Value> = serde_json::from_str(entries.lines().next()?).ok()?;
+        let translations: Map<String, Value> = entries
+            .into_iter()
+            .map(|(key, source)| {
+                let source = source.as_str().unwrap_or_default().to_owned();
+                let translated = format!("번역 {source}");
+                lock(&state.lines).push(source);
+                (key, translated.into())
+            })
+            .collect();
+        json!({ "translations": translations })
+    }
+    .to_string();
+    if ollama {
+        let reply = json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"});
+        return respond(
+            &mut stream,
+            200,
+            "application/x-ndjson",
+            &format!("{reply}\n"),
+        )
+        .await;
+    }
+    let chunk = |choice: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({"id": "1", "object": "chat.completion.chunk", "model": "fixture", "choices": [choice]})
+        )
+    };
+    let reply = [
+        chunk(json!({"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": null})),
+        chunk(json!({"index": 0, "delta": {}, "finish_reason": "stop"})),
+        "data: [DONE]\n\n".to_owned(),
+    ]
+    .concat();
+    respond(&mut stream, 200, "text/event-stream", &reply).await
+}
+
+/// A reviewer's suggestions; a merge changes none of them.
+fn reviewed(state: &ServerState, rows: &[Value]) -> Value {
+    let garbled = |key: &Value| matches!(&*lock(&state.answer), Answer::Garble(bad) if key == bad);
+    if rows.iter().any(|row| garbled(&row["key"])) {
+        return json!("not a review");
+    }
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| row.get("suggestion").is_none())
+        .map(|(n, row)| {
+            lock(&state.lines).push(row["key"].as_str().unwrap_or_default().to_owned());
+            let source = row["source"].as_str().unwrap_or_default();
+            json!({"row": n, "category": "format", "after": format!("번역 {source}")})
+        })
+        .collect()
+}
+
+async fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+) -> Option<()> {
+    let response = format!(
+        "HTTP/1.1 {status} Fixture\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await.ok()
+}
+
+pub(crate) fn jar(path: &Path, members: &[(&str, &str)]) {
+    let members: Vec<NewMember<'_>> = members
+        .iter()
+        .map(|(name, data)| NewMember {
+            name,
+            data: data.as_bytes(),
+            deflate: false,
+        })
+        .collect();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, write_zip(&members).unwrap()).unwrap();
+}
+
+/// A mod jar declaring `id`, its language table `source` and, when it ships
+/// one, its translation.
+pub(crate) fn mod_jar(pack: &Path, id: &str, name: &str, source: &str, translated: Option<&str>) {
+    let metadata = format!("[[mods]]\nmodId=\"{id}\"\ndisplayName=\"{name}\"\n");
+    let (en, ko) = (
+        format!("assets/{id}/lang/en_us.json"),
+        format!("assets/{id}/lang/ko_kr.json"),
+    );
+    let mut members = vec![
+        ("META-INF/mods.toml", metadata.as_str()),
+        (en.as_str(), source),
+    ];
+    if let Some(translated) = translated {
+        members.push((&ko, translated));
+    }
+    jar(&pack.join(format!("mods/{id}-1.0.jar")), &members);
+}
+
+/// Three mods, one of them half translated, and a quest chapter: six lines,
+/// five of them for a model.
+pub(crate) fn write_pack(pack: &Path) {
+    mod_jar(
+        pack,
+        "twilightforest",
+        "The Twilight Forest",
+        r#"{"boss.naga":"Forest Snake","boss.hydra":"Many Heads"}"#,
+        Some(r#"{"boss.naga":"숲뱀"}"#),
+    );
+    mod_jar(
+        pack,
+        "create",
+        "Create",
+        r#"{"gui.create.gear":"Turn the gear","gui.create.shaft":"Place the shaft"}"#,
+        None,
+    );
+    mod_jar(
+        pack,
+        "jade",
+        "Jade",
+        r#"{"gui.jade.tip":"Show the tooltip"}"#,
+        None,
+    );
+    let quests = pack.join("config/ftbquests/quests/chapters");
+    fs::create_dir_all(&quests).unwrap();
+    fs::write(quests.join("one.snbt"), "{\n\ttitle: \"Punch a tree\"\n}\n").unwrap();
+}
+
+/// The workbench on `root`'s data, `pack` chosen and `model` translating.
+pub(crate) async fn open(
+    root: &Path,
+    server: &ModelServer,
+    model: &str,
+    confirm: impl Fn() -> bool + Send + Sync + 'static,
+) -> Workbench {
+    let pack = root.canonicalize().unwrap().join("pack");
+    let wb = Workbench::new(
+        root.join("data"),
+        Environment::Portable {
+            fixture: pack.clone(),
+            model_origin: Some(server.origin.clone()),
+            web_origin: None,
+        },
+        Arc::new(FixtureShell(pack, Box::new(confirm))),
+    )
+    .unwrap();
+    // These runs are about something else: their pair counts as just synced.
+    super::preparation::community::mark_synced(&wb, &LangPair::new("en_us", "ko_kr"));
+    wb.choose_folder().await.unwrap().unwrap();
+    wb.set_custom_server(server.origin.join("v1").unwrap().to_string(), None)
+        .await
+        .unwrap();
+    let mut settings = wb.settings();
+    settings.translate_model = model.into();
+    wb.save_settings(settings).await.unwrap();
+    wb
+}

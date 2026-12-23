@@ -1,4 +1,4 @@
-import { tick } from 'svelte';
+import { tick, untrack } from 'svelte';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { actions, resolveCommand, type Command } from './commands';
 import { copy, gameLocales, locales, type Key } from './copy';
@@ -8,9 +8,11 @@ import {
   basename, errorDetail,
   type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
   type PublicationEvent,
-  type Locale, type PreviousPreview, type Scan, type Settings, type ExportOptions, type StartEstimate, type Withheld,
+  type Locale, type PreviousPreview, type Scan, type Settings, type ExportOptions, type StartEstimate,
+  type AutoEvent, type JobScope, type RunResult, type Scope, type Withheld,
 } from './ipc';
 import { JobRun } from './run.svelte';
+import { billingPage } from './providers';
 import { deliveryProblem, passingRows, retriedStats } from './publication';
 import { ReviewDesk } from './ReviewDesk.svelte';
 import { isReviewRequest } from './reviewCopy';
@@ -36,6 +38,7 @@ export type FailedRetry = {
 const leased: Record<string, true> = {
   review_rows: true, review_replace: true, review_edit: true, review_retranslate: true, review_commit: true,
   review_batches: true, review_undo: true, review_terms: true, review_term_replace: true, review_ai: true,
+  review_ai_saved: true, review_ai_dismiss: true,
 };
 function jobArg(args: unknown): string | null {
   const id = (args as { id?: unknown } | null)?.id;
@@ -141,6 +144,8 @@ export class WorkbenchState {
   previous = $state.raw<{ scan: Scan; preview: PreviousPreview } | null>(null);
   checked = $derived(this.scan?.folder === this.folder && this.scan?.source === this.pair.source &&
     this.scan?.target === this.pair.target ? this.scan : null);
+  /** Goes up with every finished check: `checked` is a new object whenever the choice of what to leave out changes. */
+  checkId = $state(0);
   attaching = $state(false);
   scanning = $state(false);
   // The check in flight, and the pack, pair and models last checked: a draft checks each combination once by itself.
@@ -180,7 +185,10 @@ export class WorkbenchState {
   get inspectorCollapsed(): boolean { return this.narrow ? !this.#drawerOpen : this.#panelClosed; }
   #reviewId = $derived(this.job && this.liveId !== this.job.id && this.job.state !== 'running' ? this.job.id : null);
   /** Only a settled job has a review desk: a running one never swaps the run view away. */
-  reviewDesk = $derived.by(() => this.#reviewId ? new ReviewDesk(this.#jobClient, this.#reviewId) : null);
+  reviewDesk = $derived.by(() => { const id = this.#reviewId; return id ? untrack(() => this.#desk(id)) : null; });
+  /** Jobs whose AI review runs, whichever job is open. */
+  reviewing = new SvelteSet<string>();
+  #desks = new Map<string, ReviewDesk>();
   /** Failed and warned rows: the loaded review desk, else this run's failures. */
   get reviewIssues(): number | null {
     const counts = this.reviewDesk?.loaded ? this.reviewDesk.counts : null;
@@ -217,6 +225,14 @@ export class WorkbenchState {
     const narrow = globalThis.matchMedia?.('(max-width: 960px)');
     this.#narrow = narrow?.matches ?? false;
     narrow?.addEventListener('change', event => { this.#narrow = event.matches; this.#drawerOpen = false; });
+  }
+
+  /** A fresh desk, unless the job's AI review still tells the one it began on. */
+  #desk(id: string): ReviewDesk {
+    for (const key of [...this.#desks.keys()]) if (!this.reviewing.has(key)) this.#desks.delete(key);
+    const desk = this.#desks.get(id) ?? new ReviewDesk(this.#jobClient, id, this.reviewing);
+    this.#desks.set(id, desk);
+    return desk;
   }
 
   /** True while a command holding this job's lease is queued or running;
@@ -319,10 +335,13 @@ export class WorkbenchState {
     }
   }
 
-  async #reloadJob(id: string): Promise<void> {
+  #reloadJob(id: string): Promise<void> {
+    return this.#reloadJobs(job => job.id === id);
+  }
+
+  async #reloadJobs(which: (job: Job) => boolean): Promise<void> {
     const state = await this.client.call('workspace_state', {}).catch(() => null);
-    const latest = state?.jobs.find(item => item.id === id);
-    if (latest) this.#upsert(latest);
+    for (const job of state?.jobs ?? []) if (which(job)) this.#upsert(job);
   }
 
   number(value: number): string { return this.#number.format(value); }
@@ -365,6 +384,7 @@ export class WorkbenchState {
       this.connection = 'connected';
       void this.loadLaunchers();
       void this.sendTermProposals();
+      this.#followAutoResume();
     } catch (problem) {
       this.bootProblem = errorDetail(problem);
       this.connection = 'error';
@@ -388,6 +408,8 @@ export class WorkbenchState {
       const saved = await this.client.call('save_settings', { settings: { ...this.settings, ...patch } });
       // The check's figure counts the translation and term models at their levels: another one checks again.
       if (estimateModels(saved) !== estimateModels(this.settings)) this.scan = null;
+      // The jobs that follow the settings go on by themselves, or no longer do.
+      if (saved.translation.auto_resume !== this.settings.translation.auto_resume) void this.#reloadJobs(job => job.pause !== null);
       this.settings = saved;
       this.#setLocale(saved.ui_locale);
     });
@@ -523,7 +545,7 @@ export class WorkbenchState {
    * translation is not in its instance: its backup goes with it, so an
    * applied job waits for undo. */
   jobDeletable(job: Job): boolean {
-    return !this.jobRunning(job) && !job.applied && !job.publication?.sharing;
+    return !this.jobRunning(job) && !this.reviewing.has(job.id) && !job.applied && !job.publication?.sharing;
   }
 
   /** Delete jobs behind one native question. Declining deletes nothing; jobs
@@ -650,7 +672,7 @@ export class WorkbenchState {
   }
 
   canResume(job = this.job): boolean {
-    return Boolean(job && !job.is_mock && !this.live && (job.state === 'paused' || job.state === 'running'));
+    return Boolean(job && !job.is_mock && !this.live && !this.reviewing.has(job.id) && (job.state === 'paused' || job.state === 'running'));
   }
 
   #recordRun(id: string, run: JobRun): void {
@@ -761,10 +783,11 @@ export class WorkbenchState {
       if (lookup) await this.existing.settle(lookup, pair.target);
       if (folder !== this.folder || models !== estimateModels(this.settings)) return false;
       this.scan = result;
+      const check = ++this.checkId;
       if (folder && this.settings?.translation.reuse_previous && !this.example) {
         // Arrives after the start row: the row then says what is kept.
         void this.client.call('previous_translation', { folder, ...pair })
-          .then(preview => { if (this.scan === result) this.previous = preview ? { scan: result, preview } : null; }, () => {});
+          .then(preview => { if (this.checkId === check && this.scan) this.previous = preview ? { scan: this.scan, preview } : null; }, () => {});
       }
       return true;
     } catch (error) {
@@ -817,17 +840,15 @@ export class WorkbenchState {
     this.liveId = id;
     this.close();
     this.notice = null;
+    const scope = this.checked?.scope;
     if (id) {
       this.#recordRun(id, run);
       this.showJob(id);
     } else this.#showDraft();
     const accept = (message: JobEvent | PublicationEvent) => {
       if (run.ended !== null) return;
-      // The receipt shows at once; mod packs may still be uploading.
       if (message.event === 'publication') {
-        const job = id ? this.jobs.find(item => item.id === id) : undefined;
-        if (job) this.#upsert({ ...job, publication: message.publication });
-        if (job && message.publication.sharing) this.#followModShare(job.id);
+        if (id) this.#published(id, message);
         return;
       }
       if (message.event === 'job') {
@@ -847,15 +868,8 @@ export class WorkbenchState {
     try {
       const result = resumeId
         ? await this.client.call('resume_job', { id: resumeId, allowUpload }, accept)
-        : await this.client.call('start_job', { ...this.pair, allowUpload, slow }, accept);
-      run.finish(result);
-      this.#upsert(result.job);
-      if (result.export) this.#keepWithheld(result.job.id, result.export);
-      if (result.publication) {
-        this.#upsert({ ...result.job, publication: result.publication });
-        this.existing.published(result.job.modpack, result.job.target);
-        if (result.publication.sharing) this.#followModShare(result.job.id);
-      }
+        : await this.client.call('start_job', { ...this.pair, allowUpload, slow, scope }, accept);
+      this.#finished(run, result);
     } catch (error) {
       const detail = errorDetail(error);
       // Declining the start prompt sent nothing: the job stays as the backend left it.
@@ -872,6 +886,105 @@ export class WorkbenchState {
       this.liveId = null;
       void this.sendTermProposals();
     }
+  }
+
+  /** The receipt shows at once; mod packs may still be uploading. */
+  #published(id: string, { publication }: PublicationEvent): void {
+    const job = this.jobs.find(item => item.id === id);
+    if (!job) return;
+    this.#upsert({ ...job, publication });
+    if (publication.sharing) this.#followModShare(id);
+  }
+
+  #finished(run: JobRun, result: RunResult): void {
+    const { job, publication } = result;
+    run.finish(result);
+    this.#upsert(job);
+    if (result.export) this.#keepWithheld(job.id, result.export);
+    if (!publication) return;
+    this.#upsert({ ...job, publication });
+    this.existing.published(job.modpack, job.target);
+    if (publication.sharing) this.#followModShare(job.id);
+  }
+
+  /** Jobs that go on by themselves once a limit lifts: their runs show like any other, and nothing opens or closes. */
+  #followAutoResume(): void {
+    let current: { id: string; run: JobRun } | null = null;
+    const over = () => {
+      if (current && this.live === current.run) { this.live = null; this.liveId = null; }
+      current = null;
+    };
+    const follow = (event: AutoEvent) => {
+      if (event.event === 'waiting') { this.#upsert(event.job); return; }
+      const { id } = event;
+      if (current?.id !== id) {
+        over();
+        current = { id, run: new JobRun() };
+        this.#recordRun(id, current.run);
+        if (!this.live) { this.live = current.run; this.liveId = id; }
+      }
+      const { run } = current;
+      if (event.event === 'run') {
+        const { message } = event;
+        if (message.event === 'publication') { this.#published(id, message); return; }
+        if (message.event === 'job') this.#upsert(message.job);
+        run.accept(message);
+        return;
+      }
+      if (event.event === 'done') this.#finished(run, event.result);
+      else {
+        run.finish(undefined, event.error);
+        void this.#reloadJob(id);
+      }
+      if (this.dialog?.run === run) this.close();
+      over();
+      void this.sendTermProposals();
+    };
+    this.client.call('watch_auto_resume', {}, follow).catch(() => {});
+  }
+
+  /** `on: null` follows the settings again. */
+  async setAutoResume(id: string, on: boolean | null): Promise<void> {
+    try { this.#upsert(await this.client.call('set_auto_resume', { id, on })); }
+    catch (error) { this.notify('error', error); }
+  }
+
+  #choice = 0;
+  /** Leave `scope` out of the checked pack: the choice shows at once, its numbers as soon as the app has them. False
+   * when the app could not count it and the choice before stands. */
+  async leaveOut(scope: Scope): Promise<boolean> {
+    const before = this.checked;
+    if (!before) return false;
+    const turn = ++this.#choice;
+    const show = (scan: Scan, preview = this.previous?.scan === this.scan ? this.previous?.preview ?? null : null) => {
+      this.scan = scan;
+      this.previous = preview ? { scan, preview } : null;
+    };
+    const check = this.checkId;
+    const stale = () => turn !== this.#choice || check !== this.checkId || !this.checked;
+    show({ ...before, scope });
+    try {
+      const { previous, ...numbers } = await this.client.call('scope_preview', { source: before.source, target: before.target, scope });
+      if (!stale()) show({ ...this.checked!, ...numbers }, previous);
+      return true;
+    } catch (error) {
+      if (stale()) return true;
+      show(before);
+      this.notify('error', error);
+      return false;
+    }
+  }
+
+  /** The pack of a job that is not running, by mod and kind, with what its next run leaves out. */
+  jobScope(id: string): Promise<JobScope> {
+    return this.serial(id, () => this.client.call('job_scope', { id }));
+  }
+
+  /** For the job's next run: a finished job waits for it, paused, and what it translated is not sent again. */
+  async setJobScope(id: string, scope: Scope): Promise<Job> {
+    const job = await this.serial(id, () => this.client.call('set_job_scope', { id, scope }));
+    this.#upsert(job);
+    return job;
   }
 
   async signal(id: string | null, mode: 'pause' | 'cancel'): Promise<void> {
@@ -956,6 +1069,14 @@ export class WorkbenchState {
 
   async manageChatGptUsage(): Promise<void> {
     try { await this.client.call('open_provider_page', { page: 'chatgpt_usage' }); }
+    catch (error) { this.notify('providerPageError', error); }
+  }
+
+  /** Where the account behind a `provider/model` id is topped up. */
+  async openBilling(model: string): Promise<void> {
+    const page = billingPage(model);
+    if (!page) return;
+    try { await this.client.call('open_provider_page', { page }); }
     catch (error) { this.notify('providerPageError', error); }
   }
 

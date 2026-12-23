@@ -46,6 +46,7 @@ function workbench(replies: Record<string, () => unknown>) {
       if (command === 'workspace_state') return { jobs: [job] };
       if (command === 'review_rows') return rows;
       if (command === 'review_batches') return [];
+      if (command === 'review_ai_saved') return null;
       const reply = replies[command];
       if (!reply) throw new Error(`unexpected ${command}`);
       return reply();

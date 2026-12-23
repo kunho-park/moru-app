@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use indexmap::IndexMap;
+use moru_core::entry::in_target_language;
 use moru_core::glossary::LangPair;
 use moru_core::handlers::Handler;
 use moru_core::lock::Origin;
@@ -93,10 +94,19 @@ pub fn lane_files_controlled(
             }
             continue;
         }
-        let Some((source, existing)) = scan.lane_entries(pair, interrupted).ok()? else {
+        let Some((source, mut existing)) = scan.lane_entries(pair, interrupted).ok()? else {
             unsupported.push(pair.source_path.clone());
             continue;
         };
+        // A patch that translated the file in place left no target file: the
+        // text itself is the translation.
+        for (key, text) in &source {
+            if existing.get(key).is_none_or(|text| text.trim().is_empty())
+                && in_target_language(&scan.source_locale, &scan.target_locale, text)
+            {
+                existing.insert(key.clone(), text.clone());
+            }
+        }
         files.push(LaneFile {
             path: pair.source_path.clone(),
             handler: file.handler.name().to_owned(),
@@ -201,6 +211,8 @@ pub async fn run_job_with_terms(
     // Rows decided before the run to keep an earlier version's translation;
     // a resume keeps exactly the same ones.
     let previous = crate::previous::Previous::load(&job.dir)?;
+    // Unreadable, its history stays for the review desk to report.
+    let held = crate::review::Review::new(job).held().unwrap_or_default();
     let path = job.checkpoint.path().to_path_buf();
     let log = match &resume {
         Some(_) => job.checkpoint.resume(header),
@@ -216,10 +228,10 @@ pub async fn run_job_with_terms(
         }
     })?;
 
-    job.record.state = JobState::Running;
-    job.record.pause = None;
-    job.record.updated_ms = crate::job::now_ms();
-    job.save()?;
+    if !run.control.is_trying() {
+        job.record.begun();
+        job.save()?;
+    }
 
     let config = LaneConfig {
         pair: LangPair::new(&record.source, &record.target),
@@ -239,28 +251,42 @@ pub async fn run_job_with_terms(
     )
     .with_terms(terms.model, Some(&log))
     .with_spent(terms.spent)
-    .with_previous(previous.as_ref());
+    .with_previous(previous.as_ref())
+    .with_held(Some(&held));
     let outcome = {
         let (dir, saved, lane) = (&job.dir, &mut job.record, &lane);
+        let mut trying = run.control.is_trying();
         let follow = async move {
-            while asked.changed().await.is_ok() {
-                let Some(limit) = *asked.borrow_and_update() else {
-                    continue;
-                };
-                lane.set_ceiling(limit);
-                if saved.options.max_concurrent != limit {
-                    saved.options.max_concurrent = limit;
-                    // A failed write loses the preference, never a paid row;
-                    // the record is written again when the run stops.
-                    let _ = write_record(dir, saved);
+            // A failed write here loses a preference or a label, never a paid
+            // row; the record is written again when the run stops.
+            loop {
+                tokio::select! {
+                    () = run.control.through(), if trying => {
+                        trying = false;
+                        saved.begun();
+                        let _ = write_record(dir, saved);
+                    }
+                    changed = asked.changed() => {
+                        // The control outlives its run, so the watch never
+                        // closes first.
+                        if changed.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                        let Some(limit) = *asked.borrow_and_update() else {
+                            continue;
+                        };
+                        lane.set_ceiling(limit);
+                        if saved.options.max_concurrent != limit {
+                            saved.options.max_concurrent = limit;
+                            let _ = write_record(dir, saved);
+                        }
+                    }
                 }
             }
-            // The control outlives its run, so the watch never closes first.
-            std::future::pending::<()>().await;
         };
         tokio::select! {
             outcome = lane.run(run.files) => outcome,
-            () = follow => unreachable!("a pending future never resolves"),
+            () = follow => unreachable!("it follows until the lane ends"),
         }
     };
 
@@ -272,11 +298,16 @@ pub async fn run_job_with_terms(
     job.checkpoint
         .record_end(state.as_str(), reason, None)
         .map_err(|e| JobError::Io(path.clone(), e))?;
-    job.record.state = state;
-    job.record.pause = match &outcome.stop {
+    if state == JobState::Completed {
+        // Nothing was left to ask the provider for.
+        run.control.let_through();
+    }
+    let tried = run.control.is_trying();
+    let pause = match &outcome.stop {
         Stop::Paused(pause) => Some(pause.clone()),
         _ => None,
     };
+    job.record.ended(state, pause, tried);
     // The journal holds every call this job made, this run's curation
     // included; without a full replay the record does.
     job.record.usage = if replay_complete {
@@ -285,8 +316,8 @@ pub async fn run_job_with_terms(
         record.usage
     };
     job.record.usage.add(&lane.own_usage());
-    job.record.updated_ms = crate::job::now_ms();
-    if outcome.has_result() {
+    // A try that got nothing leaves the last result standing.
+    if outcome.has_result() && !tried {
         job.write_result(&json!({
             "job": job.record.id,
             "artifact": lane.artifact(),

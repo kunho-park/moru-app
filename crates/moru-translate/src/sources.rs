@@ -16,9 +16,9 @@ pub fn harvest_into(rules: &mut Vec<TermRule>, files: &[crate::LaneFile], target
 
 /// No partial harvest is published on stop. Missing target keys can never
 /// be reusable names, so only iterate installed translations.
-pub fn harvested_rules(
+pub fn harvested_rules<'a>(
     rules: &[TermRule],
-    files: &[crate::LaneFile],
+    files: impl IntoIterator<Item = &'a crate::LaneFile>,
     target_locale: &str,
     stop: impl Fn() -> bool,
 ) -> Option<Vec<TermRule>> {

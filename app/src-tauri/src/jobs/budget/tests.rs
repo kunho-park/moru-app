@@ -30,14 +30,11 @@ fn scan(rows: &[(&str, &str)]) -> Scan {
             .collect::<Entries>(),
         existing: Entries::new(),
     }];
-    let work = ScanWork::of(&files, "ko_kr", &|| false).unwrap();
+    let work = ScanWork::of_kept(&files, "ko_kr", &|| false, |_, _, _| false).unwrap();
     Scan {
         files,
-        unsupported: Vec::new(),
-        manual_review: Vec::new(),
-        version: None,
-        hardcoded: Vec::new(),
         work,
+        ..Scan::default()
     }
 }
 

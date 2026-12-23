@@ -216,12 +216,25 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
     if args.no_tm {
         job.record.options.no_tm = true;
     }
-    let record = job.record.clone();
+    let mut record = job.record.clone();
     let scan = Scanner::new(&record.source, &record.target, &[])
         .scan(Path::new(&record.modpack))
         .map_err(|e| e.to_string())?;
     let (files, unsupported) =
         moru_translate::lane_files(&scan, record.options.minecraft_version.as_deref());
+    // A resumed job may leave parts of the pack out.
+    let parted = moru_translate::scope::part(
+        &scan.mods,
+        &record.target,
+        &mut record.options,
+        files,
+        unsupported,
+    );
+    let (files, unsupported) = (parted.files, parted.unsupported);
+    job.record
+        .options
+        .left_out
+        .clone_from(&record.options.left_out);
     let model = model_for(&args, &record.model)?;
     let terms =
         moru_runtime::job_glossary(&data, &job, args.offline || args.mock.is_some(), &files)?;

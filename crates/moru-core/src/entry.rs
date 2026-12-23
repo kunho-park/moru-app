@@ -23,11 +23,14 @@ pub fn classify_entry<'a>(
     source: &str,
     target: Option<&'a str>,
 ) -> EntryAction<'a> {
+    // A file patched in place stands as its own translation.
+    let in_place = target == Some(source);
     let source = visible_text(source);
     let target = target.filter(|text| !text.trim().is_empty());
     let visible_target = target.map(visible_text);
     if let (Some(raw), Some(visible)) = (target, visible_target.as_deref())
-        && filler(target_locale, &source, visible).is_none()
+        && (filler(target_locale, &source, visible).is_none()
+            || in_place && written_in(target_locale, visible))
     {
         return EntryAction::Reuse(raw);
     }
@@ -40,6 +43,121 @@ pub fn classify_entry<'a>(
         return EntryAction::Literal(literal);
     }
     EntryAction::Translate
+}
+
+/// Whether source text is in the target language already, as a patch that
+/// translates quests and scripts in place leaves it. Judged by script, so
+/// never for two languages that share one.
+pub fn in_target_language(source_locale: &str, target_locale: &str, text: &str) -> bool {
+    !text.is_ascii()
+        && match (Script::of(source_locale), Script::of(target_locale)) {
+            // Japanese is written with Chinese characters too.
+            (Some(Script::Kana), Some(Script::Han)) => false,
+            (source, target) => target.is_some() && source != target,
+        }
+        && written_in(target_locale, &visible_text(text))
+}
+
+/// Whether at least a third of the words use the script of `locale`: names
+/// stay in their own script, a credit in another one is not a translation.
+fn written_in(locale: &str, text: &str) -> bool {
+    let Some(script) = Script::of(locale) else {
+        return false;
+    };
+    let (mut own, mut words) = (0usize, 0usize);
+    for word in text
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|word| !word.is_empty())
+    {
+        words += 1;
+        let mut found = false;
+        for letter in word.chars().filter_map(Script::of_char) {
+            if script == Script::Han && matches!(letter, Script::Kana | Script::Hangul) {
+                return false;
+            }
+            found |= letter == script;
+        }
+        own += usize::from(found);
+    }
+    own > 0 && own * 3 >= words
+}
+
+/// The scripts that tell a language on sight. Latin tells nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Script {
+    Hangul,
+    Kana,
+    Han,
+    Cyrillic,
+    Greek,
+    Hebrew,
+    Arabic,
+    Thai,
+    Devanagari,
+    Armenian,
+    Georgian,
+    Tamil,
+    Kannada,
+}
+
+impl Script {
+    fn of(locale: &str) -> Option<Self> {
+        let locale = locale.to_ascii_lowercase();
+        if locale == "sr_sp" {
+            return Some(Self::Cyrillic);
+        }
+        Some(match locale.split('_').next()? {
+            "ko" => Self::Hangul,
+            "ja" => Self::Kana,
+            "zh" | "lzh" => Self::Han,
+            "ru" | "uk" | "be" | "bg" | "mk" | "kk" | "ba" | "tt" | "cv" | "mn" | "rpr" => {
+                Self::Cyrillic
+            }
+            "el" => Self::Greek,
+            "he" | "yi" => Self::Hebrew,
+            "ar" | "fa" => Self::Arabic,
+            "th" => Self::Thai,
+            "hi" => Self::Devanagari,
+            "hy" => Self::Armenian,
+            "ka" => Self::Georgian,
+            "ta" => Self::Tamil,
+            "kn" => Self::Kannada,
+            _ => return None,
+        })
+    }
+
+    fn of_char(c: char) -> Option<Self> {
+        Some(match c {
+            '\u{1100}'..='\u{11FF}'
+            | '\u{3131}'..='\u{318E}'
+            | '\u{A960}'..='\u{A97C}'
+            | '\u{AC00}'..='\u{D7FB}' => Self::Hangul,
+            // The long-vowel mark and the middle dot also decorate other text.
+            '\u{3041}'..='\u{3096}'
+            | '\u{309D}'..='\u{309F}'
+            | '\u{30A1}'..='\u{30FA}'
+            | '\u{30FD}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{FF66}'..='\u{FF6F}'
+            | '\u{FF71}'..='\u{FF9D}' => Self::Kana,
+            '\u{3005}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{3134F}' => Self::Han,
+            '\u{0400}'..='\u{052F}' => Self::Cyrillic,
+            '\u{0370}'..='\u{03FF}' => Self::Greek,
+            '\u{0590}'..='\u{05FF}' => Self::Hebrew,
+            '\u{0600}'..='\u{06FF}' | '\u{0750}'..='\u{077F}' => Self::Arabic,
+            '\u{0E01}'..='\u{0E7F}' => Self::Thai,
+            '\u{0900}'..='\u{097F}' => Self::Devanagari,
+            '\u{0531}'..='\u{058F}' => Self::Armenian,
+            '\u{10A0}'..='\u{10FF}' => Self::Georgian,
+            '\u{0B80}'..='\u{0BFF}' => Self::Tamil,
+            '\u{0C80}'..='\u{0CFF}' => Self::Kannada,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,7 +360,52 @@ fn looks_like_english_prose(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{EntryAction, classify_entry};
+    use super::{EntryAction, classify_entry, in_target_language};
+
+    #[test]
+    fn text_patched_in_place_is_told_by_the_target_languages_script() {
+        for (source, target, text) in [
+            ("en_us", "ko_kr", "§6첫 번째 나무§r를 캐세요"),
+            ("en_us", "ko_kr", "Create: 톱니바퀴"),
+            ("en_us", "ja_jp", "Create で歯車を作ろう"),
+            ("en_us", "zh_cn", "制作 Create 齿轮"),
+            ("en_us", "ru_ru", "Добыть дерево"),
+            ("en_us", "th_th", "ยินดีต้อนรับ"),
+            ("ko_kr", "zh_tw", "製作齒輪"),
+            ("zh_cn", "ja_jp", "歯車を作ろう"),
+            ("ru_ru", "ko_kr", "나무 캐기"),
+        ] {
+            assert!(in_target_language(source, target, text), "{target}: {text}");
+            assert_eq!(
+                classify_entry(target, "quest.title", text, Some(text)),
+                EntryAction::Reuse(text),
+                "{target}: {text}"
+            );
+        }
+        for (source, target, text) in [
+            ("en_us", "ko_kr", "Punch a tree"),
+            // A credit or a language name inside another language's sentence.
+            (
+                "en_us",
+                "ko_kr",
+                "Translated by 홍길동, thanks to everyone who helped",
+            ),
+            ("en_us", "ko_kr", "§a%s§r"),
+            // Languages that share a script cannot be told apart.
+            ("ru_ru", "uk_ua", "Добыть дерево"),
+            ("zh_tw", "zh_cn", "製作齒輪"),
+            ("ja_jp", "zh_cn", "石炭"),
+            ("en_us", "de_de", "Holz hacken"),
+            ("ko_kr", "en_us", "나무 캐기"),
+            // Kana says Japanese, not Chinese.
+            ("en_us", "zh_cn", "歯車を作ろう"),
+        ] {
+            assert!(
+                !in_target_language(source, target, text),
+                "{target}: {text}"
+            );
+        }
+    }
 
     #[test]
     fn recognizes_existing_korean_without_rewriting_control_codes() {

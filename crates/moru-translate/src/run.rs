@@ -372,6 +372,7 @@ struct Source<'a> {
 }
 
 /// What a run's lines are held to and what it remembers.
+#[allow(clippy::large_enum_variant)] // One a run, handed on once.
 enum Words<'a> {
     Ready {
         terms: &'a dyn TermSource,
@@ -649,8 +650,18 @@ impl Stages<'_> {
             .filter(|previous| previous.reused() > 0)
             .map(|previous| previous.as_installed(files));
         let open = installed.as_deref().unwrap_or(files);
-        let scenes = context::scenes(files, scenes);
         let wanted = settled.is_none() && matches!(words, Words::Job { .. });
+        // Nor about one the memory answers.
+        let remembered = match &words {
+            Words::Job {
+                glossary: JobGlossary::Fresh { terms, .. },
+                memory: Some(memory),
+                ..
+            } if wanted => self.remembered(open, terms, memory),
+            _ => None,
+        };
+        let open = remembered.as_deref().unwrap_or(open);
+        let scenes = context::scenes(files, scenes);
         let brief = match self.brief(open, &scenes, pack, wanted).await {
             Ok(brief) => brief,
             Err(pause) => return Ok(stopped(self.paused(pause))),
@@ -753,6 +764,36 @@ impl Stages<'_> {
             before: self.before,
         };
         Ok(ended(finishing.run(outcome, review).await?))
+    }
+
+    /// `files` with the lines the memory answers under `terms` as installed;
+    /// `None` when it answers none.
+    fn remembered(
+        &self,
+        files: &[LaneFile],
+        terms: &RunGlossary,
+        memory: &Tm,
+    ) -> Option<Vec<LaneFile>> {
+        let version = glossary_version(terms.rules());
+        let answers: Vec<Entries> = files
+            .iter()
+            .map(|file| {
+                let open = file.source.iter();
+                let open = open.filter(|(key, _)| !file.existing.contains_key(*key));
+                let open = open.map(|(key, text)| (key.as_str(), text.as_str()));
+                memory.lookup_many(&terms.pair, open, &version)
+            })
+            .collect::<Result<_, _>>()
+            .ok()?;
+        if answers.iter().all(|answers| answers.is_empty()) {
+            return None;
+        }
+        let known = files.iter().zip(answers).map(|(file, answers)| {
+            let mut file = file.clone();
+            file.existing.extend(answers);
+            file
+        });
+        Some(known.collect())
     }
 
     fn replay(&self) -> Result<Replayed, JobError> {

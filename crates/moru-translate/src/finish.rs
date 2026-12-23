@@ -506,7 +506,8 @@ impl Finishing<'_> {
                 quality.open.insert(FlawKind::Uneven, uneven);
             }
         }
-        let mut remembered: (Vec<(&str, &str)>, Vec<(&str, &str)>) = (Vec::new(), Vec::new());
+        let mut read_over: Vec<(&str, &str)> = Vec::new();
+        let mut corrected: Vec<(&str, &str)> = Vec::new();
         for (at, row) in sheet.rows.iter().enumerate() {
             if row.base.status == EntryStatus::Skipped {
                 continue;
@@ -531,19 +532,17 @@ impl Finishing<'_> {
             // What a person wrote is theirs, and what came from elsewhere is
             // remembered there.
             if read && !current.reviewed() {
-                remembered.0.push((row.source(), text));
+                read_over.push((row.source(), text));
             } else if row.corrected {
-                remembered.1.push((row.source(), text));
+                corrected.push((row.source(), text));
             }
         }
-        if let Some(memory) = self.memory {
-            let (read, corrected) = remembered;
-            if let Err(error) = memory
+        if let Some(memory) = self.memory
+            && let Err(error) = memory
                 .remember(pair, corrected.into_iter())
-                .and_then(|_| memory.remember_reviewed(pair, read.into_iter()))
-            {
-                eprintln!("saving translation memory: {error}");
-            }
+                .and_then(|_| memory.remember_reviewed(pair, read_over.into_iter()))
+        {
+            eprintln!("saving translation memory: {error}");
         }
         quality.save(self.job)?;
         Ok(self.outcome(outcome, entries, Stop::Completed))

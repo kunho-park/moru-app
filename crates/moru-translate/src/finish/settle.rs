@@ -44,8 +44,11 @@ pub(super) struct Refused {
     reason: Option<String>,
     /// The best text so far that breaks nothing, for a row that otherwise
     /// has none to show, with what the checks doubt in it.
-    usable: Option<(String, Vec<String>)>,
+    usable: Option<Usable>,
 }
+
+/// A text and what the checks doubt in it.
+type Usable = Box<(String, Vec<String>)>;
 
 impl Refused {
     /// What a round of redoing asks for it, as its answer names it.
@@ -144,8 +147,9 @@ impl Desk<'_, '_> {
                 continue;
             }
             if self.sheet.rows[row].delivered().is_none()
-                && let Some((text, warnings)) = refused.usable.clone()
+                && let Some(usable) = refused.usable.clone()
             {
+                let (text, warnings) = *usable;
                 settled.changes.insert(
                     row,
                     Change {
@@ -217,7 +221,7 @@ impl Desk<'_, '_> {
             usable: verdict
                 .broken
                 .is_empty()
-                .then(|| (text, verdict.messages())),
+                .then(|| Box::new((text, verdict.messages()))),
         })
     }
 
@@ -576,10 +580,7 @@ impl Desk<'_, '_> {
 }
 
 /// The one of two usable texts with fewer doubts, the later of equals.
-fn better(
-    new: Option<(String, Vec<String>)>,
-    old: Option<(String, Vec<String>)>,
-) -> Option<(String, Vec<String>)> {
+fn better(new: Option<Usable>, old: Option<Usable>) -> Option<Usable> {
     match (new, old) {
         (Some(new), Some(old)) if old.1.len() < new.1.len() => Some(old),
         (new, old) => new.or(old),

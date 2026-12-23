@@ -251,6 +251,8 @@ describe('Words with names and numbers in them', () => {
     expect(jobLabel(card, t.ko)).toBe('번역 중');
     expect(jobLabel({ ...card, status: 'needs', need: 'sign_in' }, t.ko)).toBe('로그인 필요');
     expect(jobLabel({ ...card, status: 'waiting', waits: 'limit' }, t.en)).toBe('Waiting for a limit');
+    expect(jobLabel({ ...card, status: 'done', hold: 'name' }, t.ko)).toBe('공유 이름 필요');
+    expect(jobLabel({ ...card, status: 'done', hold: 'game' }, t.en)).toBe('Waiting for game');
     const [pack] = flowSamples['1-home'].packs.packs.filter(pack => pack.state === 'open');
     expect([packStateLabel(pack!, t.ko), packPrimaryCta(pack!, t.ko)]).toEqual(['로그인 필요', '열기']);
   });

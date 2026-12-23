@@ -8,10 +8,10 @@
   let { text, notice, dismiss }: { text: Copy; notice: Notice; dismiss?: () => void } = $props();
 </script>
 
-<div class="notice record-card" role="alert">
-  <CircleAlert class="mt-0.5 shrink-0" size={15} strokeWidth={1.5} />
-  <div class="min-w-0 flex-1">
-    {notice.cause ?? accountCause(text, notice.detail) ?? text[notice.title]}
+<div class="notice-box is-danger notice" role="alert">
+  <CircleAlert class="danger-text shrink-0 mt-0.5" size={18} strokeWidth={1.7} aria-hidden="true" />
+  <div class="notice-box-body">
+    <strong class="notice-box-title">{notice.cause ?? accountCause(text, notice.detail) ?? text[notice.title]}</strong>
     {#if notice.detail}
       <details class="detail-text mt-1">
         <summary>{text.raw}</summary>
@@ -20,10 +20,10 @@
     {/if}
   </div>
   {#if dismiss}
-    <button type="button" class="icon-control quiet -my-1" onclick={dismiss} aria-label={text.close}><X size={14} strokeWidth={1.5} /></button>
+    <button type="button" class="icon-control quiet -my-1" onclick={dismiss} aria-label={text.close}><X size={15} strokeWidth={1.6} /></button>
   {/if}
 </div>
 
 <style>
-  .notice { display: flex; align-items: flex-start; gap: 8px; border-color: var(--danger-soft); color: var(--danger); }
+  .notice { padding: 14px 16px; }
 </style>

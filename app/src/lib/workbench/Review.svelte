@@ -53,8 +53,8 @@
 
   let termQuery = $state('');
   let jobTerms = $state.raw<ReviewTerm[]>([]);
-  let loadedTermsId = $state<string | null>(null);
-  let termsLoaded = $derived(loadedTermsId === d?.id);
+  let loadedTermsId: string | null = null;
+  let termsLoaded = $state(false);
   let termsError = $state<string | null>(null);
 
   const kindOf = (file: string): TextKind => d?.places.get(file)?.kind ?? (file.startsWith('level.dat!/') ? 'world' : 'language');
@@ -151,13 +151,15 @@
 
   $effect(() => {
     const desk = d;
-    if (!desk || !desk.loaded || loadedTermsId === desk.id) return;
+    if (!desk || !desk.loaded) return;
+    if (loadedTermsId === desk.id) return;
     let active = true;
+    loadedTermsId = desk.id;
     untrack(() => {
-      loadedTermsId = desk.id;
+      termsLoaded = false;
       desk.client.call('review_terms', { id: desk.id, query: '' }).then(
-        (res) => { if (active) { jobTerms = res; termsError = null; } },
-        (err) => { if (active) { termsError = errorDetail(err); } },
+        (res) => { if (active) { jobTerms = res; termsLoaded = true; termsError = null; } },
+        (err) => { if (active) { termsLoaded = true; termsError = errorDetail(err); } },
       );
     });
     return () => { active = false; };
@@ -473,25 +475,23 @@
 
           <div class="side-body">
             {#if sideTab === 'terms'}
-              <label class="search-field side-search">
-                <Search size={14} aria-hidden="true" />
-                <input type="search" bind:value={termQuery} placeholder={t.searchTerms} aria-label={t.searchTerms} />
-              </label>
+              {#if jobTerms.length > 0}
+                <label class="search-field side-search">
+                  <Search size={14} aria-hidden="true" />
+                  <input type="search" bind:value={termQuery} placeholder={t.searchTerms} aria-label={t.searchTerms} />
+                </label>
+              {/if}
 
               {#if termsError}
                 <p class="danger-text fact-line">{termsError}</p>
-              {:else if focusedRow}
+              {:else if focusedRow && matchedTerms.matched.length > 0}
                 <div class="term-section">
                   <h3 class="term-sub">{f.revMatchedTerms}</h3>
-                  {#if matchedTerms.matched.length > 0}
-                    <ul class="term-list">
-                      {#each matchedTerms.matched as term (term.source + term.target)}
-                        <li><strong class="name-original">{term.source}</strong><span>{term.target}</span></li>
-                      {/each}
-                    </ul>
-                  {:else}
-                    <p class="fact-line">{f.revNoMatchedTerms}</p>
-                  {/if}
+                  <ul class="term-list">
+                    {#each matchedTerms.matched as term (term.source + term.target)}
+                      <li><strong class="name-original">{term.source}</strong><span>{term.target}</span></li>
+                    {/each}
+                  </ul>
                 </div>
               {/if}
 
@@ -504,7 +504,7 @@
                     {/each}
                   </ul>
                 </div>
-              {:else if termsLoaded && !matchedTerms.matched.length}
+              {:else if termsLoaded && !termsError && !matchedTerms.matched.length}
                 <p class="fact-line">{t.noTerms}</p>
               {/if}
 

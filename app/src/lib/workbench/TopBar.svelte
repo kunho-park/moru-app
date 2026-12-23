@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowLeft, History, Languages, MessageSquare, Minus, Settings, Square, X } from '@lucide/svelte';
+  import { ArrowLeft, ChevronDown, History, Languages, MessageSquare, Minus, Settings, Square, X } from '@lucide/svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import AnvilMark from './AnvilMark.svelte';
   import { locales } from './copy';
@@ -103,10 +103,11 @@
     {#if flow.step === 'connect' && overlay === 'none' && wb.settings}
       <!-- The first screen may be in a language the person does not read. -->
       <label class="lang-pick">
-        <Languages size={17} strokeWidth={1.6} aria-hidden="true" />
+        <Languages size={16} strokeWidth={1.6} aria-hidden="true" />
         <select aria-label={wb.text.language} value={locale} onchange={(event) => void wb.setLanguage(event.currentTarget.value as Locale)}>
           {#each Object.entries(locales) as [code, name] (code)}<option value={code}>{name}</option>{/each}
         </select>
+        <ChevronDown size={14} strokeWidth={1.7} class="lang-chevron" aria-hidden="true" />
       </label>
     {/if}
     <button type="button" class={['chrome-btn', { 'is-active': chatOpen }]} aria-expanded={chatOpen} onclick={onToggleChat} title={t.chatOpen}>
@@ -224,9 +225,10 @@
   .chrome-btn:active { transform: scale(0.97); }
   .chrome-btn.is-active { background: var(--surface-2); color: var(--fg); }
 
-  .lang-pick { position: relative; display: inline-flex; align-items: center; gap: 7px; min-height: 40px; padding-inline-start: 10px; border-radius: var(--radius-control); color: var(--fg-2); font-size: var(--fs-sm); font-weight: 520; }
+  .lang-pick { position: relative; display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding-inline-start: 10px; border-radius: var(--radius-control); color: var(--fg-2); font-size: var(--fs-sm); font-weight: 520; transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease; }
   .lang-pick:hover { background: var(--surface); color: var(--fg); }
-  .lang-pick select { appearance: none; min-height: 40px; padding: 0 10px 0 0; border: 0; border-radius: var(--radius-control); background: transparent; color: inherit; font: inherit; }
+  .lang-pick select { appearance: none; min-height: 40px; padding: 0 26px 0 0; border: 0; border-radius: var(--radius-control); background: transparent; color: inherit; font: inherit; cursor: pointer; }
+  .lang-pick :global(.lang-chevron) { position: absolute; inset-inline-end: 8px; color: var(--fg-subtle); pointer-events: none; }
   .lang-pick option { background: var(--surface); color: var(--fg); }
 
   .live-dot { width: 7px; height: 7px; border-radius: var(--radius-full); background: var(--sage); flex: none; }

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Check, ChevronLeft, ChevronRight, CircleAlert, FolderDown, FolderOpen, Info, LoaderCircle, Map as MapIcon, RefreshCw, Search, X } from '@lucide/svelte';
   import { copy as baseCopy } from './copy';
-  import type { Flow, LauncherFolder, PackRow } from './flow';
+  import type { Flow, JobCard, LauncherFolder, PackRow } from './flow';
   import { flowCopy, fmt, jobLabel, packStateLabel, problemText } from './flowCopy';
   import { formatRelativeTime, packPrimaryCta } from './flowView';
   import type { LauncherId, Locale } from './ipc';
@@ -41,9 +41,54 @@
     return knownLaunchers.map((launcher) => byId.get(launcher) ?? { launcher, path: null, custom: false, packs: 0, problem: null });
   });
 
-  let filtered = $derived.by(() => {
+  // Hand-chosen packs (or maps/ZIPs) that have a job stay visible on Pick even without a launcher.
+  let manualJobs = $derived.by((): JobCard[] => {
+    const knownPaths = new Set(packsView.packs.map((pack) => pack.path));
+    const pinnedIds = new Set(packsView.pinned.map((job) => job.id));
+    const seenPaths = new Set<string>();
+    const list: JobCard[] = [];
+    for (const job of flow.past) {
+      if (knownPaths.has(job.pack.path) || pinnedIds.has(job.id) || seenPaths.has(job.pack.path)) continue;
+      seenPaths.add(job.pack.path);
+      list.push(job);
+    }
+    return list;
+  });
+
+  type PickCard = { kind: 'job'; id: string; job: JobCard } | { kind: 'pack'; id: string; pack: PackRow };
+
+  // Packs with a job come first (waiting/active before done), then untouched launcher packs.
+  let allCards = $derived.by((): PickCard[] => {
+    const jobCards: PickCard[] = manualJobs.map((job) => ({ kind: 'job', id: `job:${job.id}`, job }));
+    const withJob: PickCard[] = [];
+    const rest: PickCard[] = [];
+    for (const pack of packsView.packs) {
+      if (pack.job) withJob.push({ kind: 'pack', id: pack.id, pack });
+      else rest.push({ kind: 'pack', id: pack.id, pack });
+    }
+    const rank = (card: PickCard): number => {
+      const job = card.kind === 'job' ? card.job : card.pack.job;
+      if (!job) return 3;
+      if (job.need || job.waits || job.hold) return 0;
+      if (job.status !== 'done') return 1;
+      return 2;
+    };
+    const stamp = (card: PickCard): number =>
+      card.kind === 'job' ? card.job.changedAt : (card.pack.job?.changedAt ?? card.pack.playedAt ?? 0);
+    const prioritized = [...jobCards, ...withJob].toSorted((a, b) => rank(a) - rank(b) || stamp(b) - stamp(a));
+    return [...prioritized, ...rest];
+  });
+
+  let filtered = $derived.by((): PickCard[] => {
     const needle = query.trim().toLocaleLowerCase();
-    return packsView.packs.filter((pack) => {
+    return allCards.filter((item) => {
+      if (item.kind === 'job') {
+        if (launcherFilter !== 'all' && item.job.pack.launcher !== launcherFilter) return false;
+        if (!needle) return true;
+        return item.job.pack.name.toLocaleLowerCase().includes(needle)
+          || (item.job.pack.version ?? '').toLocaleLowerCase().includes(needle);
+      }
+      const { pack } = item;
       if (launcherFilter !== 'all' && pack.launcher !== launcherFilter) return false;
       if (!needle) return true;
       return pack.name.toLocaleLowerCase().includes(needle)
@@ -56,7 +101,7 @@
   let safePage = $derived(Math.min(page, totalPages - 1));
   let visible = $derived(filtered.slice(safePage * pageSize, (safePage + 1) * pageSize));
   let hasPinnedActive = $derived(packsView.pinned.some((job) => job.status !== 'done'));
-  let isEmpty = $derived(!packsView.loading && packsView.packs.length === 0);
+  let isEmpty = $derived(!packsView.loading && allCards.length === 0 && packsView.pinned.length === 0);
 
   function packMeta(pack: PackRow): string[] {
     const parts: string[] = [];
@@ -69,8 +114,35 @@
     return parts;
   }
 
+  function jobMeta(job: JobCard): string[] {
+    const parts: string[] = [];
+    const p = job.pack;
+    if (p.version) parts.push(p.version);
+    const loader = loaderLabel(p.loader, p.minecraft);
+    if (loader) parts.push(loader);
+    if (p.minecraft) parts.push(`MC ${p.minecraft}`);
+    if (p.launcher) parts.push(launcherName(p.launcher));
+    else if (p.map) parts.push(t.mapOrZip.split('·')[0]?.trim() || 'Map');
+    else if (p.zip) parts.push('ZIP');
+    parts.push(formatRelativeTime(job.changedAt, now, t));
+    return parts;
+  }
+
+  function jobTone(job: JobCard): string {
+    if (job.need || job.waits || job.hold) return 'pill-warn';
+    if (job.status === 'done') return job.applied ? 'pill-info' : 'pill-sage';
+    if (job.status === 'running' || job.status === 'finishing') return 'pill-cream';
+    return '';
+  }
+
+  function jobPill(job: JobCard): string {
+    if (job.status === 'done' && !job.hold && job.applied) return t.stateApplied;
+    return jobLabel(job, t);
+  }
+
   function stateTone(pack: PackRow): string {
     if (pack.state === 'open') return pack.job?.need || pack.job?.waits ? 'pill-warn' : 'pill-cream';
+    if (pack.job?.hold) return 'pill-warn';
     if (pack.state === 'shared') return 'pill-sage';
     if (pack.state === 'updated') return 'pill-warn';
     if (pack.state === 'translated') return pack.applied ? 'pill-info' : 'pill-cream';
@@ -166,8 +238,8 @@
         <div class="library-head-left">
           <div class="title-row">
             <h1 class="hero-title-sm">{t.pickTitle}</h1>
-            {#if !packsView.loading && packsView.packs.length > 0}
-              <span class="pill">{fmt(t.packCount, { n: num.format(packsView.packs.length) })}</span>
+            {#if !packsView.loading && allCards.length > 0}
+              <span class="pill">{fmt(t.packCount, { n: num.format(allCards.length) })}</span>
             {/if}
           </div>
         </div>
@@ -175,7 +247,7 @@
         <div class="library-head-actions">
           {@render mapMenu()}
           <button type="button" class="btn btn-sm btn-secondary" onclick={() => void flow.pickFolder()}>
-            <FolderOpen size={16} aria-hidden="true" />{t.otherFolder}
+            <FolderOpen size={16} aria-hidden="true" />{packsView.packs.length === 0 ? t.choosePackFolder : t.otherFolder}
           </button>
         </div>
       </header>
@@ -221,7 +293,7 @@
           <span>{t.loadingPacks}</span>
         </div>
       {:else}
-        {#if packsView.packs.length > 5 || activeLaunchers.length > 1}
+        {#if allCards.length > 5 || activeLaunchers.length > 1}
           <div class="search-bar">
             <div class="input-wrap">
               <Search size={17} aria-hidden="true" />
@@ -238,7 +310,7 @@
               <div class="chip-row" role="group" aria-label={t.myModpacks}>
                 <button type="button" class={['chip-btn', { 'is-active': launcherFilter === 'all' }]}
                   onclick={() => { launcherFilter = 'all'; page = 0; }}>
-                  {t.allLaunchers} <span class="chip-count">{num.format(packsView.packs.length)}</span>
+                  {t.allLaunchers} <span class="chip-count">{num.format(allCards.length)}</span>
                 </button>
                 {#each activeLaunchers as item (item.launcher)}
                   <button type="button" class={['chip-btn', { 'is-active': launcherFilter === item.launcher }]}
@@ -251,42 +323,78 @@
           </div>
         {/if}
 
-        {#if visible.length === 0}
+        {#if visible.length === 0 && packsView.pinned.length === 0}
           <div class="plate plate-pad state-plate">
             <span>{t.emptyPacksTitle}</span>
           </div>
-        {:else}
+        {:else if visible.length > 0}
           <div class="plate-list" role="list">
-            {#each visible as pack, idx (pack.id)}
+            {#each visible as item, idx (item.id)}
               {@const isPrimaryRow = !hasPinnedActive && safePage === 0 && idx === 0}
-              {@const opening = packsView.opening === pack.id}
-              <div class="pack-row" role="listitem">
-                <PackAvatar name={pack.name} icon={pack.icon} map={pack.map} />
-                <div class="pack-row-info">
-                  <div class="pack-row-name name-original" title={pack.name}>{pack.name}</div>
-                  <div class="pack-row-meta">
-                    {#each packMeta(pack) as item, mIdx (item + mIdx)}
-                      {#if mIdx > 0}<span class="fact-dot" aria-hidden="true"></span>{/if}
-                      <span>{item}</span>
-                    {/each}
+              {#if item.kind === 'job'}
+                {@const job = item.job}
+                <div class="pack-row" role="listitem">
+                  <PackAvatar name={job.pack.name} icon={job.pack.icon} map={job.pack.map} />
+                  <div class="pack-row-info">
+                    <div class="pack-row-name name-original" title={job.pack.name}>{job.pack.name}</div>
+                    <div class="pack-row-meta">
+                      {#each jobMeta(job) as part, mIdx (part + mIdx)}
+                        {#if mIdx > 0}<span class="fact-dot" aria-hidden="true"></span>{/if}
+                        <span>{part}</span>
+                      {/each}
+                      {#if job.left > 0}
+                        <span class="fact-dot" aria-hidden="true"></span>
+                        <span class="warning-text">{t.statLeft} {num.format(job.left)}</span>
+                      {/if}
+                    </div>
+                  </div>
+                  <div class="pack-row-state">
+                    <span class={['pill', jobTone(job)]}>
+                      {#if job.status === 'done' && !job.hold}<Check size={12} aria-hidden="true" />{/if}
+                      {jobPill(job)}
+                    </span>
+                  </div>
+                  <div class="pack-row-action">
+                    <button
+                      type="button"
+                      class={['btn btn-sm', isPrimaryRow ? 'btn-primary' : 'btn-secondary']}
+                      onclick={() => flow.openJob(job.id)}
+                    >
+                      {job.status === 'done' ? t.viewFinished : t.viewRunning}
+                    </button>
                   </div>
                 </div>
-                <div class="pack-row-state">
-                  <span class={['pill', stateTone(pack)]}>
-                    {packStateLabel(pack, t)}
-                  </span>
+              {:else}
+                {@const pack = item.pack}
+                {@const opening = packsView.opening === pack.id}
+                <div class="pack-row" role="listitem">
+                  <PackAvatar name={pack.name} icon={pack.icon} map={pack.map} />
+                  <div class="pack-row-info">
+                    <div class="pack-row-name name-original" title={pack.name}>{pack.name}</div>
+                    <div class="pack-row-meta">
+                      {#each packMeta(pack) as part, mIdx (part + mIdx)}
+                        {#if mIdx > 0}<span class="fact-dot" aria-hidden="true"></span>{/if}
+                        <span>{part}</span>
+                      {/each}
+                    </div>
+                  </div>
+                  <div class="pack-row-state">
+                    <span class={['pill', stateTone(pack)]}>
+                      {packStateLabel(pack, t)}
+                    </span>
+                  </div>
+                  <div class="pack-row-action">
+                    <button
+                      type="button"
+                      class={['btn btn-sm', isPrimaryRow ? 'btn-primary' : pack.state === 'shared' ? 'btn-sage-soft' : 'btn-secondary']}
+                      disabled={packsView.opening !== null}
+                      onclick={() => ((pack.state === 'open' || pack.job?.hold) && pack.job ? flow.openJob(pack.job.id) : void flow.pickPack(pack.id))}
+                    >
+                      {opening ? t.openingPack : packPrimaryCta(pack, t)}
+                    </button>
+                  </div>
                 </div>
-                <div class="pack-row-action">
-                  <button
-                    type="button"
-                    class={['btn btn-sm', isPrimaryRow ? 'btn-primary' : pack.state === 'shared' ? 'btn-sage-soft' : 'btn-secondary']}
-                    disabled={packsView.opening !== null}
-                    onclick={() => (pack.state === 'open' && pack.job ? flow.openJob(pack.job.id) : void flow.pickPack(pack.id))}
-                  >
-                    {opening ? t.openingPack : packPrimaryCta(pack, t)}
-                  </button>
-                </div>
-              </div>
+              {/if}
             {/each}
           </div>
 
@@ -527,7 +635,7 @@
   .pack-row-name { font-size: var(--fs-md); font-weight: 650; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pack-row-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: var(--fs-xs); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
   .pack-row-state, .pack-row-action { display: flex; align-items: center; justify-content: flex-end; }
-  .pack-row-action .btn { min-width: 108px; }
+  .pack-row-action .btn { min-width: 128px; }
 
   .state-plate { display: flex; align-items: center; gap: 12px; color: var(--fg-2); }
   .pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }

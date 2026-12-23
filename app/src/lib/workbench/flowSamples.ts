@@ -122,11 +122,11 @@ const stages = (done: number): StageView[] => {
 const live: LiveLine[] = [
   { kind: 'fix', id: 6, file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.12.desc', category: 'terminology',
     source: 'Bring the Ember Core to the forge to awaken the ancient blade.', before: '잉걸불 핵을 대장간으로 가져와 고대 검을 깨우세요.',
-    text: '잔불 코어를 대장간으로 가져와 고대 검을 깨우세요.', reason: '다른 곳의 이름과 맞췄어요' },
-  { kind: 'fix', id: 5, file: 'mods/create.jar!/assets/create/lang/en_us.json', key: 'tooltip.weight', category: 'translation',
-    source: 'Light: %s kg', before: '빛: %s kg', text: '무게: %s kg', reason: null },
+    text: '잔불 코어를 대장간에 가져가 고대의 검을 깨우세요.', reason: '다른 곳에서 정한 이름과 맞췄어요' },
+  { kind: 'fix', id: 5, file: 'mods/create.jar!/assets/create/lang/en_us.json', key: 'item.create.spring_mechanism', category: 'translation',
+    source: 'Spring Mechanism', before: '봄 장치', text: '스프링 장치', reason: '기계 부품 문맥에 맞게 고쳤어요' },
   { kind: 'line', id: 4, file: 'mods/patchouli.jar!/data/hollow/patchouli_books/guide/en_us/entries/start.json', key: 'pages.0.text',
-    source: 'Glyphs can be combined on a table to compose new spells.', text: '탁자에서 문양을 조합해 새로운 주문을 만들 수 있어요.' },
+    source: 'Combine glyphs on an Arcane Table to craft new spells.', text: '비전 탁자에서 문양을 조합해 새 주문을 만들 수 있어요.' },
   { kind: 'line', id: 3, file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', key: 'item.watcher',
     source: 'Watcher Claymore', text: '감시자의 클레이모어' },
 ];
@@ -178,11 +178,11 @@ const done: DoneView = {
   applied: { language: 'ko_kr', resourcePack: 'moru-ko_kr.zip', manualDatapack: false }, copy: null, behind: { place: false, share: false }, takenFrom: null, planUse: [],
   samples: [
     { file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.12.desc', kind: 'quests',
-      source: 'Bring the Ember Core to the forge to awaken the ancient blade.', text: '잔불 코어를 대장간으로 가져와 고대 검을 깨우세요.', corrected: true },
+      source: 'Bring the Ember Core to the forge to awaken the ancient blade.', text: '잔불 코어를 대장간에 가져가 고대의 검을 깨우세요.', corrected: true },
     { file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', key: 'item.watcher', kind: 'language',
       source: 'Watcher Claymore', text: '감시자의 클레이모어', corrected: false },
     { file: 'mods/patchouli.jar!/data/hollow/patchouli_books/guide/en_us/entries/start.json', key: 'pages.0.text', kind: 'books',
-      source: 'Glyphs can be combined on an Arcane Table to compose new spells.', text: '비전 탁자에서 문양을 조합해 새로운 주문을 만들 수 있어요.', corrected: false },
+      source: 'Combine glyphs on an Arcane Table to craft new spells.', text: '비전 탁자에서 문양을 조합해 새 주문을 만들 수 있어요.', corrected: false },
   ],
   quality: { lines: 14431, reviewed: 14431, corrected: 312, terms: 428, left: 0 }, left: [], older: false, unread: 0, review: null,
   retry: { cost: null, running: null, fixed: null, problem: null }, play: 'start', spentUsd: 0.27, payer: key, problem: null,
@@ -246,7 +246,14 @@ export const flowSamples = {
   }),
 
   '1-loading': sample('packs', { packs: { ...library, loading: true, packs: [] }, past: [] }),
-  '1-home': sample('packs', {}),
+  '1-home': sample('packs', { past: past.filter(job => job.id !== 'job-ruins') }),
+  '1-manual': sample('packs', {
+    packs: { ...library, packs: [], launchers: folders.map(f => ({ ...f, packs: 0, path: null })) },
+    past: [
+      { ...finished, id: 'job-manual-1', pack: facts('Ashfall Harbor', { launcher: null, version: '1.4.2' }), applied: true, shared: false, hold: 'name', changedAt: now - 12 * minute },
+      { ...finished, id: 'job-ruins', pack: ruins, applied: false, shared: true, changedAt: now - 3 * day },
+    ],
+  }),
   '1-active-job': sample('packs', { packs: { ...library, pinned: [card(), { ...finished, id: 'job-sky', pack: packs[1]!, unseen: true }] } }),
   '1-drop': sample('packs', { dropping: 'over' }),
   '1-drop-opening': sample('packs', { dropping: 'opening', packs: { ...library, opening: 'drop' } }),
@@ -288,6 +295,7 @@ export const flowSamples = {
   '3-start-unreadable': started({ unreadable: ['mods/broken-lib-1.2.jar', 'kubejs/client_scripts/hud.js'] }),
   '3-start-map': started({
     pack: ruins, lines: 664, existing: 0, kinds: [{ kind: 'world', files: 5, lines: 664 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
+    offers: priced([[1, 2], [1, 3], [3, 5]], [paid(0.005, 0.008), paid(0.015, 0.02), paid(0.05, 0.07)]),
     map: {
       name: ruins.name, release: '1.21.4', regions: 12, chunks: 8840,
       sources: { functions: 312, signs: 184, item_names: 96, advancements: 48, book_pages: 24 },
@@ -346,12 +354,12 @@ export const flowSamples = {
     review: { rest: true, cost: paid(0.03, 0.05), problem: null } }),
   '5-done-map': ended({
     job: { ...finished, pack: ruins, applied: false }, applied: null, play: null,
-    copy: { directory: `${ruins.path} (한국어)`, path: `${ruins.path} (한국어)`, zip: false },
+    copy: { directory: `${ruins.name} (한국어)`, path: `${ruins.path} (한국어)`, zip: false },
     share: { ...followed(), url: 'https://moru.gg/ko/map/the-lost-ruins', anonymous: true },
     quality: { lines: 664, reviewed: 664, corrected: 29, terms: 64, left: 0 },
     samples: [
       { file: 'level.dat!/signs/overworld', key: 'sign.gate.0', kind: 'world', source: 'North Gate — Enter at your own risk', text: '북쪽 성문 — 위험을 감수하고 들어가세요', corrected: false },
-      { file: 'level.dat!/functions/eldoria', key: 'story.gate.say.2', kind: 'world', source: 'The ancient seal trembles as the gate opens.', text: '성문이 열리자 고대 봉인이 떨려요.', corrected: false },
+      { file: 'level.dat!/functions/eldoria', key: 'story.gate.say.2', kind: 'world', source: 'The ancient seal trembles as the gate opens.', text: '성문이 열리자 고대의 봉인이 떨리기 시작해요.', corrected: false },
     ],
   }),
   '5-done-taken': ended({

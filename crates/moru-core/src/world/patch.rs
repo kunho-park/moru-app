@@ -273,7 +273,8 @@ impl Open {
                 ..FileOutput::default()
             });
         }
-        // What the map's own resource pack says in the other language stays.
+        // What the map's own resource pack or the game says in the other
+        // language stays.
         let mut said: Vec<Entries> = vec![Entries::new(); files.len()];
         for (path, bytes) in &self.languages {
             let locale = lang_filename_locale(path).map(|at| &path[at]);
@@ -286,10 +287,13 @@ impl Open {
             };
             let other = replace_locale_in_path(path, &patch.source, &patch.target, true);
             let own = self.languages.iter().find(|(path, _)| *path == other);
-            said.push(
-                own.and_then(|(path, bytes)| entries(path, bytes))
-                    .unwrap_or_default(),
-            );
+            let own = own.and_then(|(path, bytes)| entries(path, bytes));
+            let mut own = own.unwrap_or_default();
+            let mut work = source.clone();
+            scan::drop_games_lines(path, &patch.source, &mut work);
+            let games = source.iter().filter(|(key, _)| !work.contains_key(*key));
+            own.extend(games.map(|(key, text)| (key.clone(), text.clone())));
+            said.push(own);
             files.push(FileOutput {
                 source_path: path.clone(),
                 source,

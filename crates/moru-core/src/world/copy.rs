@@ -22,6 +22,7 @@ use super::visit::Found;
 use crate::archive;
 use crate::cause::at;
 use crate::output::{FileOutput, RefusedRow};
+use crate::parsers::json;
 use crate::structured::datapack::structure;
 
 type Result<T, E = String> = std::result::Result<T, E>;
@@ -37,7 +38,7 @@ pub struct Copied {
     pub path: PathBuf,
     /// Files that differ from the source's.
     pub changed: usize,
-    /// Texts that differ, each counted once.
+    /// Rows whose translation is in it.
     pub translated: usize,
     /// Rows whose translation has no place in the copy: they keep their source.
     pub refused: Vec<RefusedRow>,
@@ -262,7 +263,7 @@ fn translated(
         let language = languages(save, files, stage, locales, &mut written.dropped)?;
         return Ok(Done {
             changed: written.changed.into_iter().chain(language).collect(),
-            translated: answers.names.len() + answers.units.len(),
+            translated: scanned.plan.used(&translated, &refused),
             refused,
             dropped: written.dropped,
         });
@@ -674,9 +675,18 @@ fn languages(
         let original = text(member)?.ok_or_else(|| format!("world-changed: {member}"))?;
         let name = crate::output::replace_locale_in_path(member, source, target, true);
         let existing = text(&name)?;
-        let written =
+        let written = if name.ends_with(".json") {
+            // Only what is translated: a line in the source language would
+            // cover the game's own in the target's.
+            let lines = existing.and_then(|text| json::load_json_content(&text).ok());
+            let mut lines = lines.unwrap_or_default();
+            let translated = file.full.iter();
+            lines.extend(translated.map(|(key, text)| (key.clone(), text.as_str().into())));
+            json::to_pretty(&lines.into(), 4)
+        } else {
             crate::output::language_file(&name, &original, existing.as_deref(), &file.full)
-                .ok_or_else(|| format!("{member}: not a language file"))?;
+                .ok_or_else(|| format!("{member}: not a language file"))?
+        };
         contents.insert(name, written.into_bytes());
     }
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));

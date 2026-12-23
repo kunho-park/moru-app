@@ -4,7 +4,7 @@
 //! https://minecraft.wiki/w/Java_Edition_level_format
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -24,7 +24,9 @@ use super::scenes;
 use super::slots::Slots;
 use super::text::{Answers, Class, slug};
 use super::visit::{Around, Found, Lane, Role, SiteId, Visitor};
+use crate::glossary::vanilla;
 use crate::handlers::Handler;
+use crate::parsers::Entries;
 use crate::scanner::{ControlledScanError, Observer, ScanError, ScanPhase};
 use crate::scene::Scene;
 use crate::structured::datapack::command::{self, SourceMap};
@@ -971,3 +973,26 @@ pub(super) fn languages(path: &str, archive: &Packed) -> Vec<(usize, String)> {
         })
         .collect()
 }
+
+/// Take the game's own lines out of a language file of `locale`: a pack made
+/// to change a few names often carries every line there is, and players read
+/// the others in their language as it is.
+pub(crate) fn drop_games_lines(path: &str, locale: &str, lines: &mut Entries) {
+    let games = path
+        .rsplit_once("/minecraft/lang/")
+        .and_then(|(_, name)| name.split_once('.'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case(locale))
+        .and_then(|_| vanilla::lang_file(locale));
+    let Some(games) = games else { return };
+    let texts: HashSet<&str> = games.values().map(String::as_str).collect();
+    let known = lines.values().filter(|text| texts.contains(text.as_str()));
+    // Other versions of the game call many lines otherwise.
+    let copied = known.count() * 2 > lines.len().max(COPY_LINES);
+    lines.retain(|key, text| match games.get(key) {
+        Some(own) => own != text,
+        None => !(copied && texts.contains(text.as_str())),
+    });
+}
+
+/// A file with fewer lines isn't a copy of the game's.
+const COPY_LINES: usize = 1000;

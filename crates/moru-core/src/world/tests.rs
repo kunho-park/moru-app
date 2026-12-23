@@ -1808,6 +1808,53 @@ fn the_worlds_resource_pack_gains_the_language_and_loses_nothing() {
     );
 }
 
+#[test]
+fn a_pack_with_the_games_own_lines_is_only_work_where_it_changes_them() {
+    let world = World::new(3465, "1.20.1", "");
+    let pack = |lines: &str| {
+        let lines = format!("{{{lines}}}");
+        zipped(&[
+            ("pack.mcmeta", b"{}"),
+            ("assets/minecraft/lang/en_us.json", lines.as_bytes()),
+        ])
+    };
+    let lines = r#""item.minecraft.stick":"Stick","item.minecraft.carrot_on_a_stick":"Grappling Hook","quest.first":"Diamond""#;
+    std::fs::write(world.root.join("resources.zip"), pack(lines)).unwrap();
+    let list = "resources.zip!/assets/minecraft/lang/en_us.json";
+    let read = rows(&scan(&world.root));
+    let hook = format!("{list}#item.minecraft.carrot_on_a_stick");
+    let first = format!("{list}#quest.first");
+    assert_eq!(
+        listed(&read),
+        [
+            (hook.as_str(), "Grappling Hook"),
+            (first.as_str(), "Diamond"),
+        ]
+    );
+    // Nothing in the source language covers what the game has.
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        (text == "Grappling Hook").then(|| "갈고리".to_owned())
+    });
+    let copied = std::fs::read(copy.path.join("resources.zip")).unwrap();
+    let mut files = crate::archive::Archive::from_bytes(copied).unwrap();
+    let (name, _, korean) = files.files().unwrap().pop().unwrap();
+    assert_eq!(name, "assets/minecraft/lang/ko_kr.json");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&korean).unwrap(),
+        serde_json::json!({"item.minecraft.carrot_on_a_stick": "갈고리"})
+    );
+    // Every line of a version that called them otherwise.
+    let games = crate::glossary::vanilla::lang_file("en_us").unwrap();
+    let old = games.values().enumerate();
+    let old = old.map(|(n, text)| format!("{:?}:{text:?}", format!("tile.{n}.name")));
+    let lines = old.chain([lines.to_owned()]).collect::<Vec<_>>().join(",");
+    std::fs::write(world.root.join("resources.zip"), pack(&lines)).unwrap();
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [(hook.as_str(), "Grappling Hook")]
+    );
+}
+
 /// A save's files as members of a zip, below `prefix`, with the zip's own.
 fn shared(world: &World, prefix: &str, name: &str) -> std::path::PathBuf {
     let files = files_below(&world.root);

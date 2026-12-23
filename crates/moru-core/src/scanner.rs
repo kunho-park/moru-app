@@ -1122,7 +1122,10 @@ impl Scanner {
         }
         for (path, bytes) in scan.languages {
             observer.check()?;
-            let read = self.parse_member::<O>(Handler::Language, &path, &bytes);
+            let mut read = self.parse_member::<O>(Handler::Language, &path, &bytes);
+            if let Some(lines) = &mut read.0 {
+                world::drop_games_lines(&path, &self.source_locale, lines);
+            }
             result
                 .translation_files
                 .push(file(path, Handler::Language, xxh3_64(&bytes), read));

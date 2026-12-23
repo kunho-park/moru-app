@@ -789,6 +789,22 @@ impl Plan {
         (answers, refused)
     }
 
+    /// How many rows have a translation a copy takes.
+    pub fn used<'t>(
+        &self,
+        translated: &dyn Fn(&str, &str) -> Option<&'t str>,
+        refused: &[RefusedRow],
+    ) -> usize {
+        let refused = refused.iter().map(|row| (&*row.source_path, &*row.key));
+        let refused: HashSet<(&str, &str)> = refused.collect();
+        let rows = (0..self.rows.len()).map(|row| self.source(row));
+        rows.filter(|&(path, key, source)| {
+            translated(path, key).is_some_and(|text| text != source)
+                && !refused.contains(&(path, key))
+        })
+        .count()
+    }
+
     /// What a unit becomes, `None` when nothing in it changes. `refuse` hears
     /// of the rows that keep their source all the same.
     fn unit_answer<'t>(

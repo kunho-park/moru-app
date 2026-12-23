@@ -40,6 +40,7 @@ pub use copy::Copied;
 pub use plan::{Left, NAMES, ROWS_ROOT, Reason, conflicts, is_rows, refusal};
 pub use save::{Cover, cover, holds_save, release};
 pub use scan::Unreadable;
+pub(crate) use scan::drop_games_lines;
 pub use text::Refusal;
 
 /// What a scan tells about a map besides its rows.

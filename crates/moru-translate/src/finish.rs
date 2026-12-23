@@ -38,7 +38,7 @@ use std::sync::{Mutex, MutexGuard};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 use moru_core::glossary::miner::clean_text;
-use moru_core::glossary::{GlossaryStore, LangPair};
+use moru_core::glossary::{GlossaryStore, LangPair, TermOrigin, TermRule};
 use moru_core::quality::{Flaw, FlawKind, says};
 use moru_core::scene::Scene;
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ use crate::prompt::{self, Ask, Passage, Rendering, style_directives};
 use crate::review::storage::{BaseFiles, Edit, Journal, Reviewers, Snapshot};
 use crate::review::together::Names;
 use crate::review::{FindingCategory, ReviewError};
-use crate::sources::{TermSource, TmMemory};
+use crate::sources::{StaticTerms, TermSource, TmMemory};
 use crate::terms::{
     LedgerEntry, MessageKind, Reason, Recipient, Sender, TermLog, TermMessage, post,
 };
@@ -64,6 +64,7 @@ use crate::texts::Texts;
 use agreed::Agreed;
 use calls::{Asked, Call, Calls, NoAnswer, Over, glimpse};
 use names::{Book, Question, Renamed, Renames, Wanted};
+pub use pass::Declined;
 use pass::{Found, Pass, PassRecord, ReadRows, Redone, Renaming, seen};
 use plan::{Line, Part, Reading};
 use prompts::Frame;
@@ -120,6 +121,9 @@ pub struct Quality {
     pub kept_source: usize,
     /// What checks still find in the result.
     pub open: BTreeMap<FlawKind, usize>,
+    /// What reviewers asked for and did not get.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declined: Vec<Declined>,
 }
 
 impl Quality {
@@ -313,7 +317,7 @@ impl Finishing<'_> {
             }
         };
         let mut pass = work.pass.into_inner().unwrap_or_else(|e| e.into_inner());
-        let Some(settled) = settled else {
+        let Some(mut settled) = settled else {
             let stop = self.stopped(&calls);
             drop(sheet);
             return self.interrupted(outcome, &files, stop);
@@ -322,7 +326,9 @@ impl Finishing<'_> {
         self.journal(&PassRecord::Settled {
             unread: pass.unread,
             named: pass.named,
+            declined: &settled.declined,
         })?;
+        pass.declined.append(&mut settled.declined);
         // The settled rows go into the history at once or not at all.
         let edits: Vec<Edit> = settled
             .changes
@@ -451,8 +457,20 @@ impl Finishing<'_> {
         let mut quality = Quality {
             unread: pass.map_or(0, |pass| pass.unread),
             names: pass.map_or(0, |pass| pass.named_before + pass.named),
+            declined: pass.map_or_else(Vec::new, |pass| pass.declined.clone()),
             ..Quality::default()
         };
+        // What a reviewer objected to is not remembered as read over.
+        let declined = pass.map_or(&[][..], |pass| &pass.declined);
+        let objected: HashSet<(&str, &str)> = declined
+            .iter()
+            .map(|declined| (declined.file.as_str(), declined.key.as_str()))
+            .collect();
+        let unnamed = declined.iter().filter_map(|declined| {
+            let name = declined.name.as_deref()?;
+            Some(TermRule::new(name, &declined.wanted, TermOrigin::Extracted))
+        });
+        let unnamed = StaticTerms::new(unnamed.collect());
         let mut agreed = Agreed::new(
             &self.job.record.source,
             self.terms.index(pair),
@@ -506,7 +524,9 @@ impl Finishing<'_> {
             }
             // What a person wrote is theirs, and what came from elsewhere is
             // remembered there.
-            if read && !row.settled {
+            let objected = objected.contains(&(row.at.file, row.at.key))
+                || !unnamed.select([(row.at.key, source)]).is_empty();
+            if read && !row.settled && !objected {
                 read_over.push((source, text));
             } else if !row.corrected.is_empty() {
                 corrected.push((source, text));
@@ -628,7 +648,14 @@ impl Work<'_, '_> {
                 return Ok(None);
             }
         }
-        let settled = desk.close(&self.pass());
+        let mut settled = desk.close(&self.pass());
+        settled.declined = desk.declined(&self.pass(), &settled);
+        let text = |row: usize| match settled.changes.get(&row) {
+            Some(change) => Some(change.text.as_str()),
+            None => self.sheet.rows[row].delivered(),
+        };
+        let unmet = names::unmet(self.sheet, book, desk.agreed, &self.pass().names, text);
+        settled.declined.extend(unmet);
         let mut named = HashSet::new();
         for (&row, change) in &settled.changes {
             let row = &self.sheet.rows[row];
@@ -1062,16 +1089,23 @@ impl Work<'_, '_> {
     ) -> Result<(), JobError> {
         let wanted = self.wanted(agreed, book);
         let asked = self.pass().asked.clone();
-        let questions = names::questions(self.sheet, book, agreed, together, wanted, &asked);
+        let mut questions = names::questions(self.sheet, book, agreed, together, wanted, &asked);
         if questions.is_empty() || self.calls.is_closed() {
             return Ok(());
         }
+        questions.sort_by_key(|question| question.options.len() < 2);
         let merger = Asked::new(self.run.merger, Role::Merge, self.run.control);
         let log = TermLog::open(&self.run.job.dir);
         let next_id = Mutex::new(log.next_id());
+        // Where there is only one name to choose, nobody has to.
+        let is_open = |question: &Question| question.options.len() > 1;
         let calls: Vec<(&[Question], String)> = questions
-            .chunks(NAMES_PER_CALL)
-            .map(|questions| (questions, self.beside(agreed, questions)))
+            .chunk_by(|one, other| is_open(one) == is_open(other))
+            .flat_map(|questions| questions.chunks(NAMES_PER_CALL))
+            .map(|questions| match is_open(&questions[0]) {
+                true => (questions, self.beside(agreed, questions)),
+                false => (questions, String::new()),
+            })
             .collect();
         let mut running: FuturesUnordered<_> = calls
             .iter()
@@ -1182,6 +1216,9 @@ impl Work<'_, '_> {
         questions: &'q [Question],
         decided: &str,
     ) -> Option<(&'q [Question], Vec<Option<Rendering>>)> {
+        if questions.iter().all(|question| question.options.len() < 2) {
+            return Some((questions, vec![None; questions.len()]));
+        }
         let call = Call {
             stage: WorkerStage::Merge,
             file: "",

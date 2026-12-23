@@ -171,6 +171,55 @@ pub struct Pause {
     pub detail: String,
 }
 
+/// A pause as `job.json` keeps it. An older moru on the same machine reads
+/// every job to list them and gives up on a reason it doesn't know, so the
+/// file names the nearest one 2.0 has and the exact one beside it.
+mod kept_pause {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{Pause, PauseReason};
+
+    #[derive(Serialize, Deserialize)]
+    struct Kept {
+        reason: PauseReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exact: Option<serde_json::Value>,
+        resume_at_ms: Option<u64>,
+        #[serde(default)]
+        detail: String,
+    }
+
+    pub fn serialize<S: Serializer>(pause: &Option<Pause>, out: S) -> Result<S::Ok, S::Error> {
+        pause
+            .as_ref()
+            .map(|pause| {
+                let reason = match pause.reason {
+                    PauseReason::Credit | PauseReason::AccountRefused => PauseReason::Quota,
+                    reason => reason,
+                };
+                Kept {
+                    reason,
+                    exact: (reason != pause.reason).then(|| pause.reason.as_str().into()),
+                    resume_at_ms: pause.resume_at_ms,
+                    detail: pause.detail.clone(),
+                }
+            })
+            .serialize(out)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Pause>, D::Error> {
+        let kept = Option::<Kept>::deserialize(input)?;
+        Ok(kept.map(|kept| Pause {
+            reason: kept
+                .exact
+                .and_then(|exact| serde_json::from_value(exact).ok())
+                .unwrap_or(kept.reason),
+            resume_at_ms: kept.resume_at_ms,
+            detail: kept.detail,
+        }))
+    }
+}
+
 impl Pause {
     /// The pause as a streaming run keeps it: a provider's error body is no
     /// part of a public job. Only moru's own code for a sign-in that was
@@ -392,7 +441,7 @@ pub struct JobRecord {
     pub model: String,
     pub options: JobOptions,
     pub state: JobState,
-    #[serde(default)]
+    #[serde(default, with = "kept_pause")]
     pub pause: Option<Pause>,
     /// Every run of the job so far.
     #[serde(default)]
@@ -807,8 +856,9 @@ struct ControlInner {
     /// No cap until a paid approval sets one.
     budget: Mutex<Budget>,
     meter: Meter,
-    /// Nobody asked for the run just now ([`JobControl::unattended`]).
-    unattended: bool,
+    /// Where a run nobody asked for stands ([`JobControl::unattended`]): one
+    /// value, so of getting through and giving way only one can happen.
+    attempt: AtomicU8,
     /// The provider let a call of it through.
     through: CancellationToken,
 }
@@ -823,7 +873,7 @@ impl Default for ControlInner {
             stopped,
             concurrency: watch::Sender::default(),
             budget: Mutex::default(),
-            unattended: false,
+            attempt: AtomicU8::new(JobControl::ASKED_FOR),
             through: CancellationToken::new(),
         }
     }
@@ -833,6 +883,11 @@ impl JobControl {
     const PAUSE: u8 = 1;
     const CANCEL: u8 = 2;
     const PROVIDER_STOP: u8 = 4;
+
+    const ASKED_FOR: u8 = 0;
+    const TRYING: u8 = 1;
+    const THROUGH: u8 = 2;
+    const GAVE_WAY: u8 = 3;
 
     pub fn new() -> Self {
         JobControl::default()
@@ -844,20 +899,46 @@ impl JobControl {
     pub fn unattended() -> Self {
         JobControl {
             inner: Arc::new(ControlInner {
-                unattended: true,
+                attempt: AtomicU8::new(Self::TRYING),
                 ..ControlInner::default()
             }),
         }
     }
 
-    /// An unattended run nothing of which has got through yet.
+    /// An unattended run nothing of which has got through, over or not.
     pub fn is_trying(&self) -> bool {
-        self.inner.unattended && !self.inner.through.is_cancelled()
+        matches!(
+            self.inner.attempt.load(Ordering::Acquire),
+            Self::TRYING | Self::GAVE_WAY
+        )
     }
 
-    /// The provider takes calls again: the run is like any other from here.
+    fn attempted(&self, end: u8) -> bool {
+        self.inner
+            .attempt
+            .compare_exchange(Self::TRYING, end, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// The provider takes calls again: the run is like any other from here,
+    /// unless it gave way first.
     pub fn let_through(&self) {
-        self.inner.through.cancel();
+        if self.attempted(Self::THROUGH) {
+            self.inner.through.cancel();
+        }
+    }
+
+    /// The person wants the job, or to run something else: a try stops and
+    /// leaves its job as it was. `false` when it got through before that and
+    /// is a run like any other, or always was one: only [`JobControl::pause`]
+    /// and [`JobControl::cancel`] stop those.
+    pub fn give_way(&self) -> bool {
+        let gave_way = self.attempted(Self::GAVE_WAY)
+            || self.inner.attempt.load(Ordering::Acquire) == Self::GAVE_WAY;
+        if gave_way {
+            self.cancel();
+        }
+        gave_way
     }
 
     pub fn pause(&self) {
@@ -1800,7 +1881,10 @@ mod tests {
     use moru_core::glossary::LangPair;
     use serde_json::json;
 
-    use super::{Checkpoint, UsageTotals, source_digest};
+    use super::{
+        Checkpoint, JobControl, JobOptions, JobRecord, JobState, Pause, PauseReason, UsageTotals,
+        source_digest,
+    };
     use crate::budget::{Attempt, Outcome};
     use crate::rules::LabelRule;
 
@@ -1863,6 +1947,91 @@ mod tests {
         );
         assert_eq!(state.usage.cost, 0.25);
         assert_eq!(state.usage.calls, 1);
+    }
+
+    #[test]
+    fn a_paused_job_is_listed_by_the_moru_before_this_one_too() {
+        // The reasons 2.0 knows; any other takes its whole job list down.
+        const KNOWN: [&str; 8] = [
+            "user",
+            "quota",
+            "rate_limit",
+            "journal",
+            "budget",
+            "batch_refused",
+            "batch_unknown",
+            "unreachable",
+        ];
+        for reason in [
+            PauseReason::User,
+            PauseReason::Quota,
+            PauseReason::Credit,
+            PauseReason::AccountRefused,
+            PauseReason::RateLimit,
+            PauseReason::Journal,
+            PauseReason::Budget,
+            PauseReason::BatchRefused,
+            PauseReason::BatchUnknown,
+            PauseReason::Unreachable,
+        ] {
+            let record = JobRecord {
+                id: "x".into(),
+                modpack: "/packs/x".into(),
+                source: "en_us".into(),
+                target: "ko_kr".into(),
+                model: "test/model".into(),
+                options: JobOptions::default(),
+                state: JobState::Paused,
+                pause: Some(Pause {
+                    reason,
+                    resume_at_ms: Some(5),
+                    detail: "why".into(),
+                }),
+                usage: UsageTotals::default(),
+                created_ms: 1,
+                updated_ms: 2,
+            };
+            let kept = serde_json::to_value(&record).unwrap();
+            assert!(
+                KNOWN.contains(&kept["pause"]["reason"].as_str().unwrap()),
+                "{kept}"
+            );
+            let read: JobRecord = serde_json::from_value(kept).unwrap();
+            assert_eq!(read.pause, record.pause);
+        }
+        // An unfinished build wrote the exact reason; a later one may name one
+        // this build does not know.
+        let read = |pause: serde_json::Value| {
+            let mut record = json!({
+                "id": "x", "modpack": "p", "source": "a", "target": "b", "model": "m/m",
+                "options": JobOptions::default(), "state": "paused",
+                "created_ms": 1, "updated_ms": 2,
+            });
+            record["pause"] = pause;
+            serde_json::from_value::<JobRecord>(record).unwrap().pause
+        };
+        let credit = json!({"reason": "credit", "resume_at_ms": null});
+        assert_eq!(read(credit).unwrap().reason, PauseReason::Credit);
+        let later = json!({"reason": "quota", "exact": "weather", "resume_at_ms": null});
+        assert_eq!(read(later).unwrap().reason, PauseReason::Quota);
+        assert_eq!(read(json!(null)), None);
+    }
+
+    #[test]
+    fn a_try_either_gets_through_or_gives_way() {
+        let control = JobControl::unattended();
+        assert!(control.is_trying());
+        assert!(control.give_way() && control.is_cancelled());
+        // Its answer came in a moment too late: the job stays as it was.
+        control.let_through();
+        assert!(control.is_trying());
+
+        let control = JobControl::unattended();
+        control.let_through();
+        assert!(!control.give_way());
+        assert!(!control.is_trying() && !control.is_cancelled());
+        // Nobody calls off what somebody asked for.
+        assert!(!JobControl::new().give_way());
     }
 
     #[test]

@@ -35,6 +35,9 @@ pub enum Pattern {
     /// KubeJS template interpolation `${...}`; ahead of
     /// [`Pattern::NamedPlaceholder`] so the `$` stays inside the token.
     JsTemplate,
+    /// `%player%`, as plugins and some mods write a name to fill in; ahead of
+    /// [`Pattern::JavaFormat`], which would read `%s` in `%supporter%`.
+    PercentName,
     /// Java format specifiers: `%s`, `%d`, `%1$s`, `%%`.
     JavaFormat,
     /// Minecraft colour codes: `§a`, `§r`.
@@ -52,9 +55,10 @@ pub enum Pattern {
 
 impl Pattern {
     /// Every pattern in priority order.
-    pub const ALL: [Pattern; 8] = [
+    pub const ALL: [Pattern; 9] = [
         Pattern::PatchouliMacro,
         Pattern::JsTemplate,
+        Pattern::PercentName,
         Pattern::JavaFormat,
         Pattern::McColorSection,
         Pattern::McColorAmpersand,
@@ -68,6 +72,7 @@ impl Pattern {
         match self {
             Pattern::PatchouliMacro => "patchouli_macro",
             Pattern::JsTemplate => "js_template",
+            Pattern::PercentName => "percent_name",
             Pattern::JavaFormat => "java_format",
             Pattern::McColorSection => "mc_color_section",
             Pattern::McColorAmpersand => "mc_color_ampersand",
@@ -88,7 +93,7 @@ impl Pattern {
     }
 }
 
-static PATTERN_REGEXES: LazyLock<[Regex; 8]> = LazyLock::new(|| {
+static PATTERN_REGEXES: LazyLock<[Regex; 9]> = LazyLock::new(|| {
     let space = r"\s";
     let word = r"\w";
     let tag_name = format!(r"[A-Za-z][{word}:.\-]*");
@@ -105,6 +110,7 @@ static PATTERN_REGEXES: LazyLock<[Regex; 8]> = LazyLock::new(|| {
     let sources = [
         r"/\$|\$\([^)]*\)".to_owned(),
         r"\$\{[^{}]*\}".to_owned(),
+        r"%[A-Za-z_]{3,}%".to_owned(),
         format!(r"%(?:\d+\$)?[{JAVA_CONVERSIONS}%]"),
         format!("§{MC_COLOR_CODE}"),
         format!("&{MC_COLOR_CODE}"),
@@ -203,7 +209,7 @@ fn classify(pattern: Pattern, original: &str) -> Kind {
         }
         Pattern::PatchouliMacro if original == PATCHOULI_RESET => Kind::Reset,
         Pattern::PatchouliMacro => classify_patchouli(&original[2..original.len() - 1]),
-        Pattern::JsTemplate | Pattern::NamedPlaceholder => Kind::Var,
+        Pattern::JsTemplate | Pattern::PercentName | Pattern::NamedPlaceholder => Kind::Var,
         Pattern::JavaFormat => Kind::Arg,
         Pattern::XmlTags => Kind::Tag,
         Pattern::SpecialChars => Kind::Br,
@@ -247,6 +253,19 @@ pub struct ProtectedText {
     pub protected: String,
     /// Placeholders from the LAST position to the first.
     pub placeholders: Vec<Placeholder>,
+    shown: Shown,
+}
+
+/// What of a text `protected` shows other than tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// Nothing.
+    Tokens,
+    /// Each `%%` as the percent sign the game prints for it.
+    Percents,
+    /// None of the codes, which colour the text letter by letter:
+    /// [`ProtectedText::restore`] spreads them over the translation.
+    Letters,
 }
 
 /// The ARG token that stands for several distinct positional arguments.
@@ -316,6 +335,23 @@ impl ProtectedText {
     /// may remain. The one repair is per-occurrence numbering of a collapsed
     /// positional argument (see [`ProtectedText::collapsed_positional_arg`]).
     pub fn restore(&self, translated: &str) -> Result<String, PlaceholderError> {
+        let broken = || PlaceholderError {
+            original: self.original.clone(),
+        };
+        let mut result = translated.to_owned();
+        match self.shown {
+            Shown::Tokens => {}
+            Shown::Percents => {
+                result = result.replace(PERCENT, "%").replace(['%', '％'], PERCENT);
+                if result.matches(PERCENT).count() != self.original.matches(PERCENT).count() {
+                    return Err(broken());
+                }
+            }
+            Shown::Letters if TOKEN_RE.is_match(translated) || translated.trim().is_empty() => {
+                return Err(broken());
+            }
+            Shown::Letters => return Ok(spread(&self.original, translated)),
+        }
         // (token, literal, expected count), in first-seen order.
         let mut tokens: Vec<(&str, &str, usize)> = Vec::new();
         for placeholder in &self.placeholders {
@@ -325,7 +361,6 @@ impl ProtectedText {
             }
         }
 
-        let mut result = translated.to_owned();
         if let Some((resolved, consumed)) = self.resolve_collapsed_arg(&result) {
             result = resolved;
             tokens.retain(|(t, _, _)| *t != consumed);
@@ -344,9 +379,7 @@ impl ProtectedText {
         }
 
         if has_issues || TOKEN_RE.is_match(&result) {
-            return Err(PlaceholderError {
-                original: self.original.clone(),
-            });
+            return Err(broken());
         }
         Ok(result)
     }
@@ -364,32 +397,203 @@ impl ProtectedText {
     }
 }
 
+/// Every literal to protect as `(byte start, literal, kind)`, in order.
+fn spans(text: &str) -> Vec<(usize, &str, Kind)> {
+    let mut matches: Vec<(usize, &str, Kind)> = Vec::new();
+    for pattern in Pattern::ALL {
+        for found in pattern.matches(text) {
+            let (start, end) = (found.start(), found.end());
+            if matches
+                .iter()
+                .any(|&(at, literal, _)| start < at + literal.len() && at < end)
+            {
+                continue;
+            }
+            matches.push((start, found.as_str(), classify(pattern, found.as_str())));
+        }
+    }
+    matches.sort_by_key(|&(start, _, _)| start);
+    matches
+}
+
+/// The percent sign of a format string.
+const PERCENT: &str = "%%";
+
+/// A stretch of a text, by what its reader sees of it. The stretches of a
+/// text are all of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Piece<'t> {
+    Text(&'t str),
+    /// Nothing: a colour, a style, a link.
+    Code(&'t str),
+    /// Something the game fills in.
+    Value(&'t str),
+    /// The end of a line.
+    Break(&'t str),
+}
+
+pub fn pieces(text: &str) -> Vec<Piece<'_>> {
+    if !text.contains(['§', '&', '%', '$', '{', '<', '\\']) {
+        return vec![Piece::Text(text)];
+    }
+    let mut out = Vec::new();
+    let mut copied = 0;
+    for (start, literal, kind) in spans(text) {
+        if literal == PERCENT {
+            // One of the two is what shows.
+            bare(&text[copied..=start], &mut out);
+            out.push(Piece::Code(&literal[1..]));
+        } else {
+            bare(&text[copied..start], &mut out);
+            out.push(match kind {
+                Kind::Color | Kind::Reset => Piece::Code(literal),
+                Kind::Arg | Kind::Var => Piece::Value(literal),
+                Kind::Br => Piece::Break(literal),
+                Kind::Tag if literal.to_ascii_lowercase().starts_with("<br") => {
+                    Piece::Break(literal)
+                }
+                Kind::Tag => Piece::Code(literal),
+            });
+        }
+        copied = start + literal.len();
+    }
+    bare(&text[copied..], &mut out);
+    out
+}
+
+/// Adds a stretch without placeholders to `out`.
+fn bare<'t>(text: &'t str, out: &mut Vec<Piece<'t>>) {
+    let mut copied = 0;
+    for code in HEX_CODE_RE.find_iter(text) {
+        if code.start() > copied {
+            out.push(Piece::Text(&text[copied..code.start()]));
+        }
+        out.push(Piece::Code(code.as_str()));
+        copied = code.end();
+    }
+    if copied < text.len() {
+        out.push(Piece::Text(&text[copied..]));
+    }
+}
+
+/// `text` as its reader sees it: format codes are gone, and a space stands
+/// where the game puts a value or breaks the line. Names are looked for in
+/// this: in `an &cEmber Core&r` the raw text has a word `cEmber`.
+pub fn plain(text: &str) -> Cow<'_, str> {
+    let pieces = pieces(text);
+    if let [Piece::Text(text)] = pieces[..] {
+        return Cow::Borrowed(text);
+    }
+    let shown = pieces.iter().map(|piece| match piece {
+        Piece::Text(text) => text,
+        Piece::Code(_) => "",
+        Piece::Value(_) | Piece::Break(_) => " ",
+    });
+    Cow::Owned(shown.collect())
+}
+
+/// `&#3AADE4`, the colours quest books and chat plugins add to the game's.
+static HEX_CODE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[§&]#[0-9A-Fa-f]{6}").expect("hex colour pattern compiles"));
+
+/// One or more colour codes in a row.
+static CODES_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?:[§&]#[0-9A-Fa-f]{{6}}|[§&]{MC_COLOR_CODE})+"))
+        .expect("colour run pattern compiles")
+});
+
+/// Colour runs a text needs before it can be coloured letter by letter.
+const MIN_LETTER_CODES: usize = 3;
+
+/// The bare text of a title that has a colour code before every letter or
+/// two, as gradients and rainbows do. Codes between the letters of a word
+/// tell a model nothing, and a translation has other letters.
+fn letterwise(text: &str) -> Option<String> {
+    let codes: Vec<_> = CODES_RE.find_iter(text).collect();
+    if codes.len() < MIN_LETTER_CODES {
+        return None;
+    }
+    let letters = |piece: &str| piece.chars().filter(|c| !c.is_whitespace()).count();
+    let mut bare = text[..codes[0].start()].to_owned();
+    let mut coloured = 0;
+    for (index, code) in codes.iter().enumerate() {
+        let end = codes.get(index + 1).map_or(text.len(), |next| next.start());
+        let piece = &text[code.end()..end];
+        if letters(piece) > 2 {
+            return None;
+        }
+        coloured += letters(piece);
+        bare.push_str(piece);
+    }
+    (coloured >= MIN_LETTER_CODES && !has_placeholder(&bare)).then_some(bare)
+}
+
+/// `translated` with the colour codes of `source`, a letterwise text, spread
+/// evenly over its letters in their order.
+fn spread(source: &str, translated: &str) -> String {
+    let codes: Vec<_> = CODES_RE.find_iter(source).collect();
+    let closing = codes
+        .last()
+        .filter(|last| source[last.end()..].trim().is_empty())
+        .map(|last| last.as_str());
+    let opening = &codes[..codes.len() - usize::from(closing.is_some())];
+    let letters = translated.chars().filter(|c| !c.is_whitespace()).count();
+    let mut out = String::with_capacity(source.len() + translated.len());
+    let (mut next, mut letter) = (0, 0);
+    for c in translated.chars() {
+        if !c.is_whitespace() {
+            while next < opening.len() && next * letters <= letter * opening.len() {
+                out.push_str(opening[next].as_str());
+                next += 1;
+            }
+            letter += 1;
+        }
+        out.push(c);
+    }
+    let left = opening[next..].iter().map(|code| code.as_str());
+    let tail: String = left.chain(closing).collect();
+    out.push_str(&tail);
+    out
+}
+
+/// How a row goes to a model: [`protect`]ed, but with the percent signs its
+/// reader sees and without codes that colour it letter by letter.
+pub fn shield(text: &str) -> ProtectedText {
+    if let Some(protected) = letterwise(text) {
+        return ProtectedText {
+            original: text.to_owned(),
+            protected,
+            placeholders: Vec::new(),
+            shown: Shown::Letters,
+        };
+    }
+    let mut spans = spans(text);
+    let percents = spans.iter().filter(|span| span.1 == PERCENT).count();
+    // A `%` on its own beside a `%%` could not be told from it on the way
+    // back.
+    let signs = text.matches('%').count();
+    let in_spans: usize = spans.iter().map(|span| span.1.matches('%').count()).sum();
+    if percents == 0 || signs != in_spans {
+        return tokenized(text, &spans, Shown::Tokens);
+    }
+    spans.retain(|span| span.1 != PERCENT);
+    let mut text = tokenized(text, &spans, Shown::Percents);
+    text.protected = text.protected.replace(PERCENT, "%");
+    text
+}
+
 /// Replace placeholders with tokens.
 ///
 /// Tokens are numbered per kind only when one text mixes two or more
 /// distinct literals of that kind; the number then identifies the literal,
 /// in first-appearance order, and repeats of one literal share one token.
 pub fn protect(text: &str) -> ProtectedText {
-    // (byte start, literal, kind)
-    let mut matches: Vec<(usize, &str, Kind)> = Vec::new();
-    let mut claimed: Vec<(usize, usize)> = Vec::new();
-    for pattern in Pattern::ALL {
-        for found in pattern.matches(text) {
-            let (start, end) = (found.start(), found.end());
-            if claimed
-                .iter()
-                .any(|&(c_start, c_end)| start < c_end && c_start < end)
-            {
-                continue;
-            }
-            claimed.push((start, end));
-            matches.push((start, found.as_str(), classify(pattern, found.as_str())));
-        }
-    }
-    matches.sort_by_key(|&(start, _, _)| start);
+    tokenized(text, &spans(text), Shown::Tokens)
+}
 
+fn tokenized(text: &str, matches: &[(usize, &str, Kind)], shown: Shown) -> ProtectedText {
     let mut literals_by_kind: Vec<(Kind, Vec<&str>)> = Vec::new();
-    for &(_, original, kind) in &matches {
+    for &(_, original, kind) in matches {
         match literals_by_kind.iter_mut().find(|(k, _)| *k == kind) {
             Some((_, seen)) if seen.contains(&original) => {}
             Some((_, seen)) => seen.push(original),
@@ -401,7 +605,7 @@ pub fn protect(text: &str) -> ProtectedText {
     let mut placeholders = Vec::with_capacity(matches.len());
     let mut copied = 0;
     let mut chars_before = 0;
-    for &(start, original, kind) in &matches {
+    for &(start, original, kind) in matches {
         let literals = &literals_by_kind
             .iter()
             .find(|(k, _)| *k == kind)
@@ -436,7 +640,29 @@ pub fn protect(text: &str) -> ProtectedText {
         original: text.to_owned(),
         protected,
         placeholders,
+        shown,
     }
+}
+
+/// A percent sign of `target` that a text with values must not have: the
+/// game reads `%p` as a value it does not know and shows the line raw. What
+/// `source` has too is left to whoever wrote it.
+pub fn unreadable_format<'t>(source: &'t str, target: &'t str) -> Option<&'t str> {
+    static SIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"%%|%(?:\d+\$)?[A-Za-z]|%$").expect("percent sign pattern compiles")
+    });
+    let signs = |text: &'t str| {
+        SIGN_RE
+            .find_iter(text)
+            .map(|sign| sign.as_str())
+            .filter(|sign| *sign != PERCENT)
+    };
+    let kind = |sign: &str| sign.chars().next_back().unwrap_or('%');
+    let given: Vec<char> = signs(source).map(kind).collect();
+    if !given.iter().any(|c| JAVA_CONVERSIONS.contains(*c)) {
+        return None;
+    }
+    signs(target).find(|sign| kind(sign) != 's' && !given.contains(&kind(sign)))
 }
 
 pub fn has_placeholder(text: &str) -> bool {

@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::placeholder::visible_text;
+use crate::script::{Script, tells};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryAction<'a> {
@@ -46,8 +47,8 @@ pub fn classify_entry<'a>(
 }
 
 /// Whether source text is in the target language already, as a patch that
-/// translates quests and scripts in place leaves it. Judged by script, so
-/// never for two languages that share one.
+/// translates quests and scripts in place leaves it. Judged by its letters,
+/// so never for two languages that share a script.
 pub fn in_target_language(source_locale: &str, target_locale: &str, text: &str) -> bool {
     !text.is_ascii()
         && match (Script::of(source_locale), Script::of(target_locale)) {
@@ -58,8 +59,9 @@ pub fn in_target_language(source_locale: &str, target_locale: &str, text: &str) 
         && written_in(target_locale, &visible_text(text))
 }
 
-/// Whether at least a third of the words use the script of `locale`: names
-/// stay in their own script, a credit in another one is not a translation.
+/// Whether at least a third of the words use the script of `locale`, and in
+/// a way only its language does: names stay in their own script, a credit in
+/// another one is not a translation.
 fn written_in(locale: &str, text: &str) -> bool {
     let Some(script) = Script::of(locale) else {
         return false;
@@ -79,85 +81,7 @@ fn written_in(locale: &str, text: &str) -> bool {
         }
         own += usize::from(found);
     }
-    own > 0 && own * 3 >= words
-}
-
-/// The scripts that tell a language on sight. Latin tells nothing.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Script {
-    Hangul,
-    Kana,
-    Han,
-    Cyrillic,
-    Greek,
-    Hebrew,
-    Arabic,
-    Thai,
-    Devanagari,
-    Armenian,
-    Georgian,
-    Tamil,
-    Kannada,
-}
-
-impl Script {
-    fn of(locale: &str) -> Option<Self> {
-        let locale = locale.to_ascii_lowercase();
-        if locale == "sr_sp" {
-            return Some(Self::Cyrillic);
-        }
-        Some(match locale.split('_').next()? {
-            "ko" => Self::Hangul,
-            "ja" => Self::Kana,
-            "zh" | "lzh" => Self::Han,
-            "ru" | "uk" | "be" | "bg" | "mk" | "kk" | "ba" | "tt" | "cv" | "mn" | "rpr" => {
-                Self::Cyrillic
-            }
-            "el" => Self::Greek,
-            "he" | "yi" => Self::Hebrew,
-            "ar" | "fa" => Self::Arabic,
-            "th" => Self::Thai,
-            "hi" => Self::Devanagari,
-            "hy" => Self::Armenian,
-            "ka" => Self::Georgian,
-            "ta" => Self::Tamil,
-            "kn" => Self::Kannada,
-            _ => return None,
-        })
-    }
-
-    fn of_char(c: char) -> Option<Self> {
-        Some(match c {
-            '\u{1100}'..='\u{11FF}'
-            | '\u{3131}'..='\u{318E}'
-            | '\u{A960}'..='\u{A97C}'
-            | '\u{AC00}'..='\u{D7FB}' => Self::Hangul,
-            // The long-vowel mark and the middle dot also decorate other text.
-            '\u{3041}'..='\u{3096}'
-            | '\u{309D}'..='\u{309F}'
-            | '\u{30A1}'..='\u{30FA}'
-            | '\u{30FD}'..='\u{30FF}'
-            | '\u{31F0}'..='\u{31FF}'
-            | '\u{FF66}'..='\u{FF6F}'
-            | '\u{FF71}'..='\u{FF9D}' => Self::Kana,
-            '\u{3005}'
-            | '\u{3400}'..='\u{4DBF}'
-            | '\u{4E00}'..='\u{9FFF}'
-            | '\u{F900}'..='\u{FAFF}'
-            | '\u{20000}'..='\u{3134F}' => Self::Han,
-            '\u{0400}'..='\u{052F}' => Self::Cyrillic,
-            '\u{0370}'..='\u{03FF}' => Self::Greek,
-            '\u{0590}'..='\u{05FF}' => Self::Hebrew,
-            '\u{0600}'..='\u{06FF}' | '\u{0750}'..='\u{077F}' => Self::Arabic,
-            '\u{0E01}'..='\u{0E7F}' => Self::Thai,
-            '\u{0900}'..='\u{097F}' => Self::Devanagari,
-            '\u{0531}'..='\u{058F}' => Self::Armenian,
-            '\u{10A0}'..='\u{10FF}' => Self::Georgian,
-            '\u{0B80}'..='\u{0BFF}' => Self::Tamil,
-            '\u{0C80}'..='\u{0CFF}' => Self::Kannada,
-            _ => return None,
-        })
-    }
+    own > 0 && own * 3 >= words && tells(locale, text)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,12 +323,22 @@ mod tests {
             ("ko_kr", "en_us", "나무 캐기"),
             // Kana says Japanese, not Chinese.
             ("en_us", "zh_cn", "歯車を作ろう"),
+            // The other way to write Chinese, another Cyrillic language.
+            ("en_us", "zh_tw", "制作齿轮"),
+            ("en_us", "zh_cn", "製作齒輪"),
+            ("en_us", "uk_ua", "Добыть дерево"),
+            ("en_us", "ru_ru", "Здобудьте перший ключ"),
         ] {
             assert!(
                 !in_target_language(source, target, text),
                 "{target}: {text}"
             );
         }
+        // A pack that ships Simplified text in every Chinese file.
+        assert_eq!(
+            classify_entry("zh_tw", "quest.title", "制作齿轮", Some("制作齿轮")),
+            EntryAction::Translate
+        );
     }
 
     #[test]

@@ -304,6 +304,17 @@ fn check_placeholders(issues: &mut Vec<Issue>, key: &str, src: &str, out: &str) 
             ));
         }
     }
+    if let Some(sign) = placeholder::unreadable_format(src, out) {
+        issues.push(issue(
+            IssueType::PlaceholderCount,
+            Severity::Error,
+            key,
+            format!("The game cannot read '{sign}'"),
+            Some(src),
+            Some(out),
+            Some("Write %% for a percent sign".to_owned()),
+        ));
+    }
     if JAVA_FORMAT_RE.is_match(src) && JAVA_FORMAT_RE.is_match(out) {
         let numbered = |text| -> Vec<String> {
             NUMBERED_FORMAT_RE

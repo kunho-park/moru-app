@@ -644,3 +644,100 @@ fn count_placeholders_counts_each_pattern_independently() {
         [(Pattern::PatchouliMacro, 2), (Pattern::JavaFormat, 1)]
     );
 }
+
+// --- what a model and a reader see -------------------------------------------
+
+#[test]
+fn a_title_coloured_letter_by_letter_goes_out_bare_and_comes_back_coloured() {
+    let source = "&#3AADE4T&#46B8E9h&#52C3EEe &#5ECEF3A&#6AD9F8s&#76E4FDh&r";
+    let text = shield(source);
+    assert_eq!(text.protected, "The Ash");
+    assert!(text.placeholders.is_empty());
+    // Every code is still there, in order, over the letters there are.
+    assert_eq!(
+        text.restore("재의 땅").unwrap(),
+        "&#3AADE4재&#46B8E9&#52C3EE의 &#5ECEF3&#6AD9F8땅&#76E4FD&r"
+    );
+    assert_eq!(
+        text.restore("Das Aschenland").unwrap(),
+        "&#3AADE4Das &#46B8E9As&#52C3EEch&#5ECEF3en&#6AD9F8la&#76E4FDnd&r"
+    );
+    assert!(text.restore("{{COLOR}}재").is_err());
+    assert!(text.restore(" ").is_err());
+    // Coloured words are not letters.
+    for source in [
+        "&cEmber &6Core &7of &fAsh",
+        "§aYes§r / §cNo§r",
+        "&a%s&b/&c%s",
+    ] {
+        assert_eq!(shield(source), protect(source), "{source}");
+    }
+}
+
+#[test]
+fn a_model_reads_the_percent_sign_a_player_does() {
+    let text = shield("Heals %s%% of %s, up to 50%%");
+    assert_eq!(text.protected, "Heals {{ARG}}% of {{ARG}}, up to 50%");
+    assert_eq!(
+        text.restore("최대 50%까지 {{ARG2}}의 {{ARG1}}%를 회복")
+            .unwrap(),
+        "최대 50%%까지 %2$s의 %1$s%%를 회복"
+    );
+    // One too few would leave the game with a broken format.
+    assert!(text.restore("{{ARG}}의 {{ARG}}%를 회복").is_err());
+    // A lone sign could not be told from a doubled one.
+    let mixed = "Heals %s%% (50% more)";
+    assert_eq!(shield(mixed), protect(mixed));
+}
+
+#[test]
+fn a_name_between_percent_signs_is_one_placeholder() {
+    let text = "Have you seen %supporter%, %s?";
+    let protected = protect(text);
+    assert_eq!(protected.protected, "Have you seen {{VAR}}, {{ARG}}?");
+    assert_eq!(protected.restore(&protected.protected).unwrap(), text);
+    assert_eq!(protect("%s%% of it").protected, "{{ARG1}}{{ARG2}} of it");
+}
+
+#[test]
+fn a_percent_sign_in_front_of_a_letter_breaks_a_line_with_values() {
+    let points = "+%s percentage points";
+    assert_eq!(unreadable_format(points, "+%s%p"), Some("%p"));
+    assert_eq!(unreadable_format("%1$s more", "%1$s%"), Some("%"));
+    assert_eq!(unreadable_format("%s of %s", "%2$d의 %1$s"), Some("%2$d"));
+    for (source, target) in [
+        (points, "+%s퍼센트포인트"),
+        (points, "%1$s, 50% 더"),
+        // As the source has it, and a text without values.
+        ("%d of %s", "%2$s의 %1$s, %d"),
+        ("%d of %d", "%2$d의 %1$d"),
+        ("Up to 50%%p, %s", "최대 50%%p, %s"),
+        ("50 percentage points", "50%p"),
+    ] {
+        assert_eq!(unreadable_format(source, target), None, "{target}");
+    }
+}
+
+#[test]
+fn plain_is_what_a_reader_sees() {
+    for (text, seen) in [
+        ("Feed the &cEmber Core&r now", "Feed the Ember Core now"),
+        ("$(l:tools/forge)Cinder Forge$(/l)", "Cinder Forge"),
+        ("&#3AADE4Planes", "Planes"),
+        ("%s of %s%%", "  of  %"),
+        ("one\\ntwo<br>three", "one two three"),
+        ("<2>gap", "gap"),
+        ("nothing here", "nothing here"),
+    ] {
+        assert_eq!(plain(text), seen, "{text}");
+        let whole: String = pieces(text)
+            .into_iter()
+            .map(|piece| match piece {
+                Piece::Text(text) | Piece::Code(text) | Piece::Value(text) | Piece::Break(text) => {
+                    text
+                }
+            })
+            .collect();
+        assert_eq!(whole, text);
+    }
+}

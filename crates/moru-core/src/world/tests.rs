@@ -1238,6 +1238,42 @@ fn a_sign_a_command_gives_two_lines_has_room_for_two() {
 }
 
 #[test]
+fn a_line_that_says_null_is_an_empty_one() {
+    // Java 1.8 to 1.12 stored a line without a component so.
+    let sign = |x: i32, first: &str| {
+        format!(
+            "{{id:\"minecraft:sign\",x:{x},y:1,z:1,Text1:'{first}',Text2:\"null\",Text3:\"null\",Text4:\"\"}}"
+        )
+    };
+    let book = r#"{id:"minecraft:chest",x:3,y:1,z:1,Items:[{Slot:0b,id:"minecraft:written_book",Count:1b,tag:{title:"Log",author:"Mira",pages:['{"text":"Day one"}',"null"]}}]}"#;
+    let welcome = r#"{"text":"Welcome"}"#;
+    let blocks = [&sign(1, welcome), &sign(2, "null"), book].map(|block| block.to_string());
+    let said = |text: &str| match text {
+        "Welcome" => "어서\n와요".to_owned(),
+        text => text.to_owned(),
+    };
+    for (version, release) in [(0, "1.8.9"), (1343, "1.12.2")] {
+        let world = small(version, release, &blocks.join(","), "");
+        let own = rows(&scan(&world.root));
+        let own: Vec<&str> = own.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(own, ["Mira", "Log", "Day one", "Welcome"]);
+        // A line that gets words gets a component with them.
+        let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(said(text)));
+        assert_eq!(copy.refused, []);
+        let text = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
+        let written = r#"Text1:"{\"text\":\"어서\"}",Text2:"\"와요\"",Text3:"null",Text4:"""#;
+        assert!(text.contains(written), "{text}");
+        let blank = r#"x:#,y:#,z:#,Text1:"null",Text2:"null",Text3:"null",Text4:"""#;
+        assert!(text.contains(blank), "{text}");
+        assert!(
+            text.contains(r#"pages:["{\"text\":\"Day one\"}","null"]"#),
+            "{text}"
+        );
+        assert_eq!(rows(&scan(&copy.path))[3].1, "어서\n와요");
+    }
+}
+
+#[test]
 fn a_signs_room_depends_on_its_letters_and_its_age() {
     let signs = "level.dat!/signs/overworld";
     let too_long = Some(super::Refusal::SignTooLong { lines: 4 });

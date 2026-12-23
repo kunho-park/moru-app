@@ -633,7 +633,8 @@ fn old_signs(t: &dyn Fn(&str) -> String) -> Vec<u8> {
                     Some(vec![
                         s("id", "minecraft:sign"),
                         s("Text1", &text("Welcome")),
-                        s("Text2", "\"\""),
+                        // Java 1.12 wrote it for a line with nothing on it.
+                        s("Text2", "null"),
                         s("Text3", &text("to the")),
                         s("Text4", &text("§lHarbor")),
                     ]),

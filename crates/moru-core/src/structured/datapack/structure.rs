@@ -344,6 +344,8 @@ impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
                         self.oversized = true;
                     }
                 } else if !trimmed.starts_with('{')
+                    // A line of a sign with nothing on it, until Java 1.12.
+                    && text != "null"
                     && let Some(target) = self.choose(1, &text)
                 {
                     self.patch(tag.range(), target);

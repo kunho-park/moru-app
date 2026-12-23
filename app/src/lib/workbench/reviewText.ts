@@ -174,6 +174,7 @@ const rules: Rule[] = [
   [/^text must keep its (\d+) lines, blank ones included$/, 'lines', (m, t) => t.mapLines.replace('{n}', m[1]!)],
   [/^the styled pieces changed order;/, 'marks', (_, t) => t.mapOrder],
   [/^every tag and value of the source must be there exactly once,/, 'marks', (_, t) => t.mapMarks],
+  [/^the name of a function or a file changed /, 'marks', (_, t) => t.mapId],
   [/^there are words beside a value where the source has none;/, 'marks', (_, t) => t.mapPlace],
   [/^a piece that can be clicked is empty;/, 'marks', (_, t) => t.mapEvent],
   [/^target selectors \(@p, @a\) changed;/, 'marks', (_, t) => t.mapSelector],

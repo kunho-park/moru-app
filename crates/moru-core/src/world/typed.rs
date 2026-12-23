@@ -392,6 +392,62 @@ fn lined(text: &str, own: &[String]) -> Option<Vec<String>> {
     Some(new)
 }
 
+/// The parts of a text up to each comma, full stop or row of them.
+fn clauses(text: &str) -> Vec<&str> {
+    let stop = |c: char| ".,!?;:…—".contains(c) || wide_stop(c);
+    let mut clauses = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let next = chars.peek().map(|(_, next)| *next);
+        // Not the point of `3.5`.
+        let ends = next.is_none_or(|next| !stop(next) && (next.is_whitespace() || wide_stop(c)));
+        if stop(c) && ends {
+            let end = at + c.len_utf8();
+            clauses.push(&text[start..end]);
+            start = end;
+        }
+    }
+    clauses.extend((start < text.len()).then(|| &text[start..]));
+    clauses
+}
+
+fn wide_stop(c: char) -> bool {
+    "、。，！？：；".contains(c)
+}
+
+/// [`dealt`], clause by clause when the new text has as many of them: the
+/// line pauses at the same comma then, however long the words before it are.
+fn paced(old: &[&str], new: &str) -> Vec<String> {
+    let whole = old.concat();
+    let (was, now) = (clauses(&whole), clauses(new));
+    if was.len() != now.len() {
+        return dealt(old, new);
+    }
+    let mut paced = vec![String::new(); old.len()];
+    // The piece a clause begins in, and where there.
+    let (mut piece, mut at) = (0, 0);
+    for (was, now) in was.into_iter().zip(now) {
+        let mut left = was.len();
+        let mut own: Vec<(usize, &str)> = Vec::new();
+        while left > 0 {
+            let rest = &old[piece][at..];
+            let taken = rest.len().min(left);
+            own.push((piece, &rest[..taken]));
+            left -= taken;
+            at += taken;
+            if at == old[piece].len() {
+                (piece, at) = (piece + 1, 0);
+            }
+        }
+        let texts: Vec<&str> = own.iter().map(|(_, text)| *text).collect();
+        for ((piece, _), text) in own.iter().zip(dealt(&texts, now)) {
+            paced[*piece].push_str(&text);
+        }
+    }
+    paced
+}
+
 /// What each element of a run becomes when the run says `text`; `None` when
 /// it has no element for a word of it.
 pub(super) fn deal(run: &[Part], text: &str) -> Option<Vec<String>> {
@@ -408,7 +464,7 @@ pub(super) fn deal(run: &[Part], text: &str) -> Option<Vec<String>> {
         };
         let mut into = |cell: Range<usize>, text: &str| {
             let pieces: Vec<&str> = new[cell.clone()].iter().map(Cow::as_ref).collect();
-            let pieces = dealt(&pieces, text);
+            let pieces = paced(&pieces, text);
             for (slot, piece) in new[cell].iter_mut().zip(pieces) {
                 *slot = Cow::Owned(piece);
             }
@@ -431,9 +487,12 @@ pub(super) fn deal(run: &[Part], text: &str) -> Option<Vec<String>> {
 /// `new` with what the elements of `old` have around their letters to move
 /// them: a letter's own when the line has it, the usual one otherwise.
 fn moved(old: &[&str], new: Vec<Cow<'_, str>>) -> Vec<String> {
+    if !old.iter().any(|text| text.contains(spacer)) {
+        return new.into_iter().map(Cow::into_owned).collect();
+    }
     let mut around: HashMap<&str, (&str, &str)> = HashMap::new();
     let mut usual: IndexMap<(&str, &str), usize> = IndexMap::new();
-    for text in old.iter().filter(|text| text.contains(spacer)) {
+    for text in old {
         let core = text.trim_matches(spacer);
         if letters(core) != 1 {
             continue;
@@ -441,12 +500,9 @@ fn moved(old: &[&str], new: Vec<Cow<'_, str>>) -> Vec<String> {
         let start = text.len() - text.trim_start_matches(spacer).len();
         let own = (&text[..start], &text[start + core.len()..]);
         around.insert(core, own);
-        if !core.trim().is_empty() {
+        if core.contains(char::is_alphanumeric) {
             *usual.entry(own).or_default() += 1;
         }
-    }
-    if around.is_empty() {
-        return new.into_iter().map(Cow::into_owned).collect();
     }
     let usual = usual.into_iter().max_by_key(|(_, count)| *count);
     let usual = usual.map_or(("", ""), |(own, _)| own);
@@ -869,7 +925,7 @@ fn cuts(old: &str, new: &str, ends: BTreeSet<usize>) -> HashMap<usize, usize> {
     };
     let by_word = ends.len() > 1 && ends.iter().all(|end| edge(old, *end));
     let mut end = to;
-    let dealt = dealt(&pieces, &new[to..]);
+    let dealt = paced(&pieces, &new[to..]);
     ends.into_iter()
         .zip(dealt)
         .map(|(was, piece)| {

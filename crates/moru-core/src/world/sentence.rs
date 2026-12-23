@@ -70,6 +70,11 @@ static OTHER: LazyLock<Regex> =
 static ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[a-z0-9_.-]+:[a-z0-9_./-]+").expect("a valid pattern"));
 
+/// Words with a colon between them look like one, too.
+fn is_file(id: &str) -> bool {
+    id.contains(['_', '/'])
+}
+
 fn marks_of(source: &str) -> &'static Regex {
     if OTHER.is_match(source) {
         &OTHER
@@ -849,7 +854,7 @@ impl Sentence {
         }
         let shape = ID.replace_all(&self.text, |id: &regex::Captures<'_>| {
             let id = &id[0];
-            if !id.contains(['_', '/']) {
+            if !is_file(id) {
                 return id.to_owned();
             }
             let known = ids.iter().position(|known| known == id);
@@ -1018,6 +1023,10 @@ pub(super) fn refuse(
     source: &str,
     text: &str,
 ) -> Option<Refusal> {
+    let mut ids = ID.find_iter(source).map(|id| id.as_str());
+    if source.contains(':') && ids.any(|id| is_file(id) && !text.contains(id)) {
+        return Some(Refusal::Id);
+    }
     if !styled {
         return match class {
             Class::Sign(board) => check_face(board, source, text),

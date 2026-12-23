@@ -95,6 +95,7 @@ test('what a map can not take is named without the raw message', () => {
     ['text must keep its 4 lines, blank ones included', 'Lines differ from the source’s 4'],
     ['the styled pieces changed order; keep every tag and value in the order of the source', t.mapOrder],
     ['every tag and value of the source must be there exactly once, on the line it was on, and the first of them first', t.mapMarks],
+    ['the name of a function or a file changed (like quest:talk/intro); keep it exactly as in the source', t.mapId],
     ['there are words beside a value where the source has none; move them to where the source has words', t.mapPlace],
     ['a piece that can be clicked is empty; keep words in it', t.mapEvent],
     ['target selectors (@p, @a) changed; keep them exactly as in the source', t.mapSelector],

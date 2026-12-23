@@ -36,6 +36,7 @@ const sources: Record<string, Words> = {
   descriptions: ['데이터팩 설명', 'Data pack descriptions', 'データパックの説明', '数据包描述'],
   level: ['맵 이름·점수판·보스바', 'Map name, scoreboard, boss bars', 'マップ名・スコアボード・ボスバー', '地图名称、记分板、Boss 栏'],
   storage: ['명령어 저장소', 'Command storage', 'コマンドストレージ', '命令存储'],
+  resources: ['리소스팩의 글', 'Texts of the resource pack', 'リソースパックの文言', '资源包中的文本'],
 };
 
 /** Why a text is never translated. */
@@ -72,6 +73,7 @@ const lists: Record<string, Words> = {
   books: ['책', 'Books', '本', '书'],
   level: sources.level!,
   storage: sources.storage!,
+  resources: sources.resources!,
   signs: sources.signs!,
   displays: sources.text_displays!,
   commands: sources.command_blocks!,

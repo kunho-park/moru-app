@@ -58,6 +58,8 @@ fn a_line_in_letters_is_one_text_that_keeps_its_signals() {
         r"\\\\[C]|,| |w|a|i|t|.|.|.|/|%|%",
         "R\u{f801}|u\u{f801}|n\u{f801}|!\u{f801}",
         "G|o| |a|w|a|y",
+        // Only the point has one.
+        "*\u{f801}| |I| |k|n|o|w",
     ];
     let function = |lines: &[&str]| {
         let line = |line: &&str| {
@@ -73,6 +75,7 @@ fn a_line_in_letters_is_one_text_that_keeps_its_signals() {
         ("%1$s, wait...", "%1$s, 잠깐만..."),
         ("Run!", "도망쳐!"),
         ("Go away", "Weg da, du"),
+        ("* I know", "* 알아"),
     ];
     let (own, written) = translated(&function(&lines), &translations);
     let own: Vec<&str> = own.iter().map(|(_, text)| text.as_str()).collect();
@@ -84,6 +87,7 @@ fn a_line_in_letters_is_one_text_that_keeps_its_signals() {
             r"\\\\[C]|,| |잠|깐|만||.|.|.|/|%|%",
             "도\u{f801}|망\u{f801}|쳐\u{f801}|!\u{f801}",
             "We|g| d|a|, |d|u",
+            "*\u{f801}| |알|||아||",
         ]
     );
 }
@@ -275,7 +279,7 @@ fn commands_that_show_more_and_more_are_one_line() {
             ]
             .map(str::to_owned)
             .to_vec(),
-            "§c$(who)|§c$(who),|§c$(who), |§c$(who), e\u{301}|§c$(who), e\u{301}👩‍👧‍👦!|§c$(who), e\u{301}👩‍👧‍👦!",
+            "§c$(who)|§c$(who)|§c$(who)|§c$(who)|§c$(who),|§c$(who), e\u{301}👩‍👧‍👦!",
         ),
     ] {
         let function: Vec<String> = steps
@@ -296,6 +300,54 @@ fn commands_that_show_more_and_more_are_one_line() {
 }
 
 #[test]
+fn a_line_pauses_where_its_translation_does() {
+    // Each function waits before the next letter, and longer after a stop.
+    let steps = [
+        "W",
+        "Wa",
+        "Wai",
+        "Wait",
+        "Wait.",
+        "Wait. W",
+        "Wait. Wh",
+        "Wait. Who",
+        "Wait. Who,",
+        "Wait. Who, me",
+        "Wait. Who, me?",
+    ];
+    let world = small(3465, "1.20.1", "", "");
+    let path = |at: usize| format!("datapacks/p/data/p/functions/talk{at}.mcfunction");
+    for (at, step) in steps.iter().enumerate() {
+        let after = if step.ends_with(['.', ',']) { 20 } else { 2 };
+        let next = at + 1;
+        let line =
+            format!("title @a actionbar \"{step}\"\nschedule function p:talk{next} {after}t");
+        world.file(&path(at), line);
+    }
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        assert_eq!(text, "Wait. Who, me?");
+        Some("Un momento. ¿Quién, yo?".to_owned())
+    });
+    let shown = |at: usize| {
+        let written = std::fs::read_to_string(copy.path.join(path(at))).unwrap();
+        written.split('"').nth(1).unwrap().to_owned()
+    };
+    let shown: Vec<String> = (0..steps.len()).map(shown).collect();
+    let stop = |text: &str| text.chars().last().filter(|c| ".,?".contains(*c));
+    for (step, shown) in steps.iter().zip(&shown) {
+        assert_eq!(stop(step), stop(shown), "{shown}");
+    }
+    assert!(
+        shown.windows(2).all(|pair| pair[1].starts_with(&pair[0])),
+        "{shown:?}"
+    );
+    assert_eq!(
+        (shown[4].as_str(), shown[8].as_str()),
+        ("Un momento.", "Un momento. ¿Quién,")
+    );
+}
+
+#[test]
 fn a_line_is_typed_on_whatever_shows_it() {
     let steps = ["O", "Op", "Ope", "Open", "Open ", "Open m", "Open me"];
     for template in [
@@ -306,12 +358,17 @@ fn a_line_is_typed_on_whatever_shows_it() {
         r#"team modify door prefix {"text":"{}"}"#,
         r#"tellraw @a ["",{"text":"[Door] ","color":"gold"},{"text":"{}"}]"#,
         r#"scoreboard objectives modify door displayname "{}""#,
+        r#"function p:g {words:"{}"}"#,
     ] {
         let function: Vec<String> = steps
             .iter()
             .map(|step| template.replace("{}", step))
             .collect();
         let world = small(3465, "1.20.1", "", &function.join("\n"));
+        world.file(
+            "datapacks/p/data/p/functions/g.mcfunction",
+            "$title @a actionbar \"$(words)\"",
+        );
         let own = rows(&scan(&world.root));
         assert_eq!(own.len(), 1, "{own:?}");
         let translation = own[0].1.replace("Open me", "나를 열어 봐");
@@ -492,7 +549,7 @@ fn letters_that_commands_add_are_one_line() {
     let letters: String = lists(&written).join("|");
     assert_eq!(
         letters,
-        "누||구||세||요|||?||집|에|| ||가||.|쉿|,|| ||조|용||히||!|W|S"
+        "누||구||세||요|||?||집|에|| ||가||.|쉿|||,| |조|용||히||!|W|S"
     );
     let bare = |text: &str| {
         let lines = text

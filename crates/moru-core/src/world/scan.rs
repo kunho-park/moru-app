@@ -19,6 +19,7 @@ use super::patch::mark;
 use super::place::{Started, Step};
 use super::plan::{FoundIn, Left, Plan, Reason, Settings, SiteRef, Source};
 use super::region::{self, Unread};
+use super::resources::Resources;
 use super::save::{Reader, Save, SaveFile};
 use super::scenes;
 use super::scores::Sidebar;
@@ -64,6 +65,12 @@ pub(super) enum Kind {
     Described(&'static str),
     /// JSON with items in it: recipes, trades, spawners.
     Items,
+    /// Of the world's resource pack: what it says of itself, and the texts
+    /// the game keeps in files.
+    PackMeta,
+    Ending,
+    Splashes,
+    Credits,
 }
 
 /// A file to read: what it is, and the name its rows are listed under.
@@ -119,6 +126,7 @@ impl Unreadable {
 
 pub(super) struct Scanned {
     pub plan: Plan,
+    pub resources: Resources,
     /// Empty unless they were asked for.
     pub scenes: Vec<Scene>,
     /// Of its functions, commands and signs, which stay the same however long
@@ -354,6 +362,26 @@ impl Piece<'_> {
                 })?;
                 Ok(visitor.finish())
             }
+            Kind::Ending | Kind::Splashes => {
+                let mut visitor = new(self.version, Lane::Resources, Role::Shown);
+                let source = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+                let name = resource_key(self.path);
+                let mut at = 0;
+                for (number, line) in (1..).zip(source.split_inclusive('\n')) {
+                    visitor.at_key(&format!("{name}#{number}"));
+                    let map = SourceMap::Direct(0);
+                    visitor.file_line(Text {
+                        text: line,
+                        at,
+                        map,
+                    });
+                    at += line.len();
+                }
+                Ok(visitor.finish())
+            }
+            Kind::PackMeta | Kind::Credits => {
+                self.json(bytes, new(self.version, Lane::Resources, Role::Shown))
+            }
             Kind::FunctionTag
             | Kind::Advancement
             | Kind::Loot
@@ -421,6 +449,14 @@ impl Piece<'_> {
                     None => Ok(()),
                 }
             })(),
+            Kind::PackMeta => root.fields(["pack"]).and_then(|[pack]| {
+                let text = pack.map(|pack| pack.fields(["description"])).transpose()?;
+                let text = text.and_then(|[text]| text);
+                text.map_or(Ok(()), |text| {
+                    visitor.described(text, Lane::Resources, "description")
+                })
+            }),
+            Kind::Credits => visitor.credits(root),
             Kind::Loot => visitor.loot(root),
             Kind::Predicate => visitor.comparing(|visitor| visitor.predicate(root)),
             Kind::Dialog => visitor.dialog(root, Lane::Dialogs),
@@ -675,7 +711,7 @@ fn turned_off(found: &[FoundIn]) -> Vec<Left> {
 
 pub(super) fn scan<O: Observer>(
     save: &Save,
-    textures: &[Regex],
+    resources: Resources,
     scened: bool,
     observer: &O,
 ) -> Result<Scanned, ControlledScanError> {
@@ -708,14 +744,31 @@ pub(super) fn scan<O: Observer>(
     for (read, listed) in reads.into_iter().zip(&documents) {
         if listed.off { &mut off } else { &mut all }.add(read);
     }
+    if let Some(file) = self::resources(save) {
+        let path = &save.files[file].path;
+        for member in &resources.texts {
+            let document = Document {
+                file,
+                member: Some((member.index, member.name.clone())),
+                kind: member.kind,
+                area: "resources".to_owned(),
+            };
+            if !one(&mut all, &document, path, save.version, &member.bytes) {
+                let full = crate::archive::member_path(path, &member.name);
+                all.unreadable.files.push(full);
+            }
+        }
+    }
     observer.check()?;
     save.verify().map_err(ScanError)?;
-    let (mut plan, scenes) = planned(&all.found, textures, all.unreadable.chunks() > 0, scened);
+    let blind = all.unreadable.chunks() > 0;
+    let (mut plan, scenes) = planned(&all.found, &resources.textures, blind, scened);
     if !off.found.is_empty() {
         plan.left.extend(turned_off(&off.found));
     }
     Ok(Scanned {
         plan,
+        resources,
         scenes,
         marks: all.marks,
         touched: all.touched,

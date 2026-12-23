@@ -15,6 +15,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 use super::plan::{self, Left};
 use super::region;
+use super::resources::{is_own_font, with_letters};
 use super::save::{Reader, Save};
 use super::scan::{self, Kind, Piece, Scanned, Touched, beside, external_file, is_nbt};
 use super::text::{Answers, Unit};
@@ -260,13 +261,14 @@ fn translated(
     loop {
         let (answers, refused) = scanned.plan.answers(&translated, &unwritable);
         let mut written = rewrite(save, scanned, &answers, stage)?;
+        let texts = texts(save, scanned, &answers, &mut written.refused)?;
         let before = unwritable.len();
         unwritable.extend(written.refused);
         if unwritable.len() > before {
             stage.clear()?;
             continue;
         }
-        let language = languages(save, files, stage, locales, &mut written.dropped)?;
+        let language = resource_pack(save, files, texts, stage, locales, &mut written.dropped)?;
         return Ok(Done {
             changed: written.changed.into_iter().chain(language).collect(),
             translated: scanned.plan.used(&translated, &refused),
@@ -284,9 +286,14 @@ struct Written {
 
 /// Write every file with translated text into `stage`.
 fn rewrite(save: &Save, scanned: &Scanned, answers: &Answers, stage: &Stage) -> Result<Written> {
-    // A zipped data pack is one file with many documents.
+    // A zipped data pack is one file with many documents. The world's resource
+    // pack has more to be put into it.
+    let own = scan::resources(save);
     let mut files: BTreeMap<usize, Vec<&Touched>> = BTreeMap::new();
     for touched in &scanned.touched {
+        if own == Some(touched.document.file) {
+            continue;
+        }
         files
             .entry(touched.document.file)
             .or_default()
@@ -336,6 +343,31 @@ fn rewrite(save: &Save, scanned: &Scanned, answers: &Answers, stage: &Stage) -> 
         refused: std::mem::take(&mut *lock(&refused)),
         dropped: std::mem::take(&mut *lock(&dropped)),
     })
+}
+
+/// The files of the resource pack with text in them that changes, by name.
+fn texts(
+    save: &Save,
+    scanned: &Scanned,
+    answers: &Answers,
+    refused: &mut Vec<Unit>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let own = scan::resources(save);
+    let mut texts = BTreeMap::new();
+    for touched in &scanned.touched {
+        let Some((index, name)) = &touched.document.member else {
+            continue;
+        };
+        let members = &scanned.resources.texts;
+        let member = members.iter().find(|member| member.index == *index);
+        let Some(member) = member.filter(|_| own == Some(touched.document.file)) else {
+            continue;
+        };
+        let mut refuse = |found: Found| refused.extend(found.refused);
+        let new = document(save, name, &member.bytes, touched, answers, &mut refuse)?;
+        texts.extend(new.map(|new| (name.clone(), new)));
+    }
+    Ok(texts)
 }
 
 /// A document's new NBT or text; `None` when nothing in it changed. When the
@@ -642,10 +674,12 @@ impl Fresh {
 }
 
 /// The world's resource pack with the target language's files in it, next to
-/// everything it had. The answer is its path in the save.
-fn languages(
+/// everything it had, and `texts` in place of its own. The answer is its path
+/// in the save.
+fn resource_pack(
     save: &Save,
     files: &[FileOutput],
+    texts: BTreeMap<String, Vec<u8>>,
     stage: &Stage,
     (source, target): (&str, &str),
     dropped: &mut BTreeSet<String>,
@@ -663,12 +697,28 @@ fn languages(
             (archive == path).then_some((file, member))
         })
         .collect();
-    if outputs.is_empty() {
+    let letters = letters(files);
+    if outputs.is_empty() && texts.is_empty() && letters.is_empty() {
         return Ok(None);
     }
     let bytes = save.reader().read(index).map_err(unreadable)?;
-    let mut pack = scan::open_pack(bytes).map_err(unreadable)?;
-    let mut contents: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    // The game goes on without a pack it can't open.
+    let Ok(mut pack) = scan::open_pack(bytes) else {
+        return Ok(None);
+    };
+    let mut contents = texts;
+    let fonts: Vec<(usize, String)> = (0..pack.len())
+        .filter_map(|index| {
+            let name = pack.name_for_index(index)?.ok()?;
+            is_own_font(&name).then(|| (index, name.into_owned()))
+        })
+        .collect();
+    for (index, name) in fonts {
+        let font = scan::read_member(&mut pack, index).map_err(unreadable)?;
+        let font = String::from_utf8(font).ok();
+        let new = font.and_then(|font| with_letters(&font, &letters, save.version));
+        contents.extend(new.map(|new| (name, new.into_bytes())));
+    }
     for (file, member) in outputs {
         let mut text = |name: &str| -> Result<Option<String>> {
             match pack.index_for_name(name) {
@@ -695,6 +745,9 @@ fn languages(
         };
         contents.insert(name, written.into_bytes());
     }
+    if contents.is_empty() {
+        return Ok(None);
+    }
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let names = copy_members(&mut pack, &mut writer, &mut |_, name| {
         (name.to_owned(), contents.remove(name).map(Content::Bytes))
@@ -712,6 +765,16 @@ fn languages(
     let out = writer.finish().map_err(|error| unreadable(error.into()))?;
     stage.store(path, out.into_inner())?;
     Ok(Some(path.clone()))
+}
+
+/// The letters of everything that is translated.
+fn letters(files: &[FileOutput]) -> HashSet<char> {
+    let new = files.iter().flat_map(|file| {
+        let new = file.full.iter();
+        new.filter(|(key, text)| file.source.get(*key) != Some(text))
+    });
+    let letters = new.flat_map(|(_, text)| text.chars());
+    letters.filter(|c| c.is_alphanumeric()).collect()
 }
 
 /// Fill `stage` with everything the translation left alone.

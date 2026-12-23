@@ -83,6 +83,8 @@ const words = {
   mapMarks: ['서식 · 값이 빠졌거나 다른 줄로 옮겨짐', 'A styled part or value is missing or on another line', '書式・値が欠けたか別の行に移った', '格式或数值缺失，或移到了别的行'],
   mapPlace: ['값 옆에 글을 넣을 자리가 없음', 'No room for words beside a value', '値の隣に文を入れられない', '数值旁没有可放文字的位置'],
   mapEvent: ['누르는 부분이 비어 있음', 'The clickable part is empty', 'クリックする部分が空', '可点击的部分为空'],
+  mapMarks: ['서식 · 값이 빠지거나 겹침', 'A styled part or value missing or repeated', '書式・値が抜けた、または重複', '格式或数值缺失或重复'],
+  mapId: ['함수 · 파일 이름이 바뀜', 'The name of a function or file changed', '関数・ファイルの名前が変わった', '函数或文件的名称有变化'],
   mapSelector: ['@p 같은 선택자가 바뀜', 'A selector such as @p changed', '@p などのセレクターが変わった', '@p 等选择器有变化'],
   mapSameName: ['명령어가 구분하는 다른 이름과 같은 번역', 'Same as another name that commands tell apart', 'コマンドが区別する別の名前と同じ翻訳', '与命令需要区分的另一名称相同'],
   mapUnwritable: ['이 자리에 쓸 수 없는 글', 'Can’t be written there', 'ここには書けない文', '无法写入此处的文本'],

@@ -7,9 +7,11 @@ use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::text::{
-    Answer, Board, Class, Refusal, Unit, check, fit_sign, same_lines, speaker, worded,
+    Answer, Board, Class, Refusal, Unit, check, fit_sign, hangul, same_lines, speaker, unspaced,
+    worded,
 };
 
 /// A piece of a component.
@@ -49,6 +51,10 @@ static USUAL: LazyLock<Regex> =
 static OTHER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<_(?:(?:click|hover|value):)?\d+>").expect("a valid pattern"));
 
+/// The game's name for a function or a file: `quest:talk/intro`.
+static ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[a-z0-9_.-]+:[a-z0-9_./-]+").expect("a valid pattern"));
+
 fn marks_of(source: &str) -> &'static Regex {
     if OTHER.is_match(source) {
         &OTHER
@@ -68,6 +74,10 @@ pub(super) struct Sentence {
     pub text: String,
     /// Whether there are marks in it.
     pub styled: bool,
+    /// Whether its pieces have to keep their order.
+    pub fixed: bool,
+    /// The IDs in it, by those the text of its row has in their place.
+    swaps: Vec<(String, String)>,
     said: Option<Said>,
     form: Form,
 }
@@ -91,12 +101,16 @@ struct Line {
     /// What stays around it: white space, a speaker.
     lead: String,
     trail: String,
-    /// The parts that have text, in the order the marks count them.
-    places: Vec<usize>,
-    /// Each letter has a colour of its own, so there are no marks and any
-    /// text can be dealt out among them.
-    letters: bool,
+    /// The parts that have text, in the order the marks count them. Letters
+    /// that each have a colour of their own share a place, as they are one
+    /// text, which another can be dealt out for.
+    places: Vec<Vec<usize>>,
+    /// The parts that are values.
+    values: Vec<usize>,
 }
+
+/// So many pieces of a letter each are a text in many colours.
+const LETTERS: usize = 4;
 
 struct Marks {
     other: bool,
@@ -124,6 +138,8 @@ impl Unit {
             return vec![Sentence {
                 text: face.text(self),
                 styled: false,
+                fixed: false,
+                swaps: Vec::new(),
                 said: None,
                 form: Form::Face(face),
             }];
@@ -170,8 +186,8 @@ impl Unit {
                     index: 0,
                     lead: speaker.before.to_owned(),
                     trail: format!("{}{}", speaker.between, speaker.line),
-                    places: vec![part],
-                    letters: false,
+                    places: vec![vec![part]],
+                    values: Vec::new(),
                 };
                 return Sentence::of(vec![(line, speaker.name.to_owned())], false);
             }
@@ -237,10 +253,7 @@ impl Marks {
     }
 
     fn any(&self, lines: &[(Line, String)]) -> bool {
-        self.values > 0
-            || lines
-                .iter()
-                .any(|(line, _)| !line.letters && line.places.len() > 1)
+        self.values > 0 || lines.iter().any(|(line, _)| line.places.len() > 1)
     }
 }
 
@@ -279,7 +292,7 @@ impl Line {
             lead: String::new(),
             trail: String::new(),
             places: Vec::new(),
-            letters: false,
+            values: Vec::new(),
         };
         // `None` is a value.
         let own = |at: usize| {
@@ -322,30 +335,88 @@ impl Line {
         }
 
         let texts: Vec<&str> = shown.iter().filter_map(|at| own(*at)).collect();
-        let short = texts
-            .iter()
-            .filter(|text| text.chars().count() <= 2)
-            .count();
-        line.letters = skip == 0
+        // Two syllables or characters are a word where each is so much.
+        let wide = |c: char| unspaced(c) || hangul(c);
+        let short = |text: &str| text.chars().count() <= if text.contains(wide) { 1 } else { 2 };
+        let event = |at: usize| match &parts[at] {
+            Part::Text { event, .. } => *event,
+            Part::Value => None,
+        };
+        // Whether a piece is a letter, or the space between two.
+        let letter = |at: usize| {
+            let mut chars = own(at)?.trim().chars();
+            match (chars.next(), chars.next()) {
+                (None, _) => Some(false),
+                (Some(c), None) => c.is_alphabetic().then_some(true),
+                _ => None,
+            }
+        };
+        // Where a word in many colours that begins with the n-th piece ends.
+        let coloured = |n: usize| {
+            let more = shown[n + 1..]
+                .iter()
+                .map_while(|&at| letter(at).filter(|_| event(at).is_none()))
+                .collect::<Vec<bool>>();
+            let last = more.iter().rposition(|letter| *letter)?;
+            (last + 2 >= LETTERS && letter(shown[n]) == Some(true)).then_some(n + last + 2)
+        };
+        // Whether the n-th piece and the next cut a word in two, with a letter
+        // or two in one of them.
+        let torn = |n: usize| {
+            let next = shown.get(n + 1).filter(|at| event(**at).is_none());
+            let (Some(one), Some(next)) = (own(shown[n]), next.and_then(|at| own(*at))) else {
+                return false;
+            };
+            let (Some(last), Some(first)) = (one.chars().next_back(), next.chars().next()) else {
+                return false;
+            };
+            let inside = |c: char| (c.is_alphanumeric() && !wide(c)) || matches!(c, '\'' | '’');
+            (short(one.trim()) || short(next.trim()))
+                && ((inside(last) && inside(first))
+                    || (last == first && last.is_ascii_punctuation()))
+        };
+        let spelled = |of_letters: bool| {
+            let texts = texts.iter().filter(|text| short(text) == of_letters);
+            let chars = texts.flat_map(|text| text.chars());
+            chars.filter(|c| c.is_alphabetic()).count()
+        };
+        // Those that each do something are buttons, and one word in many
+        // colours is a piece of the sentence it is in.
+        let letters = skip == 0
             && texts.len() == shown.len()
-            && texts.len() >= 4
-            && short * 4 >= texts.len() * 3;
-        let many = shown.len() > 1 && !line.letters;
+            && texts.len() >= LETTERS
+            && texts.iter().filter(|text| short(text)).count() * 4 >= texts.len() * 3
+            && shown[1..].iter().all(|&at| event(at).is_none())
+            && (spelled(false) <= spelled(true) || (0..shown.len()).all(|n| coloured(n).is_none()));
+        // Where the place that begins with the n-th piece ends.
+        let end = |n: usize| {
+            if letters {
+                return shown.len();
+            }
+            let end = coloured(n).unwrap_or(n + 1);
+            end + (end - 1..shown.len()).take_while(|&n| torn(n)).count()
+        };
+        let many = shown.len() > 1 && !letters;
         let mut text = String::new();
         let mut after_text = false;
-        for (n, &at) in shown.iter().enumerate() {
-            let Part::Text { event, .. } = &parts[at] else {
+        let mut n = 0;
+        while let Some(&at) = shown.get(n) {
+            if own(at).is_none() {
                 text.push_str(&marks.value());
+                line.values.push(at);
                 after_text = false;
+                n += 1;
                 continue;
-            };
-            marks.texts += 1;
-            let apart = event.is_some() || after_text || (n == 0 && before_value && !whole);
-            if many && apart {
-                text.push_str(&marks.text(*event));
             }
-            text.push_str(own(at).unwrap_or_default());
-            line.places.push(at);
+            marks.texts += 1;
+            let apart = event(at).is_some() || after_text || (n == 0 && before_value && !whole);
+            if many && apart {
+                text.push_str(&marks.text(event(at)));
+            }
+            let place = shown[n..end(n)].to_vec();
+            n += place.len();
+            text.extend(place.iter().filter_map(|&at| own(at)));
+            line.places.push(place);
             after_text = true;
         }
         if !whole {
@@ -360,92 +431,264 @@ impl Line {
         (line, text)
     }
 
-    /// What its parts become when its text `source` becomes `target`. `marks`
-    /// are the ones its row has, when it has any.
+    /// What `parts`, its own among them, become when its text `source`
+    /// becomes `target`. `marks` are the ones its row has, when it has any.
     fn fill(
         &self,
+        parts: &[Part],
         marks: Option<&Regex>,
+        fixed: bool,
         source: &str,
         target: &str,
-    ) -> Result<Vec<(usize, String)>, Refusal> {
-        if self.letters {
-            let letters: Vec<char> = [&self.lead, target, &self.trail]
-                .into_iter()
-                .flat_map(str::chars)
-                .collect();
-            let dealt = |n: usize| n * letters.len() / self.places.len();
-            return Ok(self
-                .places
-                .iter()
-                .enumerate()
-                .map(|(n, &part)| (part, letters[dealt(n)..dealt(n + 1)].iter().collect()))
-                .collect());
-        }
-        let texts = match (self.places.as_slice(), marks) {
-            (_, Some(marks)) => split(marks, source, target)?,
-            ([], None) => Vec::new(),
-            (_, None) => vec![Cow::Borrowed(target)],
+    ) -> Result<Filled, Refusal> {
+        let Some(marks) = marks else {
+            let text = format!("{}{target}{}", self.lead, self.trail);
+            let mut filled = Filled::default();
+            if let Some(place) = self.places.first() {
+                filled.deal(parts, place, text);
+            }
+            return Ok(filled);
         };
-        let last = texts.len().saturating_sub(1);
-        Ok(self
-            .places
-            .iter()
-            .zip(texts)
-            .enumerate()
-            .map(|(n, (&part, text))| {
-                let lead = if n == 0 { self.lead.as_str() } else { "" };
-                let trail = if n == last { self.trail.as_str() } else { "" };
-                (part, format!("{lead}{text}{trail}"))
+        let cuts = split(marks, source, target, fixed)?;
+        // What each of the source's cuts is in: a value, a place or both.
+        let (mut places, mut values) = (0..self.places.len(), self.values.iter());
+        let (own_marks, own) = between(marks, source);
+        let holds: Vec<(Option<usize>, Option<usize>)> = (0..own.len())
+            .map(|cut| {
+                let mark = cut.checked_sub(1).map(|at| own_marks[at]);
+                let value = mark.filter(|mark| is_value(mark));
+                let value = value.and_then(|_| values.next());
+                let place = holds_text(&own_marks, &own, cut).then(|| places.next());
+                (value.copied(), place.flatten())
             })
-            .collect())
+            .collect();
+        let mut filled = Filled::default();
+        let mut now = Vec::with_capacity(self.places.len() + self.values.len());
+        let last = cuts.len().saturating_sub(1);
+        for (n, cut) in cuts.into_iter().enumerate() {
+            let (value, place) = holds[cut.from];
+            let mut text = cut.text.into_owned();
+            // The white space at the end stays there, whatever is last now.
+            if n == last {
+                text.push_str(&self.trail);
+            }
+            now.extend(value);
+            if let Some(place) = place {
+                if place == 0 {
+                    text.insert_str(0, &self.lead);
+                }
+                now.extend(&self.places[place]);
+                filled.deal(parts, &self.places[place], text);
+            } else if let Some(value) = value
+                && !text.is_empty()
+            {
+                filled.added.push((value, text));
+            }
+        }
+        let mut places = now.clone();
+        places.sort_unstable();
+        for (part, _) in &mut filled.added {
+            // After where its value stands now.
+            if let Some(at) = now.iter().position(|now| now == part) {
+                *part = places[at];
+            }
+        }
+        let moved = places.into_iter().zip(now);
+        filled.moved = moved.filter(|(place, now)| place != now).collect();
+        Ok(filled)
     }
 }
 
-/// The texts between the marks of `target`, for each piece `source` has.
-/// `marks` are the kind the whole row has, which one line alone can't tell.
-fn split<'t>(marks: &Regex, source: &str, target: &'t str) -> Result<Vec<Cow<'t, str>>, Refusal> {
-    fn between<'t>(marks: &Regex, text: &'t str) -> (Vec<&'t str>, Vec<&'t str>) {
-        let marks_in = marks.find_iter(text);
-        let (mut marks, mut texts, mut at) = (Vec::new(), Vec::new(), 0);
-        for mark in marks_in {
-            texts.push(&text[at..mark.start()]);
-            marks.push(mark.as_str());
-            at = mark.end();
+/// What the parts of a line become.
+#[derive(Default)]
+struct Filled {
+    /// Each part's new text.
+    texts: Vec<(usize, String)>,
+    /// Places, by the part that is there, and the part that goes there.
+    moved: Vec<(usize, usize)>,
+    /// New words after places.
+    added: Vec<(usize, String)>,
+}
+
+impl Filled {
+    /// Give a place its text, letter by letter when it has many parts.
+    fn deal(&mut self, parts: &[Part], place: &[usize], text: String) {
+        if let [part] = place {
+            self.texts.push((*part, text));
+            return;
         }
-        texts.push(&text[at..]);
-        (marks, texts)
+        let old = place.iter().filter_map(|&at| parts[at].text());
+        let new = dealt(&old.collect::<Vec<_>>(), &text);
+        self.texts.extend(place.iter().copied().zip(new));
     }
-    let value = |mark: &str| mark.starts_with('%') || mark.starts_with("<_value");
+}
+
+/// `text` in pieces for those `old` was in. A line goes where the same line
+/// was, and what both begin or end with stays in its piece, like a rule above
+/// a title or the points behind it. The rest is dealt out by how much of it
+/// each piece had.
+fn dealt(old: &[&str], text: &str) -> Vec<String> {
+    let new = letters(text);
+    let mut own = Vec::new();
+    let mut ends = Vec::with_capacity(old.len());
+    for piece in old {
+        own.extend(letters(piece));
+        ends.push(own.len());
+    }
+    let mut lines = vec![(0..own.len(), 0..new.len())];
+    let (own_lines, new_lines) = (lines_of(&own), lines_of(&new));
+    if own_lines.len() == new_lines.len() {
+        lines = own_lines.into_iter().zip(new_lines).collect();
+    }
+    let mut cuts = Vec::with_capacity(old.len());
+    for (was, now) in lines {
+        let (was_line, now_line) = (&own[was.clone()], &new[now.clone()]);
+        let same = was_line.iter().zip(now_line);
+        let before = same.take_while(|(a, b)| a == b).count();
+        let (was_rest, now_rest) = (&was_line[before..], &now_line[before..]);
+        let same = was_rest.iter().rev().zip(now_rest.iter().rev());
+        let after = same.take_while(|(a, b)| a == b).count();
+        let (was_rest, now_rest) = (was_rest.len() - after, now_rest.len() - after);
+        for end in ends[cuts.len()..].iter().take_while(|end| **end <= was.end) {
+            let (into, left) = (end - was.start, was.end - end);
+            cuts.push(if into <= before {
+                now.start + into
+            } else if left <= after {
+                now.end - left
+            } else {
+                // Rounded up: the first piece may be the one that is clicked.
+                now.start + before + ((into - before) * now_rest).div_ceil(was_rest)
+            });
+        }
+    }
+    // Words on a line the old text left empty are the last piece's.
+    cuts.pop();
+    cuts.push(new.len());
+    let mut at = 0;
+    let pieces = cuts.into_iter().map(|cut| {
+        let piece = new[at..cut].concat();
+        at = cut;
+        piece
+    });
+    pieces.collect()
+}
+
+/// `text` in characters as they are drawn, a format code with the one it goes
+/// before.
+fn letters(text: &str) -> Vec<&str> {
+    let mut letters = Vec::new();
+    let (mut start, mut in_code) = (0, false);
+    for (at, letter) in text.grapheme_indices(true) {
+        if in_code || letter == "§" {
+            in_code = !in_code;
+            continue;
+        }
+        let end = at + letter.len();
+        letters.push(&text[start..end]);
+        start = end;
+    }
+    letters.extend((start < text.len()).then(|| &text[start..]));
+    letters
+}
+
+/// The lines of a text in letters, each with its break.
+fn lines_of(letters: &[&str]) -> Vec<Range<usize>> {
+    let breaks = letters.iter().enumerate();
+    let breaks = breaks.filter(|(_, letter)| letter.ends_with('\n'));
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for end in breaks.map(|(at, _)| at + 1).chain([letters.len()]) {
+        lines.push(start..end);
+        start = end;
+    }
+    lines
+}
+
+/// What stands between two marks of a line.
+struct Cut<'t> {
+    /// Which of the source's it is.
+    from: usize,
+    text: Cow<'t, str>,
+}
+
+/// The marks in a line, and what stands before, between and after them.
+fn between<'t>(marks: &Regex, text: &'t str) -> (Vec<&'t str>, Vec<&'t str>) {
+    let marks_in = marks.find_iter(text);
+    let (mut marks, mut texts, mut at) = (Vec::new(), Vec::new(), 0);
+    for mark in marks_in {
+        texts.push(&text[at..mark.start()]);
+        marks.push(mark.as_str());
+        at = mark.end();
+    }
+    texts.push(&text[at..]);
+    (marks, texts)
+}
+
+fn is_value(mark: &str) -> bool {
+    mark.starts_with('%') || mark.starts_with("<_value")
+}
+
+/// Whether there is a piece with text after a mark, or before the first: a
+/// value may have none, and its place may be the first.
+fn holds_text(marks: &[&str], texts: &[&str], cut: usize) -> bool {
+    let mark = cut.checked_sub(1).map(|at| marks[at]);
+    !texts[cut].is_empty() || mark.is_some_and(|mark| !is_value(mark))
+}
+
+/// The texts between the marks of `target`, in its order. `marks` are the
+/// kind the whole row has, which one line alone can't tell. All but the
+/// first piece can change places unless the row is `fixed`.
+fn split<'t>(
+    marks: &Regex,
+    source: &str,
+    target: &'t str,
+    fixed: bool,
+) -> Result<Vec<Cut<'t>>, Refusal> {
     let event = |mark: &str| mark.contains("click:") || mark.contains("hover:");
     let ((marks, own), (theirs, new)) = (between(marks, source), between(marks, target));
-    if marks != theirs {
+    let mut from = Vec::with_capacity(new.len());
+    from.push(0);
+    for mark in &theirs {
+        let known = marks.iter().enumerate();
+        let mut same = known.filter(|(at, own)| *own == mark && !from.contains(&(at + 1)));
+        from.push(same.next().ok_or(Refusal::Marks)?.0 + 1);
+    }
+    if from.len() != own.len() || (own[0].is_empty() && from.get(1).is_some_and(|at| *at != 1)) {
+        return Err(Refusal::Marks);
+    }
+    if fixed && !from.is_sorted() {
         return Err(Refusal::Order);
     }
-    let mut texts = Vec::with_capacity(new.len());
+    let mut cuts = Vec::with_capacity(new.len());
     let mut before = "";
-    for (at, (own, new)) in own.into_iter().zip(new).enumerate() {
-        let mark = at.checked_sub(1).map(|at| marks[at]);
-        if own.is_empty() && mark.is_none_or(value) {
-            // Two values in a row, nothing before the first one, or a line
-            // with nothing at all.
-            if at == 0 && marks.first().is_some_and(|mark| !value(mark)) {
+    for (cut, new) in from.into_iter().zip(new) {
+        let mark = cut.checked_sub(1).map(|at| marks[at]);
+        let blank = new.trim().is_empty();
+        if !holds_text(&marks, &own, cut) {
+            if cut > 0 {
+                if fixed && !blank {
+                    return Err(Refusal::NoPlace);
+                }
+                let text = Cow::Borrowed(if fixed { "" } else { new });
+                cuts.push(Cut { from: cut, text });
+            } else if marks.first().is_some_and(|mark| !is_value(mark)) {
                 before = new;
-            } else if !new.trim().is_empty() {
+            } else if !blank {
                 return Err(Refusal::NoPlace);
             }
             continue;
         }
         // Words before the mark of the first piece can only be that piece's.
-        let new = match std::mem::take(&mut before) {
+        let text = match std::mem::take(&mut before) {
             "" => Cow::Borrowed(new),
             before => Cow::Owned(format!("{before}{new}")),
         };
-        if mark.is_some_and(event) && new.trim().is_empty() && !own.trim().is_empty() {
+        if mark.is_some_and(event) && text.trim().is_empty() && !own[cut].trim().is_empty() {
             return Err(Refusal::Event);
         }
-        texts.push(new);
+        cuts.push(Cut { from: cut, text });
     }
-    Ok(texts)
+    Ok(cuts)
 }
 
 /// `text` with quotes that end no string: a macro puts it into a command as
@@ -478,6 +721,8 @@ impl Sentence {
         Sentence {
             text: texts.join("\n"),
             styled,
+            fixed: false,
+            swaps: Vec::new(),
             said: None,
             form: Form::Lines(lines),
         }
@@ -486,6 +731,79 @@ impl Sentence {
     /// Whether there is something to translate.
     pub fn worded(&self) -> bool {
         worded(&visible(&self.text))
+    }
+
+    /// Whether a translation could want its pieces in another order, or words
+    /// after its last value.
+    pub fn rearranges(&self) -> bool {
+        let Form::Lines(lines) = &self.form else {
+            return false;
+        };
+        let marks = marks_of(&self.text);
+        let line = |text: &str| {
+            let (marks, texts) = between(marks, text);
+            let free = marks.len() - usize::from(texts[0].is_empty() && !marks.is_empty());
+            free > 1 || !holds_text(&marks, &texts, marks.len())
+        };
+        self.styled
+            && if lines.len() > 1 {
+                self.text.split('\n').any(line)
+            } else {
+                line(&self.text)
+            }
+    }
+
+    /// The text with a number for each function or file it names, and what
+    /// those are: a tool writes one message for hundreds of them.
+    pub fn shape(&self) -> (String, Vec<String>) {
+        let mut ids: Vec<String> = Vec::new();
+        if !self.text.contains(':') {
+            return (String::new(), ids);
+        }
+        let shape = ID.replace_all(&self.text, |id: &regex::Captures<'_>| {
+            let id = &id[0];
+            if !id.contains(['_', '/']) {
+                return id.to_owned();
+            }
+            let known = ids.iter().position(|known| known == id);
+            let number = known.unwrap_or_else(|| {
+                ids.push(id.to_owned());
+                ids.len() - 1
+            });
+            format!("\0{number}\0")
+        });
+        (shape.into_owned(), ids)
+    }
+
+    /// Take the row of a text of the same shape, whose IDs are `theirs`.
+    pub fn share(&mut self, theirs: &[String], own: Vec<String>) {
+        self.swaps = theirs.iter().cloned().zip(own).collect();
+        // One may begin like another.
+        self.swaps
+            .sort_by_key(|(theirs, _)| std::cmp::Reverse(theirs.len()));
+    }
+
+    /// Its row's text, or a translation of that, with its own IDs.
+    fn own<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        if self.swaps.is_empty() {
+            return Cow::Borrowed(text);
+        }
+        let mut own = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            let swap = self
+                .swaps
+                .iter()
+                .find_map(|(theirs, id)| Some((rest.strip_prefix(theirs.as_str())?, id)));
+            if let Some((after, id)) = swap {
+                own.push_str(id);
+                rest = after;
+            } else {
+                own.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        Cow::Owned(own)
     }
 
     pub fn speaker(&self) -> Option<&str> {
@@ -500,7 +818,8 @@ impl Sentence {
         target: &str,
         answer: &mut Answer,
     ) -> Result<(), Refusal> {
-        if let Some(refusal) = refuse(unit.class, self.styled, source, target) {
+        let (source, target) = (&*self.own(source), &*self.own(target));
+        if let Some(refusal) = refuse(unit.class, self.styled, self.fixed, source, target) {
             return Err(refusal);
         }
         let mut new = Vec::new();
@@ -525,12 +844,18 @@ impl Sentence {
                     } else {
                         target.trim()
                     };
-                    let filled = line.fill(marks, source, target)?;
-                    new.extend(
-                        filled
-                            .into_iter()
-                            .map(|(part, text)| (line.index, part, text)),
-                    );
+                    let parts = &unit.lines[line.index];
+                    let filled = line.fill(parts, marks, self.fixed, source, target)?;
+                    let texts = filled.texts.into_iter();
+                    new.extend(texts.map(|(part, text)| (line.index, part, text)));
+                    let answer = &mut answer[line.index];
+                    if !filled.moved.is_empty() && answer.order.is_empty() {
+                        answer.order = (0..answer.texts.len()).collect();
+                    }
+                    for (place, part) in filled.moved {
+                        answer.order[place] = part;
+                    }
+                    answer.added.extend(filled.added);
                 }
             }
         }
@@ -539,8 +864,11 @@ impl Sentence {
             if unit.class == Class::Kept {
                 text = curled(old, text);
             }
-            if old != text && !(old.trim().is_empty() && text.trim().is_empty()) {
-                answer[line][part] = Some(text);
+            let answer = &mut answer[line];
+            let blank = old.trim().is_empty() && text.trim().is_empty();
+            // Among moved pieces a blank one is the space between two words.
+            if old != text && !(blank && answer.order.is_empty()) {
+                answer.texts[part] = Some(text);
             }
         }
         Ok(())
@@ -550,7 +878,7 @@ impl Sentence {
     pub fn address(&self, unit: &Unit, name: &str, answer: &mut Answer) {
         let Some(said) = &self.said else { return };
         let old = unit.lines[0][said.part].text().unwrap_or_default();
-        let new = &mut answer[0][said.part];
+        let new = &mut answer[0].texts[said.part];
         let head = said.before.len() + said.name.len() + said.between.len();
         let line = &new.as_deref().unwrap_or(old)[head..];
         *new = Some(format!("{}{name}{}{line}", said.before, said.between));
@@ -558,7 +886,14 @@ impl Sentence {
 }
 
 /// Why a row's translation can't go back where its source was.
-pub(super) fn refuse(class: Class, styled: bool, source: &str, text: &str) -> Option<Refusal> {
+/// `fixed`: its pieces have to stay in their order.
+pub(super) fn refuse(
+    class: Class,
+    styled: bool,
+    fixed: bool,
+    source: &str,
+    text: &str,
+) -> Option<Refusal> {
     if !styled {
         return match class {
             Class::Sign(board) => check_face(board, source, text),
@@ -568,7 +903,7 @@ pub(super) fn refuse(class: Class, styled: bool, source: &str, text: &str) -> Op
     let marks = marks_of(source);
     let (own, new) = (visible(source), marks.replace_all(text, ""));
     if !matches!(class, Class::Sign(_) | Class::Lore) {
-        return split(marks, source, text)
+        return split(marks, source, text, fixed)
             .err()
             .or_else(|| check(class, &own, &new));
     }
@@ -578,7 +913,7 @@ pub(super) fn refuse(class: Class, styled: bool, source: &str, text: &str) -> Op
     let lines = source.split('\n').zip(text.split('\n'));
     let pieces = lines
         .clone()
-        .find_map(|(source, text)| split(marks, source, text).err());
+        .find_map(|(source, text)| split(marks, source, text, fixed).err());
     pieces.or_else(|| match class {
         Class::Sign(board) => lines
             .into_iter()
@@ -593,7 +928,7 @@ pub(super) fn refuse(class: Class, styled: bool, source: &str, text: &str) -> Op
 
 fn check_face(board: Board, source: &str, text: &str) -> Option<Refusal> {
     let sources: Vec<&str> = source.split('\n').collect();
-    if fit_sign(board, sources.len().max(4), &sources, text).is_none() {
+    if fit_sign(board, &sources, text).is_none() {
         return Some(board.too_long());
     }
     check(Class::Sign(board), source, text)
@@ -659,11 +994,11 @@ impl Face {
         let Class::Sign(board) = unit.class else {
             return Ok(());
         };
-        let slots = unit.lines.len();
         let sources: Vec<&str> = (self.first..=self.last)
             .map(|index| self.line(unit, index))
             .collect();
-        let lines = fit_sign(board, slots, &sources, target).ok_or(board.too_long())?;
+        let lines = fit_sign(board, &sources, target).ok_or(board.too_long())?;
+        let slots = unit.lines.len();
         let first = self.first.min(slots - lines.len());
         for index in 0..slots {
             let line = index

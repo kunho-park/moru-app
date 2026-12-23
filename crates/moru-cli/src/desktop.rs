@@ -85,7 +85,8 @@ pub struct ToolSpec {
 fn offered(id: &str) -> Option<bool> {
     Some(match id {
         "auth login" | "auth logout" | "auth status" | "llm chat" | "translate" | "review all"
-        | "review retranslate" | "publish" | "map scenes" => false,
+        | "review retranslate" | "publish" | "map scenes" | "map patch" | "map apply"
+        | "map fingerprint" => false,
         "golden check"
         | "placeholder protect"
         | "placeholder restore"

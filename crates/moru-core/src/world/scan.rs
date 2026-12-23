@@ -4,7 +4,7 @@
 //! https://minecraft.wiki/w/Java_Edition_level_format
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -13,17 +13,22 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::document::{Edits, Text};
-use super::graph::Graph;
+use super::graph::{Graph, line};
 use super::nbt::Tag;
-use super::place::Started;
-use super::plan::{FoundIn, Plan, Settings, Source};
+use super::patch::mark;
+use super::place::{Started, Step};
+use super::plan::{FoundIn, Left, Plan, Reason, Settings, SiteRef, Source};
 use super::region::{self, Unread};
-use super::save::{Reader, Save};
+use super::save::{Reader, Save, SaveFile};
 use super::scenes;
+use super::scores::Sidebar;
+use super::sentence::visible;
 use super::slots::Slots;
-use super::text::{Answers, slug};
+use super::text::{Answers, Class, slug};
 use super::visit::{Around, Found, Lane, Role, SiteId, Visitor};
+use crate::glossary::vanilla;
 use crate::handlers::Handler;
+use crate::parsers::Entries;
 use crate::scanner::{ControlledScanError, Observer, ScanError, ScanPhase};
 use crate::scene::Scene;
 use crate::structured::datapack::command::{self, SourceMap};
@@ -115,6 +120,9 @@ pub(super) struct Scanned {
     pub plan: Plan,
     /// Empty unless they were asked for.
     pub scenes: Vec<Scene>,
+    /// Of its functions, commands and signs, which stay the same however long
+    /// someone plays.
+    pub marks: BTreeSet<u128>,
     pub touched: Vec<Touched>,
     pub unreadable: Unreadable,
     pub regions: usize,
@@ -487,6 +495,8 @@ pub(super) fn is_nbt(kind: Kind) -> bool {
 #[derive(Default)]
 struct Read {
     found: Vec<FoundIn>,
+    /// Of the text play doesn't change: see [`Scanned::marks`].
+    marks: BTreeSet<u128>,
     touched: Vec<Touched>,
     unreadable: Unreadable,
     regions: usize,
@@ -497,6 +507,7 @@ struct Read {
 impl Read {
     fn add(&mut self, other: Read) {
         self.found.extend(other.found);
+        self.marks.extend(other.marks);
         self.touched.extend(other.touched);
         self.unreadable.add(other.unreadable);
         self.regions += other.regions;
@@ -505,6 +516,16 @@ impl Read {
     }
 
     fn keep(&mut self, document: &Document, path: &str, found: Found, chunks: Vec<usize>) {
+        if matches!(document.kind, Kind::Region { .. }) {
+            let commands = found.commands.iter();
+            let commands = commands.filter(|command| !command.says.is_empty());
+            self.marks.extend(commands.map(|command| command.mark));
+            let boards = found.sites.iter().filter(|site| {
+                matches!(site.unit.class, Class::Sign(_)) && matches!(*site.trail, [Step::Thing(_)])
+            });
+            self.marks
+                .extend(boards.map(|site| mark(b"sign", site.unit.plain().as_bytes())));
+        }
         if !found.sites.is_empty() || !found.wanted.is_empty() {
             self.touched.push(Touched {
                 document: document.clone(),
@@ -552,27 +573,32 @@ pub(super) fn open_pack(bytes: Vec<u8>) -> std::io::Result<Packed> {
     Ok(zip::ZipArchive::new(Cursor::new(Arc::from(bytes)))?)
 }
 
+/// A file to read.
+struct Listed {
+    /// Index into the save's files.
+    file: usize,
+    /// `None` for a zipped data pack, which holds many documents.
+    kind: Option<(Kind, String)>,
+    /// It is in a data pack the world has turned off.
+    off: bool,
+}
+
 /// Every document of the save, in an order that stays the same.
-fn documents(save: &Save) -> Vec<(usize, Option<(Kind, String)>)> {
-    let off = |pack: &str| {
-        save.disabled_packs
-            .iter()
-            .any(|name| name.strip_prefix("file/") == Some(pack))
-    };
+fn documents(save: &Save) -> Vec<Listed> {
     save.files
         .iter()
         .enumerate()
-        .filter_map(|(index, file)| {
-            if let Some(rest) = file.path.strip_prefix("datapacks/") {
-                let pack = rest.split('/').next().unwrap_or(rest);
-                if off(pack) {
-                    return None;
-                }
-                if pack == rest && pack.to_ascii_lowercase().ends_with(".zip") {
-                    return Some((index, None));
-                }
-            }
-            kind_of(&file.path).map(|kind| (index, Some(kind)))
+        .filter_map(|(file, SaveFile { path, .. })| {
+            let inside = path.strip_prefix("datapacks/");
+            let pack = inside.map(|inside| inside.split('/').next().unwrap_or(inside));
+            let zipped = pack == inside
+                && pack.is_some_and(|pack| pack.to_ascii_lowercase().ends_with(".zip"));
+            let kind = kind_of(path);
+            (zipped || kind.is_some()).then(|| Listed {
+                file,
+                kind,
+                off: pack.is_some_and(|pack| save.disabled_packs.iter().any(|off| off == pack)),
+            })
         })
         .collect()
 }
@@ -592,14 +618,40 @@ fn planned(found: &[FoundIn], textures: &[Regex], blind: bool, scened: bool) -> 
         functions,
         &unread.join("\n"),
     );
+    let sidebar = Sidebar::of(found, &slots);
     let mut graph = Graph::new(found);
-    let groups = scenes::groups(found, &graph, &slots);
-    let plan = Plan::build(found, textures, blind, &slots, &Settings::of(&groups));
+    let groups = scenes::groups(found, &graph, &slots, &sidebar);
+    let settings = Settings::of(&groups);
+    let plan = Plan::build(found, textures, blind, &slots, &sidebar, &settings);
     let scenes = match scened {
-        true => scenes::scenes(found, &mut graph, &plan, &groups),
+        true => scenes::scenes(found, &mut graph, &sidebar, &plan, &groups),
         false => Vec::new(),
     };
     (plan, scenes)
+}
+
+/// The texts of data packs the game doesn't load, by the file they are in.
+fn turned_off(found: &[FoundIn]) -> Vec<Left> {
+    let (plan, _) = planned(found, &[], false, false);
+    let place = |(document, index): SiteRef| {
+        let FoundIn { source, found, .. } = &found[document];
+        match line(&found.sites[index].trail) {
+            Some(line) => format!("{}#{line}", source.path),
+            None => source.path.clone(),
+        }
+    };
+    let rows = plan.places.iter().enumerate();
+    let rows = rows.map(|(row, places)| Left {
+        text: visible(plan.source(row).2).into_owned(),
+        reason: Reason::Disabled,
+        count: places.len(),
+        place: places.first().map(|at| place(*at)).unwrap_or_default(),
+    });
+    let left = plan.left.iter().map(|left| Left {
+        reason: Reason::Disabled,
+        ..left.clone()
+    });
+    rows.chain(left).collect()
 }
 
 pub(super) fn scan<O: Observer>(
@@ -614,35 +666,39 @@ pub(super) fn scan<O: Observer>(
         .par_iter()
         .map_init(
             || save.reader(),
-            |reader, (index, kind)| {
+            |reader, listed| {
                 observer.check()?;
-                let read = match kind {
+                let read = match &listed.kind {
                     Some((kind, area)) => {
                         let document = Document {
-                            file: *index,
+                            file: listed.file,
                             member: None,
                             kind: *kind,
                             area: area.clone(),
                         };
                         file(save, reader, document, observer)?
                     }
-                    None => pack(save, reader, *index, observer)?,
+                    None => pack(save, reader, listed.file, observer)?,
                 };
                 observer.advance();
                 Ok::<_, ControlledScanError>(read)
             },
         )
         .collect::<Result<_, _>>()?;
-    let mut all = Read::default();
-    for read in reads {
-        all.add(read);
+    let (mut all, mut off) = (Read::default(), Read::default());
+    for (read, listed) in reads.into_iter().zip(&documents) {
+        if listed.off { &mut off } else { &mut all }.add(read);
     }
     observer.check()?;
     save.verify().map_err(ScanError)?;
-    let (plan, scenes) = planned(&all.found, textures, all.unreadable.chunks() > 0, scened);
+    let (mut plan, scenes) = planned(&all.found, textures, all.unreadable.chunks() > 0, scened);
+    if !off.found.is_empty() {
+        plan.left.extend(turned_off(&off.found));
+    }
     Ok(Scanned {
         plan,
         scenes,
+        marks: all.marks,
         touched: all.touched,
         unreadable: all.unreadable,
         regions: all.regions,
@@ -684,6 +740,9 @@ fn one(read: &mut Read, document: &Document, path: &str, version: i32, bytes: &[
         version,
         id: document.id(),
     };
+    if document.kind == Kind::Function {
+        read.marks.insert(mark(b"func", bytes));
+    }
     let visited = if is_nbt(document.kind) {
         unpack(bytes).and_then(|(_, nbt)| piece.visit(&nbt, None))
     } else {
@@ -853,7 +912,8 @@ pub(super) fn read_member(archive: &mut Packed, index: usize) -> std::io::Result
     if member.size() > MAX_MEMBER {
         return Err(std::io::Error::other("the file is too large"));
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(member.size()).unwrap_or(0));
+    // The size is what the zip says, not what is there.
+    let mut bytes = Vec::with_capacity(member.size().min(1 << 24) as usize);
     member.take(MAX_MEMBER + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
@@ -949,3 +1009,26 @@ pub(super) fn languages(path: &str, archive: &Packed) -> Vec<(usize, String)> {
         })
         .collect()
 }
+
+/// Take the game's own lines out of a language file of `locale`: a pack made
+/// to change a few names often carries every line there is, and players read
+/// the others in their language as it is.
+pub(crate) fn drop_games_lines(path: &str, locale: &str, lines: &mut Entries) {
+    let games = path
+        .rsplit_once("/minecraft/lang/")
+        .and_then(|(_, name)| name.split_once('.'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case(locale))
+        .and_then(|_| vanilla::lang_file(locale));
+    let Some(games) = games else { return };
+    let texts: HashSet<&str> = games.values().map(String::as_str).collect();
+    let known = lines.values().filter(|text| texts.contains(text.as_str()));
+    // Other versions of the game call many lines otherwise.
+    let copied = known.count() * 2 > lines.len().max(COPY_LINES);
+    lines.retain(|key, text| match games.get(key) {
+        Some(own) => own != text,
+        None => !(copied && texts.contains(text.as_str())),
+    });
+}
+
+/// A file with fewer lines isn't a copy of the game's.
+const COPY_LINES: usize = 1000;

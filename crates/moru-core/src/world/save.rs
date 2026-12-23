@@ -1,13 +1,14 @@
 //! A Java save as it was chosen: a world folder, or the zip a map is shared
-//! as. Reading it never writes into it; a folder is read under Minecraft's
-//! own session lock, and nothing is taken from files that change meanwhile.
+//! as, with the save in a folder of it or in a zip of its own. Reading it
+//! never writes into it; a folder is read under Minecraft's own session lock,
+//! and nothing is taken from files that change meanwhile.
 //! https://minecraft.wiki/w/Java_Edition_level_format
 
 use std::{
     fs::{self, File, Metadata},
-    io::{self, BufReader, Read},
+    io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
     time::SystemTime,
 };
 
@@ -26,7 +27,25 @@ const MAX_ENTRIES: usize = 200_000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_DEPTH: usize = 48;
 /// One file of a save in memory; a region file at its largest is far below.
-const MAX_FILE: u64 = 2 * 1024 * 1024 * 1024;
+pub(super) const MAX_FILE: u64 = if cfg!(test) {
+    4 * 1024 * 1024
+} else {
+    2 * 1024 * 1024 * 1024
+};
+/// Memory set aside for a file before any of it is there: a zip can claim any
+/// size.
+const MAX_RESERVED: u64 = 16 * 1024 * 1024;
+/// A member this large that unpacks to more than so many times its size was
+/// made to fill a disk. Region files with nothing but padding stay below.
+const LARGE: u64 = 64 * 1024 * 1024;
+const MAX_RATIO: u64 = 400;
+/// Zips in a zip that may hold the save, and folders above it in one.
+const MAX_INNER: usize = 4;
+const MAX_ABOVE: usize = 5;
+/// How far below a chosen folder the save is looked for, and in how many
+/// folders.
+const MAX_BELOW: usize = 3;
+const MAX_FOLDERS: usize = 256;
 const MAX_LEVEL: u64 = 64 * 1024 * 1024;
 const MAX_ICON: u64 = 1024 * 1024;
 
@@ -93,6 +112,57 @@ pub(super) struct SaveFile {
     from: usize,
 }
 
+/// A zip, on the disk or in memory.
+#[derive(Clone, Debug)]
+pub(super) enum Zipped {
+    File(PathBuf),
+    Memory(Arc<[u8]>),
+}
+
+/// What a zip is read from.
+pub(super) enum Stream {
+    File(BufReader<File>),
+    Memory(Cursor<Arc<[u8]>>),
+}
+
+pub(super) type Archive = zip::ZipArchive<Stream>;
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::File(file) => file.read(buf),
+            Stream::Memory(bytes) => bytes.read(buf),
+        }
+    }
+}
+
+impl Seek for Stream {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        match self {
+            Stream::File(file) => file.seek(to),
+            Stream::Memory(bytes) => bytes.seek(to),
+        }
+    }
+}
+
+impl Zipped {
+    pub fn open(&self) -> io::Result<Archive> {
+        Ok(zip::ZipArchive::new(match self {
+            Zipped::File(path) => Stream::File(BufReader::new(File::open(path)?)),
+            Zipped::Memory(bytes) => Stream::Memory(Cursor::new(bytes.clone())),
+        })?)
+    }
+}
+
+/// The zip in a zip that holds the save, unpacked.
+struct Inner {
+    /// Its number and name in the zip around it.
+    member: usize,
+    name: String,
+    /// Gone from the disk with this.
+    _file: Option<tempfile::TempPath>,
+}
+
 enum Origin {
     Folder {
         // Drop the operating-system lock before releasing the in-process guard.
@@ -103,10 +173,13 @@ enum Origin {
         root: PathBuf,
     },
     Zip {
-        path: PathBuf,
-        stamp: Stamp,
+        zip: Zipped,
         /// The folder the save lies in, with its slash; empty at the top.
         prefix: String,
+        /// The zip that was chosen, when the save's own is in it.
+        outer: Option<(Zipped, Inner)>,
+        /// The chosen file, and what it was.
+        chosen: Option<(PathBuf, Stamp)>,
     },
 }
 
@@ -118,15 +191,21 @@ pub(super) struct Save {
     /// The data version its level.dat was written by; 0 before Java 1.9.
     pub version: i32,
     pub release: Option<String>,
-    /// Data packs the world has turned off, as `level.dat` lists them.
+    /// Files and folders in `datapacks/` that the world has turned off. The
+    /// game loads all others, also those it doesn't know yet.
     pub disabled_packs: Vec<String>,
+    /// Members of the zip whose names would lead out of a folder.
+    pub unsafe_names: Vec<String>,
 }
 
 /// Where in a chosen folder or zip the save is.
-#[derive(Debug, PartialEq, Eq)]
 enum Place {
     Folder(PathBuf),
-    Zip(String),
+    Zip {
+        zip: Zipped,
+        prefix: String,
+        outer: Option<(Zipped, Inner)>,
+    },
 }
 
 /// Whether `path` is a save or holds exactly one: what decides between
@@ -151,14 +230,14 @@ pub fn cover(path: &Path) -> Option<Cover> {
     let place = locate(path).ok()??;
     Some(Cover {
         name: place.name(path),
-        release: place.release(path),
-        icon: place.file(path, "icon.png", MAX_ICON),
+        release: place.release(),
+        icon: place.file("icon.png", MAX_ICON),
     })
 }
 
 /// The game version that last saved the world at `path`.
 pub fn release(path: &Path) -> Option<String> {
-    locate(path).ok()??.release(path)
+    locate(path).ok()??.release()
 }
 
 impl Place {
@@ -170,19 +249,20 @@ impl Place {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            Place::Zip(prefix) => zipped_name(path, prefix),
+            Place::Zip { prefix, outer, .. } => zipped_name(path, outer.as_ref(), prefix),
         }
     }
 
     /// A small file of the save.
-    fn file(&self, path: &Path, name: &str, limit: u64) -> Option<Vec<u8>> {
+    fn file(&self, name: &str, limit: u64) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         let read = match self {
             Place::Folder(root) => File::open(root.join(name))
                 .ok()?
                 .take(limit + 1)
                 .read_to_end(&mut bytes),
-            Place::Zip(prefix) => open_zip(path)
+            Place::Zip { zip, prefix, .. } => zip
+                .open()
                 .ok()?
                 .by_name(&format!("{prefix}{name}"))
                 .ok()?
@@ -192,8 +272,8 @@ impl Place {
         (read.ok()? as u64 <= limit).then_some(bytes)
     }
 
-    fn release(&self, path: &Path) -> Option<String> {
-        let level = self.file(path, LEVEL, MAX_LEVEL)?;
+    fn release(&self) -> Option<String> {
+        let level = self.file(LEVEL, MAX_LEVEL)?;
         let mut nbt = Vec::new();
         region::bounded(MultiGzDecoder::new(level.as_slice()), &mut nbt).ok()?;
         saved_by(Tag::root(&nbt).ok()?.get(b"Data")?)
@@ -217,15 +297,55 @@ fn saved_by(data: Tag<'_>) -> Option<String> {
     named.then(|| plain.to_owned())
 }
 
-fn zipped_name(path: &Path, prefix: &str) -> String {
+fn zipped_name(path: &Path, outer: Option<&(Zipped, Inner)>, prefix: &str) -> String {
     match prefix.trim_end_matches('/').rsplit('/').next() {
         Some(folder) if !folder.is_empty() => folder.to_owned(),
-        _ => path
+        _ => outer
+            .map_or(path, |(_, inner)| Path::new(&inner.name))
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned(),
     }
+}
+
+/// Whether a zip with this file in it is a modpack: its worlds are part of
+/// it.
+fn of_a_modpack(name: &str) -> bool {
+    const FILES: [&str; 4] = [
+        "manifest.json",
+        "modrinth.index.json",
+        "instance.cfg",
+        "mmc-pack.json",
+    ];
+    const FOLDERS: [&str; 6] = ["mods", "config", "kubejs", "saves", "versions", "overrides"];
+    let mut above = name.split('/');
+    above.next_back();
+    FILES.contains(&name) || above.any(|folder| FOLDERS.contains(&folder))
+}
+
+/// The folders in one that may hold a world of its own, sorted. A modpack
+/// can carry a world; it is still a modpack.
+fn below(folder: &Path) -> Vec<PathBuf> {
+    const OF_A_MODPACK: [&str; 6] = [
+        "mods",
+        "config",
+        "kubejs",
+        "resourcepacks",
+        "saves",
+        "versions",
+    ];
+    if OF_A_MODPACK.iter().any(|name| folder.join(name).is_dir()) {
+        return Vec::new();
+    }
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut folders: Vec<PathBuf> = entries
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    folders.sort_unstable();
+    folders
 }
 
 /// `None` when nothing here is a save.
@@ -237,75 +357,149 @@ fn locate(path: &Path) -> Result<Option<Place>> {
         if path.join(LEVEL).is_file() {
             return Ok(Some(Place::Folder(path.to_owned())));
         }
-        // A modpack can carry a world; it is still a modpack.
-        if [
-            "mods",
-            "config",
-            "kubejs",
-            "resourcepacks",
-            "saves",
-            "versions",
-        ]
-        .iter()
-        .any(|name| path.join(name).is_dir())
-        {
-            return Ok(None);
+        let mut folders = vec![path.to_owned()];
+        for _ in 0..MAX_BELOW {
+            folders = folders.iter().flat_map(|path| below(path)).collect();
+            folders.truncate(MAX_FOLDERS);
+            let mut found = folders.iter().filter(|path| path.join(LEVEL).is_file());
+            match (found.next(), found.next()) {
+                (None, _) => {}
+                (Some(one), None) => return Ok(Some(Place::Folder(one.clone()))),
+                _ => {
+                    folders.retain(|path| path.join(LEVEL).is_file());
+                    return Err(several(folders.iter().map(|path| {
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned()
+                    })));
+                }
+            }
         }
-        let Ok(entries) = fs::read_dir(path) else {
-            return Ok(None);
-        };
-        let mut found: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.join(LEVEL).is_file())
-            .collect();
-        found.sort_unstable();
-        return match found.len() {
-            0 => Ok(None),
-            1 => Ok(found.pop().map(Place::Folder)),
-            _ => Err(several(found.iter().map(|path| {
-                path.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            }))),
-        };
-    }
-    if !meta.is_file()
-        || !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-    {
         return Ok(None);
     }
-    let Ok(archive) = open_zip(path) else {
+    if !meta.is_file() || !is_zip(path) {
+        return Ok(None);
+    }
+    locate_zipped(Zipped::File(path.to_owned()))
+}
+
+fn is_zip(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+}
+
+fn locate_zipped(zip: Zipped) -> Result<Option<Place>> {
+    let Ok(mut archive) = zip.open() else {
         return Ok(None);
     };
-    let mut prefixes: Vec<String> = archive
-        .file_names()
-        .filter_map(|name| Some(name.ok()?.strip_suffix(LEVEL)?.to_owned()))
-        .filter(|prefix| prefix.is_empty() || prefix.ends_with('/'))
-        // Two folders down at most: a modpack's zip keeps its worlds deeper.
-        .filter(|prefix| prefix.matches('/').count() <= 2 && is_safe_name(prefix))
+    if let Some(prefix) = locate_among(&archive)? {
+        return Ok(Some(Place::Zip {
+            zip,
+            prefix,
+            outer: None,
+        }));
+    }
+    // A site may have put the author's zip into one of its own.
+    let names =
+        || (0..archive.len()).filter_map(|at| Some((at, archive.name_for_index(at)?.ok()?)));
+    if names().any(|(_, name)| of_a_modpack(&name)) {
+        return Ok(None);
+    }
+    let inner: Vec<(usize, String)> = names()
+        .filter(|(_, name)| is_zip(Path::new(&**name)) && is_safe_name(name))
+        .map(|(at, name)| (at, name.into_owned()))
+        .take(MAX_INNER + 1)
         .collect();
-    let Some(depth) = prefixes
-        .iter()
-        .map(|prefix| prefix.matches('/').count())
-        .min()
-    else {
+    if inner.len() > MAX_INNER {
+        return Ok(None);
+    }
+    let mut found = Vec::new();
+    for (member, name) in inner {
+        let Ok((unpacked, file)) = unpack(&zip, &mut archive, member) else {
+            continue;
+        };
+        let Ok(own) = unpacked.open() else { continue };
+        if let Some(prefix) = locate_among(&own)? {
+            let inner = Inner {
+                member,
+                name,
+                _file: file,
+            };
+            found.push(Place::Zip {
+                zip: unpacked,
+                prefix,
+                outer: Some((zip.clone(), inner)),
+            });
+        }
+    }
+    if found.len() > 1 {
+        return Err(several(found.iter().map(|place| place.name(Path::new("")))));
+    }
+    Ok(found.pop())
+}
+
+/// The folder of the one save among a zip's files, with its slash.
+fn locate_among(archive: &Archive) -> Result<Option<String>> {
+    let names = || archive.file_names().filter_map(std::result::Result::ok);
+    // Two folders down at most in a modpack, which keeps its worlds deeper.
+    let modpack = names().any(|name| of_a_modpack(&name));
+    let deepest = if modpack { 2 } else { MAX_ABOVE };
+    let depth = |prefix: &str| prefix.matches('/').count();
+    let mut prefixes: Vec<String> = names()
+        .filter_map(|name| Some(name.strip_suffix(LEVEL)?.to_owned()))
+        .filter(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+        .filter(|prefix| depth(prefix) <= deepest && is_safe_name(prefix))
+        .collect();
+    let Some(least) = prefixes.iter().map(|prefix| depth(prefix)).min() else {
         return Ok(None);
     };
-    prefixes.retain(|prefix| prefix.matches('/').count() == depth);
+    prefixes.retain(|prefix| depth(prefix) == least);
     prefixes.sort_unstable();
     prefixes.dedup();
-    match prefixes.as_slice() {
-        [prefix] => Ok(Some(Place::Zip(prefix.clone()))),
-        several_worlds => Err(several(
-            several_worlds
-                .iter()
-                .map(|prefix| prefix.trim_end_matches('/').to_owned()),
-        )),
+    if prefixes.len() > 1 {
+        let names = prefixes
+            .iter()
+            .map(|prefix| prefix.trim_end_matches('/').to_owned());
+        return Err(several(names));
     }
+    Ok(prefixes.pop())
+}
+
+/// A zip of its own out of `outer`, kept where that one is.
+fn unpack(
+    outer: &Zipped,
+    archive: &mut Archive,
+    member: usize,
+) -> io::Result<(Zipped, Option<tempfile::TempPath>)> {
+    let mut member = archive.by_index(member)?;
+    let size = member.size();
+    if size > MAX_BYTES || absurd(size, member.compressed_size()) {
+        return Err(io::Error::other("the zip in it is too large"));
+    }
+    let mut source = (&mut member).take(size + 1);
+    let done = |written: u64| match written == size {
+        true => Ok(()),
+        false => Err(io::Error::other("the zip in it is damaged")),
+    };
+    match outer {
+        Zipped::File(_) => {
+            let mut file = tempfile::NamedTempFile::new()?;
+            done(io::copy(&mut source, &mut file)?)?;
+            let path = file.into_temp_path();
+            Ok((Zipped::File(path.to_path_buf()), Some(path)))
+        }
+        Zipped::Memory(_) => {
+            let mut bytes = Vec::with_capacity(size.min(MAX_RESERVED) as usize);
+            done(io::copy(&mut source, &mut bytes)?)?;
+            Ok((Zipped::Memory(bytes.into()), None))
+        }
+    }
+}
+
+/// Whether a member claims more than its packed bytes can honestly hold.
+fn absurd(size: u64, packed: u64) -> bool {
+    size > LARGE && size / packed.max(1) > MAX_RATIO
 }
 
 fn several(names: impl Iterator<Item = String>) -> String {
@@ -316,17 +510,25 @@ fn several(names: impl Iterator<Item = String>) -> String {
     )
 }
 
-fn open_zip(path: &Path) -> io::Result<zip::ZipArchive<BufReader<File>>> {
-    Ok(zip::ZipArchive::new(BufReader::new(File::open(path)?))?)
-}
-
 impl Save {
     pub fn open(path: &Path) -> Result<Self> {
         match locate(path)? {
             Some(Place::Folder(root)) => Self::open_folder(&root),
-            Some(Place::Zip(prefix)) => Self::open_zip(path, prefix),
+            Some(place) => {
+                let unreadable =
+                    |error: io::Error| format!("world-invalid: {}", at(path.display(), error));
+                let path = path.canonicalize().map_err(|_| NOT_A_SAVE)?;
+                let stamp = metadata(&path).map_err(unreadable)?;
+                Self::open_zip(place, Some((path, stamp)))
+            }
             None => Err(NOT_A_SAVE.into()),
         }
+    }
+
+    /// The save in the bytes of a zip.
+    pub fn from_zip(bytes: Arc<[u8]>) -> Result<Self> {
+        let place = locate_zipped(Zipped::Memory(bytes))?.ok_or(NOT_A_SAVE)?;
+        Self::open_zip(place, None)
     }
 
     fn open_folder(root: &Path) -> Result<Self> {
@@ -335,7 +537,7 @@ impl Save {
         let stamp = metadata(&root).map_err(|_| NOT_A_SAVE)?;
         let session = session(&root.join(LOCK))?;
         let entries = inventory(&root)?;
-        let files = entries
+        let mut files: Vec<SaveFile> = entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| !entry.stamp.directory)
@@ -345,6 +547,9 @@ impl Save {
                 from,
             })
             .collect();
+        // Paths sort by their folders' names, but files are found by their
+        // whole path: `region-old/` comes before `region/` there.
+        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let name = root
             .file_name()
             .unwrap_or_default()
@@ -357,28 +562,44 @@ impl Save {
             entries,
             root,
         };
-        Self::with_level(origin, files, name)
+        Self::with_level(origin, files, name, Vec::new())
     }
 
-    fn open_zip(path: &Path, prefix: String) -> Result<Self> {
-        let path = path.canonicalize().map_err(|_| NOT_A_SAVE)?;
-        let unreadable = |error: io::Error| format!("world-invalid: {}", at(path.display(), error));
-        let stamp = metadata(&path).map_err(unreadable)?;
-        let mut archive = open_zip(&path).map_err(unreadable)?;
-        let mut files = Vec::new();
+    fn open_zip(place: Place, chosen: Option<(PathBuf, Stamp)>) -> Result<Self> {
+        let path = chosen.as_ref().map(|(path, _)| path.clone());
+        let name = place.name(&path.unwrap_or_default());
+        let Place::Zip { zip, prefix, outer } = place else {
+            return Err(NOT_A_SAVE.into());
+        };
+        let unreadable = |error: io::Error| format!("world-invalid: {name}: {error}");
+        let mut archive = zip.open().map_err(unreadable)?;
+        let mut files: Vec<SaveFile> = Vec::new();
+        let mut unsafe_names = Vec::new();
         let mut bytes = 0u64;
         for from in 0..archive.len() {
             let member = archive
                 .by_index_raw(from)
                 .map_err(|error| unreadable(error.into()))?;
-            let Ok(name) = member.name() else {
-                continue;
+            let name = match member.name() {
+                Ok(name) if is_safe_name(&name) => name,
+                _ => {
+                    let name = String::from_utf8_lossy(member.name_raw());
+                    unsafe_names.push(name.into_owned());
+                    continue;
+                }
             };
             let Some(inside) = name.strip_prefix(prefix.as_str()) else {
                 continue;
             };
-            if member.is_dir() || inside.is_empty() || !is_safe_name(inside) {
+            if member.is_dir() || inside.is_empty() {
                 continue;
+            }
+            if absurd(member.size(), member.compressed_size()) {
+                return Err(format!(
+                    "world-large: {inside} would unpack to {} MB from {} KB. No world has such a file.",
+                    member.size() >> 20,
+                    member.compressed_size() >> 10
+                ));
             }
             bytes = bytes.saturating_add(member.size());
             if files.len() >= MAX_ENTRIES || bytes > MAX_BYTES {
@@ -399,19 +620,21 @@ impl Save {
             }
             same
         });
-        let name = zipped_name(&path, &prefix);
-        Self::with_level(
-            Origin::Zip {
-                path,
-                stamp,
-                prefix,
-            },
-            files,
-            name,
-        )
+        let origin = Origin::Zip {
+            zip,
+            prefix,
+            outer,
+            chosen,
+        };
+        Self::with_level(origin, files, name, unsafe_names)
     }
 
-    fn with_level(origin: Origin, files: Vec<SaveFile>, name: String) -> Result<Self> {
+    fn with_level(
+        origin: Origin,
+        files: Vec<SaveFile>,
+        name: String,
+        unsafe_names: Vec<String>,
+    ) -> Result<Self> {
         let mut save = Save {
             origin,
             files,
@@ -419,6 +642,7 @@ impl Save {
             version: 0,
             release: None,
             disabled_packs: Vec::new(),
+            unsafe_names,
         };
         let bedrock = save.files.iter().any(|file| file.path == "db/CURRENT");
         let level = save
@@ -449,13 +673,17 @@ impl Save {
             .and_then(Tag::int)
             .unwrap_or_default();
         save.release = saved_by(data);
-        save.disabled_packs = data
-            .get(b"DataPacks")
-            .and_then(|packs| packs.get(b"Disabled"))
+        let packs = data.get(b"DataPacks");
+        let listed = |list: &[u8]| {
+            let names = packs.and_then(|packs| packs.get(list));
+            let names = names.into_iter().flat_map(Tag::list);
+            names.filter_map(Tag::string).collect::<Vec<_>>()
+        };
+        let enabled = listed(b"Enabled");
+        save.disabled_packs = listed(b"Disabled")
             .into_iter()
-            .flat_map(Tag::list)
-            .filter_map(Tag::string)
-            .map(|name| name.into_owned())
+            .filter(|name| !enabled.contains(name))
+            .filter_map(|name| Some(name.strip_prefix("file/")?.to_owned()))
             .collect();
         Ok(save)
     }
@@ -489,11 +717,13 @@ impl Save {
                     });
                 if same { Ok(()) } else { Err(CHANGED.into()) }
             }
-            Origin::Zip { path, stamp, .. } => {
-                if metadata(path).is_ok_and(|now| now == *stamp) {
-                    Ok(())
-                } else {
-                    Err(CHANGED.into())
+            Origin::Zip { chosen, .. } => {
+                let same = |(path, stamp): &(PathBuf, Stamp)| {
+                    metadata(path).is_ok_and(|now| now == *stamp)
+                };
+                match chosen.as_ref().is_none_or(same) {
+                    true => Ok(()),
+                    false => Err(CHANGED.into()),
                 }
             }
         }
@@ -503,11 +733,22 @@ impl Save {
         matches!(self.origin, Origin::Zip { .. })
     }
 
-    /// The chosen zip and the folder in it that holds the save.
-    pub fn zip(&self) -> Option<(&Path, &str)> {
+    /// The zip with the save and the folder in it that is the save.
+    pub fn zip(&self) -> Option<(&Zipped, &str)> {
         match &self.origin {
-            Origin::Zip { path, prefix, .. } => Some((path, prefix)),
+            Origin::Zip { zip, prefix, .. } => Some((zip, prefix)),
             Origin::Folder { .. } => None,
+        }
+    }
+
+    /// The zip around the save's own, and which of its members that is.
+    pub fn outer(&self) -> Option<(&Zipped, usize)> {
+        match &self.origin {
+            Origin::Zip {
+                outer: Some((zip, inner)),
+                ..
+            } => Some((zip, inner.member)),
+            _ => None,
         }
     }
 
@@ -546,17 +787,28 @@ impl Save {
 /// Reads a save's files on one thread.
 pub(super) struct Reader<'s> {
     save: &'s Save,
-    archive: Option<zip::ZipArchive<BufReader<File>>>,
+    archive: Option<Archive>,
 }
 
-impl Reader<'_> {
+impl<'s> Reader<'s> {
+    pub fn save(&self) -> &'s Save {
+        self.save
+    }
+
     pub fn read(&mut self, index: usize) -> io::Result<Vec<u8>> {
-        let file = &self.save.files[index];
-        if file.size > MAX_FILE {
+        let size = self.save.files[index].size;
+        if size > MAX_FILE {
             return Err(io::Error::other("the file is too large"));
         }
-        let mut bytes = Vec::with_capacity(usize::try_from(file.size).unwrap_or(0));
-        match &self.save.origin {
+        let mut bytes = Vec::with_capacity(size.min(MAX_RESERVED) as usize);
+        self.copy(index, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// A file's bytes to `out`, exactly as many as it was listed with.
+    pub fn copy(&mut self, index: usize, out: &mut impl Write) -> io::Result<()> {
+        let file = &self.save.files[index];
+        let written = match &self.save.origin {
             Origin::Folder {
                 entries,
                 root,
@@ -566,7 +818,7 @@ impl Reader<'_> {
                 let entry = &entries[file.from];
                 // Another descriptor for the lock would release it on closing.
                 if let Some(session) = session.as_ref().filter(|_| file.path == LOCK) {
-                    return Ok(session.content.clone());
+                    return out.write_all(&session.content);
                 }
                 let mut open = open_read(&root.join(&entry.path))?;
                 let same = |open: &File| -> io::Result<()> {
@@ -577,24 +829,23 @@ impl Reader<'_> {
                     }
                 };
                 same(&open)?;
-                (&mut open)
-                    .take(entry.stamp.len + 1)
-                    .read_to_end(&mut bytes)?;
+                let written = io::copy(&mut (&mut open).take(file.size + 1), out)?;
                 same(&open)?;
+                written
             }
-            Origin::Zip { path, .. } => {
+            Origin::Zip { zip, .. } => {
                 let archive = match &mut self.archive {
                     Some(archive) => archive,
-                    none => none.insert(open_zip(path)?),
+                    none => none.insert(zip.open()?),
                 };
-                let mut member = archive.by_index(file.from)?;
-                (&mut member).take(MAX_FILE).read_to_end(&mut bytes)?;
+                let member = archive.by_index(file.from)?;
+                io::copy(&mut member.take(file.size + 1), out)?
             }
-        }
-        if bytes.len() as u64 != file.size {
+        };
+        if written != file.size {
             return Err(io::Error::other("the file changed while it was read"));
         }
-        Ok(bytes)
+        Ok(())
     }
 }
 

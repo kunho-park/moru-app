@@ -221,6 +221,36 @@ fn a_map_job_pauses_resumes_and_ends_in_a_copy() {
     let zipped = texts(Path::new(&at("shared.zip")));
     assert!(zipped.values().any(|text| words(text) == words(&short)));
 
+    // The translation alone, and from it the same copy again.
+    let (exported, _) = review(&["export", &at("direct")]);
+    let patch = at("ruins.moru-map");
+    let (written, ok) = moru(&["map", "patch", job, "--data-dir", &data, "-o", &patch]);
+    assert!(ok, "{written}");
+    assert_eq!(written["withheld"], exported["withheld"]);
+    assert_eq!(written["bytes"], fs::metadata(&patch).unwrap().len());
+    let (applied, ok) = moru(&["map", "apply", &map, &patch, "-o", &at("applied")]);
+    assert!(ok, "{applied}");
+    assert_eq!(applied["unmatched"], 0, "{applied}");
+    assert_eq!(applied["missing"].as_u64().unwrap() as usize, still.len());
+    assert_eq!(applied["translated"], exported["translated"]);
+    assert!(
+        files_below(Path::new(&at("applied"))) == files_below(Path::new(&at("direct"))),
+        "both copies are the same, byte for byte"
+    );
+    let print = Command::new(env!("CARGO_BIN_EXE_moru"))
+        .args(["map", "fingerprint", &map])
+        .output()
+        .unwrap();
+    let print = String::from_utf8(print.stdout).unwrap();
+    assert_eq!(written["fingerprint"], print.trim());
+    // A patch never takes another file's place.
+    let again = Command::new(env!("CARGO_BIN_EXE_moru"))
+        .args(["map", "patch", job, "--data-dir", &data, "-o", &patch])
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("world-destination:"));
+
     // A name alone is one in the current folder.
     let here = Command::new(env!("CARGO_BIN_EXE_moru"))
         .args(["review", job, "export", "here", "--data-dir", &data])

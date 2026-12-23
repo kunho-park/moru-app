@@ -1,11 +1,16 @@
-//! `moru map`: what a map shows and where.
+//! `moru map`: what a map shows and where, and translations of maps to share
+//! without them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Subcommand;
 use moru_core::scanner::Scanner;
+use moru_core::world::patch;
+use moru_translate::job::JobDir;
 use serde_json::json;
+
+use crate::glossary::data_dir;
 
 #[derive(Subcommand)]
 pub enum MapCommand {
@@ -21,15 +26,62 @@ pub enum MapCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Write a job's translation without the map, for others who have it.
+    Patch {
+        /// ID reported by `translate`.
+        job: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// The new file, usually `<name>.moru-map`.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Write a copy of a map with the translation of a `.moru-map` file.
+    Apply {
+        /// A world folder, or the zip a map is shared as. It is only read.
+        map: PathBuf,
+        patch: PathBuf,
+        /// The copy, a zip when it ends in `.zip`, or a folder for it.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// What tells the map's text from any other's, however long it was
+    /// played.
+    Fingerprint { map: PathBuf },
 }
 
 pub fn run(command: MapCommand) -> Result<ExitCode, String> {
     match command {
         MapCommand::Scenes { map, source, json } => scenes(&map, &source, json),
+        MapCommand::Patch {
+            job,
+            data_dir: data,
+            out,
+        } => {
+            let job = JobDir::open(&data_dir(data.as_deref())?.join("jobs"), &job)
+                .map_err(|error| error.to_string())?;
+            let written = moru_runtime::map_patch(&job, &out)?;
+            crate::print_withheld(&written.withheld);
+            crate::print_json(&json!(written));
+            Ok(ExitCode::SUCCESS)
+        }
+        MapCommand::Apply { map, patch, out } => {
+            let applied = moru_runtime::apply_map_patch(&map, &patch, &out)?;
+            for row in &applied.refused {
+                let reasons = row.reasons.join("; ");
+                eprintln!("left out: {} / {}: {reasons}", row.source_path, row.key);
+            }
+            crate::print_json(&json!(applied));
+            Ok(ExitCode::SUCCESS)
+        }
+        MapCommand::Fingerprint { map } => {
+            println!("{}", patch::fingerprint(&map)?);
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
-fn scenes(map: &std::path::Path, source: &str, as_json: bool) -> Result<ExitCode, String> {
+fn scenes(map: &Path, source: &str, as_json: bool) -> Result<ExitCode, String> {
     // The target only decides which of the pack's languages count as done.
     let target = if source == "ko_kr" { "en_us" } else { "ko_kr" };
     let scan = Scanner::new(source, target, &[])

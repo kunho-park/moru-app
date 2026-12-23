@@ -1,7 +1,11 @@
 //! Authored fixtures; no player's save and no published map.
 
+mod files;
+mod patch;
+mod pieces;
 mod sample;
 mod scenes;
+mod scores;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -756,6 +760,64 @@ fn a_name_stays_everywhere_when_one_place_cant_follow() {
 }
 
 #[test]
+fn a_name_no_one_ever_sees_is_no_work() {
+    let summon = |entity: &str, tag: &str| format!("summon {entity} ~ ~ ~ {{{tag}}}");
+    let name = |name: &str| format!(r#"CustomName:'{{"text":"{name}"}}'"#);
+    let lines = [
+        // Shown over its head, or when someone looks at it.
+        summon("pig", &name("Sir Oink")),
+        summon("pig", &name("bacon")),
+        summon("armor_stand", &(name("Shop") + ",CustomNameVisible:1b")),
+        summon("armor_stand", &(name("shop_2") + ",CustomNameVisible:1b")),
+        r#"data modify entity @e[type=cat,limit=1] CustomName set value '"tabby"'"#.to_owned(),
+        // Chat shows it.
+        summon("armor_stand", &name("Old Voice")),
+        r#"execute as @e[type=armor_stand,name="Old Voice"] run say Who goes there?"#.to_owned(),
+        // For commands.
+        summon("armor_stand", &name("Spawn Point")),
+        summon("item_display", &name("Left Arm")),
+        summon(
+            "text_display",
+            &(name("Title Card") + r#",text:'"Chapter One"'"#),
+        ),
+        summon("marker", &(name("Door") + ",CustomNameVisible:1b")),
+        summon("rabbit", &name("ball_2")),
+        summon("rabbit", &name("ballTwo")),
+        format!("data merge entity @s {{{}}}", name("froggit")),
+        r#"data modify entity @s CustomName set value '"froggit"'"#.to_owned(),
+    ];
+    let world = small(3465, "1.20.1", "", &lines.join("\n"));
+    let texts = rows(&scan(&world.root));
+    let texts: Vec<&str> = texts.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "bacon",
+            "Old Voice",
+            "Shop",
+            "shop_2",
+            "Sir Oink",
+            "tabby",
+            "Chapter One",
+            "Who goes there?",
+        ]
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        Some(
+            if text == "Old Voice" {
+                "늙은이"
+            } else {
+                text
+            }
+            .to_owned(),
+        )
+    });
+    let path = "datapacks/p/data/p/functions/f.mcfunction";
+    let written = std::fs::read_to_string(copy.path.join(path)).unwrap();
+    assert_eq!(written.matches("늙은이").count(), 2, "{written}");
+}
+
+#[test]
 fn selectors_only_follow_where_they_can_hold_another_language() {
     let guide = r#"{id:"minecraft:mob_spawner",x:1,y:1,z:1,SpawnData:{id:"minecraft:villager",CustomName:"Guide"}}"#;
     // Java 1.12's selectors take letters, digits and underscores only.
@@ -1024,7 +1086,7 @@ fn a_sign_is_one_sentence_broken_to_fit_its_board() {
             "성 안에 사는 무서운 용을\n언제나 조심하세요 모두"
         )
         .0,
-        ["", "성 안에 사는 무서운", "용을 언제나", "조심하세요 모두"]
+        ["", "성 안에 사는 무서운", "용을 언제나 조심하세요", "모두"]
     );
     // A rule drawn around it stays around it.
     assert_eq!(
@@ -1039,13 +1101,13 @@ fn a_sign_is_one_sentence_broken_to_fit_its_board() {
     assert_eq!(
         sign_with(
             ["=====", "Keep out", "please", "====="],
-            "=====\n절대로 이 안에\n들어오지 마세요 여러분\n====="
+            "=====\n절대로 이 안에 들어오지\n마세요 여러분 모두\n====="
         )
         .0,
         [
             "=====",
-            "절대로 이 안에 들어",
-            "오지 마세요 여러분",
+            "절대로 이 안에 들어오",
+            "지 마세요 여러분 모두",
             "====="
         ]
     );
@@ -1053,7 +1115,7 @@ fn a_sign_is_one_sentence_broken_to_fit_its_board() {
     let long = "이 표지판에는 도저히 다 들어갈 수 없을 만큼 긴 글이 적혀 있어요";
     let (lines, refused) = sign_with(["Read me", "", "", ""], &long.repeat(2));
     assert_eq!(lines, ["Read me", "", "", ""]);
-    let reason = super::Refusal::SignTooLong;
+    let reason = super::Refusal::SignTooLong { lines: 4 };
     assert_eq!(refused, [reason.to_string()]);
     let row = ("level.dat!/signs/overworld", "1_1_1.front");
     assert_eq!(
@@ -1069,15 +1131,45 @@ fn a_sign_is_one_sentence_broken_to_fit_its_board() {
     );
     assert_eq!(
         super::refusal(row.0, "1_1_1.hanging_front", "Inn", &line.repeat(4)),
-        Some(super::Refusal::HangingSignTooLong)
+        Some(super::Refusal::HangingSignTooLong { lines: 4 })
+    );
+}
+
+#[test]
+fn a_sign_a_command_gives_two_lines_has_room_for_two() {
+    // Two of the four, which are one text all the same.
+    let function = r#"setblock 1 2 3 oak_sign{Text2:'{"text":"Mind the"}',Text3:'{"text":"gap"}'}"#;
+    let world = small(3337, "1.19.4", "", function);
+    let (list, key) = ("level.dat!/signs/p/p", "f#1.2_lines_front");
+    let source = scan(&world.root);
+    assert_eq!(
+        listed(&rows(&source)),
+        [("signs/p/p#f#1.2_lines_front", "Mind the\ngap")]
+    );
+    // What passes the check is in the copy, and what isn't was refused.
+    let (fits, long) = (
+        "발밑의 틈을\n조심하세요",
+        "발밑에 넓게 벌어진\n아주 위험한 틈을\n모두 꼭 조심하세요",
+    );
+    let refusal = |text| super::refusal(list, key, "Mind the\ngap", text);
+    assert_eq!(refusal(fits), None);
+    let too_long = super::Refusal::SignTooLong { lines: 2 };
+    assert_eq!(refusal(long), Some(too_long));
+    let copy = copy_to(&world.root, &world.out, "copy", |_, _| {
+        Some(fits.to_owned())
+    });
+    let written = copy.path.join("datapacks/p/data/p/functions/f.mcfunction");
+    assert_eq!(
+        std::fs::read_to_string(written).unwrap(),
+        r#"setblock 1 2 3 oak_sign{Text2:'{"text":"발밑의 틈을"}',Text3:'{"text":"조심하세요"}'}"#
     );
 }
 
 #[test]
 fn a_signs_room_depends_on_its_letters_and_its_age() {
     let signs = "level.dat!/signs/overworld";
-    let too_long = Some(super::Refusal::SignTooLong);
-    // Forty syllables fill a sign, and a bold one holds fewer.
+    let too_long = Some(super::Refusal::SignTooLong { lines: 4 });
+    // Eleven syllables fill a line, and a bold one holds fewer.
     let world = small(
         3465,
         "1.20.1",
@@ -1088,15 +1180,23 @@ fn a_signs_room_depends_on_its_letters_and_its_age() {
         listed(&rows(&scan(&world.root))),
         [("signs/overworld#1_1_1.bold_front", "Keep out")]
     );
-    let forty = "가나다라마바사아자차".repeat(4);
-    assert_eq!(
-        super::refusal(signs, "1_1_1.front", "Keep out", &forty),
-        None
-    );
-    assert_eq!(
-        super::refusal(signs, "1_1_1.bold_front", "Keep out", &forty),
-        too_long
-    );
+    for (line, plain, bold) in [
+        ("가나다라마바사아자차", None, None),
+        ("가나다라마바사아자차카", None, too_long),
+        ("가나다라마바사아자차카타", too_long, too_long),
+        // Thai and Arabic letters are narrow, those of Hindi are not.
+        ("ยินดีต้อนรับนักเดินทาง", None, too_long),
+        ("مرحبابالمسافرينالكرام", None, None),
+        ("नमस्तेयात्रियों", too_long, too_long),
+    ] {
+        for (key, why) in [("1_1_1.front", plain), ("1_1_1.bold_front", bold)] {
+            assert_eq!(
+                super::refusal(signs, key, "Keep out", &line.repeat(4)),
+                why,
+                "{key} {line}"
+            );
+        }
+    }
 
     // Java 1.7 cut a line after 15 characters, however narrow they are.
     let old = |version| {
@@ -1168,7 +1268,7 @@ fn a_message_in_pieces_is_one_text_with_marks_where_they_meet() {
             r##"[{"text":"G","color":"#ff0000"},{"text":"o","color":"#ee0000"},{"text":"l","color":"#dd0000"},{"text":"d","color":"#cc0000"},{"text":" "},{"text":"K"},{"text":"e"},{"text":"y"}]"##,
             "Gold Key",
             "황금 열쇠",
-            r##"[{"text":"","color":"#ff0000"},{"text":"황","color":"#ee0000"},{"text":"","color":"#dd0000"},{"text":"금","color":"#cc0000"},{"text":" "},{"text":""},{"text":"열"},{"text":"쇠"}]"##,
+            r##"[{"text":"황","color":"#ff0000"},{"text":"금","color":"#ee0000"},{"text":"","color":"#dd0000"},{"text":" ","color":"#cc0000"},{"text":"열"},{"text":""},{"text":"쇠"},{"text":""}]"##,
         ),
     ] {
         let source = format!("tellraw @a {source}");
@@ -1238,7 +1338,7 @@ fn a_message_in_pieces_is_one_text_with_marks_where_they_meet() {
 }
 
 #[test]
-fn marks_stay_in_order_and_words_where_there_is_room_for_them() {
+fn marks_stay_and_words_go_where_there_is_room_for_them() {
     let refusal = |source: &str, text: &str| {
         super::refusal(
             "level.dat!/functions/p/p",
@@ -1249,23 +1349,30 @@ fn marks_stay_in_order_and_words_where_there_is_room_for_them() {
     };
     let find = "Find the <2>key<3> in the <4>castle";
     assert_eq!(refusal(find, "<2>열쇠<3>를 <4>성에서 찾으세요"), None);
+    assert_eq!(refusal(find, "<4>성<3>에서 <2>열쇠를 찾으세요"), None);
     for wrong in [
-        "<4>성<3>에서 <2>열쇠를 찾으세요",
         "<2>열쇠를 <3>성에서 찾으세요",
         "성에서 열쇠를 찾으세요",
+        "<4>성<3>에서 <2>열쇠를 <4>찾으세요",
+        "<4>성<3>에서 <2>열쇠를 <5>찾으세요",
     ] {
-        assert_eq!(refusal(find, wrong), Some(super::Refusal::Order), "{wrong}");
+        assert_eq!(refusal(find, wrong), Some(super::Refusal::Marks), "{wrong}");
     }
+    // The first piece is what the others are in.
+    assert_eq!(
+        refusal(
+            "<click:1>Yes<2> or <click:3>no",
+            "<click:3>아니요<2>나 <click:1>네"
+        ),
+        Some(super::Refusal::Marks)
+    );
     // Words in front of the first mark are the first piece's.
     assert_eq!(
         refusal("<click:1>Vote<2> now", "지금 <click:1>투표<2>하세요"),
         None
     );
     assert_eq!(refusal("Coins: %1$s", "코인: %1$s "), None);
-    assert_eq!(
-        refusal("Coins: %1$s", "코인 %1$s개"),
-        Some(super::Refusal::NoPlace)
-    );
+    assert_eq!(refusal("Coins: %1$s", "코인 %1$s개"), None);
     assert_eq!(
         refusal("%1$s joined", "Se unió %1$s"),
         Some(super::Refusal::NoPlace)
@@ -1294,10 +1401,10 @@ fn marks_stay_in_order_and_words_where_there_is_room_for_them() {
             ("signs/overworld#1_1_1.front.styled", "Press <2>Start\nnow"),
         ]
     );
-    let half = "가나다라마바사아자차카타".repeat(8);
+    let half = "가나다라마바사아자차카타".repeat(9);
     let long = |key: &str, text: &str| {
         Some(match key {
-            "1_1_1.front.styled" => "지금 바로 <2>시작 단추를\n눌러요".to_owned(),
+            "1_1_1.front.styled" => "지금 바로 <2>시작 단추를 꼭\n눌러요".to_owned(),
             "t.page.1.styled" => format!("{half}<2>{half}"),
             _ => text.to_owned(),
         })
@@ -1308,7 +1415,10 @@ fn marks_stay_in_order_and_words_where_there_is_room_for_them() {
         refused(&copy),
         [
             ("t.page.1.styled", super::Refusal::PageTooLong),
-            ("1_1_1.front.styled", super::Refusal::SignTooLong),
+            (
+                "1_1_1.front.styled",
+                super::Refusal::SignTooLong { lines: 4 },
+            ),
         ]
         .map(|(key, why)| (key, why.to_string()))
     );
@@ -1464,13 +1574,23 @@ fn a_maps_own_marks_stay_on_the_lines_without_any() {
 #[test]
 fn a_page_or_a_title_past_its_room_is_refused() {
     let books = "level.dat!/books";
-    let page = "가나다라마바사아자차카타".repeat(14);
+    let page = "가나다라마바사아자차카타파하".repeat(14);
     assert_eq!(
         super::refusal(books, "diary.page.1", "Day one", &page),
         None
     );
     assert_eq!(
         super::refusal(books, "diary.page.1", "Day one", &format!("{page}끝")),
+        Some(super::Refusal::PageTooLong)
+    );
+    // The game ends a line at its last space, though Han may break anywhere.
+    let lines = format!("一 {} ", "漢".repeat(12));
+    assert_eq!(
+        super::refusal(books, "diary.page.1", "Day one", &lines.repeat(7)),
+        None
+    );
+    assert_eq!(
+        super::refusal(books, "diary.page.1", "Day one", &lines.repeat(8)),
         Some(super::Refusal::PageTooLong)
     );
     assert_eq!(
@@ -1707,6 +1827,53 @@ fn the_worlds_resource_pack_gains_the_language_and_loses_nothing() {
     );
 }
 
+#[test]
+fn a_pack_with_the_games_own_lines_is_only_work_where_it_changes_them() {
+    let world = World::new(3465, "1.20.1", "");
+    let pack = |lines: &str| {
+        let lines = format!("{{{lines}}}");
+        zipped(&[
+            ("pack.mcmeta", b"{}"),
+            ("assets/minecraft/lang/en_us.json", lines.as_bytes()),
+        ])
+    };
+    let lines = r#""item.minecraft.stick":"Stick","item.minecraft.carrot_on_a_stick":"Grappling Hook","quest.first":"Diamond""#;
+    std::fs::write(world.root.join("resources.zip"), pack(lines)).unwrap();
+    let list = "resources.zip!/assets/minecraft/lang/en_us.json";
+    let read = rows(&scan(&world.root));
+    let hook = format!("{list}#item.minecraft.carrot_on_a_stick");
+    let first = format!("{list}#quest.first");
+    assert_eq!(
+        listed(&read),
+        [
+            (hook.as_str(), "Grappling Hook"),
+            (first.as_str(), "Diamond"),
+        ]
+    );
+    // Nothing in the source language covers what the game has.
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        (text == "Grappling Hook").then(|| "갈고리".to_owned())
+    });
+    let copied = std::fs::read(copy.path.join("resources.zip")).unwrap();
+    let mut files = crate::archive::Archive::from_bytes(copied).unwrap();
+    let (name, _, korean) = files.files().unwrap().pop().unwrap();
+    assert_eq!(name, "assets/minecraft/lang/ko_kr.json");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&korean).unwrap(),
+        serde_json::json!({"item.minecraft.carrot_on_a_stick": "갈고리"})
+    );
+    // Every line of a version that called them otherwise.
+    let games = crate::glossary::vanilla::lang_file("en_us").unwrap();
+    let old = games.values().enumerate();
+    let old = old.map(|(n, text)| format!("{:?}:{text:?}", format!("tile.{n}.name")));
+    let lines = old.chain([lines.to_owned()]).collect::<Vec<_>>().join(",");
+    std::fs::write(world.root.join("resources.zip"), pack(&lines)).unwrap();
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [(hook.as_str(), "Grappling Hook")]
+    );
+}
+
 /// A save's files as members of a zip, below `prefix`, with the zip's own.
 fn shared(world: &World, prefix: &str, name: &str) -> std::path::PathBuf {
     let files = files_below(&world.root);
@@ -1909,32 +2076,83 @@ fn a_decorated_game_version_is_read_plain() {
 }
 
 #[test]
-fn a_disabled_data_pack_is_no_work() {
+fn a_disabled_data_pack_is_no_work_but_told() {
+    // The game loads a pack it doesn't know yet, and one that is on both
+    // lists.
     let world = World::new(
         3465,
         "1.20.1",
-        r#",DataPacks:{Enabled:["vanilla","file/on"],Disabled:["file/off","file/off.zip"]}"#,
+        r#",DataPacks:{Enabled:["vanilla","file/on","file/both"],Disabled:["bundle","file/off","file/off.zip","file/both"]}"#,
     );
-    let function = |text: &str| format!("tellraw @a \"{text}\"");
+    let function = |text: &str| format!("# Says\ntellraw @a {text}");
+    let give =
+        "\ngive @p paper{display:{Name:'\"Pass\"'}}\nclear @p paper{display:{Name:'\"Pass\"'}}";
+    let file = "data/a/functions/f.mcfunction";
+    for (pack, text) in [("on", "Loaded"), ("both", "Loaded too"), ("new", "Found")] {
+        let text = function(&format!("\"{text}\""));
+        world.file(&format!("datapacks/{pack}/{file}"), text);
+    }
     world.file(
-        "datapacks/on/data/a/functions/f.mcfunction",
-        function("Loaded"),
-    );
-    world.file(
-        "datapacks/off/data/a/functions/f.mcfunction",
-        function("Not loaded"),
+        &format!("datapacks/off/{file}"),
+        function(r#"["Not ",{"text":"loaded","color":"red"}]"#) + give,
     );
     world.file(
         "datapacks/off.zip",
-        zipped(&[(
-            "data/a/functions/f.mcfunction",
-            function("Not loaded").as_bytes(),
-        )]),
+        zipped(&[
+            (file, function("\"Nor here\"").as_bytes()),
+            ("data/a/loot_tables/broken.json", b"\xff"),
+        ]),
     );
+    // What it compares and can't be read there is nothing to the rest.
+    world.region(
+        TERRAIN,
+        &[(
+            0,
+            2,
+            r#"{DataVersion:3465,block_entities:[{id:"minecraft:chest",x:1,y:1,z:1,CustomName:'"Pass"'}]}"#,
+        )],
+    );
+    let scan = scan(&world.root);
     assert_eq!(
-        listed(&rows(&scan(&world.root))),
-        [("functions/on/a#f#1.tellraw", "Loaded")]
+        listed(&rows(&scan)),
+        [
+            ("names#container.pass", "Pass"),
+            ("functions/both/a#f#2.tellraw", "Loaded too"),
+            ("functions/new/a#f#2.tellraw", "Found"),
+            ("functions/on/a#f#2.tellraw", "Loaded"),
+        ]
     );
+    let map = scan.map.unwrap();
+    assert_eq!(map.unreadable.files, [""; 0]);
+    let told = |text: &str, count, place: &str| super::Left {
+        text: text.to_owned(),
+        reason: Reason::Disabled,
+        count,
+        place: place.to_owned(),
+    };
+    assert_eq!(
+        map.left,
+        [
+            told("Pass", 1, "datapacks/off/data/a/functions/f.mcfunction#3"),
+            told(
+                "Nor here",
+                1,
+                "datapacks/off.zip!/data/a/functions/f.mcfunction#2"
+            ),
+            told(
+                "Not loaded",
+                1,
+                "datapacks/off/data/a/functions/f.mcfunction#2"
+            ),
+        ]
+    );
+
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(loud(text)));
+    for file in ["datapacks/off.zip", &format!("datapacks/off/{file}")] {
+        let copied = std::fs::read(copy.path.join(file)).unwrap();
+        assert_eq!(copied, world.read(file), "{file}");
+    }
+    assert_eq!(copy.left.len(), 3);
 }
 
 #[test]

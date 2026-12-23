@@ -11,6 +11,7 @@ use super::graph::{Edge, Graph, Node, Place, Way, line};
 use super::place::{Cuboid, Step, Thing, brief};
 use super::plan::{FoundIn, Plan, RowId, Settings, SiteRef, source_kind, spatial};
 use super::scan::Kind;
+use super::scores::Sidebar;
 use super::slots::Slots;
 use super::text::{Class, Named};
 use super::visit::{Lane, Role, Site};
@@ -63,13 +64,19 @@ pub(super) struct Group {
 }
 
 /// Which texts are read together, before any of them is a row.
-pub(super) fn groups(found: &[FoundIn], graph: &Graph<'_>, slots: &Slots<'_>) -> Vec<Group> {
+pub(super) fn groups(
+    found: &[FoundIn],
+    graph: &Graph<'_>,
+    slots: &Slots<'_>,
+    sidebar: &Sidebar,
+) -> Vec<Group> {
     let mut sorted = Sorted::default();
     for (document, part) in found.iter().enumerate() {
         for (index, site) in part.found.sites.iter().enumerate() {
             let read = match site.role {
                 Role::Shown | Role::Loose => true,
                 Role::Kept => site.slot.as_ref().is_some_and(|slot| slots.shows(slot)),
+                Role::Scored => sidebar.stands_at((document, index), site),
                 Role::Follows => false,
             };
             if read {
@@ -565,6 +572,7 @@ pub(super) struct Told<'g> {
 pub(super) struct Teller<'a, 'f> {
     pub found: &'f [FoundIn],
     pub graph: &'a Graph<'f>,
+    pub sidebar: &'a Sidebar,
     /// The node that runs each text's command.
     pub runners: HashMap<SiteRef, Node>,
     /// What each villager, chest or stand is called.
@@ -577,6 +585,7 @@ pub(super) struct Teller<'a, 'f> {
 pub(super) fn scenes<'f>(
     found: &'f [FoundIn],
     graph: &mut Graph<'f>,
+    sidebar: &Sidebar,
     plan: &Plan,
     groups: &[Group],
 ) -> Vec<Scene> {
@@ -597,6 +606,7 @@ pub(super) fn scenes<'f>(
     let teller = Teller {
         found,
         graph,
+        sidebar,
         runners,
         called: HashMap::new(),
         items: HashMap::new(),
@@ -611,8 +621,9 @@ pub(super) fn scenes<'f>(
             for &row in rows.get(&met.at).into_iter().flatten() {
                 // A speaker's name is a name, wherever it is said.
                 let (path, ..) = plan.source(row);
-                let speaks = path == super::plan::NAMES
-                    && !matches!(teller.site(met.at).unit.class, Class::Name(_));
+                let class = teller.site(met.at).unit.class;
+                let speaks =
+                    path == super::plan::NAMES && !matches!(class, Class::Name(_) | Class::Holder);
                 if !speaks && !std::mem::replace(&mut taken[row], true) {
                     own.push((row, *met));
                 }

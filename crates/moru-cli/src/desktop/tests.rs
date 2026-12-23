@@ -67,6 +67,10 @@ fn catalog_covers_every_procedure_the_apps_own_screens_do_not() {
         assert!(argv(own, &Map::new()).is_err(), "{own}");
     }
     let tools = catalog();
+    // The app has screens of its own for these.
+    for id in ["map scenes", "map patch", "map apply", "map fingerprint"] {
+        assert!(actual.remove(id), "{id}");
+    }
     assert_eq!(
         actual,
         tools

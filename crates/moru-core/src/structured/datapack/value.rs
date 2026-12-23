@@ -276,6 +276,17 @@ impl<'a> Value<'a> {
         output.push(quote);
     }
 
+    /// `text` as a new string in a list this value is in.
+    pub(crate) fn write_beside(self, output: &mut String, text: &str) {
+        let quote = match self.syntax {
+            Syntax::Json => Quote::Json,
+            Syntax::Command => Quote::Snbt('"'),
+        };
+        output.push('"');
+        output.push_str(&quote.escape(text));
+        output.push('"');
+    }
+
     /// Decode a quoted string token whose text is read again. `parent` maps
     /// this token's enclosing text. `None` for a bare word, another kind of
     /// value, or an escape this reader leaves alone.

@@ -5,17 +5,21 @@
 //! https://minecraft.wiki/w/Entity_format
 //! https://minecraft.wiki/w/Data_component_format
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::blocks::{Blocks, Cell, Side, Wired};
 use super::document::{At, Edits, HasEdits, Located, Text};
 use super::flow::{self, Beside};
 use super::nbt::{LIST, Tag};
-use super::place::{Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief};
+use super::patch::mark;
+use super::place::{Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief, option};
+use super::scores::{Does, Score, on_a_list};
 use super::sentence::Part;
 use super::slots::{Slot, Use};
-use super::text::{Answer, Answers, Board, Class, Named, Unit, slug, worded};
+use super::text::{
+    Answer, Answers, Board, Class, Named, NewLine, SIGN_LINES, Unit, is_tag, slug, worded,
+};
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value::{self, Kind, Parse};
 
@@ -58,6 +62,9 @@ pub(super) enum Role {
     /// A plain string that is text only when showing it is all that is done
     /// with it.
     Kept,
+    /// Whoever has a score: a player reads the name while the sidebar shows
+    /// the objective.
+    Scored,
 }
 
 /// The document being read, and which of its texts one is: the same every
@@ -89,8 +96,12 @@ pub(super) struct Site {
     pub trail: Trail,
     /// What it is to the text it stands beside.
     pub beside: Option<Beside>,
+    /// Whether its pieces can change places, all but the first of a line.
+    pub moves: bool,
     /// Where a [`Role::Kept`] one is kept.
     pub slot: Option<Slot>,
+    /// What a [`Role::Scored`] one has.
+    pub score: Option<Score>,
 }
 
 /// Words moru can't translate, and where they are.
@@ -113,6 +124,8 @@ pub(super) struct CommandAt {
     pub says: String,
     /// What the command tests, when that is all it does.
     pub test: Option<(Vec<String>, Option<Cuboid>)>,
+    /// Tells its command from any other.
+    pub mark: u128,
 }
 
 /// What reading a document turned up.
@@ -122,6 +135,9 @@ pub(super) struct Found {
     /// Names selectors and locks look for; `false` where they can't be
     /// written in another language.
     pub wanted: Vec<(String, bool)>,
+    /// Names chat shows in front of what a command says as those who have
+    /// them.
+    pub speakers: Vec<String>,
     /// Strings in commands and storage whose use can't be known.
     pub strays: Vec<Lost>,
     /// Commands and files this reader can't follow.
@@ -135,7 +151,13 @@ pub(super) struct Found {
     pub wired: Vec<Wired>,
     /// Which way the signs with text look.
     pub faces: Vec<([i32; 3], Option<Side>)>,
+    /// Objectives the sidebar shows, now or later.
+    pub sidebar: Vec<String>,
 }
+
+/// Gives the pieces of a text new ones. It hears what the text is to its
+/// message, and whether the pieces can change places.
+type Choose<'c> = dyn FnMut(Vec<Part>, Option<Beside>, bool) -> Option<NewLine> + 'c;
 
 impl Found {
     pub fn is_empty(&self) -> bool {
@@ -146,12 +168,14 @@ impl Found {
             && self.uses.is_empty()
             && self.starts.is_empty()
             && self.commands.is_empty()
+            && self.sidebar.is_empty()
     }
 
     /// Everything `other` has, after what is here.
     pub fn add(&mut self, other: Found) {
         self.sites.extend(other.sites);
         self.wanted.extend(other.wanted);
+        self.speakers.extend(other.speakers);
         self.strays.extend(other.strays);
         self.unread.extend(other.unread);
         self.refused.extend(other.refused);
@@ -160,6 +184,7 @@ impl Found {
         self.commands.extend(other.commands);
         self.wired.extend(other.wired);
         self.faces.extend(other.faces);
+        self.sidebar.extend(other.sidebar);
     }
 }
 
@@ -212,6 +237,8 @@ pub(super) struct Visitor<'a> {
     /// Those the texts of the line print.
     printed: Vec<String>,
     slot: Option<Slot>,
+    /// Scores that were met, as a map mentions some of them on every line.
+    scores: HashSet<(String, Score)>,
 }
 
 impl HasEdits for Visitor<'_> {
@@ -249,6 +276,7 @@ impl<'a> Visitor<'a> {
             handed_on: Vec::new(),
             printed: Vec::new(),
             slot: None,
+            scores: HashSet::new(),
         }
     }
 
@@ -380,18 +408,23 @@ impl<'a> Visitor<'a> {
         key: &str,
     ) -> Parse<()> {
         let mut lines = Vec::with_capacity(nodes.len());
+        let mut moves = true;
         let mut beside = Vec::new();
         for node in nodes {
             let mut line = None;
-            self.flows(*node, encoded, &mut |parts, kind| {
+            self.flows(*node, encoded, &mut |parts, kind, own_moves| {
                 match line {
-                    None => line = Some(parts),
+                    None => {
+                        line = Some(parts);
+                        moves &= own_moves;
+                    }
                     Some(_) => beside.push((
                         Unit {
                             class: Class::Text,
                             lines: vec![parts],
                         },
                         kind,
+                        own_moves,
                     )),
                 }
                 None
@@ -402,19 +435,19 @@ impl<'a> Visitor<'a> {
             self.events(*node, encoded)?;
         }
         let unit = Unit { class, lines };
-        let answer = self.unit(&unit, lane, key, None);
+        let answer = self.unit(&unit, lane, key, None, moves);
         let hover = format!("{key}.hover");
         let answers: Vec<Option<Answer>> = beside
             .iter()
-            .map(|(unit, kind)| self.unit(unit, lane, &hover, *kind))
+            .map(|(unit, kind, moves)| self.unit(unit, lane, &hover, *kind, *moves))
             .collect();
         if answer.is_none() && answers.iter().all(Option::is_none) {
             return Ok(());
         }
-        let mut units = beside.iter().map(|(unit, _)| unit).zip(answers);
+        let mut units = beside.iter().map(|(unit, ..)| unit).zip(answers);
         for (index, node) in nodes.iter().enumerate() {
             let mut written = Vec::new();
-            let refused = self.flows(*node, encoded, &mut |_, _| {
+            let refused = self.flows(*node, encoded, &mut |_, _, _| {
                 if written.is_empty() {
                     written.push(&unit);
                     return answer.as_ref().map(|answer| answer[index].clone());
@@ -438,6 +471,7 @@ impl<'a> Visitor<'a> {
         lane: Lane,
         key: &str,
         beside: Option<Beside>,
+        moves: bool,
     ) -> Option<Answer> {
         if self.function.is_some()
             && matches!(self.role, Role::Shown | Role::Loose)
@@ -476,9 +510,89 @@ impl<'a> Visitor<'a> {
             book: self.books,
             trail,
             beside,
+            moves,
             slot: self.slot.clone(),
+            score: None,
         });
         answer
+    }
+
+    /// Someone called `name` has a score, or may get one. The answer is what
+    /// a copy calls them, when that is something else.
+    fn scored(&mut self, name: &str, objective: &str, does: Does) -> Option<&'a str> {
+        if let (Does::Gives, false, Some(function)) = (does, name.starts_with('#'), &self.function)
+        {
+            for argument in arguments(name) {
+                let slot = Slot::Argument {
+                    function: function.clone(),
+                    name: argument.to_owned(),
+                };
+                let holder = Use::Holder(objective.to_owned());
+                self.found.uses.push((slot, holder));
+            }
+        }
+        if !on_a_list(name) {
+            return None;
+        }
+        let score = Score {
+            objective: objective.to_owned(),
+            does,
+        };
+        if self.scores.insert((name.to_owned(), score.clone())) {
+            self.next.number += 1;
+            let trail = self.way();
+            let dot = if self.key.is_empty() { "" } else { "." };
+            self.found.sites.push(Site {
+                id: self.next,
+                unit: Unit::of(Class::Holder, name),
+                lane: self.lane,
+                key: format!("{}{dot}score", self.key),
+                at: self.at,
+                role: Role::Scored,
+                compared: true,
+                book: self.books,
+                trail,
+                beside: None,
+                moves: false,
+                slot: None,
+                score: Some(score),
+            });
+        }
+        let new = self.answers.and_then(|answers| answers.holders.get(name));
+        new.map(String::as_str)
+    }
+
+    /// Someone a command gives a score or asks for one: whom a selector
+    /// finds, or a name.
+    pub(super) fn holder(&mut self, who: Text<'_>, objective: &str, does: Does) -> Parse<()> {
+        if who.text.starts_with('@') {
+            return self.selector(who);
+        }
+        if let Some(new) = self.scored(who.text, objective, does) {
+            let range = who.at..who.at + who.text.len();
+            self.edits.put(range, new.to_owned(), who.map);
+        }
+        Ok(())
+    }
+
+    /// [`Self::holder`] in a string of its own.
+    fn holder_string<N: Located>(&mut self, node: N, objective: &str, does: Does) -> Parse<()> {
+        if node.kind() != Kind::String {
+            return Ok(());
+        }
+        let Some(name) = node.string()?.map(|name| name.into_owned()) else {
+            return Ok(());
+        };
+        if name.starts_with('@') {
+            return self.selector_string(node);
+        }
+        if let Some(new) = self.scored(&name, objective, does) {
+            node.replace(&mut self.edits, new, self.escapes);
+            if std::mem::take(&mut self.edits.refused) {
+                self.found.refused.push(Unit::of(Class::Holder, &name));
+            }
+        }
+        Ok(())
     }
 
     pub fn component<N: Located>(
@@ -499,7 +613,7 @@ impl<'a> Visitor<'a> {
         &mut self,
         node: N,
         encoded: bool,
-        choose: &mut dyn FnMut(Vec<Part>, Option<Beside>) -> Option<Vec<Option<String>>>,
+        choose: &mut Choose<'_>,
     ) -> Parse<Vec<usize>> {
         if node.kind() != Kind::String {
             return self.direct_flows(node, self.escapes, choose);
@@ -523,8 +637,8 @@ impl<'a> Visitor<'a> {
         if Read::of(&text, encoded) != Read::Plain {
             return Ok(refused);
         }
-        if let Some(chosen) =
-            choose(vec![Part::plain(&text)], None).and_then(|mut new| new.swap_remove(0))
+        if let Some(chosen) = choose(vec![Part::plain(&text)], None, false)
+            .and_then(|mut new| new.texts.swap_remove(0))
         {
             if encoded && Read::of(&chosen, true) != Read::Plain {
                 refused.push(0);
@@ -542,20 +656,44 @@ impl<'a> Visitor<'a> {
         &mut self,
         node: N,
         escapes: bool,
-        choose: &mut dyn FnMut(Vec<Part>, Option<Beside>) -> Option<Vec<Option<String>>>,
+        choose: &mut Choose<'_>,
     ) -> Parse<Vec<usize>> {
         let mut refused = Vec::new();
         for (index, (flow, beside)) in flow::read(node)?.into_iter().enumerate() {
-            let (parts, nodes): (Vec<Part>, Vec<Option<N>>) = flow
-                .into_iter()
-                .map(|piece| (piece.part, piece.node))
-                .unzip();
-            let Some(new) = choose(parts, beside) else {
+            let shown = flow
+                .iter()
+                .skip_while(|piece| piece.part.text().is_some_and(str::is_empty));
+            let mut lists = shown
+                .skip(1)
+                .map(|piece| piece.place.map(|(list, _)| list.start()));
+            let list = lists.next();
+            let moves = list.is_none_or(|list| list.is_some() && lists.all(|other| other == list));
+            let parts = flow.iter().map(|piece| piece.part.clone()).collect();
+            let Some(new) = choose(parts, beside, moves) else {
                 continue;
             };
-            for (node, new) in nodes.into_iter().zip(new) {
-                if let (Some(node), Some(new)) = (node, new) {
-                    node.replace(&mut self.edits, &new, escapes);
+            for (piece, text) in flow.iter().zip(&new.texts) {
+                if let (Some(node), Some(text)) = (piece.node, text) {
+                    node.replace(&mut self.edits, text, escapes);
+                }
+            }
+            for (at, &from) in new
+                .order
+                .iter()
+                .enumerate()
+                .filter(|(at, from)| at != *from)
+            {
+                match (flow[at].place, flow[from].place) {
+                    (Some((list, slot)), Some((other, from))) if list.start() == other.start() => {
+                        slot.take_place(&mut self.edits, from);
+                    }
+                    _ => self.edits.refused = true,
+                }
+            }
+            for (at, words) in &new.added {
+                match flow[*at].place {
+                    Some((list, slot)) => slot.add_after(&mut self.edits, list, words, escapes),
+                    None => self.edits.refused = true,
                 }
             }
             if std::mem::take(&mut self.edits.refused) {
@@ -568,7 +706,7 @@ impl<'a> Visitor<'a> {
     /// The whole visible text of a component.
     fn plain_text<N: Located>(&mut self, node: N, encoded: bool) -> Parse<String> {
         let mut plain = None;
-        self.flows(node, encoded, &mut |parts, _| {
+        self.flows(node, encoded, &mut |parts, _, _| {
             plain.get_or_insert_with(|| parts.iter().filter_map(Part::text).collect::<String>());
             None
         })?;
@@ -584,8 +722,8 @@ impl<'a> Visitor<'a> {
             return Ok(());
         };
         let unit = Unit::of(class, &text);
-        if let Some(answer) = self.unit(&unit, lane, key, None)
-            && let Some(Some(chosen)) = answer[0].first()
+        if let Some(answer) = self.unit(&unit, lane, key, None, false)
+            && let Some(Some(chosen)) = answer[0].texts.first()
         {
             node.replace(&mut self.edits, chosen, self.escapes);
             if std::mem::take(&mut self.edits.refused) {
@@ -638,8 +776,11 @@ impl<'a> Visitor<'a> {
                     "extra" | "with" | "separator" => visitor.event_fields(value),
                     "selector" | "entity" => visitor.selector_string(value),
                     "score" => {
-                        let [name] = value.fields(["name"])?;
-                        name.map_or(Ok(()), |name| visitor.selector_string(name))
+                        let [name, objective] = value.fields(["name", "objective"])?;
+                        let objective = id_of(&objective)?.unwrap_or_default();
+                        name.map_or(Ok(()), |name| {
+                            visitor.holder_string(name, &objective, Does::Asks)
+                        })
                     }
                     _ => Ok(()),
                 })
@@ -872,35 +1013,33 @@ impl<'a> Visitor<'a> {
         node.members(&mut |key, value| match key {
             "front_text" => self.sign_side(value, id, "front"),
             "back_text" => self.sign_side(value, id, "back"),
-            "Text1" => {
-                let lines = node.fields(["Text1", "Text2", "Text3", "Text4"])?;
+            "Text1" | "Text2" | "Text3" | "Text4" => {
+                const LINES: [&str; 4] = ["Text1", "Text2", "Text3", "Text4"];
+                let lines = node.fields(LINES)?;
+                let first = lines.iter().position(Option::is_some);
+                if first.is_none_or(|first| LINES[first] != key) {
+                    return Ok(());
+                }
                 let lines: Vec<N> = lines.into_iter().flatten().collect();
                 self.sign(&lines, id, "front", true)
             }
-            "Text2" | "Text3" | "Text4" => {
-                let [first] = node.fields(["Text1"])?;
-                if first.is_some() {
-                    return Ok(());
-                }
-                self.sign(&[value], id, "front", true)
+            "CustomName" | "custom_name" if around == Around::Block => {
+                self.name(value, "container", false)
             }
             "CustomName" | "custom_name" => {
                 let hidden = match id {
                     Some("marker") => true,
+                    _ if shown.is_some_and(N::is_true) => false,
                     // These show their names only when told to; the rest of
                     // the time commands use them to find the thing.
                     Some(
                         "armor_stand" | "ArmorStand" | "area_effect_cloud" | "AreaEffectCloud"
-                        | "interaction",
-                    ) => !shown.is_some_and(N::is_true),
-                    _ => false,
+                        | "interaction" | "item_display" | "block_display" | "text_display"
+                        | "item" | "Item",
+                    ) => true,
+                    _ => self.names_a_tag(value, id)?,
                 };
-                let of = if around == Around::Block {
-                    "container"
-                } else {
-                    "entity"
-                };
-                self.name(value, of, hidden)
+                self.name(value, "entity", hidden)
             }
             "text" if around == Around::Entity => {
                 self.component(value, Class::Text, encoded, Lane::Displays, "text")
@@ -923,7 +1062,8 @@ impl<'a> Visitor<'a> {
                 {
                     let at = *at;
                     let [auto] = node.fields(["auto"])?;
-                    let says = value.string()?.map(|says| brief(&says, COMMAND_CHARS));
+                    let command = value.string()?.unwrap_or_default();
+                    let command = command.trim().trim_start_matches('/');
                     let test = self
                         .ran
                         .take()
@@ -933,8 +1073,9 @@ impl<'a> Visitor<'a> {
                         at,
                         cell: Cell::Other,
                         always: auto.is_some_and(N::is_true),
-                        says: says.unwrap_or_default(),
+                        says: brief(command, COMMAND_CHARS),
                         test,
+                        mark: mark(b"comm", command.as_bytes()),
                     });
                 }
                 result
@@ -968,6 +1109,16 @@ impl<'a> Visitor<'a> {
             | "minecraft:custom_data"
             | "PublicBukkitValues"
             | "BukkitValues" => Ok(()),
+            // Java 1.12: who gets the results of a command block's command.
+            "CommandStats" if value.kind() == Kind::Object => {
+                for stat in STATS {
+                    if let [Some(name), objective] = value.fields(stat)? {
+                        let objective = id_of(&objective)?.unwrap_or_default();
+                        self.holder_string(name, &objective, Does::Gives)?;
+                    }
+                }
+                Ok(())
+            }
             "SpawnData" | "SpawnPotentials" | "Passengers" | "Riding" | "entity" | "Entity"
             | "EntityTag" | "entity_data" | "EntityData" => self.tree(value, Around::Entity, None),
             "BlockEntityTag" | "block_entity_data" | "TileEntityData" => {
@@ -996,7 +1147,7 @@ impl<'a> Visitor<'a> {
             lines.push(line);
             Ok(())
         })?;
-        lines.truncate(4);
+        lines.truncate(usize::from(SIGN_LINES));
         self.sign(&lines, id, key, self.encoded())
     }
 
@@ -1009,6 +1160,7 @@ impl<'a> Visitor<'a> {
         encoded: bool,
     ) -> Parse<()> {
         let mut board = Board {
+            lines: u8::try_from(lines.len()).unwrap_or(SIGN_LINES),
             hanging: id.is_some_and(|id| id.contains("hanging_sign")),
             ..Board::default()
         };
@@ -1058,6 +1210,19 @@ impl<'a> Visitor<'a> {
         let result = self.component(node, class, encoded, Lane::Names, &key);
         self.role = role;
         result
+    }
+
+    /// Whether an entity's name is only there for commands to find it by.
+    pub fn names_a_tag<N: Located>(&mut self, name: N, id: Option<&str>) -> Parse<bool> {
+        let selected = || {
+            self.trail.iter().rev().find_map(|step| match step {
+                Step::Thing(thing) => option(&thing.id, "type"),
+                _ => None,
+            })
+        };
+        let known = id.is_some() || selected().is_some();
+        let text = self.plain_text(name, self.encoded())?;
+        Ok(is_tag(&text) || (!known && text.bytes().all(|c| c.is_ascii_lowercase())))
     }
 
     /// An item's `tag` before Java 1.20.5.
@@ -1256,42 +1421,67 @@ impl<'a> Visitor<'a> {
         }
     }
 
-    /// Objectives, teams and the scores that show a text of their own.
-    /// Their IDs, and the names of who holds a score, are never text, and an
+    /// Objectives, teams and the scores. Their IDs are never text, and an
     /// objective nobody named is called by its ID.
     pub fn scoreboard_file(&mut self, data: Tag<'_>) -> Parse<()> {
+        self.lane = Lane::Level;
         let [objectives, teams, scores, slots] =
             data.fields(["Objectives", "Teams", "PlayerScores", "DisplaySlots"])?;
-        let displayed: Vec<_> = slots
-            .into_iter()
-            .flat_map(Tag::compound)
-            .filter_map(|(_, objective)| Tag::string(objective))
+        let slots = slots.into_iter().flat_map(Tag::compound);
+        let slots: Vec<_> = slots
+            .filter_map(|(slot, objective)| Some((slot, Tag::string(objective)?)))
             .collect();
+        let displayed: Vec<_> = slots.iter().map(|(_, objective)| objective).collect();
+        let sidebar = slots.iter().filter(|(slot, _)| on_the_sidebar(slot));
+        let sidebar = sidebar.map(|(_, objective)| objective.to_string());
+        self.found.sidebar.extend(sidebar);
         for (list, of) in [
             (objectives, "objective"),
             (teams, "team"),
             (scores, "score"),
         ] {
             for thing in list.into_iter().flat_map(Tag::list) {
-                let [id, name, prefix, suffix, display, format] = thing.fields([
+                let [
+                    id,
+                    name,
+                    prefix,
+                    suffix,
+                    display,
+                    format,
+                    members,
+                    objective,
+                ] = thing.fields([
                     "Name",
                     "DisplayName",
                     "MemberNamePrefix",
                     "MemberNameSuffix",
                     "display",
                     "format",
+                    "Players",
+                    "Objective",
                 ])?;
+                let holder = id;
                 let id = id.and_then(Tag::string).unwrap_or_default();
                 self.at_key(&format!("{of}.{}", slug(&id)));
                 let mut name = name.or(display);
                 if let Some(shown) = name
-                    && !displayed.contains(&id)
+                    && !displayed.contains(&&id)
                     && self.plain_text(shown, true)? == id
                 {
                     name = None;
                 }
                 self.scoreboard_text(name, "name")?;
                 self.scoreboard_text(prefix, "prefix")?;
+                for member in members.into_iter().flat_map(Tag::list) {
+                    self.holder_string(member, "", Does::Joins)?;
+                }
+                if let (Some(holder), Some(objective)) = (holder, id_of(&objective)?) {
+                    let does = match display {
+                        Some(_) => Does::Covers,
+                        None => Does::Gives,
+                    };
+                    self.holder_string(holder, &objective, does)?;
+                }
                 self.scoreboard_text(suffix, "suffix")?;
                 self.level_text(format.and_then(|format| format.get(b"value")), "score")?;
             }
@@ -1669,8 +1859,34 @@ impl<'a> Visitor<'a> {
             "conditions" | "condition" | "predicate" | "item_filter" => {
                 self.comparing(|visitor| visitor.predicate(value))
             }
+            "rolls" | "bonus_rolls" | "count" | "amount" | "levels" | "damage" | "values" => {
+                self.number(value)
+            }
             _ => Ok(()),
         })
+    }
+
+    /// A number of a loot table, which may be someone's score.
+    fn number<N: Located>(&mut self, node: N) -> Parse<()> {
+        match node.kind() {
+            Kind::List => self.nested(|visitor| node.items(&mut |item| visitor.number(item))),
+            Kind::Object => self.nested(|visitor| {
+                visitor.whose_score(node)?;
+                node.members(&mut |_, value| visitor.number(value))
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// `{"type":"fixed","name":"Kills"}`, in a loot table or a predicate.
+    fn whose_score<N: Located>(&mut self, node: N) -> Parse<()> {
+        let [kind, name] = node.fields(["type", "name"])?;
+        let kind = id_of(&kind)?;
+        let fixed = matches!(kind.as_deref(), Some("fixed" | "minecraft:fixed"));
+        match name.filter(|_| fixed) {
+            Some(name) => self.holder_string(name, "", Does::Asks),
+            None => Ok(()),
+        }
     }
 
     fn loot_function<N: Located>(&mut self, node: N, function: &str) -> Parse<()> {
@@ -1737,6 +1953,7 @@ impl<'a> Visitor<'a> {
         match node.kind() {
             Kind::List => self.nested(|visitor| node.items(&mut |item| visitor.predicate(item))),
             Kind::Object => self.nested(|visitor| {
+                visitor.whose_score(node)?;
                 node.members(&mut |key, value| match key {
                     "nbt" if value.kind() == Kind::String => {
                         value.open(visitor, &mut |visitor, document| {
@@ -1846,6 +2063,24 @@ pub(super) fn arguments(text: &str) -> impl Iterator<Item = &str> {
         .filter_map(|rest| Some(rest.split_once(')')?.0))
 }
 
+/// What Java 1.12 counts of a command, and who gets the number.
+const STATS: [[&str; 2]; 5] = [
+    ["SuccessCountName", "SuccessCountObjective"],
+    ["AffectedBlocksName", "AffectedBlocksObjective"],
+    ["AffectedEntitiesName", "AffectedEntitiesObjective"],
+    ["AffectedItemsName", "AffectedItemsObjective"],
+    ["QueryResultName", "QueryResultObjective"],
+];
+
+/// Whether what an objective is shown in is the sidebar, everybody's or a
+/// team's. Before Java 1.20.2 the file numbered them.
+fn on_the_sidebar(slot: &[u8]) -> bool {
+    match slot.strip_prefix(b"slot_") {
+        Some(number) => !matches!(number, b"0" | b"2"),
+        None => slot.starts_with(b"sidebar"),
+    }
+}
+
 fn id_of<N: Located>(id: &Option<N>) -> Parse<Option<String>> {
     Ok(match id {
         Some(id) => id.string()?.map(|id| id.into_owned()),
@@ -1931,6 +2166,7 @@ impl Visitor<'_> {
             self.found.starts.len(),
             self.trail.len(),
         );
+        let sidebar = self.found.sidebar.len();
         let key = self.key.clone();
         let state = (self.role, self.compared, self.escapes, self.depth);
         let around = (
@@ -1942,7 +2178,12 @@ impl Visitor<'_> {
         self.shared = None;
         if self.run(document).is_err() {
             self.edits.back_to(mark);
-            self.found.sites.truncate(sites);
+            for site in self.found.sites.drain(sites..) {
+                if let (Some(score), Some(name)) = (site.score, site.unit.single()) {
+                    self.scores.remove(&(name.to_owned(), score));
+                }
+            }
+            self.found.sidebar.truncate(sidebar);
             self.found.wanted.truncate(wanted);
             self.found.strays.truncate(strays);
             self.found.uses.truncate(uses);
@@ -2000,8 +2241,8 @@ impl Visitor<'_> {
     /// Text a command takes as it stands, to the end of the line.
     fn raw_text(&mut self, document: Text<'_>, class: Class, key: &str) {
         let unit = Unit::of(class, document.text);
-        if let Some(answer) = self.unit(&unit, self.lane, key, None)
-            && let Some(Some(chosen)) = answer[0].first()
+        if let Some(answer) = self.unit(&unit, self.lane, key, None, false)
+            && let Some(Some(chosen)) = answer[0].texts.first()
         {
             if chosen.contains(char::is_control) || chosen.ends_with('\\') {
                 self.found.refused.push(unit);

@@ -248,6 +248,12 @@ impl Teller<'_, '_> {
                 return thing.unwrap_or_else(|| "a name".to_owned());
             }
             Class::Kept => return "put into a message".to_owned(),
+            Class::Holder => {
+                return match self.sidebar_line(at) {
+                    Some(line) => format!("on the sidebar, in the line \"{line}\""),
+                    None => "a line of the sidebar".to_owned(),
+                };
+            }
             _ => {}
         }
         if together == Together::Near {
@@ -267,6 +273,11 @@ impl Teller<'_, '_> {
             "score" => "shown for a score",
             _ => "",
         };
+        if matches!(last, "prefix" | "old_prefix" | "suffix" | "old_suffix")
+            && let Some(line) = self.sidebar_line(at)
+        {
+            return format!("on the sidebar, in the line \"{line}\"");
+        }
         let or = |other: &'static str| if by_key.is_empty() { other } else { by_key };
         match order(&site.trail).map_or("", |order| order.name) {
             "tellraw" | "tell" | "say" | "me" | "teammsg" => "chat",
@@ -286,6 +297,33 @@ impl Teller<'_, '_> {
             },
         }
         .to_owned()
+    }
+
+    /// The line of the sidebar that a text of a team in the scoreboard's file
+    /// is a part of: what stands before the name, the name, what follows it.
+    fn sidebar_line(&self, at: SiteRef) -> Option<String> {
+        let sites = &self.found[at.0].found.sites;
+        let parts = |site: &'_ Site| -> Option<(String, String)> {
+            let (team, part) = site.key.rsplit_once('.')?;
+            Some((team.to_owned(), part.to_owned()))
+        };
+        let (team, _) = parts(&sites[at.1]).filter(|(team, _)| team.starts_with("team."))?;
+        let of_team = |site: &&Site| parts(site).is_some_and(|(own, _)| own == team);
+        let before = sites[..at.1].iter().rev().take_while(of_team).count();
+        let mut line = String::new();
+        let mut named = false;
+        for (index, site) in sites.iter().enumerate().skip(at.1 - before) {
+            let Some((_, part)) = parts(site).filter(|(own, _)| *own == team) else {
+                break;
+            };
+            match part.as_str() {
+                "score" if !named && self.sidebar.stands_at((at.0, index), site) => named = true,
+                "prefix" | "old_prefix" | "suffix" | "old_suffix" => {}
+                _ => continue,
+            }
+            line.push_str(&visible_name(site));
+        }
+        named.then(|| brief(&line, 2 * WHEN_CHARS))
     }
 
     /// What makes it run, from the far end of the way.
@@ -403,7 +441,8 @@ impl Teller<'_, '_> {
         }
         if facts.iter().any(|facts| facts.what == "title") && together != Together::Book {
             about.push_str(
-                " A title fits about 20 Latin or 13 full-width characters, a subtitle twice that.",
+                " A title fits about 20 Latin, 15 Korean or 13 full-width characters, \
+                 a subtitle twice that.",
             );
         }
         // What a page or a name is called stands at it even when it is alone.
@@ -488,7 +527,10 @@ impl Teller<'_, '_> {
                     Some(title) => format!("The {sort} \"{title}\""),
                     None => format!("A {sort}"),
                 };
-                format!("{sort}: 14 lines a page, of about 19 Latin or 12 full-width characters.")
+                format!(
+                    "{sort}: 14 lines a page, of about 19 Latin, 14 Korean or 12 full-width \
+                     characters."
+                )
             }
             Together::Items => format!(
                 "Items {}. The text below a name keeps its number of lines.",
@@ -545,13 +587,16 @@ impl Teller<'_, '_> {
         if !boards.is_empty() {
             let hanging = boards.iter().filter(|board| board.hanging).count();
             about.push_str(match hanging {
-                0 => ". A sign has 4 lines of about 15 Latin or 10 full-width characters",
+                0 => {
+                    ". A sign has 4 lines of about 15 Latin, 11 Korean or 10 full-width characters"
+                }
                 some if some == boards.len() => {
-                    ". A hanging sign has 4 lines of about 10 Latin or 6 full-width characters"
+                    ". A hanging sign has 4 lines of about 10 Latin, 7 Korean or 6 full-width \
+                     characters"
                 }
                 _ => {
-                    ". A sign has 4 lines of about 15 Latin or 10 full-width characters, \
-                     a hanging one of 10 or 6"
+                    ". A sign has 4 lines of about 15 Latin, 11 Korean or 10 full-width \
+                     characters, a hanging one of 10, 7 or 6"
                 }
             });
         }
@@ -602,7 +647,7 @@ impl Teller<'_, '_> {
     /// What has a name, in a list of them.
     pub fn owner(&self, at: SiteRef) -> String {
         match self.site(at).unit.class {
-            Class::Name(_) => self.what(Together::File, at),
+            Class::Name(_) | Class::Holder => self.what(Together::File, at),
             _ => "speaks in chat".to_owned(),
         }
     }

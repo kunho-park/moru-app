@@ -23,13 +23,6 @@ use crate::text;
 pub const DEFAULT_BATCH_SIZE: usize = 30;
 pub const DEFAULT_MAX_BATCH_CHARS: usize = 8000;
 
-// Only widen a batch of short labels. Budget for JSON syntax, repeated keys
-// and up to 3× the source bytes for a translation (e.g. English to Hangul).
-// This is headroom, not a prediction of the model's output or token usage.
-const COMPACT_BATCH_BYTES: usize = 4096;
-const SHORT_KEY_BYTES: usize = 96;
-const SHORT_TEXT_BYTES: usize = 64;
-
 /// Ordered `key -> text` entries.
 pub type Entries = IndexMap<String, String>;
 
@@ -75,18 +68,8 @@ impl PartialOrd for Ordinal {
 /// Numbered sibling runs of two or more keys, each ordered by its trailing
 /// ordinal (ties by key), in order of each run's first key.
 pub fn continuation_groups<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<Vec<String>> {
-    groups_controlled(keys, &|| false).unwrap_or_default()
-}
-
-fn groups_controlled<'a>(
-    keys: impl IntoIterator<Item = &'a str>,
-    stop: &impl Fn() -> bool,
-) -> Option<Vec<Vec<String>>> {
     let mut runs: IndexMap<&str, BTreeSet<(Ordinal, &str, usize)>> = IndexMap::new();
     for (i, key) in keys.into_iter().enumerate() {
-        if stop() {
-            return None;
-        }
         let Some(found) = NUMBERED_KEY_RE.captures(key) else {
             continue;
         };
@@ -99,18 +82,15 @@ fn groups_controlled<'a>(
             .or_default()
             .insert((Ordinal::parse(digits.as_str()), key, i));
     }
-    let mut groups = Vec::new();
-    for members in runs.into_values().filter(|members| members.len() > 1) {
-        let mut group = Vec::with_capacity(members.len());
-        for (_, key, _) in members {
-            if stop() {
-                return None;
-            }
-            group.push(key.to_owned());
-        }
-        groups.push(group);
-    }
-    Some(groups)
+    runs.into_values()
+        .filter(|members| members.len() > 1)
+        .map(|members| {
+            members
+                .into_iter()
+                .map(|(_, key, _)| key.to_owned())
+                .collect()
+        })
+        .collect()
 }
 
 /// Collapse repeated texts onto their first key.
@@ -121,28 +101,11 @@ fn groups_controlled<'a>(
 /// either direction.
 pub fn dedup_entries(entries: &Entries) -> (Entries, IndexMap<String, String>) {
     let groups = continuation_groups(entries.keys().map(String::as_str));
-    dedup_controlled(entries, &groups, &|| false).unwrap_or_default()
-}
-
-fn dedup_controlled(
-    entries: &Entries,
-    groups: &[Vec<String>],
-    stop: &impl Fn() -> bool,
-) -> Option<(Entries, IndexMap<String, String>)> {
-    let mut grouped = HashSet::new();
-    for key in groups.iter().flatten() {
-        if stop() {
-            return None;
-        }
-        grouped.insert(key.as_str());
-    }
+    let grouped: HashSet<&str> = groups.iter().flatten().map(String::as_str).collect();
     let mut unique = Entries::new();
     let mut representative: IndexMap<&str, &str> = IndexMap::new();
     let mut aliases = IndexMap::new();
     for (key, text) in entries {
-        if stop() {
-            return None;
-        }
         if grouped.contains(key.as_str()) {
             unique.insert(key.clone(), text.clone());
             continue;
@@ -157,7 +120,7 @@ fn dedup_controlled(
             }
         }
     }
-    Some((unique, aliases))
+    (unique, aliases)
 }
 
 /// Give every alias the result its representative received; an alias of
@@ -179,30 +142,6 @@ fn char_len(text: &str) -> usize {
     text.chars().count()
 }
 
-/// UTF-8 bytes inside one JSON string, after escaping but without quotes.
-fn escaped_bytes(text: &str) -> usize {
-    text.bytes()
-        .map(|b| match b {
-            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
-            0..=31 => 6,
-            _ => 1,
-        })
-        .sum()
-}
-
-fn compact_cost(key: &str, text: &str, originals: &Entries) -> Option<usize> {
-    if key.len() > SHORT_KEY_BYTES
-        || text.len() > SHORT_TEXT_BYTES
-        || originals.get(key)?.len() > SHORT_TEXT_BYTES
-    {
-        return None;
-    }
-    let key = escaped_bytes(key);
-    let text = escaped_bytes(text);
-    // Four quotes, ": " and ", " (the braces take the last separator's place).
-    (key <= SHORT_KEY_BYTES && text <= SHORT_TEXT_BYTES).then_some(8 + key + 3 * text)
-}
-
 /// Greedy in-order packing that keeps continuation runs whole.
 ///
 /// The unit is one entry, or one continuation run emitted at its first
@@ -212,96 +151,44 @@ fn compact_cost(key: &str, text: &str, originals: &Entries) -> Option<usize> {
 /// exactly one batch.
 pub fn pack_batches(entries: &Entries, batch_size: usize, max_batch_chars: usize) -> Vec<Entries> {
     let runs = continuation_groups(entries.keys().map(String::as_str));
-    pack_controlled(entries, batch_size, max_batch_chars, None, &runs, &|| false)
-        .unwrap_or_default()
+    pack(entries, batch_size, max_batch_chars, &runs)
 }
 
-/// Plan one file wave. Numbered runs and duplicate aliases are file-wide;
-/// index them once, but do not render a prompt for any queued work.
-/// Supply the file's original sources to allow compact batches of short
-/// individual rows; check both the raw and the protected text sent to the model.
-pub fn plan_wave(
+fn pack(
     entries: &Entries,
     batch_size: usize,
     max_batch_chars: usize,
-    compact_sources: Option<&Entries>,
-    stop: impl Fn() -> bool,
-) -> Option<(Vec<Entries>, IndexMap<String, String>)> {
-    let groups = groups_controlled(entries.keys().map(String::as_str), &stop)?;
-    let (unique, aliases) = dedup_controlled(entries, &groups, &stop)?;
-    Some((
-        pack_controlled(
-            &unique,
-            batch_size,
-            max_batch_chars,
-            compact_sources.filter(|_| unique.len() > batch_size),
-            &groups,
-            &stop,
-        )?,
-        aliases,
-    ))
-}
-
-fn pack_controlled(
-    entries: &Entries,
-    batch_size: usize,
-    max_batch_chars: usize,
-    compact_sources: Option<&Entries>,
     runs: &[Vec<String>],
-    stop: &impl Fn() -> bool,
-) -> Option<Vec<Entries>> {
+) -> Vec<Entries> {
     let mut run_of: IndexMap<&str, usize> = IndexMap::new();
     for (index, run) in runs.iter().enumerate() {
         for key in run {
-            if stop() {
-                return None;
-            }
             run_of.insert(key, index);
         }
     }
 
     // Emit each packing unit directly into its batch. Individual entries
     // and ordinal slices borrow the same key storage; no vector per unit.
-
     let mut batches = Vec::new();
     let mut current = Entries::new();
     let mut current_chars = 0;
-    let mut compact_left = Some(COMPACT_BATCH_BYTES);
-    let expanded_size = batch_size.saturating_mul(2);
-    let mut push_unit = |unit_keys: &[String], unit_chars: usize, cost: Option<usize>| {
-        if stop() {
-            return None;
-        }
-        let count_limit = match (compact_left, cost) {
-            (Some(left), Some(bytes)) if bytes <= left => expanded_size,
-            _ => batch_size,
-        };
+    let mut push_unit = |unit_keys: &[String], unit_chars: usize| {
         if !current.is_empty()
-            && (current.len() + unit_keys.len() > count_limit
+            && (current.len() + unit_keys.len() > batch_size
                 || current_chars + unit_chars > max_batch_chars)
         {
             batches.push(std::mem::take(&mut current));
             current_chars = 0;
-            compact_left = Some(COMPACT_BATCH_BYTES);
         }
         for key in unit_keys {
-            if stop() {
-                return None;
-            }
             current.insert(key.clone(), entries[key].clone());
         }
         current_chars += unit_chars;
-        compact_left = compact_left.and_then(|left| left.checked_sub(cost?));
-        Some(())
     };
     let mut packed = vec![false; runs.len()];
     for (key, text) in entries {
-        if stop() {
-            return None;
-        }
         let Some(&index) = run_of.get(key.as_str()) else {
-            let cost = compact_sources.and_then(|sources| compact_cost(key, text, sources));
-            push_unit(std::slice::from_ref(key), char_len(text), cost)?;
+            push_unit(std::slice::from_ref(key), char_len(text));
             continue;
         };
         if std::mem::replace(&mut packed[index], true) {
@@ -311,23 +198,20 @@ fn pack_controlled(
         let mut start = 0;
         let mut chars = 0;
         for (i, key) in run.iter().enumerate() {
-            if stop() {
-                return None;
-            }
             let next = char_len(&entries[key]);
             if i > start && (i - start >= batch_size || chars + next > max_batch_chars) {
-                push_unit(&run[start..i], chars, None)?;
+                push_unit(&run[start..i], chars);
                 start = i;
                 chars = 0;
             }
             chars += next;
         }
-        push_unit(&run[start..], chars, None)?;
+        push_unit(&run[start..], chars);
     }
     if !current.is_empty() {
         batches.push(current);
     }
-    Some(batches)
+    batches
 }
 
 #[cfg(test)]

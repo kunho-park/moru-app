@@ -7,6 +7,7 @@
   import { laneName } from './laneFiles.svelte';
   import { mapList } from './mapCopy';
   import type { ReviewDesk } from './ReviewDesk.svelte';
+  import RetranslatePrice from './RetranslatePrice.svelte';
   import { reviewCopy } from './reviewCopy';
   import { blocked, changeMessages, issueLines, placeholderParts, shownText } from './reviewText';
   import type { WorkbenchState } from './state.svelte';
@@ -139,8 +140,10 @@
   function onKeydown(event: KeyboardEvent) {
     if (!row || d.busy || wb.dialog || event.defaultPrevented || event.isComposing || event.repeat) return;
     const el = event.target instanceof HTMLElement ? event.target : null;
-    if (el?.closest('textarea,select,input,[contenteditable=true],[role=dialog]')) return;
+    if (el?.closest('textarea,select,input,[contenteditable=true],dialog')) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
+    // Enter presses the button or link that has the focus.
+    if (event.key === 'Enter' && el?.closest('button,a,summary')) return;
 
     const k = event.key.toLowerCase();
     if (event.key === 'Escape' && editing) {
@@ -326,6 +329,7 @@
           <button type="button" class="btn btn-ghost" disabled={!!d.busy} onclick={() => void d.retranslate([row])}>
             <RefreshCw size={14} aria-hidden="true" />{wb.text.retranslate}
           </button>
+          <RetranslatePrice {wb} {d} rows={[row]} />
         {/if}
         {#if rows.length > 1}
           <button type="button" class="btn btn-ghost end" disabled={!!d.busy} onclick={() => skip(1)}>

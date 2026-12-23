@@ -173,7 +173,7 @@
       fileFilter = 'all';
       kindFilter = 'all';
     }
-    const index = d.filtered.findIndex((r) => rowKey(r.id) === key);
+    const index = refinedRows.findIndex((r) => rowKey(r.id) === key);
     if (index >= 0) {
       page = Math.floor(index / size);
       focusIdx = index % size;
@@ -217,7 +217,7 @@
   function onShortcut(event: KeyboardEvent) {
     if (!d?.loaded || d.busy || wb.dialog || event.defaultPrevented || event.isComposing || event.repeat) return;
     const el = event.target instanceof HTMLElement ? event.target : null;
-    if (el?.closest('textarea,select,input:not([type=checkbox]),[contenteditable=true],[role=dialog]')) return;
+    if (el?.closest('textarea,select,input:not([type=checkbox]),[contenteditable=true],dialog')) return;
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
       if (event.key.toLowerCase() === 'z' && d.lastBatch) {
         event.preventDefault();
@@ -238,7 +238,7 @@
       } else if (event.key === 'ArrowUp') {
         event.preventDefault();
         focusIdx = Math.max(0, focusIdx - 1);
-      } else if (event.key === 'Enter' && visible[focusIdx]) {
+      } else if (event.key === 'Enter' && visible[focusIdx] && !el?.closest('button,a,summary')) {
         event.preventDefault();
         d.edit(visible[focusIdx]!);
       }
@@ -508,7 +508,7 @@
               {/if}
 
             {:else if sideTab === 'fixes'}
-              {#if d}<ReviewFixes {wb} desk={d} />{/if}
+              {#if d}<ReviewFixes {wb} desk={d} open={edit} />{/if}
 
             {:else}
               {#if d.batches.length > 0}

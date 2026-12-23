@@ -9,6 +9,7 @@
   import { blocked, changeMessages, occurrences, shownText } from './reviewText';
   import { unifyEdits, type NameGroup } from './reviewNames';
   import { modelName } from './providers';
+  import RetranslatePrice from './RetranslatePrice.svelte';
   import ReviewDiff from './ReviewDiff.svelte';
   import ReviewIssues from './ReviewIssues.svelte';
   let { wb, d, job, mode, close, edit }: { wb: WorkbenchState; d: ReviewDesk; job: Job; mode: ReviewTool | null; close: () => void; edit: (row: ReviewRow) => void } = $props();
@@ -59,7 +60,7 @@
   }
   let edits = $derived(mode === 'unify' ? d.names.flatMap(g => { const head = chosen(g); return head === null ? [] : unifyEdits(g, head); }) : []);
   async function prepare() {
-    if (mode === 'retranslate') await d.retranslate([...d.selection.values()]);
+    if (mode === 'retranslate') await d.retranslate(picked);
     else await d.run('preview', async () => {
       const selected = scoped ? [...d.selection.values()].map(r => r.id) : null;
       if (mode === 'replace' && find) {
@@ -80,7 +81,7 @@
     });
   }
   function fresh() { d.clearDraft(); previewLimit = 12; failureLimit = 12; }
-  let price = $derived(d.priceOf([...d.selection.values()]));
+  let picked = $derived([...d.selection.values()]);
 </script>
 {#if mode === 'replace' || mode === 'term'}
   <section class="tools" aria-label={mode === 'term' ? t.terms : wb.text.replace}>
@@ -114,7 +115,7 @@
       <div class="fields">
         <strong>{wb.text.retranslate} · {wb.number(d.selection.size)} {t.rows}</strong>
         <span class="model" title={model}>{model ? modelName(model) : wb.text.noModel}</span>
-        {#if price}<strong class="n">{wb.quoteText(price)}</strong>{/if}
+        {#if !job.is_mock}<RetranslatePrice {wb} {d} rows={picked} />{/if}
         <button class="control primary commit" disabled={!d.selection.size || !!d.busy || job.is_mock || !model} onclick={prepare}>{wb.text.retranslate}</button>
         <button class="control quiet" disabled={!!d.busy} onclick={close}>{wb.text.cancel}</button>
       </div>

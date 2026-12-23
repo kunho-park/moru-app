@@ -1,5 +1,5 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import { errorText, rowKey, type DesktopClient, type FindingCategory, type MapScene, type Quote, type ReviewBatch, type ReviewPlaces, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
+import { errorDetail, errorText, rowKey, type DesktopClient, type FindingCategory, type MapScene, type Quote, type ReviewBatch, type ReviewPlaces, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
 import { blocked, shownText } from './reviewText';
 import { nameGroups } from './reviewNames';
 
@@ -37,8 +37,9 @@ export class ReviewDesk {
   editing = $state<string | null>(null);
   editText = $state('');
   retranslating = $state.raw<Retranslating | null>(null);
-  /** The price of translating these rows again, shown because it is more than a press may spend unseen. */
-  priced = $state.raw<{ rows: string; quote: Quote } | null>(null);
+  /** What translating these rows again comes to, or why nobody can say. */
+  priced = $state.raw<{ rows: string; quote: Quote | null; problem: string | null } | null>(null);
+  #pricing = 0;
   /** The model the retranslation that made the draft moved to, shown with it. */
   draftSwitched = $state<string | null>(null);
   counts = $derived.by(() => {
@@ -166,17 +167,29 @@ export class ReviewDesk {
       this.add(await this.client.call('review_edit', { id: this.id, edits: rows.map(r => ({ id: r.id, text: r.source_text })) }));
     });
   }
-  /** The price that shows for exactly these rows. */
-  priceOf(rows: readonly ReviewRow[]): Quote | null {
-    return this.priced && this.priced.rows === rowsKey(rows) ? this.priced.quote : null;
+  /** What is known of the price of exactly these rows. */
+  priceOf(rows: readonly ReviewRow[]): { quote: Quote | null; problem: string | null } | null {
+    return this.priced?.rows === rowsKey(rows) ? this.priced : null;
   }
-  /** Translate rows again. More than a press may spend unseen shows its price first, and the next press sends them. */
-  retranslate(rows: ReviewRow[]) {
+  /** Work out what translating `rows` again comes to, for beside the button that does it. */
+  async price(rows: readonly ReviewRow[]): Promise<Quote | null> {
+    const asked = ++this.#pricing;
+    const key = rowsKey(rows);
+    let priced: { quote: Quote | null; problem: string | null };
+    try { priced = { quote: await this.client.call('retranslate_quote', { id: this.id, rows: rows.map(row => row.id) }), problem: null }; }
+    catch (error) { priced = { quote: null, problem: errorDetail(error) }; }
+    if (asked === this.#pricing) this.priced = { rows: key, ...priced };
+    return priced.quote;
+  }
+  /** Translate rows again. What somebody gets a bill for shows its price first, and the next press sends them. `unseen`: what
+   * may be sent without that. */
+  retranslate(rows: ReviewRow[], unseen = (quote: Quote) => quote.pays !== 'money') {
     return this.run('retranslate', async () => {
       const ids = rows.map(r => r.id);
-      const seen = this.priceOf(rows);
-      const quote = seen ?? await this.client.call('retranslate_quote', { id: this.id, rows: ids });
-      if (!seen && quote.asks_first) { this.priced = { rows: rowsKey(rows), quote }; return; }
+      const seen = this.priceOf(rows)?.quote;
+      const quote = seen ?? await this.price(rows);
+      if (!quote) throw new Error(this.priceOf(rows)?.problem ?? '');
+      if (!seen && !unseen(quote)) return;
       this.retranslating = { rows: rows.length, done: null, started: Date.now(), control: null, stopping: false, switched: null };
       try {
         const price = { capUsd: quote.cap_usd, unpriced: quote.unpriced !== null };
@@ -189,7 +202,7 @@ export class ReviewDesk {
         const switched = this.retranslating?.switched ?? null;
         this.stage(preview);
         this.draftSwitched = switched;
-      } finally { this.retranslating = null; }
+      } finally { this.retranslating = null; this.priced = null; }
     });
   }
   /** Ends the run early; it still returns what it finished. */

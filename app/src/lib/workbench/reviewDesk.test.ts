@@ -73,11 +73,11 @@ test('a row is of the mod that names itself, and a map’s rows are in the scene
   expect((['ko', 'en'] as const).map(locale => sceneName(d.scenes[0]!, locale))).toEqual(['표지판 · 네더 · 9 64 9', 'Signs · Nether · 9 64 9']);
 });
 
-test('translating rows again asks for more than a press may spend by showing the price first', async () => {
-  const { desk: d, calls } = desk(rows, { ...cheap, cap_usd: 12, asks_first: true });
+test('translating rows again shows what it costs before anything is sent', async () => {
+  const { desk: d, calls } = desk(rows, { ...cheap, pays: 'money', cap_usd: 12 });
   const sent = () => calls.filter(call => call.command === 'review_retranslate').map(call => call.args.price);
   await d.retranslate([rows[0]!, rows[1]!]);
-  expect([sent(), d.priceOf([rows[1]!, rows[0]!])?.cap_usd]).toEqual([[], 12]);
+  expect([sent(), d.priceOf([rows[1]!, rows[0]!])?.quote?.cap_usd]).toEqual([[], 12]);
   // Other rows cost something else: their price shows before they go.
   await d.retranslate([rows[2]!]);
   expect([sent(), d.priceOf([rows[0]!, rows[1]!])]).toEqual([[], null]);
@@ -121,6 +121,7 @@ test('a retranslation shows the model its chain moved to, then keeps it with the
     },
   } as unknown as DesktopClient;
   const d = new ReviewDesk(client, 'job-1');
+  await d.price([rows[0]!, rows[1]!]);
   await d.retranslate([rows[0]!, rows[1]!]);
   expect(during).toBe('openai/gpt-6-luna');
   expect(d.retranslating).toBeNull();

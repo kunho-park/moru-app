@@ -6,6 +6,7 @@
   import { laneName } from './laneFiles.svelte';
   import { mapList, sceneName } from './mapCopy';
   import type { ReviewDesk } from './ReviewDesk.svelte';
+  import RetranslatePrice from './RetranslatePrice.svelte';
   import ReviewIssues from './ReviewIssues.svelte';
   import { reviewCopy } from './reviewCopy';
   import { placeholderParts, shownText } from './reviewText';
@@ -248,6 +249,7 @@
                     onclick={() => void d.retranslate([r])}>
                     <RefreshCw size={14} aria-hidden="true" />{wb.text.retranslate}
                   </button>
+                  {#if !job.is_mock}<RetranslatePrice {wb} {d} rows={[r]} />{/if}
                   <button type="button" class="btn btn-sm btn-ghost" disabled={!!d.busy} onclick={() => void d.keepSource([r])}>
                     {t.keepSource}
                   </button>

@@ -5,6 +5,7 @@ import {
   type LeftOut, type Scope, type ScopeUnit, type Withheld,
 } from './ipc';
 import { usualPreset, type ChatRunOf } from './flow';
+import { fmt } from './flowCopy';
 import { unreadableChunks } from './mapCopy';
 import { isNamed, matchingPacks } from './packIntent';
 import { isLocalProvider } from './providers';
@@ -313,7 +314,7 @@ export async function runTool(wb: WorkbenchState, turn: Turn, card: ToolCard): P
 async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<ToolReply> {
   const t = chatCopy(wb.locale);
   const args = card.args;
-  const count = (word: ChatWord, n: number) => t[word].replace('{n}', wb.number(n));
+  const count = (word: ChatWord, n: number) => fmt(t[word], { n: wb.number(n) });
   const jobId = turn.job;
   const job = jobId ? wb.jobs.find(item => item.id === jobId) ?? null : null;
   // Checked again right before an action that waited on something else first.
@@ -528,8 +529,9 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       if (!rows.length) return failed('No rows match.');
       const before = desk.draft;
       wb.doCommand('review');
-      await desk.retranslate(rows);
-      const price = desk.priceOf(rows);
+      // A message may spend what `asks_first` allows.
+      await desk.retranslate(rows, quote => !quote.asks_first);
+      const price = desk.priceOf(rows)?.quote;
       if (price) {
         card.summary = wb.quoteText(price);
         for (const row of rows) desk.select(row, true);
@@ -693,7 +695,7 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
         if (!await wb.leaveOut(scope)) return failed(wb.notice?.detail ?? 'The choice was not kept.');
         left = wb.checked?.left_out;
       }
-      card.summary = wb.text.leftOut.replace('{n}', wb.number(left?.lines ?? 0));
+      card.summary = fmt(wb.text.leftOut, { n: wb.number(left?.lines ?? 0) });
       return done({ left_out: left, lines_to_translate: job ? undefined : wb.checked?.pending });
     }
     default:
@@ -722,7 +724,7 @@ function checked(wb: WorkbenchState, card: ToolCard): ToolReply {
   const scan = wb.checked;
   if (!scan) return failed(wb.notice?.detail ?? 'The pack was attached but its check did not finish.');
   const t = chatCopy(wb.locale);
-  card.summary = [wb.folderName, t.lines.replace('{n}', wb.number(scan.entries)), t.left.replace('{n}', wb.number(scan.pending))].join(' · ');
+  card.summary = [wb.folderName, fmt(t.lines, { n: wb.number(scan.entries) }), fmt(t.left, { n: wb.number(scan.pending) })].join(' · ');
   return done({ pack: packFacts(wb), check: checkFacts(scan) });
 }
 
@@ -797,10 +799,10 @@ export function cardDetail(wb: WorkbenchState, card: ToolCard): string | null {
     case 'attach_pack': return wb.launchers?.instances.find(pack => pack.id === args.pack_id)?.name ?? null;
     case 'check_pack': return args.source || args.target ? `${args.source ?? wb.pair.source} → ${args.target ?? wb.pair.target}` : null;
     case 'list_rows': return [filter, quote(args.query)].filter(Boolean).join(' · ') || null;
-    case 'propose_edits': return Array.isArray(args.edits) ? t.lines.replace('{n}', wb.number(args.edits.length)) : null;
+    case 'propose_edits': return Array.isArray(args.edits) ? fmt(t.lines, { n: wb.number(args.edits.length) }) : null;
     case 'propose_replace': return `${quote(args.find)} → ${quote(args.replacement) ?? quote(args.term)}`;
     case 'retranslate_rows': case 'ai_review':
-      return Array.isArray(args.rows) ? t.lines.replace('{n}', wb.number(args.rows.length)) : filter;
+      return Array.isArray(args.rows) ? fmt(t.lines, { n: wb.number(args.rows.length) }) : filter;
     case 'add_term': return `${quote(args.source)} → ${quote(args.target)}`;
     case 'pack_contents': return quote(args.query);
     case 'leave_out': return [

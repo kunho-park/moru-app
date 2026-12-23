@@ -1,14 +1,14 @@
 <script lang="ts">
   import { ChevronDown, ChevronRight, Pencil } from '@lucide/svelte';
   import { SvelteSet } from 'svelte/reactivity';
-  import { rowKey } from './ipc';
+  import { rowKey, type ReviewRow } from './ipc';
   import type { Category, ReviewDesk } from './ReviewDesk.svelte';
   import ReviewDiff from './ReviewDiff.svelte';
   import { reviewCopy } from './reviewCopy';
   import { fixReason, shownText } from './reviewText';
   import type { WorkbenchState } from './state.svelte';
 
-  let { wb, desk }: { wb: WorkbenchState; desk: ReviewDesk } = $props();
+  let { wb, desk, open }: { wb: WorkbenchState; desk: ReviewDesk; open: (row: ReviewRow) => void } = $props();
   let t = $derived(reviewCopy(wb.locale));
   const closed = new SvelteSet<Category>();
   /** Groups shown to their last line; the others show their first few. */
@@ -34,7 +34,7 @@
           {#each whole.has(category) ? rows : rows.slice(0, first) as row (rowKey(row.id))}
             {@const reason = row.corrected && fixReason(row.corrected, t[category])}
             <li>
-              <button type="button" class="open-row" title={row.id.file} onclick={() => desk.edit(row)}>
+              <button type="button" class="open-row" title={row.id.file} aria-label={`${wb.text.edit} · ${row.id.key}`} onclick={() => open(row)}>
                 <code>{row.id.key}</code><Pencil size={13} aria-hidden="true" />
               </button>
               <ReviewDiff before={row.corrected?.before ?? null} after={shownText(row) ?? ''} beforeLabel={wb.text.before} afterLabel={wb.text.after} stacked />

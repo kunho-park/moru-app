@@ -417,6 +417,7 @@ clear @s paper{display:{Name:'\"Coin\"'}}";
     for text in ["@a", "#동전", "*"] {
         assert_eq!(refusal(text), Some(Refusal::ReadsAsCode), "{text}");
     }
+    assert_eq!(refusal(" "), Some(Refusal::Unwritable));
     assert_eq!(refusal("동전\n남음"), Some(Refusal::LineBreak));
     assert_eq!(
         refusal(&"가".repeat(41)),

@@ -1077,6 +1077,15 @@ fn chat_commands_keep_their_selectors_and_stay_on_one_line() {
             fits
         );
     }
+    // The game reads no function with a `say` that says nothing.
+    let world = small(3465, "1.20.1", "", "say Follow me");
+    let copy = copy_to(&world.root, &world.out, "copy", |_, _| Some(" ".to_owned()));
+    let function = copy.path.join("datapacks/p/data/p/functions/f.mcfunction");
+    let function = std::fs::read_to_string(function).unwrap();
+    assert_eq!(
+        (function.as_str(), copy.refused.len()),
+        ("say Follow me", 1)
+    );
 }
 
 fn sign(lines: [&str; 4]) -> String {

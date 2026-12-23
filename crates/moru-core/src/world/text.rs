@@ -825,6 +825,8 @@ pub(super) fn check(class: Class, source: &str, text: &str) -> Option<Refusal> {
         {
             Some(Refusal::LineBreak)
         }
+        // Without it the command isn't one, and neither is its function.
+        Class::Holder | Class::Chat if text.trim().is_empty() => Some(Refusal::Unwritable),
         // A selector, a name no list shows, everyone.
         Class::Holder if text.trim_start().starts_with(['@', '#']) || text.trim() == "*" => {
             Some(Refusal::ReadsAsCode)

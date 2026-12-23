@@ -351,17 +351,17 @@ const MENTIONED: f64 = 0.4;
 // Counted on whole runs of a quest pack and a map with today's models.
 /// What a call of each part carries beside its rows, in tokens: its
 /// instructions with the brief.
-const TRANSLATE_PROMPT: f64 = 2_300.0;
+const TRANSLATE_PROMPT: f64 = 2_700.0;
 const TERMS_PROMPT: f64 = 1_600.0;
-const REVIEW_PROMPT: f64 = 2_000.0;
+const REVIEW_PROMPT: f64 = 2_400.0;
 /// The brief: its instructions and at most this much of the pack in, a page
 /// out.
 const BRIEF_PROMPT: f64 = 900.0;
-const BRIEF_SAMPLE: f64 = 2_900.0;
+const BRIEF_SAMPLE: f64 = 4_500.0;
 const BRIEF: f64 = 1_300.0;
 /// One candidate of a curation with its samples, and its name with why.
 const CANDIDATE: f64 = 95.0;
-const TERM_ANSWER: f64 = 31.0;
+const TERM_ANSWER: f64 = 36.0;
 /// A settled name in the table that is read over, and what comes back of it:
 /// a few in a hundred get another name.
 const READ_OVER: f64 = 40.0;
@@ -379,9 +379,9 @@ const READ: f64 = 50.0;
 const PONDERED: f64 = 2_300.0;
 /// Rows a check flags after translating, and rows a full review corrects.
 const FLAGGED: f64 = 0.06;
-const CORRECTED: f64 = 0.05;
-/// The reason that comes with a correction.
-const REASON: f64 = 25.0;
+const CORRECTED: f64 = 0.12;
+/// What comes with a correction: the wrong words and the reason.
+const REASON: f64 = 90.0;
 /// Rows that are translated again.
 const REDONE: f64 = 0.015;
 /// Names in a hundred that reviewers or rows call differently.
@@ -390,8 +390,9 @@ const DISPUTED: f64 = 0.02;
 const LOOSE_ROWS: f64 = 12.0;
 /// Of the thinking a level allows, what a call uses.
 const THOUGHT: f64 = 0.35;
-/// Repairs and second tries of a translation, over its first ones.
-const REPAIRS: f64 = 1.08;
+/// Repairs, second tries and calls that go out half full so that names come
+/// first, over the full ones.
+const REPAIRS: f64 = 1.15;
 /// How much dearer than expected a run may turn out before its cap ends it.
 const AT_MOST: f64 = 2.0;
 

@@ -287,18 +287,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         .transpose()?;
     let out = args.out.clone().unwrap_or_else(|| job.dir.join("export"));
     let generated = (!map && outcome.has_result())
-        .then(|| {
-            moru_translate::export(
-                &record,
-                &out.to_string_lossy(),
-                Some(memory.as_ref().map_or_else(
-                    || moru_translate::glossary_version(terms.rules()),
-                    |m| m.glossary_version().to_owned(),
-                )),
-                &outcome.entries,
-                &files,
-            )
-        })
+        .then(|| moru_translate::export(&job, &out.to_string_lossy(), &files))
         .transpose()
         .map_err(|e| e.to_string())?;
 

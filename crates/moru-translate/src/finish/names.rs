@@ -12,6 +12,7 @@ use super::agreed::Agreed;
 use super::pass::Renaming;
 use super::prompts::{Choice, Question};
 use super::sheet::Sheet;
+use crate::review::together::Names;
 use crate::sources::StaticTerms;
 use crate::terms::curate::rendering;
 
@@ -99,11 +100,13 @@ impl Book {
 
 /// The names somebody has to decide: those of `wanted` that would change
 /// something, and those the rows call by several names. Not the ones that
-/// are settled elsewhere or were `asked` about before.
+/// are settled elsewhere or were `asked` about before. What a map could not
+/// tell from its other names (`together`) is no choice.
 pub(super) fn questions(
     sheet: &Sheet<'_>,
     book: &Book,
     agreed: &Agreed<'_>,
+    together: &Names,
     wanted: &[Renaming],
     asked: &HashSet<String>,
 ) -> Vec<Question> {
@@ -170,7 +173,15 @@ pub(super) fn questions(
                     reasons: Vec::new(),
                 });
             }
+            let row = &sheet.rows[*first];
+            let id = row.name.is_some().then(|| row.id());
             for (rendering, reasons) in options {
+                if id.as_ref().is_some_and(|id| {
+                    let named = std::iter::once((id, rendering.as_str()));
+                    !together.conflicts(named).is_empty()
+                }) {
+                    continue;
+                }
                 choices
                     .entry(rendering.clone())
                     .or_insert_with(|| Choice {

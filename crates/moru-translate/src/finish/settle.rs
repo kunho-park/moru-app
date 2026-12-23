@@ -86,11 +86,15 @@ impl Desk<'_, '_> {
     }
 
     /// Settle for good: a row nothing was accepted for keeps the text it had,
-    /// or takes the best that breaks nothing. One with neither keeps its
-    /// source.
+    /// its things called as they are now, or takes the best that breaks
+    /// nothing. One with neither keeps its source.
     pub fn close(&self, pass: &Pass) -> Settled {
         let mut settled = self.settle(pass, ROUNDS);
         for (row, refused) in std::mem::take(&mut settled.refused) {
+            if let Some(Ok(change)) = self.renaming(row) {
+                settled.changes.insert(row, change);
+                continue;
+            }
             if self.sheet.rows[row].delivered().is_none()
                 && let Some((text, warnings)) = refused.usable.clone()
             {
@@ -244,68 +248,72 @@ impl Desk<'_, '_> {
         if self.renames.is_empty() {
             return;
         }
-        for (at, row) in self.sheet.rows.iter().enumerate() {
-            let Some(text) = row.delivered().filter(|_| row.open) else {
-                continue;
-            };
+        for at in 0..self.sheet.rows.len() {
             if settled.changes.contains_key(&at) || settled.refused.contains_key(&at) {
                 continue;
             }
-            // On a map only what stands beside the names follows them: an
-            // equal text elsewhere may be about something else.
-            let things = self.renames.in_line(row.key, row.source());
-            let things: Vec<&Renamed> = things
-                .into_iter()
-                .filter(|thing| !text.contains(thing.to.as_str()))
-                .filter(|thing| {
-                    !self.sheet.map || clean_text(row.source()) != thing.name || row.name.is_some()
-                })
-                .collect();
-            if things.is_empty() {
-                continue;
-            }
-            let new = self.with_names(at, text.to_owned());
-            if new != text {
-                let result = self.weigh(at, new, FindingCategory::Terminology, None);
-                match result {
-                    Ok(change) => {
-                        settled.changes.insert(at, change);
-                    }
-                    Err(refused) if !self.sheet.map => {
-                        settled.refused.insert(at, refused);
-                    }
-                    Err(_) => {}
+            match self.renaming(at) {
+                Some(Ok(change)) => {
+                    settled.changes.insert(at, change);
                 }
-                continue;
-            }
-            // Nothing in it is surely the old name. The checks know whether
-            // the line surely means the thing at all.
-            let missing: Vec<String> = self
-                .judged(at)
-                .into_iter()
-                .flat_map(|verdict| verdict.doubts)
-                .filter(|doubt| match &doubt.kind {
-                    Kind::Flaw(flaw) => {
-                        flaw.kind == FlawKind::Term
-                            && things.iter().any(|thing| flaw.about.contains(&thing.to))
-                    }
-                    Kind::Check(_) => false,
-                })
-                .map(|doubt| doubt.message)
-                .collect();
-            if !missing.is_empty() && !self.sheet.map {
-                settled.refused.insert(
-                    at,
-                    Refused {
-                        tried: Some(text.to_owned()),
-                        why: missing,
-                        category: FindingCategory::Terminology,
-                        reason: None,
-                        usable: None,
-                    },
-                );
+                Some(Err(refused)) => {
+                    settled.refused.insert(at, refused);
+                }
+                None => {}
             }
         }
+    }
+
+    /// The row's text with its things called as they are now; `None` when
+    /// that changes nothing.
+    fn renaming(&self, at: usize) -> Option<Result<Change, Refused>> {
+        let row = &self.sheet.rows[at];
+        let map = self.sheet.map;
+        let text = row.delivered().filter(|_| row.open)?;
+        // On a map only what stands beside the names follows them: an equal
+        // text elsewhere may be about something else.
+        let things: Vec<&Renamed> = self
+            .renames
+            .in_line(row.key, row.source())
+            .into_iter()
+            .filter(|thing| !text.contains(thing.to.as_str()))
+            .filter(|thing| !map || row.name.is_some() || clean_text(row.source()) != thing.name)
+            .collect();
+        if things.is_empty() {
+            return None;
+        }
+        let new = self.with_names(at, text.to_owned());
+        if new != text {
+            let result = self.weigh(at, new, FindingCategory::Terminology, None);
+            return Some(result).filter(|result| result.is_ok() || !map);
+        }
+        if map {
+            return None;
+        }
+        // Nothing in it is surely the old name. The checks know whether the
+        // line surely means the thing at all.
+        let why: Vec<String> = self
+            .judged(at)?
+            .doubts
+            .into_iter()
+            .filter(|doubt| match &doubt.kind {
+                Kind::Flaw(flaw) => {
+                    flaw.kind == FlawKind::Term
+                        && things.iter().any(|thing| flaw.about.contains(&thing.to))
+                }
+                Kind::Check(_) => false,
+            })
+            .map(|doubt| doubt.message)
+            .collect();
+        (!why.is_empty()).then(|| {
+            Err(Refused {
+                tried: Some(text.to_owned()),
+                why,
+                category: FindingCategory::Terminology,
+                reason: None,
+                usable: None,
+            })
+        })
     }
 
     /// Rows with no text the game could show, which nobody corrected.

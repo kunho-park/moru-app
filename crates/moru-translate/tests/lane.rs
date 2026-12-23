@@ -12,6 +12,7 @@ use indexmap::IndexMap;
 use moru_core::glossary::store::RunGlossary;
 use moru_core::glossary::{LangPair, TermOrigin, TermRule};
 use moru_core::lock::{Lock, Origin};
+use moru_core::output::{self, GenerationResult, OutputConfig};
 use moru_core::scanner::Scanner;
 use moru_translate::job::{
     JobDir, JobRecord, JobState, PauseReason, identity, now_ms, source_digest,
@@ -21,8 +22,9 @@ use moru_translate::model::{echo, user_fields};
 use moru_translate::prompt::{Messages, SpeechLevel, TermStyle};
 use moru_translate::review::{Review, ReviewFilter, RowId};
 use moru_translate::{
-    Budget, EntryStatus, JobControl, JobOptions, JobRun, Lane, LaneConfig, LaneEvent, LaneFile,
-    Reply, ScriptedModel, StaticTerms, Stop, TmMemory, TransportPolicy, lane_files, run_job,
+    Budget, EntryResult, EntryStatus, JobControl, JobOptions, JobRun, Lane, LaneConfig, LaneEvent,
+    LaneFile, Reply, ScriptedModel, StaticTerms, Stop, TmMemory, TransportPolicy, lane_files,
+    run_job,
 };
 use serde_json::{Value, json};
 
@@ -54,6 +56,20 @@ fn user_messages(model: &ScriptedModel) -> Vec<String> {
         .iter()
         .map(|request| moru_translate::model::messages_of(request).user)
         .collect()
+}
+
+/// What a lane made of `files` as the pack they go into.
+fn write_pack(
+    record: &JobRecord,
+    out: &Path,
+    entries: &[EntryResult],
+    files: &[LaneFile],
+) -> GenerationResult {
+    let mut config = OutputConfig::new(&record.modpack, &out.to_string_lossy());
+    config.source_locale.clone_from(&record.source);
+    config.target_locale.clone_from(&record.target);
+    let outputs = moru_translate::file_outputs(entries, files, &record.model);
+    output::generate(&config, &outputs).unwrap()
 }
 
 /// The entry keys a translate request carried.
@@ -1173,20 +1189,13 @@ async fn memory_hits_skip_the_model_and_reach_the_lock() {
     );
 
     let out = dir.path().join("out");
-    let generated = moru_translate::export(
-        &new_job(
-            dir.path(),
-            "ko_kr",
-            "anthropic/claude-sonnet-4-5",
-            plain_options(),
-        )
-        .record,
-        &out.to_string_lossy(),
-        Some(memory.glossary_version().to_owned()),
-        &outcome.entries,
-        &lane_files,
-    )
-    .unwrap();
+    let job = new_job(
+        dir.path(),
+        "ko_kr",
+        "anthropic/claude-sonnet-4-5",
+        plain_options(),
+    );
+    let generated = write_pack(&job.record, &out, &outcome.entries, &lane_files);
     assert!(generated.left_out.is_empty(), "{:?}", generated.left_out);
     let lock = Lock::read(Path::new(generated.lock_path.as_deref().unwrap())).unwrap();
     let origins: HashMap<String, Origin> = lock
@@ -1426,14 +1435,7 @@ async fn a_partial_korean_pack_only_sends_missing_or_untranslated_entries() {
     let out = temp.path().join("exports");
     let mut record = new_job(temp.path(), "ko_kr", "test/korean", plain_options()).record;
     record.modpack = pack.to_str().unwrap().to_owned();
-    let generated = moru_translate::export(
-        &record,
-        out.to_str().unwrap(),
-        None,
-        &outcome.entries,
-        &files,
-    )
-    .unwrap();
+    let generated = write_pack(&record, &out, &outcome.entries, &files);
     assert!(generated.left_out.is_empty(), "{:?}", generated.left_out);
     assert_eq!(generated.override_files.len(), 1);
     let merged: Value =
@@ -1766,17 +1768,11 @@ async fn an_answer_the_writer_still_refuses_is_failed_and_never_remembered() {
     // The export carries the page that holds and names the one that doesn't.
     let job = new_job(temp.path(), "ko_kr", "test/korean", plain_options());
     let out = temp.path().join("out");
-    let generated = moru_translate::export(
-        &JobRecord {
-            modpack: temp.path().to_string_lossy().into_owned(),
-            ..job.record.clone()
-        },
-        &out.to_string_lossy(),
-        None,
-        &outcome.entries,
-        &files,
-    )
-    .unwrap();
+    let record = JobRecord {
+        modpack: temp.path().to_string_lossy().into_owned(),
+        ..job.record.clone()
+    };
+    let generated = write_pack(&record, &out, &outcome.entries, &files);
     assert_eq!(generated.override_files.len(), 1);
     let written: Value =
         serde_json::from_slice(&fs::read(&generated.override_files[0]).unwrap()).unwrap();

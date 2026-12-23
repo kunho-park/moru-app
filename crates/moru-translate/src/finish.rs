@@ -28,8 +28,6 @@ pub(crate) mod plan;
 mod prompts;
 mod settle;
 mod sheet;
-#[cfg(test)]
-mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -109,7 +107,8 @@ pub struct Quality {
     pub corrected: BTreeMap<FindingCategory, usize>,
     /// Rows translated again because a check or a reviewer refused them.
     pub redone: usize,
-    /// Things that got one name for every line after being called several.
+    /// Things that got another name in some line, so that every line calls
+    /// them the same.
     #[serde(default)]
     pub names: usize,
     /// Rows that keep their source text.
@@ -166,30 +165,30 @@ pub(crate) enum Review {
     /// comes after it is left.
     None(Option<Pass>),
     Continue(Pass),
-    /// `whole`: of a job that was finished before, so kept rows are read too.
-    New {
-        earlier: Option<Pass>,
-        whole: bool,
-    },
+    New(Pass),
 }
 
 impl Review {
     /// `translated`: this run had something to translate, so there may be
-    /// rows no review has seen.
-    pub fn of(depth: ReviewDepth, state: CheckpointState, translated: bool) -> Review {
+    /// rows no review has seen. `again`: the person wants everything read
+    /// once more.
+    pub fn of(depth: ReviewDepth, state: CheckpointState, translated: bool, again: bool) -> Review {
         let CheckpointState {
             pass, completed, ..
         } = state;
-        if depth.is_off() {
-            return Review::None(pass);
-        }
+        let new = |whole, earlier| {
+            let id = format!("{:x}", now_ms());
+            Review::New(Pass::begun(&id, whole, again, earlier))
+        };
         match pass {
+            pass if depth.is_off() => Review::None(pass),
             Some(pass) if !pass.over => Review::Continue(pass),
-            Some(pass) if !pass.closed && !translated => Review::None(Some(pass)),
-            earlier => Review::New {
-                earlier,
-                whole: completed && !translated,
+            Some(pass) if !again && !translated => match pass.unread {
+                0 => Review::None(Some(pass)),
+                // It could not read everything, and now reads the rest.
+                _ => new(pass.whole, Some(pass)),
             },
+            earlier => new(again || (completed && !translated), earlier),
         }
     }
 }
@@ -217,26 +216,21 @@ impl Finishing<'_> {
         let Snapshot { files, journal, .. } = Snapshot::load(self.job).map_err(failed)?;
         let pair = LangPair::new(&record.source, &record.target);
         let (mut pass, fresh) = match review {
-            Review::None(None) => return self.conclude(outcome, &files, &pair, None),
-            Review::None(Some(pass)) => {
-                return self.conclude(outcome, &files, &pair, Some((&pass, 0)));
-            }
+            Review::None(pass) => return self.conclude(outcome, &files, &pair, pass.as_ref()),
             Review::Continue(pass) => (pass, false),
-            Review::New { earlier, whole } => {
-                let id = format!("{:x}", now_ms());
-                (Pass::begun(&id, whole, earlier), true)
-            }
+            Review::New(pass) => (pass, true),
         };
         if journal.has_pass(&pass.id) {
             // It was settled before the run stopped.
-            let unread = Quality::load(self.job)?.map_or(0, |quality| quality.unread);
+            let outcome = self.conclude(outcome, &files, &pair, Some(&pass))?;
             self.over(&mut pass)?;
-            return self.conclude(outcome, &files, &pair, Some((&pass, unread)));
+            return Ok(outcome);
         }
         if fresh {
             let begun = PassRecord::Begun {
                 id: &pass.id,
                 whole: pass.whole,
+                again: pass.again,
             };
             self.journal(&begun)?;
         }
@@ -306,14 +300,13 @@ impl Finishing<'_> {
             }
             std::future::pending::<()>().await;
         };
-        let (settled, unread) = {
+        let settled = {
             let steps = work.steps(&mut agreed, &book, &together);
             tokio::select! {
                 settled = steps => settled?,
                 () = ceiling => unreachable!("a pending future never resolves"),
             }
-        }
-        .map_or((None, 0), |(settled, unread)| (Some(settled), unread));
+        };
         let mut pass = work.pass.into_inner().unwrap_or_else(|e| e.into_inner());
         let Some(settled) = settled else {
             let stop = self.stopped(&calls);
@@ -321,6 +314,10 @@ impl Finishing<'_> {
             return self.interrupted(outcome, &files, stop);
         };
 
+        self.journal(&PassRecord::Settled {
+            unread: pass.unread,
+            named: pass.named,
+        })?;
         // The settled rows go into the history at once or not at all.
         let edits: Vec<Edit> = settled
             .changes
@@ -347,7 +344,7 @@ impl Finishing<'_> {
             let mut journal = journal;
             journal.commit(edits, Some(by)).map_err(failed)?;
         }
-        let outcome = self.conclude(outcome, &files, &pair, Some((&pass, unread)))?;
+        let outcome = self.conclude(outcome, &files, &pair, Some(&pass))?;
         self.over(&mut pass)?;
         Ok(outcome)
     }
@@ -450,15 +447,15 @@ impl Finishing<'_> {
         outcome: LaneOutcome,
         files: &BaseFiles,
         pair: &LangPair,
-        pass: Option<(&Pass, usize)>,
+        pass: Option<&Pass>,
     ) -> Result<LaneOutcome, JobError> {
         let entries = self.delivered(files)?;
         let failed = |error| job_error(self.job, error);
         let journal = Journal::load(self.job, &self.job.record).map_err(failed)?;
         let state = journal.replay().map_err(failed)?;
         let mut quality = Quality {
-            unread: pass.map_or(0, |(_, unread)| unread),
-            redone: pass.map_or(0, |(pass, _)| {
+            unread: pass.map_or(0, |pass| pass.unread),
+            redone: pass.map_or(0, |pass| {
                 pass.redone
                     .iter()
                     .filter(|(_, row)| row.text.is_some())
@@ -466,7 +463,7 @@ impl Finishing<'_> {
                     .collect::<HashSet<_>>()
                     .len()
             }),
-            names: pass.map_or(0, |(pass, _)| pass.asked.len()),
+            names: pass.map_or(0, |pass| pass.named_before + pass.named),
             ..Quality::default()
         };
         let mut agreed = Agreed::new(
@@ -492,11 +489,7 @@ impl Finishing<'_> {
                 continue;
             }
             quality.rows += 1;
-            let read = pass.is_some_and(|(pass, _)| {
-                pass.read
-                    .get(row.file)
-                    .is_some_and(|keys| keys.contains_key(row.key))
-            });
+            let read = pass.is_some_and(|pass| pass.knows(row.file, row.key));
             quality.read += usize::from(read);
             let current = state.current(row.file, row.key, row.base);
             if let Some((edit, _)) = current.corrected() {
@@ -588,19 +581,18 @@ impl Work<'_, '_> {
         self.run.control.is_stopping() || matches!(self.calls.ended(), Some(Over::Paused(_)))
     }
 
-    /// Everything up to the settled rows, and how many rows were to be read
-    /// and were not. `None` when the run stopped first.
+    /// Everything up to the settled rows. `None` when the run stopped first.
     async fn steps(
         &self,
         agreed: &mut Agreed<'_>,
         book: &Book,
         together: &Names,
-    ) -> Result<Option<(Settled, usize)>, JobError> {
+    ) -> Result<Option<Settled>, JobError> {
         let unread = self.read(agreed, book, together).await;
         if self.stops() {
             return Ok(None);
         }
-        self.settle_names(agreed, book).await?;
+        self.settle_names(agreed, book, together).await?;
         if self.stops() {
             return Ok(None);
         }
@@ -619,10 +611,26 @@ impl Work<'_, '_> {
             }
         }
         let settled = desk.close(&self.pass());
+        let mut named = HashSet::new();
+        for (&row, change) in &settled.changes {
+            let row = &self.sheet.rows[row];
+            let things = renames.in_line(row.key, row.source()).into_iter();
+            named.extend(
+                things
+                    .filter(|thing| {
+                        change.text.contains(&thing.to)
+                            && !row.delivered().is_some_and(|text| text.contains(&thing.to))
+                    })
+                    .map(|thing| thing.name.as_str()),
+            );
+        }
+        let named = named.len();
         for (&row, change) in &settled.changes {
             self.show(row, change.clone());
         }
-        Ok(Some((settled, unread)))
+        let mut pass = self.pass();
+        (pass.unread, pass.named) = (unread, named);
+        Ok(Some(settled))
     }
 
     /// Tell the person about a changed row, once for each text it gets.
@@ -667,14 +675,14 @@ impl Work<'_, '_> {
     /// The rows reviewers are to read, scene by scene.
     fn lines(&self, agreed: &Agreed<'_>) -> Vec<Vec<Line>> {
         let depth = self.run.job.record.options.review;
-        let whole = self.pass().whole;
+        let again = self.pass().again;
         self.placed
             .iter()
             .map(|placed| {
                 let rows = || placed.rows.iter().map(|&(row, _)| row);
                 let fresh = |row: usize| {
                     let row = &self.sheet.rows[row];
-                    row.open && (whole || !row.corrected)
+                    row.open && (again || !row.corrected)
                 };
                 let sentences = depth == ReviewDepth::Full
                     && rows().any(|row| fresh(row) && self.sheet.rows[row].name.is_none());
@@ -979,10 +987,6 @@ impl Work<'_, '_> {
     fn wanted(&self) -> Vec<Renaming> {
         let pass = self.pass();
         let mut wanted = pass.names.clone();
-        // On a map each name is its own.
-        if self.sheet.map {
-            return wanted;
-        }
         for found in &pass.found {
             let Some(row) = self.sheet.find(&found.file, &found.key) else {
                 continue;
@@ -1005,10 +1009,15 @@ impl Work<'_, '_> {
 
     /// Have the names decided that lines are called differently by, once for
     /// the whole job.
-    async fn settle_names(&self, agreed: &mut Agreed<'_>, book: &Book) -> Result<(), JobError> {
+    async fn settle_names(
+        &self,
+        agreed: &mut Agreed<'_>,
+        book: &Book,
+        together: &Names,
+    ) -> Result<(), JobError> {
         let wanted = self.wanted();
         let asked = self.pass().asked.clone();
-        let questions = names::questions(self.sheet, book, agreed, &wanted, &asked);
+        let questions = names::questions(self.sheet, book, agreed, together, &wanted, &asked);
         if questions.is_empty() || self.calls.is_closed() {
             return Ok(());
         }

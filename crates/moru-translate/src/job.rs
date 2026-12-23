@@ -18,8 +18,9 @@
 //! `remote_end` (slow mode, [`crate::slow`]: a submission to the provider's
 //! batch endpoint journaled before it goes out, the batch id the provider
 //! gave it, and how it ended — one without an end may be out and billed; a
-//! collected one carries what it cost), `pass`, `read`, `redone` and
-//! `pass_end` (the review, [`crate::finish`]) and `end` (the run stopped).
+//! collected one carries what it cost), `pass`, `read`, `redone`,
+//! `settled` and `pass_end` (the review, [`crate::finish`]) and `end` (the
+//! run stopped).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -1949,7 +1950,7 @@ impl Checkpoint {
                     }
                     state.terms.extend(line);
                 }
-                Some("pass" | "read" | "redone" | "pass_end") => {
+                Some("pass" | "read" | "redone" | "settled" | "pass_end") => {
                     Pass::replay(&mut state.pass, record);
                 }
                 Some("end")

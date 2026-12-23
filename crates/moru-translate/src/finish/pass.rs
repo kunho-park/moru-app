@@ -63,8 +63,13 @@ pub(crate) struct Redone {
 
 /// A step of a review, as it is journaled.
 pub(crate) enum PassRecord<'a> {
-    /// `whole`: it reads the kept rows too, not only the run's own.
-    Begun { id: &'a str, whole: bool },
+    /// `whole`: it reads the kept rows too, not only the run's own. `again`:
+    /// also what was read before.
+    Begun {
+        id: &'a str,
+        whole: bool,
+        again: bool,
+    },
     /// One call's answer.
     Read {
         rows: &'a ReadRows,
@@ -73,6 +78,9 @@ pub(crate) enum PassRecord<'a> {
     },
     /// One call of a round of redoing.
     Redone { round: u8, rows: &'a [Redone] },
+    /// Every row is settled; next they go into the job's review. How many
+    /// rows were to be read and were not, and how many things got one name.
+    Settled { unread: usize, named: usize },
     /// Everything it settled is in the job's review and result.
     Over { id: &'a str },
 }
@@ -83,13 +91,16 @@ impl PassRecord<'_> {
             PassRecord::Begun { .. } => "pass",
             PassRecord::Read { .. } => "read",
             PassRecord::Redone { .. } => "redone",
+            PassRecord::Settled { .. } => "settled",
             PassRecord::Over { .. } => "pass_end",
         }
     }
 
     pub(crate) fn fields(&self) -> Value {
         match self {
-            PassRecord::Begun { id, whole } => json!({ "id": id, "whole": whole }),
+            PassRecord::Begun { id, whole, again } => {
+                json!({ "id": id, "whole": whole, "again": again })
+            }
             PassRecord::Read { rows, found, names } => {
                 let mut fields = json!({ "rows": rows });
                 if !found.is_empty() {
@@ -101,6 +112,7 @@ impl PassRecord<'_> {
                 fields
             }
             PassRecord::Redone { round, rows } => json!({ "round": round, "rows": rows }),
+            PassRecord::Settled { unread, named } => json!({ "unread": unread, "named": named }),
             PassRecord::Over { id } => json!({ "id": id }),
         }
     }
@@ -111,8 +123,9 @@ impl PassRecord<'_> {
 pub(crate) struct Pass {
     pub(super) id: String,
     pub(super) whole: bool,
+    pub(super) again: bool,
     /// Rows somebody read, those of earlier reviews included unless this one
-    /// reads everything again.
+    /// reads them again.
     pub(super) read: HashMap<String, HashMap<String, String>>,
     pub(super) found: Vec<Found>,
     pub(super) names: Vec<Renaming>,
@@ -120,20 +133,28 @@ pub(crate) struct Pass {
     pub(crate) asked: HashSet<String>,
     /// By round.
     pub(super) redone: Vec<(u8, Redone)>,
+    pub(super) unread: usize,
+    /// Things that got one name, here and in the reviews it goes on from.
+    pub(super) named: usize,
+    pub(super) named_before: usize,
     pub(super) over: bool,
     /// The run it was over in came to its end too: the next review is new.
     pub(super) closed: bool,
 }
 
 impl Pass {
-    pub(super) fn begun(id: &str, whole: bool, earlier: Option<Pass>) -> Pass {
+    /// The review after `earlier`, which goes on from what that one knew
+    /// unless it reads everything `again`.
+    pub(super) fn begun(id: &str, whole: bool, again: bool, earlier: Option<Pass>) -> Pass {
+        let earlier = earlier.filter(|_| !again).unwrap_or_default();
         Pass {
             id: id.to_owned(),
             whole,
-            read: earlier
-                .filter(|_| !whole)
-                .map(|pass| pass.read)
-                .unwrap_or_default(),
+            again,
+            read: earlier.read,
+            asked: earlier.asked,
+            redone: earlier.redone,
+            named_before: earlier.named_before + earlier.named,
             ..Pass::default()
         }
     }
@@ -171,9 +192,9 @@ impl Pass {
         }
         let kind: String = field(&mut record, "t");
         if kind == "pass" {
-            let (id, whole): (String, bool) =
-                (field(&mut record, "id"), field(&mut record, "whole"));
-            *pass = Some(Pass::begun(&id, whole, pass.take()));
+            let id: String = field(&mut record, "id");
+            let (whole, again) = (field(&mut record, "whole"), field(&mut record, "again"));
+            *pass = Some(Pass::begun(&id, whole, again, pass.take()));
             return;
         }
         let Some(pass) = pass else {
@@ -188,6 +209,10 @@ impl Pass {
             "redone" => {
                 let round = field(&mut record, "round");
                 pass.take_redone(round, field(&mut record, "rows"));
+            }
+            "settled" => {
+                pass.unread = field(&mut record, "unread");
+                pass.named = field(&mut record, "named");
             }
             "pass_end" => pass.over = true,
             _ => {}

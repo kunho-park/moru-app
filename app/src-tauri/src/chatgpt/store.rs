@@ -1,10 +1,11 @@
 //! The OS keychain holds only a short master key. One atomic, authenticated file
 //! contains the registrations and every rotating credential for this installation.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -82,10 +83,17 @@ impl Store {
             .truncate(false)
             .open(directory.join("lock"))
             .map_err(|_| STORE_ERROR)?;
-        lock.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => IN_USE,
-            std::fs::TryLockError::Error(_) => STORE_ERROR,
-        })?;
+        // A program the app is just starting holds a copy of it for a moment.
+        let mut tries = 20;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if tries > 0 => tries -= 1,
+                Err(TryLockError::WouldBlock) => return Err(IN_USE),
+                Err(TryLockError::Error(_)) => return Err(STORE_ERROR),
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
         let store = Self {
             path: directory.join("accounts.enc"),
             directory,

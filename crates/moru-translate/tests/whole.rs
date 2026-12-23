@@ -13,6 +13,7 @@ use moru_core::glossary::store::RunGlossary;
 use moru_core::glossary::{GlossaryStore, LangPair};
 use moru_core::tm::Tm;
 use moru_core::world;
+use moru_translate::budget::Work;
 use moru_translate::job::{ModelUsage, now_ms};
 use moru_translate::lane::WorkerStage;
 use moru_translate::prompt::{Asked, Messages, answer, asked};
@@ -928,6 +929,8 @@ async fn with_the_cap_reached_the_job_ends_with_what_was_read() {
     assert!(quality.unread > 0 && quality.read > 0);
     let (sentences, read) = (quality.unread + quality.read, quality.read);
     assert_eq!(sentences, quality.rows - 2);
+    let left = Work::left(&job, &files, &[]).unwrap();
+    assert_eq!((left.rows, left.scenes.rows), (0, quality.unread));
 
     // More money, and only the rest is read.
     let cast = Cast::new(&script());

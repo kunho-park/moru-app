@@ -230,10 +230,13 @@ and diagnostics. On the command line:
 
 - `moru translate path/to/modpack --target ko_kr --model …` translates; validated lines of the same language pair and
   glossary are reused (`--no-tm` skips the memory). A map's folder or zip works in its place, and the copy goes into `--out`,
-  as a zip when that ends in `.zip`.
+  as a zip when that ends in `.zip`. A second model then reads the whole translation and corrects it: name one with
+  `--review-model`, or read only the lines a check doubts (`--review flagged`) or none (`--review off`). A stopped job goes on
+  with `moru translate --resume JOB`.
 - `moru tm import-v1 [tm.sqlite3]` brings in 1.x's translation memory.
 - `moru review JOB list --filter failed` shows the lines that need work; `replace` and `edit` preview, `apply` saves and
-  `undo` reverts a batch; `moru review JOB export OUTPUT` writes installable archives.
+  `undo` reverts a batch; `moru review JOB --all` has a model read a finished translation from start to end;
+  `moru review JOB export OUTPUT` writes installable archives.
 - `moru publish JOB --name "Pack name"` uploads the reviewed files.
 
 Every translation keeps a [`moru.lock`](docs/moru-lock.md): which line came from which original text, and whether a model,

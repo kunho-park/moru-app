@@ -12,9 +12,12 @@ use moru_core::world::patch::{self, Applied, Patch};
 use moru_core::world::{self, Copied, Left, MapInfo};
 use moru_translate::review::{Review, ReviewFilter, ReviewRow, Withheld};
 use moru_translate::{JobDir, LaneFile, lane_files, scope};
+use moru_web_client::{
+    CancellationToken, MapMetadata, MapReceipt, MapUpload, PublicModel, WebClient,
+};
 use serde::Serialize;
 
-use crate::deliver::{Names, PackName};
+use crate::deliver::{Names, PackName, PublishError, listed_cost, still_approved};
 
 /// A translated copy of a job's map.
 #[derive(Debug, Serialize)]
@@ -91,7 +94,11 @@ fn placed(destination: &Path, target: &str, map: &PackName, zip: bool) -> PathBu
 /// when its name ends in `.zip` and a world folder otherwise. Nothing may be
 /// there yet, except a folder that is no world: that gets the copy in it. The
 /// map itself is only read.
-pub fn export_map(job: &JobDir, destination: &Path) -> Result<MapExport, String> {
+pub fn export_map(
+    job: &JobDir,
+    destination: &Path,
+    wrote: &(dyn Fn(&str) + Sync),
+) -> Result<MapExport, String> {
     let record = &job.record;
     let source = Path::new(&record.modpack);
     let name = PackName::folder(job);
@@ -107,7 +114,14 @@ pub fn export_map(job: &JobDir, destination: &Path) -> Result<MapExport, String>
         refused,
         left,
         dropped,
-    } = world::translate(source, &files, &destination, &record.source, &record.target)?;
+    } = world::translate(
+        source,
+        &files,
+        &destination,
+        &record.source,
+        &record.target,
+        wrote,
+    )?;
     withheld.extend(&files, refused, Vec::new());
     Ok(MapExport {
         path,
@@ -119,9 +133,78 @@ pub fn export_map(job: &JobDir, destination: &Path) -> Result<MapExport, String>
     })
 }
 
+/// What moru.gg made of a map's translation.
+#[derive(Debug)]
+pub struct MapPublication {
+    pub receipt: MapReceipt,
+    /// What the patch goes without.
+    pub withheld: Withheld,
+    /// The review revision it has.
+    pub review_revision: u64,
+}
+
+/// Share the job's translation of its map as `map`: the patch goes up and
+/// never the map or a text of it.
+pub async fn publish_map(
+    job: &JobDir,
+    map: PackName,
+    web: &WebClient,
+    cancel: &CancellationToken,
+) -> Result<MapPublication, PublishError> {
+    let root = job
+        .dir
+        .parent()
+        .ok_or_else(|| "invalid job directory".to_owned())?
+        .to_owned();
+    let approved = job.record.clone();
+    let staging = tokio::task::spawn_blocking(move || {
+        let job = still_approved(&root, &approved)?;
+        // Read first: a change made meanwhile makes the receipt look older,
+        // never newer than what went up.
+        let revision = Review::new(&job).revision().map_err(|e| e.to_string())?;
+        let folder = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let path = folder.path().join("map.moru-map");
+        let patch = write_patch(&job, Some(&map.name), &path)?;
+        let record = &job.record;
+        let metadata = MapMetadata {
+            map_name: map.name,
+            version: map.version,
+            minecraft_version: record.options.minecraft_version.clone(),
+            source_lang: record.source.clone(),
+            target_lang: record.target.clone(),
+            fingerprint: patch.fingerprint,
+            rows: patch.rows,
+            model: PublicModel::new(&record.model).ok(),
+            cost_usd: listed_cost(&job)?,
+        };
+        let upload = MapUpload {
+            metadata,
+            patch: path,
+        };
+        Ok::<_, String>((upload, patch.withheld, revision, folder))
+    });
+    // The folder stays until the patch is up.
+    let (upload, withheld, review_revision, _folder) =
+        staging.await.map_err(|error| error.to_string())??;
+    let receipt = web
+        .upload_map(&upload, cancel)
+        .await
+        .map_err(PublishError::Upload)?;
+    Ok(MapPublication {
+        receipt,
+        withheld,
+        review_revision,
+    })
+}
+
 /// Write the reviewed translation of the job's map to the new file
 /// `destination`, usually a `.moru-map`: see [`moru_core::world::patch`].
 pub fn map_patch(job: &JobDir, destination: &Path) -> Result<MapPatch, String> {
+    write_patch(job, None, destination)
+}
+
+/// [`map_patch`] for a map called `name`, or else by its folder.
+fn write_patch(job: &JobDir, name: Option<&str>, destination: &Path) -> Result<MapPatch, String> {
     let record = &job.record;
     let Translated {
         info,
@@ -130,12 +213,15 @@ pub fn map_patch(job: &JobDir, destination: &Path) -> Result<MapPatch, String> {
     } = Translated::read(job)?;
     let refused = take_refused(&mut files);
     withheld.extend(&files, refused, Vec::new());
+    // Whoever takes the patch reads it: a server or a file of this computer
+    // that translated stays unnamed.
+    let model = PublicModel::new(&record.model).ok();
     let patch = Patch::new(
-        &info.name,
+        name.unwrap_or(&info.name),
         info.release.as_deref(),
         &info.fingerprint,
         (&record.source, &record.target),
-        Some(&record.model),
+        model.as_ref().map(PublicModel::as_str),
         &files,
     )?;
     let bytes = patch.write()?;
@@ -394,6 +480,7 @@ mod tests {
             revision: 0,
             reviewed: false,
             changed: false,
+            corrected: None,
         }
     }
 

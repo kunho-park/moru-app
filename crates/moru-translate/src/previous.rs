@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::Instant;
 
 use moru_core::archive;
 use moru_core::entry::{EntryAction, classify_entry, translation_filler};
@@ -24,10 +25,12 @@ use moru_core::output::{self, OutputConfig, RowRule};
 use moru_core::parsers::Entries;
 use moru_core::placeholder;
 use moru_core::validator::{Severity, Validator};
+use moru_core::world::patch::Patch;
 use serde::{Deserialize, Serialize};
 
-use crate::job::{JobError, source_digest, write_atomic};
-use crate::lane::LaneFile;
+use crate::job::{JobDir, JobError, JobState, UsageTotals, source_digest, write_atomic};
+use crate::lane::{EntryResult, EntryStatus, LaneFile, LaneOutcome, Stats, Stop};
+use crate::texts;
 
 /// The decision, kept in the job's folder.
 pub const FILE_NAME: &str = "previous.json";
@@ -237,18 +240,14 @@ impl Previous {
                 else {
                     continue;
                 };
-                let offered: Entries = plan
-                    .reuse
-                    .iter()
-                    .filter(|(key, _)| {
-                        rows.get(*key).is_some_and(|text| {
-                            Some(text) == scanned[id].get(*key) && !previous.covers(&file.path, key)
-                        })
-                    })
-                    .map(|(key, text)| (key.clone(), text.clone()))
-                    .collect();
+                let offered = |key: &str| {
+                    let same = rows.get(key) == scanned[id].get(key);
+                    plan.reuse
+                        .get(key)
+                        .filter(|_| same && !previous.covers(&file.path, key))
+                };
                 for (key, text) in passing(target, &file.path, rows, offered) {
-                    let entry = &locked.entries()[&key];
+                    let entry = &locked.entries()[plan.lines.get(&key).unwrap_or(&key)];
                     let row = Row {
                         source: source_digest(&rows[&key]),
                         text,
@@ -272,6 +271,75 @@ impl Previous {
         Some(previous)
     }
 
+    /// The rows of a map's `files` that somebody else's `patch` translates,
+    /// each once the checks a fresh answer goes through accept it.
+    /// `fingerprint` is the map's own.
+    pub fn of_map(
+        patch: &Patch,
+        files: &[LaneFile],
+        fingerprint: &str,
+        pair: &LangPair,
+    ) -> Previous {
+        let mut previous = Previous::default();
+        let same = |theirs: &str, own: &str| theirs.eq_ignore_ascii_case(own);
+        if !same(&patch.source, &pair.source) || !same(&patch.target, &pair.target) {
+            return previous;
+        }
+        let texts: Vec<(&str, &Entries)> = files
+            .iter()
+            .map(|file| (file.path.as_str(), &file.source))
+            .collect();
+        let mut offered: Vec<(Entries, Entries)> = Vec::new();
+        offered.resize_with(files.len(), Default::default);
+        for (file, at, row) in patch.fit(&texts, fingerprint).rows {
+            let LaneFile {
+                source, existing, ..
+            } = &files[file];
+            let Some((key, own)) = source.get_index(at) else {
+                continue;
+            };
+            let existing = existing.get(key).map(String::as_str);
+            if classify_entry(&pair.target, key, own, existing) != EntryAction::Translate {
+                continue;
+            }
+            let (new, same) = &mut offered[file];
+            match &row.text {
+                Some(text) => new.insert(key.clone(), text.clone()),
+                // Whoever translated it left it as it is.
+                None => same.insert(key.clone(), own.clone()),
+            };
+        }
+        let mut rows = 0;
+        for (file, (new, same)) in files.iter().zip(offered) {
+            // A text can be part new and part as it was.
+            let offered = |key: &str| new.get(key).or_else(|| same.get(key));
+            let passed = passing(&pair.target, &file.path, &file.source, offered);
+            let mut kept: Entries = passed.into_iter().collect();
+            kept.extend(same);
+            if kept.is_empty() {
+                continue;
+            }
+            rows += kept.len();
+            let row = |(key, text): (String, String)| {
+                let row = Row {
+                    source: source_digest(&file.source[&key]),
+                    text,
+                    origin: Origin::Model,
+                    model: patch.model.clone(),
+                };
+                (key, row)
+            };
+            let kept = kept.into_iter().map(row).collect();
+            previous.rows.insert(file.path.clone(), kept);
+        }
+        previous.sources.push(Taken {
+            kind: Kind::Site,
+            version: None,
+            rows,
+        });
+        previous
+    }
+
     /// `files` as a job's term work sees them: a kept row counts as a
     /// translation the pack has installed, so its names bind new rows the
     /// way the pack's own do (one rendering per name) and it is not mined
@@ -293,6 +361,13 @@ impl Previous {
                 file
             })
             .collect()
+    }
+
+    /// The translation to keep for `row` while its source is still the same:
+    /// of a text, when there is one of every line.
+    pub(crate) fn text(&self, row: texts::Row<'_>) -> Option<String> {
+        self.rows.get(row.file)?;
+        row.whole(|key, source| Some(&self.get(row.file, key, source)?.text))
     }
 
     /// Rows kept, over every file.
@@ -346,40 +421,103 @@ impl Previous {
     }
 }
 
+/// Bring `job` to its end with the rows `previous` keeps and nothing else:
+/// what it does not cover stays in the source language. Asks no model.
+pub fn finish(job: &mut JobDir, files: &[LaneFile], previous: &Previous) -> Result<(), JobError> {
+    let started = Instant::now();
+    let mut entries = Vec::new();
+    for file in files {
+        for (key, source) in &file.source {
+            let existing = file.existing.get(key).map(String::as_str);
+            let (text, status) = match classify_entry(&job.record.target, key, source, existing) {
+                EntryAction::Reuse(existing) => (Some(existing.to_owned()), EntryStatus::Skipped),
+                EntryAction::Literal(existing) => {
+                    let text = existing.unwrap_or(source).to_owned();
+                    (Some(text), EntryStatus::Skipped)
+                }
+                EntryAction::Translate => match previous.get(&file.path, key, source) {
+                    Some(row) => (Some(row.text.clone()), EntryStatus::Previous),
+                    None => (None, EntryStatus::Failed),
+                },
+            };
+            entries.push(EntryResult {
+                file: file.path.clone(),
+                key: key.clone(),
+                source_text: source.clone(),
+                translated_text: text,
+                status,
+                errors: Vec::new(),
+            });
+        }
+    }
+    let stats = Stats::of(&entries, files.len(), 0, UsageTotals::default(), started);
+    let outcome = LaneOutcome {
+        entries,
+        stats,
+        stop: Stop::Completed,
+    };
+    previous.save(&job.dir)?;
+    let journal = &job.checkpoint;
+    journal
+        .start(crate::run::checkpoint_header(&job.record))
+        .and_then(|()| journal.record_end(JobState::Completed.as_str(), None, None))
+        .map_err(|error| JobError::Io(journal.path().to_owned(), error))?;
+    crate::result::write(job, &outcome)?;
+    job.record.state = JobState::Completed;
+    job.save()
+}
+
 /// The offered rows the checks a fresh answer goes through accept: no
 /// broken placeholder or colour code, nothing the writer of `path` refuses,
-/// and no copied or untranslated text.
-fn passing(target: &str, path: &str, sources: &Entries, offered: Entries) -> Vec<(String, String)> {
-    if offered.is_empty() {
+/// and no copied or untranslated text. Of a text that is several rows all
+/// pass or none.
+fn passing<'o>(
+    target: &str,
+    path: &str,
+    rows: &Entries,
+    offered: impl Fn(&str) -> Option<&'o String>,
+) -> Vec<(String, String)> {
+    let (texts, lines) = texts::joined(path, rows);
+    let rule = RowRule::of(path);
+    let mut offers: Vec<(texts::Row<'_>, String)> = Vec::new();
+    let (mut sources, mut translations) = (Entries::new(), Entries::new());
+    for (key, source) in &texts {
+        let row = texts::Row {
+            file: path,
+            rule,
+            key,
+            source,
+            lines: texts::keys(Some(&lines), key),
+        };
+        let text = row.whole(|key, source| Some(placeholder::repair(source, offered(key)?)));
+        let Some(text) = text else {
+            continue;
+        };
+        if let Ok((source, text)) = row.beside(&text) {
+            sources.insert(key.clone(), source.into_owned());
+            translations.insert(key.clone(), text.into_owned());
+        }
+        offers.push((row, text));
+    }
+    if offers.is_empty() {
         return Vec::new();
     }
-    let offered: Entries = offered
-        .into_iter()
-        .map(|(key, text)| {
-            let text = placeholder::repaired(&sources[&key], text);
-            (key, text)
-        })
-        .collect();
-    let originals: Entries = offered
-        .keys()
-        .map(|key| (key.clone(), sources[key].clone()))
-        .collect();
-    let rule = RowRule::of(path);
     let broken: HashSet<String> = Validator::new(None)
-        .validate(&originals, &offered)
+        .validate(&sources, &translations)
         .issues
         .into_iter()
         .filter(|issue| issue.severity == Severity::Error)
         .map(|issue| issue.key)
         .collect();
-    offered
-        .into_iter()
-        .filter(|(key, text)| {
-            let source = &originals[key];
-            !broken.contains(key)
-                && translation_filler(target, source, text).is_none()
-                && rule.refusals(path, key, source, text).is_empty()
-        })
+    let passed = offers.iter().filter(|(row, text)| {
+        !broken.contains(row.key)
+            && translation_filler(target, row.source, text).is_none()
+            && row.refusals(text).is_empty()
+    });
+    passed
+        .filter_map(|(row, text)| row.split(text))
+        .flatten()
+        .map(|(key, _, text)| (key.to_owned(), text.to_owned()))
         .collect()
 }
 

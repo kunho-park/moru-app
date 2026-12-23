@@ -6,40 +6,31 @@ import { ExistingLookup } from './existing.svelte';
 import { InstanceApplies } from './instanceApply';
 import {
   basename, errorDetail, errorText,
-  type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
-  type PublicationEvent,
-  type Locale, type MapCopy, type PreviousPreview, type Scan, type Settings, type ExportOptions, type StartEstimate,
-  type AutoEvent, type JobScope, type RunResult, type Scope, type Withheld,
+  type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobRefusal, type JobsEvent, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
+  type Locale, type MapCopy, type Order, type PreviousPreview, type Quote, type Scan, type Settings, type SettingsPatch, type ExportOptions,
+  type JobScope, type Scope, type Withheld,
 } from './ipc';
 import { mapCause } from './mapCopy';
 import { JobRun } from './run.svelte';
 import { billingPage } from './providers';
-import { deliveryProblem, passingRows, retriedStats } from './publication';
+import { deliveryProblem } from './publication';
 import { ReviewDesk } from './ReviewDesk.svelte';
 import { isReviewRequest } from './reviewCopy';
 import { matchingPacks, packIntent, type PackIntent } from './packIntent';
 import type { ToolGroup } from './toolboxCopy';
 import { chatState, runTool, stopReply, ToolCard, Turn, type TurnStop } from './chatTools.svelte';
 
-export type Surface = 'lanes' | 'terms' | 'review' | 'log' | 'publish';
+export type Surface = 'lanes' | 'review' | 'log';
 export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'pause' | 'cancel' | 'pictures' | 'map' | 'toolbox';
 export type SettingsPage = 'account' | 'models' | 'translation' | 'settings' | 'export' | 'glossary' | 'shortcuts';
 /** `page` picks a settings page; `tools` a toolbox group; `export` the export window's options. */
 export type DialogRequest = { kind: WindowName; id: string | null; text?: string; run?: JobRun; page?: SettingsPage; tools?: ToolGroup; export?: ExportOptions };
 /** `cause`: a localized reason that replaces the generic title; `detail` stays the raw text. */
 export type Notice = { title: Key; cause?: string; detail?: string };
-/** A completed job's one-click retry of its failed rows. Kept per job, so
- * switching jobs mid-run never drops the progress, outcome or error.
- * `switched`: the model its chain moved to. */
-export type FailedRetry = {
-  busy: boolean; started: number; done: number; total: number | null; controlId: string | null; cancelled: boolean;
-  outcome: { fixed: number; failed: number } | null; error: string | null; switched: string | null;
-};
 /** Native commands that hold a job's lease; one at a time per job. */
 const leased: Record<string, true> = {
   review_rows: true, review_replace: true, review_edit: true, review_retranslate: true, review_commit: true,
-  review_batches: true, review_undo: true, review_terms: true, review_term_replace: true, review_ai: true,
-  review_ai_saved: true, review_ai_dismiss: true,
+  review_batches: true, review_undo: true, review_terms: true, review_term_replace: true, retranslate_quote: true,
 };
 function jobArg(args: unknown): string | null {
   const id = (args as { id?: unknown } | null)?.id;
@@ -87,15 +78,17 @@ export class Thread {
   }
 }
 
-function readPreference(key: string): string | null {
+export function readPreference(key: string): string | null {
   try { return localStorage.getItem(key); } catch { return null; }
 }
-function writePreference(key: string, value: string): void {
+export function writePreference(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* UI preferences are optional. */ }
 }
 const localeKey = 'moru:display-language';
 const setupKey = 'moru:first-setup-dismissed';
 const normalizeLocale = (value: string) => value.trim().toLowerCase().replaceAll('-', '_');
+/** The game's own code for the language the window speaks. */
+const windowLanguage: Record<Locale, string> = { ko: 'ko_kr', en: 'en_us', ja: 'ja_jp', 'zh-CN': 'zh_cn' };
 /** Review fixes go this long after the last one: moru.gg takes 5 batches an hour. */
 const proposalDelay = 3 * 60_000;
 
@@ -158,8 +151,14 @@ export class WorkbenchState {
   live = $state<JobRun | null>(null);
   liveId = $state<string | null>(null);
   runs = new SvelteMap<string, JobRun>();
-  retries = new SvelteMap<string, FailedRetry>();
-  publishing = new SvelteSet<string>();
+  /** Whoever else follows the jobs hears each event once this state took it in. */
+  readonly listeners = new Set<(event: JobsEvent) => void>();
+  /** Told of every pack that was checked, and of models that changed what one costs. */
+  onChecked: (scan: Scan) => void = () => {};
+  onModels: () => void = () => {};
+  /** Jobs go on with the window closed. */
+  runsWithoutWindow = $state(false);
+  takesDrops = $state(false);
   /** Jobs whose mod packs are still uploading, followed until they are done. */
   #modShares = new Set<string>();
   /** A deletion is waiting for its native question or removing folders. */
@@ -186,10 +185,7 @@ export class WorkbenchState {
   get inspectorCollapsed(): boolean { return this.narrow ? !this.#drawerOpen : this.#panelClosed; }
   #reviewId = $derived(this.job && this.liveId !== this.job.id && this.job.state !== 'running' ? this.job.id : null);
   /** Only a settled job has a review desk: a running one never swaps the run view away. */
-  reviewDesk = $derived.by(() => { const id = this.#reviewId; return id ? untrack(() => this.#desk(id)) : null; });
-  /** Jobs whose AI review runs, whichever job is open. */
-  reviewing = new SvelteSet<string>();
-  #desks = new Map<string, ReviewDesk>();
+  reviewDesk = $derived.by(() => { const id = this.#reviewId; return id ? untrack(() => new ReviewDesk(this.#jobClient, id)) : null; });
   /** Failed and warned rows: the loaded review desk, else this run's failures. */
   get reviewIssues(): number | null {
     const counts = this.reviewDesk?.loaded ? this.reviewDesk.counts : null;
@@ -230,14 +226,6 @@ export class WorkbenchState {
     narrow?.addEventListener('change', event => { this.#narrow = event.matches; this.#drawerOpen = false; });
   }
 
-  /** A fresh desk, unless the job's AI review still tells the one it began on. */
-  #desk(id: string): ReviewDesk {
-    for (const key of [...this.#desks.keys()]) if (!this.reviewing.has(key)) this.#desks.delete(key);
-    const desk = this.#desks.get(id) ?? new ReviewDesk(this.#jobClient, id, this.reviewing);
-    this.#desks.set(id, desk);
-    return desk;
-  }
-
   /** True while a command holding this job's lease is queued or running;
    * anything else that needs the lease shows busy instead of failing. */
   jobBusy(id: string): boolean { return this.#work.has(id); }
@@ -261,10 +249,10 @@ export class WorkbenchState {
   #leasedClient(client: DesktopClient): DesktopClient {
     return {
       kind: client.kind,
-      call: (command, args, onEvent) => {
+      call: (command, args, ...listener) => {
         const id = jobArg(args);
-        if (!id || !Object.hasOwn(leased, command)) return client.call(command, args, onEvent);
-        const reply = this.serial(id, () => client.call(command, args, onEvent));
+        if (!id || !Object.hasOwn(leased, command)) return client.call(command, args, ...listener);
+        const reply = this.serial(id, () => client.call(command, args, ...listener));
         if (command === 'review_commit' || command === 'review_undo') void reply.then(() => this.#reviewed(id), () => {});
         return reply;
       },
@@ -353,6 +341,13 @@ export class WorkbenchState {
   money(value: number): string { return this.#money.format(value); }
   date(value: number): string { return this.#date.format(value); }
   time(value: number): string { return this.#clock.format(value); }
+  /** What a run comes to at the most. */
+  quoteText({ pays, unpriced, cap_usd, spent_usd }: Quote): string {
+    if (unpriced) return this.text.unpricedApi;
+    if (pays === 'nothing') return this.text.localCost;
+    if (pays === 'plan') return this.text.planQuota;
+    return cap_usd === null ? this.text.noEstimate : `≤ ${this.money(Math.max(0, cap_usd - spent_usd))}`;
+  }
   elapsed(seconds: number): string {
     if (!Number.isFinite(seconds) || seconds < 0) return '—';
     if (seconds < 60) return this.#duration[2]!.format(seconds);
@@ -379,17 +374,20 @@ export class WorkbenchState {
       this.version = initial.version;
       this.previewBuild = initial.preview;
       this.webOrigin = initial.web_origin;
+      this.runsWithoutWindow = initial.runs_without_window;
+      this.takesDrops = initial.takes_drops ?? false;
       this.folder = initial.selected_folder;
       this.selectedInstance = initial.selected_instance;
       this.example = initial.selected_is_example ?? false;
       this.settings = initial.settings;
       this.account = initial.account;
+      if (initial.settings.target) this.target = initial.settings.target;
       this.#setLocale(initial.settings.ui_locale);
-      this.setup = !initial.settings.translate_model && !initial.jobs.length && !readPreference(setupKey);
+      this.setup = !initial.settings.translate_model && !initial.settings.ai && !initial.jobs.length && !readPreference(setupKey);
       this.connection = 'connected';
       void this.loadLaunchers();
       void this.sendTermProposals();
-      this.#followAutoResume();
+      this.#watchJobs();
     } catch (problem) {
       this.bootProblem = errorDetail(problem);
       this.connection = 'error';
@@ -399,6 +397,8 @@ export class WorkbenchState {
   #setLocale(locale: Locale): void {
     this.locale = Object.hasOwn(locales, locale) ? locale : 'ko';
     writePreference(localeKey, this.locale);
+    // Until the person picks one, packs are translated into the window's language. A pack that is in it asks for another.
+    if (this.settings && !this.settings.target) this.target = windowLanguage[this.locale];
   }
 
   async setLanguage(locale: Locale): Promise<void> {
@@ -406,27 +406,40 @@ export class WorkbenchState {
     else this.#setLocale(locale);
   }
 
-  async saveSettingsPatch(patch: Partial<Settings>): Promise<void> {
+  async saveSettingsPatch(patch: SettingsPatch): Promise<void> {
     this.#pendingWrites++;
     const save = this.#settingsWrite.then(async () => {
       if (!this.settings) throw new Error(this.text.offline);
-      const saved = await this.client.call('save_settings', { settings: { ...this.settings, ...patch } });
-      // The check's figure counts the translation and term models at their levels: another one checks again.
-      if (estimateModels(saved) !== estimateModels(this.settings)) this.scan = null;
-      // The jobs that follow the settings go on by themselves, or no longer do.
-      if (saved.translation.auto_resume !== this.settings.translation.auto_resume) void this.#reloadJobs(job => job.pause !== null);
-      this.settings = saved;
-      this.#setLocale(saved.ui_locale);
+      this.took(await this.client.call('patch_settings', { patch }));
     });
     this.#settingsWrite = save.catch(() => {});
     try { await save; } finally { this.#pendingWrites--; }
+  }
+
+  /** The settings as the app has them now, whichever command changed them; whether that changes a price. */
+  took(saved: Settings): boolean {
+    const before = this.settings;
+    // The check's figure counts the models at their levels: another one checks again.
+    const repriced = estimateModels(saved) !== estimateModels(before);
+    if (repriced) this.scan = null;
+    // The jobs that follow the settings go on by themselves, or no longer do.
+    if (before && saved.translation.auto_resume !== before.translation.auto_resume) void this.#reloadJobs(job => job.pause !== null);
+    this.settings = saved;
+    this.#setLocale(saved.ui_locale);
+    if (repriced) this.onModels();
+    return repriced;
+  }
+  /** Somebody answers in the chat: the model named for it, or the AI that translates. */
+  get chats(): boolean {
+    const { settings } = this;
+    return Boolean(settings && (settings.lead_model || settings.translate_model || settings.ai));
   }
 
   /** `key`: absent keeps the saved one, empty removes it. */
   async saveCustomServer(url: string, key?: string): Promise<void> {
     this.#pendingWrites++;
     const save = this.#settingsWrite.then(async () => {
-      this.settings = await this.client.call('set_custom_server', { url, key: key ?? null });
+      this.took(await this.client.call('set_custom_server', { url, key: key ?? null }));
     });
     this.#settingsWrite = save.catch(() => {});
     try { await save; } finally { this.#pendingWrites--; }
@@ -447,6 +460,16 @@ export class WorkbenchState {
     const previous = this.jobs.find((candidate) => candidate.id === job.id);
     const next = { ...previous, ...job };
     this.jobs = [next, ...this.jobs.filter(({ id }) => id !== job.id)].sort((a, b) => b.updated_ms - a.updated_ms);
+    const { publication } = next;
+    if (publication && !publication.changed && (!previous?.publication || previous.publication.changed)) this.#shared(next);
+  }
+
+  /** The job's translation is on moru.gg now, by itself or by a press. */
+  #shared(job: Job): void {
+    this.existing.published(job.modpack, job.target);
+    if (job.publication?.sharing) this.#followModShare(job.id);
+    // Being there makes a private job's terms eligible.
+    void this.sendTermProposals();
   }
 
   showJob(id: string): void {
@@ -549,21 +572,22 @@ export class WorkbenchState {
   async renameJob(id: string, name: string): Promise<void> {
     try { this.#upsert(await this.client.call('rename_job', {id, name})); } catch (error) { this.notify('error', error); }
   }
-  async saveJobLog(job: Job): Promise<void> {
-    try { if (await this.client.call('save_job_log', {id:job.id})) this.notify('saved'); }
-    catch (error) { this.notify('error', error); }
+  /** Whether it was saved. */
+  async saveJobLog(job: Job): Promise<boolean> {
+    try { return Boolean(await this.client.call('save_job_log', {id:job.id})); }
+    catch (error) { this.notify('error', error); return false; }
   }
 
   /** A translation or a retry of its failed rows runs for this job now. */
   jobRunning(job: Job): boolean {
-    return this.liveId === job.id || Boolean(this.retries.get(job.id)?.busy);
+    return this.liveId === job.id || job.now.state === 'running';
   }
 
   /** Nothing runs on the job, its mod packs are not still uploading, and its
    * translation is not in its instance: its backup goes with it, so an
    * applied job waits for undo. */
   jobDeletable(job: Job): boolean {
-    return !this.jobRunning(job) && !this.reviewing.has(job.id) && !job.applied && !job.publication?.sharing;
+    return !this.jobRunning(job) && !job.applied && !job.publication?.sharing;
   }
 
   /** Delete jobs behind one native question. Declining deletes nothing; jobs
@@ -595,8 +619,6 @@ export class WorkbenchState {
     this.jobs = this.jobs.filter(job => !ids.has(job.id));
     for (const id of ids) {
       this.runs.delete(id);
-      this.retries.delete(id);
-      this.publishing.delete(id);
       this.exporting.delete(id);
       this.#threads.delete(id);
       this.#lastExports.delete(id);
@@ -690,8 +712,22 @@ export class WorkbenchState {
     return job.state;
   }
 
+  /** The job waits for the person, or for a time it does not have to wait for. */
   canResume(job = this.job): boolean {
-    return Boolean(job && !job.is_mock && !this.live && !this.reviewing.has(job.id) && (job.state === 'paused' || job.state === 'running'));
+    return Boolean(job && !job.is_mock && ['waiting', 'paused', 'needs'].includes(job.now.state));
+  }
+
+  /** Take in what a command said about a job. */
+  keep(job: Job): void { this.#upsert(job); }
+
+  /** The pack or map that is open now, its check still to come. */
+  selected(folder: string, instance: InstanceMetadata | null, example = false): void {
+    this.#showDraft();
+    this.folder = folder;
+    this.selectedInstance = instance;
+    this.example = example;
+    this.scan = null;
+    this.#bindDraft();
   }
 
   #recordRun(id: string, run: JobRun): void {
@@ -811,9 +847,14 @@ export class WorkbenchState {
       const check = ++this.checkId;
       if (folder && this.settings?.translation.reuse_previous && !this.example && !map) {
         // Arrives after the start row: the row then says what is kept.
-        void this.client.call('previous_translation', { folder, ...pair })
-          .then(preview => { if (this.checkId === check && this.scan) this.previous = preview ? { scan: this.scan, preview } : null; }, () => {});
+        void this.client.call('previous_translation', { folder, ...pair }).then(kept => {
+          if (!kept || this.checkId !== check || !this.scan) return;
+          const { previous, ...numbers } = kept;
+          this.scan = { ...this.scan, ...numbers };
+          this.previous = previous && { scan: this.scan, preview: previous };
+        }, () => {});
       }
+      this.onChecked(result);
       return true;
     } catch (error) {
       this.notify('error', error);
@@ -826,12 +867,9 @@ export class WorkbenchState {
   open(kind: WindowName, id = this.jobId): void {
     this.notice = null;
     if (kind === 'account') { this.openSettings('account'); return; }
-    if (kind === 'publish' && id && this.jobs.some(item => item.id === id)) {
-      if (this.jobId !== id) this.showJob(id);
-      this.close(); this.#showPane('publish'); return;
-    }
     const run = (kind === 'pause' || kind === 'cancel') && this.live && this.liveId === id ? this.live : undefined;
-    this.dialog = { kind, id, run: run ?? undefined };
+    // A pack or a map is picked for a new translation, whatever job is open.
+    this.dialog = { kind, id: kind === 'folder' || kind === 'map' ? null : id, run: run ?? undefined };
   }
 
   /** Settings is one surface: 계정 in the sidebar and 설정 › 계정 are the same page. */
@@ -853,122 +891,60 @@ export class WorkbenchState {
     this.notice = { title, cause: cause ?? mapCause(detail, this.locale) ?? undefined, detail };
   }
 
-  /** `slow`: the start row's 느긋하게 choice for a new job; unset takes the settings default. */
-  async runTranslation(resumeId: string | null, allowUpload: boolean, slow?: boolean): Promise<void> {
-    if (this.live || this.connection !== 'connected') return;
-    const resume = resumeId ? this.jobs.find(({ id }) => id === resumeId) : null;
-    if (resumeId ? !resume || !this.canResume(resume) : !this.checked?.entries || !this.settings?.translate_model) return;
-    const example = resume ? resume.is_example : this.example;
-    const map = resume ? resume.is_map : this.selectedInstance?.map;
-    allowUpload = allowUpload && !example && !map && (!resume || resume.auto_publish) && Boolean(this.settings?.auto_upload && this.webOrigin);
-    const run = new JobRun();
-    const draft = this.#draft;
-    let id = resumeId;
-    this.live = run;
-    this.liveId = id;
-    this.close();
-    this.notice = null;
-    const scope = this.checked?.scope;
-    if (id) {
-      this.#recordRun(id, run);
-      this.showJob(id);
-    } else this.#showDraft();
-    const accept = (message: JobEvent | PublicationEvent) => {
-      if (run.ended !== null) return;
-      if (message.event === 'publication') {
-        if (id) this.#published(id, message);
-        return;
-      }
-      if (message.event === 'job') {
-        id = message.job.id;
-        this.liveId = id;
-        this.#upsert(message.job);
-        if (!resumeId) {
-          this.#threads.set(id, draft);
-          this.#draft = new Thread();
-        }
-        if (!resumeId) this.#recordRun(id, run);
-        this.showJob(id);
-      }
-      run.accept(message);
-      if (message.event === 'job' && run.signal) void this.#deliverSignal(run, run.signal);
-    };
-    try {
-      const result = resumeId
-        ? await this.client.call('resume_job', { id: resumeId, allowUpload }, accept)
-        : await this.client.call('start_job', { ...this.pair, allowUpload, slow, scope }, accept);
-      this.#finished(run, result);
-    } catch (error) {
-      const detail = errorText(error);
-      // Declining the start prompt sent nothing: the job stays as the backend left it.
-      if (detail === 'Cancelled by the user.') {
-        run.finish();
-        if (id) await this.#reloadJob(id);
-      } else {
-        run.finish(undefined, detail);
-        if (!id) this.notify('error', error);
-      }
-    } finally {
-      if (this.dialog?.run === run) this.close();
-      this.live = null;
-      this.liveId = null;
-      void this.sendTermProposals();
+  /** Start the open pack, or go on with a job. The app runs it, whichever window is open; what it says comes through
+   * `#watchJobs`. Asking for it is the approval: `order` carries the price that showed. */
+  async runTranslation(resumeId: string | null, order: Order): Promise<Job> {
+    if (resumeId) {
+      const job = await this.client.call('resume_job', { id: resumeId, order });
+      this.#upsert(job);
+      return job;
     }
-  }
-
-  /** The receipt shows at once; mod packs may still be uploading. */
-  #published(id: string, { publication }: PublicationEvent): void {
-    const job = this.jobs.find(item => item.id === id);
-    if (!job) return;
-    this.#upsert({ ...job, publication });
-    if (publication.sharing) this.#followModShare(id);
-  }
-
-  #finished(run: JobRun, result: RunResult): void {
-    const { job, publication } = result;
-    run.finish(result);
+    const draft = this.#draft;
+    const job = await this.client.call('start_job', { ...this.pair, order });
     this.#upsert(job);
-    if (result.export) this.#keepWithheld(job.id, result.export);
-    if (!publication) return;
-    this.#upsert({ ...job, publication });
-    this.existing.published(job.modpack, job.target);
-    if (publication.sharing) this.#followModShare(job.id);
+    this.#threads.set(job.id, draft);
+    if (this.#draft === draft) this.#draft = new Thread();
+    if (this.thread === draft || !this.jobId) this.showJob(job.id);
+    // What it was started with is the usual choice from now on.
+    void this.saveSettingsPatch({}).catch(() => {});
+    return job;
   }
 
-  /** Jobs that go on by themselves once a limit lifts: their runs show like any other, and nothing opens or closes. */
-  #followAutoResume(): void {
-    let current: { id: string; run: JobRun } | null = null;
-    const over = () => {
-      if (current && this.live === current.run) { this.live = null; this.liveId = null; }
-      current = null;
+  /** The app's jobs as they go, those that began before this window did included. */
+  #watchJobs(): void {
+    const hear = (event: JobsEvent) => {
+      switch (event.event) {
+        case 'job': this.#upsert(event.job); break;
+        case 'run': {
+          const { id, message } = event;
+          let run = this.liveId === id ? this.live : null;
+          if (!run || message.event === 'job') {
+            this.live = run = new JobRun();
+            this.liveId = id;
+            this.#recordRun(id, run);
+          }
+          if (message.event === 'job') this.#upsert(message.job);
+          run.accept(message);
+          break;
+        }
+        case 'placed': case 'open': break;
+        default: {
+          const job = event.event === 'done' ? event.result.job : event.job;
+          const run = this.runs.get(job.id);
+          if (event.event === 'done') run?.finish(event.result);
+          else run?.finish(undefined, event.error);
+          if (this.liveId === job.id) { this.live = null; this.liveId = null; }
+          this.#upsert(job);
+          void this.sendTermProposals();
+        }
+      }
+      for (const tell of this.listeners) tell(event);
     };
-    const follow = (event: AutoEvent) => {
-      if (event.event === 'waiting') { this.#upsert(event.job); return; }
-      const { id } = event;
-      if (current?.id !== id) {
-        over();
-        current = { id, run: new JobRun() };
-        this.#recordRun(id, current.run);
-        if (!this.live) { this.live = current.run; this.liveId = id; }
-      }
-      const { run } = current;
-      if (event.event === 'run') {
-        const { message } = event;
-        if (message.event === 'publication') { this.#published(id, message); return; }
-        if (message.event === 'job') this.#upsert(message.job);
-        run.accept(message);
-        return;
-      }
-      if (event.event === 'done') this.#finished(run, event.result);
-      else {
-        run.finish(undefined, event.error);
-        void this.#reloadJob(id);
-      }
-      if (this.dialog?.run === run) this.close();
-      over();
-      void this.sendTermProposals();
+    // Ends when another window listens instead; a broken line is taken up again.
+    const watch = () => {
+      this.client.call('watch_jobs', {}, hear).catch(() => { if (this.connection === 'connected') setTimeout(watch, 2000); });
     };
-    this.client.call('watch_auto_resume', {}, follow).catch(() => {});
+    watch();
   }
 
   /** `on: null` follows the settings again. */
@@ -993,7 +969,7 @@ export class WorkbenchState {
     show({ ...before, scope });
     try {
       const { previous, ...numbers } = await this.client.call('scope_preview', { source: before.source, target: before.target, scope });
-      if (!stale()) show({ ...this.checked!, ...numbers }, previous);
+      if (!stale()) { show({ ...this.checked!, ...numbers }, previous); this.onChecked(this.scan!); }
       return true;
     } catch (error) {
       if (stale()) return true;
@@ -1017,19 +993,13 @@ export class WorkbenchState {
 
   async signal(id: string | null, mode: 'pause' | 'cancel'): Promise<void> {
     const run = this.live;
-    if (!run?.canInterrupt || this.liveId !== id || run.signal === 'cancel' || run.signal === mode) return;
+    if (!id || !run || this.liveId !== id || run.signal === 'cancel' || run.signal === mode) return;
     this.notice = null;
     run.signal = mode;
-    if (run.controlId) await this.#deliverSignal(run, mode);
-  }
-
-  async #deliverSignal(run: JobRun, mode: 'pause' | 'cancel'): Promise<void> {
-    const id = run.controlId;
-    if (!id || run.ended !== null) return;
     try {
       await this.client.call(mode === 'pause' ? 'pause_job' : 'cancel_job', { id });
     } catch (error) {
-      if (this.live === run && run.signal === mode && run.canInterrupt) {
+      if (this.live === run && run.signal === mode) {
         run.signal = null;
         this.notify('error', error);
       }
@@ -1108,29 +1078,6 @@ export class WorkbenchState {
     catch (error) { this.notify('providerPageError', error); }
   }
 
-  /** Publish a completed job, or send reviewed changes made after it was published. */
-  async publish(job: Job): Promise<void> {
-    if (job.is_example || job.is_mock || job.is_map || job.publication_pending || job.state !== 'completed') return;
-    if (job.publication && !job.publication.changed) return;
-    this.publishing.add(job.id);
-    try {
-      const publication = await this.serial(job.id, () => this.client.call('publish_job', { id: job.id }));
-      const latest = this.jobs.find(item => item.id === job.id) ?? job;
-      this.#upsert({ ...latest, publication, publication_pending: false });
-      if (publication.sharing) this.#followModShare(job.id);
-      // Publishing makes a private job's terms eligible: send them as a finished run would.
-      void this.sendTermProposals();
-    } catch (error) {
-      // Registration may have succeeded even if its response was lost.
-      await this.#reloadJob(job.id);
-      throw error;
-    } finally {
-      // Published, or perhaps registered with the answer lost: moru.gg is asked again next time.
-      this.existing.published(job.modpack, job.target);
-      this.publishing.delete(job.id);
-    }
-  }
-
   /** Mod packs still uploading after a publication returned: the receipt
    * updates once they are done, whatever the window does meanwhile. */
   #followModShare(id: string): void {
@@ -1144,69 +1091,6 @@ export class WorkbenchState {
       })
       .catch(() => this.#reloadJob(id))
       .finally(() => this.#modShares.delete(id));
-  }
-
-  /** Retranslate a completed job's failed rows under one approval and save
-   * the answers that pass validation; the rest stay failed for another try. */
-  async retryFailed(job: Job): Promise<void> {
-    const id = job.id;
-    if (job.state !== 'completed' || job.is_mock || this.retries.get(id)?.busy) return;
-    const started = Date.now();
-    const update = (patch: Partial<FailedRetry>) => {
-      const current = this.retries.get(id);
-      if (current?.busy) this.retries.set(id, { ...current, ...patch });
-    };
-    this.retries.set(id, { busy: true, started, done: 0, total: null, controlId: null, cancelled: false, outcome: null, error: null, switched: null });
-    try {
-      // One turn on the job's lease for the whole retry: nothing else lands in between.
-      const { fixed, failed, reason } = await this.serial(id, async () => {
-        const rows = await this.client.call('review_rows', { id, filter: 'failed' });
-        if (!rows.length) return { fixed: 0, failed: 0, reason: null };
-        const preview = await this.client.call('review_retranslate', { id, rows: rows.map(row => row.id) }, event => {
-          if (event.event === 'control') update({ controlId: event.control_id });
-          else if (event.event === 'progress') update({ done: event.done, total: event.total });
-          else update({ switched: event.to });
-        });
-        const passing = passingRows(preview);
-        const fixed = passing.length ? (await this.client.call('review_commit', { id, preview, rows: passing })).rows : 0;
-        // No answer at all means the model run itself failed: say why.
-        const reason = preview.changes.length ? null : preview.failures[0]?.errors[0] ?? null;
-        return { fixed, failed: rows.length - fixed, reason };
-      });
-      if (fixed) this.#reviewed(id);
-      const run = this.runs.get(id);
-      if (run?.result) {
-        run.result = { ...run.result, stats: retriedStats(run.result.stats, failed) };
-        run.failures = failed;
-      }
-      const current = this.retries.get(id);
-      const cancelled = current?.cancelled ?? false;
-      this.retries.set(id, {
-        busy: false, started, done: 0, total: null, controlId: null, cancelled,
-        outcome: { fixed, failed }, error: cancelled ? null : reason, switched: current?.switched ?? null,
-      });
-      const desk = this.reviewDesk;
-      if (desk?.id === id && (desk.loaded || this.pane === 'review')) void desk.reload();
-    } catch (error) {
-      const detail = errorText(error);
-      if (detail === 'Cancelled by the user.') this.retries.delete(id);
-      else this.retries.set(id, { busy: false, started, done: 0, total: null, controlId: null, cancelled: false, outcome: null, error: detail, switched: null });
-    }
-  }
-
-  /** Stop a retry after the slice in flight; answers that finished are kept. */
-  async cancelRetry(id: string): Promise<void> {
-    const retry = this.retries.get(id);
-    if (!retry?.busy || !retry.controlId || retry.cancelled) return;
-    this.retries.set(id, { ...retry, cancelled: true });
-    try {
-      await this.client.call('cancel_job', { id: retry.controlId });
-    } catch (error) {
-      // The retranslation may already have ended; its outcome still arrives.
-      const current = this.retries.get(id);
-      if (current?.busy) this.retries.set(id, { ...current, cancelled: false });
-      this.notify('error', error);
-    }
   }
 
   async openPack(id: string): Promise<void> {
@@ -1229,8 +1113,10 @@ export class WorkbenchState {
         else this.notify('noJob');
         break;
       case 'resume':
-        if (this.canResume()) { this.close(); this.#focusTranslation(); }
-        else this.notify('noJob');
+        if (this.job && this.canResume()) {
+          this.close();
+          this.runTranslation(this.job.id, {}).catch(error => this.notify('error', error));
+        } else this.notify('noJob');
         break;
       case 'review':
         // A running job keeps its run view; review opens once it settles.
@@ -1260,7 +1146,7 @@ export class WorkbenchState {
         case 'resume': return this.canResume();
         case 'review': return this.reviewDesk !== null;
         case 'export': return job?.state === 'completed';
-        case 'publish': return job?.state === 'completed' && !job.is_example && !job.is_mock && !job.is_map;
+        case 'publish': return job?.state === 'completed' && !job.is_example && !job.is_mock && !job.taken;
         case 'logs': return Boolean(this.run?.log.length);
         default: return true;
       }
@@ -1352,7 +1238,6 @@ export class WorkbenchState {
       if (!this.reviewDesk) { this.notify('noJob'); return; }
       this.thread.text('user', text);
       this.#showPane('review');
-      this.reviewDesk.requestAI();
       return;
     }
     const intent = direct ? packIntent(text) : null;
@@ -1367,8 +1252,7 @@ export class WorkbenchState {
   }
 
   #submitChat(text: string): void {
-    const model = this.settings?.lead_model;
-    if (!model) {
+    if (!this.chats) {
       if (text.toLocaleLowerCase() === this.text.examplePrompt.toLocaleLowerCase()) {
         this.#draft.text('user', text);
         this.doCommand('translate');
@@ -1383,7 +1267,7 @@ export class WorkbenchState {
    * deleting still ask in native dialogs only the person answers. */
   async sendChat(text: string): Promise<void> {
     const thread = this.thread;
-    if (!this.settings?.lead_model || thread.inFlight) return;
+    if (!this.chats || thread.inFlight) return;
     this.notice = null;
     const jobId = this.jobOf(thread);
     const state = chatState(this, jobId);
@@ -1450,21 +1334,10 @@ export function chatNotice(detail: string): Notice {
 }
 
 export function jobName(job: Job): string { return job.display_name ?? job.instance?.name ?? basename(job.modpack); }
-/** The start question's figure for a new job: slow (batch API) or streamed, as the app worked it out. */
-export function estimate(scan: StartEstimate | null, slow = false): { low: number; high: number } | null {
-  const low = slow ? scan?.slow_expected_usd : scan?.estimate_expected_usd;
-  const high = slow ? scan?.slow_conservative_usd : scan?.estimate_conservative_usd;
-  if (low == null && high == null) return null;
-  return { low: low ?? high!, high: high ?? low! };
-}
-
-export function unpricedApi(scan: StartEstimate | null, slow = false): boolean {
-  return Boolean(slow ? scan?.slow_unpriced_api : scan?.unpriced_api);
-}
-/** What a check's figure counts besides the pack and pair: the translation and term models at their reasoning levels. */
+/** What a check's prices count besides the pack and pair: who does the work, at which level, and how much is reviewed. */
 function estimateModels(settings: Settings | null): string {
   if (!settings) return '';
-  const { translate_model: translate, terms_model: terms, model_efforts: levels, fallbacks, translation } = settings;
-  return JSON.stringify([translate, levels[translate], terms, levels[terms], fallbacks?.translate_model ?? [],
-    terms && terms !== translate ? fallbacks?.terms_model ?? [] : [], translation.curate_terms, translation.term_questions]);
+  const { ai, review, translate_model, terms_model, review_model, review_merge_model, model_efforts: levels, fallbacks, translation } = settings;
+  return JSON.stringify([ai, review, fallbacks, translation.curate_terms, translation.term_questions, translation.budget_usd,
+    ...[translate_model, terms_model, review_model, review_merge_model].flatMap(model => [model, levels[model]])]);
 }

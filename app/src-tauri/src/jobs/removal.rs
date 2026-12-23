@@ -207,6 +207,7 @@ impl Workbench {
                     }),
                 }
             }
+            this.forget_unpacked();
             Ok(JobDeletion {
                 deleted,
                 refused,
@@ -263,8 +264,7 @@ impl Workbench {
         if self.has_apply(&job) {
             return Err((Reason::Applied, None));
         }
-        let published = matches!(self.receipt(&job), Ok(Some(_)))
-            || self.publication_pending(&job).unwrap_or(false);
+        let published = matches!(self.receipt(&job), Ok(Some(_)));
         Ok(Deletable {
             lease,
             id: id.to_owned(),

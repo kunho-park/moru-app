@@ -398,6 +398,7 @@ fn run_manifest(
             &desktop_inputs::save_path(requested_out)?,
             &config.source_locale,
             &config.target_locale,
+            &|_| (),
         )?;
         crate::print_json(&json!(copied));
         return Ok(if copied.refused.is_empty() {

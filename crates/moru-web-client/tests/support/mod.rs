@@ -1,3 +1,6 @@
+// Each test file uses its own part of this.
+#![allow(dead_code)]
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -136,10 +139,10 @@ pub fn make_zip(path: &Path, content: &[u8]) -> Vec<u8> {
 }
 
 pub fn slot(object_origin: &str, prefix: &str, kind: &str, group: Option<&str>) -> Value {
-    let file = if kind == "moru_lock" {
-        "moru.lock".to_owned()
-    } else {
-        format!("{kind}.zip")
+    let file = match kind {
+        "moru_lock" => "moru.lock".to_owned(),
+        "map_patch" => "map_patch.moru-map".to_owned(),
+        _ => format!("{kind}.zip"),
     };
     let object_key = format!("translations/{prefix}/{file}");
     let mut grant = json!({

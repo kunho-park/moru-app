@@ -5,6 +5,7 @@ use std::path::Path;
 
 use indexmap::IndexMap;
 use moru_core::archive;
+use moru_core::batching::Entries;
 use moru_core::cause::cause;
 use moru_core::handlers::{Handler, handler_for};
 use moru_core::lock::Origin;
@@ -14,7 +15,7 @@ use crate::job::JobState;
 use crate::lane::{EntryResult, EntryStatus, LaneFile};
 use crate::previous::Previous;
 
-use super::storage::{Current, Snapshot};
+use super::storage::{BaseRow, BaseText, Current, Snapshot, Standing, State};
 use super::{ReviewError, Withheld, WithheldFile, WithheldRow};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub(super) enum Purpose {
 }
 
 const SOURCE_CHANGED: &str = "the source text changed after the translation";
+const TORN: &str = "another line of its text has no translation that can be used";
 
 pub(super) fn outputs(
     snapshot: Snapshot,
@@ -43,7 +45,6 @@ pub(super) fn outputs(
         ));
     }
     let state = journal.replay()?;
-    state.check_bases(&files)?;
     let by_path: HashMap<_, _> = scanned
         .iter()
         .map(|file| (file.path.as_str(), file))
@@ -67,6 +68,8 @@ pub(super) fn outputs(
     }
 
     let mut entries = Vec::new();
+    // Whose text a changed row has now, by file and key.
+    let mut makers: HashMap<String, HashMap<String, (Origin, Option<String>)>> = HashMap::new();
     let mut withheld = Withheld::default();
     for (file, rows) in files {
         let current_source = by_path.get(file.as_str()).map(|file| &file.source);
@@ -75,11 +78,13 @@ pub(super) fn outputs(
             .then(|| unreadable(Path::new(&record.modpack), &file))
             .flatten();
         let mut left_behind = 0;
+        let torn = torn(&file, &rows, &state, current_source);
         for (key, base) in rows {
             let Current {
                 status,
                 translated,
                 errors,
+                edit,
                 ..
             } = state.current(&file, &key, &base);
             let unfinished = matches!(status, EntryStatus::Failed | EntryStatus::Pending);
@@ -112,15 +117,26 @@ pub(super) fn outputs(
                 });
                 continue;
             }
-            if changed {
+            if changed || torn.contains(&key) {
+                let reason = if changed { SOURCE_CHANGED } else { TORN };
                 withheld.rows.push(WithheldRow {
                     id: base.id(&file, &key),
                     status: EntryStatus::Failed,
-                    reasons: vec![SOURCE_CHANGED.to_owned()],
+                    reasons: vec![reason.to_owned()],
                 });
                 continue;
             }
             let text = translated.map(Cow::into_owned);
+            if let Some(Standing { by, .. }) = edit {
+                let maker = match by {
+                    Some(by) => (Origin::Model, Some(by.model.clone())),
+                    None => (Origin::Review, None),
+                };
+                makers
+                    .entry(file.clone())
+                    .or_default()
+                    .insert(key.clone(), maker);
+            }
             entries.push(EntryResult {
                 file: file.clone(),
                 key,
@@ -149,9 +165,10 @@ pub(super) fn outputs(
         .map(|entry| (entry.file.as_str(), entry.key.as_str()))
         .collect();
     for file in &mut result {
+        let mut makers = makers.remove(&file.source_path).unwrap_or_default();
         for (key, origin) in &mut file.origins {
-            if state.reviewed(&file.source_path, key) {
-                *origin = (Origin::Review, None);
+            if let Some(maker) = makers.remove(key) {
+                *origin = maker;
             } else if kept.contains(&(file.source_path.as_str(), key.as_str()))
                 && let Some(row) = previous.and_then(|p| p.row(&file.source_path, key))
             {
@@ -167,6 +184,32 @@ pub(super) fn outputs(
         return Err(ReviewError::NothingToDeliver(withheld));
     }
     Ok((result, withheld))
+}
+
+/// The lines of texts that can't be delivered whole: half a sentence in
+/// another language is worse than none.
+fn torn(
+    file: &str,
+    rows: &IndexMap<String, BaseRow>,
+    state: &State<'_>,
+    source: Option<&Entries>,
+) -> HashSet<String> {
+    let whole = |text: &BaseText| {
+        text.lines.iter().all(|key| {
+            let base = &rows[key];
+            base.status == EntryStatus::Skipped
+                || source.and_then(|source| source.get(key)) == Some(&base.source)
+                    && state.current(file, key, base).delivered().is_some()
+        })
+    };
+    rows.iter()
+        .filter_map(|(key, base)| {
+            let text = base.text.as_deref()?;
+            (text.lines[0] == *key && !whole(text)).then_some(&text.lines)
+        })
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 pub(super) fn generate(

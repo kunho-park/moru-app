@@ -253,6 +253,13 @@ async fn every_providers_refusal_is_read_for_what_clears_it() {
         ),
         (
             "openai",
+            429,
+            "",
+            r#"{"error":{"message":"Request too large for gpt-4o in organization org-1 on tokens per min (TPM): Limit 30000, Requested 41250. The input or output tokens must be reduced in order to run successfully. Visit https://platform.openai.com/account/rate-limits to learn more.","type":"tokens","param":null,"code":"rate_limit_exceeded"}}"#,
+            Batch,
+        ),
+        (
+            "openai",
             503,
             "",
             r#"{"error":{"message":"The server is currently overloaded with other requests. Sorry about that! You can retry your request.","type":"server_error","param":null,"code":null}}"#,
@@ -506,6 +513,62 @@ async fn every_providers_refusal_is_read_for_what_clears_it() {
         let error = sort(provider, *status, headers, body).await;
         if !matches(&error, *expected, asked) {
             wrong.push(format!("{provider} {status} {expected:?}: {error:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The person's own Claude Code says the same in lines of its own.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_codes_refusals_are_read_the_same_way() {
+    use moru_llm::claude_code::{ClaudeCode, Pick, model};
+
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("claude");
+    let fake = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../moru-llm/src/claude_code/fake.sh"
+    );
+    std::os::unix::fs::symlink(fake, &program).unwrap();
+    std::fs::write(dir.path().join("version"), "2.1.353 (Claude Code)\n").unwrap();
+    let plan = r#"{ "loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "pro" }"#;
+    std::fs::write(dir.path().join("status.json"), plan).unwrap();
+    let code = ClaudeCode::with_environment(
+        dir.path().join("work"),
+        Pick::Program(program),
+        vec![("PATH".into(), std::env::var_os("PATH").unwrap())],
+        None,
+    );
+    let account = code.status().await.account.unwrap();
+    let client = code.client(model("haiku").unwrap(), account);
+
+    let mut wrong = Vec::new();
+    for (case, expected) in [
+        ("window", Window(At(now_ms() + 90 * MINUTE))),
+        ("credit", Credit),
+        ("throttled", Throttled(None)),
+        ("overloaded", Throttled(None)),
+        ("server-error", Retry),
+        ("offline", Retry),
+        ("dies", Retry),
+        ("signed-out", Account),
+        ("forbidden", Account),
+        ("no-model", Account),
+        ("too-old", Account),
+        ("too-long", Batch),
+        ("refusal", Batch),
+    ] {
+        let asked = now_ms();
+        let request = Request {
+            messages: vec![moru_llm::Message::User(moru_llm::UserContent::Text(
+                format!("Compass [[{case}]]"),
+            ))],
+            ..Request::default()
+        };
+        let error = classify(&client.complete(&request).await);
+        if !matches(&error, expected, asked) {
+            wrong.push(format!("{case} {expected:?}: {error:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

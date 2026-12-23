@@ -1,9 +1,7 @@
 use moru_core::glossary::TermRule;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    Review, ReviewError, ReviewPreview, RowId, storage, validate, validated_change, visit_scope,
-};
+use super::{Review, ReviewError, ReviewPreview, RowId, change, storage, visit_scope};
 
 /// The displayed reading and its exact key scope are the selection, not a free-form rule.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -23,7 +21,7 @@ impl Review<'_> {
     /// Readings the job's batches were prompted with, never the game's
     /// interface strings its glossary keeps only for the record.
     pub fn terms(&self, query: &str) -> Result<Vec<ReviewTerm>, ReviewError> {
-        let _lock = storage::lock_job(self.job)?;
+        let _lock = storage::read_job(self.job)?;
         let glossary = self.glossary(&storage::load_record(self.job)?)?;
         let query = query.trim().to_lowercase();
         let mut seen = std::collections::HashSet::new();
@@ -66,7 +64,6 @@ impl Review<'_> {
             ));
         }
         let state = snapshot.journal.replay()?;
-        state.check_bases(&snapshot.files)?;
         let mut preview = ReviewPreview::new(&snapshot.record);
         preview.term = Some(term.clone());
         visit_scope(&snapshot.files, rows, |file, key, base| {
@@ -88,17 +85,10 @@ impl Review<'_> {
             let Some(after) = repair(before, find, &term.target) else {
                 return;
             };
-            let issues =
-                validate::candidate_with_terms(terms, &glossary.pair, file, key, base, &after);
-            preview.changes.push(validated_change(
-                base.id(file, key),
-                base,
-                &current,
-                after,
-                issues,
-            ));
+            let id = base.id(file, key);
+            preview.changes.push(change(id, base, &current, after));
         })?;
-        Ok(preview.judged(&snapshot.files, &state))
+        Ok(preview.judged(&glossary, &snapshot.files, &state))
     }
 }
 

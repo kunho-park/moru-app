@@ -4,7 +4,6 @@
 mod capture;
 mod deletions;
 mod destinations;
-mod live;
 mod paths;
 #[cfg(test)]
 mod tests;
@@ -23,7 +22,6 @@ use serde_json::{Map, Value};
 use url::Url;
 use uuid::Uuid;
 
-use crate::signin::plain;
 use crate::{Lease, ToolPickKind, Workbench, blocking, detail, lock, safe_id, valid_loopback_url};
 
 use capture::{Capture, SavedStreams};
@@ -40,8 +38,6 @@ const MAX_TEXT_BYTES: usize = 12 * 1024;
 const MAX_LIST_ITEMS: usize = 32;
 const MAX_ITEM_BYTES: usize = 1024;
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SECRET_BYTES: usize = 8 * 1024;
-const LIVE_STOP_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Serialize)]
 pub struct ToolPick {
@@ -246,23 +242,15 @@ impl Workbench {
     ) -> Result<ToolResult, String> {
         let run_id = uuid(&run_id)?;
         let spec = tool(&id)?;
-        let live = desktop::is_live(&spec.id);
-        if spec.stdin == ToolStdin::Secret && !live {
-            return Err("Private input cannot be sent to a tool worker.".into());
-        }
         let input = Input::new(&self.0.toolbox, spec, values, stdin)?;
         let running = self.0.toolbox.start(run_id)?;
         if directory(&self.0.data)? != self.0.data {
             return Err("The app data directory moved. Restart the app before using tools.".into());
         }
-        let output = Capture::new(&self.0.data, spec.id == "auth login", &emit)?;
-        let result = if live {
-            self.run_live(&spec.id, input, &running.cancel, &output)
-                .await
-        } else {
-            self.run_local(&spec.id, input, &running.cancel, &output)
-                .await
-        };
+        let output = Capture::new(&self.0.data, &emit)?;
+        let result = self
+            .run_local(&spec.id, input, &running.cancel, &output)
+            .await;
         let (saved, truncated) = output.finish()?;
         running.complete(saved);
         result.map(|exit_code| ToolResult {
@@ -364,73 +352,6 @@ impl Workbench {
             shell.pick_tool_path(kind, &title)
         })
         .await
-    }
-
-    async fn run_live(
-        &self,
-        id: &'static str,
-        input: Input,
-        cancel: &CancellationToken,
-        output: &Capture<'_>,
-    ) -> Result<i32, String> {
-        desktop::validate_fields(id, &input.values)?;
-        let _data_lease = if id == "translate" {
-            Some(tool_data_scope(self, input.data(self))?)
-        } else {
-            None
-        };
-        let this = self.clone();
-        let input = blocking(move || {
-            input.recheck(&this, id)?;
-            let data = input.data(&this);
-            let source = input.path(if id == "translate" {
-                "modpack"
-            } else {
-                "modpack_root"
-            });
-            input.protect_writes(&this, id, source, data)?;
-            Ok(input)
-        })
-        .await?;
-        if cancel.is_cancelled() {
-            return explain(Stop::Cancelled, output);
-        }
-        let emit = |stream, text: &str| output.push(stream, text);
-        let duration = if id == "translate" {
-            Duration::from_secs(30 * 60)
-        } else {
-            Duration::from_secs(600)
-        };
-        let grace = if id == "translate" {
-            Duration::from_secs(310)
-        } else {
-            LIVE_STOP_GRACE
-        };
-        let operation = live::run(self, id, &input.values, input.stdin, cancel.clone(), &emit);
-        tokio::pin!(operation);
-        let stop = tokio::select! {
-            biased;
-            () = output.stopped() => Stop::OutputLimit,
-            () = cancel.cancelled() => Stop::Cancelled,
-            result = &mut operation => {
-                return if output.exceeded() {
-                    explain(Stop::OutputLimit, output)
-                } else {
-                    result.map_err(|error| plain(&error).to_owned())
-                };
-            }
-            () = tokio::time::sleep(duration) => Stop::Timeout,
-        };
-        // Allow live handlers to flush checkpoints and drop HTTP requests.
-        // The UI must not interpret a cancellation request as an undo.
-        cancel.cancel();
-        if let Ok(Ok(code)) = tokio::time::timeout(grace, &mut operation).await
-            && matches!(stop, Stop::Cancelled)
-            && !output.exceeded()
-        {
-            return Ok(code);
-        }
-        explain(stop, output)
     }
 
     async fn run_local(
@@ -766,7 +687,6 @@ fn check_number(tool: &str, field: &str, number: u64) -> Result<(), String> {
         ("bench make-pack", "jars") => Some((0, 500)),
         ("bench make-map", "regions") => Some((0, 500)),
         ("bench make-map", "chunks") => Some((1, 1024)),
-        ("translate", "max_concurrent") => Some((1, 32)),
         ("batch", "batch_size" | "max_batch_chars") => Some((1, 1_000_000)),
         ("glossary mine", "max" | "min_count") => Some((1, 1_000_000)),
         _ => None,
@@ -785,12 +705,6 @@ fn check_stdin(kind: ToolStdin, stdin: Option<&str>) -> Result<(), String> {
     match kind {
         ToolStdin::None if stdin.is_none() => Ok(()),
         ToolStdin::None => Err("This tool does not accept stdin.".into()),
-        ToolStdin::Secret
-            if stdin.is_none_or(|text| text.len() <= MAX_SECRET_BYTES && !text.contains('\0')) =>
-        {
-            Ok(())
-        }
-        ToolStdin::Secret => Err("The private input exceeds 8 KiB or is not valid text.".into()),
         ToolStdin::Json => {
             let text = stdin
                 .filter(|text| text.len() <= MAX_JSON_BYTES)

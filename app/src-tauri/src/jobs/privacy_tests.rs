@@ -10,27 +10,39 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use url::Url;
 
+use super::fixtures::{Heard, Told, go_on, listen, now, react, run, stats};
 use super::*;
 use crate::models::Role;
 use crate::{Environment, Shell, ToolPickKind};
 
-pub(super) struct FixtureShell(
-    pub(super) PathBuf,
-    pub(super) Box<dyn Fn() -> bool + Send + Sync>,
-);
+pub(super) struct FixtureShell {
+    pub(super) folder: PathBuf,
+    pub(super) told: Told,
+}
+
+impl FixtureShell {
+    pub(super) fn new(folder: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            folder,
+            told: Told::default(),
+        })
+    }
+}
 
 impl Shell for FixtureShell {
-    fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, purpose: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         assert!(matches!(purpose, FolderPurpose::Modpack));
-        Ok(Some(self.0.clone()))
+        Ok(Some(self.folder.clone()))
     }
 
     fn pick_tool_path(&self, _: ToolPickKind, _: &str) -> Result<Option<PathBuf>, String> {
         unreachable!()
     }
 
-    fn confirm(&self, _: &str, _: &str) -> Result<bool, String> {
-        Ok((self.1)())
+    fn confirm(&self, title: &str, message: &str) -> Result<bool, String> {
+        // Only a deletion still asks.
+        assert_eq!(title, "작업 삭제", "{message}");
+        Ok(true)
     }
 
     fn open_browser(&self, _: &Url) -> Result<(), String> {
@@ -39,6 +51,10 @@ impl Shell for FixtureShell {
 
     fn open_directory(&self, _: &Path) -> Result<(), String> {
         panic!("completing a job must not open its automatic export")
+    }
+
+    fn notify(&self, title: &str, body: &str, _: &str) {
+        lock(&self.told).push((title.into(), body.into()));
     }
 }
 
@@ -88,67 +104,55 @@ fn model_reply(first: &str, body: &[u8]) -> String {
     assert_eq!(first, "POST /api/chat HTTP/1.1");
     let request: Value = serde_json::from_slice(body).unwrap();
     assert_eq!(request["model"], "fixture");
-    let user = request["messages"][1]["content"].as_str().unwrap();
-    // New jobs curate terms first and may ask about them; nothing to decide here.
-    let desk = if user.contains("[[ ## candidates ## ]]") {
-        Some(json!({"term_rules": []}))
-    } else if user.contains("[[ ## questions ## ]]") {
-        Some(json!({"answers": {}}))
-    } else {
-        None
-    };
-    if let Some(content) = desk {
-        return format!(
-            "{}\n",
-            json!({"model": "fixture", "message": {"role": "assistant", "content": content.to_string()}, "done": true, "done_reason": "stop"})
-        );
-    }
-    let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
-    let entries: Value = serde_json::from_str(entries.lines().next().unwrap()).unwrap();
-    let translations = if entries == json!({"item.fixture.compass": "Trail Compass"}) {
-        json!({"item.fixture.compass": "탐험 나침반"})
-    } else {
-        assert_eq!(entries, json!({"gui.fixture.map": "Open the map"}));
-        json!({"gui.fixture.map": "지도 열기"})
-    };
-    let content = json!({"translations": translations}).to_string();
+    let content = super::fixtures::reply_to(&request, |row| match row.text.as_str() {
+        "Trail Compass" => "탐험 나침반".into(),
+        "Open the map" => "지도 열기".into(),
+        other => panic!("{other} is no text of the pack"),
+    });
     format!(
         "{}\n",
         json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"})
     )
 }
 
-fn pause_on_batch(wb: Workbench) -> impl Fn(JobEvent<'_>) + Send + Sync + 'static {
-    let id = OnceLock::new();
-    move |event| match event {
-        JobEvent::Started { control_id, .. } => id.set(control_id.to_owned()).unwrap(),
-        JobEvent::Lane(LaneEvent::BatchStarted { .. }) => wb.pause_job(id.get().unwrap()).unwrap(),
-        _ => {}
+/// Pause every run as it begins, before anything is sent.
+fn pause_at_once(wb: &Workbench) -> Heard {
+    let controls = wb.clone();
+    react(wb, move |event| {
+        if event["message"]["event"] == "job" {
+            controls.pause_job(event["id"].as_str().unwrap()).unwrap();
+        }
+    })
+}
+
+fn sharing(on: bool) -> Order {
+    Order {
+        share: Some(on),
+        ..Order::default()
     }
 }
 
-#[tokio::test]
-async fn private_job_stays_local_after_restart_despite_stale_upload_request() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_job_stays_private_after_a_restart() {
     restart_private_job(false).await;
 }
 
-#[tokio::test]
-async fn withdrawing_consent_on_resume_persists_and_suppresses_eligible_reports() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_stays_private_once_sharing_was_turned_off_even_when_it_is_on_again() {
     restart_private_job(true).await;
 }
 
-async fn restart_private_job(withdraw_on_resume: bool) {
+async fn restart_private_job(withdrawn: bool) {
     let temp = tempfile::tempdir().unwrap();
     let pack = temp.path().canonicalize().unwrap().join("fixture");
     let mods = pack.join("mods");
     fs::create_dir_all(&mods).unwrap();
-    // One name-defining entry and one ordinary entry force two separate model waves.
     let mut members = vec![NewMember {
         name: "assets/fixture/lang/en_us.json",
         data: br#"{"item.fixture.compass":"Trail Compass","gui.fixture.map":"Open the map"}"#,
         deflate: false,
     }];
-    if withdraw_on_resume {
+    if withdrawn {
         // Without a game version this server-side overlay is reportable, but not installable.
         members.push(NewMember {
             name: "data/fixture/advancement/unversioned.json",
@@ -167,7 +171,7 @@ async fn restart_private_job(withdraw_on_resume: bool) {
                 model_origin: Some(model_origin.clone()),
                 web_origin: Some(web_origin.clone()),
             },
-            Arc::new(FixtureShell(pack.clone(), Box::new(|| true))),
+            FixtureShell::new(pack.clone()),
         )
         .unwrap()
     };
@@ -180,36 +184,23 @@ async fn restart_private_job(withdraw_on_resume: bool) {
         let id = {
             let wb = open();
             wb.choose_folder().await.unwrap().unwrap();
-            wb.save_settings(Settings {
+            let mut settings = Settings {
                 translate_model: "ollama/fixture".into(),
+                review: Some(moru_translate::ReviewDepth::Off),
                 ..Settings::default()
-            })
-            .await
-            .unwrap();
-            let paused = wb
-                .start_job(
-                    "en_us".into(),
-                    "ko_kr".into(),
-                    withdraw_on_resume,
-                    None,
-                    None,
-                    pause_on_batch(wb.clone()),
-                )
-                .await
-                .unwrap();
-            assert_eq!(paused.job.state, JobState::Paused);
-            assert_eq!(paused.stats.pending_entries, 1);
-            paused.job.id
+            };
+            wb.save_settings(settings.clone()).await.unwrap();
+            pause_at_once(&wb);
+            let paused = run(&wb, sharing(withdrawn)).await;
+            assert_eq!(paused.state, JobState::Paused);
+            assert_eq!(paused.auto_publish, withdrawn);
+            // Off and on again: what was started before stays here.
+            settings.auto_upload = false;
+            wb.save_settings(settings.clone()).await.unwrap();
+            settings.auto_upload = true;
+            wb.save_settings(settings).await.unwrap();
+            paused.id
         };
-        if withdraw_on_resume {
-            let wb = open();
-            assert!(wb.workspace_state().await.unwrap().jobs[0].auto_publish);
-            let paused = wb
-                .resume_job(id.clone(), false, pause_on_batch(wb.clone()))
-                .await
-                .unwrap();
-            assert_eq!(paused.job.state, JobState::Paused);
-        }
         let wb = open();
         // A disposable local account makes reports eligible without touching the keychain.
         *lock(&wb.0.local_account) = Some((
@@ -220,25 +211,15 @@ async fn restart_private_job(withdraw_on_resume: bool) {
         assert!(workspace.settings.auto_upload && workspace.settings.report_untranslatable);
         assert_eq!(workspace.jobs.len(), 1);
         assert_eq!(workspace.jobs[0].id, id);
-        assert_eq!(workspace.jobs[0].state, JobState::Paused);
         assert!(!workspace.jobs[0].auto_publish);
-        let done = wb.resume_job(id.clone(), true, |_| {}).await.unwrap();
-        assert_eq!(done.job.state, JobState::Completed);
-        assert!(!done.job.auto_publish);
-        assert_eq!(done.stats.translated_entries, 2);
-        assert_eq!(
-            done.unsupported_files.len(),
-            usize::from(withdraw_on_resume)
-        );
-        let export = done.export.expect("completed job exports locally");
-        assert!(export.open_error.is_none());
-        let files = export.files;
-        assert!(
-            files
-                .iter()
-                .any(|file| export.kinds[file] == moru_runtime::ExportKind::ResourcePack)
-        );
-        assert!(files.iter().all(|file| Path::new(file).is_file()));
+        let heard = listen(&wb);
+        let done = go_on(&wb, &id, Order::default()).await;
+        assert_eq!(done.state, JobState::Completed);
+        assert!(!done.auto_publish);
+        assert_eq!(stats(&heard)["translated_entries"], 2);
+        wb.finish_due(now_ms()).await;
+        let after = now(&wb, &id).after.unwrap();
+        assert_eq!((after.files.state, after.share.state), ("done", "off"));
         // Reading moru.gg's public terms is the one call the run makes on its
         // own; it carries the language pair and nothing about the pack.
         let terms = "GET /api/glossary/manifest?lang=ko_kr&source=en_us HTTP/1.1";
@@ -250,11 +231,10 @@ async fn restart_private_job(withdraw_on_resume: bool) {
         let asked = wb.term_candidates(id.clone(), vec!["Fixture".into()]);
         assert!(asked.await.unwrap().is_empty());
         assert_eq!(*lock(&calls), [terms], "term calls of a private job");
-        assert!(done.publication.is_none() && done.publication_error.is_none());
-        assert!(done.report_warning.is_none());
-        if !withdraw_on_resume {
-            // Same job, same transport. Only the explicit manual action reaches the
+        if !withdrawn {
+            // Same job, same transport. Only the person's own action reaches the
             // server: it asks which CurseForge files the jars are, then uploads.
+            wb.rename_job(id.clone(), "Fixture".into()).await.unwrap();
             assert!(wb.publish_job(id).await.is_err());
             assert_eq!(
                 *lock(&calls),
@@ -273,7 +253,7 @@ async fn restart_private_job(withdraw_on_resume: bool) {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
     use moru_llm::Effort;
     for legacy in [false, true] {
@@ -295,7 +275,7 @@ async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
                     model_origin: Some(origin.clone()),
                     web_origin: None,
                 },
-                Arc::new(FixtureShell(pack.clone(), Box::new(|| true))),
+                FixtureShell::new(pack.clone()),
             )
             .unwrap()
         };
@@ -317,23 +297,14 @@ async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
                 translate_model: model_id.clone(),
                 model_efforts: chosen.map(|e| (model_id.clone(), e)).into_iter().collect(),
                 compact_short_batches: !legacy,
+                review: Some(moru_translate::ReviewDepth::Off),
                 ..Settings::default()
             };
             wb.save_settings(settings.clone()).await.unwrap();
-            let paused = wb
-                .start_job(
-                    "en_us".into(),
-                    "ko_kr".into(),
-                    false,
-                    None,
-                    None,
-                    pause_on_batch(wb.clone()),
-                )
-                .await
-                .unwrap();
-            assert_eq!(paused.job.state, JobState::Paused);
-            assert_eq!(paused.stats.pending_entries, 1);
-            let id = paused.job.id;
+            pause_at_once(&wb);
+            let paused = run(&wb, Order::default()).await;
+            assert_eq!(paused.state, JobState::Paused);
+            let id = paused.id;
             if legacy {
                 let job = wb.open_job(&id).unwrap();
                 let mut older = serde_json::to_value(&job.record).unwrap();
@@ -347,16 +318,11 @@ async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
             wb.save_settings(settings).await.unwrap();
             drop(wb);
             let reopened = open();
-            let done = reopened
-                .resume_job(id.clone(), false, |_| {})
-                .await
-                .unwrap();
-            assert_eq!(done.job.state, JobState::Completed);
-            assert_eq!(done.job.reasoning_effort, chosen);
-            assert_eq!(
-                done.stats.usage.calls, 1,
-                "resume didn't repay the first call"
-            );
+            let heard = listen(&reopened);
+            let done = go_on(&reopened, &id, Order::default()).await;
+            assert_eq!(done.state, JobState::Completed);
+            assert_eq!(done.reasoning_effort, chosen);
+            let calls = stats(&heard)["usage"]["calls"].as_u64().unwrap() as usize;
             assert_eq!(
                 reopened
                     .open_job(&id)
@@ -366,8 +332,10 @@ async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
                     .compact_short_batches,
                 !legacy
             );
-            // The first run curates its terms before its batch, at the same effort.
-            assert_eq!(*lock(&sent), vec![chosen.map(|e| json!(e)); 3]);
+            // Who settles the names and who translates: all with what was agreed.
+            let sent = lock(&sent);
+            assert_eq!(*sent, vec![chosen.map(|e| json!(e)); calls]);
+            assert!(calls > 0);
         };
         tokio::select! {
             () = provider => unreachable!(),
@@ -376,20 +344,11 @@ async fn resumed_jobs_use_their_approved_effort_not_todays_preference() {
     }
 }
 
-async fn preflight_fixture(
-    root: &Path,
-    origin: Url,
-    confirm: impl Fn() -> bool + Send + Sync + 'static,
-) -> Workbench {
-    preflight_fixture_at(root, "pack", origin, confirm).await
+async fn preflight_fixture(root: &Path, origin: Url) -> Workbench {
+    preflight_fixture_at(root, "pack", origin).await
 }
 
-async fn preflight_fixture_at(
-    root: &Path,
-    folder: &str,
-    origin: Url,
-    confirm: impl Fn() -> bool + Send + Sync + 'static,
-) -> Workbench {
+async fn preflight_fixture_at(root: &Path, folder: &str, origin: Url) -> Workbench {
     let pack = root.canonicalize().unwrap().join(folder);
     let lang = pack.join("kubejs/assets/fixture/lang");
     fs::create_dir_all(&lang).unwrap();
@@ -405,7 +364,7 @@ async fn preflight_fixture_at(
             model_origin: Some(origin.clone()),
             web_origin: Some(origin),
         },
-        Arc::new(FixtureShell(pack, Box::new(confirm))),
+        FixtureShell::new(pack),
     )
     .unwrap();
     // These runs are about something else: their pair counts as just synced.
@@ -413,6 +372,7 @@ async fn preflight_fixture_at(
     wb.choose_folder().await.unwrap().unwrap();
     wb.save_settings(Settings {
         translate_model: "ollama/fixture".into(),
+        review: Some(moru_translate::ReviewDepth::Off),
         ..Default::default()
     })
     .await
@@ -420,86 +380,61 @@ async fn preflight_fixture_at(
     wb
 }
 
-#[tokio::test]
-async fn scan_pause_is_resumable_and_stale_control_cannot_stop_the_next_run() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_while_scanning_resumes_and_a_stale_control_never_stops_the_next_run() {
     let temp = tempfile::tempdir().unwrap();
     let (model, origin) = listener().await;
-    let wb = preflight_fixture(temp.path(), origin, || true).await;
+    let wb = preflight_fixture(temp.path(), origin).await;
     let token = Arc::new(OnceLock::new());
-    let saved = token.clone();
-    let controls = wb.clone();
-    let paused = wb
-        .start_job(
-            "en_us".into(),
-            "ko_kr".into(),
-            true,
-            None,
-            None,
-            move |event| match event {
-                JobEvent::Started {
-                    control_id, job, ..
-                } => {
-                    assert!(!job.auto_publish);
-                    saved.set(control_id.to_owned()).unwrap();
-                }
-                JobEvent::Preparing {
-                    phase: "scan",
-                    done: Some(_),
-                    ..
-                } => {
-                    controls.pause_job(saved.get().unwrap()).unwrap();
-                }
-                JobEvent::Lane(LaneEvent::BatchStarted { .. }) => {
-                    panic!("paused scan admitted a request")
-                }
-                _ => {}
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(paused.job.state, JobState::Paused);
-    let prior = wb.open_job(&paused.job.id).unwrap();
-    assert!(!prior.record.options.auto_publish);
+    let (saved, controls) = (token.clone(), wb.clone());
+    let heard = react(&wb, move |event| {
+        let message = &event["message"];
+        if message["event"] == "job" {
+            let control = message["control_id"].as_str().unwrap().to_owned();
+            saved.set(control).unwrap();
+        } else if message["phase"] == "scan" && message["done"].is_u64() {
+            controls.pause_job(saved.get().unwrap()).unwrap();
+        }
+    });
+    let paused = run(&wb, sharing(false)).await;
+    assert_eq!(paused.state, JobState::Paused);
+    assert!(
+        !lock(&heard)
+            .iter()
+            .any(|event| event["message"]["event"] == "batch_started"),
+        "a paused scan sent something"
+    );
+    let prior = wb.open_job(&paused.id).unwrap();
     let checkpoint = prior.checkpoint.load().unwrap();
     assert!(checkpoint.identity().is_some() && checkpoint.entries.is_empty());
     let controls = wb.clone();
-    let current = OnceLock::new();
-    let resume = wb.resume_job(paused.job.id, true, move |event| match event {
-        JobEvent::Started {
-            control_id, job, ..
-        } => {
+    let heard = react(&wb, move |event| {
+        let message = &event["message"];
+        if message["event"] == "job" {
             let stale = token.get().unwrap();
-            assert_ne!(control_id, stale);
+            assert_ne!(message["control_id"], stale.as_str());
             assert!(controls.cancel_job(stale).is_err());
-            assert!(!job.auto_publish);
-            current.set(control_id.to_owned()).unwrap();
         }
-        JobEvent::Preparing {
-            phase: "export", ..
-        } => {
-            assert!(controls.pause_job(current.get().unwrap()).is_err());
-            assert!(controls.cancel_job(current.get().unwrap()).is_err());
-        }
-        _ => {}
     });
+    let resume = go_on(&wb, &paused.id, Order::default());
     tokio::select! {
         () = serve(model, "200 OK", "application/x-ndjson", model_reply) => unreachable!(),
         result = tokio::time::timeout(Duration::from_secs(15), resume) => {
-            let done = result.unwrap().unwrap();
-            assert_eq!(done.job.state, JobState::Completed);
-            assert_eq!(done.job.usage.calls, 1);
-            assert!(done.export.is_some() && done.publication.is_none());
+            let done = result.unwrap();
+            assert_eq!(done.state, JobState::Completed);
+            assert_eq!(done.usage.calls, 1);
+            assert_eq!(stats(&heard)["translated_entries"], 1);
         }
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn new_jobs_take_the_translation_settings_and_keep_a_ceiling_moved_mid_run() {
     use crate::TranslationDefaults;
     use moru_translate::prompt::SpeechLevel;
     let temp = tempfile::tempdir().unwrap();
     let (model, origin) = listener().await;
-    let wb = preflight_fixture(temp.path(), origin, || true).await;
+    let wb = preflight_fixture(temp.path(), origin).await;
     let mut settings = wb.settings();
     settings.translation = TranslationDefaults {
         max_concurrent: Some(6),
@@ -513,36 +448,25 @@ async fn new_jobs_take_the_translation_settings_and_keep_a_ceiling_moved_mid_run
     assert_eq!(wb.settings().translation.max_concurrent, Some(6));
 
     let token = Arc::new(OnceLock::new());
-    let saved = token.clone();
-    let controls = wb.clone();
-    let paused = wb
-        .start_job(
-            "en_us".into(),
-            "ko_kr".into(),
-            false,
-            None,
-            None,
-            move |event| {
-                if let JobEvent::Started {
-                    control_id, job, ..
-                } = event
-                {
-                    assert_eq!(job.max_concurrent, 6);
-                    assert!(controls.set_job_concurrency(control_id, 0).is_err());
-                    assert!(controls.set_job_concurrency(control_id, 33).is_err());
-                    // Moved before the lane starts, then paused: the job keeps it.
-                    controls.set_job_concurrency(control_id, 2).unwrap();
-                    controls.pause_job(control_id).unwrap();
-                    saved.set(control_id.to_owned()).unwrap();
-                }
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(paused.job.state, JobState::Paused);
-    assert_eq!(paused.job.max_concurrent, 2);
+    let (saved, controls) = (token.clone(), wb.clone());
+    let _heard = react(&wb, move |event| {
+        let message = &event["message"];
+        if message["event"] == "job" {
+            let control = message["control_id"].as_str().unwrap();
+            assert_eq!(message["job"]["max_concurrent"], 6);
+            assert!(controls.set_job_concurrency(control, 0).is_err());
+            assert!(controls.set_job_concurrency(control, 33).is_err());
+            // Moved before the lane starts, then paused: the job keeps it.
+            controls.set_job_concurrency(control, 2).unwrap();
+            controls.pause_job(control).unwrap();
+            saved.set(control.to_owned()).unwrap();
+        }
+    });
+    let paused = run(&wb, Order::default()).await;
+    assert_eq!(paused.state, JobState::Paused);
+    assert_eq!(paused.max_concurrent, 2);
     assert!(wb.set_job_concurrency(token.get().unwrap(), 3).is_err());
-    let options = wb.open_job(&paused.job.id).unwrap().record.options;
+    let options = wb.open_job(&paused.id).unwrap().record.options;
     assert_eq!(
         (options.max_concurrent, options.speech_level, options.no_tm),
         (2, SpeechLevel::Polite, true)
@@ -552,300 +476,176 @@ async fn new_jobs_take_the_translation_settings_and_keep_a_ceiling_moved_mid_run
     let mut settings = wb.settings();
     settings.translation = TranslationDefaults::default();
     wb.save_settings(settings).await.unwrap();
-    let resume = wb.resume_job(paused.job.id, false, |_| {});
+    let _heard = listen(&wb);
+    let resume = go_on(&wb, &paused.id, Order::default());
     tokio::select! {
         () = serve(model, "200 OK", "application/x-ndjson", model_reply) => unreachable!(),
         result = tokio::time::timeout(Duration::from_secs(15), resume) => {
-            let done = result.unwrap().unwrap();
-            assert_eq!(done.job.state, JobState::Completed);
-            assert_eq!(done.job.max_concurrent, 2);
-            let options = wb.open_job(&done.job.id).unwrap().record.options;
+            let done = result.unwrap();
+            assert_eq!(done.state, JobState::Completed);
+            assert_eq!(done.max_concurrent, 2);
+            let options = wb.open_job(&done.id).unwrap().record.options;
             assert_eq!((options.speech_level, options.no_tm), (SpeechLevel::Polite, true));
         }
     }
 }
 
-#[tokio::test]
-async fn decline_then_withdraw_and_stop_during_native_approval() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_after_a_pause_wins_before_anything_is_sent() {
     let temp = tempfile::tempdir().unwrap();
-    let (model, origin) = listener().await;
-    let (entered, open) = tokio::sync::oneshot::channel();
-    let entered = Mutex::new(Some(entered));
-    let (close, closed) = std::sync::mpsc::channel();
-    let closed = Mutex::new(closed);
-    let first = AtomicBool::new(true);
-    // A local model asks only before publishing: each prompt here is a run that would publish.
-    let wb = preflight_fixture(temp.path(), origin, move || {
-        if first.swap(false, Ordering::SeqCst) {
-            return false;
-        }
-        lock(&entered).take().unwrap().send(()).unwrap();
-        lock(&closed).recv_timeout(Duration::from_secs(8)).unwrap();
-        true
-    })
-    .await;
-    let declined = wb
-        .start_job("en_us".into(), "ko_kr".into(), true, None, None, |_| {})
-        .await;
-    assert!(declined.is_err());
-    let mut jobs = wb.workspace_state().await.unwrap().jobs;
-    let declined = jobs.pop().unwrap();
-    assert_eq!(declined.state, JobState::Paused);
-    assert!(!declined.auto_publish);
-    assert_eq!(declined.usage.calls, 0);
-
-    // Simulate an older resumable job with a real prior sharing grant. The
-    // withdrawal is on disk before the run's first event.
-    let mut prior = wb.open_job(&declined.id).unwrap();
-    prior.record.options.auto_publish = true;
-    prior.save().unwrap();
-    let controls = wb.clone();
-    let id = declined.id.clone();
-    let withdrawn = wb
-        .resume_job(declined.id.clone(), false, move |event| {
-            if let JobEvent::Started {
-                job, control_id, ..
-            } = event
-            {
-                assert!(!job.auto_publish);
-                assert!(!controls.open_job(&id).unwrap().record.options.auto_publish);
-                controls.pause_job(control_id).unwrap();
+    let (_model, origin) = listener().await;
+    let wb = preflight_fixture(temp.path(), origin).await;
+    for phase in ["model", "glossary", "memory"] {
+        let controls = wb.clone();
+        let heard = react(&wb, move |event| {
+            if event["message"]["phase"] == phase {
+                let id = event["id"].as_str().unwrap();
+                controls.pause_job(id).unwrap();
+                controls.cancel_job(id).unwrap();
             }
-        })
-        .await
-        .unwrap();
-    assert_eq!(withdrawn.job.state, JobState::Paused);
-    assert_eq!(withdrawn.job.usage.calls, 0);
-    assert!(
-        !wb.open_job(&declined.id)
-            .unwrap()
-            .record
-            .options
-            .auto_publish
-    );
+        });
+        let stopped = run(&wb, Order::default()).await;
+        assert_eq!(stopped.state, JobState::Cancelled, "{phase}");
+        assert_eq!(stopped.usage.calls, 0);
+        assert!(stopped.after.is_none());
+        assert!(
+            !lock(&heard)
+                .iter()
+                .any(|event| event["message"]["event"] == "batch_started")
+        );
+    }
+}
 
-    // Stop a new run that would publish while its native approval is open.
-    let started = Arc::new(OnceLock::new());
-    let saved = started.clone();
-    let run = {
-        let wb = wb.clone();
-        tokio::spawn(async move {
-            wb.start_job(
-                "en_us".into(),
-                "ko_kr".into(),
-                true,
-                None,
-                None,
-                move |event| {
-                    if let JobEvent::Started {
-                        job, control_id, ..
-                    } = event
-                    {
-                        assert!(!job.auto_publish);
-                        saved.set((job.id.clone(), control_id.to_owned())).unwrap();
-                    }
-                },
-            )
-            .await
-        })
-    };
-    tokio::time::timeout(Duration::from_secs(5), open)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_emptied_since_its_check_says_so_and_lets_go_of_the_job() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_model, origin) = listener().await;
+    let wb = preflight_fixture(temp.path(), origin).await;
+    let preview = wb
+        .scan_selected("en_us".into(), "ko_kr".into(), |_| {})
         .await
-        .unwrap()
         .unwrap();
-    let (id, control) = started.get().unwrap();
-    // Only the approval itself grants sharing.
-    assert!(!wb.open_job(id).unwrap().record.options.auto_publish);
-    wb.pause_job(control).unwrap();
-    // If pause has already closed admission, it won; a stale cancel must not
-    // target a later run. Otherwise the escalation must win before returning.
-    let escalated = wb.cancel_job(control).is_ok();
-    let stopped = tokio::time::timeout(Duration::from_secs(3), run)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        stopped.job.state,
-        if escalated {
-            JobState::Cancelled
-        } else {
-            JobState::Paused
-        }
-    );
-    close.send(()).unwrap();
-    assert_eq!(stopped.job.usage.calls, 0);
-    assert!(stopped.export.is_none() && stopped.publication.is_none());
-    assert!(!stopped.job.auto_publish);
-    assert!(wb.cancel_job(control).is_err());
+    assert_eq!(preview.entries, 1);
+    let lang = Path::new(&preview.folder).join("kubejs/assets/fixture/lang/en_us.json");
+    fs::remove_file(lang).unwrap();
+    let job = run(&wb, sharing(true)).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), model.accept())
-            .await
-            .is_err()
+        matches!(
+            &job.now,
+            Now::Needs {
+                what: keeper::Need::Nothing,
+                ..
+            }
+        ),
+        "{:?}",
+        job.now
+    );
+    assert_eq!(job.usage.calls, 0);
+    // Nothing tries it again, and it can be given up.
+    assert!(!wb.run_due(now_ms() + 1_000_000_000).await);
+    wb.cancel_job(&job.id).unwrap();
+    assert_eq!(now(&wb, &job.id).state, JobState::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_waiting_for_another_scan_stops_without_unlocking_its_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_model, origin) = listener().await;
+    let wb = preflight_fixture(temp.path(), origin).await;
+    let cache_gate = wb.0.scanner.lock().await;
+    let (started, waiting) = tokio::sync::oneshot::channel();
+    let send = Mutex::new(Some(started));
+    let _heard = react(&wb, move |event| {
+        if event["message"]["event"] == "job" {
+            lock(&send).take().unwrap().send(()).unwrap();
+        }
+    });
+    let worker = wb.clone();
+    let running = tokio::spawn(async move { run(&worker, Order::default()).await });
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    let id = wb.job_ids().pop().unwrap();
+    wb.cancel_job(&id).unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.state, JobState::Cancelled);
+    drop(cache_gate);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_that_changes_version_while_a_run_prepares_gets_nothing_sent() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_model, origin) = listener().await;
+    let manifest = temp.path().join("pack/manifest.json");
+    let metadata = |version: &str| {
+        json!({"manifestType":"minecraftModpack","minecraft":{"version":version}}).to_string()
+    };
+    let wb = preflight_fixture(temp.path(), origin).await;
+    fs::write(&manifest, metadata("1.21.1")).unwrap();
+    let heard = react(&wb, move |event| {
+        if event["message"]["phase"] == "model" {
+            fs::write(&manifest, metadata("1.20.1")).unwrap();
+        }
+    });
+    let job = run(&wb, Order::default()).await;
+    assert!(
+        matches!(
+            &job.now,
+            Now::Needs {
+                what: keeper::Need::Version,
+                ..
+            }
+        ),
+        "{:?}",
+        job.now
+    );
+    assert_eq!(job.usage.calls, 0);
+    assert!(
+        !lock(&heard)
+            .iter()
+            .any(|event| event["message"]["event"] == "batch_started")
     );
 }
 
-#[tokio::test]
-async fn preparation_escalates_pause_to_cancel_before_admission() {
+/// A 2.0 job of a profile whose version file was beyond it stored none, and
+/// this app can read it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_without_a_stored_version_goes_on_whatever_the_pack_says_now() {
     let temp = tempfile::tempdir().unwrap();
-    let (_model, origin) = listener().await;
-    let wb = preflight_fixture(temp.path(), origin, || true).await;
-    for phase in ["model", "glossary", "memory"] {
-        let control = OnceLock::new();
-        let controls = wb.clone();
-        let stopped = wb
-            .start_job(
-                "en_us".into(),
-                "ko_kr".into(),
-                false,
-                None,
-                None,
-                move |event| match event {
-                    JobEvent::Started { control_id, .. } => {
-                        control.set(control_id.to_owned()).unwrap()
-                    }
-                    JobEvent::Preparing { phase: current, .. } if current == phase => {
-                        controls.pause_job(control.get().unwrap()).unwrap();
-                        controls.cancel_job(control.get().unwrap()).unwrap();
-                    }
-                    JobEvent::Lane(LaneEvent::BatchStarted { .. }) => {
-                        panic!("admitted a cancelled request")
-                    }
-                    _ => {}
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(stopped.job.state, JobState::Cancelled, "{phase}");
-        assert_eq!(stopped.job.usage.calls, 0);
-        assert!(stopped.export.is_none());
+    let (model, origin) = listener().await;
+    let wb = preflight_fixture(temp.path(), origin).await;
+    let controls = wb.clone();
+    let _heard = react(&wb, move |event| {
+        if event["message"]["phase"] == "model" {
+            controls.pause_job(event["id"].as_str().unwrap()).unwrap();
+        }
+    });
+    let paused = run(&wb, Order::default()).await;
+    let job = wb.open_job(&paused.id).unwrap();
+    assert_eq!(job.record.options.minecraft_version, None);
+    let manifest =
+        json!({"manifestType":"minecraftModpack","minecraft":{"version":"1.21.1"}}).to_string();
+    fs::write(temp.path().join("pack/manifest.json"), manifest).unwrap();
+    wb.check_job_source(&job).unwrap();
+    let _heard = listen(&wb);
+    let resume = go_on(&wb, &paused.id, Order::default());
+    tokio::select! {
+        () = serve(model, "200 OK", "application/x-ndjson", model_reply) => unreachable!(),
+        result = tokio::time::timeout(Duration::from_secs(15), resume) => {
+            assert_eq!(result.unwrap().state, JobState::Completed);
+        }
     }
 }
 
 #[tokio::test]
-async fn changed_selection_is_rescanned_and_failed_setup_releases_the_job() {
-    let temp = tempfile::tempdir().unwrap();
-    let (_model, origin) = listener().await;
-    let wb = preflight_fixture(temp.path(), origin, || {
-        panic!("invalid scan must not ask for consent")
-    })
-    .await;
-    let preview = wb
-        .scan_selected("en_us".into(), "ko_kr".into())
-        .await
-        .unwrap();
-    assert_eq!(preview.entries, 1);
-    fs::remove_file(Path::new(&preview.folder).join("kubejs/assets/fixture/lang/en_us.json"))
-        .unwrap();
-    let result = wb
-        .start_job("en_us".into(), "ko_kr".into(), true, None, None, |_| {})
-        .await;
-    assert!(matches!(result, Err(message) if message.contains("No supported source entries")));
-    let job = wb.workspace_state().await.unwrap().jobs.pop().unwrap();
-    assert_eq!(job.state, JobState::Paused);
-    assert!(!job.auto_publish);
-    let controls = wb.clone();
-    let stopped = wb
-        .resume_job(job.id, true, move |event| {
-            if let JobEvent::Started { control_id, .. } = event {
-                controls.cancel_job(control_id).unwrap();
-            }
-        })
-        .await
-        .unwrap();
-    assert_eq!(stopped.job.state, JobState::Cancelled);
-    assert_eq!(stopped.job.usage.calls, 0);
-}
-
-#[tokio::test]
-async fn waiting_for_another_scan_is_interruptible_without_unlocking_its_cache() {
-    let temp = tempfile::tempdir().unwrap();
-    let (_model, origin) = listener().await;
-    let wb = preflight_fixture(temp.path(), origin, || {
-        panic!("scan never acquired its cache gate")
-    })
-    .await;
-    let cache_gate = wb.0.scanner.lock().await;
-    let (started, waiting) = tokio::sync::oneshot::channel();
-    let send = Mutex::new(Some(started));
-    let worker = wb.clone();
-    let run = tokio::spawn(async move {
-        worker
-            .start_job(
-                "en_us".into(),
-                "ko_kr".into(),
-                false,
-                None,
-                None,
-                move |event| {
-                    if let JobEvent::Started { control_id, .. } = event {
-                        lock(&send)
-                            .take()
-                            .unwrap()
-                            .send(control_id.to_owned())
-                            .unwrap();
-                    }
-                },
-            )
-            .await
-    });
-    let id = tokio::time::timeout(Duration::from_secs(5), waiting)
-        .await
-        .unwrap()
-        .unwrap();
-    wb.cancel_job(&id).unwrap();
-    let stopped = tokio::time::timeout(Duration::from_secs(3), run)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(stopped.job.state, JobState::Cancelled);
-    drop(cache_gate);
-}
-
-#[tokio::test]
-async fn changing_launcher_version_during_approval_never_admits_a_request() {
-    let temp = tempfile::tempdir().unwrap();
-    let (_model, origin) = listener().await;
-    let manifest = temp.path().join("pack/manifest.json");
-    let edited = manifest.clone();
-    let metadata = |version: &str| {
-        json!({"manifestType":"minecraftModpack","minecraft":{"version":version}}).to_string()
-    };
-    let wb = preflight_fixture(temp.path(), origin, move || {
-        fs::write(&edited, metadata("1.20.1")).unwrap();
-        true
-    })
-    .await;
-    fs::write(manifest, metadata("1.21.1")).unwrap();
-    let result = wb
-        .start_job("en_us".into(), "ko_kr".into(), true, None, None, |event| {
-            assert!(!matches!(
-                event,
-                JobEvent::Lane(LaneEvent::BatchStarted { .. })
-            ));
-        })
-        .await;
-    assert!(matches!(result, Err(message) if message.contains("Minecraft version has changed")));
-    let job = wb.workspace_state().await.unwrap().jobs.pop().unwrap();
-    assert_eq!(job.state, JobState::Paused);
-    assert!(!job.auto_publish);
-    assert_eq!(job.usage.calls, 0);
-}
-
-#[tokio::test]
-async fn retrying_failed_rows_asks_once_and_keeps_every_deadline_slice() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+async fn translating_failed_rows_again_keeps_every_slice_that_finished() {
     let temp = tempfile::tempdir().unwrap();
     let (socket, origin) = listener().await;
-    let approvals = Arc::new(AtomicUsize::new(0));
-    let counted = approvals.clone();
-    let wb = preflight_fixture(temp.path(), origin, move || {
-        counted.fetch_add(1, Ordering::SeqCst);
-        true
-    })
-    .await;
+    let wb = preflight_fixture(temp.path(), origin).await;
     let job = JobDir::create(
         &wb.jobs_dir(),
         JobRecord {
@@ -890,18 +690,10 @@ async fn retrying_failed_rows_asks_once_and_keeps_every_deadline_slice() {
         assert_eq!(path, "POST /api/chat HTTP/1.1");
         *lock(&calls) += 1;
         let request: Value = serde_json::from_slice(body).unwrap();
-        let user = request["messages"][1]["content"].as_str().unwrap();
-        let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
-        let entries: serde_json::Map<String, Value> =
-            serde_json::from_str(entries.lines().next().unwrap()).unwrap();
-        let translations: serde_json::Map<String, Value> = entries
-            .into_iter()
-            .map(|(key, source)| {
-                let door = source.as_str().unwrap().rsplit(' ').next().unwrap();
-                (key, json!(format!("{door}번 문 열기")))
-            })
-            .collect();
-        let content = json!({"translations": translations}).to_string();
+        let content = super::fixtures::reply_to(&request, |row| {
+            let door = row.text.rsplit(' ').next().unwrap();
+            format!("{door}번 문 열기")
+        });
         format!(
             "{}\n",
             json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"})
@@ -916,15 +708,17 @@ async fn retrying_failed_rows_asks_once_and_keeps_every_deadline_slice() {
         assert_eq!(ids.len(), 6);
         let mut twice = ids.clone();
         twice.push(ids[0].clone());
-        let refused = wb.review_retranslate("retry".into(), twice, |_| {}).await;
+        let free = SeenPrice::default();
+        let refused = wb
+            .review_retranslate("retry".into(), twice, free, |_| {})
+            .await;
         assert!(refused.unwrap_err().contains("duplicate"));
-        assert_eq!(approvals.load(Ordering::SeqCst), 0);
 
         // A cancel after the first slice keeps its answers and sends nothing more.
         let control = Mutex::new(None::<String>);
         let progress = Mutex::new(Vec::new());
         let partial = wb
-            .review_retranslate("retry".into(), ids.clone(), |event| match event {
+            .review_retranslate("retry".into(), ids.clone(), free, |event| match event {
                 RetranslateEvent::Control { control_id } => *lock(&control) = Some(control_id),
                 RetranslateEvent::Progress { done, total } => {
                     lock(&progress).push((done, total));
@@ -951,11 +745,9 @@ async fn retrying_failed_rows_asks_once_and_keeps_every_deadline_slice() {
         );
 
         let preview = wb
-            .review_retranslate("retry".into(), ids.clone(), |_| {})
+            .review_retranslate("retry".into(), ids.clone(), free, |_| {})
             .await
             .unwrap();
-        // A local model costs nothing, so neither retry asks.
-        assert_eq!(approvals.load(Ordering::SeqCst), 0);
         assert_eq!(*lock(&calls), 10);
         assert!(preview.failures.is_empty(), "{:?}", preview.failures);
         let answered: Vec<_> = preview.changes.iter().map(|change| &change.id).collect();
@@ -983,7 +775,7 @@ async fn retrying_failed_rows_asks_once_and_keeps_every_deadline_slice() {
 async fn a_spent_quota_sends_no_further_retry_slices() {
     let temp = tempfile::tempdir().unwrap();
     let (socket, origin) = listener().await;
-    let wb = preflight_fixture(temp.path(), origin, || true).await;
+    let wb = preflight_fixture(temp.path(), origin).await;
     let job = JobDir::create(
         &wb.jobs_dir(),
         JobRecord {
@@ -1038,7 +830,7 @@ async fn a_spent_quota_sends_no_further_retry_slices() {
             .collect();
         let progress = Mutex::new(Vec::new());
         let preview = wb
-            .review_retranslate("quota".into(), ids.clone(), |event| {
+            .review_retranslate("quota".into(), ids.clone(), SeenPrice::default(), |event| {
                 if let RetranslateEvent::Progress { done, total } = event {
                     lock(&progress).push((done, total));
                 }
@@ -1120,21 +912,19 @@ fn failed_doors(wb: &Workbench, root: &Path, id: &str, model: &str, fallbacks: &
 fn door_batch(body: &[u8]) -> (String, String, String) {
     let request: Value = serde_json::from_slice(body).unwrap();
     let user = request["messages"][1]["content"].as_str().unwrap();
-    let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
-    let entries: serde_json::Map<String, Value> =
-        serde_json::from_str(entries.lines().next().unwrap()).unwrap();
-    let (key, source) = entries.into_iter().next().unwrap();
+    let source = moru_translate::prompt::asked(user).remove(0).text;
     let model = request["model"].as_str().unwrap().to_owned();
-    (model, key, source.as_str().unwrap().to_owned())
+    let door = source.rsplit(' ').next().unwrap();
+    (model, format!("gui.fixture.door{door}"), source)
 }
 
 /// The answer translating that door, or the error the provider gives.
-fn door_reply(key: &str, source: &str, error: Option<&str>) -> String {
+fn door_reply(source: &str, error: Option<&str>) -> String {
     if let Some(error) = error {
         return format!("{}\n", json!({ "error": error }));
     }
     let door = source.rsplit(' ').next().unwrap();
-    let content = json!({"translations": {key: format!("{door}번 문 열기")}}).to_string();
+    let content = json!({"1": format!("{door}번 문 열기")}).to_string();
     format!(
         "{}\n",
         json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"})
@@ -1155,7 +945,7 @@ async fn retranslate_failed(
         .collect();
     let (events, switches) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
     let preview = wb
-        .review_retranslate(id.into(), ids, |event| match event {
+        .review_retranslate(id.into(), ids, SeenPrice::default(), |event| match event {
             RetranslateEvent::Control { .. } => {}
             RetranslateEvent::Progress { done, total } => {
                 lock(&events).push(format!("{done}/{total}"));
@@ -1178,8 +968,7 @@ async fn retranslate_failed(
 async fn a_retranslation_out_of_quota_hands_the_rest_to_the_review_fallback() {
     let temp = tempfile::tempdir().unwrap();
     let (socket, origin) = listener().await;
-    // A local chain never asks: a prompt here, declined, would fail the run.
-    let wb = preflight_fixture(temp.path(), origin, || false).await;
+    let wb = preflight_fixture(temp.path(), origin).await;
     let mut settings = wb.settings();
     settings.review_model = "ollama/reviewer".into();
     settings
@@ -1195,7 +984,7 @@ async fn a_retranslation_out_of_quota_hands_the_rest_to_the_review_fallback() {
         let (model, key, source) = door_batch(body);
         lock(&calls).push(format!("{model} {key}"));
         let spent = (model == "reviewer").then_some("insufficient_quota");
-        door_reply(&key, &source, spent)
+        door_reply(&source, spent)
     });
     let scenario = async {
         let (preview, events, switches) = retranslate_failed(&wb, "quota").await;
@@ -1233,7 +1022,7 @@ async fn without_a_review_model_the_jobs_own_chain_moves_on_quota_never_on_a_ref
     const REFUSED: &str = "Your request was flagged by moderation (content_policy_violation)";
     let temp = tempfile::tempdir().unwrap();
     let (socket, origin) = listener().await;
-    let wb = preflight_fixture(temp.path(), origin, || false).await;
+    let wb = preflight_fixture(temp.path(), origin).await;
     failed_doors(
         &wb,
         temp.path(),
@@ -1254,7 +1043,7 @@ async fn without_a_review_model_the_jobs_own_chain_moves_on_quota_never_on_a_ref
             ("fixture", "gui.fixture.door3") => Some("insufficient_quota"),
             _ => None,
         };
-        door_reply(&key, &source, error)
+        door_reply(&source, error)
     });
     let scenario = async {
         let (preview, events, switches) = retranslate_failed(&wb, "own").await;
@@ -1292,34 +1081,36 @@ async fn without_a_review_model_the_jobs_own_chain_moves_on_quota_never_on_a_ref
     }
 }
 
-#[tokio::test]
-async fn a_vanilla_game_folder_runs_private_even_with_publishing_on() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_without_a_name_is_shared_only_once_the_person_names_it() {
     let temp = tempfile::tempdir().unwrap();
-    let (model, origin) = listener().await;
-    // A local model asks only before publishing: a prompt here, declined, fails the run.
-    let wb =
-        preflight_fixture_at(temp.path(), "AppData/Roaming/.minecraft", origin, || false).await;
-    assert!(
-        wb.selected_instance()
+    let (model, model_origin) = listener().await;
+    let folder = "AppData/Roaming/.minecraft";
+    let wb = preflight_fixture_at(temp.path(), folder, model_origin).await;
+    let selected = wb.selected_instance().await.unwrap().unwrap();
+    assert!(selected.name.is_none());
+    let scenario = async {
+        let done = run(&wb, sharing(true)).await;
+        assert_eq!(done.state, JobState::Completed);
+        assert!(done.auto_publish);
+        wb.finish_due(now_ms()).await;
+        let share = now(&wb, &done.id).after.unwrap().share;
+        assert_eq!(
+            (share.state, share.hold),
+            ("waiting", Some(after::Hold::Name))
+        );
+        // Waiting longer names nothing.
+        wb.finish_due(now_ms() + 1_000_000_000).await;
+        assert!(now(&wb, &done.id).publication.is_none());
+        wb.rename_job(done.id.clone(), "우리 서버 팩".into())
             .await
-            .unwrap()
-            .unwrap()
-            .name
-            .is_none()
-    );
-    let run = wb.start_job("en_us".into(), "ko_kr".into(), true, None, None, |event| {
-        if let JobEvent::Started { job, .. } = event {
-            assert!(!job.auto_publish);
-        }
-    });
+            .unwrap();
+        let share = now(&wb, &done.id).after.unwrap().share;
+        assert_eq!((share.state, share.hold), ("waiting", None));
+    };
     tokio::select! {
         () = serve(model, "200 OK", "application/x-ndjson", model_reply) => unreachable!(),
-        result = tokio::time::timeout(Duration::from_secs(15), run) => {
-            let done = result.unwrap().unwrap();
-            assert_eq!(done.job.state, JobState::Completed);
-            assert!(!done.job.auto_publish);
-            assert!(done.publication.is_none() && done.publication_error.is_none());
-        }
+        result = tokio::time::timeout(Duration::from_secs(15), scenario) => result.unwrap(),
     }
 }
 
@@ -1327,24 +1118,10 @@ async fn a_vanilla_game_folder_runs_private_even_with_publishing_on() {
 fn echo_reply(first: &str, body: &[u8]) -> String {
     assert_eq!(first, "POST /api/chat HTTP/1.1");
     let request: Value = serde_json::from_slice(body).unwrap();
-    let user = request["messages"][1]["content"].as_str().unwrap();
-    let content = if user.contains("[[ ## candidates ## ]]") {
-        json!({"term_rules": []})
-    } else if user.contains("[[ ## questions ## ]]") {
-        json!({"answers": {}})
-    } else {
-        let entries = user.split_once("[[ ## entries ## ]]\n").unwrap().1;
-        let entries: serde_json::Map<String, Value> =
-            serde_json::from_str(entries.lines().next().unwrap()).unwrap();
-        let translations: serde_json::Map<String, Value> = entries
-            .into_iter()
-            .map(|(key, source)| (key, format!("번역 {}", source.as_str().unwrap()).into()))
-            .collect();
-        json!({"translations": translations})
-    };
+    let content = super::fixtures::reply_to(&request, |row| format!("번역 {}", row.text));
     format!(
         "{}\n",
-        json!({"model": "fixture", "message": {"role": "assistant", "content": content.to_string()}, "done": true, "done_reason": "stop"})
+        json!({"model": "fixture", "message": {"role": "assistant", "content": content}, "done": true, "done_reason": "stop"})
     )
 }
 
@@ -1361,7 +1138,7 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_bundled_tutorial_translates_and_saves_its_export() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -1379,30 +1156,40 @@ async fn the_bundled_tutorial_translates_and_saves_its_export() {
             model_origin: Some(origin),
             web_origin: None,
         },
-        Arc::new(FixtureShell(example, Box::new(|| true))),
+        FixtureShell::new(example),
     )
     .unwrap();
     super::preparation::community::mark_synced(&wb, &LangPair::new("en_us", "ko_kr"));
     wb.save_settings(Settings {
         translate_model: "ollama/fixture".into(),
+        review: Some(moru_translate::ReviewDepth::Off),
         ..Default::default()
     })
     .await
     .unwrap();
     wb.choose_example().await.unwrap();
-    wb.scan_selected("en_us".into(), "ko_kr".into())
+    wb.scan_selected("en_us".into(), "ko_kr".into(), |_| {})
         .await
         .unwrap();
-    let run = wb.start_job("en_us".into(), "ko_kr".into(), true, None, None, |_| {});
+    let scenario = async {
+        let done = run(&wb, Order::default()).await;
+        assert_eq!(done.state, JobState::Completed);
+        wb.finish_due(now_ms()).await;
+        let after = now(&wb, &done.id).after.unwrap();
+        // It is no pack of the person's: it goes nowhere.
+        assert_eq!(
+            (after.files.state, after.place.state, after.share.state),
+            ("done", "off", "off")
+        );
+        let export = wb.export_manifest(done.id).await.unwrap().unwrap();
+        assert!(
+            export.files.iter().any(|file| file.ends_with(".zip")),
+            "{:?}",
+            export.files
+        );
+    };
     tokio::select! {
         () = serve(model, "200 OK", "application/x-ndjson", echo_reply) => unreachable!(),
-        result = tokio::time::timeout(Duration::from_secs(30), run) => {
-            let done = result.unwrap().unwrap();
-            assert_eq!(done.job.state, JobState::Completed);
-            assert!(done.publication.is_none() && done.publication_error.is_none());
-            assert_eq!(done.export_error, None);
-            let export = done.export.expect("the tutorial's automatic export");
-            assert!(export.files.iter().any(|file| file.ends_with(".zip")), "{:?}", export.files);
-        }
+        result = tokio::time::timeout(Duration::from_secs(30), scenario) => result.unwrap(),
     }
 }

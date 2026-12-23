@@ -13,7 +13,7 @@ export const actions = [
 export type Command = typeof actions[number][0];
 
 /** Ctrl/⌘ + key. */
-export const shortcuts: Partial<Record<Command, string>> = { review: '2', export: 'E', publish: 'U', pause: '.', models: 'M', settings: ',' };
+export const shortcuts: Partial<Record<Command, string>> = { review: '2', settings: ',' };
 
 /** Commands whose name starts with the typed `/text`, an exact name first. */
 export function matchCommands(input: string, available: readonly Command[]): Command[] {

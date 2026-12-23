@@ -1,6 +1,7 @@
 use moru_llm::catalog;
 
 use super::*;
+use crate::claude_code;
 use crate::models::plan::is_plan_provider;
 use crate::models::roles::LocalModels;
 
@@ -15,6 +16,9 @@ fn resolve(id: &str) -> Option<Model> {
             moru_llm::Protocol::OpenAiCompletions,
             "",
         ));
+    }
+    if provider == claude_code::PROVIDER {
+        return moru_llm::claude_code::model(model);
     }
     if is_plan_provider(provider) || is_local_provider(provider) {
         return Some(Model::unlisted(
@@ -92,6 +96,60 @@ fn cheap_and_quality_take_their_steps_and_other_providers_stand_in() {
         ["anthropic/claude-opus-5-5", "openai/gpt-6.2-sol"]
     );
     assert_eq!(quality.summarize_model, "deepseek/deepseek-v4-flash");
+}
+
+/// Claude Code with somebody signed in; `billed` for each answer or not.
+fn claude(billed: bool) -> Connections {
+    Connections {
+        claude_code: ["haiku", "sonnet", "opus"]
+            .map(|family| format!("claude-code/claude-{family}-5-5"))
+            .to_vec(),
+        claude_code_billed: billed,
+        ..Connections::default()
+    }
+}
+
+#[test]
+fn a_claude_plan_fills_every_role_that_needs_no_tools() {
+    let (next, kept) = assign(
+        BuiltIn::Balanced,
+        &Settings::default(),
+        &claude(false),
+        &Role::ALL,
+        resolve,
+    );
+    assert_eq!(kept, [Role::LeadModel, Role::SummarizeModel]);
+    assert_eq!(next.translate_model, "claude-code/claude-haiku-5-5");
+    assert_eq!(next.review_model, "claude-code/claude-haiku-5-5");
+    assert_eq!(next.terms_model, "claude-code/claude-sonnet-5-5");
+    assert_eq!(next.review_merge_model, "claude-code/claude-sonnet-5-5");
+}
+
+#[test]
+fn a_claude_code_an_organization_pays_for_stands_in_for_nobody() {
+    let deepseek = Settings {
+        translate_model: "deepseek/deepseek-v4-flash".into(),
+        ..Settings::default()
+    };
+    for billed in [false, true] {
+        let connected = Connections {
+            keys: vec!["deepseek".into()],
+            ..claude(billed)
+        };
+        let (next, _) = assign(BuiltIn::Cheap, &deepseek, &connected, &Role::ALL, resolve);
+        let offered = fallbacks(&next, Role::TranslateModel);
+        assert_eq!(
+            offered.contains(&"claude-code/claude-haiku-5-5".into()),
+            !billed
+        );
+    }
+    // Where the person put it, it stays in its own family.
+    let chosen = Settings {
+        translate_model: "claude-code/claude-sonnet-5-5".into(),
+        ..Settings::default()
+    };
+    let (next, _) = assign(BuiltIn::Cheap, &chosen, &claude(true), &Role::ALL, resolve);
+    assert_eq!(next.translate_model, "claude-code/claude-haiku-5-5");
 }
 
 #[test]

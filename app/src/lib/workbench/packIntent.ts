@@ -40,3 +40,12 @@ export function matchingPacks(instances: readonly LauncherInstance[], query: str
   const exact = named.filter(({ names }) => names.includes(name));
   return (exact.length ? exact : named.filter(({ names }) => names.some(candidate => candidate.includes(name)))).map(({ pack }) => pack);
 }
+
+/** Whether `text` calls the pack by the name its launcher or its folder has. A longer word that only holds the name is another one's. */
+export function isNamed(pack: Pick<LauncherInstance, 'name' | 'path'>, text: string): boolean {
+  const said = text.normalize('NFKC').toLowerCase();
+  return [pack.name, instanceFolder(pack.path)].some(name => {
+    const words = name.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+    return words.join('').length > 1 && new RegExp(`(?<![a-z0-9])${words.join('[^\\p{L}\\p{N}]*')}(?![a-z0-9])`, 'u').test(said);
+  });
+}

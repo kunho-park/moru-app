@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Check, RefreshCw, Search, X } from '@lucide/svelte';
-  import { tick, untrack } from 'svelte';
+  import { untrack } from 'svelte';
   import { createSubscriber, SvelteMap } from 'svelte/reactivity';
   import type { WorkbenchState } from './state.svelte';
   import { rowKey, type Job, type ReviewRow } from './ipc';
@@ -9,6 +9,8 @@
   import { blocked, changeMessages, occurrences, shownText } from './reviewText';
   import { unifyEdits, type NameGroup } from './reviewNames';
   import { modelName } from './providers';
+  import { fmt } from './flowCopy';
+  import RetranslatePrice from './RetranslatePrice.svelte';
   import ReviewDiff from './ReviewDiff.svelte';
   import ReviewIssues from './ReviewIssues.svelte';
   let { wb, d, job, mode, close, edit }: { wb: WorkbenchState; d: ReviewDesk; job: Job; mode: ReviewTool | null; close: () => void; edit: (row: ReviewRow) => void } = $props();
@@ -59,7 +61,7 @@
   }
   let edits = $derived(mode === 'unify' ? d.names.flatMap(g => { const head = chosen(g); return head === null ? [] : unifyEdits(g, head); }) : []);
   async function prepare() {
-    if (mode === 'retranslate') await d.retranslate([...d.selection.values()]);
+    if (mode === 'retranslate') await d.retranslate(picked);
     else await d.run('preview', async () => {
       const selected = scoped ? [...d.selection.values()].map(r => r.id) : null;
       if (mode === 'replace' && find) {
@@ -71,8 +73,9 @@
       }
     });
     previewLimit = 12; failureLimit = 12;
-    if (d.draft) { await tick(); previewHeading?.focus(); }
   }
+  // Whatever made the preview, a row far down the table too, the person goes on in it.
+  $effect(() => { if (d.draft) previewHeading?.focus(); });
   function lookup() {
     void d.run('preview', async () => {
       terms = await d.client.call('review_terms', {id:d.id, query});
@@ -80,6 +83,8 @@
     });
   }
   function fresh() { d.clearDraft(); previewLimit = 12; failureLimit = 12; }
+  const rowCount = (n: number) => fmt(t.rows, { n: wb.number(n) });
+  let picked = $derived([...d.selection.values()]);
 </script>
 {#if mode === 'replace' || mode === 'term'}
   <section class="tools" aria-label={mode === 'term' ? t.terms : wb.text.replace}>
@@ -102,7 +107,7 @@
     <section class="tools" aria-label={wb.text.retranslate} aria-busy="true">
       <div class="fields">
         <RefreshCw size={13} aria-hidden="true" />
-        <strong role="status">{t.retranslating} · {d.retranslating.done === null ? '' : `${wb.number(d.retranslating.done)} / `}{wb.number(d.retranslating.rows)} {t.rows}</strong>
+        <strong role="status">{t.retranslating} · {d.retranslating.done === null ? '' : `${wb.number(d.retranslating.done)} / `}{rowCount(d.retranslating.rows)}</strong>
         {#if d.retranslating.switched}<span class="switched" title={d.retranslating.switched}>{wb.text.model_switched} · <strong>{modelName(d.retranslating.switched)}</strong></span>{/if}
         <span class="n">{wb.text.elapsed} {elapsed}</span>
         {#if d.retranslating.control}<button class="control" disabled={d.retranslating.stopping} onclick={() => d.stopRetranslate()}><X size={13} />{d.retranslating.stopping ? t.stopping : t.stop}</button>{/if}
@@ -111,8 +116,9 @@
   {:else}
     <section class="tools" aria-label={wb.text.retranslate}>
       <div class="fields">
-        <strong>{wb.text.retranslate} · {wb.number(d.selection.size)} {t.rows}</strong>
+        <strong>{wb.text.retranslate} · {rowCount(d.selection.size)}</strong>
         <span class="model" title={model}>{model ? modelName(model) : wb.text.noModel}</span>
+        {#if !job.is_mock}<RetranslatePrice {wb} {d} rows={picked} />{/if}
         <button class="control primary commit" disabled={!d.selection.size || !!d.busy || job.is_mock || !model} onclick={prepare}>{wb.text.retranslate}</button>
         <button class="control quiet" disabled={!!d.busy} onclick={close}>{wb.text.cancel}</button>
       </div>
@@ -121,7 +127,7 @@
 {:else if mode === 'unify' && !d.draft}
   <section class="tools" aria-label={t.unify}>
     {#if d.names.length}
-      <div class="fields bar"><strong>{t.unify} · {wb.number(d.names.length)}</strong><span class="n">{wb.number(edits.length)} {t.rows}</span><button class="control" disabled={!!d.busy || !edits.length} onclick={prepare}>{t.prepare}</button></div>
+      <div class="fields bar"><strong>{t.unify} · {wb.number(d.names.length)}</strong><span class="n">{rowCount(edits.length)}</span><button class="control" disabled={!!d.busy || !edits.length} onclick={prepare}>{t.prepare}</button></div>
       <div class="names">{#each d.names as g, i (g.key)}
         {@const head = chosen(g)}
         <div class="name" role="radiogroup" aria-labelledby={`${uid}-${i}`}>
@@ -135,7 +141,7 @@
 {/if}
 {#if d.draft}
   <section class="preview" aria-label={wb.text.preview}>
-    <div class="fields head"><h3 tabindex="-1" bind:this={previewHeading}>{wb.text.preview}{d.draftRows.length ? ` · ${wb.number(d.draftRows.length)} ${t.rows}` : ''}</h3>
+    <div class="fields head"><h3 tabindex="-1" bind:this={previewHeading}>{wb.text.preview}{d.draftRows.length ? ` · ${rowCount(d.draftRows.length)}` : ''}</h3>
       {#if d.draftRows.length && (mode === 'term' || mode === 'replace')}<span>{t.occurrences} {wb.number(affected)}</span>{/if}
       {#if blockedCount}<span class="danger-text">{t.blocked} {wb.number(blockedCount)}</span>{/if}
       {#if d.draftSwitched}<span class="switched" title={d.draftSwitched}>{wb.text.model_switched} · <strong>{modelName(d.draftSwitched)}</strong></span>{/if}
@@ -175,22 +181,22 @@
   </section>
 {/if}
 <style>
-  .tools,.preview { padding: 8px 16px 10px; background: var(--surface-2); border-bottom: 1px solid var(--line); font-size: var(--text-xs); }
-  .fields,.scope,label { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-  form { margin-bottom: 6px; } .fields,.fields > * { min-width:0; } .field { min-height:30px; max-width:100%; } input.field { width:110px; } label { color:var(--fg-muted); }
-  .canonical { color:var(--sage-strong); } .scope { flex-wrap:nowrap; gap:0; border:1px solid var(--line); border-radius:var(--radius-control); overflow:hidden; }
-  .scope button { min-height:26px; padding:3px 7px; color:var(--fg-muted); } .scope button[aria-pressed='true'] { background:var(--cream-soft); color:var(--fg); } button:disabled { opacity:.65; }
-  .n,.commit { margin-inline-start:auto; } .control { font-size:var(--text-xs); }
+  .tools,.preview { padding: 12px 16px; background: var(--surface); font-size: var(--fs-xs); }
+  .fields,.scope,label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  form { margin-bottom: 8px; } .fields,.fields > * { min-width:0; } .field { min-height:40px; max-width:100%; } input.field { width:140px; } label { color:var(--fg-muted); }
+  .canonical { color:var(--sage-strong); font-weight: 600; } .scope { flex-wrap:nowrap; gap:0; border:1px solid var(--line); border-radius:var(--radius-control); overflow:hidden; }
+  .scope button { min-height:40px; padding:4px 10px; color:var(--fg-muted); } .scope button[aria-pressed='true'] { background:var(--cream-soft); color:var(--fg); } button:disabled { opacity:.55; }
+  .n,.commit { margin-inline-start:auto; } .control { font-size:var(--fs-xs); }
   .model { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--fg-muted); }
   .switched { padding-inline-start:6px; border-inline-start:2px solid var(--info); color:var(--fg-2); overflow-wrap:anywhere; }
-  .examples { display:grid; gap:6px; margin-top:8px; } code { display:block; font:var(--text-xs)/1.5 var(--font-mono); color:var(--fg-muted); overflow-wrap:anywhere; }
-  .preview { background:var(--surface); } h3 { font-size:var(--text-sm); font-weight:600; }
-  .head { position:sticky; top:0; z-index:1; margin-top:-8px; padding-block:8px 6px; background:var(--surface); }
+  .examples { display:grid; gap:8px; margin-top:10px; } code { display:block; font:var(--fs-xs)/1.5 var(--font-mono); color:var(--fg-muted); overflow-wrap:anywhere; }
+  .preview { background:var(--surface); } h3 { font-size:var(--fs-sm); font-weight:650; margin:0; scroll-margin-block-start:calc(var(--chrome-h) + 24px); outline:none; }
+  .head { padding-block:4px 8px; background:var(--surface); }
   .failures { margin-top:8px; padding-bottom:8px; border-bottom:1px solid var(--line-soft); }
-  .failure { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:4px 12px; }
-  .source-text { color:var(--fg-2); font-size:var(--text-sm); overflow-wrap:anywhere; white-space:pre-wrap; }
-  .bar { position:sticky; top:0; z-index:1; margin-top:-8px; padding-block:8px 6px; background:var(--surface-2); } .names { display:grid; } .empty,small { color:var(--fg-muted); } small { font-weight:400; font-variant-numeric:tabular-nums; }
-  .name { display:flex; flex-wrap:wrap; align-items:center; gap:4px 6px; padding-block:4px; border-top:1px solid var(--line-soft); } .source { flex:0 0 150px; min-width:0; overflow-wrap:anywhere; color:var(--fg); font-weight:600; }
-  .name label { flex-wrap:nowrap; gap:5px; min-height:26px; padding:2px 8px 2px 6px; border:1px solid var(--line); border-radius:var(--radius-control); color:var(--fg-2); } .name label.on { border-color:var(--cream); background:var(--cream-soft); color:var(--fg); }
-  @media(max-width:950px) { .tools,.preview { padding:7px 10px; } input.field { width:86px; } .bar,.head { margin-top:-7px; padding-top:7px; } .source { flex-basis:100%; } .failure { grid-template-columns:minmax(0,1fr); } }
+  .failure { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:6px 12px; }
+  .source-text { color:var(--fg-2); font-size:var(--fs-sm); overflow-wrap:anywhere; white-space:pre-wrap; }
+  .bar { padding-block:4px 8px; } .names { display:grid; gap:4px; } .empty,small { color:var(--fg-muted); } small { font-weight:400; font-variant-numeric:tabular-nums; }
+  .name { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding-block:6px; border-top:1px solid var(--line-soft); } .source { flex:0 0 150px; min-width:0; overflow-wrap:anywhere; color:var(--fg); font-weight:600; }
+  .name label { flex-wrap:nowrap; gap:6px; min-height:40px; padding:4px 10px; border:1px solid var(--line); border-radius:var(--radius-control); color:var(--fg-2); } .name label.on { border-color:var(--cream); background:var(--cream-soft); color:var(--fg); }
+  @media(max-width:950px) { .tools,.preview { padding:10px 12px; } input.field { width:110px; } .source { flex-basis:100%; } .failure { grid-template-columns:minmax(0,1fr); } }
 </style>

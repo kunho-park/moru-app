@@ -125,19 +125,6 @@ export function pickKind(scope: Scope, kind: TextKind, out: boolean): Scope {
   return edit(scope, ({ kinds }) => { if (out) kinds.add(kind); else kinds.delete(kind); });
 }
 
-export function pickFile(units: readonly ScopeUnit[], scope: Scope, unit: ScopeUnit, file: ScopeFile, out: boolean): Scope {
-  const path = pathOf(unit, file);
-  return edit(scope, ({ mods, files }) => {
-    if (out) { files.add(path); return; }
-    if (unit.ids.some(id => mods.has(id))) {
-      // The mod itself is out: it comes back with only this file.
-      for (const id of unit.ids) mods.delete(id);
-      for (const other of unit.files) files.add(pathOf(unit, other));
-    }
-    release(units, files, new Set([path]));
-  });
-}
-
 /** Mods or places a person or the chat model names, by id, by the name shown or by folder; `unknown` ones match nothing. */
 export function findUnits(units: readonly ScopeUnit[], names: readonly string[], locale: Locale): { found: ScopeUnit[]; unknown: string[] } {
   const plain = (name: string) => name.toLocaleLowerCase().replace(/[\s_'’-]+/g, '');

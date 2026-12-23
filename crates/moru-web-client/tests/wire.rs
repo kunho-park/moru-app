@@ -1274,6 +1274,9 @@ fn url_and_token_inputs_do_not_accept_ambiguous_destinations() {
             .as_str(),
         "open/local"
     );
+    // A server of the person's own, and a file on their computer.
+    assert!(PublicModel::new("custom/llama-of-kim").is_err());
+    assert!(PublicModel::new("custom//home/kim/llama.gguf").is_err());
     assert!(PublicModel::new("https://name:secret@example.invalid/model").is_err());
     assert!(PublicModel::new("openai/sk-fixture00000000000000").is_err());
 }

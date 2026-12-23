@@ -1,10 +1,12 @@
-//! Publish a completed job's reviewed artifacts, never an arbitrary directory.
+//! Publish a completed job's reviewed translation, never an arbitrary
+//! directory; a map's goes up without the map.
 
 use std::io::{self, BufRead};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Args;
+use moru_runtime::PackName;
 use moru_translate::JobDir;
 use moru_web_client::{CancellationToken, DesktopToken, PackMetadata, WebClient};
 
@@ -12,7 +14,7 @@ use moru_web_client::{CancellationToken, DesktopToken, PackMetadata, WebClient};
 pub struct PublishArgs {
     /// A completed translation job ID.
     job: String,
-    /// Public modpack name. A local path is not published.
+    /// The modpack's or the map's public name. A local path is not published.
     #[arg(long)]
     name: String,
     #[arg(long)]
@@ -43,28 +45,36 @@ pub fn run(args: PublishArgs) -> Result<ExitCode, String> {
     };
     let web =
         WebClient::new(&args.web, env!("CARGO_PKG_VERSION"), token).map_err(|e| e.to_string())?;
-    let metadata = PackMetadata {
-        modpack_name: args.name,
-        modpack_version: args.modpack_version,
-        curseforge_id: args.curseforge_id,
-        ..Default::default()
-    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let publication = rt
-        .block_on(moru_runtime::publish_job(
-            &job,
-            metadata,
-            &web,
-            &CancellationToken::new(),
-            None,
-        ))
-        .map_err(|error| error.to_string())?;
-    crate::print_withheld(&publication.withheld);
-    let mut printed = serde_json::json!(publication.receipt);
-    printed["withheld_rows"] = publication.withheld.count().into();
+    let cancel = CancellationToken::new();
+    let (mut printed, withheld) = if job.record.options.map {
+        let map = PackName {
+            name: args.name,
+            version: args.modpack_version,
+        };
+        let done = rt
+            .block_on(moru_runtime::publish_map(&job, map, &web, &cancel))
+            .map_err(|error| error.to_string())?;
+        (serde_json::json!(done.receipt), done.withheld)
+    } else {
+        let metadata = PackMetadata {
+            modpack_name: args.name,
+            modpack_version: args.modpack_version,
+            curseforge_id: args.curseforge_id,
+            ..Default::default()
+        };
+        let done = rt
+            .block_on(moru_runtime::publish_job(
+                &job, metadata, &web, &cancel, None,
+            ))
+            .map_err(|error| error.to_string())?;
+        (serde_json::json!(done.receipt), done.withheld)
+    };
+    crate::print_withheld(&withheld);
+    printed["withheld_rows"] = withheld.count().into();
     crate::print_json(&printed);
     Ok(ExitCode::SUCCESS)
 }

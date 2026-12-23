@@ -13,9 +13,11 @@
 
 pub mod curate;
 pub(crate) mod desk;
+mod evidence;
 pub mod ledger;
 pub mod log;
 pub mod propose;
+mod table;
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -145,7 +147,7 @@ pub(crate) fn post(
     if let Some(log) = log
         && let Err(error) = log.append(&message)
     {
-        eprintln!("saving a term message: {error}");
+        moru_core::warn!("saving a term message: {error}");
     }
     events(&LaneEvent::TermMessage {
         message: message.clone(),

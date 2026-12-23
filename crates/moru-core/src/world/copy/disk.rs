@@ -16,23 +16,31 @@ use crate::world::save::Save;
 use crate::world::save::disk::LOCK;
 use crate::world::scan::Scanned;
 
-/// A folder that becomes the copy.
-struct Beside(PathBuf);
+/// Is told each file that has its translation.
+pub(in crate::world) type Wrote<'a> = &'a (dyn Fn(&str) + Sync);
 
-impl Stage for Beside {
+/// A folder that becomes the copy.
+struct Beside<'a> {
+    root: PathBuf,
+    wrote: Wrote<'a>,
+}
+
+impl Stage for Beside<'_> {
     fn store(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
-        let target = create_parent(&self.0, path)?;
-        fs::write(&target, bytes).map_err(failed(&target))
+        let target = create_parent(&self.root, path)?;
+        fs::write(&target, bytes).map_err(failed(&target))?;
+        (self.wrote)(path);
+        Ok(())
     }
 
     fn content(&self, path: &str) -> Content {
-        Content::File(self.0.join(path))
+        Content::File(self.root.join(path))
     }
 
     fn clear(&self) -> Result<()> {
-        fs::remove_dir_all(&self.0)
-            .and_then(|()| fs::create_dir(&self.0))
-            .map_err(failed(&self.0))
+        fs::remove_dir_all(&self.root)
+            .and_then(|()| fs::create_dir(&self.root))
+            .map_err(failed(&self.root))
     }
 }
 
@@ -81,6 +89,7 @@ pub(in crate::world) fn write(
     files: &[FileOutput],
     destination: PathBuf,
     locales: (&str, &str),
+    wrote: Wrote<'_>,
 ) -> Result<Copied> {
     let parent = destination.parent().unwrap_or(&destination);
     let zipped = destination
@@ -99,8 +108,11 @@ pub(in crate::world) fn write(
     // what may be half of one.
     let root = folder.path().join("copy");
     fs::create_dir(&root).map_err(failed(parent))?;
-    let stage = Beside(root.clone());
-    let done = translated(save, scanned, files, &stage, locales, &Inventory)?;
+    let stage = Beside {
+        root: root.clone(),
+        wrote,
+    };
+    let mut done = translated(save, scanned, files, &stage, locales, &Inventory)?;
 
     if zipped {
         // Unpacked beside the original, the folder must not be the original.
@@ -114,7 +126,8 @@ pub(in crate::world) fn write(
         if save.outer().is_some() {
             let around = folder.path().join("outer.zip");
             let out = create(&around).map_err(failed(&destination))?;
-            wrap(save, Content::File(path), out).map_err(failed(&destination))?;
+            let dropped = wrap(save, Content::File(path), out).map_err(failed(&destination))?;
+            done.dropped.extend(dropped);
             path = around;
         }
         save.verify()?;

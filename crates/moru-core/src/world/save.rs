@@ -100,6 +100,12 @@ impl From<Vec<u8>> for Held {
     }
 }
 
+impl From<Held> for Vec<u8> {
+    fn from(held: Held) -> Self {
+        Arc::unwrap_or_clone(held.0)
+    }
+}
+
 impl AsRef<[u8]> for Held {
     fn as_ref(&self) -> &[u8] {
         &self.0
@@ -175,21 +181,43 @@ impl Zipped {
     }
 }
 
-/// The game version in a `level.dat`. Map makers colour it for the world
-/// list, and what they write instead of one is none.
-fn saved_by(data: Tag<'_>) -> Option<String> {
-    let name = data.get(b"Version")?.get(b"Name")?.string()?;
-    let mut parts = name.split('§');
+/// `text` without the colour codes map makers put into what the world list
+/// shows.
+fn plain(text: &str) -> String {
+    let mut parts = text.split('§');
     let mut plain = parts.next().unwrap_or_default().to_owned();
     for part in parts {
         plain.extend(part.chars().skip(1));
     }
-    let plain = plain.trim();
+    plain.trim().to_owned()
+}
+
+/// A world's name, unless it is the one the game gives every new world.
+fn titled(data: Tag<'_>) -> Option<String> {
+    const NEW: [&str; 6] = [
+        "world",
+        "new world",
+        "새로운 세계",
+        "新規ワールド",
+        "新的世界",
+        "nouveau monde",
+    ];
+    let name = plain(&data.get(b"LevelName")?.string()?);
+    let known = name.to_lowercase();
+    // A second one is called `New World (1)`.
+    let own = known.split(" (").next().unwrap_or_default();
+    (!name.is_empty() && !NEW.contains(&own)).then_some(name)
+}
+
+/// The game version in a `level.dat`; what map makers write instead of one
+/// is none.
+fn saved_by(data: Tag<'_>) -> Option<String> {
+    let plain = plain(&data.get(b"Version")?.get(b"Name")?.string()?);
     let named = plain.starts_with(|c: char| c.is_ascii_digit())
         && plain
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '));
-    named.then(|| plain.to_owned())
+    named.then_some(plain)
 }
 
 /// Whether a zip with this file in it is a modpack: its worlds are part of

@@ -93,6 +93,21 @@ pub struct Patch {
     pub rows: Vec<PatchRow>,
 }
 
+/// Where a patch's rows stand in a map ([`Patch::fit`]).
+pub struct Fit<'p> {
+    /// A file of the map, a row in it by its position, and what the patch
+    /// has for it.
+    pub rows: Vec<(usize, usize, &'p PatchRow)>,
+    /// Whether the patch was made from this very version of the map.
+    pub same: bool,
+    /// Translations of the patch the map has a place for.
+    pub translated: usize,
+    /// Rows of the patch the map has no place for.
+    pub unmatched: usize,
+    /// Rows of the map the patch says nothing about.
+    pub left: Vec<(usize, usize)>,
+}
+
 /// What [`apply`] made.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Applied {
@@ -211,6 +226,86 @@ impl Patch {
         }
     }
 
+    /// Where its rows stand in the `files` of a map with `fingerprint`, each
+    /// file its path and its texts.
+    pub fn fit(&self, files: &[(&str, &Entries)], fingerprint: &str) -> Fit<'_> {
+        let mut places: HashMap<Place<'_>, VecDeque<(usize, usize)>> = HashMap::new();
+        for (file, (path, texts)) in files.iter().enumerate() {
+            for (at, (key, text)) in texts.iter().enumerate() {
+                places
+                    .entry((path, place_key(path, key), digest(text)))
+                    .or_default()
+                    .push_back((file, at));
+            }
+        }
+        // The same words at the same place, in the order of both.
+        let mut rows: Vec<(usize, usize, &PatchRow)> = Vec::with_capacity(self.rows.len());
+        let mut used = vec![false; self.rows.len()];
+        for (row, used) in self.rows.iter().zip(&mut used) {
+            let key = Cow::Borrowed(row.key.as_str());
+            let place = (row.file.as_str(), key, row.digest.clone());
+            if let Some((file, at)) = places.get_mut(&place).and_then(VecDeque::pop_front) {
+                rows.push((file, at, row));
+                *used = true;
+            }
+        }
+        // Another version may have moved them, or say them in more places, and
+        // another reader may have called their places something else. Words
+        // that have one translation keep it there.
+        let mut left: Vec<(usize, usize)> = places.into_values().flatten().collect();
+        left.sort_unstable();
+        let same = self.fingerprint == fingerprint;
+        let same_reader = self.reader == READER;
+        if !same_reader || !same {
+            let kind = |file, key| holds(file, key).map(|row| discriminant(&row.class));
+            // By what holds them; to another reader, that may be anything.
+            let mut known: HashMap<_, Vec<usize>> = HashMap::new();
+            for (index, row) in self.rows.iter().enumerate() {
+                if let Some(kind) = kind(&row.file, &row.key) {
+                    let of = (Some(kind), row.digest.clone());
+                    known.entry(of).or_default().push(index);
+                }
+                if !same_reader {
+                    let of = (None, row.digest.clone());
+                    known.entry(of).or_default().push(index);
+                }
+            }
+            left.retain(|&(file, at)| {
+                let (path, texts) = files[file];
+                let alike = texts.get_index(at).and_then(|(key, text)| {
+                    let own =
+                        kind(path, key).and_then(|kind| known.get(&(Some(kind), digest(text))));
+                    own.or_else(|| known.get(&(None, digest(text))))
+                });
+                let Some([first, others @ ..]) = alike.map(Vec::as_slice) else {
+                    return true;
+                };
+                let row = &self.rows[*first];
+                if others
+                    .iter()
+                    .any(|other| self.rows[*other].text != row.text)
+                {
+                    return true;
+                }
+                rows.push((file, at, row));
+                for index in alike.into_iter().flatten() {
+                    used[*index] = true;
+                }
+                false
+            });
+        }
+        let unmatched = used.iter().filter(|used| !**used).count();
+        let found = self.rows.iter().zip(&used).filter(|(_, used)| **used);
+        Fit {
+            rows,
+            // Another reader may tell the same map by something else.
+            same: same || (!same_reader && unmatched == 0),
+            translated: found.filter(|(row, _)| row.text.is_some()).count(),
+            unmatched,
+            left,
+        }
+    }
+
     /// Whether everything in it has the shape moru writes.
     fn sound(&self) -> bool {
         let line = |text: &str, most: usize| {
@@ -277,7 +372,7 @@ impl Open {
     }
 
     /// `games` has the game's own lines in a language.
-    fn fit(&self, patch: &Patch, games: &GameLines<'_>) -> Result<Fit> {
+    fn fit(&self, patch: &Patch, games: &GameLines<'_>) -> Result<Fitted> {
         let mut files: Vec<FileOutput> = Vec::new();
         for lane in &self.scanned.plan.lanes {
             files.push(FileOutput {
@@ -317,72 +412,18 @@ impl Open {
             });
         }
 
-        let mut places: HashMap<Place<'_>, VecDeque<(usize, usize)>> = HashMap::new();
-        for (file, output) in files.iter().enumerate() {
-            for (at, (key, text)) in output.source.iter().enumerate() {
-                let place = place_key(&output.source_path, key);
-                places
-                    .entry((&output.source_path, place, digest(text)))
-                    .or_default()
-                    .push_back((file, at));
-            }
-        }
-        // The same words at the same place, in the order of both.
-        let mut fits: Vec<(usize, usize, &PatchRow)> = Vec::with_capacity(patch.rows.len());
-        let mut used = vec![false; patch.rows.len()];
-        for (row, used) in patch.rows.iter().zip(&mut used) {
-            let key = Cow::Borrowed(row.key.as_str());
-            let place = (row.file.as_str(), key, row.digest.clone());
-            if let Some((file, at)) = places.get_mut(&place).and_then(VecDeque::pop_front) {
-                fits.push((file, at, row));
-                *used = true;
-            }
-        }
-        // Another version may have moved them, or say them in more places, and
-        // another reader may have called their places something else. Words
-        // that have one translation keep it there.
-        let mut left: Vec<(usize, usize)> = places.into_values().flatten().collect();
-        left.sort_unstable();
-        let same = patch.fingerprint == self.scanned.fingerprint();
-        let same_reader = patch.reader == READER;
-        if !same_reader || !same {
-            let kind = |file, key| holds(file, key).map(|row| discriminant(&row.class));
-            // By what holds them; to another reader, that may be anything.
-            let mut known: HashMap<_, Vec<usize>> = HashMap::new();
-            for (index, row) in patch.rows.iter().enumerate() {
-                if let Some(kind) = kind(&row.file, &row.key) {
-                    let of = (Some(kind), row.digest.clone());
-                    known.entry(of).or_default().push(index);
-                }
-                if !same_reader {
-                    let of = (None, row.digest.clone());
-                    known.entry(of).or_default().push(index);
-                }
-            }
-            left.retain(|&(file, at)| {
-                let output = &files[file];
-                let alike = output.source.get_index(at).and_then(|(key, text)| {
-                    let kind = kind(&output.source_path, key);
-                    let own = kind.and_then(|kind| known.get(&(Some(kind), digest(text))));
-                    own.or_else(|| known.get(&(None, digest(text))))
-                });
-                let Some([first, others @ ..]) = alike.map(Vec::as_slice) else {
-                    return true;
-                };
-                let row = &patch.rows[*first];
-                if others
-                    .iter()
-                    .any(|other| patch.rows[*other].text != row.text)
-                {
-                    return true;
-                }
-                fits.push((file, at, row));
-                for index in alike.into_iter().flatten() {
-                    used[*index] = true;
-                }
-                false
-            });
-        }
+        let fingerprint = self.scanned.fingerprint();
+        let texts: Vec<(&str, &Entries)> = files
+            .iter()
+            .map(|file| (file.source_path.as_str(), &file.source))
+            .collect();
+        let Fit {
+            rows: fits,
+            same,
+            translated,
+            unmatched,
+            left,
+        } = patch.fit(&texts, &fingerprint);
         let missing = left.iter().filter(|(file, at)| {
             let key = files[*file].source.get_index(*at).map(|(key, _)| key);
             !key.is_some_and(|key| said[*file].contains_key(key))
@@ -399,15 +440,10 @@ impl Open {
         if files.iter().all(|file| file.fresh.is_empty()) {
             return Err(MISMATCH.into());
         }
-        let rows = patch.rows.iter().zip(&used);
-        let unmatched = used.iter().filter(|used| !**used).count();
-        Ok(Fit {
+        Ok(Fitted {
             files,
-            // Another reader may tell the same map by something else.
-            same: same || (!same_reader && unmatched == 0),
-            translated: rows
-                .filter(|(row, used)| **used && row.text.is_some())
-                .count(),
+            same,
+            translated,
             unmatched,
             missing,
         })
@@ -417,16 +453,15 @@ impl Open {
 type GameLines<'g> = dyn Fn(&str) -> Option<Entries> + 'g;
 
 /// A patch as the files an export of a map would have.
-struct Fit {
+struct Fitted {
     files: Vec<FileOutput>,
     same: bool,
-    /// Translations the map has a place for.
     translated: usize,
     unmatched: usize,
     missing: usize,
 }
 
-impl Fit {
+impl Fitted {
     fn applied(self, copied: Copied) -> Applied {
         Applied {
             same: self.same,
@@ -449,7 +484,8 @@ pub fn apply(source: &Path, patch: &Patch, destination: &Path) -> Result<Applied
     let destination = copy::disk::place(&open.save, destination)?;
     let fit = open.fit(patch, &vanilla::lang_file)?;
     let locales = (patch.source.as_str(), patch.target.as_str());
-    let copied = copy::disk::write(&open.save, &open.scanned, &fit.files, destination, locales)?;
+    let (save, scanned) = (&open.save, &open.scanned);
+    let copied = copy::disk::write(save, scanned, &fit.files, destination, locales, &|_| ())?;
     Ok(fit.applied(copied))
 }
 

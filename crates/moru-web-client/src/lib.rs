@@ -5,9 +5,10 @@ mod artifact;
 mod community;
 mod curseforge;
 mod login;
-mod pack_lock;
+mod maps;
 mod privacy;
 mod stats;
+mod stored;
 mod upload;
 
 use std::collections::{BTreeMap, HashSet};
@@ -25,14 +26,17 @@ pub use artifact::ArtifactKind;
 pub use community::*;
 pub use curseforge::FingerprintMatch;
 pub use login::{DesktopAccount, DesktopLogin};
+pub use maps::*;
 pub use privacy::PublicModel;
 pub use stats::*;
+pub use stored::PackArchive;
 pub use tokio_util::sync::CancellationToken;
 pub use upload::*;
 
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_API_RESPONSE: usize = 2 * 1024 * 1024;
 const DESKTOP_HEADER: &str = "x-moru-client";
+const MAX_REFUSED_NAME: usize = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
@@ -41,8 +45,12 @@ pub enum Operation {
     PutArtifact,
     RegisterPack,
     RegisterMods,
+    RegisterMap,
     Compatible,
+    MapLookup,
     ReadLock,
+    ReadArchive,
+    ReadMapPatch,
     SendReport,
     SubmitTerms,
     ReadProfile,
@@ -59,8 +67,12 @@ impl fmt::Display for Operation {
             Self::PutArtifact => "upload the artifact",
             Self::RegisterPack => "register the pack",
             Self::RegisterMods => "register the mod batch",
+            Self::RegisterMap => "register the map translation",
             Self::Compatible => "look up published packs",
+            Self::MapLookup => "look up published map translations",
             Self::ReadLock => "read the pack's moru.lock",
+            Self::ReadArchive => "download the translation",
+            Self::ReadMapPatch => "download the map translation",
             Self::SendReport => "send the report",
             Self::SubmitTerms => "submit glossary terms",
             Self::ReadProfile => "read the moru profile",
@@ -95,6 +107,79 @@ pub enum WebError {
         reason: &'static str,
     },
     ArtifactChanged,
+    /// The site is older than what was asked of it.
+    NotOffered(Operation),
+    /// The site looked into what went up and does not take it.
+    Refused(Refusal),
+}
+
+/// A file moru.gg does not take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub reason: RefusalReason,
+    /// The file in the archive, or the archive itself.
+    pub file: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalReason {
+    /// A program or a mod.
+    Program,
+    /// It would unpack outside its folder.
+    Path,
+    Encrypted,
+    /// It unpacks to too much.
+    Bomb,
+    Format,
+    Size,
+    /// It never got there.
+    Missing,
+    #[serde(other)]
+    Other,
+}
+
+impl RefusalReason {
+    /// The code the app words it by.
+    fn code(self) -> &'static str {
+        match self {
+            Self::Program => "refused-program",
+            Self::Path => "refused-path",
+            Self::Encrypted => "refused-encrypted",
+            Self::Bomb => "refused-bomb",
+            Self::Format => "refused-format",
+            Self::Size => "refused-size",
+            Self::Missing => "refused-missing",
+            Self::Other => "refused-other",
+        }
+    }
+}
+
+/// What a 400 for a registration says.
+#[derive(Deserialize)]
+struct Rejection {
+    refused: Option<RefusedFile>,
+}
+
+#[derive(Deserialize)]
+struct RefusedFile {
+    kind: String,
+    reason: RefusalReason,
+    path: Option<String>,
+}
+
+impl From<RefusedFile> for WebError {
+    fn from(refused: RefusedFile) -> Self {
+        let file = refused.path.unwrap_or(refused.kind);
+        Self::Refused(Refusal {
+            reason: refused.reason,
+            file: file
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_REFUSED_NAME)
+                .collect(),
+        })
+    }
 }
 
 impl fmt::Display for WebError {
@@ -120,6 +205,8 @@ impl fmt::Display for WebError {
             }
             Self::Protocol { operation, reason } => write!(f, "could not {operation}: {reason}"),
             Self::ArtifactChanged => f.write_str("an upload artifact changed while being sent"),
+            Self::NotOffered(op) => write!(f, "the site cannot {op} yet"),
+            Self::Refused(Refusal { reason, file }) => write!(f, "{}: {file}", reason.code()),
         }
     }
 }
@@ -411,6 +498,32 @@ impl WebClient {
         statuses: &[u16],
     ) -> Result<T, WebError> {
         read_json(self.post_request(path, body), op, statuses).await
+    }
+
+    /// [`WebClient::post`] for what points at uploaded files: the site looks
+    /// into them before it takes them.
+    async fn register<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        operation: Operation,
+    ) -> Result<T, WebError> {
+        let response = self
+            .post_request(path, body)
+            .send()
+            .await
+            .map_err(|err| network_failure(operation, &err))?;
+        if response.status().as_u16() != 400 {
+            return read_response(response, operation, &[201]).await;
+        }
+        let failure = status_failure(operation, &response);
+        let rejection = read_response::<Rejection>(response, operation, &[400]).await;
+        Err(match rejection {
+            Ok(Rejection {
+                refused: Some(file),
+            }) => file.into(),
+            _ => failure,
+        })
     }
 
     fn post_request(&self, path: &str, body: Vec<u8>) -> RequestBuilder {

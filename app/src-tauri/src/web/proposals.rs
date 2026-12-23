@@ -224,19 +224,20 @@ impl SentTerm {
 
 impl Workbench {
     /// Whether a job's terms may go to moru.gg: the person takes part, and
-    /// the job publishes, as reports require. A private job's terms stay.
+    /// the job publishes, as reports require. A private job's terms stay, and
+    /// so do a map's: nothing of its own text goes out.
     pub(super) fn proposes(&self, job: &JobDir) -> bool {
         self.settings().propose_terms
             && self.web_origin().is_some()
             && !self.is_example(job)
             && !self.is_mock(job)
+            && !job.record.options.map
             && self.publishes(job)
     }
 
-    /// Published, or approved to publish when it finished.
+    /// Published, or about to be by itself.
     fn publishes(&self, job: &JobDir) -> bool {
-        (job.record.options.auto_publish && self.settings().auto_upload)
-            || self.receipt(job).is_ok_and(|receipt| receipt.is_some())
+        self.shares(job) || self.receipt(job).is_ok_and(|receipt| receipt.is_some())
     }
 
     /// A job completed or got published: its picks go with the next batch,
@@ -348,7 +349,7 @@ impl Workbench {
                 Ok(None) => continue,
                 Err(error) => {
                     // A review in progress holds the job; the next round asks again.
-                    eprintln!("warning: term proposals of job {id} were not prepared: {error}");
+                    moru_core::warn!("term proposals of job {id} were not prepared: {error}");
                     continue;
                 }
             };
@@ -362,7 +363,7 @@ impl Workbench {
             match blocking(move || this.settle_batch(&job, made_ms, outcome)).await {
                 Ok(term_proposals) => updates.push(ProposalUpdate { id, term_proposals }),
                 Err(error) => {
-                    eprintln!("warning: term proposals of job {id} were not saved: {error}")
+                    moru_core::warn!("term proposals of job {id} were not saved: {error}")
                 }
             }
             if later {

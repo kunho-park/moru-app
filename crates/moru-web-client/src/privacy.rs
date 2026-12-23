@@ -55,7 +55,7 @@ impl PublicModel {
                 .all(|b| b.is_ascii_alphanumeric() || b"._:+-".contains(&b))
             || matches!(
                 maker,
-                "codex" | "claude-code" | "gemini-cli" | "agy-cli" | "antigravity"
+                "codex" | "claude-code" | "gemini-cli" | "agy-cli" | "antigravity" | "custom"
             )
             || redact(&public).as_ref() != public.as_str()
         {

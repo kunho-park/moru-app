@@ -143,18 +143,26 @@ const EXECUTE: [&str; 14] = [
 impl Visitor<'_> {
     pub(super) fn run(&mut self, document: Text<'_>) -> Parse<()> {
         let mut args = Arguments::new(document);
-        let name = args.word()?;
-        let name = bare(name);
-        let name = name.strip_prefix('/').unwrap_or(name);
-        match name {
-            "execute" => self.execute(args),
-            "return" => {
-                if args.peek()? == "run" {
+        // What runs a command can run one that does, thousands of times in one
+        // command block.
+        let name = loop {
+            let name = bare(args.word()?);
+            let name = name.strip_prefix('/').unwrap_or(name);
+            let next = match name {
+                "execute" => self.execute(args)?,
+                "return" if args.peek()? == "run" => {
                     args.next()?;
-                    return self.run(args.rest());
+                    Some(args.rest())
                 }
-                Ok(())
+                "return" => None,
+                _ => break name,
+            };
+            match next {
+                Some(next) => args = Arguments::new(next),
+                None => return Ok(()),
             }
+        };
+        match name {
             "tellraw" => {
                 self.addressed(&mut args, "tellraw")?;
                 self.component_argument(args.rest(), name)
@@ -322,7 +330,7 @@ impl Visitor<'_> {
             }
             "testforblock" | "testforblocks" => {
                 self.asks(&Arguments {
-                    at: document.text.len(),
+                    at: args.document.text.len(),
                     ..args
                 });
                 if name == "testforblocks" {
@@ -561,7 +569,8 @@ impl Visitor<'_> {
 
     // --- execute --------------------------------------------------------------
 
-    fn execute(&mut self, mut args: Arguments<'_>) -> Parse<()> {
+    /// What it does to the command it runs, and that command.
+    fn execute<'t>(&mut self, mut args: Arguments<'t>) -> Parse<Option<Text<'t>>> {
         let first = args.peek()?;
         if self.version() < NEW_COMMANDS || !EXECUTE.contains(&first) {
             return self.old_execute(args);
@@ -569,8 +578,8 @@ impl Visitor<'_> {
         loop {
             let from = args.at;
             match args.word()? {
-                "run" => return self.run(args.rest()),
-                "" => return Ok(()),
+                "run" => return Ok(Some(args.rest())),
+                "" => return Ok(None),
                 "align" | "anchored" => args.skip(1)?,
                 "in" => {
                     let dimension = bare(args.word()?).to_owned();
@@ -667,7 +676,7 @@ impl Visitor<'_> {
     }
 
     /// `execute <entity> <x> <y> <z> [detect <x> <y> <z> <block> <data>] <command>`.
-    fn old_execute(&mut self, mut args: Arguments<'_>) -> Parse<()> {
+    fn old_execute<'t>(&mut self, mut args: Arguments<'t>) -> Parse<Option<Text<'t>>> {
         let whom = args.peek()?.to_owned();
         self.target(&mut args)?;
         let area = self.area.take();
@@ -689,7 +698,7 @@ impl Visitor<'_> {
                 None => test,
             });
         }
-        self.run(args.rest())
+        Ok(Some(args.rest()))
     }
 
     fn condition(&mut self, args: &mut Arguments<'_>) -> Parse<()> {

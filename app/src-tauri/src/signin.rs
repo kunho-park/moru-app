@@ -1,4 +1,4 @@
-//! What the two ChatGPT sign-ins share: the causes they end with, and the one
+//! What the sign-ins to a plan share: the causes they end with, and the one
 //! attempt at a time the window starts and cancels by its id.
 
 #[cfg(test)]
@@ -53,6 +53,10 @@ pub(crate) enum Cause {
     Busy,
     /// Signed out here; the provider did not confirm it.
     Unrevoked,
+    /// The program that has the sign-in is not on this computer.
+    NotInstalled,
+    /// That program is older than moru can work with.
+    TooOld,
     Failed,
 }
 
@@ -77,6 +81,8 @@ impl Cause {
             Self::Changed => "changed",
             Self::Busy => "busy",
             Self::Unrevoked => "unrevoked",
+            Self::NotInstalled => "not-installed",
+            Self::TooOld => "too-old",
             Self::Failed => "failed",
         }
     }
@@ -106,14 +112,6 @@ impl From<Problem> for String {
     fn from(problem: Problem) -> Self {
         format!("{CODE}{}: {}", problem.cause.code(), problem.text)
     }
-}
-
-/// An error as a person reads it where nothing takes its cause off.
-pub(crate) fn plain(error: &str) -> &str {
-    error
-        .strip_prefix(CODE)
-        .and_then(|coded| coded.split_once(": "))
-        .map_or(error, |(_, text)| text)
 }
 
 /// What a failed request made with an account says about that account.
@@ -171,7 +169,7 @@ pub(crate) fn named(failure: Failure) -> Failure {
 
 const INTERRUPTED: Problem = Problem::new(
     Cause::Failed,
-    "ChatGPT 로그인을 마치지 못했어요. 다시 시도해 주세요.",
+    "로그인을 마치지 못했어요. 다시 시도해 주세요.",
 );
 
 /// One result many callers may wait for.
@@ -303,12 +301,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_problem_crosses_with_its_cause_and_reads_without_it() {
+    fn a_problem_crosses_with_its_cause() {
         let crossed = String::from(Problem::new(Cause::NotEligible, "요금제: 쓸 수 없어요."));
         assert_eq!(crossed, "signin-not-eligible: 요금제: 쓸 수 없어요.");
-        assert_eq!(plain(&crossed), "요금제: 쓸 수 없어요.");
-        for other in ["Cancelled by the user.", "chat-connect: offline", "signin"] {
-            assert_eq!(plain(other), other);
-        }
     }
 }

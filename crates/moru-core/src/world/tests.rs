@@ -1,6 +1,7 @@
 //! Authored fixtures; no player's save and no published map.
 
 mod files;
+mod hostile;
 mod patch;
 mod pieces;
 mod resources;
@@ -80,7 +81,7 @@ fn copy_to<F: Fn(&str, &str) -> Option<String>>(
     translation: F,
 ) -> Copied {
     let files = outputs(&scan(source), translation);
-    translate(source, &files, &out.join(name), "en_us", "ko_kr").unwrap()
+    translate(source, &files, &out.join(name), "en_us", "ko_kr", &|_| ()).unwrap()
 }
 
 /// The keys of the rows a copy refused, each with its one reason.
@@ -1023,6 +1024,20 @@ fn line_breaks_and_continued_lines_keep_the_file_whole() {
         function_with(3465, source, long),
         "give @s paper{display:{Name:'{\"text\":\\\n    \"긴 편지\"\\\n    }'}} \\\n    2\nsay ok"
     );
+    // A file's last line has to have something, or the game finds nothing that
+    // the line before goes on to, and drops the function.
+    let friend = |_: &str, _: &str| Some("안녕, 친구!".to_owned());
+    for (source, expected) in [
+        ("say Hello \\\nthere", "say 안녕, 친구\\\n!"),
+        ("say Hello \\\nmy \\\nfriend", "say 안녕, 친구\\\n\\\n!"),
+        (
+            "tellraw @a \"Hello \\\nthere\"",
+            "tellraw @a \"안녕, 친구!\\\n\"",
+        ),
+        ("say \\\nHello", "say \\\n안녕, 친구!"),
+    ] {
+        assert_eq!(function_with(3578, source, friend), expected);
+    }
 }
 
 #[test]
@@ -1062,6 +1077,15 @@ fn chat_commands_keep_their_selectors_and_stay_on_one_line() {
             fits
         );
     }
+    // The game reads no function with a `say` that says nothing.
+    let world = small(3465, "1.20.1", "", "say Follow me");
+    let copy = copy_to(&world.root, &world.out, "copy", |_, _| Some(" ".to_owned()));
+    let function = copy.path.join("datapacks/p/data/p/functions/f.mcfunction");
+    let function = std::fs::read_to_string(function).unwrap();
+    assert_eq!(
+        (function.as_str(), copy.refused.len()),
+        ("say Follow me", 1)
+    );
 }
 
 fn sign(lines: [&str; 4]) -> String {
@@ -1221,6 +1245,42 @@ fn a_sign_a_command_gives_two_lines_has_room_for_two() {
         std::fs::read_to_string(written).unwrap(),
         r#"setblock 1 2 3 oak_sign{Text2:'{"text":"발밑의 틈을"}',Text3:'{"text":"조심하세요"}'}"#
     );
+}
+
+#[test]
+fn a_line_that_says_null_is_an_empty_one() {
+    // Java 1.8 to 1.12 stored a line without a component so.
+    let sign = |x: i32, first: &str| {
+        format!(
+            "{{id:\"minecraft:sign\",x:{x},y:1,z:1,Text1:'{first}',Text2:\"null\",Text3:\"null\",Text4:\"\"}}"
+        )
+    };
+    let book = r#"{id:"minecraft:chest",x:3,y:1,z:1,Items:[{Slot:0b,id:"minecraft:written_book",Count:1b,tag:{title:"Log",author:"Mira",pages:['{"text":"Day one"}',"null"]}}]}"#;
+    let welcome = r#"{"text":"Welcome"}"#;
+    let blocks = [&sign(1, welcome), &sign(2, "null"), book].map(|block| block.to_string());
+    let said = |text: &str| match text {
+        "Welcome" => "어서\n와요".to_owned(),
+        text => text.to_owned(),
+    };
+    for (version, release) in [(0, "1.8.9"), (1343, "1.12.2")] {
+        let world = small(version, release, &blocks.join(","), "");
+        let own = rows(&scan(&world.root));
+        let own: Vec<&str> = own.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(own, ["Mira", "Log", "Day one", "Welcome"]);
+        // A line that gets words gets a component with them.
+        let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(said(text)));
+        assert_eq!(copy.refused, []);
+        let text = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
+        let written = r#"Text1:"{\"text\":\"어서\"}",Text2:"\"와요\"",Text3:"null",Text4:"""#;
+        assert!(text.contains(written), "{text}");
+        let blank = r#"x:#,y:#,z:#,Text1:"null",Text2:"null",Text3:"null",Text4:"""#;
+        assert!(text.contains(blank), "{text}");
+        assert!(
+            text.contains(r#"pages:["{\"text\":\"Day one\"}","null"]"#),
+            "{text}"
+        );
+        assert_eq!(rows(&scan(&copy.path))[3].1, "어서\n와요");
+    }
 }
 
 #[test]
@@ -2346,6 +2406,7 @@ fn a_shared_zip_is_read_and_written_as_one() {
             super::cover(&source),
             Some(super::Cover {
                 name: expected.to_owned(),
+                title: Some("Old Castle".to_owned()),
                 release: Some("1.20.1".to_owned()),
                 icon: Some(b"\x89PNG icon".to_vec()),
             })
@@ -2428,7 +2489,8 @@ fn a_copy_never_replaces_anything_nor_goes_into_its_source() {
     let world = castle();
     let files = outputs(&scan(&world.root), |_, text| Some(loud(text)));
     let refused = |destination: &Path| {
-        let error = translate(&world.root, &files, destination, "en_us", "ko_kr").unwrap_err();
+        let error =
+            translate(&world.root, &files, destination, "en_us", "ko_kr", &|_| ()).unwrap_err();
         assert!(error.starts_with("world-destination:"), "{error}");
     };
     let taken = world.out.join("taken");
@@ -2766,6 +2828,7 @@ fn a_world_open_in_minecraft_is_neither_read_nor_copied() {
         &world.out.join("copy"),
         "en_us",
         "ko_kr",
+        &|_| (),
     )
     .unwrap_err();
     assert!(error.starts_with("world-open:"), "{error}");

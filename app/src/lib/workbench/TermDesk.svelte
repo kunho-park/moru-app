@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ArrowRight, BookA, BookCheck, Check, GitFork, Reply, ScanSearch } from '@lucide/svelte';
+  import { fmt } from './flowCopy';
   import type { TermMessage } from './ipc';
   import type { WorkbenchState } from './state.svelte';
   import { termCopy } from './termCopy';
@@ -60,7 +61,7 @@
     <p class="line">
       <bdi class="term">{message.term}</bdi>
       {#if message.reason}<span class="reason">{text[message.reason]}</span>{/if}
-      <span class="meta">{text.rows.replace('{n}', wb.number(message.rows))}</span>
+      <span class="meta">{fmt(text.rows, { n: wb.number(message.rows) })}</span>
       <span class="status">{#if settled}<Check size={12} aria-hidden="true" />{/if}{text[status]}</span>
     </p>
     {#if message.renderings?.length}
@@ -90,7 +91,7 @@
     <p class="facts">
       <span class="back" title={to.file ?? undefined}><Reply size={12} aria-hidden="true" /><span class="sr-only">→</span>{[to.name, to.request === null ? '' : `#${wb.number(to.request)}`].filter(Boolean).join(' ')}</span>
       <span>{text.ledger.replace('{n}', wb.number(message.ledger))}</span>
-      <span>{text.rows.replace('{n}', wb.number(message.rows))}</span>
+      <span>{fmt(text.rows, { n: wb.number(message.rows) })}</span>
     </p>
   </div>
 {/snippet}

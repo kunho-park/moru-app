@@ -25,6 +25,8 @@
   const statusLabels = {
     signed_out: 'signedOut', signing_in: 'signInWait', connected: 'chatGptConnected',
     needs_consent: 'chatGptNeedsConsent', expired: 'codexExpired', unavailable: 'chatGptUnavailable',
+    // Only a sign-in that is a program's of its own can miss it.
+    not_installed: 'chatGptUnavailable', too_old: 'chatGptUnavailable',
   } satisfies Record<SignInStatus, Key>;
   let moveFocusToCancel = false;
   let copy = $derived(accountCopy(wb.locale));
@@ -78,7 +80,7 @@
   <div class="actions justify-between">
     <strong>{providerName(plan.provider)}</strong>
     <span class={[plan.account === 'unavailable' ? 'factline' : 'badge', { good: plan.account === 'connected' && !plan.action }]} role="status">
-      {status}{#if plan.label} · <bdi>{plan.label}</bdi>{/if}
+      <span>{status}{#if plan.label}{' · '}<bdi>{plan.label}</bdi>{/if}</span>
     </span>
   </div>
   {#if ownsLogin && code}<p class="factline">{wb.text.codexCode} · <strong class="mono">{code.code}</strong></p>{/if}
@@ -131,6 +133,7 @@
       </div>
     </details>
   {/if}
+  {#if codex?.unsaved}<Notice text={wb.text} notice={{ title: 'codexUnsaved' }} />{/if}
   {#if problem}<Notice text={wb.text} notice={problem} />{/if}
   {#if chatgpt?.profiles.state === 'error'}<Notice text={wb.text} notice={signInNotice(wb.text, 'chatGptProfilesError', chatgpt.profiles.problem)} />{/if}
   {#if !plan.action && (plan.account === 'signing_in' || plan.accountError || plan.catalog.state === 'error' || chatgpt?.profiles.state === 'error')}

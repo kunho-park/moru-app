@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { TermMessage } from './ipc';
 import { termCopy } from './termCopy';
-import { askingLanes, candidatesByTerm, candidateTargets, mergeTerms, proposalLine, questionTerms, recentTurns, recipient, speaker, termLimit, termThread } from './termDesk';
+import { candidatesByTerm, candidateTargets, mergeTerms, questionTerms, recentTurns, recipient, speaker, termLimit, termThread } from './termDesk';
 
 const file = 'mods/Mekanism-1.21.1-10.7.7.64.jar!/assets/mekanism/lang/en_us.json';
 const other = 'config/ftbquests/quests/chapters/ores.snbt';
@@ -55,12 +55,6 @@ test('a later violation of a decided term waits for a later answer', () => {
 
 test('an answer that comes before a question never settles it', () => {
   expect(ids(termThread([answer(1, 'Osmium'), ask(2, 'Osmium')]).open)).toEqual([2]);
-});
-
-test('only lanes with an open question are asking; the checker is not a lane', () => {
-  const messages = [ask(1, 'Osmium', lane(14)), ask(2, 'Ingot', lane(15)), ask(3, 'Dust', { kind: 'checker' }), answer(4, 'Ingot', { kind: 'lane', request_id: 15 })];
-  expect([...askingLanes(messages)]).toEqual([14]);
-  expect(askingLanes([...messages, answer(5, 'Osmium')]).size).toBe(0);
 });
 
 test('consecutive messages of one kind from one speaker form one turn', () => {
@@ -133,17 +127,4 @@ test("moru.gg's contested candidates show as one line per term", () => {
   expect(candidateTargets(groups.get('osmium'))).toEqual(['오스뮴', '오스미움', '삼투']);
   expect(candidateTargets(groups.get('steel casing'))).toEqual([]);
   expect(ko.candidates.replace('{n}', '2')).toBe('moru.gg 후보 2개');
-});
-
-test("a finished job's proposal line", () => {
-  const number = (n: number) => String(n);
-  expect(proposalLine(null, ko, number)).toBeNull();
-  expect(proposalLine({ sent: 0, accepted: 0, waiting: 0 }, ko, number)).toBeNull();
-  expect(proposalLine({ sent: 12, accepted: 10, waiting: 0 }, ko, number)).toBe('용어 제안 12개 · 받아들임 10');
-  expect(proposalLine({ sent: 0, accepted: 0, waiting: 12 }, ko, number)).toBe('용어 제안 12개 · 보내기 대기');
-  expect(proposalLine({ sent: 12, accepted: 10, waiting: 1 }, ko, number)).toBe('용어 제안 12개 · 받아들임 10 · 대기 1');
-  for (const locale of ['ko', 'en', 'ja', 'zh-CN'] as const) {
-    const text = termCopy(locale);
-    for (const label of [text.candidates, text.proposals, text.accepted, text.toSendCount]) expect(label).toContain('{n}');
-  }
 });

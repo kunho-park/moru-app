@@ -16,14 +16,16 @@ use moru_translate::review::Review;
 use moru_translate::{JobDir, job::CHECKPOINT_FILE};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::jobs::{moved_on, stamp};
 use crate::{
-    Environment, ExportResult, Job, Selection, ToolPickKind, Workbench, blocking, detail,
-    launchers::DirectoryIdentity, lock, write_json,
+    ExportResult, FolderPurpose, FromZip, Job, Selection, ToolPickKind, Workbench, blocking,
+    detail, launchers::DirectoryIdentity, lock, path_text, write_json,
 };
 
 pub(crate) mod identity;
 
-const REVOKED: &str = "The folder moved or was replaced. Choose the original folder again.";
+pub(crate) const REVOKED: &str =
+    "The folder moved or was replaced. Choose the original folder again.";
 const NOTE_LIMIT: usize = 64 * 1024;
 /// The longest pack name moru.gg keeps, in UTF-16 units.
 pub(crate) const NAME_UNITS: usize = 200;
@@ -54,7 +56,8 @@ impl DirectoryGrant {
     }
 
     pub(crate) fn checked(&self) -> Result<&Path, String> {
-        if Self::source(&self.path)? != *self {
+        // A folder that is gone and one whose drive is away are the same here.
+        if self.path.symlink_metadata().is_err() || Self::source(&self.path)? != *self {
             return Err(REVOKED.into());
         }
         Ok(&self.path)
@@ -176,6 +179,8 @@ pub struct InstanceMetadata {
     /// A Minecraft map, not a modpack.
     #[serde(default)]
     pub map: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip: Option<FromZip>,
 }
 
 fn icon(path: &Path) -> Option<String> {
@@ -243,12 +248,12 @@ pub(crate) fn metadata_stamp(root: &Path) -> MetadataStamp {
 pub(crate) fn instance_metadata(root: &Path) -> InstanceMetadata {
     let pack = identity::pack_identity(root);
     InstanceMetadata {
-        name: pack.name,
+        name: pack.called().map(str::to_owned),
         version: pack.version,
         minecraft_version: pack.minecraft_version,
         loader: pack.loader,
         icon: ICON_FILES.iter().find_map(|file| icon(&root.join(file))),
-        map: false,
+        ..InstanceMetadata::default()
     }
 }
 
@@ -365,7 +370,11 @@ struct AutoExportReceipt {
     /// Each file's name, which follows the pack; none in 0.1.5 receipts.
     #[serde(default)]
     names: Option<BTreeMap<ExportKind, String>>,
-    /// The review revision the files reflect; older receipts have none.
+    /// What the job held then ([`crate::jobs::stamp`]); none in the receipts
+    /// of 2.0 and older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<String>,
+    /// All that 2.0 compares.
     #[serde(default)]
     revision: Option<u64>,
 }
@@ -374,8 +383,21 @@ struct AutoExportReceipt {
 struct ManualExport {
     #[serde(flatten)]
     grant: DirectoryGrant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<String>,
     #[serde(default)]
     revision: Option<u64>,
+}
+
+impl AutoExportReceipt {
+    fn moved_on(&self, job: &JobDir, notes: &Notes) -> Result<bool, String> {
+        moved_on(
+            job,
+            self.stamp.as_deref(),
+            self.revision,
+            &notes.path("auto"),
+        )
+    }
 }
 
 fn auto_mask(files: &[(ExportKind, PathBuf)]) -> Result<u8, String> {
@@ -470,10 +492,7 @@ impl Workbench {
         if job.is_some_and(|job| path != Path::new(&job.record.modpack)) {
             return Err(REVOKED.into());
         }
-        if let Environment::Portable { fixture, .. } = &self.0.environment
-            && path != fixture
-            && !self.portable_launcher_instance(path)
-        {
+        if !self.may_read(path) {
             return Err(REVOKED.into());
         }
         Ok(())
@@ -583,6 +602,7 @@ impl Workbench {
         let notes = Notes::new(self, job)?;
         // The caller holds the job lease, so no review change lands in between.
         let revision = Some(Review::new(job).revision().map_err(detail)?);
+        let stamp = stamp(job)?;
         if let Some((mask, names)) = auto {
             notes.put(
                 "auto",
@@ -590,6 +610,7 @@ impl Workbench {
                     grant,
                     present: Some(mask),
                     names: Some(names),
+                    stamp,
                     revision,
                 },
             )?;
@@ -598,6 +619,7 @@ impl Workbench {
                 "manual",
                 ManualExport {
                     grant: grant.clone(),
+                    stamp,
                     revision,
                 },
             )?;
@@ -619,10 +641,15 @@ impl Workbench {
         manual: bool,
     ) -> Result<(), String> {
         let path = grant.checked()?;
+        let map = Path::new(&job.record.modpack);
+        // A map's copy goes beside it; a zip is known by the folder it is in.
+        let beside =
+            job.record.options.map && (path.parent() == map.parent() || Some(path) == map.parent());
         if (!manual && path.parent() != Some(job.dir.join("exports").as_path()))
             || (manual
-                && (path.starts_with(&job.record.modpack)
+                && (path.starts_with(map)
                     || self.0.environment.portable()
+                        && !beside
                         && !path
                             .strip_prefix(self.0.data.join("exports"))
                             .is_ok_and(|inside| inside.components().count() <= 1)))
@@ -632,8 +659,7 @@ impl Workbench {
         Ok(())
     }
 
-    /// Remember the folder of a map's copy, which the person chose, as the
-    /// job's export.
+    /// Remember the folder of a map's copy as the job's export.
     pub(crate) fn keep_map_copy(
         &self,
         job: &JobDir,
@@ -641,12 +667,12 @@ impl Workbench {
     ) -> Result<DirectoryGrant, String> {
         let grant = DirectoryGrant::capture(folder)?;
         self.check_export(job, &grant, true)?;
-        let revision = Some(Review::new(job).revision().map_err(detail)?);
         Notes::new(self, job)?.put(
             "manual",
             ManualExport {
                 grant: grant.clone(),
-                revision,
+                stamp: stamp(job)?,
+                revision: Some(Review::new(job).revision().map_err(detail)?),
             },
         )?;
         Ok(grant)
@@ -656,11 +682,16 @@ impl Workbench {
     fn export_for(&self, job: &JobDir, notes: &Notes) -> Result<(DirectoryGrant, bool), String> {
         let manual = notes.get::<ManualExport>("manual")?;
         let auto = notes.get::<AutoExportReceipt>("auto")?;
-        // The fresher export wins and the folder the user picked wins a tie;
-        // receipts from before revisions were recorded predate any review.
+        // The folder the person picked, unless only the app's own is still
+        // what the job holds.
         let (grant, manual) = match (manual, auto) {
             (Some(picked), Some(auto))
-                if auto.revision.unwrap_or(0) > picked.revision.unwrap_or(0) =>
+                if moved_on(
+                    job,
+                    picked.stamp.as_deref(),
+                    picked.revision,
+                    &notes.path("manual"),
+                )? && !auto.moved_on(job, notes)? =>
             {
                 (auto.grant, false)
             }
@@ -672,7 +703,7 @@ impl Workbench {
         Ok((grant, !manual))
     }
 
-    /// Rebuild the automatic export when reviewed rows changed after it, or
+    /// Rebuild the automatic export when the translation changed after it, or
     /// once when it predates player names (0.1.5: fixed names, the lock
     /// inside its ZIPs), and return the new one; `None` when there is none or
     /// it is current. The new folder appears whole and takes the old one's
@@ -680,13 +711,11 @@ impl Workbench {
     /// the receipt follows and a leftover old folder is removed. A failure
     /// keeps the old export and its receipt.
     pub(crate) fn refresh_auto_export(&self, job: &JobDir) -> Result<Option<ExportResult>, String> {
-        let Some(previous) = Notes::new(self, job)?.get::<AutoExportReceipt>("auto")? else {
+        let notes = Notes::new(self, job)?;
+        let Some(previous) = notes.get::<AutoExportReceipt>("auto")? else {
             return Ok(None);
         };
-        // A receipt from before revisions were recorded predates any review.
-        if previous.names.is_some()
-            && previous.revision.unwrap_or(0) == Review::new(job).revision().map_err(detail)?
-        {
+        if previous.names.is_some() && !previous.moved_on(job, &notes)? {
             return Ok(None);
         }
         let fresh = self.export_into(job, &job.dir.join("exports"))?;
@@ -708,6 +737,56 @@ impl Workbench {
             .ok()??;
         self.check_export(job, &receipt.grant, false).ok()?;
         receipt.grant.checked().ok().map(Path::to_owned)
+    }
+
+    /// The job's pack is somewhere else now: the person picks its folder, and
+    /// the job goes on there. `None` when they pick none.
+    pub async fn relocate_job(&self, id: String) -> Result<Option<Job>, String> {
+        const OTHER: &str = "other-pack: This is another pack than the job's.";
+        let lease = self.lease_for_change(&id, None).await?;
+        let job = self.fetch_job(id.clone()).await?;
+        // A map can be one file.
+        let was = Path::new(&job.record.modpack).extension();
+        let zipped = was.is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+        let picked = match zipped && job.record.options.map {
+            true => self.pick_zip().await?,
+            false => self.pick(FolderPurpose::Modpack).await?,
+        };
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        let this = self.clone();
+        blocking(move || {
+            let mut job = job;
+            let grant = DirectoryGrant::source(&path.canonicalize().map_err(detail)?)?;
+            let found = grant.metadata();
+            let notes = Notes::new(&this, &job)?;
+            let before = notes
+                .get::<Instance>("instance")?
+                .map(|instance| instance.metadata);
+            let renamed = before
+                .and_then(|before| before.name)
+                .is_some_and(|name| found.name.as_ref() != Some(&name));
+            if renamed || found.map != job.record.options.map {
+                return Err(OTHER.into());
+            }
+            job.record.modpack = path_text(&grant.path);
+            let instance = Instance {
+                grant,
+                metadata: found,
+            };
+            notes.put("instance", instance)?;
+            if job.checkpoint.exists() {
+                job.checkpoint
+                    .moved(moru_translate::run::checkpoint_header(&job.record))
+                    .map_err(detail)?;
+            }
+            job.save().map_err(detail)?;
+            drop(lease);
+            this.job_found(&job)?;
+            this.view(&job, true).map(Some)
+        })
+        .await
     }
 
     /// The name the person gave the job.
@@ -786,6 +865,7 @@ impl Workbench {
             let name = label(&name, NAME_UNITS).ok_or("Enter a job name.")?;
             let job = wb.open_job(&id)?;
             Notes::new(&wb, &job)?.put("name", name)?;
+            wb.job_named(&job)?;
             wb.view(&job, true)
         })
         .await
@@ -910,6 +990,7 @@ fn job_log(job: &JobDir, wb: &Workbench) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Environment;
     use crate::{FolderPurpose, Shell};
     use moru_translate::{JobRecord, JobState};
     use serde_json::Value;
@@ -923,7 +1004,7 @@ mod tests {
         open_failure: Mutex<Option<String>>,
     }
     impl Shell for Picker {
-        fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+        fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
             Ok(lock(&self.folder).clone())
         }
         fn pick_tool_path(&self, kind: ToolPickKind, _: &str) -> Result<Option<PathBuf>, String> {

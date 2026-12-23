@@ -8,14 +8,14 @@ import { createWorkerTranscript } from './workerTranscript';
 // The diagnostic log carries metadata only. Source and reply previews live in
 // the smaller, request-correlated transcript and are evicted together; term
 // messages live in their own conversation, and budget and submit waits are states.
-type LogEvent = Exclude<JobEvent, { event: 'job' | 'paused' | 'batch_started' | 'batch_finished' | 'entry_done' | 'entry_failed' | 'term_message' | 'budget_wait' | 'submit_wait' | 'throttled' }>
+type LogEvent = Exclude<JobEvent, { event: 'job' | 'paused' | 'batch_started' | 'batch_finished' | 'entry_done' | 'corrected' | 'stage' | 'entry_failed' | 'term_message' | 'budget_wait' | 'submit_wait' | 'throttled' }>
   | { event: 'job' }
   | { event: 'paused'; reason: Pause['reason'] }
   | { event: 'batch_started'; request_id: number; file: string; entries: number }
   | { event: 'batch_finished'; request_id: number }
   | { event: 'entry_failed'; file: string; key: string };
 
-function metadata(message: Exclude<JobEvent, { event: 'entry_done' | 'term_message' | 'budget_wait' | 'submit_wait' | 'throttled' }>): LogEvent {
+function metadata(message: Exclude<JobEvent, { event: 'entry_done' | 'corrected' | 'stage' | 'term_message' | 'budget_wait' | 'submit_wait' | 'throttled' }>): LogEvent {
   switch (message.event) {
     case 'job': return { event: 'job' };
     case 'paused': return { event: 'paused', reason: message.pause.reason };
@@ -42,7 +42,7 @@ export class JobRun {
   /** The provider's rate limit slowed the run: when calls go again (Unix ms) and how many at once. */
   throttle = $state.raw<{ until: number | null; atOnce: number } | null>(null);
   /** The model each chain moved to in this run, by role. */
-  switched = $state.raw<Partial<Record<'translate' | 'terms', string>>>({});
+  switched = $state.raw<Partial<Record<'translate' | 'terms' | 'review' | 'review_merge', string>>>({});
   usage = $state.raw<Usage | null>(null);
   result = $state.raw<RunResult | null>(null);
   error = $state<string | null>(null);
@@ -67,7 +67,8 @@ export class JobRun {
   #sequence = 0;
 
   accept(message: JobEvent): void {
-    if (message.event === 'entry_done') return;
+    // Text and counts, which `flowProgress` shows as they come.
+    if (message.event === 'entry_done' || message.event === 'corrected' || message.event === 'stage') return;
     const time = Date.now();
     this.started ??= time;
     // A state, not news: the log keeps neither its start nor its end.
@@ -160,9 +161,6 @@ export class JobRun {
     this.throttle = null;
     const last = this.phases.at(-1);
     if (last && last.ended === null) Object.assign(last, { ended: this.ended, stopped: state !== 'completed' });
-    // A completed job can still fail to save or publish its files.
-    if (result?.export_error) this.#stop('export');
-    if (result?.publication_error) this.#stop('publish');
     this.preparing = null;
   }
 
@@ -182,10 +180,5 @@ export class JobRun {
       if (this.ceiling === limit) this.ceiling = this.#ceilingKept;
       this.ceilingError = errorDetail(error);
     }
-  }
-
-  #stop(phase: PrepPhase): void {
-    const stage = this.phases.findLast(stage => stage.phase === phase);
-    if (stage) stage.stopped = true;
   }
 }

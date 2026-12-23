@@ -39,7 +39,41 @@ use cache::{ArchiveRecord, MemberRecord, ScanCache, Stamp};
 use walk::NamePattern;
 
 pub use crate::handlers::PACK_ROOTS;
-pub use crate::progress::{ControlledScanError, ScanError, ScanPhase, ScanProgress};
+pub use crate::progress::{ControlledScanError, ScanError, ScanPhase};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub phase: ScanPhase,
+    pub done: usize,
+    pub total: Option<usize>,
+    pub found: Found,
+}
+
+/// Files with text to translate read so far, by the handler that reads them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Found([usize; Handler::REGISTRY.len()]);
+
+impl Found {
+    pub fn files(&self) -> impl Iterator<Item = (Handler, usize)> {
+        Handler::REGISTRY
+            .into_iter()
+            .map(|handler| (handler, self.0[handler as usize]))
+            .filter(|(_, files)| *files > 0)
+    }
+
+    fn add(&mut self, read: &[TranslationFile]) {
+        for file in read {
+            if file.lang_type != LangType::Target
+                && file
+                    .entries
+                    .as_ref()
+                    .is_some_and(|entries| !entries.is_empty())
+            {
+                self.0[file.handler as usize] += 1;
+            }
+        }
+    }
+}
 
 struct Controlled<'a, C, P> {
     interrupted: &'a C,
@@ -67,8 +101,12 @@ impl<C: Fn() -> bool + Sync, P: Fn(ScanProgress) + Sync> Observer for Controlled
             phase,
             done: 0,
             total,
+            ..*last
         };
         (self.progress)(*last);
+    }
+    fn found(&self, read: &[TranslationFile]) {
+        self.last.lock().unwrap().found.add(read);
     }
     fn advance(&self) {
         let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -119,6 +157,38 @@ const EXCLUDED_JAR_DIRS: [&str; 16] = [
     "\\dimension\\",
     "\\dimension_type\\",
 ];
+
+/// The folders of a modpack a scan looks in.
+pub const FOLDERS: [&str; 12] = [
+    "mods",
+    "config",
+    "configureddefaults",
+    "kubejs",
+    "patchouli_books",
+    "resourcepacks",
+    "datapacks",
+    "openloader",
+    "paxi",
+    "resources",
+    "assets",
+    "data",
+];
+
+/// Whether a scan of a modpack may read `path`, one below the pack: what a
+/// copy of a pack cannot go without.
+pub fn reads(path: &str) -> bool {
+    if path
+        .split('/')
+        .any(|part| part.is_empty() || walk::is_hidden(part))
+    {
+        return false;
+    }
+    match path.split_once('/') {
+        Some(("mods", jar)) => jar.ends_with(".jar") && !jar.contains('/'),
+        Some((folder, _)) => FOLDERS.contains(&folder),
+        None => path == "options.txt",
+    }
+}
 
 /// Whether a file is a source or target translation file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -878,6 +948,7 @@ impl Scanner {
                 phase: ScanPhase::Walk,
                 done: 0,
                 total: None,
+                found: Found::default(),
             }),
         };
         self.scan_inner(modpack, options, &observer, overlay)
@@ -929,6 +1000,7 @@ impl Scanner {
             .map(|source| {
                 observer.check()?;
                 let read = self.read_source(modpack, source, &cache, observer, overlay)?;
+                observer.found(&read.files);
                 observer.advance();
                 Ok::<_, ControlledScanError>(read)
             })

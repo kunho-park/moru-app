@@ -300,6 +300,32 @@ fn commands_that_show_more_and_more_are_one_line() {
 }
 
 #[test]
+fn a_letter_taken_back_is_no_part_of_the_line() {
+    let steps = [
+        "C",
+        "Ca",
+        "Caf",
+        "Cafe",
+        "Caf",
+        "Café",
+        "Café i",
+        "Café ici",
+    ];
+    let step = |text: &&str| format!("title @a actionbar \"{text}\"");
+    let function: Vec<String> = steps.iter().map(step).collect();
+    let world = small(3465, "1.20.1", "", &function.join("\n"));
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        let translations = [("Cafe", "Kafe"), ("Café ici", "Kaffee hier")];
+        let found = translations.iter().find(|(source, _)| *source == text);
+        Some(found.unwrap_or_else(|| panic!("{text:?}")).1.to_owned())
+    });
+    let written = std::fs::read_to_string(copy.path.join(LIST)).unwrap();
+    let written: Vec<&str> = written.split('"').skip(1).step_by(2).collect();
+    let expected = "Ka|Kaf|Kaffe|Kafe|Kaffe|Kaffee|Kaffee hi|Kaffee hier";
+    assert_eq!(written.join("|"), expected);
+}
+
+#[test]
 fn letters_that_draw_a_bar_are_no_line() {
     let line = |letters: &str| {
         format!(

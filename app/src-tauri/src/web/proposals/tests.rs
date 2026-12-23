@@ -24,7 +24,7 @@ use crate::{Environment, FolderPurpose, Settings, Shell, ToolPickKind};
 struct NoDialogs;
 
 impl Shell for NoDialogs {
-    fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         unreachable!("proposals pick no folder")
     }
 
@@ -164,6 +164,7 @@ impl Fixture {
             source: source.into(),
             rendering: Some(target.into()),
             key_scope: Vec::new(),
+            note: None,
             origin,
             version: 1,
         };
@@ -555,6 +556,23 @@ async fn nothing_is_offered_or_looked_up_with_the_setting_off() {
     fixture.wb.save_settings(Settings::default()).await.unwrap();
     fixture.wb.propose_finished(&job).unwrap();
     fixture.wb.save_settings(off).await.unwrap();
+    assert_eq!(fixture.wb.send_term_proposals().await.unwrap(), []);
+    fixture.silent();
+}
+
+#[tokio::test]
+async fn sharing_switched_off_and_on_again_leaves_an_earlier_jobs_terms_here() {
+    let mut fixture = Fixture::new(true).await;
+    let job = fixture.finished_job();
+    for auto_upload in [false, true] {
+        let settings = Settings {
+            auto_upload,
+            ..Settings::default()
+        };
+        fixture.wb.save_settings(settings).await.unwrap();
+    }
+    fixture.wb.propose_finished(&job).unwrap();
+    assert!(!job.dir.join(FILE).exists());
     assert_eq!(fixture.wb.send_term_proposals().await.unwrap(), []);
     fixture.silent();
 }

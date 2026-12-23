@@ -5,6 +5,7 @@ use moru_core::batching::Entries;
 use moru_core::glossary::miner::TermCandidate;
 use moru_core::glossary::store::RunGlossary;
 use moru_core::glossary::{GlossaryStore, LangPair, TermOrigin, TermRule};
+use moru_core::scene::{RowRef, Scene, SceneKind};
 use serde_json::json;
 
 use super::curate::{CurateRun, accept, curate_job, mine};
@@ -14,10 +15,11 @@ use super::{
     LedgerEntry, LedgerOrigin, MAX_ANSWER_CALLS, MAX_MESSAGES, MessageKind, QUESTIONS_PER_CALL,
     Reason, Recipient, Sender, TermLog, TermMessage, read_messages,
 };
+use crate::brief::Brief;
 use crate::job::{JobDir, JobOptions, JobRecord, JobState, LedgerCall};
-use crate::lane::{LaneEvent, LaneFile, TransportPolicy};
-use crate::model::{Reply, ScriptedModel, user_fields};
-use crate::prompt::{Messages, parse_term_rules};
+use crate::lane::{LaneEvent, LaneFile, Stage, TransportPolicy};
+use crate::model::{Reply, ScriptedModel};
+use crate::prompt::{self, Messages};
 
 fn pair() -> LangPair {
     LangPair::new("en_us", "ko_kr")
@@ -70,6 +72,7 @@ fn candidates(rows: &[(&str, usize)]) -> Vec<TermCandidate> {
     rows.iter()
         .map(|(term, count)| TermCandidate {
             term: (*term).into(),
+            kind: None,
             count: *count,
             from_name_key: true,
             contexts: Vec::new(),
@@ -86,6 +89,7 @@ fn mining_skips_what_the_glossary_has() {
         TermOrigin::Manual,
     )];
     let mined = mine(
+        "en_us",
         file.source.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         &known,
         || false,
@@ -98,64 +102,56 @@ fn mining_skips_what_the_glossary_has() {
 }
 
 #[test]
-fn accepted_rules_name_only_what_the_chunk_sent() {
-    let sent = candidates(&[("Storm Hammer", 3), ("Ender Reactor", 2)]);
+fn an_answer_settles_its_own_candidates_and_only_what_a_line_can_carry() {
+    let sent = candidates(&[
+        ("Storm Hammer", 3),
+        ("Ender Reactor", 2),
+        ("Charge", 4),
+        ("Welcome Home", 2),
+        ("Pale Lamp", 2),
+    ]);
     let chunk: Vec<&TermCandidate> = sent.iter().collect();
-    let rules = parse_term_rules(
-        &json!({"term_rules": [
-            {"term_ko": "폭풍 망치", "preferred_style": "한글 표기", "aliases": ["storm hammer"]},
-            {"term_ko": "유령", "preferred_style": "x", "aliases": ["Ghost"]},
-            {"term_ko": "Ender Reactor", "preferred_style": "keep", "aliases": ["Ender Reactor"]},
-            {"term_ko": "두 번째", "preferred_style": "x", "aliases": ["Storm Hammer"]},
-            {"term_ko": "{{ARG}} 망치", "preferred_style": "x", "aliases": ["Storm Hammer"]}
-        ]})
-        .to_string(),
-    )
-    .unwrap();
-    let accepted = accept(&chunk, &rules);
-    assert_eq!(accepted.len(), 2);
-    assert_eq!(accepted[0].source, "Storm Hammer");
-    assert_eq!(accepted[0].rendering.as_deref(), Some("폭풍 망치"));
-    // A rendering equal to the term keeps it as it is.
-    assert_eq!(accepted[1].source, "Ender Reactor");
-    assert_eq!(accepted[1].rendering, None);
+    let answer = json!({
+        "1": " 폭풍 망치 ",
+        // A rendering equal to the term keeps it as it is.
+        "2": "Ender Reactor",
+        "3": [
+            {"to": "충전량", "when": "what a battery holds"},
+            {"to": "돌진", "when": "a bull's attack"},
+            {"to": "돌진", "when": "the same again"}
+        ],
+        "4": null,
+        "5": "{{ARG}} 등불",
+        "9": "유령"
+    });
+    let decisions = prompt::parse_decisions(&answer.to_string()).unwrap();
+    let accepted = accept(&pair(), &chunk, &decisions);
+    let entries: Vec<(&str, Option<&str>, Option<&str>)> = accepted
+        .iter()
+        .map(|entry| {
+            let rendering = entry.rendering.as_deref();
+            (entry.source.as_str(), rendering, entry.note.as_deref())
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("Storm Hammer", Some("폭풍 망치"), None),
+            ("Ender Reactor", None, None),
+            ("Charge", Some("충전량"), Some("what a battery holds")),
+            ("Charge", Some("돌진"), Some("a bull's attack")),
+        ]
+    );
 }
 
-#[test]
-fn schema_errors_read_like_v1_feedback() {
-    let error = parse_term_rules(
-        &json!({"term_rules": [{"term_ko": "망치", "category": "weapon"}]}).to_string(),
-    )
-    .unwrap_err();
-    assert!(
-        error
-            .message
-            .starts_with("2 validation errors for list[TermRule]")
-    );
-    assert!(
-        error
-            .message
-            .contains("0.preferred_style\n  Field required")
-    );
-    assert!(
-        error
-            .message
-            .contains("0.category\n  Input should be 'item'")
-    );
-    assert!(parse_term_rules("I cannot comply.").is_err());
-}
-
-/// The curator a test scripts: per call, what the model answers.
-fn curator(answers: Vec<String>) -> (Arc<ScriptedModel>, Arc<Mutex<Vec<String>>>) {
+/// A curator that answers its calls with `answers`, one after another, and
+/// what it was asked.
+fn curator(answers: Vec<String>) -> (Arc<ScriptedModel>, Arc<Mutex<Vec<Messages>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let feedback = seen.clone();
+    let asked = seen.clone();
     let turns = Mutex::new(answers.into_iter());
     let model = ScriptedModel::new("test/curator", move |messages: &Messages| {
-        let fields = user_fields(&messages.user);
-        feedback
-            .lock()
-            .unwrap()
-            .push(fields.get("feedback").cloned().unwrap_or_default());
+        asked.lock().unwrap().push(messages.clone());
         match turns.lock().unwrap().next() {
             Some(text) => Reply::text(text).costing(100, 20, 0.01),
             None => Reply::error(Some(400), "no turn left"),
@@ -165,47 +161,65 @@ fn curator(answers: Vec<String>) -> (Arc<ScriptedModel>, Arc<Mutex<Vec<String>>>
 }
 
 #[tokio::test]
-async fn curation_retries_with_feedback_then_becomes_ledger_version_one() {
+async fn curation_asks_again_for_an_unreadable_answer_and_becomes_ledger_version_one() {
     let dir = tempfile::tempdir().unwrap();
     let mut job = job(dir.path());
     let store = GlossaryStore::new(dir.path().join("glossaries"));
     let base = RunGlossary::new(pair(), Vec::new());
-    let (model, feedback) = curator(vec![
-        json!({"term_rules": [{"term_ko": "폭풍 망치", "aliases": ["Storm Hammer"]}]}).to_string(),
-        json!({"term_rules": [
-            {"term_ko": "폭풍 망치", "preferred_style": "한글", "aliases": ["Storm Hammer"]},
-            {"term_ko": "공허", "preferred_style": "x", "aliases": ["Ghost"]}
-        ]})
-        .to_string(),
+    let (model, asked) = curator(vec![
+        "I cannot tell.".into(),
+        json!({"1": "폭풍 해머", "2": null, "3": "공허의 등불"}).to_string(),
+        json!({"1": "폭풍 망치"}).to_string(),
     ]);
     let events = Mutex::new(Vec::new());
     let sink = |event: &LaneEvent| events.lock().unwrap().push(event.clone());
     let files = [file()];
+    let scenes = [Scene {
+        id: "talk".into(),
+        kind: SceneKind::Dialogue,
+        rows: vec![RowRef {
+            file: files[0].path.clone(),
+            key: "tip.hammer".into(),
+        }],
+        about: "At the forge".into(),
+        notes: vec!["said by Bram".into()],
+        shown: Vec::new(),
+    }];
+    let brief = Brief {
+        about: "A pack about storms.".into(),
+        ..Brief::default()
+    };
     let control = crate::JobControl::new();
-    let curated = curate_job(
-        &mut job,
-        &base,
-        CurateRun {
-            files: &files,
-            model: model.as_ref(),
-            control: &control,
-            events: &sink,
-            store: Some(&store),
-            transport: TransportPolicy::default(),
-        },
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    // The first answer broke the schema; the retry carried its errors.
-    let feedback = feedback.lock().unwrap().clone();
-    assert_eq!(feedback.len(), 2);
-    assert!(feedback[0].is_empty());
-    assert!(feedback[1].contains("preferred_style"));
-    assert_eq!(curated.usage.calls, 2);
-    assert_eq!(job.record.usage.calls, 2);
-    assert_eq!(curated.entries.len(), 1);
-    assert_eq!(curated.entries[0].rendering.as_deref(), Some("폭풍 망치"));
+    let run = || CurateRun {
+        files: &files,
+        scenes: &scenes,
+        brief: Some(&brief),
+        model: model.as_ref(),
+        control: &control,
+        events: &sink,
+        store: Some(&store),
+        transport: TransportPolicy::default(),
+    };
+    let curated = curate_job(&mut job, &base, run()).await.unwrap().unwrap();
+    // Each candidate comes with a line that mentions it and who says it.
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 3);
+    assert!(asked[0].system.contains("A pack about storms."));
+    let line = "1. Storm Hammer — item of mod, in 2 rows: \
+        \"Strike twice with the Storm Hammer to call lightning\" (said by Bram)";
+    assert!(asked[0].user.contains(line), "{}", asked[0].user);
+    assert!(asked[0].user.contains("2. Ender Reactor — in 2 rows:"));
+    // A name nobody mentions is settled with the others.
+    assert!(asked[0].user.contains("3. Void Lantern — item of mod"));
+    // Then all of them are read over as one table, each in its lines.
+    let table = "## Names\n1. Storm Hammer (item of mod) → 폭풍 해머: \
+        \"Strike twice with the 폭풍 해머 to call lightning\"\n\
+        2. Void Lantern (item of mod) → 공허의 등불";
+    assert!(asked[2].user.ends_with(table), "{}", asked[2].user);
+    assert_eq!(curated.usage.calls, 3);
+    assert_eq!(job.record.usage.calls, 3);
+    let settled = curated.entries.iter().map(|entry| entry.target());
+    assert_eq!(settled.collect::<Vec<_>>(), ["폭풍 망치", "공허의 등불"]);
     // Journaled as the ledger's version 1, kept as the person's rows.
     let state = job.checkpoint.terms(&pair()).unwrap();
     assert!(state.curated);
@@ -216,46 +230,105 @@ async fn curation_retries_with_feedback_then_becomes_ledger_version_one() {
             .iter()
             .map(|rule| (rule.source.as_str(), rule.origin))
             .collect::<Vec<_>>(),
-        [("Storm Hammer", TermOrigin::Extracted)]
+        [
+            ("Storm Hammer", TermOrigin::Extracted),
+            ("Void Lantern", TermOrigin::Extracted)
+        ]
     );
-    let progressed = events.lock().unwrap().iter().any(|event| {
-        matches!(
-            event,
-            LaneEvent::Preparing {
-                phase: "terms",
-                done: Some(1),
-                total: Some(1)
-            }
-        )
-    });
-    assert!(progressed);
+    let finished = LaneEvent::Stage {
+        stage: Stage::Terms,
+        done: 3,
+        total: 3,
+    };
+    assert!(events.lock().unwrap().contains(&finished));
     let summary = read_messages(&job.dir).unwrap();
     assert_eq!(summary.len(), 1);
     assert_eq!(summary[0].kind, MessageKind::Curated);
-    assert_eq!((summary[0].rows, summary[0].ledger), (1, 1));
+    assert_eq!((summary[0].rows, summary[0].ledger), (2, 1));
     // Resumed: the journal's result, no call.
     let calls = model.requests().len();
-    let again = curate_job(
-        &mut job,
-        &base,
-        CurateRun {
-            files: &files,
-            model: model.as_ref(),
-            control: &control,
-            events: &sink,
-            store: Some(&store),
-            transport: TransportPolicy::default(),
-        },
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let again = curate_job(&mut job, &base, run()).await.unwrap().unwrap();
     assert_eq!(again.entries, curated.entries);
     assert_eq!(model.requests().len(), calls);
 }
 
 #[tokio::test]
-async fn a_chunk_that_never_fits_the_schema_is_skipped_after_two_retries() {
+async fn two_things_of_one_name_are_asked_about_side_by_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = job(dir.path());
+    let (model, asked) = curator(vec![
+        json!({"1": "서리 랜턴", "2": {"why": "랜턴", "to": "서리 랜턴"}}).to_string(),
+        "{}".into(),
+        json!({"1": {"why": "얼음꽃이라 서리와 구별", "to": "상고대 랜턴"}}).to_string(),
+    ]);
+    let mut lamps = file();
+    lamps.source = [
+        ("block.mod.frost_lantern", "Frost Lantern"),
+        ("block.mod.rime_lantern", "Rime Lantern"),
+        ("tip.rime", "The Rime Lantern never melts in the sun."),
+    ]
+    .into_iter()
+    .map(|(key, text)| (key.to_owned(), text.to_owned()))
+    .collect();
+    let files = [lamps];
+    let control = crate::JobControl::new();
+    let events = Mutex::new(Vec::new());
+    let sink = |event: &LaneEvent| {
+        if let LaneEvent::Named { .. } = event {
+            events.lock().unwrap().push(event.clone());
+        }
+    };
+    let base = RunGlossary::new(pair(), Vec::new());
+    let run = CurateRun {
+        files: &files,
+        scenes: &[],
+        brief: None,
+        model: model.as_ref(),
+        control: &control,
+        events: &sink,
+        store: None,
+        transport: TransportPolicy::default(),
+    };
+    let curated = curate_job(&mut job, &base, run).await.unwrap().unwrap();
+    let targets = curated.entries.iter().map(LedgerEntry::target);
+    assert_eq!(targets.collect::<Vec<_>>(), ["상고대 랜턴", "서리 랜턴"]);
+    let asked = asked.lock().unwrap().clone();
+    let last = "Put it right, unless it has to be so.\n\
+        1. Rime Lantern → 서리 랜턴 [like 2]\n   \
+        Rime Lantern — block of mod, in 2 rows: \"The Rime Lantern never melts in the sun.\"\n\
+        2. Frost Lantern → 서리 랜턴 [like 1]\n   Frost Lantern — block of mod";
+    assert!(asked[2].user.ends_with(last), "{}", asked[2].user);
+    // Each name was told when it was settled, and the one again that changed.
+    let named = |source: &str, target: &str, before: Option<&str>, why: Option<&str>, rows| {
+        LaneEvent::Named {
+            source: source.into(),
+            target: target.into(),
+            before: before.map(str::to_owned),
+            why: why.map(str::to_owned),
+            rows,
+        }
+    };
+    let told = [
+        named("Frost Lantern", "서리 랜턴", None, Some("랜턴"), 1),
+        named("Rime Lantern", "서리 랜턴", None, None, 2),
+        named(
+            "Rime Lantern",
+            "상고대 랜턴",
+            Some("서리 랜턴"),
+            Some("얼음꽃이라 서리와 구별"),
+            2,
+        ),
+    ];
+    let events = events.into_inner().unwrap();
+    assert!(
+        told.iter().all(|event| events.contains(event)),
+        "{events:?}"
+    );
+    assert_eq!(events.len(), 3);
+}
+
+#[tokio::test]
+async fn a_chunk_nobody_can_read_an_answer_to_is_skipped_after_two_retries() {
     let dir = tempfile::tempdir().unwrap();
     let mut job = job(dir.path());
     let (model, _) = curator(vec![
@@ -270,6 +343,8 @@ async fn a_chunk_that_never_fits_the_schema_is_skipped_after_two_retries() {
         &RunGlossary::new(pair(), Vec::new()),
         CurateRun {
             files: &files,
+            scenes: &[],
+            brief: None,
             model: model.as_ref(),
             control: &control,
             events: &|_| {},
@@ -358,7 +433,7 @@ fn observe(desk: &Desk, rows: &[Row<'_>], batch: u64, seen: u64) -> Vec<Raised> 
         },
         batch,
         seen,
-        "ko_kr",
+        &pair(),
         &|_, _| None,
         true,
         &recorded,
@@ -446,7 +521,7 @@ fn a_duplicate_is_asked_and_decided_per_kind_of_key() {
     assert_eq!(question.ranked(), ["위더", "위더 보스"]);
     assert_eq!(question.rows.len(), 2);
     let asked = desk.take().unwrap();
-    let answers = IndexMap::from([("q1".to_owned(), Some("위더".to_owned()))]);
+    let answers = IndexMap::from([("1".to_owned(), Some("위더".to_owned()))]);
     let [done] = desk
         .answered(asked, Some(&answers), &recorded)
         .unwrap()
@@ -632,7 +707,7 @@ fn a_row_ignoring_the_persons_rule_is_settled_for_that_rule_only() {
             &lane,
             1,
             0,
-            "ko_kr",
+            &pair(),
             &base,
             true,
             &recorded,
@@ -645,7 +720,7 @@ fn a_row_ignoring_the_persons_rule_is_settled_for_that_rule_only() {
             &lane,
             2,
             0,
-            "ko_kr",
+            &pair(),
             &base,
             true,
             &recorded,
@@ -686,7 +761,7 @@ fn observe_charge(desk: &Desk, key: &str, output: &str, batch: u64) -> Vec<Raise
         },
         batch,
         0,
-        "ko_kr",
+        &pair(),
         &charge_rules,
         true,
         &recorded,
@@ -722,7 +797,7 @@ fn an_unruled_row_is_asked_about_alone() {
     assert_eq!(question.scope, ["item.c.charge"]);
     assert_eq!(question.renderings.len(), 3);
     let asked = desk.take().unwrap();
-    let answers = IndexMap::from([("q1".to_owned(), Some("충전".to_owned()))]);
+    let answers = IndexMap::from([("1".to_owned(), Some("충전".to_owned()))]);
     let [done] = desk
         .answered(asked, Some(&answers), &recorded)
         .unwrap()
@@ -770,7 +845,7 @@ fn twenty_questions_a_call_and_the_cap_leaves_the_rest_for_review() {
         } else {
             Some(first)
         };
-        answers.insert(format!("q{}", index + 1), choice);
+        answers.insert((index + 1).to_string(), choice);
     }
     let settled = desk.answered(asked, Some(&answers), &recorded).unwrap();
     assert_eq!(settled.len(), QUESTIONS_PER_CALL - 1);
@@ -797,6 +872,7 @@ fn the_view_selects_answers_for_prompts_and_supersedes_saved_curation() {
         source: "Storm Hammer".into(),
         rendering: Some("폭풍 망치".into()),
         key_scope: Vec::new(),
+        note: None,
         origin: LedgerOrigin::Curated,
         version: 1,
     }]);
@@ -918,7 +994,7 @@ mod ceiling {
                 let mut message =
                     AssistantMessage::new(Protocol::OpenAiCompletions, "test", "curator");
                 message.content.push(Block::Text {
-                    text: r#"{"term_rules": []}"#.into(),
+                    text: r#"{"1": null}"#.into(),
                     signature: None,
                 });
                 message
@@ -952,6 +1028,7 @@ mod ceiling {
         let mut source = Entries::new();
         for i in 0..1000 {
             source.insert(format!("item.mod.n{i}"), format!("Widget Mark{i}"));
+            source.insert(format!("tip.n{i}"), format!("Turn Widget Mark{i} twice."));
         }
         let files = [LaneFile {
             path: "assets/mod/lang/en_us.json".into(),
@@ -996,6 +1073,8 @@ mod ceiling {
                 &base,
                 CurateRun {
                     files: &files,
+                    scenes: &[],
+                    brief: None,
                     model: &model,
                     control: &control,
                     events: &|_| {},
@@ -1006,7 +1085,8 @@ mod ceiling {
             driver
         );
         let curated = curated.unwrap().unwrap();
-        assert_eq!(curated.usage.calls, 20);
+        // The names, and the word they share.
+        assert_eq!(curated.usage.calls, 21);
         assert!(curated.entries.is_empty());
         // Kept for resume, as a lane keeps it.
         assert_eq!(job.record.options.max_concurrent, 4);
@@ -1020,7 +1100,7 @@ mod journal {
 
     use super::*;
     use crate::job::{Pause, PauseReason};
-    use crate::prompt::translations_answer;
+    use crate::prompt::{answer, asked};
     use crate::run::{TermsRun, run_job_with_terms};
     use crate::{JobControl, JobRun, StaticTerms, Stop};
 
@@ -1040,8 +1120,8 @@ mod journal {
         two_names(&desk);
         let asked = desk.take().unwrap();
         let answers = IndexMap::from([
-            ("q1".to_owned(), Some(asked[0].ranked()[0].clone())),
-            ("q2".to_owned(), Some(asked[1].ranked()[0].clone())),
+            ("1".to_owned(), Some(asked[0].ranked()[0].clone())),
+            ("2".to_owned(), Some(asked[1].ranked()[0].clone())),
         ]);
         assert!(desk.answered(asked, Some(&answers), &full).is_err());
         assert_eq!(desk.view().version, 0);
@@ -1069,48 +1149,45 @@ mod journal {
         };
         let lane = Sender::Checker;
         let rows = [row("a", "item.b", "Storm Hammer", "스톰 해머")];
-        let failed = desk.observe(&rows, &lane, 1, 0, "ko_kr", &base, true, &full);
+        let failed = desk.observe(&rows, &lane, 1, 0, &pair(), &base, true, &full);
         assert!(failed.is_err());
         assert_eq!(desk.view().version, 0);
         let settled = desk
-            .observe(&rows, &lane, 2, 0, "ko_kr", &base, true, &recorded)
+            .observe(&rows, &lane, 2, 0, &pair(), &base, true, &recorded)
             .unwrap();
         assert!(matches!(settled.as_slice(), [Raised::Settled(..)]));
         assert_eq!(desk.view().version, 1);
     }
 
-    fn file(path: &str, key: &str) -> LaneFile {
-        let mut source = Entries::new();
-        source.insert(key.into(), "Storm Hammer".into());
-        LaneFile {
-            path: path.into(),
+    fn labels() -> Vec<LaneFile> {
+        let file = |label: &str| LaneFile {
+            path: format!("{label}/lang/en_us.json"),
             handler: "language".into(),
             namespace: "mod".into(),
-            source,
+            source: [(format!("tip.{label}"), format!("Ender Reactor: {label}"))].into(),
             existing: Entries::new(),
-        }
+        };
+        ["Fuel", "Heat", "Core"].map(file).into()
     }
 
+    /// Runs `job` with a translator that calls the reactor something else
+    /// for each row until it is decided.
     async fn run(job: &mut JobDir, files: &[LaneFile]) -> (crate::LaneOutcome, Vec<TermMessage>) {
         let lane = ScriptedModel::new("test/lane", |messages: &Messages| {
-            let fields = user_fields(&messages.user);
-            let entries: IndexMap<String, String> =
-                serde_json::from_str(&fields["entries"]).unwrap();
-            let out = entries
-                .keys()
-                .map(|key| {
-                    let text = if key.starts_with("item.") {
-                        "폭풍 망치"
-                    } else {
-                        "스톰 해머"
-                    };
-                    (key.clone(), text.to_owned())
-                })
-                .collect();
-            Reply::text(translations_answer(&out))
+            let decided = messages.user.contains("Ender Reactor → 엔더 반응로");
+            let rows = asked(&messages.user).into_iter().map(|row| {
+                let (name, label) = match row.text.rsplit(' ').next().unwrap() {
+                    "Fuel" => ("엔더 원자로", "연료"),
+                    "Heat" => ("엔더 반응로", "열"),
+                    _ => ("엔더 리액터", "코어"),
+                };
+                let name = if decided { "엔더 반응로" } else { name };
+                (row.id, format!("{name}: {label}"))
+            });
+            Reply::text(answer(rows))
         });
         let terms = ScriptedModel::new("test/terms", |_: &Messages| {
-            Reply::text(json!({"answers": {"q1": "폭풍 망치"}}).to_string())
+            Reply::text(json!({"1": "엔더 반응로"}).to_string())
         });
         let messages = Mutex::new(Vec::new());
         let events = |event: &LaneEvent| {
@@ -1132,7 +1209,6 @@ mod journal {
             },
             TermsRun {
                 model: Some(&terms),
-                ..TermsRun::default()
             },
         )
         .await
@@ -1148,13 +1224,11 @@ mod journal {
         job.record.options = JobOptions {
             term_questions: true,
             max_concurrent: 1,
+            batch_size: 1,
             max_refine: 0,
             ..JobOptions::default()
         };
-        let files = [
-            file("a/lang/en_us.json", "item.mod.storm_hammer"),
-            file("b/lang/en_us.json", "block.mod.storm_hammer"),
-        ];
+        let files = labels();
         job.checkpoint.fail("ledger", true);
         let (outcome, messages) = run(&mut job, &files).await;
         assert!(matches!(
@@ -1180,11 +1254,12 @@ mod journal {
             .unwrap();
         assert_eq!(state.answer_calls, 1);
         assert_eq!(state.ledger.version(), 1);
-        assert!(
-            outcome
-                .entries
-                .iter()
-                .all(|entry| entry.translated_text.as_deref() == Some("폭풍 망치"))
-        );
+        assert!(outcome.entries.iter().all(|entry| {
+            entry
+                .translated_text
+                .as_ref()
+                .unwrap()
+                .starts_with("엔더 반응로")
+        }));
     }
 }

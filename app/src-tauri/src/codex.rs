@@ -80,6 +80,10 @@ const EXPIRED: Problem = Problem::new(
     Cause::Expired,
     "ChatGPT (Codex) 로그인이 만료됐어요. 다시 로그인해 주세요.",
 );
+const UNREVOKED: Problem = Problem::new(
+    Cause::Unrevoked,
+    "모루에서 ChatGPT (Codex) 연결을 지웠어요. OpenAI에서 로그인이 끝났는지는 확인하지 못했어요. ChatGPT 설정에서 확인해 주세요.",
+);
 const ACCOUNT_CHANGED: Problem = Problem::new(
     Cause::Changed,
     "ChatGPT (Codex) 연결이 바뀌었어요. 사용할 계정을 확인하고 다시 시도해 주세요.",
@@ -151,8 +155,10 @@ pub enum CodexState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CodexAccount {
     state: CodexState,
-    email: Option<String>,
-    plan: Option<String>,
+    pub(crate) email: Option<String>,
+    pub(crate) plan: Option<String>,
+    /// The renewed sign-in could not be saved: it works until the app closes.
+    pub(crate) unsaved: bool,
 }
 
 impl CodexAccount {
@@ -167,6 +173,7 @@ impl From<CodexState> for CodexAccount {
             state,
             email: None,
             plan: None,
+            unsaved: false,
         }
     }
 }
@@ -286,8 +293,11 @@ impl Codex {
 
     /// The account of the login in the store.
     async fn saved(&self) -> AccountResult {
-        let login = self
-            .on_store(|store| async move { store.login_meta(CODEX_PROVIDER) })
+        let (login, unsaved) = self
+            .on_store(|store| async move {
+                let unsaved = store.unsaved(CODEX_PROVIDER).is_some();
+                Ok((store.login_meta(CODEX_PROVIDER)?, unsaved))
+            })
             .await?;
         Ok(match login {
             Some(login) => CodexAccount {
@@ -298,6 +308,7 @@ impl Codex {
                 },
                 email: login.email,
                 plan: login.org_name,
+                unsaved,
             },
             None => CodexState::SignedOut.into(),
         })
@@ -420,9 +431,14 @@ impl Codex {
             return Err(SIGNING_IN);
         }
         self.0.ended.send_replace(());
-        self.on_store(|store| async move { store.logout(CODEX_PROVIDER) })
+        let ended = self
+            .on_store(|store| async move { store.sign_out(CODEX_PROVIDER).await })
             .await?;
-        Ok(CodexState::SignedOut.into())
+        if ended {
+            Ok(CodexState::SignedOut.into())
+        } else {
+            Err(UNREVOKED)
+        }
     }
 
     async fn credential(&self) -> Result<ResolvedCredential, Problem> {

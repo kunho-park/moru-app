@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::{ControlledScanError, Inventory, Observer};
 
@@ -126,41 +126,25 @@ pub(super) fn files_below_with(
 ) -> Result<Vec<String>, ControlledScanError> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    if let Ok(root) = root.canonicalize() {
-        walk(
-            &root,
-            rel.to_owned(),
-            pattern,
-            &mut seen,
-            &mut found,
-            observer,
-        )?;
+    let Ok(root) = root.canonicalize() else {
+        return Ok(found);
+    };
+    let mut folders = vec![rel.to_owned()];
+    while let Some(rel) = folders.pop() {
+        observer.check()?;
+        let dir = root.join(&rel);
+        let Ok(canonical) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !canonical.starts_with(&root) || !seen.insert(canonical) {
+            continue;
+        }
+        let (files, dirs) = list(&dir, &root, observer)?;
+        collect_files(files, &rel, pattern, &mut found, observer)?;
+        // The last one put here is the next one read.
+        folders.extend(dirs.iter().rev().map(|name| join(&rel, name)));
     }
     Ok(found)
-}
-
-fn walk(
-    root: &Path,
-    rel: String,
-    pattern: NamePattern,
-    seen: &mut HashSet<PathBuf>,
-    found: &mut Vec<String>,
-    observer: &impl Observer,
-) -> Result<(), ControlledScanError> {
-    observer.check()?;
-    let dir = root.join(&rel);
-    let Ok(canonical) = fs::canonicalize(&dir) else {
-        return Ok(());
-    };
-    if !canonical.starts_with(root) || !seen.insert(canonical) {
-        return Ok(());
-    }
-    let (files, dirs) = list(&dir, root, observer)?;
-    collect_files(files, &rel, pattern, found, observer)?;
-    for name in dirs {
-        walk(root, join(&rel, &name), pattern, seen, found, observer)?;
-    }
-    Ok(())
 }
 
 fn collect_files(

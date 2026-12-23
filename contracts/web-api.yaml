@@ -65,6 +65,20 @@ info:
     /api/app/latest.json is the v2 app's updater feed (a prerelease install
     passes `current` to follow prereleases); AppReport.mod takes the mod's
     `curseforge_id`. A v9 app calls none of these.
+    Contract v11 is additive: the app publishes map translations as patches.
+    POST /api/upload-url takes the file kind `map_patch`, POST /api/maps
+    takes the desktop app (anonymous allowed as for packs) with
+    `fingerprint`, `rows`, `model` and `cost_usd`, GET /api/maps/lookup
+    finds published patches for the map the app has open, and GET
+    /api/maps/{id}/download serves them with `type=patch`. A patch holds the
+    translated rows and digests of their source text, never the text itself
+    nor anything else of the map. A server before v11 answers 400 `unknown
+    file kind: map_patch`. A v10 app calls none of these.
+    Since v11 the files of a registration are looked into before it is
+    taken: an archive with a program, a mod .jar, an encrypted file, a path
+    that leads outside its folder or a decompression bomb answers 400 with
+    `refused` beside `error` (RefusedUpload) and is deleted from storage.
+    Every translation the app exports passes.
     Every `source_lang` / `target_lang` / `lang` / `source` locale is one of
     the locales Minecraft ships (any language to any other; the server keeps
     the list from the game's pack.mcmeta, currently 145 codes from 26.3,
@@ -72,8 +86,8 @@ info:
     subtags such as `be_latn`, `zlm_arab`); unknown codes get 400, and the
     source and target of one translation must differ. Before v8 only ko_kr,
     ja_jp, zh_cn and zh_tw were accepted as targets.
-  version: "0.10.0"
-  x-contract-version: 10
+  version: "0.11.0"
+  x-contract-version: 11
 servers:
   - url: "https://moru.gg"
 paths:
@@ -91,7 +105,15 @@ paths:
         the maximum is six files; with any group the maximum is 200 and
         only archive kinds are allowed. A `moru_lock` file (at most 64 MB,
         ungrouped only) is presigned as translations/{uuid}/moru.lock next to
-        the archives of the same request.
+        the archives of the same request. A `map_patch` (v11; gzip, at most
+        5 MB, ungrouped only) is presigned as
+        translations/{uuid}/map_patch.moru-map; its PUT carries
+        `Content-Type: application/gzip`.
+        A URL takes one PUT body of exactly the `size` asked for, with the
+        content type of its kind (application/zip for archives,
+        application/json for a lock); storage answers 403 to anything else.
+        An archive is at most 500 MB, the files of one request together at
+        most 2100 MB.
       security: [{ apiToken: [] }]
       requestBody:
         required: true
@@ -117,6 +139,7 @@ paths:
                           - resource_pack_bilingual
                           - overrides_bilingual
                           - moru_lock
+                          - map_patch
                         description: >
                           overrides = plain text override files layered onto
                           the modpack instance folder (kubejs/, ftbquests/,
@@ -151,6 +174,7 @@ paths:
                         url: { type: string, description: presigned PUT URL }
                         object_key: { type: string }
                         group: { type: string, description: Present when supplied for this file }
+        "400": { description: "invalid file kinds, groups or sizes, or files too large together" }
   /api/translations:
     post:
       summary: Register uploaded pack metadata (after presigned upload completes)
@@ -191,7 +215,11 @@ paths:
                   url: { type: string, description: public pack page }
                   modpack_slug: { type: string }
                   project_kind: { type: string, enum: [modpack, mod] }
-        "400": { description: invalid registration metadata or file kinds }
+        "400":
+          description: invalid registration metadata or file kinds, or a file that is refused
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RefusedUpload" }
         "401": { description: authentication required, including anonymous desktop mod registrations }
         "403":
           description: pack_id is not owned by the caller
@@ -209,6 +237,102 @@ paths:
       responses:
         "307": { description: redirect to the presigned lock }
         "404": { description: no such published pack or version, or no moru.lock }
+  /api/maps:
+    post:
+      summary: Register a map translation (the app's patches since v11)
+      description: >
+        Same authentication policy as /api/upload-url: web session, desktop
+        API Bearer token, or the anonymous desktop app with `X-Moru-Client:
+        moru-engine/<version>`; other anonymous calls get 401, and so does
+        an anonymous call with `thumbnail_key`, `map_download_link`,
+        `resource_pack_link` or `override_link`. The website registers file
+        packs (a resource pack, overrides or links to them); the app
+        registers a `map_patch`, which goes on its own.
+        With a patch, the map is the one an earlier published patch with the
+        same `fingerprint` belongs to, else a map of the same name (case,
+        punctuation, bracketed parts, `.zip` and version numbers left out),
+        else a new one. The same uploader's patch for the same fingerprint
+        and language pair is updated in place - same translation_id,
+        downloads and reviews - so a call whose answer was lost can be sent
+        again. Uploader = the account; without one, callers of the same IPv4
+        /24 or IPv6 /48 (only a keyed hash of it is stored). A patch a
+        moderator took down answers 403 and is not to be sent again.
+        Limits: 10 requests/hour per account (per IP when anonymous).
+      security: [{ apiToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MapTranslationCreate" }
+      responses:
+        "201":
+          description: registered, or the uploader's earlier patch updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [translation_id, map_slug, url]
+                properties:
+                  translation_id: { type: string }
+                  map_slug: { type: string }
+                  url: { type: string, description: public map page }
+        "400":
+          description: invalid metadata or files, or a file that is refused
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RefusedUpload" }
+        "401": { description: authentication required }
+        "403": { description: a moderator took this translation down }
+        "404": { description: map_id names no map }
+        "429": { description: rate limited }
+  /api/maps/lookup:
+    get:
+      summary: Published patches for one map in one language (v11)
+      description: >
+        Unauthenticated, limited to 120 requests/hour per IP. At least one of
+        `fingerprint` and `name` is required. Patches made from the same text
+        come first (`match` = fingerprint), then patches for other releases
+        of a map of that name (`match` = name; compared as in POST
+        /api/maps), each by downloads; at most 20. Which rows of a patch fit
+        the map on disk is the app's to decide, by the digests in the patch.
+        Nothing found is an empty candidates array with a 200, never a 404.
+      parameters:
+        - { name: target_lang, in: query, required: true, schema: { type: string, example: ko_kr } }
+        - { name: source_lang, in: query, description: only patches from this language, schema: { type: string, example: en_us } }
+        - { name: fingerprint, in: query, schema: { type: string, maxLength: 128 } }
+        - { name: name, in: query, schema: { type: string, maxLength: 200 } }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [candidates]
+                properties:
+                  candidates:
+                    type: array
+                    maxItems: 20
+                    items: { $ref: "#/components/schemas/MapPatchCandidate" }
+        "400": { description: unsupported language, or neither fingerprint nor name }
+        "429": { description: rate limited }
+        "503": { description: lookup unavailable }
+  /api/maps/{id}/download:
+    get:
+      summary: Download a map translation's patch or archives
+      description: >
+        Unauthenticated. 307 to a presigned R2 GET, or to the site an
+        uploader linked an archive from. `type=patch` (v11) is the app's
+        patch, named `<map>-<version>-<lang>.moru-map`; `kind=resource_pack`
+        (the default) and `kind=override` are the website's archives. One
+        download is counted per IP and day.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: translation_id }
+        - { name: type, in: query, schema: { type: string, enum: [patch] } }
+        - { name: kind, in: query, schema: { type: string, enum: [resource_pack, override] } }
+      responses:
+        "307": { description: redirect to the file }
+        "404": { description: no such published translation, or it has no such file }
+        "500": { description: signing failed }
   /api/glossary/proposals:
     post:
       summary: Submit the app's glossary terms as candidates and votes (v8)
@@ -407,7 +531,8 @@ paths:
         count as uploads on the leaderboard, profile or Discord linked-role
         metadata. Mod packs registered individually via /api/translations
         earn the standalone mod-upload points. Individual failures do not
-        roll back successful mods.
+        roll back successful mods; a mod whose file is refused is one of
+        them, with the RefusedUpload wording as its `error`.
       security: [{ apiToken: [] }]
       requestBody:
         required: true
@@ -811,6 +936,25 @@ components:
       scheme: bearer
       description: Desktop API token issued via /auth/desktop-login
   schemas:
+    RefusedUpload:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string, example: "overrides contains a program or a mod: mods/create.jar" }
+        refused:
+          type: object
+          description: absent when something other than a file is wrong
+          required: [kind, reason, path]
+          properties:
+            kind: { type: string, description: the file kind as sent }
+            reason:
+              type: string
+              enum: [program, path, encrypted, bomb, format, size, missing]
+              description: >
+                format = another kind of archive or no gzip file; size = over
+                the limit of its kind; missing = nothing was uploaded under the
+                key.
+            path: { type: [string, "null"], description: "the file inside the archive, null when it is the archive itself" }
     CurseForgeSearchResult:
       type: object
       properties:
@@ -1092,6 +1236,93 @@ components:
           description: which compiled DSPy artifact produced this pack
         stats: { $ref: "#/components/schemas/PackStats" }
         stats_v2: { $ref: "#/components/schemas/StatsV2" }
+    MapTranslationCreate:
+      type: object
+      required: [target_lang]
+      properties:
+        map_id: { type: integer, description: an existing map; else map_name }
+        map_name:
+          type: string
+          maxLength: 200
+          description: required without map_id; the name players know, not a folder path
+        version:
+          type: string
+          maxLength: 100
+          description: >
+            The map's own release (1.2.0). Required for file packs. Leave it
+            out of a patch when the map names none; the fingerprint says
+            which text the patch is for.
+        minecraft_version: { type: string, maxLength: 50, description: game version the map was last saved with }
+        author: { type: string, maxLength: 200, description: "the map's maker, stored with a new map only; ignored without an account" }
+        summary: { type: string, maxLength: 5000, description: "Markdown, stored with a new map only; ignored without an account" }
+        original_link: { type: string, maxLength: 500, description: "http(s) page the original map comes from; ignored without an account" }
+        map_download_link: { type: string, maxLength: 500, description: "http(s); needs an account" }
+        thumbnail_key: { type: string, description: "object_key of a map_thumbnail, stored with a new map only; needs an account" }
+        source_lang: { type: string, default: en_us }
+        target_lang: { type: string, example: ko_kr }
+        files:
+          type: array
+          maxItems: 2
+          items:
+            type: object
+            required: [kind, object_key]
+            properties:
+              kind: { type: string, enum: [resource_pack, overrides, map_patch] }
+              object_key: { type: string }
+        resource_pack_link: { type: string, maxLength: 500, description: "instead of the file; needs an account" }
+        override_link: { type: string, maxLength: 500, description: "instead of the file; needs an account" }
+        fingerprint:
+          type: string
+          pattern: '^[A-Za-z0-9:_.-]{16,128}$'
+          description: v11, required with a map_patch - the app's digest of the map's text, equal for equal text
+        rows:
+          type: integer
+          minimum: 1
+          description: v11, required with a map_patch - translated rows in it
+        model:
+          type: string
+          maxLength: 100
+          description: "v11 - maker/model that translated most of it; subscription routes are rewritten to the maker"
+        cost_usd: { type: number, minimum: 0, description: "v11 - API list-price equivalent of the run" }
+    MapPatchCandidate:
+      type: object
+      required:
+        - translation_id
+        - map_name
+        - map_slug
+        - url
+        - match
+        - version
+        - minecraft_version
+        - fingerprint
+        - source_lang
+        - target_lang
+        - model
+        - rows
+        - author
+        - download_count
+        - updated_at
+        - download_url
+      properties:
+        translation_id: { type: string }
+        map_name: { type: string }
+        map_slug: { type: string }
+        url: { type: string, description: public map page }
+        match:
+          type: string
+          enum: [fingerprint, name]
+          description: fingerprint = made from the same text; name = another release of a map of that name
+        version: { type: [string, "null"], description: "the map's own release, when the uploader gave one" }
+        minecraft_version: { type: [string, "null"] }
+        fingerprint: { type: string }
+        source_lang: { type: string }
+        target_lang: { type: string }
+        model: { type: [string, "null"], description: maker/model }
+        rows: { type: integer, description: translated rows in the patch }
+        author: { type: [string, "null"], description: uploader's name; null without an account }
+        download_count: { type: integer }
+        updated_at: { type: string, format: date-time, description: when the patch last changed }
+        download_url: { type: string, description: "/api/maps/{id}/download?type=patch on the site" }
     StatsV2:
       type: object
       description: >

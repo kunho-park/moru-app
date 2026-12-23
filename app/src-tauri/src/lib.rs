@@ -3,19 +3,26 @@
 mod apply;
 mod chat;
 mod chatgpt;
+mod claude_code;
 mod codex;
 mod existing;
 mod jobs;
 mod launchers;
 mod locations;
+mod logs;
 mod maps;
 mod models;
+mod opening;
 mod picture_models;
 mod pictures;
+mod play;
+mod preferences;
 mod prompts;
 mod review_actions;
 mod signin;
 mod slow;
+mod storage;
+mod taken;
 mod toolbox;
 mod translation_defaults;
 mod updater;
@@ -25,12 +32,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use moru_llm::Effort;
 use moru_translate::{
-    JobBudget, JobControl, JobDir, JobRecord, JobState, Pause, Scope, UsageTotals,
+    JobBudget, JobControl, JobDir, JobRecord, JobState, Pause, Preset, Quality, ReviewDepth, Scope,
+    UsageTotals,
 };
 use moru_web_client::DesktopToken;
 use serde::de::DeserializeOwned;
@@ -41,18 +50,27 @@ use uuid::Uuid;
 pub use apply::{Applied, ApplyOutcome, ApplyState, GameState, UndoOutcome};
 pub use chat::{ChatEvent, ChatResult, ToolReply};
 pub use chatgpt::{ChatGptAccount, ChatGptProfile};
+pub use claude_code::{ClaudeAccount, ClaudePays, ClaudeState, ClaudeStep};
 pub use codex::{CodexAccount, CodexStep};
 pub use existing::ExistingTranslation;
 pub use jobs::{
-    AutoEvent, ExportResult, JobDeletion, JobEvent, JobResult, JobScope, PreviousPreview,
-    ScanSummary, ScopePreview,
+    ExportResult, FinishStep, JobAi, JobDeletion, JobEvent, JobFacts, JobResult, JobScope,
+    JobsEvent, Order, PreviousPreview, Quote, ReviewPlaces, Sample, ScanEvent, ScanSummary,
+    ScopePreview, SeenPrice,
 };
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
-pub use maps::MapCopy;
-pub use models::{CatalogEntry, Connections, PresetChoice, PresetResult, Role};
+pub use maps::{MapCopy, SharedMap};
+pub use models::{
+    AiConnection, AiKind, AiState, CatalogEntry, Connections, ModelPair, PresetChoice,
+    PresetResult, Role,
+};
+pub use opening::{DropEvent, FromZip};
 pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
-pub use review_actions::ReviewAiEvent;
+pub use play::Play;
+use preferences::Preferences;
+pub use storage::Storage;
+pub use taken::{SharedPack, TakeEvent, Taken};
 pub use toolbox::{ToolEvent, ToolPick, ToolResult, ToolStream};
 pub use translation_defaults::TranslationDefaults;
 #[cfg(feature = "native")]
@@ -86,11 +104,11 @@ pub const fn bundled() -> bool {
 #[derive(Clone, Copy)]
 pub enum FolderPurpose {
     Modpack,
-    /// A Minecraft world folder to translate; the dialog's title.
-    Map(&'static str),
+    /// A Minecraft world folder to translate.
+    Map,
     Export,
-    /// Where the translated copy of a map goes; the dialog's title.
-    MapCopy(&'static str),
+    /// Where the translated copy of a map goes.
+    MapCopy,
     LauncherRoot(LauncherId),
 }
 
@@ -108,7 +126,7 @@ pub enum ToolPickKind {
     OutputFolder,
     SaveFile,
     /// The zip a map is shared as.
-    MapZip,
+    Zip,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -116,6 +134,8 @@ pub enum ToolPickKind {
 pub enum ProviderPage {
     AnthropicConsole,
     ChatgptUsage,
+    /// How to install or update Claude Code.
+    ClaudeCodeInstall,
     /// Where a [`CodexStep::Device`] code is entered.
     CodexDevice,
     // Where a provider's API account is topped up, as its own docs or
@@ -133,8 +153,14 @@ pub enum ProviderPage {
 }
 
 impl ProviderPage {
-    fn url(self) -> &'static str {
+    fn url(self, locale: &str) -> &'static str {
         match self {
+            Self::ClaudeCodeInstall => match locale {
+                "ko" => "https://code.claude.com/docs/ko/setup",
+                "ja" => "https://code.claude.com/docs/ja/setup",
+                "zh-CN" => "https://code.claude.com/docs/zh-CN/setup",
+                _ => moru_llm::claude_code::INSTALL_PAGE,
+            },
             Self::AnthropicConsole => "https://platform.claude.com/settings/keys",
             Self::ChatgptUsage => "https://chatgpt.com/settings/usage",
             Self::CodexDevice => "https://auth.openai.com/codex/device",
@@ -156,13 +182,16 @@ impl ProviderPage {
 
 /// Trusted shell operations, never supplied by command input.
 pub trait Shell: Send + Sync + 'static {
-    fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String>;
+    fn pick_folder(&self, purpose: FolderPurpose, title: &str) -> Result<Option<PathBuf>, String>;
     fn pick_tool_path(&self, kind: ToolPickKind, title: &str) -> Result<Option<PathBuf>, String>;
     fn confirm(&self, title: &str, message: &str) -> Result<bool, String>;
     fn open_browser(&self, url: &Url) -> Result<(), String>;
     fn open_directory(&self, _path: &Path) -> Result<(), String> {
         Err("Opening folders is not available in this host.".into())
     }
+    /// Tell a person who looks elsewhere about job `id`; one who has the
+    /// window in front of them sees it there.
+    fn notify(&self, _title: &str, _body: &str, _id: &str) {}
 }
 
 pub enum Environment {
@@ -200,6 +229,14 @@ impl Environment {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    Dark,
+    Light,
+    System,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -226,9 +263,21 @@ pub struct Settings {
     /// (`https://host/v1`); its models are `custom/<model>`. Only
     /// `set_custom_server` changes it.
     pub custom_server: String,
+    /// The Claude Code the person picked; empty finds one. Only
+    /// `claude_choose` changes it.
+    pub claude_path: String,
     pub compact_short_batches: bool,
     /// What new jobs translate with.
     pub translation: TranslationDefaults,
+    /// The AI new jobs use, by its provider's id; the role models a person
+    /// named come first. Empty until one is chosen.
+    pub ai: String,
+    /// The recipe new jobs follow.
+    pub preset: Preset,
+    /// How much reviewers read, when it is not the preset's own.
+    pub review: Option<ReviewDepth>,
+    /// A finished translation goes into the game it came from.
+    pub auto_apply: bool,
     /// Before translating, ask moru.gg whether the pack is translated already.
     pub check_existing: bool,
     pub auto_upload: bool,
@@ -240,6 +289,12 @@ pub struct Settings {
     /// readings set in review.
     pub propose_terms: bool,
     pub ui_locale: String,
+    /// None follows the window's own default.
+    pub theme: Option<Theme>,
+    /// The language packs are translated into; empty follows the window's.
+    pub target: String,
+    /// Tell a person who looks elsewhere that a job is done or needs them.
+    pub notify: bool,
 }
 
 impl Default for Settings {
@@ -257,8 +312,13 @@ impl Default for Settings {
             model_efforts: BTreeMap::new(),
             approved_chat_models: BTreeSet::new(),
             custom_server: String::new(),
+            claude_path: String::new(),
             compact_short_batches: true,
             translation: TranslationDefaults::default(),
+            ai: String::new(),
+            preset: Preset::default(),
+            review: None,
+            auto_apply: true,
             check_existing: true,
             auto_upload: true,
             share_mods: true,
@@ -266,14 +326,11 @@ impl Default for Settings {
             report_untranslatable: true,
             propose_terms: true,
             ui_locale: "ko".into(),
+            theme: None,
+            target: String::new(),
+            notify: true,
         }
     }
-}
-
-#[derive(Default, Deserialize, Serialize)]
-struct Preferences {
-    settings: Settings,
-    installation_id: Uuid,
 }
 
 #[derive(Clone)]
@@ -295,9 +352,13 @@ pub struct WorkspaceState {
     selected_is_example: bool,
     settings: Settings,
     account: Option<Account>,
+    /// Whether jobs go on with the window closed.
+    runs_without_window: bool,
+    /// Whether the window hears of what is dropped on it.
+    takes_drops: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Job {
     id: String,
     modpack: String,
@@ -316,20 +377,19 @@ pub struct Job {
     state: JobState,
     pause: Option<Pause>,
     usage: UsageTotals,
-    /// The cap of a paid job that has not finished, and once the budget
-    /// paused it, what is left.
+    /// The cap of a paid job that has not finished, and what is left once it
+    /// stopped there.
     budget: Option<JobBudget>,
     created_ms: u64,
     updated_ms: u64,
     is_example: bool,
     is_mock: bool,
-    /// Translates a Minecraft map: its result is a copy, and never published.
+    /// Translates a Minecraft map: its result is a copy of it.
     is_map: bool,
     /// Started slow (느긋하게): its lane calls go to the batch endpoint.
     slow: bool,
     auto_publish: bool,
     publication: Option<Publication>,
-    publication_pending: bool,
     /// Its translation is in its instance: it is deleted only after undo.
     applied: bool,
     /// Terms offered to moru.gg's shared glossary and what it took.
@@ -337,8 +397,26 @@ pub struct Job {
     /// What the job leaves out; none in jobs from before there was a choice.
     scope: Option<Scope>,
     left_out: jobs::LeftView,
-    /// How it goes on by itself while its provider's limit has it paused.
-    auto_resume: Option<jobs::AutoView>,
+    /// Where it stands, and whether it goes on by itself.
+    now: jobs::Now,
+    goes_on: bool,
+    /// Who translates, settles terms, reviews and merges.
+    crew: jobs::RunCrew,
+    /// What its run may cost, when that is more than was agreed to. It keeps
+    /// to the cap.
+    over_usd: Option<f64>,
+    /// What became of its rows.
+    quality: Option<Quality>,
+    /// Its files, the game and moru.gg, once it is finished.
+    after: Option<jobs::AfterView>,
+    /// Where the translation came from, when it was not made here.
+    taken: Option<Taken>,
+    /// It goes into the game it came from by itself.
+    apply: bool,
+    /// It was finished, and its reviewers read all of it once more.
+    again: bool,
+    /// What it took of the limits of the plans that translated it.
+    plan_use: Vec<jobs::PlanUse>,
 }
 
 /// Each lease's key, with the control of one that is a run.
@@ -355,7 +433,15 @@ struct Inner {
     selected: Mutex<Option<Selection>>,
     /// The start page's last scan.
     scanned: Mutex<Option<jobs::Scanned>>,
-    auto: jobs::AutoResume,
+    map_patch: maps::KeptPatch,
+    keeper: jobs::Keeper,
+    finishing: jobs::Finishing,
+    logs: logs::Logs,
+    /// Held while a job is made, so two clicks make one.
+    starting: Mutex<()>,
+    /// Held while a pack is laid out of its file.
+    unpacking: Mutex<()>,
+    drops: opening::Drops,
     launcher_gate: Mutex<launchers::MetadataCache>,
     pictures: Mutex<pictures::PictureDesk>,
     local_account: Mutex<Option<(Account, DesktopToken)>>,
@@ -374,6 +460,13 @@ struct Inner {
     model_transport: reqwest::Client,
     chatgpt: chatgpt::ChatGpt,
     codex: codex::Codex,
+    claude: claude_code::Claude,
+    /// Whether it was signed in when it was last asked.
+    claude_ready: AtomicBool,
+    /// The look at a pack the window waits for.
+    scanning: Mutex<Option<JobControl>>,
+    /// What the last look for an AI found.
+    ai: models::Kept,
     toolbox: toolbox::ToolboxState,
     /// Chat tool calls the window is running, and turns it may stop.
     chats: chat::Chats,
@@ -401,14 +494,18 @@ impl Workbench {
         let data = data.canonicalize().map_err(detail)?;
         jobs::sweep_deleted(&data.join("jobs"));
         let preferences_path = data.join("workbench.json");
-        let preferences = match read_json(&preferences_path)? {
+        let preferences = match Preferences::read(&preferences_path)? {
             Some(preferences) => preferences,
             None => {
                 let preferences = Preferences {
+                    settings: Settings {
+                        ui_locale: preferences::first_language().into(),
+                        ..Default::default()
+                    },
                     installation_id: Uuid::new_v4(),
                     ..Default::default()
                 };
-                write_json(&preferences_path, &preferences)?;
+                preferences.write(&preferences_path)?;
                 preferences
             }
         };
@@ -419,14 +516,25 @@ impl Workbench {
             model_transport.clone(),
         );
         let codex = codex::Codex::new(!environment.portable(), &data, model_transport.clone());
+        let claude = claude_code::Claude::new(
+            !environment.portable(),
+            &data,
+            &preferences.settings.claude_path,
+        );
         Ok(Self(Arc::new(Inner {
+            logs: logs::Logs::new(&data),
             data,
             environment,
             shell,
             preferences: Mutex::new(preferences),
             selected: Mutex::new(None),
             scanned: Mutex::new(None),
-            auto: Default::default(),
+            map_patch: Mutex::default(),
+            keeper: Default::default(),
+            finishing: Default::default(),
+            starting: Mutex::new(()),
+            unpacking: Mutex::new(()),
+            drops: Default::default(),
             launcher_gate: Mutex::new(Default::default()),
             pictures: Mutex::new(Default::default()),
             local_account: Mutex::new(None),
@@ -442,6 +550,10 @@ impl Workbench {
             model_transport,
             chatgpt,
             codex,
+            claude,
+            claude_ready: AtomicBool::default(),
+            scanning: Mutex::default(),
+            ai: Default::default(),
             toolbox: Default::default(),
             chats: Default::default(),
         })))
@@ -490,6 +602,8 @@ impl Workbench {
                 selected_is_example: selection.is_some_and(|item| item.is_example),
                 settings: this.settings(),
                 account: this.cached_account()?,
+                runs_without_window: !this.0.environment.portable(),
+                takes_drops: !this.0.environment.portable(),
             })
         })
         .await
@@ -509,7 +623,7 @@ impl Workbench {
         profile: Option<String>,
         new_account: Option<bool>,
     ) -> Result<ChatGptAccount, String> {
-        Ok(self
+        let account = self
             .0
             .chatgpt
             .login(
@@ -518,7 +632,19 @@ impl Workbench {
                 profile,
                 new_account.unwrap_or(false),
             )
-            .await?)
+            .await?;
+        self.signed_in().await;
+        Ok(account)
+    }
+
+    /// What waited for a sign-in goes on.
+    async fn signed_in(&self) {
+        let this = self.clone();
+        let _ = blocking(move || {
+            this.account_changed();
+            Ok(())
+        })
+        .await;
     }
 
     pub async fn chatgpt_cancel(&self, attempt_id: Uuid) -> Result<ChatGptAccount, String> {
@@ -542,7 +668,7 @@ impl Workbench {
         step: impl Fn(CodexStep) + Send + Sync + 'static,
     ) -> Result<CodexAccount, String> {
         let shell = self.0.shell.clone();
-        Ok(self
+        let account = self
             .0
             .codex
             .login(
@@ -551,7 +677,9 @@ impl Workbench {
                 device.unwrap_or(false),
                 step,
             )
-            .await?)
+            .await?;
+        self.signed_in().await;
+        Ok(account)
     }
 
     pub async fn codex_cancel(&self, attempt_id: Uuid) -> Result<CodexAccount, String> {
@@ -562,8 +690,76 @@ impl Workbench {
         Ok(self.0.codex.logout().await?)
     }
 
+    /// Looks for Claude Code on this computer and asks it who is signed in.
+    pub async fn claude_account(&self) -> Result<ClaudeAccount, String> {
+        Ok(self.ask_claude().await)
+    }
+
+    /// People sign in from a terminal too: what waited for it goes on.
+    pub(crate) async fn ask_claude(&self) -> ClaudeAccount {
+        let account = self.0.claude.account().await;
+        let ready = account.state == ClaudeState::Ready;
+        if self.0.claude_ready.swap(ready, Ordering::Relaxed) != ready && ready {
+            self.signed_in().await;
+        }
+        account
+    }
+
+    /// Sign in with Claude Code's own sign-in, in the browser it opens.
+    pub async fn claude_login(
+        &self,
+        attempt_id: Uuid,
+        step: impl Fn(ClaudeStep) + Send + Sync + 'static,
+    ) -> Result<ClaudeAccount, String> {
+        let account = self.0.claude.login(Some(attempt_id), step).await?;
+        self.signed_in().await;
+        Ok(account)
+    }
+
+    pub async fn claude_cancel(&self, attempt_id: Uuid) -> Result<ClaudeAccount, String> {
+        Ok(self.0.claude.cancel(attempt_id).await?)
+    }
+
+    /// Use the program the person points at, or look for one again.
+    pub async fn claude_choose(&self, reset: bool) -> Result<ClaudeAccount, String> {
+        if !self.0.claude.configured() {
+            return self.claude_account().await;
+        }
+        let path = if reset {
+            None
+        } else {
+            let title = prompts::Lang::of(&self.settings().ui_locale).pick([
+                "Claude Code 실행 파일 선택",
+                "Choose the Claude Code program",
+                "Claude Code の実行ファイルを選択",
+                "选择 Claude Code 程序",
+            ]);
+            let gate = self
+                .0
+                .dialogs
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| "Another native dialog is open.")?;
+            let (shell, title) = (self.0.shell.clone(), title.to_owned());
+            let picked = blocking(move || {
+                let _gate = gate;
+                shell.pick_tool_path(ToolPickKind::File, &title)
+            });
+            let Some(path) = picked.await? else {
+                return self.claude_account().await;
+            };
+            Some(path)
+        };
+        let (kept, account) = self.0.claude.choose(path).await?;
+        let this = self.clone();
+        blocking(move || this.change_settings(|settings| settings.claude_path = kept)).await?;
+        self.signed_in().await;
+        Ok(account)
+    }
+
     pub async fn open_provider_page(&self, page: ProviderPage) -> Result<(), String> {
-        let url = Url::parse(page.url()).expect("fixed provider HTTPS URL");
+        let url =
+            Url::parse(page.url(&self.settings().ui_locale)).expect("fixed provider HTTPS URL");
         let shell = self.0.shell.clone();
         blocking(move || shell.open_browser(&url)).await
     }
@@ -573,22 +769,7 @@ impl Workbench {
             return Ok(None);
         };
         let this = self.clone();
-        blocking(move || {
-            let path = moru_cli::desktop_inputs::directory(&path)?;
-            let is_example = match &this.0.environment {
-                Environment::Native { example } => example
-                    .canonicalize()
-                    .is_ok_and(|root| path.starts_with(root)),
-                Environment::Portable { fixture, .. } => {
-                    if path != *fixture {
-                        return Err("The QA host can only open its configured fixture.".into());
-                    }
-                    false
-                }
-            };
-            this.select(path, is_example).map(Some)
-        })
-        .await
+        blocking(move || this.open_path(&path).map(Some)).await
     }
 
     pub async fn choose_example(&self) -> Result<String, String> {
@@ -616,7 +797,10 @@ impl Workbench {
             .ok_or("The folder path must be valid Unicode.")?
             .to_owned();
         let grant = locations::DirectoryGrant::source(&path)?;
-        let metadata = metadata.unwrap_or_else(|| grant.metadata());
+        let metadata = InstanceMetadata {
+            zip: self.zip_of(&path),
+            ..metadata.unwrap_or_else(|| grant.metadata())
+        };
         *lock(&self.0.selected) = Some(Selection {
             path,
             is_example,
@@ -634,13 +818,39 @@ impl Workbench {
             .map(|item| item.metadata.clone()))
     }
 
+    /// The language the open pack or map is written in, where its files say.
+    pub async fn pack_language(&self) -> Result<Option<String>, String> {
+        let selection = self.selection()?;
+        blocking(move || Ok(moru_core::languages::main_language(&selection.path))).await
+    }
+
     fn selection(&self) -> Result<Selection, String> {
         lock(&self.0.selected)
             .clone()
             .ok_or_else(|| "Choose a modpack folder first.".into())
     }
 
-    pub async fn save_settings(&self, mut settings: Settings) -> Result<Settings, String> {
+    /// `patch` holds what the person changed and nothing else: the window's
+    /// copy of the rest may be older than what a start or the chat has kept.
+    pub async fn patch_settings(
+        &self,
+        patch: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Settings, String> {
+        let settings = self.settings();
+        if patch.is_empty() {
+            return Ok(settings);
+        }
+        self.check_settings(&settings.patched(&patch)?).await?;
+        self.keep_settings(move |current| current.patched(&patch))
+            .await
+    }
+
+    pub(crate) async fn save_settings(&self, settings: Settings) -> Result<Settings, String> {
+        self.check_settings(&settings).await?;
+        self.keep_settings(move |_| Ok(settings)).await
+    }
+
+    async fn check_settings(&self, settings: &Settings) -> Result<(), String> {
         for model in [
             &settings.lead_model,
             &settings.translate_model,
@@ -653,39 +863,70 @@ impl Workbench {
                 self.resolve_model(model)?;
             }
         }
-        self.validate_model_efforts(&settings).await?;
-        settings.fallbacks.retain(|_, chain| !chain.is_empty());
-        self.validate_roles(&settings, &self.settings())?;
+        self.validate_model_efforts(settings).await?;
+        self.validate_roles(settings, &self.settings())?;
         models::check_saved_presets(&settings.presets)?;
         if !matches!(settings.ui_locale.as_str(), "ko" | "en" | "ja" | "zh-CN") {
             return Err("Unsupported app language.".into());
         }
-        settings.translation.validate()?;
+        settings.translation.validate()
+    }
+
+    async fn keep_settings(
+        &self,
+        change: impl FnOnce(&Settings) -> Result<Settings, String> + Send + 'static,
+    ) -> Result<Settings, String> {
         let this = self.clone();
         blocking(move || {
-            this.change_settings(|current| {
+            let (mut withdrawn, mut stays_paused) = (false, false);
+            let saved = this.change_preferences(|preferences| {
+                let current = &preferences.settings;
+                let mut settings = change(current)?;
+                settings.fallbacks.retain(|_, chain| !chain.is_empty());
                 // Revoking is always allowed; granting is the chat prompt's job.
-                let approved = &current.approved_chat_models;
                 settings
                     .approved_chat_models
-                    .retain(|id| approved.contains(id));
+                    .retain(|id| current.approved_chat_models.contains(id));
                 settings.custom_server = current.custom_server.clone();
-                *current = settings;
-            })
+                settings.claude_path = current.claude_path.clone();
+                withdrawn = current.auto_upload && !settings.auto_upload;
+                stays_paused = current.translation.auto_resume && !settings.translation.auto_resume;
+                preferences.settings = settings;
+                if withdrawn {
+                    preferences.private_before_ms = moru_translate::job::now_ms();
+                }
+                Ok(())
+            })?;
+            if stays_paused {
+                this.call_off_tries();
+            }
+            if withdrawn {
+                this.withdraw_sharing();
+            }
+            Ok(saved)
         })
         .await
     }
 
     /// Apply one change to the latest settings and keep it on disk.
     fn change_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+        self.change_preferences(|preferences| {
+            change(&mut preferences.settings);
+            Ok(())
+        })
+    }
+
+    fn change_preferences(
+        &self,
+        change: impl FnOnce(&mut Preferences) -> Result<(), String>,
+    ) -> Result<Settings, String> {
         let mut current = lock(&self.0.preferences);
-        let mut settings = current.settings.clone();
-        change(&mut settings);
-        let next = Preferences {
-            settings,
-            installation_id: current.installation_id,
+        let mut next = Preferences {
+            settings: current.settings.clone(),
+            ..*current
         };
-        write_json(&self.0.data.join("workbench.json"), &next)?;
+        change(&mut next)?;
+        next.write(&self.0.data.join("workbench.json"))?;
         *current = next;
         Ok(current.settings.clone())
     }
@@ -721,13 +962,23 @@ impl Workbench {
         if job.record.id != id {
             return Err("The job record does not match its ID.".into());
         }
-        if let Environment::Portable { fixture, .. } = &self.0.environment
-            && Path::new(&job.record.modpack) != fixture
-            && !self.portable_launcher_instance(Path::new(&job.record.modpack))
-        {
+        if !self.may_read(Path::new(&job.record.modpack)) {
             return Err("The job did not use the configured QA fixture.".into());
         }
         Ok(job)
+    }
+
+    /// Whether a pack is this host's to read: the QA host has its fixture and
+    /// what came out of it.
+    fn may_read(&self, pack: &Path) -> bool {
+        match &self.0.environment {
+            Environment::Native { .. } => true,
+            Environment::Portable { fixture, .. } => {
+                pack == fixture
+                    || self.portable_launcher_instance(pack)
+                    || self.zip_of(pack).is_some()
+            }
+        }
     }
 
     fn view(&self, job: &JobDir, show_interrupted: bool) -> Result<Job, String> {
@@ -756,6 +1007,7 @@ impl Workbench {
             *state
         };
         let location = self.job_locations(job);
+        let (now, goes_on) = self.now(job);
         Ok(Job {
             id: id.clone(),
             modpack: modpack.clone(),
@@ -776,21 +1028,30 @@ impl Workbench {
                 .then(|| job.budget())
                 .flatten(),
             created_ms: *created_ms,
-            api_price_known: models::catalog_price_known(model),
+            api_price_known: self.price_known(model),
             updated_ms: *updated_ms,
             is_example: self.is_example(job),
             is_mock: self.is_mock(job),
             is_map: job.record.options.map,
             // A route without a batch endpoint streams whatever the option.
             slow: job.record.options.slow && models::batch_route(model),
-            auto_publish: job.record.options.auto_publish,
+            auto_publish: self.shares(job),
             publication: self.receipt(job)?,
-            publication_pending: self.publication_pending(job)?,
             applied: self.has_apply(job),
             term_proposals: self.term_proposals(job),
             scope: job.record.options.scope.clone(),
             left_out: (&job.record.options.left_out).into(),
-            auto_resume: self.auto_view(job),
+            now,
+            goes_on,
+            crew: jobs::RunCrew::of_job(&job.record),
+            over_usd: jobs::over_usd(job),
+            // Unreadable, the result is shown without it.
+            quality: Quality::load(job).ok().flatten(),
+            taken: taken::taken(job),
+            apply: job.record.options.apply,
+            again: jobs::reads_again(job),
+            after: self.after_view(job),
+            plan_use: jobs::plan_use(job),
         })
     }
 
@@ -806,6 +1067,63 @@ impl Workbench {
 
     fn lease(&self, key: &str, control: Option<(Uuid, JobControl)>) -> Result<Lease, String> {
         self.try_lease(key, control, false).map_err(String::from)
+    }
+
+    /// The lease for a look at a job, once whatever else looks at it is
+    /// through. `None` while its translation only goes where it is used: that
+    /// changes no row.
+    fn lease_to_look(&self, id: &str) -> Result<Option<Lease>, String> {
+        match self.lease_in_turn(id, None, || self.finishing(id)) {
+            Ok(lease) => Ok(Some(lease)),
+            Err(_) if self.finishing(id) => Ok(None),
+            Err(held) => Err(held.into()),
+        }
+    }
+
+    /// The lease for what a person does with a job: whoever only reads it,
+    /// this window too, is through in a moment. What it is on its way to can
+    /// take minutes, and nobody waits for that.
+    fn lease_to_change(&self, id: &str) -> Result<Lease, String> {
+        self.lease_in_turn(id, None, || self.finishing(id))
+            .map_err(String::from)
+    }
+
+    /// The same from where nothing may block, for a run of `control` too.
+    async fn lease_for_change(
+        &self,
+        id: &str,
+        control: Option<(Uuid, JobControl)>,
+    ) -> Result<Lease, String> {
+        let (this, id) = (self.clone(), id.to_owned());
+        blocking(move || {
+            this.lease_in_turn(&id, control, || this.finishing(&id))
+                .map_err(String::from)
+        })
+        .await
+    }
+
+    /// The lease, after whatever else has it for a short while, or who keeps
+    /// it: a run, or anything else `for_long`.
+    fn lease_in_turn(
+        &self,
+        id: &str,
+        control: Option<(Uuid, JobControl)>,
+        for_long: impl Fn() -> bool,
+    ) -> Result<Lease, Held> {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.try_lease(id, control.clone(), false) {
+                Err(Held::Here { runs: false }) if Instant::now() < until && !for_long() => {
+                    let operations = lock(&self.0.operations);
+                    let soon = Duration::from_millis(200);
+                    let _ = self
+                        .0
+                        .released
+                        .wait_timeout_while(operations, soon, |held| held.contains_key(id));
+                }
+                other => return other,
+            }
+        }
     }
 
     /// The lease, or who has it. A job's lease also takes the job's lock,
@@ -873,10 +1191,9 @@ impl Workbench {
         let mut in_the_way = false;
         for (held, control) in &*operations {
             if let Some((_, control)) = control
-                && control.is_trying()
                 && (run || held == key)
+                && control.give_way()
             {
-                control.cancel();
                 in_the_way |= held == key;
             }
         }
@@ -893,9 +1210,9 @@ impl Workbench {
             .0
     }
 
-    /// Native yes/no prompt, only before money is spent, something is
-    /// published or saved data is deleted: a short question and its numbers,
-    /// never an explanation.
+    /// Native yes/no prompt, only before saved data is deleted or something
+    /// no button showed the price of is paid for: a short question and its
+    /// numbers, never an explanation.
     async fn approve(&self, title: &'static str, message: String) -> Result<(), String> {
         let gate = self
             .0
@@ -921,10 +1238,42 @@ impl Workbench {
             .clone()
             .try_lock_owned()
             .map_err(|_| "Another native dialog is open.")?;
+        let title = self.title(match purpose {
+            FolderPurpose::Modpack => [
+                "모드팩 폴더 선택",
+                "Choose a modpack folder",
+                "Modpack のフォルダーを選択",
+                "选择整合包文件夹",
+            ],
+            FolderPurpose::Map => [
+                "번역할 맵의 월드 폴더 선택",
+                "Choose a map's world folder",
+                "マップのワールドフォルダーを選択",
+                "选择地图的世界文件夹",
+            ],
+            FolderPurpose::Export => [
+                "저장할 폴더 선택",
+                "Choose where to save",
+                "保存先のフォルダーを選択",
+                "选择保存位置",
+            ],
+            FolderPurpose::MapCopy => [
+                "번역한 맵을 저장할 폴더 선택",
+                "Choose where to save the translated map",
+                "翻訳したマップの保存先を選択",
+                "选择译后地图的保存位置",
+            ],
+            FolderPurpose::LauncherRoot(_) => [
+                "런처의 인스턴스 폴더 선택",
+                "Choose the launcher's instances folder",
+                "ランチャーのインスタンスフォルダーを選択",
+                "选择启动器的实例文件夹",
+            ],
+        });
         let shell = self.0.shell.clone();
         blocking(move || {
             let _gate = gate;
-            shell.pick_folder(purpose)
+            shell.pick_folder(purpose, title)
         })
         .await
     }

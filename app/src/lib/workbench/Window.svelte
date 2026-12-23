@@ -2,6 +2,7 @@
   import { X } from '@lucide/svelte';
   import type { Snippet } from 'svelte';
   import AnvilMark from './AnvilMark.svelte';
+  import { modal } from './focus';
 
   let { title, subtitle, closeLabel, close, children, width = 560, locked = false }: {
     title: string;
@@ -14,14 +15,10 @@
   } = $props();
   const heading = $props.id();
 
-  function show(element: HTMLDialogElement) {
-    element.showModal();
-    return () => element.close();
-  }
+  const show = modal(() => { if (!locked) close(); });
 </script>
 
-<dialog {@attach show} aria-labelledby={heading} style:max-width={`${width}px`}
-  oncancel={(event) => { event.preventDefault(); if (!locked) close(); }}>
+<dialog {@attach show} aria-labelledby={heading} style:max-width={`${width}px`}>
   <header>
     <AnvilMark class="h-4 w-5 shrink-0 text-cream" />
     <h2 id={heading}>{title}</h2>

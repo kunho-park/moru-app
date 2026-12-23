@@ -2,7 +2,9 @@ import { expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
 import type * as Reactivity from 'svelte/reactivity';
-import { rowKey, type AiReview, type AiReviewEnd, type AiReviewEvent, type DesktopClient, type RetranslateEvent, type ReviewPreview, type ReviewRow, type RowId, type Usage } from './ipc';
+import { rowKey, type DesktopClient, type Quote, type RetranslateEvent, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
+
+import { sceneName } from './mapCopy';
 
 // Compile runes modules (`*.svelte.ts`) so the real review desk runs here.
 plugin({
@@ -27,33 +29,19 @@ const row = (n: number): ReviewRow => ({
   errors: ['Missing argument'], revision: 0, reviewed: false, changed: false,
 });
 const rows = Array.from({ length: 120 }, (_, n) => row(n));
-const usage: Usage = { calls: 1, input: 10, output: 5, cache_read: 0, cache_write: 0, cost: 0.01 };
-/** A run that suggests a fix for every row it was given. */
-const run = (asked: RowId[], failures: ReviewPreview['failures'] = []): AiReview => ({
-  model: 'anthropic/claude-fixture', merge_model: null, merge_error: null, rows: asked, switches: [],
-  preview: { job: 'stamp', failures, changes: asked.map(id => ({ id, before: 'before', after: `fixed ${id.key}`, revision: 0, issues: [], baseline: null })) },
-  findings: asked.map(id => ({ id, category: 'style' as const, changed: true })),
-});
-type Queue = { rows: RowId[] | null; emit: (event: AiReviewEvent) => void };
+const cheap: Quote = { lines: 2, pays: 'money', expected_usd: 0.01, cap_usd: 0.02, spent_usd: 0, unpriced: null, minutes: null, asks_first: false };
 
-/** A desk over `rows` whose native side keeps what `review` finds, as the app does. */
-function desk(review: (queue: Queue) => Promise<AiReviewEnd>, listed = rows) {
+function desk(listed = rows, quote = cheap) {
   const calls: { command: string; args: Record<string, unknown> }[] = [];
-  let kept: AiReview | null = null;
   const client = {
     kind: 'native',
-    async call(command: string, args: Record<string, unknown>, onEvent?: (event: AiReviewEvent) => void) {
+    async call(command: string, args: Record<string, unknown>) {
       calls.push({ command, args });
       switch (command) {
         case 'review_rows': return listed;
         case 'review_batches': return [];
-        case 'review_ai_saved': return kept;
-        case 'review_ai_dismiss': return kept = null;
-        case 'pause_job': case 'cancel_job': return null;
-        case 'review_ai': return review({ rows: args.rows as RowId[] | null, emit: event => {
-          if (event.event === 'found') kept = event.review;
-          onEvent?.(event);
-        } });
+        case 'retranslate_quote': return quote;
+        case 'review_retranslate': return { job: null, changes: [], failures: [] };
         default: throw new Error(`unexpected ${command}`);
       }
     },
@@ -61,65 +49,44 @@ function desk(review: (queue: Queue) => Promise<AiReviewEnd>, listed = rows) {
   return { desk: new ReviewDesk(client, 'job-1'), calls };
 }
 
-test('one start goes through every run, and its suggestions add up to one apply', async () => {
-  const ids = rows.map(r => r.id);
-  const failed = ids.slice(96, 100).map(id => ({ id, errors: ['Invalid AI review response'] }));
-  const { desk: d, calls } = desk(async ({ emit }) => {
-    emit({ event: 'control', control_id: 'job-1:queue' });
-    emit({ event: 'found', review: run(ids.slice(0, 96)) });
-    emit({ event: 'progress', done: 96, total: 120, failed: 0, usage });
-    expect([d.aiRun?.done, d.aiRun?.total, d.aiRun?.usage?.cost, d.aiApplicable.length]).toEqual([96, 120, 0.01, 96]);
-    emit({ event: 'found', review: run(ids.slice(100), failed) });
-    emit({ event: 'progress', done: 120, total: 120, failed: 4, usage });
-    return { reviewed: 116, failed: 4, left: 0, usage, stopped: null };
-  });
+test('what was changed before is read first, and what the reviewers corrected is told by its kind', async () => {
+  const fixed = (n: number, category: 'style' | 'terminology'): ReviewRow => ({ ...row(n), corrected: { before: `전 ${n}`, category, reason: null, model: 'ollama/test' } });
+  const { desk: d, calls } = desk([row(0), fixed(1, 'style'), fixed(2, 'terminology'), fixed(3, 'style')]);
   await d.reload();
-  d.requestAI();
-  expect(d.aiNext).toHaveLength(120);
-  await d.reviewAI('anthropic/claude-fixture');
-  // Nobody picked rows: the app decides which are left.
-  expect(calls.filter(call => call.command === 'review_ai').map(call => call.args.rows)).toEqual([null]);
-  expect([d.aiRun, d.aiError, d.aiApplicable.length, d.aiResult?.preview.failures.length]).toEqual([null, null, 116, 4]);
-  // Only what got no answer is left for another start.
-  expect(d.aiNext.map(r => r.id)).toEqual(failed.map(f => f.id));
+  expect(calls.map(call => call.command)).toEqual(['review_batches', 'review_rows', 'review_places']);
+  expect([...d.corrected].map(([category, rows]) => [category, rows.length])).toEqual([['style', 2], ['terminology', 1]]);
 });
 
-test('stopping waits for what was sent, a second press does not, and what came is kept', async () => {
-  let end!: (result: AiReviewEnd) => void;
-  const { desk: d, calls } = desk(({ emit }) => {
-    emit({ event: 'control', control_id: 'job-1:queue' });
-    emit({ event: 'found', review: run(rows.slice(0, 24).map(r => r.id)) });
-    return new Promise(resolve => { end = resolve; });
-  });
+test('a row is of the mod that names itself, and a map’s rows are in the scene that shows them', async () => {
+  const sign = 'level.dat!/signs/overworld';
+  const listed = [row(0), { ...row(1), id: { file: sign, key: '1_64_1.front', source_digest: 'a' } }, { ...row(2), id: { file: sign, key: '9_64_9.front', source_digest: 'b' } }];
+  const { desk: d } = desk(listed);
+  const read = d.client.call.bind(d.client);
+  Object.assign(d.client, { call: (command: string, args: { files: string[] }) => command !== 'review_places' ? read(command as never, args as never) : Promise.resolve({
+    files: args.files.map(file => file === sign ? { name: null, kind: 'world' } : { name: 'FTB Quests', kind: 'quests' }),
+    scenes: [{ id: 's', kind: 'world', rows: [{ file: sign, key: '9_64_9.front' }], shown: [{ row: 0, holder: 'signs', dimension: 'minecraft:the_nether', at: [9, 64, 9] }] }],
+  }) });
   await d.reload();
-  d.requestAI();
-  const reviewed = d.reviewAI('anthropic/claude-fixture');
-  await d.stopAI();
-  expect(d.aiRun?.stopping).toBe('pause');
-  await d.stopAI();
-  await d.stopAI();
-  expect(calls.filter(call => call.command.endsWith('_job')).map(call => call.command)).toEqual(['pause_job', 'cancel_job']);
-  end({ reviewed: 24, failed: 0, left: 96, usage, stopped: null });
-  await reviewed;
-  expect([d.busy, d.aiEnd?.left, d.aiApplicable.length, d.aiNext.length]).toEqual([null, 96, 24, 96]);
-
-  // Another visit to the job finds them again; dropped, they are gone.
-  await d.reload();
-  expect(d.aiApplicable).toHaveLength(24);
-  await d.dismissAI();
-  expect(d.aiApplicable).toHaveLength(0);
+  await Bun.sleep(0);
+  expect(d.places.get(listed[0]!.id.file)).toEqual({ name: 'FTB Quests', kind: 'quests' });
+  expect(d.rows.map(row => d.sceneAt(row))).toEqual([undefined, undefined, 0]);
+  expect((['ko', 'en'] as const).map(locale => sceneName(d.scenes[0]!, locale))).toEqual(['표지판 · 네더 · 9 64 9', 'Signs · Nether · 9 64 9']);
 });
 
-const nothing = async (): Promise<AiReviewEnd> => ({ reviewed: 0, failed: 0, left: 0, usage, stopped: null });
-
-test('a saved row leaves the queue with its warnings, not with what keeps it out of the pack', async () => {
-  const { desk: d } = desk(nothing, rows.slice(0, 4).map((row, n) => ({ ...row, reviewed: n > 1 })));
-  await d.reload();
-  expect(d.aiNext.map(r => r.id.key)).toEqual(['quest.0', 'quest.1', 'quest.2']);
+test('translating rows again shows what it costs before anything is sent', async () => {
+  const { desk: d, calls } = desk(rows, { ...cheap, pays: 'money', cap_usd: 12 });
+  const sent = () => calls.filter(call => call.command === 'review_retranslate').map(call => call.args.price);
+  await d.retranslate([rows[0]!, rows[1]!]);
+  expect([sent(), d.priceOf([rows[1]!, rows[0]!])?.quote?.cap_usd]).toEqual([[], 12]);
+  // Other rows cost something else: their price shows before they go.
+  await d.retranslate([rows[2]!]);
+  expect([sent(), d.priceOf([rows[0]!, rows[1]!])]).toEqual([[], null]);
+  await d.retranslate([rows[2]!]);
+  expect(sent()).toEqual([{ capUsd: 12, unpriced: false }]);
 });
 
 test('what a delivery left behind opens alone and picked, even while the rows still load', async () => {
-  const { desk: d } = desk(nothing);
+  const { desk: d } = desk();
   d.filters = new SvelteSet();
   // The pane that opens asks for the rows too: both wait for one read.
   const opening = d.ensureLoaded();
@@ -143,6 +110,7 @@ test('a retranslation shows the model its chain moved to, then keeps it with the
   const client = {
     kind: 'native',
     async call(command: string, _args: unknown, onEvent?: (event: RetranslateEvent) => void) {
+      if (command === 'retranslate_quote') return cheap;
       if (command !== 'review_retranslate') throw new Error(`unexpected ${command}`);
       onEvent?.({ event: 'control', control_id: 'job-1:token' });
       onEvent?.({ event: 'progress', done: 0, total: 2 });
@@ -153,6 +121,7 @@ test('a retranslation shows the model its chain moved to, then keeps it with the
     },
   } as unknown as DesktopClient;
   const d = new ReviewDesk(client, 'job-1');
+  await d.price([rows[0]!, rows[1]!]);
   await d.retranslate([rows[0]!, rows[1]!]);
   expect(during).toBe('openai/gpt-6-luna');
   expect(d.retranslating).toBeNull();

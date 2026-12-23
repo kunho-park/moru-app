@@ -27,7 +27,7 @@ const { ToolCard, Turn, runTool } = await import('./chatTools.svelte');
 const folder = '/saves/Old Castle';
 const instance = { name: 'Old Castle', version: null, minecraft_version: '1.20.1', loader: null, icon: null, map: true };
 const scan: Scan = {
-  folder, source: 'en_us', target: 'ko_kr', files: 4, entries: 340, existing: 0, pending: 340, unsupported: [], manual_review: [],
+  folder, source: 'en_us', target: 'ko_kr', files: 4, entries: 340, existing: 0, pending: 340, unsupported: [], manual_review: [], offers: [],
   minecraft_version: '1.20.1', map: {
     name: 'Old Castle', release: '1.20.1', regions: 12, chunks: 3000, sources: { signs: 300, functions: 40 },
     unreadable: { compressions: { 127: 2 }, damaged_chunks: 0, files: [] },
@@ -36,7 +36,7 @@ const scan: Scan = {
 };
 const settings: Settings = {
   lead_model: '', translate_model: 'ollama/translator', review_model: '', terms_model: '', summarize_model: '', review_merge_model: '',
-  model_efforts: {}, approved_chat_models: [], custom_server: '', compact_short_batches: true,
+  model_efforts: {}, approved_chat_models: [], ai: '', preset: 'balanced', review: null, auto_apply: true, theme: null, target: '', notify: true, custom_server: '', compact_short_batches: true,
   translation: { ...translationDefaults, reuse_previous: true }, auto_upload: true,
   report_errors: true, report_untranslatable: true, propose_terms: true, check_existing: true, share_mods: true, ui_locale: 'ko',
 };
@@ -44,7 +44,7 @@ const job: Job = {
   id: 'job-1', modpack: folder, display_name: null, instance, can_open_instance: true, export_directory: null, export_automatic: false,
   source: 'en_us', target: 'ko_kr', model: 'ollama/translator', reasoning_effort: null, max_concurrent: 4, state: 'completed', pause: null,
   usage: { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 }, api_price_known: false,
-  is_example: false, is_mock: false, is_map: true, auto_publish: false, publication: null, publication_pending: false, applied: false,
+  is_example: false, is_mock: false, is_map: true, auto_publish: false, publication: null, now: { state: 'done' }, goes_on: true, crew: { translate: 'ollama/test', terms: 'ollama/test', review: 'ollama/test', merge: 'ollama/test', depth: 'full' }, over_usd: null, quality: null, after: null, taken: null, apply: false, applied: false,
   created_ms: 1, updated_ms: 2,
 };
 const tooLong = 'text is too long for a sign (4 lines of about 10 full-width or 15 Latin characters); shorten it';
@@ -80,7 +80,7 @@ function workbench(answers: Record<string, (args: Record<string, unknown>) => un
   return { wb, calls, commands: () => calls.map(call => call.command) };
 }
 
-test('a picked map is checked like a pack, asks moru.gg for nothing and starts without publishing', async () => {
+test('a picked map is checked like a pack, asks moru.gg for nothing and starts', async () => {
   const { wb, calls, commands } = workbench();
   wb.open('map');
   expect(await wb.chooseMap(true)).toBe(true);
@@ -89,8 +89,8 @@ test('a picked map is checked like a pack, asks moru.gg for nothing and starts w
   expect(wb.checked?.map?.regions).toBe(12);
   expect(commands()).not.toContain('existing_translation');
   expect(commands()).not.toContain('previous_translation');
-  await wb.runTranslation(null, true);
-  expect(calls.find(call => call.command === 'start_job')?.args).toMatchObject({ allowUpload: false });
+  expect(wb.runTranslation(null, { capUsd: null })).rejects.toBe('stopped here');
+  expect(calls.at(-1)).toEqual({ command: 'start_job', args: { source: 'en_us', target: 'ko_kr', order: { capUsd: null } } });
 });
 
 test('a picker the person closed leaves the map window open', async () => {
@@ -109,7 +109,7 @@ test('a folder that is not a map says what to choose instead', async () => {
   expect(wb.notice?.detail).toBe(raw);
 });
 
-test('a finished map is saved as a folder or a ZIP and never published', async () => {
+test('a finished map is saved as a folder or a ZIP', async () => {
   const { wb, commands } = workbench();
   wb.jobs = [job];
   await wb.saveMap(job.id, false);
@@ -119,14 +119,12 @@ test('a finished map is saved as a folder or a ZIP and never published', async (
   expect(wb.jobs[0]?.export_directory).toBe('/saves/Old Castle 한글패치');
   await wb.saveMap(job.id, true);
   expect(wb.jobs[0]?.export_directory).toBe('/saves');
-  await wb.publish(wb.jobs[0]!);
   expect(commands()).toEqual(['export_map', 'export_map']);
   wb.showJob(job.id);
-  expect(wb.commands).not.toContain('publish');
   expect(wb.commands).toContain('export');
 });
 
-test('the chat saves a map’s copy, and never publishes or applies one', async () => {
+test('the chat saves a map’s copy, and never applies one', async () => {
   const { wb, calls } = workbench();
   wb.jobs = [job];
   wb.showJob(job.id);
@@ -139,6 +137,6 @@ test('the chat saves a map’s copy, and never publishes or applies one', async 
       left_out: [{ file: 'level.dat!/signs/overworld', key: '1_64_1.front', reason: tooLong }],
     },
   });
-  for (const tool of ['publish', 'apply_to_instance']) expect((await run(tool)).status).toBe('failed');
+  expect((await run('apply_to_instance')).status).toBe('failed');
   expect(calls).toEqual([{ command: 'export_map', args: { id: job.id, zip: true } }]);
 });

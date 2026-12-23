@@ -1,0 +1,588 @@
+<script lang="ts">
+  import { untrack } from 'svelte';
+  import AppShell from './AppShell.svelte';
+  import ChatDrawer from './ChatDrawer.svelte';
+  import { ToolCard } from './chatTools.svelte';
+  import DeleteJobModal from './DeleteJobModal.svelte';
+  import type { ChatRun, Flow, JobCard } from './flow';
+  import { flowSamples } from './flowSamples';
+  import FlowSteps from './FlowSteps.svelte';
+  import HistoryDrawer from './HistoryDrawer.svelte';
+  import type { DesktopClient, Job, Locale, ReviewBatch, ReviewRow, ReviewTerm, Settings, SettingsPatch } from './ipc';
+  import ManualExportModal from './ManualExportModal.svelte';
+  import Review from './Review.svelte';
+  import { ReviewDesk } from './ReviewDesk.svelte';
+  import SettingsSurface, { type SettingsTab } from './SettingsSurface.svelte';
+  import { WorkbenchState } from './state.svelte';
+  import { ThemePreference } from './theme.svelte';
+  import type { PageOverlay } from './TopBar.svelte';
+  import { translationDefaults } from './translationDefaults';
+  import WorkDetailView from './WorkDetailView.svelte';
+
+  const params = new URLSearchParams(location.search);
+  const sampleKeys = Object.keys(flowSamples) as (keyof typeof flowSamples)[];
+
+  const extraIds = [
+    '1-from-v20',
+    '4-working-review',
+    '4-working-keep-open',
+    '5-done-launcher',
+    '5-done-other',
+    'drawer-chat',
+    'drawer-chat-confirm',
+    'drawer-chat-busy',
+    'drawer-history',
+    'modal-export',
+    'modal-delete',
+    'view-settings',
+    'view-review',
+    'view-review-map',
+    'view-review-pictures',
+    'view-workbench',
+    'view-log',
+  ] as const;
+
+  const allIds = [...sampleKeys, ...extraIds] as const;
+
+  const initialId = params.get('sample') || '1-home';
+  const initialLang = (params.get('lang') as Locale) || 'ko';
+  const initialTheme = params.get('theme') === 'light' ? 'light' : 'dark';
+  const initialTab = (params.get('tab') as SettingsTab) || 'general';
+  const showChrome = params.get('gallery') === '1' || params.get('chrome') === '1';
+  const textScale = params.get('scale');
+
+  let selectedId = $state<string>((allIds as readonly string[]).includes(initialId) ? initialId : '1-home');
+  let locale = $state<Locale>(['ko', 'en', 'ja', 'zh-CN'].includes(initialLang) ? initialLang : 'ko');
+  let presetChoice = $state<'quick' | 'balanced' | 'best' | null>(null);
+  let slowChoice = $state<boolean | null>(null);
+  let applyChoice = $state<boolean | null>(null);
+  let shareChoice = $state<boolean | null>(null);
+  let v20Dismissed = $state(false);
+  let shell = $state<AppShell>();
+  let overlayState = $state<PageOverlay | null>(null);
+  let chatState = $state<boolean | null>(null);
+  let historyState = $state<boolean | null>(null);
+  let deleteModal = $state<JobCard | null>(null);
+  let exportModal = $state<boolean>(false);
+
+  const theme = new ThemePreference();
+  theme.set(initialTheme);
+
+  const sampleSettings: Settings = {
+    lead_model: 'anthropic/claude-sonnet-4-5',
+    translate_model: 'openrouter/gemini-2.5-flash',
+    review_model: 'anthropic/claude-sonnet-4-5',
+    terms_model: 'anthropic/claude-sonnet-4-5',
+    summarize_model: '',
+    review_merge_model: '',
+    fallbacks: { translate_model: ['openai/gpt-4.1-mini'] },
+    presets: { '내 설정': { roles: { translate_model: 'openrouter/gemini-2.5-flash' }, fallbacks: {} } },
+    model_efforts: { 'anthropic/claude-sonnet-4-5': 'medium' },
+    approved_chat_models: ['anthropic/claude-sonnet-4-5'], ai: '', preset: 'balanced', review: null, auto_apply: true, theme: null, target: '', notify: true,
+    custom_server: '',
+    compact_short_batches: true,
+    translation: { ...translationDefaults, budget_usd: 1.5, skip_mods: ['jei', 'cloth-config'] },
+    check_existing: true,
+    auto_upload: true,
+    share_mods: true,
+    report_errors: true,
+    report_untranslatable: true,
+    propose_terms: true,
+    ui_locale: initialLang,
+  };
+
+  // Sample review rows & terms for dev-only inspection without a backend.
+  const sampleRows: ReviewRow[] = [
+    {
+      id: { file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.11.desc', source_digest: 'd11' },
+      source_text: 'Find the ruined archway east of the camp.',
+      translated_text: '야영지 동쪽의 무너진 아치길을 찾아보세요.',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    {
+      id: { file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.12.desc', source_digest: 'd12' },
+      source_text: 'Bring the Ember Core to %s to awaken the Pale Blade.',
+      translated_text: '잉걸불 핵을 가져와 창백한 검을 깨우세요.',
+      status: 'failed', errors: ['placeholder {{ARG}} dropped (1x); it must appear exactly as in the source'], revision: 1, reviewed: false, changed: false,
+    },
+    {
+      id: { file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.13.desc', source_digest: 'd13' },
+      source_text: 'The forge remembers every oath sworn beneath the ash.',
+      translated_text: '대장간은 재 아래에서 맺은 모든 맹세를 기억해요.',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    {
+      id: { file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', key: 'item.simplyblades.watcher_claymore', source_digest: 'd14' },
+      source_text: 'Watcher Claymore',
+      translated_text: 'Watcher Claymore',
+      status: 'warning', errors: ["Left untranslated: 'Watcher Claymore'"], revision: 2, reviewed: false, changed: true,
+    },
+    {
+      id: { file: 'mods/patchouli.jar!/data/hollow/patchouli_books/guide/en_us/entries/start.json', key: 'pages.0.text', source_digest: 'd15' },
+      source_text: 'Glyphs can be combined on an Arcane Table to compose spells.',
+      translated_text: '비전 탁자에서 문양을 조합해 주문을 만들 수 있어요.',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    ...Array.from({ length: 160 }, (_, idx): ReviewRow => ({
+      id: { file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', key: `item.simplyblades.blade_${idx + 20}`, source_digest: `dx${idx}` },
+      source_text: `Forged Relic Blade #${idx + 1}`,
+      translated_text: `벼려낸 유물 검 #${idx + 1}`,
+      status: idx % 17 === 0 ? 'warning' : 'passed',
+      errors: idx % 17 === 0 ? ["Translated another way elsewhere: '유물 검'"] : [],
+      revision: 1,
+      reviewed: idx % 17 !== 0,
+      changed: false,
+    })),
+  ];
+
+  const sampleMapRows: ReviewRow[] = [
+    {
+      id: { file: 'level.dat!/signs/overworld', key: 'sign.gate.0', source_digest: 'm1' },
+      source_text: 'North Gate — Enter at your own risk',
+      translated_text: '북쪽 성문 — 위험을 감수하고 들어가세요',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    {
+      id: { file: 'level.dat!/functions/eldoria', key: 'story.gate.say.1', source_digest: 'm2' },
+      source_text: '<2>Elder Guard: Bring <click:1>[Key]</click:1> to %1$s.',
+      translated_text: '<2>장로 경비병: <click:1>[열쇠]</click:1>를 %1$s에게 가져오세요.',
+      status: 'warning', errors: ['text is too long for a sign (4 lines of about 10 full-width or 15 Latin characters); shorten it'], revision: 1, reviewed: false, changed: false,
+    },
+    {
+      id: { file: 'level.dat!/functions/eldoria', key: 'story.gate.say.2', source_digest: 'm3' },
+      source_text: 'The ancient seal trembles as the gate opens.',
+      translated_text: '성문이 열리자 고대 봉인이 떨려요.',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+  ];
+
+  const sampleTerms: ReviewTerm[] = [
+    { source: 'Ember Core', target: '잔불 코어', key_scope: [] },
+    { source: 'Pale Blade', target: '창백한 검', key_scope: [] },
+    { source: 'Arcane Table', target: '비전 탁자', key_scope: [] },
+    { source: 'Watcher Claymore', target: '감시자의 클레이모어', key_scope: [] },
+  ];
+
+  const sampleBatches: ReviewBatch[] = [
+    { id: 1, rows: 14, undone: false },
+    { id: 2, rows: 6, undone: false },
+    { id: 3, rows: 2, undone: true },
+  ];
+
+  // Dev-only mock desktop client so Review Desk and Settings render cleanly without Tauri.
+  const mockClient: DesktopClient = {
+    kind: 'offline',
+    async call(command, args, ..._listener) {
+      if (command === 'review_rows') return ((args as { id?: string }).id === 'job-map' ? sampleMapRows : sampleRows) as never;
+      if (command === 'review_batches') return sampleBatches as never;
+      if (command === 'review_terms') return sampleTerms as never;
+      if (command === 'model_connections') return { keys: ['openrouter', 'anthropic', 'openai'], chatgpt: [], codex: [], local: [['ollama', ['qwen3:8b']]] } as never;
+      if (command === 'model_facts') return [
+        { id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', context_tokens: 200000, input_usd_per_m: 3, output_usd_per_m: 15, tool_calls: true, efforts: ['low', 'medium', 'high'] },
+        { id: 'openrouter/gemini-2.5-flash', name: 'Gemini 2.5 Flash', context_tokens: 1000000, input_usd_per_m: 0.15, output_usd_per_m: 0.6, tool_calls: true },
+        { id: 'openai/gpt-4.1-mini', name: 'GPT-4.1 Mini', context_tokens: 128000, input_usd_per_m: 0.4, output_usd_per_m: 1.6, tool_calls: true },
+      ] as never;
+      if (command === 'patch_settings') {
+        const { patch } = args as { patch: SettingsPatch };
+        return { ...sampleSettings, ...patch, translation: { ...sampleSettings.translation, ...patch.translation } } as never;
+      }
+      if (command === 'chatgpt_account') return 'signed_out' as never;
+      if (command === 'codex_account') return { state: 'connected', email: 'player@example.com', plan: 'Plus' } as never;
+      if (command === 'model_catalog') return [] as never;
+      return null as never;
+    },
+  };
+
+  const wb = new WorkbenchState(mockClient);
+  wb.connection = 'connected';
+  wb.version = '2.1.0';
+  wb.webOrigin = 'https://moru.gg';
+  wb.settings = sampleSettings;
+  wb.account = { name: 'player' };
+  wb.launchers = {
+    roots: [
+      { launcher: 'curseforge', path: 'C:\\Users\\player\\curseforge', custom: false },
+      { launcher: 'modrinth', path: 'C:\\Users\\player\\modrinth', custom: false },
+      { launcher: 'prism', path: 'C:\\Users\\player\\prism', custom: true },
+      { launcher: 'multimc', path: null, custom: false },
+    ],
+    instances: [],
+  };
+
+  const sampleJob: Job = {
+    id: 'job-hollow',
+    modpack: 'C:\\Users\\player\\curseforge\\Instances\\Hollow Era II',
+    display_name: 'Hollow Era II: The Pale King',
+    instance: { name: 'Hollow Era II: The Pale King', version: '4.1.5', minecraft_version: '1.20.1', loader: 'Fabric', icon: null },
+    can_open_instance: true,
+    export_directory: null,
+    export_automatic: true,
+    source: 'en_us',
+    target: 'ko_kr',
+    model: 'openrouter/gemini-2.5-flash',
+    reasoning_effort: null,
+    max_concurrent: 15,
+    state: 'completed',
+    pause: null,
+    usage: { calls: 412, input: 1200000, output: 420000, cache_read: 0, cache_write: 0, cost: 0.27 },
+    api_price_known: true,
+    is_example: false,
+    is_mock: false,
+    auto_publish: true,
+    publication: null,
+    now: { state: 'done' }, goes_on: true, crew: { translate: 'ollama/test', terms: 'ollama/test', review: 'ollama/test', merge: 'ollama/test', depth: 'full' }, over_usd: null, quality: null, after: null, taken: null, apply: false,
+    applied: true,
+    created_ms: Date.now() - 3600_000,
+    updated_ms: Date.now() - 60_000,
+  };
+
+  const sampleMapJob: Job = {
+    ...sampleJob,
+    id: 'job-map',
+    display_name: 'The Lost Ruins of Eldoria',
+    is_map: true,
+    instance: { name: 'The Lost Ruins of Eldoria', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true },
+  };
+
+  const packDesk = new ReviewDesk(mockClient, 'job-hollow');
+  const mapDesk = new ReviewDesk(mockClient, 'job-map');
+  void packDesk.ensureLoaded().then(() => {
+    packDesk.filters.clear();
+    if (sampleRows[1]) packDesk.edit(sampleRows[1]);
+  });
+  void mapDesk.ensureLoaded().then(() => {
+    mapDesk.filters.clear();
+    if (sampleMapRows[1]) mapDesk.edit(sampleMapRows[1]);
+  });
+
+  $effect(() => {
+    wb.locale = locale;
+    if (textScale === '200') {
+      document.documentElement.dataset.textScale = '200';
+      document.documentElement.style.fontSize = '30px';
+    } else {
+      delete document.documentElement.dataset.textScale;
+      document.documentElement.style.fontSize = '';
+    }
+  });
+
+  function switchSample(id: string) {
+    selectedId = id;
+    presetChoice = null;
+    slowChoice = null;
+    applyChoice = null;
+    shareChoice = null;
+    overlayState = null;
+    chatState = null;
+    historyState = null;
+    deleteModal = null;
+    exportModal = false;
+  }
+
+  function resolveFlow(id: string): Flow {
+    let base: Flow;
+    if (Object.hasOwn(flowSamples, id)) {
+      base = flowSamples[id as keyof typeof flowSamples];
+    } else if (id === '4-working-keep-open') {
+      base = { ...flowSamples['4-working'], runsWithoutWindow: false };
+    } else if (id === '4-working-review') {
+      const w = flowSamples['4-working'];
+      base = {
+        ...w,
+        work: w.work ? {
+          ...w.work,
+          at: 'review',
+          job: { ...w.work.job, progress: 0.74, lines: { done: 14431, total: 14431 }, minutesLeft: [3, 5] },
+          stages: w.work.stages.map((s) => s.id === 'translate'
+            ? { ...s, state: 'done', done: s.total }
+            : s.id === 'review' ? { ...s, state: 'doing', done: 260, total: 480 } : s),
+          crew: { terms: 0, translate: 0, review: 4, redo: 1 },
+        } : null,
+      };
+    } else if (id === '5-done-launcher') {
+      const d = flowSamples['5-done'];
+      base = { ...d, done: d.done ? { ...d.done, play: 'open' } : null };
+    } else if (id === '5-done-other') {
+      const d = flowSamples['5-done'];
+      base = { ...d, done: d.done ? { ...d.done, play: null } : null };
+    } else if (id === 'view-workbench' || id === 'view-log') {
+      base = flowSamples['4-working'];
+    } else if (id.startsWith('view-review') || id === 'modal-export') {
+      base = flowSamples['5-done'];
+    } else {
+      base = flowSamples['1-home'];
+    }
+
+    const start = base.start ? {
+      ...base.start,
+      chosen: presetChoice ?? base.start.chosen,
+      slow: slowChoice ?? base.start.slow,
+      apply: applyChoice ?? base.start.apply,
+      share: base.start.share === null ? null : (shareChoice ?? base.start.share),
+    } : null;
+
+    return {
+      ...base,
+      start,
+      go(step) { switchSample(step === 'connect' ? '0-ready' : '1-home'); },
+      chatRun: () => chatSample?.run ?? null,
+      openJob(jobId) { switchSample(jobId === 'job-hollow' ? '4-working' : '5-done'); },
+      async useAi() { switchSample('1-home'); },
+      later() { switchSample('1-home'); },
+      async pickPack(packId) {
+        if (packId === 'hollow') switchSample('2-found-morugg');
+        else if (packId === 'sky') switchSample('3-start-updated');
+        else switchSample('3-start');
+      },
+      async pickFolder() { switchSample('3-start'); },
+      async pickMap() { switchSample('3-start-map'); },
+      async takeShared() { switchSample('5-done'); },
+      translateAnyway() { switchSample('3-start'); },
+      choose(preset) { presetChoice = preset; },
+      setSlow(on) { slowChoice = on; },
+      setApply(on) { applyChoice = on; },
+      setShare(on) { shareChoice = on; },
+      async begin() { switchSample('4-working'); },
+      async pause() { switchSample('4-paused'); },
+      async resume() { switchSample('4-working'); },
+      async cancel() { switchSample('1-home'); },
+      async play() { shell?.showToast(base.done?.play === 'start' ? '게임 실행 요청됨' : '런처 열기 요청됨'); },
+      async place() { switchSample('5-done'); },
+      async takeOut() { switchSample('5-done-taken-out'); },
+      async share() { switchSample('5-done'); },
+      async name() { switchSample('5-done'); },
+      async retryLeft() { switchSample('5-done-retrying'); },
+      async sendFixes() { switchSample('5-done'); },
+      async findFolder() { switchSample('5-done'); },
+      async translateFresh() { switchSample('4-working'); },
+      async reviewAll() { switchSample('4-working-review'); },
+    };
+  }
+
+  let flow = $derived(resolveFlow(selectedId));
+  let defaultOverlay = $derived<PageOverlay>(
+    selectedId === 'view-settings' ? 'settings'
+      : selectedId.startsWith('view-review') ? 'review'
+      : selectedId === 'view-workbench' || selectedId === 'view-log' ? 'detail'
+      : 'none'
+  );
+  let overlay = $derived(overlayState ?? defaultOverlay);
+  let chatOpen = $derived(chatState ?? selectedId.startsWith('drawer-chat'));
+  let historyOpen = $derived(historyState ?? selectedId === 'drawer-history');
+  let chatSample = $derived.by((): { user: string; reply: string; run: ChatRun } | null => {
+    const runningJob = flowSamples['4-working'].work!.job;
+    if (selectedId === 'drawer-chat') {
+      return {
+        user: 'Hollow Era II 번역해 줘',
+        reply: '예산 상한 안이라 바로 번역을 시작했어요.',
+        run: { state: 'running', job: runningJob },
+      };
+    }
+    if (selectedId === 'drawer-chat-confirm') {
+      return {
+        user: 'All the Sky 10 최고 품질로 번역해 줘',
+        reply: '정해 둔 예산 상한을 넘어서 먼저 비용을 확인해 주세요.',
+        run: {
+          state: 'price',
+          pack: flowSamples['1-home'].packs.packs[1]!,
+          lines: 48200,
+          preset: 'best',
+          minutes: [35, 50],
+          cost: { payer: { kind: 'key', provider: 'openrouter', account: null }, usd: [2.8, 3.8], capUsd: 3.8, share: null, unpriced: null },
+        },
+      };
+    }
+    if (selectedId === 'drawer-chat-busy') {
+      return {
+        user: 'Create: Orbital도 지금 번역해 줘',
+        reply: '지금 다른 번역이 돌고 있어서 동시에 시작하지 않았어요.',
+        run: { state: 'refused', why: 'running', job: runningJob },
+      };
+    }
+    return null;
+  });
+
+  // The chat draws what is in the thread, here as in the app.
+  $effect(() => {
+    const said = chatSample;
+    untrack(() => {
+      wb.thread.entries = [];
+      if (!said) return;
+      const card = new ToolCard('start_translation', {});
+      card.run = { price: true };
+      wb.thread.text('user', said.user);
+      wb.thread.text('assistant', said.reply);
+      wb.thread.tool(card);
+    });
+  });
+
+  let activeDelete = $derived(deleteModal ?? (selectedId === 'modal-delete' ? flow.past[2] ?? flow.past[0] ?? null : null));
+  let activeExport = $derived(exportModal || selectedId === 'modal-export');
+</script>
+
+{#if showChrome}
+  <div class="gallery-bar">
+    <strong>moru 2.1 gallery</strong>
+    <select aria-label="Sample state" value={selectedId} onchange={(e) => switchSample(e.currentTarget.value)}>
+      {#each allIds as id (id)}
+        <option value={id}>{id}</option>
+      {/each}
+    </select>
+    <select aria-label="Language" bind:value={locale}>
+      <option value="ko">한국어</option>
+      <option value="en">English</option>
+      <option value="ja">日本語</option>
+      <option value="zh-CN">简体中文</option>
+    </select>
+    <button type="button" class="control" onclick={() => theme.set(theme.resolved === 'dark' ? 'light' : 'dark')}>
+      {theme.resolved === 'dark' ? 'Light' : 'Dark'}
+    </button>
+  </div>
+{/if}
+
+<AppShell
+  bind:this={shell}
+  {flow}
+  {wb}
+  {locale}
+  {theme}
+  {overlay}
+  {chatOpen}
+  {historyOpen}
+  onOverlayChange={(next) => (overlayState = next)}
+  onChatToggle={(open) => (chatState = open)}
+  onHistoryToggle={(open) => (historyState = open)}
+>
+  {#snippet stepContent()}
+    <FlowSteps
+      {flow}
+      {locale}
+      showV20Notice={selectedId === '1-from-v20' && !v20Dismissed}
+      onDismissV20={() => (v20Dismissed = true)}
+      onInspect={() => (overlayState = 'detail')}
+      onOpenReview={() => (overlayState = 'review')}
+      onOpenExport={() => (exportModal = true)}
+      onToast={(msg) => shell?.showToast(msg)}
+    />
+  {/snippet}
+
+  {#snippet overlayContent(active)}
+    {#if active === 'settings'}
+      <SettingsSurface
+        {wb}
+        {theme}
+        {initialTab}
+        settingsOverride={sampleSettings}
+        onOpenExport={() => (exportModal = true)}
+        onOpenSetup={() => switchSample('0-ready')}
+      />
+    {:else if active === 'review'}
+      {#if selectedId === 'view-review-pictures'}
+        <section class="pic-preview-stage stage-enter">
+          <div class="pic-head">
+            <h1 class="hero-title-sm">이미지 글자 검수</h1>
+            <span class="fact-line">assets/hollow/textures/gui/title_banner.png · 512 × 256 px</span>
+          </div>
+          <div class="pic-stage">
+            <div class="plate-list">
+              <div class="kv-row active-file"><strong>title_banner.png</strong><span class="pill pill-sage">2</span></div>
+              <div class="kv-row"><span>quest_chapter_1.png</span><span class="pill">1</span></div>
+              <div class="kv-row"><span>forge_diagram.png</span><span class="pill">3</span></div>
+            </div>
+            <div class="plate plate-pad pic-canvas-box">
+              <div class="mock-texture">
+                <div class="region-box r1"><span>1</span><strong>HOLLOW ERA II</strong></div>
+                <div class="region-box r2"><span>2</span><strong>THE PALE KING</strong></div>
+              </div>
+              <div class="action-bar">
+                <button type="button" class="btn btn-sm btn-primary" onclick={() => shell?.showToast('리소스팩에 저장했어요')}>리소스팩에 저장</button>
+                <button type="button" class="btn btn-sm btn-secondary">박스 미리보기</button>
+              </div>
+            </div>
+            <div class="plate plate-pad region-inputs">
+              <label class="field-label"><span>영역 1 · 원문: HOLLOW ERA II</span><input class="text-input" value="할로우 에라 II" /></label>
+              <label class="field-label"><span>영역 2 · 원문: THE PALE KING</span><input class="text-input" value="창백한 왕" /></label>
+            </div>
+          </div>
+        </section>
+      {:else}
+        <Review
+          {wb}
+          job={selectedId === 'view-review-map' ? sampleMapJob : sampleJob}
+          deskOverride={selectedId === 'view-review-map' ? mapDesk : packDesk}
+          initialTab={selectedId === 'view-review-map' ? 'map' : 'lines'}
+          onOpenPictures={() => switchSample('view-review-pictures')}
+        />
+      {/if}
+    {:else if active === 'detail'}
+      <WorkDetailView
+        {flow}
+        {wb}
+        {locale}
+        initialTab={selectedId === 'view-log' ? 'log' : 'lanes'}
+        onToast={(msg) => shell?.showToast(msg)}
+      />
+    {/if}
+  {/snippet}
+
+  {#snippet drawerContent(which)}
+    {#if which === 'chat'}
+      <ChatDrawer {flow} {wb} {locale} onClose={() => (chatState = false)} onOpenJob={(id) => flow.openJob(id)} />
+    {:else}
+      <HistoryDrawer {flow} {locale} onClose={() => (historyState = false)} onOpenJob={(id) => flow.openJob(id)} onRequestDelete={(job) => (deleteModal = job)} />
+    {/if}
+  {/snippet}
+
+  {#snippet modalContent()}
+    {#if activeDelete}
+      <DeleteJobModal job={activeDelete} {locale} onConfirm={() => { deleteModal = null; if (selectedId === 'modal-delete') switchSample('1-home'); shell?.showToast('작업을 삭제했어요'); }}
+        onCancel={() => { deleteModal = null; if (selectedId === 'modal-delete') switchSample('1-home'); }} />
+    {/if}
+    {#if activeExport}
+      <ManualExportModal {wb} job={sampleJob} {locale}
+        onClose={() => { exportModal = false; if (selectedId === 'modal-export') switchSample('5-done'); }} />
+    {/if}
+  {/snippet}
+</AppShell>
+
+<style>
+  .gallery-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 16px;
+    background: var(--bg-deep);
+    border-bottom: 1px solid var(--line);
+    font-size: var(--fs-xs);
+  }
+  .gallery-bar select {
+    min-height: 36px;
+    padding: 4px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+    color: var(--fg);
+  }
+  .pic-preview-stage { display: flex; flex-direction: column; gap: 16px; width: 100%; }
+  .pic-head { display: flex; flex-direction: column; gap: 4px; }
+  .pic-stage { display: grid; grid-template-columns: 220px minmax(0, 1.2fr) minmax(260px, 0.95fr); gap: 14px; align-items: start; }
+  .active-file { background: var(--surface-2); }
+  .pic-canvas-box, .region-inputs { display: flex; flex-direction: column; gap: 12px; }
+  .mock-texture {
+    position: relative;
+    aspect-ratio: 2 / 1;
+    border-radius: var(--radius-card);
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 20px;
+  }
+  .region-box { position: relative; padding: 10px 22px; border: 2px solid var(--sage); border-radius: 6px; background: var(--sage-soft); color: var(--fg); font-family: var(--font-en); letter-spacing: 0.06em; }
+  .region-box span { position: absolute; top: -10px; left: -10px; width: 22px; height: 22px; border-radius: 50%; background: var(--sage); color: var(--on-sage); font-size: var(--fs-xs); font-weight: 700; display: grid; place-items: center; }
+  @media (max-width: 960px) { .pic-stage { grid-template-columns: minmax(0, 1fr); } }
+</style>

@@ -125,67 +125,98 @@ const counted = (label: string, shown: string[], from: string, to: string) => `$
 
 const refusedMarkup = /^markup (.+) (dropped|added or duplicated) \((\d+)x\);/;
 
-type Rule = [RegExp, (match: RegExpExecArray, t: ReviewCopy, source: string) => string];
+/** Why a line is open, or was not taken: `marks` are placeholders, codes and tags, `place` where a map keeps it. */
+export type OpenReason =
+  | 'no_answer' | 'limit' | 'credit' | 'account' | 'unchanged' | 'name' | 'length' | 'lines' | 'marks' | 'place' | 'source_changed' | 'other';
+type Rule = [RegExp, OpenReason, (match: RegExpExecArray, t: ReviewCopy, source: string) => string];
 const rules: Rule[] = [
-  [/^(?:missing translation for this key|translation is empty|Translation is empty|Translation missing for key:.*)$/, (_, t) => t.missing],
-  [/^Translation appears unchanged from source$/, (_, t) => t.sameAsSource],
-  [/^Glossary (?:term|proper noun) mismatch: source has '(.*)' but translation doesn't contain '(.*)'$/, (m, t) => `${t.glossary}: ${m[1]} → ${m[2]}`],
-  [/^Translation is much (?:longer|shorter) than source \(ratio: ([\d.]+)x\)$/, (m, t) => `${t.length} · ${m[1]}×`],
-  [/^placeholder (\S+) (dropped|added or duplicated) \((\d+)x\);/, (m, t, source) =>
+  [/^(?:missing translation for this key|translation is empty|Translation is empty|Translation missing for key:.*)$/, 'no_answer', (_, t) => t.missing],
+  [/^Translation appears unchanged from source$/, 'unchanged', (_, t) => t.sameAsSource],
+  [/^Glossary (?:term|proper noun) mismatch: source has '(.*)' but translation doesn't contain '(.*)'$/, 'name', (m, t) => `${t.glossary}: ${m[1]} → ${m[2]}`],
+  [/^Translation is much (?:longer|shorter) than source \(ratio: ([\d.]+)x\)$/, 'length', (m, t) => `${t.length} · ${m[1]}×`],
+  [/^placeholder (\S+) (dropped|added or duplicated) \((\d+)x\);/, 'marks', (m, t, source) =>
     `${t.placeholder} ${placeholderTokens(source).get(m[1]!) ?? m[1]} · ${m[3]}× ${m[2] === 'dropped' ? t.dropped : t.extra}`],
-  [/^(Ampersand color code|Color code) count mismatch: source=(\d+), translated=(\d+)$/, (m, t, source) =>
+  [/^(Ampersand color code|Color code) count mismatch: source=(\d+), translated=(\d+)$/, 'marks', (m, t, source) =>
     counted(t.codes, literals(source, m[1] === 'Color code' ? 'mc_color_section' : 'mc_color_ampersand'), m[2]!, m[3]!)],
   // Colour codes are counted twice natively; the same line lets the duplicate fold away.
-  [/^Placeholder count mismatch for (\w+): source=(\d+), translated=(\d+)$/, (m, t, source) =>
+  [/^Placeholder count mismatch for (\w+): source=(\d+), translated=(\d+)$/, 'marks', (m, t, source) =>
     counted(m[1]!.startsWith('mc_color') ? t.codes : t.placeholder, literals(source, m[1]!), m[2]!, m[3]!)],
-  [/^Extra \w+ placeholders in translation$/, (_, t) => `${t.placeholder} · ${t.extra}`],
-  [/^Numbered placeholder order changed$/, (_, t) => `${t.placeholder} · ${t.order}`],
-  [/^Unrestored placeholder tokens found: (.+)$/, (m, t, source) => {
+  [/^Extra \w+ placeholders in translation$/, 'marks', (_, t) => `${t.placeholder} · ${t.extra}`],
+  [/^Numbered placeholder order changed$/, 'marks', (_, t) => `${t.placeholder} · ${t.order}`],
+  [/^Unrestored placeholder tokens found: (.+)$/, 'marks', (m, t, source) => {
     const tokens = placeholderTokens(source);
     return `${t.placeholder} ${m[1]!.split(', ').map(found => tokens.has(found) ? `${found} → ${tokens.get(found)}` : found).join(', ')}`;
   }],
-  [/^(?:Keep the source placeholder values and unnumbered argument order$|The model changed protected placeholders$|Placeholder validation failed for original text: )/, (_, t) => `${t.placeholder} · ${t.differs}`],
-  [/^(?:no usable model answer|no translation returned|The model did not return a translation for this key|No review answer for this row\.)$/, (_, t) => t.noAnswer],
-  [/^(?:provider unavailable after retries$|Model request unavailable: )/, (_, t) => t.unavailable],
-  [/^Model quota exhausted: /, (_, t) => t.quota],
-  [/^Model credit exhausted: /, (_, t) => t.credit],
-  [/^Model account refused: /, (_, t) => t.account],
-  [/^(?:Model response could not be read: |Invalid AI review response: |The review response was incomplete |The model returned (?:an unselected|a duplicate) review row\.$)/, (_, t) => t.unreadable],
-  [/^Model request was cancelled$/, (_, t) => t.stopped],
-  [/^(?:Retranslation|AI review) timed out\./, (_, t) => t.timedOut],
-  [/^The source is a literal with no text to translate$/, (_, t) => t.literal],
-  [/^Another operation is still using this job or session\.$/, (_, t) => t.busyJob],
-  [/^This row's text is too large for one AI review request/, (_, t) => t.tooLarge],
-  [/: the row changed after preview; generate a new preview$/, (_, t) => t.stale],
-  [/: the source row is missing or has changed$|^the source text changed after the translation$/, (_, t) => t.sourceChanged],
-  [/^No failed or warning rows are left for AI review\.$/, (_, t) => t.noIssues],
+  [/^(?:Keep the source placeholder values and unnumbered argument order$|The model changed protected placeholders$|Placeholder validation failed for original text: )/, 'marks', (_, t) => `${t.placeholder} · ${t.differs}`],
+  [/^(?:no usable model answer|no translation returned|The model did not return a translation for this key|No review answer for this row\.)$/, 'no_answer', (_, t) => t.noAnswer],
+  [/^(?:provider unavailable after retries$|Model request unavailable: )/, 'no_answer', (_, t) => t.unavailable],
+  [/^Model quota exhausted: /, 'limit', (_, t) => t.quota],
+  [/^Model credit exhausted: /, 'credit', (_, t) => t.credit],
+  [/^Model account refused: /, 'account', (_, t) => t.account],
+  [/^(?:Model response could not be read: |Invalid AI review response: |The review response was incomplete |The model returned (?:an unselected|a duplicate) review row\.$)/, 'no_answer', (_, t) => t.unreadable],
+  [/^Model request was cancelled$/, 'no_answer', (_, t) => t.stopped],
+  [/^(?:Retranslation|AI review) timed out\./, 'no_answer', (_, t) => t.timedOut],
+  [/^The source is a literal with no text to translate$/, 'unchanged', (_, t) => t.literal],
+  [/^Another operation is still using this job or session\.$/, 'no_answer', (_, t) => t.busyJob],
+  [/^This row's text is too large for one AI review request/, 'length', (_, t) => t.tooLarge],
+  [/: the row changed after preview; generate a new preview$/, 'source_changed', (_, t) => t.stale],
+  [/: the source row is missing or has changed$|^the source text changed after the translation$/, 'source_changed', (_, t) => t.sourceChanged],
+  [/^No failed or warning rows are left for AI review\.$/, 'other', (_, t) => t.noIssues],
   // What the writer of the row's file refuses, as moru-core's `structured/rules.rs` says it.
-  [refusedMarkup, (m, t) => `${t.markup} ${m[1]} · ${m[3]}× ${m[2] === 'dropped' ? t.dropped : t.extra}`],
-  [/^text is too long here \((\d+), at most (\d+)\); shorten it$/, (m, t) => `${t.tooLong} · ${m[1]} / ${m[2]}`],
-  [/^text reads as code here; it must stay plain text$/, (_, t) => t.readsAsCode],
-  [/^text breaks the line; it must stay on one line$/, (_, t) => t.oneLine],
+  [refusedMarkup, 'marks', (m, t) => `${t.markup} ${m[1]} · ${m[3]}× ${m[2] === 'dropped' ? t.dropped : t.extra}`],
+  [/^text is too long here \((\d+), at most (\d+)\); shorten it$/, 'length', (m, t) => `${t.tooLong} · ${m[1]} / ${m[2]}`],
+  [/^text reads as code here; it must stay plain text$/, 'marks', (_, t) => t.readsAsCode],
+  [/^text breaks the line; it must stay on one line$/, 'lines', (_, t) => t.oneLine],
   // What a translated copy of a map can't take, as moru-core's `world/text.rs` says it.
-  [/^text is too long for a sign \(/, (_, t) => t.mapSign],
-  [/^text is too long for a hanging sign \(/, (_, t) => t.mapHangingSign],
-  [/^text is too long for a book page \(/, (_, t) => t.mapPage],
-  [/^text must keep its (\d+) lines, blank ones included$/, (m, t) => t.mapLines.replace('{n}', m[1]!)],
-  [/^the styled pieces changed order;/, (_, t) => t.mapOrder],
-  [/^every tag and value of the source must be there exactly once,/, (_, t) => t.mapMarks],
-  [/^the name of a function or a file changed /, (_, t) => t.mapId],
-  [/^there are words beside a value where the source has none;/, (_, t) => t.mapPlace],
-  [/^a piece that can be clicked is empty;/, (_, t) => t.mapEvent],
-  [/^target selectors \(@p, @a\) changed;/, (_, t) => t.mapSelector],
-  [/^another name in this map has the same translation,/, (_, t) => t.mapSameName],
-  [/^text can't be written in every place its source stands in$/, (_, t) => t.mapUnwritable],
+  [/^text is too long for a sign \(/, 'length', (_, t) => t.mapSign],
+  [/^text is too long for a hanging sign \(/, 'length', (_, t) => t.mapHangingSign],
+  [/^text is too long for a book page \(/, 'length', (_, t) => t.mapPage],
+  [/^text must keep its (\d+) lines, blank ones included$/, 'lines', (m, t) => t.mapLines.replace('{n}', m[1]!)],
+  [/^the styled pieces changed order;/, 'marks', (_, t) => t.mapOrder],
+  [/^every tag and value of the source must be there exactly once,/, 'marks', (_, t) => t.mapMarks],
+  [/^the name of a function or a file changed /, 'marks', (_, t) => t.mapId],
+  [/^there are words beside a value where the source has none;/, 'marks', (_, t) => t.mapPlace],
+  [/^a piece that can be clicked is empty;/, 'marks', (_, t) => t.mapEvent],
+  [/^target selectors \(@p, @a\) changed;/, 'marks', (_, t) => t.mapSelector],
+  [/^another name in this map has the same translation,/, 'name', (_, t) => t.mapSameName],
+  [/^text can't be written in every place its source stands in$/, 'place', (_, t) => t.mapUnwritable],
+  // Quality flaws from moru-core/src/quality.rs and validator.rs.
+  [/^Translated another way elsewhere: '(.*)'$/, 'name', (m, t) => `${t.flawUneven}: ${m[1]}`],
+  [/^Left untranslated: '(.*)'$/, 'unchanged', (m, t) => `${t.flawUntranslated}: ${m[1]}`],
+  [/^Written in another language: '(.*)'$/, 'other', (m, t) => `${t.flawScript}: ${m[1]}`],
+  [/^Missing or changed value: '(.*)'$/, 'marks', (m, t) => `${t.flawValue}: ${m[1]}`],
+  [/^Much shorter than its source: something is left out$/, 'other', (_, t) => t.flawShort],
+  [/^Much longer than its source: something is added$/, 'length', (_, t) => t.flawLong],
+  [/^'(.*)' is there twice and once in the source(?:: what this line says in colour is '(.*)')?$/, 'other', (m, t) =>
+    m[2] ? `${t.flawRepeated}: ${m[1]} (${m[2]})` : `${t.flawRepeated}: ${m[1]}`],
+  [/^Changes its tone within one text: (.+)$/, 'other', (m, t) => `${t.flawRegister}: ${m[1]}`],
+  [/^Wrong particle: '(.*)'$/, 'other', (m, t) => `${t.flawGrammar}: ${m[1]}`],
+  [/^The game cannot read '(.*)'$/, 'marks', (m, t) => `${t.unreadableFormat}: ${m[1]}`],
+  [/^Extra key in translation: (.+)$/, 'marks', (m, t) => `${t.extraKey}: ${m[1]}`],
 ];
 
 /** Translate known native messages; `source` maps protected tokens back to its literals. Unknown provider text stays under details. */
 export function diagnostic(message: string, t: ReviewCopy, source = ''): string | null {
-  for (const [pattern, line] of rules) {
+  for (const [pattern, , line] of rules) {
     const match = pattern.exec(message);
     if (match) return line(match, t, source);
   }
   return null;
+}
+
+/** Why a reviewer corrected a line, unless that only repeats the `kind` it already stands under. */
+export function fixReason({ category, reason }: { category: string; reason: string | null }, kind: string): string | null {
+  const plain = (text: string) => text.replace(/[\p{P}\p{Z}]+/gu, ' ').trim().toLowerCase();
+  return reason && ![kind, category].map(plain).includes(plain(reason)) ? reason : null;
+}
+
+/** The reason of a row that stayed open: the first of its messages that says one. */
+export function openReason(messages: readonly string[]): OpenReason {
+  for (const message of messages) {
+    const rule = rules.find(([pattern]) => pattern.test(message));
+    if (rule) return rule[1];
+  }
+  return 'other';
 }
 
 /** Localized, deduplicated lines for one row's messages, or `fallback` when none is known. */

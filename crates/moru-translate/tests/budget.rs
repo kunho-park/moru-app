@@ -9,6 +9,7 @@ use moru_llm::{AssistantMessage, Request, StopReason};
 use moru_translate::budget::{Budget, Metered, is_refusal};
 use moru_translate::job::Checkpoint;
 use moru_translate::model::{BoxFuture, echo};
+use moru_translate::prompt::{answer, asked};
 use moru_translate::translator::{CallError, classify};
 use moru_translate::{
     JobControl, JobOptions, Lane, LaneConfig, LaneFile, PauseReason, Reply, ScriptedModel,
@@ -127,12 +128,7 @@ async fn the_first_call_warms_the_cache_alone_with_the_smallest_batch() {
     let started: Arc<Mutex<Vec<(Instant, usize)>>> = Arc::default();
     let log = started.clone();
     let model = ScriptedModel::new("anthropic/claude-haiku-5-5", move |messages| {
-        let rows = moru_translate::model::user_fields(&messages.user)
-            .get("entries")
-            .map_or(0, |entries| {
-                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(entries)
-                    .map_or(0, |map| map.len())
-            });
+        let rows = asked(&messages.user).len();
         log.lock().unwrap().push((Instant::now(), rows));
         echo(messages).after(Duration::from_millis(60))
     });
@@ -193,16 +189,8 @@ async fn calls_waiting_for_budget_room_are_shown_until_they_go_out() {
     // Each call may cost $0.60 and costs $0.10: under a $1 cap the second
     // of two batches waits until the first settles.
     let model = ScriptedModel::new("test/budget", |messages| {
-        let entries: serde_json::Map<String, serde_json::Value> =
-            moru_translate::model::user_fields(&messages.user)
-                .get("entries")
-                .and_then(|entries| serde_json::from_str(entries).ok())
-                .unwrap_or_default();
-        let translations: serde_json::Map<String, serde_json::Value> = entries
-            .keys()
-            .map(|key| (key.clone(), json!("ヒント")))
-            .collect();
-        Reply::text(json!({ "translations": translations }).to_string())
+        let rows = asked(&messages.user);
+        Reply::text(answer(rows.into_iter().map(|row| (row.id, "ヒント"))))
             .costing(1_000, 100, 0.1)
             .after(Duration::from_millis(40))
     })

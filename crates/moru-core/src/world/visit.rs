@@ -34,14 +34,18 @@ pub(super) const DIRECT_COMPONENTS: i32 = 4298;
 pub(super) const NEW_COMMANDS: i32 = 1444;
 /// Java 1.20.5, whose heads can only have names of accounts.
 const CHECKED_PROFILES: i32 = 3837;
+/// What Java 1.8 to 1.12 wrote for a line of a sign without a component, and
+/// every version since reads as one.
+const NOTHING: &str = "null";
 /// What the game's ending calls the player.
 const PLAYER: &str = "PLAYERNAME";
 /// In the middle, and how the credits of old have a name below what its owner
 /// did.
 const CENTRED: &str = "[C]";
 const CREDITED: &str = "§f          ";
-/// Deeper than any real item or entity nests.
+/// Deeper than any real item, entity or text nests.
 const MAX_DEPTH: usize = 96;
+pub(super) const TOO_DEEP: &str = "nested too deep";
 /// As much of a button's words, and of a command, as tells which one it is.
 const CLICKED_CHARS: usize = 40;
 const COMMAND_CHARS: usize = 120;
@@ -248,6 +252,8 @@ pub(super) struct Visitor<'a> {
     compared: bool,
     /// Strings here may use `\n`: JSON's, and all of SNBT's since 1.21.5.
     escapes: bool,
+    /// Those around an empty one here are plain text, and so is what it gets.
+    bare: bool,
     depth: usize,
     books: usize,
     /// The document, and how many texts were met in it.
@@ -298,6 +304,7 @@ impl<'a> Visitor<'a> {
             role,
             compared: false,
             escapes: version >= DIRECT_COMPONENTS,
+            bare: false,
             depth: 0,
             books: 0,
             next: SiteId::default(),
@@ -678,10 +685,20 @@ impl<'a> Visitor<'a> {
         if Read::of(&text, encoded) != Read::Plain {
             return Ok(refused);
         }
-        if let Some(chosen) = choose(vec![Part::plain(&text)], None, false)
+        let shown = if encoded && text == NOTHING {
+            ""
+        } else {
+            &text
+        };
+        if let Some(mut chosen) = choose(vec![Part::plain(shown)], None, false)
             .and_then(|mut new| new.texts.swap_remove(0))
         {
-            if encoded && Read::of(&chosen, true) != Read::Plain {
+            // Among components it has to be one.
+            let component = encoded && !self.bare && is_blank(&text);
+            if component {
+                chosen = serde_json::Value::from(chosen).to_string();
+            }
+            if encoded && !component && Read::of(&chosen, true) != Read::Plain {
                 refused.push(0);
             } else {
                 node.replace(&mut self.edits, &chosen, self.escapes);
@@ -700,7 +717,8 @@ impl<'a> Visitor<'a> {
         choose: &mut Choose<'_>,
     ) -> Parse<Vec<usize>> {
         let mut refused = Vec::new();
-        for (index, (flow, beside)) in flow::read(node)?.into_iter().enumerate() {
+        let room = MAX_DEPTH - self.depth;
+        for (index, (flow, beside)) in flow::read(node, room)?.into_iter().enumerate() {
             let shown = flow
                 .iter()
                 .skip_while(|piece| piece.part.text().is_some_and(str::is_empty));
@@ -949,7 +967,7 @@ impl<'a> Visitor<'a> {
 
     fn nested(&mut self, read: impl FnOnce(&mut Self) -> Parse<()>) -> Parse<()> {
         if self.depth == MAX_DEPTH {
-            return Err("nested too deep");
+            return Err(TOO_DEEP);
         }
         self.depth += 1;
         let result = read(self);
@@ -1077,8 +1095,10 @@ impl<'a> Visitor<'a> {
                 }
                 Ok(())
             }
-            Kind::List => node.items(&mut |item| self.tested(item, slot)),
-            Kind::Object => node.members(&mut |key, value| self.tested(value, &slot.member(key))),
+            Kind::List => self.nested(|visitor| node.items(&mut |item| visitor.tested(item, slot))),
+            Kind::Object => self.nested(|visitor| {
+                node.members(&mut |key, value| visitor.tested(value, &slot.member(key)))
+            }),
             Kind::Other => Ok(()),
         }
     }
@@ -1153,6 +1173,8 @@ impl<'a> Visitor<'a> {
     /// Put `text` where a component has its only one; `false` when that can't
     /// be written.
     fn spell<N: Located>(&mut self, node: N, text: &str) -> Parse<bool> {
+        // An empty letter may stand among components or among plain ones.
+        let before = std::mem::replace(&mut self.bare, true);
         let refused = self.flows(node, true, &mut |parts, beside, _| {
             let own = |part: &Part| part.text().is_some_and(|text| !text.is_empty());
             let at = parts.iter().position(own).unwrap_or(0);
@@ -1162,8 +1184,9 @@ impl<'a> Visitor<'a> {
                 texts,
                 ..NewLine::default()
             })
-        })?;
-        Ok(refused.is_empty())
+        });
+        self.bare = before;
+        Ok(refused?.is_empty())
     }
 
     /// The numbers of the texts that `read` finds.
@@ -1344,16 +1367,17 @@ impl<'a> Visitor<'a> {
 
     /// What a component has besides its text.
     fn look<N: Located>(&mut self, node: N) -> Parse<Look> {
-        fn rest<N: Node>(node: N, out: &mut String) -> Parse<()> {
+        fn rest<N: Node>(node: N, room: usize, out: &mut String) -> Parse<()> {
+            let room = room.checked_sub(1).ok_or(TOO_DEEP)?;
             match node.kind() {
                 Kind::Object => node.members(&mut |key, value| {
                     if key == "text" {
                         return Ok(());
                     }
                     let _ = write!(out, "{key}:");
-                    rest(value, out)
+                    rest(value, room, out)
                 }),
-                Kind::List => node.items(&mut |item| rest(item, out)),
+                Kind::List => node.items(&mut |item| rest(item, room, out)),
                 Kind::String => {
                     let _ = write!(out, "{:?},", node.string()?.unwrap_or_default());
                     Ok(())
@@ -1364,22 +1388,23 @@ impl<'a> Visitor<'a> {
                 }
             }
         }
-        fn look<N: Node>(node: N) -> Parse<Look> {
+        fn look<N: Node>(node: N, room: usize) -> Parse<Look> {
             let mut look = Look::default();
             if node.kind() == Kind::Object {
-                rest(node, &mut look.rest)?;
+                rest(node, room, &mut look.rest)?;
                 let [font] = node.fields(["font"])?;
                 look.font = id_of(&font)?;
             }
             Ok(look)
         }
+        let room = MAX_DEPTH - self.depth;
         if node.kind() != Kind::String {
-            return look(node);
+            return look(node, room);
         }
         let mut found = Look::default();
         node.open(self, &mut |_, document| {
             if document.text.trim_start().starts_with('{') {
-                found = look(document.value(json(document)?))?;
+                found = look(document.value(json(document)?), room)?;
             }
             Ok(())
         })?;
@@ -1587,21 +1612,25 @@ impl<'a> Visitor<'a> {
             hanging: id.is_some_and(|id| id.contains("hanging_sign")),
             ..Board::default()
         };
+        // Java 1.8 made every line a component.
+        let mut bare = false;
         for line in lines {
             board.bold |= self.is_bold(*line, encoded)?;
-            // Java 1.8 made every line a component.
-            board.old |= self.game == 0
-                && line
-                    .string()?
-                    .is_some_and(|line| !line.is_empty() && Read::of(&line, true) == Read::Plain);
+            bare |= line
+                .string()?
+                .is_some_and(|line| !is_blank(&line) && Read::of(&line, true) == Read::Plain);
         }
-        self.components(
+        board.old = bare && self.game == 0;
+        let before = std::mem::replace(&mut self.bare, bare);
+        let result = self.components(
             lines,
             Class::Sign(board),
             encoded,
             Lane::Signs,
             &board.key(side),
-        )
+        );
+        self.bare = before;
+        result
     }
 
     /// Whether any of a component's text is bold.
@@ -2655,6 +2684,11 @@ impl Read {
             Read::Plain
         }
     }
+}
+
+/// Whether there is no component in a string that should hold one.
+fn is_blank(text: &str) -> bool {
+    text.trim().is_empty() || text == NOTHING
 }
 
 /// Whether a translation would be taken for something else where a component

@@ -32,8 +32,11 @@ export type TranslationDefaults = {
 export type SavedPreset = { roles: Partial<Record<ModelRole, string>>; fallbacks: Partial<Record<ModelRole, string[]>> };
 export type BuiltInPreset = 'cheap' | 'balanced' | 'quality' | 'local_only';
 export type PresetChoice = { built_in: BuiltInPreset } | { saved: string };
-/** What answers now: providers with a saved key, the models each ChatGPT sign-in lists, running local runners' models. */
-export type Connections = { keys: string[]; chatgpt: string[]; codex: string[]; local: [string, string[]][] };
+/** What answers now: providers with a saved key, the models each sign-in lists, running local runners' models.
+ * `claude_code_billed`: somebody pays for each of Claude Code's answers. */
+export type Connections = {
+  keys: string[]; chatgpt: string[]; codex: string[]; claude_code: string[]; claude_code_billed: boolean; local: [string, string[]][];
+};
 export type Settings = Record<ModelRole, string> & {
   /** Up to two models a role moves to, in order, when its own model's route fails. */
   fallbacks?: Partial<Record<ModelRole, string[]>>;
@@ -45,6 +48,8 @@ export type Settings = Record<ModelRole, string> & {
   approved_chat_models: string[];
   /** An OpenAI-compatible server's base URL (`custom/<model>`); only `set_custom_server` changes it. */
   custom_server: string;
+  /** The Claude Code the person picked, empty to find one; only `claude_choose` changes it. */
+  claude_path?: string;
   compact_short_batches: boolean;
   translation: TranslationDefaults;
   /** Before translating, ask moru.gg whether the pack is translated already. */
@@ -57,25 +62,66 @@ export type Settings = Record<ModelRole, string> & {
   /** Offer moru.gg's shared glossary the job's recurring terms and the readings set in review. */
   propose_terms: boolean;
   ui_locale: Locale;
+  /** The AI new translations use, when no model is named; `use_ai` changes it. */
+  ai: string;
+  preset: Preset;
+  /** How much reviewers read, when it is not the preset's own. */
+  review: ReviewDepth | null;
+  /** A finished translation goes into the game it came from. */
+  auto_apply: boolean;
+  theme: 'dark' | 'light' | 'system' | null;
+  /** The language packs are translated into; empty follows the window's. */
+  target: string;
+  /** Tell a person who looks elsewhere that a job is done or needs them. */
+  notify: boolean;
 };
+/** What the person changed and nothing else. */
+export type SettingsPatch = Partial<Omit<Settings, 'translation'>> & { translation?: Partial<TranslationDefaults> };
 export type Account = { name: string };
 export type LauncherId = 'curseforge' | 'modrinth' | 'prism' | 'multimc';
-export type LauncherRoot = { launcher: LauncherId; path: string | null; custom: boolean };
+export type LauncherRoot = { launcher: LauncherId; path: string | null; custom: boolean; problem?: string | null };
 /** `name` is the launcher's own name for the pack, else its folder name. */
-export type LauncherInstance = { id: string; launcher: LauncherId; name: string; path: string } & Omit<InstanceMetadata, 'name'>;
+export type LauncherInstance = { id: string; launcher: LauncherId; name: string; path: string; played_ms?: number | null } & Omit<InstanceMetadata, 'name'>;
 export type LauncherList = { roots: LauncherRoot[]; instances: LauncherInstance[] };
 export type InstanceMetadata = {name:string|null; version:string|null; minecraft_version:string|null; loader:string|null; icon:string|null;
   /** A Minecraft map, not a modpack. */
-  map?: boolean};
+  map?: boolean;
+  /** It came in one file: no game runs in it, and `missing_mods` of its mods are only named there. */
+  zip?: {missing_mods: number}};
+/** What is dragged over the window. A token has what was let go opened: the page never learns what it was. */
+export type DropEvent = { event: 'over' } | { event: 'left' } | { event: 'dropped'; token: string };
 export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
 export type ChatGptProfile = { id: string; label: string; active: boolean };
-/** ChatGPT by the sign-in Codex uses, which every plan includes. `expired`: ChatGPT no longer renews it. */
-export type CodexAccount = { state: 'unavailable' | 'signed_out' | 'signing_in' | 'expired' | 'connected'; email: string | null; plan: string | null };
+/** ChatGPT by the sign-in Codex uses, which every plan includes. `expired`: ChatGPT no longer renews it. `unsaved`: the
+ * renewed sign-in could not be kept and works until the app closes. */
+export type CodexAccount = {
+  state: 'unavailable' | 'signed_out' | 'signing_in' | 'expired' | 'connected'; email: string | null; plan: string | null; unsaved: boolean;
+};
 /** What the person does next: the sign-in page is open in the browser, or `code` goes in at `url`, on any device. */
 export type CodexStep = { step: 'browser' } | { step: 'device'; url: string; code: string };
+/** Claude by the Claude Code on this computer, which keeps its own sign-in. */
+export type ClaudeAccount = {
+  state: 'unavailable' | 'not_installed' | 'too_old' | 'signed_out' | 'signing_in' | 'ready' | 'failed';
+  version: string | null;
+  /** The first version moru works with. */
+  minimum: string;
+  path: string | null;
+  email: string | null;
+  organization: string | null;
+  plan: string | null;
+  /** Who pays: the person's plan, or `organization` for each answer. */
+  pays: 'plan' | 'usage' | null;
+  /** How it signed in, in Claude Code's own word. */
+  method: string | null;
+  /** Environment variables that would have picked another account; not used. */
+  ignored: string[];
+  detail: string | null;
+};
+/** Claude Code opened its sign-in page in the browser. */
+export type ClaudeStep = { step: 'browser' };
 const signInCauses = ['denied', 'timed-out', 'cancelled', 'browser', 'in-use', 'keychain', 'storage', 'network', 'unverified', 'clock',
-  'not-eligible', 'model', 'wrong-account', 'expired', 'consent', 'changed', 'busy', 'unrevoked', 'failed'] as const;
-/** Why a ChatGPT sign-in ended without an account, or its account cannot be used; `cancelled` is the person's own doing. */
+  'not-eligible', 'model', 'wrong-account', 'expired', 'consent', 'changed', 'busy', 'unrevoked', 'not-installed', 'too-old', 'failed'] as const;
+/** Why a sign-in ended without an account, or its account cannot be used; `cancelled` is the person's own doing. */
 export type SignInCause = typeof signInCauses[number];
 /** What moru suggests a model for among its provider's; `long_chat` is a chat that grows long. */
 export type ModelUse = 'translate_model' | 'lead_model' | 'long_chat' | 'review_model';
@@ -114,7 +160,6 @@ export type Job = {
   slow?: boolean;
   auto_publish: boolean;
   publication: Publication | null;
-  publication_pending: boolean;
   /** Its translation is in its instance: deleted only after undo. */
   applied: boolean;
   /** Terms offered to moru.gg's shared glossary; absent before the backend knew them. */
@@ -122,11 +167,66 @@ export type Job = {
   /** What it leaves out; null in jobs from before there was a choice. */
   scope?: Scope | null;
   left_out?: LeftOut;
-  /** How it goes on by itself; null unless a limit that lifts by itself paused it. */
-  auto_resume?: AutoResume | null;
+  now: JobNow;
+  /** Whether it goes on by itself after a limit. */
+  goes_on: boolean;
+  /** Who does what, `provider/model` each. */
+  crew: JobCrew;
+  /** What its own scan would have asked for, when that is more than the cap it holds to. */
+  over_usd: number | null;
+  quality: Quality | null;
+  /** What follows a finished translation; null before it is finished. */
+  after: After | null;
+  /** The published translation it took instead of making one. */
+  taken: { pack_id: string; url: string } | null;
+  /** It goes into its game by itself. */
+  apply: boolean;
+  /** It was finished, and its reviewers read all of it once more. */
+  again?: boolean;
+  /** What it took of a plan's limits, in percent, where its provider says: the person's own use counts too. */
+  plan_use?: PlanUse[];
   created_ms: number;
   updated_ms: number;
 };
+export type ReviewDepth = 'off' | 'flagged' | 'full';
+export type JobCrew = { translate: string; terms: string; review: string; merge: string; depth: ReviewDepth };
+/** Where a job stands. `sure`: the provider named the time. */
+export type JobNow =
+  | { state: 'queued' | 'running' | 'done' | 'stopped' }
+  | { state: 'waiting'; why: 'limit' | 'network' | 'retry'; at_ms: number; sure: boolean; error: string | null }
+  | { state: 'paused'; why: Pause['reason'] | null }
+  | { state: 'needs'; what: JobNeed; error: string | null };
+/** `unread`: rows the cap or a silent reviewer kept from being read. `kept_source`: rows left untranslated. */
+export type Quality = {
+  rows: number; read: number; unread: number; corrected: Partial<Record<FindingCategory, number>>; redone: number;
+  names: number; kept_source: number;
+};
+export type FindingCategory = 'format' | 'terminology' | 'style' | 'translation';
+export type FinishStep = 'files' | 'place' | 'share';
+export type StepView = {
+  state: 'off' | 'waiting' | 'doing' | 'done' | 'failed';
+  hold: 'game' | 'game_unsure' | 'folder' | 'network' | 'site' | 'name' | null;
+  at_ms: number | null; error: string | null;
+};
+/** `behind`: lines changed since the copy was made. */
+export type After = Record<FinishStep, StepView> & { copy: { directory: string; path: string; zip: boolean; behind?: boolean } | null };
+/** What a button that starts a run says about it. `cap_usd` holds for everything the job spends, `spent_usd` of it is
+ * spent. `asks_first`: more than a chat message may start unseen. */
+export type Quote = {
+  lines: number; pays: 'nothing' | 'plan' | 'money'; expected_usd: number | null; cap_usd: number | null;
+  spent_usd: number; unpriced: string | null; minutes: [number, number] | null; asks_first: boolean;
+};
+export type JobOffer = JobCrew & { preset: Preset; quote: Quote; slow: Quote | null };
+/** The choices a run starts with and the price its button showed; one left out is the person's usual. */
+export type Order = {
+  /** The translation of a map on moru.gg whose lines a new job keeps. */
+  keep?: string;
+  preset?: Preset; review?: ReviewDepth; apply?: boolean; share?: boolean; slow?: boolean; scope?: Scope;
+  /** The provider that takes a job over that goes on. */
+  ai?: string;
+  capUsd?: number | null; unpriced?: boolean;
+};
+export type SeenPrice = { capUsd: number | null; unpriced: boolean };
 /** `sent` terms moru.gg answered for, `accepted` of them it took, `waiting` still to go. */
 export type TermProposals = { sent: number; accepted: number; waiting: number };
 export type ProposalUpdate = { id: string; term_proposals: TermProposals | null };
@@ -142,20 +242,20 @@ export type Workspace = {
   web_origin: string | null;
   settings: Settings;
   account: Account | null;
+  /** Jobs go on with the window closed. */
+  runs_without_window: boolean;
+  /** `watch_drops` tells what is dropped on the window. */
+  takes_drops?: boolean;
 };
 export type LanguagePair = { source: string; target: string };
-/** What the start question of a new job will show it may cost: streamed, and slow (batch API) where the route has one. */
-export type StartEstimate = {
-  estimate_expected_usd?: number | null; estimate_conservative_usd?: number | null;
-  slow_expected_usd?: number | null; slow_conservative_usd?: number | null;
-  unpriced_api?: boolean; slow_unpriced_api?: boolean;
-};
 /** Where a kept line came from: a finished job, moru.gg, or an older version's folder. */
-export type PreviousPreview = StartEstimate & {
+export type PreviousPreview = {
   reused: number; translate: number;
   sources: { kind: 'job' | 'site' | 'folder'; version?: string | null; rows: number }[];
 };
-export type Scan = LanguagePair & StartEstimate & {
+export type Scan = LanguagePair & {
+  /** What translating it comes to with each preset; none without an AI. */
+  offers: JobOffer[];
   folder: string;
   files: number;
   entries: number;
@@ -212,7 +312,7 @@ export type Applied = {
   datapack: { place: 'loader'; folder: string } | { place: 'worlds'; worlds: number } | { place: 'manual' } | null;
 };
 export type ApplyState = {
-  blocked: 'not_completed' | 'example' | 'map' | 'no_instance' | 'moved' | null;
+  blocked: 'not_completed' | 'example' | 'map' | 'zip' | 'no_instance' | 'moved' | null;
   instance: string | null; game: GameState; language: string | null; can_enable: boolean;
   applied: Applied | null; other_job: boolean;
 };
@@ -269,11 +369,6 @@ export type RunResult = {
   job: Job;
   stats: Stats;
   unsupported_files: string[];
-  export: ExportResult | null;
-  export_error: string | null;
-  publication: Publication | null;
-  publication_error: string | null;
-  report_warning: string | null;
   hardcoded?: Hardcoded[];
 };
 /** A mod's display text compiled into its classes: the count and up to five short samples. */
@@ -300,24 +395,31 @@ export type TermMessage = {
   rows: number;
   ledger: number;
 };
-/** A run's pack is published; its mod packs may still be uploading (`publication.sharing`). */
-export type PublicationEvent = { event: 'publication'; publication: Publication };
 export type JobEvent =
   | { event: 'job'; job: Job; control_id: string }
+  /** What everyone on the job goes by: written just now, or by an earlier run. */
+  | ({ event: 'brief' } & Brief)
+  /** What a thing is called from here on. `before`: its name so far, if that was another; `why` in the target language. */
+  | { event: 'named'; source: string; target: string; before: string | null; why: string | null; rows: number }
   | Preparing
   | { event: 'plan'; total: number; settled: number }
   | { event: 'progress'; file: string; done: number; total: number }
   | { event: 'batch_started'; request_id: number; file: string; key: string; entries: number;
-      stage: 'translate' | 'missing' | 'refine' | 'unchanged' | 'rules'; samples: {key: string; source: string}[] }
+      stage: 'translate' | 'missing' | 'refine' | 'unchanged' | 'rules' | 'brief' | 'terms' | 'review' | 'merge' | 'redo';
+      samples: {key: string; source: string}[] }
+  /** Rows, or scenes for the review. */
+  | { event: 'stage'; stage: 'brief' | 'terms' | 'translate' | 'review' | 'redo'; done: number; total: number }
+  | { event: 'corrected'; file: string; key: string; source: string; before: string | null; after: string;
+      category: FindingCategory; reason: string | null }
   | { event: 'batch_finished'; request_id: number; status: 'success' | 'partial' | 'error' | 'cancelled';
       reason: 'validation' | 'quota' | 'credit' | 'account_refused' | 'budget' | 'transport' | 'output' | null; samples: {key: string; translated: string | null; errors: string[]}[] }
-  | { event: 'entry_done'; key: string; source: string; translated: string }
+  | { event: 'entry_done'; file: string; key: string; source: string; translated: string }
   | { event: 'entry_failed'; file: string; key: string; errors: string[] }
   | { event: 'usage'; usage: Usage }
   | { event: 'paused'; pause: Pause }
   | { event: 'term_message'; message: TermMessage }
   /** A model chain moved to its next model for the rest of the run. */
-  | { event: 'model_switched'; role: 'translate' | 'terms'; from: string; to: string; cause: 'quota' | 'auth' | 'model_gone' | 'capacity' }
+  | { event: 'model_switched'; role: 'translate' | 'terms' | 'review' | 'review_merge'; from: string; to: string; cause: 'quota' | 'auth' | 'model_gone' | 'capacity' }
   /** Slow mode's batches at the provider, and when the oldest went out (Unix ms). */
   | { event: 'remote_batches'; batches: number; since_ms: number | null }
   /** Whether calls wait for budget room: holds are out and the cap is near. */
@@ -343,8 +445,11 @@ export type ReviewRow = {
   status: EntryStatus;
   errors: string[];
   revision: number;
+  /** A person settled it. */
   reviewed: boolean;
   changed: boolean;
+  /** The job's reviewers changed it, and no person did since. */
+  corrected?: { before: string | null; category: FindingCategory; reason: string | null; model: string };
 };
 export type ReviewChange = {
   id: RowId;
@@ -362,24 +467,10 @@ export type ReviewPreview = {
   /** The glossary reading a term replacement applies. */
   term?: ReviewTerm;
 };
-export type ReviewBatch = { id: number; rows: number; undone: boolean };
+export type ReviewBatch = { id: number; rows: number; undone: boolean; by?: 'person' | 'ai' };
 export type PictureRegion = { rect: { x: number; y: number; width:number; height:number }; source: string; translation: string };
 
 export type ReviewTerm = {source:string; target:string; key_scope:string[]};
-/** What AI review found, a run's or all that was kept. `rows`: the rows a reviewer answered for, suggestion or not.
- * `switches`: the models the reviewer's chain, then the merge model's, moved to since the run before, oldest first. */
-export type AiReview = {model:string; merge_model:string|null; merge_error:string|null; rows:RowId[]; preview:ReviewPreview; findings:{id:RowId; category:'format'|'terminology'|'style'|'translation'; changed:boolean}[];
-  switches:{role:'review'|'review_merge'; from:string; to:string; cause:'quota'|'auth'|'model_gone'|'capacity'|'unconnected'}[]};
-/** A review queue under way, once it is approved: `control_id` is what `pause_job` (calls already out come back) and
- * `cancel_job` (they are dropped) take; `found` is a run that ended and was kept. */
-export type AiReviewEvent =
-  | { event: 'control'; control_id: string }
-  | { event: 'progress'; done: number; total: number; failed: number; usage: Usage }
-  | { event: 'found'; review: AiReview }
-  | { event: 'throttled'; until_ms: number | null; at_once: number };
-/** `left`: rows nothing was sent for. `stopped`: what ended the queue early; null when the person did, or nothing. */
-export type AiReviewEnd = { reviewed: number; failed: number; left: number; usage: Usage; stopped: Pause | null };
-
 /** What a file's text is for. */
 export type TextKind = 'language' | 'quests' | 'books' | 'scripts' | 'menus' | 'data' | 'world';
 /** What a job leaves out: mods by declared id, kinds of text, and scan paths, where one ending in `/` is everything
@@ -395,22 +486,61 @@ export type ScopeUnit = {
   existing: { from: 'shipped' | 'pack' | 'folder' | 'in_place'; name?: string; lines: number }[];
 };
 export type LeftOut = { files: number; lines: number };
-export type ScopePreview = StartEstimate & Pick<Scan, 'files' | 'entries' | 'existing' | 'pending'> & {
+export type ScopePreview = Pick<Scan, 'files' | 'entries' | 'existing' | 'pending' | 'offers'> & {
   scope: Scope; left_out: LeftOut; previous: PreviousPreview | null;
 };
 /** `pending`: lines a resumed run would send with this choice. */
 export type JobScope = { scope: Scope; units: ScopeUnit[]; left_out: LeftOut; pending: number };
-/** `at_ms`: when it goes on by itself (Unix ms); null while it is off or waits for the person. `probing`: the provider
- * named no time, so that is when it asks again. `needs_approval`: the run would go past what was approved, so the
- * person resumes it once. `error`: why the last try never reached the provider. */
-export type AutoResume = { on: boolean; at_ms: number | null; probing: boolean; needs_approval: boolean; error: string | null };
-/** A job going on by itself: its run from the start once a call got through, then how it ended; `waiting`: nothing
- * got through and the job waits as before. */
-export type AutoEvent =
-  | { event: 'run'; id: string; message: JobEvent | PublicationEvent }
+/** What the window hears about jobs, whoever started them. */
+export type JobsEvent =
+  | { event: 'run'; id: string; message: JobEvent }
   | { event: 'done'; id: string; result: RunResult }
-  | { event: 'failed'; id: string; error: string }
-  | { event: 'waiting'; job: Job };
+  | { event: 'failed'; job: Job; error: string }
+  | { event: 'job'; job: Job }
+  /** A file of the translation is where it is used: in the game, or in a map's copy. */
+  | { event: 'placed'; id: string; file: string }
+  /** The person asked for it from outside the window. */
+  | { event: 'open'; id: string };
+export type Storage = { folder: string; bytes: number; cache_bytes: number };
+
+/** The recipe a translation follows, by the fast and the strong model of the person's AI: the fast one does it all and
+ * reviewers read what checks flagged; the strong one settles names and reviews every line; or it does it all. */
+export type Preset = 'quick' | 'balanced' | 'best';
+/** An AI that can translate, as this computer has it. `kind`: who pays; `account`: who is signed in, or the
+ * organization that is billed. `models`: what presets use, when it is `ready`. */
+export type AiConnection = {
+  provider: string;
+  kind: 'plan' | 'key' | 'local';
+  state: 'ready' | 'signed_out' | 'expired' | 'not_installed' | 'too_old' | 'needs_consent' | 'offline' | 'failed';
+  account: string | null;
+  detail: string | null;
+  models: { fast: string; strong: string } | null;
+};
+/** A map's translation on moru.gg. `exact`: made from the very same text. `lines` of the map's `of` lines fit. */
+export type SharedMap = {
+  id: string; name: string; version: string | null; url: string; exact: boolean; lines: number; of: number; author: string | null; downloads: number;
+};
+export type PlanUse = { provider: string; session: number | null; week: number | null };
+/** What everyone who worked on a job was told about its pack. `about`, `who`, `how` and `rules` are English, for the models;
+ * `told`, `name` and `tone` say it to the person, in the target language, where the run wrote them. */
+export type Brief = { about: string; told?: string; voices: { who: string; name?: string; how: string; tone?: string }[]; rules: string[] };
+export type JobFacts = { brief: Brief | null; names: { source: string; target: string }[]; decided: number };
+/** A finished line worth showing, as a player reads it: without its codes. */
+export type Sample = { kind: TextKind; file: string; key: string; source: string; text: string; corrected: boolean };
+/** One place a map shows a row (`row` is its place in the scene): what holds it, and where. */
+export type Shown = {
+  row: number; holder: string; dimension?: string; at?: [number, number, number]; back?: boolean; file?: string; line?: number;
+  block?: { dimension: string; at: [number, number, number] }; to?: string;
+};
+export type MapScene = { id: string; kind: string; rows: { file: string; key: string }[]; shown?: Shown[] };
+/** `files`: in the order they were asked for. */
+export type ReviewPlaces = { files: { name: string | null; kind: TextKind }[]; scenes: MapScene[] };
+/** An AI that can go on with a job, and what is left at its price. */
+export type JobAi = AiConnection & { crew: JobCrew; quote: Quote };
+/** What a job waits for that only the person can put right: a price nobody showed them, the cap that was reached, the
+ * AI's credit or sign-in, a model that is gone, the pack's folder, another version of the pack, nothing left to
+ * translate, a refused batch, a full disk, or a run that failed again and again. */
+export type JobNeed = 'approval' | 'budget' | 'credit' | 'sign_in' | 'model' | 'folder' | 'version' | 'nothing' | 'batch' | 'disk' | 'trouble';
 
 /** Where a provider's API account is topped up (`billingPage`). */
 export type BillingPage = `${'anthropic' | 'deepseek' | 'google' | 'groq' | 'huggingface' | 'openai' | 'openrouter' | 'together' | 'xai' | 'zai'}_billing`;
@@ -429,7 +559,12 @@ type Commands = {
   codex_login: [{attemptId: string; device?: boolean}, CodexAccount, CodexStep];
   codex_cancel: [{attemptId: string}, CodexAccount];
   codex_logout: [Empty, CodexAccount];
-  open_provider_page: [{page:'anthropic_console' | 'chatgpt_usage' | 'codex_device' | BillingPage}, null];
+  claude_account: [Empty, ClaudeAccount];
+  claude_login: [{attemptId: string}, ClaudeAccount, ClaudeStep?];
+  claude_cancel: [{attemptId: string}, ClaudeAccount];
+  /** The person points at the program; `reset` looks for one again. */
+  claude_choose: [{reset: boolean}, ClaudeAccount];
+  open_provider_page: [{page:'anthropic_console' | 'chatgpt_usage' | 'claude_code_install' | 'codex_device' | BillingPage}, null];
   toolbox_catalog: [Empty, ToolSpec[]];
   toolbox_pick: [{id: string; field: string; asFolder?: boolean}, ToolPickerResult | null];
   toolbox_run: [{runId: string; id: string; values: Record<string, unknown>; stdin: string | null}, ToolResult, ToolEvent];
@@ -442,7 +577,10 @@ type Commands = {
   choose_launcher_root: [{launcher: LauncherId; reset: boolean}, LauncherList];
   select_launcher_instance: [{id: string}, string];
   selected_instance: [Empty, InstanceMetadata | null];
-  scan_selected: [LanguagePair, Scan];
+  /** The language the open pack is written in; null where its files do not say. */
+  pack_language: [Empty, string | null];
+  scan_selected: [LanguagePair, Scan, { done: number; total: number | null; found: Partial<Record<TextKind, number>> }?];
+  cancel_scan: [Empty, null];
   picture_list: [Empty, {path:string; asset:string}[]];
   picture_open: [{path:string}, {id:string; width:number; height:number; png:string}];
   picture_analyze: [{id:string; model:string; source:string; target:string}, PictureRegion[]];
@@ -450,9 +588,10 @@ type Commands = {
   picture_save: [{id:string; token:string},string|null];
   /** Attaches a map like a modpack folder: a world folder, or with `zip` the zip it is shared as. */
   choose_map: [{ zip: boolean }, string | null];
+  open_dropped: [{ token: string }, string];
   /** Asks for a folder and saves the job's translated map in it under a name of its own. */
   export_map: [JobArg & { zip: boolean }, MapCopy | null];
-  save_settings: [{ settings: Settings }, Settings];
+  patch_settings: [{ patch: SettingsPatch }, Settings];
   set_provider_key: [{ provider: string; key: string }, null];
   /** `key`: absent keeps the saved one, empty removes it. An empty `url` forgets the server. */
   set_custom_server: [{ url: string; key?: string | null }, Settings];
@@ -463,8 +602,37 @@ type Commands = {
   apply_model_preset: [{ preset: PresetChoice; roles: ModelRole[] | null }, { settings: Settings; kept: ModelRole[] }];
   save_model_preset: [{ name: string }, Settings];
   delete_model_preset: [{ name: string }, Settings];
-  start_job: [LanguagePair & { allowUpload: boolean; slow?: boolean; scope?: Scope }, RunResult, JobEvent | PublicationEvent];
-  resume_job: [JobArg & { allowUpload: boolean }, RunResult, JobEvent | PublicationEvent];
+  /** Starting is the approval: the run goes on by itself and speaks through `watch_jobs`. */
+  start_job: [LanguagePair & { order: Order }, Job];
+  resume_job: [JobArg & { order: Order }, Job];
+  /** Read a finished translation over again. */
+  review_job: [JobArg & { order: Order }, Job];
+  job_quote: [JobArg & { scope: Scope | null; review: boolean }, Quote];
+  /** The mod each of `files` is of and what its text is for, and a map's scenes. */
+  review_places: [JobArg & { files: string[] }, ReviewPlaces];
+  job_facts: [JobArg, JobFacts];
+  job_samples: [JobArg, Sample[]];
+  /** Who else here can go on with a job that stopped. */
+  job_ais: [JobArg, JobAi[]];
+  /** `gameClosed`: the person's own word. */
+  take_step: [JobArg & { step: FinishStep; gameClosed: boolean }, Job];
+  relocate_job: [JobArg, Job | null];
+  /** The best translation moru.gg has for the chosen map. */
+  shared_map: [LanguagePair, SharedMap | null];
+  take_map: [LanguagePair & { id: string; url: string }, Job];
+  /** Answers once another window watches instead. */
+  watch_jobs: [Empty, null, JobsEvent];
+  watch_drops: [Empty, null, DropEvent];
+  ai_connections: [Empty, AiConnection[]];
+  use_ai: [{ provider: string }, Settings];
+  play_options: [JobArg, 'start' | 'open' | null];
+  play: [JobArg, null];
+  shared_packs: [{ target: string }, null, { id: string; shared: ExistingTranslation | null }];
+  take_existing: [LanguagePair & { packId: string }, Job, { step: 'download' | 'applying' }];
+  storage: [Empty, Storage];
+  clear_cache: [Empty, Storage];
+  open_data_folder: [Empty, null];
+  open_logs: [Empty, null];
   pause_job: [JobArg, null];
   cancel_job: [JobArg, null];
   /** `id` is the run's control id, like `pause_job`'s. */
@@ -472,18 +640,13 @@ type Commands = {
   review_rows: [JobArg & { filter: ReviewFilter }, ReviewRow[]];
   review_replace: [JobArg & { filter: ReviewFilter; find: string; replacement: string; rows: RowId[] | null }, ReviewPreview];
   review_edit: [JobArg & { edits: { id: RowId; text: string }[] }, ReviewPreview];
-  review_retranslate: [JobArg & { rows: RowId[] }, ReviewPreview, RetranslateEvent];
+  retranslate_quote: [JobArg & { rows: RowId[] }, Quote];
+  review_retranslate: [JobArg & { rows: RowId[]; price: SeenPrice }, ReviewPreview, RetranslateEvent?];
   review_commit: [JobArg & { preview: ReviewPreview; rows: RowId[] }, ReviewBatch];
   review_batches: [JobArg, ReviewBatch[]];
   review_undo: [JobArg & { batch: number }, ReviewBatch];
   review_terms: [JobArg & {query:string}, ReviewTerm[]];
   review_term_replace: [JobArg & {term:ReviewTerm;find:string;rows:RowId[]|null}, ReviewPreview];
-  /** The whole queue under one approval. `rows: null`: every failed or warning row nobody has looked at. */
-  review_ai: [JobArg & { rows: RowId[] | null }, AiReviewEnd, AiReviewEvent];
-  /** What reviews found and kept, for the rows still as they were read. */
-  review_ai_saved: [JobArg, AiReview | null];
-  /** Drops the suggestions for `rows`, which still count as read; answers with the ones left. */
-  review_ai_dismiss: [JobArg & { rows: RowId[] }, AiReview | null];
   export_manifest: [JobArg, ExportResult | null];
   refresh_export: [JobArg, ExportResult | null];
   export_job: [JobArg & { options?: ExportOptions }, ExportResult | null];
@@ -500,7 +663,6 @@ type Commands = {
   term_candidates: [JobArg & { terms: string[] }, TermCandidates[]];
   send_term_proposals: [Empty, ProposalUpdate[]];
   save_job_log: [JobArg, boolean];
-  publish_job: [JobArg, Publication];
   await_mod_share: [JobArg, Publication | null];
   login_web: [{attemptId: string}, Account | null];
   cancel_web_login: [{attemptId: string}, null];
@@ -511,7 +673,7 @@ type Commands = {
   existing_translation: [{ folder: string; target: string }, ExistingTranslation | null];
   open_existing: [{ packId: string; url: string }, null];
   /** Lines an earlier version's translation would keep for the checked pack; null when none. */
-  previous_translation: [{ folder: string; source: string; target: string }, PreviousPreview | null];
+  previous_translation: [{ folder: string; source: string; target: string }, ScopePreview | null];
   /** `state`: what the window shows of this conversation, sent to the model as data. */
   /** `turn`: this message's id, which `chat_cancel` stops. */
   chat: [{ text: string; id: string | null; state: unknown; turn: string }, { id: string; usage: (Omit<Usage, 'cost'> & { role: string; cost: number | null })[] }, ChatEvent];
@@ -522,22 +684,25 @@ type Commands = {
   /** Restarts into the new version; while work runs it returns what it waits for. */
   update_install: [Empty, UpdateView];
   /** The attached pack's numbers with `scope` left out of it. */
-  scope_preview: [LanguagePair & { scope: Scope }, ScopePreview];
+  scope_preview: [LanguagePair & { scope: Scope; shared?: string | null }, ScopePreview];
   /** The pack of a job that is not running, by mod and kind. */
   job_scope: [JobArg, JobScope];
-  /** For the job's next run: a finished job waits for it, paused. */
+  /** For the job's next run; a finished job stays finished, and rejects what needs a run of its own. */
   set_job_scope: [JobArg & { scope: Scope }, Job];
   /** `on: null` follows the settings. */
   set_auto_resume: [JobArg & { on: boolean | null }, Job];
-  /** Answers once another window watches instead. */
-  watch_auto_resume: [Empty, null, AutoEvent];
 };
 
 type Cmd = keyof Commands;
-type EventFor<C extends Cmd> = Commands[C] extends [unknown, unknown, infer Message] ? Message : never;
+type EventFor<C extends Cmd> = Commands[C]['length'] extends 2 ? never
+  : Commands[C] extends [unknown, unknown, (infer Message)?] ? Message : never;
+/** The app turns down a call without the listener its command has, unless the command's event is optional (`Event?`). */
+type Listener<C extends Cmd> = Commands[C]['length'] extends 2 ? []
+  : Commands[C] extends [unknown, unknown, unknown] ? [onEvent: (event: EventFor<C>) => void]
+    : [onEvent?: (event: EventFor<C>) => void];
 export interface DesktopClient {
   readonly kind: 'native' | 'bridge' | 'offline';
-  call<C extends Cmd>(command: C, args: Commands[C][0], onEvent?: (event: EventFor<C>) => void): Promise<Commands[C][1]>;
+  call<C extends Cmd>(command: C, args: Commands[C][0], ...listener: Listener<C>): Promise<Commands[C][1]>;
 }
 
 const native: DesktopClient = {
@@ -573,7 +738,7 @@ const bridge: DesktopClient = {
       const connectTimeout = setTimeout(() => finish({ error: new Error('Desktop bridge did not connect.') }), 5_000);
       socket.onopen = () => {
         clearTimeout(connectTimeout);
-        socket.send(JSON.stringify({ command, args }));
+        socket.send(JSON.stringify({ command, args, listens: callback !== undefined }));
       };
       socket.onmessage = ({ data }) => {
         try {
@@ -615,10 +780,15 @@ export function errorDetail(error: unknown): string {
   return errorText(error).replace(accountCode, '');
 }
 
-/** Why a ChatGPT sign-in, or a call that needed its account, failed; null when `error` names no cause. */
+/** Why a sign-in, or a call that needed its account, failed; null when `error` names no cause. */
 export function signInCause(error: unknown): SignInCause | null {
   const code = accountCode.exec(errorText(error))?.[1] as SignInCause | undefined;
   return code && code !== 'failed' ? code : null;
+}
+
+/** Whether a key was refused because it is a Claude sign-in's token. */
+export function isClaudeToken(error: unknown): boolean {
+  return errorText(error).startsWith('claude-token: ');
 }
 
 export function basename(path: string): string {

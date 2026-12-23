@@ -321,7 +321,7 @@ impl Slots {
     }
 
     fn body(&mut self, kind: Kind, range: Range<usize>, markdown: &str) {
-        let source = protect_inline(markdown);
+        let source = protect_inline(markdown, 0);
         if !readable(&source) {
             return;
         }
@@ -749,9 +749,14 @@ static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
 static ENTITY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"&#(\d{1,7});").expect("entity pattern"));
 
+/// A link in the text of a link is none in Markdown, and more of them than
+/// this are no one's text.
+const MAX_LINKS: usize = 8;
+
 /// Markdown prose with code, images, tags and expressions as single
 /// protected tags, and links as `<md-link>` around their translatable text.
-fn protect_inline(markdown: &str) -> String {
+/// `links`: how many links this is the text of.
+fn protect_inline(markdown: &str, links: usize) -> String {
     let bytes = markdown.as_bytes();
     let mut out = String::with_capacity(markdown.len());
     let mut plain = 0;
@@ -776,8 +781,11 @@ fn protect_inline(markdown: &str) -> String {
                 link_end(markdown, at + 1).map(|(_, end)| (end, keep(&markdown[at..end])))
             }
             b'[' => link_end(markdown, at).map(|(label, end)| {
+                if links == MAX_LINKS {
+                    return (end, keep(&markdown[at..end]));
+                }
                 let target = &markdown[label.end + 2..end - 1];
-                let text = protect_inline(&markdown[label]);
+                let text = protect_inline(&markdown[label], links + 1);
                 let link = format!("{LINK_OPEN}{}\">{text}{LINK_CLOSE}", escape(target));
                 (end, Cow::Owned(link))
             }),

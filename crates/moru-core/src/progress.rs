@@ -53,13 +53,6 @@ pub enum ScanPhase {
     Overlay,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScanProgress {
-    pub phase: ScanPhase,
-    pub done: usize,
-    pub total: Option<usize>,
-}
-
 /// What is being done to a map that gets a shared translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyStep {
@@ -77,6 +70,8 @@ pub(crate) trait Observer: Sync {
         Ok(())
     }
     fn begin(&self, _phase: ScanPhase, _total: Option<usize>) {}
+    #[cfg(feature = "native")]
+    fn found(&self, _read: &[crate::scanner::TranslationFile]) {}
     fn advance(&self) {}
     /// How many bytes of a map a step has behind it.
     fn done(&self, _step: CopyStep, _bytes: u64, _of: u64) {}

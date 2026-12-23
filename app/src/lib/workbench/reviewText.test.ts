@@ -127,3 +127,26 @@ test('a failed answer is shown and edited with the source literals', () => {
   expect(shownText({ status: 'passed', source_text: 'A {{B}}', translated_text: '가 {{B}}' })).toBe('가 {{B}}');
   expect(shownText({ status: 'failed', source_text: 'Hold', translated_text: null })).toBeNull();
 });
+
+test('every quality flaw kind localizes cleanly in all four languages', () => {
+  const samples = [
+    ["Translated another way elsewhere: 'Iron Blade'", 'flawUneven'],
+    ["Left untranslated: 'Mira won't meet you twice'", 'flawUntranslated'],
+    ["Written in another language: '打开'", 'flawScript'],
+    ["Missing or changed value: '4'", 'flawValue'],
+    ['Much shorter than its source: something is left out', 'flawShort'],
+    ['Much longer than its source: something is added', 'flawLong'],
+    ["'Pale Ink' is there twice and once in the source", 'flawRepeated'],
+    ["Changes its tone within one text: '해요' and '해라'", 'flawRegister'],
+    ["Wrong particle: '검을를'", 'flawGrammar'],
+    ["The game cannot read '%q'", 'unreadableFormat'],
+  ] as const;
+  for (const locale of ['ko', 'en', 'ja', 'zh-CN'] as const) {
+    const t = reviewCopy(locale);
+    for (const [raw, key] of samples) {
+      const out = diagnostic(raw, t);
+      expect(out, `${locale}: ${raw}`).not.toBeNull();
+      expect(out).toContain(t[key]);
+    }
+  }
+});

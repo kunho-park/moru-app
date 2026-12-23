@@ -13,16 +13,18 @@ use moru_core::output::{self, FileOutput, OutputConfig, RowRule, mcmeta};
 use moru_core::scanner::{Scanner, minecraft_version, mod_category};
 use moru_core::text::{one_line, prefix};
 use moru_core::world;
-use moru_translate::job::RESULT_FILE;
+use moru_translate::job::{ModelUsage, RESULT_FILE};
 use moru_translate::review::{Review, ReviewFilter, Withheld};
 use moru_translate::scope::{self, FileWork};
 use moru_translate::{
-    EntryStatus, JobDir, JobRecord, LaneFile, Stats, UsageTotals, glossary_version, lane_files,
+    EntryStatus, JobDir, JobRecord, LaneFile, Quality, Role, Stats, UsageTotals, glossary_version,
+    lane_files,
 };
 use moru_web_client::{
-    CancellationToken, CostStats, FileStats, ModBatchMetadata, ModBatchUpload, ModFiles, ModUpload,
-    Operation, PackFiles, PackMetadata, PackReceipt, PackStats, PackUpload, PublicModel, RoleStats,
-    RunStats, StatsRole, StatsV2, StringStats, WebClient, WebError,
+    AiReviewStats, CancellationToken, CostStats, FileStats, ModBatchMetadata, ModBatchUpload,
+    ModFiles, ModUpload, Operation, PackFiles, PackMetadata, PackReceipt, PackStats, PackUpload,
+    PublicModel, ReviewStats, RoleStats, RunStats, StatsRole, StatsV2, StringStats, WebClient,
+    WebError,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::{Builder, TempDir};
@@ -315,16 +317,13 @@ fn prepare(
     let record = &job.record;
     let root = Path::new(&record.modpack);
     if record.options.map {
-        return Err(if publish.is_some() {
-            "moru.gg takes translations of modpacks, not of maps. Save a translated copy instead."
-        } else {
-            "This job translates a map. Save a translated copy of it instead."
-        }
-        .into());
+        return Err("This job translates a map. Save a translated copy of it instead.".into());
     }
+    // A job from before the pack's own files could be read for it knows no
+    // version to compare.
     if publish.is_some()
-        && minecraft_version::detect(root)
-            .is_some_and(|version| Some(&version) != record.options.minecraft_version.as_ref())
+        && let Some(translated) = &record.options.minecraft_version
+        && minecraft_version::detect(root).is_some_and(|version| version != *translated)
     {
         return Err(
             "The Minecraft version has changed. Translate the updated pack before publishing."
@@ -558,7 +557,7 @@ fn prepare(
         let mut roles = Vec::new();
         let (mut usage, mut cost) = (UsageTotals::default(), None);
         let attempts = job.checkpoint.usage_by_model().map_err(err)?;
-        for (role, name, spent) in spent_by_model(record, attempts) {
+        for (role, name, spent) in spent_by_role(record, attempts) {
             usage.add(&spent);
             let priced = list_price(&name, &spent);
             if let Some(priced) = priced {
@@ -601,6 +600,7 @@ fn prepare(
                 overrides_folders: folders.into_iter().collect(),
                 ..Default::default()
             }),
+            review: ai_review(job)?,
             run: Some(RunStats {
                 lanes_max: Some(record.options.max_concurrent as u64),
                 ..Default::default()
@@ -631,16 +631,42 @@ fn prepare(
     })
 }
 
-/// The job's calls by the model each went to, with its role: a fallback's
-/// count for the fallback. A model only the term chain names is the term
-/// model's; every other one translates. Calls the journal names no model
-/// for are the job's model's: attempts journaled before they named it, and
-/// slow-mode batches, which only a chain's first model sends. Its row comes
-/// first, since the site takes the first translation row as the pack's
-/// model.
-fn spent_by_model(
+/// What the job's own reviewers changed and nobody took back; `None` for a
+/// job they never read.
+fn ai_review(job: &JobDir) -> Result<Option<ReviewStats>, String> {
+    let quality = Quality::load(job).map_err(err)?;
+    if quality.is_none_or(|quality| quality.read == 0) {
+        return Ok(None);
+    }
+    let mut by_kind: BTreeMap<String, u64> = BTreeMap::new();
+    for row in Review::new(job).list(ReviewFilter::All).map_err(err)? {
+        if let Some(correction) = row.corrected {
+            let kind = serde_json::to_value(correction.category).map_err(err)?;
+            let kind = kind.as_str().unwrap_or_default().to_owned();
+            *by_kind.entry(kind).or_default() += 1;
+        }
+    }
+    Ok(Some(ReviewStats {
+        ai_review: Some(AiReviewStats {
+            requested: Some(true),
+            applied: Some(by_kind.values().sum()),
+            by_kind,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }))
+}
+
+/// The job's calls by role and the model each went to: a fallback's count
+/// for the fallback. Attempts journaled before they said their role are the
+/// term model's when only its chain names their model, and translations
+/// otherwise. Calls the journal names no model for are the job's model's:
+/// attempts journaled before they named it, and slow-mode batches, which
+/// only a chain's first model sends. Its row comes first, since the site
+/// takes the first translation row as the pack's model.
+fn spent_by_role(
     record: &JobRecord,
-    attempts: Vec<(Option<String>, UsageTotals)>,
+    attempts: Vec<ModelUsage>,
 ) -> Vec<(StatsRole, String, UsageTotals)> {
     let options = &record.options;
     let translates =
@@ -649,29 +675,68 @@ fn spent_by_model(
         options.terms_model.as_deref() == Some(model)
             || options.terms_fallbacks.iter().any(|f| f.model == model)
     };
-    let mut models = vec![(record.model.clone(), UsageTotals::default())];
+    let mut spent = vec![(
+        Role::Translate,
+        record.model.clone(),
+        UsageTotals::default(),
+    )];
     let mut journaled = UsageTotals::default();
-    for (model, usage) in attempts {
+    for ModelUsage { model, role, usage } in attempts {
         journaled.add(&usage);
         let model = model.unwrap_or_else(|| record.model.clone());
-        match models.iter_mut().find(|(name, _)| *name == model) {
-            Some((_, total)) => total.add(&usage),
-            None => models.push((model, usage)),
+        let role = role.unwrap_or(if !translates(&model) && terms(&model) {
+            Role::Terms
+        } else {
+            Role::Translate
+        });
+        match spent
+            .iter_mut()
+            .find(|(of, name, _)| *of == role && *name == model)
+        {
+            Some((_, _, total)) => total.add(&usage),
+            None => spent.push((role, model, usage)),
         }
     }
     // What the record counts beyond the attempts: the slow-mode batches.
-    models[0].1.add(&record.usage.since(&journaled));
-    models
+    spent[0].2.add(&record.usage.since(&journaled));
+    spent
         .into_iter()
-        .map(|(model, usage)| {
-            let role = if !translates(&model) && terms(&model) {
-                StatsRole::Terms
-            } else {
-                StatsRole::Translate
+        .map(|(role, model, usage)| {
+            let role = match role {
+                Role::Translate => StatsRole::Translate,
+                Role::Terms => StatsRole::Terms,
+                Role::Review => StatsRole::Review,
+                Role::Merge => StatsRole::ReviewMerge,
             };
             (role, model, usage)
         })
         .collect()
+}
+
+/// The job in `root` whose publication was `approved`, as it was then.
+pub(crate) fn still_approved(root: &Path, approved: &JobRecord) -> Result<JobDir, String> {
+    let job = JobDir::open(root, &approved.id).map_err(err)?;
+    let source = Path::new(&approved.modpack);
+    if job.record != *approved || source.canonicalize().map_err(err)? != source {
+        return Err("The job or its source changed after publication was approved.".into());
+    }
+    if job.dir.join("toolbox-mock").try_exists().map_err(err)?
+        || job.dir.join("example").try_exists().map_err(err)?
+    {
+        return Err("Tutorial and scripted test jobs cannot be published.".into());
+    }
+    Ok(job)
+}
+
+/// What all the job's calls come to at public API prices; `None` when none
+/// of its models has one.
+pub(crate) fn listed_cost(job: &JobDir) -> Result<Option<f64>, String> {
+    let attempts = job.checkpoint.usage_by_model().map_err(err)?;
+    let spent = spent_by_role(&job.record, attempts);
+    let priced = spent
+        .iter()
+        .filter_map(|(_, model, spent)| list_price(model, spent));
+    Ok(priced.reduce(|sum, usd| sum + usd))
 }
 
 /// What the calls to `provider/model` come to at its public API price, the
@@ -1195,15 +1260,15 @@ impl PublishError {
         match self {
             Self::Upload(
                 WebError::Cancelled
-                | WebError::Timeout(Operation::RegisterPack)
-                | WebError::Network(Operation::RegisterPack)
+                | WebError::Timeout(Operation::RegisterPack | Operation::RegisterMap)
+                | WebError::Network(Operation::RegisterPack | Operation::RegisterMap)
                 | WebError::Protocol {
-                    operation: Operation::RegisterPack,
+                    operation: Operation::RegisterPack | Operation::RegisterMap,
                     ..
                 },
             ) => true,
             Self::Upload(WebError::Http {
-                operation: Operation::RegisterPack,
+                operation: Operation::RegisterPack | Operation::RegisterMap,
                 status,
                 ..
             }) => !matches!(*status, 400 | 401 | 403 | 429),
@@ -1263,16 +1328,7 @@ pub async fn publish_job(
         .ok_or_else(|| "invalid job directory".to_owned())?
         .to_owned();
     let staging = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let job = JobDir::open(&root, &approved.id).map_err(err)?;
-        let source = Path::new(&approved.modpack);
-        if job.record != approved || source.canonicalize().map_err(err)? != source {
-            return Err("The job or its source changed after publication was approved.".into());
-        }
-        if job.dir.join("toolbox-mock").try_exists().map_err(err)?
-            || job.dir.join("example").try_exists().map_err(err)?
-        {
-            return Err("Tutorial and scripted test jobs cannot be published.".into());
-        }
+        let job = still_approved(&root, &approved)?;
         let dir = TempDir::new().map_err(err)?;
         // Upload slots go by kind; the staged files share the export names.
         let names = Names::new(
@@ -2126,6 +2182,43 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_on_another_game_version_is_not_published_unless_the_job_never_knew_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = installable_job(&temp, true);
+        fs::write(
+            Path::new(&job.record.modpack).join("manifest.json"),
+            br#"{"manifestType":"minecraftModpack","minecraft":{"version":"1.21.1"}}"#,
+        )
+        .unwrap();
+        let publish = |job: &JobDir| {
+            let mut metadata = PackMetadata {
+                modpack_name: "Fixture".into(),
+                ..PackMetadata::default()
+            };
+            let options = ManualExportOptions::default();
+            prepare(
+                job,
+                temp.path(),
+                Some(&mut metadata),
+                options,
+                &names(),
+                None,
+            )
+            .map(|_| ())
+        };
+        job.record.options.minecraft_version = Some("1.20.1".into());
+        assert!(
+            publish(&job)
+                .unwrap_err()
+                .contains("Minecraft version has changed")
+        );
+        // 2.0 could not read every launcher's files, so this is news to the
+        // job and not a change of the pack.
+        job.record.options.minecraft_version = None;
+        assert_eq!(publish(&job), Ok(()));
+    }
+
+    #[test]
     fn newly_unsupported_saved_rows_and_all_excluded_jobs_cannot_publish() {
         let temp = tempfile::tempdir().unwrap();
         let job = installable_job(&temp, true);
@@ -2149,13 +2242,6 @@ mod tests {
         metadata.modpack_version = Some(r"C:\Users\local\instance".into());
         assert!(publish(&mut metadata).contains("not a local path"));
         metadata.modpack_version = None;
-        fs::write(
-            root.join("manifest.json"),
-            br#"{"manifestType":"minecraftModpack","minecraft":{"version":"1.21.1"}}"#,
-        )
-        .unwrap();
-        assert!(publish(&mut metadata).contains("Minecraft version has changed"));
-        fs::remove_file(root.join("manifest.json")).unwrap();
         fs::write(
             root.join("mods/both.jar"),
             write_zip(&[EXCLUDED_BOOK]).unwrap(),

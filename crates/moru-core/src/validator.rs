@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use regex::Regex;
 
-use crate::placeholder::{self, JAVA_CONVERSIONS, MC_COLOR_CODE};
+use crate::placeholder::{self, JAVA_CONVERSIONS, MC_COLOR};
 
 const MAX_LENGTH_RATIO: f64 = 3.0;
 const MIN_LENGTH_RATIO: f64 = 0.2;
@@ -21,9 +21,8 @@ static JAVA_FORMAT_RE: LazyLock<Regex> =
     LazyLock::new(|| compile(&format!(r"%(?:\d+\$)?[{JAVA_CONVERSIONS}]")));
 static NUMBERED_FORMAT_RE: LazyLock<Regex> =
     LazyLock::new(|| compile(&format!(r"%(\d+)\$[{JAVA_CONVERSIONS}]")));
-static SECTION_COLOR_RE: LazyLock<Regex> = LazyLock::new(|| compile(&format!("§{MC_COLOR_CODE}")));
-static AMPERSAND_COLOR_RE: LazyLock<Regex> =
-    LazyLock::new(|| compile(&format!("&{MC_COLOR_CODE}")));
+static SECTION_COLOR_RE: LazyLock<Regex> = LazyLock::new(|| compile(&format!("§{MC_COLOR}")));
+static AMPERSAND_COLOR_RE: LazyLock<Regex> = LazyLock::new(|| compile(&format!("&{MC_COLOR}")));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -235,8 +234,11 @@ impl Validator {
                 ));
             }
             check_placeholder_tokens(&mut issues, key, out);
-            check_placeholders(&mut issues, key, src, out);
-            check_color_codes(&mut issues, key, src, out);
+            {
+                let (src, out) = placeholder::without_letter_colours(src, out);
+                check_placeholders(&mut issues, key, &src, &out);
+                check_color_codes(&mut issues, key, &src, &out);
+            }
             check_length_ratio(&mut issues, key, src, out);
             if let Some(glossary) = &self.glossary {
                 check_glossary(&mut issues, glossary, key, src, out);
@@ -304,15 +306,38 @@ fn check_placeholders(issues: &mut Vec<Issue>, key: &str, src: &str, out: &str) 
             ));
         }
     }
+    if let Some(sign) = placeholder::unreadable_format(src, out) {
+        issues.push(issue(
+            IssueType::PlaceholderCount,
+            Severity::Error,
+            key,
+            format!("The game cannot read '{sign}'"),
+            Some(src),
+            Some(out),
+            Some("Write the percent sign in words".to_owned()),
+        ));
+    }
     if JAVA_FORMAT_RE.is_match(src) && JAVA_FORMAT_RE.is_match(out) {
-        let numbered = |text| -> Vec<String> {
-            NUMBERED_FORMAT_RE
-                .captures_iter(text)
-                .map(|c| c[1].to_owned())
-                .collect()
+        // The values a text shows by their numbers; an unnumbered one is the
+        // next. Numbers exist so that a translation can show them in another
+        // order, but each as often.
+        let values = |text| -> Vec<u32> {
+            let mut next = 0;
+            let mut values: Vec<u32> = JAVA_FORMAT_RE
+                .find_iter(text)
+                .map(|found| match NUMBERED_FORMAT_RE.captures(found.as_str()) {
+                    Some(number) => number[1].parse().unwrap_or(0),
+                    None => {
+                        next += 1;
+                        next
+                    }
+                })
+                .collect();
+            values.sort_unstable();
+            values
         };
-        if numbered(src) != numbered(out) {
-            // Indexed specifiers exist so translations can reorder them.
+        let (had, has) = (values(src), values(out));
+        if had.len() == has.len() && had != has {
             issues.push(issue(
                 IssueType::PlaceholderOrder,
                 Severity::Warning,

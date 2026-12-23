@@ -849,7 +849,9 @@ fn typing<'f>(
     let bare = wholes.clone().find(|at| cursor(&texts[*at]).is_empty());
     let whole = *bare.or(wholes.next())?;
     let all = text(&whole);
-    let ends: BTreeSet<usize> = run.iter().map(|at| text(at).len()).collect();
+    // What was typed and taken back again is no part of it.
+    let parts = run.iter().map(text).filter(|part| all.starts_with(part));
+    let ends: BTreeSet<usize> = parts.map(str::len).collect();
     let first = *ends.first()?;
     let grown: Vec<&str> = ends
         .iter()

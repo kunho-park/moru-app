@@ -2,24 +2,27 @@
 //! term agent that answers them while the waves run, and the reconcile pass
 //! that brings the rows in line with the final ledger.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io;
 use std::sync::Mutex;
 
-use moru_core::batching::Entries;
-use serde_json::{Value, json};
+use indexmap::IndexMap;
+use moru_core::quality::{Mention, mention, says};
 
-use super::{Bindings, Lane, Prepared, Wave};
-use crate::budget::RunModel;
+use super::waves::{At, Layout};
+use super::{Bindings, Lane, LaneEvent, Prepared, Wave};
+use crate::answer;
+use crate::budget::{Role, RunModel};
 use crate::graph::TranslationGraph;
-use crate::job::{LedgerCall, Pause, PauseReason, source_digest};
+use crate::job::{LedgerCall, Pause, PauseReason};
 use crate::model::{self, TranslationModel};
-use crate::prompt::{self, AnswerInputs, Messages};
-use crate::slow::SlowTask;
+use crate::prompt::{self, Messages, QuestionsAsk};
 use crate::terms::desk::{Question, Raised, Row, Wait, kind_of};
 use crate::terms::{
     self, LedgerEntry, MAX_RECONCILE_ROWS, MessageKind, Recipient, Sender, TermLog, TermMessage,
 };
+use crate::throttle::{self, Dropped};
 use crate::translator::{CallError, classify};
 
 impl<'a> Lane<'a> {
@@ -30,7 +33,7 @@ impl<'a> Lane<'a> {
         model: Option<&'a dyn TranslationModel>,
         log: Option<&'a TermLog>,
     ) -> Self {
-        self.term_model = model.map(|model| RunModel::new(model, self.control));
+        self.term_model = model.map(|model| RunModel::new(model, Role::Terms, self.control));
         self.term_log = log;
         self.next_message = Mutex::new(log.map_or(1, TermLog::next_id));
         self
@@ -60,12 +63,14 @@ impl<'a> Lane<'a> {
             .terms
             .known(self.pair())
             .map_or(&[][..], |index| index.rules());
-        let pending = prepared.iter().flat_map(|file| {
+        // A resumed run's rows count: nobody may have asked about them yet.
+        let rows = prepared.iter().flat_map(|file| {
             file.to_translate
                 .keys()
+                .chain(file.translated.keys())
                 .map(move |key| (key.as_str(), file.source[key].as_str()))
         });
-        let mined = terms::curate::mine(pending, known, self.probe("graph"))?;
+        let mined = terms::curate::mine(&self.pair().source, rows, known, self.probe("graph"))?;
         self.desk.watch(&mined);
         for (index, file) in prepared.iter().enumerate() {
             let rows: Vec<Row<'_>> = file
@@ -74,7 +79,7 @@ impl<'a> Lane<'a> {
                 .map(|(key, text)| {
                     let protected = &file.protected[key];
                     Row {
-                        file: &file.rel,
+                        file: file.rel,
                         key,
                         source: &file.source[key],
                         protected: &protected.protected,
@@ -96,7 +101,7 @@ impl<'a> Lane<'a> {
                 &Sender::Checker,
                 batch,
                 0,
-                &self.pair().target,
+                self.pair(),
                 &|key, term| self.base_reading(key, term),
                 false,
                 &|_, _| Ok(()),
@@ -140,7 +145,7 @@ impl<'a> Lane<'a> {
             .iter()
             .filter_map(|(key, raw)| {
                 Some(Row {
-                    file: &file.rel,
+                    file: file.rel,
                     key,
                     source: &file.source[key],
                     protected: &file.protected[key].protected,
@@ -152,7 +157,7 @@ impl<'a> Lane<'a> {
         let from = match request {
             Some(request_id) => Sender::Lane {
                 request_id,
-                file: file.rel.clone(),
+                file: file.rel.to_owned(),
             },
             None => Sender::Checker,
         };
@@ -161,7 +166,7 @@ impl<'a> Lane<'a> {
             &from,
             request.unwrap_or(0),
             seen,
-            &self.pair().target,
+            self.pair(),
             &|key, term| self.base_reading(key, term),
             true,
             &|call, entries| self.record_ledger(call, entries),
@@ -285,19 +290,21 @@ impl<'a> Lane<'a> {
             return false;
         };
         let ledger = self.desk.view();
-        let asked_terms: Entries = asked
+        let terms: Vec<(&str, &str)> = asked
             .iter()
-            .enumerate()
-            .map(|(index, question)| (index.to_string(), question.term.clone()))
+            .map(|question| {
+                let key = question.rows.first().map_or("", |(_, key)| key.as_str());
+                (key, question.term.as_str())
+            })
             .collect();
-        let decisions = self
-            .glossary_text(&asked_terms, &asked_terms, &Bindings::default(), &ledger)
+        let (decided, _) = self
+            .names_for(&terms, &Bindings::default(), &ledger)
             .unwrap_or_default();
-        let questions = questions_json(&asked);
-        let messages = prompt::answer(&AnswerInputs {
-            questions: &questions,
-            decisions: &decisions,
-            target_lang: &self.pair().target,
+        let messages = prompt::questions(&QuestionsAsk {
+            source: &self.pair().source,
+            target: &self.pair().target,
+            decided: &decided,
+            questions: &listed(&asked),
         });
         let mut permit = tokio::select! {
             permit = self.limiter.acquire() => permit,
@@ -310,21 +317,47 @@ impl<'a> Lane<'a> {
             self.desk.put_back(asked);
             return false;
         }
+        let mut passed = self.limiter.passed();
         let reply = loop {
             let reply = tokio::select! {
                 biased;
                 () = self.control.cancelled() => Err(CallError::Aborted),
                 reply = self.term_call(&messages) => reply,
             };
-            let Err(CallError::Transport {
-                rate_limited: true,
-                retry_after_ms,
-                ..
-            }) = reply
-            else {
-                break reply;
+            let next = match reply {
+                Err(CallError::Transport {
+                    rate_limited: true,
+                    retry_after_ms,
+                    ..
+                }) => self.readmit(permit, retry_after_ms).await,
+                Err(CallError::Transport { reached, .. }) => {
+                    drop(permit);
+                    let policy = &self.config.transport;
+                    match throttle::dropped(&self.limiter, &mut passed, reached, policy) {
+                        Dropped::WithTheRest(delay) => tokio::select! {
+                            permit = self.limiter.acquire_after(delay) => Some(permit),
+                            () = self.control.stopped() => None,
+                        },
+                        // It still counts toward the cap, so a provider that
+                        // keeps failing cannot keep the run asking.
+                        Dropped::Alone(delay) => {
+                            tokio::select! {
+                                () = tokio::time::sleep(delay) => {}
+                                () = self.control.stopped() => {}
+                            }
+                            break None;
+                        }
+                        Dropped::Pause(pause) => {
+                            self.interrupt(pause);
+                            None
+                        }
+                    }
+                }
+                Err(CallError::Quota(_) | CallError::Aborted) => None,
+                Err(CallError::Output(_)) => break None,
+                Ok(text) => break Some(text),
             };
-            match self.readmit(permit, retry_after_ms).await {
+            match next {
                 Some(next) => permit = next,
                 None => {
                     self.desk.put_back(asked);
@@ -332,25 +365,22 @@ impl<'a> Lane<'a> {
                 }
             }
         };
-        drop(permit);
-        let answers = match reply {
-            Ok(text) => prompt::parse_answers(&text).ok(),
-            Err(CallError::Quota(_) | CallError::Aborted) => {
-                self.desk.put_back(asked);
-                return false;
-            }
-            // A failed call still counts toward the cap, so a provider that
-            // keeps failing cannot keep the run asking.
-            Err(CallError::Transport { .. }) => {
-                let delay = self.limiter.record_transport_failure();
-                tokio::select! {
-                    () = tokio::time::sleep(delay) => {}
-                    () = self.control.stopped() => {}
-                }
-                None
-            }
-            Err(CallError::Output(_)) => None,
-        };
+        let answers = reply.and_then(|text| prompt::parse_decisions(&text).ok());
+        let whys: HashMap<String, String> = asked
+            .iter()
+            .enumerate()
+            .filter_map(|(at, question)| {
+                let said = answers.as_ref()?.get(&(at + 1).to_string())?;
+                Some((question.term.clone(), said.first()?.why.clone()?))
+            })
+            .collect();
+        // `None` keeps the source text.
+        let answers: Option<IndexMap<String, Option<String>>> = answers.map(|answers| {
+            let chosen = answers.into_iter();
+            chosen
+                .map(|(id, renderings)| (id, renderings.into_iter().next().map(|one| one.to)))
+                .collect()
+        });
         // Durable before anyone is told; a failed write leaves the questions
         // open and nothing new visible.
         let settled = match self
@@ -366,6 +396,15 @@ impl<'a> Lane<'a> {
         };
         for done in &settled {
             self.post(answer_message(&done.question, &done.entry));
+            let target = done.entry.target();
+            let used = done.question.ranked().first().map(ToString::to_string);
+            self.emit(LaneEvent::Named {
+                source: done.question.term.clone(),
+                target: target.to_owned(),
+                before: used.filter(|used| used != target),
+                why: whys.get(&done.question.term).cloned(),
+                rows: done.question.rows.len(),
+            });
         }
         !self.stopping()
     }
@@ -394,6 +433,7 @@ impl<'a> Lane<'a> {
     pub(super) async fn reconcile(
         &self,
         prepared: &mut [Prepared<'_>],
+        layout: &Layout<'_>,
         graph: Option<&Mutex<TranslationGraph>>,
         bindings: &Bindings,
     ) {
@@ -411,43 +451,39 @@ impl<'a> Lane<'a> {
                 if self.stopping() {
                     return;
                 }
-                let Prepared {
-                    rel,
-                    source,
-                    protected,
-                    translated,
-                    ..
-                } = file;
                 let mut changed = Vec::new();
-                for (key, text) in translated.iter() {
-                    let slot = (protected[key].protected.clone(), kind_of(key));
+                for (key, text) in &file.translated {
+                    let (row, protected) = (file.row(key), &file.protected[key]);
+                    // A name is no text of several lines.
+                    if row.count() > 1 {
+                        continue;
+                    }
+                    let slot = (protected.protected.clone(), kind_of(key));
                     let Some(raw) = duplicates.get(&slot) else {
                         continue;
                     };
-                    let Ok(restored) = protected[key].restore(raw) else {
+                    let labels = &bindings.labels;
+                    let Ok(restored) = answer::finished(self.pair(), labels, row, protected, raw)
+                    else {
                         continue;
                     };
-                    let restored =
-                        bindings
-                            .labels
-                            .apply(&self.pair().target, key, &source[key], restored);
-                    let term = moru_core::glossary::miner::clean_text(&source[key]);
+                    let term = moru_core::glossary::miner::clean_text(row.source);
                     if self.ruled_otherwise(key, &term, &restored) {
                         continue;
                     }
                     if restored != *text {
-                        changed.push((key.clone(), source_digest(&source[key]), restored));
+                        changed.extend(row.journaled(&restored));
                     }
                 }
                 // Journaled first: a row the journal never got stays as it was.
                 if let Some(checkpoint) = self.checkpoint
-                    && let Err(error) = checkpoint.record_batch(rel, &changed, false)
+                    && let Err(error) = checkpoint.record_batch(file.rel, &changed, false)
                 {
                     self.journal_failed(&error);
                     return;
                 }
                 for (key, _, restored) in changed {
-                    translated.insert(key, restored);
+                    file.translated.insert(key, restored);
                 }
             }
         }
@@ -455,75 +491,82 @@ impl<'a> Lane<'a> {
         if ledger.is_empty() {
             return;
         }
-        let mut budget = MAX_RECONCILE_ROWS;
-        for file in prepared.iter_mut() {
+        // A row's own names as the ledger has them now, all in its answer?
+        let agrees = |file: &Prepared<'_>, key: &str| {
+            let source = &file.source[key];
+            let decided = ledger.select([(key, source)], || false).unwrap_or_default();
+            let Some(text) = file.translated.get(key).filter(|_| !decided.is_empty()) else {
+                return true;
+            };
+            let seen = moru_core::glossary::miner::clean_text(source);
+            decided.iter().all(|rule| {
+                mention(&self.pair().source, &seen, rule) != Some(Mention::Firm)
+                    || decided
+                        .iter()
+                        .filter(|other| other.source.eq_ignore_ascii_case(&rule.source))
+                        .any(|other| says(&self.pair().target, text, &other.target))
+                    || self.ruled_otherwise(key, &rule.source, &rule.target)
+            })
+        };
+        let mut again = HashSet::new();
+        let mut before: Vec<(usize, String, String)> = Vec::new();
+        for (index, file) in prepared.iter_mut().enumerate() {
             tokio::task::yield_now().await;
-            for (key, text) in &file.translated {
-                if budget == 0 || self.stopping() {
-                    break;
-                }
-                let source = file.source[key].as_str();
-                let decided = ledger
-                    .select([(key.as_str(), source)], || false)
-                    .unwrap_or_default();
-                if decided.iter().any(|rule| {
-                    !text.contains(&rule.target)
-                        && !self.ruled_otherwise(key, &rule.source, &rule.target)
-                }) {
-                    file.recheck.push(key.clone());
-                    budget -= 1;
-                }
-            }
-        }
-        if prepared.iter().any(|file| !file.recheck.is_empty()) {
-            self.wave(prepared, Wave::Reconcile, graph, bindings).await;
-        }
-    }
-
-    /// One file's reconcile rows, sent once. An answer that still lacks a
-    /// decided rendering, or none at all, leaves the row as it was; the
-    /// glossary check reports it.
-    pub(super) async fn recheck(
-        &self,
-        file: &mut Prepared<'_>,
-        graph: Option<&Mutex<TranslationGraph>>,
-        bindings: &Bindings,
-        held: Option<SlowTask<'_>>,
-    ) {
-        let mut before = Entries::new();
-        for key in std::mem::take(&mut file.recheck) {
-            if let Some(text) = file.translated.shift_remove(&key) {
+            let differ: Vec<String> = file
+                .translated
+                .keys()
+                .take_while(|_| !self.stopping())
+                .filter(|key| !agrees(file, key))
+                .take(MAX_RECONCILE_ROWS - before.len())
+                .cloned()
+                .collect();
+            for key in differ {
+                let Some(row) = file.source.get_index_of(&key) else {
+                    continue;
+                };
+                let Some(text) = file.translated.shift_remove(&key) else {
+                    continue;
+                };
                 file.to_translate
                     .insert(key.clone(), file.protected[&key].protected.clone());
-                before.insert(key, text);
+                again.insert(At { file: index, row });
+                before.push((index, key, text));
             }
         }
-        self.translate_wave(file, Wave::Reconcile, graph, bindings, held)
-            .await;
-        let ledger = self.desk.view();
-        let mut kept = Vec::new();
-        for (key, text) in before {
-            let source = &file.source[&key];
-            let fixed = file.translated.get(&key).is_some_and(|new| {
-                ledger
-                    .select([(key.as_str(), source.as_str())], || false)
-                    .unwrap_or_default()
-                    .iter()
-                    .all(|rule| new.contains(&rule.target))
-            });
-            if fixed {
+        if again.is_empty() {
+            return;
+        }
+        // Sent once. An answer that still lacks a decided rendering, or none
+        // at all, leaves the row as it was; the checks report it.
+        self.wave(
+            prepared,
+            Wave::Reconcile,
+            Some(&again),
+            layout,
+            graph,
+            bindings,
+        )
+        .await;
+        let mut kept: IndexMap<usize, Vec<(String, String, String)>> = IndexMap::new();
+        for (index, key, text) in before {
+            let file = &mut prepared[index];
+            if file.translated.contains_key(&key) && agrees(file, &key) {
                 continue;
             }
             // A failed second try is no failure: the row keeps its answer.
             file.to_translate.shift_remove(&key);
             file.entries.retain(|entry| entry.key != key);
-            kept.push((key.clone(), source_digest(source), text.clone()));
+            kept.entry(index)
+                .or_default()
+                .extend(file.row(&key).journaled(&text));
             file.translated.insert(key, text);
         }
-        if let Some(checkpoint) = self.checkpoint
-            && let Err(error) = checkpoint.record_batch(&file.rel, &kept, false)
-        {
-            self.journal_failed(&error);
+        for (index, rows) in kept {
+            if let Some(checkpoint) = self.checkpoint
+                && let Err(error) = checkpoint.record_batch(prepared[index].rel, &rows, false)
+            {
+                self.journal_failed(&error);
+            }
         }
     }
 
@@ -585,22 +628,24 @@ fn answer_message(question: &Question, entry: &LedgerEntry) -> TermMessage {
     }
 }
 
-/// The questions as the term agent reads them: JSON, so a quote or a line
-/// break in pack text stays data.
-fn questions_json(asked: &[Question]) -> String {
-    let items: Vec<Value> = asked
-        .iter()
-        .enumerate()
-        .map(|(index, question)| {
-            json!({
-                "id": format!("q{}", index + 1),
-                "term": question.term,
-                "reason": question.reason,
-                "renderings": question.ranked(),
-                "lines": question.rows.len(),
-                "examples": question.examples,
-            })
-        })
-        .collect();
-    Value::Array(items).to_string()
+/// The questions as the term agent reads them, a numbered line each. A text
+/// is quoted, so whatever is in it stays data.
+fn listed(asked: &[Question]) -> String {
+    let quoted = |text: &str| serde_json::Value::from(text).to_string();
+    let mut lines = String::new();
+    for (index, question) in asked.iter().enumerate() {
+        let renderings: Vec<String> = question.ranked().iter().map(|text| quoted(text)).collect();
+        let _ = write!(
+            lines,
+            "{}. {} — so far {}",
+            index + 1,
+            quoted(&question.term),
+            renderings.join(" / ")
+        );
+        for example in &question.examples {
+            let _ = write!(lines, "; {}", quoted(example));
+        }
+        lines.push('\n');
+    }
+    lines
 }

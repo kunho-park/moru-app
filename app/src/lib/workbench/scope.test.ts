@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Scope, ScopeUnit } from './ipc';
-import { findUnits, kindRows, leavesOut, leftOut, pickFile, pickKind, pickUnit, unitName, unitRows } from './scope';
+import { findUnits, kindRows, leavesOut, leftOut, pickKind, pickUnit, unitName, unitRows } from './scope';
 
 const create: ScopeUnit = {
   ids: ['create', 'flywheel'], root: 'mods/create-6.0.jar!/', name: 'Create',
@@ -49,24 +49,12 @@ test('a mod is left out by its id, so an update of its jar stays out, and comes 
   expect(pickUnit(units, { mods: ['flywheel', 'jade'] }, create, false)).toEqual({ mods: ['jade'] });
 });
 
-test('one file of a mod left out comes back without the rest', () => {
-  const book = create.files[1]!;
-  const only = pickFile(units, { mods: ['create'] }, create, book, false);
-  expect(create.files.map(file => leavesOut(only, create, file))).toEqual([true, false]);
-  expect(pickUnit(units, only, create, false)).toEqual({});
-  // Left out again as a whole, it is named once.
-  expect(pickUnit(units, only, create, true)).toEqual({ mods: ['create'] });
-});
-
 test('a place left out takes what lies below it along, and gives back only what is asked for', () => {
   const out = pickUnit(units, {}, config, true);
   expect(out).toEqual({ files: ['config/'] });
   expect(sent(out)).toEqual([...jade.files, ...create.files].map(file => file.path));
   const back = pickUnit(units, out, paxi, false);
   expect(sent(back)).toEqual([...jade.files, ...create.files, ...paxi.files].map(file => file.path));
-  const quests = pickFile(units, out, config, config.files[0]!, false);
-  expect(sent(quests)).toContain('ftbquests/quests/lang/en_us.snbt');
-  expect(sent(quests)).not.toContain('fancymenu/title.txt');
 });
 
 test('a kind left out holds a mod out until the kind is back', () => {
@@ -101,5 +89,4 @@ test('a map is left out list by list, each called what holds its rows', () => {
   const out = pickUnit(map, {}, names, true);
   expect(out).toEqual({ files: ['level.dat!/names'] });
   expect(leftOut(map, out)).toEqual({ files: 1, lines: 40 });
-  expect(leftOut(map, pickFile(map, {}, signs, signs.files[1]!, true))).toEqual({ files: 1, lines: 12 });
 });

@@ -10,10 +10,11 @@ use std::collections::BTreeMap;
 use moru_llm::{Model, catalog};
 use serde::{Deserialize, Serialize};
 
+use super::connections::ModelPair;
 use super::plan::{CODEX_PROVIDER, PLANS};
 use super::roles::{Connections, MAX_FALLBACKS, Role, fallbacks};
 use super::{CHATGPT_PROVIDER, is_local_provider};
-use crate::{Settings, Workbench};
+use crate::{Settings, Workbench, claude_code};
 
 /// Saved assignments: each role's model and fallbacks. An empty model is
 /// the role's default (the translation model for terms, and so on).
@@ -172,13 +173,32 @@ pub(crate) const FAMILIES: &[Family] = &[
     },
 ];
 
-/// A ChatGPT plan has no table: its models are the account's. The
+/// Whose models `provider` runs: an account has its maker's.
+fn maker(provider: &str) -> &str {
+    match provider {
+        claude_code::PROVIDER => "anthropic",
+        CHATGPT_PROVIDER | CODEX_PROVIDER => "openai",
+        own => own,
+    }
+}
+
+/// Whether `id` is one of its maker's fast models.
+pub(crate) fn is_fast(id: &str) -> bool {
+    id.split_once('/').is_some_and(|(provider, model)| {
+        FAMILIES
+            .iter()
+            .any(|family| family.provider == maker(provider) && family.cheap.contains(&model))
+    })
+}
+
+/// An account has no table: its models are the ones it lists. The
 /// catalog's API prices for the same names order them, the account's own
-/// order breaking ties; a plan model with no price counts as mid.
+/// order breaking ties; a model with no price counts as mid.
 fn plan_step(models: &[String], tier: Tier) -> Vec<String> {
     let output = |id: &str| {
+        let (provider, name) = id.split_once('/')?;
         catalog()
-            .model("openai", id.split_once('/').map_or(id, |(_, name)| name))
+            .model(maker(provider), name)
             .map(|model| model.cost.rates.output)
             .filter(|price| *price > 0.0)
     };
@@ -209,11 +229,21 @@ fn plan_step(models: &[String], tier: Tier) -> Vec<String> {
     priced.into_iter().map(|(_, _, id)| id.clone()).collect()
 }
 
-/// What the plan `provider` names lists, if it is a plan.
+/// The fast and the strong one of the models an account lists.
+pub(super) fn pair_of(models: &[String]) -> Option<ModelPair> {
+    let first = |tier| plan_step(models, tier).into_iter().next();
+    Some(ModelPair {
+        fast: first(Tier::Cheap)?,
+        strong: first(Tier::Mid)?,
+    })
+}
+
+/// What the account `provider` names lists, if it is one.
 fn plan_list<'a>(provider: &str, connections: &'a Connections) -> Option<&'a [String]> {
     match provider {
         CHATGPT_PROVIDER => Some(&connections.chatgpt),
         CODEX_PROVIDER => Some(&connections.codex),
+        claude_code::PROVIDER => Some(&connections.claude_code),
         _ => None,
     }
 }
@@ -236,7 +266,8 @@ fn candidates(provider: &str, tier: Tier, connections: &Connections) -> Vec<Stri
 }
 
 /// The providers a role may draw from, most preferred first: the one it
-/// uses now, the translation model's, the ChatGPT plans, then the table.
+/// uses now, the translation model's, the plans, then the table. A Claude
+/// Code that bills an organization takes only what the person gave it.
 fn providers(settings: &Settings, role: Role, connections: &Connections) -> Vec<String> {
     let provider = |id: &str| id.split('/').next().unwrap_or_default().to_owned();
     let mut order = vec![
@@ -244,6 +275,9 @@ fn providers(settings: &Settings, role: Role, connections: &Connections) -> Vec<
         provider(&settings.translate_model),
     ];
     order.extend(PLANS.map(str::to_owned));
+    if !connections.claude_code_billed {
+        order.push(claude_code::PROVIDER.to_owned());
+    }
     order.extend(FAMILIES.iter().map(|family| family.provider.to_owned()));
     let mut seen = Vec::new();
     for provider in order {

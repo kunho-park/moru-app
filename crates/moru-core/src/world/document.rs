@@ -178,16 +178,27 @@ impl Edits {
                 SourceMap::Nested(layer) => (range, text, map) = layer.up(range, &text),
                 SourceMap::Continued(pieces) => {
                     // The first line it touches gets the text, the rest of
-                    // them lose their part of what was there.
+                    // them lose their part of what was there. The last line
+                    // keeps a character when that was all of it: at the end
+                    // of a file the game takes an empty one for none.
+                    let last = pieces.last().map(|piece| piece.logical.clone());
+                    let last = last.filter(|last| {
+                        range.start < last.start && last.start < last.end && last.end == range.end
+                    });
+                    let end = last.as_ref().and_then(|_| text.char_indices().next_back());
+                    let mut end = end.map(|(at, _)| text.split_off(at));
                     for piece in pieces {
-                        let start = range.start.max(piece.logical.start);
-                        let end = range.end.min(piece.logical.end);
-                        if start < end {
+                        let from = range.start.max(piece.logical.start);
+                        let to = range.end.min(piece.logical.end);
+                        if from < to {
+                            let mut text = std::mem::take(&mut text);
+                            if last.as_ref() == Some(&piece.logical) {
+                                text.extend(end.take());
+                            }
                             let at = piece.original;
-                            let start = at + start - piece.logical.start;
-                            let end = at + end - piece.logical.start;
-                            let text = std::mem::take(&mut text).into_bytes();
-                            self.text.edits.push((start..end, text));
+                            let place =
+                                at + from - piece.logical.start..at + to - piece.logical.start;
+                            self.text.edits.push((place, text.into_bytes()));
                         }
                     }
                     return;

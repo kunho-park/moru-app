@@ -303,7 +303,10 @@ fn meta_titles_are_translated_and_names_kept() {
 #[test]
 fn markup_reaches_the_model_as_whole_tokens() {
     // `{640}` alone would be its own placeholder and split the tag.
-    let text = protect_inline("See <ModAsset location=\"a\" width={640} /> and `100%` here.");
+    let text = protect_inline(
+        "See <ModAsset location=\"a\" width={640} /> and `100%` here.",
+        0,
+    );
     let protected = placeholder::protect(&text);
     assert_eq!(protected.placeholders.len(), 2, "{text}");
     assert!(
@@ -316,6 +319,23 @@ fn markup_reaches_the_model_as_whole_tokens() {
         restore_inline(&text, false),
         "See <ModAsset location=\"a\" width={640} /> and `100%` here."
     );
+}
+
+#[test]
+fn links_in_links_have_an_end() {
+    let nested = |deep: usize| {
+        let (opens, closes) = ("[".repeat(deep), "](a.md)".repeat(deep));
+        format!("See {opens}the page{closes}.")
+    };
+    let text = protect_inline(&nested(2), 0);
+    assert_eq!(
+        text,
+        "See <md-link to=\"a.md\"><md-link to=\"a.md\">the page</md-link></md-link>."
+    );
+    // A page of a mod can have any number of them.
+    let text = protect_inline(&nested(20_000), 0);
+    assert_eq!(text.matches(LINK_OPEN).count(), MAX_LINKS);
+    assert_eq!(text.matches(KEEP_OPEN).count(), 1);
 }
 
 #[test]

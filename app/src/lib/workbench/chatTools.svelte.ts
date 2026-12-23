@@ -1,17 +1,19 @@
 import { chatCopy, type ChatWord } from './chatCopy';
 import {
-  basename, errorDetail,
-  type ExportOptions, type Job, type LanguagePair, type ReviewPreview, type ReviewRow, type ReviewTerm, type Scan, type ToolReply,
+  basename, errorDetail, errorText,
+  type ExportOptions, type Job, type LanguagePair, type LauncherInstance, type ReviewPreview, type ReviewRow, type ReviewTerm, type Scan, type ToolReply,
   type LeftOut, type Scope, type ScopeUnit, type Withheld,
 } from './ipc';
+import { usualPreset, type ChatRunOf } from './flow';
+import { fmt } from './flowCopy';
 import { unreadableChunks } from './mapCopy';
-import { matchingPacks } from './packIntent';
-import { hasBatchRoute, isLocalProvider, isPlan } from './providers';
+import { isNamed, matchingPacks } from './packIntent';
+import { isLocalProvider } from './providers';
 import type { ReviewDesk } from './ReviewDesk.svelte';
 import { blocked } from './reviewText';
 import { findUnits, kindRows, kindWords, pickKind, pickUnit, textKinds, unitName, unitRows } from './scope';
 import type { JobRun } from './run.svelte';
-import { estimate, unpricedApi, jobName, type SettingsPage, type Thread, type WorkbenchState } from './state.svelte';
+import { jobName, type SettingsPage, type Thread, type WorkbenchState } from './state.svelte';
 import { withheldCount } from './withheld';
 
 // What the chat model's tools do, with the calls the buttons and slash commands
@@ -29,6 +31,10 @@ export class Turn {
   readonly id = crypto.randomUUID();
   /** While its own attach_pack changes the pack. */
   attaching = false;
+  /** The pack the model attached itself. */
+  found: Pick<LauncherInstance, 'name' | 'path'> | null = null;
+  /** The one job this message set to work: a message starts no second one. */
+  started: string | null = null;
   stopped: TurnStop | null = null;
   readonly #cards = new Set<ToolCard>();
 
@@ -76,6 +82,8 @@ export class ToolCard {
   answer = $state<string | null | undefined>(undefined);
   /** Why the card stopped with its chat message. */
   stopped = $state<TurnStop | null>(null);
+  /** The job the call set to work, or the price it waits at: the card then shows that as it changes. */
+  run = $state.raw<ChatRunOf | null>(null);
   readonly question: { text: string; choices: string[] } | null;
   #answered: ((answer: string | null) => void) | null = null;
 
@@ -128,7 +136,8 @@ const cancelled = 'Cancelled by the user.';
 const noJob = 'This conversation has no job. Its translation starts with start_translation.';
 const jobConversation = 'This conversation is about a job. A new translation starts from 새 번역 in the sidebar.';
 const noPack = 'No pack is attached. Use find_packs and attach_pack first.';
-const mapCopy = 'A map is never published or applied: its translation is a copy of the map, saved with export.';
+const noAi = 'No AI is connected. The person connects one on the first screen or in the settings.';
+const mapCopy = 'A map is never applied: its translation is a copy of the map, saved with export.';
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 function text(value: unknown): string | undefined {
@@ -171,9 +180,11 @@ function jobFacts(wb: WorkbenchState, job: Job) {
     name: jobName(job), state: wb.jobStatus(job), source: job.source, target: job.target, model: job.model,
     version: job.instance?.version ?? null, published: job.publication ? !job.publication.changed || 'changed since' : false,
     minecraft_map: job.is_map || undefined, example: job.is_example || undefined, scripted: job.is_mock || undefined,
-    left_out: job.left_out?.files ? job.left_out : undefined, waits_for: job.pause?.reason,
-    ai_review: wb.reviewDesk?.id === job.id && wb.reviewDesk.aiRun ? { done: wb.reviewDesk.aiRun.done, total: wb.reviewDesk.aiRun.total } : undefined,
-    resumes_by_itself: job.auto_resume?.at_ms ? new Date(job.auto_resume.at_ms).toISOString() : undefined,
+    left_out: job.left_out?.files ? job.left_out : undefined,
+    waits_for: job.now.state === 'needs' ? job.now.what : job.now.state === 'waiting' ? job.now.why : job.pause?.reason,
+    resumes_by_itself: job.now.state === 'waiting' ? new Date(job.now.at_ms).toISOString() : undefined,
+    in_game: job.applied || undefined,
+    review: job.quality ? { read: job.quality.read, unread: job.quality.unread, corrected: job.quality.corrected } : undefined,
   };
 }
 
@@ -222,30 +233,24 @@ function previewFacts(preview: ReviewPreview) {
   };
 }
 
-/** The checked pack's start row would publish; the chat can only keep a translation private. */
-function publishes(wb: WorkbenchState, job: Job | null): boolean {
-  if (job) return Boolean(wb.webOrigin && !job.is_example && !job.is_mock && !job.is_map && wb.settings?.auto_upload && job.auto_publish);
-  return Boolean(wb.webOrigin && !wb.example && wb.selectedInstance?.name && !wb.selectedInstance.map && wb.settings?.auto_upload);
+/** A message starts one run; the next one is another message. */
+function secondRun(turn: Turn, card: ToolCard): ToolReply | null {
+  if (!turn.started) return null;
+  card.run = { refused: turn.started };
+  return failed('This message already started a translation. The person can ask for the next one in another message.');
 }
 
-/** Once the person answered the start dialog, or none was needed: the lanes run. */
-function admitted(run: JobRun): boolean {
-  return run.total !== null || run.phases.some(stage => stage.phase === 'approval' && stage.ended !== null && !stage.stopped);
-}
-
-/** Wait until a run passed its start dialog or ended. */
-async function started(wb: WorkbenchState, turn: Turn, run: JobRun, finished: Promise<void>, card: ToolCard): Promise<ToolReply> {
-  while (run.ended === null && !admitted(run)) await Promise.race([finished, wait(150)]);
-  const job = run.result?.job ?? wb.jobs.find(item => item.id === wb.liveId);
-  if (admitted(run)) {
-    // The conversation is the job's from now on.
-    turn.job = wb.jobOf(turn.thread);
-    card.summary = job ? jobName(job) : null;
-    return done({ started: true, job: job ? jobName(job) : null, state: run.result?.job.state ?? 'running', lines: run.total });
-  }
-  if (run.error) return failed(run.error);
-  if (run.result) return done({ started: false, state: run.result.job.state });
-  return declined;
+/** `job` runs, and its card follows it from here. */
+function underWay(wb: WorkbenchState, turn: Turn, card: ToolCard, job: Job): ToolReply {
+  turn.started = job.id;
+  // The conversation is the job's from now on.
+  turn.job = wb.jobOf(turn.thread);
+  card.run = { job: job.id };
+  card.summary = jobName(job);
+  return done({
+    started: true, job: jobName(job), state: job.now.state,
+    note: 'It translates, reviews, goes into the game and is shared by itself. The card shows how far it is.',
+  });
 }
 
 async function deskFor(wb: WorkbenchState, turn: Turn): Promise<ReviewDesk | string> {
@@ -309,7 +314,7 @@ export async function runTool(wb: WorkbenchState, turn: Turn, card: ToolCard): P
 async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<ToolReply> {
   const t = chatCopy(wb.locale);
   const args = card.args;
-  const count = (word: ChatWord, n: number) => t[word].replace('{n}', wb.number(n));
+  const count = (word: ChatWord, n: number) => fmt(t[word], { n: wb.number(n) });
   const jobId = turn.job;
   const job = jobId ? wb.jobs.find(item => item.id === jobId) ?? null : null;
   // Checked again right before an action that waited on something else first.
@@ -344,6 +349,7 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
         return failed(wb.launcherError ?? (wb.attaching || wb.scanning ? 'The app is busy attaching or checking a pack.' : 'The pack could not be attached.'));
       }
       // The message now speaks of this pack.
+      turn.found = { name: wb.selectedInstance?.name ?? '', path: wb.folder ?? '' };
       turn.folder = wb.folder;
       turn.pair = { ...wb.pair };
       return checked(wb, card);
@@ -363,7 +369,12 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
     case 'find_existing': {
       if (jobId) return failed(jobConversation);
       if (!turn.folder) return failed(noPack);
-      if (wb.selectedInstance?.map) return failed('moru.gg has translations of modpacks, not of maps.');
+      if (wb.selectedInstance?.map) {
+        const shared = await wb.client.call('shared_map', turn.pair);
+        if (!shared) return done({ found: false });
+        card.summary = `${shared.name}${shared.version ? ` ${shared.version}` : ''} · ${wb.number(shared.lines)} / ${wb.number(shared.of)}`;
+        return done({ found: true, exact: shared.exact, lines_that_fit: shared.lines, of: shared.of, downloads: shared.downloads, page: shared.url });
+      }
       const found = await wb.existing.fetch(turn.folder, turn.pair.target);
       const site = wb.webOrigin?.replace(/^https?:\/\//, '') ?? 'moru.gg';
       if (!found) {
@@ -380,60 +391,74 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       if (jobId) return failed(jobConversation);
       const scan = wb.checked;
       if (!scan) return failed(wb.folder ? 'Check the pack first with check_pack.' : noPack);
-      const model = wb.settings?.translate_model;
-      if (!model) return failed('No translation model is set. Open the models window.');
-      const local = isLocalProvider(model.split('/', 1)[0] ?? '');
-      const quota = isPlan(model);
-      const effort = wb.settings?.model_efforts[model] ?? null;
-      // The figure counts what a set effort thinks. A job started from here goes slow as the settings say.
-      const slow = Boolean(wb.settings?.translation.slow) && hasBatchRoute(model);
-      const unpriced = unpricedApi(scan, slow);
-      const range = local || quota || unpriced ? null : estimate(scan, slow);
-      card.summary = unpriced ? wb.text.unpricedApi : local ? wb.text.localCost : quota ? wb.text.planQuota
-        : range ? `${wb.money(range.low)}${range.high === range.low ? '' : `–${wb.money(range.high)}`}` : wb.text.noEstimate;
+      const offers = scan.offers.map(offer => offer.preset);
+      const preset = usualPreset(offers, wb.settings?.preset ?? 'balanced');
+      const offer = scan.offers.find(offer => offer.preset === preset);
+      if (!offer) return failed(noAi);
+      // A job started from here goes slow as the settings say.
+      const quote = wb.settings?.translation.slow && offer.slow ? offer.slow : offer.quote;
+      card.summary = wb.quoteText(quote);
       return done({
-        model, lines: scan.pending, local, plan_quota: quota, reasoning_effort: effort,
-        unpriced_api: unpriced,
-        expected_usd: range?.low ?? null, conservative_usd: range?.high ?? null,
+        model: offer.translate, reviewed_by: offer.review, preset, other_presets: offers.filter(other => other !== preset),
+        lines: quote.lines, pays: quote.pays, expected_usd: quote.expected_usd, never_more_than_usd: quote.cap_usd,
+        unknown_price: quote.unpriced ?? undefined, minutes: quote.minutes,
       });
     }
     case 'start_translation': {
+      const second = secondRun(turn, card);
+      if (second) return second;
       if (jobId) return failed(jobConversation);
-      if (wb.live) return failed('Another translation is running. Pause it or wait until it ends.');
-      if (!wb.settings?.translate_model) return failed('No translation model is set. Open the models window.');
       if (!turn.folder) return failed(noPack);
       if (!wb.checked && !await wb.scanSelected()) return failed(wb.notice?.detail ?? 'The check did not finish.');
       const scan = wb.checked;
       if (!scan?.entries) return failed('The pack has no lines in the source language.');
       if (!scan.pending) return done({ started: false, reason: 'Every line already has a translation.' });
+      const preset = usualPreset(scan.offers.map(offer => offer.preset), wb.settings?.preset ?? 'balanced');
+      const offer = scan.offers.find(offer => offer.preset === preset);
+      if (!offer) return failed(noAi);
       // Nothing starts for a pack or conversation the person has since left.
       const stale = gone();
       if (stale) return stale;
       // Asking for the translation answers moru.gg's card the way 그래도 번역 does.
       wb.existing.decline(turn.folder, turn.pair.target);
-      const finished = wb.runTranslation(null, publishes(wb, null) && args.publish !== false);
-      const run = wb.live;
-      if (!run) return failed('The translation did not start.');
-      return started(wb, turn, run, finished, card);
+      const slow = Boolean(wb.settings?.translation.slow && offer.slow);
+      const quote = slow && offer.slow ? offer.slow : offer.quote;
+      const unasked = turn.found !== null && !said(turn.thread).some(words => isNamed(turn.found!, words));
+      if (quote.asks_first || unasked) {
+        card.run = { price: true };
+        card.summary = wb.quoteText(quote);
+        return done({
+          started: false,
+          waits_for_person: `${unasked ? 'The person did not name this pack.' : 'It costs more than a message may spend unseen.'} The card shows the pack, the price and the button that starts it.`,
+        });
+      }
+      try {
+        return underWay(wb, turn, card, await wb.runTranslation(null, {
+          preset: offer.preset, slow, scope: scan.scope ?? {}, capUsd: quote.cap_usd, unpriced: quote.unpriced !== null,
+          ...(args.publish === false ? { share: false } : {}),
+        }));
+      } catch (error) { return failed(errorText(error)); }
     }
     case 'control_translation': {
       const action = text(args.action);
       if (action === 'resume') {
         if (!job) return failed(noJob);
-        if (!wb.canResume(job)) {
-          return failed(wb.live ? 'Another translation is running.' : job.state === 'completed' ? 'The job is finished.' : 'This job cannot be resumed.');
+        if (!wb.canResume(job)) return failed(job.state === 'completed' ? 'The job is finished.' : 'This job cannot be resumed.');
+        const second = secondRun(turn, card);
+        if (second) return second;
+        // What only the person can put right, a price included, shows on the job's own screen.
+        if (job.now.state === 'needs') {
+          card.run = { job: job.id };
+          return done({ resumed: false, waits_for_person: job.now.what });
         }
-        const finished = wb.runTranslation(job.id, publishes(wb, job));
-        const run = wb.live;
-        if (!run) return failed('The translation did not resume.');
-        return started(wb, turn, run, finished, card);
+        try { return underWay(wb, turn, card, await wb.runTranslation(job.id, {})); }
+        catch (error) { card.run = { job: job.id }; return failed(errorText(error)); }
       }
       const run = wb.live;
       if (!job || !run || wb.liveId !== job.id) return failed('No translation of this conversation is running.');
-      if (!run.canInterrupt) return failed('The run is saving its results and can no longer pause or stop.');
       if (action === 'stop') {
-        wb.open('cancel', job.id);
-        return done({ confirmation: 'The stop confirmation is open; the person decides.' });
+        card.run = { job: job.id };
+        return done({ waits_for_person: 'The card has the button that gives the job up.' });
       }
       if (run.signal !== 'pause') await wb.signal(job.id, 'pause');
       if (run.signal !== 'pause') return failed(wb.notice?.detail ?? 'The pause did not reach the run.');
@@ -504,50 +529,35 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       if (!rows.length) return failed('No rows match.');
       const before = desk.draft;
       wb.doCommand('review');
-      await desk.retranslate(rows);
+      // A message may spend what `asks_first` allows.
+      await desk.retranslate(rows, quote => !quote.asks_first);
+      const price = desk.priceOf(rows)?.quote;
+      if (price) {
+        card.summary = wb.quoteText(price);
+        for (const row of rows) desk.select(row, true);
+        return done({ sent: false, waits_for_person: 'The review shows the price of translating these rows again and the button that does it.' });
+      }
       if (desk.draft && desk.draft !== before) return proposal(card, count, desk.draft);
       return desk.problem ? failed(desk.problem) : declined;
     }
     case 'ai_review': {
-      const running = wb.reviewDesk?.id === turn.job ? wb.reviewDesk : null;
-      if (args.stop === true) {
-        if (!running?.aiRun) return failed('No AI review of this job is running.');
-        await running.stopAI();
-        return done({ stopping: true, note: 'Requests already sent come back first; every finished suggestion is kept.' });
-      }
-      const desk = await deskFor(wb, turn);
-      if (typeof desk === 'string') return failed(desk);
-      if (!job || job.is_mock) return failed('A scripted test job cannot send rows to a model.');
-      const model = wb.settings?.review_model || wb.settings?.translate_model || job.model;
-      const picked = refs(args.rows);
-      desk.selection.clear();
-      if (picked) {
-        const rows = resolveRows(desk, picked);
-        if (typeof rows === 'string') return failed(rows);
-        for (const row of rows) desk.select(row, true);
-      }
-      desk.requestAI();
-      if (!desk.aiNext.length) {
-        desk.aiConsent = false;
-        return done({ reviewed: 0, note: 'No failed or warning rows are waiting for AI review.' });
-      }
-      wb.doCommand('review');
-      const finished = desk.reviewAI(model);
-      // Once the person approved, a long review goes on without this message.
-      let approved: number | null = null;
-      while (desk.aiRun && (approved === null || Date.now() - approved < 45_000)) {
-        if (desk.aiRun.control) approved ??= Date.now();
-        await Promise.race([finished, wait(250)]);
-      }
-      const { aiRun: run, aiEnd: end } = desk;
-      if (!run && !end) return desk.aiError ? failed(desk.aiError) : declined;
-      const suggestions = Object.fromEntries([...desk.aiGroups].map(([category, changes]) => [category, changes.length]));
-      card.summary = count('proposed', Object.values(suggestions).reduce((sum, n) => sum + n, 0));
-      return done({
-        model: desk.aiModel, running: Boolean(run), reviewed: end ? end.reviewed : run!.done - run!.failed, failed: (end ?? run!).failed,
-        left: end ? end.left : run!.total - run!.done, stopped_by: end?.stopped?.reason, suggestions,
-        where: 'The review panel shows the suggestions; the person applies them there.',
-      });
+      if (!job) return failed(noJob);
+      if (job.is_mock) return failed('A scripted test job cannot send rows to a model.');
+      if (job.taken) return failed('This translation came from moru.gg. Only a translation made here can be reviewed.');
+      if (wb.jobRunning(job)) return failed('The job is running. Its lines are reviewed before it ends.');
+      const second = secondRun(turn, card);
+      if (second) return second;
+      try {
+        const quote = await wb.client.call('job_quote', { id: job.id, scope: null, review: true });
+        card.summary = wb.quoteText(quote);
+        if (quote.asks_first) {
+          card.run = { job: job.id };
+          return done({ started: false, waits_for_person: 'The finished job shows what reviewing all of it comes to and the button that starts it.' });
+        }
+        const reviewed = await wb.client.call('review_job', { id: job.id, order: { capUsd: quote.cap_usd, unpriced: quote.unpriced !== null } });
+        wb.keep(reviewed);
+        return underWay(wb, turn, card, reviewed);
+      } catch (error) { return failed(errorText(error)); }
     }
     case 'glossary_terms': {
       if (!job) return failed(noJob);
@@ -631,15 +641,14 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
     case 'publish': {
       if (!job) return failed(noJob);
       if (job.is_example || job.is_mock) return failed('Tutorial and scripted test jobs are never published.');
-      if (job.is_map) return failed(mapCopy);
       if (job.state !== 'completed') return failed('Only a finished job can be published.');
       if (!wb.webOrigin) return failed('This app has no site to publish to.');
-      if (job.publication_pending) return failed('An earlier publication is still being confirmed.');
+      if (job.taken) return failed('This translation came from moru.gg and is there already.');
       if (job.publication && !job.publication.changed) return done({ published: true, unchanged: true, page: job.publication.url });
-      await wb.publish(job);
-      const publication = wb.jobs.find(item => item.id === job.id)?.publication;
+      // Only the person shares: the button is on the job's own screen.
+      wb.open('publish', job.id);
       card.summary = wb.text.publish;
-      return done({ published: true, page: publication?.url ?? null, ...leftBehind(publication?.withheld) });
+      return done({ published: false, waits_for_person: 'The finished job is open, with the button that shares it.' });
     }
     case 'ask_person': {
       if (!card.question) return failed('A question needs text and choices.');
@@ -686,12 +695,17 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
         if (!await wb.leaveOut(scope)) return failed(wb.notice?.detail ?? 'The choice was not kept.');
         left = wb.checked?.left_out;
       }
-      card.summary = wb.text.leftOut.replace('{n}', wb.number(left?.lines ?? 0));
+      card.summary = fmt(wb.text.leftOut, { n: wb.number(left?.lines ?? 0) });
       return done({ left_out: left, lines_to_translate: job ? undefined : wb.checked?.pending });
     }
     default:
       return failed(`The app has no tool named ${card.tool}.`);
   }
+}
+
+/** The person's own words in this conversation: what they typed, and what they picked when they were asked. */
+function said({ entries }: Thread): string[] {
+  return entries.flatMap(entry => entry.kind === 'user' ? [entry.text] : entry.kind === 'tool' && entry.card.answer ? [entry.card.answer] : []);
 }
 
 /** What a delivery left in the source text, for the model to tell: the count and the first few causes. */
@@ -710,7 +724,7 @@ function checked(wb: WorkbenchState, card: ToolCard): ToolReply {
   const scan = wb.checked;
   if (!scan) return failed(wb.notice?.detail ?? 'The pack was attached but its check did not finish.');
   const t = chatCopy(wb.locale);
-  card.summary = [wb.folderName, t.lines.replace('{n}', wb.number(scan.entries)), t.left.replace('{n}', wb.number(scan.pending))].join(' · ');
+  card.summary = [wb.folderName, fmt(t.lines, { n: wb.number(scan.entries) }), fmt(t.left, { n: wb.number(scan.pending) })].join(' · ');
   return done({ pack: packFacts(wb), check: checkFacts(scan) });
 }
 
@@ -785,10 +799,10 @@ export function cardDetail(wb: WorkbenchState, card: ToolCard): string | null {
     case 'attach_pack': return wb.launchers?.instances.find(pack => pack.id === args.pack_id)?.name ?? null;
     case 'check_pack': return args.source || args.target ? `${args.source ?? wb.pair.source} → ${args.target ?? wb.pair.target}` : null;
     case 'list_rows': return [filter, quote(args.query)].filter(Boolean).join(' · ') || null;
-    case 'propose_edits': return Array.isArray(args.edits) ? t.lines.replace('{n}', wb.number(args.edits.length)) : null;
+    case 'propose_edits': return Array.isArray(args.edits) ? fmt(t.lines, { n: wb.number(args.edits.length) }) : null;
     case 'propose_replace': return `${quote(args.find)} → ${quote(args.replacement) ?? quote(args.term)}`;
     case 'retranslate_rows': case 'ai_review':
-      return Array.isArray(args.rows) ? t.lines.replace('{n}', wb.number(args.rows.length)) : filter;
+      return Array.isArray(args.rows) ? fmt(t.lines, { n: wb.number(args.rows.length) }) : filter;
     case 'add_term': return `${quote(args.source)} → ${quote(args.target)}`;
     case 'pack_contents': return quote(args.query);
     case 'leave_out': return [

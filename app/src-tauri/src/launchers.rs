@@ -71,6 +71,8 @@ pub struct LauncherRoot {
     pub launcher: LauncherId,
     pub path: Option<String>,
     pub custom: bool,
+    /// Why a folder that is there, or that the person chose, lists nothing.
+    pub problem: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -83,6 +85,8 @@ pub struct LauncherInstance {
     pub minecraft_version: Option<String>,
     pub loader: Option<String>,
     pub icon: Option<String>,
+    /// When the game last wrote its log there.
+    pub played_ms: Option<u64>,
 }
 
 type Token = [u8; SHA256_OUTPUT_LEN];
@@ -194,6 +198,34 @@ impl Workbench {
         }
     }
 
+    /// `pack` as a launcher here has it installed.
+    pub(crate) fn installed(
+        &self,
+        pack: &InstanceMetadata,
+    ) -> Result<Option<(PathBuf, InstanceMetadata)>, String> {
+        let mut cache = lock(&self.0.launcher_gate);
+        let overrides = self.launcher_overrides()?;
+        Ok(Catalog::new(&self.0.environment, &overrides).find_pack(pack, &mut cache))
+    }
+
+    /// The launcher whose instance folder holds `game`, that folder, and the
+    /// instance's own name in it.
+    pub(crate) fn launcher_of(
+        &self,
+        game: &Path,
+    ) -> Result<Option<(LauncherId, PathBuf, OsString)>, String> {
+        let overrides = self.launcher_overrides()?;
+        let catalog = Catalog::new(&self.0.environment, &overrides);
+        Ok(catalog.groups().find_map(|(launcher, roots, custom)| {
+            roots.iter().find_map(|root| {
+                let root = checked_root(catalog.fixture, launcher, custom, root).ok()?;
+                let inside = game.strip_prefix(&root).ok()?;
+                let instance = inside.components().next()?.as_os_str().to_owned();
+                Some((launcher, root, instance))
+            })
+        }))
+    }
+
     /// Recognize game roots inside the disposable fixture layout only. This
     /// uses the layout rather than the active override so resetting a launcher
     /// does not revoke already-created QA jobs for an otherwise valid pack.
@@ -251,10 +283,18 @@ impl<'a> Catalog<'a> {
         let mut instances = Vec::new();
         let mut seen = HashSet::<Token>::new();
         for (launcher, candidates, custom) in self.groups() {
-            let mut path = None;
+            let (mut path, mut problem) = (None, None);
             for candidate in candidates {
-                let Ok(root) = checked_root(self.fixture, launcher, custom, candidate) else {
-                    continue;
+                let checked = checked_root(self.fixture, launcher, custom, candidate)
+                    .and_then(|root| fs::read_dir(&root).map(|_| root).map_err(detail));
+                let root = match checked {
+                    Ok(root) => root,
+                    Err(error) => {
+                        if custom || candidate.symlink_metadata().is_ok() {
+                            problem = Some(error);
+                        }
+                        continue;
+                    }
                 };
                 instances.extend(instances_in(&root, launcher).filter_map(|found| {
                     let token = found.game.token();
@@ -262,6 +302,11 @@ impl<'a> Catalog<'a> {
                         return None;
                     }
                     let facts = cache.facts(token, found.home());
+                    let played_ms = fs::metadata(found.game.path.join("logs/latest.log"))
+                        .and_then(|log| log.modified())
+                        .ok()
+                        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|at| at.as_millis() as u64);
                     Some(LauncherInstance {
                         id: URL_SAFE_NO_PAD.encode(token),
                         launcher,
@@ -271,6 +316,7 @@ impl<'a> Catalog<'a> {
                         minecraft_version: facts.minecraft_version.clone(),
                         loader: facts.loader.clone(),
                         icon: facts.icon.clone(),
+                        played_ms,
                     })
                 }));
                 if path.is_none() {
@@ -285,6 +331,7 @@ impl<'a> Catalog<'a> {
             }
             roots.push(LauncherRoot {
                 launcher,
+                problem: problem.filter(|_| path.is_none() || custom),
                 path,
                 custom,
             });
@@ -300,31 +347,54 @@ impl<'a> Catalog<'a> {
         LauncherList { roots, instances }
     }
 
+    /// Every instance, one in two folders twice.
+    fn instances(&self) -> impl Iterator<Item = Found> {
+        self.groups()
+            .flat_map(move |(launcher, candidates, custom)| {
+                let roots = candidates.iter().filter_map(move |candidate| {
+                    checked_root(self.fixture, launcher, custom, candidate).ok()
+                });
+                roots.flat_map(move |root| instances_in(&root, launcher).collect::<Vec<_>>())
+            })
+    }
+
     fn find(
         &self,
         expected: &Token,
         cache: &mut MetadataCache,
     ) -> Option<(PathBuf, InstanceMetadata)> {
-        // Deduplication keeps the first occurrence of a game directory and both
-        // occurrences would have the same token, so no seen-set is needed here.
-        for (launcher, candidates, custom) in self.groups() {
-            for candidate in candidates {
-                let Ok(root) = checked_root(self.fixture, launcher, custom, candidate) else {
-                    continue;
-                };
-                if let Some(found) =
-                    instances_in(&root, launcher).find(|found| found.game.token() == *expected)
-                {
-                    let facts = cache.facts(*expected, found.home());
-                    let metadata = InstanceMetadata {
-                        name: listed_name(facts, found.name),
-                        ..facts.clone()
-                    };
-                    return Some((found.game.path, metadata));
-                }
-            }
-        }
-        None
+        let mut instances = self.instances();
+        let found = instances.find(|found| found.game.token() == *expected)?;
+        Some(found.open(cache))
+    }
+
+    /// The instance that is `pack` by what its launcher says of it.
+    fn find_pack(
+        &self,
+        pack: &InstanceMetadata,
+        cache: &mut MetadataCache,
+    ) -> Option<(PathBuf, InstanceMetadata)> {
+        let name = pack.name.as_deref()?.to_lowercase();
+        let mut instances = self.instances().map(|found| found.open(cache));
+        instances.find(|(_, found)| {
+            let same_version = match (&found.version, &pack.version) {
+                (Some(found), Some(pack)) => found == pack,
+                _ => true,
+            };
+            let same_name = found.name.as_deref().map(str::to_lowercase);
+            same_version && same_name.as_deref() == Some(&name)
+        })
+    }
+}
+
+impl Found {
+    fn open(self, cache: &mut MetadataCache) -> (PathBuf, InstanceMetadata) {
+        let facts = cache.facts(self.game.token(), self.home());
+        let metadata = InstanceMetadata {
+            name: listed_name(facts, self.name),
+            ..facts.clone()
+        };
+        (self.game.path, metadata)
     }
 }
 
@@ -647,8 +717,9 @@ impl DirectoryIdentity {
             .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
             .open(path)
             .ok()?;
-        // False for a junction, true for a folder OneDrive keeps.
-        if !dir.metadata().ok()?.is_dir() {
+        // Neither for a junction or a link; a map can be a zip.
+        let kind = dir.metadata().ok()?;
+        if !kind.is_dir() && !kind.is_file() {
             return None;
         }
         let info = winapi_util::file::information(dir).ok()?;

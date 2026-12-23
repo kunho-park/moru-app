@@ -25,6 +25,7 @@ const FILE_TIMEOUT: Duration = Duration::from_secs(600);
 const IN_FLIGHT_PUTS: usize = 6;
 const MAX_ARCHIVE_BYTES: u64 = 500 * 1024 * 1024;
 const MAX_LOCK_BYTES: u64 = 64 * 1024 * 1024;
+const GZIP: [u8; 2] = [0x1f, 0x8b];
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -34,9 +35,23 @@ pub enum ArtifactKind {
     ResourcePackBilingual,
     OverridesBilingual,
     MoruLock,
+    MapPatch,
 }
 
 impl ArtifactKind {
+    fn is_archive(self) -> bool {
+        !matches!(self, Self::MoruLock | Self::MapPatch)
+    }
+
+    /// How a site that does not know the kind refuses its slot.
+    fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::MoruLock => Some("unknown file kind: moru_lock"),
+            Self::MapPatch => Some("unknown file kind: map_patch"),
+            _ => None,
+        }
+    }
+
     fn file_name(self) -> &'static str {
         match self {
             Self::ResourcePack => "resource_pack.zip",
@@ -44,12 +59,14 @@ impl ArtifactKind {
             Self::ResourcePackBilingual => "resource_pack_bilingual.zip",
             Self::OverridesBilingual => "overrides_bilingual.zip",
             Self::MoruLock => "moru.lock",
+            Self::MapPatch => "map_patch.moru-map",
         }
     }
 
     fn content_type(self) -> &'static str {
         match self {
             Self::MoruLock => "application/json",
+            Self::MapPatch => "application/gzip",
             _ => "application/zip",
         }
     }
@@ -57,6 +74,7 @@ impl ArtifactKind {
     fn byte_limit(self) -> u64 {
         match self {
             Self::MoruLock => MAX_LOCK_BYTES,
+            Self::MapPatch => crate::maps::MAX_PATCH_BYTES,
             _ => MAX_ARCHIVE_BYTES,
         }
     }
@@ -107,7 +125,7 @@ async fn read_artifact(
     if info.len() == 0 {
         return Ok(None);
     }
-    if kind != ArtifactKind::MoruLock
+    if kind.is_archive()
         && !path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -134,7 +152,15 @@ async fn read_artifact(
     }
     let mut size = 0;
     let mut hash = Sha256::new();
-    if kind != ArtifactKind::MoruLock {
+    if kind == ArtifactKind::MapPatch {
+        let mut signature = [0; GZIP.len()];
+        file.read_exact(&mut signature).await.map_err(error)?;
+        if signature != GZIP {
+            return Err(WebError::InvalidInput("a map patch is not gzip data"));
+        }
+        size = signature.len() as u64;
+        hash.update(signature);
+    } else if kind.is_archive() {
         let mut signature = [0; 4];
         if opened.len() < signature.len() as u64 {
             return Err(WebError::InvalidInput(
@@ -221,18 +247,12 @@ struct SlotsReply {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SlotRejection {
-    #[serde(rename = "error")]
-    _error: UnsupportedLock,
-}
-
-#[derive(Deserialize)]
-enum UnsupportedLock {
-    #[serde(rename = "unknown file kind: moru_lock")]
-    Legacy,
+    error: String,
 }
 
 pub(crate) enum SlotGrants {
     Ready(Vec<Grant>),
+    /// The site is older than one of the kinds asked for.
     Legacy,
 }
 
@@ -287,15 +307,12 @@ impl WebClient {
             .send()
             .await
             .map_err(|error| network_failure(operation, &error))?;
-        if response.status().as_u16() == 400
-            && artifacts
-                .iter()
-                .any(|file| file.id.kind == ArtifactKind::MoruLock)
-        {
+        let newer = || artifacts.iter().filter_map(|file| file.id.kind.refusal());
+        if response.status().as_u16() == 400 && newer().next().is_some() {
             let failure = status_failure(operation, &response);
             if read_response::<SlotRejection>(response, operation, &[400])
                 .await
-                .is_ok()
+                .is_ok_and(|rejection| newer().any(|refusal| refusal == rejection.error))
             {
                 return Ok(SlotGrants::Legacy);
             }

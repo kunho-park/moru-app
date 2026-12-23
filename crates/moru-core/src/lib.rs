@@ -21,20 +21,28 @@ pub mod golden;
 pub mod handlers;
 #[cfg(feature = "native")]
 pub mod jar;
+#[cfg(feature = "native")]
+pub mod languages;
+pub mod lines;
 pub mod literal;
 pub mod lock;
+pub mod notes;
 #[cfg(feature = "native")]
 pub mod output;
+#[cfg(feature = "native")]
+pub mod pack_zip;
 mod parallel;
 pub mod parsers;
 pub mod placeholder;
 mod progress;
+#[cfg(feature = "native")]
 pub mod quality;
 #[cfg(feature = "native")]
 pub mod raster;
 #[cfg(feature = "native")]
 pub mod scanner;
 pub mod scene;
+mod script;
 mod structured;
 pub mod text;
 #[cfg(feature = "native")]

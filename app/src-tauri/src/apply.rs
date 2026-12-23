@@ -35,6 +35,7 @@ use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::lock::JobLock;
+use crate::jobs::{FinishStep, moved_on, stamp};
 use crate::locations::identity::GAME_DIRS;
 use crate::locations::{DirectoryGrant, Instance, Notes};
 use crate::{Workbench, blocking, detail, safe_id};
@@ -83,6 +84,8 @@ pub enum Blocked {
     Example,
     /// A map's translation is a copy of the map.
     Map,
+    /// The pack came as a file: no game runs in it.
+    Zip,
     NoInstance,
     /// The instance folder moved or was replaced.
     Moved,
@@ -117,7 +120,7 @@ pub struct Applied {
     /// Files it made, and files it replaced.
     created: usize,
     replaced: usize,
-    /// Reviewed rows changed after it.
+    /// The job's translation changed after it.
     behind: bool,
     /// Where the world datapack went, when the translation has one.
     datapack: Option<Datapack>,
@@ -138,6 +141,13 @@ pub enum ApplyOutcome {
     Unknown,
     /// Another job's translation is applied there: undo that first.
     OtherJob,
+}
+
+/// Another job's translation in the same game.
+pub(crate) struct Before {
+    pub(crate) job: JobDir,
+    /// It set the game's language too.
+    pub(crate) language: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -174,7 +184,11 @@ struct Written {
 #[derive(Debug, Serialize, Deserialize)]
 struct Receipt {
     applied_ms: u64,
-    /// The review revision the files show.
+    /// What the job held then ([`crate::jobs::stamp`]); none when 2.0
+    /// applied it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<String>,
+    /// All that 2.0 compares.
     revision: u64,
     resource_pack: Option<String>,
     options: Option<options::Edit>,
@@ -215,32 +229,43 @@ impl Workbench {
         game_closed: bool,
         language: bool,
     ) -> Result<ApplyOutcome, String> {
-        let lease = self.lease(&id, None)?;
+        let lease = self.lease_for_change(&id, None).await?;
         let this = self.clone();
         blocking(move || {
             let _lease = lease;
             let _gate = this.apply_gate()?;
             let _applying = this.busy(crate::updater::Activity::Applying);
             let job = this.open_job(&id)?;
-            this.apply(&job, game_closed, language)
+            let outcome = this.apply(&job, game_closed, language)?;
+            if matches!(outcome, ApplyOutcome::Applied { .. }) {
+                this.step_done(&job, FinishStep::Place)?;
+                this.tell_job(&id);
+            }
+            Ok(outcome)
         })
         .await
     }
 
     pub async fn undo_apply(&self, id: String, game_closed: bool) -> Result<UndoOutcome, String> {
-        let lease = self.lease(&id, None)?;
+        let lease = self.lease_for_change(&id, None).await?;
         let this = self.clone();
         blocking(move || {
             let _lease = lease;
             let _gate = this.apply_gate()?;
             let _applying = this.busy(crate::updater::Activity::Applying);
             let job = this.open_job(&id)?;
-            this.undo(&job, game_closed)
+            let outcome = this.undo(&job, game_closed)?;
+            if matches!(outcome, UndoOutcome::Undone { .. }) {
+                // What the person took out stays out.
+                this.drop_step(&job, FinishStep::Place)?;
+                this.tell_job(&id);
+            }
+            Ok(outcome)
         })
         .await
     }
 
-    fn apply_gate(&self) -> Result<JobLock, String> {
+    pub(crate) fn apply_gate(&self) -> Result<JobLock, String> {
         JobLock::try_take(&self.jobs_dir(), GATE)
             .map_err(detail)?
             .ok_or_else(|| "Another apply is still running.".into())
@@ -264,6 +289,10 @@ impl Workbench {
             state.blocked = Some(Blocked::Map);
             return Ok(state);
         }
+        if self.zip_of(Path::new(&job.record.modpack)).is_some() {
+            state.blocked = Some(Blocked::Zip);
+            return Ok(state);
+        }
         let notes = Notes::new(self, job)?;
         let instance = match self.instance_for(job, &notes) {
             Ok(instance) => instance,
@@ -283,15 +312,15 @@ impl Workbench {
                 .and_then(|name| name.to_str())
                 .map(str::to_owned)
         });
-        if job.record.state != JobState::Completed {
-            state.blocked = Some(Blocked::NotCompleted);
-            return Ok(state);
-        }
+        // One applied before the job went on can still be taken out.
         state.applied = self
             .applied_receipt(job, &notes, &instance.grant)?
             .map(|receipt| summary(job, &receipt));
+        if job.record.state != JobState::Completed {
+            state.blocked = Some(Blocked::NotCompleted);
+        }
         state.other_job =
-            state.applied.is_none() && self.applied_elsewhere(job, &instance.grant)?;
+            state.applied.is_none() && self.applied_elsewhere(job, &instance.grant)?.is_some();
         let root = open_root(&instance.grant)?;
         let game = game_folder(&root).map_err(detail)?;
         state.game = game::state(&path.join(game));
@@ -302,7 +331,31 @@ impl Workbench {
         Ok(state)
     }
 
-    fn apply(
+    /// Whether the game runs where the job's translation goes.
+    pub(crate) fn game_of(&self, job: &JobDir) -> Result<GameState, String> {
+        let grant = self.instance_for(job, &Notes::new(self, job)?)?.grant;
+        let game = game_folder(&open_root(&grant)?).map_err(detail)?;
+        Ok(game::state(&grant.checked()?.join(game)))
+    }
+
+    /// The job whose translation is in this job's instance, when it is
+    /// another one's.
+    pub(crate) fn applied_before(&self, job: &JobDir) -> Result<Option<Before>, String> {
+        let grant = self.instance_for(job, &Notes::new(self, job)?)?.grant;
+        let Some(other) = self.applied_elsewhere(job, &grant)? else {
+            return Ok(None);
+        };
+        let receipt = self.applied_receipt(&other, &Notes::new(self, &other)?, &grant)?;
+        let language = receipt
+            .and_then(|receipt| receipt.options)
+            .is_some_and(|edit| edit.lang.is_some());
+        Ok(Some(Before {
+            job: other,
+            language,
+        }))
+    }
+
+    pub(crate) fn apply(
         &self,
         job: &JobDir,
         game_closed: bool,
@@ -314,12 +367,15 @@ impl Workbench {
         if job.record.options.map {
             return Err("This job translates a map. Save a translated copy of it instead.".into());
         }
+        if self.zip_of(Path::new(&job.record.modpack)).is_some() {
+            return Err("apply-no-game: The pack came as a ZIP. No game runs in it.".into());
+        }
         if job.record.state != JobState::Completed {
             return Err("Only a finished translation can be applied.".into());
         }
         let notes = Notes::new(self, job)?;
         let grant = self.instance_for(job, &notes)?.grant;
-        if self.applied_elsewhere(job, &grant)? {
+        if self.applied_elsewhere(job, &grant)?.is_some() {
             return Ok(ApplyOutcome::OtherJob);
         }
         let root = open_root(&grant)?;
@@ -329,17 +385,15 @@ impl Workbench {
             return Ok(outcome);
         }
         self.check_job_source(job)?;
-        // Applying again first puts the originals back, so the export reads
-        // the instance as it was.
-        if let Some(previous) = self.applied_receipt(job, &notes, &grant)? {
-            revert(&root, &Store::of(job), &previous)?;
-            forget(job, &notes)?;
-        }
-        let revision = Review::new(job).revision().map_err(detail)?;
+        let previous = self.applied_receipt(job, &notes, &grant)?;
+        let held = (stamp(job)?, Review::new(job).revision().map_err(detail)?);
         let stage = tempfile::Builder::new()
             .prefix(".apply-")
             .tempdir_in(&job.dir)
             .map_err(detail)?;
+        // Applied before, the instance is read as it was then: what the game
+        // has stays until there is something to put in its place.
+        let originals = self.lend_originals(job)?;
         let exported = moru_runtime::export_job_with_options(
             job,
             stage.path(),
@@ -350,6 +404,7 @@ impl Workbench {
             &self.export_name(job),
             None,
         )?;
+        drop(originals);
         let file = |kind| {
             exported
                 .files
@@ -362,28 +417,36 @@ impl Workbench {
         let lang = language.then(|| options::game_language(&job.record.target, format <= 2));
         let lock = file(ExportKind::MoruLock).ok_or("The export has no translation record.")?;
         let rows = Rows(Lock::read(lock).map_err(detail)?);
-        let mut plan = Plan::new(&root, game);
-        if let Some(overrides) = file(ExportKind::Overrides) {
-            plan.overrides(overrides, &rows)?;
-        }
-        if let Some(pack) = file(ExportKind::ResourcePack) {
-            plan.resource_pack(pack, &rows)?;
-        }
-        plan.options(lang.as_deref(), format <= 3);
         let nothing = |left_out: Vec<WithheldFile>| {
             let mut withheld = exported.withheld.clone();
             withheld.files.extend(left_out);
             format!("no installable translations in this job: {withheld}")
         };
-        if !plan.installs() {
-            return Err(nothing(plan.left_out));
+        let (overrides, pack) = (file(ExportKind::Overrides), file(ExportKind::ResourcePack));
+        if overrides.is_none() && pack.is_none() {
+            return Err(nothing(Vec::new()));
         }
         // The export took a while: look again right before writing.
         if let Some(outcome) = refusal(game::state(&game_path), game_closed) {
             return Ok(outcome);
         }
+        if let Some(previous) = previous {
+            revert(&root, &Store::of(job), &previous)?;
+            forget(job, &notes)?;
+        }
+        let mut plan = Plan::new(&root, game);
+        if let Some(overrides) = overrides {
+            plan.overrides(overrides, &rows)?;
+        }
+        if let Some(pack) = pack {
+            plan.resource_pack(pack, &rows)?;
+        }
+        plan.options(lang.as_deref(), format <= 3);
+        if !plan.installs() {
+            return Err(nothing(plan.left_out));
+        }
         let store = Store::fresh(job).map_err(detail)?;
-        let mut receipt = plan.backup(&store, revision)?;
+        let mut receipt = plan.backup(&store, held)?;
         let written = serde_json::to_vec(&receipt).map_err(detail)?;
         store.write_receipt(&written).map_err(detail)?;
         let mut note = AppliedNote {
@@ -392,7 +455,7 @@ impl Workbench {
             revised: None,
         };
         notes.put(NOTE, Some(&note))?;
-        let installed = plan.install().and_then(|()| {
+        let installed = plan.install(|file| self.placed(job, file)).and_then(|()| {
             if plan.installs() {
                 Ok(())
             } else {
@@ -425,7 +488,7 @@ impl Workbench {
         })
     }
 
-    fn undo(&self, job: &JobDir, game_closed: bool) -> Result<UndoOutcome, String> {
+    pub(crate) fn undo(&self, job: &JobDir, game_closed: bool) -> Result<UndoOutcome, String> {
         let notes = Notes::new(self, job)?;
         let grant = self.instance_for(job, &notes)?.grant;
         let Some(receipt) = self.applied_receipt(job, &notes, &grant)? else {
@@ -459,8 +522,12 @@ impl Workbench {
         Store::of(job).receipt(&note).map(Some)
     }
 
-    /// Whether another job's translation is applied to the instance.
-    fn applied_elsewhere(&self, job: &JobDir, grant: &DirectoryGrant) -> Result<bool, String> {
+    /// Another job whose translation is applied to the instance.
+    fn applied_elsewhere(
+        &self,
+        job: &JobDir,
+        grant: &DirectoryGrant,
+    ) -> Result<Option<JobDir>, String> {
         for entry in fs::read_dir(self.jobs_dir()).map_err(detail)? {
             let entry = entry.map_err(detail)?;
             let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
@@ -478,10 +545,10 @@ impl Workbench {
                 .flatten()
                 .flatten();
             if note.is_some_and(|note| note.grant == *grant) {
-                return Ok(true);
+                return Ok(Some(other));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// While a translation from this job's source language is in its
@@ -610,9 +677,14 @@ fn summary(job: &JobDir, receipt: &Receipt) -> Applied {
         created: files().filter(|file| file.before.is_none()).count(),
         replaced: files().filter(|file| file.before.is_some()).count(),
         datapack: receipt.datapack.clone(),
-        behind: Review::new(job)
-            .revision()
-            .is_ok_and(|now| now != receipt.revision),
+        // Unreadable review history surfaces where it is used.
+        behind: moved_on(
+            job,
+            receipt.stamp.as_deref(),
+            Some(receipt.revision),
+            &Store::of(job).0.join(RECEIPT),
+        )
+        .unwrap_or(false),
     }
 }
 
@@ -1015,9 +1087,14 @@ impl<'a> Plan<'a> {
         }
     }
 
-    /// Copy every file about to be replaced into the store; the receipt. A
-    /// file that can't be read is not replaced.
-    fn backup(&mut self, store: &Store, revision: u64) -> Result<Receipt, String> {
+    /// Copy every file about to be replaced into the store; the receipt, with
+    /// the job's stamp and review revision. A file that can't be read is not
+    /// replaced.
+    fn backup(
+        &mut self,
+        store: &Store,
+        (stamp, revision): (Option<String>, u64),
+    ) -> Result<Receipt, String> {
         let mut files = Vec::with_capacity(self.steps.len());
         for step in std::mem::take(&mut self.steps) {
             let kept = match step.keep {
@@ -1050,6 +1127,7 @@ impl<'a> Plan<'a> {
         }
         Ok(Receipt {
             applied_ms: now_ms(),
+            stamp,
             revision,
             resource_pack: self.resource_pack.clone(),
             options: self.options.clone(),
@@ -1061,7 +1139,7 @@ impl<'a> Plan<'a> {
 
     /// Write every file that can be written. A full disk stops it all: what
     /// still fits would be a random part of the translation.
-    fn install(&mut self) -> Result<(), String> {
+    fn install(&mut self, wrote: impl Fn(&str)) -> Result<(), String> {
         let mut made = Vec::new();
         for step in std::mem::take(&mut self.steps) {
             let turns_on = |edit: &options::Edit| edit.pack.is_some();
@@ -1088,7 +1166,10 @@ impl<'a> Plan<'a> {
             });
             drop(source);
             match written {
-                Ok(_) => self.steps.push(step),
+                Ok(_) => {
+                    wrote(&step.path);
+                    self.steps.push(step);
+                }
                 Err(error)
                     if matches!(
                         error.kind(),

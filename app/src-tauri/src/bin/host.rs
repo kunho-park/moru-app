@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use moru_desktop::LauncherId;
 use moru_desktop::ToolReply;
-use moru_desktop::{Environment, FolderPurpose, Settings, Shell, Workbench, loopback_origin};
+use moru_desktop::{Environment, FolderPurpose, Shell, Workbench, loopback_origin};
+use moru_desktop::{FinishStep, Order, SeenPrice};
 use moru_desktop::{PictureMode, PictureRegion};
 use moru_desktop::{PresetChoice, Role};
 use moru_desktop::{ProviderPage, ToolPickKind, ToolStream};
@@ -34,10 +35,10 @@ struct FixtureShell {
 }
 
 impl Shell for FixtureShell {
-    fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, purpose: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         let path = match purpose {
-            FolderPurpose::Modpack | FolderPurpose::Map(_) => &self.fixture,
-            FolderPurpose::Export | FolderPurpose::MapCopy(_) => &self.exports,
+            FolderPurpose::Modpack | FolderPurpose::Map => &self.fixture,
+            FolderPurpose::Export | FolderPurpose::MapCopy => &self.exports,
             FolderPurpose::LauncherRoot(id) => {
                 let root = self.fixture.join("launchers/custom").join(id.as_str());
                 return Ok(root.is_dir().then_some(root));
@@ -50,7 +51,7 @@ impl Shell for FixtureShell {
         Ok(match kind {
             ToolPickKind::Folder => Some(self.fixture.clone()),
             ToolPickKind::OutputFolder => Some(self.exports.clone()),
-            ToolPickKind::File | ToolPickKind::MapZip => self
+            ToolPickKind::File | ToolPickKind::Zip => self
                 .tool_files
                 .lock()
                 .map_err(|_| "File chooser is unavailable.")?
@@ -142,6 +143,16 @@ enum Command {
         attempt_id: Uuid,
     },
     CodexLogout {},
+    ClaudeAccount {},
+    ClaudeLogin {
+        attempt_id: Uuid,
+    },
+    ClaudeCancel {
+        attempt_id: Uuid,
+    },
+    ClaudeChoose {
+        reset: bool,
+    },
     OpenProviderPage {
         page: ProviderPage,
     },
@@ -184,6 +195,7 @@ enum Command {
     },
     ChooseFolder {},
     SelectedInstance {},
+    PackLanguage {},
     ChooseExample {},
     ListLaunchers {},
     ChooseLauncherRoot {
@@ -222,12 +234,15 @@ enum Command {
     ChooseMap {
         zip: bool,
     },
+    OpenDropped {
+        token: Uuid,
+    },
     ExportMap {
         id: String,
         zip: bool,
     },
-    SaveSettings {
-        settings: Settings,
+    PatchSettings {
+        patch: serde_json::Map<String, serde_json::Value>,
     },
     SetProviderKey {
         provider: String,
@@ -245,17 +260,14 @@ enum Command {
     StartJob {
         source: String,
         target: String,
-        #[serde(default)]
-        allow_upload: bool,
-        #[serde(default)]
-        slow: Option<bool>,
-        #[serde(default)]
-        scope: Option<Scope>,
+        order: Order,
     },
     ScopePreview {
         source: String,
         target: String,
         scope: Scope,
+        #[serde(default)]
+        shared: Option<String>,
     },
     JobScope {
         id: String,
@@ -268,11 +280,76 @@ enum Command {
         id: String,
         on: Option<bool>,
     },
-    WatchAutoResume {},
+    CancelScan {},
+    SharedPacks {
+        target: String,
+    },
+    TakeExisting {
+        pack_id: String,
+        source: String,
+        target: String,
+    },
+    AiConnections {},
+    UseAi {
+        provider: String,
+    },
+    PlayOptions {
+        id: String,
+    },
+    Play {
+        id: String,
+    },
+    RelocateJob {
+        id: String,
+    },
+    SharedMap {
+        source: String,
+        target: String,
+    },
+    TakeMap {
+        id: String,
+        url: String,
+        source: String,
+        target: String,
+    },
+    Storage {},
+    ClearCache {},
+    OpenDataFolder {},
+    OpenLogs {},
+    WatchJobs {},
+    WatchDrops {},
     ResumeJob {
         id: String,
+        order: Order,
+    },
+    ReviewJob {
+        id: String,
+        order: Order,
+    },
+    JobQuote {
+        id: String,
+        scope: Option<Scope>,
         #[serde(default)]
-        allow_upload: bool,
+        review: bool,
+    },
+    JobAis {
+        id: String,
+    },
+    ReviewPlaces {
+        id: String,
+        files: Vec<String>,
+    },
+    JobFacts {
+        id: String,
+    },
+    JobSamples {
+        id: String,
+    },
+    TakeStep {
+        id: String,
+        step: FinishStep,
+        #[serde(default)]
+        game_closed: bool,
     },
     PauseJob {
         id: String,
@@ -299,9 +376,14 @@ enum Command {
         id: String,
         edits: Vec<ManualEdit>,
     },
+    RetranslateQuote {
+        id: String,
+        rows: Vec<RowId>,
+    },
     ReviewRetranslate {
         id: String,
         rows: Vec<RowId>,
+        price: SeenPrice,
     },
     ReviewCommit {
         id: String,
@@ -332,17 +414,6 @@ enum Command {
         term: ReviewTerm,
         find: String,
         rows: Option<Vec<RowId>>,
-    },
-    ReviewAi {
-        id: String,
-        rows: Option<Vec<RowId>>,
-    },
-    ReviewAiSaved {
-        id: String,
-    },
-    ReviewAiDismiss {
-        id: String,
-        rows: Vec<RowId>,
     },
     ExportJob {
         id: String,
@@ -383,9 +454,6 @@ enum Command {
         ids: Vec<String>,
     },
     SaveJobLog {
-        id: String,
-    },
-    PublishJob {
         id: String,
     },
     AwaitModShare {
@@ -516,6 +584,17 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         }
         CodexCancel { attempt_id } => reply.finish(backend.codex_cancel(attempt_id).await),
         CodexLogout {} => reply.finish(backend.codex_logout().await),
+        ClaudeAccount {} => reply.finish(backend.claude_account().await),
+        ClaudeLogin { attempt_id } => {
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .claude_login(attempt_id, move |step| events.event(step))
+                    .await,
+            );
+        }
+        ClaudeCancel { attempt_id } => reply.finish(backend.claude_cancel(attempt_id).await),
+        ClaudeChoose { reset } => reply.finish(backend.claude_choose(reset).await),
         OpenProviderPage { page } => reply.finish(backend.open_provider_page(page).await),
         ToolboxCatalog {} => reply.finish(Ok(backend.toolbox_catalog())),
         ToolboxPick {
@@ -540,6 +619,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ToolboxSave { run_id, stream } => reply.finish(backend.toolbox_save(run_id, stream).await),
         ChooseFolder {} => reply.finish(backend.choose_folder().await),
         SelectedInstance {} => reply.finish(backend.selected_instance().await),
+        PackLanguage {} => reply.finish(backend.pack_language().await),
         ChooseExample {} => reply.finish(backend.choose_example().await),
         ListLaunchers {} => reply.finish(backend.list_launchers().await),
         ChooseLauncherRoot { launcher, reset } => {
@@ -547,7 +627,12 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         }
         SelectLauncherInstance { id } => reply.finish(backend.select_launcher_instance(id).await),
         ScanSelected { source, target } => {
-            reply.finish(backend.scan_selected(source, target).await)
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .scan_selected(source, target, move |event| events.event(event))
+                    .await,
+            )
         }
         PictureList {} => reply.finish(backend.picture_list().await),
         PictureOpen { path } => reply.finish(backend.picture_open(path).await),
@@ -571,8 +656,9 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ),
         PictureSave { id, token } => reply.finish(backend.picture_save(id, token).await),
         ChooseMap { zip } => reply.finish(backend.choose_map(zip).await),
+        OpenDropped { token } => reply.finish(backend.open_dropped(token).await),
         ExportMap { id, zip } => reply.finish(backend.export_map(id, zip).await),
-        SaveSettings { settings } => reply.finish(backend.save_settings(settings).await),
+        PatchSettings { patch } => reply.finish(backend.patch_settings(patch).await),
         SetProviderKey { provider, key } => {
             reply.finish(backend.set_provider_key(provider, key).await)
         }
@@ -593,43 +679,78 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         StartJob {
             source,
             target,
-            allow_upload,
-            slow,
-            scope,
-        } => {
-            let events = reply.clone();
-            reply.finish(
-                backend
-                    .start_job(source, target, allow_upload, slow, scope, move |event| {
-                        events.event(event)
-                    })
-                    .await,
-            );
-        }
+            order,
+        } => reply.finish(backend.start_job(source, target, order).await),
         ScopePreview {
             source,
             target,
             scope,
-        } => reply.finish(backend.scope_preview(source, target, scope).await),
+            shared,
+        } => reply.finish(backend.scope_preview(source, target, scope, shared).await),
         JobScope { id } => reply.finish(backend.job_scope(id).await),
         SetJobScope { id, scope } => reply.finish(backend.set_job_scope(id, scope).await),
         SetAutoResume { id, on } => reply.finish(backend.set_auto_resume(id, on).await),
-        WatchAutoResume {} => {
+        CancelScan {} => {
+            backend.cancel_scan();
+            reply.finish(Ok(()));
+        }
+        SharedPacks { target } => {
             let events = reply.clone();
             reply.finish(
                 backend
-                    .watch_auto_resume(move |event| events.event(event))
+                    .shared_packs(target, move |event| events.event(event))
                     .await,
             );
         }
-        ResumeJob { id, allow_upload } => {
+        TakeExisting {
+            pack_id,
+            source,
+            target,
+        } => {
             let events = reply.clone();
             reply.finish(
                 backend
-                    .resume_job(id, allow_upload, move |event| events.event(event))
+                    .take_existing(pack_id, source, target, move |event| events.event(event))
                     .await,
             );
         }
+        AiConnections {} => reply.finish(backend.ai_connections().await),
+        UseAi { provider } => reply.finish(backend.use_ai(provider).await),
+        PlayOptions { id } => reply.finish(backend.play_options(id).await),
+        Play { id } => reply.finish(backend.play(id).await),
+        RelocateJob { id } => reply.finish(backend.relocate_job(id).await),
+        SharedMap { source, target } => reply.finish(backend.shared_map(source, target).await),
+        TakeMap {
+            id,
+            url,
+            source,
+            target,
+        } => reply.finish(backend.take_map(id, url, source, target).await),
+        Storage {} => reply.finish(backend.storage().await),
+        ClearCache {} => reply.finish(backend.clear_cache().await),
+        OpenDataFolder {} => reply.finish(backend.open_data_folder().await),
+        OpenLogs {} => reply.finish(backend.open_logs().await),
+        WatchDrops {} => {
+            let events = reply.clone();
+            backend.watch_drops(move |event| events.event(event));
+            reply.finish(Ok(()));
+        }
+        WatchJobs {} => {
+            let events = reply.clone();
+            reply.finish(backend.watch_jobs(move |event| events.event(event)).await);
+        }
+        ResumeJob { id, order } => reply.finish(backend.resume_job(id, order).await),
+        ReviewJob { id, order } => reply.finish(backend.review_job(id, order).await),
+        JobQuote { id, scope, review } => reply.finish(backend.job_quote(id, scope, review).await),
+        JobAis { id } => reply.finish(backend.job_ais(id).await),
+        ReviewPlaces { id, files } => reply.finish(backend.review_places(id, files).await),
+        JobFacts { id } => reply.finish(backend.job_facts(id).await),
+        JobSamples { id } => reply.finish(backend.job_samples(id).await),
+        TakeStep {
+            id,
+            step,
+            game_closed,
+        } => reply.finish(backend.take_step(id, step, game_closed).await),
         PauseJob { id } => reply.finish(backend.pause_job(&id)),
         CancelJob { id } => reply.finish(backend.cancel_job(&id)),
         SetJobConcurrency { id, limit } => reply.finish(backend.set_job_concurrency(&id, limit)),
@@ -646,11 +767,12 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
                 .await,
         ),
         ReviewEdit { id, edits } => reply.finish(backend.review_edit(id, edits).await),
-        ReviewRetranslate { id, rows } => {
+        RetranslateQuote { id, rows } => reply.finish(backend.retranslate_quote(id, rows).await),
+        ReviewRetranslate { id, rows, price } => {
             let events = reply.clone();
             reply.finish(
                 backend
-                    .review_retranslate(id, rows, move |event| events.event(event))
+                    .review_retranslate(id, rows, price, move |event| events.event(event))
                     .await,
             )
         }
@@ -669,16 +791,6 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             find,
             rows,
         } => reply.finish(backend.review_term_replace(id, term, find, rows).await),
-        ReviewAi { id, rows } => {
-            let events = reply.clone();
-            reply.finish(
-                backend
-                    .review_ai(id, rows, move |event| events.event(event))
-                    .await,
-            );
-        }
-        ReviewAiSaved { id } => reply.finish(backend.review_ai_saved(id).await),
-        ReviewAiDismiss { id, rows } => reply.finish(backend.review_ai_dismiss(id, rows).await),
         ExportJob { id, options } => reply.finish(backend.export_job(id, options).await),
         ExportManifest { id } => reply.finish(backend.export_manifest(id).await),
         RefreshExport { id } => reply.finish(backend.refresh_export(id).await),
@@ -694,7 +806,6 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         RenameJob { id, name } => reply.finish(backend.rename_job(id, name).await),
         DeleteJobs { ids } => reply.finish(backend.delete_jobs(ids).await),
         SaveJobLog { id } => reply.finish(backend.save_job_log(id).await),
-        PublishJob { id } => reply.finish(backend.publish_job(id).await),
         AwaitModShare { id } => reply.finish(backend.await_mod_share(id).await),
         LoginWeb { attempt_id } => reply.finish(backend.login_web(attempt_id).await),
         CancelWebLogin { attempt_id } => reply.finish(backend.cancel_web_login(attempt_id).await),
@@ -733,6 +844,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
 
 struct Options {
     fixture: PathBuf,
+    keep: Option<PathBuf>,
     model_origin: Option<Url>,
     web_origin: Option<Url>,
     tool_files: Vec<PathBuf>,
@@ -740,11 +852,12 @@ struct Options {
 }
 
 fn options() -> Result<Options, String> {
-    let usage = "usage: moru-workbench-host <fixture-folder> [--model-origin http://127.0.0.1:PORT] [--web-origin http://127.0.0.1:PORT] [--tool-file relative-fixture-file]... [--interactive]";
+    let usage = "usage: moru-workbench-host <fixture-folder> [--keep <data-folder>] [--model-origin http://127.0.0.1:PORT] [--web-origin http://127.0.0.1:PORT] [--tool-file relative-fixture-file]... [--interactive]";
     let mut args = std::env::args_os().skip(1);
     let fixture = PathBuf::from(args.next().ok_or(usage)?);
     let mut out = Options {
         fixture,
+        keep: None,
         model_origin: None,
         web_origin: None,
         tool_files: Vec::new(),
@@ -755,6 +868,9 @@ fn options() -> Result<Options, String> {
     };
     while let Some(flag) = args.next() {
         match flag.to_str() {
+            Some("--keep") if out.keep.is_none() => {
+                out.keep = Some(PathBuf::from(args.next().ok_or(usage)?))
+            }
             Some("--model-origin") if out.model_origin.is_none() => {
                 out.model_origin = Some(origin(args.next())?)
             }
@@ -830,24 +946,24 @@ async fn run() -> Result<(), String> {
         .prefix("moru-workbench-qa-")
         .tempdir()
         .map_err(display)?;
-    if scratch
-        .path()
-        .canonicalize()
-        .map_err(display)?
-        .starts_with(&original)
-    {
-        return Err("The fixture cannot contain the QA host's temporary directory.".into());
+    // With `--keep` the next start finds the pack and the app's data as this one leaves them.
+    let root = opts.keep.as_deref().unwrap_or(scratch.path());
+    fs::create_dir_all(root).map_err(display)?;
+    if root.canonicalize().map_err(display)?.starts_with(&original) {
+        return Err("The fixture cannot contain the QA host's data folder.".into());
     }
-    let fixture_parent = scratch.path().join("fixture");
-    fs::create_dir(&fixture_parent).map_err(display)?;
+    let fixture_parent = root.join("fixture");
+    fs::create_dir_all(&fixture_parent).map_err(display)?;
     let fixture = fixture_parent.join(
         original
             .file_name()
             .ok_or("Choose a fixture folder, not a filesystem root.")?,
     );
-    copy_fixture(&original, &fixture, &mut (4 * 1024 * 1024 * 1024_u64))?;
+    if !fixture.exists() {
+        copy_fixture(&original, &fixture, &mut (4 * 1024 * 1024 * 1024_u64))?;
+    }
     let fixture = fixture.canonicalize().map_err(display)?;
-    let data = scratch.path().join("data");
+    let data = root.join("data");
     let exports = data.join("exports");
     fs::create_dir_all(&exports).map_err(display)?;
     let tool_files = opts
@@ -881,6 +997,8 @@ async fn run() -> Result<(), String> {
         data.display()
     );
 
+    backend.keep_log();
+    tokio::spawn(backend.clone().keep_going());
     let mut input = BufReader::new(tokio::io::stdin());
     let (out, mut lines) = mpsc::unbounded_channel::<Vec<u8>>();
     let writer = tokio::spawn(async move {
@@ -942,6 +1060,7 @@ async fn run() -> Result<(), String> {
                     | Command::ToolboxCancel { .. }
                     | Command::ChatgptCancel { .. }
                     | Command::CodexCancel { .. }
+                    | Command::ClaudeCancel { .. }
                     | Command::CancelWebLogin { .. }
                     // The chat waits on these, holding a request of its own.
                     | Command::ChatReply { .. }
@@ -951,7 +1070,14 @@ async fn run() -> Result<(), String> {
             reply.finish::<()>(Err("Too many ongoing QA requests.".into()));
             continue;
         }
-        running.spawn(dispatch(backend.clone(), request.command, reply));
+        let watches = matches!(request.command, Command::WatchJobs {});
+        let task = dispatch(backend.clone(), request.command, reply);
+        // It lasts as long as the host does, so nothing waits for its end.
+        if watches {
+            tokio::spawn(task);
+        } else {
+            running.spawn(task);
+        }
     }
     while let Some(result) = running.join_next().await {
         result.map_err(display)?;
@@ -988,15 +1114,16 @@ mod tests {
 
     #[test]
     fn only_the_expected_typed_arguments_are_accepted() {
-        let request: Request = serde_json::from_str(r#"{"request_id":5,"command":"start_job","args":{"source":"en_us","target":"ko_kr","allowUpload":true}}"#).unwrap();
+        let request: Request = serde_json::from_str(r#"{"request_id":5,"command":"start_job","args":{"source":"en_us","target":"ko_kr","order":{"preset":"best","share":false,"capUsd":0.31}}}"#).unwrap();
         assert_eq!(request.request_id, 5);
-        assert!(matches!(
-            request.command,
-            Command::StartJob {
-                allow_upload: true,
-                ..
-            }
-        ));
+        let Command::StartJob { order, .. } = request.command else {
+            panic!("a start");
+        };
+        assert_eq!(
+            (order.share, order.price.cap_usd),
+            (Some(false), Some(0.31))
+        );
+        assert!(serde_json::from_str::<Request>(r#"{"command":"start_job","args":{"source":"en_us","target":"ko_kr","order":{"cap_usd":9}}}"#).is_err());
         assert!(
             serde_json::from_str::<Request>(r#"{"command":"workspace_state","args":{}}"#).is_ok()
         );

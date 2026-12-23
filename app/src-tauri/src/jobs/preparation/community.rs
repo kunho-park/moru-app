@@ -31,7 +31,7 @@ const BUDGET: Duration = Duration::from_secs(10);
 /// Take in the pair's community terms when they are due. Never fails the job.
 pub(super) fn refresh(wb: &Workbench, pair: &LangPair, control: &JobControl, runtime: &Handle) {
     if let Err(error) = sync_due(wb, pair, control, runtime, BUDGET) {
-        eprintln!("warning: community terms for {pair} were not updated: {error}");
+        moru_core::warn!("community terms for {pair} were not updated: {error}");
     }
 }
 

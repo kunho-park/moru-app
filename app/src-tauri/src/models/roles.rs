@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::plan::CODEX_PROVIDER;
 use super::{CHATGPT_PROVIDER, PUBLIC, is_local_provider, local};
+use crate::claude_code::{self, ClaudePays, ClaudeState};
 use crate::codex::CodexState;
 use crate::{ChatGptAccount, Settings, Workbench};
 
@@ -165,8 +166,8 @@ impl Workbench {
     }
 
     /// Which routes answer now: providers with a saved key, the ChatGPT
-    /// plans, and the models each local runner lists. Nothing is sent to a
-    /// paid provider; a runner that is not running lists nothing.
+    /// plans, Claude Code, and the models each local runner lists. Nothing is
+    /// sent to a paid provider; a runner that is not running lists nothing.
     pub async fn model_connections(&self) -> Result<Connections, String> {
         let keys = async {
             let mut keys = Vec::new();
@@ -194,6 +195,18 @@ impl Workbench {
             }
             self.plan_ids(CODEX_PROVIDER).await
         };
+        let claude = async {
+            let account = self.0.claude.account().await;
+            if account.state != ClaudeState::Ready {
+                return (Vec::new(), false);
+            }
+            let models = self.0.claude.models();
+            let ids = models
+                .iter()
+                .map(|model| format!("{}/{}", claude_code::PROVIDER, model.id))
+                .collect();
+            (ids, account.pays == Some(ClaudePays::Usage))
+        };
         // Asked together: each runner that isn't there takes its own time to refuse.
         let runners =
             futures_util::future::join_all(super::LOCALS.iter().map(|provider| async move {
@@ -204,11 +217,15 @@ impl Workbench {
                     ((*provider).to_owned(), models)
                 })
             }));
-        let (keys, chatgpt, codex, runners) = tokio::join!(keys, chatgpt, codex, runners);
+        let (keys, chatgpt, codex, claude, runners) =
+            tokio::join!(keys, chatgpt, codex, claude, runners);
+        let (claude_code, claude_code_billed) = claude;
         let mut connections = Connections {
             keys,
             chatgpt,
             codex,
+            claude_code,
+            claude_code_billed,
             ..Connections::default()
         };
         for (provider, models) in runners.into_iter().flatten() {
@@ -238,6 +255,10 @@ pub struct Connections {
     pub chatgpt: Vec<String>,
     /// The Codex sign-in's, `openai-codex/<id>`.
     pub codex: Vec<String>,
+    /// What Claude Code runs, `claude-code/<id>`, when it is signed in.
+    pub claude_code: Vec<String>,
+    /// Somebody pays for each of its answers.
+    pub claude_code_billed: bool,
     /// Running local runners and the models each lists, `provider/model`.
     pub local: LocalModels,
 }

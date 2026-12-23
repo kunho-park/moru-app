@@ -42,6 +42,7 @@ You need one model:
 
 - an API key: OpenAI, Anthropic, Google Gemini, DeepSeek, xAI, Mistral, Groq, OpenRouter, Qwen, Kimi, GLM, MiniMax and more
 - a ChatGPT plan, the free one included: *Continue with ChatGPT* or *Sign in with Codex*
+- a Claude plan, through the [Claude Code](https://code.claude.com/docs/en/setup) on your computer
 - a local runner: Ollama, LM Studio, vLLM, llama.cpp or LiteLLM
 - any OpenAI-compatible server: *Custom server*, with its address and a key if it needs one
 
@@ -115,8 +116,11 @@ a chat model, `/` commands and a few fixed phrases such as `<pack> 번역해줘`
 - **Connect:** *Continue with ChatGPT* uses [OpenAI's sign-in for local apps](https://developers.openai.com/siwc/token-sharing-open-source/sign-in).
   If OpenAI does not offer it to your account or workspace, *Sign in with Codex* connects the same plan, in the browser or with a code.
   Plan usage is quota, and reaching a limit never switches to API-key billing ([manage usage](https://chatgpt.com/settings/usage)).
-  Claude and the others connect with an API key. Chatting with a paid model asks once per model; revoke it under
-  *Settings → Models → Allowed chat models*. Local models never ask.
+  *Claude Code* runs the program installed on your computer, on the account it is signed in to; moru never sees that sign-in.
+  A Claude plan pays within its limits, and moru waits for them to reset instead of spending beyond them. A Console or enterprise
+  sign-in is billed per use: moru shows *Billed per use* with the organization's name. It translates and reviews but can't chat.
+  Everything else, Claude's API included, connects with an API key. Chatting with a paid model asks once per model; revoke it
+  under *Settings → Models → Allowed chat models*. Local models never ask.
 - **Roles and presets:** chat, translation, terms, review, merging reviews and summaries each take a model.
   *Presets* (*Cheap · Balanced · Quality · Local only*, or *Save current roles*) fill every role from your connected
   providers, and the picker shows why a model can't take a role. Until you choose, the model moru suggests is
@@ -216,7 +220,11 @@ coordinates and IDs never change.
 
 *Save as a world folder* or *Save as a ZIP* writes a **new** copy named after the map, in which every chunk without translated
 text is byte for byte the original. The map itself is only read. It has to be closed in Minecraft and last saved by 1.2 or later;
-Bedrock worlds can't be read. Map translations aren't published to moru.gg.
+Bedrock worlds can't be read.
+
+A map's translation can go up on [moru.gg](https://moru.gg) too: the translated lines alone, never the map or its original text.
+Whoever opens the same map gets it as a copy at once; for another version of the map, moru says how many lines fit and
+translates only the rest.
 
 ### Pictures
 
@@ -231,10 +239,13 @@ and diagnostics. On the command line:
 
 - `moru translate path/to/modpack --target ko_kr --model …` translates; validated lines of the same language pair and
   glossary are reused (`--no-tm` skips the memory). A map's folder or zip works in its place, and the copy goes into `--out`,
-  as a zip when that ends in `.zip`.
+  as a zip when that ends in `.zip`. A second model then reads the whole translation and corrects it: name one with
+  `--review-model`, or read only the lines a check doubts (`--review flagged`) or none (`--review off`). A stopped job goes on
+  with `moru translate --resume JOB`.
 - `moru tm import-v1 [tm.sqlite3]` brings in 1.x's translation memory.
 - `moru review JOB list --filter failed` shows the lines that need work; `replace` and `edit` preview, `apply` saves and
-  `undo` reverts a batch; `moru review JOB export OUTPUT` writes installable archives.
+  `undo` reverts a batch; `moru review JOB --all` has a model read a finished translation from start to end;
+  `moru review JOB export OUTPUT` writes installable archives.
 - `moru publish JOB --name "Pack name"` uploads the reviewed files.
 
 Every translation keeps a [`moru.lock`](docs/moru-lock.md): which line came from which original text, and whether a model,
@@ -250,7 +261,7 @@ cargo test
 cargo run -p moru-cli -- golden check                           # compare with 1.4.0's recorded behaviour
 cargo run --release -p moru-cli -- scan path/to/modpack --timings
 cargo run -p moru-cli -- translate path/to/modpack --target ko_kr --model anthropic/claude-sonnet-4-5
-cargo run -p moru-cli -- translate path/to/map.zip --target ko_kr --model anthropic/claude-sonnet-4-5
+cargo run -p moru-cli -- translate path/to/map.zip --target ko_kr --model claude-code/haiku   # the Claude Code installed here
 (cd app && bun install && bun x tauri dev)                       # native workbench (bun run dev starts only the web UI)
 ```
 

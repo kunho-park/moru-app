@@ -135,6 +135,10 @@ pub struct TermRule {
     pub from_mod: bool,
     #[serde(default)]
     pub key_scope: Vec<String>,
+    /// Which meaning of the word this is, where it has more than one: `an
+    /// electric charge` beside `running at someone`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Rank of a rule without a `key_scope`: it applies to every key, and any
@@ -151,6 +155,7 @@ impl TermRule {
             origin,
             from_mod: false,
             key_scope: Vec::new(),
+            note: None,
         }
     }
 

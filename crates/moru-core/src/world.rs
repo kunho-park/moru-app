@@ -113,7 +113,8 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
 /// Write the map at `source` with `files`' translations to `destination`: a
 /// zip when its name ends in `.zip`, a world folder otherwise. It must not
 /// exist yet, and the source is read again, so rows whose text changed since
-/// have to be left out by the caller.
+/// have to be left out by the caller. `wrote` is told each file that has its
+/// translation.
 #[cfg(feature = "native")]
 pub fn translate(
     source: &Path,
@@ -121,6 +122,7 @@ pub fn translate(
     destination: &Path,
     source_locale: &str,
     target_locale: &str,
+    wrote: &(dyn Fn(&str) + Sync),
 ) -> Result<Copied, String> {
     let save = Save::open(source)?;
     let destination = copy::disk::place(&save, destination)?;
@@ -133,5 +135,6 @@ pub fn translate(
         files,
         destination,
         (source_locale, target_locale),
+        wrote,
     )
 }

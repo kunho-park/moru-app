@@ -10,7 +10,7 @@ use crate::{Environment, FolderPurpose, Shell, ToolPickKind};
 struct NoShell;
 
 impl Shell for NoShell {
-    fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         unreachable!()
     }
     fn pick_tool_path(&self, _: ToolPickKind, _: &str) -> Result<Option<PathBuf>, String> {

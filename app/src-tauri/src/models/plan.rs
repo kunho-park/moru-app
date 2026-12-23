@@ -1,5 +1,5 @@
-//! A ChatGPT plan as a model provider, whichever sign-in reached it: which
-//! models count against the plan, and the ones an account lists.
+//! A plan as a model provider, whichever sign-in reached it: which models
+//! count against one, and the ones a ChatGPT account lists.
 
 use moru_llm::http::Failure;
 use moru_llm::{
@@ -8,21 +8,24 @@ use moru_llm::{
 };
 use serde_json::{Map, Value};
 
-use super::{CHATGPT_PROVIDER, valid_chatgpt_model_id};
+use super::{CHATGPT_PROVIDER, rated, valid_chatgpt_model_id};
+use crate::claude_code;
 use crate::signin::{Cause, Problem, named};
 
 /// ChatGPT through the Codex sign-in.
 pub(crate) const CODEX_PROVIDER: &str = moru_llm::auth::codex::PROVIDER;
+/// The sign-ins to a ChatGPT plan.
 pub(crate) const PLANS: [&str; 2] = [CHATGPT_PROVIDER, CODEX_PROVIDER];
 
 pub(crate) fn is_plan_provider(provider: &str) -> bool {
     PLANS.contains(&provider)
 }
 
-/// Whether calls to `model` count against a ChatGPT plan instead of billing
-/// money.
+/// Whether calls to `model` count against a plan instead of billing money.
+/// Claude Code's do unless somebody pays for each answer: then they have the
+/// price ([`claude_code::Claude::model`]).
 pub(crate) fn is_plan(model: &Model) -> bool {
-    is_plan_provider(&model.provider)
+    is_plan_provider(&model.provider) || (model.provider == claude_code::PROVIDER && !rated(model))
 }
 
 /// A model of the Codex sign-in, known to this build or not. The plan pays, so

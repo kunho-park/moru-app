@@ -142,7 +142,7 @@ impl Workbench {
                 status: 404 | 405, ..
             })) => Some(Vec::new()),
             Ok(Err(error)) => {
-                eprintln!("warning: moru.gg candidates were not read: {error}");
+                moru_core::warn!("moru.gg candidates were not read: {error}");
                 None
             }
             Err(_) => {

@@ -1,13 +1,15 @@
 //! Which rules reach one batch's prompt.
 //!
-//! A rule is relevant when one of its surfaces occurs in the batch text: a
-//! single-word surface as a whole word, a multi-word one between word
-//! boundaries. On top of that:
+//! A rule is relevant when one of its surfaces, or its plural, occurs in what
+//! a player reads of the batch, whatever codes colour it: a single-word
+//! surface as a whole word, a multi-word one between word boundaries. On top
+//! of that:
 //!
 //! 1. Origins: when several rules give the same source term (same key
 //!    scope) different readings, only the highest [`TermOrigin::precedence`]
 //!    survives — manual, then vanilla, then community, then extracted; list
-//!    order breaks ties.
+//!    order breaks ties. Two readings of one origin both survive: they are
+//!    two meanings, and [`TermRule::note`] tells them apart.
 //! 2. Key scope, per key: a rule on a surface some scoped rule also claims
 //!    must win the precedence contest of [`TermRule::scope_rank`] for at
 //!    least one batch key whose text holds that surface. A scoped rule
@@ -16,13 +18,15 @@
 //!
 //! [`TermOrigin::precedence`]: super::TermOrigin::precedence
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use indexmap::IndexMap;
 
-use super::{TermOrigin, TermRule};
+use super::TermRule;
 use crate::literal::LiteralMatcher;
+use crate::placeholder::plain;
 
 /// Immutable vocabulary shared by every worker. The index is built only after
 /// harvesting and belongs to exactly these rows (including their input order).
@@ -51,18 +55,115 @@ fn append_lowercase(out: &mut String, text: &str) {
     }
 }
 
+/// What a player reads of `text`, in lower case. A name may go on in the
+/// next line.
+fn append_read(out: &mut String, text: &str) {
+    let seen = plain(text);
+    if !seen.contains('\n') {
+        return append_lowercase(out, &seen);
+    }
+    for (at, line) in seen.split('\n').enumerate() {
+        if at > 0 {
+            out.push(' ');
+        }
+        append_lowercase(out, line.trim());
+    }
+}
+
 struct Group {
     first: usize,
     others: Vec<usize>,
     scoped: bool,
 }
 
-struct Compiled {
+/// Finds groups by their surfaces and the plurals of those.
+struct Surfaces {
     matcher: LiteralMatcher,
+    /// The group of each pattern.
+    groups: Vec<usize>,
+}
+
+impl Surfaces {
+    fn build(
+        groups: &IndexMap<String, Group>,
+        ids: impl Iterator<Item = usize> + Clone,
+        stop: &impl Fn() -> bool,
+    ) -> Option<Self> {
+        let mut forms: IndexMap<Cow<'_, str>, usize> = IndexMap::new();
+        for id in ids.clone() {
+            forms.insert(Cow::Borrowed(groups.get_index(id)?.0), id);
+        }
+        for id in ids {
+            if stop() {
+                return None;
+            }
+            for form in inflected(groups.get_index(id)?.0) {
+                // What another rule is about stays that rule's.
+                if !groups.contains_key(&form) {
+                    forms.entry(Cow::Owned(form)).or_insert(id);
+                }
+            }
+        }
+        Some(Self {
+            matcher: LiteralMatcher::build(forms.keys().map(|form| &**form), stop)?,
+            groups: forms.into_values().collect(),
+        })
+    }
+}
+
+/// The plural of an English name, or its singular, as running text has them:
+/// `sky berries` for `sky berry`. `surface` is lower case.
+pub(crate) fn inflected(surface: &str) -> Vec<String> {
+    let word = surface.rsplit(' ').next().unwrap_or(surface);
+    if word.len() < 3 || !word.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        return Vec::new();
+    }
+    let with = |cut: usize, end: &str| format!("{}{end}", &surface[..surface.len() - cut]);
+    let hisses = |stem: &str| {
+        ["s", "x", "z", "ch", "sh"]
+            .iter()
+            .any(|end| stem.ends_with(end))
+    };
+    let consonant_y = |stem: &str| {
+        stem.ends_with('y')
+            && !["ay", "ey", "oy", "uy"]
+                .iter()
+                .any(|end| stem.ends_with(end))
+    };
+    let mut forms = Vec::new();
+    if let Some(stem) = word.strip_suffix("ies") {
+        if stem.len() >= 2 {
+            forms.push(with(3, "y"));
+        }
+    } else if let Some(stem) = word.strip_suffix("ves") {
+        forms.extend([with(3, "f"), with(3, "fe")]);
+        forms.extend((stem.len() >= 2).then(|| with(1, "")));
+    } else if let Some(stem) = word.strip_suffix("es").filter(|stem| hisses(stem)) {
+        forms.push(with(2, ""));
+        forms.extend(stem.ends_with(['s', 'z']).then(|| with(1, "")));
+    } else if word.ends_with('s') && !["ss", "us", "is"].iter().any(|end| word.ends_with(end)) {
+        forms.push(with(1, ""));
+    } else if consonant_y(word) {
+        forms.push(with(1, "ies"));
+    } else if hisses(word) {
+        forms.push(with(0, "es"));
+    } else {
+        forms.push(with(0, "s"));
+        if word.ends_with('f') {
+            forms.push(with(1, "ves"));
+        } else if word.ends_with("fe") {
+            forms.push(with(2, "ves"));
+        }
+    }
+    forms
+}
+
+struct Compiled {
+    all: Surfaces,
     groups: IndexMap<String, Group>,
     // Vanilla has thousands of unscoped names and few homographs. When
     // testing keys individually, avoid enumerating unrelated overlaps.
-    scoped: Option<(LiteralMatcher, Vec<usize>)>,
+    scoped: Option<Surfaces>,
 }
 
 impl IndexedTerms {
@@ -158,7 +259,7 @@ impl IndexedTerms {
                 }
                 seen.clear();
                 lowered.clear();
-                append_lowercase(&mut lowered, text.as_ref());
+                append_read(&mut lowered, text.as_ref());
                 if !compiled.visit_scoped(
                     &lowered,
                     |id| {
@@ -178,7 +279,7 @@ impl IndexedTerms {
                 // a longer phrase. Only test overlap on entries containing
                 // a scoped surface; collect matches independently of keys.
                 if !seen.is_empty()
-                    && !compiled.matcher.visit(
+                    && !compiled.visit(
                         &lowered,
                         |id| {
                             if seen.contains(&id) {
@@ -274,7 +375,7 @@ impl Compiled {
         }
         drop(readings);
         drop(identities);
-        let matcher = LiteralMatcher::build(groups.keys().map(String::as_str), stop)?;
+        let all = Surfaces::build(&groups, 0..groups.len(), stop)?;
         let ids: Vec<_> = groups
             .values()
             .enumerate()
@@ -283,16 +384,19 @@ impl Compiled {
         let scoped = if ids.is_empty() || ids.len() == groups.len() {
             None
         } else {
-            let patterns = ids
-                .iter()
-                .map(|&id| groups.get_index(id).unwrap().0.as_str());
-            Some((LiteralMatcher::build(patterns, stop)?, ids))
+            Some(Surfaces::build(&groups, ids.iter().copied(), stop)?)
         };
         Some(Self {
-            matcher,
+            all,
             groups,
             scoped,
         })
+    }
+
+    fn visit(&self, text: &str, mut hit: impl FnMut(usize), stop: &impl Fn() -> bool) -> bool {
+        self.all
+            .matcher
+            .visit(text, |id| hit(self.all.groups[id]), stop)
     }
 
     fn visit_scoped(
@@ -301,11 +405,10 @@ impl Compiled {
         mut hit: impl FnMut(usize),
         stop: &impl Fn() -> bool,
     ) -> bool {
-        if let Some((matcher, ids)) = &self.scoped {
-            matcher.visit_all(text, |id| hit(ids[id]), stop)
-        } else {
-            self.matcher.visit_all(text, hit, stop)
-        }
+        let surfaces = self.scoped.as_ref().unwrap_or(&self.all);
+        surfaces
+            .matcher
+            .visit_all(text, |id| hit(surfaces.groups[id]), stop)
     }
 
     fn select<K: AsRef<str>, V: AsRef<str>>(
@@ -317,8 +420,8 @@ impl Compiled {
         if self.groups.is_empty() {
             return Some(Vec::new());
         }
-        // Preserve v1's space-joined batch matching, including phrases
-        // spanning entry boundaries. Scoped terms still require a real key.
+        // One text of a line per row: no name has a line break, so none is
+        // found across two rows.
         let mut combined = String::new();
         let mut keys = Vec::new();
         for (key, text) in texts {
@@ -326,14 +429,14 @@ impl Compiled {
                 return None;
             }
             if !keys.is_empty() {
-                combined.push(' ');
+                combined.push('\n');
             }
             let start = combined.len();
-            append_lowercase(&mut combined, text.as_ref());
+            append_read(&mut combined, text.as_ref());
             keys.push((key, start..combined.len()));
         }
         let mut hits = HashSet::new();
-        if !self.matcher.visit(
+        if !self.visit(
             &combined,
             |id| {
                 hits.insert(id);
@@ -388,60 +491,4 @@ where
     Compiled::build(rules, &stop)
         .and_then(|compiled| compiled.select(rules, texts, &stop))
         .expect("not stopped")
-}
-
-/// How a prompt credits a saved rule: the mod's own translation, the game's
-/// own name, or the user's glossary (v1's wording, which v1 also used for
-/// the game's rules).
-pub fn rule_note(rule: &TermRule) -> String {
-    if rule.from_mod {
-        "existing mod translation".to_owned()
-    } else if rule.origin == TermOrigin::Vanilla {
-        "Minecraft's own name".to_owned()
-    } else {
-        format!("user glossary ({})", rule.origin)
-    }
-}
-
-/// The rules as the prompt's glossary section, in v1's wording, each line
-/// credited by [`rule_note`].
-pub fn render_terms(rules: &[TermRule]) -> String {
-    render_terms_with(rules, rule_note)
-}
-
-/// [`render_terms`] with a caller-chosen note per rule (v1 noted harvested
-/// mod terms `existing mod translation`); an empty note drops the suffix.
-/// Scoped rules carry their key space and the header gains a one-line
-/// instruction; a glossary without scopes renders as it always did.
-pub fn render_terms_with(rules: &[TermRule], note: impl Fn(&TermRule) -> String) -> String {
-    if rules.is_empty() {
-        return String::new();
-    }
-    let mut lines = Vec::with_capacity(rules.len() + 1);
-    let mut header = "## Term Rules (MUST follow these translations)".to_owned();
-    if rules.iter().any(|rule| !rule.key_scope.is_empty()) {
-        header.push_str(
-            "\n(적용 키가 붙은 규칙은 그 키에만 적용하고, 나머지 키에는 적용 키 없는 규칙을 적용하세요)",
-        );
-    }
-    lines.push(header);
-    for rule in rules {
-        // v1 kept aliases as a sorted set; its store rules were [source].
-        let mut aliases: Vec<&str> = std::iter::once(rule.source.as_str())
-            .chain(rule.aliases.iter().map(String::as_str))
-            .collect();
-        aliases.sort_unstable();
-        aliases.dedup();
-        let mut line = format!("- **{}** → **{}**", aliases.join(", "), rule.target);
-        if !rule.key_scope.is_empty() {
-            line.push_str(&format!(" (적용 키: {})", rule.key_scope.join(", ")));
-        }
-        line.push_str(" (스타일: 용어 고정)");
-        let note = note(rule);
-        if !note.is_empty() {
-            line.push_str(&format!(" — {note}"));
-        }
-        lines.push(line);
-    }
-    lines.join("\n")
 }

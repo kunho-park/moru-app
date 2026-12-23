@@ -1,4 +1,4 @@
-import type { Locale, TermCandidates, TermMessage, TermProposals } from './ipc';
+import type { Locale, TermCandidates, TermMessage } from './ipc';
 import { laneName } from './laneFiles.svelte';
 import type { TermText } from './termCopy';
 
@@ -70,11 +70,6 @@ export function termThread(messages: readonly TermMessage[]): TermThread {
   return { turns, open, answers, lanes, ledger, questions, replies };
 }
 
-/** Lanes whose question still waits for the term agent. */
-export function askingLanes(messages: readonly TermMessage[]): Set<number> {
-  return new Set(termThread(messages).open.flatMap(question => question.from.kind === 'lane' ? [question.from.request_id] : []));
-}
-
 /** Files whose lane has a question still waiting for the term agent. */
 export function askingFiles(messages: readonly TermMessage[]): Set<string> {
   return new Set(termThread(messages).open.flatMap(question => question.from.kind === 'lane' ? [question.from.file] : []));
@@ -136,13 +131,4 @@ export function candidateTargets(groups: readonly TermCandidates[] | undefined):
     for (const { target } of group.candidates) if (!targets.includes(target)) targets.push(target);
   }
   return targets;
-}
-
-/** A finished job's line for the terms it offered moru.gg; null when it offered none. */
-export function proposalLine(summary: TermProposals | null | undefined, text: TermText, number: (n: number) => string): string | null {
-  if (!summary || (!summary.sent && !summary.waiting)) return null;
-  if (!summary.sent) return `${text.proposals.replace('{n}', number(summary.waiting))} · ${text.toSend}`;
-  const parts = [text.proposals.replace('{n}', number(summary.sent)), text.accepted.replace('{n}', number(summary.accepted))];
-  if (summary.waiting) parts.push(text.toSendCount.replace('{n}', number(summary.waiting)));
-  return parts.join(' · ');
 }

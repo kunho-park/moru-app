@@ -13,7 +13,7 @@ use flate2::read::MultiGzDecoder;
 
 use super::{
     LEVEL, MAX_BYTES, MAX_ENTRIES, NOT_A_SAVE, Origin, Result, Save, SaveFile, Storage, Stream,
-    TOO_LARGE, Zipped, is_zip, locate_zipped, saved_by, several,
+    TOO_LARGE, Zipped, is_zip, locate_zipped, saved_by, several, titled,
 };
 use crate::cause::at;
 use crate::golden::is_link;
@@ -122,6 +122,9 @@ pub fn holds_save(path: &Path) -> Result<bool> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cover {
     pub name: String,
+    /// What its maker called it, as the game's world list shows it but
+    /// without the colours. None for a world nobody named.
+    pub title: Option<String>,
     /// The game version that last saved it.
     pub release: Option<String>,
     /// Its picture in the game's world list, a PNG file.
@@ -131,16 +134,21 @@ pub struct Cover {
 /// The cover of the map at `path`; `None` when there is no single save.
 pub fn cover(path: &Path) -> Option<Cover> {
     let place = locate(path).ok()??;
+    let nbt = place.level().unwrap_or_default();
+    let level = Tag::root(&nbt).ok();
+    let data = level.as_ref().and_then(|level| level.get(b"Data"));
     Some(Cover {
         name: place.name(path),
-        release: place.release(),
+        title: data.and_then(titled),
+        release: data.and_then(saved_by),
         icon: place.file("icon.png", MAX_ICON),
     })
 }
 
 /// The game version that last saved the world at `path`.
 pub fn release(path: &Path) -> Option<String> {
-    locate(path).ok()??.release()
+    let nbt = locate(path).ok()??.level()?;
+    saved_by(Tag::root(&nbt).ok()?.get(b"Data")?)
 }
 
 impl Place {
@@ -171,11 +179,12 @@ impl Place {
         (read.ok()? as u64 <= limit).then_some(bytes)
     }
 
-    fn release(&self) -> Option<String> {
+    /// Its `level.dat`, unpacked.
+    fn level(&self) -> Option<Vec<u8>> {
         let level = self.file(LEVEL, MAX_LEVEL)?;
         let mut nbt = Vec::new();
         region::bounded(MultiGzDecoder::new(level.as_slice()), &mut nbt).ok()?;
-        saved_by(Tag::root(&nbt).ok()?.get(b"Data")?)
+        Some(nbt)
     }
 }
 

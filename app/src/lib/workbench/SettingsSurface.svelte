@@ -1,67 +1,298 @@
 <script lang="ts">
-  import { ArrowLeft, BookOpen, Cpu, Globe, Keyboard, Languages, Upload, UserRound } from '@lucide/svelte';
+  import { BookOpen, Cable, Cpu, FolderOpen, Globe, HardDrive, Image as ImageIcon, Keyboard, Languages, Share2, SlidersHorizontal, Wrench } from '@lucide/svelte';
+  import { untrack } from 'svelte';
+  import { actions, shortcuts } from './commands';
   import DiscordAccount from './DiscordAccount.svelte';
+  import { flowCopy } from './flowCopy';
   import GlossaryTerms from './GlossaryTerms.svelte';
+  import type { LauncherId, Settings, Storage } from './ipc';
+  import { launcherName, launcherText } from './launcherCopy';
+  import Participation from './Participation.svelte';
   import Preferences from './Preferences.svelte';
-  import { publicationCopy } from './publication';
+  import { displayBytes } from './publication';
   import { settingsCopy } from './settingsCopy';
-  import { toolboxCopy } from './toolboxCopy';
-  import { jobName, type DialogRequest, type SettingsPage, type WorkbenchState } from './state.svelte';
+  import { jobName, type WorkbenchState } from './state.svelte';
+  import type { ThemePreference } from './theme.svelte';
 
-  let { wb, mode, onclose }: { wb: WorkbenchState; mode: 'models' | 'settings'; onclose: () => void } = $props();
-  const pages = [['account', UserRound], ['models', Cpu], ['translation', Languages], ['settings', Globe], ['export', Upload], ['glossary', BookOpen], ['shortcuts', Keyboard]] as const;
-  const shortcuts = [['2','review'], ['E','export'], ['U','publish'], ['.','pause'], ['M','models'], [',','settings']] as const;
-  // A new request, like the sidebar's 계정, wins over the page picked here.
-  let picked = $state.raw<{ request: DialogRequest | null; page: SettingsPage } | null>(null);
-  let page: SettingsPage = $derived(picked && picked.request === wb.dialog ? picked.page : wb.dialog?.page ?? mode);
-  let copy = $derived(settingsCopy[wb.locale]);
-  let artifacts = $derived(publicationCopy(wb.locale));
-  let labels = $derived({ account: wb.text.account, models: wb.text.models, translation: copy.translation, settings: copy.general,
-    export: wb.text.export, glossary: toolboxCopy(wb.locale).category('glossary'), shortcuts: copy.shortcuts });
+  export type SettingsTab = 'general' | 'ai' | 'share' | 'glossary' | 'models' | 'translation' | 'storage';
+
+  let {
+    wb,
+    theme,
+    initialTab = 'general',
+    settingsOverride = null,
+    onOpenExport,
+    onOpenPictures,
+    onOpenToolbox,
+    onOpenSetup,
+  }: {
+    wb: WorkbenchState;
+    theme: ThemePreference;
+    initialTab?: SettingsTab;
+    settingsOverride?: Settings | null;
+    onOpenExport?: () => void;
+    onOpenPictures?: () => void;
+    onOpenToolbox?: () => void;
+    onOpenSetup?: () => void;
+  } = $props();
+
+  let tab = $state<SettingsTab>(untrack(() => initialTab));
+  let f = $derived(flowCopy(wb.locale));
+  let sc = $derived(settingsCopy[wb.locale]);
+  let lt = $derived(launcherText(wb.locale));
+  let activeSettings = $derived(settingsOverride ?? wb.settings);
+
+  const basicNav = [
+    ['general', Globe],
+    ['ai', Cable],
+    ['share', Share2],
+    ['glossary', BookOpen],
+  ] as const;
+
+  const advNav = [
+    ['models', Cpu],
+    ['translation', Languages],
+    ['storage', HardDrive],
+  ] as const;
+
+  const launcherOrder: LauncherId[] = ['curseforge', 'modrinth', 'prism', 'multimc'];
+
+  let labels = $derived<Record<SettingsTab, string>>({
+    general: f.setNavGeneral,
+    ai: f.setNavAi,
+    share: f.setNavShare,
+    glossary: f.setNavGlossary,
+    models: f.setNavModels,
+    translation: f.setNavTranslation,
+    storage: f.setNavStorage,
+  });
+
+  let kept = $state.raw<Storage | null>(null);
+  let clearing = $state(false);
+  async function readStorage() {
+    try { kept = await wb.client.call('storage', {}); }
+    catch (error) { wb.notify('error', error); }
+  }
+  // Counted when the page opens: jobs grow it meanwhile.
+  $effect(() => { if (tab === 'storage' && wb.connection === 'connected') untrack(() => void readStorage()); });
+  async function clearCache() {
+    clearing = true;
+    try { await wb.client.call('clear_cache', {}); await readStorage(); }
+    catch (error) { wb.notify('error', error); }
+    finally { clearing = false; }
+  }
+
+  function launcherRoot(id: LauncherId) {
+    return wb.launchers?.roots.find((root) => root.launcher === id) ?? { launcher: id, path: null, custom: false };
+  }
 </script>
 
-<div class="settings-surface">
-  <nav aria-label={wb.text.settings}>
-    <h2>{wb.text.settings}</h2>
-    {#each pages as [key, Icon] (key)}
-      <button type="button" aria-current={page === key ? 'page' : undefined} onclick={() => (picked = { request: wb.dialog, page: key })}><Icon size={16} strokeWidth={1.5} />{labels[key]}</button>
+<section class="settings-grid stage-enter" aria-label={wb.text.settings}>
+  <nav class="settings-nav" aria-label={wb.text.settings}>
+    <div class="settings-group-label">{f.setGroupBasic}</div>
+    {#each basicNav as [key, Icon] (key)}
+      <button type="button" class={['settings-nav-btn', { 'is-active': tab === key }]}
+        aria-current={tab === key ? 'page' : undefined} onclick={() => (tab = key)}>
+        <Icon size={16} strokeWidth={1.6} aria-hidden="true" />
+        <span>{labels[key]}</span>
+      </button>
     {/each}
-    <button class="back" type="button" onclick={onclose}><ArrowLeft size={16}/>{wb.text.close}</button>
+
+    <div class="settings-group-label">{f.setGroupAdv}</div>
+    {#each advNav as [key, Icon] (key)}
+      <button type="button" class={['settings-nav-btn', { 'is-active': tab === key }]}
+        aria-current={tab === key ? 'page' : undefined} onclick={() => (tab = key)}>
+        <Icon size={16} strokeWidth={1.6} aria-hidden="true" />
+        <span>{labels[key]}</span>
+      </button>
+    {/each}
   </nav>
-  <main>
-    <h1>{labels[page]}</h1>
-    {#if page === 'models' || page === 'settings' || page === 'translation'}
-      {#if wb.settings}<Preferences {wb} settings={wb.settings} mode={page}/>{/if}
-      {#if page === 'settings'}<button class="control setup" type="button" disabled={!!wb.live || wb.attaching || wb.scanning} onclick={() => wb.reopenSetup()}>{wb.text.reopenSetup}</button>{/if}
-    {:else if page === 'account'}<DiscordAccount {wb} primary />
-    {:else if page === 'export'}
-      <dl>
-        <div><dt>{artifacts.outputs}</dt><dd>{artifacts.resource} · {artifacts.overrides}</dd></div>
-        <div><dt>{artifacts.bilingual}</dt><dd>{copy.off}</dd></div>
-        <div><dt>{artifacts.perMod}</dt><dd>{copy.off}</dd></div>
-        <div><dt>{wb.text.exportLocation}</dt><dd>{copy.pickOnExport}</dd></div>
-      </dl>
-      {#if wb.job?.state === 'completed'}
-        <div class="job"><strong class="name-original">{jobName(wb.job)}</strong>
-          <button class="control" type="button" onclick={() => wb.doCommand('export')}>{wb.text.exportOpen}</button></div>
+
+  <div class="settings-main">
+    <h1 class="hero-title-sm">{labels[tab]}</h1>
+
+    {#if tab === 'general'}
+      {#if activeSettings}
+        <Preferences {wb} settings={activeSettings} {theme} mode="settings" />
       {/if}
-    {:else if page === 'glossary'}<GlossaryTerms {wb} />
-    {:else}
-      <dl>{#each shortcuts as [key,label] (key)}<div><dt>{wb.text[label]}</dt><dd><kbd>Ctrl / ⌘ + {key}</kbd></dd></div>{/each}</dl>
+
+      <section class="plate plate-pad about-card" aria-label={f.setAbout}>
+        <div class="kv-list">
+          <div class="kv-row">
+            <span class="kv-key">{f.setVersion}</span>
+            <span class="kv-val mono">moru {wb.version || __APP_VERSION__}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-key">{f.setInitialSetup}</span>
+            <button type="button" class="btn btn-sm btn-secondary" disabled={!!wb.live || wb.attaching || wb.scanning}
+              onclick={() => onOpenSetup ? onOpenSetup() : wb.reopenSetup()}>
+              {f.setReopen}
+            </button>
+          </div>
+        </div>
+      </section>
+
+    {:else if tab === 'ai'}
+      {#if activeSettings}
+        <Preferences {wb} settings={activeSettings} {theme} mode="ai" />
+      {/if}
+
+    {:else if tab === 'share'}
+      <div class="section-stack">
+        <DiscordAccount {wb} primary />
+        <div class="plate plate-pad">
+          <Participation {wb} />
+        </div>
+      </div>
+
+    {:else if tab === 'glossary'}
+      <div class="plate plate-pad">
+        <GlossaryTerms {wb} />
+      </div>
+
+    {:else if tab === 'models'}
+      {#if activeSettings}
+        <Preferences {wb} settings={activeSettings} {theme} mode="models" />
+      {/if}
+
+    {:else if tab === 'translation'}
+      {#if activeSettings}
+        <Preferences {wb} settings={activeSettings} {theme} mode="translation" />
+      {/if}
+
+    {:else if tab === 'storage'}
+      <div class="section-stack">
+        <section class="plate plate-pad sub-section">
+          <h2 class="section-title">{lt.roots}</h2>
+          <div class="kv-list">
+            {#each launcherOrder as id (id)}
+              {@const root = launcherRoot(id)}
+              <div class="kv-row launcher-row">
+                <div class="launcher-info">
+                  <strong>{launcherName(id)}</strong>
+                  <span class={['fact-line', { mono: Boolean(root.path) }]}>{root.path ?? lt.noRoot}</span>
+                </div>
+                <div class="action-bar">
+                  <button type="button" class="btn btn-sm btn-secondary" disabled={wb.launcherBusy || wb.connection !== 'connected'}
+                    onclick={() => void wb.setLauncherRoot(id, false)}>
+                    <FolderOpen size={14} aria-hidden="true" />{lt.chooseRoot}
+                  </button>
+                  {#if root.custom}
+                    <button type="button" class="btn btn-sm btn-ghost" disabled={wb.launcherBusy || wb.connection !== 'connected'}
+                      onclick={() => void wb.setLauncherRoot(id, true)}>
+                      {lt.resetRoot}
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        </section>
+
+        {#if kept}
+          <section class="plate plate-pad sub-section">
+            <h2 class="section-title">{f.setData}</h2>
+            <div class="kv-list">
+              <div class="kv-row launcher-row">
+                <div class="launcher-info">
+                  <strong>{displayBytes(kept.bytes, wb.locale)}</strong>
+                  <span class="fact-line mono">{kept.folder}</span>
+                </div>
+                <button type="button" class="btn btn-sm btn-secondary" onclick={() => { wb.client.call('open_data_folder', {}).catch(error => wb.notify('error', error)); }}>
+                  <FolderOpen size={14} aria-hidden="true" />{f.setOpenData}
+                </button>
+              </div>
+              <div class="kv-row launcher-row">
+                <div class="launcher-info"><strong>{f.setLogs}</strong></div>
+                <button type="button" class="btn btn-sm btn-secondary" onclick={() => { wb.client.call('open_logs', {}).catch(error => wb.notify('error', error)); }}>
+                  <FolderOpen size={14} aria-hidden="true" />{f.setOpenData}
+                </button>
+              </div>
+              <div class="kv-row launcher-row">
+                <div class="launcher-info">
+                  <strong>{f.setCache}</strong>
+                  <span class="fact-line">{displayBytes(kept.cache_bytes, wb.locale)}</span>
+                </div>
+                <button type="button" class="btn btn-sm btn-secondary" disabled={clearing || !kept.cache_bytes} onclick={clearCache}>{f.setClearCache}</button>
+              </div>
+            </div>
+          </section>
+        {/if}
+
+        <section class="plate plate-pad sub-section">
+          <h2 class="section-title">{wb.text.toolbox}</h2>
+          <div class="action-bar">
+            <button type="button" class="btn btn-sm btn-secondary" onclick={() => onOpenToolbox ? onOpenToolbox() : wb.open('toolbox')}>
+              <Wrench size={15} aria-hidden="true" />{f.setOpenToolbox}
+            </button>
+            <button type="button" class="btn btn-sm btn-secondary" onclick={() => onOpenPictures ? onOpenPictures() : wb.open('pictures')}>
+              <ImageIcon size={15} aria-hidden="true" />{f.setOpenPictures}
+            </button>
+            {#if wb.job?.state === 'completed'}
+              <button type="button" class="btn btn-sm btn-secondary" onclick={() => onOpenExport ? onOpenExport() : wb.open('export')}>
+                <SlidersHorizontal size={15} aria-hidden="true" />{wb.text.exportOpen} · {jobName(wb.job)}
+              </button>
+            {/if}
+          </div>
+        </section>
+
+        <section class="plate plate-pad sub-section">
+          <h2 class="section-title shortcut-head"><Keyboard size={17} aria-hidden="true" />{sc.shortcuts}</h2>
+          <div class="kv-list">
+            {#each actions.filter(([id]) => shortcuts[id]) as [id, , label] (id)}
+              <div class="kv-row">
+                <span class="kv-key">{wb.text[label]}</span>
+                <kbd class="kbd">Ctrl / ⌘ + {shortcuts[id]}</kbd>
+              </div>
+            {/each}
+          </div>
+        </section>
+      </div>
     {/if}
-  </main>
-</div>
+  </div>
+</section>
 
 <style>
-  .settings-surface {grid-column:2 / -1;display:grid;grid-template-columns:148px minmax(0,1fr);min-height:0;min-width:0;height:100%;background:var(--bg)}
-  nav {display:flex;flex-direction:column;gap:2px;padding:16px 8px;border-inline-end:1px solid var(--line-soft);overflow:auto}
-  h2 {font-size:var(--text-lg);margin:0 10px 10px} nav button {display:flex;align-items:center;gap:10px;text-align:start;min-height:44px;padding:4px 10px;border-radius:var(--radius-control);color:var(--fg-2)}
-  nav button:hover,nav button[aria-current] {background:var(--surface);color:var(--fg)} nav button[aria-current] :global(svg) {color:var(--cream)} .back {margin-top:auto}
-  nav button { white-space:nowrap; } nav button :global(svg) { flex:none; }
-  main {position:relative;min-width:0;overflow:auto;padding:20px} h1 {font-size:var(--text-xl);margin:0 0 16px} .setup {margin-top:16px}
-  dl {max-width:600px} dl div {display:flex;align-items:center;justify-content:space-between;gap:16px;border-bottom:1px solid var(--line-soft);padding:10px 0}
-  dd {color:var(--fg-2);text-align:end} kbd {font-family:var(--font-mono);color:var(--fg-muted)}
-  .job {display:flex;align-items:center;justify-content:space-between;gap:16px;max-width:600px;margin-top:16px}
-  .job strong {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
-  @media(max-width:900px){.settings-surface{grid-template-columns:132px minmax(0,1fr)}main{padding:14px}nav{padding-inline:4px}}
+  .settings-grid { display: grid; grid-template-columns: 212px minmax(0, 1fr); gap: 28px; align-items: start; width: 100%; }
+  .settings-nav { display: flex; flex-direction: column; gap: 3px; }
+  .settings-group-label { font-size: var(--fs-xs); font-weight: 650; color: var(--fg-subtle); padding: 14px 14px 4px; letter-spacing: 0.02em; }
+  .settings-group-label:first-child { padding-top: 2px; }
+  .settings-nav-btn {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 42px;
+    padding: 0 14px;
+    border-radius: var(--radius-control);
+    font-size: var(--fs-sm);
+    font-weight: 550;
+    color: var(--fg-2);
+    white-space: nowrap;
+  }
+  .settings-nav-btn:hover { background: var(--surface); color: var(--fg); }
+  .settings-nav-btn.is-active { background: var(--surface-2); color: var(--fg); font-weight: 650; }
+  .settings-nav-btn :global(svg) { color: var(--fg-muted); flex: none; }
+  .settings-nav-btn.is-active :global(svg) { color: var(--cream); }
+
+  .settings-main { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+  .section-stack { display: flex; flex-direction: column; gap: 16px; }
+  .sub-section { display: flex; flex-direction: column; gap: 12px; }
+  .about-card { padding: 8px 20px; }
+  .kv-list { display: flex; flex-direction: column; }
+  .kv-list > .kv-row { padding-inline: 0; border-top: 1px solid var(--line-soft); }
+  .kv-list > .kv-row:first-child { border-top: none; }
+  .launcher-row { flex-wrap: wrap; }
+  .launcher-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .launcher-info strong { font-size: var(--fs-sm); color: var(--fg); }
+  .shortcut-head { display: inline-flex; align-items: center; gap: 8px; }
+
+  @media (max-width: 960px) {
+    .settings-grid { grid-template-columns: 180px minmax(0, 1fr); gap: 18px; }
+  }
+  @media (max-width: 780px) {
+    .settings-grid { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+    .settings-nav { flex-direction: row; flex-wrap: wrap; }
+    .settings-group-label { display: none; }
+  }
+  :global([data-text-scale='200']) .settings-grid { grid-template-columns: minmax(0, 1fr); }
 </style>

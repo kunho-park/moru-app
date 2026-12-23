@@ -12,7 +12,7 @@ default-run = "moru"
 
 [features]
 default = []
-native = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-opener", "dep:tauri-plugin-updater"]
+native = ["dep:sys-locale", "dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-notification", "dep:tauri-plugin-opener", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-updater"]
 preview = ["native"]
 custom-protocol = ["native", "tauri/custom-protocol"]
 portable = ["dep:open", "tokio/io-std"]
@@ -27,6 +27,10 @@ name = "moru-workbench-host"
 path = "src/bin/host.rs"
 required-features = ["portable"]
 
+[[test]]
+name = "one_click"
+required-features = ["portable"]
+
 [dependencies]
 base64 = "0.23"
 dunce = "1.0.5"
@@ -39,6 +43,7 @@ moru-runtime = { path = "../../crates/moru-runtime" }
 moru-translate = { path = "../../crates/moru-translate" }
 moru-web-client = { path = "../../crates/moru-web-client" }
 open = { version = "5", optional = true }
+sys-locale = { version = "0.3", optional = true }
 png = "0.18.1"
 reqwest = { version = "0.13", features = ["json", "multipart", "form"] }
 ring = "0.17.14"
@@ -46,14 +51,16 @@ schemars = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 tempfile = "3"
-time = { version = "0.3", features = ["parsing"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "net", "process"] }
 url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
-tauri = { version = "2", optional = true }
+tauri = { version = "2", optional = true, features = ["tray-icon"] }
 tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-notification = { version = "2", optional = true }
 tauri-plugin-opener = { version = "2", optional = true }
+tauri-plugin-single-instance = { version = "2", optional = true }
 # TLS and the system proxy come from this crate's reqwest defaults (rustls with
 # aws-lc-rs); the plugin's own rustls feature would install ring as the process-wide
 # provider for every client.

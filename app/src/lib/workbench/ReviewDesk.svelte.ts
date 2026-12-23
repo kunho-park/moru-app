@@ -1,35 +1,29 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import { errorText, rowKey, type AiReview, type AiReviewEnd, type AiReviewEvent, type DesktopClient, type Usage, type ReviewBatch, type ReviewChange, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
+import { errorDetail, errorText, rowKey, type DesktopClient, type FindingCategory, type MapScene, type Quote, type ReviewBatch, type ReviewPlaces, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
 import { blocked, shownText } from './reviewText';
 import { nameGroups } from './reviewNames';
 
-export type Category = 'format' | 'terminology' | 'style' | 'translation';
+export type Category = FindingCategory;
 export type Term = { source: string; target: string; key_scope: string[] };
 export type ReviewTool = 'replace' | 'term' | 'retranslate' | 'unify';
 type Filter = 'failed' | 'warning' | 'edited' | 'withheld';
 /** `control` arrives once the native side can stop the run; `done` with the first progress event; `switched`
  * is the model its chain moved to. */
 type Retranslating = { rows: number; done: number | null; started: number; control: string | null; stopping: boolean; switched: string | null };
-/** AI review on its way through the flagged rows. `control` arrives once it is approved. `stopping`: `pause` lets the
- * requests already sent come back, `cancel` drops them. */
-export type AiRun = {
-  done: number; total: number; failed: number; usage: Usage | null; control: string | null; stopping: 'pause' | 'cancel' | null;
-  throttle: { until: number | null; atOnce: number } | null;
-};
 /** A declined native approval is the person's choice, not an error. */
 const declined = 'Cancelled by the user.';
-const flagged = (row: ReviewRow) => row.status === 'failed' || row.status === 'warning';
+/** The rows a price is about, whatever order they were picked in. */
+const rowsKey = (rows: readonly ReviewRow[]) => rows.map(row => rowKey(row.id)).toSorted().join('\n');
 
 /** One instance per settled job. An outstanding native reply can update only its original desk. */
 export class ReviewDesk {
-  /** `reviewing`: the jobs whose AI review runs, for whoever holds the desks. */
-  constructor(readonly client: DesktopClient, readonly id: string, readonly reviewing?: Set<string>) {}
+  constructor(readonly client: DesktopClient, readonly id: string) {}
   rows = $state.raw<ReviewRow[]>([]);
   byKey = $derived(new Map(this.rows.map(r => [rowKey(r.id), r])));
   batches = $state.raw<ReviewBatch[]>([]);
   receipt = $state.raw<ReviewBatch | null>(null);
   loaded = $state(false);
-  busy = $state<'load' | 'preview' | 'retranslate' | 'save' | 'ai' | null>(null);
+  busy = $state<'load' | 'preview' | 'retranslate' | 'save' | null>(null);
   problem = $state<string | null>(null);
   selection = new SvelteMap<string, ReviewRow>();
   filters = new SvelteSet<Filter>();
@@ -43,6 +37,9 @@ export class ReviewDesk {
   editing = $state<string | null>(null);
   editText = $state('');
   retranslating = $state.raw<Retranslating | null>(null);
+  /** What translating these rows again comes to, or why nobody can say. */
+  priced = $state.raw<{ rows: string; quote: Quote | null; problem: string | null } | null>(null);
+  #pricing = 0;
   /** The model the retranslation that made the draft moved to, shown with it. */
   draftSwitched = $state<string | null>(null);
   counts = $derived.by(() => {
@@ -61,40 +58,23 @@ export class ReviewDesk {
       ((r.status === 'failed' || r.status === 'warning') && this.filters.has(r.status))) &&
       (!needle || [r.id.key, r.id.file, r.source_text, r.translated_text].some(t => t?.toLocaleLowerCase().includes(needle))));
   });
+  /** Which mod a file is of and what its text is for; empty until the app looked it up. */
+  places = $state.raw<ReadonlyMap<string, ReviewPlaces['files'][number]>>(new Map());
+  /** A map's scenes, and the one each row is in. */
+  scenes = $state.raw<readonly MapScene[]>([]);
+  sceneOf = $derived(new Map(this.scenes.flatMap((scene, at) => scene.rows.map(row => [`${row.file}\n${row.key}`, at] as const))));
   names = $derived(nameGroups(this.rows));
   lastBatch = $derived(this.batches.findLast(b => !b.undone));
-  aiConsent = $state(false);
-  /** Every suggestion the app kept for this job, from earlier reviews too. */
-  aiResult = $state.raw<AiReview | null>(null);
-  aiError = $state<string | null>(null);
-  aiRun = $state.raw<AiRun | null>(null);
-  /** How the last review ended. */
-  aiEnd = $state.raw<AiReviewEnd | null>(null);
-  aiStarted = $state<number | null>(null);
-  aiElapsed = $state<number | null>(null);
-  aiModel = $state('');
-  aiChosen = new SvelteSet<string>();
-  /** Rows the person picked, or null for every problem row nobody has reviewed. */
-  aiScope = $state.raw<string[] | null>(null);
-  #aiSeen = $derived(new Set(this.aiResult?.rows.map(rowKey)));
-  /** The rows a review started now takes. Picked ones go again, even when an earlier review read them. Saving a row in
-   * review settles its warnings, never what keeps it out of the pack. */
-  aiNext = $derived.by(() => this.aiScope
-    ? this.aiScope.flatMap(key => this.byKey.get(key) ?? []).filter(flagged)
-    : this.rows.filter(row => flagged(row) && (!row.reviewed || row.status === 'failed') && !this.#aiSeen.has(rowKey(row.id))));
-  aiGroups = $derived.by(() => {
-    const groups = new Map<Category, ReviewChange[]>();
-    if (!this.aiResult) return groups;
-    const changes = new Map(this.aiResult.preview.changes.map(c => [rowKey(c.id), c]));
-    for (const f of this.aiResult.findings) {
-      const change = changes.get(rowKey(f.id));
-      if (!f.changed || !change || change.before === change.after) continue;
-      const group = groups.get(f.category);
-      if (group) group.push(change); else groups.set(f.category, [change]);
+  /** What the job's own reviewers corrected, by what was wrong. */
+  corrected = $derived.by(() => {
+    const groups = new Map<Category, ReviewRow[]>();
+    for (const row of this.rows) {
+      if (!row.corrected) continue;
+      const group = groups.get(row.corrected.category);
+      if (group) group.push(row); else groups.set(row.corrected.category, [row]);
     }
     return groups;
   });
-  aiApplicable = $derived([...this.aiGroups.values()].flat().filter(c => !blocked(c)));
 
   async run(kind: NonNullable<typeof this.busy>, task: () => Promise<void>) {
     if (this.busy) return;
@@ -108,18 +88,26 @@ export class ReviewDesk {
     finally { this.busy = null; }
   }
   async #read() {
-    // The native commands share the same exclusive job lease. Never parallelize them.
+    // The native commands share the same exclusive job lease. Never parallelize them. The batches are few and quick:
+    // what was changed before shows while a big pack's rows are still read.
+    this.batches = await this.client.call('review_batches', { id: this.id });
     const rows = await this.client.call('review_rows', { id: this.id, filter: 'all' });
-    const batches = await this.client.call('review_batches', { id: this.id });
-    const found = await this.client.call('review_ai_saved', { id: this.id });
     this.rows = rows;
-    this.batches = batches;
-    this.aiResult = found;
     if (!this.loaded && rows.some(r => r.status === 'failed' || r.status === 'warning')) {
       this.filters.add('failed'); this.filters.add('warning');
     }
     this.loaded = true;
+    void this.#place([...new Set(rows.map(row => row.id.file))]);
   }
+  async #place(files: string[]) {
+    if (this.places.size) return;
+    const found = await this.client.call('review_places', { id: this.id, files }).catch(() => null);
+    if (!found) return;
+    this.places = new Map(files.flatMap((file, at) => found.files[at] ? [[file, found.files[at]] as const] : []));
+    this.scenes = found.scenes;
+  }
+  /** The scene a map shows the row in, by its number. */
+  sceneAt(row: ReviewRow): number | undefined { return this.sceneOf.get(`${row.id.file}\n${row.id.key}`); }
   #loading: Promise<void> | null = null;
   /** Read the rows once: asked again while they load, the same read answers. */
   ensureLoaded(): Promise<void> {
@@ -139,7 +127,7 @@ export class ReviewDesk {
   }
   reload() {
     return this.run('load', async () => {
-      this.clearDraft(); this.aiResult = null; this.aiChosen.clear(); this.selection.clear(); this.editing = null;
+      this.clearDraft(); this.selection.clear(); this.editing = null;
       await this.#read();
     });
   }
@@ -147,7 +135,7 @@ export class ReviewDesk {
   select(row: ReviewRow, checked: boolean) {
     if (checked) this.selection.set(rowKey(row.id), row); else this.selection.delete(rowKey(row.id));
   }
-  clearDraft() { this.draft = null; this.chosen.clear(); this.draftSwitched = null; }
+  clearDraft() { this.draft = null; this.chosen.clear(); this.draftSwitched = null; this.priced = null; }
   stage(preview: ReviewPreview) {
     this.clearDraft(); this.draft = preview;
     for (const c of this.draftRows) if (!blocked(c)) this.chosen.add(rowKey(c.id));
@@ -179,11 +167,33 @@ export class ReviewDesk {
       this.add(await this.client.call('review_edit', { id: this.id, edits: rows.map(r => ({ id: r.id, text: r.source_text })) }));
     });
   }
-  retranslate(rows: ReviewRow[]) {
+  /** What is known of the price of exactly these rows. */
+  priceOf(rows: readonly ReviewRow[]): { quote: Quote | null; problem: string | null } | null {
+    return this.priced?.rows === rowsKey(rows) ? this.priced : null;
+  }
+  /** Work out what translating `rows` again comes to, for beside the button that does it. */
+  async price(rows: readonly ReviewRow[]): Promise<Quote | null> {
+    const asked = ++this.#pricing;
+    const key = rowsKey(rows);
+    let priced: { quote: Quote | null; problem: string | null };
+    try { priced = { quote: await this.client.call('retranslate_quote', { id: this.id, rows: rows.map(row => row.id) }), problem: null }; }
+    catch (error) { priced = { quote: null, problem: errorDetail(error) }; }
+    if (asked === this.#pricing) this.priced = { rows: key, ...priced };
+    return priced.quote;
+  }
+  /** Translate rows again. What somebody gets a bill for shows its price first, and the next press sends them. `unseen`: what
+   * may be sent without that. */
+  retranslate(rows: ReviewRow[], unseen = (quote: Quote) => quote.pays !== 'money') {
     return this.run('retranslate', async () => {
+      const ids = rows.map(r => r.id);
+      const seen = this.priceOf(rows)?.quote;
+      const quote = seen ?? await this.price(rows);
+      if (!quote) throw new Error(this.priceOf(rows)?.problem ?? '');
+      if (!seen && !unseen(quote)) return;
       this.retranslating = { rows: rows.length, done: null, started: Date.now(), control: null, stopping: false, switched: null };
       try {
-        const preview = await this.client.call('review_retranslate', { id: this.id, rows: rows.map(r => r.id) }, event => {
+        const price = { capUsd: quote.cap_usd, unpriced: quote.unpriced !== null };
+        const preview = await this.client.call('review_retranslate', { id: this.id, rows: ids, price }, event => {
           const now = this.retranslating;
           if (!now) return;
           this.retranslating = event.event === 'control' ? { ...now, control: event.control_id }
@@ -192,7 +202,7 @@ export class ReviewDesk {
         const switched = this.retranslating?.switched ?? null;
         this.stage(preview);
         this.draftSwitched = switched;
-      } finally { this.retranslating = null; }
+      } finally { this.retranslating = null; this.priced = null; }
     });
   }
   /** Ends the run early; it still returns what it finished. */
@@ -206,100 +216,12 @@ export class ReviewDesk {
       if (this.retranslating?.control === now.control) this.retranslating = { ...this.retranslating, stopping: false };
     }
   }
-  requestAI() {
-    if (this.busy && this.busy !== 'load') return;
-    this.aiConsent = true; this.aiError = null;
-    this.aiScope = this.selection.size ? [...this.selection.keys()] : null;
-    void this.ensureLoaded();
-  }
-  /** Review `aiNext` to the last row under one approval. Suggestions add up as they come and are kept as they come. */
-  async reviewAI(model: string) {
-    const rows = this.aiNext;
-    if (!model || !this.loaded || !rows.length || this.busy) return;
-    this.aiConsent = false; this.aiError = null; this.aiEnd = null; this.aiChosen.clear();
-    this.aiModel = model; this.aiElapsed = null;
-    // What failed before goes again or is still flagged.
-    if (this.aiResult) this.aiResult = { ...this.aiResult, merge_error: null, switches: [], preview: { ...this.aiResult.preview, failures: [] } };
-    this.aiRun = { done: 0, total: rows.length, failed: 0, usage: null, control: null, stopping: null, throttle: null };
-    const started = this.aiStarted = Date.now();
-    this.reviewing?.add(this.id);
-    await this.run('ai', async () => {
-      try {
-        const end = await this.client.call('review_ai', { id: this.id, rows: this.aiScope && rows.map(r => r.id) }, event => this.#heard(event));
-        this.aiEnd = end;
-        this.aiScope = null;
-        if (!end.reviewed && !end.stopped && end.failed) this.aiError = this.aiResult?.preview.failures[0]?.errors[0] ?? null;
-      } catch (error) {
-        const detail = errorText(error);
-        if (detail !== declined) this.aiError = detail;
-      } finally {
-        this.aiElapsed = Date.now() - started; this.aiStarted = null; this.aiRun = null;
-        this.reviewing?.delete(this.id);
-      }
-    });
-  }
-  #heard(event: AiReviewEvent) {
-    if (event.event === 'found') { this.#found(event.review); return; }
-    const run = this.aiRun;
-    if (!run) return;
-    if (event.event === 'control') this.aiRun = { ...run, control: event.control_id };
-    else if (event.event === 'throttled') this.aiRun = { ...run, throttle: { until: event.until_ms, atOnce: event.at_once } };
-    else this.aiRun = { ...run, done: event.done, total: event.total, failed: event.failed, usage: event.usage };
-  }
-  /** A row's newer answer replaces its older one. */
-  #found(review: AiReview) {
-    const before = this.aiResult;
-    if (!before) { this.aiResult = review; return; }
-    const read = new Set(review.rows.map(rowKey));
-    const older = <T extends { id: RowId }>(items: T[]) => items.filter(item => !read.has(rowKey(item.id)));
-    this.aiResult = {
-      ...review,
-      merge_model: review.merge_model ?? before.merge_model, merge_error: review.merge_error ?? before.merge_error,
-      rows: [...before.rows.filter(id => !read.has(rowKey(id))), ...review.rows],
-      findings: [...older(before.findings), ...review.findings],
-      preview: {
-        ...review.preview,
-        changes: [...older(before.preview.changes), ...review.preview.changes],
-        failures: [...before.preview.failures, ...review.preview.failures],
-      },
-      switches: [...before.switches, ...review.switches],
-    };
-  }
-  /** Ends the review and keeps what it found. The first press waits for the requests already sent, a second drops them. */
-  async stopAI() {
-    const run = this.aiRun;
-    if (!run?.control || run.stopping === 'cancel') return;
-    const stopping = run.stopping ? 'cancel' : 'pause';
-    this.aiRun = { ...run, stopping };
-    try { await this.client.call(stopping === 'pause' ? 'pause_job' : 'cancel_job', { id: run.control }); }
-    catch {
-      // Most likely it just ended; otherwise the person can press it again.
-      if (this.aiRun?.control === run.control) this.aiRun = { ...this.aiRun, stopping: run.stopping };
-    }
-  }
-  /** Drop suggestions nobody wants, all of them or `rows`; the rows are not sent again by themselves. */
-  dismissAI(rows = this.aiResult?.preview.changes.map(c => c.id) ?? []) {
-    if (!rows.length) return;
-    return this.run('save', async () => {
-      this.aiResult = await this.client.call('review_ai_dismiss', { id: this.id, rows });
-      for (const id of rows) this.aiChosen.delete(rowKey(id));
-    });
-  }
-  applyAI(all: boolean) {
-    const result = this.aiResult;
-    if (!result) return;
-    return this.commit(result.preview, this.aiApplicable.filter(c => all || this.aiChosen.has(rowKey(c.id))).map(c => c.id));
-  }
   applyDraft() {
-    if (!this.draft) return;
-    return this.commit(this.draft, this.draftRows.filter(c => this.chosen.has(rowKey(c.id)) && !blocked(c)).map(c => c.id));
-  }
-  private commit(preview: ReviewPreview, rows: RowId[]) {
-    if (!rows.length) return;
+    const { draft } = this;
+    const rows = this.draftRows.filter(c => this.chosen.has(rowKey(c.id)) && !blocked(c)).map(c => c.id);
+    if (!draft || !rows.length) return;
     return this.run('save', async () => {
-      this.receipt = await this.client.call('review_commit', { id: this.id, preview, rows });
-      this.aiConsent = false; this.aiScope = null;
-      for (const id of rows) this.aiChosen.delete(rowKey(id));
+      this.receipt = await this.client.call('review_commit', { id: this.id, preview: draft, rows });
       this.clearDraft(); this.selection.clear();
       await this.#read();
     });
@@ -307,8 +229,7 @@ export class ReviewDesk {
   undo(batch: number) {
     return this.run('save', async () => {
       this.receipt = await this.client.call('review_undo', { id: this.id, batch });
-      this.clearDraft(); this.selection.clear(); this.aiResult = null; this.aiChosen.clear();
-      this.aiConsent = false; this.aiScope = null;
+      this.clearDraft(); this.selection.clear();
       await this.#read();
     });
   }

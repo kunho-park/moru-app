@@ -338,8 +338,8 @@ fn remember(path: &Path, bytes: &[u8], stop: &dyn Fn() -> bool) {
         Ok(())
     };
     if let Err(error) = write() {
-        eprintln!(
-            "warning: could not cache vanilla data at {}: {error}",
+        moru_core::warn!(
+            "could not cache vanilla data at {}: {error}",
             path.display()
         );
     }

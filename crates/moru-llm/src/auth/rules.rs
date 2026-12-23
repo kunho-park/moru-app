@@ -299,6 +299,9 @@ static RULES: LazyLock<BTreeMap<String, AuthRule>> = LazyLock::new(|| {
         .collect()
 });
 
+/// Anthropic's API, which takes an API key and nothing else.
+pub(crate) const ANTHROPIC: &str = "anthropic";
+
 /// The vendored auth rule for `provider`.
 pub fn auth_rule(provider: &str) -> Option<&'static AuthRule> {
     RULES.get(provider)
@@ -333,14 +336,10 @@ mod tests {
         assert!(login.pkce);
         assert!(matches!(codex.refresh, Some(Refresh::Request(_))));
 
-        let claude = auth_rule("anthropic").expect("anthropic rule");
-        let Some(Login::OAuthCode(login)) = &claude.login else {
-            panic!("anthropic logs in with an authorization code");
+        let router = auth_rule("openrouter").expect("openrouter rule");
+        let Some(Login::OAuthCode(login)) = &router.login else {
+            panic!("openrouter logs in with an authorization code");
         };
-        assert_eq!(
-            login.client_id.as_ref().and_then(|v| v.encoding.as_deref()),
-            Some("base64")
-        );
         assert!(matches!(login.token.body, BodyEncoding::Json));
 
         let xai = auth_rule("xai-oauth").expect("xai rule");

@@ -31,6 +31,8 @@ pub enum Protocol {
     AnthropicMessages,
     GoogleGenerativeAi,
     OllamaChat,
+    /// Not a server: the person's Claude Code ([`crate::claude_code`]).
+    ClaudeCode,
     /// A protocol moru does not speak yet (Bedrock, Vertex, Cursor, …).
     Other(String),
 }
@@ -45,6 +47,7 @@ impl Protocol {
             "anthropic-messages" => Protocol::AnthropicMessages,
             "google-generative-ai" => Protocol::GoogleGenerativeAi,
             "ollama-chat" => Protocol::OllamaChat,
+            "claude-code" => Protocol::ClaudeCode,
             other => Protocol::Other(other.to_owned()),
         }
     }
@@ -58,6 +61,7 @@ impl Protocol {
             Protocol::AnthropicMessages => "anthropic-messages",
             Protocol::GoogleGenerativeAi => "google-generative-ai",
             Protocol::OllamaChat => "ollama-chat",
+            Protocol::ClaudeCode => "claude-code",
             Protocol::Other(api) => api,
         }
     }

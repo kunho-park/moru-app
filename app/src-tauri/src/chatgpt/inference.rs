@@ -21,6 +21,7 @@ use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
 
 use super::{ACCOUNT_CHANGED, ChatGpt, Grant};
+use crate::models::CHATGPT_PROVIDER;
 use crate::models::plan::{self, PlanModel, take_string};
 use crate::signin::Problem;
 use crate::{chat, lock};
@@ -174,6 +175,7 @@ impl ChatGptClient {
             if !response.status().is_success() {
                 return Err(http_failure(&mut response, &grant).await);
             }
+            moru_llm::plan::read_headers(CHATGPT_PROVIDER, response.headers());
             if response.headers().get(CONTENT_TYPE).is_some_and(|header| {
                 !header
                     .to_str()

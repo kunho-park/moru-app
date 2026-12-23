@@ -13,7 +13,7 @@ pub use server_pack::{
     ServerPackPreflight, preflight_server_pack, preflight_server_pack_controlled,
 };
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use crate::archive;
 use crate::cause::{at, cause};
 use crate::handlers::{self, Handler};
+use crate::lines;
 use crate::lock::{self, Lock, LockEntry, Modpack, Origin};
 use crate::parsers::{self, Entries, Format, json::to_pretty};
 pub use crate::structured::RowRule;
@@ -480,7 +481,13 @@ fn write_structured(
         config.overlay.as_deref(),
     )
     .map_err(|error| cause(&error))?;
-    let written = crate::structured::apply(handler, &file.source_path, &original, &file.full)?;
+    let written = crate::structured::apply(
+        handler,
+        &file.source_path,
+        &original,
+        &file.full,
+        &file.source,
+    )?;
     if written.taken != 0 || written.refused.is_empty() {
         write_file(&path, written.contents).map_err(|error| cause(&error))?;
         if route == Route::Override {
@@ -563,8 +570,16 @@ fn build_lock(
             continue;
         };
         let mut entries = Vec::with_capacity(file.full.len());
+        let texts = whole_texts(file, |key| {
+            refused.contains(&(file.source_path.as_str(), key))
+        });
+        let model = config.model.as_deref();
         for (key, translation) in &file.full {
             if refused.contains(&(file.source_path.as_str(), key.as_str())) {
+                continue;
+            }
+            if let Some(text) = texts.get(key.as_str()) {
+                entries.extend(text.as_ref().map(|text| (key.clone(), text.entry(model))));
                 continue;
             }
             let Some(source) = file.source.get(key) else {
@@ -603,6 +618,62 @@ fn build_lock(
         }
     }
     Some(lock)
+}
+
+/// A text of several lines ([`lines::texts`]) as the lock has it.
+struct WholeText<'f> {
+    source: String,
+    translation: String,
+    /// Whoever of its lines' makers counts for most.
+    origin: &'f (Origin, Option<String>),
+}
+
+impl WholeText<'_> {
+    fn entry(&self, model: Option<&str>) -> LockEntry {
+        let (origin, own) = self.origin;
+        let model = own.as_deref().or(model);
+        LockEntry::new(&self.source, &*self.translation, *origin, model)
+    }
+}
+
+/// The texts of `file` that are several rows, by the key of the first line;
+/// the other lines have nothing of their own to say. One that not all lines
+/// of were written is none.
+fn whole_texts<'f>(
+    file: &'f FileOutput,
+    refused: impl Fn(&str) -> bool,
+) -> HashMap<&'f str, Option<WholeText<'f>>> {
+    const MODEL: &(Origin, Option<String>) = &(Origin::Model, None);
+    let mut texts = HashMap::new();
+    let rows = file
+        .source
+        .iter()
+        .map(|(key, text)| (key.as_str(), text.as_str()));
+    for text in lines::texts(&file.source_path, rows) {
+        let rows: Vec<(&str, &str)> = text
+            .into_iter()
+            .filter_map(|line| file.source.get_index(line))
+            .map(|(key, source)| (key.as_str(), source.as_str()))
+            .collect();
+        let translated: Vec<&str> = rows
+            .iter()
+            .filter(|(key, _)| !refused(key))
+            .filter_map(|(key, _)| file.full.get(*key).map(String::as_str))
+            .collect();
+        let whole = (translated.len() == rows.len()).then(|| WholeText {
+            source: lines::joined(rows.iter().map(|row| row.1)),
+            translation: lines::joined(translated),
+            origin: rows
+                .iter()
+                .filter_map(|(key, _)| file.origins.get(*key))
+                .max_by_key(|(origin, _)| *origin)
+                .unwrap_or(MODEL),
+        });
+        let mut keys = rows.iter().map(|row| row.0);
+        texts.extend(keys.next().map(|first| (first, whole)));
+        texts.extend(keys.map(|key| (key, None)));
+    }
+    texts
 }
 
 /// Some handler reads this extension, but no lang parser does.

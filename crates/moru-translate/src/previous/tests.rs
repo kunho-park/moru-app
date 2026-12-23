@@ -386,7 +386,7 @@ fn a_kept_name_binds_new_rows_and_is_not_settled_again() {
         .collect();
     assert_eq!(bound, [("Brass Casing", "황동 케이스")]);
     // Curation never sees the name again, so it cannot pick another one.
-    let mined = crate::terms::curate::mine(pending(&installed), &rules, || false).unwrap();
+    let mined = crate::terms::curate::mine("en_us", pending(&installed), &rules, || false).unwrap();
     assert!(
         mined
             .iter()
@@ -436,4 +436,58 @@ fn kept_names_that_disagree_bind_nothing() {
     let installed = previous.as_installed(&files);
     let rules = crate::sources::harvested_rules(&[], &installed, "ko_kr", || false).unwrap();
     assert!(rules.is_empty(), "{rules:?}");
+}
+
+#[test]
+fn a_shared_map_translation_keeps_the_rows_that_still_say_the_same() {
+    const LIST: &str = "level.dat!/functions/story/story";
+    let theirs = moru_core::output::FileOutput {
+        source_path: LIST.into(),
+        source: entries(&[
+            ("intro#2.text", "Open the map"),
+            ("intro#3.text", "%s coins"),
+            ("intro#4.text", "Mira"),
+            ("intro#5.text", "Turn back"),
+        ]),
+        fresh: entries(&[
+            ("intro#2.text", "지도 열기"),
+            ("intro#3.text", "동전"),
+            ("intro#4.text", "Mira"),
+            ("intro#5.text", "돌아가세요"),
+        ]),
+        ..Default::default()
+    };
+    let print = "1-0123456789abcdef";
+    let pair = LangPair::new("en_us", "ko_kr");
+    let model = Some("claude-code/haiku");
+    let patch = Patch::new("Ruins", None, print, ("en_us", "ko_kr"), model, &[theirs]).unwrap();
+    // The next release says one line otherwise.
+    let own = LaneFile {
+        path: LIST.into(),
+        ..lane(
+            LIST,
+            &[
+                ("intro#2.text", "Open the map"),
+                ("intro#3.text", "%s coins"),
+                ("intro#4.text", "Mira"),
+                ("intro#5.text", "Do not turn back"),
+            ],
+            &[],
+        )
+    };
+    let previous = Previous::of_map(&patch, std::slice::from_ref(&own), "2-other", &pair);
+    // A broken placeholder is translated again, and a name stays a name.
+    assert_eq!(
+        kept(&previous, &own),
+        entries(&[("intro#2.text", "지도 열기"), ("intro#4.text", "Mira")])
+    );
+    let row = previous.row(LIST, "intro#2.text").unwrap();
+    assert_eq!(
+        (row.origin, row.model.as_deref()),
+        (Origin::Model, Some("anthropic/haiku"))
+    );
+    assert_eq!(previous.sources[0].rows, 2);
+    let french = LangPair::new("en_us", "fr_fr");
+    let other = Previous::of_map(&patch, std::slice::from_ref(&own), print, &french);
+    assert_eq!(other.reused(), 0);
 }

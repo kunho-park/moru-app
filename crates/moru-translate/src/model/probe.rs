@@ -1,8 +1,9 @@
 //! The model of a run nobody asked for just now
 //! ([`JobControl::unattended`]): one real call finds out whether the
 //! provider takes calls again, and the others wait for it. Once it goes
-//! through the run is like any other. Refused, for whatever reason, none of
-//! the others goes out and the run pauses again.
+//! through the run is like any other, also when the provider took the call
+//! and only declined what it says. Refused for anything else, none of the
+//! others goes out and the run pauses again.
 
 use std::sync::Arc;
 
@@ -58,6 +59,10 @@ impl<M: TranslationModel> TranslationModel for Probe<M> {
                 StopReason::Aborted => message,
                 StopReason::Error => {
                     let refusal = match classify(&message) {
+                        CallError::Output(_) => {
+                            self.control.let_through();
+                            return message;
+                        }
                         // It says itself what the job waits for.
                         CallError::Quota(_) => message,
                         _ => AssistantMessage {

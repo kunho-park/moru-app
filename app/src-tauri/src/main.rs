@@ -3,6 +3,8 @@
     windows_subsystem = "windows"
 )]
 
+mod window;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,33 +12,36 @@ use std::sync::Arc;
 use moru_cli::desktop::ToolSpec;
 use moru_core::raster::Candidate;
 use moru_desktop::Job;
-use moru_desktop::MapCopy;
+use moru_desktop::ScopePreview;
 use moru_desktop::ToolReply;
 use moru_desktop::{
     Account, CatalogEntry, ChatEvent, ChatResult, Environment, ExportResult, FolderPurpose,
-    JobDeletion, JobEvent, JobResult, Publication, ScanSummary, Settings, Shell, Workbench,
-    WorkspaceState,
+    JobDeletion, Publication, ScanSummary, Settings, Shell, Workbench, WorkspaceState,
 };
-use moru_desktop::{AutoEvent, JobScope, ReviewAiEvent, ScopePreview};
+use moru_desktop::{AiConnection, Play, SharedPack, Storage, TakeEvent};
 use moru_desktop::{
     ChatGptAccount, ChatGptProfile, ProviderPage, ToolEvent, ToolPick, ToolPickKind, ToolResult,
     ToolStream,
 };
-use moru_desktop::{CodexAccount, CodexStep};
+use moru_desktop::{ClaudeAccount, CodexAccount, CodexStep};
 use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
-use moru_desktop::{LauncherId, LauncherList};
+use moru_desktop::{DropEvent, LauncherId, LauncherList};
+use moru_desktop::{
+    FinishStep, JobAi, JobFacts, JobScope, JobsEvent, Order, Quote, ReviewPlaces, Sample, SeenPrice,
+};
+use moru_desktop::{MapCopy, SharedMap};
 use moru_desktop::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 use moru_desktop::{UpdateView, Updates};
 use moru_translate::Scope;
 use moru_translate::TermMessage;
 use moru_translate::review::{
-    AiReview, AiReviewEnd, ManualEdit, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow,
-    ReviewTerm, RowId,
+    ManualEdit, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow, ReviewTerm, RowId,
 };
 use tauri::ipc::{Channel, InvokeResponseBody, JavaScriptChannelId};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Manager, State, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 use uuid::Uuid;
@@ -44,15 +49,9 @@ use uuid::Uuid;
 struct NativeShell(AppHandle);
 
 impl Shell for NativeShell {
-    fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String> {
-        let title = match purpose {
-            FolderPurpose::Modpack => "모드팩 폴더 선택",
-            FolderPurpose::Export => "내보낼 폴더 선택",
-            FolderPurpose::LauncherRoot(_) => "런처의 인스턴스 폴더 선택",
-            FolderPurpose::Map(title) | FolderPurpose::MapCopy(title) => title,
-        };
+    fn pick_folder(&self, purpose: FolderPurpose, title: &str) -> Result<Option<PathBuf>, String> {
         let mut dialog = self.0.dialog().file().set_title(title);
-        if matches!(purpose, FolderPurpose::Map(_) | FolderPurpose::MapCopy(_))
+        if matches!(purpose, FolderPurpose::Map | FolderPurpose::MapCopy)
             && let Some(saves) = saves(&self.0)
         {
             dialog = dialog.set_directory(saves);
@@ -67,7 +66,9 @@ impl Shell for NativeShell {
         let dialog = self.0.dialog().file().set_title(title);
         let picked = match kind {
             ToolPickKind::File => dialog.blocking_pick_file(),
-            ToolPickKind::MapZip => dialog.add_filter("ZIP", &["zip"]).blocking_pick_file(),
+            ToolPickKind::Zip => dialog
+                .add_filter("ZIP", &["zip", "mrpack"])
+                .blocking_pick_file(),
             ToolPickKind::Folder | ToolPickKind::OutputFolder => dialog.blocking_pick_folder(),
             ToolPickKind::SaveFile => dialog.blocking_save_file(),
         };
@@ -97,6 +98,23 @@ impl Shell for NativeShell {
             .opener()
             .open_url(url.as_str(), None::<&str>)
             .map_err(|error| error.to_string())
+    }
+
+    fn notify(&self, title: &str, body: &str, job: &str) {
+        if window::watched(&self.0) {
+            return;
+        }
+        if let Err(error) = self
+            .0
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .extra("job", job)
+            .show()
+        {
+            moru_core::warn!("a notification was not shown: {error}");
+        }
     }
 
     #[cfg(windows)]
@@ -171,15 +189,15 @@ commands! {
     list_launchers() -> LauncherList;
     choose_launcher_root(launcher: LauncherId, reset: bool) -> LauncherList;
     select_launcher_instance(id: String) -> String;
-    scan_selected(source: String, target: String) -> ScanSummary;
     picture_list() -> Arc<Vec<Candidate>>;
     picture_open(path:String) -> PictureOriginal;
     picture_analyze(id:Uuid,model:String,source:String,target:String) -> Vec<PictureRegion>;
     picture_preview(id:Uuid,regions:Vec<PictureRegion>,mode:PictureMode,model:String,target:String,overlay:Option<String>) -> PicturePreview;
     picture_save(id:Uuid,token:Uuid) -> Option<String>;
     choose_map(zip:bool) -> Option<String>;
+    open_dropped(token: Uuid) -> String;
     export_map(id:String,zip:bool) -> Option<MapCopy>;
-    save_settings(settings: Settings) -> Settings;
+    patch_settings(patch: serde_json::Map<String, serde_json::Value>) -> Settings;
     set_provider_key(provider: String, key: String) -> ();
     set_custom_server(url: String, key: Option<String>) -> Settings;
     chatgpt_account() -> ChatGptAccount;
@@ -190,12 +208,16 @@ commands! {
     codex_account() -> CodexAccount;
     codex_cancel(attempt_id:Uuid) -> CodexAccount;
     codex_logout() -> CodexAccount;
+    claude_account() -> ClaudeAccount;
+    claude_cancel(attempt_id:Uuid) -> ClaudeAccount;
+    claude_choose(reset:bool) -> ClaudeAccount;
     open_provider_page(page:ProviderPage) -> ();
     toolbox_pick(id:String,field:String,as_folder:Option<bool>) -> Option<ToolPick>;
     toolbox_save(run_id:String,stream:ToolStream) -> Option<String>;
     open_tool_report_folder(report_id:String,stream:ToolStream) -> ();
     model_catalog(provider: String, query: String) -> Vec<CatalogEntry>;
     selected_instance() -> Option<moru_desktop::InstanceMetadata>;
+    pack_language() -> Option<String>;
     model_facts(ids:Vec<String>) -> Vec<CatalogEntry>;
     model_connections() -> Connections;
     apply_model_preset(preset: PresetChoice, roles: Option<Vec<Role>>) -> PresetResult;
@@ -223,7 +245,6 @@ commands! {
     rename_job(id:String,name:String) -> Job;
     delete_jobs(ids:Vec<String>) -> JobDeletion;
     save_job_log(id:String) -> bool;
-    publish_job(id: String) -> Publication;
     await_mod_share(id: String) -> Option<Publication>;
     login_web(attempt_id:String) -> Option<Account>;
     cancel_web_login(attempt_id:String) -> ();
@@ -232,26 +253,104 @@ commands! {
     open_pack(id: String) -> ();
     existing_translation(folder: String, target: String) -> Option<moru_desktop::ExistingTranslation>;
     open_existing(pack_id: String, url: String) -> ();
-    previous_translation(folder: String, source: String, target: String) -> Option<moru_desktop::PreviousPreview>;
+    previous_translation(folder: String, source: String, target: String) -> Option<ScopePreview>;
     chat_reply(call: Uuid, reply: ToolReply) -> ();
     chat_cancel(turn: Uuid) -> ();
-    scope_preview(source: String, target: String, scope: Scope) -> ScopePreview;
+    scope_preview(source: String, target: String, scope: Scope, shared: Option<String>) -> ScopePreview;
     job_scope(id: String) -> JobScope;
     set_job_scope(id: String, scope: Scope) -> Job;
     set_auto_resume(id: String, on: Option<bool>) -> Job;
-    review_ai_saved(id: String) -> Option<AiReview>;
-    review_ai_dismiss(id: String, rows: Vec<RowId>) -> Option<AiReview>;
+    start_job(source: String, target: String, order: Order) -> Job;
+    resume_job(id: String, order: Order) -> Job;
+    review_job(id: String, order: Order) -> Job;
+    job_quote(id: String, scope: Option<Scope>, review: bool) -> Quote;
+    job_ais(id: String) -> Vec<JobAi>;
+    review_places(id: String, files: Vec<String>) -> ReviewPlaces;
+    job_facts(id: String) -> JobFacts;
+    job_samples(id: String) -> Vec<Sample>;
+    retranslate_quote(id: String, rows: Vec<RowId>) -> Quote;
+    take_step(id: String, step: FinishStep, game_closed: bool) -> Job;
+    relocate_job(id: String) -> Option<Job>;
+    shared_map(source: String, target: String) -> Option<SharedMap>;
+    take_map(id: String, url: String, source: String, target: String) -> Job;
+    ai_connections() -> Vec<AiConnection>;
+    use_ai(provider: String) -> Settings;
+    play_options(id: String) -> Option<Play>;
+    play(id: String) -> ();
+    storage() -> Storage;
+    clear_cache() -> Storage;
+    open_data_folder() -> ();
+    open_logs() -> ();
 }
 
-/// Looks after jobs that go on by themselves until another window asks.
+/// Tells the window what is dragged over it.
 #[tauri::command]
-async fn watch_auto_resume(
+fn watch_drops(
     backend: State<'_, DesktopState>,
-    on_event: Channel,
+    on_event: Channel<DropEvent>,
+) -> Result<(), String> {
+    backend.ready()?.watch_drops(move |event| {
+        let _ = on_event.send(event);
+    });
+    Ok(())
+}
+
+/// Tells the window about every job until another window asks.
+#[tauri::command]
+async fn watch_jobs(backend: State<'_, DesktopState>, on_event: Channel) -> Result<(), String> {
+    backend
+        .ready()?
+        .watch_jobs(move |event: JobsEvent<'_>| send_json(&on_event, &event))
+        .await
+}
+
+#[tauri::command]
+async fn scan_selected(
+    backend: State<'_, DesktopState>,
+    webview: tauri::Webview,
+    source: String,
+    target: String,
+    on_event: Option<JavaScriptChannelId>,
+) -> Result<ScanSummary, String> {
+    backend
+        .ready()?
+        .scan_selected(source, target, listener(webview, on_event))
+        .await
+}
+
+#[tauri::command]
+fn cancel_scan(backend: State<'_, DesktopState>) -> Result<(), String> {
+    backend.ready()?.cancel_scan();
+    Ok(())
+}
+
+#[tauri::command]
+async fn shared_packs(
+    backend: State<'_, DesktopState>,
+    target: String,
+    on_event: Channel<SharedPack>,
 ) -> Result<(), String> {
     backend
         .ready()?
-        .watch_auto_resume(move |event: AutoEvent<'_>| send_json(&on_event, &event))
+        .shared_packs(target, move |pack| {
+            let _ = on_event.send(pack);
+        })
+        .await
+}
+
+#[tauri::command]
+async fn take_existing(
+    backend: State<'_, DesktopState>,
+    pack_id: String,
+    source: String,
+    target: String,
+    on_event: Channel<TakeEvent>,
+) -> Result<Job, String> {
+    backend
+        .ready()?
+        .take_existing(pack_id, source, target, move |event| {
+            let _ = on_event.send(event);
+        })
         .await
 }
 
@@ -267,6 +366,19 @@ async fn codex_login(
         .codex_login(attempt_id, device, move |step| {
             let _ = on_event.send(step);
         })
+        .await
+}
+
+#[tauri::command]
+async fn claude_login(
+    backend: State<'_, DesktopState>,
+    webview: tauri::Webview,
+    attempt_id: Uuid,
+    on_event: Option<JavaScriptChannelId>,
+) -> Result<ClaudeAccount, String> {
+    backend
+        .ready()?
+        .claude_login(attempt_id, listener(webview, on_event))
         .await
 }
 
@@ -293,48 +405,6 @@ async fn toolbox_run(
             let _ = on_event.send(event);
         })
         .await
-}
-
-#[tauri::command]
-async fn start_job(
-    backend: State<'_, DesktopState>,
-    source: String,
-    target: String,
-    allow_upload: Option<bool>,
-    slow: Option<bool>,
-    scope: Option<Scope>,
-    on_event: Channel,
-) -> Result<JobResult, String> {
-    backend
-        .ready()?
-        .start_job(
-            source,
-            target,
-            allow_upload.unwrap_or(false),
-            slow,
-            scope,
-            move |event| send_job(&on_event, &event),
-        )
-        .await
-}
-
-#[tauri::command]
-async fn resume_job(
-    backend: State<'_, DesktopState>,
-    id: String,
-    allow_upload: Option<bool>,
-    on_event: Channel,
-) -> Result<JobResult, String> {
-    backend
-        .ready()?
-        .resume_job(id, allow_upload.unwrap_or(false), move |event| {
-            send_job(&on_event, &event)
-        })
-        .await
-}
-
-fn send_job(channel: &Channel, event: &JobEvent<'_>) {
-    send_json(channel, event);
 }
 
 fn send_json(channel: &Channel, event: &impl serde::Serialize) {
@@ -365,26 +435,12 @@ async fn review_retranslate(
     webview: tauri::Webview,
     id: String,
     rows: Vec<RowId>,
+    price: SeenPrice,
     on_event: Option<JavaScriptChannelId>,
 ) -> Result<ReviewPreview, String> {
     backend
         .ready()?
-        .review_retranslate(id, rows, listener(webview, on_event))
-        .await
-}
-
-#[tauri::command]
-async fn review_ai(
-    backend: State<'_, DesktopState>,
-    id: String,
-    rows: Option<Vec<RowId>>,
-    on_event: Channel,
-) -> Result<AiReviewEnd, String> {
-    backend
-        .ready()?
-        .review_ai(id, rows, move |event: ReviewAiEvent<'_>| {
-            send_json(&on_event, &event)
-        })
+        .review_retranslate(id, rows, price, listener(webview, on_event))
         .await
 }
 
@@ -452,7 +508,12 @@ fn main() -> std::process::ExitCode {
     // Only a release build carries the updater's key and feed.
     let updates = moru_desktop::updates_configured(&context.config().plugins.0);
     let mut builder = tauri::Builder::default()
+        // The first of all: a second moru ends here and shows the first one.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            window::bring_back(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init());
     if updates {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
@@ -487,7 +548,24 @@ fn main() -> std::process::ExitCode {
                 Workbench::new(data, Environment::Native { example }, shell)
             })();
             let workbench = backend.as_ref().ok().cloned();
+            if let Some(workbench) = workbench.clone() {
+                workbench.keep_log();
+                // Jobs go on by themselves from here, whatever the window does.
+                tauri::async_runtime::spawn(workbench.keep_going());
+            }
             app.manage(DesktopState(backend));
+            let handle = app.handle().clone();
+            let listening = app.notification().on_action(move |action| {
+                window::bring_back(&handle);
+                let told = action.notification();
+                let job = told.and_then(|told| told.extra().get("job")?.as_str());
+                if let (Some(job), Ok(workbench)) = (job, handle.state::<DesktopState>().ready()) {
+                    workbench.open_in_window(job);
+                }
+            });
+            if let Err(error) = listening {
+                moru_core::warn!("a click on a notification will open nothing: {error}");
+            }
             app.manage(if updates {
                 Updates::start(app.handle(), workbench)
             } else {
@@ -523,6 +601,11 @@ fn main() -> std::process::ExitCode {
                 .build()?;
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let Ok(workbench) = window.state::<DesktopState>().ready() {
+                window::on_event(window, event, workbench);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             workspace_state,
             choose_folder,
@@ -531,7 +614,7 @@ fn main() -> std::process::ExitCode {
             choose_launcher_root,
             select_launcher_instance,
             scan_selected,
-            save_settings,
+            patch_settings,
             set_provider_key,
             set_custom_server,
             chatgpt_account,
@@ -543,6 +626,10 @@ fn main() -> std::process::ExitCode {
             codex_login,
             codex_cancel,
             codex_logout,
+            claude_account,
+            claude_login,
+            claude_cancel,
+            claude_choose,
             open_provider_page,
             toolbox_catalog,
             toolbox_pick,
@@ -556,9 +643,11 @@ fn main() -> std::process::ExitCode {
             picture_preview,
             picture_save,
             choose_map,
+            open_dropped,
             export_map,
             model_catalog,
             selected_instance,
+            pack_language,
             model_facts,
             model_connections,
             apply_model_preset,
@@ -581,7 +670,6 @@ fn main() -> std::process::ExitCode {
             review_undo,
             review_terms,
             review_term_replace,
-            review_ai,
             export_job,
             export_manifest,
             refresh_export,
@@ -593,7 +681,6 @@ fn main() -> std::process::ExitCode {
             rename_job,
             delete_jobs,
             save_job_log,
-            publish_job,
             await_mod_share,
             login_web,
             cancel_web_login,
@@ -612,11 +699,40 @@ fn main() -> std::process::ExitCode {
             job_scope,
             set_job_scope,
             set_auto_resume,
-            watch_auto_resume,
-            review_ai_saved,
-            review_ai_dismiss,
+            cancel_scan,
+            shared_packs,
+            take_existing,
+            review_job,
+            job_quote,
+            job_ais,
+            review_places,
+            job_facts,
+            job_samples,
+            retranslate_quote,
+            take_step,
+            relocate_job,
+            shared_map,
+            take_map,
+            ai_connections,
+            use_ai,
+            play_options,
+            play,
+            storage,
+            clear_cache,
+            open_data_folder,
+            open_logs,
+            watch_jobs,
+            watch_drops,
         ])
-        .run(context)
-        .expect("starting the moru desktop window");
+        .build(context)
+        .expect("starting the moru desktop window")
+        .run(|_app, event| match event {
+            // Its answers have nowhere to go any more.
+            tauri::RunEvent::Exit => moru_llm::claude_code::stop_all(),
+            // The Dock icon stays while the window is closed.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => window::bring_back(_app),
+            _ => {}
+        });
     std::process::ExitCode::SUCCESS
 }

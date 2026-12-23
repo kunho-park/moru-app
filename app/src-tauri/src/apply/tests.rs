@@ -22,7 +22,7 @@ struct NoPrompts {
 }
 
 impl Shell for NoPrompts {
-    fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         panic!("applying never picks a folder")
     }
     fn pick_tool_path(&self, _: ToolPickKind, _: &str) -> Result<Option<PathBuf>, String> {
@@ -315,8 +315,10 @@ async fn a_running_game_stops_both_apply_and_undo() {
 async fn a_game_that_cannot_be_checked_waits_for_the_person() {
     let f = Fixture::new();
     let job = f.job("one");
-    // Played before (options.txt) but no log to look at.
-    fs::remove_dir_all(f.pack.join("logs")).unwrap();
+    // Something else stands where the log would be.
+    let log = f.pack.join("logs/latest.log");
+    fs::remove_file(&log).unwrap();
+    fs::create_dir(&log).unwrap();
     let before = f.snapshot();
     assert_eq!(f.state("one").await.game, GameState::Unknown);
     assert!(matches!(
@@ -337,6 +339,7 @@ async fn a_game_that_cannot_be_checked_waits_for_the_person() {
 }
 
 /// The files an apply went without, as `(path, reason, rows)`.
+#[cfg(unix)]
 fn files(withheld: &Withheld) -> Vec<(&str, &str, usize)> {
     assert!(withheld.rows.is_empty(), "{:?}", withheld.rows);
     withheld
@@ -779,8 +782,10 @@ fn a_world_datapack_goes_into_each_world_and_undo_takes_it_out() {
             || path.starts_with("saves/Beta/datapacks/moru-translation/")
     }));
     let store = Store::fresh(&job).unwrap();
-    let receipt = plan.backup(&store, 0).unwrap();
-    plan.install().unwrap();
+    let receipt = plan.backup(&store, (None, 0)).unwrap();
+    let wrote = std::cell::RefCell::new(Vec::new());
+    plan.install(|file| wrote.borrow_mut().push(file.to_owned()))
+        .unwrap();
     assert_eq!(
         fs::read(
             f.pack

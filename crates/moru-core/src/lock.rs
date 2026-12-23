@@ -8,7 +8,7 @@
 //! lock is published on moru.gg and the original text is not ours to
 //! redistribute.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 #[cfg(feature = "native")]
@@ -17,6 +17,7 @@ use std::{fs, path::Path};
 use serde_json::{Map, Value};
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::lines;
 use crate::parsers::Entries;
 
 /// The format this moru reads and writes.
@@ -578,12 +579,77 @@ pub struct FilePlan {
     pub unchanged: bool,
     /// Same source text: the locked translation stands.
     pub reuse: BTreeMap<String, String>,
+    /// The key the lock has a reused line under when it is another one's: a
+    /// text of several lines is one entry, under its first.
+    pub lines: BTreeMap<String, String>,
     /// The source text changed; the old translation is only a hint.
     pub changed: BTreeMap<String, String>,
     /// Keys the lock has never seen.
     pub new: BTreeSet<String>,
     /// Keys the lock has that the scan no longer finds.
     pub gone: BTreeSet<String>,
+}
+
+impl FilePlan {
+    /// Settle the texts of several lines: one entry stands for all lines of
+    /// its text, and lines that were each locked on their own stand only
+    /// when every one of their text does.
+    fn whole_texts(&mut self, id: &str, entries: &Entries, locked: &FileLock) {
+        let several: Vec<(&String, &LockEntry)> = locked
+            .entries
+            .iter()
+            .filter(|(key, entry)| {
+                entry.translation.contains('\n') && !self.reuse.contains_key(*key)
+            })
+            .collect();
+        let mut places: HashMap<(&str, u64), &String> = HashMap::new();
+        for (first, entry) in several {
+            if places.is_empty() {
+                places.extend(entries.keys().filter_map(|key| match lines::numbered(key) {
+                    (field, Some(line)) => Some(((field, line), key)),
+                    _ => None,
+                }));
+            }
+            let (field, Some(line)) = lines::numbered(first) else {
+                continue;
+            };
+            let translated: Vec<&str> = entry.translation.split('\n').collect();
+            let keys: Option<Vec<&String>> = (line..)
+                .take(translated.len())
+                .map(|line| places.get(&(field, line)).copied())
+                .collect();
+            let Some(keys) = keys else {
+                continue;
+            };
+            let source = lines::joined(keys.iter().map(|key| entries[*key].as_str()));
+            if hash(source.as_bytes()) != entry.source {
+                continue;
+            }
+            for (key, text) in keys.into_iter().zip(translated) {
+                self.changed.remove(key);
+                self.new.remove(key);
+                self.reuse.insert(key.clone(), text.to_owned());
+                self.lines.insert(key.clone(), first.clone());
+            }
+        }
+        // The first segment of a file's name says which archive has it.
+        let path = id.split_once('/').map_or(id, |(_, path)| path);
+        let rows = entries
+            .iter()
+            .map(|(key, text)| (key.as_str(), text.as_str()));
+        for text in lines::texts(path, rows) {
+            let keys = || text.iter().filter_map(|&line| entries.get_index(line));
+            if keys().all(|(key, _)| self.reuse.contains_key(key)) {
+                continue;
+            }
+            for (key, _) in keys() {
+                if let Some(text) = self.reuse.remove(key) {
+                    self.lines.remove(key);
+                    self.changed.insert(key.clone(), text);
+                }
+            }
+        }
+    }
 }
 
 fn same_locale(a: &str, b: &str) -> bool {
@@ -635,6 +701,7 @@ pub fn plan<'a, K: AsRef<str>>(
             }
         }
         if let Some(locked) = locked {
+            plan.whole_texts(id, &file.entries, locked);
             plan.gone = locked
                 .entries
                 .keys()
@@ -1107,5 +1174,84 @@ mod tests {
         let error = Lock::read(&zip).unwrap_err();
         assert!(matches!(error, LockError::Invalid(_)));
         assert!(error.to_string().contains("beside"), "{error}");
+    }
+
+    const QUESTS: &str = "overrides/config/ftbquests/quests/chapters/mill.snbt";
+
+    fn told(lines: [&str; 3]) -> SourceFile {
+        let keys = ["description[0]", "description[1]", "description[2]"];
+        let rows: Vec<_> = keys.into_iter().zip(lines).collect();
+        SourceFile::without_bytes(entries(&rows))
+    }
+
+    fn planned(lock: &Lock, file: &SourceFile) -> FilePlan {
+        let mut plans = plan([(QUESTS, file)], lock, "en_us", "ko_kr").unwrap();
+        plans.remove(QUESTS).unwrap()
+    }
+
+    fn locked(rows: Vec<(&str, LockEntry)>) -> Lock {
+        let mut lock = Lock::new("en_us", "ko_kr");
+        let rows = rows.into_iter().map(|(key, entry)| (key.to_owned(), entry));
+        lock.insert_file(QUESTS, b"", rows);
+        Lock::parse(&lock.to_string()).unwrap()
+    }
+
+    #[test]
+    fn a_text_of_several_lines_is_one_entry_and_stands_only_whole() {
+        let model = |source: &str, text: &str| LockEntry::new(source, text, Origin::Model, None);
+        let lock = locked(vec![
+            (
+                "description[0]",
+                model(
+                    "Bring the lamp to\nthe old mill.",
+                    "오래된 방앗간에\n등불을 가져오세요.",
+                ),
+            ),
+            ("description[2]", model("It is dark.", "어둡습니다.")),
+        ]);
+        let same = planned(
+            &lock,
+            &told(["Bring the lamp to", "the old mill.", "It is dark."]),
+        );
+        assert_eq!(same.reuse["description[0]"], "오래된 방앗간에");
+        assert_eq!(same.reuse["description[1]"], "등불을 가져오세요.");
+        assert_eq!(same.lines["description[1]"], "description[0]");
+        assert_eq!(
+            (same.reuse.len(), same.new.len(), same.changed.len()),
+            (3, 0, 0)
+        );
+        // Another second line, and neither of them stands.
+        let other = planned(
+            &lock,
+            &told(["Bring the lamp to", "the new mill.", "It is dark."]),
+        );
+        assert_eq!(other.reuse.keys().collect::<Vec<_>>(), ["description[2]"]);
+    }
+
+    #[test]
+    fn lines_an_older_lock_has_one_by_one_stand_when_all_of_them_do() {
+        let model = |source: &str, text: &str| LockEntry::new(source, text, Origin::Model, None);
+        let old = locked(vec![
+            (
+                "description[0]",
+                model("Bring the lamp to", "등불을 가져오세요,"),
+            ),
+            (
+                "description[1]",
+                model("the old mill.", "오래된 방앗간으로."),
+            ),
+        ]);
+        let all = planned(
+            &old,
+            &told(["Bring the lamp to", "the old mill.", "It is dark."]),
+        );
+        assert_eq!(all.reuse.len(), 2);
+        assert!(all.lines.is_empty());
+        let one = planned(
+            &old,
+            &told(["Bring the lamp to", "the new mill.", "It is dark."]),
+        );
+        assert!(one.reuse.is_empty(), "{one:?}");
+        assert_eq!(one.changed.len(), 2);
     }
 }

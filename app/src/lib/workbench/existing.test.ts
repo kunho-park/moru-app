@@ -30,12 +30,12 @@ const found: ExistingTranslation = {
   exact: true, lock: 'https://moru.gg/api/packs/exact/lock', files: 2, downloads: 1234,
 };
 const scan: Scan = {
-  folder, source: 'en_us', target: 'ko_kr', files: 12, entries: 340, existing: 0, pending: 340, unsupported: [], manual_review: [],
+  folder, source: 'en_us', target: 'ko_kr', files: 12, entries: 340, existing: 0, pending: 340, unsupported: [], manual_review: [], offers: [],
   minecraft_version: '1.21.1',
 };
 const settings: Settings = {
   lead_model: '', translate_model: 'ollama/translator', review_model: '', terms_model: '', summarize_model: '', review_merge_model: '',
-  model_efforts: {}, approved_chat_models: [], custom_server: '', compact_short_batches: true, translation: { ...translationDefaults }, auto_upload: true,
+  model_efforts: {}, approved_chat_models: [], ai: '', preset: 'balanced', review: null, auto_apply: true, theme: null, target: '', notify: true, custom_server: '', compact_short_batches: true, translation: { ...translationDefaults }, auto_upload: true,
   report_errors: true, report_untranslatable: true, propose_terms: true, check_existing: true, share_mods: true, ui_locale: 'ko',
 };
 
@@ -149,11 +149,11 @@ test('a publication of the pack, or 새 번역, asks moru.gg afresh', async () =
     id: 'mine', modpack: folder, display_name: null, instance: null, can_open_instance: false, export_directory: null,
     export_automatic: false, source: 'en_us', target: 'ko_kr', model: 'ollama/translator', reasoning_effort: null, max_concurrent: 15,
     state: 'completed', pause: null, usage: { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 },
-    api_price_known: false, is_example: false, is_mock: false, auto_publish: false, publication: null, publication_pending: false, applied: false,
+    api_price_known: false, is_example: false, is_mock: false, auto_publish: false, publication: null, now: { state: 'done' }, goes_on: true, crew: { translate: 'ollama/test', terms: 'ollama/test', review: 'ollama/test', merge: 'ollama/test', depth: 'full' }, over_usd: null, quality: null, after: null, taken: null, apply: false, applied: false,
     created_ms: 1, updated_ms: 2,
   };
   wb.jobs = [job];
-  await wb.publish(job);
+  wb.keep({ ...job, publication: { url: 'https://moru.gg/ko/pack/mine', pack_id: 'mine' } });
   await wb.scanSelected();
   expect(asked()).toHaveLength(2);
   expect(wb.existing.offer(folder, 'ko_kr')).toEqual(found);

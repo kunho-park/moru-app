@@ -2,6 +2,8 @@
   import { Check, ChevronRight, Clock3, Pause, Play, Square } from '@lucide/svelte';
   import { tick, untrack } from 'svelte';
   import { createSubscriber } from 'svelte/reactivity';
+  import { flowCopy, fmt, stageLabel } from './flowCopy';
+  import { partOf } from './flowProgress.svelte';
   import { laneCopy } from './laneCopy';
   import { settingsCopy } from './settingsCopy';
   import { type laneActivity, laneName, lanePage } from './laneFiles.svelte';
@@ -132,7 +134,7 @@
         <p class="factline budget-figures">
           {#if budget.priced_only}<span>{wb.text.pricedOnly}</span>{/if}
           <strong><span class="amount">{wb.money(job.usage.cost)}</span> / <span class="amount">{wb.money(budget.cap_usd)}</span></strong>
-          {#if budget.left_rows != null}<span>{wb.text.budgetLeft.replace('{n}', wb.number(budget.left_rows))}</span>{/if}
+          {#if budget.left_rows != null}<span>{fmt(wb.text.budgetLeft, { n: wb.number(budget.left_rows) })}</span>{/if}
           {#if budget.left_usd}<span>≈ <span class="amount">{wb.money(budget.left_usd[0])}</span> – <span class="amount">{wb.money(budget.left_usd[1])}</span></span>{/if}
         </p>
       {/if}
@@ -170,6 +172,8 @@
             {/if}
             {#if message.event === 'preparing' && message.done != null}
               <p class="mono subtle">{wb.number(message.done)}{message.total != null ? ` / ${wb.number(message.total)}` : ''}</p>
+            {:else if message.event === 'named'}
+              <p class="factline">{message.source} → {message.target}</p>
             {:else if message.event === 'plan'}
               <p class="factline">{wb.text.strings} {wb.number(message.total)} · {wb.text.settled} {wb.number(message.settled)}</p>
             {:else if message.event === 'batch_started'}
@@ -226,13 +230,13 @@
       {#if run.started != null}<span>{wb.text.elapsed} {wb.elapsed(Math.max(0, Math.floor(((run.ended ?? now) - run.started) / 1000)))}</span>{/if}
       {#if prep && run.total !== null}<span>{wb.text.settled} {wb.number(run.done)} / {wb.number(run.total)}</span>{/if}
       {#if figures?.left != null}<span>{lanes.remaining.replace('{time}', wb.elapsed(roughSeconds(figures.left)))}</span>{/if}
-      {#if figures}<span>{lanes.perMinute.replace('{n}', wb.number(Math.round(figures.perMinute)))}</span>{/if}
+      {#if figures}<span>{fmt(lanes.perMinute, { n: wb.number(Math.round(figures.perMinute)) })}</span>{/if}
       {#if run.ceiling != null && (current || resumable)}
         <span class="ceiling">{lanes.concurrent.replace('{n}', wb.number(current ? run.workers.active : 0))}
           <Stepper value={run.ceiling} min={limits.max_concurrent[0]} max={limits.max_concurrent[1]} label={lanes.ceiling}
             less={lanes.fewer} more={lanes.more} disabled={!steerable} onchange={(limit) => void run?.setCeiling(wb.client, limit)} /></span>
       {/if}
-      {#if rowsLeft > 0}<span>{lanes.leftRows.replace('{n}', wb.number(rowsLeft))}</span>{/if}
+      {#if rowsLeft > 0}<span>{fmt(lanes.leftRows, { n: wb.number(rowsLeft) })}</span>{/if}
       {#if job?.slow}<span>{settingsCopy[wb.locale].slow}</span>{/if}
       {#if run.remote && current}<span>{lanes.remoteBatches.replace('{n}', wb.number(run.remote.batches)).replace('{time}', waited(run.remote.since))}</span>{/if}
       {#if run.submitWait != null && current}<span>{text.submitWait} · {@render reopen(run.submitWait)}</span>{/if}
@@ -263,12 +267,12 @@
             {#if file && file.total > 0}<progress class="run-meter" max={file.total} value={file.done} aria-label={laneName(path, wb.locale)}></progress>{/if}
             {#each requests as row (row.task.request_id)}
               <button type="button" class="request-link" title={lanes.replies} onclick={() => showReply(row.task.request_id)}>
-                <span>{text[row.task.stage]} · {text.request} #{wb.number(row.task.request_id)}</span>
+                <span>{stageLabel(partOf(row.task.stage), flowCopy(wb.locale))} · {text.request} #{wb.number(row.task.request_id)}</span>
                 <span>{wb.text.elapsed} {wb.elapsed(Math.max(0, Math.floor((now - row.started) / 1000)))} <ChevronRight size={12} /></span>
               </button>
             {/each}
             {#if previous?.status === 'success' && previous.ended != null && previous.ended - previous.started >= 1000}
-              <small>{lanes.perMinute.replace('{n}', wb.number(Math.round(previous.task.entries * 60000 / (previous.ended - previous.started))))}</small>
+              <small>{fmt(lanes.perMinute, { n: wb.number(Math.round(previous.task.entries * 60000 / (previous.ended - previous.started))) })}</small>
             {/if}
           </div>
         {/each}

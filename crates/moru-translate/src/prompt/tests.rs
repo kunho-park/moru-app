@@ -1,82 +1,105 @@
-use indexmap::IndexMap;
+use moru_core::glossary::filter::select_terms;
 
 use super::*;
 
-#[test]
-fn reads_json_mode_answers() {
-    let answer = r#"{"translations": {"a": "가", "b": "나"}}"#;
-    let parsed = parse_translations(answer).unwrap();
-    assert_eq!(parsed["a"], "가");
-    assert_eq!(parsed.len(), 2);
+fn rows(answer: &str) -> Vec<(String, String)> {
+    parse_translations(answer).unwrap().into_iter().collect()
 }
 
 #[test]
-fn reads_chat_adapter_markers() {
-    let answer = "[[ ## translations ## ]]\n{\"a\": \"가\"}\n\n[[ ## completed ## ]]\n";
-    assert_eq!(parse_translations(answer).unwrap()["a"], "가");
-    let fixed = "[[ ## fixed_translation ## ]]\n고친 문장\n\n[[ ## completed ## ]]";
-    assert_eq!(parse_fixed_translation(fixed).unwrap(), "고친 문장");
-}
-
-#[test]
-fn a_translations_field_given_as_a_string_is_read_too() {
-    let answer = r#"{"translations": "{\"a\": \"가\"}"}"#;
-    assert_eq!(parse_translations(answer).unwrap()["a"], "가");
-}
-
-#[test]
-fn refuses_answers_without_the_field() {
-    assert!(parse_translations("I cannot comply.").is_err());
-    assert!(parse_translations(r#"{"other": {}}"#).is_err());
-    assert!(parse_translations(r#"{"translations": {"a": 1}}"#).is_err());
-    assert!(parse_fixed_translation(r#"{"translations": {}}"#).is_err());
-}
-
-#[test]
-fn entries_use_python_separators() {
-    let entries: IndexMap<String, String> = [
-        ("a".to_owned(), "x \"q\"\n".to_owned()),
-        ("b".to_owned(), "한".to_owned()),
-    ]
-    .into();
+fn an_answer_is_read_however_a_model_wraps_it() {
+    let wanted = [("1", "하나"), ("2.1", "둘")].map(|(id, text)| (id.to_owned(), text.to_owned()));
+    for answer in [
+        r#"{"1": "하나", "2.1": "둘"}"#,
+        "Here you go:\n```json\n{\"1\": \"하나\", \"2.1\": \"둘\"}\n```\nDone.",
+        r#"{"translations": {"1": "하나", "2.1": "둘"}}"#,
+        r#"[{"id": 1, "translation": "하나"}, {"id": "2.1", "text": "둘"}]"#,
+        r##"{"row 1": {"text": "하나"}, "#2.1": "둘"}"##,
+        "1. 하나\n2.1 [title] \"둘\"",
+    ] {
+        assert_eq!(rows(answer), wanted, "{answer}");
+    }
+    // A row without a text is one the model forgot.
     assert_eq!(
-        python_json_object(&entries),
-        r#"{"a": "x \"q\"\n", "b": "한"}"#
+        rows(r#"{"1": null, "2": "둘"}"#),
+        [("2".to_owned(), "둘".to_owned())]
     );
+    assert!(parse_translations("I cannot help with that.").is_err());
+}
+
+fn listed(texts: &[&str]) -> String {
+    let vanilla = |source: &str, target: &str| TermRule::new(source, target, TermOrigin::Vanilla);
+    let rules = [
+        vanilla("Infested", "벌레 먹음"),
+        vanilla("Mending", "수선"),
+        vanilla("Drowned", "드라운드"),
+        vanilla("Hoglin", "호글린"),
+        TermRule::new("Frost Hammer", "서리 망치", TermOrigin::Extracted),
+        TermRule::new("Source", "소스", TermOrigin::Extracted),
+    ];
+    let texts: Vec<(&str, &str)> = texts.iter().map(|text| ("", *text)).collect();
+    let rules = select_terms(&rules, texts.iter().copied());
+    names_in("en_us", &rules, &texts)
 }
 
 #[test]
-fn dedent_and_splitlines_follow_python() {
-    assert_eq!(dedent("  a\n    b\n  \n  c"), "a\n  b\n\nc");
-    assert_eq!(python_splitlines("a\r\nb\n\nc\n"), vec!["a", "b", "", "c"]);
+fn a_word_is_listed_as_a_name_only_where_it_may_be_one() {
+    // Everyday words of the game are names when they are written as such.
+    assert_eq!(listed(&["The cellar is infested with rats."]), "");
+    assert!(listed(&["It needs Mending to last."]).contains("Mending → 수선 (enchantment)"));
+    // A name with one of them in it says it as the game does, or in its way.
+    let part = listed(&["Go through the Drowned Gate."]);
+    assert!(part.contains("Drowned → 드라운드 (mob)"), "{part}");
+    assert!(!part.contains("## Decided names"), "{part}");
+    assert!(listed(&["Killed by hoglins."]).contains("Hoglin → 호글린 (mob)"));
+    // A pack's own name binds; the word in a sentence may be only the word.
+    let both = listed(&["Swing &6Frost Hammers&r at the source of the noise."]);
+    let (decided, maybe) = both
+        .split_once("## Names, where a row means that thing")
+        .unwrap();
+    assert!(decided.contains("Frost Hammer → 서리 망치"));
+    assert!(maybe.contains("Source → 소스"));
+}
+
+fn sign(id: &str, text: &str, note: &str) -> Line {
+    Line::Row(Row {
+        id: id.into(),
+        key: String::new(),
+        note: note.into(),
+        text: text.into(),
+    })
 }
 
 #[test]
-fn speech_level_only_applies_to_korean() {
-    let ko = style_directives("ko_kr", SpeechLevel::Hage, TermStyle::Auto);
-    assert!(ko.contains("하게체"));
-    let ja = style_directives("ja_jp", SpeechLevel::Hage, TermStyle::Translate);
-    assert!(!ja.contains("하게체"));
-    assert!(ja.contains("prefer translating"));
-}
-
-#[test]
-fn tiers_and_artifacts() {
-    assert_eq!(Tier::of_model("ollama/qwen3:8b"), Tier::Local);
-    assert_eq!(Tier::of_model("anthropic/claude-sonnet-4-5"), Tier::Default);
-    assert!(
-        Prompts::new(Tier::Default, "en_us", "ko_kr")
-            .artifact()
-            .is_some()
-    );
-    assert!(
-        Prompts::new(Tier::Local, "en_us", "ko_kr")
-            .artifact()
-            .is_none()
-    );
-    assert!(
-        Prompts::new(Tier::Default, "en_us", "de_de")
-            .artifact()
-            .is_none()
+fn what_holds_for_every_sign_and_a_long_note_are_said_once() {
+    let note = "sign; only if the bell has rung twice";
+    let room = "A sign has 4 lines of about 15 characters.";
+    let ask = Ask {
+        names: String::new(),
+        passages: vec![
+            Passage {
+                heading: format!("Signs near 3 64 9. {room}"),
+                lines: vec![sign("1", "Row 1", note), sign("2", "Row 2", note)],
+            },
+            Passage {
+                heading: format!("Signs near 9 64 9. {room}"),
+                lines: vec![sign("3", "Row 3", note)],
+            },
+        ],
+    };
+    let user = Prompts::new(Tier::Default, "en_us", "ko_kr")
+        .translate(&ask)
+        .user;
+    assert_eq!(user.matches(room).count(), 1);
+    assert!(user.contains("2 [as above] \"Row 2\""));
+    // Each scene is read by itself.
+    assert!(user.contains(&format!("3 [{note}] \"Row 3\"")));
+    assert_eq!(asked(&user).len(), 3);
+    assert_eq!(
+        target_of(&Messages {
+            system: String::new(),
+            user
+        }),
+        Some("ko_kr")
     );
 }

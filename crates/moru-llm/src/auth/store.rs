@@ -9,15 +9,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::antigravity::{self, AgyStatus};
-use super::claude::{self, ClaudeCodeLogin};
 use super::codex;
 use super::engine::{self, Ctx, RefreshReason};
-use super::rules::{AuthRule, Login, auth_rule};
+use super::rules::{ANTHROPIC, AuthRule, Login, auth_rule};
 use super::secret::{KeyringBackend, SecretBackend};
 use super::state::{LeaseGrant, LoginMeta, StateFile};
 use super::{
-    AuthError, CredentialFuture, CredentialSource, EnvLookup, LoginOptions, OAuthCredentials,
-    ResolvedCredential, now_ms,
+    AuthError, CLAUDE_TOKEN, CredentialFuture, CredentialSource, EnvLookup, LoginOptions,
+    OAuthCredentials, ResolvedCredential, is_claude_token, now_ms,
 };
 use crate::catalog::catalog;
 use crate::registry::ClientBuilder;
@@ -27,6 +26,10 @@ use crate::registry::ClientBuilder;
 /// others for this long at most.
 const LEASE_TTL_MS: u64 = 60_000;
 const LEASE_POLL: Duration = Duration::from_millis(100);
+/// The waits before renewed tokens are offered to the keychain again.
+const SAVE_RETRIES: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(800)];
+/// After those, how often: a locked keychain may ask the person each time.
+const UNSAVED_RETRY_MS: u64 = 60_000;
 /// Overrides where moru keeps its data.
 pub const DATA_DIR_ENV: &str = "MORU_DATA_DIR";
 const GOOGLE_OAUTH_REFUSAL: &str = "Google has suspended accounts that signed in through third-party apps, so moru does not run Google's OAuth; use a Gemini API key (`google`) or the official Antigravity CLI (`antigravity-cli`)";
@@ -126,8 +129,17 @@ struct StoredTokens {
 /// Where a login lives.
 enum LoginKind {
     Moru(LoginMeta),
-    ClaudeCode(ClaudeCodeLogin),
     CodexCli(PathBuf),
+}
+
+/// Renewed tokens that could not be saved. The provider dropped the ones they
+/// replace, so until they are, this is the only copy of the login.
+struct Unsaved {
+    /// The saved login they renew.
+    renews: LoginMeta,
+    credentials: OAuthCredentials,
+    why: AuthError,
+    retry_ms: u64,
 }
 
 /// API keys and logins. Cheap to clone; clones share everything.
@@ -147,11 +159,11 @@ struct Inner {
     /// Names this store as a lease holder.
     owner: String,
     cli_logins: bool,
-    macos_keychain: bool,
     gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Each login's tokens with the state they were read for: the keychain,
     /// which may ask the person, is read again only once the login changed.
     tokens: Mutex<HashMap<String, (LoginMeta, StoredTokens)>>,
+    unsaved: Mutex<HashMap<String, Unsaved>>,
 }
 
 /// Configures an [`AuthStore`]; [`AuthStore::open`] is the product's.
@@ -202,7 +214,7 @@ impl AuthStoreBuilder {
         self
     }
 
-    /// Whether Claude Code's and Codex's own logins are used (on by default).
+    /// Whether the Codex CLI's own login is used (on by default).
     pub fn cli_logins(mut self, enabled: bool) -> Self {
         self.cli_logins = enabled;
         self
@@ -218,8 +230,7 @@ impl AuthStoreBuilder {
             None => default_data_dir(&env, home.as_deref())
                 .ok_or_else(|| AuthError::Io(format!("no data directory: set {DATA_DIR_ENV}")))?,
         };
-        let real_keychain = self.secrets.is_none();
-        Ok(AuthStore {
+        let store = AuthStore {
             inner: Arc::new(Inner {
                 secrets: self.secrets.unwrap_or_else(|| Arc::new(KeyringBackend)),
                 state: StateFile::in_dir(&data_dir),
@@ -230,11 +241,13 @@ impl AuthStoreBuilder {
                 rules: self.rules,
                 owner: uuid::Uuid::new_v4().to_string(),
                 cli_logins: self.cli_logins,
-                macos_keychain: real_keychain,
                 gates: Mutex::new(HashMap::new()),
                 tokens: Mutex::new(HashMap::new()),
+                unsaved: Mutex::new(HashMap::new()),
             }),
-        })
+        };
+        store.forget_claude_login();
+        Ok(store)
     }
 }
 
@@ -358,6 +371,9 @@ impl AuthStore {
         if key.is_empty() {
             return Err(AuthError::Invalid("the API key is empty".into()));
         }
+        if is_claude_token(key) {
+            return Err(AuthError::Invalid(CLAUDE_TOKEN.into()));
+        }
         self.inner
             .secrets
             .set(&api_key_name(provider), key)
@@ -439,6 +455,9 @@ impl AuthStore {
         if provider == antigravity::PROVIDER {
             return LoginSupport::ViaCli { command: "agy" };
         }
+        if provider == crate::claude_code::PROVIDER {
+            return LoginSupport::ViaCli { command: "claude" };
+        }
         if provider == "openai-codex-device" {
             return LoginSupport::Unavailable {
                 reason: "sign in to `openai-codex`; it switches to a device code by itself when the browser callback cannot work".into(),
@@ -514,6 +533,12 @@ impl AuthStore {
         };
         match self.login_support(provider) {
             LoginSupport::Subscription { .. } => {}
+            LoginSupport::ApiKey if provider == ANTHROPIC => {
+                return Err(unsupported(
+                    "it takes an API key; a Claude plan signs in through Claude Code (`claude-code`)"
+                        .into(),
+                ));
+            }
             LoginSupport::ApiKey => {
                 return Err(unsupported("it takes an API key, not a login".into()));
             }
@@ -552,6 +577,47 @@ impl AuthStore {
         Ok(())
     }
 
+    /// Signs out of moru's own login for `provider`: ends it at the provider,
+    /// then forgets it here, whatever the provider said. `false` when the
+    /// provider did not confirm, so its tokens may still work elsewhere.
+    pub async fn sign_out(&self, provider: &str) -> Result<bool, AuthError> {
+        // A renewal under way would leave behind tokens nobody ends.
+        let gate = self.gate(provider);
+        let _held = gate.lock().await;
+        let ended = match self.load_login(provider) {
+            Ok(Some((LoginKind::Moru(meta), credentials)))
+                if provider == codex::PROVIDER && !meta.refused =>
+            {
+                match self.rule(provider) {
+                    Some(rule) => codex::revoke(&self.ctx(provider), &rule, &credentials)
+                        .await
+                        .is_ok(),
+                    None => false,
+                }
+            }
+            Ok(_) => true,
+            // Tokens that cannot be read cannot be ended either.
+            Err(_) => false,
+        };
+        self.logout(provider)?;
+        Ok(ended)
+    }
+
+    /// Earlier versions signed in to Claude themselves, with Claude Code's
+    /// client. Those tokens are of no more use, so they do not stay.
+    fn forget_claude_login(&self) {
+        let stored = self.inner.state.read().is_ok_and(|state| {
+            state
+                .providers
+                .get(ANTHROPIC)
+                .is_some_and(|entry| entry.login.is_some())
+        });
+        if stored {
+            // A locked keychain keeps them for now; nothing reads them.
+            let _ = self.logout(ANTHROPIC);
+        }
+    }
+
     /// Forgets moru's own login for `provider`; `false` when there was none.
     /// The CLIs' logins are theirs to sign out of.
     pub fn logout(&self, provider: &str) -> Result<bool, AuthError> {
@@ -570,7 +636,55 @@ impl AuthStore {
                     .is_some())
             })??;
         self.tokens().remove(provider);
+        self.unsaved_renewals().remove(provider);
         Ok(removed)
+    }
+
+    fn unsaved_renewals(&self) -> MutexGuard<'_, HashMap<String, Unsaved>> {
+        self.inner
+            .unsaved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Why the login in use is only in memory: its tokens were renewed, and
+    /// neither the keychain nor the disk took them. It works until moru
+    /// closes; `None` when it is saved.
+    pub fn unsaved(&self, provider: &str) -> Option<AuthError> {
+        self.unsaved_renewals()
+            .get(provider)
+            .map(|unsaved| unsaved.why.clone())
+    }
+
+    /// The renewal of `meta` that is still only in memory, offered to the
+    /// keychain again when it is time to.
+    fn unsaved_renewal(&self, provider: &str, meta: &LoginMeta) -> Option<OAuthCredentials> {
+        let (credentials, due) = {
+            let mut unsaved = self.unsaved_renewals();
+            let renewal = unsaved.get_mut(provider)?;
+            if (renewal.renews.authorized_ms, &renewal.renews.tokens)
+                != (meta.authorized_ms, &meta.tokens)
+            {
+                // Somebody signed in again meanwhile.
+                unsaved.remove(provider);
+                return None;
+            }
+            let now = now_ms();
+            let due = renewal.retry_ms <= now;
+            if due {
+                renewal.retry_ms = now + UNSAVED_RETRY_MS;
+            }
+            (renewal.credentials.clone(), due)
+        };
+        if due
+            && matches!(
+                self.save_moru_login(provider, &credentials, Some(meta)),
+                Ok(true)
+            )
+        {
+            self.unsaved_renewals().remove(provider);
+        }
+        Some(credentials)
     }
 
     fn tokens(&self) -> MutexGuard<'_, HashMap<String, (LoginMeta, StoredTokens)>> {
@@ -633,7 +747,47 @@ impl AuthStore {
             return Ok(false);
         };
         self.tokens().insert(provider.to_owned(), (meta, tokens));
+        if renewed.is_none() {
+            self.unsaved_renewals().remove(provider);
+        }
         Ok(true)
+    }
+
+    /// Saves the renewal of `meta`; `false` when that login is gone. Tokens
+    /// nothing would take stay in memory: the old ones no longer work.
+    async fn save_renewal(
+        &self,
+        provider: &str,
+        credentials: &OAuthCredentials,
+        meta: &LoginMeta,
+    ) -> Result<bool, AuthError> {
+        let mut saved = self.save_moru_login(provider, credentials, Some(meta));
+        for wait in SAVE_RETRIES {
+            if saved.is_ok() {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+            saved = self.save_moru_login(provider, credentials, Some(meta));
+        }
+        match saved {
+            Ok(saved) => {
+                self.unsaved_renewals().remove(provider);
+                Ok(saved)
+            }
+            Err(why @ (AuthError::Keychain(_) | AuthError::Io(_))) => {
+                self.unsaved_renewals().insert(
+                    provider.to_owned(),
+                    Unsaved {
+                        renews: meta.clone(),
+                        credentials: credentials.clone(),
+                        why,
+                        retry_ms: now_ms() + UNSAVED_RETRY_MS,
+                    },
+                );
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The tokens of the login `meta` describes.
@@ -671,10 +825,6 @@ impl AuthStore {
         })
     }
 
-    fn claude_path(&self) -> Option<PathBuf> {
-        claude::cli_credentials_path(&self.inner.env, self.inner.home.as_deref())
-    }
-
     fn codex_path(&self) -> Option<PathBuf> {
         codex::cli_auth_path(&self.inner.env, self.inner.home.as_deref())
     }
@@ -690,7 +840,18 @@ impl AuthStore {
             .providers
             .remove(provider)
             .and_then(|entry| entry.login);
+        if provider == ANTHROPIC {
+            return Ok(None);
+        }
         if let Some(meta) = meta {
+            if let Some(credentials) = self.unsaved_renewal(provider, &meta) {
+                // Another window may have been refused with the old tokens.
+                let meta = LoginMeta {
+                    refused: false,
+                    ..meta
+                };
+                return Ok(Some((LoginKind::Moru(meta), credentials)));
+            }
             let Some(tokens) = self.login_tokens(provider, &meta)? else {
                 return Ok(None);
             };
@@ -710,18 +871,6 @@ impl AuthStore {
             return Ok(None);
         }
         match provider {
-            "anthropic" => {
-                let Some(path) = self.claude_path() else {
-                    return Ok(None);
-                };
-                Ok(
-                    ClaudeCodeLogin::read(&path, self.inner.macos_keychain)?.and_then(|login| {
-                        login
-                            .credentials()
-                            .map(|credentials| (LoginKind::ClaudeCode(login), credentials))
-                    }),
-                )
-            }
             codex::PROVIDER => {
                 let Some(path) = self.codex_path() else {
                     return Ok(None);
@@ -769,7 +918,7 @@ impl AuthStore {
                 login.access == token
             })
             .await?;
-        self.resolved(provider, credentials)
+        Ok(credentials.into())
     }
 
     /// The login's credentials, refreshed first while `stale` says so. One
@@ -849,7 +998,7 @@ impl AuthStore {
             })?;
         match kind {
             LoginKind::Moru(meta) => {
-                if !self.save_moru_login(provider, &refreshed, Some(&meta))? {
+                if !self.save_renewal(provider, &refreshed, &meta).await? {
                     // Signed out meanwhile, or in again as somebody else.
                     return self
                         .load_login(provider)?
@@ -859,7 +1008,6 @@ impl AuthStore {
                         });
                 }
             }
-            LoginKind::ClaudeCode(mut login) => login.write(&refreshed)?,
             LoginKind::CodexCli(path) => codex::write_cli_login(&path, &refreshed)?,
         }
         Ok(refreshed)
@@ -868,6 +1016,7 @@ impl AuthStore {
     /// The grant behind `meta` is dead. Kept with the login, so nothing asks
     /// the provider again until the person signs in.
     fn mark_refused(&self, provider: &str, meta: &LoginMeta) {
+        self.unsaved_renewals().remove(provider);
         // Without the mark the next call only asks once more.
         let _ = self.inner.state.update(|state| {
             if let Some(login) = state
@@ -883,43 +1032,7 @@ impl AuthStore {
 
     /// A fresh access token and the identity a request carries with it.
     pub async fn access_token(&self, provider: &str) -> Result<ResolvedCredential, AuthError> {
-        let credentials = self.fresh_login(provider).await?;
-        self.resolved(provider, credentials)
-    }
-
-    fn resolved(
-        &self,
-        provider: &str,
-        credentials: OAuthCredentials,
-    ) -> Result<ResolvedCredential, AuthError> {
-        let device_id = if provider == "anthropic" {
-            Some(claude::device_id_for(
-                &self.install_id()?,
-                credentials.account_id.as_deref(),
-            ))
-        } else {
-            None
-        };
-        Ok(ResolvedCredential {
-            token: credentials.access,
-            account_id: credentials.account_id,
-            device_id,
-        })
-    }
-
-    /// A random id made once per data directory.
-    fn install_id(&self) -> Result<String, AuthError> {
-        let path = self.inner.data_dir.join("install-id");
-        match std::fs::read_to_string(&path) {
-            Ok(id) if !id.trim().is_empty() => return Ok(id.trim().to_owned()),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        std::fs::create_dir_all(&self.inner.data_dir)?;
-        let id = uuid::Uuid::new_v4().to_string();
-        std::fs::write(&path, &id)?;
-        Ok(id)
+        Ok(self.fresh_login(provider).await?.into())
     }
 
     /// A per-request credential for `provider`'s login, if it has one.
@@ -951,43 +1064,24 @@ impl AuthStore {
         if entry.api_key {
             sources.push(SourceStatus::StoredKey);
         }
-        if let Some(login) = entry.login {
+        if let Some(login) = entry.login.filter(|_| provider != ANTHROPIC) {
             sources.push(SourceStatus::Login {
                 email: login.email,
                 account_id: login.account_id,
                 expires_ms: login.expires_ms,
                 refused: login.refused,
             });
-        } else if self.inner.cli_logins {
-            match provider {
-                "anthropic" => {
-                    if let Some(path) = self.claude_path()
-                        && let Ok(Some(login)) =
-                            ClaudeCodeLogin::read(&path, self.inner.macos_keychain)
-                        && let Some(credentials) = login.credentials()
-                    {
-                        sources.push(SourceStatus::CliLogin {
-                            cli: "Claude Code",
-                            path: login.path.clone(),
-                            email: credentials.email,
-                            expires_ms: credentials.expires_ms,
-                        });
-                    }
-                }
-                codex::PROVIDER => {
-                    if let Some(path) = self.codex_path()
-                        && let Ok(Some(credentials)) = codex::read_cli_login(&path)
-                    {
-                        sources.push(SourceStatus::CliLogin {
-                            cli: "Codex CLI",
-                            path,
-                            email: credentials.email,
-                            expires_ms: credentials.expires_ms,
-                        });
-                    }
-                }
-                _ => {}
-            }
+        } else if self.inner.cli_logins
+            && provider == codex::PROVIDER
+            && let Some(path) = self.codex_path()
+            && let Ok(Some(credentials)) = codex::read_cli_login(&path)
+        {
+            sources.push(SourceStatus::CliLogin {
+                cli: "Codex CLI",
+                path,
+                email: credentials.email,
+                expires_ms: credentials.expires_ms,
+            });
         }
         if provider == antigravity::PROVIDER {
             sources.push(SourceStatus::Agy(antigravity::status(
@@ -1012,15 +1106,11 @@ impl AuthStore {
     /// The subscription providers, plus every provider with a stored key, a
     /// login or a key in the environment.
     pub fn statuses(&self) -> Vec<ProviderStatus> {
-        let mut providers: BTreeSet<String> = [
-            "anthropic",
-            codex::PROVIDER,
-            "google",
-            antigravity::PROVIDER,
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+        let mut providers: BTreeSet<String> =
+            [ANTHROPIC, codex::PROVIDER, "google", antigravity::PROVIDER]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
         if let Ok(state) = self.inner.state.read() {
             providers.extend(state.providers.into_keys());
         }
@@ -1047,6 +1137,15 @@ fn speaks(provider: &str) -> bool {
             .iter()
             .any(|model| model.is_chat() && model.protocol.is_supported())
     })
+}
+
+impl From<OAuthCredentials> for ResolvedCredential {
+    fn from(credentials: OAuthCredentials) -> Self {
+        ResolvedCredential {
+            token: credentials.access,
+            account_id: credentials.account_id,
+        }
+    }
 }
 
 struct LoginSource {

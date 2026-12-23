@@ -79,7 +79,7 @@ impl Destinations {
                         worker_path: work,
                     });
                 }
-                ToolPickKind::File | ToolPickKind::Folder | ToolPickKind::MapZip => (),
+                ToolPickKind::File | ToolPickKind::Folder | ToolPickKind::Zip => (),
             }
         }
         Ok((values, pending))

@@ -1,246 +1,190 @@
-//! `golden/prompts/runs.json`: every message v1 sent while translating the
-//! fixture modpack with a recording fake model, four runs (Korean, Japanese
-//! and German on hosted models, Korean on a local one). Each call is
-//! re-rendered from its recorded inputs and compared byte for byte.
-//! `golden/prompts/curate.json` holds v1's glossary curation call the same
-//! way: DSPy's own rendering of `CurateGlossaryTerms` for a few inputs.
+//! `golden/prompts.json`: what the engine says to a model for a few made-up
+//! calls, word for word. A change here is a change to every translation, so
+//! it has to be meant.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use indexmap::IndexMap;
-use moru_core::glossary::filter::render_terms_with;
 use moru_core::glossary::{TermOrigin, TermRule};
 use moru_core::golden::{GoldenError, SectionReport, read_fixture};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::prompt::{
-    self, CurateInputs, Messages, Prompts, RefineInputs, SpeechLevel, TermStyle, Tier,
-    TranslateInputs,
+    self, Ask, Line, Messages, Passage, Prompts, QuestionsAsk, Row, SpeechLevel, TermStyle,
+    TermsAsk, Tier,
 };
 
-pub const PROMPTS_FILE: &str = "prompts/runs.json";
-pub const CURATE_FILE: &str = "prompts/curate.json";
+pub const PROMPTS_FILE: &str = "prompts.json";
+const SECTIONS: [&str; 5] = ["translate", "terms", "names", "questions", "brief"];
 
-/// v1 styled every rule a run could carry this way; the golden holds no
-/// other style.
-const RULE_STYLE: &str = "용어 고정";
+fn text<'v>(value: &'v Value, field: &str) -> &'v str {
+    value[field].as_str().unwrap_or_default()
+}
 
-fn error(path: &Path, message: impl Into<String>) -> GoldenError {
-    GoldenError {
-        path: path.to_path_buf(),
-        message: message.into(),
+fn list<'v>(value: &'v Value, field: &str) -> impl Iterator<Item = &'v Value> {
+    value[field].as_array().into_iter().flatten()
+}
+
+fn style(case: &Value) -> String {
+    let speech = SpeechLevel::parse(text(case, "speech_level")).unwrap_or_default();
+    let terms = TermStyle::parse(text(case, "term_style")).unwrap_or_default();
+    prompt::style_directives(text(case, "target"), speech, terms)
+}
+
+fn line(line: &Value) -> Line {
+    let field = |name: &str| text(line, name).to_owned();
+    if line.get("id").is_some() {
+        Line::Row(Row {
+            id: field("id"),
+            key: String::new(),
+            note: field("note"),
+            text: field("text"),
+        })
+    } else if line.get("translated").is_some() {
+        Line::Settled {
+            source: field("source"),
+            translated: field("translated"),
+        }
+    } else {
+        Line::Elsewhere {
+            source: field("source"),
+        }
     }
 }
 
-/// The glossary text of recorded v1 rules (`aliases`, `term_ko`,
-/// `key_scope`, `preferred_style`, `notes`).
-fn glossary(rules: &[Value]) -> Result<String, String> {
-    let mut parsed = Vec::new();
-    let mut notes: HashMap<(String, String, Vec<String>), String> = HashMap::new();
-    for rule in rules {
-        let strings = |field: &str| -> Vec<String> {
-            rule[field]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|i| i.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        if rule["preferred_style"].as_str() != Some(RULE_STYLE) {
-            return Err(format!("unexpected rule style in {rule}"));
-        }
-        let aliases = strings("aliases");
-        let Some((source, rest)) = aliases.split_first() else {
-            return Err(format!("rule without aliases: {rule}"));
-        };
-        let target = rule["term_ko"].as_str().unwrap_or_default().to_owned();
-        let scope = strings("key_scope");
-        notes.insert(
-            (source.clone(), target.clone(), scope.clone()),
-            rule["notes"].as_str().unwrap_or_default().to_owned(),
-        );
-        parsed.push(TermRule {
-            source: source.clone(),
-            target,
-            aliases: rest.to_vec(),
-            origin: TermOrigin::Manual,
-            from_mod: false,
-            key_scope: scope,
-        });
-    }
-    Ok(render_terms_with(&parsed, |rule| {
-        notes
-            .get(&(
-                rule.source.clone(),
-                rule.target.clone(),
-                rule.key_scope.clone(),
-            ))
-            .cloned()
-            .unwrap_or_default()
-    }))
-}
-
-fn first_difference(expected: &str, actual: &str) -> String {
-    let at = expected
-        .char_indices()
-        .zip(actual.chars())
-        .find(|((_, a), b)| a != b)
-        .map(|((at, _), _)| at)
-        .unwrap_or_else(|| expected.len().min(actual.len()));
-    let show = |text: &str| -> String {
-        let start = text.floor_char_boundary(at.saturating_sub(40));
-        text[start..].chars().take(120).collect()
-    };
-    format!("expected …{:?} got …{:?}", show(expected), show(actual))
-}
-
-fn render(run: &Value, call: &Value, prompts: &Prompts) -> Result<Messages, String> {
-    let inputs = &call["inputs"];
-    let text = |field: &str| inputs[field].as_str().unwrap_or_default().to_owned();
-    let glossary = glossary(
-        inputs["glossary_rules"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice),
-    )?;
-    match call["signature"].as_str() {
-        Some("TranslateEntries") => {
-            let speech = SpeechLevel::parse(run["speech_level"].as_str().unwrap_or("auto"))
-                .ok_or("unknown speech level")?;
-            let terms = TermStyle::parse(run["term_style"].as_str().unwrap_or("auto"))
-                .ok_or("unknown term style")?;
-            let target = text("target_lang");
-            let style = prompt::style_directives(&target, speech, terms);
-            let entries: IndexMap<String, String> =
-                serde_json::from_value(inputs["entries"].clone()).map_err(|e| e.to_string())?;
-            Ok(prompts.translate(&TranslateInputs {
-                source_lang: &text("source_lang"),
-                target_lang: &target,
-                context: &text("context"),
-                glossary: &glossary,
-                style_directives: &style,
-                entries: &entries,
-            }))
-        }
-        Some("RefineTranslation") => Ok(prompts.refine(&RefineInputs {
-            source: &text("source"),
-            bad_translation: &text("bad_translation"),
-            validation_errors: &text("validation_errors"),
-            glossary: &glossary,
-            target_lang: &text("target_lang"),
-        })),
-        other => Err(format!("unknown signature {other:?}")),
-    }
-}
-
-/// Re-render every recorded call of `dir/prompts/runs.json` and
-/// `dir/prompts/curate.json`.
-pub fn check_dir(dir: &Path) -> Result<Vec<SectionReport>, GoldenError> {
-    let path = dir.join(PROMPTS_FILE);
-    let root: Value = serde_json::from_str(&read_fixture(dir, PROMPTS_FILE)?)
-        .map_err(|e| error(&path, e.to_string()))?;
-    let systems = root["systems"]
-        .as_array()
-        .ok_or_else(|| error(&path, "missing `systems`"))?;
-    let runs = root["runs"]
-        .as_array()
-        .ok_or_else(|| error(&path, "missing `runs`"))?;
-    let mut translate = SectionReport {
-        module: "prompts",
-        section: "translate",
-        passed: 0,
-        failures: Vec::new(),
-    };
-    let mut refine = SectionReport {
-        section: "refine",
-        ..translate.clone()
-    };
-    for run in runs {
-        let name = run["name"].as_str().unwrap_or_default();
-        let model = run["model"].as_str().unwrap_or_default();
-        let source = run["source"].as_str().unwrap_or_default();
-        let target = run["target"].as_str().unwrap_or_default();
-        let prompts = Prompts::new(Tier::of_model(model), source, target);
-        if prompts.artifact() != run["artifact"].as_str() {
-            translate.failures.push(format!(
-                "prompts.{name}: artifact {:?}, v1 used {}",
-                prompts.artifact(),
-                run["artifact"]
-            ));
-        }
-        let calls = run["calls"]
-            .as_array()
-            .ok_or_else(|| error(&path, "run without `calls`"))?;
-        for (index, call) in calls.iter().enumerate() {
-            let report = if call["signature"] == "RefineTranslation" {
-                &mut refine
-            } else {
-                &mut translate
-            };
-            let system = call["system"]
-                .as_u64()
-                .and_then(|i| systems.get(i as usize))
-                .and_then(Value::as_str)
-                .ok_or_else(|| error(&path, "call without a system message"))?;
-            let user = call["user"].as_str().unwrap_or_default();
-            let label = format!("prompts.{name}[{index}]");
-            match render(run, call, &prompts) {
-                Err(message) => report.failures.push(format!("{label}: {message}")),
-                Ok(messages) if messages.system != system => report.failures.push(format!(
-                    "{label} system: {}",
-                    first_difference(system, &messages.system)
-                )),
-                Ok(messages) if messages.user != user => report.failures.push(format!(
-                    "{label} user: {}",
-                    first_difference(user, &messages.user)
-                )),
-                Ok(_) => report.passed += 1,
+fn translate(case: &Value) -> Messages {
+    let (source, target) = (text(case, "source"), text(case, "target"));
+    let rules: Vec<TermRule> = list(case, "rules")
+        .map(|rule| {
+            let origin = TermOrigin::parse_lenient(text(rule, "origin"));
+            let note = rule["note"].as_str().map(str::to_owned);
+            TermRule {
+                note,
+                ..TermRule::new(text(rule, "source"), text(rule, "target"), origin)
             }
-        }
-    }
-    Ok(vec![translate, refine, check_curate(dir)?])
+        })
+        .collect();
+    let passages: Vec<Passage> = list(case, "passages")
+        .map(|passage| Passage {
+            heading: text(passage, "heading").to_owned(),
+            lines: list(passage, "lines").map(line).collect(),
+        })
+        .collect();
+    let mut ask = Ask {
+        names: String::new(),
+        passages,
+    };
+    let texts: Vec<(String, String)> = ask
+        .rows()
+        .map(|row| (row.id.clone(), row.text.clone()))
+        .collect();
+    let texts: Vec<(&str, &str)> = texts
+        .iter()
+        .map(|(id, text)| (id.as_str(), text.as_str()))
+        .collect();
+    ask.names = prompt::names_in(source, &rules, &texts);
+    let prompts = Prompts::new(Tier::of_model(text(case, "model")), source, target)
+        .with_style(&style(case))
+        .with_brief(text(case, "brief"));
+    let Some(now) = case["now"].as_object() else {
+        return prompts.translate(&ask);
+    };
+    let now: IndexMap<String, String> = now
+        .iter()
+        .map(|(id, text)| (id.clone(), text.as_str().unwrap_or_default().to_owned()))
+        .collect();
+    let wrong: IndexMap<String, Vec<String>> = list(case, "wrong")
+        .map(|wrong| {
+            let id = text(wrong, "id").to_owned();
+            (id, vec![text(wrong, "what").to_owned()])
+        })
+        .collect();
+    let again = ask.only(|id| wrong.contains_key(id));
+    prompts.repair(&again, &now, &wrong)
 }
 
-fn check_curate(dir: &Path) -> Result<SectionReport, GoldenError> {
-    let path = dir.join(CURATE_FILE);
-    let root: Value = serde_json::from_str(&read_fixture(dir, CURATE_FILE)?)
-        .map_err(|e| error(&path, e.to_string()))?;
-    let calls = root["calls"]
-        .as_array()
-        .ok_or_else(|| error(&path, "missing `calls`"))?;
-    let mut report = SectionReport {
-        module: "prompts",
-        section: "curate",
-        passed: 0,
-        failures: Vec::new(),
+/// What the engine says for `case` of `section` today.
+pub fn said(section: &str, case: &Value) -> Value {
+    let (source, target) = (text(case, "source"), text(case, "target"));
+    let style = style(case);
+    let names = TermsAsk {
+        source,
+        target,
+        style: &style,
+        brief: text(case, "brief"),
+        official: text(case, "official"),
+        decided: text(case, "decided"),
+        candidates: text(case, "candidates"),
     };
-    for (index, call) in calls.iter().enumerate() {
-        let input = |field: &str| call["inputs"][field].as_str().unwrap_or_default();
-        let messages = prompt::curate(&CurateInputs {
-            candidates: input("candidates"),
-            existing_glossary: input("existing_glossary"),
-            target_lang: input("target_lang"),
-            feedback: input("feedback"),
-        });
-        let label = format!("prompts.curate[{index}]");
-        let system = call["system"].as_str().unwrap_or_default();
-        let user = call["user"].as_str().unwrap_or_default();
-        if messages.system != system {
-            report.failures.push(format!(
-                "{label} system: {}",
-                first_difference(system, &messages.system)
-            ));
-        } else if messages.user != user {
-            report.failures.push(format!(
-                "{label} user: {}",
-                first_difference(user, &messages.user)
-            ));
-        } else {
-            report.passed += 1;
+    let messages = match section {
+        "translate" => translate(case),
+        "terms" => prompt::terms(&names),
+        "names" => prompt::names_again(&names),
+        "questions" => prompt::questions(&QuestionsAsk {
+            source,
+            target,
+            decided: text(case, "decided"),
+            questions: text(case, "questions"),
+        }),
+        _ => prompt::brief(source, target, &style, text(case, "sample")),
+    };
+    json!({"system": messages.system, "user": messages.user})
+}
+
+/// Every section of the prompts file recomputed.
+pub fn check_dir(dir: &Path) -> Result<Vec<SectionReport>, GoldenError> {
+    let cases: Value =
+        serde_json::from_str(&read_fixture(dir, PROMPTS_FILE)?).map_err(|error| GoldenError {
+            path: dir.join(PROMPTS_FILE),
+            message: error.to_string(),
+        })?;
+    Ok(SECTIONS
+        .into_iter()
+        .map(|section| {
+            let mut report = SectionReport {
+                module: "prompts",
+                section,
+                passed: 0,
+                failures: Vec::new(),
+            };
+            for case in list(&cases, section) {
+                let now = said(section, case);
+                if now == case["says"] {
+                    report.passed += 1;
+                    continue;
+                }
+                let name = text(case, "name");
+                for part in ["system", "user"] {
+                    let (had, has) = (text(&case["says"], part), text(&now, part));
+                    let differs = had.lines().zip(has.lines()).find(|(had, has)| had != has);
+                    if let Some((had, has)) = differs {
+                        let failure = format!(
+                            "prompts.{section} {name}, {part}: expected {had:?} got {has:?}"
+                        );
+                        report.failures.push(failure);
+                    } else if had != has {
+                        let failure =
+                            format!("prompts.{section} {name}, {part}: longer or shorter");
+                        report.failures.push(failure);
+                    }
+                }
+            }
+            report
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    #[test]
+    fn the_engine_says_what_it_said() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden");
+        let reports = super::check_dir(&dir).unwrap();
+        for report in &reports {
+            assert!(report.failures.is_empty(), "{:#?}", report.failures);
+            assert!(report.passed > 0, "{} has no cases", report.section);
         }
     }
-    Ok(report)
 }

@@ -1,0 +1,5 @@
+# macOS ends the app when its tray icon is touched away from the main thread.
+disallowed-methods = [
+    { path = "tauri::AppHandle::remove_tray_by_id", reason = "only inside run_on_main_thread", allow-invalid = true },
+    { path = "tauri::AppHandle::tray_by_id", reason = "only inside run_on_main_thread", allow-invalid = true },
+]

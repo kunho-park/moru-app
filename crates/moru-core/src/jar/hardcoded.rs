@@ -86,7 +86,7 @@ pub struct HardcodedVerdict {
 }
 
 /// One mod with display text no language file can reach.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardcodedMod {
     pub mod_id: String,
     /// The jar's path relative to the modpack.

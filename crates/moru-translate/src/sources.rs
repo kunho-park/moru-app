@@ -5,7 +5,7 @@ pub use moru_core::glossary::filter::IndexedTerms as StaticTerms;
 use moru_core::glossary::harvest::{Harvest, translated_term};
 use moru_core::glossary::store::RunGlossary;
 use moru_core::glossary::{LangPair, TermRule};
-use moru_core::tm::{LOCAL_ORIGIN, Tm};
+use moru_core::tm::{LOCAL_ORIGIN, MANUAL_ORIGIN, REVIEWED_ORIGIN, Tm};
 use sha2::{Digest, Sha256};
 
 /// Only unanimous name translations in the installed pack become bindings.
@@ -84,9 +84,12 @@ impl TermSource for RunGlossary {
     }
 }
 
-/// The run glossary's fingerprint, the memory's `glossary_version` (v1's
-/// formula): a glossary change invalidates the machine rows written under
-/// the old one.
+/// Changes when rows are translated in another way, so that nobody gets a
+/// text back that today's prompts and checks would not have made.
+const TRANSLATED_BY: &str = "scenes 1";
+
+/// The run glossary's fingerprint, the memory's `glossary_version`: a
+/// glossary change invalidates the machine rows written under the old one.
 pub fn glossary_version(rules: &[TermRule]) -> String {
     glossary_version_controlled(rules, || false).expect("not stopped")
 }
@@ -107,10 +110,15 @@ fn glossary_version_controlled(rules: &[TermRule], stop: impl Fn() -> bool) -> O
         line.push_str(&rule.key_scope.join(","));
         line.push('=');
         line.push_str(&rule.target);
+        if let Some(note) = &rule.note {
+            line.push('#');
+            line.push_str(note);
+        }
         lines.push(line);
     }
     lines.sort_unstable();
     let mut digest = Sha256::new();
+    digest.update(TRANSLATED_BY);
     for (i, line) in lines.iter().enumerate() {
         if stop() {
             return None;
@@ -174,6 +182,31 @@ impl TmMemory {
             LOCAL_ORIGIN,
             &[] as &[&str],
         )
+    }
+
+    /// [`TmMemory::remember`] for translations a reviewer read.
+    pub(crate) fn remember_reviewed<'a>(
+        &self,
+        pair: &LangPair,
+        translations: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<usize, moru_core::tm::TmError> {
+        self.tm.store_many(
+            pair,
+            translations,
+            &self.glossary_version,
+            REVIEWED_ORIGIN,
+            &[] as &[&str],
+        )
+    }
+
+    /// Whether `translated` was read by a reviewer when it was stored, or
+    /// written by a person. An unreadable memory remembers nothing.
+    pub(crate) fn is_reviewed(&self, pair: &LangPair, source: &str, translated: &str) -> bool {
+        self.tm
+            .origin_of(pair, source, translated, &self.glossary_version)
+            .is_ok_and(|origin| {
+                origin.is_some_and(|origin| origin == REVIEWED_ORIGIN || origin == MANUAL_ORIGIN)
+            })
     }
 }
 

@@ -9,6 +9,8 @@
 //! nothing out it is refused, and the job pauses with
 //! [`crate::job::PauseReason::Budget`].
 
+mod estimate;
+
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -19,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::job::{Checkpoint, UsageTotals};
 use crate::model::{BoxFuture, TranslationModel, fallback::ModelSwitch};
+pub use estimate::{Estimate, Part, Preset, Price, Reads, Strength, Work, estimate};
 
 /// Float noise a reservation that exactly fills the cap may carry.
 const EPSILON: f64 = 1e-9;
@@ -304,6 +307,19 @@ impl Budget {
 
 // --- metering -------------------------------------------------------------------------
 
+/// Whose work a call is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Translate,
+    /// The brief, the vocabulary and the questions about it.
+    Terms,
+    /// Reading the translation over, and redoing what was refused.
+    Review,
+    /// Settling what reviewers disagree on.
+    Merge,
+}
+
 /// How a provider attempt ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -336,6 +352,7 @@ struct MeterShared {
 #[derive(Debug, Clone, Default)]
 pub struct Meter {
     shared: Arc<MeterShared>,
+    role: Option<Role>,
 }
 
 impl Meter {
@@ -346,6 +363,16 @@ impl Meter {
                 stopped,
                 ..MeterShared::default()
             }),
+            role: None,
+        }
+    }
+
+    /// The same meter for the model in `role`: the journal says whose work
+    /// each attempt was.
+    pub fn for_role(&self, role: Role) -> Meter {
+        Meter {
+            shared: self.shared.clone(),
+            role: Some(role),
         }
     }
 
@@ -357,7 +384,7 @@ impl Meter {
     pub fn record(&self, attempt: &Attempt) {
         if let Some(journal) = lock(&self.shared.journal).as_ref() {
             // A full disk costs the cost record, never the paid answer.
-            let _ = journal.record_attempt(attempt);
+            let _ = journal.record_attempt_of(attempt, self.role);
         }
         lock(&self.shared.totals).add(&attempt.usage);
     }
@@ -388,7 +415,8 @@ pub struct Metered<M> {
 
 impl<M: TranslationModel> Metered<M> {
     /// `budget` and `meter` are the job's: its control's
-    /// [`crate::JobControl::budget`] and [`crate::JobControl::meter`].
+    /// [`crate::JobControl::budget`] and [`crate::JobControl::meter`], the
+    /// meter for the model's role.
     pub fn new(member: M, budget: Budget, meter: Meter) -> Metered<M> {
         Metered {
             member,
@@ -407,11 +435,19 @@ pub(crate) enum RunModel<'a> {
 }
 
 impl<'a> RunModel<'a> {
-    pub(crate) fn new(model: &'a dyn TranslationModel, control: &crate::JobControl) -> Self {
+    pub(crate) fn new(
+        model: &'a dyn TranslationModel,
+        role: Role,
+        control: &crate::JobControl,
+    ) -> Self {
         if model.metered() {
             RunModel::Metered(model)
         } else {
-            RunModel::Wrapped(Metered::new(model, control.budget(), control.meter()))
+            RunModel::Wrapped(Metered::new(
+                model,
+                control.budget(),
+                control.meter().for_role(role),
+            ))
         }
     }
 

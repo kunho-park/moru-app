@@ -39,6 +39,7 @@
 
 - API 키: OpenAI, Anthropic, Google Gemini, DeepSeek, xAI, Mistral, Groq, OpenRouter, Qwen, Kimi, GLM, MiniMax 등
 - ChatGPT 요금제(무료 포함): *ChatGPT로 계속* 또는 *Codex로 로그인*
+- Claude 요금제: 내 컴퓨터에 깔린 [Claude Code](https://code.claude.com/docs/ko/setup)로 써요
 - 내 컴퓨터의 실행기: Ollama, LM Studio, vLLM, llama.cpp, LiteLLM
 - OpenAI 호환 서버: *커스텀 서버*에 주소와, 필요하면 키
 
@@ -105,9 +106,11 @@ moru 2는 따로 설치되는 앱이에요.
 
 - **연결:** *ChatGPT로 계속*은 [OpenAI 공식 로그인](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)을 써요.
   내 계정이나 워크스페이스에서 쓸 수 없으면 *Codex로 로그인*으로 같은 요금제를 연결해요. 브라우저나 코드로 로그인해요.
-  요금제 한도 안에서 쓰고, 한도가 차도 API 키로 자동 전환하지 않아요([사용량 관리](https://chatgpt.com/settings/usage)). Claude와 다른
-  제공자는 API 키로 연결해요. 유료 모델과의 대화는 모델마다 한 번만 확인하고, *설정 → 모델 → 대화 허용 모델*에서 취소할 수 있어요. 로컬
-  모델은 묻지 않아요.
+  요금제 한도 안에서 쓰고, 한도가 차도 API 키로 자동 전환하지 않아요([사용량 관리](https://chatgpt.com/settings/usage)).
+  *Claude Code*는 내 컴퓨터에 깔린 프로그램을 거기 로그인된 계정으로 돌려요. moru는 그 로그인을 보지 않아요. Claude 요금제는 한도 안에서
+  쓰고, 한도가 차면 돈을 더 쓰지 않고 풀릴 때까지 기다려요. Console이나 엔터프라이즈 로그인은 쓴 만큼 돈이 들어서, *쓴 만큼 청구*와 조직
+  이름이 보여요. 번역과 검수는 되고 대화는 안 돼요. 나머지 제공자와 Claude API는 API 키로 연결해요. 유료 모델과의 대화는 모델마다 한 번만
+  확인하고, *설정 → 모델 → 대화 허용 모델*에서 취소할 수 있어요. 로컬 모델은 묻지 않아요.
 - **역할과 프리셋:** 대화 · 번역 · 용어 · 검수 · 검수 정리 · 요약에 각각 모델을 정해요. *프리셋*(*싸게 · 균형 · 품질 · 로컬만*, 또는 *지금 배정
   저장*)은 연결된 제공자에서 모든 역할을 채우고, 모델 고르기에는 그 역할에 못 쓰는 모델과 이유가 보여요. 고르기 전에는 추천 모델이
   골라져 있어요. *대화 압축*은 *자동(창의 50%)*이나 *직접*으로 정해요.
@@ -187,8 +190,10 @@ jar나 ZIP에서 나온 서버 문구는 `overrides/moru-world-datapacks/`의 �
 않아요.
 
 *월드 폴더로 저장*이나 *ZIP으로 저장*을 누르면 맵 이름을 딴 **새 복사본**을 만들어요. 번역한 글이 없는 청크는 원본과 바이트까지 같고, 원본
-맵은 읽기만 해요. 마인크래프트에서 닫아 둔 맵이어야 하고, 1.2 이후 버전으로 저장한 맵만 읽어요. 베드락 월드는 읽을 수 없어요. 맵 번역은
-moru.gg에 올리지 않아요.
+맵은 읽기만 해요. 마인크래프트에서 닫아 둔 맵이어야 하고, 1.2 이후 버전으로 저장한 맵만 읽어요. 베드락 월드는 읽을 수 없어요.
+
+맵 번역도 [moru.gg](https://moru.gg)에 나눌 수 있어요. 번역한 줄만 올라가고 맵과 원문은 올라가지 않아요. 같은 맵을 여는 사람은 바로 복사본으로
+받고, 다른 버전이면 몇 줄이 맞는지 보여 준 다음 나머지만 번역해요.
 
 ### 이미지
 
@@ -202,8 +207,11 @@ moru.gg에 올리지 않아요.
 
 - `moru translate 모드팩/폴더 --target ko_kr --model …`로 번역해요. 언어 쌍과 용어집이 같은 검증된 번역은 다시 쓰고, `--no-tm`이면 메모리를
   쓰지 않아요. 맵 폴더나 ZIP을 넣어도 되고, 복사본은 `--out`에 저장해요. `.zip`으로 끝나면 ZIP으로 만들어요.
+  번역이 끝나면 다른 모델이 처음부터 끝까지 읽고 고쳐요. 모델은 `--review-model`로 골라요. `--review flagged`면 검사에 걸린 줄만 읽고,
+  `--review off`면 읽지 않아요. 멈춘 작업은 `moru translate --resume 작업ID`로 이어서 해요.
 - `moru tm import-v1 [tm.sqlite3]`로 1.x의 번역 메모리를 가져와요.
 - `moru review 작업ID list --filter failed`로 손볼 줄을 봐요. `replace`와 `edit`는 미리 보고, `apply`로 저장하고 `undo`로 되돌려요.
+  `moru review 작업ID --all`이면 모델이 끝난 번역을 처음부터 끝까지 읽고 고쳐요.
   `moru review 작업ID export 폴더`는 게임에 넣을 압축 파일을 만들어요.
 - `moru publish 작업ID --name "모드팩 이름"`으로 검수한 파일을 올려요.
 
@@ -219,7 +227,7 @@ cargo test
 cargo run -p moru-cli -- golden check                           # 1.4.0이 낸 결과와 비교
 cargo run --release -p moru-cli -- scan 모드팩/폴더 --timings
 cargo run -p moru-cli -- translate 모드팩/폴더 --target ko_kr --model anthropic/claude-sonnet-4-5
-cargo run -p moru-cli -- translate 맵.zip --target ko_kr --model anthropic/claude-sonnet-4-5
+cargo run -p moru-cli -- translate 맵.zip --target ko_kr --model claude-code/haiku   # 내 컴퓨터에 깔린 Claude Code
 (cd app && bun install && bun x tauri dev)                       # 네이티브 앱. bun run dev는 화면만 열어요
 ```
 

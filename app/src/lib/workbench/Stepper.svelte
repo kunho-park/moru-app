@@ -34,10 +34,10 @@
 </span>
 
 <style>
-  .stepper { display: inline-flex; flex: none; align-items: center; height: 28px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--bg-deep); }
+  .stepper { display: inline-flex; flex: none; align-items: center; height: 40px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--bg-deep); }
   .stepper:focus-within { outline: 2px solid var(--cream); outline-offset: 2px; }
   .stepper:has(input:disabled) { opacity: 0.65; }
-  button { display: grid; place-items: center; width: 26px; height: 100%; color: var(--fg-2); border-radius: var(--radius-control); }
+  button { display: grid; place-items: center; width: 34px; height: 100%; color: var(--fg-2); border-radius: var(--radius-control); }
   button:hover:not(:disabled) { background: var(--surface-2); color: var(--fg); }
   button:disabled { color: var(--fg-faint); }
   input { min-width: 0; height: 100%; padding: 0; border: 0; background: transparent; color: var(--fg); text-align: center; font: inherit; font-variant-numeric: tabular-nums; appearance: textfield; }

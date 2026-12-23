@@ -2,19 +2,17 @@
 //! prompt caching, the stream event loop) and the Anthropic branch of
 //! `stream.ts` `mapOptionsForApi`.
 //!
-//! A subscription token (`sk-ant-oat…`, from a Claude Pro/Max login) turns
-//! the request into Claude Code's, per [`crate::auth::claude`]: its headers,
-//! system lines, metadata and tool-name prefix. Not ported: per-message
-//! effort and tool-change control records, server-side compaction and
-//! fallbacks, message threads, strict tool schemas (omp allow-lists a few of
-//! its own tools), fast mode and omp's retry ladders.
+//! Not ported: per-message effort and tool-change control records,
+//! server-side compaction and fallbacks, message threads, strict tool schemas
+//! (omp allow-lists a few of its own tools), fast mode, omp's retry ladders
+//! and its subscription tokens: a Claude plan is reached only through the
+//! person's own Claude Code ([`crate::claude_code`]).
 
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Decoder, Prepared, WireRequest, clamp_effort, schema, trim_base};
-use crate::auth::claude;
 use crate::catalog::Model;
 use crate::cost::calculate_usage_cost;
 use crate::event::Event;
@@ -35,7 +33,7 @@ const DECIMATION_INTERVAL: usize = 15;
 const STREAM_ENVELOPE_PREFIX: &str = "Anthropic stream envelope error:";
 
 /// omp `ANTHROPIC_THINKING`: budget per effort.
-pub(super) fn thinking_budget(effort: Effort) -> u64 {
+pub(crate) fn thinking_budget(effort: Effort) -> u64 {
     match effort {
         Effort::Minimal => 1_024,
         Effort::Low => 4_096,
@@ -310,18 +308,6 @@ pub(crate) fn build(prepared: &Prepared<'_>) -> Result<WireRequest, Failure> {
 
     let mut messages = encode_messages(prepared);
     apply_head_caching(&mut system, tools.as_mut(), cache.as_ref());
-    let oauth = prepared
-        .api_key
-        .as_deref()
-        .is_some_and(claude::is_oauth_token);
-    if oauth {
-        if model.compat.get("injectClaudeCodeInstruction") != Some(&Value::Bool(false)) {
-            let first = claude::first_user_text(&messages);
-            system = claude::system_blocks(system, &first, cache.as_ref());
-        }
-        // Claude Code always sends the list, empty or not.
-        tools.get_or_insert_with(Vec::new);
-    }
 
     let max_output = model.max_tokens.unwrap_or(UNKNOWN_MODEL_MAX_OUTPUT_TOKENS);
     let mut params = Map::new();
@@ -332,14 +318,6 @@ pub(crate) fn build(prepared: &Prepared<'_>) -> Result<WireRequest, Failure> {
     }
     if let Some(tools) = tools {
         params.insert("tools".into(), Value::Array(tools));
-    }
-    if oauth {
-        let user_id = claude::metadata_user_id(
-            &prepared.session_id,
-            prepared.account_id.as_deref(),
-            prepared.device_id.as_deref(),
-        );
-        params.insert("metadata".into(), json!({"user_id": user_id}));
     }
     params.insert(
         "max_tokens".into(),
@@ -384,18 +362,6 @@ pub(crate) fn build(prepared: &Prepared<'_>) -> Result<WireRequest, Failure> {
     ensure_max_tokens_for_thinking(&mut params, max_output)?;
     apply_prompt_caching(&mut messages, &params, cache.as_ref());
     params.insert("messages".into(), Value::Array(messages));
-
-    if let Some(token) = prepared.api_key.as_deref().filter(|_| oauth) {
-        claude::prefix_tools(&mut params);
-        let betas = claude::betas(model.reasoning, compat.supports_context_management);
-        let mut wire = WireRequest {
-            url: format!("{}/v1/messages", trim_base(&model.base_url)),
-            headers: Vec::new(),
-            body: Value::Object(params),
-        };
-        claude::apply_headers(&mut wire, token, &prepared.session_id, API_VERSION, &betas);
-        return Ok(wire);
-    }
 
     let mut betas = Vec::new();
     // omp's API-key profile: the effort beta for every reasoning model,
@@ -797,8 +763,6 @@ pub(crate) struct Stream {
     saw_start: bool,
     saw_terminal: bool,
     saw_stop: bool,
-    /// Tool names come back with Claude Code's prefix (subscription token).
-    tool_prefix: bool,
 }
 
 impl Stream {
@@ -811,13 +775,7 @@ impl Stream {
             saw_start: false,
             saw_terminal: false,
             saw_stop: false,
-            tool_prefix: false,
         }
-    }
-
-    pub fn with_tool_prefix(mut self, prefixed: bool) -> Self {
-        self.tool_prefix = prefixed;
-        self
     }
 
     fn apply_usage(&mut self, usage: &Value, replace: bool) {
@@ -911,14 +869,7 @@ impl Stream {
             "tool_use" => {
                 self.message.content.push(Block::ToolCall(ToolCall {
                     id: block["id"].as_str().unwrap_or("").to_owned(),
-                    name: {
-                        let name = block["name"].as_str().unwrap_or("");
-                        if self.tool_prefix {
-                            claude::strip_tool_name(name).to_owned()
-                        } else {
-                            name.to_owned()
-                        }
-                    },
+                    name: block["name"].as_str().unwrap_or("").to_owned(),
                     arguments: block["input"].as_object().cloned().unwrap_or_default(),
                     thought_signature: None,
                 }));
@@ -1092,57 +1043,13 @@ impl Decoder for Stream {
         let Ok(event) = serde_json::from_str::<Value>(&frame.data) else {
             return Ok(false);
         };
-        let kind = event["type"].as_str().unwrap_or("");
-        if kind == "error" {
+        if event["type"] == "error" {
             return Err(error_frame(
                 &frame.data,
                 self.saw_start && !self.saw_terminal,
             ));
         }
-        if kind == "message_start" {
-            if self.saw_start {
-                return Ok(false);
-            }
-            self.saw_start = true;
-            let message = &event["message"];
-            if let Some(id) = message["id"].as_str() {
-                self.message.response_id = Some(id.to_owned());
-            }
-            if let Some(usage) = message.get("usage").filter(|u| u.is_object()) {
-                self.apply_usage(usage, true);
-            }
-            return Ok(false);
-        }
-        if !self.saw_start {
-            if kind == "ping" || kind.is_empty() {
-                return Ok(false);
-            }
-            return Err(Failure::new(format!(
-                "{STREAM_ENVELOPE_PREFIX} received {kind} before message_start"
-            )));
-        }
-        match kind {
-            "content_block_start" => self.block_start(&event, out),
-            "content_block_delta" => self.block_delta(&event, out),
-            "content_block_stop" => {
-                if !self.saw_terminal {
-                    let wire_index = event["index"].as_i64().unwrap_or(-1);
-                    if let Some(position) =
-                        self.open.iter().position(|b| b.wire_index == wire_index)
-                    {
-                        self.finalize_block(position, out);
-                    }
-                }
-            }
-            "message_delta" => self.message_delta(&event),
-            "message_stop" => {
-                self.saw_terminal = true;
-                self.saw_stop = true;
-                return Ok(true);
-            }
-            _ => {}
-        }
-        Ok(false)
+        self.event(&event, out)
     }
 
     fn end(&mut self, out: &mut Vec<Event>) -> Result<(), Failure> {
@@ -1174,5 +1081,68 @@ impl Decoder for Stream {
 
     fn message(&mut self) -> &mut AssistantMessage {
         &mut self.message
+    }
+}
+
+impl Stream {
+    /// One of the API's stream events, wherever it came from; `Ok(true)` for
+    /// the last one of a message.
+    pub(crate) fn event(&mut self, event: &Value, out: &mut Vec<Event>) -> Result<bool, Failure> {
+        let kind = event["type"].as_str().unwrap_or("");
+        if kind == "message_start" {
+            if self.saw_start {
+                return Ok(false);
+            }
+            self.saw_start = true;
+            let message = &event["message"];
+            if let Some(id) = message["id"].as_str() {
+                self.message.response_id = Some(id.to_owned());
+            }
+            if let Some(usage) = message.get("usage").filter(|u| u.is_object()) {
+                self.apply_usage(usage, true);
+            }
+            return Ok(false);
+        }
+        if !self.saw_start {
+            if kind == "ping" || kind.is_empty() {
+                return Ok(false);
+            }
+            return Err(Failure::new(format!(
+                "{STREAM_ENVELOPE_PREFIX} received {kind} before message_start"
+            )));
+        }
+        match kind {
+            "content_block_start" => self.block_start(event, out),
+            "content_block_delta" => self.block_delta(event, out),
+            "content_block_stop" => {
+                if !self.saw_terminal {
+                    let wire_index = event["index"].as_i64().unwrap_or(-1);
+                    if let Some(position) =
+                        self.open.iter().position(|b| b.wire_index == wire_index)
+                    {
+                        self.finalize_block(position, out);
+                    }
+                }
+            }
+            "message_delta" => self.message_delta(event),
+            "message_stop" => {
+                self.saw_terminal = true;
+                self.saw_stop = true;
+                return Ok(true);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    /// The whole answer at once, from a source that has it without its events.
+    pub(crate) fn settle(&mut self, text: String, stop_reason: Option<&str>) {
+        self.message.content = vec![Block::Text {
+            text,
+            signature: None,
+        }];
+        self.message.stop_reason = stop_reason.map_or(StopReason::Stop, map_stop_reason);
+        self.saw_start = true;
+        self.saw_terminal = true;
     }
 }

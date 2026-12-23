@@ -6,6 +6,10 @@
 
 use serde_json::{Map, Number, Value};
 
+/// As deep as `serde_json` reads. A model that repeats itself can open
+/// brackets until its answer is cut off.
+const MAX_DEPTH: usize = 128;
+
 /// The first JSON value in `text`, or `None` when there is none.
 pub fn parse(text: &str) -> Option<Value> {
     let trimmed = text.trim();
@@ -19,9 +23,13 @@ pub fn parse(text: &str) -> Option<Value> {
         let mut reader = Reader {
             chars: trimmed[start..].chars().collect(),
             at: 0,
+            depth: 0,
         };
         if let Some(value) = reader.value() {
             return Some(value);
+        }
+        if reader.depth > MAX_DEPTH {
+            return None;
         }
         from = start + 1;
         if from >= bytes.len() {
@@ -34,6 +42,8 @@ pub fn parse(text: &str) -> Option<Value> {
 struct Reader {
     chars: Vec<char>,
     at: usize,
+    /// How many brackets are open; it stays above the limit once it was.
+    depth: usize,
 }
 
 impl Reader {
@@ -50,11 +60,21 @@ impl Reader {
     fn value(&mut self) -> Option<Value> {
         self.skip_space();
         match self.peek()? {
-            '{' => self.object(),
-            '[' => self.array(),
+            '{' => self.nested(Self::object),
+            '[' => self.nested(Self::array),
             '"' | '\'' => self.string().map(Value::String),
             _ => self.bare(),
         }
+    }
+
+    fn nested(&mut self, read: fn(&mut Self) -> Option<Value>) -> Option<Value> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return None;
+        }
+        let value = read(self)?;
+        self.depth -= 1;
+        Some(value)
     }
 
     fn object(&mut self) -> Option<Value> {
@@ -226,6 +246,15 @@ mod tests {
             parse(text),
             Some(json!({"translations": {"a": "x", "b": "y"}}))
         );
+    }
+
+    #[test]
+    fn an_answer_of_brackets_is_nothing() {
+        for bracket in ["[", "{\"a\":", "[{\"a\":"] {
+            assert_eq!(parse(&bracket.repeat(100_000)), None);
+        }
+        let nested = |deep: usize| format!("{}1{},", "[".repeat(deep), "]".repeat(deep));
+        assert!(parse(&nested(100)).is_some());
     }
 
     #[test]

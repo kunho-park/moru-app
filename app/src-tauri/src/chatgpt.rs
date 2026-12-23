@@ -71,6 +71,13 @@ pub struct ChatGptProfile {
     active: bool,
 }
 
+impl ChatGptProfile {
+    /// Its name, when it is the one in use.
+    pub(crate) fn shown(self) -> Option<String> {
+        self.active.then_some(self.label)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ChatGpt(Arc<Inner>);
 
@@ -489,15 +496,6 @@ impl ChatGpt {
             new_account,
         )
         .await
-    }
-
-    pub(crate) async fn login_manual(
-        &self,
-        launch: impl FnOnce(url::Url) -> Result<(), String> + Send + 'static,
-        profile: Option<String>,
-        new_account: bool,
-    ) -> AccountResult {
-        self.start_login(launch, None, profile, new_account).await
     }
 
     async fn start_login(

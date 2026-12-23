@@ -1,8 +1,8 @@
-//! `moru translate`: translate a modpack or a map as a durable job, then
+//! `moru translate`: take a modpack or a map to a finished translation as a
+//! durable job (names, translation, review and what the review refused), then
 //! export the resource pack and overrides with `moru.lock` beside them, or a
 //! translated copy of the map.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -13,10 +13,11 @@ use moru_core::world;
 use moru_translate::job::now_ms;
 use moru_translate::prompt::{SpeechLevel, TermStyle};
 use moru_translate::{
-    JobControl, JobDir, JobOptions, JobRecord, JobRun, JobState, LaneEvent, MockScript,
-    ScriptedModel, Stop, TmMemory, TranslationModel, TransportPolicy,
+    JobDir, JobOptions, JobRecord, JobState, PackFacts, Quality, ReviewDepth, Stop,
 };
 use serde_json::json;
+
+use crate::whole::{self, Inputs, RunArgs, model_id};
 
 #[derive(Args)]
 pub struct TranslateArgs {
@@ -29,17 +30,23 @@ pub struct TranslateArgs {
     /// Source Minecraft locale (default: en_us).
     #[arg(long)]
     source: Option<String>,
-    /// `provider/model`, e.g. `anthropic/claude-sonnet-4-5`.
+    /// `provider/model`, e.g. `anthropic/claude-sonnet-4-5`, or
+    /// `claude-code/haiku` for the Claude Code installed here.
     #[arg(long)]
     model: Option<String>,
-    /// Continue a paused or interrupted job; what it already translated is
-    /// never sent again.
+    /// Who settles the names before the first line, `provider/model`
+    /// (default: the reviewing model).
+    #[arg(long)]
+    terms_model: Option<String>,
+    /// How much of the finished translation is read over before the job is
+    /// done: `off`, `flagged` (the lines a check doubts) or `full` (every
+    /// sentence). A resumed job keeps its own.
+    #[arg(long, value_parser = whole::depth, default_value = "full")]
+    review: ReviewDepth,
+    /// Continue a job where it stopped, in whatever part; what was paid for
+    /// is never asked again.
     #[arg(long)]
     resume: Option<String>,
-    /// Answer with a scripted model instead of a provider (JSON script:
-    /// `{"turns": [...], "then": "echo"}`).
-    #[arg(long)]
-    mock: Option<PathBuf>,
     /// moru's data directory: jobs, the glossary store and the translation
     /// memory live under it (default `$MORU_DATA_DIR`, else the per-user
     /// data directory).
@@ -55,9 +62,6 @@ pub struct TranslateArgs {
     /// Game release for pack output and vanilla terms; otherwise use the launcher's version.
     #[arg(long)]
     minecraft_version: Option<String>,
-    /// Do not fetch vanilla terms. Model calls are unaffected.
-    #[arg(long)]
-    offline: bool,
     /// Speech level for Korean: auto, polite, banmal, hage.
     #[arg(long, default_value = "auto")]
     speech_level: String,
@@ -67,9 +71,8 @@ pub struct TranslateArgs {
     /// Provider calls at once.
     #[arg(long, default_value_t = 15)]
     max_concurrent: usize,
-    /// Progress as JSON lines on stdout instead of text on stderr.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    run: RunArgs,
 }
 
 fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
@@ -92,10 +95,18 @@ fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
             "choose two different Minecraft locales: {source} → {target}"
         ));
     }
-    let model = args.model.clone().ok_or("--model is required")?;
-    if !model.contains('/') {
-        return Err(format!("--model must be provider/model, not `{model}`"));
-    }
+    let model = args.model.as_deref().ok_or("--model is required")?;
+    let model = model_id(model, "--model")?;
+    let other = |id: &Option<String>, option| {
+        let id = id.as_deref().map(|id| model_id(id, option)).transpose()?;
+        Ok::<_, String>(id.filter(|id| *id != model))
+    };
+    let review_model = other(&args.run.review_model, "--review-model")?;
+    let terms_model = match args.terms_model {
+        Some(_) => other(&args.terms_model, "--terms-model")?,
+        // A wrong name is wrong in every line that has it.
+        None => review_model.clone(),
+    };
     let modpack =
         std::fs::canonicalize(modpack).map_err(|e| format!("{}: {e}", modpack.display()))?;
     let options = JobOptions {
@@ -110,6 +121,11 @@ fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
             .or_else(|| minecraft_version::detect(&modpack)),
         no_tm: args.no_tm,
         map: world::holds_save(&modpack)?,
+        curate_terms: true,
+        term_questions: true,
+        terms_model,
+        review: args.review,
+        review_model,
         ..JobOptions::default()
     };
     let now = now_ms();
@@ -146,13 +162,18 @@ fn resumed_job(args: &TranslateArgs, root: &Path, id: &str) -> Result<JobDir, St
             "--minecraft-version cannot change on resume of job {id}"
         ));
     }
-    if let Some(model) = &args.model
-        && *model != record.model
+    if let Some(model) = args.model.as_deref().map(moru_llm::registry::full_name)
+        && model != record.model
     {
         return Err(format!(
             "job {id} translates with {}, not {model}",
             record.model
         ));
+    }
+    if let Some(model) = &args.terms_model
+        && model != record.options.terms_model.as_ref().unwrap_or(&record.model)
+    {
+        return Err(format!("--terms-model cannot change on resume of job {id}"));
     }
     if let Some(target) = &args.target
         && target.to_lowercase() != record.target
@@ -165,52 +186,6 @@ fn resumed_job(args: &TranslateArgs, root: &Path, id: &str) -> Result<JobDir, St
     Ok(job)
 }
 
-fn model_for(args: &TranslateArgs, id: &str) -> Result<Box<dyn TranslationModel>, String> {
-    if let Some(path) = &args.mock {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let script: MockScript = serde_json::from_str(&text)
-            .map_err(|e| format!("{} is not a mock script: {e}", path.display()))?;
-        return Ok(Box::new(ScriptedModel::from_script(id, script)));
-    }
-    let (provider, model) = id
-        .split_once('/')
-        .ok_or("the model must be provider/model")?;
-    let mut builder = moru_llm::client(provider, model);
-    if let Ok(store) = moru_llm::AuthStore::open() {
-        builder = builder.auth(&store);
-    }
-    Ok(Box::new(builder.build().map_err(|e| e.to_string())?))
-}
-
-fn print_event(event: &LaneEvent, json_lines: bool) {
-    if json_lines {
-        let line = serde_json::to_string(event).expect("an event serializes");
-        let mut stdout = std::io::stdout().lock();
-        let _ = writeln!(stdout, "{line}");
-        return;
-    }
-    let mut stderr = std::io::stderr().lock();
-    let _ = match event {
-        LaneEvent::Preparing {
-            phase,
-            done: Some(done),
-            total: Some(total),
-        } => {
-            writeln!(stderr, "{phase}: {done}/{total}")
-        }
-        LaneEvent::Preparing { phase, .. } => writeln!(stderr, "{phase}"),
-        LaneEvent::Plan { total, settled } => {
-            writeln!(stderr, "{settled}/{total} entries already settled")
-        }
-        LaneEvent::Progress { file, done, total } => writeln!(stderr, "{done}/{total} {file}"),
-        LaneEvent::EntryFailed { file, key, errors } => {
-            writeln!(stderr, "failed {file} {key}: {}", errors.join("; "))
-        }
-        LaneEvent::Paused { pause } => writeln!(stderr, "paused: {:?}", pause.reason),
-        _ => Ok(()),
-    };
-}
-
 pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
     let data = crate::glossary::data_dir(args.data_dir.as_deref())?;
     let root = data.join("jobs");
@@ -221,7 +196,13 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
     if args.no_tm {
         job.record.options.no_tm = true;
     }
-    let mut record = job.record.clone();
+    if args.resume.is_some()
+        && let Some(model) = &args.run.review_model
+    {
+        let model = model_id(model, "--review-model")?;
+        job.record.options.review_model = Some(model).filter(|id| *id != job.record.model);
+    }
+    let record = &mut job.record;
     let scan = Scanner::new(&record.source, &record.target, &[])
         .scan(Path::new(&record.modpack))
         .map_err(|e| e.to_string())?;
@@ -236,45 +217,20 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         unsupported,
     );
     let (files, unsupported) = (parted.files, parted.unsupported);
-    job.record
-        .options
-        .left_out
-        .clone_from(&record.options.left_out);
-    let model = model_for(&args, &record.model)?;
-    let terms =
-        moru_runtime::job_glossary(&data, &job, args.offline || args.mock.is_some(), &files)?;
-    let memory = if record.options.no_tm {
-        None
-    } else {
-        Some(TmMemory::new(
-            moru_runtime::open_memory(&data)?,
-            terms.rules(),
-        ))
+    let inputs = Inputs {
+        data: &data,
+        files: &files,
+        scenes: &scan.scenes,
+        pack: Some(&PackFacts::of(&scan)),
+        again: false,
     };
-    let control = JobControl::new();
-    let json_lines = args.json;
-    let events = move |event: &LaneEvent| print_event(event, json_lines);
+    let expected = whole::expect(&job, &inputs)?;
+    if !args.run.json {
+        eprintln!("job {}: about {}", job.record.id, whole::summed(&expected));
+    }
+    let outcome = whole::run(&mut job, &inputs, &args.run)?;
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("starting the async runtime: {e}"))?;
-    let outcome = runtime
-        .block_on(moru_translate::run_job(
-            &mut job,
-            JobRun {
-                files: &files,
-                model: model.as_ref(),
-                terms: &terms,
-                memory: memory.as_ref(),
-                control: &control,
-                events: &events,
-                transport: TransportPolicy::default(),
-            },
-        ))
-        .map_err(|e| e.to_string())?;
-
-    let map = record.options.map;
+    let map = job.record.options.map;
     // Half a map is no copy to play, and it would take the finished one's place.
     let copied = (map && outcome.stop == Stop::Completed)
         .then(|| {
@@ -282,23 +238,12 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
             if args.out.is_none() {
                 std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
             }
-            moru_runtime::export_map(&job, args.out.as_ref().unwrap_or(&own))
+            moru_runtime::export_map(&job, args.out.as_ref().unwrap_or(&own), &|_| ())
         })
         .transpose()?;
     let out = args.out.clone().unwrap_or_else(|| job.dir.join("export"));
     let generated = (!map && outcome.has_result())
-        .then(|| {
-            moru_translate::export(
-                &record,
-                &out.to_string_lossy(),
-                Some(memory.as_ref().map_or_else(
-                    || moru_translate::glossary_version(terms.rules()),
-                    |m| m.glossary_version().to_owned(),
-                )),
-                &outcome.entries,
-                &files,
-            )
-        })
+        .then(|| moru_translate::export(&job, &out.to_string_lossy(), &files))
         .transpose()
         .map_err(|e| e.to_string())?;
 
@@ -307,7 +252,9 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         "state": job.record.state,
         "pause": match &outcome.stop { Stop::Paused(pause) => json!(pause), _ => json!(null) },
         "stats": outcome.stats,
+        "quality": Quality::load(&job).map_err(|e| e.to_string())?,
         "usage": job.record.usage,
+        "expected": expected,
         "unsupported_files": unsupported,
         "export": generated.as_ref().map(|generated| json!({
             "resourcepack_files": generated.resourcepack_files,
@@ -322,11 +269,12 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         "{}",
         serde_json::to_string_pretty(&summary).expect("a summary serializes")
     );
-    let whole = copied.is_some_and(|map| map.withheld.is_empty())
-        || generated.is_some_and(|g| g.left_out.is_empty() && g.refused.is_empty());
-    Ok(if whole && outcome.stats.failed_entries == 0 {
-        ExitCode::SUCCESS
-    } else {
+    let short = outcome.stats.failed_entries > 0
+        || copied.is_some_and(|map| !map.withheld.is_empty())
+        || generated.is_some_and(|made| !made.left_out.is_empty() || !made.refused.is_empty());
+    Ok(if short {
         ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     })
 }

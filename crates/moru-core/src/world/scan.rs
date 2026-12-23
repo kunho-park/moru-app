@@ -712,7 +712,7 @@ fn turned_off(found: &[FoundIn]) -> Vec<Left> {
 
 pub(super) fn scan<O: Observer>(
     save: &Save,
-    resources: Resources,
+    mut resources: Resources,
     scened: bool,
     observer: &O,
 ) -> Result<Scanned, ControlledScanError> {
@@ -745,6 +745,7 @@ pub(super) fn scan<O: Observer>(
     for (read, listed) in reads.into_iter().zip(&documents) {
         if listed.off { &mut off } else { &mut all }.add(read);
     }
+    all.unreadable.files.append(&mut resources.unreadable);
     if let Some(file) = self::resources(save) {
         let path = &save.files[file].path;
         for member in &resources.texts {

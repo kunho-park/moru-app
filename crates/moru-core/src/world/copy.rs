@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use rayon::prelude::*;
 use serde::Serialize;
+use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -46,7 +47,7 @@ pub struct Copied {
     /// Texts the map keeps whatever is translated.
     pub left: Vec<Left>,
     /// Files of the zip that aren't in the copy: unpacked, their names would
-    /// lead out of its folder.
+    /// lead out of its folder, or they are damaged and beside the map.
     pub dropped: Vec<String>,
 }
 
@@ -158,7 +159,7 @@ pub(super) fn write(
     let root = folder.path().join("copy");
     fs::create_dir(&root).map_err(failed(parent))?;
     let stage = Stage::Folder(root.clone());
-    let done = translated(save, scanned, files, &stage, locales)?;
+    let mut done = translated(save, scanned, files, &stage, locales)?;
 
     if zipped {
         // Unpacked beside the original, the folder must not be the original.
@@ -171,7 +172,8 @@ pub(super) fn write(
         if save.outer().is_some() {
             let around = folder.path().join("outer.zip");
             let out = create(&around).map_err(failed(&destination))?;
-            wrap(save, Content::File(path), out).map_err(failed(&destination))?;
+            let dropped = wrap(save, Content::File(path), out).map_err(failed(&destination))?;
+            done.dropped.extend(dropped);
             path = around;
         }
         save.verify()?;
@@ -201,13 +203,14 @@ pub(super) fn write_bytes(
 ) -> Result<(Vec<u8>, Copied)> {
     let unwritable = |error: io::Error| format!("world-destination: {error}");
     let stage = Stage::Memory(Mutex::default());
-    let done = translated(save, scanned, files, &stage, locales)?;
+    let mut done = translated(save, scanned, files, &stage, locales)?;
     let mut out = Cursor::new(Vec::new());
     archive_copy(save, &stage, &done.changed, name, &mut out).map_err(unwritable)?;
     if save.outer().is_some() {
         let inner = Content::Bytes(out.into_inner());
         out = Cursor::new(Vec::new());
-        wrap(save, inner, &mut out).map_err(unwritable)?;
+        let dropped = wrap(save, inner, &mut out).map_err(unwritable)?;
+        done.dropped.extend(dropped);
     }
     let copied = done.copied(PathBuf::from(name), save, scanned);
     Ok((out.into_inner(), copied))
@@ -515,14 +518,42 @@ fn pack(
     if members.is_empty() {
         return Ok(None);
     }
-    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    let dropped = copy_members(&mut archive, &mut writer, &mut |_, name| {
-        (name.to_owned(), members.remove(name).map(Content::Bytes))
-    })
-    .map_err(unreadable)?;
-    let out = writer.finish().map_err(|error| unreadable(error.into()))?;
+    let (bytes, dropped) = with_members(archive, members).map_err(unreadable)?;
     let dropped = dropped.iter().map(|name| archive::member_path(path, name));
-    Ok(Some((out.into_inner(), dropped.collect())))
+    Ok(Some((bytes, dropped.collect())))
+}
+
+/// `pack` with `new` in place of its members of those names or after them all,
+/// and the names of the members it can't keep.
+fn with_members(
+    mut pack: scan::Packed,
+    mut new: BTreeMap<String, Vec<u8>>,
+) -> io::Result<(Vec<u8>, Vec<String>)> {
+    let mut dropped = Vec::new();
+    let mut writer = if (0..pack.len()).all(|index| pack.by_index_raw(index).is_ok()) {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        dropped = copy_members(&mut pack, &mut writer, &mut |_, name| {
+            (name.to_owned(), new.remove(name).map(Content::Bytes))
+        })?;
+        writer
+    } else {
+        // The game does without a damaged member, but nothing can copy one. So
+        // all of them stay where they are, and what is new goes behind them.
+        let bytes = pack.into_inner().into_inner().to_vec();
+        let mut writer = ZipWriter::new_append(Cursor::new(bytes))?;
+        for name in new.keys() {
+            match writer.hide_file(name) {
+                Ok(()) | Err(ZipError::FileNotFound) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        writer
+    };
+    for (name, bytes) in new {
+        writer.start_file(&name, options_for(&name))?;
+        writer.write_all(&bytes)?;
+    }
+    Ok((writer.finish()?.into_inner(), dropped))
 }
 
 enum Content {
@@ -560,14 +591,26 @@ enum Member {
 type Change<'c> = dyn FnMut(usize, &str) -> (String, Option<Content>) + 'c;
 
 /// Every member of `archive` as `change` has it, and the names of those no
-/// copy should have: a zip can name a file anywhere on the disk.
+/// copy should have: a zip can name a file anywhere on the disk. What is too
+/// damaged to copy is an error, or one of those when it is not `needed`.
 fn members<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
+    needed: bool,
     change: &mut Change<'_>,
 ) -> io::Result<(Vec<Member>, Vec<String>)> {
     let mut members = Vec::with_capacity(archive.len());
     let mut dropped = Vec::new();
     for index in 0..archive.len() {
+        let damaged = !needed
+            && matches!(
+                archive.by_index_raw(index),
+                Err(ZipError::InvalidArchive(_))
+            );
+        if damaged {
+            let name = archive.file_names_raw().nth(index).unwrap_or_default();
+            dropped.push(String::from_utf8_lossy(name).into_owned());
+            continue;
+        }
         let member = archive.by_index_raw(index)?;
         let old = match member.name() {
             Ok(name) if archive::is_safe_name(&name) => name.into_owned(),
@@ -602,13 +645,13 @@ fn members<R: Read + Seek>(
 }
 
 /// Copy a zip, its members' bytes, times and order kept but for what
-/// `change` changes.
+/// `change` changes. The answer is what has no place in the copy.
 fn copy_members<R: Read + Seek, W: Write + Seek>(
     archive: &mut zip::ZipArchive<R>,
     writer: &mut ZipWriter<W>,
     change: &mut Change<'_>,
 ) -> io::Result<Vec<String>> {
-    let (members, dropped) = members(archive, change)?;
+    let (members, dropped) = members(archive, false, change)?;
     for member in members {
         match member {
             Member::Kept(index, name) => keep(archive, writer, index, name)?,
@@ -618,18 +661,20 @@ fn copy_members<R: Read + Seek, W: Write + Seek>(
     Ok(dropped)
 }
 
-/// The zip that was chosen, with `inner` in place of the save's own in it.
-fn wrap(save: &Save, inner: Content, out: impl Write + Seek) -> io::Result<()> {
+/// The zip that was chosen, with `inner` in place of the save's own in it. The
+/// answer is what of it has no place in the copy.
+fn wrap(save: &Save, inner: Content, out: impl Write + Seek) -> io::Result<Vec<String>> {
     let Some((outer, member)) = save.outer() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let mut inner = Some(inner);
     let mut writer = ZipWriter::new(out);
-    copy_members(&mut outer.open()?, &mut writer, &mut |index, name| {
+    let dropped = copy_members(&mut outer.open()?, &mut writer, &mut |index, name| {
         let content = inner.take_if(|_| index == member);
         (name.to_owned(), content)
     })?;
-    writer.finish()?.flush()
+    writer.finish()?.flush()?;
+    Ok(dropped)
 }
 
 fn keep<R: Read + Seek, W: Write + Seek>(
@@ -707,24 +752,22 @@ fn resource_pack(
             is_own_font(&name).then(|| (index, name.into_owned()))
         })
         .collect();
+    // A font or a language file nobody can read is one the game does without.
     for (index, name) in fonts {
-        let font = scan::read_member(&mut pack, index).map_err(unreadable)?;
-        let font = String::from_utf8(font).ok();
+        let font = scan::read_member(&mut pack, index).ok();
+        let font = font.and_then(|font| String::from_utf8(font).ok());
         let new = font.and_then(|font| with_letters(&font, &letters, save.version));
         contents.extend(new.map(|new| (name, new.into_bytes())));
     }
     for (file, member) in outputs {
-        let mut text = |name: &str| -> Result<Option<String>> {
-            match pack.index_for_name(name) {
-                Some(index) => scan::read_member(&mut pack, index)
-                    .map(|bytes| Some(crate::text::decode(&bytes)))
-                    .map_err(unreadable),
-                None => Ok(None),
-            }
+        let mut text = |name: &str| {
+            let index = pack.index_for_name(name)?;
+            let bytes = scan::read_member(&mut pack, index).ok()?;
+            Some(crate::text::decode(&bytes))
         };
-        let original = text(member)?.ok_or_else(|| format!("world-changed: {member}"))?;
+        let original = text(member).ok_or_else(|| format!("world-changed: {member}"))?;
         let name = crate::output::replace_locale_in_path(member, source, target, true);
-        let existing = text(&name)?;
+        let existing = text(&name);
         let written = if name.ends_with(".json") {
             // Only what is translated: a line in the source language would
             // cover the game's own in the target's.
@@ -742,22 +785,9 @@ fn resource_pack(
     if contents.is_empty() {
         return Ok(None);
     }
-    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    let names = copy_members(&mut pack, &mut writer, &mut |_, name| {
-        (name.to_owned(), contents.remove(name).map(Content::Bytes))
-    })
-    .map_err(unreadable)?;
+    let (bytes, names) = with_members(pack, contents).map_err(unreadable)?;
     dropped.extend(names.iter().map(|name| archive::member_path(path, name)));
-    for (name, bytes) in contents {
-        let options = options_for(&name);
-        writer
-            .start_file(name, options)
-            .map_err(io::Error::from)
-            .and_then(|()| writer.write_all(&bytes))
-            .map_err(unreadable)?;
-    }
-    let out = writer.finish().map_err(|error| unreadable(error.into()))?;
-    stage.store(path, out.into_inner())?;
+    stage.store(path, bytes)?;
     Ok(Some(path.clone()))
 }
 
@@ -855,7 +885,7 @@ fn archive_copy(
             } else {
                 format!("{above}{folder}/")
             };
-            (all, _) = members(archive.insert(zip.open()?), &mut |_, name| {
+            (all, _) = members(archive.insert(zip.open()?), true, &mut |_, name| {
                 let Some(inside) = name.strip_prefix(prefix) else {
                     return (name.to_owned(), None);
                 };

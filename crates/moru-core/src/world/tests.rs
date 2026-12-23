@@ -1,6 +1,7 @@
 //! Authored fixtures; no player's save and no published map.
 
 mod files;
+mod hostile;
 mod patch;
 mod pieces;
 mod resources;

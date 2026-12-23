@@ -43,8 +43,9 @@ const PLAYER: &str = "PLAYERNAME";
 /// did.
 const CENTRED: &str = "[C]";
 const CREDITED: &str = "§f          ";
-/// Deeper than any real item or entity nests.
+/// Deeper than any real item, entity or text nests.
 const MAX_DEPTH: usize = 96;
+pub(super) const TOO_DEEP: &str = "nested too deep";
 /// As much of a button's words, and of a command, as tells which one it is.
 const CLICKED_CHARS: usize = 40;
 const COMMAND_CHARS: usize = 120;
@@ -716,7 +717,8 @@ impl<'a> Visitor<'a> {
         choose: &mut Choose<'_>,
     ) -> Parse<Vec<usize>> {
         let mut refused = Vec::new();
-        for (index, (flow, beside)) in flow::read(node)?.into_iter().enumerate() {
+        let room = MAX_DEPTH - self.depth;
+        for (index, (flow, beside)) in flow::read(node, room)?.into_iter().enumerate() {
             let shown = flow
                 .iter()
                 .skip_while(|piece| piece.part.text().is_some_and(str::is_empty));
@@ -965,7 +967,7 @@ impl<'a> Visitor<'a> {
 
     fn nested(&mut self, read: impl FnOnce(&mut Self) -> Parse<()>) -> Parse<()> {
         if self.depth == MAX_DEPTH {
-            return Err("nested too deep");
+            return Err(TOO_DEEP);
         }
         self.depth += 1;
         let result = read(self);
@@ -1093,8 +1095,10 @@ impl<'a> Visitor<'a> {
                 }
                 Ok(())
             }
-            Kind::List => node.items(&mut |item| self.tested(item, slot)),
-            Kind::Object => node.members(&mut |key, value| self.tested(value, &slot.member(key))),
+            Kind::List => self.nested(|visitor| node.items(&mut |item| visitor.tested(item, slot))),
+            Kind::Object => self.nested(|visitor| {
+                node.members(&mut |key, value| visitor.tested(value, &slot.member(key)))
+            }),
             Kind::Other => Ok(()),
         }
     }
@@ -1363,16 +1367,17 @@ impl<'a> Visitor<'a> {
 
     /// What a component has besides its text.
     fn look<N: Located>(&mut self, node: N) -> Parse<Look> {
-        fn rest<N: Node>(node: N, out: &mut String) -> Parse<()> {
+        fn rest<N: Node>(node: N, room: usize, out: &mut String) -> Parse<()> {
+            let room = room.checked_sub(1).ok_or(TOO_DEEP)?;
             match node.kind() {
                 Kind::Object => node.members(&mut |key, value| {
                     if key == "text" {
                         return Ok(());
                     }
                     let _ = write!(out, "{key}:");
-                    rest(value, out)
+                    rest(value, room, out)
                 }),
-                Kind::List => node.items(&mut |item| rest(item, out)),
+                Kind::List => node.items(&mut |item| rest(item, room, out)),
                 Kind::String => {
                     let _ = write!(out, "{:?},", node.string()?.unwrap_or_default());
                     Ok(())
@@ -1383,22 +1388,23 @@ impl<'a> Visitor<'a> {
                 }
             }
         }
-        fn look<N: Node>(node: N) -> Parse<Look> {
+        fn look<N: Node>(node: N, room: usize) -> Parse<Look> {
             let mut look = Look::default();
             if node.kind() == Kind::Object {
-                rest(node, &mut look.rest)?;
+                rest(node, room, &mut look.rest)?;
                 let [font] = node.fields(["font"])?;
                 look.font = id_of(&font)?;
             }
             Ok(look)
         }
+        let room = MAX_DEPTH - self.depth;
         if node.kind() != Kind::String {
-            return look(node);
+            return look(node, room);
         }
         let mut found = Look::default();
         node.open(self, &mut |_, document| {
             if document.text.trim_start().starts_with('{') {
-                found = look(document.value(json(document)?))?;
+                found = look(document.value(json(document)?), room)?;
             }
             Ok(())
         })?;

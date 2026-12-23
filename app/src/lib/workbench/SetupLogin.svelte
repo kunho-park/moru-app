@@ -2,15 +2,18 @@
   import { ArrowUpRight, Check } from '@lucide/svelte';
   import { onDestroy, tick } from 'svelte';
   import { accountCopy } from './accountCopy';
-  import type { ChatGptConnection } from './chatgpt.svelte';
   import DiscordAccount from './DiscordAccount.svelte';
   import Participation from './Participation.svelte';
-  import { chatgptProvider, claudeApiProvider, providerName } from './providers';
+  import type { PlanConnections } from './plans.svelte';
+  import { chatgptProvider, claudeApiProvider, codexProvider, providerName } from './providers';
   import { setupRequest, type SetupCatalog } from './setupCatalog.svelte';
   import { setupCopy } from './setupCopy';
+  import { signInNotice } from './signIn.svelte';
   import type { WorkbenchState } from './state.svelte';
 
-  let { wb, chatgpt, catalog, provider }: { wb: WorkbenchState; chatgpt: ChatGptConnection; catalog: SetupCatalog; provider: string } = $props();
+  let { wb, plans, catalog, provider, choose }: {
+    wb: WorkbenchState; plans: PlanConnections; catalog: SetupCatalog; provider: string; choose: (id: string) => void;
+  } = $props();
   const owner = Symbol();
   const scope = new AbortController();
   const id = $props.id();
@@ -18,8 +21,12 @@
   let account = $derived(accountCopy(wb.locale));
   let probe = $derived(catalog.states.get(provider));
   let name = $derived(providerName(provider));
-  let profiles = $derived(chatgpt.profiles.state === 'ready' ? chatgpt.profiles.items : []);
-  let waiting = $derived(!!chatgpt.action || chatgpt.account === 'signing_in');
+  let plan = $derived(plans.of(provider));
+  let chatgpt = $derived(provider === chatgptProvider ? plans.chatgpt : null);
+  let code = $derived(provider === codexProvider ? plans.codex.code : null);
+  let profiles = $derived(chatgpt?.profiles.state === 'ready' ? chatgpt.profiles.items : []);
+  let waiting = $derived(!!plan?.action || plan?.account === 'signing_in');
+  let problem = $derived(plan?.problem && signInNotice(wb.text, plan.problem.title, plan.problem));
   let key = $state('');
   let storage = $state<'idle' | 'saving' | 'uncertain' | 'error' | 'saved'>('idle');
   // A key saved earlier in this setup shows as saved when the step opens again.
@@ -27,7 +34,7 @@
   let pending = $state(false);
   let pageFailed = $state(false);
   let opening = $state(false);
-  onDestroy(() => { scope.abort(); chatgpt.cancelLogin(owner); });
+  onDestroy(() => { scope.abort(); plans.chatgpt.cancelLogin(owner); plans.codex.cancelLogin(owner); });
 
   async function saveKey() {
     if (!key.trim() || pending || wb.client.kind !== 'native') return;
@@ -40,7 +47,7 @@
       if (!scope.signal.aborted) storage = result;
     } finally { pending = false; }
   }
-  async function open(page: 'anthropic_console' | 'chatgpt_usage') {
+  async function open(page: 'anthropic_console' | 'chatgpt_usage' | 'codex_device') {
     if (opening || wb.client.kind !== 'native') return;
     pageFailed = false;
     opening = true;
@@ -48,9 +55,15 @@
     catch { if (!scope.signal.aborted) pageFailed = true; }
     finally { opening = false; }
   }
-  async function login(event: MouseEvent, args: { profile?: string; newAccount?: boolean } = {}) {
+  /** Codex's sign-in in place of the one that is waiting or did not go through. */
+  function codexInstead(event: MouseEvent) {
+    plans.chatgpt.cancelLogin(owner);
+    choose(codexProvider);
+    void login(event, () => plans.codex.login(owner));
+  }
+  async function login(event: MouseEvent, start: () => Promise<void>) {
     const keyboardFocus = document.activeElement === event.currentTarget;
-    const result = chatgpt.login(owner, args);
+    const result = start();
     await tick();
     if (keyboardFocus && document.activeElement === document.body) document.getElementById(`${id}-cancel`)?.focus();
     await result;
@@ -59,7 +72,7 @@
   }
   function escape(event: KeyboardEvent) {
     if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
-    if (chatgpt.ownsLogin(owner)) { event.preventDefault(); chatgpt.cancelLogin(owner); }
+    if (plan?.ownsLogin(owner)) { event.preventDefault(); plan.cancelLogin(owner); }
     else if (wb.signingIn) { event.preventDefault(); wb.cancelSignIn(); }
   }
 </script>
@@ -68,26 +81,37 @@
 
 <div class="login-content">
   <section class="instructions" aria-label={name}>
-    {#if provider === chatgptProvider}
+    {#if plan}
       <div class="line"><div class="instruction">
-        <h2 id={`${id}-plan`} tabindex="-1">{chatgpt.account === 'connected' && !waiting ? copy.signedIn : wb.text.chatGptPlan}</h2>
-        {#if chatgpt.ownsLogin(owner)}<p role="status">{account.chatGptBrowser}</p>
-          <div><button type="button" id={`${id}-cancel`} class="control" onclick={() => chatgpt.cancelLogin(owner)}>{wb.text.chatGptCancel}</button></div>
-        {:else if waiting}<p role="status">{chatgpt.action === 'chatgpt_cancel' ? account.chatGptCancelling : account.chatGptPending}</p>
-        {:else if chatgpt.account === 'signed_out' || chatgpt.account === 'needs_consent'}
-          {#if chatgpt.account === 'needs_consent'}<p>{wb.text.chatGptNeedsConsent}</p>{/if}
-          <div><button type="button" class="control primary" data-oai-siwc-button="" onclick={(event) => login(event)}>{wb.text.chatGptSignIn}</button></div>
-        {:else if chatgpt.account === 'connected'}
-          <p class="ok-text"><Check size={14} aria-hidden="true" />{wb.text.chatGptConnected}{#if chatgpt.activeProfile} · <bdi>{chatgpt.activeProfile.label}</bdi>{/if}</p>
-          <div class="actions"><button type="button" class="control" data-oai-siwc-button="" onclick={(event) => login(event, { newAccount: true })}>{wb.text.chatGptAdd}</button>
+        <h2 id={`${id}-plan`} tabindex="-1">{plan.account === 'connected' && !waiting ? copy.signedIn : wb.text.chatGptPlan}</h2>
+        {#if plan.ownsLogin(owner)}<p role="status">{code ? wb.text.codexEnterCode : account.chatGptBrowser}</p>
+          {#if code}<p>{wb.text.codexCode} · <strong class="mono">{code.code}</strong></p>{/if}
+          <div class="actions">
+            {#if code}<button type="button" class="control primary" disabled={opening} onclick={() => open('codex_device')}>{wb.text.codexOpenPage}<ArrowUpRight size={14} aria-hidden="true" /></button>{/if}
+            <button type="button" id={`${id}-cancel`} class="control" onclick={() => plan.cancelLogin(owner)}>{wb.text.chatGptCancel}</button>
+          </div>
+        {:else if waiting}<p role="status">{plan.action === 'cancel' ? account.chatGptCancelling : account.chatGptPending}</p>
+        {:else if plan.account === 'signed_out' || plan.account === 'needs_consent' || plan.account === 'expired'}
+          {#if plan.account === 'needs_consent'}<p>{wb.text.chatGptNeedsConsent}</p>{:else if plan.account === 'expired'}<p>{wb.text.codexExpired}{#if plan.label} · <bdi>{plan.label}</bdi>{/if}</p>{/if}
+          <div class="actions">
+            {#if chatgpt}<button type="button" class="control primary" data-oai-siwc-button="" onclick={(event) => login(event, () => plans.chatgpt.login(owner))}>{wb.text.chatGptSignIn}</button>
+            {:else}<button type="button" class="control primary" onclick={(event) => login(event, () => plans.codex.login(owner))}>{wb.text.codexSignIn}</button>
+              <button type="button" class="control quiet" onclick={(event) => login(event, () => plans.codex.login(owner, { device: true }))}>{wb.text.codexDevice}</button>{/if}
+          </div>
+        {:else if plan.account === 'connected'}
+          <p class="ok-text"><Check size={14} aria-hidden="true" />{wb.text.chatGptConnected}{#if plan.label} · <bdi>{plan.label}</bdi>{/if}</p>
+          <div class="actions">
+            {#if chatgpt}<button type="button" class="control" data-oai-siwc-button="" onclick={(event) => login(event, () => plans.chatgpt.login(owner, { newAccount: true }))}>{wb.text.chatGptAdd}</button>
+            {:else}<button type="button" class="control" onclick={(event) => login(event, () => plans.codex.login(owner))}>{wb.text.codexSwitch}</button>{/if}
             <button type="button" class="control quiet" disabled={opening} onclick={() => open('chatgpt_usage')}>{wb.text.chatGptManage}<ArrowUpRight size={14} aria-hidden="true" /></button>
-            <button type="button" class="control quiet" onclick={() => chatgpt.logout()}>{wb.text.chatGptSignOut}</button></div>
-        {:else}<p role="status">{chatgpt.account === 'unavailable' ? wb.text.chatGptUnavailable : chatgpt.accountError ? wb.text.chatGptAccountError : wb.text.chatGptChecking}</p>{/if}
+            <button type="button" class="control quiet" onclick={() => plan.logout()}>{wb.text.chatGptSignOut}</button></div>
+        {:else}<p role="status">{plan.account === 'unavailable' ? wb.text.chatGptUnavailable : plan.accountError ? wb.text.chatGptAccountError : wb.text.chatGptChecking}</p>{/if}
         {#if !waiting && profiles.some(p => !p.active)}<details><summary>{wb.text.chatGptProfiles}</summary><div class="actions">
-          {#each profiles.filter(p => !p.active) as profile (profile.id)}<button class="control" type="button" data-oai-siwc-button="" onclick={(event) => login(event, { profile: profile.id })}><bdi>{profile.label}</bdi></button>{/each}
+          {#each profiles.filter(p => !p.active) as profile (profile.id)}<button class="control" type="button" data-oai-siwc-button="" onclick={(event) => login(event, () => plans.chatgpt.login(owner, { profile: profile.id }))}><bdi>{profile.label}</bdi></button>{/each}
         </div></details>{/if}
-        {#if chatgpt.actionError}<p class="danger-text" role="alert">{chatgpt.actionError === 'chatgpt_login' ? wb.text.chatGptSignInError : wb.text.chatGptActionError}</p>{/if}
-        {#if chatgpt.accountError || chatgpt.profiles.state === 'error'}<div><button class="control" type="button" onclick={() => chatgpt.refresh()}>{copy.findAgain}</button></div>{/if}
+        {#if problem}<p class="danger-text" role="alert">{problem.cause ?? wb.text[problem.title]}</p>{/if}
+        {#if chatgpt?.offerCodex}<div><button type="button" class="control quiet" onclick={codexInstead}>{wb.text.codexInstead}</button></div>{/if}
+        {#if plan.accountError || plan.catalog.state === 'error' || chatgpt?.profiles.state === 'error'}<div><button class="control" type="button" onclick={() => plan.refresh()}>{copy.findAgain}</button></div>{/if}
       </div></div>
     {:else}
       <div class="line"><div class="instruction"><h2>{name} · {wb.text.apiKey}</h2>

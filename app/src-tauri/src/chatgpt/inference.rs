@@ -8,23 +8,25 @@ use std::time::Duration;
 use moru_agent::model::EventBoxStream;
 use moru_llm::http::{Failure, Frame, FrameReader, Framing};
 use moru_llm::retry::{self, Flag};
+use moru_llm::wire::openai_codex::reset_wait_ms;
 use moru_llm::{
-    AssistantMessage, Block, DoneReason, Effort, ErrorReason, Event, Message, Model, Part,
-    Protocol, Request, StopReason, ToolCall, ToolChoice, Usage, UserContent, catalog,
+    AssistantMessage, Block, Effort, Event, Message, Model, Part, Request, StopReason, ToolCall,
+    ToolChoice, Usage, UserContent,
 };
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap};
 use reqwest::{Response, StatusCode};
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
 
-use super::{ChatGpt, Grant};
-use crate::chat;
-use crate::{lock, models::valid_chatgpt_model_id};
+use super::{ACCOUNT_CHANGED, ChatGpt, Grant};
+use crate::models::plan::{self, PlanModel, take_string};
+use crate::signin::Problem;
+use crate::{chat, lock};
 
-const MODELS: &str = "https://api.openai.com/v1/models";
-const RESPONSES: &str = "https://api.openai.com/v1/responses";
+const MODELS: &str = "/v1/models";
+const RESPONSES: &str = "/v1/responses";
 const NAMESPACE: &str = "moru";
 const MAX_INPUT: usize = 2 * 1024 * 1024;
 /// One tool call's arguments as the model wrote them.
@@ -35,40 +37,32 @@ const MAX_TEXT: usize = 256 * 1024;
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(15);
 const TURN_TIMEOUT: Duration = Duration::from_secs(165);
 const USAGE_LIMIT: &str = "subscription_sharing_usage_limit_exceeded";
-const CONNECTION_CHANGED: &str = "ChatGPT 연결이 바뀌었어요. 현재 계정으로 다시 시작해요.";
 static TURN_SLOTS: Semaphore = Semaphore::const_new(4);
 
-pub(crate) struct ChatGptCatalogModel {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) efforts: Vec<Effort>,
-}
-
 impl ChatGpt {
-    pub(crate) async fn catalog(&self) -> Result<Vec<ChatGptCatalogModel>, String> {
+    pub(crate) async fn catalog(&self) -> Result<Vec<PlanModel>, Problem> {
         let grant = self.grant().await?;
         self.catalog_for(&grant).await
     }
 
-    async fn catalog_for(&self, grant: &Grant) -> Result<Vec<ChatGptCatalogModel>, String> {
+    async fn catalog_for(&self, grant: &Grant) -> Result<Vec<PlanModel>, Problem> {
         let list = async {
+            let models = self.remote().http.get(self.remote().api(MODELS));
             let mut response = grant
-                .authorize(self.http().get(MODELS).header(ACCEPT, "application/json"))
+                .authorize(models.header(ACCEPT, "application/json"))
                 .timeout(CATALOG_TIMEOUT)
                 .send()
                 .await
-                .map_err(|error| transport_error(error).message)?;
+                .map_err(transport_error)?;
             if !response.status().is_success() {
-                return Err(http_failure(&mut response, grant).await.message);
+                return Err(http_failure(&mut response, grant).await.into());
             }
-            let body = read_json(&mut response)
-                .await
-                .map_err(|error| error.message)?;
-            catalog_rows(body, |text| grant.contains_secret(text))
+            let body = read_json(&mut response).await?;
+            plan::rows(body, |text| grant.contains_secret(text))
         };
         tokio::select! {
             biased;
-            _ = grant.cancelled() => Err(CONNECTION_CHANGED.into()),
+            _ = grant.cancelled() => Err(ACCOUNT_CHANGED),
             result = list => result,
         }
     }
@@ -77,9 +71,9 @@ impl ChatGpt {
         &self,
         mut model: Model,
         effort: Option<Effort>,
-    ) -> Result<ChatGptClient, String> {
+    ) -> Result<ChatGptClient, Problem> {
         let grant = self.grant().await?;
-        model.name = select_model(self.catalog_for(&grant).await?, &model.id, effort)?.name;
+        model.name = plan::select(self.catalog_for(&grant).await?, &model.id, effort)?.name;
         Ok(ChatGptClient(Arc::new(ConnectedModel {
             chatgpt: self.clone(),
             model,
@@ -88,99 +82,6 @@ impl ChatGpt {
             blocked: Mutex::new(None),
         })))
     }
-}
-
-fn select_model(
-    rows: Vec<ChatGptCatalogModel>,
-    id: &str,
-    effort: Option<Effort>,
-) -> Result<ChatGptCatalogModel, String> {
-    let row = rows
-        .into_iter()
-        .find(|row| row.id == id)
-        .ok_or("연결한 ChatGPT 계정에서 사용할 수 없는 모델이에요. 모델을 다시 선택해요.")?;
-    if effort.is_some_and(|effort| !row.efforts.contains(&effort)) {
-        return Err(
-            "이 ChatGPT 모델이 지원하지 않는 추론 강도예요. 설정에서 다시 선택해요.".into(),
-        );
-    }
-    Ok(row)
-}
-
-fn catalog_rows(
-    mut body: Value,
-    private: impl Fn(&str) -> bool,
-) -> Result<Vec<ChatGptCatalogModel>, String> {
-    let invalid = "ChatGPT 모델 목록을 읽을 수 없어요.";
-    let rows = body
-        .as_object_mut()
-        .and_then(|body| body.remove("models"))
-        .and_then(|rows| match rows {
-            Value::Array(rows) => Some(rows),
-            _ => None,
-        })
-        .ok_or(invalid)?;
-    let mut result = Vec::<ChatGptCatalogModel>::new();
-    for mut row in rows {
-        if row["visibility"] != "list" {
-            continue;
-        }
-        let row = row.as_object_mut().ok_or(invalid)?;
-        let id = take_string(row, "slug").filter(|id| valid_chatgpt_model_id(id) && !private(id));
-        let name = take_string(row, "display_name").filter(|name| {
-            !name.trim().is_empty()
-                && name.len() <= 200
-                && !name.chars().any(char::is_control)
-                && !private(name)
-        });
-        let (id, name) = (id.ok_or(invalid)?, name.ok_or(invalid)?);
-        if !result.iter().any(|previous| previous.id == id) {
-            let efforts = account_efforts(&id, row.get("supported_reasoning_levels"));
-            result.push(ChatGptCatalogModel { id, name, efforts });
-        }
-    }
-    Ok(result)
-}
-
-fn account_efforts(id: &str, advertised: Option<&Value>) -> Vec<Effort> {
-    // The live ladder wins even if empty, malformed or entirely new to moru.
-    if let Some(levels) = advertised {
-        let mut efforts = Vec::new();
-        if let Some(levels) = levels.as_array() {
-            for level in levels {
-                let name = level.as_str().or_else(|| level.get("effort")?.as_str());
-                if let Some(effort) = Effort::ALL.into_iter().find(|e| Some(e.as_str()) == name)
-                    && !efforts.contains(&effort)
-                {
-                    efforts.push(effort);
-                }
-            }
-        }
-        return efforts;
-    }
-    // A missing ladder (not a missing model) can borrow known wire levels
-    // from the exact public OpenAI Responses model. Never infer entitlement.
-    let Some(model) = catalog().model("openai", id).filter(|model| {
-        model.protocol == Protocol::OpenAiResponses && model.wire_id() == id && model.reasoning
-    }) else {
-        return Vec::new();
-    };
-    let Some(thinking) = model
-        .thinking
-        .as_ref()
-        .filter(|t| t.mode_is("effort") && !t.unverified)
-    else {
-        return Vec::new();
-    };
-    thinking
-        .efforts
-        .iter()
-        .copied()
-        .filter(|e| {
-            !thinking.effort_routing.contains_key(e.as_str())
-                && thinking.mapped(*e).is_none_or(|wire| wire == e.as_str())
-        })
-        .collect()
 }
 
 struct ConnectedModel {
@@ -219,25 +120,7 @@ impl ChatGptClient {
                 _ = send.closed() => return,
                 message = client.run(prepared, Some(&send)) => message,
             };
-            let event = match message.stop_reason {
-                StopReason::Error => Event::Error {
-                    reason: ErrorReason::Error,
-                    message,
-                },
-                StopReason::Aborted => Event::Error {
-                    reason: ErrorReason::Aborted,
-                    message,
-                },
-                StopReason::ToolUse => Event::Done {
-                    reason: DoneReason::ToolUse,
-                    message,
-                },
-                _ => Event::Done {
-                    reason: DoneReason::Stop,
-                    message,
-                },
-            };
-            let _ = send.send(event).await;
+            let _ = send.send(plan::last_event(message)).await;
         });
         Box::pin(futures_util::stream::unfold(receive, |mut receive| async {
             let event = receive.recv().await?;
@@ -261,19 +144,7 @@ impl ChatGptClient {
             Err(failure) => Err(failure),
         };
         if let Err(failure) = result {
-            message.content.clear();
-            message.stop_reason = if failure.aborted {
-                StopReason::Aborted
-            } else {
-                StopReason::Error
-            };
-            message.error_status = failure.status;
-            message.error_id = Some(if failure.flags == 0 {
-                failure.classify(model.protocol.as_str(), &model.provider, &model.id)
-            } else {
-                retry::create(failure.flags)
-            });
-            message.error_message = Some(failure.message);
+            plan::fail(&mut message, failure);
         }
         message
     }
@@ -288,21 +159,12 @@ impl ChatGptClient {
         if let Some(failure) = lock(&self.0.blocked).clone() {
             return Err(failure);
         }
-        let grant = self
-            .0
-            .chatgpt
-            .grant_for(self.0.generation)
-            .await
-            .map_err(|reason| Failure {
-                message: reason,
-                flags: Flag::AUTH_FAILED,
-                ..Failure::default()
-            })?;
+        let grant = self.0.chatgpt.grant_for(self.0.generation).await?;
+        let remote = self.0.chatgpt.remote();
         let request = grant.authorize(
-            self.0
-                .chatgpt
-                .http()
-                .post(RESPONSES)
+            remote
+                .http
+                .post(remote.api(RESPONSES))
                 .header(ACCEPT, "text/event-stream")
                 .header(CONTENT_TYPE, "application/json")
                 .body(prepared.body),
@@ -329,9 +191,7 @@ impl ChatGptClient {
         };
         let result = tokio::select! {
             biased;
-            _ = grant.cancelled() => Err(Failure {
-                message: CONNECTION_CHANGED.into(), flags: Flag::AUTH_FAILED, ..Failure::default()
-            }),
+            _ = grant.cancelled() => Err(ACCOUNT_CHANGED.into()),
             result = response => result,
         };
         if let Err(failure) = &result
@@ -968,7 +828,10 @@ fn provider_failure(
     } else {
         headers
     };
-    if let Some(wait) = retry::retry_after_ms_from_headers(wait_headers) {
+    let stated = (code == Some(USAGE_LIMIT))
+        .then(|| reset_wait_ms(detail, headers))
+        .flatten();
+    if let Some(wait) = stated.or_else(|| retry::retry_after_ms_from_headers(wait_headers)) {
         message.push_str(&format!(" retry-after-ms={wait}"));
     }
     Failure {
@@ -988,13 +851,6 @@ fn request_field(param: &str) -> Option<&str> {
         "input" | "instructions" | "model" | "tools" | "store" | "stream" | "parallel_tool_calls"
     )
     .then_some(root)
-}
-
-fn take_string(map: &mut Map<String, Value>, key: &str) -> Option<String> {
-    match map.remove(key)? {
-        Value::String(text) => Some(text),
-        _ => None,
-    }
 }
 
 fn transport_error(error: reqwest::Error) -> Failure {
@@ -1055,6 +911,7 @@ mod tests {
     use super::*;
     use moru_llm::{Tool, ToolResult};
     use reqwest::header::HeaderValue;
+    use serde_json::Map;
 
     const PRIVATE: &str = "fixture-private-not-a-credential";
 
@@ -1082,82 +939,6 @@ mod tests {
             strict: None,
         }]);
         request
-    }
-
-    #[test]
-    fn only_live_visible_models_in_server_order() {
-        let rows = catalog_rows(
-            json!({"models": [
-                {"slug":"gpt-z", "display_name":"Default", "visibility":"list"},
-                {"slug":"gpt-secret", "display_name":PRIVATE, "visibility":"hidden"},
-                {"slug":"gpt-a", "display_name":"Other", "visibility":"list"},
-                {"slug":"gpt-z", "display_name":"Duplicate", "visibility":"list"}
-            ]}),
-            |text| text.contains(PRIVATE),
-        )
-        .unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!((&*rows[0].id, &*rows[0].name), ("gpt-z", "Default"));
-        assert_eq!((&*rows[1].id, &*rows[1].name), ("gpt-a", "Other"));
-        for invalid in ["", "../model", "openai/submodel", "gpt name", "gpt\t"] {
-            assert!(!valid_chatgpt_model_id(invalid));
-        }
-        assert!(catalog_rows(json!({"data":[]}), |_| false).is_err());
-        assert!(
-            catalog_rows(
-                json!({"models":[
-                    {"slug":"gpt-a", "display_name":PRIVATE, "visibility":"list"}
-                ]}),
-                |text| text.contains(PRIVATE)
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn absent_ladder_uses_only_exact_public_responses_model() {
-        use Effort::{High, Low, Max, Medium, XHigh};
-        for slug in ["gpt-5.6-luna", "gpt-6-luna"] {
-            assert_eq!(account_efforts(slug, None), [Low, Medium, High, XHigh, Max]);
-        }
-        // No prefix guesses, catalog-only aliases, or unrelated protocols.
-        for slug in [
-            "gpt-6-luna-future",
-            "gpt-5.6-luna-pro",
-            "gpt-6-luna-decisions",
-        ] {
-            assert!(account_efforts(slug, None).is_empty());
-        }
-        // Never use the fallback if the account sent a ladder of its own.
-        for levels in [
-            json!([]),
-            Value::Null,
-            json!("low"),
-            json!(["none", "ultra", {"effort":"new-value"}, {"description":"high"}]),
-        ] {
-            assert!(account_efforts("gpt-6-luna", Some(&levels)).is_empty());
-        }
-    }
-
-    #[test]
-    fn connection_checks_live_model_and_exact_recognized_effort() {
-        let list = || {
-            catalog_rows(
-                json!({"models": [
-                    {"slug":"gpt-6-luna", "display_name":"Luna", "visibility":"list",
-                     "supported_reasoning_levels":[{"effort":"high","description":"Thorough"},
-                     "new-effort","low",{"effort":"high"}]},
-                    {"slug":"gpt-5.6-luna", "display_name":"Earlier Luna", "visibility":"hidden"}
-                ]}),
-                |_| false,
-            )
-            .unwrap()
-        };
-        let row = select_model(list(), "gpt-6-luna", None).unwrap();
-        assert_eq!(row.efforts, [Effort::High, Effort::Low]);
-        assert!(select_model(list(), "gpt-6-luna", Some(Effort::Low)).is_ok());
-        assert!(select_model(list(), "gpt-6-luna", Some(Effort::Max)).is_err());
-        assert!(select_model(list(), "gpt-5.6-luna", None).is_err());
     }
 
     #[test]
@@ -1368,6 +1149,14 @@ mod tests {
             |_| false,
         );
         assert!(later.message.contains("retry-after-ms=17000"));
+        // A reset the body states is the plan's own.
+        let stated = provider_failure(
+            Some(StatusCode::TOO_MANY_REQUESTS),
+            &HeaderMap::new(),
+            &json!({"error":{"code":USAGE_LIMIT, "resets_in_seconds":5400}}),
+            |_| false,
+        );
+        assert!(stated.message.contains("retry-after-ms=5400000"));
 
         let admission = provider_failure(
             Some(StatusCode::FORBIDDEN),
@@ -1381,6 +1170,54 @@ mod tests {
         assert!(admission.message.contains("admission"));
         assert!(!admission.message.contains("req_fixture1"));
         assert!(!admission.message.contains(PRIVATE));
+    }
+
+    #[test]
+    fn a_refused_account_is_told_apart_from_a_used_up_plan_and_a_missing_model() {
+        for (status, code, cause) in [
+            (
+                403,
+                "subscription_sharing_user_not_eligible",
+                "signin-not-eligible: ",
+            ),
+            (
+                403,
+                "subscription_sharing_route_not_supported",
+                "signin-not-eligible: ",
+            ),
+            (
+                403,
+                "subscription_sharing_v2_client_not_enabled",
+                "signin-not-eligible: ",
+            ),
+            (
+                403,
+                "chatpass_v2_scope_not_authorized",
+                "signin-not-eligible: ",
+            ),
+            (403, "unheard_of", "signin-not-eligible: "),
+            (401, "invalid_token", "signin-expired: "),
+            (404, "model_not_found", "signin-model: "),
+            (429, USAGE_LIMIT, ""),
+            (503, "subscription_sharing_usage_unavailable", ""),
+        ] {
+            let failure = crate::signin::named(provider_failure(
+                Some(StatusCode::from_u16(status).unwrap()),
+                &HeaderMap::new(),
+                &json!({"error": {"code": code}}),
+                |_| false,
+            ));
+            assert!(
+                failure.message.starts_with(cause),
+                "{code}: {}",
+                failure.message
+            );
+            assert_eq!(
+                failure.message.starts_with("signin-"),
+                !cause.is_empty(),
+                "{code}"
+            );
+        }
     }
 
     #[tokio::test]

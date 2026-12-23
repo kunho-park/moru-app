@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use moru_llm::{Model, catalog};
 use serde::{Deserialize, Serialize};
 
+use super::plan::{CODEX_PROVIDER, PLANS};
 use super::roles::{Connections, MAX_FALLBACKS, Role, fallbacks};
 use super::{CHATGPT_PROVIDER, is_local_provider};
 use crate::{Settings, Workbench};
@@ -171,13 +172,13 @@ pub(crate) const FAMILIES: &[Family] = &[
     },
 ];
 
-/// The ChatGPT plan has no table: its models are the account's. The
+/// A ChatGPT plan has no table: its models are the account's. The
 /// catalog's API prices for the same names order them, the account's own
 /// order breaking ties; a plan model with no price counts as mid.
 fn plan_step(models: &[String], tier: Tier) -> Vec<String> {
     let output = |id: &str| {
         catalog()
-            .model("openai", id.strip_prefix("chatgpt/").unwrap_or(id))
+            .model("openai", id.split_once('/').map_or(id, |(_, name)| name))
             .map(|model| model.cost.rates.output)
             .filter(|price| *price > 0.0)
     };
@@ -208,10 +209,19 @@ fn plan_step(models: &[String], tier: Tier) -> Vec<String> {
     priced.into_iter().map(|(_, _, id)| id.clone()).collect()
 }
 
+/// What the plan `provider` names lists, if it is a plan.
+fn plan_list<'a>(provider: &str, connections: &'a Connections) -> Option<&'a [String]> {
+    match provider {
+        CHATGPT_PROVIDER => Some(&connections.chatgpt),
+        CODEX_PROVIDER => Some(&connections.codex),
+        _ => None,
+    }
+}
+
 /// A connected route's candidates for `tier`, best first.
 fn candidates(provider: &str, tier: Tier, connections: &Connections) -> Vec<String> {
-    if provider == CHATGPT_PROVIDER {
-        return plan_step(&connections.chatgpt, tier);
+    if let Some(models) = plan_list(provider, connections) {
+        return plan_step(models, tier);
     }
     FAMILIES
         .iter()
@@ -226,21 +236,20 @@ fn candidates(provider: &str, tier: Tier, connections: &Connections) -> Vec<Stri
 }
 
 /// The providers a role may draw from, most preferred first: the one it
-/// uses now, the translation model's, the ChatGPT plan, then the table.
+/// uses now, the translation model's, the ChatGPT plans, then the table.
 fn providers(settings: &Settings, role: Role, connections: &Connections) -> Vec<String> {
     let provider = |id: &str| id.split('/').next().unwrap_or_default().to_owned();
     let mut order = vec![
         provider(role.model(settings)),
         provider(&settings.translate_model),
-        CHATGPT_PROVIDER.to_owned(),
     ];
+    order.extend(PLANS.map(str::to_owned));
     order.extend(FAMILIES.iter().map(|family| family.provider.to_owned()));
     let mut seen = Vec::new();
     for provider in order {
-        let connected = if provider == CHATGPT_PROVIDER {
-            !connections.chatgpt.is_empty()
-        } else {
-            connections.keys.contains(&provider)
+        let connected = match plan_list(&provider, connections) {
+            Some(models) => !models.is_empty(),
+            None => connections.keys.contains(&provider),
         };
         if connected && !seen.contains(&provider) {
             seen.push(provider);

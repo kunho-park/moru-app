@@ -6,6 +6,7 @@
   import { reviewCopy } from './reviewCopy';
   import { blocked, changeMessages, diagnostic, shownText } from './reviewText';
   import { modelName } from './providers';
+  import { accountCause } from './signIn.svelte';
   import type { Category } from './ReviewDesk.svelte';
   import ReviewDiff from './ReviewDiff.svelte';
   import ReviewIssues from './ReviewIssues.svelte';
@@ -36,6 +37,12 @@
   let total = $derived(d ? [...d.aiGroups.values()].reduce((sum, group) => sum + group.length, 0) : 0);
   let unchanged = $derived(d?.aiResult?.findings.filter(f => !f.changed).length ?? 0);
   let next = $derived(d?.aiNext.length ?? 0);
+  // What ended the queue before its last row, unless the person did.
+  let stopped = $derived.by(() => {
+    const pause = d?.aiEnd?.stopped;
+    if (!pause || pause.reason === 'user') return null;
+    return [wb.text[pause.reason], accountCause(wb.text, pause.detail)].filter(Boolean).join(' · ');
+  });
   // What each chain moved to in this round, the reviewer's and the merge model's: the model that answered.
   let switched = $derived(Object.entries(Object.fromEntries(d?.aiResult?.switches.map(s => [s.role, s.to]) ?? [])));
   // While it goes, the header shows how far it has come.
@@ -62,6 +69,7 @@
       {#if elapsed}<span class="time" title={wb.text.elapsed}>{elapsed}</span>{/if}
     </div>
     {#if d.aiError}<Notice text={wb.text} notice={{title:'error', cause:diagnostic(d.aiError, t) ?? undefined, detail:d.aiError}} dismiss={() => { if (d) d.aiError = null; }} />{/if}
+    {#if stopped}<p class="switched">{stopped}</p>{/if}
     {#if d.busy === 'ai'}
       <div class="card" role="status"><b>{t.inspecting}</b><span>{modelName(d.aiModel)}{#if d.aiRun?.usage?.cost}{` · ${wb.money(d.aiRun.usage.cost)}`}{/if}{#if d.aiRun?.failed}{` · ${wb.text.failed} ${wb.number(d.aiRun.failed)}`}{/if}</span>
         <div class="acts"><button class="control" disabled={!d.aiRun?.control || d.aiRun.stopping === 'cancel'} onclick={() => d?.stopAI()}>{d.aiRun?.stopping ? t.stopNow : t.stop}</button></div></div>
@@ -82,7 +90,6 @@
         {#each switched as [role, to] (role)}
           <p class="switched" title={to}>{role === 'review_merge' ? `${wb.text.review_merge_model} · ` : ''}{wb.text.model_switched} · <strong>{modelName(to)}</strong></p>
         {/each}
-        {#if d.aiEnd?.stopped && d.aiEnd.stopped.reason !== 'user'}<p class="switched">{wb.text[d.aiEnd.stopped.reason]}</p>{/if}
         {#if d.aiResult.merge_error}<Notice text={wb.text} notice={{title:'error', cause:t.mergeFailed, detail:d.aiResult.merge_error}} />{/if}
         {#if total}
           <div class="groups" role="region" aria-label={t.findings}>{#each d.aiGroups as [category, changes] (category)}

@@ -2,7 +2,7 @@
   import { ArrowRight, Cpu, SlidersHorizontal } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import type { Job } from './ipc';
-  import { chatgptProvider, hasBatchRoute, isLocalProvider, modelName, providerName } from './providers';
+  import { hasBatchRoute, isLocalProvider, isPlan, modelName, providerName } from './providers';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { estimate, unpricedApi, type WorkbenchState } from './state.svelte';
   import { settingsCopy } from './settingsCopy';
@@ -25,7 +25,7 @@
   let unpriced = $derived(job ? Boolean(job.budget?.priced_only) : unpricedApi(kept ?? wb.checked, slowOffered && slow));
   // Another check starts the row over; a changed choice of what to leave out only changes its numbers.
   let subject = $derived(job?.id ?? (wb.checked && wb.checkId));
-  let quota = $derived(model?.startsWith(`${chatgptProvider}/`) || model?.startsWith('openai-codex/'));
+  let quota = $derived(Boolean(model && isPlan(model)));
   let pending = $derived(!job && wb.checked ? wb.checked.pending : null);
   let hasDestination = $derived(Boolean(wb.webOrigin && !(job ? job.is_example || job.is_mock || job.is_map : wb.example || wb.selectedInstance?.map)));
   // A pack known by no name, such as a vanilla game folder, is never published.

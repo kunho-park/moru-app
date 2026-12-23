@@ -1,12 +1,12 @@
 <script lang="ts">
   import { ArrowLeft, ArrowRight, Check, Plus, RefreshCw } from '@lucide/svelte';
   import { onMount, tick, untrack } from 'svelte';
-  import { ChatGptConnection } from './chatgpt.svelte';
-  import { errorDetail, type ModelRole, type Settings } from './ipc';
+  import type { ModelRole, Settings } from './ipc';
   import ModelEfforts from './ModelEfforts.svelte';
   import { effortPatch, selectedEfforts, unavailableEffort, type EffortChoice, type EffortDrafts } from './modelEfforts';
   import Notice from './Notice.svelte';
-  import { canAssignModel, chatgptProvider, isLocalModel, isLocalProvider, localProviders, modelName, providerName, providerNames } from './providers';
+  import { PlanConnections } from './plans.svelte';
+  import { chatgptProvider, isLocalModel, isLocalProvider, isPlan, localProviders, modelName, planProviders, providerName, providerNames, recommendedFor } from './providers';
   import { fallbacksFor } from './roleChains';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { SetupCatalog } from './setupCatalog.svelte';
@@ -19,7 +19,7 @@
 
   let { wb }: { wb: WorkbenchState } = $props();
   const headingId = $props.id();
-  const chatgpt = untrack(() => new ChatGptConnection(wb.client));
+  const plans = untrack(() => new PlanConnections(wb.client));
   const catalog = untrack(() => new SetupCatalog(wb.client));
   const initial = untrack(() => wb.settings?.translate_model.split('/')[0] ?? '');
   let selected = $state(providerNames.has(initial) ? initial : '');
@@ -28,9 +28,10 @@
   let scroll = $state<HTMLDivElement>();
   let lead = $state(untrack(() => wb.settings?.lead_model ?? ''));
   let translation = $state(untrack(() => wb.settings?.translate_model ?? ''));
+  let offered = $state('');
   // Only a first setup fills the roles it does not ask for: reopened, it leaves them as they are.
   const firstRun = untrack(() => !wb.settings?.translate_model);
-  /** What 균형 filled in this setup: saving again here decides those roles anew. */
+  /** What this setup filled in by itself: saving again here decides those roles anew. */
   let filled: ModelRole[] = [];
   let effortEdits = $state<EffortDrafts>({});
   let source = $state<'example' | 'own'>(untrack(() => wb.folder && !wb.example ? 'own' : 'example'));
@@ -38,7 +39,7 @@
   let labels = $derived([wb.text.connection, copy.login, wb.text.models, wb.text.firstTranslation]);
   let provider = $derived.by(() => {
     if (selected) return selected;
-    if (chatgpt.account === 'connected') return chatgptProvider;
+    for (const [id] of planProviders) if (plans.of(id)?.account === 'connected') return id;
     for (const [id] of localProviders) {
       const probe = catalog.states.get(id);
       if (probe?.state === 'ready' && probe.models.length) return id;
@@ -49,27 +50,29 @@
   // A local runner has nothing to sign in to, so its setup skips the login step.
   let needsLogin = $derived(!isLocalProvider(provider));
   let stages = $derived(labels.map((label, index) => ({ label, index })).filter(({ index }) => index !== 1 || needsLogin));
-  let title = $derived(step !== 1 ? labels[step] : provider === chatgptProvider ? `ChatGPT · ${copy.login}` : `${name} · ${wb.text.apiKey}`);
-  // On the ChatGPT login step, its sign-in button is the screen's one primary action.
-  let signInFirst = $derived(step === 1 && provider === chatgptProvider && !chatgpt.action &&
-    (chatgpt.account === 'signed_out' || chatgpt.account === 'needs_consent'));
-  let refreshing = $derived(localProviders.some(([id]) => catalog.states.get(id)?.state === 'checking') || (!chatgpt.account && !chatgpt.accountError));
+  let title = $derived(step !== 1 ? labels[step] : isPlan(provider) ? `${name} · ${copy.login}` : `${name} · ${wb.text.apiKey}`);
+  // On a ChatGPT login step, its sign-in button is the screen's one primary action.
+  let signInFirst = $derived.by(() => {
+    const plan = plans.of(provider);
+    return step === 1 && !!plan && !plan.action && (plan.account === 'signed_out' || plan.account === 'needs_consent' || plan.account === 'expired');
+  });
+  let refreshing = $derived(localProviders.some(([id]) => catalog.states.get(id)?.state === 'checking') ||
+    [plans.chatgpt, plans.codex].some(plan => !plan.account && !plan.accountError));
   let selectedIds = $derived([translation, lead]);
   function listed(id: string) {
-    const source = id.split('/', 1)[0]!;
-    if (source === chatgptProvider) return chatgpt.models?.find(item => item.id === id);
-    const probe = catalog.states.get(source);
+    if (isPlan(id)) return plans.find(id);
+    const probe = catalog.states.get(id.split('/', 1)[0]!);
     return probe?.state === 'ready' ? probe.models.find(item => item.id === id) : undefined;
   }
   // Local list endpoints may return names only; exact-model facts carry the runtime capabilities.
   const listedLevels = (id: string) => isLocalProvider(id.split('/', 1)[0]!) ? undefined : listed(id)?.efforts;
   const facts = selectedModelFacts(untrack(() => wb.client), () => step === 2 ? selectedIds.filter(id => id && !listedLevels(id)) : []);
-  const lookingUp = (id: string) => id.startsWith(`${chatgptProvider}/`) ? chatgpt.catalog.state === 'loading' : !listedLevels(id) && facts.loading;
+  const lookingUp = (id: string) => isPlan(id) ? plans.loading(id) : !listedLevels(id) && facts.loading;
   const named = (id: string) => modelName(id, listed(id) ?? facts.find(id));
   let savedEfforts: Settings['model_efforts'] = $derived(wb.settings?.model_efforts ?? {});
   let effortRows = $derived(selectedEfforts(selectedIds, savedEfforts, effortEdits, id => listedLevels(id) ?? facts.find(id)?.efforts));
   let effortChanges = $derived(effortPatch(savedEfforts, effortRows));
-  let canSave = $derived(!!translation && canAssignModel(translation, chatgpt.models) && canAssignModel(lead, chatgpt.models) && !effortRows.some(unavailableEffort));
+  let canSave = $derived(!!translation && plans.canAssign(translation) && plans.canAssign(lead) && !effortRows.some(unavailableEffort));
   function editEffort(id: string, value: EffortChoice) {
     if (value === (savedEfforts[id] ?? '')) delete effortEdits[id];
     else effortEdits[id] = value;
@@ -77,18 +80,27 @@
   let busy = $derived(wb.attaching || wb.scanning || wb.savingSettings);
   let mounted = true;
   onMount(() => {
-    const stop = chatgpt.mount();
+    const stop = plans.mount();
     for (const [id] of localProviders) void catalog.load(id);
     return () => { mounted = false; stop(); catalog.close(); };
   });
 
   function refresh() {
     for (const [id] of localProviders) void catalog.load(id, true);
-    void chatgpt.refresh();
+    plans.refresh();
   }
   function choose(id: string) {
     if (id !== provider && !translation.startsWith(`${id}/`)) translation = wb.settings?.translate_model.startsWith(`${id}/`) ? wb.settings.translate_model : '';
+    // A chat model the step itself filled in goes with the provider it was suggested for.
+    if (id !== provider && offered && lead === offered) lead = offered = '';
     selected = id;
+  }
+  /** On a first setup, the model moru suggests for reviews among the translation model's provider's. */
+  function suggestedReview(): string | undefined {
+    if (!firstRun || (wb.settings?.review_model && !filled.includes('review_model'))) return;
+    const source = translation.split('/', 1)[0]!;
+    const probe = catalog.states.get(source);
+    return recommendedFor(plans.of(source)?.models ?? (probe?.state === 'ready' ? probe.models : []), 'review_model')?.id;
   }
   async function go(next: number) {
     if (busy || step === next) return;
@@ -107,28 +119,31 @@
   async function saveModels() {
     if (!canSave || busy || !wb.settings || !effortChanges) return;
     const settings = wb.settings;
-    const cleared: Partial<Record<ModelRole, string>> = Object.fromEntries(filled.map(role => [role, '']));
+    const review = suggestedReview();
+    const roles: Partial<Record<ModelRole, string>> = {
+      lead_model: lead, translate_model: translation, ...Object.fromEntries(filled.map(role => [role, ''])), ...(review && { review_model: review }),
+    };
     try {
-      if (lead !== settings.lead_model || translation !== settings.translate_model || effortChanges.model_efforts || filled.length) {
+      if (lead !== settings.lead_model || translation !== settings.translate_model || effortChanges.model_efforts || filled.length || review) {
         await wb.saveSettingsPatch({
-          lead_model: lead, translate_model: translation, ...cleared, ...effortChanges,
+          ...roles, ...effortChanges,
           // As in settings, a role's fallbacks stay on its model's side and never repeat it.
-          fallbacks: fallbacksFor(settings.fallbacks, { lead_model: lead, translate_model: translation, ...cleared }),
+          fallbacks: fallbacksFor(settings.fallbacks, roles),
         });
         effortEdits = {};
       }
+      filled = review ? ['review_model'] : [];
       // Setup asks only for chat and translation; 균형 fills the roles still empty, but never sends
       // work a local model would do to a provider: terms and review follow translation, summaries chat.
       const fill = !firstRun ? [] : (['terms_model', 'review_model', 'review_merge_model', 'summarize_model'] as const)
         .filter(role => !wb.settings?.[role] && (role === 'summarize_model' ? !!lead && !isLocalModel(lead) : !isLocalModel(translation)));
-      filled = [];
       if (fill.length) {
         const result = await wb.client.call('apply_model_preset', { preset: { built_in: 'balanced' }, roles: [...fill] });
         wb.settings = result.settings;
-        filled = fill.filter(role => !result.kept.includes(role));
+        filled.push(...fill.filter(role => !result.kept.includes(role)));
       }
       if (mounted) await go(3);
-    } catch (error) { wb.notice = { title: 'error', detail: errorDetail(error) }; }
+    } catch (error) { wb.notify('error', error); }
   }
   async function checkPack() {
     if (busy || (source === 'own' && (!wb.folder || wb.example))) return;
@@ -160,12 +175,12 @@
       <h1 id={headingId} tabindex="-1" bind:this={heading}>{title}</h1>
       {#if wb.notice}<Notice text={wb.text} notice={wb.notice} dismiss={() => (wb.notice = null)} />{/if}
       {#if step === 0}
-        <SetupConnections {wb} {provider} {chatgpt} {catalog} {choose} login={() => go(1)} />
+        <SetupConnections {wb} {provider} {plans} {catalog} {choose} login={() => go(1)} />
       {:else if step === 1}
-        <SetupLogin {wb} {provider} {chatgpt} {catalog} />
+        <SetupLogin {wb} {provider} {plans} {catalog} {choose} />
       {:else if step === 2}
         <ModelEfforts {wb} rows={effortRows} loading={lookingUp} name={named} disabled={busy} choose={editEffort} />
-        <SetupModels {wb} {provider} {chatgpt} {catalog} bind:lead bind:translation disabled={busy} />
+        <SetupModels {wb} {provider} {plans} {catalog} bind:lead bind:translation bind:offered disabled={busy} />
       {:else}
         <SetupFirst {wb} bind:source />
       {/if}

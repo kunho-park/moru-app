@@ -8,6 +8,8 @@
 //! transport, live steering, turn-state and client-metadata telemetry, zstd
 //! request compression and Responses Lite.
 
+use std::time::Duration;
+
 use base64::Engine;
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
@@ -16,6 +18,7 @@ use super::openai_compat::OpenAiCompat;
 use super::openai_responses::{convert_input, prompt_cache_key};
 use super::{Prepared, WireRequest, clamp_effort, schema};
 use crate::http::{Failure, parse_error_body};
+use crate::retry::Flag;
 use crate::types::{Effort, ToolChoice};
 
 const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
@@ -25,6 +28,7 @@ const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const CODEX_CLIENT_VERSION: &str = "0.172.0";
 pub(crate) const ORIGINATOR: &str = "moru";
 const BASE_INSTRUCTIONS_KIND: &str = "model.base_instructions";
+const MODELS_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// `…/codex/responses` for any spelling of the base URL.
 pub fn responses_url(base_url: &str) -> String {
@@ -41,6 +45,45 @@ pub fn responses_url(base_url: &str) -> String {
     } else {
         format!("{normalized}/codex/responses")
     }
+}
+
+/// The models an account may call, as the backend lists them: `{"models":
+/// [{slug, display_name, visibility, supported_reasoning_levels, …}]}`. It
+/// refuses any other model, so this list and not the catalog decides what a
+/// plan can use.
+pub async fn list_models(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+) -> Result<Value, Failure> {
+    let responses = responses_url(base_url);
+    let url = format!(
+        "{}models?client_version={CODEX_CLIENT_VERSION}",
+        responses.trim_end_matches("responses")
+    );
+    let mut request = http
+        .get(url)
+        .bearer_auth(token)
+        .header("originator", ORIGINATOR)
+        .header("version", CODEX_CLIENT_VERSION)
+        .header("accept", "application/json")
+        .timeout(MODELS_TIMEOUT);
+    if let Some(account) = account_id(token) {
+        request = request.header("chatgpt-account-id", account);
+    }
+    let unreachable = |error: reqwest::Error| Failure {
+        flags: Flag::TRANSIENT,
+        ..crate::client::transport_failure(&error)
+    };
+    let response = request.send().await.map_err(unreachable)?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.text().await.map_err(unreachable)?;
+    if !status.is_success() {
+        return Err(http_failure(status.as_u16(), &headers, &body));
+    }
+    serde_json::from_str(&body)
+        .map_err(|error| Failure::new(format!("the Codex model list is not JSON: {error}")))
 }
 
 /// The ChatGPT account id inside a Codex access token (a JWT).
@@ -193,7 +236,22 @@ pub(crate) fn build(prepared: &Prepared<'_>) -> Result<WireRequest, Failure> {
     Ok(wire)
 }
 
+/// Milliseconds until the limit `error` reports reopens: the wait it states,
+/// or the instant it names on the clock of the server that answered with
+/// `headers`.
+pub fn reset_wait_ms(error: &Value, headers: &HeaderMap) -> Option<u64> {
+    let number = |key: &str| error.get(key).and_then(Value::as_f64);
+    number("resets_in_seconds")
+        .map(|seconds| seconds * 1000.0)
+        .or_else(|| {
+            number("resets_at").map(|at| at * 1000.0 - crate::retry::server_now_ms(headers) as f64)
+        })
+        .filter(|ms| *ms > 0.0)
+        .map(|ms| ms.ceil() as u64)
+}
+
 /// omp `parseCodexError`: plan-limit and rate-limit bodies get plain words.
+/// moru also keeps the exact wait, so a job can go on once a limit reopens.
 pub(crate) fn http_failure(status: u16, headers: &HeaderMap, body: &str) -> Failure {
     let parsed: Option<Value> = serde_json::from_str(body).ok();
     let error = parsed
@@ -212,14 +270,17 @@ pub(crate) fn http_failure(status: u16, headers: &HeaderMap, body: &str) -> Fail
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<f64>().ok())
     };
-    let minutes_until = |resets_at: Option<f64>| {
-        resets_at.map(|at| {
-            ((at * 1000.0 - crate::cost::now_ms() as f64) / 60_000.0)
-                .round()
-                .max(0.0) as i64
-        })
+    let now = crate::retry::server_now_ms(headers);
+    let until = |at: f64| Some(at * 1000.0 - now as f64).filter(|ms| *ms > 0.0);
+    // Rounded down: the exact wait follows, and a reader takes the longest.
+    let minutes = |wait: Option<u64>| {
+        wait.map(|ms| ms / 60_000)
+            .filter(|minutes| *minutes > 0)
+            .map(|minutes| format!(" Try again in ~{minutes} min."))
+            .unwrap_or_default()
     };
-    let error_resets_at = error.get("resets_at").and_then(Value::as_f64);
+    let stated = reset_wait_ms(&error, headers);
+    let mut wait = None;
     let mut friendly = None;
     if let Some(code) = &code {
         let lower = code.to_lowercase();
@@ -229,17 +290,16 @@ pub(crate) fn http_failure(status: u16, headers: &HeaderMap, body: &str) -> Fail
                 .and_then(Value::as_str)
                 .map(|plan| format!(" ({} plan)", plan.to_lowercase()))
                 .unwrap_or_default();
-            let resets = error_resets_at
-                .or_else(|| header_number("x-codex-primary-reset-at"))
-                .or_else(|| header_number("x-codex-secondary-reset-at"));
-            let when = minutes_until(resets)
-                .map(|minutes| format!(" Try again in ~{minutes} min."))
-                .unwrap_or_default();
-            friendly = Some(
-                format!("You have hit your ChatGPT usage limit{plan}.{when}")
-                    .trim()
-                    .to_owned(),
-            );
+            wait = stated.or_else(|| {
+                header_number("x-codex-primary-reset-at")
+                    .or_else(|| header_number("x-codex-secondary-reset-at"))
+                    .and_then(until)
+                    .map(|ms| ms.ceil() as u64)
+            });
+            friendly = Some(format!(
+                "You have hit your ChatGPT usage limit{plan}.{}",
+                minutes(wait)
+            ));
         }
     }
     if friendly.is_none()
@@ -256,17 +316,11 @@ pub(crate) fn http_failure(status: u16, headers: &HeaderMap, body: &str) -> Fail
                     .is_some_and(|used| used >= 100.0)
             })
             .filter_map(|window| header_number(&format!("x-codex-{window}-reset-at")))
-            .fold(None, |max: Option<f64>, at| {
-                Some(max.map_or(at, |max| max.max(at)))
-            });
-        let when = minutes_until(error_resets_at.or(exhausted))
-            .map(|minutes| format!(" Try again in ~{minutes} min."))
-            .unwrap_or_default();
-        friendly = Some(
-            format!("ChatGPT rate limit exceeded.{when}")
-                .trim()
-                .to_owned(),
-        );
+            .filter_map(until)
+            .reduce(f64::max)
+            .map(|ms| ms.ceil() as u64);
+        wait = stated.or(exhausted);
+        friendly = Some(format!("ChatGPT rate limit exceeded.{}", minutes(wait)));
     }
     let message = friendly
         .or_else(|| {
@@ -275,9 +329,14 @@ pub(crate) fn http_failure(status: u16, headers: &HeaderMap, body: &str) -> Fail
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         })
+        // What the backend answers before a request reaches the model.
+        .or_else(|| Some(parsed.as_ref()?.get("detail")?.as_str()?.to_owned()))
         .or_else(|| parse_error_body(body).map(|parsed| parsed.core))
         .unwrap_or_else(|| "Request failed".to_owned());
-    let message = crate::retry::append_retry_after_hint(&message, headers);
+    let message = match wait {
+        Some(ms) => crate::retry::with_retry_after(message, ms),
+        None => crate::retry::append_retry_after_hint(&message, headers),
+    };
     Failure::http(status, message, code)
 }
 
@@ -303,4 +362,82 @@ fn codex_tool(tool: &crate::types::Tool) -> Value {
         }
     }
     Value::Object(wire)
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::header::HeaderValue;
+
+    use super::*;
+    use crate::retry::extract_retry_hint;
+
+    /// The wait a job reads back out of a failure's text.
+    fn wait(message: &str) -> Option<u64> {
+        extract_retry_hint(None, Some(message), None)
+    }
+
+    #[test]
+    fn a_usage_limit_keeps_the_exact_wait_it_states() {
+        let failure = http_failure(
+            429,
+            &HeaderMap::new(),
+            r#"{"error":{"type":"usage_limit_reached","message":"x","plan_type":"Plus","resets_in_seconds":4981}}"#,
+        );
+        assert!(failure.message.contains("usage limit (plus plan)"));
+        assert_eq!(wait(&failure.message), Some(4_981_000));
+        assert_eq!(failure.code.as_deref(), Some("usage_limit_reached"));
+    }
+
+    #[test]
+    fn a_reset_instant_is_measured_on_the_servers_clock() {
+        // This computer's clock is years away from the server's.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "date",
+            HeaderValue::from_static("Sun, 17 Mar 2030 17:46:40 GMT"),
+        );
+        let body = r#"{"error":{"type":"usage_limit_reached","resets_at":1900005377}}"#;
+        assert_eq!(
+            wait(&http_failure(429, &headers, body).message),
+            Some(5_377_000)
+        );
+        // The windows' own headers say when a body does not.
+        headers.insert(
+            "x-codex-primary-reset-at",
+            HeaderValue::from_static("1900000090"),
+        );
+        let body = r#"{"error":{"type":"usage_limit_reached"}}"#;
+        assert_eq!(
+            wait(&http_failure(429, &headers, body).message),
+            Some(90_000)
+        );
+        // A limit that already reopened names no wait.
+        let body = r#"{"error":{"type":"usage_limit_reached","resets_at":1899999999}}"#;
+        headers.remove("x-codex-primary-reset-at");
+        assert_eq!(wait(&http_failure(429, &headers, body).message), None);
+    }
+
+    #[test]
+    fn a_limit_reported_mid_stream_keeps_its_wait_too() {
+        let event = json!({"type": "error", "error": {
+            "type": "usage_limit_reached", "message": "The usage limit has been reached",
+            "resets_in_seconds": 7200,
+        }});
+        let message = super::super::openai_responses::codex_failure_message(&event);
+        assert!(message.contains("usage limit has been reached (code=usage_limit_reached)"));
+        assert_eq!(wait(&message), Some(7_200_000));
+    }
+
+    #[test]
+    fn a_refusal_before_the_model_reads_as_its_own_words() {
+        let failure = http_failure(
+            401,
+            &HeaderMap::new(),
+            r#"{"detail":"Could not parse your authentication token."}"#,
+        );
+        assert_eq!(
+            failure.message,
+            "Could not parse your authentication token."
+        );
+    }
 }

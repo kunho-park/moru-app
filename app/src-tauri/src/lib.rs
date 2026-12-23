@@ -3,6 +3,7 @@
 mod apply;
 mod chat;
 mod chatgpt;
+mod codex;
 mod existing;
 mod jobs;
 mod launchers;
@@ -13,6 +14,7 @@ mod picture_models;
 mod pictures;
 mod prompts;
 mod review_actions;
+mod signin;
 mod slow;
 mod toolbox;
 mod translation_defaults;
@@ -39,6 +41,7 @@ use uuid::Uuid;
 pub use apply::{Applied, ApplyOutcome, ApplyState, GameState, UndoOutcome};
 pub use chat::{ChatEvent, ChatResult, ToolReply};
 pub use chatgpt::{ChatGptAccount, ChatGptProfile};
+pub use codex::{CodexAccount, CodexStep};
 pub use existing::ExistingTranslation;
 pub use jobs::{
     AutoEvent, ExportResult, JobDeletion, JobEvent, JobResult, JobScope, PreviousPreview,
@@ -113,6 +116,8 @@ pub enum ToolPickKind {
 pub enum ProviderPage {
     AnthropicConsole,
     ChatgptUsage,
+    /// Where a [`CodexStep::Device`] code is entered.
+    CodexDevice,
     // Where a provider's API account is topped up, as its own docs or
     // errors link it: `<provider>_billing`.
     AnthropicBilling,
@@ -132,6 +137,7 @@ impl ProviderPage {
         match self {
             Self::AnthropicConsole => "https://platform.claude.com/settings/keys",
             Self::ChatgptUsage => "https://chatgpt.com/settings/usage",
+            Self::CodexDevice => "https://auth.openai.com/codex/device",
             Self::AnthropicBilling => "https://platform.claude.com/spending/billing",
             Self::DeepseekBilling => "https://platform.deepseek.com/top_up",
             Self::GoogleBilling => "https://aistudio.google.com/billing",
@@ -367,6 +373,7 @@ struct Inner {
     dialogs: Arc<tokio::sync::Mutex<()>>,
     model_transport: reqwest::Client,
     chatgpt: chatgpt::ChatGpt,
+    codex: codex::Codex,
     toolbox: toolbox::ToolboxState,
     /// Chat tool calls the window is running, and turns it may stop.
     chats: chat::Chats,
@@ -411,6 +418,7 @@ impl Workbench {
             data.clone(),
             model_transport.clone(),
         );
+        let codex = codex::Codex::new(!environment.portable(), &data, model_transport.clone());
         Ok(Self(Arc::new(Inner {
             data,
             environment,
@@ -433,6 +441,7 @@ impl Workbench {
             dialogs: Arc::new(tokio::sync::Mutex::new(())),
             model_transport,
             chatgpt,
+            codex,
             toolbox: Default::default(),
             chats: Default::default(),
         })))
@@ -487,11 +496,11 @@ impl Workbench {
     }
 
     pub async fn chatgpt_account(&self) -> Result<ChatGptAccount, String> {
-        self.0.chatgpt.account().await
+        Ok(self.0.chatgpt.account().await?)
     }
 
     pub async fn chatgpt_profiles(&self) -> Result<Vec<ChatGptProfile>, String> {
-        self.0.chatgpt.profiles().await
+        Ok(self.0.chatgpt.profiles().await?)
     }
 
     pub async fn chatgpt_login(
@@ -500,7 +509,8 @@ impl Workbench {
         profile: Option<String>,
         new_account: Option<bool>,
     ) -> Result<ChatGptAccount, String> {
-        self.0
+        Ok(self
+            .0
             .chatgpt
             .login(
                 self.0.shell.clone(),
@@ -508,15 +518,48 @@ impl Workbench {
                 profile,
                 new_account.unwrap_or(false),
             )
-            .await
+            .await?)
     }
 
     pub async fn chatgpt_cancel(&self, attempt_id: Uuid) -> Result<ChatGptAccount, String> {
-        self.0.chatgpt.cancel(attempt_id).await
+        Ok(self.0.chatgpt.cancel(attempt_id).await?)
     }
 
     pub async fn chatgpt_logout(&self) -> Result<ChatGptAccount, String> {
-        self.0.chatgpt.logout().await
+        Ok(self.0.chatgpt.logout().await?)
+    }
+
+    pub async fn codex_account(&self) -> Result<CodexAccount, String> {
+        Ok(self.0.codex.account().await?)
+    }
+
+    /// Sign in with ChatGPT the way Codex does: in the browser, or with a
+    /// code when `device` asks for one or the browser cannot come back.
+    pub async fn codex_login(
+        &self,
+        attempt_id: Uuid,
+        device: Option<bool>,
+        step: impl Fn(CodexStep) + Send + Sync + 'static,
+    ) -> Result<CodexAccount, String> {
+        let shell = self.0.shell.clone();
+        Ok(self
+            .0
+            .codex
+            .login(
+                move |url| shell.open_browser(&url),
+                Some(attempt_id),
+                device.unwrap_or(false),
+                step,
+            )
+            .await?)
+    }
+
+    pub async fn codex_cancel(&self, attempt_id: Uuid) -> Result<CodexAccount, String> {
+        Ok(self.0.codex.cancel(attempt_id).await?)
+    }
+
+    pub async fn codex_logout(&self) -> Result<CodexAccount, String> {
+        Ok(self.0.codex.logout().await?)
     }
 
     pub async fn open_provider_page(&self, page: ProviderPage) -> Result<(), String> {

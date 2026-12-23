@@ -12,9 +12,10 @@ use url::{Host, Url};
 
 use super::{CANCELLED, Emit, Fields, ToolStream, check_cancel, json_line};
 use crate::models::{
-    ApprovedClient, CHATGPT_PROVIDER, LOCALS, PUBLIC, rated, valid_key, valid_model_id,
+    ApprovedClient, LOCALS, PUBLIC, plan::is_plan_provider, rated, valid_key, valid_model_id,
 };
 use crate::prompts::{Lang, price};
+use crate::signin::plain;
 use crate::{Environment, Workbench};
 
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
@@ -42,7 +43,7 @@ pub(super) async fn run(
     let reasoning: Option<Effort> = fields.text("reasoning").map(str::parse).transpose()?;
     let requested_tokens = fields.number("max_tokens")?;
     let alternate = fields.text("base_url");
-    if provider == CHATGPT_PROVIDER {
+    if is_plan_provider(provider) {
         if alternate.is_some() {
             return Err("ChatGPT 요금제는 OpenAI의 공식 로그인·모델 주소에만 연결돼요.".into());
         }
@@ -103,7 +104,7 @@ pub(super) async fn run(
             return Err("별도 서버 주소를 사용할 때만 일회용 키를 입력해요. 기본 연결은 설정의 계정을 사용해요.".into());
         }
         let facts = wb.resolve_model(&id)?;
-        let max_tokens = if provider == CHATGPT_PROVIDER {
+        let max_tokens = if is_plan_provider(provider) {
             None
         } else {
             output_tokens(&facts, requested_tokens)?
@@ -364,7 +365,7 @@ async fn stream(
                 redact.as_deref(),
             )
         }
-        ApprovedClient::ChatGpt(_) => (model.stream(request), None),
+        ApprovedClient::ChatGpt(_) | ApprovedClient::Codex(_) => (model.stream(request), None),
     };
     let mut text = Redaction::new(key);
     let mut thought = Redaction::new(key);
@@ -408,7 +409,7 @@ async fn stream(
                 let raw = message
                     .error_message
                     .as_deref()
-                    .unwrap_or("모델 응답에 문제가 생겼어요.");
+                    .map_or("모델 응답에 문제가 생겼어요.", plain);
                 let safe =
                     key.map_or_else(|| raw.into(), |secret| raw.replace(secret, "<redacted>"));
                 let detail: String = safe

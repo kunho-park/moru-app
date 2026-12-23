@@ -57,10 +57,12 @@ impl Origin {
 }
 
 /// The model name to publish: the company that made the model, not the
-/// subscription CLI that happened to serve it.
+/// subscription that happened to serve it.
 pub fn public_model(model: &str) -> String {
-    const MAKERS: [(&str, &str); 7] = [
+    const MAKERS: [(&str, &str); 9] = [
         ("chatgpt/", "openai/"),
+        ("openai-codex/", "openai/"),
+        ("openai-codex-device/", "openai/"),
         ("codex/", "openai/"),
         ("codex@", "openai/"),
         ("claude-code/", "anthropic/"),
@@ -862,6 +864,8 @@ mod tests {
     fn publishes_models_under_their_maker() {
         assert_eq!(public_model("codex/gpt-5.6-terra"), "openai/gpt-5.6-terra");
         assert_eq!(public_model("codex@gpt-5.6"), "openai/gpt-5.6");
+        assert_eq!(public_model("chatgpt/gpt-6-luna"), "openai/gpt-6-luna");
+        assert_eq!(public_model("openai-codex/gpt-6-luna"), "openai/gpt-6-luna");
         assert_eq!(
             public_model("claude-code/claude-sonnet-4-6"),
             "anthropic/claude-sonnet-4-6"

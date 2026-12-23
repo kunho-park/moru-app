@@ -16,7 +16,7 @@ use moru_llm::{Model, cost::calculate_usage_cost};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::models::{is_chatgpt, is_local_provider, rated};
+use crate::models::{is_local_provider, plan::is_plan, rated};
 use crate::picture_models::vision_usage;
 use crate::prompts::{Lang, count, price, unpriced, usd};
 use crate::{
@@ -254,7 +254,7 @@ impl Workbench {
             return Err("Invalid vision model.".into());
         }
         let facts = self.resolve_model(&model)?;
-        if is_chatgpt(&facts) {
+        if is_plan(&facts) {
             return Err("Select an image-capable API or local model. Image analysis is not part of this app's ChatGPT connection.".into());
         }
         // Only spending asks: a local model reads the picture at once.

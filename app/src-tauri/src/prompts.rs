@@ -3,7 +3,7 @@
 
 use moru_llm::Model;
 
-use crate::models::{free_api, is_chatgpt, is_local_provider, rated};
+use crate::models::{free_api, is_local_provider, plan::is_plan, rated};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lang {
@@ -168,7 +168,7 @@ pub(crate) fn price(lang: Lang, model: &Model) -> String {
             .pick(["로컬 · $0", "Local · $0", "ローカル · $0", "本地 · $0"])
             .into();
     }
-    if is_chatgpt(model) {
+    if is_plan(model) {
         return lang
             .pick([
                 "ChatGPT 요금제",

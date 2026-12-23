@@ -12,6 +12,7 @@
     "allow-picture-list", "allow-picture-open", "allow-picture-analyze", "allow-picture-preview", "allow-picture-save",
     "allow-choose-map", "allow-export-map",
     "allow-chatgpt-account", "allow-chatgpt-profiles", "allow-chatgpt-login", "allow-chatgpt-cancel", "allow-chatgpt-logout", "allow-open-provider-page",
+    "allow-codex-account", "allow-codex-login", "allow-codex-cancel", "allow-codex-logout",
     "allow-toolbox-catalog", "allow-toolbox-pick", "allow-toolbox-run", "allow-toolbox-cancel", "allow-toolbox-save",
     "allow-open-tool-report-folder", "allow-model-facts", "allow-model-connections",
     "allow-apply-model-preset", "allow-save-model-preset", "allow-delete-model-preset",

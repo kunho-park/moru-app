@@ -17,11 +17,12 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use moru_llm::auth::rules::{AuthRule, Login, Refresh, RuleValue, auth_rule};
-use moru_llm::auth::secret::MemoryBackend;
+use moru_llm::auth::secret::{MemoryBackend, SecretBackend};
 use moru_llm::auth::{
     AuthError, AuthPrompt, AuthStore, KeySource, LoginOptions, OAuthCredentials, Pacing,
     SourceStatus, claude, pkce,
 };
+use moru_llm::wire::openai_codex;
 use moru_llm::{Event, Message, Request, Tool, UserContent};
 
 // --- a routing mock server
@@ -618,6 +619,273 @@ async fn two_processes_share_one_refresh() {
     assert_eq!(request["refresh_reason"], "proactive_expiry");
     let state = std::fs::read_to_string(first.state_path()).expect("state");
     assert!(!state.contains("lease"), "the lease is given back: {state}");
+}
+
+/// A login whose access token has run out.
+fn expired_codex(refresh: &str) -> OAuthCredentials {
+    OAuthCredentials {
+        access: codex_access("acct-codex", -60),
+        refresh: refresh.into(),
+        expires_ms: now_ms() - 60_000,
+        account_id: Some("acct-codex".into()),
+        email: Some("player@example.com".into()),
+        org_name: Some("plus".into()),
+        ..OAuthCredentials::default()
+    }
+}
+
+#[tokio::test]
+async fn a_refused_refresh_ends_the_login_and_is_asked_once() {
+    // What auth.openai.com answers for a dead refresh token.
+    let mock = Mock::start(|_, _| {
+        json_reply(
+            401,
+            json!({"error": {"message": "Could not validate your token.", "code": "token_expired"}}),
+        )
+    })
+    .await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let secrets = MemoryBackend::new();
+    let store = store(
+        dir.path(),
+        &secrets,
+        vec![rule_at("openai-codex", &mock.base)],
+    );
+    store
+        .store_login("openai-codex", &expired_codex("dead"))
+        .expect("store login");
+    for _ in 0..3 {
+        assert!(matches!(
+            store.access_token("openai-codex").await,
+            Err(AuthError::Expired { .. })
+        ));
+    }
+    assert_eq!(mock.requests("/oauth/token").len(), 1);
+    // Who was signed in stays known, so the app can ask that person again.
+    let meta = store
+        .login_meta("openai-codex")
+        .expect("readable")
+        .expect("still listed");
+    assert!(meta.refused);
+    assert_eq!(meta.email.as_deref(), Some("player@example.com"));
+
+    // Signing in again starts over.
+    let fresh = OAuthCredentials {
+        access: codex_access("acct-codex", 3600),
+        expires_ms: now_ms() + 3_600_000,
+        ..expired_codex("alive")
+    };
+    store
+        .store_login("openai-codex", &fresh)
+        .expect("store login");
+    assert_eq!(
+        store
+            .access_token("openai-codex")
+            .await
+            .expect("token")
+            .token,
+        fresh.access
+    );
+}
+
+#[tokio::test]
+async fn a_token_server_that_is_busy_does_not_end_the_login() {
+    let mock = Mock::start(|_, index| match index {
+        0 => json_reply(429, json!({"error": "slow down"})),
+        1 => json_reply(503, json!({})),
+        2 => Reply {
+            content_type: "text/html",
+            body: "<title>Attention Required! | Cloudflare</title>".into(),
+            ..json_reply(403, json!({}))
+        },
+        _ => json_reply(
+            200,
+            json!({"access_token": codex_access("acct-codex", 3600), "refresh_token": "next", "expires_in": 3600}),
+        ),
+    })
+    .await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = store(
+        dir.path(),
+        &MemoryBackend::new(),
+        vec![rule_at("openai-codex", &mock.base)],
+    );
+    store
+        .store_login("openai-codex", &expired_codex("alive"))
+        .expect("store login");
+    for status in [429, 503, 403] {
+        assert!(matches!(
+            store.access_token("openai-codex").await,
+            Err(AuthError::Http { status: Some(found), .. }) if found == status
+        ));
+    }
+    assert!(store.access_token("openai-codex").await.is_ok());
+}
+
+#[tokio::test]
+async fn signing_out_during_a_refresh_stays_signed_out() {
+    let mock = Mock::start(|_, _| Reply {
+        delay: Duration::from_millis(300),
+        ..json_reply(
+            200,
+            json!({"access_token": codex_access("acct-codex", 3600), "refresh_token": "next", "expires_in": 3600}),
+        )
+    })
+    .await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let secrets = MemoryBackend::new();
+    let store = store(
+        dir.path(),
+        &secrets,
+        vec![rule_at("openai-codex", &mock.base)],
+    );
+    store
+        .store_login("openai-codex", &expired_codex("alive"))
+        .expect("store login");
+    let waiting = tokio::spawn({
+        let store = store.clone();
+        async move { store.access_token("openai-codex").await }
+    });
+    while mock.requests("/oauth/token").is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(store.logout("openai-codex").expect("sign out"));
+    assert!(matches!(
+        waiting.await.expect("task"),
+        Err(AuthError::NotLoggedIn { .. })
+    ));
+    assert!(secrets.names().is_empty());
+    assert_eq!(store.login_meta("openai-codex").expect("readable"), None);
+}
+
+#[tokio::test]
+async fn a_token_refused_early_is_replaced_once_for_every_call_that_used_it() {
+    let next = codex_access("acct-codex", 7200);
+    let answer = next.clone();
+    let mock = Mock::start(move |_, _| {
+        json_reply(
+            200,
+            json!({"access_token": answer, "refresh_token": "next", "expires_in": 7200}),
+        )
+    })
+    .await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = store(
+        dir.path(),
+        &MemoryBackend::new(),
+        vec![rule_at("openai-codex", &mock.base)],
+    );
+    // Not run out by its own dates, but revoked.
+    let revoked = OAuthCredentials {
+        access: codex_access("acct-codex", 3600),
+        expires_ms: now_ms() + 3_600_000,
+        ..expired_codex("alive")
+    };
+    store
+        .store_login("openai-codex", &revoked)
+        .expect("store login");
+    let (first, second) = tokio::join!(
+        store.replaced("openai-codex", &revoked.access),
+        store.replaced("openai-codex", &revoked.access)
+    );
+    assert_eq!(first.expect("replaced").token, next);
+    assert_eq!(second.expect("replaced").token, next);
+    let refreshes = mock.requests("/oauth/token");
+    assert_eq!(refreshes.len(), 1);
+    assert_eq!(
+        refreshes[0].form()["refresh_reason"],
+        "unauthorized_recovery"
+    );
+}
+
+/// Counts what is read from the keychain behind it.
+#[derive(Clone, Default)]
+struct Counted(MemoryBackend, Arc<AtomicUsize>);
+
+impl SecretBackend for Counted {
+    fn get(&self, name: &str) -> Result<Option<String>, String> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.get(name)
+    }
+
+    fn set(&self, name: &str, value: &str) -> Result<(), String> {
+        self.0.set(name, value)
+    }
+
+    fn delete(&self, name: &str) -> Result<(), String> {
+        self.0.delete(name)
+    }
+}
+
+#[tokio::test]
+async fn the_keychain_is_read_again_only_after_the_login_changed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let keychain = Counted::default();
+    let open = || {
+        AuthStore::builder()
+            .secrets(keychain.clone())
+            .data_dir(dir.path())
+            .home(None)
+            .env(env(&[]))
+            .build()
+            .expect("store")
+    };
+    // Two windows of one app.
+    let (first, second) = (open(), open());
+    let login = |account: &str| OAuthCredentials {
+        access: codex_access(account, 3600),
+        expires_ms: now_ms() + 3_600_000,
+        ..OAuthCredentials::default()
+    };
+    let old = login("acct-old");
+    first.store_login("openai-codex", &old).expect("store");
+    for _ in 0..5 {
+        let token = second.access_token("openai-codex").await.expect("token");
+        assert_eq!(token.token, old.access);
+    }
+    assert_eq!(keychain.1.load(Ordering::SeqCst), 1);
+    let new = login("acct-new");
+    first.store_login("openai-codex", &new).expect("store");
+    let token = second.access_token("openai-codex").await.expect("token");
+    assert_eq!(token.token, new.access);
+    assert_eq!(keychain.1.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn codex_lists_the_accounts_own_models() {
+    let mock = Mock::start(|seen, index| match (seen.path.as_str(), index) {
+        ("/backend-api/codex/models", 0) => json_reply(
+            200,
+            json!({"models": [{"slug": "gpt-6-luna", "visibility": "list"}]}),
+        ),
+        ("/backend-api/codex/models", _) => {
+            json_reply(403, json!({"detail": "Workspace is not authorized."}))
+        }
+        _ => json_reply(404, json!({})),
+    })
+    .await;
+    let base = format!("{}/backend-api", mock.base);
+    let token = codex_access("acct-codex", 3600);
+    let http = reqwest::Client::new();
+    let list = openai_codex::list_models(&http, &base, &token)
+        .await
+        .expect("a list");
+    assert_eq!(list["models"][0]["slug"], "gpt-6-luna");
+    let sent = &mock.requests("/backend-api/codex/models")[0];
+    assert_eq!(sent.method, "GET");
+    assert!(sent.query.starts_with("client_version="));
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {token}").as_str())
+    );
+    assert_eq!(sent.header("chatgpt-account-id"), Some("acct-codex"));
+    assert_eq!(sent.header("originator"), Some("moru"));
+
+    let refused = openai_codex::list_models(&http, &base, &token)
+        .await
+        .expect_err("a refusal");
+    assert_eq!(refused.status, Some(403));
+    assert_eq!(refused.message, "Workspace is not authorized.");
 }
 
 const TOOL_STREAM: &str = concat!(

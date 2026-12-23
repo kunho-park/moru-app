@@ -8,9 +8,7 @@ mod tests;
 
 pub(crate) use inference::ChatGptClient;
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
@@ -19,24 +17,42 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
+use crate::signin::{Attempts, Cause, Completion, Login, Problem};
 use crate::{Shell, lock};
-use oauth::{CallbackResult, IdentityError, TokenError, TokenResponse};
-use store::Store;
+use oauth::{CallbackResult, IdentityError, Remote, TokenError, TokenResponse};
+use store::{STORE_ERROR, Store};
 
-const LOGIN_CANCELLED: &str =
+const NOT_ALLOWED: &str =
     "ChatGPT 로그인을 완료하지 않았어요. 사용 권한은 다시 로그인해서 설정할 수 있어요.";
-const LOGIN_REVOCATION_UNCONFIRMED: &str = "로그인 결과를 모루에 저장하지 않았어요. ChatGPT에서 권한이 해제됐는지는 확인하지 못했어요. ChatGPT 설정에서 모루 연결을 확인해 주세요.";
-const NEEDS_SIGN_IN: &str = "ChatGPT에 다시 로그인해 주세요.";
-const CONSENT_REQUIRED: &str = "ChatGPT 요금제 사용을 허용한 뒤 다시 시도해 주세요.";
-const WRONG_ACCOUNT: &str =
-    "다른 ChatGPT 계정으로 로그인했어요. 원래 계정을 선택하거나 새 계정으로 추가해 주세요.";
-const ACCOUNT_CHANGED: &str =
-    "ChatGPT 연결이 바뀌었어요. 사용할 계정을 확인하고 다시 시도해 주세요.";
-const STORE_FAILED: &str = "ChatGPT 연결 정보를 안전하게 저장하거나 읽을 수 없어요.";
-const SIGNING_OUT: &str = "ChatGPT에서 로그아웃 중이에요.";
-const SIGNING_IN: &str = "ChatGPT 로그인이 진행 중이에요. 먼저 로그인을 끝내거나 취소해 주세요.";
+const DENIED: Problem = Problem::new(Cause::Denied, NOT_ALLOWED);
+const LOGIN_CANCELLED: Problem = Problem::new(Cause::Cancelled, NOT_ALLOWED);
+const NO_BROWSER: Problem = Problem::new(
+    Cause::Browser,
+    "ChatGPT 로그인 페이지를 브라우저에서 열지 못했어요.",
+);
+const LOGIN_REVOCATION_UNCONFIRMED: Problem = Problem::new(
+    Cause::Unrevoked,
+    "로그인 결과를 모루에 저장하지 않았어요. ChatGPT에서 권한이 해제됐는지는 확인하지 못했어요. ChatGPT 설정에서 모루 연결을 확인해 주세요.",
+);
+const NEEDS_SIGN_IN: Problem = Problem::new(Cause::Expired, "ChatGPT에 다시 로그인해 주세요.");
+const CONSENT_REQUIRED: Problem = Problem::new(
+    Cause::Consent,
+    "ChatGPT 요금제 사용을 허용한 뒤 다시 시도해 주세요.",
+);
+const WRONG_ACCOUNT: Problem = Problem::new(
+    Cause::WrongAccount,
+    "다른 ChatGPT 계정으로 로그인했어요. 원래 계정을 선택하거나 새 계정으로 추가해 주세요.",
+);
+const ACCOUNT_CHANGED: Problem = Problem::new(
+    Cause::Changed,
+    "ChatGPT 연결이 바뀌었어요. 사용할 계정을 확인하고 다시 시도해 주세요.",
+);
+const SIGNING_OUT: Problem = Problem::new(Cause::Busy, "ChatGPT에서 로그아웃 중이에요.");
+const SIGNING_IN: Problem = Problem::new(
+    Cause::Busy,
+    "ChatGPT 로그인이 진행 중이에요. 먼저 로그인을 끝내거나 취소해 주세요.",
+);
 const MAX_PROFILES: usize = 24;
-const RECENT_CANCELS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,118 +76,43 @@ pub(crate) struct ChatGpt(Arc<Inner>);
 
 struct Inner {
     enabled: bool,
-    http: Client,
+    remote: Remote,
     data: PathBuf,
     secrets: Arc<dyn SecretBackend>,
-    attempts: StdMutex<LoginAttempts>,
+    attempts: StdMutex<Attempts<ChatGptAccount>>,
     state: Mutex<State>,
 }
 
 #[derive(Default)]
 struct State {
     loaded: Option<Loaded>,
-    logout: Option<Arc<Completion>>,
+    logout: Option<Arc<Completion<ChatGptAccount>>>,
 }
 
-#[derive(Default)]
-struct LoginAttempts {
-    active: Option<Arc<Login>>,
-    cancelled: VecDeque<Uuid>,
+type AccountResult = Result<ChatGptAccount, Problem>;
+
+/// When an answer came: on this computer's clock, which times what moru does
+/// next, and on the server's, which dates the answer.
+#[derive(Clone, Copy)]
+struct Arrival {
+    local: u64,
+    server: u64,
 }
 
-impl LoginAttempts {
-    fn cancel(&mut self, id: Uuid) -> Option<Arc<Login>> {
-        // Cancel and login are separate IPC requests and can arrive out of order.
-        if !self.cancelled.contains(&id) {
-            if self.cancelled.len() == RECENT_CANCELS {
-                self.cancelled.pop_front();
-            }
-            self.cancelled.push_back(id);
-        }
-        let login = self.active.as_ref().filter(|login| login.id == Some(id))?;
-        login.request_cancel();
-        Some(Arc::clone(login))
-    }
-}
-
-type AccountResult = Result<ChatGptAccount, String>;
-
-struct Completion(watch::Sender<Option<AccountResult>>);
-
-impl Completion {
-    fn new() -> Self {
-        Self(watch::Sender::new(None))
-    }
-
-    async fn wait(&self) -> AccountResult {
-        let mut result = self.0.subscribe();
-        let result = result
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| oauth::LOGIN_FAILED)?;
-        result
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| oauth::LOGIN_FAILED.to_owned())?
-    }
-
-    fn finish(&self, result: AccountResult) {
-        self.0.send_replace(Some(result));
-    }
-}
-
-const PENDING: u8 = 0;
-const CANCELLED: u8 = 1;
-const COMPLETING: u8 = 2;
-
-struct Login {
-    id: Option<Uuid>,
-    phase: AtomicU8,
-    cancel: watch::Sender<bool>,
-    completion: Completion,
-}
-
-impl Login {
-    fn new(id: Option<Uuid>) -> Self {
+impl Arrival {
+    fn of(response: &TokenResponse) -> Self {
+        let local = oauth::now();
         Self {
-            id,
-            phase: AtomicU8::new(PENDING),
-            cancel: watch::Sender::new(false),
-            completion: Completion::new(),
+            local,
+            server: response.served.unwrap_or(local),
         }
     }
 
-    fn cancelled(&self) -> bool {
-        self.phase.load(Ordering::Acquire) == CANCELLED
-    }
-
-    fn request_cancel(&self) {
-        if self
-            .phase
-            .compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.cancel.send_replace(true);
-        }
-    }
-
-    fn begin_completion(&self) -> bool {
-        self.phase
-            .compare_exchange(PENDING, COMPLETING, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
-    async fn wait_for_cancel(&self) {
-        let mut cancel = self.cancel.subscribe();
-        let _ = cancel.wait_for(|cancelled| *cancelled).await;
-    }
-}
-
-struct CancelOnDrop(Arc<Login>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.request_cancel();
+    /// An instant the server names, on this computer's clock.
+    fn here(self, instant: u64) -> u64 {
+        instant
+            .saturating_add(self.local)
+            .saturating_sub(self.server)
     }
 }
 
@@ -269,8 +210,21 @@ impl Session {
 #[derive(Clone, Serialize, Deserialize)]
 struct Rotation {
     id_token: Arc<str>,
+    /// On the server's clock, [`Arrival::server`].
     received: u64,
+    /// The same moment on this computer's, where they were told apart.
+    #[serde(default)]
+    local: Option<u64>,
     tokens: Tokens,
+}
+
+impl Rotation {
+    fn arrival(&self) -> Arrival {
+        Arrival {
+            local: self.local.unwrap_or(self.received),
+            server: self.received,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -286,14 +240,16 @@ struct Tokens {
 impl Tokens {
     fn read(
         response: TokenResponse,
-        received: u64,
+        arrival: Arrival,
         previous_scopes: &str,
     ) -> (Self, Option<Arc<str>>) {
-        let refresh_after = response.refresh_after();
+        let refresh_after = arrival.here(response.refresh_after());
         let tokens = Self {
             access: response.access_token.map(Arc::from),
             refresh: response.refresh_token,
-            expires: received.saturating_add(response.expires_in.unwrap_or_default()),
+            expires: arrival
+                .local
+                .saturating_add(response.expires_in.unwrap_or_default()),
             refresh_after,
             scopes: response.scope.unwrap_or_else(|| previous_scopes.to_owned()),
         };
@@ -326,13 +282,13 @@ impl Loaded {
         Arc::make_mut(&mut self.bundle)
     }
 
-    async fn flush(&mut self) -> Result<(), String> {
+    async fn flush(&mut self) -> Result<(), Problem> {
         if self.dirty {
             let store = Arc::clone(&self.store);
             let bundle = Arc::clone(&self.bundle);
             tokio::task::spawn_blocking(move || store.save(&bundle))
                 .await
-                .map_err(|_| STORE_FAILED)??;
+                .map_err(|_| STORE_ERROR)??;
             self.dirty = false;
         }
         Ok(())
@@ -427,28 +383,28 @@ enum LoginResult {
     Candidate(Box<Candidate>),
     Pending(PendingClient),
     ClearPending,
-    Failed(String),
+    Failed(Problem),
     Cancelled,
     RevocationUnconfirmed,
 }
 
 impl ChatGpt {
     pub(crate) fn new(enabled: bool, data: PathBuf, http: Client) -> Self {
-        Self::with_store(enabled, data, http, Arc::new(KeyringBackend))
+        Self::with_store(enabled, data, Remote::new(http), Arc::new(KeyringBackend))
     }
 
     fn with_store(
         enabled: bool,
         data: PathBuf,
-        http: Client,
+        remote: Remote,
         secrets: Arc<dyn SecretBackend>,
     ) -> Self {
         Self(Arc::new(Inner {
             enabled,
             data,
-            http,
+            remote,
             secrets,
-            attempts: StdMutex::new(LoginAttempts::default()),
+            attempts: StdMutex::default(),
             state: Mutex::new(State::default()),
         }))
     }
@@ -457,17 +413,17 @@ impl ChatGpt {
         self.0.enabled
     }
 
-    pub(super) fn http(&self) -> &Client {
-        &self.0.http
+    fn remote(&self) -> &Remote {
+        &self.0.remote
     }
 
-    async fn loaded<'a>(&self, state: &'a mut State) -> Result<&'a mut Loaded, String> {
+    async fn loaded<'a>(&self, state: &'a mut State) -> Result<&'a mut Loaded, Problem> {
         if state.loaded.is_none() {
             let data = self.0.data.clone();
             let secrets = Arc::clone(&self.0.secrets);
             let (store, bundle) = tokio::task::spawn_blocking(move || Store::open(&data, secrets))
                 .await
-                .map_err(|_| STORE_FAILED)??;
+                .map_err(|_| STORE_ERROR)??;
             let dirty = bundle.is_none();
             state.loaded = Some(Loaded {
                 store: Arc::new(store),
@@ -476,7 +432,7 @@ impl ChatGpt {
                 admission: None,
             });
         }
-        state.loaded.as_mut().ok_or(STORE_FAILED.into())
+        state.loaded.as_mut().ok_or(STORE_ERROR)
     }
 
     pub(crate) async fn account(&self) -> AccountResult {
@@ -498,7 +454,7 @@ impl ChatGpt {
         Ok(loaded.bundle.status())
     }
 
-    pub(crate) async fn profiles(&self) -> Result<Vec<ChatGptProfile>, String> {
+    pub(crate) async fn profiles(&self) -> Result<Vec<ChatGptProfile>, Problem> {
         if !self.configured() {
             return Ok(Vec::new());
         }
@@ -558,26 +514,23 @@ impl ChatGpt {
             .as_deref()
             .map(Uuid::parse_str)
             .transpose()
-            .map_err(|_| "저장된 ChatGPT 계정을 확인해 주세요.")?;
+            .map_err(|_| Problem::new(Cause::Failed, "저장된 ChatGPT 계정을 확인해 주세요."))?;
         if new_account && profile.is_some() {
-            return Err("새 ChatGPT 계정을 추가하려면 기존 계정 선택을 해제해 주세요.".into());
+            return Err(Problem::new(
+                Cause::Failed,
+                "새 ChatGPT 계정을 추가하려면 기존 계정 선택을 해제해 주세요.",
+            ));
         }
         let waiter = {
             let state = self.0.state.lock().await;
             if state.logout.is_some() {
-                return Err(SIGNING_OUT.into());
+                return Err(SIGNING_OUT);
             }
             let mut attempts = lock(&self.0.attempts);
             if attempts.active.is_some() {
                 return Ok(ChatGptAccount::SigningIn);
             }
-            if attempt_id.is_some_and(|id| attempts.cancelled.contains(&id)) {
-                None
-            } else {
-                let login = Arc::new(Login::new(attempt_id));
-                attempts.active = Some(Arc::clone(&login));
-                Some(CancelOnDrop(login))
-            }
+            attempts.start(attempt_id)
         };
         let Some(waiter) = waiter else {
             return self.account().await;
@@ -593,17 +546,17 @@ impl ChatGpt {
 
     async fn login_target(
         &self,
-        attempt: &Login,
+        attempt: &Login<ChatGptAccount>,
         profile: Option<Uuid>,
         new_account: bool,
-    ) -> Result<LoginTarget, String> {
+    ) -> Result<LoginTarget, Problem> {
         let mut state = self.0.state.lock().await;
         if attempt.cancelled() {
-            return Err(LOGIN_CANCELLED.into());
+            return Err(LOGIN_CANCELLED);
         }
         let loaded = self.loaded(&mut state).await?;
         if attempt.cancelled() {
-            return Err(LOGIN_CANCELLED.into());
+            return Err(LOGIN_CANCELLED);
         }
         // Persist the installation-specific host before its first authorization.
         loaded.flush().await?;
@@ -614,7 +567,10 @@ impl ChatGpt {
                     .profiles
                     .iter()
                     .find(|profile| profile.id == id)
-                    .ok_or("저장된 ChatGPT 계정을 찾지 못했어요.")?,
+                    .ok_or(Problem::new(
+                        Cause::Failed,
+                        "저장된 ChatGPT 계정을 찾지 못했어요.",
+                    ))?,
             ),
             (None, false) => bundle.active(),
             (None, true) => None,
@@ -634,7 +590,10 @@ impl ChatGpt {
             });
         }
         if bundle.profiles.len() >= MAX_PROFILES {
-            return Err("모루에 저장할 수 있는 ChatGPT 계정 수에 도달했어요.".into());
+            return Err(Problem::new(
+                Cause::Failed,
+                "모루에 저장할 수 있는 ChatGPT 계정 수에 도달했어요.",
+            ));
         }
         let pending = bundle
             .pending
@@ -653,7 +612,7 @@ impl ChatGpt {
 
     async fn sign_in(
         &self,
-        attempt: &Arc<Login>,
+        attempt: &Arc<Login<ChatGptAccount>>,
         launch: impl FnOnce(url::Url) -> Result<(), String> + Send + 'static,
         profile: Option<Uuid>,
         new_account: bool,
@@ -669,6 +628,7 @@ impl ChatGpt {
         // never an ID token or an email hint from a saved account.
         let hint = attempt.id.and(target.hint.as_deref());
         let auth = match oauth::Authorization::start(
+            self.remote(),
             target.host,
             target.client.as_deref(),
             hint,
@@ -677,7 +637,7 @@ impl ChatGpt {
         .await
         {
             Ok(auth) => auth,
-            Err(error) => return LoginResult::Failed(error.into()),
+            Err(error) => return LoginResult::Failed(error),
         };
         let oauth::Authorization {
             url,
@@ -701,9 +661,7 @@ impl ChatGpt {
                     _ = attempt.wait_for_cancel() => return LoginResult::Cancelled,
                     result = &mut opened, if opening => {
                         if !matches!(result, Ok(true)) {
-                            return LoginResult::Failed(
-                                "ChatGPT 로그인 페이지를 브라우저에서 열지 못했어요.".into(),
-                            );
+                            return LoginResult::Failed(NO_BROWSER);
                         }
                         opening = false;
                     }
@@ -713,8 +671,8 @@ impl ChatGpt {
         };
         let (code, client) = match result {
             Ok(CallbackResult::Code { code, client }) => (code, client),
-            Ok(CallbackResult::Denied) => return LoginResult::Failed(LOGIN_CANCELLED.into()),
-            Err(error) => return LoginResult::Failed(error.into()),
+            Ok(CallbackResult::Denied) => return LoginResult::Failed(DENIED),
+            Err(error) => return LoginResult::Failed(error),
         };
         if attempt.cancelled() {
             return LoginResult::Cancelled;
@@ -722,7 +680,7 @@ impl ChatGpt {
         // Once sent, wait for the bounded exchange even if cancellation wins.
         // A late renewable session is revoked; it can never become active.
         let response =
-            match oauth::exchange(self.http(), &client, &code, &redirect_uri, &verifier).await {
+            match oauth::exchange(self.remote(), &client, &code, &redirect_uri, &verifier).await {
                 Ok(response) => response,
                 Err(TokenError::InvalidCode) if target.profile.is_none() => {
                     return LoginResult::Pending(PendingClient {
@@ -736,16 +694,16 @@ impl ChatGpt {
                 {
                     return LoginResult::ClearPending;
                 }
-                Err(error) => return LoginResult::Failed(error.text().into()),
+                Err(error) => return LoginResult::Failed(error.into()),
             };
-        let received = oauth::now();
+        let arrival = Arrival::of(&response);
         let identity = if attempt.cancelled() {
             Err(IdentityError::Invalid)
         } else if let Some(token) = response.id_token.as_deref() {
             tokio::select! {
                 biased;
                 _ = attempt.wait_for_cancel() => Err(IdentityError::Invalid),
-                identity = oauth::verify(self.http(), token, &client, oauth::NonceProof::Initial(&nonce), received) => identity,
+                identity = oauth::verify(self.remote(), token, &client, oauth::NonceProof::Initial(&nonce), arrival.server) => identity,
             }
         } else {
             Err(IdentityError::Invalid)
@@ -758,23 +716,26 @@ impl ChatGpt {
             Ok(identity) => response
                 .validate(false)
                 .map(|()| identity)
-                .map_err(TokenError::text),
-            Err(IdentityError::Invalid) => Err(oauth::INVALID_IDENTITY),
-            Err(IdentityError::KeysUnavailable) => Err(TokenError::Temporary.text()),
+                .map_err(Problem::from),
+            // The server dated its own answer, so this computer's clock is to
+            // blame only when it did not.
+            Err(IdentityError::Untimely) if response.served.is_none() => Err(oauth::WRONG_CLOCK),
+            Err(IdentityError::Invalid | IdentityError::Untimely) => Err(oauth::INVALID_IDENTITY),
+            Err(IdentityError::KeysUnavailable) => Err(TokenError::Temporary.into()),
         };
         let identity = match validation {
             Ok(identity) => identity,
             Err(error) => {
                 let revoked =
-                    oauth::revoke(self.http(), &client, response.refresh_token.as_deref()).await;
+                    oauth::revoke(self.remote(), &client, response.refresh_token.as_deref()).await;
                 if attempt.cancelled() && !revoked {
                     return LoginResult::RevocationUnconfirmed;
                 }
-                return LoginResult::Failed(error.into());
+                return LoginResult::Failed(error);
             }
         };
-        let (tokens, Some(id_token)) = Tokens::read(response, received, "") else {
-            return LoginResult::Failed(oauth::INVALID_IDENTITY.into());
+        let (tokens, Some(id_token)) = Tokens::read(response, arrival, "") else {
+            return LoginResult::Failed(oauth::INVALID_IDENTITY);
         };
         LoginResult::Candidate(Box::new(Candidate {
             profile: target.profile,
@@ -782,7 +743,7 @@ impl ChatGpt {
             session: Session {
                 generation: Uuid::new_v4(),
                 id_token,
-                identity_expires: identity.expires,
+                identity_expires: arrival.here(identity.expires),
                 nonce,
                 tokens,
                 rotation: None,
@@ -791,15 +752,18 @@ impl ChatGpt {
         }))
     }
 
-    async fn finish_login(&self, attempt: &Login, outcome: LoginResult) {
+    async fn finish_login(&self, attempt: &Login<ChatGptAccount>, outcome: LoginResult) {
         let mut state = self.0.state.lock().await;
         let result = if !attempt.begin_completion() {
             let revoked = match outcome {
                 LoginResult::Candidate(candidate) => {
                     drop(state);
-                    let revoked =
-                        oauth::revoke(self.http(), &candidate.client, candidate.session.refresh())
-                            .await;
+                    let revoked = oauth::revoke(
+                        self.remote(),
+                        &candidate.client,
+                        candidate.session.refresh(),
+                    )
+                    .await;
                     state = self.0.state.lock().await;
                     revoked
                 }
@@ -812,7 +776,7 @@ impl ChatGpt {
                     .as_ref()
                     .map_or(ChatGptAccount::SignedOut, |loaded| loaded.bundle.status()))
             } else {
-                Err(LOGIN_REVOCATION_UNCONFIRMED.into())
+                Err(LOGIN_REVOCATION_UNCONFIRMED)
             }
         } else {
             match (outcome, state.loaded.as_mut()) {
@@ -824,19 +788,19 @@ impl ChatGpt {
                     loaded
                         .flush()
                         .await
-                        .and(Err(TokenError::InvalidCode.text().into()))
+                        .and(Err(TokenError::InvalidCode.into()))
                 }
                 (LoginResult::ClearPending, Some(loaded)) => {
                     loaded.change().pending = None;
                     loaded
                         .flush()
                         .await
-                        .and(Err(TokenError::InvalidClient.text().into()))
+                        .and(Err(TokenError::InvalidClient.into()))
                 }
-                (LoginResult::RevocationUnconfirmed, _) => Err(LOGIN_REVOCATION_UNCONFIRMED.into()),
+                (LoginResult::RevocationUnconfirmed, _) => Err(LOGIN_REVOCATION_UNCONFIRMED),
                 (LoginResult::Failed(error), _) => Err(error),
                 (LoginResult::Cancelled, _) => Ok(ChatGptAccount::SignedOut),
-                _ => Err(STORE_FAILED.into()),
+                _ => Err(STORE_ERROR),
             }
         };
         lock(&self.0.attempts).active = None;
@@ -848,12 +812,12 @@ impl ChatGpt {
         let bundle = loaded.change();
         if let Some(profile) = bundle.profiles.iter_mut().find(|profile| profile.id == id) {
             if profile.client != candidate.client || profile.subject != candidate.identity.subject {
-                return Err(WRONG_ACCOUNT.into());
+                return Err(WRONG_ACCOUNT);
             }
             profile.session = Some(candidate.session);
         } else {
             if candidate.profile.is_some() {
-                return Err(ACCOUNT_CHANGED.into());
+                return Err(ACCOUNT_CHANGED);
             }
             let label = candidate
                 .identity
@@ -899,7 +863,7 @@ impl ChatGpt {
             return logout.wait().await;
         }
         if lock(&self.0.attempts).active.is_some() {
-            return Err(SIGNING_IN.into());
+            return Err(SIGNING_IN);
         }
         if let Some(loaded) = &mut state.loaded {
             loaded.admission = None;
@@ -930,7 +894,7 @@ impl ChatGpt {
             return Ok(ChatGptAccount::SignedOut);
         };
         let id = active.id;
-        let revoked = oauth::revoke(self.http(), &active.client, session.refresh()).await;
+        let revoked = oauth::revoke(self.remote(), &active.client, session.refresh()).await;
         if let Some(profile) = loaded
             .change()
             .profiles
@@ -941,34 +905,34 @@ impl ChatGpt {
         }
         loaded.flush().await?;
         if !revoked {
-            return Err(oauth::REVOCATION_UNCONFIRMED.into());
+            return Err(oauth::REVOCATION_UNCONFIRMED);
         }
         Ok(ChatGptAccount::SignedOut)
     }
 
-    pub(super) async fn grant(&self) -> Result<Grant, String> {
+    pub(super) async fn grant(&self) -> Result<Grant, Problem> {
         self.request_grant(None).await
     }
 
-    pub(super) async fn grant_for(&self, generation: Uuid) -> Result<Grant, String> {
+    pub(super) async fn grant_for(&self, generation: Uuid) -> Result<Grant, Problem> {
         self.request_grant(Some(generation)).await
     }
 
-    async fn request_grant(&self, generation: Option<Uuid>) -> Result<Grant, String> {
+    async fn request_grant(&self, generation: Option<Uuid>) -> Result<Grant, Problem> {
         if !self.configured() {
-            return Err(NEEDS_SIGN_IN.into());
+            return Err(NEEDS_SIGN_IN);
         }
         // A cancelled caller does not abandon a possibly consumed refresh token.
         let this = self.clone();
         tokio::spawn(async move { this.prepare_grant(generation).await })
             .await
-            .map_err(|_| STORE_FAILED)?
+            .map_err(|_| STORE_ERROR)?
     }
 
-    async fn prepare_grant(&self, expected: Option<Uuid>) -> Result<Grant, String> {
+    async fn prepare_grant(&self, expected: Option<Uuid>) -> Result<Grant, Problem> {
         let mut state = self.0.state.lock().await;
         if state.logout.is_some() {
-            return Err(SIGNING_OUT.into());
+            return Err(SIGNING_OUT);
         }
         let loaded = self.loaded(&mut state).await?;
         let profile = loaded.bundle.active().ok_or(NEEDS_SIGN_IN)?;
@@ -976,10 +940,10 @@ impl ChatGpt {
         let session = profile.session.as_ref().ok_or(NEEDS_SIGN_IN)?;
         let generation = session.generation;
         if expected.is_some_and(|expected| expected != generation) {
-            return Err(ACCOUNT_CHANGED.into());
+            return Err(ACCOUNT_CHANGED);
         }
         if !session.tokens.can_invoke() {
-            return Err(CONSENT_REQUIRED.into());
+            return Err(CONSENT_REQUIRED);
         }
         loaded.flush().await?;
         self.finish_rotation(loaded, id).await?;
@@ -1000,10 +964,10 @@ impl ChatGpt {
             .and_then(|profile| profile.session.as_ref())
             .ok_or(NEEDS_SIGN_IN)?;
         if !session.tokens.can_invoke() {
-            return Err(CONSENT_REQUIRED.into());
+            return Err(CONSENT_REQUIRED);
         }
         if session.tokens.expires <= oauth::now() {
-            return Err(NEEDS_SIGN_IN.into());
+            return Err(NEEDS_SIGN_IN);
         }
         let token = Arc::clone(session.tokens.access.as_ref().ok_or(NEEDS_SIGN_IN)?);
         Ok(Grant {
@@ -1013,32 +977,37 @@ impl ChatGpt {
         })
     }
 
-    async fn refresh(&self, loaded: &mut Loaded, id: Uuid) -> Result<(), String> {
+    async fn refresh(&self, loaded: &mut Loaded, id: Uuid) -> Result<(), Problem> {
         let active = loaded.bundle.active().ok_or(NEEDS_SIGN_IN)?;
         let session = active.session.as_ref().ok_or(NEEDS_SIGN_IN)?;
         let generation = session.generation;
         let refresh = session.tokens.refresh.as_deref().ok_or(NEEDS_SIGN_IN)?;
-        let reply = match oauth::rotate(self.http(), &active.client, refresh).await {
+        let reply = match oauth::rotate(self.remote(), &active.client, refresh).await {
             Ok(reply) => reply,
             Err(TokenError::Unusable) => {
                 Self::clear(loaded, generation).await?;
-                return Err(TokenError::Unusable.text().into());
+                return Err(TokenError::Unusable.into());
             }
-            Err(error) => return Err(error.text().into()),
+            Err(error) => return Err(error.into()),
         };
-        let received = oauth::now();
+        let arrival = Arrival::of(&reply);
         if let Err(error) = reply.validate(true) {
-            let _ =
-                oauth::revoke(self.http(), &active.client, reply.refresh_token.as_deref()).await;
+            let _ = oauth::revoke(
+                self.remote(),
+                &active.client,
+                reply.refresh_token.as_deref(),
+            )
+            .await;
             Self::clear(loaded, generation).await?;
-            return Err(error.text().into());
+            return Err(error.into());
         }
-        let (tokens, identity) = Tokens::read(reply, received, &session.tokens.scopes);
+        let (tokens, identity) = Tokens::read(reply, arrival, &session.tokens.scopes);
         let session = Self::session_mut(loaded, id)?;
         if let Some(id_token) = identity {
             session.rotation = Some(Rotation {
                 id_token,
-                received,
+                received: arrival.server,
+                local: Some(arrival.local),
                 tokens,
             });
         } else {
@@ -1051,14 +1020,15 @@ impl ChatGpt {
         self.finish_rotation(loaded, id).await
     }
 
-    async fn finish_rotation(&self, loaded: &mut Loaded, id: Uuid) -> Result<(), String> {
+    async fn finish_rotation(&self, loaded: &mut Loaded, id: Uuid) -> Result<(), Problem> {
         let active = loaded.bundle.active().ok_or(NEEDS_SIGN_IN)?;
         let session = active.session.as_ref().ok_or(NEEDS_SIGN_IN)?;
         let Some(rotation) = &session.rotation else {
             return Ok(());
         };
+        let arrival = rotation.arrival();
         let verified = oauth::verify(
-            self.http(),
+            self.remote(),
             &rotation.id_token,
             &active.client,
             oauth::NonceProof::Refresh(&session.nonce),
@@ -1067,22 +1037,22 @@ impl ChatGpt {
         .await;
         let identity = match verified {
             Ok(identity) if identity.subject == active.subject => identity,
-            Err(IdentityError::KeysUnavailable) => return Err(TokenError::Temporary.text().into()),
+            Err(IdentityError::KeysUnavailable) => return Err(TokenError::Temporary.into()),
             _ => {
                 let generation = session.generation;
                 let _ = oauth::revoke(
-                    self.http(),
+                    self.remote(),
                     &active.client,
                     rotation.tokens.refresh.as_deref(),
                 )
                 .await;
                 Self::clear(loaded, generation).await?;
-                return Err(oauth::INVALID_IDENTITY.into());
+                return Err(oauth::INVALID_IDENTITY);
             }
         };
         let session = Self::session_mut(loaded, id)?;
         let rotation = session.rotation.take().ok_or(NEEDS_SIGN_IN)?;
-        session.identity_expires = identity.expires;
+        session.identity_expires = arrival.here(identity.expires);
         session.id_token = rotation.id_token;
         session.tokens = rotation.tokens;
         if !session.tokens.can_invoke() {
@@ -1091,17 +1061,17 @@ impl ChatGpt {
         loaded.flush().await
     }
 
-    fn session_mut(loaded: &mut Loaded, id: Uuid) -> Result<&mut Session, String> {
+    fn session_mut(loaded: &mut Loaded, id: Uuid) -> Result<&mut Session, Problem> {
         loaded
             .change()
             .profiles
             .iter_mut()
             .find(|profile| profile.id == id)
             .and_then(|profile| profile.session.as_mut())
-            .ok_or(NEEDS_SIGN_IN.into())
+            .ok_or(NEEDS_SIGN_IN)
     }
 
-    async fn clear(loaded: &mut Loaded, generation: Uuid) -> Result<(), String> {
+    async fn clear(loaded: &mut Loaded, generation: Uuid) -> Result<(), Problem> {
         if let Some(index) = loaded.bundle.profiles.iter().position(|profile| {
             profile
                 .session

@@ -133,6 +133,15 @@ enum Command {
         attempt_id: Uuid,
     },
     ChatgptLogout {},
+    CodexAccount {},
+    CodexLogin {
+        attempt_id: Uuid,
+        device: Option<bool>,
+    },
+    CodexCancel {
+        attempt_id: Uuid,
+    },
+    CodexLogout {},
     OpenProviderPage {
         page: ProviderPage,
     },
@@ -496,6 +505,17 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ),
         ChatgptCancel { attempt_id } => reply.finish(backend.chatgpt_cancel(attempt_id).await),
         ChatgptLogout {} => reply.finish(backend.chatgpt_logout().await),
+        CodexAccount {} => reply.finish(backend.codex_account().await),
+        CodexLogin { attempt_id, device } => {
+            let events = reply.clone();
+            reply.finish(
+                backend
+                    .codex_login(attempt_id, device, move |step| events.event(step))
+                    .await,
+            );
+        }
+        CodexCancel { attempt_id } => reply.finish(backend.codex_cancel(attempt_id).await),
+        CodexLogout {} => reply.finish(backend.codex_logout().await),
         OpenProviderPage { page } => reply.finish(backend.open_provider_page(page).await),
         ToolboxCatalog {} => reply.finish(Ok(backend.toolbox_catalog())),
         ToolboxPick {
@@ -921,6 +941,7 @@ async fn run() -> Result<(), String> {
                     | Command::SetJobConcurrency { .. }
                     | Command::ToolboxCancel { .. }
                     | Command::ChatgptCancel { .. }
+                    | Command::CodexCancel { .. }
                     | Command::CancelWebLogin { .. }
                     // The chat waits on these, holding a request of its own.
                     | Command::ChatReply { .. }

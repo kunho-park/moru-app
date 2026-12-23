@@ -1,11 +1,13 @@
 //! OpenAI's public desktop SIWC protocol: dynamic registration, PKCE, OIDC
 //! verification, refresh and revocation. No third-party identity is borrowed.
 
+use std::borrow::Cow;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use moru_llm::retry::server_time_ms;
 use reqwest::{Client, Response, StatusCode};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -19,15 +21,19 @@ use tokio::time::{sleep, timeout};
 use url::Url;
 use uuid::Uuid;
 
+use crate::signin::{Cause, Problem};
+
 pub(super) const DIRECT: &str = "chatgpt.tokens.use.direct";
 pub(super) const INVOKE: &str = "resource.invoke";
 const ISSUER: &str = "https://auth.openai.com";
 const RESOURCE: &str = "https://api.openai.com/v1";
-const DISCOVERY: &str = "https://auth.openai.com/.well-known/openid-configuration";
-const JWKS: &str = "https://auth.openai.com/.well-known/jwks.json";
-const AUTHORIZE: &str = "https://auth.openai.com/api/accounts/authorize";
-const TOKEN: &str = "https://auth.openai.com/api/accounts/oauth/token";
-const REVOCATION: &str = "https://auth.openai.com/api/accounts/oauth/revoke";
+const API: &str = "https://api.openai.com";
+// Paths on the issuer.
+const DISCOVERY: &str = "/.well-known/openid-configuration";
+const JWKS: &str = "/.well-known/jwks.json";
+const AUTHORIZE: &str = "/api/accounts/authorize";
+const TOKEN: &str = "/api/accounts/oauth/token";
+const REVOCATION: &str = "/api/accounts/oauth/revoke";
 const DYNAMIC: &str = "dynamic_agent_client";
 const SCOPE: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const CALLBACK: &str = "/auth/callback";
@@ -38,10 +44,65 @@ const MAX_REQUEST: usize = 8192;
 const MAX_BODY: usize = 256 * 1024;
 const MAX_TOKEN: usize = 16 * 1024;
 
-pub(super) const LOGIN_FAILED: &str = "ChatGPT 로그인을 마치지 못했어요. 다시 시도해 주세요.";
-pub(super) const INVALID_IDENTITY: &str =
-    "ChatGPT 계정 정보를 확인하지 못했어요. 다시 로그인해 주세요.";
-pub(super) const REVOCATION_UNCONFIRMED: &str = "이 기기에서는 로그아웃했어요. ChatGPT에서도 세션이 해제됐는지는 확인하지 못했어요. ChatGPT 설정에서 모루 연결을 확인해 주세요.";
+const LOGIN_FAILED: Problem = Problem::new(
+    Cause::Failed,
+    "ChatGPT 로그인을 마치지 못했어요. 다시 시도해 주세요.",
+);
+pub(super) const LOGIN_TIMED_OUT: Problem = Problem::new(
+    Cause::TimedOut,
+    "ChatGPT 로그인 시간이 지났어요. 모루에서 다시 시도해 주세요.",
+);
+pub(super) const INVALID_IDENTITY: Problem = Problem::new(
+    Cause::Unverified,
+    "ChatGPT 계정 정보를 확인하지 못했어요. 다시 로그인해 주세요.",
+);
+pub(super) const WRONG_CLOCK: Problem = Problem::new(
+    Cause::Clock,
+    "컴퓨터의 날짜와 시간이 맞지 않아 ChatGPT 로그인을 확인하지 못했어요. 시계를 맞추고 다시 로그인해 주세요.",
+);
+pub(super) const REVOCATION_UNCONFIRMED: Problem = Problem::new(
+    Cause::Unrevoked,
+    "이 기기에서는 로그아웃했어요. ChatGPT에서도 세션이 해제됐는지는 확인하지 못했어요. ChatGPT 설정에서 모루 연결을 확인해 주세요.",
+);
+
+/// OpenAI's two hosts and the client that reaches them.
+pub(super) struct Remote {
+    pub(super) http: Client,
+    issuer: Cow<'static, str>,
+    api: Cow<'static, str>,
+    /// How long the browser may take.
+    wait: Duration,
+}
+
+impl Remote {
+    pub(super) fn new(http: Client) -> Self {
+        Self {
+            http,
+            issuer: Cow::Borrowed(ISSUER),
+            api: Cow::Borrowed(API),
+            wait: CALLBACK_TIME,
+        }
+    }
+
+    /// Both hosts on one loopback server.
+    #[cfg(test)]
+    pub(super) fn at(http: Client, origin: &str, wait: Duration) -> Self {
+        Self {
+            http,
+            issuer: Cow::Owned(origin.to_owned()),
+            api: Cow::Owned(origin.to_owned()),
+            wait,
+        }
+    }
+
+    fn issuer(&self, path: &str) -> String {
+        format!("{}{path}", self.issuer)
+    }
+
+    pub(super) fn api(&self, path: &str) -> String {
+        format!("{}{path}", self.api)
+    }
+}
 
 pub(super) fn now() -> u64 {
     SystemTime::now()
@@ -50,7 +111,7 @@ pub(super) fn now() -> u64 {
         .as_secs()
 }
 
-fn random_nonce() -> Result<String, &'static str> {
+fn random_nonce() -> Result<String, Problem> {
     let mut bytes = [0; 32];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -68,11 +129,12 @@ pub(super) struct Authorization {
 
 impl Authorization {
     pub(super) async fn start(
+        remote: &Remote,
         host: Uuid,
         client: Option<&str>,
         id_hint: Option<&str>,
         consent: bool,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Problem> {
         let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|_| LOGIN_FAILED)?;
@@ -81,7 +143,7 @@ impl Authorization {
         let verifier = random_nonce()?;
         let nonce = random_nonce()?;
         let redirect_uri = format!("http://127.0.0.1:{port}{CALLBACK}");
-        let mut url = Url::parse(AUTHORIZE).map_err(|_| LOGIN_FAILED)?;
+        let mut url = Url::parse(&remote.issuer(AUTHORIZE)).map_err(|_| LOGIN_FAILED)?;
         let challenge = URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()));
         let host_id = format!("urn:uuid:{host}");
         {
@@ -112,6 +174,7 @@ impl Authorization {
             host: format!("127.0.0.1:{port}"),
             state,
             client: client.map(str::to_owned),
+            wait: remote.wait,
         };
         Ok(Self {
             url,
@@ -128,6 +191,7 @@ pub(super) struct Callback {
     host: String,
     state: String,
     client: Option<String>,
+    wait: Duration,
 }
 
 pub(super) enum CallbackResult {
@@ -136,13 +200,13 @@ pub(super) enum CallbackResult {
 }
 
 impl Callback {
-    pub(super) async fn wait(self) -> Result<CallbackResult, &'static str> {
-        timeout(CALLBACK_TIME, self.receive())
+    pub(super) async fn wait(self) -> Result<CallbackResult, Problem> {
+        timeout(self.wait, self.receive())
             .await
-            .map_err(|_| "ChatGPT 로그인 시간이 지났어요. 모루에서 다시 시도해 주세요.")?
+            .map_err(|_| LOGIN_TIMED_OUT)?
     }
 
-    async fn receive(self) -> Result<CallbackResult, &'static str> {
+    async fn receive(self) -> Result<CallbackResult, Problem> {
         loop {
             let (mut stream, _) = self.listener.accept().await.map_err(|_| LOGIN_FAILED)?;
             let result = timeout(
@@ -320,19 +384,31 @@ pub(super) enum TokenError {
     BadResponse,
 }
 
-impl TokenError {
-    pub(super) fn text(self) -> &'static str {
-        match self {
-            Self::Temporary => "ChatGPT에 연결할 수 없어요. 잠시 후 다시 시도해 주세요.",
-            Self::InvalidCode => "ChatGPT 로그인 코드가 만료됐어요. 모루에서 다시 로그인해 주세요.",
-            Self::Unusable => "ChatGPT 연결이 만료됐어요. 다시 로그인해 주세요.",
-            Self::InvalidClient => {
-                "이 ChatGPT 연결을 확인할 수 없어요. 새 계정을 추가하듯 다시 연결해 주세요."
-            }
-            Self::BadResponse => {
-                "ChatGPT에서 로그인 응답을 확인하지 못했어요. 다시 로그인해 주세요."
-            }
-        }
+impl From<TokenError> for Problem {
+    fn from(error: TokenError) -> Self {
+        let (cause, text) = match error {
+            TokenError::Temporary => (
+                Cause::Network,
+                "ChatGPT에 연결할 수 없어요. 잠시 후 다시 시도해 주세요.",
+            ),
+            TokenError::InvalidCode => (
+                Cause::TimedOut,
+                "ChatGPT 로그인 코드가 만료됐어요. 모루에서 다시 로그인해 주세요.",
+            ),
+            TokenError::Unusable => (
+                Cause::Expired,
+                "ChatGPT 연결이 만료됐어요. 다시 로그인해 주세요.",
+            ),
+            TokenError::InvalidClient => (
+                Cause::Unverified,
+                "이 ChatGPT 연결을 확인할 수 없어요. 새 계정을 추가하듯 다시 연결해 주세요.",
+            ),
+            TokenError::BadResponse => (
+                Cause::Unverified,
+                "ChatGPT에서 로그인 응답을 확인하지 못했어요. 다시 로그인해 주세요.",
+            ),
+        };
+        Problem::new(cause, text)
     }
 }
 
@@ -345,6 +421,9 @@ pub(super) struct TokenResponse {
     pub expires_in: Option<u64>,
     pub scope: Option<String>,
     earliest_refresh_at: Option<RefreshTime>,
+    /// When the server answered, on its own clock.
+    #[serde(skip)]
+    pub served: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -402,14 +481,14 @@ impl TokenResponse {
 }
 
 pub(super) async fn exchange(
-    http: &Client,
+    remote: &Remote,
     client: &str,
     code: &str,
     redirect: &str,
     verifier: &str,
 ) -> Result<TokenResponse, TokenError> {
     request_tokens(
-        http,
+        remote,
         &[
             ("grant_type", "authorization_code"),
             ("client_id", client),
@@ -424,12 +503,12 @@ pub(super) async fn exchange(
 }
 
 pub(super) async fn rotate(
-    http: &Client,
+    remote: &Remote,
     client: &str,
     token: &str,
 ) -> Result<TokenResponse, TokenError> {
     request_tokens(
-        http,
+        remote,
         &[
             ("grant_type", "refresh_token"),
             ("client_id", client),
@@ -442,12 +521,13 @@ pub(super) async fn rotate(
 }
 
 async fn request_tokens(
-    http: &Client,
+    remote: &Remote,
     fields: &[(&str, &str)],
     refresh: bool,
 ) -> Result<TokenResponse, TokenError> {
-    let response = http
-        .post(TOKEN)
+    let response = remote
+        .http
+        .post(remote.issuer(TOKEN))
         .timeout(IO_TIME)
         .form(fields)
         .send()
@@ -455,7 +535,12 @@ async fn request_tokens(
         .map_err(|_| TokenError::Temporary)?;
     let status = response.status();
     if status == StatusCode::OK {
-        return read_json(response).await;
+        let served = server_time_ms(response.headers())
+            .and_then(|ms| u64::try_from(ms).ok())
+            .map(|ms| ms / 1000);
+        let mut tokens: TokenResponse = read_json(response).await?;
+        tokens.served = served;
+        return Ok(tokens);
     }
     if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
         return Err(TokenError::Temporary);
@@ -505,7 +590,7 @@ struct Discovery {
     revocation_endpoint: String,
 }
 
-pub(super) async fn revoke(http: &Client, client: &str, token: Option<&str>) -> bool {
+pub(super) async fn revoke(remote: &Remote, client: &str, token: Option<&str>) -> bool {
     let Some(token) = token.filter(|token| valid_token(token, MAX_TOKEN)) else {
         return token.is_none();
     };
@@ -514,7 +599,7 @@ pub(super) async fn revoke(http: &Client, client: &str, token: Option<&str>) -> 
             if !delay.is_zero() {
                 sleep(delay).await;
             }
-            match try_revoke(http, client, token).await {
+            match try_revoke(remote, client, token).await {
                 Ok(done) => return done,
                 Err(TokenError::Temporary) => {}
                 Err(_) => return false,
@@ -526,12 +611,13 @@ pub(super) async fn revoke(http: &Client, client: &str, token: Option<&str>) -> 
     .unwrap_or(false)
 }
 
-async fn try_revoke(http: &Client, client: &str, token: &str) -> Result<bool, TokenError> {
-    let metadata: Discovery = public_json(http, DISCOVERY).await?;
-    if metadata.issuer != ISSUER || metadata.revocation_endpoint != REVOCATION {
+async fn try_revoke(remote: &Remote, client: &str, token: &str) -> Result<bool, TokenError> {
+    let metadata: Discovery = public_json(remote, DISCOVERY).await?;
+    if metadata.issuer != ISSUER || metadata.revocation_endpoint != remote.issuer(REVOCATION) {
         return Err(TokenError::BadResponse);
     }
-    let status = http
+    let status = remote
+        .http
         .post(metadata.revocation_endpoint)
         .timeout(IO_TIME)
         .form(&[
@@ -549,12 +635,10 @@ async fn try_revoke(http: &Client, client: &str, token: &str) -> Result<bool, To
     Ok(status == StatusCode::OK)
 }
 
-async fn public_json<T: DeserializeOwned>(
-    http: &Client,
-    url: &'static str,
-) -> Result<T, TokenError> {
-    let response = http
-        .get(url)
+async fn public_json<T: DeserializeOwned>(remote: &Remote, path: &str) -> Result<T, TokenError> {
+    let response = remote
+        .http
+        .get(remote.issuer(path))
         .timeout(IO_TIME)
         .send()
         .await
@@ -569,6 +653,8 @@ async fn public_json<T: DeserializeOwned>(
 pub(super) enum IdentityError {
     KeysUnavailable,
     Invalid,
+    /// Everything holds except the times it is good for.
+    Untimely,
 }
 
 #[derive(Deserialize)]
@@ -640,14 +726,15 @@ impl NonceProof<'_> {
     }
 }
 
+/// `at`: the time to judge the token by, best the server's own.
 pub(super) async fn verify(
-    http: &Client,
+    remote: &Remote,
     jwt: &str,
     client: &str,
     nonce: NonceProof<'_>,
     at: u64,
 ) -> Result<Identity, IdentityError> {
-    let keys = public_json(http, JWKS)
+    let keys = public_json(remote, JWKS)
         .await
         .map_err(|_| IdentityError::KeysUnavailable)?;
     verify_with_keys(keys, jwt, client, nonce, at)
@@ -709,16 +796,19 @@ pub(super) fn verify_with_keys(
     if claims.iss != ISSUER
         || !audience
         || claims.azp.as_deref().is_some_and(|azp| azp != client)
-        || claims.exp <= at
         || claims.exp <= claims.iat
-        || claims.iat > at.saturating_add(60)
-        || claims.nbf.is_some_and(|nbf| nbf > at.saturating_add(60))
         || !nonce.accepts(claims.nonce.as_deref())
         || claims.sub.is_empty()
         || claims.sub.len() > 255
         || claims.sub.chars().any(char::is_control)
     {
         return Err(invalid);
+    }
+    if claims.exp <= at
+        || claims.iat > at.saturating_add(60)
+        || claims.nbf.is_some_and(|nbf| nbf > at.saturating_add(60))
+    {
+        return Err(IdentityError::Untimely);
     }
     let label = claims
         .email

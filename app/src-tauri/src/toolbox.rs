@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use url::Url;
 use uuid::Uuid;
 
+use crate::signin::plain;
 use crate::{Lease, ToolPickKind, Workbench, blocking, detail, lock, safe_id, valid_loopback_url};
 
 use capture::{Capture, SavedStreams};
@@ -412,7 +413,11 @@ impl Workbench {
             () = output.stopped() => Stop::OutputLimit,
             () = cancel.cancelled() => Stop::Cancelled,
             result = &mut operation => {
-                return if output.exceeded() { explain(Stop::OutputLimit, output) } else { result };
+                return if output.exceeded() {
+                    explain(Stop::OutputLimit, output)
+                } else {
+                    result.map_err(|error| plain(&error).to_owned())
+                };
             }
             () = tokio::time::sleep(duration) => Stop::Timeout,
         };

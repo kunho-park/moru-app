@@ -63,6 +63,23 @@ fn model_rows_carry_limits_prices_and_reasoning() {
 }
 
 #[test]
+fn a_codex_models_levels_are_settings_its_request_carries() {
+    let luna = catalog()
+        .model("openai-codex", "gpt-6-luna")
+        .expect("codex model");
+    let levels: Vec<Effort> = luna.configurable_efforts().collect();
+    assert!(levels.contains(&Effort::Low) && levels.contains(&Effort::High));
+    let request = Request::default();
+    for level in levels {
+        let wire = Client::new(luna.clone(), Some("a.b.c".into()))
+            .with_default_effort(Some(level))
+            .wire_request(&request)
+            .expect("a level the app offers can be sent");
+        assert_eq!(wire.body["reasoning"]["effort"], level.as_str());
+    }
+}
+
+#[test]
 fn rules_name_env_vars_and_keyless_providers() {
     let catalog = catalog();
     let deepseek = catalog.rule("deepseek").expect("deepseek rule");

@@ -5,7 +5,7 @@ import { copy, gameLocales, locales, type Key } from './copy';
 import { ExistingLookup } from './existing.svelte';
 import { InstanceApplies } from './instanceApply';
 import {
-  basename, errorDetail,
+  basename, errorDetail, errorText,
   type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobEvent, type JobRefusal, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
   type PublicationEvent,
   type Locale, type MapCopy, type PreviousPreview, type Scan, type Settings, type ExportOptions, type StartEstimate,
@@ -849,7 +849,7 @@ export class WorkbenchState {
 
   notify(title: Key, error?: unknown, cause?: string | null): void {
     if (error == null) { this.notice = { title }; return; }
-    const detail = errorDetail(error);
+    const detail = errorText(error);
     this.notice = { title, cause: cause ?? mapCause(detail, this.locale) ?? undefined, detail };
   }
 
@@ -899,7 +899,7 @@ export class WorkbenchState {
         : await this.client.call('start_job', { ...this.pair, allowUpload, slow, scope }, accept);
       this.#finished(run, result);
     } catch (error) {
-      const detail = errorDetail(error);
+      const detail = errorText(error);
       // Declining the start prompt sent nothing: the job stays as the backend left it.
       if (detail === 'Cancelled by the user.') {
         run.finish();
@@ -1188,7 +1188,7 @@ export class WorkbenchState {
       const desk = this.reviewDesk;
       if (desk?.id === id && (desk.loaded || this.pane === 'review')) void desk.reload();
     } catch (error) {
-      const detail = errorDetail(error);
+      const detail = errorText(error);
       if (detail === 'Cancelled by the user.') this.retries.delete(id);
       else this.retries.set(id, { busy: false, started, done: 0, total: null, controlId: null, cancelled: false, outcome: null, error: detail, switched: null });
     }
@@ -1406,7 +1406,7 @@ export class WorkbenchState {
       });
       thread.session = result.id;
     } catch (error) {
-      const detail = errorDetail(error);
+      const detail = errorText(error);
       // Declining the prompt sent nothing, so the message never left.
       if (detail === 'Cancelled by the user.') thread.drop(sent);
       // A message the person stopped by moving on says nothing more.

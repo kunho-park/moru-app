@@ -1,13 +1,13 @@
 <script lang="ts">
   import { Search } from '@lucide/svelte';
-  import type { ChatGptConnection } from './chatgpt.svelte';
-  import { chatgptProvider, isLocalProvider, localProviders, providerName, publicProviders } from './providers';
+  import type { PlanConnections } from './plans.svelte';
+  import { isLocalProvider, localProviders, planProviders, providerName, publicProviders } from './providers';
   import { defaultPorts, type SetupCatalog } from './setupCatalog.svelte';
   import { setupCopy } from './setupCopy';
   import type { WorkbenchState } from './state.svelte';
 
-  let { wb, chatgpt, catalog, provider, choose, login }: {
-    wb: WorkbenchState; chatgpt: ChatGptConnection; catalog: SetupCatalog; provider: string;
+  let { wb, plans, catalog, provider, choose, login }: {
+    wb: WorkbenchState; plans: PlanConnections; catalog: SetupCatalog; provider: string;
     choose: (id: string) => void; login: () => void;
   } = $props();
   const group = $props.id();
@@ -18,10 +18,14 @@
   const providers = [...featured.flatMap(id => publicProviders.filter(([provider]) => provider === id)), ...publicProviders.filter(([id]) => !featured.includes(id))];
   let filtered = $derived(providers.filter(([id, name]) => `${id} ${name}`.toLowerCase().includes(query.trim().toLowerCase())));
   let options = $derived(expanded || query.trim() ? filtered : filtered.slice(0, 12));
-  let plan = $derived(chatgpt.action || chatgpt.account === 'signing_in' ? wb.text.signInWait
-    : chatgpt.account === 'connected' ? copy.signedIn : chatgpt.account === 'signed_out' ? copy.needsLogin
-    : chatgpt.account === 'needs_consent' ? wb.text.chatGptNeedsConsent : chatgpt.account === 'unavailable' ? copy.unavailable
-    : chatgpt.accountError ? copy.unknown : copy.checking);
+  let plan = $derived(plans.of(provider));
+  function planStatus(id: string) {
+    const { action, account, accountError } = plans.of(id)!;
+    return action || account === 'signing_in' ? wb.text.signInWait
+      : account === 'connected' ? copy.signedIn : account === 'signed_out' ? copy.needsLogin : account === 'expired' ? wb.text.codexExpired
+      : account === 'needs_consent' ? wb.text.chatGptNeedsConsent : account === 'unavailable' ? copy.unavailable
+      : accountError ? copy.unknown : copy.checking;
+  }
   function localStatus(id: string) {
     const probe = catalog.states.get(id);
     return !probe ? copy.checking : probe.state === 'ready' ? (wb.client.kind === 'native' ? copy.available : copy.responded) : copy[probe.state];
@@ -35,11 +39,11 @@
 <div class="found">
   <span class="radio-mark" aria-hidden="true"></span>
   <div><strong>{providerName(provider)}</strong>
-    <small>{#if provider === chatgptProvider}{wb.text.chatGptPlan} · {plan}{#if chatgpt.activeProfile} · <bdi>{chatgpt.activeProfile.label}</bdi>{/if}
+    <small>{#if plan}{wb.text.chatGptPlan} · {planStatus(provider)}{#if plan.label} · <bdi>{plan.label}</bdi>{/if}
       {:else if isLocalProvider(provider)}{wb.text.local} · {localStatus(provider)}
       {:else}{wb.text.apiKey} · {catalog.keys.has(provider) ? copy.keySaved : copy.keyUnverified}{/if}</small>
   </div>
-  {#if provider === chatgptProvider && chatgpt.account === 'connected'}
+  {#if plan?.account === 'connected'}
     <button class="control quiet" type="button" onclick={login}>{wb.text.chatGptProfiles}</button>
   {/if}
 </div>
@@ -47,10 +51,12 @@
 <section class="group" aria-labelledby={`${group}-plans`}>
   <h2 id={`${group}-plans`}>{copy.plans}</h2>
   <div class="rows">
-    <label class="row">
-      <input type="radio" name={group} checked={provider === chatgptProvider} onchange={() => choose(chatgptProvider)} />
-      <strong>ChatGPT</strong><small>{wb.text.chatGptPlan}</small><span class={['status', { good: chatgpt.account === 'connected' }]}>{plan}</span>
-    </label>
+    {#each planProviders as [id, name] (id)}
+      <label class="row">
+        <input type="radio" name={group} checked={provider === id} onchange={() => choose(id)} />
+        <strong>{name}</strong><small>{wb.text.chatGptPlan}</small><span class={['status', { good: plans.of(id)?.account === 'connected' }]}>{planStatus(id)}</span>
+      </label>
+    {/each}
   </div>
 </section>
 <section class="group" aria-labelledby={`${group}-api`}>

@@ -1,5 +1,5 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import { errorDetail, rowKey, type AiReview, type AiReviewEnd, type AiReviewEvent, type DesktopClient, type Usage, type ReviewBatch, type ReviewChange, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
+import { errorText, rowKey, type AiReview, type AiReviewEnd, type AiReviewEvent, type DesktopClient, type Usage, type ReviewBatch, type ReviewChange, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
 import { blocked, shownText } from './reviewText';
 import { nameGroups } from './reviewNames';
 
@@ -102,7 +102,7 @@ export class ReviewDesk {
     this.problem = null;
     try { await task(); }
     catch (error) {
-      const detail = errorDetail(error);
+      const detail = errorText(error);
       if (detail !== declined) this.problem = detail;
     }
     finally { this.busy = null; }
@@ -230,7 +230,7 @@ export class ReviewDesk {
         this.aiScope = null;
         if (!end.reviewed && !end.stopped && end.failed) this.aiError = this.aiResult?.preview.failures[0]?.errors[0] ?? null;
       } catch (error) {
-        const detail = errorDetail(error);
+        const detail = errorText(error);
         if (detail !== declined) this.aiError = detail;
       } finally {
         this.aiElapsed = Date.now() - started; this.aiStarted = null; this.aiRun = null;

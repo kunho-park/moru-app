@@ -226,7 +226,7 @@ const words = {
   apiKeyInput: ['제공사 API 키', 'Provider API key', '提供元の API キー', '提供商 API 密钥'],
   runKeyInput: ['이 실행에서만 쓸 API 키', 'API key for this run only', 'この実行専用の API キー', '仅用于此次运行的 API 密钥'],
   tokenInput: ['모루 데스크톱 토큰', 'moru desktop token', 'moru デスクトップトークン', 'moru 桌面令牌'],
-  deviceUnavailable: ['지원 안 함', 'Not supported', '非対応', '不支持'],
+  deviceUnavailable: ['ChatGPT (Codex) 전용', 'ChatGPT (Codex) only', 'ChatGPT (Codex) 専用', '仅限 ChatGPT (Codex)'],
   planApiSeparate: ['API 키는 OpenAI 제공사', 'API keys use the OpenAI provider', 'API キーは OpenAI で使用', 'API 密钥请用 OpenAI'],
   browserOnly: ['ChatGPT 전용', 'ChatGPT only', 'ChatGPT 専用', '仅限 ChatGPT'],
   chooseProvider: ['제공사 선택', 'Choose a provider', '提供元を選択', '选择提供商'],

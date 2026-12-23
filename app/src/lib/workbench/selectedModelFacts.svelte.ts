@@ -1,9 +1,9 @@
 import type { DesktopClient, Model } from './ipc';
-import { chatgptProvider } from './providers';
+import { isPlan } from './providers';
 
 /** Only request facts for the current unique IDs, never once per catalogue row or effort edit. */
 export function selectedModelFacts(client: DesktopClient, selected: () => readonly string[]) {
-  const key = $derived([...new Set(selected().filter(id => /^[^/\s]+\/\S+$/.test(id) && !id.startsWith(`${chatgptProvider}/`)))].sort().join('\n'));
+  const key = $derived([...new Set(selected().filter(id => /^[^/\s]+\/\S+$/.test(id) && !isPlan(id)))].sort().join('\n'));
   let response = $state.raw<{ key: string; models: readonly Model[] } | null>(null);
   $effect(() => {
     const request = key;

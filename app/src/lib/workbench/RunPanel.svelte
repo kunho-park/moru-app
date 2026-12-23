@@ -6,9 +6,10 @@
   import { settingsCopy } from './settingsCopy';
   import { type laneActivity, laneName, lanePage } from './laneFiles.svelte';
   import Notice from './Notice.svelte';
-  import { isLocalProvider, modelName } from './providers';
+  import { isLocalProvider, isPlan, modelName } from './providers';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { pace, reopens, roughSeconds } from './runFigures';
+  import { accountCause } from './signIn.svelte';
   import type { WorkbenchState } from './state.svelte';
   import Stepper from './Stepper.svelte';
   import { askingFiles } from './termDesk';
@@ -121,8 +122,10 @@
 
 {#snippet pauseDetails()}
   {#if pause && pause.reason !== 'user'}
+    {@const refusal = accountCause(wb.text, pause.detail)}
     <div class="pause">
       <strong>{wb.text[pause.reason]}</strong>
+      {#if refusal}<p>{refusal}</p>{/if}
       {#if pause.resume_at_ms}<p>{wb.text.availableAt} · {@render reopen(pause.resume_at_ms)}</p>{/if}
       {#if pause.reason === 'budget' && job?.budget}
         {@const budget = job.budget}
@@ -133,10 +136,10 @@
           {#if budget.left_usd}<span>≈ <span class="amount">{wb.money(budget.left_usd[0])}</span> – <span class="amount">{wb.money(budget.left_usd[1])}</span></span>{/if}
         </p>
       {/if}
-      {#if job?.model.startsWith('chatgpt/') && pause.reason === 'quota'}
+      {#if job && isPlan(job.model) && pause.reason === 'quota'}
         <button type="button" class="control mt-2" onclick={() => wb.manageChatGptUsage()}>{wb.text.chatGptManage}</button>
       {/if}
-      {#if pause.detail}<details class="detail-text"><summary>{wb.text.raw}</summary><pre class="raw-error mono">{pause.detail}</pre></details>{/if}
+      {#if pause.detail && !refusal}<details class="detail-text"><summary>{wb.text.raw}</summary><pre class="raw-error mono">{pause.detail}</pre></details>{/if}
     </div>
   {/if}
 {/snippet}

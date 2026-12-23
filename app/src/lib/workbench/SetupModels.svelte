@@ -1,17 +1,20 @@
 <script lang="ts">
   import { Search } from '@lucide/svelte';
   import { untrack } from 'svelte';
-  import type { ChatGptConnection } from './chatgpt.svelte';
-  import type { Model } from './ipc';
-  import { canAssignModel, chatgptProvider, isLocalProvider, providerName } from './providers';
+  import type { Model, ModelUse } from './ipc';
+  import type { PlanConnections } from './plans.svelte';
+  import { isLocalProvider, providerName, recommendedFor } from './providers';
   import type { SetupCatalog } from './setupCatalog.svelte';
   import { setupCopy } from './setupCopy';
+  import { signInNotice } from './signIn.svelte';
   import type { WorkbenchState } from './state.svelte';
 
   type Row = Pick<Model, 'id' | 'name'> & Partial<Omit<Model, 'id' | 'name'>>;
-  let { wb, provider, chatgpt, catalog, lead = $bindable(), translation = $bindable(), disabled }: {
-    wb: WorkbenchState; provider: string; chatgpt: ChatGptConnection; catalog: SetupCatalog;
+  let { wb, provider, plans, catalog, lead = $bindable(), translation = $bindable(), offered = $bindable(), disabled }: {
+    wb: WorkbenchState; provider: string; plans: PlanConnections; catalog: SetupCatalog;
     lead: string; translation: string; disabled: boolean;
+    /** The chat model this step filled in, not the person. */
+    offered: string;
   } = $props();
   const id = $props.id();
   let copy = $derived(setupCopy[wb.locale]);
@@ -27,12 +30,12 @@
   const canChat = (model: Row) => model.tool_calls !== false && (model.context_tokens == null || model.context_tokens >= 65_536);
   let all = $derived.by(() => {
     const rows = new Map<string, Row>();
-    for (const model of chatgpt.models ?? []) rows.set(model.id, model);
+    for (const model of plans.models) rows.set(model.id, model);
     const sources = [...catalog.states].sort(([a], [b]) => Number(b === provider) - Number(a === provider));
     for (const [, result] of sources) if (result.state === 'ready') for (const model of result.models) rows.set(model.id, model);
     for (const model of manualModels) if (!rows.has(model.id)) rows.set(model.id, model);
     for (const value of [lead, translation, ...saved]) {
-      if (value && !rows.has(value) && value.includes('/') && canAssignModel(value, chatgpt.models)) rows.set(value, { id: value, name: value.slice(value.indexOf('/') + 1) });
+      if (value && !rows.has(value) && value.includes('/') && plans.canAssign(value)) rows.set(value, { id: value, name: value.slice(value.indexOf('/') + 1) });
     }
     const remote: Row[] = [], locals: Row[] = [];
     for (const row of rows.values()) (local(row) ? locals : remote).push(row);
@@ -55,16 +58,22 @@
   });
   let width = $derived(4 + Number(shown.context) + Number(shown.price) + Number(shown.tools));
   let manualProvider = $derived(filter || provider);
-  let loading = $derived(catalog.states.get(provider)?.state === 'checking' || (provider === chatgptProvider && chatgpt.catalog.state === 'loading'));
-  let unknown = $derived(provider === chatgptProvider ? chatgpt.catalog.state === 'error' : catalog.states.get(provider)?.state === 'unknown');
-  // With exactly one usable model there is nothing to choose: take it once.
+  let plan = $derived(plans.of(provider));
+  let problem = $derived(plan?.problem && signInNotice(wb.text, plan.problem.title, plan.problem));
+  let loading = $derived(plan ? plan.catalog.state === 'loading' : catalog.states.get(provider)?.state === 'checking');
+  let unknown = $derived(!plan && catalog.states.get(provider)?.state === 'unknown');
+  // What the person has not chosen starts from moru's suggestion for the provider they connected, or from the only
+  // model there is. Once: a choice taken back stays taken back.
   let preselected = false;
   $effect(() => {
-    if (preselected || loading || all.length !== 1) return;
+    if (preselected || loading || !all.length) return;
+    const own = all.filter(model => model.id.startsWith(`${provider}/`));
+    const suggest = (use: ModelUse) => recommendedFor(own, use) ?? (all.length === 1 ? all[0] : undefined);
+    const forTranslation = suggest('translate_model'), forChat = suggest('lead_model');
+    if (!forTranslation && !forChat) return;
     preselected = true;
-    const only = all[0]!;
-    if (!translation) translation = only.id;
-    if (!lead && canChat(only)) lead = only.id;
+    if (!translation && forTranslation) translation = forTranslation.id;
+    if (!lead && forChat && canChat(forChat)) lead = offered = forChat.id;
   });
   function addLocal() {
     const name = manual.trim();
@@ -105,7 +114,7 @@
             <td class="role"><input type="radio" name={`${id}-lead`} aria-label={`${wb.text.chatModel}: ${model.name}`} checked={lead === model.id} {disabled} onchange={() => (lead = model.id)} /></td>
             <td class="role"><input type="radio" name={`${id}-translation`} aria-label={`${wb.text.translateModel}: ${model.name}`} checked={translation === model.id} {disabled} onchange={() => (translation = model.id)} /></td>
           </tr>
-        {:else}<tr><td colspan={width} class="empty"><span role="status">{loading ? copy.checking : unknown ? copy.unknown : toolsOnly || query.trim() || filter ? wb.text.noMatches : provider === chatgptProvider && !chatgpt.models ? wb.text.chatGptChooseListed : wb.text.noModels}</span></td></tr>{/each}
+        {:else}<tr><td colspan={width} class="empty"><span role="status">{loading ? copy.checking : problem ? problem.cause ?? wb.text[problem.title] : unknown ? copy.unknown : toolsOnly || query.trim() || filter ? wb.text.noMatches : plan && !plan.models ? wb.text.chatGptChooseListed : wb.text.noModels}</span></td></tr>{/each}
       </tbody>
     </table>
   </div>

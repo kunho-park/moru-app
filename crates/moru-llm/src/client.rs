@@ -147,6 +147,14 @@ impl Client {
         EventStream { receiver }
     }
 
+    /// [`Client::stream`] with a credential the caller looked up itself, in
+    /// place of the client's own.
+    pub fn stream_as(&self, request: &Request, credential: ResolvedCredential) -> EventStream {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.start(request, credential, sender);
+        EventStream { receiver }
+    }
+
     fn start(
         &self,
         request: &Request,

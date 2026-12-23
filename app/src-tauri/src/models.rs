@@ -1,6 +1,8 @@
 mod custom;
 mod local;
+pub(crate) mod plan;
 mod presets;
+mod recommend;
 mod roles;
 
 pub(crate) use presets::check_saved as check_saved_presets;
@@ -23,7 +25,11 @@ use serde::Serialize;
 use url::Url;
 
 use crate::chatgpt::ChatGptClient;
+use crate::codex::CodexClient;
+use crate::signin::Problem;
 use crate::{Environment, Settings, Workbench, blocking, detail, keychain_entry, lock};
+use plan::{CODEX_PROVIDER, PlanModel, is_plan, is_plan_provider};
+use recommend::Use;
 
 // Catalog entries also include subscription and first-party CLI routes. An
 // explicit public API allowlist prevents them from becoming desktop endpoints.
@@ -84,6 +90,8 @@ pub struct CatalogEntry {
     output_usd_per_m: Option<f64>,
     tool_calls: Option<bool>,
     efforts: Vec<Effort>,
+    /// What moru suggests it for among its provider's models.
+    recommended: &'static [Use],
 }
 
 impl Workbench {
@@ -136,21 +144,18 @@ impl Workbench {
     ) -> Result<Vec<CatalogEntry>, String> {
         let query = query.trim().to_lowercase();
         let mut result = Vec::new();
-        if provider == CHATGPT_PROVIDER {
-            if self.0.environment.portable() || !self.0.chatgpt.configured() {
-                return Err("이 앱에서는 ChatGPT 요금제를 연결할 수 없어요.".into());
-            }
+        if is_plan_provider(&provider) {
             // The signed-in account's catalog is authoritative, including order.
-            for model in self.0.chatgpt.catalog().await? {
-                if let Some(row) = push_catalog(
-                    &mut result,
-                    CHATGPT_PROVIDER,
-                    &model.id,
-                    &model.name,
-                    &query,
-                    None,
-                ) {
-                    row.efforts = model.efforts;
+            let models = self.plan_models(&provider).await?;
+            let recommended =
+                recommend::among(&provider, models.iter().map(|model| model.id.as_str()));
+            for model in &models {
+                if let Some(row) =
+                    push_catalog(&mut result, &provider, &model.id, &model.name, &query, None)
+                {
+                    row.context_tokens = model.context_window;
+                    row.efforts = model.efforts.clone();
+                    row.recommended = recommended.uses(&model.id);
                 }
             }
             return Ok(result);
@@ -172,8 +177,20 @@ impl Workbench {
                         push_catalog(&mut result, id, name, name, &query, None);
                     }
                 } else if let Some(models) = catalog().models(id) {
-                    for model in models.iter().filter(|model| public_route(model)) {
-                        push_catalog(&mut result, id, &model.id, &model.name, &query, Some(model));
+                    let models = models.iter().filter(|model| public_route(model));
+                    let recommended =
+                        recommend::among(id, models.clone().map(|model| model.id.as_str()));
+                    for model in models {
+                        if let Some(row) = push_catalog(
+                            &mut result,
+                            id,
+                            &model.id,
+                            &model.name,
+                            &query,
+                            Some(model),
+                        ) {
+                            row.recommended = recommended.uses(&model.id);
+                        }
                     }
                 }
             }
@@ -196,18 +213,21 @@ impl Workbench {
                 .filter(|(id, effort)| prefs.settings.model_efforts.get(*id) != Some(*effort))
                 .collect()
         };
-        let mut account = None;
+        let mut accounts: Vec<(String, Vec<PlanModel>)> = Vec::new();
         let local = local::LocalEfforts::default();
         for (id, &level) in changed {
             let mut model = self.resolve_model(id)?;
-            if is_chatgpt(&model) {
-                if account.is_none() {
-                    account = Some(self.0.chatgpt.catalog().await?);
+            if is_plan(&model) {
+                if !accounts.iter().any(|(plan, _)| *plan == model.provider) {
+                    let listed = self.plan_models(&model.provider).await?;
+                    accounts.push((model.provider.clone(), listed));
                 }
-                if !account.as_ref().is_some_and(|rows| {
-                    rows.iter()
-                        .any(|row| row.id == model.id && row.efforts.contains(&level))
-                }) {
+                if !accounts
+                    .iter()
+                    .filter(|(plan, _)| *plan == model.provider)
+                    .flat_map(|(_, rows)| rows)
+                    .any(|row| row.id == model.id && row.efforts.contains(&level))
+                {
                     return Err(unsupported_effort(&model, level));
                 }
             } else {
@@ -215,6 +235,24 @@ impl Workbench {
             }
         }
         Ok(())
+    }
+
+    /// Whether this app can sign in to `provider`'s plan at all.
+    fn plan_configured(&self, provider: &str) -> bool {
+        if provider == CODEX_PROVIDER {
+            self.0.codex.configured()
+        } else {
+            self.0.chatgpt.configured()
+        }
+    }
+
+    /// What the account signed in to `provider`'s plan lists.
+    async fn plan_models(&self, provider: &str) -> Result<Vec<PlanModel>, Problem> {
+        if provider == CODEX_PROVIDER {
+            self.0.codex.catalog().await
+        } else {
+            self.0.chatgpt.catalog().await
+        }
     }
 
     async fn check_http_effort(
@@ -297,15 +335,18 @@ impl Workbench {
         if self.0.environment.portable() {
             return Err("The QA host only permits a configured loopback model server.".into());
         }
-        if provider == CHATGPT_PROVIDER {
+        if is_plan_provider(provider) {
             if !valid_chatgpt_model_id(name) {
                 return Err("올바른 ChatGPT 모델을 선택해요.".into());
             }
-            if !self.0.chatgpt.configured() {
+            if !self.plan_configured(provider) {
                 return Err("이 앱에서는 ChatGPT 요금제를 연결할 수 없어요.".into());
             }
             // This is only lexical validation for saved settings/job scans. The
             // account's live catalog is checked before connecting for inference.
+            if provider == CODEX_PROVIDER {
+                return Ok(plan::codex_model(name));
+            }
             return Ok(Model::unlisted(
                 CHATGPT_PROVIDER,
                 name,
@@ -366,7 +407,7 @@ impl Workbench {
             return Err("Choose lm-studio/<model> for portable picture analysis.".into());
         }
         let mut model = self.resolve_model(id)?;
-        if is_chatgpt(&model) {
+        if is_plan(&model) {
             return Err(
                 "ChatGPT 요금제 연결은 텍스트만 지원해요. 이미지용 모델을 선택해요.".into(),
             );
@@ -398,13 +439,15 @@ impl Workbench {
         mut model: Model,
         effort: Option<Effort>,
     ) -> Result<ApprovedClient, String> {
-        if is_chatgpt(&model) {
-            return self
-                .0
-                .chatgpt
-                .connect(model, effort)
-                .await
-                .map(ApprovedClient::ChatGpt);
+        if model.provider == CHATGPT_PROVIDER {
+            return Ok(ApprovedClient::ChatGpt(
+                self.0.chatgpt.connect(model, effort).await?,
+            ));
+        }
+        if model.provider == CODEX_PROVIDER {
+            return Ok(ApprovedClient::Codex(
+                self.0.codex.connect(model, effort).await?,
+            ));
         }
         if let Some(level) = effort {
             self.check_http_effort(&mut model, level, &local::LocalEfforts::default())
@@ -551,6 +594,7 @@ fn push_catalog<'a>(
             output_usd_per_m: rates.map(|rates| rates.output),
             tool_calls: model.and_then(|m| m.supports_tools),
             efforts: model.map_or_else(Vec::new, |m| m.configurable_efforts().collect()),
+            recommended: &[],
         });
         return out.last_mut();
     }
@@ -595,10 +639,6 @@ pub(crate) fn valid_chatgpt_model_id(id: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
-pub(crate) fn is_chatgpt(model: &Model) -> bool {
-    model.provider == CHATGPT_PROVIDER
-}
-
 pub(crate) fn is_local_provider(provider: &str) -> bool {
     LOCALS.contains(&provider)
 }
@@ -627,6 +667,7 @@ pub(crate) enum ApprovedClient {
         redact: Option<Arc<str>>,
     },
     ChatGpt(ChatGptClient),
+    Codex(CodexClient),
 }
 
 impl ApprovedClient {
@@ -634,6 +675,7 @@ impl ApprovedClient {
         match self {
             Self::Http { client, .. } => client.model(),
             Self::ChatGpt(client) => client.model(),
+            Self::Codex(client) => client.model(),
         }
     }
 }
@@ -676,6 +718,7 @@ impl TranslationModel for ApprovedClient {
         Box::pin(async move {
             match self {
                 Self::ChatGpt(client) => client.complete(request).await,
+                Self::Codex(client) => client.complete(request).await,
                 Self::Http { client, redact } => {
                     let mut message = client.complete(request).await;
                     if let Some(key) = redact.as_deref() {
@@ -691,7 +734,7 @@ impl TranslationModel for ApprovedClient {
     fn ceiling_usd(&self, request: &Request) -> f64 {
         match self {
             Self::Http { client, .. } => client.ceiling_usd(request),
-            Self::ChatGpt(_) => 0.0,
+            Self::ChatGpt(_) | Self::Codex(_) => 0.0,
         }
     }
 
@@ -699,7 +742,7 @@ impl TranslationModel for ApprovedClient {
     fn batches(&self) -> Option<Arc<dyn moru_translate::RemoteBatches>> {
         match self {
             Self::Http { client, redact } => crate::slow::batches(client, redact.clone()),
-            Self::ChatGpt(_) => None,
+            Self::ChatGpt(_) | Self::Codex(_) => None,
         }
     }
 }
@@ -712,6 +755,7 @@ impl ModelClient for ApprovedClient {
     fn stream(&self, request: &Request) -> EventBoxStream {
         let (client, redact) = match self {
             Self::ChatGpt(client) => return client.stream(request),
+            Self::Codex(client) => return client.stream(request),
             Self::Http { client, redact } => (client, redact),
         };
         let stream = client.stream(request);
@@ -719,17 +763,19 @@ impl ModelClient for ApprovedClient {
             return Box::pin(stream);
         };
         Box::pin(stream.map(move |mut event| {
-            match &mut event {
-                Event::Error { message, .. } | Event::Done { message, .. } => {
-                    redact_message(message, &key)
-                }
-                Event::TextDelta { delta, .. } | Event::TextEnd { content: delta, .. } => {
-                    redact_text(delta, &key)
-                }
-                _ => {}
-            }
+            redact_event(&mut event, &key);
             event
         }))
+    }
+}
+
+pub(crate) fn redact_event(event: &mut Event, key: &str) {
+    match event {
+        Event::Error { message, .. } | Event::Done { message, .. } => redact_message(message, key),
+        Event::TextDelta { delta, .. } | Event::TextEnd { content: delta, .. } => {
+            redact_text(delta, key)
+        }
+        _ => {}
     }
 }
 

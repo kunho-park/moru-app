@@ -132,7 +132,7 @@ impl Workbench {
                 this.review_with(&this.settings(), None, &mut job.record)?;
             }
             let scan = this.scan_job(&job, job.record.options.scope.as_ref())?;
-            this.quote_rest(&job, &scan)
+            this.quote_rest(&job, &scan, review || reads_again(&job))
         })
         .await
     }
@@ -154,7 +154,8 @@ impl Workbench {
                 return Ok(Vec::new());
             }
             let scan = this.scan_job(&job, job.record.options.scope.as_ref())?;
-            let work = Work::left(&job, &scan.files, &scan.scenes).map_err(detail)?;
+            let again = reads_again(&job);
+            let work = Work::left(&job, &scan.files, &scan.scenes, again).map_err(detail)?;
             let limit = this.settings().translation.budget_usd;
             let before = Before::of(&job);
             let quoted = ready.into_iter().filter_map(|ai| {
@@ -185,11 +186,17 @@ impl Workbench {
         Ok(())
     }
 
-    /// What is left of `job` in `scan`, and what it asks.
-    pub(super) fn quote_rest(&self, job: &JobDir, scan: &Scan) -> Result<Quote, String> {
+    /// What is left of `job` in `scan`, and what it asks. `again`: its
+    /// reviewers read all of it once more.
+    pub(super) fn quote_rest(
+        &self,
+        job: &JobDir,
+        scan: &Scan,
+        again: bool,
+    ) -> Result<Quote, String> {
         let options = &job.record.options;
         let chains = self.chains(&job.record.model, options)?;
-        let work = Work::left(job, &scan.files, &scan.scenes).map_err(detail)?;
+        let work = Work::left(job, &scan.files, &scan.scenes, again).map_err(detail)?;
         let limit = self.settings().translation.budget_usd;
         Ok(chains.quote(&work, options, limit, &Before::of(job)))
     }

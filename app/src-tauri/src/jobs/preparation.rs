@@ -550,7 +550,7 @@ impl Run<'_> {
         if !approved.covers_scope(job) {
             return Err(NEEDS_APPROVAL.into());
         }
-        let quote = self.wb.quote_rest(job, &scan)?;
+        let quote = self.wb.quote_rest(job, &scan, approved.again)?;
         let before = approved.over_usd;
         let cap = approved.hold(&quote)?;
         if approved.over_usd != before {

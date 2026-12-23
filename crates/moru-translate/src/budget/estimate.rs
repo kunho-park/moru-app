@@ -168,21 +168,25 @@ impl Work {
     ) -> Work {
         let options = JobOptions::default();
         let order = QuestOrder::default();
-        Self::counted(files, (scenes, &order), pair, &options, settled, |_, _| {
-            false
-        })
+        let read = |_: &str, _: &str, _| false;
+        Self::counted(files, (scenes, &order), pair, &options, settled, read)
     }
 
     /// The work left in a job: what its earlier runs, an earlier version's
     /// translation and a person settled needs no translator, and what
-    /// reviewers read needs no reading.
-    pub fn left(job: &JobDir, files: &[LaneFile], scenes: &[Scene]) -> Result<Work, JobError> {
+    /// reviewers read needs no reading, unless they read it all `again`.
+    pub fn left(
+        job: &JobDir,
+        files: &[LaneFile],
+        scenes: &[Scene],
+        again: bool,
+    ) -> Result<Work, JobError> {
         let pair = LangPair::new(&job.record.source, &job.record.target);
         let state = job.checkpoint.load().unwrap_or_default();
         let previous = Previous::load(&job.dir)?;
         let held = Review::new(job).held().unwrap_or_default();
         let finished = crate::result::settled(job, files)?.is_some();
-        let pass = state.pass.as_ref().filter(|pass| pass.goes_on());
+        let pass = state.pass.as_ref().filter(|_| !again);
         let order = QuestOrder::read(Path::new(&job.record.modpack), files);
         let mut work = Self::counted(
             files,
@@ -197,7 +201,10 @@ impl Work {
                     || held.contains(file, key, source)
                     || state.matches(file, key, &source_digest(source)).is_some()
             },
-            |file, key| pass.is_some_and(|pass| pass.knows(file, key)),
+            // Once a review is through with the job, only new rows are left.
+            |file, key, new| {
+                pass.is_some_and(|pass| pass.knows(file, key) || !(new || pass.goes_on()))
+            },
         );
         if job.dir.join("glossary.json").exists() {
             work.candidates = 0;
@@ -212,7 +219,7 @@ impl Work {
         pair: &LangPair,
         options: &JobOptions,
         settled: impl Fn(&str, &str, &str) -> bool,
-        read: impl Fn(&str, &str) -> bool,
+        read: impl Fn(&str, &str, bool) -> bool,
     ) -> Work {
         let growth = growth(&pair.source, &pair.target);
         let texts = Texts::of(files, &pair.target, |_, _, _| false);
@@ -260,7 +267,7 @@ impl Work {
                 })
                 .collect();
             let asked = |(file, key, _): (&str, &str, &str)| {
-                open.contains(&(file, key)) && !read(file, key)
+                open.contains(&(file, key)) && !read(file, key, pending.contains(&(file, key)))
             };
             let sentences = rows
                 .iter()

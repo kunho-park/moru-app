@@ -166,7 +166,8 @@ pub struct Inputs<'a> {
 /// What the run is expected to take, for the person who waits for it and
 /// pays.
 pub fn expect(job: &JobDir, inputs: &Inputs<'_>) -> Result<Estimate, String> {
-    let work = Work::left(job, inputs.files, inputs.scenes).map_err(|e| e.to_string())?;
+    let work =
+        Work::left(job, inputs.files, inputs.scenes, inputs.again).map_err(|e| e.to_string())?;
     let options = &job.record.options;
     let of = |own: &Option<String>| own.clone().unwrap_or_else(|| job.record.model.clone());
     Ok(budget::estimate(&work, options, |role| {

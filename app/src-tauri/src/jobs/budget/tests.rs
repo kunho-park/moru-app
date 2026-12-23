@@ -225,7 +225,7 @@ fn going_on_asks_for_the_rest_on_top_of_what_the_job_spent() {
     }
     let model = catalog("anthropic", "claude-haiku-4-5");
     let run = chains(std::slice::from_ref(&model), std::slice::from_ref(&model));
-    let left = Work::left(&job, &files, &[]).unwrap();
+    let left = Work::left(&job, &files, &[], false).unwrap();
     let rest = run.quote(&left, &job.record.options, None, &Before::of(&job));
     assert_eq!(rest.lines, 2);
     assert!((rest.spent_usd - 0.45).abs() < 1e-9);

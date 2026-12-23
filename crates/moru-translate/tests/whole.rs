@@ -1047,8 +1047,11 @@ async fn with_the_cap_reached_the_job_ends_with_what_was_read() {
     assert!(quality.unread > 0 && quality.read > 0);
     let (sentences, read) = (quality.unread + quality.read, quality.read);
     assert_eq!(sentences, quality.rows - 2);
-    let left = Work::left(&job, &files, &[]).unwrap();
-    assert_eq!((left.rows, left.scenes.rows), (0, quality.unread));
+    let left = |job: &JobDir, files: &[LaneFile], again| {
+        let work = Work::left(job, files, &[], again).unwrap();
+        (work.rows, work.scenes.rows)
+    };
+    assert_eq!(left(&job, &files, false), (0, quality.unread));
 
     // More money, and only the rest is read.
     let cast = Cast::new(&script());
@@ -1059,6 +1062,15 @@ async fn with_the_cap_reached_the_job_ends_with_what_was_read() {
     let again = cast.asked().iter().flat_map(|user| asked(user)).count();
     // And the one that had no usable translation is put right at last.
     assert_eq!(again, sentences - read + 1);
+
+    // From here on only what the pack gets is new, until all of it is to be
+    // read once more.
+    assert_eq!(left(&job, &files, false), (0, 0));
+    assert_eq!(left(&job, &files, true), (0, sentences));
+    let mut more = files.clone();
+    let line = "The tide never comes back twice.";
+    more[0].source.insert("quest.late".into(), line.into());
+    assert_eq!(left(&job, &more, false), (1, 1));
 }
 
 async fn cast_calls_before_review(files: &[LaneFile], options: &JobOptions) -> usize {

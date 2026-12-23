@@ -316,7 +316,7 @@ impl Workbench {
 
 /// Lines a run of `job` over `scan` would still send.
 fn lines_left(job: &JobDir, scan: &Scan) -> Result<usize, String> {
-    let work = Work::left(job, &scan.files, &scan.scenes).map_err(detail)?;
+    let work = Work::left(job, &scan.files, &scan.scenes, false).map_err(detail)?;
     Ok(work.rows)
 }
 

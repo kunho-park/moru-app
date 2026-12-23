@@ -1498,6 +1498,20 @@ fn marks_stay_and_words_go_where_there_is_room_for_them() {
 }
 
 #[test]
+fn the_code_of_a_component_is_no_text() {
+    // Data of the map's own with a component below `text`, and a lore with a
+    // quote missing, which the game can't read either.
+    let function = r#"data modify storage p:x timer set value {text:'{"text":"Storm in ","extra":[{"text":"3","color":"red"}]}'}
+data modify entity @s Item.tag.display.Lore append value '["",{"text":"Broken",italic":false}]'"#;
+    let world = small(3700, "1.20.4", "", function);
+    let own = rows(&scan(&world.root));
+    let own: Vec<&str> = own.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(own, ["Storm in <2>3"]);
+    let written = function_with(3700, function, |_, _| Some("눈보라까지 <2>3".to_owned()));
+    assert_eq!(written, function.replace("Storm in ", "눈보라까지 "));
+}
+
+#[test]
 fn an_items_lore_is_one_text_that_keeps_its_lines() {
     let lore = r#"'""','{"text":"9 Sharp Damage"}','""','{"text":"  Forged when the old king,"}','{"text":"  long dead, was young"}'"#;
     let item = |lore: &str| {

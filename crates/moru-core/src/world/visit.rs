@@ -1397,7 +1397,7 @@ impl<'a> Visitor<'a> {
             .map(|id| id.strip_prefix("minecraft:").unwrap_or(id));
         if around == Around::Other {
             let [text] = node.fields(["text"])?;
-            if self.own.is_some() && text.is_some_and(|text| text.kind() == Kind::String) {
+            if self.own.is_some() && says(text)? {
                 return self.loose(node);
             }
             return self.members(node, around, id);
@@ -2170,7 +2170,7 @@ impl<'a> Visitor<'a> {
             Kind::Object => {
                 let [text, id, tag, components, name] =
                     node.fields(["text", "id", "tag", "components", "CustomName"])?;
-                if text.is_some_and(|text| text.kind() == Kind::String) {
+                if says(text)? {
                     return self.loose(node);
                 }
                 if name.is_some() || (id.is_some() && (tag.is_some() || components.is_some())) {
@@ -2640,7 +2640,8 @@ enum Read {
 impl Read {
     fn of(text: &str, encoded: bool) -> Read {
         let start = text.trim_start();
-        let object = start.starts_with('{') || (start.starts_with('[') && start.contains('{'));
+        let list = start.starts_with('[');
+        let object = start.starts_with('{') || (list && start.contains('{'));
         if !(object || (encoded && start.starts_with(['"', '[']))) {
             return Read::Plain;
         }
@@ -2648,7 +2649,7 @@ impl Read {
             || (object && value::parse_command(text, 0).is_ok())
         {
             Read::Json
-        } else if encoded && start.starts_with('{') {
+        } else if encoded && (start.starts_with('{') || (list && start.contains("{\""))) {
             Read::Broken
         } else {
             Read::Plain
@@ -2678,6 +2679,16 @@ pub(super) fn arguments(text: &str) -> impl Iterator<Item = &str> {
 
 fn is_component(text: &str) -> bool {
     text.trim_start().starts_with(['{', '[', '"']) && Read::of(text, true) == Read::Json
+}
+
+/// Whether something with this `text` is a component, and no data of the map's
+/// that has one there.
+fn says<N: Node>(text: Option<N>) -> Parse<bool> {
+    let Some(text) = text.filter(|text| text.kind() == Kind::String) else {
+        return Ok(false);
+    };
+    let text = text.string()?;
+    Ok(text.is_some_and(|text| text.trim_start().starts_with('"') || !is_component(&text)))
 }
 
 /// The first words of a component that isn't valid JSON.

@@ -396,6 +396,7 @@ async fn drive(
             &wire.url,
         )));
     }
+    crate::plan::read_headers(&decoder.message().provider, response.headers());
     if !wire::starts_before_response(protocol) {
         sender.send(Event::Start).map_err(|_| None)?;
     }

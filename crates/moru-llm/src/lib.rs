@@ -35,6 +35,7 @@ pub mod cost;
 pub mod event;
 pub mod http;
 pub mod json;
+pub mod plan;
 pub mod registry;
 pub mod retry;
 pub mod types;

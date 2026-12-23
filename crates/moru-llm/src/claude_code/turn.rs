@@ -523,6 +523,9 @@ impl Stream {
         if info["status"] == "rejected" {
             self.window = Some(resets_ms);
         }
+        if self.seat.account.pays == Pays::Plan {
+            crate::plan::read_claude(super::PROVIDER, info);
+        }
         // The plan is used up and its account buys more. moru said the plan
         // pays, so it waits for the plan instead.
         if info["isUsingOverage"] == true && self.seat.account.pays == Pays::Plan {

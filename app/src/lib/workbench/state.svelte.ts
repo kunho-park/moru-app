@@ -906,6 +906,7 @@ export class WorkbenchState {
           run.accept(message);
           break;
         }
+        case 'placed': break;
         default: {
           const job = event.event === 'done' ? event.result.job : event.job;
           const run = this.runs.get(job.id);

@@ -417,7 +417,14 @@ pub fn apply(source: &Path, patch: &Patch, destination: &Path) -> Result<Applied
     let destination = copy::place(&open.save, destination)?;
     let (files, unmatched, missing) = open.fit(patch)?;
     let locales = (patch.source.as_str(), patch.target.as_str());
-    let copied = copy::write(&open.save, &open.scanned, &files, destination, locales)?;
+    let copied = copy::write(
+        &open.save,
+        &open.scanned,
+        &files,
+        destination,
+        locales,
+        &|_| (),
+    )?;
     Ok(Applied {
         copied,
         unmatched,

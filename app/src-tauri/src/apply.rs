@@ -416,7 +416,7 @@ impl Workbench {
             revised: None,
         };
         notes.put(NOTE, Some(&note))?;
-        let installed = plan.install().and_then(|()| {
+        let installed = plan.install(|file| self.placed(job, file)).and_then(|()| {
             if plan.installs() {
                 Ok(())
             } else {
@@ -1100,7 +1100,7 @@ impl<'a> Plan<'a> {
 
     /// Write every file that can be written. A full disk stops it all: what
     /// still fits would be a random part of the translation.
-    fn install(&mut self) -> Result<(), String> {
+    fn install(&mut self, wrote: impl Fn(&str)) -> Result<(), String> {
         let mut made = Vec::new();
         for step in std::mem::take(&mut self.steps) {
             let turns_on = |edit: &options::Edit| edit.pack.is_some();
@@ -1127,7 +1127,10 @@ impl<'a> Plan<'a> {
             });
             drop(source);
             match written {
-                Ok(_) => self.steps.push(step),
+                Ok(_) => {
+                    wrote(&step.path);
+                    self.steps.push(step);
+                }
                 Err(error)
                     if matches!(
                         error.kind(),

@@ -232,7 +232,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
             if args.out.is_none() {
                 std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
             }
-            moru_runtime::export_map(&job, args.out.as_ref().unwrap_or(&own))
+            moru_runtime::export_map(&job, args.out.as_ref().unwrap_or(&own), &|_| ())
         })
         .transpose()?;
     let out = args.out.clone().unwrap_or_else(|| job.dir.join("export"));

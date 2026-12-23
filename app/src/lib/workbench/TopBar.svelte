@@ -256,8 +256,12 @@
     .topbar { grid-template-columns: minmax(0, 1fr) auto; }
     .topbar-center { display: none; }
   }
+  @media (max-width: 820px) {
+    .topbar { min-height: 48px; padding: 6px 14px; }
+    .chrome-label { display: none; }
+  }
   @media (max-width: 720px) {
-    .chrome-label, .crumb-pack { display: none; }
+    .crumb-pack { display: none; }
   }
   :global([data-text-scale='200']) .topbar { grid-template-columns: minmax(0, 1fr) auto; }
   :global([data-text-scale='200']) .topbar-center,

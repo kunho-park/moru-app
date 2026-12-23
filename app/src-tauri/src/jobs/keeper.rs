@@ -50,6 +50,9 @@ pub enum JobsEvent<'a> {
     Failed { job: &'a Job, error: &'a str },
     /// Something about the job changed without a run.
     Job { job: &'a Job },
+    /// A file of the translation is where it is used: in the game, or in a
+    /// map's copy.
+    Placed { id: &'a str, file: &'a str },
 }
 
 pub(crate) struct Keeper {
@@ -483,6 +486,11 @@ impl Workbench {
     }
 
     /// Tell the window how the job stands now.
+    pub(crate) fn placed(&self, job: &JobDir, file: &str) {
+        let id = &job.record.id;
+        self.0.keeper.tell(JobsEvent::Placed { id, file });
+    }
+
     pub(super) fn tell_job(&self, id: &str) {
         if let Ok(job) = self.open_job(id).and_then(|job| self.view(&job, true)) {
             self.0.keeper.tell(JobsEvent::Job { job: &job });

@@ -1,7 +1,10 @@
 use std::fs::File;
+use std::sync::Arc;
+
+use tokio::runtime::Handle;
 
 use super::super::fixtures::{
-    ModelServer, Refusal, Site, Told, go_on, now, open_told, run, unpriced, write_pack,
+    ModelServer, Refusal, Site, Told, go_on, now, open_told, react, run, unpriced, write_pack,
 };
 use super::super::order::Order;
 use super::*;
@@ -110,6 +113,30 @@ async fn it_goes_into_the_game_once_that_is_closed_and_to_the_site_at_once() {
     // Told once, not again when the rest came after.
     assert_eq!(done.told(), 1);
     assert_eq!(done.site.registered().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_file_is_told_as_it_lands_and_the_rows_can_be_read_meanwhile() {
+    let done = Finished::new().await;
+    let (wb, id, here) = (done.wb.clone(), done.id.clone(), Handle::current());
+    let landed = Arc::new(Mutex::new(Vec::new()));
+    let seen = landed.clone();
+    react(&done.wb, move |event| {
+        if event["event"] == "placed" {
+            let rows = here.block_on(wb.review_rows(id.clone(), ReviewFilter::All));
+            let file = event["file"].as_str().unwrap().to_owned();
+            lock(&seen).push((file, rows.unwrap().len()));
+        }
+    });
+    done.wb.finish_due(now_ms()).await;
+    let landed = lock(&landed);
+    let files: Vec<&str> = landed.iter().map(|(file, _)| file.as_str()).collect();
+    assert!(
+        files.contains(&"options.txt")
+            && files.contains(&"config/ftbquests/quests/chapters/one.snbt"),
+        "{files:?}"
+    );
+    assert!(landed.iter().all(|(_, rows)| *rows > 0), "{landed:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

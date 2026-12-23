@@ -782,7 +782,9 @@ fn a_world_datapack_goes_into_each_world_and_undo_takes_it_out() {
     }));
     let store = Store::fresh(&job).unwrap();
     let receipt = plan.backup(&store, (None, 0)).unwrap();
-    plan.install().unwrap();
+    let wrote = std::cell::RefCell::new(Vec::new());
+    plan.install(|file| wrote.borrow_mut().push(file.to_owned()))
+        .unwrap();
     assert_eq!(
         fs::read(
             f.pack

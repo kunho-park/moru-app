@@ -481,7 +481,9 @@ export type JobsEvent =
   | { event: 'run'; id: string; message: JobEvent }
   | { event: 'done'; id: string; result: RunResult }
   | { event: 'failed'; job: Job; error: string }
-  | { event: 'job'; job: Job };
+  | { event: 'job'; job: Job }
+  /** A file of the translation is where it is used: in the game, or in a map's copy. */
+  | { event: 'placed'; id: string; file: string };
 export type Storage = { folder: string; bytes: number; cache_bytes: number };
 
 /** The recipe a translation follows, by the fast and the strong model of the person's AI: the fast one does it all and
@@ -502,14 +504,12 @@ export type SharedMap = {
   id: string; name: string; version: string | null; url: string; exact: boolean; lines: number; of: number; author: string | null; downloads: number;
 };
 export type PlanUse = { provider: string; session: number | null; week: number | null };
-/** What everyone who worked on a job was told about its pack, by a model in English; `how` quotes the target language.
- * `told`: the pack in a sentence for the person, in the target language, where the run wrote one. */
-export type Brief = { about: string; told?: string; voices: Voice[]; rules: string[] };
-/** `name`: who speaks, in the target language, where the run wrote it; `who` is for the models. */
-export type Voice = { who: string; name?: string; how: string };
+/** What everyone who worked on a job was told about its pack. `about`, `who`, `how` and `rules` are English, for the models;
+ * `told`, `name` and `tone` say it to the person, in the target language, where the run wrote them. */
+export type Brief = { about: string; told?: string; voices: { who: string; name?: string; how: string; tone?: string }[]; rules: string[] };
 export type JobFacts = { brief: Brief | null; names: { source: string; target: string }[]; decided: number };
-/** A finished line worth showing. `dialogue` is a map's, `name` an item, a block or a creature. */
-export type Sample = { kind: 'quest' | 'dialogue' | 'book' | 'name' | 'line'; file: string; key: string; source: string; text: string };
+/** A finished line worth showing, as a player reads it: without its codes. */
+export type Sample = { kind: TextKind; file: string; key: string; source: string; text: string; corrected: boolean };
 /** One place a map shows a row (`row` is its place in the scene): what holds it, and where. */
 export type Shown = {
   row: number; holder: string; dimension?: string; at?: [number, number, number]; back?: boolean; file?: string; line?: number;

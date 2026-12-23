@@ -49,9 +49,12 @@ pub struct Copied {
     pub dropped: Vec<String>,
 }
 
+/// Is told each file that has its translation.
+pub(super) type Wrote<'a> = &'a (dyn Fn(&str) + Sync);
+
 /// Where changed files wait for the rest of the copy.
-pub(super) enum Stage {
-    Folder(PathBuf),
+pub(super) enum Stage<'a> {
+    Folder(PathBuf, Wrote<'a>),
     Memory(Mutex<BTreeMap<String, Vec<u8>>>),
 }
 
@@ -59,12 +62,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-impl Stage {
+impl Stage<'_> {
     fn store(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
         match self {
-            Stage::Folder(root) => {
+            Stage::Folder(root, wrote) => {
                 let target = create_parent(root, path)?;
-                fs::write(&target, bytes).map_err(failed(&target))
+                fs::write(&target, bytes).map_err(failed(&target))?;
+                wrote(path);
+                Ok(())
             }
             Stage::Memory(files) => {
                 lock(files).insert(path.to_owned(), bytes);
@@ -75,14 +80,14 @@ impl Stage {
 
     fn content(&self, path: &str) -> Content {
         match self {
-            Stage::Folder(root) => Content::File(root.join(path)),
+            Stage::Folder(root, _) => Content::File(root.join(path)),
             Stage::Memory(files) => Content::Bytes(lock(files).remove(path).unwrap_or_default()),
         }
     }
 
     fn clear(&self) -> Result<()> {
         match self {
-            Stage::Folder(root) => fs::remove_dir_all(root)
+            Stage::Folder(root, _) => fs::remove_dir_all(root)
                 .and_then(|()| fs::create_dir(root))
                 .map_err(failed(root)),
             Stage::Memory(files) => {
@@ -138,6 +143,7 @@ pub(super) fn write(
     files: &[FileOutput],
     destination: PathBuf,
     locales: (&str, &str),
+    wrote: Wrote<'_>,
 ) -> Result<Copied> {
     let parent = destination.parent().unwrap_or(&destination);
     let zipped = destination
@@ -156,7 +162,7 @@ pub(super) fn write(
     // what may be half of one.
     let root = folder.path().join("copy");
     fs::create_dir(&root).map_err(failed(parent))?;
-    let stage = Stage::Folder(root.clone());
+    let stage = Stage::Folder(root.clone(), wrote);
     let done = translated(save, scanned, files, &stage, locales)?;
 
     if zipped {

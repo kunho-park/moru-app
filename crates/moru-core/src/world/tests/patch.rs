@@ -34,6 +34,7 @@ fn shared_as(world: &World, translation: impl Fn(&str, &str) -> Option<String>) 
         &world.out.join("direct"),
         PAIR.0,
         PAIR.1,
+        &|_| (),
     )
     .unwrap();
     (read, copy)

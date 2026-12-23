@@ -179,6 +179,19 @@ const rules: Rule[] = [
   [/^target selectors \(@p, @a\) changed;/, 'marks', (_, t) => t.mapSelector],
   [/^another name in this map has the same translation,/, 'name', (_, t) => t.mapSameName],
   [/^text can't be written in every place its source stands in$/, 'place', (_, t) => t.mapUnwritable],
+  // Quality flaws from moru-core/src/quality.rs and validator.rs.
+  [/^Translated another way elsewhere: '(.*)'$/, 'name', (m, t) => `${t.flawUneven}: ${m[1]}`],
+  [/^Left untranslated: '(.*)'$/, 'unchanged', (m, t) => `${t.flawUntranslated}: ${m[1]}`],
+  [/^Written in another language: '(.*)'$/, 'other', (m, t) => `${t.flawScript}: ${m[1]}`],
+  [/^Missing or changed value: '(.*)'$/, 'marks', (m, t) => `${t.flawValue}: ${m[1]}`],
+  [/^Much shorter than its source: something is left out$/, 'other', (_, t) => t.flawShort],
+  [/^Much longer than its source: something is added$/, 'length', (_, t) => t.flawLong],
+  [/^'(.*)' is there twice and once in the source(?:: what this line says in colour is '(.*)')?$/, 'other', (m, t) =>
+    m[2] ? `${t.flawRepeated}: ${m[1]} (${m[2]})` : `${t.flawRepeated}: ${m[1]}`],
+  [/^Changes its tone within one text: (.+)$/, 'other', (m, t) => `${t.flawRegister}: ${m[1]}`],
+  [/^Wrong particle: '(.*)'$/, 'other', (m, t) => `${t.flawGrammar}: ${m[1]}`],
+  [/^The game cannot read '(.*)'$/, 'marks', (m, t) => `${t.unreadableFormat}: ${m[1]}`],
+  [/^Extra key in translation: (.+)$/, 'marks', (m, t) => `${t.extraKey}: ${m[1]}`],
 ];
 
 /** Translate known native messages; `source` maps protected tokens back to its literals. Unknown provider text stays under details. */

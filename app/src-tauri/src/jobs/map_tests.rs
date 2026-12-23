@@ -294,7 +294,7 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
         assert_eq!(done.state, JobState::Completed);
         assert!(!server.take_lines().contains("Open the map"));
         let job = wb.open_job(&id).unwrap();
-        let copy = moru_runtime::export_map(&job, &root.join("before")).unwrap();
+        let copy = moru_runtime::export_map(&job, &root.join("before"), &|_| ()).unwrap();
         assert_eq!(copy.withheld.rows.len(), 1);
         assert_eq!(
             copy.withheld.rows[0].reasons[0],
@@ -309,7 +309,7 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
         let rows = vec![edit.id.clone()];
         let preview = wb.review_edit(id.clone(), vec![edit]).await.unwrap();
         wb.review_commit(id, preview, rows).await.unwrap();
-        let copy = moru_runtime::export_map(&job, &root.join("after")).unwrap();
+        let copy = moru_runtime::export_map(&job, &root.join("after"), &|_| ()).unwrap();
         assert!(copy.withheld.is_empty(), "{:?}", copy.withheld);
         assert_eq!(
             fs::read_to_string(copy.path.join(FUNCTION)).unwrap(),

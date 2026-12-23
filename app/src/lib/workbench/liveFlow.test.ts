@@ -225,8 +225,12 @@ test('a map that moru.gg has is taken as it is, or only its other lines are tran
 });
 
 test('a job shows what it found out, and a finished one its lines, its share of the plan and why some stayed', async () => {
-  const facts = { brief: { about: 'A fallen kingdom.', voices: [{ who: 'Guide', how: '해요체' }], rules: [] }, names: [{ source: 'Ember Core', target: '잔불 코어' }], decided: 12 };
-  const sample = { kind: 'quest', file: 'a.snbt', key: 'q', source: 'Wake the blade.', text: '검을 깨우세요.' };
+  const brief = {
+    about: 'A fallen kingdom.', told: '무너진 왕국 이야기예요.', rules: [],
+    voices: [{ who: 'Guide', name: '안내인', how: 'Calm 해요체', tone: '차분한 해요체' }, { who: 'Nobody', how: 'Plain' }],
+  };
+  const facts = { brief, names: [{ source: 'Ember Core', target: '잔불 코어' }], decided: 12 };
+  const sample = { kind: 'quests', file: 'a.snbt', key: 'q', source: 'Wake the blade.', text: '검을 깨우세요.', corrected: false };
   const open = (key: string, error: string) => ({
     id: { file: 'a.snbt', key, source_digest: key }, source_text: 'x', translated_text: null, status: 'failed', errors: [error], revision: 0, reviewed: false, changed: false,
   });
@@ -237,12 +241,40 @@ test('a job shows what it found out, and a finished one its lines, its share of 
   flow.openJob(job.id);
   run({ event: 'job', job: running, control_id: 'c' });
   await Bun.sleep(5);
-  expect(flow.work).toMatchObject({ brief: { voices: [{ who: 'Guide' }] }, names: [{ target: '잔불 코어' }], decided: 12 });
+  // What is meant for the models stays out of it.
+  expect(flow.work!.brief).toEqual({ about: '무너진 왕국 이야기예요.', voices: [{ who: '안내인', how: '차분한 해요체' }] });
+  const asks = (term: string, decided?: string) => run({ event: 'term_message', message: {
+    id: 1, at_ms: 1, from: { kind: 'terms' }, to: { kind: 'channel' }, kind: decided ? 'answer' : 'question', term, decided, rows: 3, ledger: 1,
+  } });
+  asks('Pale King');
+  asks('ember core');
+  expect(flow.work).toMatchObject({ terms: [{ source: 'Ember Core', target: '잔불 코어', rows: 3 }, { source: 'Pale King', target: null, rows: 3 }], decided: 12 });
   const done: Job = { ...job, state: 'completed', now: { state: 'done' }, plan_use: [{ provider: 'claude-code', session: 11.6, week: 0.4 }] };
   send({ event: 'done', id: job.id, result: { job: done, stats: { usage: job.usage }, unsupported_files: [] } as unknown as RunResult });
   await Bun.sleep(5);
   expect(flow.done).toMatchObject({ samples: [sample], left: [{ file: 'a.snbt', lines: 2, kind: 'length' }] });
   expect(planUseLine(flow.done!.planUse, flowCopy('ko'))).toBe('5시간 한도의 12% · 주간 한도의 1%');
+});
+
+test('the work is over once the translation is in the game, whatever sharing takes', async () => {
+  const { flow, send } = await opened([running]);
+  const step = (state: 'waiting' | 'doing' | 'done') => ({ state, hold: null, at_ms: null, error: null });
+  const at = (place: 'waiting' | 'doing' | 'done', share: 'waiting' | 'doing'): Job => ({
+    ...job, state: 'completed', now: { state: 'done' }, after: { files: step('done'), place: step(place), share: step(share), copy: null },
+  });
+  const states = () => Object.fromEntries(flow.work!.stages.map(({ id, state }) => [id, state]));
+  flow.openJob(job.id);
+  send({ event: 'done', id: job.id, result: { job: at('waiting', 'waiting'), stats: { usage: job.usage }, unsupported_files: [] } as unknown as RunResult });
+  expect([flow.step, flow.work!.job.status, flow.done]).toEqual(['work', 'finishing', null]);
+  send({ event: 'job', job: at('doing', 'waiting') });
+  for (const file of ['resourcepacks/moru.zip', 'options.txt', 'resourcepacks/moru.zip']) send({ event: 'placed', id: job.id, file });
+  expect(flow.work).toMatchObject({ at: 'place', finishing: { place: { state: 'doing' }, files: ['resourcepacks/moru.zip', 'options.txt'] } });
+  expect(states()).toMatchObject({ translate: 'done', place: 'doing', share: 'todo' });
+  send({ event: 'job', job: at('done', 'doing') });
+  expect([flow.step, flow.work, flow.done!.share.state]).toEqual(['done', null, 'doing']);
+  // It goes in again: what went in before is no news.
+  send({ event: 'job', job: at('doing', 'waiting') });
+  expect([flow.step, flow.work!.finishing!.files]).toEqual(['work', []]);
 });
 
 test('a file the site refuses is named in the words of the language', () => {

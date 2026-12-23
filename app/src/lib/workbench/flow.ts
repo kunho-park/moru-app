@@ -1,8 +1,8 @@
 import type { Range } from './flowFigures';
 import type { OpenReason } from './reviewText';
 import type {
-  AiConnection, Brief, CodexStep, ExistingTranslation, JobNeed, LauncherId, LeftOut, MapInfo, PlanUse, Preset, PreviousPreview, RowId, Sample, Scope,
-  ScopeUnit, SharedMap, SignInCause, SpeechLevel, TermStyle, TextKind,
+  AiConnection, CodexStep, ExistingTranslation, JobNeed, LauncherId, LeftOut, MapInfo, PlanUse, PrepPhase, Preset, PreviousPreview, RowId, Sample,
+  Scope, ScopeUnit, SharedMap, SignInCause, SpeechLevel, TermStyle, TextKind,
 } from './ipc';
 
 // What each step of a translation shows and can do. It holds facts and codes, never words or markup: a screen draws a
@@ -194,6 +194,11 @@ export type LiveLine =
   | { kind: 'fix'; id: number; file: string; key: string; source: string; before: string | null; text: string;
       category: FixCategory; reason: string | null };
 export type FixCategory = 'format' | 'terminology' | 'style' | 'translation';
+/** A name and its one translation; `target` null while the agents still talk about it. `rows`: where it stands, 0 when that was not
+ * counted. */
+export type LiveTerm = { source: string; target: string | null; rows: number };
+/** A line that is being read or translated now. */
+export type ReadingSample = { stage: StageId; file: string; key: string; source: string };
 export type Crew = { terms: number; translate: number; review: number; redo: number };
 /** What only the person can put right, and the one thing that does. */
 export type NeedView = {
@@ -223,11 +228,17 @@ export type WorkView = {
   /** The newest first. */
   live: LiveLine[];
   fixes: number;
-  /** What was made out about the pack; null until then. A model wrote it, in English. */
-  brief: Brief | null;
-  /** Names with one translation everywhere, the last settled first, and all there are. */
-  names: { source: string; target: string }[];
+  /** What was made out about the pack and who speaks in it, in the target language; null until then. */
+  brief: { about: string; voices: { who: string; how: string }[] } | null;
+  /** Names with one translation everywhere, the last settled first (the newest of them, `decided` counts all), and those
+   * that are still talked about. */
+  terms: LiveTerm[];
   decided: number;
+  /** What the requests that are out now are about. */
+  reading: ReadingSample[];
+  phase: PrepPhase | null;
+  /** The translation is done and goes to where it is used. `files`: what was written there, the newest first. */
+  finishing: { place: FollowUp; share: FollowUp & { url: string | null }; copy: DoneView['copy']; files: string[] } | null;
   cost: Cost & { spentUsd: number };
   /** The model that took over, by what it does. */
   switched: Partial<Record<'translate' | 'terms' | 'review', string>>;

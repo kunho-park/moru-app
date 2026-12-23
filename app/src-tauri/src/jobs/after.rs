@@ -151,6 +151,8 @@ pub(crate) enum Taken {
 #[derive(Default)]
 pub(crate) struct Finishing {
     doing: Mutex<HashSet<(String, FinishStep)>>,
+    /// Jobs whose lease a step has, or is about to.
+    holds: Mutex<HashSet<String>>,
     /// `None` until the jobs were looked through once.
     left: Mutex<Option<BTreeSet<String>>>,
 }
@@ -537,8 +539,19 @@ impl Workbench {
         .unwrap_or_default()
     }
 
+    /// Whether what holds the job only reads its rows.
+    pub(crate) fn finishing(&self, id: &str) -> bool {
+        lock(&self.0.finishing.holds).contains(id)
+    }
+
     /// Take one step of the job if it is due.
     async fn take(&self, id: &str, kind: FinishStep, now: u64, game_closed: bool) {
+        lock(&self.0.finishing.holds).insert(id.to_owned());
+        self.take_if_due(id, kind, now, game_closed).await;
+        lock(&self.0.finishing.holds).remove(id);
+    }
+
+    async fn take_if_due(&self, id: &str, kind: FinishStep, now: u64, game_closed: bool) {
         let this = self.clone();
         let key = id.to_owned();
         let ready = blocking(move || {

@@ -52,8 +52,7 @@
     const firstReady = readyItems[0];
     if (!firstReady) return t.connectNoneSub;
     if (firstReady.kind === 'key') return t.connectOrgSub;
-    if (firstReady.kind === 'local') return t.connectLocalSub;
-    return t.connectReadySub;
+    return null;
   });
 
   let emblemTone = $derived<'default' | 'sage' | 'warn' | 'info'>(
@@ -135,7 +134,7 @@
       </div>
 
       <h1 class="hero-title">{headline}</h1>
-      <p class="sub-copy">{subtitle}</p>
+      {#if subtitle}<p class="sub-copy">{subtitle}</p>{/if}
 
       {#if connect.signIn?.step === 'failed' && connect.signIn.detail}
         <RawError detail={connect.signIn.detail} label={t.rawDetails} />
@@ -240,7 +239,7 @@
           <span>{t.connectLooking}</span>
         </div>
       {:else}
-        <div class="choice-stack">
+        <div class={['choice-stack', { 'is-dense': items.length > 3 }]}>
           {#each items as item (item.provider)}
             {@const isReady = item.state === 'ready'}
             {@const isSelected = isReady && chosenReady?.provider === item.provider}
@@ -306,6 +305,8 @@
   .sub-copy { margin: 0; font-size: var(--fs-base); color: var(--fg-2); line-height: var(--leading-body); max-width: 44ch; }
   .quiet-links { display: flex; flex-wrap: wrap; gap: 4px; margin-inline-start: -10px; }
   .choice-card.is-muted { border-color: var(--line-soft); }
+  .choice-stack.is-dense { gap: 8px; }
+  .choice-stack.is-dense .choice-card { min-height: 62px; padding: 12px 16px; }
   .code-plate {
     display: flex;
     flex-wrap: wrap;

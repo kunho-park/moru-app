@@ -33,7 +33,7 @@ use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use moru_llm::Effort;
 use moru_translate::{
@@ -1014,6 +1014,28 @@ impl Workbench {
 
     fn lease(&self, key: &str, control: Option<(Uuid, JobControl)>) -> Result<Lease, String> {
         self.try_lease(key, control, false).map_err(String::from)
+    }
+
+    /// The lease for a look at a job, once whatever else looks at it is
+    /// through. `None` while its translation only goes where it is used: that
+    /// changes no row.
+    fn lease_to_look(&self, id: &str) -> Result<Option<Lease>, String> {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.try_lease(id, None, false) {
+                Ok(lease) => return Ok(Some(lease)),
+                Err(_) if self.finishing(id) => return Ok(None),
+                Err(Held::Here { runs: false }) if Instant::now() < until => {
+                    let operations = lock(&self.0.operations);
+                    let soon = Duration::from_millis(200);
+                    let _ = self
+                        .0
+                        .released
+                        .wait_timeout_while(operations, soon, |held| held.contains_key(id));
+                }
+                Err(held) => return Err(held.into()),
+            }
+        }
     }
 
     /// The lease, or who has it. A job's lease also takes the job's lock,

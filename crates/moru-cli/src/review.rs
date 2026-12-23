@@ -251,7 +251,7 @@ fn run_inner(args: ReviewArgs, modpack_root: Option<&Path>) -> Result<ExitCode, 
         ReviewCommand::Batches => print(&review.batches().map_err(err)?),
         ReviewCommand::Undo { batch } => print(&review.undo(batch).map_err(err)?),
         ReviewCommand::Export { out } if job.record.options.map => {
-            let exported = moru_runtime::export_map(&job, &out)?;
+            let exported = moru_runtime::export_map(&job, &out, &|_| ())?;
             crate::print_withheld(&exported.withheld);
             print(&exported)
         }

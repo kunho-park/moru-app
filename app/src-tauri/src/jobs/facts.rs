@@ -1,14 +1,14 @@
 //! What a job can show of itself besides numbers: what it made out about the
 //! pack, the names it settled on, and a few of its finished lines.
 
-use moru_core::placeholder::count_placeholders;
+use moru_core::placeholder::{Pattern, count_placeholders, outline};
 use moru_translate::scope::TextKind;
 
 use super::*;
 use crate::read_json;
 
 const NAMES: usize = 60;
-const SAMPLES: usize = 4;
+const SAMPLES: usize = 3;
 /// A line a person reads in one look, and that says something.
 const TELLS: std::ops::RangeInclusive<usize> = 24..=150;
 
@@ -29,9 +29,9 @@ pub struct JobFacts {
     decided: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SampleKind {
+/// In the order they are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Told {
     Quest,
     /// What someone says, or a map does.
     Dialogue,
@@ -41,13 +41,16 @@ pub(crate) enum SampleKind {
     Line,
 }
 
+/// A finished line as a player reads it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Sample {
-    pub(crate) kind: SampleKind,
-    pub(crate) file: String,
-    pub(crate) key: String,
-    pub(crate) source: String,
-    pub(crate) text: String,
+    kind: TextKind,
+    file: String,
+    key: String,
+    source: String,
+    text: String,
+    /// A reviewer or a check put it right.
+    corrected: bool,
 }
 
 impl Workbench {
@@ -80,23 +83,30 @@ impl Workbench {
 
     /// A few finished lines worth showing, of different kinds.
     pub async fn job_samples(&self, id: String) -> Result<Vec<Sample>, String> {
-        self.review(id, |review| Ok(samples(review.list(ReviewFilter::All)?)))
+        self.look(id, |review| Ok(samples(&review.list(ReviewFilter::All)?)))
             .await
     }
 }
 
 /// How well a row shows a translation, the smallest best; `None` when it
 /// says little on its own.
-fn worth(row: &ReviewRow) -> Option<(SampleKind, usize)> {
+fn worth(row: &ReviewRow) -> Option<(Told, usize)> {
     let text = row.translated_text.as_deref()?;
-    let source = row.source_text.trim();
-    let plain = |text: &str| {
-        count_placeholders(text).is_empty() && !text.contains(['\n', '\\', '§', '<', '{', '$'])
+    // The game fills something in there that is not known here.
+    let whole = |text: &str| {
+        count_placeholders(text).iter().all(|(pattern, _)| {
+            use Pattern::{JavaFormat, JsTemplate, NamedPlaceholder, PercentName};
+            !matches!(
+                pattern,
+                JavaFormat | JsTemplate | NamedPlaceholder | PercentName
+            )
+        })
     };
-    if !row.errors.is_empty() || text == row.source_text || !plain(source) || !plain(text) {
+    if !row.errors.is_empty() || text == row.source_text || !whole(&row.source_text) || !whole(text)
+    {
         return None;
     }
-    let length = source.chars().count();
+    let source = outline(&row.source_text);
     let words = source.split_whitespace().count();
     let kind = TextKind::of(&row.id.file);
     if kind == TextKind::Language {
@@ -107,54 +117,57 @@ fn worth(row: &ReviewRow) -> Option<(SampleKind, usize)> {
             && key.split('.').count() <= 3
             && (2..=4).contains(&words);
         if name {
-            return Some((SampleKind::Name, words.abs_diff(3)));
+            return Some((Told::Name, words.abs_diff(3)));
         }
     }
+    let length = source.chars().count();
     if !TELLS.contains(&length) || words < 5 || !source.ends_with(['.', '!', '?', '…', '"']) {
         return None;
     }
-    let kind = match kind {
-        TextKind::Quests => SampleKind::Quest,
-        TextKind::World => SampleKind::Dialogue,
-        TextKind::Books => SampleKind::Book,
-        _ => SampleKind::Line,
+    let told = match kind {
+        TextKind::Quests => Told::Quest,
+        TextKind::World => Told::Dialogue,
+        TextKind::Books => Told::Book,
+        _ => Told::Line,
     };
-    Some((kind, length.abs_diff(80)))
+    // Between two alike, the one that was put right shows more of the work.
+    Some((
+        told,
+        2 * length.abs_diff(80) + usize::from(row.corrected.is_none()),
+    ))
 }
 
 /// The best line of each kind, then the next best of any.
-fn samples(rows: Vec<ReviewRow>) -> Vec<Sample> {
-    let mut best: Vec<(SampleKind, usize, usize)> = rows
+fn samples(rows: &[ReviewRow]) -> Vec<Sample> {
+    let mut best: Vec<(Told, usize, usize)> = rows
         .iter()
         .enumerate()
-        .filter_map(|(at, row)| worth(row).map(|(kind, off)| (kind, off, at)))
+        .filter_map(|(at, row)| worth(row).map(|(told, off)| (told, off, at)))
         .collect();
     best.sort_unstable();
-    // One of each kind first.
-    let mut round: Vec<(usize, SampleKind, usize)> = Vec::with_capacity(best.len());
-    let (mut last, mut nth) = (None, 0);
-    for (kind, _, at) in best {
-        nth = if last == Some(kind) { nth + 1 } else { 0 };
-        last = Some(kind);
-        round.push((nth, kind, at));
+    let mut turns: Vec<(usize, Told, usize)> = Vec::with_capacity(best.len());
+    for (told, _, at) in best {
+        let turn = match turns.last() {
+            Some(&(turn, last, _)) if last == told => turn + 1,
+            _ => 0,
+        };
+        turns.push((turn, told, at));
     }
-    round.sort_unstable();
-    let mut shown: Vec<Sample> = round
-        .into_iter()
-        .take(SAMPLES)
-        .map(|(_, kind, at)| {
-            let row = &rows[at];
-            Sample {
-                kind,
-                file: row.id.file.clone(),
-                key: row.id.key.clone(),
-                source: row.source_text.clone(),
-                text: row.translated_text.clone().unwrap_or_default(),
-            }
-        })
-        .collect();
-    shown.sort_by_key(|sample| sample.kind);
-    shown
+    turns.sort_unstable();
+    turns.truncate(SAMPLES);
+    turns.sort_unstable_by_key(|&(turn, told, _)| (told, turn));
+    let show = |&(_, _, at): &(usize, Told, usize)| {
+        let row = &rows[at];
+        Sample {
+            kind: TextKind::of(&row.id.file),
+            file: row.id.file.clone(),
+            key: row.id.key.clone(),
+            source: outline(&row.source_text),
+            text: outline(row.translated_text.as_deref().unwrap_or_default()),
+            corrected: row.corrected.is_some(),
+        }
+    };
+    turns.iter().map(show).collect()
 }
 
 #[cfg(test)]

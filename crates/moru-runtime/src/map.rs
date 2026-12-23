@@ -94,7 +94,11 @@ fn placed(destination: &Path, target: &str, map: &PackName, zip: bool) -> PathBu
 /// when its name ends in `.zip` and a world folder otherwise. Nothing may be
 /// there yet, except a folder that is no world: that gets the copy in it. The
 /// map itself is only read.
-pub fn export_map(job: &JobDir, destination: &Path) -> Result<MapExport, String> {
+pub fn export_map(
+    job: &JobDir,
+    destination: &Path,
+    wrote: &(dyn Fn(&str) + Sync),
+) -> Result<MapExport, String> {
     let record = &job.record;
     let source = Path::new(&record.modpack);
     let name = PackName::folder(job);
@@ -110,7 +114,14 @@ pub fn export_map(job: &JobDir, destination: &Path) -> Result<MapExport, String>
         refused,
         left,
         dropped,
-    } = world::translate(source, &files, &destination, &record.source, &record.target)?;
+    } = world::translate(
+        source,
+        &files,
+        &destination,
+        &record.source,
+        &record.target,
+        wrote,
+    )?;
     withheld.extend(&files, refused, Vec::new());
     Ok(MapExport {
         path,

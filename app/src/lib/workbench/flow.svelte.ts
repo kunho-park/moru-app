@@ -1,8 +1,8 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
   usualPreset, type ChatRun, type ChatRunOf, type CheckView, type ConnectView, type Cost, type DoneView, type Flow, type FollowUp,
-  type JobCard, type JobStatus, type NeedView, type Offer, type OtherAi, type PackFacts, type PackRow, type PacksView, type Payer, type Problem,
-  type StageId, type StartView, type Step, type WorkView,
+  type JobCard, type JobStatus, type LiveTerm, type NeedView, type Offer, type OtherAi, type PackFacts, type PackRow, type PacksView, type Payer, type Problem,
+  type StageId, type StageView, type StartView, type Step, type WorkView,
 } from './flow';
 import { JobProgress, type KeptProgress } from './flowProgress.svelte';
 import {
@@ -27,6 +27,10 @@ export function problemOf(error: unknown): Problem {
   const code = /^([a-z][a-z-]*[a-z]): /.exec(detail)?.[1];
   return { code: code ?? 'failed', detail };
 }
+
+const follow = (step: StepView | undefined): FollowUp => ({
+  state: step?.state ?? 'off', hold: step?.hold ?? null, at: step?.at_ms ?? null, problem: step?.error ? problemOf(step.error) : null,
+});
 
 const progressKey = 'moru:job-progress';
 
@@ -77,6 +81,8 @@ export class LiveFlow implements Flow {
   /** A job that needs an AI while the person chooses one. */
   #wantsAi: string | null = null;
   #facts = new SvelteMap<string, JobFacts>();
+  /** What was written into the game or a map's copy, by job, the newest first. */
+  #placed = new SvelteMap<string, string[]>();
   #factsSoon = new Set<string>();
   #finished = new SvelteMap<string, Finished>();
   #retrying = $state.raw<DoneView['retry']['running']>(null);
@@ -218,6 +224,13 @@ export class LiveFlow implements Flow {
     if (job.auto_publish && !job.is_example) stages.push('share');
     return stages;
   }
+  #stageViews(job: Job): StageView[] {
+    const heard = this.#progress.get(job.id);
+    const stages = this.#stages(job);
+    if (job.now.state !== 'done') return heard?.views(stages) ?? stages.map(id => ({ id, state: 'todo', done: 0, total: 0 }));
+    return (heard ?? new JobProgress()).views(stages, true).map(view => view.id === 'place' ? { ...view, state: 'doing' }
+      : view.id === 'share' ? { ...view, state: job.after?.share.state === 'done' ? 'done' : 'todo' } : view);
+  }
   #status(job: Job): JobStatus {
     if (job.now.state !== 'done') return job.now.state;
     const { after } = job;
@@ -248,6 +261,8 @@ export class LiveFlow implements Flow {
     if (event.event === 'job') {
       const { job } = event;
       if (this.#stopping?.id === job.id && job.now.state !== 'running') this.#stopping = null;
+      // It goes in again from the start.
+      if (job.after?.place.state === 'doing') this.#placed.delete(job.id);
       this.#follow(job);
       return;
     }
@@ -267,6 +282,10 @@ export class LiveFlow implements Flow {
       }
       return;
     }
+    if (event.event === 'placed') {
+      this.#placed.set(event.id, [event.file, ...(this.#placed.get(event.id) ?? []).filter(file => file !== event.file)].slice(0, 40));
+      return;
+    }
     const job = event.event === 'done' ? event.result.job : event.job;
     this.#progress.get(job.id)?.end();
     if (this.#stopping?.id === job.id) this.#stopping = null;
@@ -281,12 +300,39 @@ export class LiveFlow implements Flow {
       this.wb.client.call('job_facts', { id }).then(facts => { if (facts) this.#facts.set(id, facts); }, () => {});
     }, after);
   }
+  /** What the brief has for the person; the rest of it is for the models. */
+  #brief(id: string): WorkView['brief'] {
+    const brief = this.#facts.get(id)?.brief;
+    const about = brief?.told ?? '';
+    const voices = brief?.voices.flatMap(({ name, tone }) => name ? [{ who: name, how: tone ?? '' }] : []) ?? [];
+    return about || voices.length ? { about, voices } : null;
+  }
+  /** The names that are settled, and the ones the agents ask each other about right now. */
+  #terms(id: string): LiveTerm[] {
+    const asked = this.#progress.get(id)?.terms ?? [];
+    const names = new Map(asked.map(term => [term.source.toLocaleLowerCase(), term]));
+    for (const { source, target } of this.#facts.get(id)?.names ?? []) {
+      const key = source.toLocaleLowerCase();
+      if (!names.get(key)?.target) names.set(key, { source, target, rows: names.get(key)?.rows ?? 0 });
+    }
+    return [...names.values()];
+  }
+  /** Translated, and on its way to where it is used. What is only shared still is done for the person: they can play. */
+  #placing(job: Job): boolean {
+    return job.now.state === 'done' && [job.after?.files, job.after?.place].some(step => step?.state === 'doing' || (step?.state === 'waiting' && !step.hold));
+  }
+  #finishing({ id, after, publication }: Job): WorkView['finishing'] {
+    return {
+      place: follow(after?.place), share: { ...follow(after?.share), url: publication?.url ?? null }, copy: after?.copy ?? null,
+      files: this.#placed.get(id) ?? [],
+    };
+  }
   /** What the open screen makes of a job that changed. */
   #follow(job: Job): void {
     const looked = this.#job === job.id && (this.step === 'work' || this.step === 'done');
     if (job.now.state === 'done' && delete this.#kept[job.id]) writePreference(progressKey, JSON.stringify(this.#kept));
     if (job.now.state === 'done') {
-      if (looked) { this.step = 'done'; void this.#readFinished(job.id); }
+      if (looked) { this.step = this.#placing(job) ? 'work' : 'done'; void this.#readFinished(job.id); }
       else if (job.after?.files.state === 'done' && !this.#finished.has(job.id) && Date.now() - job.updated_ms < 60_000) this.#unseen.add(job.id);
     } else if (looked) this.step = 'work';
     if (['running', 'queued', 'done'].includes(job.now.state)) {
@@ -591,15 +637,16 @@ export class LiveFlow implements Flow {
     this.#retried = null;
     this.#unseen.delete(id);
     this.wb.showJob(id);
-    this.step = job.now.state === 'done' ? 'done' : 'work';
-    if (this.step === 'done') { void this.#readFinished(id); return; }
+    this.step = job.now.state === 'done' && !this.#placing(job) ? 'done' : 'work';
+    if (job.now.state === 'done') { void this.#readFinished(id); return; }
     void this.#askPrice(job);
     void this.#askOthers(job);
     this.#readFacts(id, 0);
   }
   get work(): WorkView | null {
     const job = this.#jobAt;
-    if (!job || job.now.state === 'done') return null;
+    if (!job || (job.now.state === 'done' && !this.#placing(job))) return null;
+    const over = job.now.state === 'done';
     const heard = this.#progress.get(job.id);
     const { now } = job;
     const rest = this.#rest.get(job.id);
@@ -608,12 +655,13 @@ export class LiveFlow implements Flow {
     const busy = new Set([...(heard?.open.values() ?? [])].map(({ file }) => file));
     return {
       job: this.#card(job), starting: running && (heard?.starting ?? true), stopping: this.#stopping?.id === job.id ? this.#stopping.how : null,
-      stages: heard?.views(this.#stages(job)) ?? this.#stages(job).map(id => ({ id, state: 'todo' as const, done: 0, total: 0 })),
-      at: running ? heard?.at ?? null : null, crew: heard?.crew ?? { terms: 0, translate: 0, review: 0, redo: 0 },
+      stages: this.#stageViews(job),
+      at: over ? 'place' : running ? heard?.at ?? null : null, crew: heard?.crew ?? { terms: 0, translate: 0, review: 0, redo: 0 },
       atOnce: job.max_concurrent, slowed: heard?.slowed ?? null, linesPerMinute: running ? heard?.linesPerMinute ?? null : null,
       files: [...busy].flatMap(path => { const file = heard?.files.get(path); return file ? [{ path, ...file }] : []; }),
       live: heard?.live ?? [], fixes: heard?.fixes ?? 0,
-      brief: this.#facts.get(job.id)?.brief ?? null, names: this.#facts.get(job.id)?.names ?? [], decided: this.#facts.get(job.id)?.decided ?? 0,
+      brief: this.#brief(job.id), terms: this.#terms(job.id), decided: this.#facts.get(job.id)?.decided ?? 0,
+      reading: heard?.reading ?? [], phase: heard?.phase ?? null, finishing: over ? this.#finishing(job) : null,
       cost: { ...this.#cost(null, model), capUsd: job.budget?.cap_usd ?? null, spentUsd: Math.max(job.usage.cost, heard?.usd ?? 0) },
       switched: heard?.switched ?? {},
       waiting: now.state === 'waiting' ? { why: now.why, at: now.at_ms, sure: now.sure, problem: now.error ? problemOf(now.error) : null } : null,
@@ -706,7 +754,7 @@ export class LiveFlow implements Flow {
     ]);
     const applied = state?.applied;
     this.#finished.set(id, {
-      play, left, review, retry, samples: samples ?? [],
+      play, left, review, retry, samples: samples ?? this.#finished.get(id)?.samples ?? [],
       applied: applied ? { language: applied.language, resourcePack: applied.resource_pack, manualDatapack: applied.datapack?.place === 'manual' } : null,
     });
   }
@@ -715,12 +763,9 @@ export class LiveFlow implements Flow {
   }
   get done(): DoneView | null {
     const job = this.#jobAt;
-    if (!job || job.now.state !== 'done') return null;
+    if (!job || job.now.state !== 'done' || this.#placing(job)) return null;
     const { quality, after, publication } = job;
     const read = this.#finished.get(job.id);
-    const follow = (step: StepView | undefined): FollowUp => ({
-      state: step?.state ?? 'off', hold: step?.hold ?? null, at: step?.at_ms ?? null, problem: step?.error ? problemOf(step.error) : null,
-    });
     const files = new Map<string, DoneView['left'][number]>();
     for (const row of read?.left ?? []) {
       const { file } = row.id;

@@ -206,7 +206,7 @@ impl Workbench {
             withheld,
             left,
             ..
-        } = moru_runtime::export_map(job, &path)?;
+        } = moru_runtime::export_map(job, &path, &|file| self.placed(job, file))?;
         // The copy is there whatever happens to its folder from here on.
         let folder = if zip { out } else { &path };
         let copy = MapCopy {

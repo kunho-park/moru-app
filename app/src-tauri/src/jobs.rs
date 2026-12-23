@@ -380,12 +380,29 @@ impl Workbench {
         .await
     }
 
+    /// [`Self::review`], for what changes nothing. Putting a translation into
+    /// the game or on moru.gg only reads the rows as well, so nobody has to
+    /// wait for that to see them.
+    pub(super) async fn look<T: Send + 'static>(
+        &self,
+        id: String,
+        call: impl FnOnce(Review<'_>) -> Result<T, moru_translate::review::ReviewError> + Send + 'static,
+    ) -> Result<T, String> {
+        let this = self.clone();
+        blocking(move || {
+            let _lease = this.lease_to_look(&id)?;
+            let job = this.open_job(&id)?;
+            call(Review::new(&job)).map_err(detail)
+        })
+        .await
+    }
+
     pub async fn review_rows(
         &self,
         id: String,
         filter: ReviewFilter,
     ) -> Result<Vec<ReviewRow>, String> {
-        self.review(id, move |review| review.list(filter)).await
+        self.look(id, move |review| review.list(filter)).await
     }
 
     pub async fn review_replace(

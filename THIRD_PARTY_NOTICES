@@ -4,8 +4,8 @@ moru includes code and data from the following projects.
 oh-my-pi (https://github.com/can1357/oh-my-pi)
 --------------------------------------------------------------------------------
 Used in crates/moru-llm: the model and provider catalog (data/models.json,
-data/rules.json, copied unchanged) and Rust ports of its provider stream
-parsers, event model, cost calculation and error classification
+data/rules.json, without its Claude login) and Rust ports of its provider
+stream parsers, event model, cost calculation and error classification
 (packages/ai, packages/catalog, packages/utils), and of its login engines,
 PKCE and callback server, device-code polling and OAuth refresh
 (packages/ai/src/registry, packages/ai/src/providers).

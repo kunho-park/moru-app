@@ -14,7 +14,9 @@ fn apply(path: &str, bytes: &[u8], translated: &Entries) -> Result<Vec<u8>, Stri
 
 /// The file as written, and the refused slots.
 fn partly(path: &str, bytes: &[u8], translated: &Entries) -> (Vec<u8>, Vec<String>) {
-    let written = crate::structured::apply(Handler::Datapack, path, bytes, translated).unwrap();
+    let written =
+        crate::structured::apply(Handler::Datapack, path, bytes, translated, &Entries::new())
+            .unwrap();
     let refused = written.refused.into_iter().map(|(key, _)| key).collect();
     (written.contents, refused)
 }

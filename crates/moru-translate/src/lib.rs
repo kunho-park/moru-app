@@ -39,6 +39,7 @@ pub mod scope;
 pub mod slow;
 pub mod sources;
 pub mod terms;
+mod texts;
 mod throttle;
 pub mod translator;
 mod warmup;

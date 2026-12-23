@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use regex::Regex;
 
-use crate::placeholder::{self, JAVA_CONVERSIONS, MC_COLOR_CODE};
+use crate::placeholder::{self, JAVA_CONVERSIONS, MC_COLOR};
 
 const MAX_LENGTH_RATIO: f64 = 3.0;
 const MIN_LENGTH_RATIO: f64 = 0.2;
@@ -21,9 +21,8 @@ static JAVA_FORMAT_RE: LazyLock<Regex> =
     LazyLock::new(|| compile(&format!(r"%(?:\d+\$)?[{JAVA_CONVERSIONS}]")));
 static NUMBERED_FORMAT_RE: LazyLock<Regex> =
     LazyLock::new(|| compile(&format!(r"%(\d+)\$[{JAVA_CONVERSIONS}]")));
-static SECTION_COLOR_RE: LazyLock<Regex> = LazyLock::new(|| compile(&format!("§{MC_COLOR_CODE}")));
-static AMPERSAND_COLOR_RE: LazyLock<Regex> =
-    LazyLock::new(|| compile(&format!("&{MC_COLOR_CODE}")));
+static SECTION_COLOR_RE: LazyLock<Regex> = LazyLock::new(|| compile(&format!("§{MC_COLOR}")));
+static AMPERSAND_COLOR_RE: LazyLock<Regex> = LazyLock::new(|| compile(&format!("&{MC_COLOR}")));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -235,8 +234,11 @@ impl Validator {
                 ));
             }
             check_placeholder_tokens(&mut issues, key, out);
-            check_placeholders(&mut issues, key, src, out);
-            check_color_codes(&mut issues, key, src, out);
+            {
+                let (src, out) = placeholder::without_letter_colours(src, out);
+                check_placeholders(&mut issues, key, &src, &out);
+                check_color_codes(&mut issues, key, &src, &out);
+            }
             check_length_ratio(&mut issues, key, src, out);
             if let Some(glossary) = &self.glossary {
                 check_glossary(&mut issues, glossary, key, src, out);

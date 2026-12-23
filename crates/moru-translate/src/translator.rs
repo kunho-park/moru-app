@@ -495,7 +495,7 @@ impl Translator<'_> {
                 .iter()
                 .map(|(id, (text, _))| (id.clone(), text.clone()))
                 .collect();
-            let again = ask.only(|id| wrong.contains_key(id), &now);
+            let again = ask.only(|id| wrong.contains_key(id));
             let unanswered = wrong.keys().all(|id| !answers.contains_key(id));
             let (stage, messages) = if unanswered {
                 (WorkerStage::Missing, self.prompts.translate(&again))

@@ -100,10 +100,3 @@ impl Names {
         }
     }
 }
-
-impl ReviewPreview {
-    pub(super) fn judged(mut self, files: &BaseFiles, state: &State<'_>) -> Self {
-        Names::of(files, state).judge(&mut self);
-        self
-    }
-}

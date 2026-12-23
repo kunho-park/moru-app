@@ -99,7 +99,7 @@ fn translate(case: &Value) -> Messages {
             (id, vec![text(wrong, "what").to_owned()])
         })
         .collect();
-    let again = ask.only(|id| wrong.contains_key(id), &now);
+    let again = ask.only(|id| wrong.contains_key(id));
     prompts.repair(&again, &now, &wrong)
 }
 

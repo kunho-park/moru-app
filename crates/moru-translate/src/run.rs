@@ -39,10 +39,11 @@ use crate::model::TranslationModel;
 use crate::model::probe::Probe;
 use crate::previous::Previous;
 use crate::result;
-use crate::review::{Review, ReviewError};
+use crate::review::{Held, Review, ReviewError};
 use crate::sources::{TermSource, TmMemory, glossary_version};
 use crate::terms::curate::{CurateRun, curate_job};
 use crate::terms::{LedgerEntry, TermLog};
+use crate::texts::Texts;
 
 /// Extracted game text and paths that cannot be parsed or installed.
 pub fn lane_files(
@@ -615,6 +616,18 @@ struct Stages<'a> {
     before: UsageTotals,
 }
 
+/// What a run translates, and what it goes by.
+struct LaneRun<'r> {
+    texts: &'r Texts<'r>,
+    scenes: &'r [Scene],
+    brief: Option<&'r Brief>,
+    terms: &'r dyn TermSource,
+    memory: Option<&'r TmMemory>,
+    previous: Option<&'r Previous>,
+    held: &'r Held,
+    state: &'r CheckpointState,
+}
+
 impl Stages<'_> {
     async fn run(self, source: Source<'_>) -> Result<Ended, JobError> {
         let Source {
@@ -643,13 +656,23 @@ impl Stages<'_> {
             (true, Some(_)) => Before::Whole,
         };
         let stopped = |stop| self.stopped(stop, before);
+        // Unreadable, its history stays for the review desk to report.
+        let held = Review::new(&self.job).held().unwrap_or_default();
+        let target = &self.job.record.target;
+        let keeps = |file: &str, key: &str, source: &str| held.contains(file, key, source);
+        let texts = Texts::of(files, target, keeps);
         // A row an earlier version keeps counts as installed: its names bind
         // the new rows, and nothing about it is asked again.
         let installed = previous
             .as_ref()
             .filter(|previous| previous.reused() > 0)
             .map(|previous| previous.as_installed(files));
-        let open = installed.as_deref().unwrap_or(files);
+        let installed = installed
+            .as_deref()
+            .map(|files| Texts::of(files, target, keeps));
+        let open = installed
+            .as_ref()
+            .map_or(&texts.files, |texts| &texts.files);
         let wanted = settled.is_none() && matches!(words, Words::Job { .. });
         // Nor about one the memory answers.
         let remembered = match &words {
@@ -661,7 +684,7 @@ impl Stages<'_> {
             _ => None,
         };
         let open = remembered.as_deref().unwrap_or(open);
-        let scenes = context::scenes(files, scenes);
+        let scenes = context::scenes(&texts.files, scenes);
         let brief = match self.brief(open, &scenes, pack, wanted).await {
             Ok(brief) => brief,
             Err(pause) => return Ok(stopped(self.paused(pause))),
@@ -725,16 +748,17 @@ impl Stages<'_> {
         let outcome = match settled {
             Some(outcome) => outcome,
             None => {
-                self.translate(
-                    files,
-                    &scenes,
-                    brief.as_ref(),
+                let lane = LaneRun {
+                    texts: &texts,
+                    scenes: &scenes,
+                    brief: brief.as_ref(),
                     terms,
                     memory,
-                    previous.as_ref(),
-                    &state,
-                )
-                .await?
+                    previous: previous.as_ref(),
+                    held: &held,
+                    state: &state,
+                };
+                self.translate(lane).await?
             }
         };
         if outcome.stop != Stop::Completed {
@@ -749,7 +773,7 @@ impl Stages<'_> {
         let reviewer = self.crew.reviewer.unwrap_or(self.crew.translator);
         let finishing = Finishing {
             job: &self.job,
-            files,
+            texts: &texts,
             scenes: &scenes,
             brief: brief.map(|brief| brief.text()),
             terms,
@@ -877,21 +901,9 @@ impl Stages<'_> {
     }
 
     /// Translate what is left.
-    #[allow(clippy::too_many_arguments)]
-    async fn translate(
-        &self,
-        files: &[LaneFile],
-        scenes: &[Scene],
-        brief: Option<&Brief>,
-        terms: &dyn TermSource,
-        memory: Option<&TmMemory>,
-        previous: Option<&Previous>,
-        state: &CheckpointState,
-    ) -> Result<LaneOutcome, JobError> {
+    async fn translate(&self, run: LaneRun<'_>) -> Result<LaneOutcome, JobError> {
         let control = self.control;
         let job = &self.job;
-        // Unreadable, its history stays for the review desk to report.
-        let held = Review::new(job).held().unwrap_or_default();
         let log = TermLog::open(&job.dir);
         let mut options = job.record.options.clone();
         if let Some(limit) = control.concurrency() {
@@ -906,19 +918,19 @@ impl Stages<'_> {
         let lane = Lane::new(
             &config,
             self.crew.translator,
-            terms,
-            memory,
+            run.terms,
+            run.memory,
             control,
             self.events,
             Some(&job.checkpoint),
-            Some(state),
+            Some(run.state),
         )
-        .with_scenes(scenes)
-        .with_brief(brief)
+        .with_scenes(run.scenes)
+        .with_brief(run.brief)
         .with_terms(self.crew.terms, Some(&log))
         .with_spent(control.meter().totals().since(&self.before))
-        .with_previous(previous)
-        .with_held(Some(&held));
+        .with_previous(run.previous)
+        .with_held(Some(run.held));
         let outcome = {
             let mut asked = control.watch_concurrency();
             let ceiling = async {
@@ -930,7 +942,7 @@ impl Stages<'_> {
                 std::future::pending::<()>().await;
             };
             tokio::select! {
-                outcome = lane.run(files) => outcome,
+                outcome = lane.run_texts(run.texts) => outcome,
                 () = ceiling => unreachable!("a pending future never resolves"),
             }
         };

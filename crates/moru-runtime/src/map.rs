@@ -393,6 +393,7 @@ mod tests {
             revision: 0,
             reviewed: false,
             changed: false,
+            corrected: None,
         }
     }
 

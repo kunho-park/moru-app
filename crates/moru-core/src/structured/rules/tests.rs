@@ -110,7 +110,7 @@ fn the_writer_refuses_exactly_what_the_rule_refuses() {
         contents,
         taken,
         refused,
-    } = apply(Handler::Patchouli, BOOK, book, &translated).unwrap();
+    } = apply(Handler::Patchouli, BOOK, book, &translated, &Entries::new()).unwrap();
     let source = super::super::extract(Handler::Patchouli, BOOK, book).unwrap();
     let written = super::super::extract(Handler::Patchouli, BOOK, &contents).unwrap();
     for (key, text) in &source {
@@ -127,4 +127,79 @@ fn the_writer_refuses_exactly_what_the_rule_refuses() {
         );
     }
     assert_eq!((taken, refused.len()), (2, 1));
+}
+
+const TOLD: &str = r##"{ quests: [{
+    description: [
+        "   Bring me the &#3AADE4Frost Lamp&f and"
+        "   some oil to light the &#FF8800Old Mill&f."
+        "It is dark in there."
+    ]
+    id: "3A3AADE4FF880011"
+}] }"##;
+
+/// The quest above with its text of two lines translated as `lines`.
+fn told(lines: [&str; 2]) -> (Vec<String>, String, Vec<String>) {
+    let sources = crate::structured::extract(Handler::FtbQuests, QUESTS, TOLD.as_bytes()).unwrap();
+    let keys: Vec<String> = sources.keys().cloned().collect();
+    let translated = Entries::from_iter(keys.iter().cloned().zip([
+        lines[0].to_owned(),
+        lines[1].to_owned(),
+        "그 안은 어둡습니다.".to_owned(),
+    ]));
+    let Written {
+        contents, refused, ..
+    } = apply(
+        Handler::FtbQuests,
+        QUESTS,
+        TOLD.as_bytes(),
+        &translated,
+        &sources,
+    )
+    .unwrap();
+    let left_out = refused.into_iter().map(|(key, _)| key).collect();
+    (keys, String::from_utf8(contents).unwrap(), left_out)
+}
+
+#[test]
+fn a_colour_may_move_to_another_line_of_its_text_and_a_text_is_written_whole_or_not() {
+    let (_, written, refused) = told([
+        "   &#FF8800오래된 방앗간&f을 밝히게",
+        "   &#3AADE4서리 등불&f과 기름을 가져오세요.",
+    ]);
+    assert!(refused.is_empty(), "{refused:?}");
+    assert!(
+        written.contains("&#FF8800오래된 방앗간&f을 밝히게"),
+        "{written}"
+    );
+    // One line lost a colour: both keep their source, the next text does not.
+    let (keys, written, refused) = told([
+        "   오래된 방앗간을 밝히게",
+        "   &#3AADE4서리 등불&f과 기름을 가져오세요.",
+    ]);
+    assert_eq!(refused, keys[..2]);
+    assert!(
+        written.contains("Frost Lamp") && written.contains("to light the"),
+        "{written}"
+    );
+    assert!(written.contains("그 안은 어둡습니다."), "{written}");
+}
+
+#[test]
+fn a_packs_own_lines_of_a_text_are_kept_or_translated_anew_together() {
+    let sources = crate::structured::extract(Handler::FtbQuests, QUESTS, TOLD.as_bytes()).unwrap();
+    let own = |lines: [&str; 3]| {
+        let lines = lines.into_iter().map(str::to_owned);
+        let mut existing = Entries::from_iter(sources.keys().cloned().zip(lines));
+        RowRule::of(QUESTS).retain_writable(QUESTS, &sources, &mut existing);
+        existing.len()
+    };
+    let moved = [
+        "&#FF8800방앗간&f에",
+        "&#3AADE4등불&f을 가져오세요.",
+        "어둡습니다.",
+    ];
+    assert_eq!(own(moved), 3);
+    let lost = ["방앗간에", "&#3AADE4등불&f을 가져오세요.", "어둡습니다."];
+    assert_eq!(own(lost), 1);
 }

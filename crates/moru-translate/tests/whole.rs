@@ -33,6 +33,8 @@ const QUESTS: &str = "kubejs/assets/quests/lang/en_us.json";
 const WEIGHT: &str = "Light: %s kg";
 const ERRAND: &str = "Bring the Ember Core to the Sunken Forge before nightfall.";
 const WAKE: &str = "Press %1$s to wake the Ember Core.";
+/// Two rows of its file.
+const LAMP: &str = "Burns for as long as the\nEmber Core in it glows.";
 const HAUL: &str = "Carry %s logs home and rest.";
 /// Always loses the number, so the checks refuse it.
 const HAULED: &str = "통나무를 집으로 나르고 쉬세요.";
@@ -332,6 +334,8 @@ fn pack() -> Vec<LaneFile> {
                 ("block.ember.sunken_forge", "Sunken Forge"),
                 ("tooltip.ember.weight", WEIGHT),
                 ("tooltip.ember.core", WAKE),
+                ("tooltip.ember.lamp.1", "Burns for as long as the"),
+                ("tooltip.ember.lamp.2", "Ember Core in it glows."),
             ],
         ),
         file(
@@ -356,6 +360,7 @@ fn script() -> Script {
             ("Sunken Forge", "가라앉은 대장간"),
             (WEIGHT, "빛: %s kg"),
             (WAKE, "%1$s 키를 눌러 불씨 핵을 깨우세요."),
+            (LAMP, "안에 든 불씨 핵이 빛나는\n동안 계속 타오릅니다."),
             ("First Light", "첫 빛"),
             (
                 ERRAND,
@@ -401,6 +406,8 @@ fn settled() -> BTreeMap<String, Option<String>> {
             "tooltip.ember.core",
             "%1$s 키를 눌러 불씨 심장을 깨워 보세요.",
         ),
+        ("tooltip.ember.lamp.1", "안에 든 불씨 심장이 빛나는"),
+        ("tooltip.ember.lamp.2", "동안 계속 타오릅니다."),
         ("quest.1.title", "첫 빛"),
         (
             "quest.1.desc",
@@ -475,11 +482,11 @@ async fn one_start_brings_a_pack_to_a_settled_translation() {
         Quality::load(&job).unwrap().unwrap(),
         // Two of them are only names, and nothing is wrong with those.
         Quality {
-            rows: 8,
-            read: 6,
+            rows: 10,
+            read: 8,
             unread: 0,
             corrected: BTreeMap::from([
-                (FindingCategory::Terminology, 2),
+                (FindingCategory::Terminology, 3),
                 (FindingCategory::Style, 1),
                 (FindingCategory::Translation, 2),
             ]),
@@ -517,7 +524,7 @@ async fn one_start_brings_a_pack_to_a_settled_translation() {
         corrected[0],
         ("tooltip.ember.weight", "무게: %s kg", Some("무게를 뜻해요"))
     );
-    assert_eq!(corrected.len(), 5, "{corrected:?}");
+    assert_eq!(corrected.len(), 6, "{corrected:?}");
     let decided: Vec<&TermMessage> = heard
         .iter()
         .filter_map(|event| match event {
@@ -546,7 +553,7 @@ async fn one_start_brings_a_pack_to_a_settled_translation() {
     // The changes are one batch of the reviewers', and each says whose it is.
     let batches = Review::new(&job).batches().unwrap();
     assert_eq!(batches.len(), 1);
-    assert_eq!((batches[0].by, batches[0].rows), (ReviewedBy::Ai, 5));
+    assert_eq!((batches[0].by, batches[0].rows), (ReviewedBy::Ai, 6));
     let weight = row(&job, "tooltip.ember.weight");
     assert!(!weight.reviewed);
     let correction = weight.corrected.unwrap();
@@ -1105,27 +1112,24 @@ async fn a_maps_names_stay_apart() {
 /// A quest text its file cuts into two lines. Another language says the
 /// thing on the other one.
 #[tokio::test]
-async fn the_lines_of_one_text_are_weighed_together() {
-    const QUEST: &str = "config/ftbquests/quests/chapters/harbor.snbt";
-    const FIRST: &str = "Before the tide comes in, bring the Ember Core";
-    const SECOND: &str = "to Mira and wait for the bell.";
+async fn a_text_in_two_lines_is_read_and_corrected_as_one() {
+    const TEXT: &str =
+        "Before the tide comes in, bring the Ember Core\nto Mira and wait for the bell.";
+    const WAS: &str = "밀물이 들어오기 전에 미라에게\n불씨 핵을 가져다주고 종이 울리길 기다리세요.";
+    let (first, second) = TEXT.split_once('\n').unwrap();
     let files = [
         file(MOD, &[("item.ember.core", "Ember Core")]),
         file(
-            QUEST,
+            "config/ftbquests/quests/chapters/harbor.snbt",
             &[
-                ("quests[0].description[0]", FIRST),
-                ("quests[0].description[1]", SECOND),
+                ("quests[0].description[0]", first),
+                ("quests[0].description[1]", second),
             ],
         ),
     ];
     let mut script = Script {
         curated: HashMap::from([("Ember Core", "불씨 핵")]),
-        translated: HashMap::from([
-            ("Ember Core", "불씨 핵"),
-            (FIRST, "밀물이 들어오기 전에 미라에게"),
-            (SECOND, "불씨 핵을 가져다주고 종이 울리길 기다리세요."),
-        ]),
+        translated: HashMap::from([("Ember Core", "불씨 핵"), (TEXT, WAS)]),
         ..Script::default()
     };
     let run = async |script: &Script| {
@@ -1135,31 +1139,32 @@ async fn the_lines_of_one_text_are_weighed_together() {
         cast.finish(&mut job, &files).await;
         let quality = Quality::load(&job).unwrap().unwrap();
         let line = |at: usize| row(&job, &format!("quests[0].description[{at}]"));
-        let texts = [0, 1].map(|at| line(at).translated_text.unwrap());
-        (cast.asked(), quality, texts)
+        (cast.asked(), quality, [0, 1].map(line))
     };
 
-    // The name is in the text: neither line of it is said to miss it.
+    // The name is in the text, whichever line the source had it in.
     let (asked, quality, _) = run(&script).await;
     let again = |call: &String| call.contains("did not use a decided name");
     assert!(!asked.iter().any(again), "{asked:#?}");
     let read = asked.iter().find(|call| call.contains("Correct what"));
     let read = read.expect("a review reads it");
     assert!(!read.contains("wrong: "), "{read}");
+    assert_eq!((quality.rows, quality.read), (3, 2));
     assert!(quality.open.is_empty(), "{quality:?}");
 
-    // Moved to the first line, it leaves the second: right only together.
-    let texts = [
-        "밀물이 들어오기 전에 불씨 핵을",
-        "미라에게 가져다주고 종이 울리길 기다리세요.",
-    ];
-    for (source, text) in [FIRST, SECOND].into_iter().zip(texts) {
-        let was = script.translated[source];
-        let fix = fix("style", text, "말의 순서");
-        script.corrected.insert((source, was), fix);
-    }
-    let (_, quality, now) = run(&script).await;
-    assert_eq!(now, texts);
+    let turned = "밀물이 들어오기 전에 불씨 핵을\n미라에게 가져다주고 종이 울리길 기다리세요.";
+    let corrected = fix("style", turned, "말의 순서");
+    script.corrected.insert((TEXT, WAS), corrected);
+    let (_, quality, lines) = run(&script).await;
+    let texts = lines.map(|line| line.translated_text.unwrap());
+    assert_eq!(texts.join("\n"), turned);
     assert_eq!(quality.corrected[&FindingCategory::Style], 2);
-    assert_eq!(quality.redone, 0);
+
+    // Of a line that stays as it was nobody says it was corrected.
+    let ended = "밀물이 들어오기 전에 미라에게\n불씨 핵을 전하고 종소리를 기다리세요.";
+    let corrected = fix("style", ended, "더 자연스럽게");
+    script.corrected.insert((TEXT, WAS), corrected);
+    let (_, quality, lines) = run(&script).await;
+    assert_eq!(quality.corrected[&FindingCategory::Style], 1);
+    assert_eq!(lines.map(|line| line.corrected.is_some()), [false, true]);
 }

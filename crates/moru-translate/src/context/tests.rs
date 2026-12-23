@@ -2,54 +2,6 @@ use moru_core::batching::Entries;
 
 use super::*;
 
-#[test]
-fn a_sentence_wrapped_into_lines_is_one_text_and_a_list_is_not() {
-    let on = |lines: &[&str]| {
-        let keys: Vec<String> = (0..lines.len())
-            .map(|n| format!("quests[0].description[{n}]"))
-            .collect();
-        let rows: Vec<(&str, &str)> = keys
-            .iter()
-            .map(String::as_str)
-            .zip(lines.iter().copied())
-            .collect();
-        goes_on(&rows)
-    };
-    assert_eq!(
-        on(&[
-            "Before we can enter the &6Mill&f, We need",
-            "To find the key and the",
-            "Old lamp!"
-        ]),
-        [true, true, false]
-    );
-    assert_eq!(on(&["Bring the lamp.", "Then come back."]), [false, false]);
-    assert_eq!(
-        on(&[
-            "The Miller: 7-10 coins",
-            "The Baker: 4-7 coins",
-            "Ask them nicely."
-        ]),
-        [false, false, false]
-    );
-    assert_eq!(
-        on(&["Frost Hammer", "Frost Lamp", "Old Key"]),
-        [false, false, false]
-    );
-    assert_eq!(
-        on(&["이 열쇠로 오래된 방앗간의 문을", "열 수 있습니다."]),
-        [true, false]
-    );
-    // Pieces of one line in different styles, and another field.
-    let rows = [
-        ("description[0]::jsonseg[0]", "Find the "),
-        ("description[0]::jsonseg[1]", "key."),
-        ("description[1]", "Find the"),
-        ("title", "Old Key"),
-    ];
-    assert_eq!(goes_on(&rows), [true, false, false, false]);
-}
-
 fn file(path: &str, handler: Handler, rows: &[(&str, &str)]) -> LaneFile {
     let rows = rows
         .iter()
@@ -120,5 +72,25 @@ fn a_quest_is_its_title_its_text_in_order_and_its_tasks() {
         [
             "Quests of the chapter \"The Old Mill\": [title] title, [title] quests[0].title, [] quests[0].description[2], [] quests[0].description[10], [task] quests[0].tasks[0].title"
         ]
+    );
+}
+
+#[test]
+fn a_piece_of_a_line_says_which_it_is() {
+    let rows = [
+        ("quests[0].title", "The Mill"),
+        ("quests[0].description[0]::jsonseg[0]", "Read the "),
+        ("quests[0].description[0]::jsonseg[1]", "guide"),
+        ("quests[0].description[1]", "Then come back."),
+    ];
+    assert_eq!(
+        shown(file(
+            "config/ftbquests/quests/mill.snbt",
+            Handler::FtbQuests,
+            &rows
+        )),
+        ["Quests of the chapter \"mill\": [title] quests[0].title, \
+          [piece 1 of 2] quests[0].description[0]::jsonseg[0], \
+          [piece 2 of 2] quests[0].description[0]::jsonseg[1], [] quests[0].description[1]"]
     );
 }

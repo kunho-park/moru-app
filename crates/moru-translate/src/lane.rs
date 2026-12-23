@@ -30,7 +30,6 @@ use moru_core::glossary::LangPair;
 use moru_core::glossary::filter::IndexedTerms;
 use moru_core::output::RowRule;
 use moru_core::placeholder::{self, ProtectedText};
-use moru_core::quality;
 use moru_core::scene::Scene;
 use moru_core::validator::{IssueType, Severity, Validator};
 use moru_core::world;
@@ -57,6 +56,7 @@ use crate::sources::{TermSource, TmMemory, covering_rule};
 use crate::terms::desk::Desk;
 use crate::terms::ledger::LedgerView;
 use crate::terms::{TermLog, TermMessage};
+use crate::texts::{self, Lines, Texts};
 use crate::throttle::{self, Dropped};
 use crate::translator::{
     BatchAnswer, CallError, Check, OnKept, Pace, Translator, WorkerEvents, classify,
@@ -459,12 +459,20 @@ pub struct LaneConfig {
 /// Per-file state across the phases.
 struct Prepared<'a> {
     rel: &'a str,
+    rule: RowRule,
+    /// A text of several lines is one row, under its first one's key.
     source: &'a Entries,
+    /// The rows as the file has them.
+    rows: &'a Entries,
+    lines: Option<&'a Lines>,
+    /// Rows of the file with work in them.
     work_total: usize,
     /// Settled output: existing, identity skips, memory hits, then
     /// validated fresh translations.
     finals: IndexMap<String, String>,
     entries: Vec<EntryResult>,
+    /// Rows of the file that stay as an earlier run left them.
+    kept: Vec<EntryResult>,
     protected: HashMap<String, ProtectedText>,
     /// Keys still waiting for a model outcome, as protected text.
     to_translate: Entries,
@@ -476,6 +484,33 @@ struct Prepared<'a> {
     retried: HashSet<String>,
     /// Warnings for rows of term questions nobody answered.
     notes: HashMap<String, Vec<String>>,
+}
+
+impl<'a> Prepared<'a> {
+    fn row<'k>(&self, key: &'k str) -> texts::Row<'k>
+    where
+        'a: 'k,
+    {
+        texts::Row {
+            file: self.rel,
+            rule: self.rule,
+            key,
+            source: &self.source[key],
+            lines: texts::keys(self.lines, key),
+        }
+    }
+
+    /// How many of the file's rows are done.
+    fn done(&self) -> usize {
+        let left: usize = match self.lines {
+            None => self.to_translate.len(),
+            Some(_) => {
+                let keys = self.to_translate.keys();
+                keys.map(|key| self.row(key).count()).sum()
+            }
+        };
+        self.work_total - left
+    }
 }
 
 /// What this run binds beyond the base glossary: the names the graph
@@ -811,16 +846,21 @@ impl<'a> Lane<'a> {
 
     async fn prepare<'f>(
         &self,
-        file: &'f LaneFile,
+        (file, rows): (&'f LaneFile, &'f LaneFile),
+        lines: Option<&'f Lines>,
         offset: usize,
         total: usize,
     ) -> Option<Prepared<'f>> {
         let mut prepared = Prepared {
             rel: &file.path,
+            rule: RowRule::of(&file.path),
             source: &file.source,
+            rows: &rows.source,
+            lines,
             work_total: 0,
             finals: IndexMap::new(),
             entries: Vec::new(),
+            kept: Vec::new(),
             protected: HashMap::new(),
             to_translate: Entries::new(),
             known: Entries::new(),
@@ -828,12 +868,10 @@ impl<'a> Lane<'a> {
             retried: HashSet::new(),
             notes: HashMap::new(),
         };
-        let rule = RowRule::of(&file.path);
         // An older translation this file's writer would refuse is no
         // translation: the row goes to the model like a new one.
-        let writable = |key: &str, source: &str, text: &str| {
-            rule.refusals(&file.path, key, source, text).is_empty()
-        };
+        let writable = |row: texts::Row<'_>, text: &str| row.refusals(text).is_empty();
+        let use_graph = self.config.options.use_graph;
         for start in (0..file.source.len()).step_by(PREP_CHUNK) {
             self.preparing("classify", Some(offset + start), Some(total));
             tokio::task::yield_now().await;
@@ -843,15 +881,23 @@ impl<'a> Lane<'a> {
             let rows = &file.source.as_slice()[start..(start + PREP_CHUNK).min(file.source.len())];
             let mut pending = Vec::new();
             for (key, text) in rows {
-                if let Some(held) = self.held.and_then(|held| held.get(&file.path, key, text)) {
-                    if held.base.status != EntryStatus::Skipped {
-                        prepared.work_total += 1;
+                let row = prepared.row(key);
+                let held = self.held.and_then(|held| {
+                    row.whole(|key, source| Some(&held.get(&file.path, key, source)?.text))
+                });
+                if let (Some(said), Some(held)) = (held, self.held) {
+                    // The review was written over these.
+                    for (key, source) in row.rows() {
+                        if let Some(row) = held.get(&file.path, key, source) {
+                            let worked = row.base.status != EntryStatus::Skipped;
+                            prepared.work_total += usize::from(worked);
+                            prepared.kept.push(row.base.clone());
+                        }
                     }
-                    if self.config.options.use_graph {
-                        prepared.known.insert(key.clone(), held.text.clone());
+                    if use_graph {
+                        prepared.known.insert(key.clone(), said.clone());
                     }
-                    prepared.finals.insert(key.clone(), held.text.clone());
-                    prepared.entries.push(held.base.clone());
+                    prepared.finals.insert(key.clone(), said);
                     continue;
                 }
                 let output = match classify_entry(
@@ -861,56 +907,57 @@ impl<'a> Lane<'a> {
                     file.existing.get(key).map(String::as_str),
                 ) {
                     EntryAction::Reuse(existing) => {
-                        if self.config.options.use_graph {
+                        if use_graph {
                             prepared.known.insert(key.clone(), existing.to_owned());
                         }
                         existing
                     }
                     EntryAction::Literal(existing) => existing.unwrap_or(text),
                     EntryAction::Translate => {
-                        prepared.work_total += 1;
-                        if let Some(row) = self
-                            .previous
-                            .and_then(|previous| previous.get(&file.path, key, text))
-                            .filter(|row| writable(key, text, &row.text))
-                        {
-                            if self.config.options.use_graph {
-                                prepared.known.insert(key.clone(), row.text.clone());
+                        prepared.work_total += row.count();
+                        let previous = self.previous.and_then(|previous| previous.text(row));
+                        if let Some(said) = previous.filter(|said| writable(row, said)) {
+                            if use_graph {
+                                prepared.known.insert(key.clone(), said.clone());
                             }
-                            prepared.finals.insert(key.clone(), row.text.clone());
+                            prepared.finals.insert(key.clone(), said.clone());
                             prepared.entries.push(entry(
                                 prepared.rel,
                                 key,
                                 text,
-                                Some(row.text.clone()),
+                                Some(said),
                                 EntryStatus::Previous,
                                 Vec::new(),
                             ));
                             continue;
                         }
-                        if let Some(hit) = self
+                        let mut retried = false;
+                        let journaled = self
                             .resume
-                            .filter(|s| !s.entries.is_empty())
-                            .and_then(|state| state.matches(&file.path, key, &source_digest(text)))
-                        {
-                            prepared
-                                .protected
-                                .insert(key.clone(), placeholder::shield(text));
-                            prepared.translated.insert(
-                                key.clone(),
-                                placeholder::repair(text, &hit.text).into_owned(),
-                            );
-                            if self.config.options.use_graph
-                                && translation_filler(&self.pair().target, text, &hit.text)
-                                    .is_none()
-                            {
-                                prepared.known.insert(key.clone(), hit.text.clone());
-                            }
-                            if hit.retried {
-                                prepared.retried.insert(key.clone());
-                            }
-                        } else {
+                            .filter(|state| !state.entries.is_empty())
+                            .and_then(|state| {
+                                row.whole(|key, source| {
+                                    let digest = source_digest(source);
+                                    let hit = state.matches(&file.path, key, &digest)?;
+                                    retried |= hit.retried;
+                                    Some(placeholder::repair(source, &hit.text))
+                                })
+                            })
+                            // A single row is judged with the fresh ones.
+                            .filter(|said| row.count() < 2 || writable(row, said));
+                        let Some(said) = journaled else {
                             pending.push((key, text));
+                            continue;
+                        };
+                        prepared.protected.insert(key.clone(), row.shield());
+                        if use_graph
+                            && translation_filler(&self.pair().target, text, &said).is_none()
+                        {
+                            prepared.known.insert(key.clone(), said.clone());
+                        }
+                        prepared.translated.insert(key.clone(), said);
+                        if retried {
+                            prepared.retried.insert(key.clone());
                         }
                         continue;
                     }
@@ -925,26 +972,22 @@ impl<'a> Lane<'a> {
                     Vec::new(),
                 ));
             }
-            let mut hits = self
-                .memory
-                .filter(|_| !pending.is_empty())
-                .and_then(|memory| {
-                    memory
-                        .hits(
-                            self.pair(),
-                            pending.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-                        )
-                        .map_err(|e| eprintln!("translation memory lookup: {e}"))
-                        .ok()
-                })
-                .unwrap_or_default();
+            let mut hits = self.remembered(&pending);
+            // An earlier version remembered the lines of a text one by one.
+            let several = pending.iter().map(|(key, _)| prepared.row(key));
+            let several = several.filter(|row| row.count() > 1 && !hits.contains_key(row.key));
+            let line_hits =
+                self.remembered(&several.flat_map(texts::Row::rows).collect::<Vec<_>>());
             for (key, text) in pending {
-                let Some(found) = hits
+                let row = prepared.row(key);
+                let found = hits
                     .swap_remove(key)
+                    .or_else(|| row.whole(|key, _| line_hits.get(key)));
+                let Some(found) = found
                     .map(|found| placeholder::repaired(text, found))
-                    .filter(|found| writable(key, text, found))
+                    .filter(|found| writable(row, found))
                 else {
-                    let protected = placeholder::shield(text);
+                    let protected = row.shield();
                     prepared
                         .to_translate
                         .insert(key.clone(), protected.protected.clone());
@@ -952,7 +995,7 @@ impl<'a> Lane<'a> {
                     continue;
                 };
                 prepared.finals.insert(key.clone(), found.clone());
-                if self.config.options.use_graph {
+                if use_graph {
                     prepared.known.insert(key.clone(), found.clone());
                 }
                 prepared.entries.push(entry(
@@ -969,11 +1012,26 @@ impl<'a> Lane<'a> {
         if prepared.work_total > 0 {
             self.emit(LaneEvent::Progress {
                 file: prepared.rel.to_owned(),
-                done: prepared.work_total - prepared.to_translate.len(),
+                done: prepared.done(),
                 total: prepared.work_total,
             });
         }
         Some(prepared)
+    }
+
+    /// What the memory has of `rows` (`key, source`), by key.
+    fn remembered<K: AsRef<str>, V: AsRef<str>>(
+        &self,
+        rows: &[(K, V)],
+    ) -> IndexMap<String, String> {
+        let Some(memory) = self.memory.filter(|_| !rows.is_empty()) else {
+            return IndexMap::new();
+        };
+        let rows = rows.iter().map(|(key, text)| (key.as_ref(), text.as_ref()));
+        memory
+            .hits(self.pair(), rows)
+            .map_err(|error| eprintln!("translation memory lookup: {error}"))
+            .unwrap_or_default()
     }
 
     // --- one batch ------------------------------------------------------------------
@@ -1366,8 +1424,7 @@ impl<'a> Lane<'a> {
             if file.to_translate.swap_remove(&key).is_none()
                 && let Some(checkpoint) = self.checkpoint
             {
-                let spent = (key.clone(), source_digest(&file.source[&key]), text.clone());
-                let _ = checkpoint.record_batch(file.rel, &[spent], true);
+                let _ = checkpoint.record_batch(file.rel, &file.row(&key).journaled(&text), true);
             }
             file.entries.retain(|entry| entry.key != key);
             file.translated.insert(key, text);
@@ -1595,7 +1652,6 @@ impl<'a> Lane<'a> {
     async fn finalize(
         &self,
         file: &mut Prepared<'_>,
-        lines: &HashMap<usize, Vec<usize>>,
         bindings: &Bindings,
         store: bool,
         offset: usize,
@@ -1603,7 +1659,6 @@ impl<'a> Lane<'a> {
     ) -> bool {
         let stop = || self.control.is_cancelled() || (store && self.stopping());
         let ledger = self.desk.view();
-        let rule = RowRule::of(file.rel);
         let validator = Validator::default();
         // What a map can't take of rows that are fine one by one.
         let sources = file
@@ -1636,14 +1691,15 @@ impl<'a> Lane<'a> {
             }
             let part =
                 &file.translated.as_slice()[start..(start + PREP_CHUNK).min(file.translated.len())];
-            let sources: Entries = part
+            // Lines that are not those of their source are refused below.
+            let (sources, translations): (Entries, Entries) = part
                 .iter()
-                .map(|(key, _)| (key.clone(), file.source[key].clone()))
-                .collect();
-            let translations = part
-                .iter()
-                .map(|(key, text)| (key.clone(), text.clone()))
-                .collect();
+                .filter_map(|(key, text)| {
+                    let (source, text) = file.row(key).beside(text).ok()?;
+                    let (source, text) = (source.into_owned(), text.into_owned());
+                    Some(((key.clone(), source), (key.clone(), text)))
+                })
+                .unzip();
             let reported = validator.validate(&sources, &translations).issues;
             let mut issues: HashMap<&str, Vec<String>> = HashMap::new();
             let mut errors: HashSet<&str> = HashSet::new();
@@ -1666,7 +1722,7 @@ impl<'a> Lane<'a> {
             let mut rows = Vec::new();
             for (key, translated) in part {
                 let source = &file.source[key];
-                let mut found = rule.refusals(file.rel, key, source, translated);
+                let mut found = file.row(key).refusals(translated);
                 found.extend(conflicts.get(key).cloned());
                 let refused = !found.is_empty();
                 found.extend(issues.remove(key.as_str()).unwrap_or_default());
@@ -1696,11 +1752,12 @@ impl<'a> Lane<'a> {
                         found.push("Translation still appears to be in English".to_owned());
                     }
                     None => {
-                        let flaws = self.flaws(file, key, lines, bindings, &ledger, stop);
-                        let Some(flaws) = flaws else {
+                        let Some(terms) = self.rules_for(&[(key, source)], bindings, &ledger, stop)
+                        else {
                             return false;
                         };
-                        for flaw in flaws {
+                        for flaw in file.row(key).flaws(self.pair(), translated, &terms) {
+                            let flaw = flaw.to_string();
                             if !found.contains(&flaw) {
                                 found.push(flaw);
                             }
@@ -1752,51 +1809,29 @@ impl<'a> Lane<'a> {
                 Vec::new(),
             ));
         }
-        file.entries
-            .sort_unstable_by_key(|e| file.source.get_index_of(&e.key));
-        !stop()
-    }
-
-    /// What the rules find wrong with the row of `key`, read with the other
-    /// `lines` of its text. `None` when stopped.
-    fn flaws(
-        &self,
-        file: &Prepared<'_>,
-        key: &str,
-        lines: &HashMap<usize, Vec<usize>>,
-        bindings: &Bindings,
-        ledger: &LedgerView,
-        stop: impl Fn() -> bool,
-    ) -> Option<Vec<String>> {
-        let row = file.source.get_index_of(key)?;
-        let alone = [row];
-        let rows = lines.get(&row).map_or(&alone[..], Vec::as_slice);
-        let sources: Vec<(&str, &str)> = rows
-            .iter()
-            .filter_map(|&row| file.source.get_index(row))
-            .map(|(key, source)| (key.as_str(), source.as_str()))
-            .collect();
-        let texts: Vec<(&str, &str)> = sources
-            .iter()
-            .filter_map(|&(key, source)| {
-                let text = file.translated.get(key).or_else(|| file.finals.get(key))?;
-                Some((source, text.as_str()))
+        let entries = std::mem::take(&mut file.entries).into_iter();
+        let mut entries: Vec<EntryResult> = entries
+            .flat_map(|entry| {
+                let keys = texts::keys(file.lines, &entry.key);
+                texts::into_rows(entry, keys)
             })
             .collect();
-        // One that failed takes what it has to say with it.
-        if texts.len() < sources.len() {
-            return Some(Vec::new());
-        }
-        let at = rows.iter().position(|&line| line == row)?;
-        let terms = self.rules_for(&sources, bindings, ledger, stop)?;
-        let flaws = quality::flaws_by_line(self.pair(), &texts, &terms);
-        let own = flaws.into_iter().filter(|(line, _)| *line == at);
-        Some(own.map(|(_, flaw)| flaw.to_string()).collect())
+        entries.append(&mut file.kept);
+        entries.sort_unstable_by_key(|entry| file.rows.get_index_of(&entry.key));
+        file.entries = entries;
+        !stop()
     }
 
     // --- run ------------------------------------------------------------------------
 
     pub async fn run(&self, files: &[LaneFile]) -> LaneOutcome {
+        let texts = Texts::of(files, &self.pair().target, |file, key, source| {
+            self.is_held(file, key, source)
+        });
+        self.run_texts(&texts).await
+    }
+
+    pub(crate) async fn run_texts(&self, texts: &Texts<'_>) -> LaneOutcome {
         // Calls waiting for budget room are shown while the run goes on.
         let budget = self.control.budget();
         let mut waits = budget.waits();
@@ -1808,14 +1843,14 @@ impl<'a> Lane<'a> {
             std::future::pending::<()>().await;
         };
         tokio::select! {
-            outcome = self.run_calls(files) => outcome,
+            outcome = self.run_calls(texts) => outcome,
             () = shown => unreachable!("a pending future never resolves"),
         }
     }
 
-    async fn run_calls(&self, files: &[LaneFile]) -> LaneOutcome {
+    async fn run_calls(&self, texts: &Texts<'_>) -> LaneOutcome {
         let Some(slow) = &self.slow else {
-            return self.run_waves(files).await;
+            return self.run_waves(texts).await;
         };
         let interrupt = |pause| self.interrupt(pause);
         let drive = Drive {
@@ -1826,27 +1861,32 @@ impl<'a> Lane<'a> {
             resumed: self.resume.map_or(&[][..], |state| state.remote.as_slice()),
         };
         let waves = async {
-            let outcome = self.run_waves(files).await;
+            let outcome = self.run_waves(texts).await;
             slow.finish();
             outcome
         };
         tokio::join!(waves, slow.drive(&drive)).0
     }
 
-    async fn run_waves(&self, files: &[LaneFile]) -> LaneOutcome {
+    async fn run_waves(&self, texts: &Texts<'_>) -> LaneOutcome {
         let started = Instant::now();
-        let file_count = files.iter().filter(|file| !file.source.is_empty()).count();
-        let rows = files.iter().map(|file| file.source.len()).sum();
+        let files = || {
+            let files = texts.files.iter().zip(texts.rows);
+            files.filter(|(file, _)| !file.source.is_empty())
+        };
+        let file_count = files().count();
+        let rows = files().map(|(_, file)| file.source.len()).sum();
         // Without a fully classified input there is no new review snapshot.
         // The durable journal, not made-up pending rows, drives the next run.
         let interrupted = || self.outcome(Vec::new(), file_count, rows, started);
         let mut prepared = Vec::with_capacity(file_count);
         let mut offset = 0;
-        for file in files.iter().filter(|file| !file.source.is_empty()) {
-            let Some(ready) = self.prepare(file, offset, rows).await else {
+        for file in files() {
+            let lines = texts.lines(&file.0.path);
+            let Some(ready) = self.prepare(file, lines, offset, rows).await else {
                 return interrupted();
             };
-            offset += file.source.len();
+            offset += file.1.source.len();
             prepared.push(ready);
         }
         self.preparing("classify", Some(rows), Some(rows));
@@ -1855,10 +1895,7 @@ impl<'a> Lane<'a> {
         }
 
         let total: usize = prepared.iter().map(|p| p.work_total).sum();
-        let settled: usize = prepared
-            .iter()
-            .map(|p| p.work_total - p.to_translate.len())
-            .sum();
+        let settled: usize = prepared.iter().map(Prepared::done).sum();
         if let Some(checkpoint) = self.checkpoint {
             let _ = checkpoint.record_plan(total, settled);
         }
@@ -1883,7 +1920,7 @@ impl<'a> Lane<'a> {
         if self.prepare_terms(&prepared).is_none() {
             return interrupted();
         }
-        let scenes = context::scenes(files, self.scenes);
+        let scenes = context::scenes(&texts.files, self.scenes);
         let layout = Layout::of(&prepared, &scenes);
         let mut bindings = Bindings::default();
         if let Some(graph) = &graph {
@@ -1993,12 +2030,9 @@ impl<'a> Lane<'a> {
         }
         self.preparing("validate", Some(0), Some(rows));
         let mut entries = Vec::new();
-        let texts = layout.texts();
-        for (index, file) in prepared.iter_mut().enumerate() {
-            let none = HashMap::new();
-            let lines = texts.get(&index).unwrap_or(&none);
+        for file in &mut prepared {
             if !self
-                .finalize(file, lines, &bindings, store, entries.len(), rows)
+                .finalize(file, &bindings, store, entries.len(), rows)
                 .await
             {
                 return interrupted();

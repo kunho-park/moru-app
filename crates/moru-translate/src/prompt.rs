@@ -201,7 +201,6 @@ fn section(text: &mut String, title: &str, body: &str) {
 /// A row to translate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
-    /// `3`, or `3.1` and `3.2` for two lines of one text.
     pub id: String,
     /// Its key, for whoever watches the calls.
     pub key: String,
@@ -252,42 +251,18 @@ impl Ask {
             })
     }
 
-    /// The same call for only the rows `keep` wants. A row that goes stays
-    /// in sight when it is a line of the same text as one that is kept.
-    pub fn only(&self, keep: impl Fn(&str) -> bool, now: &IndexMap<String, String>) -> Ask {
-        let text_of = |id: &str| id.split_once('.').map(|(text, _)| text.to_owned());
-        let texts: Vec<String> = self
-            .rows()
-            .filter(|row| keep(&row.id))
-            .filter_map(|row| text_of(&row.id))
-            .collect();
-        let line = |line: &Line| match line {
-            Line::Row(row) if !keep(&row.id) => {
-                text_of(&row.id).filter(|text| texts.contains(text))?;
-                Some(match now.get(&row.id) {
-                    Some(translated) => Line::Settled {
-                        source: row.text.clone(),
-                        translated: translated.clone(),
-                    },
-                    None => Line::Elsewhere {
-                        source: row.text.clone(),
-                    },
-                })
-            }
-            line => Some(line.clone()),
-        };
-        let passages = self.passages.iter().filter(|passage| {
-            passage
-                .lines
-                .iter()
-                .any(|line| matches!(line, Line::Row(row) if keep(&row.id)))
-        });
+    /// The same call for only the rows `keep` wants.
+    pub fn only(&self, keep: impl Fn(&str) -> bool) -> Ask {
+        let wanted = |line: &&Line| matches!(line, Line::Row(row) if keep(&row.id));
+        let stays = |line: &&Line| !matches!(line, Line::Row(row) if !keep(&row.id));
+        let passages = self.passages.iter();
+        let passages = passages.filter(|passage| passage.lines.iter().any(|line| wanted(&line)));
         Ask {
             names: self.names.clone(),
             passages: passages
                 .map(|passage| Passage {
                     heading: passage.heading.clone(),
-                    lines: passage.lines.iter().filter_map(line).collect(),
+                    lines: passage.lines.iter().filter(stays).cloned().collect(),
                 })
                 .collect(),
         }

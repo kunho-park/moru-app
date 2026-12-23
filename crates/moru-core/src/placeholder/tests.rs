@@ -656,7 +656,7 @@ fn a_title_coloured_letter_by_letter_goes_out_bare_and_comes_back_coloured() {
     // Every code is still there, in order, over the letters there are.
     assert_eq!(
         text.restore("재의 땅").unwrap(),
-        "&#3AADE4재&#46B8E9&#52C3EE의 &#5ECEF3&#6AD9F8땅&#76E4FD&r"
+        "&#3AADE4재&#52C3EE의 &#6AD9F8땅&r"
     );
     assert_eq!(
         text.restore("Das Aschenland").unwrap(),
@@ -761,4 +761,25 @@ fn an_outline_shows_where_a_value_goes() {
         outline("&6Light&r: %s kg\nHold {key}"),
         "Light: … kg Hold …"
     );
+}
+
+#[test]
+fn letters_in_one_colour_come_back_in_one_and_no_code_stands_for_nothing() {
+    let one = shield("&#3AADE4T&#3AADE4h&#3AADE4e &#3AADE4L&#3AADE4a&#3AADE4m&#3AADE4p");
+    assert_eq!(one.protected, "The Lamp");
+    assert_eq!(one.restore("등불").unwrap(), "&#3AADE4등불");
+    let gradient = shield("&1A&2b&3c&4d");
+    assert_eq!(gradient.restore("가나").unwrap(), "&1가&3나");
+    assert_eq!(
+        gradient.restore("가나다라마").unwrap(),
+        "&1가나&2다&3라&4마"
+    );
+    // The checks count no colour of a letter that is not there.
+    for (source, target) in [("&1A&2b&3c&4d", "&1가&3나"), ("&1A&1b&1c", "&1가")] {
+        let (had, has) = without_letter_colours(source, target);
+        assert!(!had.contains('&') && !has.contains('&'), "{had} {has}");
+    }
+    // Another colour is one somebody made up.
+    assert_eq!(without_letter_colours("&1A&2b&3c", "&7가").1, "&7가");
+    assert_eq!(without_letter_colours("&1Abcd", "&1가").1, "&1가");
 }

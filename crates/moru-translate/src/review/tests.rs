@@ -549,6 +549,7 @@ fn corrected(row: &EntryResult, text: &str) -> Edit {
         status: row.status,
         errors: row.errors.clone(),
         rule: moru_core::output::RowRule::of(&row.file),
+        text: None,
     };
     Edit {
         id: id(row),

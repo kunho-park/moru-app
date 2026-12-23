@@ -1,39 +1,75 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use indexmap::IndexMap;
-use moru_core::glossary::{LangPair, TermOrigin, TermRule, store::RunGlossary, vanilla};
-use moru_core::output::RowRule;
+use moru_core::glossary::{TermOrigin, TermRule, store::RunGlossary, vanilla};
+use moru_core::lines;
 use moru_core::placeholder::{self, Kind, ProtectedText};
 use moru_core::validator::{self, Severity, Validator};
 
-use super::ReviewIssue;
-use super::storage::BaseRow;
+use super::storage::{BaseFiles, State};
+use super::{ReviewIssue, RowId};
+use crate::texts::Row;
 
-pub(super) fn candidate(
+/// What the checks say of each of `changes`, a row of `files` and its new
+/// text. A line of a text is judged with its others, as they are or as they
+/// become too.
+pub(super) fn changes(
     glossary: &RunGlossary,
-    file: &str,
-    key: &str,
-    base: &BaseRow,
-    after: &str,
-) -> Vec<ReviewIssue> {
-    // Selecting independently for each key is important: e.g. the entity
-    // Wither and the effect Wither must not require each other's target.
-    let terms = glossary.terms_for(&glossary.pair, [(key, &base.source)]);
-    candidate_with_terms(terms, &glossary.pair, file, key, base, after)
+    files: &BaseFiles,
+    state: &State<'_>,
+    changes: &[(&RowId, &str)],
+) -> Vec<Vec<ReviewIssue>> {
+    let given: HashMap<(&str, &str), &str> = changes
+        .iter()
+        .map(|(id, after)| ((id.file.as_str(), id.key.as_str()), *after))
+        .collect();
+    let judge = |(id, after): &(&RowId, &str)| {
+        let (file, rows) = (id.file.as_str(), &files[&id.file]);
+        let base = &rows[&id.key];
+        let alone = || candidate(glossary, base.row(file, &id.key), after);
+        let Some(text) = &base.text else {
+            return alone();
+        };
+        let line = |key: &String| match given.get(&(file, key.as_str())) {
+            Some(after) => Some(Cow::Borrowed(*after)),
+            None => state.current(file, key, &rows[key]).delivered(),
+        };
+        let after: Option<Vec<Cow<'_, str>>> = text.lines.iter().map(line).collect();
+        // While another one has no translation, it has to do by itself.
+        let Some(after) = after else {
+            return alone();
+        };
+        let source = lines::joined(text.lines.iter().map(|key| rows[key].source.as_str()));
+        let row = Row {
+            file,
+            rule: base.rule,
+            key: &text.lines[0],
+            source: &source,
+            lines: &text.lines,
+        };
+        let after = lines::joined(after.iter().map(|line| &**line));
+        candidate(glossary, row, &after)
+    };
+    changes.iter().map(judge).collect()
 }
 
-/// As in the lane, the game's names hold only on the game's own keys: mod
-/// text may say `Stone` its own way without a warning on the row.
-pub(super) fn candidate_with_terms(
-    mut terms: Vec<TermRule>,
-    pair: &LangPair,
-    file: &str,
-    key: &str,
-    base: &BaseRow,
-    after: &str,
-) -> Vec<ReviewIssue> {
-    if !vanilla::game(&pair.source).is_some_and(|game| game.defines(key)) {
+fn candidate(glossary: &RunGlossary, row: Row<'_>, after: &str) -> Vec<ReviewIssue> {
+    let pair = &glossary.pair;
+    // Selecting independently for each key is important: e.g. the entity
+    // Wither and the effect Wither must not require each other's target.
+    let mut terms = glossary.terms_for(pair, [(row.key, row.source)]);
+    // As in the lane, the game's names hold only on the game's own keys: mod
+    // text may say `Stone` its own way without a warning on the row.
+    if !vanilla::game(&pair.source).is_some_and(|game| game.defines(row.key)) {
         terms.retain(|term| term.origin != TermOrigin::Vanilla);
     }
-    check(&for_terms(terms), base.rule, file, key, &base.source, after)
+    if !row.lines.is_empty() {
+        // A name may go on in the next line.
+        let after = lines::flowing(&pair.target, after);
+        terms.retain(|term| !after.contains(&term.target));
+    }
+    check(&for_terms(terms), row, after)
 }
 
 /// Whether a saved message says placeholders or colour codes were counted
@@ -45,16 +81,9 @@ pub(super) fn is_miscount(message: &str) -> bool {
 
 /// Whether a row failed because an earlier check counted its placeholders
 /// wrong ("0.2%p" as a specifier) and today's checks find nothing.
-pub(super) fn only_miscounted(
-    rule: RowRule,
-    file: &str,
-    key: &str,
-    source: &str,
-    text: &str,
-    errors: &[String],
-) -> bool {
+pub(super) fn only_miscounted(row: Row<'_>, text: &str, errors: &[String]) -> bool {
     errors.iter().any(|message| is_miscount(message))
-        && check(&Validator::default(), rule, file, key, source, text)
+        && check(&Validator::default(), row, text)
             .iter()
             .all(|issue| !issue.blocking)
 }
@@ -81,17 +110,16 @@ pub(super) fn for_terms(terms: Vec<TermRule>) -> Validator {
     Validator::new(glossary)
 }
 
-pub(crate) fn check(
-    validator: &Validator,
-    rule: RowRule,
-    file: &str,
-    key: &str,
-    source: &str,
-    after: &str,
-) -> Vec<ReviewIssue> {
+pub(crate) fn check(validator: &Validator, row: Row<'_>, after: &str) -> Vec<ReviewIssue> {
+    let refusals = || row.refusals(after).into_iter().map(refused);
+    let Ok((source, said)) = row.beside(after) else {
+        return refusals().collect();
+    };
+    let (source, said) = (source.into_owned(), said.into_owned());
+    let same = preserves_literals(&placeholder::protect(&source), &placeholder::protect(&said));
     let report = validator.validate(
-        &IndexMap::from([(key.to_owned(), source.to_owned())]),
-        &IndexMap::from([(key.to_owned(), after.to_owned())]),
+        &IndexMap::from([(row.key.to_owned(), source)]),
+        &IndexMap::from([(row.key.to_owned(), said)]),
     );
     let mut issues: Vec<_> = report
         .issues
@@ -105,17 +133,14 @@ pub(crate) fn check(
             blocking: issue.severity == Severity::Error,
         })
         .collect();
-    if report.errors_count == 0
-        && !preserves_literals(&placeholder::protect(source), &placeholder::protect(after))
-    {
+    if report.errors_count == 0 && !same {
         issues.push(ReviewIssue {
             code: "placeholder_literal".to_owned(),
             message: "Keep the source placeholder values and unnumbered argument order".to_owned(),
             blocking: true,
         });
     }
-    let refusals = rule.refusals(file, key, source, after);
-    issues.extend(refusals.into_iter().map(refused));
+    issues.extend(refusals());
     issues
 }
 
@@ -181,8 +206,7 @@ mod tests {
     use moru_core::output::RowRule;
 
     use super::candidate;
-    use crate::lane::EntryStatus;
-    use crate::review::storage::BaseRow;
+    use crate::texts::Row;
 
     #[test]
     fn only_the_games_own_keys_are_held_to_its_names() {
@@ -195,14 +219,14 @@ mod tests {
         );
         let file = "mods/drills.jar!/assets/drills/lang/en_us.json";
         let codes = |key, source: &str, after| -> Vec<String> {
-            let base = BaseRow {
-                source: source.to_owned(),
-                translated: None,
-                status: EntryStatus::Pending,
-                errors: Vec::new(),
+            let row = Row {
+                file,
                 rule: RowRule::of(file),
+                key,
+                source,
+                lines: &[],
             };
-            candidate(&glossary, file, key, &base, after)
+            candidate(&glossary, row, after)
                 .into_iter()
                 .map(|issue| issue.code)
                 .collect()

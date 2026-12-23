@@ -55,6 +55,21 @@ fn append_lowercase(out: &mut String, text: &str) {
     }
 }
 
+/// What a player reads of `text`, in lower case. A name may go on in the
+/// next line.
+fn append_read(out: &mut String, text: &str) {
+    let seen = plain(text);
+    if !seen.contains('\n') {
+        return append_lowercase(out, &seen);
+    }
+    for (at, line) in seen.split('\n').enumerate() {
+        if at > 0 {
+            out.push(' ');
+        }
+        append_lowercase(out, line.trim());
+    }
+}
+
 struct Group {
     first: usize,
     others: Vec<usize>,
@@ -244,7 +259,7 @@ impl IndexedTerms {
                 }
                 seen.clear();
                 lowered.clear();
-                append_lowercase(&mut lowered, &plain(text.as_ref()));
+                append_read(&mut lowered, text.as_ref());
                 if !compiled.visit_scoped(
                     &lowered,
                     |id| {
@@ -417,7 +432,7 @@ impl Compiled {
                 combined.push('\n');
             }
             let start = combined.len();
-            append_lowercase(&mut combined, &plain(text.as_ref()));
+            append_read(&mut combined, text.as_ref());
             keys.push((key, start..combined.len()));
         }
         let mut hits = HashSet::new();

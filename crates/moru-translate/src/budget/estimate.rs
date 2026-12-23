@@ -21,6 +21,7 @@ use crate::lane::{LaneFile, Stage};
 use crate::previous::Previous;
 use crate::review::Review;
 use crate::terms::{CHUNK_SIZE, MAX_CANDIDATES, curate};
+use crate::texts::{self, Texts};
 
 /// How thorough a run is: which kind of model does what, and how much of the
 /// translation is read over.
@@ -207,6 +208,8 @@ impl Work {
         read: impl Fn(&str, &str) -> bool,
     ) -> Work {
         let growth = growth(&pair.source, &pair.target);
+        let texts = Texts::of(files, &pair.target, |_, _, _| false);
+        let files = &*texts.files;
         let mut work = Work {
             brief: true,
             growth,
@@ -216,17 +219,18 @@ impl Work {
         let mut unsettled: Vec<(&str, &str)> = Vec::new();
         let mut pending: HashSet<(&str, &str)> = HashSet::new();
         for file in files {
-            for (key, source) in &file.source {
+            for row in texts.rows_of(file) {
+                let (key, source) = (row.key, row.source);
                 let existing = file.existing.get(key).map(String::as_str);
                 if classify_entry(&pair.target, key, source, existing) != EntryAction::Translate {
                     continue;
                 }
                 open.insert((&file.path, key));
                 work.names += usize::from(is_name_entry(key, source));
-                if settled(&file.path, key, source) {
+                if row.rows().all(|(key, text)| settled(row.file, key, text)) {
                     continue;
                 }
-                work.rows += 1;
+                work.rows += row.count();
                 unsettled.push((key, source));
                 pending.insert((&file.path, key));
             }
@@ -269,8 +273,11 @@ impl Work {
         work.scenes.calls = calls.len();
         for part in calls.iter().flatten() {
             for &(at, asked) in &part.rows {
-                work.scenes.rows += usize::from(asked);
                 let row = scenes[part.scene].rows.get(at);
+                if let Some(row) = row.filter(|_| asked) {
+                    let lines = texts::keys(texts.lines(&row.file), &row.key);
+                    work.scenes.rows += lines.len().max(1);
+                }
                 let source = row.and_then(|row| {
                     sources
                         .get(row.file.as_str())

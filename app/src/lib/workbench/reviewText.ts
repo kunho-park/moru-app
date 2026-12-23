@@ -203,6 +203,12 @@ export function diagnostic(message: string, t: ReviewCopy, source = ''): string 
   return null;
 }
 
+/** Why a reviewer corrected a line, unless that only repeats the `kind` it already stands under. */
+export function fixReason({ category, reason }: { category: string; reason: string | null }, kind: string): string | null {
+  const plain = (text: string) => text.replace(/[\p{P}\p{Z}]+/gu, ' ').trim().toLowerCase();
+  return reason && ![kind, category].map(plain).includes(plain(reason)) ? reason : null;
+}
+
 /** The reason of a row that stayed open: the first of its messages that says one. */
 export function openReason(messages: readonly string[]): OpenReason {
   for (const message of messages) {

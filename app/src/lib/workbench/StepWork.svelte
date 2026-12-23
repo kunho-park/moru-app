@@ -9,6 +9,7 @@
   import { laneName } from './laneFiles.svelte';
   import { modelName, providerName } from './providers';
   import RawError from './RawError.svelte';
+  import { fixReason } from './reviewText';
 
   let {
     flow,
@@ -47,7 +48,8 @@
     if (work.job.status === 'finishing') return work.at === 'share' ? t.workShareTitle : work.at === 'place' ? t.workPlaceTitle : t.workFinishingTitle;
     if (work.at === 'brief') return t.workBriefTitle;
     if (work.at === 'terms') return t.workTermsTitle;
-    if (work.at === 'review' || work.at === 'redo') return t.workReviewingTitle;
+    if (work.at === 'review') return t.workReviewingTitle;
+    if (work.at === 'redo') return t.workRedoTitle;
     if (work.at === 'place') return t.workPlaceTitle;
     if (work.at === 'share') return t.workShareTitle;
     if (work.starting) return t.workStartingTitle;
@@ -500,6 +502,7 @@
 {/if}
 
 {#snippet streamItem(line: LiveLine)}
+  {@const reason = line.kind === 'fix' ? fixReason(line, fixCategoryLabel(line.category, t)) : null}
   <div class={['stream-item line-arrive', { 'is-fix': line.kind === 'fix' }]}>
     <div class="stream-meta">
       <span class="truncate" title={line.file}>{laneName(line.file, locale)}</span>
@@ -516,7 +519,7 @@
           <span class="diff-new">{line.text}</span>
         </span>
       </div>
-      {#if line.reason}<div class="stream-reason">{line.reason}</div>{/if}
+      {#if reason}<div class="stream-reason">{reason}</div>{/if}
     {:else}
       <div class="stream-dst">{line.text}</div>
     {/if}

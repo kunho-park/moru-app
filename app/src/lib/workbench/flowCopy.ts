@@ -201,6 +201,7 @@ const words = {
   workTermsTitle: ['용어를 정리하고 있어요', 'Settling names & terms', '用語を整理しています', '正在统一术语'],
   workWorkingTitle: ['번역하고 있어요', 'Translating', '翻訳しています', '正在翻译'],
   workReviewingTitle: ['번역을 검수하고 있어요', 'Reviewing', '確認・校正しています', '正在审校'],
+  workRedoTitle: ['번역을 다듬고 있어요', 'Polishing the lines', '訳文を整えています', '正在润色译文'],
   workPlaceTitle: ['게임에 넣고 있어요', 'Applying to game', 'ゲームに入れています', '正在应用到游戏'],
   workShareTitle: ['moru.gg에 나누고 있어요', 'Sharing on moru.gg', 'moru.gg で共有しています', '正在分享到 moru.gg'],
   workFinishingTitle: ['마무리하고 있어요', 'Finishing up', '仕上げています', '正在收尾'],

@@ -5,7 +5,7 @@
   import type { Category, ReviewDesk } from './ReviewDesk.svelte';
   import ReviewDiff from './ReviewDiff.svelte';
   import { reviewCopy } from './reviewCopy';
-  import { shownText } from './reviewText';
+  import { fixReason, shownText } from './reviewText';
   import type { WorkbenchState } from './state.svelte';
 
   let { wb, desk }: { wb: WorkbenchState; desk: ReviewDesk } = $props();
@@ -32,12 +32,13 @@
       {#if !closed.has(category)}
         <ul class="diffs">
           {#each whole.has(category) ? rows : rows.slice(0, first) as row (rowKey(row.id))}
+            {@const reason = row.corrected && fixReason(row.corrected, t[category])}
             <li>
               <button type="button" class="open-row" title={row.id.file} onclick={() => desk.edit(row)}>
                 <code>{row.id.key}</code><Pencil size={13} aria-hidden="true" />
               </button>
               <ReviewDiff before={row.corrected?.before ?? null} after={shownText(row) ?? ''} beforeLabel={wb.text.before} afterLabel={wb.text.after} stacked />
-              {#if row.corrected?.reason}<p class="reason">{row.corrected.reason}</p>{/if}
+              {#if reason}<p class="reason">{reason}</p>{/if}
             </li>
           {/each}
           {#if !whole.has(category) && rows.length > first}

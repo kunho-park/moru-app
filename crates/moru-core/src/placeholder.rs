@@ -746,11 +746,12 @@ fn tokenized(text: &str, matches: &[(usize, &str, Kind)], shown: Shown) -> Prote
 }
 
 /// A percent sign of `target` that a text with values must not have: the
-/// game reads `%p` as a value it does not know and shows the line raw. What
-/// `source` has too is left to whoever wrote it.
+/// game reads `%p` as a value it does not know, can do nothing with one that
+/// stands alone, and shows the line raw. What `source` has too is left to
+/// whoever wrote it.
 pub fn unreadable_format<'t>(source: &'t str, target: &'t str) -> Option<&'t str> {
     static SIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"%%|%(?:\d+\$)?[A-Za-z]|%$").expect("percent sign pattern compiles")
+        Regex::new(r"%%|%(?:\d+\$)?[A-Za-z]|%").expect("percent sign pattern compiles")
     });
     let signs = |text: &'t str| {
         SIGN_RE

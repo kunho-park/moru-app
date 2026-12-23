@@ -711,14 +711,18 @@ fn a_name_between_percent_signs_is_one_placeholder() {
 }
 
 #[test]
-fn a_percent_sign_in_front_of_a_letter_breaks_a_line_with_values() {
+fn a_percent_sign_that_is_no_value_breaks_a_line_with_values() {
     let points = "+%s percentage points";
     assert_eq!(unreadable_format(points, "+%s%p"), Some("%p"));
     assert_eq!(unreadable_format("%1$s more", "%1$s%"), Some("%"));
     assert_eq!(unreadable_format("%s of %s", "%2$d의 %1$s"), Some("%2$d"));
+    assert_eq!(unreadable_format("%s percent", "%s% 증가"), Some("%"));
+    assert_eq!(unreadable_format("%s percent", "%s % pendant"), Some("%"));
     for (source, target) in [
         (points, "+%s퍼센트포인트"),
-        (points, "%1$s, 50% 더"),
+        (points, "%1$s, 50%% 더"),
+        ("%s% faster", "%s% 더 빠르게"),
+        ("%.1f of %d", "%d 중 %.1f"),
         // As the source has it, and a text without values.
         ("%d of %s", "%2$s의 %1$s, %d"),
         ("%d of %d", "%2$d의 %1$d"),

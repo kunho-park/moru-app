@@ -117,6 +117,10 @@ fn names_of_other_scripts_are_mentioned_too() {
     let ja = |text: &str, name: &str| mention("ja_jp", text, &rule(name, "x"));
     assert_eq!(ja("灯籠の鍵を使う", "灯籠の鍵"), Some(Mention::Firm));
     assert_eq!(ja("スコアを見る", "コア"), None);
+    // The game's peony is written like every button.
+    let peony = TermRule::new("ボタン", "Peony", TermOrigin::Vanilla);
+    let button = "ボタンを押してください";
+    assert_eq!(mention("ja_jp", button, &peony), Some(Mention::Loose));
 }
 
 // --- what is left or strange ------------------------------------------------
@@ -286,6 +290,13 @@ fn numbers_and_commands_have_to_be_there() {
         ("ko_kr", "Heals %s%% at &6night&r", "&6밤&r에 %s%% 회복해요"),
         ("ko_kr", "Works in 1.20.1", "1.20.1에서 작동해요"),
         ("ko_kr", "Slots 1, 2 and 3", "1·2·3번 칸"),
+        ("fa_ir", "Lasts 15 seconds", "۱۵ ثانیه طول می‌کشد"),
+        ("ru_ru", "Holds 25,000 mB", "Вмещает 25 000 mB"),
+        (
+            "fr_fr",
+            "Costs 1,250,000 coins",
+            "Coûte 1\u{202f}250\u{202f}000 pièces",
+        ),
     ] {
         assert_eq!(found(target, source, translated, &[]), [], "{source}");
     }
@@ -452,6 +463,15 @@ fn chinese_and_japanese_take_full_width_punctuation() {
         "等等... 1.5倍，ok"
     );
     assert_eq!(tidy("zh_cn", "%s%% more, %s", "多%s%%, %s"), "多%s%%, %s");
+    // A mark that begins a file name or a command is part of it.
+    assert_eq!(
+        tidy(
+            "zh_cn",
+            "Add the .jar, type !help.",
+            "放入.jar文件,输入!help。"
+        ),
+        "放入.jar文件，输入!help。"
+    );
     assert_eq!(tidy("ko_kr", "One two", "하나  둘"), "하나 둘");
     // A sentence keeps its full stop; a task has none, whatever its source.
     assert_eq!(

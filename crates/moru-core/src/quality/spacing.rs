@@ -103,10 +103,9 @@ fn widened(text: &str, marks: &[char; 6]) -> String {
                 while let Some(c) = rest.next() {
                     let next = rest.peek().copied();
                     let mark = HALF.iter().position(|half| *half == c);
-                    // `...` and `:)` are no full stop and no colon.
-                    let alone = next.is_none_or(|next| {
-                        next.is_whitespace() || next.is_alphabetic() || !next.is_ascii()
-                    });
+                    // `...` and `:)` are no full stop and no colon, and the
+                    // one of `.jar` or `!help` belongs to what follows.
+                    let alone = next.is_none_or(|next| next.is_whitespace() || !next.is_ascii());
                     match mark {
                         Some(mark) if own && alone => {
                             out.push(marks[mark]);

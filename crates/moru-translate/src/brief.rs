@@ -138,7 +138,10 @@ impl Brief {
                     let said = |name: &str, most| line(voice.get(name)?, most);
                     Some(Voice {
                         who: said("who", 80)?,
-                        how: said("how", MAX_LINE_CHARS)?,
+                        how: match (said("level", 80), said("how", MAX_LINE_CHARS)) {
+                            (Some(level), Some(how)) => format!("{level}. {how}"),
+                            (level, how) => level.or(how)?,
+                        },
                         name: said("name", 80).unwrap_or_default(),
                         tone: said("tone", 80).unwrap_or_default(),
                     })

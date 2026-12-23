@@ -9,7 +9,7 @@ use moru_core::glossary::miner::clean_text;
 use moru_core::lines;
 use moru_core::placeholder::{self, Placeholder, ProtectedText};
 use moru_core::quality::{self, Flaw, FlawKind, Line};
-use moru_core::validator::{Validator, check_protected};
+use moru_core::validator::{IssueType, Validator, check_protected};
 use moru_core::world;
 
 use super::agreed::Agreed;
@@ -179,10 +179,11 @@ impl<'a> Sheet<'a> {
         }
     }
 
-    /// The rows that say what others do in another way.
-    pub fn uneven(&self) -> Vec<(usize, Flaw)> {
+    /// The rows that say what others do in another way; `text` gives what a
+    /// row says.
+    pub fn uneven<'t>(&self, text: impl Fn(usize) -> Option<&'t str>) -> Vec<(usize, Flaw)> {
         let shown = self.rows.iter().enumerate();
-        let shown = shown.filter_map(|(at, row)| Some((at, row.at, row.delivered()?)));
+        let shown = shown.filter_map(|(at, row)| Some((at, row.at, text(at)?)));
         let (places, lines): (Vec<usize>, Vec<Line<'_>>) = shown
             .map(|(at, row, translated)| {
                 let line = Line {
@@ -254,10 +255,20 @@ impl<'a> Sheet<'a> {
         row.flaws(self.pair, text, &agreed.rules(&[(row.key, row.source)]))
     }
 
+    /// What `text` may lack of its source ([`quality::left_out`]).
+    pub fn left_out(&self, row: usize, agreed: &Agreed<'_>, text: &str) -> Vec<String> {
+        let row = self.rows[row].at;
+        let terms = agreed.rules(&[(row.key, row.source)]);
+        quality::left_out(self.pair, row.source, text, &terms)
+    }
+
     /// What the checks say of `text`, as the row's file would have it.
     pub fn judge(&self, at: usize, agreed: &Agreed<'_>, text: &str) -> Verdict {
         let row = self.rows[at].at;
-        let issues = validate::check(&Validator::default(), row, text);
+        // The rules below know the languages.
+        let blind = [IssueType::Untranslated, IssueType::LengthRatio].map(IssueType::as_str);
+        let mut issues = validate::check(&Validator::default(), row, text);
+        issues.retain(|issue| !blind.contains(&issue.code.as_str()));
         let mut verdict = Verdict::default();
         for issue in issues {
             if issue.blocking {
@@ -398,17 +409,11 @@ impl Doubt {
 }
 
 impl Verdict {
-    /// Why a text judged so can't replace one judged `before`: it breaks
-    /// something, or a check that had nothing to say, or less, now does.
-    /// Empty when it can. Without a text before, every doubt counts.
-    pub fn refusals(&self, before: Option<&Verdict>) -> Vec<String> {
-        if !self.broken.is_empty() {
-            return self.broken.clone();
-        }
+    /// The doubts a text judged `before` did not raise, or less often.
+    fn new_doubts(&self, before: Option<&Verdict>) -> impl Iterator<Item = &Doubt> {
         let had = before.map_or(&[][..], |before| &before.doubts);
-        self.doubts
-            .iter()
-            .enumerate()
+        let doubts = self.doubts.iter().enumerate();
+        doubts
             .filter(|(index, doubt)| {
                 let now = self.doubts[..=*index]
                     .iter()
@@ -417,8 +422,24 @@ impl Verdict {
                 let then = had.iter().filter(|other| other.is_same(doubt)).count();
                 now > then
             })
-            .map(|(_, doubt)| doubt.message.clone())
-            .collect()
+            .map(|(_, doubt)| doubt)
+    }
+
+    /// Why a text judged so can't replace one judged `before`: it breaks
+    /// something, or a check that had nothing to say, or less, now does.
+    /// Empty when it can. Without a text before, every doubt counts.
+    pub fn refusals(&self, before: Option<&Verdict>) -> Vec<String> {
+        if !self.broken.is_empty() {
+            return self.broken.clone();
+        }
+        let doubts = self.new_doubts(before);
+        doubts.map(|doubt| doubt.message.clone()).collect()
+    }
+
+    /// Whether an agreed name is among what stands against it.
+    pub fn lacks_a_name(&self, before: Option<&Verdict>) -> bool {
+        self.new_doubts(before)
+            .any(|doubt| matches!(&doubt.kind, Kind::Flaw(flaw) if flaw.kind == FlawKind::Term))
     }
 
     pub fn messages(&self) -> Vec<String> {

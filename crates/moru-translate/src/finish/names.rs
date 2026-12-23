@@ -10,6 +10,7 @@ use moru_core::glossary::{TermOrigin, TermRule};
 use moru_core::quality::{self, Mention, says};
 
 use super::agreed::Agreed;
+use super::pass::{Declined, Renaming};
 use super::sheet::{Sheet, Thing};
 use crate::review::together::Names;
 use crate::sources::StaticTerms;
@@ -295,7 +296,11 @@ pub(super) fn questions(
                     .extend(reasons);
             }
             // Everybody says the same already.
-            if choices.len() < 2 {
+            let says_it = |choice: &Choice| {
+                let rows = rows.iter().map(|&row| &sheet.rows[row]);
+                choice.lines == rows.filter(|row| row.delivered().is_some()).count()
+            };
+            if choices.len() < 2 && choices.values().all(says_it) {
                 return None;
             }
             let examples = rows.iter().map(|&row| &sheet.rows[row]);
@@ -314,13 +319,73 @@ pub(super) fn questions(
         .collect()
 }
 
+/// What of `wishes` did not come true: names reviewers asked for that lines
+/// still don't have, each with why. `text` gives what a row says in the end.
+pub(super) fn unmet<'t>(
+    sheet: &Sheet<'_>,
+    book: &Book,
+    agreed: &Agreed<'_>,
+    wishes: &[Renaming],
+    text: impl Fn(usize) -> Option<&'t str>,
+) -> Vec<Declined> {
+    let rules: Vec<Option<TermRule>> = wishes
+        .iter()
+        .map(|wish| {
+            let thing = book.thing(&clean_text(&wish.name))?;
+            let rule = TermRule::new(&thing.name, &wish.rendering, TermOrigin::Extracted);
+            Some(rule.with_scope(book.scope(&thing)))
+        })
+        .collect();
+    let known: Vec<TermRule> = rules.iter().flatten().cloned().collect();
+    let mentions = mentions(sheet, &known);
+    let why = |rule: Option<&TermRule>| -> Option<String> {
+        let Some(rule) = rule else {
+            return Some("several things have this name".to_owned());
+        };
+        let rows = mentions.get(&(rule.source.to_lowercase(), rule.key_scope.clone()));
+        let rows = rows.map_or(&[][..], Vec::as_slice);
+        let Some(&first) = rows.first() else {
+            return Some("no line surely means it".to_owned());
+        };
+        let lacks = |text: &str| !says(&sheet.pair.target, text, &rule.target);
+        let lacking = rows.iter().filter(|&&row| text(row).is_some_and(lacks));
+        let lacking = lacking.count();
+        if lacking == 0 {
+            return None;
+        }
+        let key = sheet.rows[first].at.key;
+        let called = match agreed.fixed(key, &rule.source) {
+            Some(name) => vec![name],
+            None => agreed.settled(key, &rule.source),
+        };
+        Some(if called.is_empty() || called.contains(&rule.target) {
+            format!("{lacking} of {} lines call it something else", rows.len())
+        } else {
+            format!("it is called {}", called.join(" / "))
+        })
+    };
+    let wishes = wishes.iter().zip(&rules).filter_map(|(wish, rule)| {
+        Some(Declined {
+            name: Some(wish.name.clone()),
+            wanted: wish.rendering.clone(),
+            reason: wish.reason.clone(),
+            why: vec![why(rule.as_ref())?],
+            ..Declined::default()
+        })
+    });
+    wishes.collect()
+}
+
 fn short(text: &str) -> String {
     clean_text(text).chars().take(EXAMPLE_CHARS).collect()
 }
 
 /// The rows that surely mean the thing each of `rules` is about, by its name
 /// in lower case and where it holds.
-fn mentions(sheet: &Sheet<'_>, rules: &[TermRule]) -> HashMap<(String, Vec<String>), Vec<usize>> {
+pub(super) fn mentions(
+    sheet: &Sheet<'_>,
+    rules: &[TermRule],
+) -> HashMap<(String, Vec<String>), Vec<usize>> {
     let index = StaticTerms::new(rules.to_vec());
     let mut found: HashMap<(String, Vec<String>), Vec<usize>> = HashMap::new();
     for (at, row) in sheet.rows.iter().enumerate() {

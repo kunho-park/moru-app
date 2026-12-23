@@ -61,6 +61,25 @@ pub(crate) struct Redone {
     pub text: Option<String>,
 }
 
+/// Something a reviewer asked for that the review did not do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Declined {
+    /// The row; empty for a name they want changed everywhere.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    /// The thing whose name it is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The text or the name they wanted, and why.
+    pub wanted: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What speaks against it.
+    pub why: Vec<String>,
+}
+
 /// A step of a review, as it is journaled.
 pub(crate) enum PassRecord<'a> {
     /// `whole`: it reads the kept rows too, not only the run's own. `again`:
@@ -82,8 +101,13 @@ pub(crate) enum PassRecord<'a> {
     /// One call of a round of redoing.
     Redone { round: u8, rows: &'a [Redone] },
     /// Every row is settled; next they go into the job's review. How many
-    /// rows were to be read and were not, and how many things got one name.
-    Settled { unread: usize, named: usize },
+    /// rows were to be read and were not, how many things got one name, and
+    /// what reviewers did not get.
+    Settled {
+        unread: usize,
+        named: usize,
+        declined: &'a [Declined],
+    },
     /// Everything it settled is in the job's review and result.
     Over { id: &'a str },
 }
@@ -117,7 +141,17 @@ impl PassRecord<'_> {
             }
             PassRecord::AllRead { unread } => json!({ "unread": unread }),
             PassRecord::Redone { round, rows } => json!({ "round": round, "rows": rows }),
-            PassRecord::Settled { unread, named } => json!({ "unread": unread, "named": named }),
+            PassRecord::Settled {
+                unread,
+                named,
+                declined,
+            } => {
+                let mut fields = json!({ "unread": unread, "named": named });
+                if !declined.is_empty() {
+                    fields["declined"] = json!(declined);
+                }
+                fields
+            }
             PassRecord::Over { id } => json!({ "id": id }),
         }
     }
@@ -146,6 +180,9 @@ pub(crate) struct Pass {
     /// Things that got one name, here and in the reviews it goes on from.
     pub(super) named: usize,
     pub(super) named_before: usize,
+    /// What reviewers asked for and did not get, in the reviews it goes on
+    /// from too.
+    pub(super) declined: Vec<Declined>,
     pub(super) over: bool,
     /// The run it was over in came to its end too: the next review is new.
     pub(super) closed: bool,
@@ -164,6 +201,7 @@ impl Pass {
             asked: earlier.asked,
             redone: earlier.redone,
             named_before: earlier.named_before + earlier.named,
+            declined: earlier.declined,
             ..Pass::default()
         }
     }
@@ -229,6 +267,8 @@ impl Pass {
             "settled" => {
                 pass.unread = field(&mut record, "unread");
                 pass.named = field(&mut record, "named");
+                pass.declined
+                    .extend(field::<Vec<_>>(&mut record, "declined"));
             }
             "pass_end" => pass.over = true,
             _ => {}
@@ -247,8 +287,9 @@ impl Pass {
         }
         // Whoever reads a row again reads what became of it since.
         if !again.is_empty() {
-            self.found
-                .retain(|found| !again.contains(&(found.file.clone(), found.key.clone())));
+            let left = |file: &str, key: &str| !again.contains(&(file.to_owned(), key.to_owned()));
+            self.found.retain(|found| left(&found.file, &found.key));
+            self.declined.retain(|found| left(&found.file, &found.key));
         }
         self.found.extend(found);
         self.names.extend(names);

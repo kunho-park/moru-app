@@ -155,6 +155,10 @@ pub struct Rendering {
     /// Why it is called so, in a few words for the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// What was wrong with the name before, where the settled ones are read
+    /// over: `same`, `family`, `wrong` or `unsayable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<String>,
 }
 
 /// A reason stands beside a name, not instead of it.
@@ -174,7 +178,13 @@ pub fn parse_decisions(answer: &str) -> Result<IndexMap<String, Vec<Rendering>>,
         };
         let when = said("when");
         let why = said("why").map(|why| why.chars().take(MAX_WHY_CHARS).collect());
-        text_of(value).map(|to| Rendering { to, when, why })
+        let fault = said("fault");
+        text_of(value).map(|to| Rendering {
+            to,
+            when,
+            why,
+            fault,
+        })
     };
     Ok(rows
         .into_iter()

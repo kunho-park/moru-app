@@ -314,7 +314,7 @@ fn check_placeholders(issues: &mut Vec<Issue>, key: &str, src: &str, out: &str) 
             format!("The game cannot read '{sign}'"),
             Some(src),
             Some(out),
-            Some("Write %% for a percent sign".to_owned()),
+            Some("Write the percent sign in words".to_owned()),
         ));
     }
     if JAVA_FORMAT_RE.is_match(src) && JAVA_FORMAT_RE.is_match(out) {

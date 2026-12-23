@@ -75,9 +75,13 @@ fn a_percent_before_a_letter_the_game_never_formats_is_prose() {
         kinds("+%s percentage points", "+%s%p"),
         [IssueType::PlaceholderCount]
     );
+    assert_eq!(
+        kinds("+%s percent", "%s% 증가"),
+        [IssueType::PlaceholderCount]
+    );
     // Real specifiers still count, and `%%` stays one.
     assert_eq!(
-        kinds("%s grows by 0.2 points", "0.2% 늘어요"),
+        kinds("%s grows by 0.2 points", "0.2 늘어요"),
         [IssueType::PlaceholderCount]
     );
     assert_eq!(

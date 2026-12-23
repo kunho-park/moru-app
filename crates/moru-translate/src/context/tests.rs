@@ -67,7 +67,7 @@ fn a_mods_rows_stand_with_what_they_are_about() {
             "Dialogue `dialogue.mill.miller` of the mod mill, one of these lines at a time: [said by miller] dialogue.mill.miller.1, [said by miller] dialogue.mill.miller.2",
             "Dialogue `guard.dialogue.night` of the mod mill, one of these lines at a time: [said by guard] guard.dialogue.night/1",
             "Dialogue `guard.farewell` of the mod mill, one of these lines at a time: [said by guard] guard.farewell/1",
-            "Dialogue `welcome` of the mod mill, one of these lines at a time: [] welcome/1",
+            "Dialogue `welcome` of the mod mill, one of these lines at a time: [said by somebody] welcome/1",
         ]
     );
 }

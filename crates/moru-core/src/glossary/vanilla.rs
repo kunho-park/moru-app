@@ -107,8 +107,9 @@ const TECHNICAL: [&str; 4] = [
 ];
 
 /// Other names of the game that a text uses for something else as often: a
-/// weight is `Light`, the dead are `Drowned`.
-const EVERYDAY: [&str; 30] = [
+/// weight is `Light`, the dead are `Drowned`, and Japanese writes the peony
+/// like a button.
+const EVERYDAY: [&str; 31] = [
     "block.minecraft.air",
     "block.minecraft.barrier",
     "block.minecraft.chain",
@@ -118,6 +119,7 @@ const EVERYDAY: [&str; 30] = [
     "block.minecraft.fire",
     "block.minecraft.light",
     "block.minecraft.observer",
+    "block.minecraft.peony",
     "block.minecraft.smoker",
     "block.minecraft.target",
     "block.minecraft.vault",

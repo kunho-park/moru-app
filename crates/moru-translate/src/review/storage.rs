@@ -411,6 +411,10 @@ enum Event {
     },
     Undo {
         batch_id: u64,
+        /// Its edits that stay, by their place in it: lines of a text that
+        /// somebody has changed since.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kept: Vec<usize>,
     },
 }
 
@@ -649,9 +653,10 @@ impl Journal {
                         row.revision = revision;
                     }
                 }
-                Event::Undo { batch_id } if *batch_id < revision => {
+                Event::Undo { batch_id, kept } if *batch_id < revision => {
                     let edits = self.batch(*batch_id).ok_or_else(|| self.corrupt())?;
-                    for edit in edits {
+                    let undone = edits.iter().enumerate();
+                    for (_, edit) in undone.filter(|(at, _)| !kept.contains(at)) {
                         let row = state
                             .files
                             .get_mut(edit.id.file.as_str())
@@ -708,7 +713,8 @@ impl Journal {
         Ok(batch)
     }
 
-    /// `files` tells which rows are lines of one text: they go back together.
+    /// `files` tells which rows are lines of one text: they go back together,
+    /// or not at all when somebody has changed one of them since.
     pub fn undo(&mut self, batch_id: u64, files: &BaseFiles) -> Result<ReviewBatch, ReviewError> {
         let edits = self
             .batch(batch_id)
@@ -721,37 +727,40 @@ impl Journal {
             let (id, _) = state.row(file, key)?.edits.last()?;
             Some(*id)
         };
-        let changed_since: Vec<usize> = edits
-            .iter()
-            .enumerate()
-            .filter(|(_, edit)| {
-                let (file, key) = (edit.id.file.as_str(), edit.id.key.as_str());
-                let row = files.get(file).and_then(|rows| rows.get(key));
-                let text = row.and_then(|row| row.text.as_deref());
-                let lines = text.map_or(&[][..], |text| &text.lines);
-                last(file, key) != Some(batch_id)
-                    || lines.iter().any(|key| last(file, key) > Some(batch_id))
-            })
-            .map(|(index, _)| index)
-            .collect();
+        let (mut changed_since, mut kept) = (Vec::new(), Vec::new());
+        for (index, edit) in edits.iter().enumerate() {
+            let (file, key) = (edit.id.file.as_str(), edit.id.key.as_str());
+            let row = files.get(file).and_then(|rows| rows.get(key));
+            let text = row.and_then(|row| row.text.as_deref());
+            let lines = text.map_or(&[][..], |text| &text.lines);
+            if lines.iter().any(|key| last(file, key) > Some(batch_id)) {
+                // Its place once the changed ones are taken out.
+                kept.push(index - changed_since.len());
+            } else if last(file, key) != Some(batch_id) {
+                changed_since.push(index);
+            }
+        }
         let by = match &self.saved.events[batch_id as usize - 1] {
             Event::Commit { by, .. } => maker(by.as_ref()),
             Event::Undo { .. } => ReviewedBy::Person,
         };
-        let rows = edits.len() - changed_since.len();
-        if let Some(&index) = changed_since.first()
-            && (by == ReviewedBy::Person || rows == 0)
+        let rows = edits.len() - changed_since.len() - kept.len();
+        if (by == ReviewedBy::Person || rows == 0)
+            && let Some(edit) = edits.iter().find(|edit| {
+                let (file, key) = (edit.id.file.as_str(), edit.id.key.as_str());
+                last(file, key) != Some(batch_id)
+            })
         {
             return Err(ReviewError::Conflict {
-                id: edits[index].id.clone(),
+                id: edit.id.clone(),
                 reason: "a later review batch changed the row",
             });
         }
         // What someone made of a row since stands by itself. The history
         // keeps to its one rule, undone last first, by not having had it.
-        let kept = self.without(batch_id, &changed_since);
-        if let Err(error) = self.append(Event::Undo { batch_id }) {
-            self.put_back(batch_id, kept);
+        let taken = self.without(batch_id, &changed_since);
+        if let Err(error) = self.append(Event::Undo { batch_id, kept }) {
+            self.put_back(batch_id, taken);
             return Err(error);
         }
         Ok(ReviewBatch {

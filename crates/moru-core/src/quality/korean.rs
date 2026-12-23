@@ -36,6 +36,24 @@ const NOT_PARTICLES: [&str; 21] = [
     "수은", "지은", "이은", "나은", "부은", "그은", "저은", "자은", "모은",
 ];
 
+/// Forms no Korean word has, which models write all the same, and the ones
+/// they stand for.
+const SLIPS: [(&str, &str); 3] = [
+    ("내 몰래 ", "나 몰래 "),
+    ("부습니다", "부숩니다"),
+    ("부습니까", "부숩니까"),
+];
+
+/// `text` without the slips in it.
+pub(super) fn mended(mut text: String) -> String {
+    for (slip, right) in SLIPS {
+        if text.contains(slip) {
+            text = text.replace(slip, right);
+        }
+    }
+    text
+}
+
 /// How a word sounds at its end.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {

@@ -335,6 +335,7 @@ mod tests {
         let ember = Rendering {
             to: "불씨 코어".into(),
             when: None,
+            fault: None,
             why: Some("모드의 핵".into()),
         };
         let settled = read_settled(answer, &questions).unwrap();

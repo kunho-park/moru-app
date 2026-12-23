@@ -3,7 +3,7 @@
 
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
 
 use super::{Flaw, FlawKind};
 use crate::glossary::LangPair;
@@ -33,6 +33,13 @@ pub(super) fn is_literal(word: &str) -> bool {
         .find(bare)
         .is_some_and(|found| found.as_str() == bare)
 }
+
+/// `_Rotates_ it`, `**bold**`: marks that a mod's tooltips and guides colour
+/// the words between.
+static EMPHASIS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^\w*_])(_|\*{1,2})[^\s*_](?:[^*_\n]*[^\s*_])?(_|\*{1,2})(?:[^\d*_]|$)")
+        .expect("emphasis pattern compiles")
+});
 
 /// English words for amounts, with the amount where it is exact.
 static ENGLISH_AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -204,15 +211,45 @@ fn numbers(text: &str) -> Vec<Number<'_>> {
         .collect()
 }
 
+/// The zero of every script the game is played in, each with its other digits
+/// right behind it.
+const ZEROS: [char; 19] = [
+    '٠', '۰', '߀', '०', '০', '੦', '૦', '୦', '௦', '౦', '೦', '൦', '๐', '໐', '༠', '၀', '០', '᠐', '０',
+];
+
 /// Digits of any script as ASCII ones.
 fn arabic(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
-            '٠'..='٩' => char::from(b'0' + (c as u32 - '٠' as u32) as u8),
-            c => c,
+    let ascii = |c: char| {
+        let value = |zero: char| {
+            (c as u32)
+                .checked_sub(zero as u32)
+                .filter(|value| *value < 10)
+        };
+        let value = ZEROS.into_iter().find_map(value);
+        value.and_then(|value| char::from_digit(value, 10))
+    };
+    let shown = text.chars().map(|c| match c.is_ascii() {
+        true => c,
+        false => ascii(c).unwrap_or(c),
+    });
+    shown.collect()
+}
+
+/// `text` with `25 000` as one number, the way Russian and French write it,
+/// where `other` has that number.
+fn grouped(text: &str, other: &str) -> String {
+    static GROUPS_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b\d{1,3}(?:[ \x{a0}\x{2009}\x{202f}]\d{3})+\b")
+            .expect("group pattern compiles")
+    });
+    let there = numbers(other);
+    GROUPS_RE
+        .replace_all(text, |found: &Captures<'_>| {
+            let whole: String = found[0].chars().filter(char::is_ascii_digit).collect();
+            let known = there.iter().any(|number| number.digits.contains(&whole));
+            if known { whole } else { found[0].to_owned() }
         })
-        .collect()
+        .into_owned()
 }
 
 pub(super) fn changed(pair: &LangPair, source: &str, translated: &str, flaws: &mut Vec<Flaw>) {
@@ -222,6 +259,15 @@ pub(super) fn changed(pair: &LangPair, source: &str, translated: &str, flaws: &m
             about: about.to_owned(),
         });
     };
+    let marks = |text: &str| text.chars().filter(|c| matches!(c, '_' | '*')).count();
+    if EMPHASIS_RE.is_match(source) && marks(translated) < marks(source) {
+        let mark = if source.contains('_') {
+            "_…_"
+        } else {
+            "*…*"
+        };
+        flaw(&format!("{mark} around the words"));
+    }
     let mut literals = Vec::new();
     for found in LITERAL_RE.find_iter(source) {
         let literal = found
@@ -239,6 +285,8 @@ pub(super) fn changed(pair: &LangPair, source: &str, translated: &str, flaws: &m
             .fold(arabic(text), |text, literal| text.replace(literal, " "))
     };
     let (source, translated) = (without(source), without(translated));
+    let translated = grouped(&translated, &source);
+    let source = grouped(&source, &translated);
     let (had, has) = (numbers(&source), numbers(&translated));
     let all: String = has.iter().map(|number| number.digits[0].as_str()).collect();
     let small = spoken(&pair.target);

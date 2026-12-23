@@ -14,8 +14,30 @@ static BRACKETED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r" ?[(（]([A-Za-z][A-Za-z '’-]+)[)）]").expect("bracket pattern compiles")
 });
 
+/// `text` in the paragraphs of its source: as many lines, with nothing in
+/// those that have nothing there.
+fn paragraphed(source: &str, text: &str) -> Option<String> {
+    let is_blank = |line: &&str| line.trim().is_empty();
+    let (own, mut said) = (source.split('\n'), text.split('\n'));
+    let written = own.clone().filter(|line| !is_blank(line)).count();
+    let alike = written == said.clone().filter(|line| !is_blank(line)).count();
+    if !alike || own.clone().count() == said.clone().count() {
+        return None;
+    }
+    let lines = own.map(|line| match is_blank(&line) {
+        true => line,
+        false => said.find(|line| !is_blank(line)).unwrap_or_default(),
+    });
+    Some(lines.collect::<Vec<_>>().join("\n"))
+}
+
 pub(super) fn tidy(pair: &LangPair, source: &str, translated: String) -> String {
     let mut text = translated;
+    if source.contains('\n')
+        && let Some(set) = paragraphed(source, &text)
+    {
+        text = set;
+    }
     if Script::of(&pair.target).is_some() && text.contains(['(', '（']) {
         for range in originals(source, &text).into_iter().rev() {
             text.replace_range(range, "");
@@ -103,10 +125,9 @@ fn widened(text: &str, marks: &[char; 6]) -> String {
                 while let Some(c) = rest.next() {
                     let next = rest.peek().copied();
                     let mark = HALF.iter().position(|half| *half == c);
-                    // `...` and `:)` are no full stop and no colon.
-                    let alone = next.is_none_or(|next| {
-                        next.is_whitespace() || next.is_alphabetic() || !next.is_ascii()
-                    });
+                    // `...` and `:)` are no full stop and no colon, and the
+                    // one of `.jar` or `!help` belongs to what follows.
+                    let alone = next.is_none_or(|next| next.is_whitespace() || !next.is_ascii());
                     match mark {
                         Some(mark) if own && alone => {
                             out.push(marks[mark]);

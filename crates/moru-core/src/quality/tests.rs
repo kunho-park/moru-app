@@ -117,6 +117,10 @@ fn names_of_other_scripts_are_mentioned_too() {
     let ja = |text: &str, name: &str| mention("ja_jp", text, &rule(name, "x"));
     assert_eq!(ja("灯籠の鍵を使う", "灯籠の鍵"), Some(Mention::Firm));
     assert_eq!(ja("スコアを見る", "コア"), None);
+    // The game's peony is written like every button.
+    let peony = TermRule::new("ボタン", "Peony", TermOrigin::Vanilla);
+    let button = "ボタンを押してください";
+    assert_eq!(mention("ja_jp", button, &peony), Some(Mention::Loose));
 }
 
 // --- what is left or strange ------------------------------------------------
@@ -162,6 +166,61 @@ fn words_of_the_source_that_stayed_are_told_from_names_and_commands() {
         ("Holds 32 mB", "32 mB를 담아요"),
     ] {
         assert_eq!(found("ko_kr", source, translated, &[]), [], "{source}");
+    }
+}
+
+#[test]
+fn a_reviewer_is_told_what_a_line_may_have_lost() {
+    let pair = LangPair::new("en_us", "ko_kr");
+    let terms = [
+        TermRule::new("Mending", "수선", TermOrigin::Vanilla),
+        TermRule::new("Create", "Create", TermOrigin::Extracted),
+    ];
+    let left = |source: &str, translated: &str| super::left_out(&pair, source, translated, &terms);
+    for (source, translated, lost) in [
+        (
+            "It doesn't open",
+            "문이 열립니다",
+            "maybe left out: \"n't\"",
+        ),
+        (
+            "Bring a lamp, some rope and a map",
+            "등불과 밧줄을 가져오세요",
+            "maybe left out: one of the 3 things it lists",
+        ),
+        (
+            "The &6old&r &6gate&r",
+            "&6오래된&r &6&r문",
+            "maybe left out: a coloured word (2 there, 1 here)",
+        ),
+        (
+            "Did it open?",
+            "문이 열렸습니다",
+            "maybe left out: that it is a question",
+        ),
+        (
+            "It needs Mending to last",
+            "오래 쓰려면 마법이 필요해요",
+            "maybe left out: Mending, in Minecraft 수선",
+        ),
+        (
+            "Old Bram came in",
+            "Bram 영감이 들어왔어",
+            "maybe not translated: Bram",
+        ),
+    ] {
+        assert_eq!(left(source, translated), [lost], "{source}");
+    }
+    for (source, translated) in [
+        ("Not enough rope", "밧줄이 부족합니다"),
+        (
+            "With a key, you can open and lock it",
+            "열쇠로 열고 잠급니다",
+        ),
+        ("&6The &r&6lamp&r", "&6등불&r"),
+        ("Made with Create", "Create로 만들어요"),
+    ] {
+        assert!(left(source, translated).is_empty(), "{source}");
     }
 }
 
@@ -220,7 +279,23 @@ fn numbers_and_commands_have_to_be_there() {
         found("ko_kr", "Press F3 for more", "F4를 눌러요", &[]).len(),
         2
     );
+    assert_eq!(
+        found(
+            "ko_kr",
+            "_Gears_ add _Stress_",
+            "톱니는 _부하_를 더해요",
+            &[]
+        ),
+        value("_…_ around the words")
+    );
     for (target, source, translated) in [
+        ("ko_kr", "_Gears_ add _Stress_", "_톱니_는 _부하_를 더해요"),
+        (
+            "ko_kr",
+            "Use snake_case_names, 3 * 4",
+            "이름은 스네이크로, 3 x 4",
+        ),
+        ("ko_kr", "*Laughs* You!", "*웃음* 너!"),
         ("ko_kr", "Bring forty lanterns", "등불 40개를 가져와요"),
         ("ko_kr", "Takes 3 keys", "열쇠가 세 개 필요해요"),
         ("ko_kr", "Holds 100,000 FE", "10만 FE를 담아요"),
@@ -231,6 +306,13 @@ fn numbers_and_commands_have_to_be_there() {
         ("ko_kr", "Heals %s%% at &6night&r", "&6밤&r에 %s%% 회복해요"),
         ("ko_kr", "Works in 1.20.1", "1.20.1에서 작동해요"),
         ("ko_kr", "Slots 1, 2 and 3", "1·2·3번 칸"),
+        ("fa_ir", "Lasts 15 seconds", "۱۵ ثانیه طول می‌کشد"),
+        ("ru_ru", "Holds 25,000 mB", "Вмещает 25 000 mB"),
+        (
+            "fr_fr",
+            "Costs 1,250,000 coins",
+            "Coûte 1\u{202f}250\u{202f}000 pièces",
+        ),
     ] {
         assert_eq!(found(target, source, translated, &[]), [], "{source}");
     }
@@ -386,6 +468,20 @@ fn the_original_in_brackets_goes_unless_the_source_has_brackets_too() {
 }
 
 #[test]
+fn a_page_keeps_the_paragraphs_of_its_source() {
+    let page = "Dear Mira,\n\nthe mill is lost.\nRun!\n";
+    let right = "미라에게\n\n방앗간을 잃었다.\n도망쳐!\n";
+    assert_eq!(
+        tidy("ko_kr", page, "미라에게\n방앗간을 잃었다.\n\n도망쳐!"),
+        right
+    );
+    assert_eq!(tidy("ko_kr", page, right), right);
+    // With another number of them nobody can say which is which.
+    let one = "미라에게 방앗간을 잃었다. 도망쳐!";
+    assert_eq!(tidy("ko_kr", page, one), one);
+}
+
+#[test]
 fn chinese_and_japanese_take_full_width_punctuation() {
     assert_eq!(
         tidy("zh_cn", "Wait, stop! Now?", "等等,停下! 现在?"),
@@ -397,6 +493,15 @@ fn chinese_and_japanese_take_full_width_punctuation() {
         "等等... 1.5倍，ok"
     );
     assert_eq!(tidy("zh_cn", "%s%% more, %s", "多%s%%, %s"), "多%s%%, %s");
+    // A mark that begins a file name or a command is part of it.
+    assert_eq!(
+        tidy(
+            "zh_cn",
+            "Add the .jar, type !help.",
+            "放入.jar文件,输入!help。"
+        ),
+        "放入.jar文件，输入!help。"
+    );
     assert_eq!(tidy("ko_kr", "One two", "하나  둘"), "하나 둘");
     // A sentence keeps its full stop; a task has none, whatever its source.
     assert_eq!(
@@ -503,7 +608,7 @@ fn the_games_words_are_names_only_where_they_are_written_as_names() {
     );
     assert_eq!(
         of("Go through the Drowned Gate", "Drowned"),
-        Some(Mention::Loose)
+        Some(Mention::Part)
     );
     // Who speaks is a name wherever the line begins.
     let guide = TermRule::new("Guide", "안내인", TermOrigin::Extracted);
@@ -517,6 +622,7 @@ fn the_games_words_are_names_only_where_they_are_written_as_names() {
 fn a_word_that_only_looks_like_a_wrong_particle_is_left_alone() {
     let pair = LangPair::new("en_us", "ko_kr");
     let tidy = |text: &str| tidied(&pair, "", text.to_owned());
+    assert_eq!(tidy("내 몰래 블록을 부습니다"), "나 몰래 블록을 부숩니다");
     for text in [
         "수은 유출",
         "하은 님",

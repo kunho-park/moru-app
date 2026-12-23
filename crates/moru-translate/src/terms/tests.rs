@@ -211,8 +211,9 @@ async fn curation_asks_again_for_an_unreadable_answer_and_becomes_ledger_version
     assert!(asked[0].user.contains("2. Ender Reactor — in 2 rows:"));
     // A name nobody mentions is settled with the others.
     assert!(asked[0].user.contains("3. Void Lantern — item of mod"));
-    // Then all of them are read over as one table.
-    let table = "## Names\n1. Storm Hammer (item of mod) → 폭풍 해머\n\
+    // Then all of them are read over as one table, each in its lines.
+    let table = "## Names\n1. Storm Hammer (item of mod) → 폭풍 해머: \
+        \"Strike twice with the 폭풍 해머 to call lightning\"\n\
         2. Void Lantern (item of mod) → 공허의 등불";
     assert!(asked[2].user.ends_with(table), "{}", asked[2].user);
     assert_eq!(curated.usage.calls, 3);

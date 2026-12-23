@@ -8,12 +8,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use moru_core::glossary::TermRule;
 use moru_core::glossary::miner::clean_text;
 use moru_core::quality::{FlawKind, says};
 
 use super::agreed::Agreed;
 use super::names::{Book, Renamed, Renames, renamed};
-use super::pass::{Found, Pass, seen};
+use super::pass::{Declined, Found, Pass, seen};
 use super::sheet::{Kind, Sheet, Thing, Verdict};
 use crate::review::together::Names;
 use crate::review::{FindingCategory, RowId};
@@ -45,12 +46,31 @@ pub(super) struct Refused {
     /// The best text so far that breaks nothing, for a row that otherwise
     /// has none to show, with what the checks doubt in it.
     usable: Option<Usable>,
+    /// Nobody but who agreed on it can overrule what stands against it.
+    binding: bool,
 }
 
 /// A text and what the checks doubt in it.
 type Usable = Box<(String, Vec<String>)>;
 
 impl Refused {
+    /// The same answer to `before`, which told what the checks doubt in it:
+    /// they are mistaken. An agreed name stays what it is.
+    fn confirmed(self, before: &Refused) -> Result<Change, Refused> {
+        let same = !self.binding && self.tried == before.tried;
+        let Some(usable) = self.usable.clone().filter(|_| same) else {
+            return Err(self);
+        };
+        let (text, mut warnings) = *usable;
+        warnings.retain(|warning| !before.why.contains(warning));
+        Ok(Change {
+            text,
+            category: self.category,
+            reason: self.reason,
+            warnings,
+        })
+    }
+
     /// What a round of redoing asks for it, as its answer names it.
     pub fn asked(&self, source: &str) -> String {
         let tried = self.tried.as_deref().unwrap_or_default();
@@ -62,6 +82,8 @@ impl Refused {
 pub(super) struct Settled {
     pub changes: BTreeMap<usize, Change>,
     pub refused: BTreeMap<usize, Refused>,
+    /// What reviewers did not get, once everything is settled for good.
+    pub declined: Vec<Declined>,
 }
 
 impl Settled {
@@ -136,8 +158,28 @@ impl Desk<'_, '_> {
             settled.refused.insert(row, refused);
         }
         self.twins(&mut settled);
+        self.evened(&mut settled);
         self.together(&mut settled);
         settled
+    }
+
+    /// Lines that say the same as others, or the next number of a row of
+    /// them, say it as most do. Names are decided elsewhere.
+    fn evened(&self, settled: &mut Settled) {
+        let uneven = self.sheet.uneven(|at| match settled.changes.get(&at) {
+            Some(change) => Some(change.text.as_str()),
+            None => self.sheet.rows[at].delivered(),
+        });
+        for (at, flaw) in uneven {
+            let row = &self.sheet.rows[at];
+            if !row.open || row.name.is_some() {
+                continue;
+            }
+            let category = FindingCategory::Terminology;
+            if let Ok(change) = self.weigh(at, flaw.about, category, None) {
+                settled.changes.insert(at, change);
+            }
+        }
     }
 
     /// Whether `found` can be taken as it is, before anything else about the
@@ -167,7 +209,9 @@ impl Desk<'_, '_> {
         reason: Option<String>,
     ) -> Result<Change, Refused> {
         let verdict = self.sheet.judge(row, self.agreed, &text);
-        let why = verdict.refusals(self.judged(row).as_ref());
+        let before = self.judged(row);
+        let mut why = verdict.refusals(before.as_ref());
+        why.extend(self.put_in(row, &text));
         if why.is_empty() {
             return Ok(Change {
                 text,
@@ -185,7 +229,33 @@ impl Desk<'_, '_> {
                 .broken
                 .is_empty()
                 .then(|| Box::new((text, verdict.messages()))),
+            binding: verdict.lacks_a_name(before.as_ref()),
         })
+    }
+
+    /// The name of another thing that `text` has and neither the row's source
+    /// nor its text so far: `the gate` became `the Frost Gate`.
+    fn put_in(&self, at: usize, text: &str) -> Option<String> {
+        let row = &self.sheet.rows[at];
+        let source = row.at.source.to_lowercase();
+        let had = row.delivered().unwrap_or_default();
+        let mut new = self.agreed.own_names();
+        new.retain(|rule| {
+            let words = rule.target.trim().contains(' ');
+            words && text.contains(&rule.target) && !had.contains(&rule.target)
+        });
+        let there = |rule: &TermRule| {
+            let mut surfaces = rule.surfaces().into_iter();
+            surfaces.any(|surface| source.contains(&surface.to_lowercase()))
+        };
+        let name = new.iter().find(|name| {
+            let mut same = new.iter().filter(|other| other.target == name.target);
+            !same.any(there)
+        })?;
+        let (thing, called) = (&name.source, &name.target);
+        Some(format!(
+            "{called} is {thing}, which the source doesn't have"
+        ))
     }
 
     /// `None` when the correction changes nothing, or is not for its row
@@ -202,6 +272,7 @@ impl Desk<'_, '_> {
                     category,
                     reason,
                     usable: None,
+                    binding: true,
                 }));
             }
         };
@@ -222,6 +293,7 @@ impl Desk<'_, '_> {
             && category == FindingCategory::Terminology
             && row.delivered().is_some()
             && refused.usable.is_some()
+            && refused.binding
         {
             // It only wanted another word than the agreed one.
             return None;
@@ -257,21 +329,71 @@ impl Desk<'_, '_> {
         text
     }
 
+    /// What was found in each row. Read twice, a row has the last answer.
+    fn found<'p>(&self, pass: &'p Pass) -> BTreeMap<usize, &'p Found> {
+        let found = pass.found.iter().filter_map(|found| {
+            let row = self.sheet.find(&found.file, &found.key)?;
+            self.sheet.rows[row].open.then_some((row, found))
+        });
+        found.collect()
+    }
+
     fn corrections(&self, pass: &Pass, settled: &mut Settled) {
-        // Read twice, a row has the last answer.
-        let mut last: BTreeMap<usize, &Found> = BTreeMap::new();
-        for found in &pass.found {
-            if let Some(row) = self.sheet.find(&found.file, &found.key)
-                && self.sheet.rows[row].open
-            {
-                last.insert(row, found);
-            }
-        }
-        for (row, found) in last {
+        for (row, found) in self.found(pass) {
             if let Some(result) = self.correct(row, found) {
                 settled.put(row, result);
             }
         }
+    }
+
+    /// The corrections that came to nothing in the rows as they are
+    /// `settled`, each with why.
+    pub fn declined(&self, pass: &Pass, settled: &Settled) -> Vec<Declined> {
+        let left = self.found(pass).into_iter();
+        let left = left.filter(|(at, _)| !settled.changes.contains_key(at));
+        left.filter_map(|(at, found)| {
+            let row = &self.sheet.rows[at];
+            let (wanted, why) = match self.sheet.finished(at, self.agreed, &found.text) {
+                Ok(text) => {
+                    let why = self.against(at, &text);
+                    (text, why)
+                }
+                Err(why) => (found.text.clone(), why),
+            };
+            // It asked for the text the row has.
+            if row.text.as_deref() == Some(wanted.as_str()) {
+                return None;
+            }
+            let refused = settled.refused.get(&at).map(|refused| refused.why.clone());
+            Some(Declined {
+                file: found.file.clone(),
+                key: found.key.clone(),
+                name: None,
+                wanted,
+                reason: found.reason.clone(),
+                why: refused.unwrap_or(why),
+            })
+        })
+        .collect()
+    }
+
+    /// Why a row does not get `text`.
+    fn against(&self, at: usize, text: &str) -> Vec<String> {
+        let row = &self.sheet.rows[at];
+        if let Some(thing) = &row.name
+            && !self.may_be_called(row.at.key, thing, &clean_text(text))
+        {
+            let mut called = self.agreed.settled(row.at.key, &thing.name);
+            if called.is_empty() {
+                let most = self.book.get(thing).and_then(|naming| naming.most());
+                called.extend(most.map(str::to_owned));
+            }
+            return vec![format!("it is called {}", called.join(" / "))];
+        }
+        let verdict = self.sheet.judge(at, self.agreed, text);
+        let mut why = verdict.refusals(self.judged(at).as_ref());
+        why.extend(self.put_in(at, text));
+        why
     }
 
     /// The same text elsewhere, translated the same way, takes a line's
@@ -376,6 +498,7 @@ impl Desk<'_, '_> {
                 category: FindingCategory::Terminology,
                 reason: None,
                 usable: None,
+                binding: true,
             })
         })
     }
@@ -406,6 +529,7 @@ impl Desk<'_, '_> {
                     category: FindingCategory::Translation,
                     reason: None,
                     usable: None,
+                    binding: true,
                 },
             );
         }
@@ -441,6 +565,7 @@ impl Desk<'_, '_> {
                         category: change.category,
                         reason: change.reason,
                         usable: None,
+                        binding: true,
                     },
                 );
             }
@@ -474,7 +599,8 @@ impl Desk<'_, '_> {
                         settled.refused.remove(&at);
                         continue;
                     }
-                    self.weigh(at, text, refused.category, refused.reason.clone())
+                    let again = self.weigh(at, text, refused.category, refused.reason.clone());
+                    again.or_else(|again| again.confirmed(&refused))
                 }
                 Err(why) => Err(Refused {
                     tried: Some(answered.clone()),

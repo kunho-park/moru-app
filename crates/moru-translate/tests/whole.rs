@@ -506,6 +506,7 @@ async fn one_start_brings_a_pack_to_a_settled_translation() {
             names: 1,
             kept_source: 0,
             open: BTreeMap::new(),
+            declined: Vec::new(),
         }
     );
 
@@ -1132,29 +1133,53 @@ async fn a_finished_job_is_reviewed_in_one_go_and_the_review_can_be_undone() {
     assert_eq!(shown_rows(&job), before);
 }
 
-/// Whatever a reviewer answers, a line never ends worse than it was by the
-/// checks, and one that had a usable text always keeps one.
+/// The lines of a text belong together: what a person makes of one of them
+/// goes with the reviewers' others, not with the ones before.
 #[tokio::test]
-async fn no_correction_makes_a_line_worse_by_the_checks() {
-    const BAD: [(&str, &str, &str); 7] = [
-        (WAKE, "translation", "불씨 핵을 깨우려면 누르세요."),
-        (WAKE, "format", "%2$s 키를 눌러 불씨 핵을 깨우세요."),
-        (WEIGHT, "translation", "Light: %s kg"),
-        (WEIGHT, "translation", "무게: %s %s kg"),
-        (ERRAND, "translation", "가져가세요."),
-        (ERRAND, "style", "Bring 불씨 핵 to 대장간."),
-        (
-            "First Light",
-            "terminology",
-            "처음의 빛줄기가 비추는 그 순간의 이야기를 여기에 적어 둡니다 정말로 길게",
-        ),
-    ];
+async fn a_text_a_person_went_on_from_stays_when_the_review_is_undone() {
+    const WAS: &str = "안에 든 불씨 핵이 빛나는\n동안 계속 타오릅니다.";
+    let mut script = script();
+    script.renamed.clear();
+    let turned = "불씨 핵이 빛나는 한\n꺼지지 않고 타오릅니다.";
+    script
+        .corrected
+        .insert((LAMP, WAS), fix("style", turned, "더 짧게"));
+    let root = tempfile::tempdir().unwrap();
+    let mut job = new_job(root.path(), options());
+    Cast::new(&script).finish(&mut job, &pack()).await;
+    say(&job, "tooltip.ember.lamp.1", "불씨 핵이 빛을 잃기 전까지");
+
+    let review = Review::new(&job);
+    let batch = review.batches().unwrap().remove(0);
+    review.undo(batch.id).unwrap();
+    let shown = shown_rows(&job);
+    let line = |key: &str| shown[key].clone().unwrap();
+    assert_eq!(line("tooltip.ember.lamp.1"), "불씨 핵이 빛을 잃기 전까지");
+    assert_eq!(line("tooltip.ember.lamp.2"), "꺼지지 않고 타오릅니다.");
+    assert_eq!(line("tooltip.ember.weight"), "빛: %s kg");
+}
+
+/// Asked again, a reviewer who answers the same knows better than a check,
+/// but not than the game, which could not show the line, nor than a name that
+/// was agreed on. What it does not get is on record with why, and nobody
+/// takes the line for read over.
+#[tokio::test]
+async fn a_correction_is_taken_or_on_record_with_why_not() {
+    const FIRST: &str = "First Light";
     let first = script().translated;
-    for (source, kind, text) in BAD {
+    for (source, kind, text, taken) in [
+        (WAKE, "translation", "불씨 핵을 깨우려면 누르세요.", false),
+        (WAKE, "format", "%2$s 키를 눌러 불씨 핵을 깨우세요.", false),
+        (WEIGHT, "translation", "무게: %s %s kg", false),
+        (ERRAND, "translation", "가져가세요.", false),
+        (ERRAND, "style", "불씨 핵을 대장간에 가져가세요.", false),
+        (WEIGHT, "translation", "Light: %s kg", true),
+        (FIRST, "terminology", FIRST, true),
+        (FIRST, "terminology", "태초의 빛", true),
+    ] {
         let mut script = script();
         script.corrected = HashMap::from([((source, first[source]), fix(kind, text, "이유"))]);
         script.renamed.clear();
-        // Asked again the model insists.
         script.again = HashMap::from([
             ((source, text), text),
             ((HAUL, HAULED), "통나무 %s개를 집으로 나르고 쉬세요."),
@@ -1164,15 +1189,304 @@ async fn no_correction_makes_a_line_worse_by_the_checks() {
         Cast::new(&script).finish(&mut job, &pack()).await;
         let rows = rows(&job);
         let row = rows.iter().find(|row| row.source_text == source).unwrap();
-        assert_eq!(
-            row.translated_text.as_deref(),
-            Some(first[source]),
-            "{text}"
-        );
+        let ends = if taken { text } else { first[source] };
+        assert_eq!(row.translated_text.as_deref(), Some(ends), "{text}");
         assert_eq!(row.status, EntryStatus::Passed, "{text}");
         let quality = Quality::load(&job).unwrap().unwrap();
-        assert_eq!(quality.open, BTreeMap::new(), "{text}");
+        // A check that was overruled may still have its say.
+        assert!(taken || quality.open.is_empty(), "{quality:?}");
+        assert_eq!(quality.declined.is_empty(), taken, "{quality:?}");
+        if let [declined] = &quality.declined[..] {
+            assert_eq!(declined.key, row.id.key);
+            assert!([text, &marked(text)].contains(&&*declined.wanted));
+            assert_eq!(declined.reason.as_deref(), Some("이유"));
+            assert!(!declined.why.is_empty());
+        }
+        // The next job has its lines from memory and reads those again that
+        // somebody objected to.
+        let next = Cast::new(&script);
+        let record = JobRecord {
+            id: "next".into(),
+            state: JobState::Running,
+            ..job.record.clone()
+        };
+        let mut job = JobDir::create(root.path(), record).unwrap();
+        next.finish(&mut job, &pack()).await;
+        let read = next.asked().iter().any(|call| {
+            let mut rows = asked(call).into_iter();
+            rows.any(|row| row.text == marked(source) && row.now.is_some())
+        });
+        assert!(taken || read, "{text}");
     }
+}
+
+/// A name may begin or end with a mark, and may have no row of its own.
+#[tokio::test]
+async fn a_name_reviewers_want_changed_is_changed_wherever_it_stands() {
+    const NAMES: [(&str, &str, &str); 5] = [
+        ("Backpack (Large)", "배낭 (큰)", "배낭 (대형)"),
+        ("Machine Casing [LV]", "기계 상자 [LV]", "기계 케이싱 [LV]"),
+        ("Ember Sword+", "불씨 칼+", "불씨 검+"),
+        ("★ Excalibur ★", "★ 엑칼 ★", "★ 엑스칼리버 ★"),
+        ("Moonwell", "월정", "달의 샘"),
+    ];
+    let line =
+        |name: &str| -> &'static str { format!("Bring the {name} to Mira, then go.").leak() };
+    let said =
+        |name: &str| -> &'static str { format!("미라에게 {name} 전하고 가세요.").leak() };
+    let mut script = Script::default();
+    let (mut items, mut quests) = (Vec::new(), Vec::new());
+    for (at, (name, was, wanted)) in NAMES.into_iter().enumerate() {
+        script
+            .translated
+            .extend([(name, was), (line(name), said(was))]);
+        script.renamed.insert(line(name), (name, wanted));
+        script.chosen.insert(name, wanted);
+        // What a rule cannot find in a line is translated again.
+        script.again.insert((line(name), said(was)), said(wanted));
+        let (item, quest): (&str, &str) = (
+            format!("item.ember.i{at}").leak(),
+            format!("quest.{at}.desc").leak(),
+        );
+        if name != "Moonwell" {
+            items.push((item, name));
+        }
+        quests.push((quest, line(name)));
+    }
+    let files = [file(MOD, &items), file(QUESTS, &quests)];
+    let root = tempfile::tempdir().unwrap();
+    let mut job = new_job(root.path(), options());
+    Cast::new(&script).finish(&mut job, &files).await;
+    let shown = shown_rows(&job);
+    for (at, (name, _, wanted)) in NAMES.into_iter().enumerate() {
+        let quest = &shown[&format!("quest.{at}.desc")];
+        assert_eq!(quest.as_deref(), Some(said(wanted)));
+        if name != "Moonwell" {
+            let item = &shown[&format!("item.ember.i{at}")];
+            assert_eq!(item.as_deref(), Some(wanted));
+        }
+    }
+    let quality = Quality::load(&job).unwrap().unwrap();
+    assert_eq!(
+        (quality.names, quality.declined.len()),
+        (5, 0),
+        "{quality:?}"
+    );
+
+    // The merge model may see it another way, and nobody can change what is
+    // not there.
+    script.chosen.insert("Ember Sword+", "불씨 칼+");
+    script
+        .renamed
+        .insert(line("★ Excalibur ★"), ("Durandal", "듀랑달"));
+    let root = tempfile::tempdir().unwrap();
+    let mut job = new_job(root.path(), options());
+    Cast::new(&script).finish(&mut job, &files).await;
+    let quality = Quality::load(&job).unwrap().unwrap();
+    let mut declined: Vec<(&str, &str, &str)> = quality
+        .declined
+        .iter()
+        .map(|declined| {
+            let name = declined.name.as_deref().unwrap();
+            (name, &*declined.wanted, &*declined.why[0])
+        })
+        .collect();
+    declined.sort_unstable();
+    assert_eq!(
+        declined,
+        [
+            ("Durandal", "듀랑달", "no line surely means it"),
+            ("Ember Sword+", "불씨 검+", "it is called 불씨 칼+"),
+        ]
+    );
+}
+
+/// `The forge` is not the `Sunken Forge` for certain. Told so, the reviewer
+/// takes it back.
+#[tokio::test]
+async fn a_name_the_source_does_not_have_is_not_put_in() {
+    const FORGE: &str = "The forge remembers every hand that fed it.";
+    let was = script().translated[FORGE];
+    let named = "가라앉은 대장간은 자신을 먹인 모든 손을 기억합니다.";
+    let mut script = script();
+    script
+        .corrected
+        .insert((FORGE, was), fix("terminology", named, "이름이 달라요"));
+    script.again.insert((FORGE, named), was);
+    let root = tempfile::tempdir().unwrap();
+    let mut job = new_job(root.path(), options());
+    Cast::new(&script).finish(&mut job, &pack()).await;
+    assert_eq!(shown_rows(&job), settled());
+    let quality = Quality::load(&job).unwrap().unwrap();
+    let [declined] = &quality.declined[..] else {
+        panic!("{quality:?}");
+    };
+    assert!(declined.why[0].contains("Sunken Forge"), "{declined:?}");
+}
+
+#[tokio::test]
+async fn rows_of_a_series_end_alike() {
+    let rows = [
+        ("1", "Row 1"),
+        ("2", "Row 2"),
+        ("3", "Row 3"),
+        ("4", "Row 4"),
+    ];
+    let files = [file("region/r.0.0.mca!/signs", &rows)];
+    let script = Script {
+        translated: HashMap::from([
+            ("Row 1", "1열"),
+            ("Row 2", "2번째 줄"),
+            ("Row 3", "3번째 줄"),
+            ("Row 4", "4번째 줄"),
+        ]),
+        ..Script::default()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let options = JobOptions {
+        map: true,
+        ..options()
+    };
+    let mut job = new_job(root.path(), options);
+    Cast::new(&script).finish(&mut job, &files).await;
+    assert_eq!(shown_rows(&job)["1"].as_deref(), Some("1번째 줄"));
+    let quality = Quality::load(&job).unwrap().unwrap();
+    assert_eq!(quality.open, BTreeMap::new());
+}
+
+/// Reviewers who ask for this and that, right and wrong, and a merge model
+/// that sides with some of them: what they want is done, or on record with
+/// why not.
+#[tokio::test]
+async fn nothing_a_reviewer_asks_for_disappears() {
+    const FIRST: [(&str, &str); 5] = [
+        ("Ember", "불씨"),
+        ("Frost", "서리"),
+        ("Storm", "폭풍"),
+        ("Hollow", "공허"),
+        ("Gilded", "금빛"),
+    ];
+    const LAST: [(&str, &str); 4] = [
+        ("Lamp", "등불"),
+        ("Bell (Large)", "종 (대형)"),
+        ("Crown+", "왕관+"),
+        ("Mill", "방앗간"),
+    ];
+    let mut script = Script::default();
+    let mut rows: Vec<(&str, &str)> = Vec::new();
+    let mut names: Vec<(&str, &str)> = Vec::new();
+    for (at, (first, last)) in FIRST
+        .iter()
+        .flat_map(|first| LAST.iter().map(move |last| (first, last)))
+        .enumerate()
+    {
+        let name: &str = format!("{} {}", first.0, last.0).leak();
+        let called: &str = format!("{} {}", first.1, last.1).leak();
+        let line: &str = format!("Bring %s of the {name} to Mira today.").leak();
+        let said: &str = format!("오늘 미라에게 {called} %s개를 가져가세요.").leak();
+        script.translated.extend([(name, called), (line, said)]);
+        names.push((name, called));
+        rows.push((format!("item.ember.i{at}").leak(), name));
+        rows.push((format!("item.ember.i{at}.tooltip").leak(), line));
+    }
+    let dice = |text: &str, sides: usize| {
+        text.bytes()
+            .fold(7, |sum: usize, byte| sum * 31 % 9973 + usize::from(byte))
+            % sides
+    };
+    let wishes: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let mut cast = Cast::new(&script);
+    let (stage, asks, known) = (cast.stage.clone(), wishes.clone(), names.clone());
+    cast.reviewer = ScriptedModel::new("test/reviewer", move |messages: &Messages| {
+        let redo = *stage.lock().unwrap() == WorkerStage::Redo;
+        let (mut texts, mut renamed) = (serde_json::Map::new(), Vec::new());
+        for row in asked(&messages.user) {
+            let now = row.now.clone().unwrap_or_default();
+            if redo {
+                let text = match dice(&now, 3) {
+                    0 => now,
+                    1 => now.replace("오늘", "이제"),
+                    _ => continue,
+                };
+                texts.insert(row.id, text.into());
+                continue;
+            }
+            let name = known.iter().find(|(name, _)| row.text.contains(name));
+            let (name, called) = *name.expect("every row is about one of them");
+            let is_name = row.text == name;
+            let text = match dice(&row.text, 6) {
+                0 if is_name => format!("낡은 {called}"),
+                0 => now.replace("오늘", "지금"),
+                1 => now.replace(MARK, ""),
+                2 => row.text.clone(),
+                3 => now,
+                4 => {
+                    let wanted = format!("새 {called}");
+                    asks.lock().unwrap().push((name.to_owned(), wanted.clone()));
+                    renamed.push(json!({"name": name, "to": wanted}));
+                    continue;
+                }
+                _ => continue,
+            };
+            asks.lock().unwrap().push((row.text, text.clone()));
+            texts.insert(
+                row.id,
+                json!({"kind": "style", "why": "이유", "text": text}),
+            );
+        }
+        Reply::text(match redo {
+            true => Value::Object(texts).to_string(),
+            false => json!({"rows": texts, "names": renamed}).to_string(),
+        })
+    });
+    cast.merger = ScriptedModel::new("test/merger", move |messages: &Messages| {
+        let questions = messages.user.lines().filter_map(|line| {
+            let (number, line) = line.split_once(". \"")?;
+            let (name, called) = names.iter().find(|(name, _)| line.starts_with(name))?;
+            let wanted = match dice(name, 2) {
+                0 => (*called).to_owned(),
+                _ => format!("새 {called}"),
+            };
+            Some((number.to_owned(), wanted.into()))
+        });
+        Reply::text(Value::Object(questions.collect()).to_string())
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let mut job = new_job(root.path(), options());
+    cast.finish(&mut job, &[file(MOD, &rows)]).await;
+    let quality = Quality::load(&job).unwrap().unwrap();
+    let shown = shown_rows(&job);
+    let wishes = wishes.lock().unwrap().clone();
+    assert!(wishes.len() > 20, "{wishes:?}");
+    let mut done = 0;
+    for (about, wanted) in &wishes {
+        // A row, or a name wherever it stands.
+        let lines = rows
+            .iter()
+            .filter(|(_, text)| marked(text).contains(about.as_str()));
+        let row = rows
+            .iter()
+            .find(|(_, text)| marked(text) == *about)
+            .unwrap()
+            .0;
+        let says = |key: &str, text: &str| marked(shown[key].as_deref().unwrap()).contains(text);
+        let first = marked(script.translated[rows.iter().find(|(key, _)| *key == row).unwrap().1]);
+        let granted = *wanted == first || lines.clone().all(|(key, _)| says(key, wanted));
+        // Refused and put right in other words.
+        let another = about.contains(MARK) && !says(row, &first);
+        let declined = quality
+            .declined
+            .iter()
+            .find(|declined| declined.name.as_deref() == Some(about) || declined.key == row);
+        assert!(
+            granted || another || declined.is_some_and(|declined| !declined.why.is_empty()),
+            "{about}: {wanted} in {shown:#?} {:#?}",
+            quality.declined
+        );
+        done += usize::from(granted || another);
+    }
+    assert!(done > 5 && quality.declined.len() > 5, "{done} {quality:?}");
 }
 
 /// On a map a name its commands look for has to stay different from the

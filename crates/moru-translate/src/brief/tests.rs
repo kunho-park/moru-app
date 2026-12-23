@@ -66,7 +66,7 @@ async fn a_brief_is_asked_for_twice_at_most_and_kept_with_the_job() {
     let dir = tempfile::tempdir().unwrap();
     let job = job(dir.path());
     let answers = Mutex::new(vec![
-        r#"{"about": "A haunted mill.", "voices": [{"who": "Miller", "how": "Curt, -해라", "name": "방앗간 주인",
+        r#"{"about": "A haunted mill.", "voices": [{"who": "Miller", "level": "-해라", "how": "Curt", "name": "방앗간 주인",
             "tone": "짧은 반말"}, {"who": "Nobody"}], "rules": [], "told": "유령이 나오는 방앗간 이야기예요."}"#,
         "Let me think.",
     ]);
@@ -76,7 +76,7 @@ async fn a_brief_is_asked_for_twice_at_most_and_kept_with_the_job() {
     });
     let brief = written(&job, &pack(30), &model).await.unwrap().unwrap();
     // What is for the person takes no room in a prompt.
-    assert_eq!(brief.text(), "A haunted mill.\n- Miller: Curt, -해라");
+    assert_eq!(brief.text(), "A haunted mill.\n- Miller: -해라. Curt");
     assert_eq!(brief.told, "유령이 나오는 방앗간 이야기예요.");
     assert_eq!(brief.voices[0].name, "방앗간 주인");
     assert_eq!(brief.voices[0].tone, "짧은 반말");

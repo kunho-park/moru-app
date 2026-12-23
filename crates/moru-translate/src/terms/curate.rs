@@ -52,7 +52,7 @@ const MAX_MEANING_CHARS: usize = 60;
 /// Meanings one word is told apart by at most.
 const MAX_MEANINGS: usize = 3;
 /// Names one call reads over.
-pub(crate) const ROWS_PER_TABLE: usize = 500;
+pub(crate) const ROWS_PER_TABLE: usize = 150;
 /// Names at most that are asked about once more for what stands against them.
 pub(crate) const MAX_MARKED: usize = 60;
 
@@ -122,9 +122,16 @@ pub fn rendering(answer: &str) -> Option<String> {
     fits.then(|| answer.to_owned())
 }
 
-/// What one answer settles, by the number each candidate of the chunk had. A
-/// rendering no line could carry is dropped, and with it its candidate; one
-/// equal to the term keeps the term as it is.
+/// The name in an answer, put in order; `None` for what no line could carry
+/// and for one with a letter of a third language in it.
+pub(super) fn name_in(pair: &LangPair, term: &str, answer: &str) -> Option<String> {
+    let name = quality::tidied(pair, term, answer.trim().to_owned());
+    rendering(&name).filter(|name| !quality::is_mixed(pair, term, name))
+}
+
+/// What one answer settles, by the number each candidate of the chunk had. An
+/// answer that is no name is dropped, and with it its candidate; one equal to
+/// the term keeps the term as it is.
 pub fn accept(
     pair: &LangPair,
     chunk: &[&TermCandidate],
@@ -137,12 +144,7 @@ pub fn accept(
         };
         let mut readings: Vec<(String, Option<String>)> = Vec::new();
         for answer in answers.iter().take(MAX_MEANINGS) {
-            let target = rendering(&quality::tidied(
-                pair,
-                &candidate.term,
-                answer.to.trim().to_owned(),
-            ));
-            let Some(target) = target else {
+            let Some(target) = name_in(pair, &candidate.term, &answer.to) else {
                 continue;
             };
             if !readings.iter().any(|(known, _)| *known == target) {
@@ -565,8 +567,13 @@ impl Curator<'_> {
     }
 
     /// Give settled names the new ones that `names` has for their rows.
-    fn rename(&self, entries: &mut [LedgerEntry], names: &IndexMap<String, Rendering>) {
-        for renamed in table::renamed(self.settling.pair, entries, names) {
+    fn rename(
+        &self,
+        entries: &mut [LedgerEntry],
+        marks: &[Vec<Mark>],
+        names: &IndexMap<String, Rendering>,
+    ) {
+        for renamed in table::renamed(self.settling.pair, entries, marks, names) {
             self.named(&entries[renamed.row], Some(renamed.before), renamed.why);
         }
         let mut settled = self.settled.lock().unwrap_or_else(|e| e.into_inner());
@@ -663,10 +670,12 @@ impl Curator<'_> {
                 .filter_map(|&row| candidate(&entries[row]))
                 .collect();
             let listed = rows.iter().map(|&row| {
-                let about = candidate(&entries[row]);
-                let about = about.map(|name| self.settling.evidence.what(name));
-                let about = about.unwrap_or_default();
-                table::line(row, entries, &about, &marks[row])
+                let name = candidate(&entries[row]);
+                let about = name.map(|name| self.settling.evidence.what(name));
+                // What is only a part of names has their list for its lines.
+                let lines = name.filter(|name| name.kind.as_deref() != Some(PART_OF_NAMES));
+                let lines = lines.map_or(&[][..], |name| &name.contexts);
+                table::line(row, entries, &about.unwrap_or_default(), &marks[row], lines)
             });
             let listed = listed.collect::<Vec<_>>().join("\n");
             self.asking(prompt::names_again, &names, &listed)
@@ -674,7 +683,7 @@ impl Curator<'_> {
         let calls: Vec<Messages> = calls.collect();
         let answers = calls.iter().map(|call| self.new_names(caller, call));
         for names in futures_util::future::join_all(answers).await {
-            self.rename(entries, &names?);
+            self.rename(entries, &marks, &names?);
         }
 
         let marks = self.marks(entries);
@@ -690,7 +699,7 @@ impl Curator<'_> {
             .filter_map(|&row| candidate(&entries[row]))
             .collect();
         let listed = marked.iter().map(|&row| {
-            let line = table::line(row, entries, "", &marks[row]);
+            let line = table::line(row, entries, "", &marks[row], &[]);
             match candidate(&entries[row]) {
                 Some(candidate) => format!("{line}\n   {}", self.line(candidate)),
                 None => line,
@@ -702,7 +711,7 @@ impl Curator<'_> {
         );
         let messages = self.asking(prompt::names_again, &names, &listed);
         let names = self.new_names(caller, &messages).await?;
-        self.rename(entries, &names);
+        self.rename(entries, &marks, &names);
         Some(())
     }
 
@@ -720,9 +729,11 @@ impl Curator<'_> {
             .map(|candidate| candidate.term.as_str())
             .collect();
         let game = vanilla::game(&pair.source);
+        // Two things of one name are a riddle in an inventory. A mob shows
+        // which one it is.
         let known = base.rules().iter().filter(|rule| {
-            rule.origin != TermOrigin::Vanilla
-                || game.as_ref().is_some_and(|game| game.names(&rule.source))
+            let kind = game.as_ref().and_then(|game| game.kind(&rule.source));
+            rule.origin != TermOrigin::Vanilla || matches!(kind, Some("item" | "block"))
         });
         let known = known.map(|rule| (rule.source.as_str(), rule.target.as_str()));
         table::marks(

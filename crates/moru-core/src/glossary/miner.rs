@@ -90,7 +90,7 @@ const MAX_NAME_CHARS: usize = 48;
 const MAX_UNSPACED_CHARS: usize = 20;
 const MIN_TERM_CHARS: usize = 3;
 const MIN_UNSPACED_CHARS: usize = 2;
-const MAX_CONTEXT_CHARS: usize = 90;
+const MAX_CONTEXT_CHARS: usize = 120;
 const MAX_CONTEXTS: usize = 2;
 /// Names that have to share a word before the word is settled on its own.
 const MIN_FAMILY: usize = 3;
@@ -321,7 +321,11 @@ impl Found {
             }
             if (2..=MAX_NAME_WORDS + 1).contains(&words.len()) {
                 let phrase = words.join(" ");
-                self.add(phrase.trim_end_matches("'s").trim_end_matches("’s"), None);
+                let phrase = phrase.trim_end_matches("'s").trim_end_matches("’s");
+                self.add(phrase, None);
+                if let Some(thing) = owned(phrase) {
+                    self.add(thing, None);
+                }
             }
         }
         for found in HIGHLIGHT_RE.captures_iter(raw) {
@@ -531,6 +535,7 @@ impl Found {
                     .iter()
                     .any(|rest| known.contains(*rest));
                 !(place.begins && known_rest)
+                    && owned(&name).is_none()
                     && (parts.contains(name.as_str())
                         || phrases_in(&name).any(|part| known.contains(part)))
             });
@@ -586,6 +591,15 @@ impl Places {
         self.lines.insert(at, index);
         self.lines.truncate(MAX_CONTEXTS);
     }
+}
+
+/// The name in a phrase that says whose the thing is, `Sunken Library` in
+/// `Hollow's Sunken Library`. One word more is a name as a whole.
+fn owned(phrase: &str) -> Option<&str> {
+    let (_, thing) = phrase
+        .split_once("'s ")
+        .or_else(|| phrase.split_once("’s "))?;
+    thing.contains(' ').then_some(thing)
 }
 
 /// Whether `row` has `phrase` where a sentence begins.

@@ -13,6 +13,8 @@ use crate::literal::{Class, class};
 pub enum Mention {
     /// The word is there, and may just be the word.
     Loose,
+    /// One word of the game's, written like a name: `Mending` in a sentence.
+    Likely,
     /// This is the thing.
     Firm,
 }
@@ -90,14 +92,39 @@ fn sureness(source_locale: &str, text: &str, range: &Range<usize>, rule: &TermRu
             Mention::Loose
         };
     }
-    let firm = if words >= 2 {
+    if words >= 2 {
         // `dark forest` is a biome of the game or just dark.
-        !game || is_titled(found)
+        return if !game || is_titled(found) {
+            Mention::Firm
+        } else {
+            Mention::Loose
+        };
+    }
+    if !has_capital(found) || begins_sentence(text, range.start) || is_titled(text) {
+        Mention::Loose
+    } else if !game {
+        Mention::Firm
+    } else if in_other_name(text, range) {
+        Mention::Loose
     } else {
-        // The game's one-word names are everyday words.
-        !game && has_capital(found) && !begins_sentence(text, range.start) && !is_titled(text)
-    };
-    if firm { Mention::Firm } else { Mention::Loose }
+        Mention::Likely
+    }
+}
+
+/// Whether the word at `range` is one of several with a capital, `Drowned`
+/// in `the Drowned Gate`.
+fn in_other_name(text: &str, range: &Range<usize>) -> bool {
+    let after = text[range.end..]
+        .trim_start_matches("'s")
+        .trim_start_matches("’s");
+    let next = after
+        .strip_prefix(' ')
+        .and_then(|rest| rest.split(' ').next());
+    let before = text[..range.start].strip_suffix(' ');
+    let last = before.and_then(|rest| rest.rsplit(' ').next());
+    let starts =
+        before.is_some_and(|rest| begins_sentence(rest, rest.rfind(' ').map_or(0, |at| at + 1)));
+    next.is_some_and(has_capital) || !starts && last.is_some_and(has_capital)
 }
 
 fn has_capital(word: &str) -> bool {
@@ -119,7 +146,12 @@ fn begins_sentence(text: &str, at: usize) -> bool {
         .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '“' | '\'' | '(' | '['))
         .chars()
         .next_back()
-        .is_none_or(|c| matches!(c, '.' | '!' | '?' | ':' | ';' | '-' | '•' | '*' | '…' | '|'))
+        .is_none_or(|c| {
+            matches!(
+                c,
+                '.' | '!' | '?' | ':' | ';' | '-' | '•' | '*' | '…' | '|' | '/'
+            )
+        })
 }
 
 /// Whether `text` in the language of `locale` has the name `rendering`,

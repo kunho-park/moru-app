@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 
 use moru_core::entry::{EntryAction, classify_entry};
-use moru_core::glossary::miner::clean_text;
+use moru_core::placeholder;
 use moru_core::scene::{Scene, SceneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,10 +30,10 @@ const MIN_ROWS: usize = 20;
 const SAMPLE_CHARS: usize = 14_000;
 const ROW_CHARS: usize = 300;
 const ROWS_PER_SCENE: usize = 8;
-const MAX_ABOUT_CHARS: usize = 900;
-const MAX_LINE_CHARS: usize = 400;
-const MAX_VOICES: usize = 12;
-const MAX_RULES: usize = 6;
+const MAX_ABOUT_CHARS: usize = 700;
+const MAX_LINE_CHARS: usize = 260;
+const MAX_VOICES: usize = 10;
+const MAX_RULES: usize = 4;
 const TRIES: usize = 2;
 
 /// How someone, or a kind of text, sounds in the target language.
@@ -271,7 +271,7 @@ fn sample(run: &BriefRun<'_>, target: &str) -> Option<Sample> {
         let text = file.source.get(key)?;
         let existing = file.existing.get(key).map(String::as_str);
         (classify_entry(target, key, text, existing) == EntryAction::Translate)
-            .then(|| clean_line(&clean_text(text), ROW_CHARS))
+            .then(|| clean_line(&placeholder::outline(text), ROW_CHARS))
     };
     let mut kinds: Vec<(SceneKind, Vec<&Scene>)> = Vec::new();
     let mut rows = 0;
@@ -341,7 +341,7 @@ fn sample(run: &BriefRun<'_>, target: &str) -> Option<Sample> {
 fn facts(pack: &PackFacts) -> String {
     let mut text = format!("# {}\n", clean_line(&pack.name, 120));
     if let Some(summary) = &pack.summary {
-        text.push_str(&format!("{}\n", clean_line(&clean_text(summary), 600)));
+        text.push_str(&format!("{}\n", clean_line(summary, 600)));
     }
     if !pack.mods.is_empty() {
         let mods = pack.mods.iter().map(|name| clean_line(name, 60));

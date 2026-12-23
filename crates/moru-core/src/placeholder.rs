@@ -306,8 +306,9 @@ impl ProtectedText {
     }
 
     /// Rewrite per-occurrence `{{ARGk}}` numbering over a collapsed `{{ARG}}`
-    /// into indexed literals (`%k$s`) where the order changed. Returns the rewritten text and the
-    /// consumed token, or `None` when the numbering is absent or incomplete.
+    /// into indexed literals (`%k$s`), or into the plain ones where they stand
+    /// in their own order. Returns the rewritten text and the consumed token,
+    /// or `None` when the numbering is absent or incomplete.
     fn resolve_collapsed_arg(&self, translated: &str) -> Option<(String, String)> {
         let collapsed = self.collapsed_positional_arg()?;
         if translated.contains(&collapsed.token) {
@@ -323,16 +324,16 @@ impl ProtectedText {
             return None;
         }
         let conversion = collapsed.literal.chars().nth(1).expect("specifier char");
-        // Numbered in the source's own order says nothing the plain form
-        // doesn't, and the file stays as the source writes it.
-        let moved = !numbered
+        let in_order = numbered
             .iter()
-            .is_sorted_by_key(|form| translated.find(form.as_str()));
+            .map(|form| translated.find(form.as_str()))
+            .is_sorted();
         let mut result = translated.to_owned();
         for (index, form) in numbered.iter().enumerate() {
-            let literal = match moved {
-                true => format!("%{}${conversion}", index + 1),
-                false => collapsed.literal.clone(),
+            let literal = if in_order {
+                collapsed.literal.clone()
+            } else {
+                format!("%{}${conversion}", index + 1)
             };
             result = result.replace(form.as_str(), &literal);
         }
@@ -499,6 +500,20 @@ pub fn plain(text: &str) -> Cow<'_, str> {
         Piece::Value(_) | Piece::Break(_) => " ",
     });
     Cow::Owned(shown.collect())
+}
+
+/// `text` on one line, to be read beside others: like [`plain`], with a `…`
+/// for what the game fills in.
+pub fn outline(text: &str) -> String {
+    let pieces = pieces(text);
+    let shown = pieces.iter().map(|piece| match piece {
+        Piece::Text(text) => text,
+        Piece::Code(_) => "",
+        Piece::Value(_) => "…",
+        Piece::Break(_) => " ",
+    });
+    let shown: String = shown.collect();
+    shown.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `&#3AADE4`, the colours quest books and chat plugins add to the game's.

@@ -120,6 +120,26 @@ pub fn flaws(pair: &LangPair, source: &str, translated: &str, terms: &[TermRule]
     flaws
 }
 
+/// [`flaws`] of a text that its file has in `lines`, source and translation,
+/// each with the line it is about: another language may pause elsewhere, so
+/// a name or a number is only missing when no line has it.
+pub fn flaws_by_line(
+    pair: &LangPair,
+    lines: &[(&str, &str)],
+    terms: &[TermRule],
+) -> Vec<(usize, Flaw)> {
+    let (sources, translations): (Vec<&str>, Vec<&str>) = lines.iter().copied().unzip();
+    let found = flaws(pair, &sources.join(" "), &translations.join(" "), terms);
+    let place = |flaw: &Flaw| {
+        let about = flaw.about.split(" → ").next().unwrap_or_default();
+        let about = about.to_lowercase();
+        let has = |line: &&str| !about.is_empty() && plain(line).to_lowercase().contains(&about);
+        let place = translations.iter().position(has);
+        place.or_else(|| sources.iter().position(has)).unwrap_or(0)
+    };
+    found.into_iter().map(|flaw| (place(&flaw), flaw)).collect()
+}
+
 /// Whether a whole sentence came back as it was. A name may stay as it is.
 fn copied(pair: &LangPair, source: &str, translated: &str) -> bool {
     let small = |word: &&str| !word.chars().next().is_some_and(char::is_uppercase);

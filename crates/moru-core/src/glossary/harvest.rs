@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use regex::Regex;
 
-use super::miner::{clean_text, is_name_value, name_key_prefix};
+use super::miner::{clean_text, is_name_key, is_name_value, name_key_prefix};
 use super::{TermOrigin, TermRule};
 use crate::entry::{EntryAction, classify_entry};
 
@@ -66,7 +66,8 @@ pub fn translated_term(
     raw_source: &str,
     raw_target: &str,
 ) -> Option<TranslatedTerm> {
-    let prefix = name_key_prefix(key)?;
+    // What explains a thing is short at times too.
+    let prefix = name_key_prefix(key).filter(|_| is_name_key(key))?;
     let EntryAction::Reuse(target) =
         classify_entry(target_locale, key, raw_source, Some(raw_target))
     else {

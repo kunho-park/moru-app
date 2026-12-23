@@ -57,30 +57,36 @@ pub(crate) fn finished(
     ))
 }
 
-/// What is wrong with `answer`. `terms` are the names its call listed.
+/// What is wrong with the answer to line `at` of `text`: a row, or all rows
+/// that are lines of one text, each with its answer. `terms` are the names
+/// its call listed.
 pub(crate) fn judge(
     pair: &LangPair,
     labels: &LabelRules,
-    row: &Subject<'_>,
     terms: &[TermRule],
-    answer: &str,
+    text: &[(&Subject<'_>, &str)],
+    at: usize,
 ) -> Verdict {
     let refused = |errors: Vec<String>| Verdict {
         errors,
         ..Verdict::default()
     };
+    let (row, answer) = text[at];
     if answer.trim().is_empty() {
         return refused(vec!["translation is empty".to_owned()]);
     }
-    let Ok(text) = finished(pair, labels, (row.key, row.source), &row.text, answer) else {
+    let done = |(row, answer): &(&Subject<'_>, &str)| {
+        finished(pair, labels, (row.key, row.source), &row.text, answer)
+    };
+    let Ok(translated) = done(&text[at]) else {
         let mut errors = check_protected(&row.text.protected, Some(answer));
         if errors.is_empty() {
             errors.push("its percent signs do not match those of the source".to_owned());
         }
         return refused(errors);
     };
-    let mut errors = RowRule::of(row.file).refusals(row.file, row.key, row.source, &text);
-    if let Some(sign) = placeholder::unreadable_format(row.source, &text) {
+    let mut errors = RowRule::of(row.file).refusals(row.file, row.key, row.source, &translated);
+    if let Some(sign) = placeholder::unreadable_format(row.source, &translated) {
         errors.push(format!(
             "`{sign}` breaks the line in the game: write it in words"
         ));
@@ -88,14 +94,23 @@ pub(crate) fn judge(
     if !errors.is_empty() {
         return refused(errors);
     }
-    let copied = translation_filler(&pair.target, row.source, &text)
+    let copied = translation_filler(&pair.target, row.source, &translated)
         == Some(TranslationFiller::BlankOrCopied);
     let flaws = if copied {
         vec!["still as it is in the source: translate it, unless it is a name that stays so".into()]
     } else {
-        quality::flaws(pair, row.source, &text, terms)
+        // A line that can't be read yet is put right first.
+        let lines: Result<Vec<String>, _> = text.iter().map(done).collect();
+        let lines = lines.unwrap_or_default();
+        let lines: Vec<(&str, &str)> = text
             .iter()
-            .map(ToString::to_string)
+            .zip(&lines)
+            .map(|((row, _), translated)| (row.source, translated.as_str()))
+            .collect();
+        quality::flaws_by_line(pair, &lines, terms)
+            .into_iter()
+            .filter(|(line, _)| *line == at)
+            .map(|(_, flaw)| flaw.to_string())
             .collect()
     };
     Verdict {

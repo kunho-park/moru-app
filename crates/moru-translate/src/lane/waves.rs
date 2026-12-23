@@ -2,29 +2,32 @@
 //! what the call shows of their scenes, and what becomes of its answers.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{LazyLock, Mutex};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 use moru_core::batching::Entries;
 use moru_core::entry::translation_filler;
 use moru_core::glossary::miner::clean_text;
-use moru_core::glossary::{TermOrigin, TermRule};
+use moru_core::glossary::{LangPair, TermOrigin, TermRule};
 use moru_core::placeholder::{self, ProtectedText};
 use moru_core::quality;
 use moru_core::scene::{Scene, SceneKind};
+use regex::Regex;
 
 use super::{
     Bindings, ENTRY_TICKER_INTERVAL, Lane, LaneEvent, PREP_CHUNK, Prepared, TICKER_TEXT_LIMIT,
     Wave, WorkerStage,
 };
-use crate::answer::{Subject, finished};
-use crate::context::continues;
+use crate::answer::{self, Subject, finished};
+use crate::context::goes_on;
 use crate::graph::{TranslationGraph, is_name_entry};
 use crate::job::source_digest;
 use crate::prompt::{self, Ask, Line, Passage, Row};
+use crate::rules::LabelRules;
 use crate::terms::ledger::LedgerView;
+use crate::translator::Verdict;
 
 /// Characters of a call that may hold twice as many rows when all of them
 /// are short.
@@ -44,9 +47,24 @@ pub(super) struct At {
     pub row: usize,
 }
 
-/// The job's scenes with their rows by place, each with its note.
+/// The job's scenes with their rows by place.
 pub(super) struct Layout<'s> {
-    scenes: Vec<(&'s Scene, Vec<(At, &'s str)>)>,
+    scenes: Vec<Placed<'s>>,
+}
+
+struct Placed<'s> {
+    scene: &'s Scene,
+    /// Each with its note.
+    rows: Vec<(At, &'s str)>,
+    /// Whether a row's text goes on in the next one.
+    goes_on: Vec<bool>,
+}
+
+impl Placed<'_> {
+    /// Whether the text of the row at `position` goes on at `next`.
+    fn joins(&self, position: usize, next: usize) -> bool {
+        next == position + 1 && self.goes_on[position]
+    }
 }
 
 impl<'s> Layout<'s> {
@@ -63,11 +81,54 @@ impl<'s> Layout<'s> {
                 let note = scene.notes.get(index).map_or("", String::as_str);
                 Some((At { file, row }, note))
             });
-            (scene, rows.collect())
+            let rows: Vec<(At, &str)> = rows.collect();
+            // What is said is said one line at a time, and a map's scan
+            // joined what belongs together.
+            let goes_on = match scene.kind {
+                SceneKind::Dialogue | SceneKind::World => vec![false; rows.len()],
+                _ => {
+                    let texts: Vec<(&str, &str)> = rows
+                        .iter()
+                        .map(|(at, _)| row_of(prepared[at.file].source, at.row))
+                        .collect();
+                    let mut on = goes_on(&texts);
+                    for (index, pair) in rows.windows(2).enumerate() {
+                        on[index] &= pair[0].0.file == pair[1].0.file;
+                    }
+                    on
+                }
+            };
+            Placed {
+                scene,
+                rows,
+                goes_on,
+            }
         });
         Layout {
             scenes: placed.collect(),
         }
+    }
+
+    /// The texts of more than one line, file by file: for each of their rows
+    /// all of them in order.
+    pub fn texts(&self) -> HashMap<usize, HashMap<usize, Vec<usize>>> {
+        let mut texts: HashMap<usize, HashMap<usize, Vec<usize>>> = HashMap::new();
+        for placed in &self.scenes {
+            let mut start = 0;
+            for end in 0..placed.rows.len() {
+                if placed.goes_on[end] {
+                    continue;
+                }
+                let lines = &placed.rows[start..=end];
+                if lines.len() > 1 {
+                    let rows: Vec<usize> = lines.iter().map(|(at, _)| at.row).collect();
+                    let file = texts.entry(lines[0].0.file).or_default();
+                    file.extend(rows.iter().map(|row| (*row, rows.clone())));
+                }
+                start = end + 1;
+            }
+        }
+        texts
     }
 }
 
@@ -102,6 +163,16 @@ enum Place {
 pub(super) struct Under<'f> {
     pub at: At,
     pub row: Subject<'f>,
+    /// The rows that get its answer.
+    others: Vec<(At, Subject<'f>)>,
+}
+
+impl<'f> Under<'f> {
+    /// The row and those that get its answer.
+    fn all(&self) -> impl Iterator<Item = (At, &Subject<'f>)> {
+        let others = self.others.iter().map(|(at, row)| (*at, row));
+        std::iter::once((self.at, &self.row)).chain(others)
+    }
 }
 
 /// What one call translates.
@@ -111,6 +182,7 @@ pub(super) struct BatchJob<'f> {
     /// What each number stands for; nothing in a call whose answers are no
     /// rows.
     pub rows: IndexMap<String, Under<'f>>,
+    pub wave: Option<Wave>,
     pub stage: WorkerStage,
     /// The file the call shows under.
     pub file: String,
@@ -119,10 +191,11 @@ pub(super) struct BatchJob<'f> {
 }
 
 impl<'f> BatchJob<'f> {
-    pub fn new(stage: WorkerStage) -> Self {
+    pub fn new(wave: Option<Wave>, stage: WorkerStage) -> Self {
         BatchJob {
             ask: Ask::default(),
             rows: IndexMap::new(),
+            wave,
             stage,
             file: String::new(),
             terms: Vec::new(),
@@ -133,20 +206,60 @@ impl<'f> BatchJob<'f> {
         self.ask.rows().map(|row| row.id.clone())
     }
 
-    /// The same call for a part of its rows.
+    /// A call for a part of the rows and nothing beside them: what the
+    /// provider refused may be a line around them.
     pub fn part(&self, ids: &[String]) -> BatchJob<'f> {
         let keep = |id: &str| ids.iter().any(|wanted| wanted == id);
+        self.with(self.ask.bare(keep), keep)
+    }
+
+    /// The same call without the rows that have an answer in `kept`.
+    pub fn rest(&self, kept: &BatchResult) -> BatchJob<'f> {
+        let open = |id: &str| !kept.translations.contains_key(id);
+        self.with(self.ask.only(open, &kept.translations), open)
+    }
+
+    fn with(&self, ask: Ask, keep: impl Fn(&str) -> bool) -> BatchJob<'f> {
         BatchJob {
-            ask: self.ask.only(keep, &IndexMap::new()),
+            ask,
             rows: self
                 .rows
                 .iter()
                 .filter(|(id, _)| keep(id))
                 .map(|(id, row)| (id.clone(), row.clone()))
                 .collect(),
+            wave: self.wave,
             stage: self.stage,
             file: self.file.clone(),
             terms: self.terms.clone(),
+        }
+    }
+
+    /// What is wrong with the answer `now` has for a row, read with the
+    /// other lines of its text.
+    pub fn judge(
+        &self,
+        pair: &LangPair,
+        labels: &LabelRules,
+        id: &str,
+        now: &IndexMap<String, String>,
+    ) -> Verdict {
+        let text = |id: &str| id.split_once('.').map(|(text, _)| text.to_owned());
+        let whole = text(id);
+        let lines: Vec<(&str, &Subject<'_>, &str)> = self
+            .rows
+            .iter()
+            .filter(|(other, _)| *other == id || whole.is_some() && text(other) == whole)
+            .filter_map(|(other, under)| {
+                Some((other.as_str(), &under.row, now.get(other)?.as_str()))
+            })
+            .collect();
+        match lines.iter().position(|(other, _, _)| *other == id) {
+            Some(at) => {
+                let lines: Vec<_> = lines.iter().map(|&(_, row, text)| (row, text)).collect();
+                answer::judge(pair, labels, &self.terms, &lines, at)
+            }
+            None => Verdict::default(),
         }
     }
 
@@ -165,6 +278,8 @@ pub(super) struct BatchResult {
     pub failed: IndexMap<String, Vec<String>>,
     pub unsent: Vec<String>,
     pub retried: HashSet<String>,
+    /// Rows whose answers the journal has already.
+    pub journaled: HashSet<String>,
     /// The call's first model request.
     pub request: Option<u64>,
 }
@@ -190,6 +305,7 @@ impl BatchResult {
         self.failed.extend(other.failed);
         self.unsent.extend(other.unsent);
         self.retried.extend(other.retried);
+        self.journaled.extend(other.journaled);
         self.request = self.request.or(other.request);
         self
     }
@@ -218,7 +334,8 @@ impl<'a> Lane<'a> {
         let mut open = Batch::default();
         let mut first: HashMap<Same<'_>, At> = HashMap::new();
         let mut aliases: HashMap<At, Vec<At>> = HashMap::new();
-        for (index, (scene, rows)) in layout.scenes.iter().enumerate() {
+        for (index, placed) in layout.scenes.iter().enumerate() {
+            let Placed { scene, rows, .. } = placed;
             let mut asked: Vec<usize> = Vec::new();
             for (position, &(at, _)) in rows.iter().enumerate() {
                 if stop() {
@@ -243,7 +360,7 @@ impl<'a> Lane<'a> {
                     }
                 }
             }
-            for piece in self.pieces(prepared, rows, asked, &fits) {
+            for piece in self.pieces(prepared, placed, asked, &fits) {
                 let chars = piece
                     .iter()
                     .map(|&position| self.length(prepared, rows[position].0))
@@ -278,7 +395,7 @@ impl<'a> Lane<'a> {
     fn pieces(
         &self,
         prepared: &[Prepared<'_>],
-        rows: &[(At, &str)],
+        placed: &Placed<'_>,
         asked: Vec<usize>,
         fits: &impl Fn(usize, usize) -> bool,
     ) -> Vec<Vec<usize>> {
@@ -289,10 +406,10 @@ impl<'a> Lane<'a> {
         let mut piece: Vec<usize> = Vec::new();
         let mut chars = 0;
         for position in asked {
-            let length = self.length(prepared, rows[position].0);
+            let length = self.length(prepared, placed.rows[position].0);
             let goes_on = piece
                 .last()
-                .is_some_and(|&last| joined(prepared, rows, last, position));
+                .is_some_and(|&last| placed.joins(last, position));
             if !piece.is_empty() && !goes_on && !fits(piece.len() + 1, chars + length) {
                 pieces.push(std::mem::take(&mut piece));
                 chars = 0;
@@ -311,52 +428,61 @@ impl<'a> Lane<'a> {
         prepared: &[Prepared<'f>],
         layout: &Layout<'_>,
         batch: &Batch,
+        aliases: &HashMap<At, Vec<At>>,
         wave: Wave,
     ) -> BatchJob<'f> {
-        let mut job = BatchJob::new(match wave {
+        let stage = match wave {
             Wave::Unchanged => WorkerStage::Unchanged,
             _ => WorkerStage::Translate,
-        });
+        };
+        let mut job = BatchJob::new(Some(wave), stage);
+        let subject = |at: At| {
+            let file = &prepared[at.file];
+            let source: &'f Entries = file.source;
+            let (key, source) = row_of(source, at.row);
+            Subject {
+                file: file.rel,
+                key,
+                source,
+                text: file.protected[key].clone(),
+            }
+        };
         let mut number = 0;
         for (scene, asked) in &batch.parts {
-            let (scene, rows) = &layout.scenes[*scene];
-            let ids = numbers(prepared, rows, asked, &mut number);
-            let mut passage = Passage {
-                heading: match wave {
-                    Wave::Unchanged => format!(
-                        "{}. A first try left these rows as they were: translate all but names that stay so",
-                        scene.about
-                    ),
-                    Wave::Reconcile => format!(
-                        "{}. A first try did not use a decided name in these rows",
-                        scene.about
-                    ),
-                    Wave::Names | Wave::Main => scene.about.clone(),
-                },
-                lines: Vec::new(),
+            let placed = &layout.scenes[*scene];
+            let Placed { scene, rows, .. } = placed;
+            let ids = numbers(placed, asked, &mut number);
+            let heading = match wave {
+                Wave::Unchanged => format!(
+                    "{}. A first try left these rows as they were: translate all but names that stay so",
+                    scene.about
+                ),
+                Wave::Reconcile => format!(
+                    "{}. A first try did not use a decided name in these rows",
+                    scene.about
+                ),
+                Wave::Names | Wave::Main => scene.about.clone(),
             };
+            let mut lines = Vec::new();
             for shown in self.shown(prepared, scene.kind, rows, asked, wave) {
                 let (at, note) = rows[shown.position];
                 let file = &prepared[at.file];
                 let source: &'f Entries = file.source;
                 let (key, text) = row_of(source, at.row);
-                passage.lines.push(match shown.how {
+                lines.push(match shown.how {
                     How::Asked(index) => {
                         let id = ids[index].clone();
                         let sent = &file.protected[key];
                         if job.file.is_empty() {
                             file.rel.clone_into(&mut job.file);
                         }
+                        let others = aliases.get(&at).into_iter().flatten();
                         job.rows.insert(
                             id.clone(),
                             Under {
                                 at,
-                                row: Subject {
-                                    file: file.rel,
-                                    key,
-                                    source: text,
-                                    text: sent.clone(),
-                                },
+                                row: subject(at),
+                                others: others.map(|&at| (at, subject(at))).collect(),
                             },
                         );
                         Line::Row(Row {
@@ -373,7 +499,11 @@ impl<'a> Lane<'a> {
                     How::Elsewhere => Line::Elsewhere { source: cut(text) },
                 });
             }
-            job.ask.passages.push(passage);
+            // The rest of a long scene goes on under the same heading.
+            match job.ask.passages.last_mut() {
+                Some(last) if last.heading == heading => last.lines.extend(lines),
+                _ => job.ask.passages.push(Passage { heading, lines }),
+            }
         }
         job
     }
@@ -426,7 +556,15 @@ impl<'a> Lane<'a> {
                 && position > 0
                 && asked.binary_search(&(position - 1)).is_ok();
             let at_cut = wave != Wave::Names && close(2);
-            if explains || at_cut {
+            // One that gets the answer of a row asked for says nothing new.
+            let again = || {
+                let text = |position: usize| {
+                    let at = rows[position].0;
+                    row_of(prepared[at.file].source, at.row).1
+                };
+                asked.iter().any(|&other| text(other) == source)
+            };
+            if (explains || at_cut) && !again() {
                 shown.push(Shown {
                     position,
                     how: How::Elsewhere,
@@ -443,22 +581,19 @@ impl<'a> Lane<'a> {
         texts: &[(&str, &str)],
         bindings: &Bindings,
         ledger: &LedgerView,
+        stop: impl Fn() -> bool,
     ) -> Option<Vec<TermRule>> {
         let rows = || texts.iter().copied();
         let mut rules = match self.terms.index(self.pair()) {
-            Some(index) => index.select_controlled(rows(), || self.stopping())?,
+            Some(index) => index.select_controlled(rows(), &stop)?,
             None => Vec::new(),
         };
         rules.retain(|rule| !ledger.supersedes(rule));
-        rules.extend(
-            bindings
-                .names
-                .select_controlled(rows(), || self.stopping())?,
-        );
+        rules.extend(bindings.names.select_controlled(rows(), &stop)?);
         rules.extend(bindings.labels.terms(rows()));
         rules.extend(
             ledger
-                .select(rows(), || self.stopping())?
+                .select(rows(), &stop)?
                 .into_iter()
                 .filter(|rule| ledger.prompts(rule)),
         );
@@ -472,7 +607,7 @@ impl<'a> Lane<'a> {
         bindings: &Bindings,
         ledger: &LedgerView,
     ) -> Option<(String, Vec<TermRule>)> {
-        let rules = self.rules_for(texts, bindings, ledger)?;
+        let rules = self.rules_for(texts, bindings, ledger, || self.stopping())?;
         let listed = prompt::names_in(&self.pair().source, &rules, texts);
         Some((listed, rules))
     }
@@ -538,7 +673,7 @@ impl<'a> Lane<'a> {
                     break;
                 };
                 let task = self.slow_task();
-                let mut job = self.job_for(prepared, layout, &batch, wave);
+                let mut job = self.job_for(prepared, layout, &batch, &aliases, wave);
                 running.push(async move {
                     let permit = match &task {
                         // A round has no slots.
@@ -564,13 +699,52 @@ impl<'a> Lane<'a> {
                 break;
             };
             if let Some((job, result, seen)) = next {
-                self.settle(
-                    prepared, wave, &job, &result, seen, &aliases, graph, bindings,
-                );
+                self.settle(prepared, wave, &job, &result, seen, graph, bindings);
             }
             tokio::task::yield_now().await;
         }
         *self.wave_ledger.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The answers of a call that stand while others of it are asked for
+    /// again, journaled at once so that they outlast the run.
+    pub(super) fn keep(
+        &self,
+        job: &BatchJob<'_>,
+        labels: &LabelRules,
+        answers: &[(&str, &str)],
+    ) -> BatchResult {
+        let mut kept = BatchResult::default();
+        let owned = answers
+            .iter()
+            .map(|(id, text)| ((*id).to_owned(), (*text).to_owned()));
+        kept.translations.extend(owned);
+        // What a decided name changed is only settled with all of its rows.
+        let last = job.wave.is_none_or(|wave| wave == Wave::Reconcile);
+        let Some(checkpoint) = self.checkpoint.filter(|_| !last) else {
+            return kept;
+        };
+        let mut files: IndexMap<&str, Vec<(String, String, String)>> = IndexMap::new();
+        for (id, answer) in answers {
+            let Some(under) = job.rows.get(*id) else {
+                continue;
+            };
+            for (_, row) in under.all() {
+                let place = (row.key, row.source);
+                if let Ok(text) = finished(self.pair(), labels, place, &row.text, answer) {
+                    let row = (row.key.to_owned(), source_digest(row.source), text);
+                    files.entry(under.row.file).or_default().push(row);
+                }
+            }
+        }
+        let spent = job.wave == Some(Wave::Unchanged);
+        let mut journaled = files
+            .iter()
+            .map(|(file, rows)| checkpoint.record_batch(file, rows, spent).is_ok());
+        if journaled.all(|journaled| journaled) {
+            kept.journaled.extend(kept.translations.keys().cloned());
+        }
+        kept
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -581,7 +755,6 @@ impl<'a> Lane<'a> {
         job: &BatchJob<'_>,
         result: &BatchResult,
         seen: u64,
-        aliases: &HashMap<At, Vec<At>>,
         graph: Option<&Mutex<TranslationGraph>>,
         bindings: &Bindings,
     ) {
@@ -593,6 +766,8 @@ impl<'a> Lane<'a> {
             rows: [Vec<(String, String, String)>; 2],
             /// `(key, the model's protected answer)`.
             answered: Vec<(String, String)>,
+            /// Told once the rows are safe.
+            done: Vec<LaneEvent>,
         }
         let reconcile = wave == Wave::Reconcile;
         let mut files: IndexMap<usize, Settled> = IndexMap::new();
@@ -603,8 +778,8 @@ impl<'a> Lane<'a> {
             let spent = wave == Wave::Unchanged || result.retried.contains(id);
             let errors = result.failed.get(id);
             let answer = result.translations.get(id);
-            let others = aliases.get(&row.at).into_iter().flatten().copied();
-            for at in std::iter::once(row.at).chain(others) {
+            let journaled = result.journaled.contains(id);
+            for (at, _) in row.all() {
                 let settled = files.entry(at.file).or_default();
                 let file = &mut prepared[at.file];
                 let source: &Entries = file.source;
@@ -645,18 +820,17 @@ impl<'a> Lane<'a> {
                         settled.answered.push((key.to_owned(), answer.clone()));
                         let count = self.fresh.fetch_add(1, Ordering::SeqCst) + 1;
                         if count % ENTRY_TICKER_INTERVAL == 1 {
-                            self.emit(LaneEvent::EntryDone {
+                            settled.done.push(LaneEvent::EntryDone {
                                 file: file.rel.to_owned(),
                                 key: key.to_owned(),
                                 source: source.chars().take(TICKER_TEXT_LIMIT).collect(),
                                 translated: text.chars().take(TICKER_TEXT_LIMIT).collect(),
                             });
                         }
-                        settled.rows[usize::from(spent)].push((
-                            key.to_owned(),
-                            source_digest(source),
-                            text,
-                        ));
+                        if !journaled {
+                            let row = (key.to_owned(), source_digest(source), text);
+                            settled.rows[usize::from(spent)].push(row);
+                        }
                     }
                 }
             }
@@ -679,6 +853,9 @@ impl<'a> Lane<'a> {
                         self.journal_failed(&error);
                     }
                 }
+            }
+            for event in settled.done {
+                self.emit(event);
             }
             if !reconcile {
                 self.observe(file, &settled.answered, result.request, seen);
@@ -786,31 +963,15 @@ fn row_of(source: &Entries, row: usize) -> (&str, &str) {
     (key, text)
 }
 
-/// Whether the text of the row at `position` goes on in the next one.
-fn joined(prepared: &[Prepared<'_>], rows: &[(At, &str)], position: usize, next: usize) -> bool {
-    let row = |position: usize| {
-        let at = rows[position].0;
-        row_of(prepared[at.file].source, at.row)
-    };
-    next == position + 1
-        && rows[position].0.file == rows[next].0.file
-        && continues(row(position), row(next))
-}
-
 /// A number for each row asked for, `3.1` and `3.2` for lines of one text.
-fn numbers(
-    prepared: &[Prepared<'_>],
-    rows: &[(At, &str)],
-    asked: &[usize],
-    number: &mut usize,
-) -> Vec<String> {
+fn numbers(placed: &Placed<'_>, asked: &[usize], number: &mut usize) -> Vec<String> {
     let mut texts: Vec<Vec<usize>> = Vec::new();
     for &position in asked {
         match texts.last_mut() {
             Some(text)
                 if text
                     .last()
-                    .is_some_and(|&last| joined(prepared, rows, last, position)) =>
+                    .is_some_and(|&last| placed.joins(last, position)) =>
             {
                 text.push(position);
             }
@@ -847,6 +1008,17 @@ fn place(scene: usize, kind: SceneKind, file: usize, key: &str, source: &str) ->
     Place::Field(file, kind, field.to_owned())
 }
 
+/// A label in front of a value with its unit, which says what the label
+/// means: `Light: {{ARG}} kg` is no lamp.
+static MEASURE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)^[^{}\d]{1,40}(?:\{\{ARG\d*\}\}|\d[\d.,]*)\ ?
+        ((?:kg|g|t|lb|[ckm]?m|k?[Jj]|k?W|k?Pa|[mk]?V|N|A|[km]?Hz|[mM]?[lL]|mB|K|°[CF]|ms|s|sec|min|h|rpm|RPM|hp|FE|RF|EU)
+        (?:/(?:t|s|h|min|tick))?)$",
+    )
+    .expect("measure pattern compiles")
+});
+
 /// The scene's note, and what a token of the row stands for where that can
 /// be told: `{{VAR}}` is `{player}`.
 pub(crate) fn note_of(note: &str, text: &ProtectedText) -> String {
@@ -867,13 +1039,19 @@ pub(crate) fn note_of(note: &str, text: &ProtectedText) -> String {
         }
         note.push_str(&format!("{} is {stands_for}", value.token));
     }
+    if let Some(label) = MEASURE_RE.captures(&text.protected) {
+        if !note.is_empty() {
+            note.push_str(", ");
+        }
+        note.push_str(&format!("a value in {}", &label[1]));
+    }
     // The note ends at the bracket.
     note.replace(['[', ']', '\n'], " ")
 }
 
 /// A line beside the rows, as its reader sees it, cut to size.
 pub(crate) fn cut(text: &str) -> String {
-    let seen = clean_text(text);
+    let seen = placeholder::outline(text);
     match seen.char_indices().nth(SHOWN_CHARS) {
         Some((end, _)) => format!("{}…", &seen[..end]),
         None => seen,

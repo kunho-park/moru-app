@@ -63,12 +63,14 @@ impl<'a> Lane<'a> {
             .terms
             .known(self.pair())
             .map_or(&[][..], |index| index.rules());
-        let pending = prepared.iter().flat_map(|file| {
+        // A resumed run's rows count: nobody may have asked about them yet.
+        let rows = prepared.iter().flat_map(|file| {
             file.to_translate
                 .keys()
+                .chain(file.translated.keys())
                 .map(move |key| (key.as_str(), file.source[key].as_str()))
         });
-        let mined = terms::curate::mine(&self.pair().source, pending, known, self.probe("graph"))?;
+        let mined = terms::curate::mine(&self.pair().source, rows, known, self.probe("graph"))?;
         self.desk.watch(&mined);
         for (index, file) in prepared.iter().enumerate() {
             let rows: Vec<Row<'_>> = file

@@ -15,11 +15,13 @@
 //! Whether it is one is for whoever settles them to say.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use regex::Regex;
 
+use super::filter::inflected;
 use crate::literal::LiteralMatcher;
 use crate::placeholder::plain;
 
@@ -31,6 +33,15 @@ static NAME_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("name key pattern compiles")
 });
 
+/// First segments of keys that name nothing, whatever they are about:
+/// `gui.modid.item.uses`, `advancements.modid.biome.found`.
+static OTHER_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:gui|screen|tooltip|message|msg|chat|container|info|jei|rei|emi|toast|death|subtitle|command|config|configuration|key|keybind|advancement|sound|stat|argument)s?[._/:]",
+    )
+    .expect("other key pattern compiles")
+});
+
 /// Last segments of keys that explain content under a name key:
 /// `item.modid.storm_hammer.tooltip`, `effect.modid.chill.desc_2`.
 static DETAIL_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -40,13 +51,13 @@ static DETAIL_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("detail key pattern compiles")
 });
 
-/// Two or more capitalised words, joined by `of`, `and` or `the` at most:
-/// "Sunken Shrine", "Heart of the Machine". A bare `the` is no joiner, so a
-/// sentence-leading verb cannot glue onto the phrase.
+/// Two or more capitalised words, joined by `of` or `of the` at most: "Sunken
+/// Shrine", "Heart of the Machine". A bare `the` is no joiner, so a
+/// sentence-leading verb cannot glue onto the phrase, and `and` more often
+/// joins two names than it is in one.
 static CAP_PHRASE_RE: LazyLock<Regex> = LazyLock::new(|| {
     let word = r"\p{Lu}[\p{L}\p{M}\p{N}'\x{2019}\-]+";
-    Regex::new(&format!(r"\b{word}(?:(?: (?:of|and)(?: the)?)? {word})+"))
-        .expect("phrase pattern compiles")
+    Regex::new(&format!(r"\b{word}(?:(?: of(?: the)?)? {word})+")).expect("phrase pattern compiles")
 });
 
 /// What a colour, or a macro of a guide book, sets apart, up to the next.
@@ -81,6 +92,9 @@ const MIN_FAMILY: usize = 3;
 /// The name-key prefix word in `key` (`item`, `block`, … as written), or
 /// `None` when the key does not name game content.
 pub fn name_key_prefix(key: &str) -> Option<&str> {
+    if OTHER_KEY_RE.is_match(key) {
+        return None;
+    }
     NAME_KEY_RE
         .captures(key)
         .and_then(|found| found.get(1))
@@ -89,7 +103,7 @@ pub fn name_key_prefix(key: &str) -> Option<&str> {
 
 /// Whether `key` holds what a thing is called, not what is said about it.
 pub fn is_name_key(key: &str) -> bool {
-    NAME_KEY_RE.is_match(key) && !DETAIL_KEY_RE.is_match(key)
+    name_key_prefix(key).is_some() && !DETAIL_KEY_RE.is_match(key)
 }
 
 /// `value` as its reader sees it, whitespace collapsed.
@@ -124,7 +138,8 @@ pub fn is_name_value(value: &str) -> bool {
     chars <= most
         && value.chars().any(char::is_alphabetic)
         && !value.ends_with(['.', '!', '?', '。', '！', '？', '…'])
-        && !value.contains([',', '、', '，', '；', ';'])
+        // Nor is a text the game fills in.
+        && !value.contains([',', '、', '，', '；', ';', '%', '{'])
         && value.split_whitespace().count() <= MAX_NAME_WORDS
 }
 
@@ -205,6 +220,7 @@ where
         }
     }
     found.families();
+    found.join_plurals();
     found.rank(&rows, max_terms, min_count, stop)
 }
 
@@ -221,12 +237,32 @@ struct Seen {
     term: String,
     kind: Option<String>,
     name: bool,
+    /// A colour or quotes set it apart somewhere.
+    marked: bool,
     /// The names of a family, whose word this is.
     names: Vec<String>,
 }
 
+impl Seen {
+    fn new(term: &str) -> Self {
+        Seen {
+            term: term.to_owned(),
+            kind: None,
+            name: false,
+            marked: false,
+            names: Vec::new(),
+        }
+    }
+
+    /// Whether only its capitals tell it from a word: `the Past`, and the
+    /// title `Removing Gems`.
+    fn needs_capitals(&self) -> bool {
+        !self.name && self.names.is_empty() && !(self.marked && self.term.contains(' '))
+    }
+}
+
 impl Found {
-    fn add(&mut self, term: &str, kind: Option<&str>) {
+    fn add(&mut self, term: &str, kind: Option<&str>) -> Option<&mut Seen> {
         let lowered = term.to_lowercase();
         let least = if term.chars().any(is_unspaced) || !term.is_ascii() {
             MIN_UNSPACED_CHARS
@@ -234,20 +270,23 @@ impl Found {
             MIN_TERM_CHARS
         };
         if self.settled.contains(&lowered) || term.chars().count() < least {
-            return;
+            return None;
         }
-        let seen = self.terms.entry(lowered).or_insert_with(|| Seen {
-            term: term.to_owned(),
-            kind: None,
-            name: false,
-            names: Vec::new(),
-        });
+        let entry = self.terms.entry(lowered);
+        let seen = entry.or_insert_with(|| Seen::new(term));
         if let Some(kind) = kind {
             if !seen.name {
                 term.clone_into(&mut seen.term);
             }
             seen.name = true;
             seen.kind.get_or_insert_with(|| kind.to_owned());
+        }
+        Some(seen)
+    }
+
+    fn mark(&mut self, term: &str) {
+        if let Some(seen) = self.add(term, None) {
+            seen.marked = true;
         }
     }
 
@@ -261,7 +300,9 @@ impl Found {
             self.add(row, kind);
             self.share(key, row);
         }
+        let mut phrases: Vec<Range<usize>> = Vec::new();
         for phrase in CAP_PHRASE_RE.find_iter(row) {
+            phrases.push(phrase.range());
             let mut words: Vec<&str> = phrase.as_str().split(' ').collect();
             while words
                 .first()
@@ -278,17 +319,19 @@ impl Found {
             let marked = found[1].trim().trim_end_matches([':', ',', '.']);
             // A coloured sentence, or a word coloured for effect, is no name.
             if is_name_value(marked) && marked.chars().next().is_some_and(names_begin_with) {
-                self.add(marked, None);
+                self.mark(marked);
             }
         }
         for found in QUOTED_RE.captures_iter(row) {
             let quoted = found[1].trim();
             if is_name_value(quoted) && !quoted.is_ascii() {
-                self.add(quoted, None);
+                self.mark(quoted);
             }
         }
-        for word in capitalised_inside(row) {
-            self.add(word, None);
+        for (at, word) in capitalised_inside(row) {
+            if !phrases.iter().any(|phrase| phrase.contains(&at)) {
+                self.add(word, None);
+            }
         }
     }
 
@@ -324,14 +367,39 @@ impl Found {
         for ((_, lowered), (word, names)) in shared {
             if names.len() >= MIN_FAMILY && !self.settled.contains(&lowered) {
                 let family = self.terms.entry(lowered).or_insert_with(|| Seen {
-                    term: word,
                     kind: Some("part of names".to_owned()),
-                    name: false,
-                    names: Vec::new(),
+                    ..Seen::new(&word)
                 });
                 if !family.name {
                     family.names.extend(names);
                 }
+            }
+        }
+    }
+
+    /// `Gems` is `Gem` once more, and nobody settles the plural of what is
+    /// settled.
+    fn join_plurals(&mut self) {
+        let plurals: Vec<(String, Option<String>)> = self
+            .terms
+            .keys()
+            .filter_map(|term| {
+                let forms = inflected(term);
+                let mut singular = forms.into_iter().filter(|form| form.len() < term.len());
+                let known = singular.find(|form| {
+                    self.settled.contains(form) || self.terms.contains_key(form.as_str())
+                })?;
+                let own = self.terms.contains_key(&known).then_some(known);
+                Some((term.clone(), own))
+            })
+            .collect();
+        for (plural, singular) in plurals {
+            let Some(seen) = self.terms.shift_remove(&plural) else {
+                continue;
+            };
+            if let Some(one) = singular.and_then(|one| self.terms.get_mut(&one)) {
+                one.marked |= seen.marked;
+                one.names.extend(seen.names);
             }
         }
     }
@@ -344,7 +412,17 @@ impl Found {
         min_count: usize,
         mut stop: impl FnMut() -> bool,
     ) -> Option<Vec<TermCandidate>> {
-        let matcher = LiteralMatcher::build(self.terms.keys().map(String::as_str), &mut stop)?;
+        // Each term, and its plural where that is not another one.
+        let mut forms: IndexMap<String, usize> = IndexMap::new();
+        for (id, term) in self.terms.keys().enumerate() {
+            forms.insert(term.clone(), id);
+        }
+        for (id, term) in self.terms.keys().enumerate() {
+            for form in inflected(term) {
+                forms.entry(form).or_insert(id);
+            }
+        }
+        let matcher = LiteralMatcher::build(forms.keys().map(String::as_str), &mut stop)?;
         let mut places: HashMap<usize, Places> = HashMap::new();
         let mut hits = HashSet::new();
         for (index, row) in rows.iter().enumerate() {
@@ -352,19 +430,29 @@ impl Found {
             let lowered = row.to_lowercase();
             if !matcher.visit_all(
                 &lowered,
-                |id| {
-                    hits.insert(id);
+                |form| {
+                    hits.insert(form);
                 },
                 &mut stop,
             ) {
                 return None;
             }
-            for &id in &hits {
+            let mut found: HashMap<usize, bool> = HashMap::new();
+            for &form in &hits {
+                let (text, &id) = forms.get_index(form)?;
+                let (_, seen) = self.terms.get_index(id)?;
+                if seen.needs_capitals() && !is_named(row, &lowered, text, &seen.term) {
+                    continue;
+                }
+                // `Moth` in `Spider Moth` is that name's.
+                let own = !inside_longer(&lowered, text, &hits, &forms);
+                *found.entry(id).or_default() |= own;
+            }
+            for (id, own) in found {
                 let (term, _) = self.terms.get_index(id)?;
-                places
-                    .entry(id)
-                    .or_default()
-                    .add(index, rows, lowered == *term);
+                let place = places.entry(id).or_default();
+                place.add(index, rows, lowered == *term);
+                place.own += usize::from(own);
             }
         }
         let mut kept: Vec<(Places, TermCandidate)> = Vec::new();
@@ -373,7 +461,9 @@ impl Found {
                 continue;
             };
             let family = !seen.name && !seen.names.is_empty();
-            if place.mentions == 0 || place.count < min_count.max(1) {
+            let one_word = !seen.name && !family && !lowered.contains(' ');
+            let count = if one_word { place.own } else { place.count };
+            if place.mentions == 0 || count < min_count.max(1) {
                 continue;
             }
             let contexts = if family {
@@ -411,6 +501,8 @@ impl Found {
 #[derive(Default)]
 struct Places {
     count: usize,
+    /// Rows that have it outside of a longer name.
+    own: usize,
     /// Rows that say more than the term.
     mentions: usize,
     /// The rows to show, best first.
@@ -449,10 +541,55 @@ fn names_begin_with(c: char) -> bool {
     c.is_uppercase() || (c.is_alphabetic() && !c.is_lowercase())
 }
 
+/// Whether `row` has `form` with the capitals `term` has. `lowered` is the
+/// row in lower case, which is where `form`, the term or its plural, is.
+fn is_named(row: &str, lowered: &str, form: &str, term: &str) -> bool {
+    let begins = |word: &str| word.chars().next().is_some_and(char::is_lowercase);
+    // Letters that change their length have no place to compare.
+    lowered.len() != row.len()
+        || lowered.match_indices(form).any(|(at, _)| {
+            row.get(at..at + form.len()).is_some_and(|shown| {
+                let mut words = shown.split(' ').zip(term.split(' '));
+                words.all(|(word, own)| !begins(word) || begins(own))
+            })
+        })
+}
+
+/// Whether every place `lowered` has `form` in is part of a longer one of
+/// `hits`.
+fn inside_longer(
+    lowered: &str,
+    form: &str,
+    hits: &HashSet<usize>,
+    forms: &IndexMap<String, usize>,
+) -> bool {
+    let longer: Vec<Range<usize>> = hits
+        .iter()
+        .filter_map(|&hit| forms.get_index(hit))
+        .filter(|(other, _)| other.len() > form.len() && other.contains(form))
+        .flat_map(|(other, _)| lowered.match_indices(other.as_str()))
+        .map(|(at, other)| at..at + other.len())
+        .collect();
+    !longer.is_empty()
+        && lowered.match_indices(form).all(|(at, _)| {
+            longer
+                .iter()
+                .any(|name| name.start <= at && at + form.len() <= name.end)
+        })
+}
+
 /// Single capitalised words a sentence has after its first, where nothing
-/// but being a name puts a capital.
-fn capitalised_inside(row: &str) -> Vec<&str> {
-    let words: Vec<&str> = row.split(' ').collect();
+/// but being a name puts a capital, with where they stand.
+fn capitalised_inside(row: &str) -> Vec<(usize, &str)> {
+    let mut at = 0;
+    let (places, words): (Vec<usize>, Vec<&str>) = row
+        .split(' ')
+        .map(|word| {
+            let place = at;
+            at += word.len() + 1;
+            (place, word)
+        })
+        .unzip();
     let capital = |word: &str| {
         let mut chars = word
             .trim_start_matches(|c: char| !c.is_alphanumeric())
@@ -476,7 +613,7 @@ fn capitalised_inside(row: &str) -> Vec<&str> {
             let word = words[at].trim_matches(|c: char| !c.is_alphanumeric());
             let word = word.trim_end_matches("'s").trim_end_matches("’s");
             if word.chars().all(char::is_alphabetic) {
-                found.push(word);
+                found.push((places[at], word));
             }
         }
     }

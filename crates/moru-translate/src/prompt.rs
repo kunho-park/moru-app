@@ -12,6 +12,7 @@ mod languages;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use indexmap::IndexMap;
@@ -292,6 +293,27 @@ impl Ask {
         }
     }
 
+    /// Whether anything stands around the rows.
+    pub fn has_context(&self) -> bool {
+        self.passages
+            .iter()
+            .flat_map(|passage| &passage.lines)
+            .any(|line| !matches!(line, Line::Row(_)))
+    }
+
+    /// The rows `keep` wants with nothing around them.
+    pub fn bare(&self, keep: impl Fn(&str) -> bool) -> Ask {
+        let row = |line: &&Line| matches!(line, Line::Row(row) if keep(&row.id));
+        let passages = self.passages.iter().map(|passage| Passage {
+            heading: passage.heading.clone(),
+            lines: passage.lines.iter().filter(row).cloned().collect(),
+        });
+        Ask {
+            names: self.names.clone(),
+            passages: passages.filter(|part| !part.lines.is_empty()).collect(),
+        }
+    }
+
     /// The call's names and rows, each with its translation and what is wrong
     /// with that.
     fn as_it_stands(
@@ -314,18 +336,24 @@ impl Ask {
     }
 
     fn render(&self, out: &mut String, after: impl Fn(&str) -> Option<String>) {
+        let mut said = HashSet::new();
         for passage in &self.passages {
             if !out.is_empty() {
                 out.push('\n');
             }
-            let _ = write!(out, "## {}", passage.heading);
+            let _ = write!(out, "## {}", once(&passage.heading, &mut said));
+            let mut above = "";
             for line in &passage.lines {
                 match line {
                     Line::Row(row) => {
                         let _ = write!(out, "\n{}", row.id);
-                        if !row.note.is_empty() {
+                        // What a map says of a row is long at times.
+                        if row.note.len() > AS_ABOVE.len() * 2 && row.note == above {
+                            let _ = write!(out, " [{AS_ABOVE}]");
+                        } else if !row.note.is_empty() {
                             let _ = write!(out, " [{}]", row.note);
                         }
+                        above = &row.note;
                         let _ = write!(out, " {}", quoted(&row.text));
                         if let Some(more) = after(&row.id) {
                             out.push_str(&more);
@@ -342,6 +370,20 @@ impl Ask {
             out.push('\n');
         }
     }
+}
+
+const AS_ABOVE: &str = "as above";
+
+/// `heading` without what an earlier one said of all texts of a kind already:
+/// `A sign has 4 lines of about 15 characters.`
+fn once<'t>(heading: &'t str, said: &mut HashSet<&'t str>) -> String {
+    let mut sentences = heading.split_inclusive(". ").enumerate();
+    let new = sentences.by_ref().filter(|(index, sentence)| {
+        let of_all = *index > 0 && sentence.starts_with("A ");
+        said.insert(sentence.trim_end()) || !of_all
+    });
+    let heading: String = new.map(|(_, sentence)| sentence).collect();
+    heading.trim_end().to_owned()
 }
 
 /// A text on one line, whatever is in it.
@@ -413,15 +455,15 @@ pub(crate) fn names_in(source: &str, rules: &[TermRule], texts: &[(&str, &str)])
     let mut listed = Vec::with_capacity(rules.len());
     let mut loose = 0;
     for rule in rules {
-        let sure = seen
-            .iter()
-            .any(|text| mention(source, text, rule) == Some(Mention::Firm));
+        let surest = seen.iter().filter_map(|text| mention(source, text, rule));
+        let surest = surest.max().unwrap_or(Mention::Loose);
+        let sure = surest == Mention::Firm;
         let vanilla = rule.origin == TermOrigin::Vanilla;
         let game = game.as_ref().filter(|_| vanilla);
         if !sure {
             // `infested` in a sentence is no status effect.
             let everyday = game.is_some_and(|game| game.is_everyday(&rule.source));
-            if everyday || loose == MAX_LOOSE {
+            if everyday && surest == Mention::Loose || loose == MAX_LOOSE {
                 continue;
             }
             loose += 1;

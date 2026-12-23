@@ -40,11 +40,11 @@ use indexmap::IndexMap;
 use moru_core::glossary::miner::clean_text;
 use moru_core::glossary::{GlossaryStore, LangPair};
 use moru_core::quality::{self, FlawKind, says};
-use moru_core::scene::Scene;
+use moru_core::scene::{Scene, SceneKind};
 use serde::{Deserialize, Serialize};
 
 use crate::budget::Role;
-use crate::context::continues;
+use crate::context::goes_on;
 use crate::job::{
     CheckpointState, JobControl, JobDir, JobError, Pause, PauseReason, UsageTotals, now_ms,
 };
@@ -924,19 +924,25 @@ impl Work<'_, '_> {
     fn numbers(&self, part: &Part, number: &mut usize) -> Vec<String> {
         let placed = &self.placed[part.scene];
         let row = |at: usize| &self.sheet.rows[placed.rows[at].0];
+        let lines: Vec<(&str, &str)> = (0..placed.rows.len())
+            .map(|at| (row(at).key, row(at).source()))
+            .collect();
+        let apart = matches!(
+            self.run.scenes[placed.scene].kind,
+            SceneKind::Dialogue | SceneKind::World
+        );
+        let on = if apart {
+            vec![false; lines.len()]
+        } else {
+            goes_on(&lines)
+        };
         let mut texts: Vec<Vec<usize>> = Vec::new();
         for &(at, _) in part.rows.iter().filter(|(_, asked)| *asked) {
-            let goes_on = texts
-                .last()
-                .and_then(|text| text.last())
-                .is_some_and(|&last| {
-                    let (before, after) = (row(last), row(at));
-                    last + 1 == at
-                        && before.file == after.file
-                        && continues((before.key, before.source()), (after.key, after.source()))
-                });
+            let last = texts.last().and_then(|text| text.last()).copied();
+            let joined = last
+                .is_some_and(|last| last + 1 == at && row(last).file == row(at).file && on[last]);
             match texts.last_mut() {
-                Some(text) if goes_on => text.push(at),
+                Some(text) if joined => text.push(at),
                 _ => texts.push(vec![at]),
             }
         }

@@ -169,6 +169,54 @@ test('the chat finds, attaches, estimates and starts a translation', async () =>
   expect(wb.thread.entries.at(-1)).toMatchObject({ kind: 'assistant', text: '번역을 시작했어요.' });
 });
 
+test('a pack that only the model picked starts once its price was seen', async () => {
+  const ask = async (words: string, more: Step[] = []): Promise<unknown[]> => {
+    const { wb, calls, replies } = bridge([
+      { call: 'attach_pack', args: { pack_id: 'alpha-id' } }, ...more, { call: 'start_translation', args: {} },
+    ]);
+    wb.settings = settings('ollama/translator');
+    const said = wb.sendChat(words);
+    if (more.length) {
+      await settled(() => wb.thread.asking !== null);
+      wb.thread.asking!.choose('Alpha');
+    }
+    await said;
+    return [calls.some(call => call.command === 'start_job'), cards(wb).at(-1)?.run, replies.at(-1)?.status];
+  };
+  const waits = [false, { price: true }, 'done'];
+  expect(await ask('아무거나 하나 번역해줘')).toEqual(waits);
+  // A word that only holds the name is not the name.
+  expect(await ask('translate something for my alphabet server')).toEqual(waits);
+  const started = [true, { job: 'job-1' }, 'done'];
+  expect(await ask('alpha를 번역해줘')).toEqual(started);
+  // Picked by a button, the name is the person's own word too.
+  expect(await ask('아무거나 하나 번역해줘', [{ call: 'ask_person', args: { question: '어느 팩을 번역할까요?', choices: ['Alpha', 'Beta'] } }])).toEqual(started);
+});
+
+test('the chat shares nothing itself: the job opens where the person does', async () => {
+  const { wb, calls, replies } = bridge([{ call: 'publish', args: {} }, { call: 'open_window', args: { window: 'publish' } }]);
+  wb.settings = settings('ollama/translator');
+  wb.webOrigin = 'https://moru.gg';
+  wb.jobs = [job('job-1')];
+  wb.showJob('job-1');
+  await wb.sendChat('moru.gg에 올려줘');
+  expect(replies).toMatchObject([
+    { status: 'done', result: { published: false, waits_for_person: expect.any(String) } }, { status: 'done', result: { opened: 'publish' } },
+  ]);
+  expect(calls.map(call => call.command).filter(command => !['chat', 'chat_reply', 'refresh_export'].includes(command))).toEqual([]);
+  expect(wb.dialog).toMatchObject({ kind: 'publish', id: 'job-1' });
+});
+
+test('a pack is picked for a new translation, whatever job is open', () => {
+  const { wb } = bridge([]);
+  wb.jobs = [job('job-1')];
+  wb.showJob('job-1');
+  for (const [command, kind] of [['packs', 'folder'], ['map', 'map']] as const) {
+    wb.doCommand(command);
+    expect(wb.dialog).toMatchObject({ kind, id: null });
+  }
+});
+
 test('the chat leaves out a mod by its name and starts without it', async () => {
   const { wb, calls, replies } = bridge([
     { call: 'attach_pack', args: { pack_id: 'alpha-id' } },
@@ -178,7 +226,7 @@ test('the chat leaves out a mod by its name and starts without it', async () => 
     { call: 'start_translation', args: {} },
   ]);
   wb.settings = settings('ollama/translator');
-  await wb.sendChat('Create 빼고 번역해줘');
+  await wb.sendChat('Alpha에서 Create 빼고 번역해줘');
 
   expect(replies.slice(1)).toMatchObject([
     { status: 'done', result: {
@@ -243,7 +291,7 @@ test('pack text in rows reaches the model as a quoted value and starts nothing',
 
   expect(replies[0]).toMatchObject({ status: 'done', result: { total: 1, rows: [{ key: 'gui.evil', source: injected, status: 'failed' }] } });
   expect(cards(wb)[0]?.summary).toBe('1줄');
-  expect(calls.map(call => call.command)).not.toContain('publish_job');
+  expect(calls.map(call => call.command)).not.toContain('take_step');
   expect(calls.find(call => call.command === 'chat')?.args.state).toMatchObject({ conversation: 'job', job: { name: 'Alpha', state: 'completed' } });
 });
 

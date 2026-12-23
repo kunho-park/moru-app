@@ -1,12 +1,12 @@
 import { chatCopy, type ChatWord } from './chatCopy';
 import {
   basename, errorDetail, errorText,
-  type ExportOptions, type Job, type LanguagePair, type ReviewPreview, type ReviewRow, type ReviewTerm, type Scan, type ToolReply,
+  type ExportOptions, type Job, type LanguagePair, type LauncherInstance, type ReviewPreview, type ReviewRow, type ReviewTerm, type Scan, type ToolReply,
   type LeftOut, type Scope, type ScopeUnit, type Withheld,
 } from './ipc';
 import { usualPreset, type ChatRunOf } from './flow';
 import { unreadableChunks } from './mapCopy';
-import { matchingPacks } from './packIntent';
+import { isNamed, matchingPacks } from './packIntent';
 import { isLocalProvider } from './providers';
 import type { ReviewDesk } from './ReviewDesk.svelte';
 import { blocked } from './reviewText';
@@ -30,6 +30,8 @@ export class Turn {
   readonly id = crypto.randomUUID();
   /** While its own attach_pack changes the pack. */
   attaching = false;
+  /** The pack the model attached itself. */
+  found: Pick<LauncherInstance, 'name' | 'path'> | null = null;
   /** The one job this message set to work: a message starts no second one. */
   started: string | null = null;
   stopped: TurnStop | null = null;
@@ -346,6 +348,7 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
         return failed(wb.launcherError ?? (wb.attaching || wb.scanning ? 'The app is busy attaching or checking a pack.' : 'The pack could not be attached.'));
       }
       // The message now speaks of this pack.
+      turn.found = { name: wb.selectedInstance?.name ?? '', path: wb.folder ?? '' };
       turn.folder = wb.folder;
       turn.pair = { ...wb.pair };
       return checked(wb, card);
@@ -419,10 +422,14 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       wb.existing.decline(turn.folder, turn.pair.target);
       const slow = Boolean(wb.settings?.translation.slow && offer.slow);
       const quote = slow && offer.slow ? offer.slow : offer.quote;
-      if (quote.asks_first) {
+      const unasked = turn.found !== null && !said(turn.thread).some(words => isNamed(turn.found!, words));
+      if (quote.asks_first || unasked) {
         card.run = { price: true };
         card.summary = wb.quoteText(quote);
-        return done({ started: false, waits_for_person: 'It costs more than a message may spend unseen. The card shows the price and the button that starts it.' });
+        return done({
+          started: false,
+          waits_for_person: `${unasked ? 'The person did not name this pack.' : 'It costs more than a message may spend unseen.'} The card shows the pack, the price and the button that starts it.`,
+        });
       }
       try {
         return underWay(wb, turn, card, await wb.runTranslation(null, {
@@ -636,10 +643,10 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       if (!wb.webOrigin) return failed('This app has no site to publish to.');
       if (job.taken) return failed('This translation came from moru.gg and is there already.');
       if (job.publication && !job.publication.changed) return done({ published: true, unchanged: true, page: job.publication.url });
-      await wb.publish(job);
-      const publication = wb.jobs.find(item => item.id === job.id)?.publication;
+      // Only the person shares: the button is on the job's own screen.
+      wb.open('publish', job.id);
       card.summary = wb.text.publish;
-      return done({ published: true, page: publication?.url ?? null, ...leftBehind(publication?.withheld) });
+      return done({ published: false, waits_for_person: 'The finished job is open, with the button that shares it.' });
     }
     case 'ask_person': {
       if (!card.question) return failed('A question needs text and choices.');
@@ -692,6 +699,11 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
     default:
       return failed(`The app has no tool named ${card.tool}.`);
   }
+}
+
+/** The person's own words in this conversation: what they typed, and what they picked when they were asked. */
+function said({ entries }: Thread): string[] {
+  return entries.flatMap(entry => entry.kind === 'user' ? [entry.text] : entry.kind === 'tool' && entry.card.answer ? [entry.card.answer] : []);
 }
 
 /** What a delivery left in the source text, for the model to tell: the count and the first few causes. */

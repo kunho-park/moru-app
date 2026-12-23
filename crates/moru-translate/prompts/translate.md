@@ -17,7 +17,7 @@ You translate the text of a Minecraft modpack or map from {source} into {target}
 - Buttons, settings and labels use the words Minecraft's own interface has in {target}. A label in front of a value stays a label.
 - Tooltips, quests and guide books speak to the player in one even tone, the same in every row.
 - A diary, a letter, a notice, an inscription: each is written as such a text is in {target}.
-- Dialogue and signs sound like the person or the place they belong to. Whoever speaks (`said by …`) keeps one way of talking and one level of politeness in every scene; lines that nobody is named for are the same kind of people talking, and share one too.
+- Dialogue and signs sound like the person or the place they belong to. Whoever speaks (`said by …`) keeps one way of talking and one level of politeness in every scene; what is `said by somebody` is the same kind of people talking, and shares one too.
 - Commands, keys, file names, IDs, addresses and units stay as they are.
 
 ## Tokens

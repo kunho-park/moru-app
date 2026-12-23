@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use moru_core::glossary::TermRule;
 use moru_core::glossary::miner::clean_text;
 use moru_core::quality::{FlawKind, says};
 
@@ -157,8 +158,28 @@ impl Desk<'_, '_> {
             settled.refused.insert(row, refused);
         }
         self.twins(&mut settled);
+        self.evened(&mut settled);
         self.together(&mut settled);
         settled
+    }
+
+    /// Lines that say the same as others, or the next number of a row of
+    /// them, say it as most do. Names are decided elsewhere.
+    fn evened(&self, settled: &mut Settled) {
+        let uneven = self.sheet.uneven(|at| match settled.changes.get(&at) {
+            Some(change) => Some(change.text.as_str()),
+            None => self.sheet.rows[at].delivered(),
+        });
+        for (at, flaw) in uneven {
+            let row = &self.sheet.rows[at];
+            if !row.open || row.name.is_some() {
+                continue;
+            }
+            let category = FindingCategory::Terminology;
+            if let Ok(change) = self.weigh(at, flaw.about, category, None) {
+                settled.changes.insert(at, change);
+            }
+        }
     }
 
     /// Whether `found` can be taken as it is, before anything else about the
@@ -189,7 +210,8 @@ impl Desk<'_, '_> {
     ) -> Result<Change, Refused> {
         let verdict = self.sheet.judge(row, self.agreed, &text);
         let before = self.judged(row);
-        let why = verdict.refusals(before.as_ref());
+        let mut why = verdict.refusals(before.as_ref());
+        why.extend(self.put_in(row, &text));
         if why.is_empty() {
             return Ok(Change {
                 text,
@@ -209,6 +231,31 @@ impl Desk<'_, '_> {
                 .then(|| Box::new((text, verdict.messages()))),
             binding: verdict.lacks_a_name(before.as_ref()),
         })
+    }
+
+    /// The name of another thing that `text` has and neither the row's source
+    /// nor its text so far: `the gate` became `the Frost Gate`.
+    fn put_in(&self, at: usize, text: &str) -> Option<String> {
+        let row = &self.sheet.rows[at];
+        let source = row.at.source.to_lowercase();
+        let had = row.delivered().unwrap_or_default();
+        let mut new = self.agreed.own_names();
+        new.retain(|rule| {
+            let words = rule.target.trim().contains(' ');
+            words && text.contains(&rule.target) && !had.contains(&rule.target)
+        });
+        let there = |rule: &TermRule| {
+            let mut surfaces = rule.surfaces().into_iter();
+            surfaces.any(|surface| source.contains(&surface.to_lowercase()))
+        };
+        let name = new.iter().find(|name| {
+            let mut same = new.iter().filter(|other| other.target == name.target);
+            !same.any(there)
+        })?;
+        let (thing, called) = (&name.source, &name.target);
+        Some(format!(
+            "{called} is {thing}, which the source doesn't have"
+        ))
     }
 
     /// `None` when the correction changes nothing, or is not for its row
@@ -344,7 +391,9 @@ impl Desk<'_, '_> {
             return vec![format!("it is called {}", called.join(" / "))];
         }
         let verdict = self.sheet.judge(at, self.agreed, text);
-        verdict.refusals(self.judged(at).as_ref())
+        let mut why = verdict.refusals(self.judged(at).as_ref());
+        why.extend(self.put_in(at, text));
+        why
     }
 
     /// The same text elsewhere, translated the same way, takes a line's

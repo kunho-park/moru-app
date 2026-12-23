@@ -295,7 +295,10 @@ impl Finishing<'_> {
             calls: &calls,
             reviewer: Asked::new(self.reviewer, Role::Review, self.control),
             pass: Mutex::new(pass),
-            uneven: sheet.uneven().into_iter().collect(),
+            uneven: sheet
+                .uneven(|row| sheet.rows[row].delivered())
+                .into_iter()
+                .collect(),
             shown: Mutex::default(),
         };
 
@@ -496,7 +499,7 @@ impl Finishing<'_> {
         quality.redone = redone.sum();
         let book = Book::read(&sheet, |row| sheet.rows[row].delivered());
         agreed.name(book.rules(&agreed.covered()));
-        let uneven = sheet.uneven().len();
+        let uneven = sheet.uneven(|row| sheet.rows[row].delivered()).len();
         if uneven > 0 {
             quality.open.insert(FlawKind::Uneven, uneven);
         }

@@ -179,10 +179,11 @@ impl<'a> Sheet<'a> {
         }
     }
 
-    /// The rows that say what others do in another way.
-    pub fn uneven(&self) -> Vec<(usize, Flaw)> {
+    /// The rows that say what others do in another way; `text` gives what a
+    /// row says.
+    pub fn uneven<'t>(&self, text: impl Fn(usize) -> Option<&'t str>) -> Vec<(usize, Flaw)> {
         let shown = self.rows.iter().enumerate();
-        let shown = shown.filter_map(|(at, row)| Some((at, row.at, row.delivered()?)));
+        let shown = shown.filter_map(|(at, row)| Some((at, row.at, text(at)?)));
         let (places, lines): (Vec<usize>, Vec<Line<'_>>) = shown
             .map(|(at, row, translated)| {
                 let line = Line {
@@ -258,11 +259,7 @@ impl<'a> Sheet<'a> {
     pub fn left_out(&self, row: usize, agreed: &Agreed<'_>, text: &str) -> Vec<String> {
         let row = self.rows[row].at;
         let terms = agreed.rules(&[(row.key, row.source)]);
-        let left = quality::left_out(self.pair, row.source, text, &terms);
-        let said = left
-            .into_iter()
-            .map(|what| format!("maybe left out: {what}"));
-        said.collect()
+        quality::left_out(self.pair, row.source, text, &terms)
     }
 
     /// What the checks say of `text`, as the row's file would have it.

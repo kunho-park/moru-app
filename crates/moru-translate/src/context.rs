@@ -264,8 +264,11 @@ impl<'f> FileScenes<'f> {
                 // `spouse.farewell/2`, who has a dialogue elsewhere.
                 let first = || key.split(['.', '/']).next();
                 own.or_else(|| first().filter(|first| self.speakers.contains(first)))
-                    .map(|who| format!("{SAID_BY}{}", spoken(who)))
-                    .unwrap_or_default()
+                    .map_or_else(
+                        // Together these are one voice of the brief.
+                        || format!("{SAID_BY}somebody"),
+                        |who| format!("{SAID_BY}{}", spoken(who)),
+                    )
             }
             // The line above it says what the thing is.
             SceneKind::Tooltip if words(text) > 4 => String::new(),

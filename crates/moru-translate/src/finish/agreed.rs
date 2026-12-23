@@ -57,6 +57,16 @@ impl<'a> Agreed<'a> {
         rules
     }
 
+    /// What the pack's own things are called, as far as a name was settled.
+    pub fn own_names(&self) -> Vec<TermRule> {
+        let saved = self.glossary.map_or(&[][..], StaticTerms::rules);
+        let saved = saved
+            .iter()
+            .filter(|rule| rule.origin == TermOrigin::Extracted && !self.decided.supersedes(rule));
+        let own = saved.chain(self.names.rules()).cloned();
+        own.chain(self.ledger.rules()).collect()
+    }
+
     pub fn labels(&self) -> &LabelRules {
         &self.labels
     }

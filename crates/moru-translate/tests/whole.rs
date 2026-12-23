@@ -1289,6 +1289,59 @@ async fn a_name_reviewers_want_changed_is_changed_wherever_it_stands() {
     );
 }
 
+/// `The forge` is not the `Sunken Forge` for certain. Told so, the reviewer
+/// takes it back.
+#[tokio::test]
+async fn a_name_the_source_does_not_have_is_not_put_in() {
+    const FORGE: &str = "The forge remembers every hand that fed it.";
+    let was = script().translated[FORGE];
+    let named = "가라앉은 대장간은 자신을 먹인 모든 손을 기억합니다.";
+    let mut script = script();
+    script
+        .corrected
+        .insert((FORGE, was), fix("terminology", named, "이름이 달라요"));
+    script.again.insert((FORGE, named), was);
+    let root = tempfile::tempdir().unwrap();
+    let mut job = new_job(root.path(), options());
+    Cast::new(&script).finish(&mut job, &pack()).await;
+    assert_eq!(shown_rows(&job), settled());
+    let quality = Quality::load(&job).unwrap().unwrap();
+    let [declined] = &quality.declined[..] else {
+        panic!("{quality:?}");
+    };
+    assert!(declined.why[0].contains("Sunken Forge"), "{declined:?}");
+}
+
+#[tokio::test]
+async fn rows_of_a_series_end_alike() {
+    let rows = [
+        ("1", "Row 1"),
+        ("2", "Row 2"),
+        ("3", "Row 3"),
+        ("4", "Row 4"),
+    ];
+    let files = [file("region/r.0.0.mca!/signs", &rows)];
+    let script = Script {
+        translated: HashMap::from([
+            ("Row 1", "1열"),
+            ("Row 2", "2번째 줄"),
+            ("Row 3", "3번째 줄"),
+            ("Row 4", "4번째 줄"),
+        ]),
+        ..Script::default()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let options = JobOptions {
+        map: true,
+        ..options()
+    };
+    let mut job = new_job(root.path(), options);
+    Cast::new(&script).finish(&mut job, &files).await;
+    assert_eq!(shown_rows(&job)["1"].as_deref(), Some("1번째 줄"));
+    let quality = Quality::load(&job).unwrap().unwrap();
+    assert_eq!(quality.open, BTreeMap::new());
+}
+
 /// Reviewers who ask for this and that, right and wrong, and a merge model
 /// that sides with some of them: what they want is done, or on record with
 /// why not.

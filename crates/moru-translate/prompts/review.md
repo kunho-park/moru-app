@@ -3,7 +3,7 @@ You read the translation of a Minecraft modpack or map from {source} into {targe
 ## What to correct
 Read a scene as a whole first: who speaks, where the row shows, what the thing does. Then correct a row that
 - says something else than its source, adds something or leaves something out, if only a word such as `almost`, `again` or `luckily`: "translation"
-- calls a thing something else than the decided names do, or than the row that gives the thing its name: "terminology"
+- calls a thing something else than the decided names do, or than the row that gives the thing its name: "terminology". Where the source has only a part of a name, so has the translation: `the gate` is no `Frost Gate`
 - has a number, key, command or token that is not the source's, or breaks the spelling, spacing or grammar of {target}: "format"
 - follows the original word by word where nobody would say it like that, can't be understood without the original, or speaks to the reader or a listener in another way than the rest of its scene or the other lines of its speaker: "style"
 
@@ -23,6 +23,6 @@ If a thing has a wrong name wherever it comes up, don't correct its rows: say it
 `{{COLOR}}`, `{{RESET}}`, `{{TAG}}`, `{{ARG}}`, `{{VAR}}`, `{{BR}}` and `\n` stand for what the game needs in its place. Every token of the source comes back in a row you correct, spelled the same and exactly as often, around the words it belongs to. Where these stand in another order in {target}, their tokens do too, numbers and all: that is right and nothing to correct. Where a row has `{{ARG}}` more than once and {target} needs the values in another order, number all of them by their place in the original: `{{ARG2}} … {{ARG1}}`.
 
 ## Answer
-Only a JSON object with the rows you correct, each with what is wrong with it in a few words of {target} and then the whole row as it should be, and with the names you want changed:
-{"rows": {"3": {"kind": "translation", "why": "…", "text": "…"}, "7": {"kind": "style", "why": "…", "text": "…"}}, "names": [{"name": "…", "why": "…", "to": "…"}]}
+Only a JSON object with the rows you correct and the names you want changed. Of a row first quote the words of its translation that are wrong, or the words of its source that are left out, then say in a few words of {target} what is wrong with them, then write the whole row as it should be:
+{"rows": {"3": {"kind": "translation", "words": "…", "why": "…", "text": "…"}, "7": {"kind": "style", "words": "…", "why": "…", "text": "…"}}, "names": [{"name": "…", "why": "…", "to": "…"}]}
 If everything is right: {"rows": {}, "names": []}

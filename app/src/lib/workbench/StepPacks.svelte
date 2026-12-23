@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Check, ChevronLeft, ChevronRight, CircleAlert, FolderDown, FolderOpen, Info, LoaderCircle, Map as MapIcon, RefreshCw, Search, X } from '@lucide/svelte';
+  import { Check, ChevronLeft, ChevronRight, CircleAlert, FolderOpen, Info, LoaderCircle, Map as MapIcon, RefreshCw, Search, X } from '@lucide/svelte';
   import type { Flow, PackRow } from './flow';
   import { flowCopy, fmt, jobStatusLabel, packStateLabel, problemText } from './flowCopy';
   import { formatRelativeTime, packPrimaryCta } from './flowView';
@@ -298,13 +298,6 @@
         {/if}
       {/if}
     {/if}
-
-    <div class="drop-strip">
-      <div class="drop-strip-left">
-        <FolderDown size={18} aria-hidden="true" />
-        <span>{t.dropHint}</span>
-      </div>
-    </div>
   </div>
 </main>
 
@@ -387,15 +380,6 @@
   .state-plate { display: flex; align-items: center; gap: 12px; color: var(--fg-2); }
   .empty-plate { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 12px; padding: 48px 24px; }
   .pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
-  .drop-strip {
-    display: flex;
-    align-items: center;
-    padding: 14px 18px;
-    border: 1px dashed var(--line-strong);
-    border-radius: var(--radius-stage);
-    color: var(--fg-muted);
-  }
-  .drop-strip-left { display: flex; align-items: center; gap: 10px; font-size: var(--fs-sm); }
   .notice-box :global(.info-ic) { color: var(--info); flex: none; margin-top: 2px; }
 
   @media (max-width: 720px) {

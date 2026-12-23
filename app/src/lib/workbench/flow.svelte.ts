@@ -298,8 +298,6 @@ export class LiveFlow implements Flow {
   }
   pickFolder(): Promise<void> { return this.#pick('folder', () => this.wb.client.call('choose_folder', {})); }
   pickMap(zip: boolean): Promise<void> { return this.#pick('map', () => this.wb.client.call('choose_map', { zip })); }
-  /** The page never learns where a dropped folder is: the person points at it once more. */
-  drop(): Promise<void> { return this.pickFolder(); }
   async #pick(id: string, choose: () => Promise<string | null>): Promise<void> {
     if (this.#opening) return;
     this.#opening = id;

@@ -331,8 +331,6 @@ export interface Flow {
   pickFolder(): Promise<void>;
   /** A map's world folder, or the zip it is shared as. */
   pickMap(zip: boolean): Promise<void>;
-  /** What was dropped on the window. */
-  drop(paths: readonly string[]): Promise<void>;
   findPacks(): Promise<void>;
   setLauncherFolder(launcher: LauncherId, reset: boolean): Promise<void>;
 

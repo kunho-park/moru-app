@@ -20,7 +20,6 @@
     historyOpen?: boolean;
     previewUpdate?: UpdateView | null;
     showV20Notice?: boolean;
-    dropping?: boolean;
     chatSample?: { user: string; reply: string; run: ChatRun } | null;
     onOverlayChange?: (next: PageOverlay) => void;
     onChatToggle?: (open: boolean) => void;
@@ -44,7 +43,6 @@
     chatOpen = $bindable(false),
     historyOpen = $bindable(false),
     previewUpdate = null,
-    dropping = $bindable(false),
     onOverlayChange,
     onChatToggle,
     onHistoryToggle,
@@ -57,7 +55,6 @@
   let t = $derived(flowCopy(locale));
   let toastMessage = $state<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
-  let dragDepth = 0;
 
   $effect(() => {
     document.documentElement.lang = locale;
@@ -111,37 +108,18 @@
     }
   }
 
-  function onDragEnter(event: DragEvent) {
-    if (!event.dataTransfer?.types.includes('Files')) return;
-    dragDepth += 1;
-    dropping = true;
-  }
-
-  function onDragOver(event: DragEvent) {
+  /** A dropped file would open in place of the app. */
+  function refuseDrop(event: DragEvent) {
     if (!event.dataTransfer?.types.includes('Files')) return;
     event.preventDefault();
-  }
-
-  function onDragLeave() {
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) dropping = false;
-  }
-
-  function onDrop(event: DragEvent) {
-    event.preventDefault();
-    dragDepth = 0;
-    dropping = false;
-    const files = event.dataTransfer?.files;
-    if (!files?.length) return;
-    const paths = Array.from(files).map((file) => (file as File & { path?: string }).path || file.name).filter(Boolean);
-    if (paths.length) void flow.drop(paths);
+    event.dataTransfer.dropEffect = 'none';
   }
 </script>
 
 <svelte:window onkeydown={onKeydown} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="app-shell" ondragenter={onDragEnter} ondragover={onDragOver} ondragleave={onDragLeave} ondrop={onDrop}>
+<div class="app-shell" ondragover={refuseDrop} ondrop={refuseDrop}>
   <TopBar
     {flow}
     {wb}
@@ -157,15 +135,7 @@
     onPreviewInstall={() => showToast(t.v20BannerTitle)}
   />
 
-  {#if dropping}
-    <main class="stage-wrap is-centered">
-      <div class="drop-overlay" role="status">
-        <div class="emblem-box is-sage"><FolderDown size={28} strokeWidth={1.6} aria-hidden="true" /></div>
-        <h1 class="hero-title-sm">{t.dropOverlayTitle}</h1>
-        <p class="fact-line">{t.dropOverlaySub}</p>
-      </div>
-    </main>
-  {:else if overlay !== 'none' && overlayContent}
+  {#if overlay !== 'none' && overlayContent}
     <main class={['stage-wrap', { 'is-wide': overlay === 'review' || overlay === 'settings' || overlay === 'detail' }]}>
       {@render overlayContent(overlay)}
     </main>
@@ -192,19 +162,3 @@
     <div class="toast" role="status" aria-live="polite">{toastMessage}</div>
   {/if}
 </div>
-
-<style>
-  .drop-overlay {
-    min-height: 420px;
-    border: 2px dashed var(--sage);
-    border-radius: var(--radius-stage);
-    background: var(--sage-soft);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 14px;
-    padding: 40px;
-    text-align: center;
-  }
-</style>

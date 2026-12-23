@@ -797,6 +797,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
 
 struct Options {
     fixture: PathBuf,
+    keep: Option<PathBuf>,
     model_origin: Option<Url>,
     web_origin: Option<Url>,
     tool_files: Vec<PathBuf>,
@@ -804,11 +805,12 @@ struct Options {
 }
 
 fn options() -> Result<Options, String> {
-    let usage = "usage: moru-workbench-host <fixture-folder> [--model-origin http://127.0.0.1:PORT] [--web-origin http://127.0.0.1:PORT] [--tool-file relative-fixture-file]... [--interactive]";
+    let usage = "usage: moru-workbench-host <fixture-folder> [--keep <data-folder>] [--model-origin http://127.0.0.1:PORT] [--web-origin http://127.0.0.1:PORT] [--tool-file relative-fixture-file]... [--interactive]";
     let mut args = std::env::args_os().skip(1);
     let fixture = PathBuf::from(args.next().ok_or(usage)?);
     let mut out = Options {
         fixture,
+        keep: None,
         model_origin: None,
         web_origin: None,
         tool_files: Vec::new(),
@@ -819,6 +821,9 @@ fn options() -> Result<Options, String> {
     };
     while let Some(flag) = args.next() {
         match flag.to_str() {
+            Some("--keep") if out.keep.is_none() => {
+                out.keep = Some(PathBuf::from(args.next().ok_or(usage)?))
+            }
             Some("--model-origin") if out.model_origin.is_none() => {
                 out.model_origin = Some(origin(args.next())?)
             }
@@ -894,24 +899,24 @@ async fn run() -> Result<(), String> {
         .prefix("moru-workbench-qa-")
         .tempdir()
         .map_err(display)?;
-    if scratch
-        .path()
-        .canonicalize()
-        .map_err(display)?
-        .starts_with(&original)
-    {
-        return Err("The fixture cannot contain the QA host's temporary directory.".into());
+    // With `--keep` the next start finds the pack and the app's data as this one leaves them.
+    let root = opts.keep.as_deref().unwrap_or(scratch.path());
+    fs::create_dir_all(root).map_err(display)?;
+    if root.canonicalize().map_err(display)?.starts_with(&original) {
+        return Err("The fixture cannot contain the QA host's data folder.".into());
     }
-    let fixture_parent = scratch.path().join("fixture");
-    fs::create_dir(&fixture_parent).map_err(display)?;
+    let fixture_parent = root.join("fixture");
+    fs::create_dir_all(&fixture_parent).map_err(display)?;
     let fixture = fixture_parent.join(
         original
             .file_name()
             .ok_or("Choose a fixture folder, not a filesystem root.")?,
     );
-    copy_fixture(&original, &fixture, &mut (4 * 1024 * 1024 * 1024_u64))?;
+    if !fixture.exists() {
+        copy_fixture(&original, &fixture, &mut (4 * 1024 * 1024 * 1024_u64))?;
+    }
     let fixture = fixture.canonicalize().map_err(display)?;
-    let data = scratch.path().join("data");
+    let data = root.join("data");
     let exports = data.join("exports");
     fs::create_dir_all(&exports).map_err(display)?;
     let tool_files = opts

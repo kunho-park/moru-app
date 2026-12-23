@@ -27,6 +27,10 @@ name = "moru-workbench-host"
 path = "src/bin/host.rs"
 required-features = ["portable"]
 
+[[test]]
+name = "one_click"
+required-features = ["portable"]
+
 [dependencies]
 base64 = "0.23"
 dunce = "1.0.5"

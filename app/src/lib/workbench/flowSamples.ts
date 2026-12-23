@@ -179,7 +179,7 @@ function sample(step: Step, views: Views): Flow {
     step, runsWithoutWindow: true, connect: connected, packs: library, check: null, start: null, work: null, done: null, past, ...views,
     chatRun: () => null, deleteJob: wait,
     go: quiet, openJob: quiet, findAi: wait, useAi: wait, signIn: wait, cancelSignIn: quiet, saveKey: wait, later: quiet,
-    pickPack: wait, pickFolder: wait, pickMap: wait, drop: wait, findPacks: wait, setLauncherFolder: wait,
+    pickPack: wait, pickFolder: wait, pickMap: wait, findPacks: wait, setLauncherFolder: wait,
     cancelCheck: quiet, checkAgain: wait, takeShared: wait, translateAnyway: quiet,
     setLanguages: quiet, choose: quiet, setSlow: quiet, setApply: quiet, setShare: quiet, setScope: wait, setTone: wait, begin: wait,
     pause: wait, resume: wait, cancel: wait, setGoesOn: wait, setAtOnce: wait, fix: wait, resumeWith: wait,

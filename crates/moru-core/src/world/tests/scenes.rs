@@ -389,6 +389,30 @@ fn redstone_says_what_comes_after_what() {
 }
 
 #[test]
+fn a_test_before_java_1_13_is_told_as_the_command_it_is() {
+    let world = built(&chunk(
+        &[
+            ([5, 64, 5], "command_block[facing=up,conditional=false]"),
+            ([6, 64, 5], "comparator[facing=west,mode=compare]"),
+            ([7, 64, 5], "command_block[facing=up,conditional=false]"),
+        ],
+        &[
+            command(
+                [5, 64, 5],
+                true,
+                "execute @p[r=5] ~ ~ ~ testforblock ~ ~-1 ~ stone",
+            ),
+            command([7, 64, 5], false, "say On the path"),
+        ]
+        .join(","),
+    ));
+    let scan = scan(&world.root);
+    let (scene, ..) = met(&scan, "On the path");
+    let test = "Only if testforblock ~ ~-1 ~ stone.";
+    assert!(scene.about.contains(test), "{}", scene.about);
+}
+
+#[test]
 fn where_a_command_block_stands_is_not_where_it_looks() {
     let world = built(&chunk(
         &[

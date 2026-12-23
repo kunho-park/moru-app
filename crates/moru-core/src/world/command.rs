@@ -330,7 +330,7 @@ impl Visitor<'_> {
             }
             "testforblock" | "testforblocks" => {
                 self.asks(&Arguments {
-                    at: document.text.len(),
+                    at: args.document.text.len(),
                     ..args
                 });
                 if name == "testforblocks" {

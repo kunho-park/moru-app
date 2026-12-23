@@ -2811,6 +2811,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "simd_cesu8",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",

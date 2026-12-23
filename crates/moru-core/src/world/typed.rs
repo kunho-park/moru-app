@@ -168,7 +168,7 @@ pub(super) fn spelled(elements: &[Element]) -> Option<Spelled> {
         && single + empty >= 4
         && (wide || (single >= 2 && 3 * single >= empty));
     let longer = widest <= 2 && spaced && words > 0 && single + words >= 4;
-    if !(own || shorter || longer) {
+    if !(own || shorter || longer) || is_bar(&line) {
         return None;
     }
     let mut seen = HashSet::new();
@@ -181,6 +181,13 @@ pub(super) fn spelled(elements: &[Element]) -> Option<Spelled> {
     } else {
         Spelled::Line(signals)
     })
+}
+
+/// Whether a line is what a font draws a bar with, like `F2000000`.
+fn is_bar(line: &str) -> bool {
+    let mut letters = line.chars().filter(|c| c.is_alphabetic());
+    let first = letters.next();
+    letters.all(|c| Some(c) == first) && line.contains(char::is_numeric)
 }
 
 /// The line as a player reads it.

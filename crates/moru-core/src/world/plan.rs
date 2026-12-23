@@ -291,7 +291,7 @@ pub(super) fn prose(text: &str) -> bool {
     worded(text) && (words.count() > 1 || !text.is_ascii())
 }
 
-/// Whether a word looks like a name someone reads: `Froggit`, and neither
+/// Whether a word looks like a name someone reads: `Mossling`, and neither
 /// `intro` nor `SnowBlower`.
 fn is_named(word: &str) -> bool {
     let mut chars = word.chars();

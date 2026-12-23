@@ -300,6 +300,21 @@ fn commands_that_show_more_and_more_are_one_line() {
 }
 
 #[test]
+fn letters_that_draw_a_bar_are_no_line() {
+    let line = |letters: &str| {
+        format!(
+            "data modify storage p:x line set value {}",
+            spelled(&barred(letters))
+        )
+    };
+    let lines = ["FFFF200000", "0123456789", "Ooooh", "zzzz..."].map(line);
+    let world = small(3465, "1.20.1", "", &lines.join("\n"));
+    let own = rows(&scan(&world.root));
+    let own: Vec<&str> = own.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(own, ["Ooooh", "zzzz..."]);
+}
+
+#[test]
 fn a_line_pauses_where_its_translation_does() {
     // Each function waits before the next letter, and longer after a stop.
     let steps = [

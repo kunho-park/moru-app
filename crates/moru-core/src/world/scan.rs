@@ -484,6 +484,7 @@ impl Piece<'_> {
             });
         let (lane, role) = match self.kind {
             Kind::Player => (Lane::Commands, Role::Follows),
+            Kind::Storage => (Lane::Storage, Role::Shown),
             _ => (Lane::Commands, Role::Shown),
         };
         let mut visitor = Visitor::new(answers, version, lane, role);

@@ -798,8 +798,8 @@ fn a_name_no_one_ever_sees_is_no_work() {
         summon("marker", &(name("Door") + ",CustomNameVisible:1b")),
         summon("rabbit", &name("ball_2")),
         summon("rabbit", &name("ballTwo")),
-        format!("data merge entity @s {{{}}}", name("froggit")),
-        r#"data modify entity @s CustomName set value '"froggit"'"#.to_owned(),
+        format!("data merge entity @s {{{}}}", name("mossling")),
+        r#"data modify entity @s CustomName set value '"mossling"'"#.to_owned(),
     ];
     let world = small(3465, "1.20.1", "", &lines.join("\n"));
     let texts = rows(&scan(&world.root));
@@ -1836,11 +1836,11 @@ fn a_word_in_a_maps_data_follows_what_is_done_with_it() {
         (
             [
                 shown,
-                r#"execute if data entity @s data{name:"Froggit"} run say no"#,
+                r#"execute if data entity @s data{name:"Mossling"} run say no"#,
             ],
             stored,
         ),
-        ([shown, r#"kill @e[nbt={data:{name:"Froggit"}}]"#], stored),
+        ([shown, r#"kill @e[nbt={data:{name:"Mossling"}}]"#], stored),
         (
             [
                 shown,
@@ -1890,7 +1890,7 @@ execute if data storage p:x {typed:"F"} run say f"#,
             stored,
         ),
     ] {
-        let summon = r#"summon marker ~ ~ ~ {Tags:["mob"],data:{name:"Froggit",kind:"frog"}}"#;
+        let summon = r#"summon marker ~ ~ ~ {Tags:["mob"],data:{name:"Mossling",kind:"frog"}}"#;
         let function = format!("{summon}\n{}", commands.join("\n"));
         let world = small(3839, "1.20.6", "", &function);
         let folder = "datapacks/p/data/p/functions";
@@ -1900,37 +1900,55 @@ execute if data storage p:x {typed:"F"} run say f"#,
         );
         world.file(&format!("{folder}/h.mcfunction"), "$function p:mob/$(name)");
         let found = scan(&world.root);
-        let row = rows(&found).into_iter().find(|(_, text)| text == "Froggit");
+        let row = rows(&found)
+            .into_iter()
+            .find(|(_, text)| text == "Mossling");
         assert_eq!(row.is_some(), reason.is_none(), "{function}");
-        let told = left(&world).into_iter().find(|(text, _)| text == "Froggit");
+        let told = left(&world)
+            .into_iter()
+            .find(|(text, _)| text == "Mossling");
         assert_eq!(told.map(|(_, reason)| reason), reason, "{function}");
         let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
-            Some(if text == "Froggit" { "개구리" } else { text }.to_owned())
+            Some(
+                if text == "Mossling" {
+                    "이끼돌이"
+                } else {
+                    text
+                }
+                .to_owned(),
+            )
         });
         let written = std::fs::read_to_string(copy.path.join(function_path(3839))).unwrap();
         let expected = match reason {
-            None => function.replace("name:\"Froggit\"", "name:\"개구리\""),
+            None => function.replace("name:\"Mossling\"", "name:\"이끼돌이\""),
             Some(_) => function,
         };
         assert_eq!(written, expected);
     }
     // What a command finds an item by is no name, though one is called so.
-    let function = r#"give @s paper{kind:["Froggit"],display:{Name:'"Froggit"'}}
-execute as @a[nbt={SelectedItem:{tag:{kind:["Froggit"]}}}] run say ribbit"#;
+    let function = r#"give @s paper{kind:["Mossling"],display:{Name:'"Mossling"'}}
+execute as @a[nbt={SelectedItem:{tag:{kind:["Mossling"]}}}] run say ribbit"#;
     let world = small(3465, "1.20.1", "", function);
     let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
-        Some(if text == "Froggit" { "개구리" } else { text }.to_owned())
+        Some(
+            if text == "Mossling" {
+                "이끼돌이"
+            } else {
+                text
+            }
+            .to_owned(),
+        )
     });
     assert_eq!(
         std::fs::read_to_string(copy.path.join(function_path(3465))).unwrap(),
-        function.replace("'\"Froggit\"'", "'\"개구리\"'")
+        function.replace("'\"Mossling\"'", "'\"이끼돌이\"'")
     );
     // Nothing ever reads it.
     let world = small(
         3839,
         "1.20.6",
         "",
-        r#"summon marker ~ ~ ~ {data:{name:"Froggit"}}"#,
+        r#"summon marker ~ ~ ~ {data:{name:"Mossling"}}"#,
     );
     assert_eq!((rows(&scan(&world.root)), left(&world)), (vec![], vec![]));
     // An item is named after it.
@@ -1938,7 +1956,7 @@ execute as @a[nbt={SelectedItem:{tag:{kind:["Froggit"]}}}] run say ribbit"#;
         "datapacks/p/data/p/item_modifiers/name.json",
         r#"{"function":"set_name","name":{"nbt":"data.name","entity":"@e[tag=mob]"}}"#,
     );
-    assert_eq!(rows(&scan(&world.root))[0].1, "Froggit");
+    assert_eq!(rows(&scan(&world.root))[0].1, "Mossling");
 }
 
 #[test]

@@ -1086,7 +1086,7 @@ fn a_sign_is_one_sentence_broken_to_fit_its_board() {
             "성 안에 사는 무서운 용을\n언제나 조심하세요 모두"
         )
         .0,
-        ["", "성 안에 사는 무서운", "용을 언제나", "조심하세요 모두"]
+        ["", "성 안에 사는 무서운", "용을 언제나 조심하세요", "모두"]
     );
     // A rule drawn around it stays around it.
     assert_eq!(
@@ -1101,13 +1101,13 @@ fn a_sign_is_one_sentence_broken_to_fit_its_board() {
     assert_eq!(
         sign_with(
             ["=====", "Keep out", "please", "====="],
-            "=====\n절대로 이 안에\n들어오지 마세요 여러분\n====="
+            "=====\n절대로 이 안에 들어오지\n마세요 여러분 모두\n====="
         )
         .0,
         [
             "=====",
-            "절대로 이 안에 들어",
-            "오지 마세요 여러분",
+            "절대로 이 안에 들어오",
+            "지 마세요 여러분 모두",
             "====="
         ]
     );
@@ -1169,7 +1169,7 @@ fn a_sign_a_command_gives_two_lines_has_room_for_two() {
 fn a_signs_room_depends_on_its_letters_and_its_age() {
     let signs = "level.dat!/signs/overworld";
     let too_long = Some(super::Refusal::SignTooLong { lines: 4 });
-    // Forty syllables fill a sign, and a bold one holds fewer.
+    // Eleven syllables fill a line, and a bold one holds fewer.
     let world = small(
         3465,
         "1.20.1",
@@ -1180,15 +1180,23 @@ fn a_signs_room_depends_on_its_letters_and_its_age() {
         listed(&rows(&scan(&world.root))),
         [("signs/overworld#1_1_1.bold_front", "Keep out")]
     );
-    let forty = "가나다라마바사아자차".repeat(4);
-    assert_eq!(
-        super::refusal(signs, "1_1_1.front", "Keep out", &forty),
-        None
-    );
-    assert_eq!(
-        super::refusal(signs, "1_1_1.bold_front", "Keep out", &forty),
-        too_long
-    );
+    for (line, plain, bold) in [
+        ("가나다라마바사아자차", None, None),
+        ("가나다라마바사아자차카", None, too_long),
+        ("가나다라마바사아자차카타", too_long, too_long),
+        // Thai and Arabic letters are narrow, those of Hindi are not.
+        ("ยินดีต้อนรับนักเดินทาง", None, too_long),
+        ("مرحبابالمسافرينالكرام", None, None),
+        ("नमस्तेयात्रियों", too_long, too_long),
+    ] {
+        for (key, why) in [("1_1_1.front", plain), ("1_1_1.bold_front", bold)] {
+            assert_eq!(
+                super::refusal(signs, key, "Keep out", &line.repeat(4)),
+                why,
+                "{key} {line}"
+            );
+        }
+    }
 
     // Java 1.7 cut a line after 15 characters, however narrow they are.
     let old = |version| {
@@ -1393,10 +1401,10 @@ fn marks_stay_and_words_go_where_there_is_room_for_them() {
             ("signs/overworld#1_1_1.front.styled", "Press <2>Start\nnow"),
         ]
     );
-    let half = "가나다라마바사아자차카타".repeat(8);
+    let half = "가나다라마바사아자차카타".repeat(9);
     let long = |key: &str, text: &str| {
         Some(match key {
-            "1_1_1.front.styled" => "지금 바로 <2>시작 단추를\n눌러요".to_owned(),
+            "1_1_1.front.styled" => "지금 바로 <2>시작 단추를 꼭\n눌러요".to_owned(),
             "t.page.1.styled" => format!("{half}<2>{half}"),
             _ => text.to_owned(),
         })
@@ -1566,13 +1574,23 @@ fn a_maps_own_marks_stay_on_the_lines_without_any() {
 #[test]
 fn a_page_or_a_title_past_its_room_is_refused() {
     let books = "level.dat!/books";
-    let page = "가나다라마바사아자차카타".repeat(14);
+    let page = "가나다라마바사아자차카타파하".repeat(14);
     assert_eq!(
         super::refusal(books, "diary.page.1", "Day one", &page),
         None
     );
     assert_eq!(
         super::refusal(books, "diary.page.1", "Day one", &format!("{page}끝")),
+        Some(super::Refusal::PageTooLong)
+    );
+    // The game ends a line at its last space, though Han may break anywhere.
+    let lines = format!("一 {} ", "漢".repeat(12));
+    assert_eq!(
+        super::refusal(books, "diary.page.1", "Day one", &lines.repeat(7)),
+        None
+    );
+    assert_eq!(
+        super::refusal(books, "diary.page.1", "Day one", &lines.repeat(8)),
         Some(super::Refusal::PageTooLong)
     );
     assert_eq!(

@@ -4,6 +4,8 @@
 //! the end, where the moru.gg link sits, so the description is trimmed from
 //! the front instead.
 
+use crate::font::advance;
+
 /// The client's wrap width.
 pub const LINE_WIDTH: usize = 157;
 /// The wrap width once the pack list shows a scrollbar (1.21.11+).
@@ -69,44 +71,6 @@ pub fn default_description(target_locale: &str, version: Option<&str>) -> String
     text
 }
 
-/// Advance width of one character in the default font, the 1px gap
-/// included.
-pub fn char_advance(c: char) -> usize {
-    match c {
-        '\u{2014}' => return 9,
-        '\u{2013}' => return 7,
-        '\u{2026}' => return 8,
-        '\u{B7}' => return 2,
-        '!' | '\'' | ',' | '.' | ':' | ';' | 'i' | '|' => return 2,
-        '`' | 'l' => return 3,
-        '"' | '(' | ')' | '*' | 'I' | '[' | ']' | 't' | '{' | '}' | ' ' => return 4,
-        '<' | '>' | 'f' | 'k' => return 5,
-        '@' | '~' => return 7,
-        _ => {}
-    }
-    let code = u32::from(c);
-    if (0xAC00..0xD7B0).contains(&code) {
-        return 8;
-    }
-    const WIDE: [(u32, u32); 8] = [
-        (0x1100, 0x11FF),
-        (0x3001, 0x30FF),
-        (0x3130, 0x318F),
-        (0x3200, 0x9FFF),
-        (0xA960, 0xA97F),
-        (0xD7B0, 0xD7FF),
-        (0xF900, 0xFAFF),
-        (0xFF01, 0xFF5E),
-    ];
-    if WIDE.iter().any(|&(low, high)| (low..=high).contains(&code)) {
-        return 9;
-    }
-    if code == 0x200C {
-        return 0;
-    }
-    6
-}
-
 /// Rendered width, `§x` formatting pairs skipped.
 pub fn text_width(text: &str) -> usize {
     let chars: Vec<char> = text.chars().collect();
@@ -117,7 +81,7 @@ pub fn text_width(text: &str) -> usize {
             index += 2;
             continue;
         }
-        total += char_advance(chars[index]);
+        total += advance(chars[index]) as usize;
         index += 1;
     }
     total
@@ -146,7 +110,7 @@ pub fn visual_lines(text: &str, width: usize) -> Vec<String> {
             index += 2;
             continue;
         }
-        let advance = char_advance(c);
+        let advance = advance(c) as usize;
         if current_width + advance > width && !current.is_empty() {
             match break_at {
                 Some(at) => {

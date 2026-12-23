@@ -24,6 +24,8 @@ export type PackFacts = {
   path: string;
   /** A Minecraft map, not a modpack. */
   map: boolean;
+  /** It came in one file: there is no game to put it into, and this many of its mods are only named there. */
+  zip?: { missingMods: number } | null;
 };
 
 /** Whose account the calls go to. `organization`: it gets the bill, and `account` is its name. */
@@ -164,9 +166,9 @@ export type StartView = {
   offers: Offer[] | null;
   chosen: Preset;
   slow: boolean;
-  /** Into the game; a map always gets its translated copy. */
-  apply: boolean;
-  /** To moru.gg. Null where that cannot be: the example, or a site that is not set. */
+  /** Into the game; a map always gets its translated copy. Null where there is no game: a pack that came in one file. */
+  apply: boolean | null;
+  /** To moru.gg. Null where that cannot be: the example, a pack without its mods, or a site that is not set. */
   share: boolean | null;
   speech: SpeechLevel;
   terms: TermStyle;
@@ -270,6 +272,8 @@ export type DoneView = {
   job: JobCard;
   /** Into the game, or a map's copy. */
   place: FollowUp;
+  /** It was in the game, and the person took it out. */
+  takenOut: boolean;
   share: FollowUp & { url: string | null; anonymous: boolean };
   /** What was put into the game: null for a map or before it is there. `worlds`: how many got the datapack. */
   applied: { language: string | null; resourcePack: string | null; manualDatapack: boolean } | null;
@@ -324,6 +328,12 @@ export interface Flow {
   readonly step: Step;
   /** The app keeps working with its window closed. Without it the window has to stay open. */
   readonly runsWithoutWindow: boolean;
+  /** A folder or a file can be dropped on the window. */
+  readonly takesDrops: boolean;
+  /** Something is held over the window, or what was let go is being opened. */
+  readonly dropping: 'over' | 'opening' | null;
+  /** Goes up when something was opened from outside the screens: what lies over them gives way. */
+  readonly calls: number;
   readonly connect: ConnectView;
   readonly packs: PacksView;
   readonly check: CheckView | null;

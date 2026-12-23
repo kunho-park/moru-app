@@ -24,7 +24,7 @@ use crate::{Environment, FolderPurpose, Settings, Shell, ToolPickKind};
 struct NoDialogs;
 
 impl Shell for NoDialogs {
-    fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         unreachable!("proposals pick no folder")
     }
 

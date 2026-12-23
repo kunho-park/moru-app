@@ -174,7 +174,7 @@ const others: WorkView['others'] = [
 
 const followed = (over: Partial<FollowUp> = {}): FollowUp => ({ state: 'done', hold: null, at: null, problem: null, ...over });
 const done: DoneView = {
-  job: finished, place: followed(), share: { ...followed(), url: site.url, anonymous: true },
+  job: finished, place: followed(), takenOut: false, share: { ...followed(), url: site.url, anonymous: true },
   applied: { language: 'ko_kr', resourcePack: 'moru-ko_kr.zip', manualDatapack: false }, restart: false, copy: null, takenFrom: null, planUse: [],
   samples: [
     { file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.12.desc', kind: 'quests',
@@ -198,7 +198,7 @@ const leftOver = {
   retry: { cost: paid(0.001, 0.01), running: null, fixed: null, problem: null },
 };
 
-type Views = Partial<Pick<Flow, 'connect' | 'packs' | 'check' | 'start' | 'work' | 'done' | 'past' | 'runsWithoutWindow'>>;
+type Views = Partial<Pick<Flow, 'connect' | 'packs' | 'check' | 'start' | 'work' | 'done' | 'past' | 'runsWithoutWindow' | 'dropping'>>;
 const connected: ConnectView = { found: [claude], using: 'claude-code', signIn: null, trying: null };
 const past = [card(), card({ id: 'job-sky', pack: packs[1]!, status: 'waiting', progress: 0.68, resumesAt: now + 40 * minute }),
   { ...finished, id: 'job-astral', pack: packs[3]!, changedAt: now - day },
@@ -209,7 +209,7 @@ function sample(step: Step, views: Views): Flow {
   const quiet = () => {};
   const wait = async () => {};
   return {
-    step, runsWithoutWindow: true, connect: connected, packs: library, check: null, start: null, work: null, done: null, past, ...views,
+    step, runsWithoutWindow: true, takesDrops: true, dropping: null, calls: 0, connect: connected, packs: library, check: null, start: null, work: null, done: null, past, ...views,
     chatRun: () => null, deleteJob: wait, translateRest: wait,
     go: quiet, openJob: quiet, findAi: wait, useAi: wait, signIn: wait, cancelSignIn: quiet, saveKey: wait, later: quiet,
     pickPack: wait, pickFolder: wait, pickMap: wait, findPacks: wait, setLauncherFolder: wait,
@@ -244,6 +244,8 @@ export const flowSamples = {
   '1-loading': sample('packs', { packs: { ...library, loading: true, packs: [] }, past: [] }),
   '1-home': sample('packs', {}),
   '1-active-job': sample('packs', { packs: { ...library, pinned: [card(), { ...finished, id: 'job-sky', pack: packs[1]!, unseen: true }] } }),
+  '1-drop': sample('packs', { dropping: 'over' }),
+  '1-drop-opening': sample('packs', { dropping: 'opening', packs: { ...library, opening: 'drop' } }),
   '1-empty': sample('packs', { packs: { ...library, packs: [] }, past: [] }),
   '1-unreadable': sample('packs', { packs: {
     ...library, packs: packs.filter(pack => pack.launcher !== 'curseforge'),
@@ -272,6 +274,7 @@ export const flowSamples = {
   '3-start-local': started({ offers: priced([[30, 45], [60, 90], [120, 180]], [nothing, nothing, nothing]) }),
   '3-start-unpriced': started({ offers: [offer('balanced', null, { ...paid(0, 0), usd: null, capUsd: null, unpriced: 'custom/my-model' })] }),
   '3-start-updated': started({ lines: 1840, kept: 92280, keptFrom: [{ kind: 'job', version: '2.40', rows: 92280 }] }),
+  '3-start-zip': started({ pack: { ...packs[0]!, launcher: null, zip: { missingMods: 212 } }, apply: null, share: null }),
   '3-start-unreadable': started({ unreadable: ['mods/broken-lib-1.2.jar', 'kubejs/client_scripts/hud.js'] }),
   '3-start-map': started({
     pack: ruins, lines: 664, existing: 0, kinds: [{ kind: 'world', files: 5, lines: 664 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
@@ -343,6 +346,8 @@ export const flowSamples = {
   '5-done-not-in-game': ended({
     place: followed({ state: 'failed', problem: { code: 'apply', detail: 'options.txt could not be written' } }), applied: null, job: { ...finished, applied: false },
   }),
-  '5-done-taken-out': ended({ place: followed({ state: 'off' }), applied: null, job: { ...finished, applied: false } }),
+  '5-done-zip': ended({ place: followed({ state: 'off' }), applied: null, play: null,
+    job: { ...finished, applied: false, pack: { ...finished.pack, launcher: null, zip: { missingMods: 0 } } } }),
+  '5-done-taken-out': ended({ place: followed({ state: 'off' }), takenOut: true, applied: null, job: { ...finished, applied: false } }),
   '5-done-2.0': ended({ quality: null, unreviewed: true, reviewCost: paid(0.14, 0.2) }),
 } satisfies Record<string, Flow>;

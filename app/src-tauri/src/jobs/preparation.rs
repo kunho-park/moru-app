@@ -70,13 +70,16 @@ impl Workbench {
             let crew = this
                 .run_crew(&settings, settings.preset)
                 .ok_or("ai-missing: Choose the AI that translates first.")?;
-            let map = selection.metadata.map;
+            let (map, zip) = (selection.metadata.map, selection.metadata.zip);
             let options = JobOptions {
                 map,
                 scope: order.scope.clone().map(Scope::normalized),
-                apply: settings.auto_apply && !selection.is_example,
+                // Out of a file there is no game it belongs to, and half a
+                // pack is not shared as the whole of it.
+                apply: settings.auto_apply && !selection.is_example && zip.is_none(),
                 auto_publish: settings.auto_upload
                     && !selection.is_example
+                    && zip.is_none_or(|zip| zip.missing_mods == 0)
                     && this.web_origin().is_some(),
                 ..crew.options(&settings, order.slow)
             };
@@ -169,8 +172,9 @@ impl Workbench {
                 }
                 options.scope = Some(scope);
             }
-            options.apply = order.apply.unwrap_or(options.apply);
-            options.auto_publish = share;
+            let zip = this.zip_of(Path::new(&job.record.modpack));
+            options.apply = order.apply.unwrap_or(options.apply) && zip.is_none();
+            options.auto_publish = share && zip.is_none_or(|zip| zip.missing_mods == 0);
             if review {
                 this.review_with(&this.settings(), order.preset, &mut job.record)?;
             }

@@ -175,7 +175,7 @@ mod tests {
         fn confirm(&self, title: &str, _: &str) -> Result<bool, String> {
             panic!("asked natively: {title}")
         }
-        fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+        fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
             unreachable!()
         }
         fn pick_tool_path(&self, _: ToolPickKind, _: &str) -> Result<Option<PathBuf>, String> {

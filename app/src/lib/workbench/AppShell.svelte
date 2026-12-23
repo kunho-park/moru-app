@@ -1,11 +1,12 @@
 <script lang="ts">
   import { FolderDown } from '@lucide/svelte';
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import type { ChatRun, Flow, JobCard } from './flow';
   import { flowCopy } from './flowCopy';
   import type { Locale, UpdateView } from './ipc';
   import type { WorkbenchState } from './state.svelte';
   import type { ThemePreference } from './theme.svelte';
+  import DropArea from './DropArea.svelte';
   import TopBar, { type PageOverlay } from './TopBar.svelte';
   import type { Snippet } from 'svelte';
 
@@ -68,6 +69,11 @@
   }
 
   onDestroy(() => clearTimeout(toastTimer));
+
+  $effect(() => {
+    if (!flow.calls) return;
+    untrack(() => { setOverlay('none'); setChat(false); setHistory(false); });
+  });
 
   function setOverlay(next: PageOverlay) {
     overlay = next;
@@ -157,6 +163,8 @@
   {#if modalContent}
     {@render modalContent()}
   {/if}
+
+  <DropArea {flow} {locale} />
 
   {#if toastMessage}
     <div class="toast" role="status" aria-live="polite">{toastMessage}</div>

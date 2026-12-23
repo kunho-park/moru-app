@@ -22,7 +22,7 @@ struct NoPrompts {
 }
 
 impl Shell for NoPrompts {
-    fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         panic!("applying never picks a folder")
     }
     fn pick_tool_path(&self, _: ToolPickKind, _: &str) -> Result<Option<PathBuf>, String> {

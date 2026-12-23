@@ -18,7 +18,7 @@ use crate::{Environment, FolderPurpose, Shell, ToolPickKind, lock};
 struct Browser(Mutex<Vec<Url>>);
 
 impl Shell for Browser {
-    fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         unreachable!("a lookup never picks a folder")
     }
 

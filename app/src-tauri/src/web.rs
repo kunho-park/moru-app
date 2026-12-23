@@ -666,6 +666,10 @@ impl Workbench {
         if job.record.state != JobState::Completed {
             return Err("Only completed jobs can be published.".into());
         }
+        let zip = self.zip_of(Path::new(&job.record.modpack));
+        if zip.is_some_and(|zip| zip.missing_mods > 0) {
+            return Err("share-part: The ZIP of this pack left out its mods.".into());
+        }
         Ok(())
     }
 

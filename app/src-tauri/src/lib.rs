@@ -12,6 +12,7 @@ mod locations;
 mod logs;
 mod maps;
 mod models;
+mod opening;
 mod picture_models;
 mod pictures;
 mod play;
@@ -64,6 +65,7 @@ pub use models::{
     AiConnection, AiKind, AiState, CatalogEntry, Connections, ModelPair, PresetChoice,
     PresetResult, Role,
 };
+pub use opening::{DropEvent, FromZip};
 pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 pub use play::Play;
 use preferences::Preferences;
@@ -102,11 +104,11 @@ pub const fn bundled() -> bool {
 #[derive(Clone, Copy)]
 pub enum FolderPurpose {
     Modpack,
-    /// A Minecraft world folder to translate; the dialog's title.
-    Map(&'static str),
+    /// A Minecraft world folder to translate.
+    Map,
     Export,
-    /// Where the translated copy of a map goes; the dialog's title.
-    MapCopy(&'static str),
+    /// Where the translated copy of a map goes.
+    MapCopy,
     LauncherRoot(LauncherId),
 }
 
@@ -124,7 +126,7 @@ pub enum ToolPickKind {
     OutputFolder,
     SaveFile,
     /// The zip a map is shared as.
-    MapZip,
+    Zip,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -180,7 +182,7 @@ impl ProviderPage {
 
 /// Trusted shell operations, never supplied by command input.
 pub trait Shell: Send + Sync + 'static {
-    fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String>;
+    fn pick_folder(&self, purpose: FolderPurpose, title: &str) -> Result<Option<PathBuf>, String>;
     fn pick_tool_path(&self, kind: ToolPickKind, title: &str) -> Result<Option<PathBuf>, String>;
     fn confirm(&self, title: &str, message: &str) -> Result<bool, String>;
     fn open_browser(&self, url: &Url) -> Result<(), String>;
@@ -352,6 +354,8 @@ pub struct WorkspaceState {
     account: Option<Account>,
     /// Whether jobs go on with the window closed.
     runs_without_window: bool,
+    /// Whether the window hears of what is dropped on it.
+    takes_drops: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -433,6 +437,9 @@ struct Inner {
     logs: logs::Logs,
     /// Held while a job is made, so two clicks make one.
     starting: Mutex<()>,
+    /// Held while a pack is laid out of its file.
+    unpacking: Mutex<()>,
+    drops: opening::Drops,
     launcher_gate: Mutex<launchers::MetadataCache>,
     pictures: Mutex<pictures::PictureDesk>,
     local_account: Mutex<Option<(Account, DesktopToken)>>,
@@ -520,6 +527,8 @@ impl Workbench {
             keeper: Default::default(),
             finishing: Default::default(),
             starting: Mutex::new(()),
+            unpacking: Mutex::new(()),
+            drops: Default::default(),
             launcher_gate: Mutex::new(Default::default()),
             pictures: Mutex::new(Default::default()),
             local_account: Mutex::new(None),
@@ -587,7 +596,8 @@ impl Workbench {
                 selected_is_example: selection.is_some_and(|item| item.is_example),
                 settings: this.settings(),
                 account: this.cached_account()?,
-                runs_without_window: false,
+                runs_without_window: !this.0.environment.portable(),
+                takes_drops: !this.0.environment.portable(),
             })
         })
         .await
@@ -753,22 +763,7 @@ impl Workbench {
             return Ok(None);
         };
         let this = self.clone();
-        blocking(move || {
-            let path = moru_cli::desktop_inputs::directory(&path)?;
-            let is_example = match &this.0.environment {
-                Environment::Native { example } => example
-                    .canonicalize()
-                    .is_ok_and(|root| path.starts_with(root)),
-                Environment::Portable { fixture, .. } => {
-                    if path != *fixture {
-                        return Err("The QA host can only open its configured fixture.".into());
-                    }
-                    false
-                }
-            };
-            this.select(path, is_example).map(Some)
-        })
-        .await
+        blocking(move || this.open_path(&path).map(Some)).await
     }
 
     pub async fn choose_example(&self) -> Result<String, String> {
@@ -796,7 +791,10 @@ impl Workbench {
             .ok_or("The folder path must be valid Unicode.")?
             .to_owned();
         let grant = locations::DirectoryGrant::source(&path)?;
-        let metadata = metadata.unwrap_or_else(|| grant.metadata());
+        let metadata = InstanceMetadata {
+            zip: self.zip_of(&path),
+            ..metadata.unwrap_or_else(|| grant.metadata())
+        };
         *lock(&self.0.selected) = Some(Selection {
             path,
             is_example,
@@ -920,13 +918,23 @@ impl Workbench {
         if job.record.id != id {
             return Err("The job record does not match its ID.".into());
         }
-        if let Environment::Portable { fixture, .. } = &self.0.environment
-            && Path::new(&job.record.modpack) != fixture
-            && !self.portable_launcher_instance(Path::new(&job.record.modpack))
-        {
+        if !self.may_read(Path::new(&job.record.modpack)) {
             return Err("The job did not use the configured QA fixture.".into());
         }
         Ok(job)
+    }
+
+    /// Whether a pack is this host's to read: the QA host has its fixture and
+    /// what came out of it.
+    fn may_read(&self, pack: &Path) -> bool {
+        match &self.0.environment {
+            Environment::Native { .. } => true,
+            Environment::Portable { fixture, .. } => {
+                pack == fixture
+                    || self.portable_launcher_instance(pack)
+                    || self.zip_of(pack).is_some()
+            }
+        }
     }
 
     fn view(&self, job: &JobDir, show_interrupted: bool) -> Result<Job, String> {
@@ -1150,10 +1158,42 @@ impl Workbench {
             .clone()
             .try_lock_owned()
             .map_err(|_| "Another native dialog is open.")?;
+        let title = self.title(match purpose {
+            FolderPurpose::Modpack => [
+                "모드팩 폴더 선택",
+                "Choose a modpack folder",
+                "Modpack のフォルダーを選択",
+                "选择整合包文件夹",
+            ],
+            FolderPurpose::Map => [
+                "번역할 맵의 월드 폴더 선택",
+                "Choose a map's world folder",
+                "マップのワールドフォルダーを選択",
+                "选择地图的世界文件夹",
+            ],
+            FolderPurpose::Export => [
+                "저장할 폴더 선택",
+                "Choose where to save",
+                "保存先のフォルダーを選択",
+                "选择保存位置",
+            ],
+            FolderPurpose::MapCopy => [
+                "번역한 맵을 저장할 폴더 선택",
+                "Choose where to save the translated map",
+                "翻訳したマップの保存先を選択",
+                "选择译后地图的保存位置",
+            ],
+            FolderPurpose::LauncherRoot(_) => [
+                "런처의 인스턴스 폴더 선택",
+                "Choose the launcher's instances folder",
+                "ランチャーのインスタンスフォルダーを選択",
+                "选择启动器的实例文件夹",
+            ],
+        });
         let shell = self.0.shell.clone();
         blocking(move || {
             let _gate = gate;
-            shell.pick_folder(purpose)
+            shell.pick_folder(purpose, title)
         })
         .await
     }

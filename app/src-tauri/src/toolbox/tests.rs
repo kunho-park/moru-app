@@ -291,7 +291,7 @@ fn scan_cache_is_reused_without_pruning_unrelated_data() {
 
 struct NoShell;
 impl Shell for NoShell {
-    fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         panic!("fixture did not invoke a picker");
     }
 
@@ -385,7 +385,7 @@ fn portable_glossary_sync_never_selects_an_ambient_origin() {
 struct Answer(AtomicBool, Mutex<Vec<String>>);
 
 impl Shell for Answer {
-    fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         panic!("fixture did not invoke a picker");
     }
 

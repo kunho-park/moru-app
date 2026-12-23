@@ -10,6 +10,7 @@
   import { mapSources, unreadableChunks } from './mapCopy';
   import PackAvatar from './PackAvatar.svelte';
   import RawError from './RawError.svelte';
+  import ZipNote from './ZipNote.svelte';
   import { kindRows, pickKind, pickUnit, unitName, unitRows } from './scope';
   import { settingsCopy } from './settingsCopy';
 
@@ -136,6 +137,8 @@
           {/if}
         </ul>
 
+        {#if start.pack.zip?.missingMods}<ZipNote missing={start.pack.zip.missingMods} {locale} />{/if}
+
         {#if start.unreadable.length > 0}
           <details class="unreadable-box">
             <summary><TriangleAlert size={15} class="warning-text" aria-hidden="true" />{fmt(t.factUnreadable, { n: num.format(start.unreadable.length) })}</summary>
@@ -244,15 +247,17 @@
             </div>
           {/if}
 
-          <div class="switch-row">
-            <div class="switch-info">
-              <span class="switch-label">{start.map ? t.switchApplyMapLabel : t.switchApply}</span>
-              <span class="switch-meta">{start.map ? t.switchApplyMapMeta : t.switchApplyMeta}</span>
+          {#if start.apply !== null}
+            <div class="switch-row">
+              <div class="switch-info">
+                <span class="switch-label">{start.map ? t.switchApplyMapLabel : t.switchApply}</span>
+                <span class="switch-meta">{start.map ? t.switchApplyMapMeta : t.switchApplyMeta}</span>
+              </div>
+              <button type="button" class="switch-btn" role="switch" aria-label={start.map ? t.switchApplyMapLabel : t.switchApply}
+                aria-checked={start.map ? true : start.apply} disabled={Boolean(start.map)}
+                onclick={() => flow.setApply(!start.apply)}></button>
             </div>
-            <button type="button" class="switch-btn" role="switch" aria-label={start.map ? t.switchApplyMapLabel : t.switchApply}
-              aria-checked={start.map ? true : start.apply} disabled={Boolean(start.map)}
-              onclick={() => flow.setApply(!start.apply)}></button>
-          </div>
+          {/if}
 
           {#if start.share !== null}
             <div class="switch-row">

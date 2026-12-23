@@ -10,7 +10,7 @@
     "allow-workspace-state", "allow-choose-folder", "allow-choose-example", "allow-scan-selected",
     "allow-list-launchers", "allow-choose-launcher-root", "allow-select-launcher-instance",
     "allow-picture-list", "allow-picture-open", "allow-picture-analyze", "allow-picture-preview", "allow-picture-save",
-    "allow-choose-map", "allow-export-map",
+    "allow-choose-map", "allow-open-dropped", "allow-export-map",
     "allow-chatgpt-account", "allow-chatgpt-profiles", "allow-chatgpt-login", "allow-chatgpt-cancel", "allow-chatgpt-logout", "allow-open-provider-page",
     "allow-codex-account", "allow-codex-login", "allow-codex-cancel", "allow-codex-logout",
     "allow-claude-account", "allow-claude-login", "allow-claude-cancel", "allow-claude-choose",
@@ -30,6 +30,6 @@
     "allow-chat-reply", "allow-chat-cancel", "allow-update-watch", "allow-update-install",
     "allow-scope-preview", "allow-job-scope", "allow-set-job-scope", "allow-set-auto-resume",
     "allow-cancel-scan", "allow-shared-packs", "allow-take-existing", "allow-review-job", "allow-job-quote", "allow-job-ais", "allow-review-places", "allow-job-facts", "allow-job-samples", "allow-retranslate-quote", "allow-take-step", "allow-relocate-job", "allow-shared-map", "allow-take-map",
-    "allow-ai-connections", "allow-use-ai", "allow-play-options", "allow-play", "allow-storage", "allow-clear-cache", "allow-open-data-folder", "allow-open-logs", "allow-watch-jobs"
+    "allow-ai-connections", "allow-use-ai", "allow-play-options", "allow-play", "allow-storage", "allow-clear-cache", "allow-open-data-folder", "allow-open-logs", "allow-watch-jobs", "allow-watch-drops"
   ]
 }

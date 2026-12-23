@@ -671,3 +671,17 @@ async fn a_window_that_opens_late_hears_what_the_run_said() {
     assert_eq!(lock(&late).last().unwrap()["event"], "done");
     assert_ne!(lock(&first).last().unwrap()["event"], "done");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_window_leaves_what_goes_on_by_itself_and_says_so_once() {
+    let paused = Paused::by(THREE_HOURS).await;
+    let (wb, id) = (&paused.wb, &paused.id);
+    // It waits a limit out.
+    assert_eq!(wb.at_work().as_ref(), Some(id));
+    wb.tell_background(id);
+    wb.tell_background(id);
+    assert_eq!(lock(&paused.told).len(), 1);
+    // One that is told not to go on is nothing to stay for.
+    wb.set_auto_resume(id.clone(), Some(false)).await.unwrap();
+    assert_eq!(wb.at_work(), None);
+}

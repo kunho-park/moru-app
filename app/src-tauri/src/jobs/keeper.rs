@@ -53,6 +53,8 @@ pub enum JobsEvent<'a> {
     /// A file of the translation is where it is used: in the game, or in a
     /// map's copy.
     Placed { id: &'a str, file: &'a str },
+    /// The person asked to see the job from outside the window.
+    Open { id: &'a str },
 }
 
 pub(crate) struct Keeper {
@@ -486,6 +488,27 @@ impl Workbench {
     }
 
     /// Tell the window how the job stands now.
+    /// Show the job in the window: a notification about it was clicked.
+    pub fn open_in_window(&self, id: &str) {
+        self.0.keeper.tell(JobsEvent::Open { id });
+    }
+
+    /// The first job that still goes on by itself: it runs, waits for its
+    /// turn or out a limit, or its translation goes into the game once that
+    /// is closed.
+    pub fn at_work(&self) -> Option<String> {
+        self.job_ids().into_iter().find(|id| {
+            let Ok(job) = self.open_job(id) else {
+                return false;
+            };
+            match self.now(&job).0 {
+                Now::Running | Now::Queued | Now::Waiting { .. } => true,
+                Now::Done => self.places_soon(&job),
+                _ => false,
+            }
+        })
+    }
+
     pub(crate) fn placed(&self, job: &JobDir, file: &str) {
         let id = &job.record.id;
         self.0.keeper.tell(JobsEvent::Placed { id, file });
@@ -593,7 +616,7 @@ impl Workbench {
             .collect()
     }
 
-    pub(super) fn job_ids(&self) -> Vec<String> {
+    pub(crate) fn job_ids(&self) -> Vec<String> {
         fs::read_dir(self.jobs_dir()).map_or_else(
             |_| Vec::new(),
             |entries| {

@@ -759,7 +759,7 @@ mod tests {
 
 #[cfg(test)]
 #[path = "jobs/map_tests.rs"]
-mod map_tests;
+pub(crate) mod map_tests;
 #[cfg(test)]
 #[path = "jobs/privacy_tests.rs"]
 mod privacy_tests;

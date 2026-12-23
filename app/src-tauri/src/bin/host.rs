@@ -35,10 +35,10 @@ struct FixtureShell {
 }
 
 impl Shell for FixtureShell {
-    fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, purpose: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         let path = match purpose {
-            FolderPurpose::Modpack | FolderPurpose::Map(_) => &self.fixture,
-            FolderPurpose::Export | FolderPurpose::MapCopy(_) => &self.exports,
+            FolderPurpose::Modpack | FolderPurpose::Map => &self.fixture,
+            FolderPurpose::Export | FolderPurpose::MapCopy => &self.exports,
             FolderPurpose::LauncherRoot(id) => {
                 let root = self.fixture.join("launchers/custom").join(id.as_str());
                 return Ok(root.is_dir().then_some(root));
@@ -51,7 +51,7 @@ impl Shell for FixtureShell {
         Ok(match kind {
             ToolPickKind::Folder => Some(self.fixture.clone()),
             ToolPickKind::OutputFolder => Some(self.exports.clone()),
-            ToolPickKind::File | ToolPickKind::MapZip => self
+            ToolPickKind::File | ToolPickKind::Zip => self
                 .tool_files
                 .lock()
                 .map_err(|_| "File chooser is unavailable.")?
@@ -233,6 +233,9 @@ enum Command {
     ChooseMap {
         zip: bool,
     },
+    OpenDropped {
+        token: Uuid,
+    },
     ExportMap {
         id: String,
         zip: bool,
@@ -313,6 +316,7 @@ enum Command {
     OpenDataFolder {},
     OpenLogs {},
     WatchJobs {},
+    WatchDrops {},
     ResumeJob {
         id: String,
         order: Order,
@@ -653,6 +657,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ),
         PictureSave { id, token } => reply.finish(backend.picture_save(id, token).await),
         ChooseMap { zip } => reply.finish(backend.choose_map(zip).await),
+        OpenDropped { token } => reply.finish(backend.open_dropped(token).await),
         ExportMap { id, zip } => reply.finish(backend.export_map(id, zip).await),
         SaveSettings { settings } => reply.finish(backend.save_settings(settings).await),
         SetProviderKey { provider, key } => {
@@ -726,6 +731,11 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ClearCache {} => reply.finish(backend.clear_cache().await),
         OpenDataFolder {} => reply.finish(backend.open_data_folder().await),
         OpenLogs {} => reply.finish(backend.open_logs().await),
+        WatchDrops {} => {
+            let events = reply.clone();
+            backend.watch_drops(move |event| events.event(event));
+            reply.finish(Ok(()));
+        }
         WatchJobs {} => {
             let events = reply.clone();
             reply.finish(backend.watch_jobs(move |event| events.event(event)).await);

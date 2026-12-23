@@ -110,9 +110,9 @@ const words = {
   v20BannerSub: ['2.0 작업 · 지난 작업에서 열기 · 한 번에 전체 검수', '2.0 jobs in Past work · one-click full review', '2.0 の作業は過去の作業から · まとめて校正可', '2.0 任务保留在历史任务 · 支持一键全文审校'],
   dismiss: ['닫기', 'Dismiss', '閉じる', '关闭'],
   pageInfo: ['{from}–{to} / {total}', '{from}–{to} of {total}', '{from}–{to} / {total}', '{from}–{to} / {total}'],
-  mapPickerTitle: ['맵 형식 선택', 'Map format', 'マップ形式', '选择地图格式'],
+  mapPickerTitle: ['맵이나 ZIP 고르기', 'Choose a map or a ZIP', 'マップか ZIP を選ぶ', '选择地图或 ZIP'],
   mapFolderDesc: ['saves 월드 폴더', 'Extracted saves folder', 'saves ワールドフォルダー', 'saves 世界文件夹'],
-  mapZipDesc: ['맵 .zip 파일', 'Map .zip archive', 'マップ .zip ファイル', '地图 .zip 压缩包'],
+  mapZipDesc: ['맵이나 모드팩 파일', 'A map or a modpack', 'マップか Modpack', '地图或整合包'],
 
   // Step 2 — Check
   checkingTitle: ['모드팩을 살펴보고 있어요', 'Checking the modpack', 'Modpack を確認しています', '正在检查整合包'],

@@ -84,6 +84,8 @@ pub enum Blocked {
     Example,
     /// A map's translation is a copy of the map.
     Map,
+    /// The pack came as a file: no game runs in it.
+    Zip,
     NoInstance,
     /// The instance folder moved or was replaced.
     Moved,
@@ -274,6 +276,10 @@ impl Workbench {
             state.blocked = Some(Blocked::Map);
             return Ok(state);
         }
+        if self.zip_of(Path::new(&job.record.modpack)).is_some() {
+            state.blocked = Some(Blocked::Zip);
+            return Ok(state);
+        }
         let notes = Notes::new(self, job)?;
         let instance = match self.instance_for(job, &notes) {
             Ok(instance) => instance,
@@ -337,6 +343,9 @@ impl Workbench {
         }
         if job.record.options.map {
             return Err("This job translates a map. Save a translated copy of it instead.".into());
+        }
+        if self.zip_of(Path::new(&job.record.modpack)).is_some() {
+            return Err("apply-no-game: The pack came as a ZIP. No game runs in it.".into());
         }
         if job.record.state != JobState::Completed {
             return Err("Only a finished translation can be applied.".into());

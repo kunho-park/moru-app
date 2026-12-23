@@ -198,6 +198,16 @@ impl Workbench {
         }
     }
 
+    /// `pack` as a launcher here has it installed.
+    pub(crate) fn installed(
+        &self,
+        pack: &InstanceMetadata,
+    ) -> Result<Option<(PathBuf, InstanceMetadata)>, String> {
+        let mut cache = lock(&self.0.launcher_gate);
+        let overrides = self.launcher_overrides()?;
+        Ok(Catalog::new(&self.0.environment, &overrides).find_pack(pack, &mut cache))
+    }
+
     /// The launcher whose instance folder holds `game`, that folder, and the
     /// instance's own name in it.
     pub(crate) fn launcher_of(
@@ -337,31 +347,54 @@ impl<'a> Catalog<'a> {
         LauncherList { roots, instances }
     }
 
+    /// Every instance, one in two folders twice.
+    fn instances(&self) -> impl Iterator<Item = Found> {
+        self.groups()
+            .flat_map(move |(launcher, candidates, custom)| {
+                let roots = candidates.iter().filter_map(move |candidate| {
+                    checked_root(self.fixture, launcher, custom, candidate).ok()
+                });
+                roots.flat_map(move |root| instances_in(&root, launcher).collect::<Vec<_>>())
+            })
+    }
+
     fn find(
         &self,
         expected: &Token,
         cache: &mut MetadataCache,
     ) -> Option<(PathBuf, InstanceMetadata)> {
-        // Deduplication keeps the first occurrence of a game directory and both
-        // occurrences would have the same token, so no seen-set is needed here.
-        for (launcher, candidates, custom) in self.groups() {
-            for candidate in candidates {
-                let Ok(root) = checked_root(self.fixture, launcher, custom, candidate) else {
-                    continue;
-                };
-                if let Some(found) =
-                    instances_in(&root, launcher).find(|found| found.game.token() == *expected)
-                {
-                    let facts = cache.facts(*expected, found.home());
-                    let metadata = InstanceMetadata {
-                        name: listed_name(facts, found.name),
-                        ..facts.clone()
-                    };
-                    return Some((found.game.path, metadata));
-                }
-            }
-        }
-        None
+        let mut instances = self.instances();
+        let found = instances.find(|found| found.game.token() == *expected)?;
+        Some(found.open(cache))
+    }
+
+    /// The instance that is `pack` by what its launcher says of it.
+    fn find_pack(
+        &self,
+        pack: &InstanceMetadata,
+        cache: &mut MetadataCache,
+    ) -> Option<(PathBuf, InstanceMetadata)> {
+        let name = pack.name.as_deref()?.to_lowercase();
+        let mut instances = self.instances().map(|found| found.open(cache));
+        instances.find(|(_, found)| {
+            let same_version = match (&found.version, &pack.version) {
+                (Some(found), Some(pack)) => found == pack,
+                _ => true,
+            };
+            let same_name = found.name.as_deref().map(str::to_lowercase);
+            same_version && same_name.as_deref() == Some(&name)
+        })
+    }
+}
+
+impl Found {
+    fn open(self, cache: &mut MetadataCache) -> (PathBuf, InstanceMetadata) {
+        let facts = cache.facts(self.game.token(), self.home());
+        let metadata = InstanceMetadata {
+            name: listed_name(facts, self.name),
+            ..facts.clone()
+        };
+        (self.game.path, metadata)
     }
 }
 

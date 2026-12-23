@@ -125,7 +125,7 @@ fn the_pair_of_a_plan_is_its_quick_model_and_the_step_above() {
 struct NoShell;
 
 impl Shell for NoShell {
-    fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         Ok(None)
     }
     fn pick_tool_path(&self, _: ToolPickKind, _: &str) -> Result<Option<PathBuf>, String> {

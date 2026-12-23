@@ -83,7 +83,11 @@ export type LauncherInstance = { id: string; launcher: LauncherId; name: string;
 export type LauncherList = { roots: LauncherRoot[]; instances: LauncherInstance[] };
 export type InstanceMetadata = {name:string|null; version:string|null; minecraft_version:string|null; loader:string|null; icon:string|null;
   /** A Minecraft map, not a modpack. */
-  map?: boolean};
+  map?: boolean;
+  /** It came in one file: no game runs in it, and `missing_mods` of its mods are only named there. */
+  zip?: {missing_mods: number}};
+/** What is dragged over the window. A token has what was let go opened: the page never learns what it was. */
+export type DropEvent = { event: 'over' } | { event: 'left' } | { event: 'dropped'; token: string };
 export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
 export type ChatGptProfile = { id: string; label: string; active: boolean };
 /** ChatGPT by the sign-in Codex uses, which every plan includes. `expired`: ChatGPT no longer renews it. `unsaved`: the
@@ -235,6 +239,8 @@ export type Workspace = {
   account: Account | null;
   /** Jobs go on with the window closed. */
   runs_without_window: boolean;
+  /** `watch_drops` tells what is dropped on the window. */
+  takes_drops?: boolean;
 };
 export type LanguagePair = { source: string; target: string };
 /** Where a kept line came from: a finished job, moru.gg, or an older version's folder. */
@@ -301,7 +307,7 @@ export type Applied = {
   datapack: { place: 'loader'; folder: string } | { place: 'worlds'; worlds: number } | { place: 'manual' } | null;
 };
 export type ApplyState = {
-  blocked: 'not_completed' | 'example' | 'map' | 'no_instance' | 'moved' | null;
+  blocked: 'not_completed' | 'example' | 'map' | 'zip' | 'no_instance' | 'moved' | null;
   instance: string | null; game: GameState; language: string | null; can_enable: boolean;
   applied: Applied | null; other_job: boolean;
 };
@@ -483,7 +489,9 @@ export type JobsEvent =
   | { event: 'failed'; job: Job; error: string }
   | { event: 'job'; job: Job }
   /** A file of the translation is where it is used: in the game, or in a map's copy. */
-  | { event: 'placed'; id: string; file: string };
+  | { event: 'placed'; id: string; file: string }
+  /** The person asked for it from outside the window. */
+  | { event: 'open'; id: string };
 export type Storage = { folder: string; bytes: number; cache_bytes: number };
 
 /** The recipe a translation follows, by the fast and the strong model of the person's AI: the fast one does it all and
@@ -569,6 +577,7 @@ type Commands = {
   picture_save: [{id:string; token:string},string|null];
   /** Attaches a map like a modpack folder: a world folder, or with `zip` the zip it is shared as. */
   choose_map: [{ zip: boolean }, string | null];
+  open_dropped: [{ token: string }, string];
   /** Asks for a folder and saves the job's translated map in it under a name of its own. */
   export_map: [JobArg & { zip: boolean }, MapCopy | null];
   save_settings: [{ settings: Settings }, Settings];
@@ -602,6 +611,7 @@ type Commands = {
   take_map: [LanguagePair & { id: string; url: string }, Job];
   /** Answers once another window watches instead. */
   watch_jobs: [Empty, null, JobsEvent];
+  watch_drops: [Empty, null, DropEvent];
   ai_connections: [Empty, AiConnection[]];
   use_ai: [{ provider: string }, Settings];
   play_options: [JobArg, 'start' | 'open' | null];

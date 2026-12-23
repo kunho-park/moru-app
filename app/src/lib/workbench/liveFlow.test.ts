@@ -3,7 +3,7 @@ import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
 import { flowCopy, problemText } from './flowCopy';
 import { donePrimaryAction, planUseLine, workRecoveryAction } from './flowView';
-import type { AiConnection, DesktopClient, Job, JobAi, JobEvent, JobsEvent, Quote, RunResult, Scan, Settings } from './ipc';
+import type { AiConnection, DesktopClient, DropEvent, Job, JobAi, JobEvent, JobsEvent, Order, Quote, RunResult, Scan, Settings } from './ipc';
 import { translationDefaults } from './translationDefaults';
 
 // Compile runes modules (`*.svelte.ts`) so the real flow runs here.
@@ -54,6 +54,7 @@ beforeEach(() => stored.clear());
 async function opened(jobs: Job[] = [], answers: Record<string, (args: Record<string, unknown>) => unknown> = {}) {
   const calls: { command: string; args: Record<string, unknown> }[] = [];
   let send!: (event: JobsEvent) => void;
+  let drag!: (event: DropEvent) => void;
   const client = {
     kind: 'native',
     async call(command: string, args: Record<string, unknown>, onEvent?: (event: never) => void) {
@@ -62,9 +63,10 @@ async function opened(jobs: Job[] = [], answers: Record<string, (args: Record<st
       switch (command) {
         case 'workspace_state': return {
           version: '1', jobs, selected_folder: null, selected_instance: null, preview: false, web_origin: 'https://moru.gg', settings,
-          account: null, runs_without_window: false,
+          account: null, runs_without_window: false, takes_drops: true,
         };
         case 'watch_jobs': send = onEvent as typeof send; return new Promise(() => {});
+        case 'watch_drops': drag = onEvent as typeof drag; return null;
         case 'choose_folder': return folder;
         case 'scan_selected': return scan;
         case 'start_job': case 'resume_job': return job;
@@ -80,7 +82,7 @@ async function opened(jobs: Job[] = [], answers: Record<string, (args: Record<st
   await wb.initialize();
   flow.ready();
   const run = (message: JobEvent) => send({ event: 'run', id: job.id, message });
-  return { flow, wb, send: (event: JobsEvent) => send(event), run, orders: (command: string) => calls.filter(call => call.command === command).map(call => call.args) };
+  return { flow, wb, send: (event: JobsEvent) => send(event), drag: (event: DropEvent) => drag(event), run, orders: (command: string) => calls.filter(call => call.command === command).map(call => call.args) };
 }
 const running: Job = { ...job, state: 'running', now: { state: 'running' } };
 
@@ -275,6 +277,44 @@ test('the work is over once the translation is in the game, whatever sharing tak
   // It goes in again: what went in before is no news.
   send({ event: 'job', job: at('doing', 'waiting') });
   expect([flow.step, flow.work!.finishing!.files]).toEqual(['work', []]);
+});
+
+test('a job asked for from outside comes up over whatever is there', async () => {
+  const { flow, send } = await opened([running, { ...job, id: 'job-2', state: 'completed', now: { state: 'done' } }]);
+  flow.go('packs');
+  send({ event: 'open', id: 'job-2' });
+  expect([flow.step, flow.done?.job.id, flow.calls]).toEqual(['done', 'job-2', 1]);
+  // One that is gone since changes nothing.
+  send({ event: 'open', id: 'gone' });
+  expect([flow.step, flow.done?.job.id]).toEqual(['done', 'job-2']);
+});
+
+test('what is dropped on the window opens like a pack that was picked', async () => {
+  const instance = { name: 'Trail', version: '1.2', minecraft_version: '1.20.1', loader: null, icon: null, zip: { missing_mods: 3 } };
+  let refuse = false;
+  const { flow, orders, drag: drop } = await opened([], {
+    selected_instance: () => instance,
+    open_dropped: () => { if (refuse) throw new Error('pack-unknown: no'); return '/data/unpacked/a/Trail'; },
+  });
+  drop({ event: 'over' });
+  expect(flow.dropping).toBe('over');
+  drop({ event: 'left' });
+  expect(flow.dropping).toBeNull();
+  drop({ event: 'dropped', token: 't-1' });
+  expect(flow.dropping).toBe('opening');
+  await Bun.sleep(5);
+  expect([flow.step, flow.dropping, orders('open_dropped')]).toEqual(['start', null, [{ token: 't-1' }]]);
+  // There is no game to put it into, and a pack without its mods is not shared as the whole of it.
+  expect(flow.start).toMatchObject({ apply: null, share: null, pack: { zip: { missingMods: 3 } } });
+  await flow.begin();
+  const { order } = orders('start_job')[0] as { order: Order };
+  expect(['apply' in order, 'share' in order]).toEqual([false, false]);
+
+  refuse = true;
+  flow.go('packs');
+  drop({ event: 'dropped', token: 't-2' });
+  await Bun.sleep(5);
+  expect([flow.step, flow.packs.problem?.code]).toEqual(['packs', 'pack-unknown']);
 });
 
 test('a file the site refuses is named in the words of the language', () => {

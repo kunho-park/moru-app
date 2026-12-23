@@ -99,6 +99,7 @@ async fn it_goes_into_the_game_once_that_is_closed_and_to_the_site_at_once() {
     assert_eq!(done.site.registered()[0]["modpack_name"], "Trail");
     assert!(!done.quests().contains("번역"));
     assert_eq!(done.told(), 1);
+    assert_eq!(done.wb.at_work().as_ref(), Some(&done.id));
 
     done.wb.finish_due(start + LOOK.as_millis() as u64).await;
     assert_eq!(done.stand()[0], ("waiting", Some(Hold::Game)));
@@ -107,6 +108,7 @@ async fn it_goes_into_the_game_once_that_is_closed_and_to_the_site_at_once() {
         .finish_due(start + 2 * LOOK.as_millis() as u64)
         .await;
     assert_eq!(done.stand(), [("done", None), ("done", None)]);
+    assert_eq!(done.wb.at_work(), None);
     assert!(done.quests().contains("번역 Punch a tree"));
     let options = fs::read_to_string(done.pack.join("options.txt")).unwrap();
     assert!(options.contains("lang:ko_kr"), "{options}");

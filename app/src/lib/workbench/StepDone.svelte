@@ -334,7 +334,7 @@
               <ExternalLink size={14} aria-hidden="true" />{t.shareOpenSite}
             </button>
           </div>
-        {:else if done.share.state === 'off'}
+        {:else if done.share.state === 'off' && !done.job.pack.zip?.missingMods}
           <div class="share-plate">
             <div class="share-url">
               <Globe size={18} aria-hidden="true" />

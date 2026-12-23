@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::jobs::{moved_on, stamp};
 use crate::{
-    Environment, ExportResult, FolderPurpose, Job, Selection, ToolPickKind, Workbench, blocking,
+    ExportResult, FolderPurpose, FromZip, Job, Selection, ToolPickKind, Workbench, blocking,
     detail, launchers::DirectoryIdentity, lock, path_text, write_json,
 };
 
@@ -179,6 +179,8 @@ pub struct InstanceMetadata {
     /// A Minecraft map, not a modpack.
     #[serde(default)]
     pub map: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip: Option<FromZip>,
 }
 
 fn icon(path: &Path) -> Option<String> {
@@ -251,7 +253,7 @@ pub(crate) fn instance_metadata(root: &Path) -> InstanceMetadata {
         minecraft_version: pack.minecraft_version,
         loader: pack.loader,
         icon: ICON_FILES.iter().find_map(|file| icon(&root.join(file))),
-        map: false,
+        ..InstanceMetadata::default()
     }
 }
 
@@ -490,10 +492,7 @@ impl Workbench {
         if job.is_some_and(|job| path != Path::new(&job.record.modpack)) {
             return Err(REVOKED.into());
         }
-        if let Environment::Portable { fixture, .. } = &self.0.environment
-            && path != fixture
-            && !self.portable_launcher_instance(path)
-        {
+        if !self.may_read(path) {
             return Err(REVOKED.into());
         }
         Ok(())
@@ -746,13 +745,20 @@ impl Workbench {
         const OTHER: &str = "other-pack: This is another pack than the job's.";
         let lease = self.lease(&id, None)?;
         let job = self.fetch_job(id.clone()).await?;
-        let Some(path) = self.pick(FolderPurpose::Modpack).await? else {
+        // A map can be one file.
+        let was = Path::new(&job.record.modpack).extension();
+        let zipped = was.is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+        let picked = match zipped && job.record.options.map {
+            true => self.pick_zip().await?,
+            false => self.pick(FolderPurpose::Modpack).await?,
+        };
+        let Some(path) = picked else {
             return Ok(None);
         };
         let this = self.clone();
         blocking(move || {
             let mut job = job;
-            let grant = DirectoryGrant::capture(&path.canonicalize().map_err(detail)?)?;
+            let grant = DirectoryGrant::source(&path.canonicalize().map_err(detail)?)?;
             let found = grant.metadata();
             let notes = Notes::new(&this, &job)?;
             let before = notes
@@ -984,6 +990,7 @@ fn job_log(job: &JobDir, wb: &Workbench) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Environment;
     use crate::{FolderPurpose, Shell};
     use moru_translate::{JobRecord, JobState};
     use serde_json::Value;
@@ -997,7 +1004,7 @@ mod tests {
         open_failure: Mutex<Option<String>>,
     }
     impl Shell for Picker {
-        fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+        fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
             Ok(lock(&self.folder).clone())
         }
         fn pick_tool_path(&self, kind: ToolPickKind, _: &str) -> Result<Option<PathBuf>, String> {

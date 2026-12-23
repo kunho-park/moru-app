@@ -1,9 +1,9 @@
 //! Minecraft maps: a world folder, or the zip a map is shared as, goes
 //! through the same jobs as a modpack and comes out as a translated copy.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use moru_cli::desktop_inputs::{directory, source};
+use moru_cli::desktop_inputs::directory;
 use moru_core::world::{self, Left};
 use moru_runtime::{MapExport, PackName};
 use moru_translate::JobDir;
@@ -11,7 +11,7 @@ use moru_translate::review::Withheld;
 use serde::Serialize;
 
 use crate::locations::{DirectoryGrant, InstanceMetadata, NAME_UNITS, label, thumbnail};
-use crate::{Environment, FolderPurpose, ToolPickKind, Workbench, blocking, path_text};
+use crate::{FolderPurpose, ToolPickKind, Workbench, blocking, path_text};
 
 mod shared;
 
@@ -95,7 +95,7 @@ impl Workbench {
 
     /// The one of a dialog's titles in the person's language: Korean,
     /// English, Japanese, Chinese.
-    fn title(&self, [ko, en, ja, zh]: [&'static str; 4]) -> &'static str {
+    pub(crate) fn title(&self, [ko, en, ja, zh]: [&'static str; 4]) -> &'static str {
         match self.settings().ui_locale.as_str() {
             "en" => en,
             "ja" => ja,
@@ -104,42 +104,28 @@ impl Workbench {
         }
     }
 
-    /// Pick a map for the next job: its world folder, or its zip.
+    pub(crate) async fn pick_zip(&self) -> Result<Option<PathBuf>, String> {
+        let title = self.title([
+            "모드팩이나 맵의 ZIP 선택",
+            "Choose the ZIP of a modpack or a map",
+            "Modpack かマップの ZIP を選択",
+            "选择整合包或地图的 ZIP",
+        ]);
+        self.pick_tool(ToolPickKind::Zip, title.into()).await
+    }
+
+    /// Pick a map for the next job by its world folder, or a map or a modpack
+    /// that is one file.
     pub async fn choose_map(&self, zip: bool) -> Result<Option<String>, String> {
-        let picked = if zip {
-            let title = self.title([
-                "번역할 맵 ZIP 선택",
-                "Choose a map ZIP",
-                "マップの ZIP を選択",
-                "选择地图 ZIP",
-            ]);
-            self.pick_tool(ToolPickKind::MapZip, title.into()).await?
-        } else {
-            self.pick(FolderPurpose::Map(self.title([
-                "번역할 맵의 월드 폴더 선택",
-                "Choose a map's world folder",
-                "マップのワールドフォルダーを選択",
-                "选择地图的世界文件夹",
-            ])))
-            .await?
+        let picked = match zip {
+            true => self.pick_zip().await?,
+            false => self.pick(FolderPurpose::Map).await?,
         };
         let Some(path) = picked else {
             return Ok(None);
         };
         let this = self.clone();
-        blocking(move || {
-            let path = source(&path)?;
-            if !world::holds_save(&path)? {
-                return Err("world-invalid: There is no Minecraft Java world here.".into());
-            }
-            if let Environment::Portable { fixture, .. } = &this.0.environment
-                && !path.starts_with(fixture)
-            {
-                return Err("The QA host can only open its configured fixture.".into());
-            }
-            this.select(path, false).map(Some)
-        })
-        .await
+        blocking(move || this.open_path(&path).map(Some)).await
     }
 
     /// Save a translated copy of the job's map into a folder the person
@@ -150,13 +136,7 @@ impl Workbench {
         if !job.record.options.map {
             return Err("This job does not translate a map.".into());
         }
-        let purpose = FolderPurpose::MapCopy(self.title([
-            "번역한 맵을 저장할 폴더 선택",
-            "Choose where to save the translated map",
-            "翻訳したマップの保存先を選択",
-            "选择译后地图的保存位置",
-        ]));
-        let Some(out) = self.pick(purpose).await? else {
+        let Some(out) = self.pick(FolderPurpose::MapCopy).await? else {
             return Ok(None);
         };
         let this = self.clone();

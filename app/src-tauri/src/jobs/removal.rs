@@ -207,6 +207,7 @@ impl Workbench {
                     }),
                 }
             }
+            this.forget_unpacked();
             Ok(JobDeletion {
                 deleted,
                 refused,

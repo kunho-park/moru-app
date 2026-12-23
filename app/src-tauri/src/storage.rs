@@ -35,7 +35,12 @@ impl Workbench {
             Ok(Storage {
                 folder: path_text(dunce::simplified(data)),
                 bytes: size(data),
-                cache_bytes: size(&data.join("scan-cache")),
+                cache_bytes: size(&data.join("scan-cache"))
+                    + this
+                        .spare_unpacked()
+                        .iter()
+                        .map(|pack| size(pack))
+                        .sum::<u64>(),
             })
         })
         .await
@@ -44,6 +49,7 @@ impl Workbench {
     pub async fn clear_cache(&self) -> Result<Storage, String> {
         let this = self.clone();
         blocking(move || {
+            this.forget_unpacked();
             // No scan reads it now.
             let _gate = this.0.scanner.blocking_lock();
             match fs::remove_dir_all(this.0.data.join("scan-cache")) {

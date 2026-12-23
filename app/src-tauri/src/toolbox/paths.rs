@@ -87,7 +87,7 @@ impl PickedPath {
         allow_existing_save: bool,
     ) -> Result<Self, String> {
         let (path, existing_save) = match kind {
-            ToolPickKind::File | ToolPickKind::MapZip => (regular_file(path)?, false),
+            ToolPickKind::File | ToolPickKind::Zip => (regular_file(path)?, false),
             ToolPickKind::Folder | ToolPickKind::OutputFolder => (directory(path)?, false),
             ToolPickKind::SaveFile if allow_existing_save && metadata(path)?.is_some() => {
                 (regular_file(path)?, true)
@@ -285,10 +285,7 @@ pub(super) fn restrict_portable(wb: &Workbench, path: &Path, write: bool) -> Res
 
 pub(super) fn modpack(wb: &Workbench, root: &Path) -> Result<PathBuf, String> {
     let root = source(root)?;
-    if let Environment::Portable { fixture, .. } = &wb.0.environment
-        && root != *fixture
-        && !wb.portable_launcher_instance(&root)
-    {
+    if !wb.may_read(&root) {
         return Err("The QA host can only use its configured modpack fixture.".into());
     }
     check_source(&root)?;

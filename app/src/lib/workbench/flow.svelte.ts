@@ -6,7 +6,7 @@ import {
 } from './flow';
 import { JobProgress, type KeptProgress } from './flowProgress.svelte';
 import {
-  basename, errorText, signInCause, type AiConnection, type ExistingTranslation, type InstanceMetadata, type Job, type JobAi, type JobFacts, type JobNeed,
+  basename, errorText, signInCause, type AiConnection, type DropEvent, type ExistingTranslation, type InstanceMetadata, type Job, type JobAi, type JobFacts, type JobNeed,
   type JobsEvent, type LauncherId, type Order, type Preset, type Quote, type ReviewRow, type Sample, type Scan, type Scope,
   type ScopePreview, type SpeechLevel, type StepView, type TermStyle, type TextKind,
 } from './ipc';
@@ -62,6 +62,8 @@ export class LiveFlow implements Flow {
   #trying = $state.raw<ConnectView['trying']>(null);
   #attempt: { id: string; provider: string } | null = null;
   #opening = $state<string | null>(null);
+  #over = $state(false);
+  calls = $state(0);
   #problem = $state.raw<Problem | null>(null);
   #shared = new SvelteMap<string, ExistingTranslation | null>();
   #look = $state.raw<Look | null>(null);
@@ -107,11 +109,26 @@ export class LiveFlow implements Flow {
     this.#share = this.wb.settings?.auto_upload ?? true;
     this.#slow = this.wb.settings?.translation.slow ?? false;
     if (this.wb.setup) this.step = 'connect';
+    if (this.wb.takesDrops) this.wb.client.call('watch_drops', {}, event => this.#dropped(event)).catch(() => {});
     void this.findAi();
     void this.#lookAtSite();
   }
 
   get runsWithoutWindow(): boolean { return this.wb.runsWithoutWindow; }
+  get takesDrops(): boolean { return this.wb.takesDrops; }
+  get dropping(): 'over' | 'opening' | null { return this.#opening === 'drop' ? 'opening' : this.#over ? 'over' : null; }
+  #dropped(event: DropEvent): void {
+    // Without an AI there is nothing to do with it yet, and a pack that is being looked at comes first.
+    const free = this.step !== 'connect' && this.step !== 'check' && !this.#opening;
+    this.#over = event.event === 'over' && free;
+    if (event.event !== 'dropped' || !free) return;
+    const { token } = event;
+    this.calls++;
+    void this.#pick('drop', () => this.wb.client.call('open_dropped', { token })).then(() => {
+      // Only the first screen says what is wrong with it.
+      if (this.#problem) this.step = 'packs';
+    });
+  }
 
   // --- the AI ---
 
@@ -214,7 +231,7 @@ export class LiveFlow implements Flow {
       name: job.display_name ?? instance?.name ?? basename(job.modpack), icon: instance?.icon ?? null, version: instance?.version ?? null,
       minecraft: instance?.minecraft_version ?? null, loader: instance?.loader ?? null,
       launcher: this.wb.launchers?.instances.find(pack => pack.path === job.modpack)?.launcher ?? null,
-      path: job.modpack, map: job.is_map ?? false,
+      path: job.modpack, map: job.is_map ?? false, zip: instance?.zip ? { missingMods: instance.zip.missing_mods } : null,
     };
   }
   #stages(job: Job): StageId[] {
@@ -280,6 +297,11 @@ export class LiveFlow implements Flow {
         this.#kept[id] = { progress, at, counts };
         writePreference(progressKey, JSON.stringify(this.#kept));
       }
+      return;
+    }
+    if (event.event === 'open') {
+      this.calls++;
+      this.openJob(event.id);
       return;
     }
     if (event.event === 'placed') {
@@ -419,6 +441,7 @@ export class LiveFlow implements Flow {
       name: instance?.name ?? basename(path), icon: instance?.icon ?? null, version: instance?.version ?? null,
       minecraft: instance?.minecraft_version ?? null, loader: instance?.loader ?? null,
       launcher: this.wb.launchers?.instances.find(pack => pack.path === path)?.launcher ?? null, path, map: instance?.map ?? false,
+      zip: instance?.zip ? { missingMods: instance.zip.missing_mods } : null,
     };
   }
 
@@ -569,7 +592,8 @@ export class LiveFlow implements Flow {
       unreadable: scan.unsupported, map: scan.map ?? null, units: scan.units ?? [], scope,
       leftOut: { ...(scan.left_out ?? { files: 0, lines: 0 }), mods: scope.mods?.length ?? 0 },
       offers: this.#offers, chosen: this.#chosen, slow: this.#slow && Boolean(offer?.slow),
-      apply: look.pack.map || this.#apply, share: this.wb.example || !this.wb.webOrigin ? null : this.#share,
+      apply: look.pack.zip ? null : look.pack.map || this.#apply,
+      share: this.wb.example || !this.wb.webOrigin || look.pack.zip?.missingMods ? null : this.#share,
       speech: settings.translation.speech_level, terms: settings.translation.term_style,
       blocked: !this.#offers?.length ? 'no_ai' : !scan.pending ? 'nothing' : this.#counting ? 'counting' : this.#beginning ? 'starting'
         : cost?.unpriced && settings.translation.budget_usd !== null ? 'limit_unpriced' : null,
@@ -610,7 +634,7 @@ export class LiveFlow implements Flow {
     if (!start || !offer || start.blocked) return;
     const { cost } = start.slow && offer.slow ? offer.slow : offer;
     const order: Order = {
-      preset: start.chosen, apply: start.apply, slow: start.slow, scope: start.scope, capUsd: cost.capUsd, unpriced: cost.unpriced !== null,
+      preset: start.chosen, ...(start.apply === null ? {} : { apply: start.apply }), slow: start.slow, scope: start.scope, capUsd: cost.capUsd, unpriced: cost.unpriced !== null,
       ...(start.share === null ? {} : { share: start.share }), ...(this.#look?.keep ? { keep: this.#look.keep } : {}),
     };
     this.#beginning = true;
@@ -775,7 +799,7 @@ export class LiveFlow implements Flow {
     }
     const corrected = Object.values(quality?.corrected ?? {}).reduce((sum, rows) => sum + (rows ?? 0), 0);
     return {
-      job: this.#card(job), place: follow(after?.place),
+      job: this.#card(job), place: follow(after?.place), takenOut: job.apply && after?.place.state === 'off',
       share: { ...follow(after?.share), url: publication?.url ?? job.taken?.url ?? null, anonymous: publication?.anonymous ?? !this.wb.account },
       applied: read?.applied ?? null, restart: this.#placedWhilePlaying.has(job.id), copy: after?.copy ?? null,
       takenFrom: job.taken?.url ?? null,

@@ -21,7 +21,7 @@
       "center": true,
       "create": false,
       "visible": false,
-      "dragDropEnabled": false,
+      "dragDropEnabled": true,
       "backgroundColor": "#201f1c"
     }],
     "security": {

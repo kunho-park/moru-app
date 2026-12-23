@@ -12,7 +12,7 @@ default-run = "moru"
 
 [features]
 default = []
-native = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-notification", "dep:tauri-plugin-opener", "dep:tauri-plugin-updater"]
+native = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-notification", "dep:tauri-plugin-opener", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-updater"]
 preview = ["native"]
 custom-protocol = ["native", "tauri/custom-protocol"]
 portable = ["dep:open", "tokio/io-std"]
@@ -55,10 +55,11 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
-tauri = { version = "2", optional = true }
+tauri = { version = "2", optional = true, features = ["tray-icon"] }
 tauri-plugin-dialog = { version = "2", optional = true }
 tauri-plugin-notification = { version = "2", optional = true }
 tauri-plugin-opener = { version = "2", optional = true }
+tauri-plugin-single-instance = { version = "2", optional = true }
 # TLS and the system proxy come from this crate's reqwest defaults (rustls with
 # aws-lc-rs); the plugin's own rustls feature would install ring as the process-wide
 # provider for every client.

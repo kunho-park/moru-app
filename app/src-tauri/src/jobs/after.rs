@@ -539,6 +539,17 @@ impl Workbench {
         .unwrap_or_default()
     }
 
+    /// Whether something of what follows the job is on its way, or waits for
+    /// nothing but the game to close.
+    pub(super) fn places_soon(&self, job: &JobDir) -> bool {
+        let Some(after) = After::load(&job.dir) else {
+            return false;
+        };
+        after.steps().iter().any(|step| {
+            step.state == StepState::Todo && matches!(step.hold, None | Some(Hold::Game))
+        })
+    }
+
     /// Whether what holds the job only reads its rows.
     pub(crate) fn finishing(&self, id: &str) -> bool {
         lock(&self.0.finishing.holds).contains(id)

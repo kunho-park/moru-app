@@ -27,6 +27,7 @@ const LATER: [&str; 10] = [
 ];
 
 const PRIVATE_BEFORE: &str = "private_before_ms";
+const TOLD_BACKGROUND: &str = "told_background";
 
 #[derive(Default)]
 pub(crate) struct Preferences {
@@ -35,6 +36,8 @@ pub(crate) struct Preferences {
     /// When the person turned sharing off: nothing they approved before goes
     /// to moru.gg by itself.
     pub(crate) private_before_ms: u64,
+    /// The person was told once that a closed window leaves its jobs going.
+    pub(crate) told_background: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -56,6 +59,7 @@ impl Preferences {
             return Ok(None);
         };
         let private_before_ms = later.remove(PRIVATE_BEFORE).and_then(|ms| ms.as_u64());
+        let told_background = later.remove(TOLD_BACKGROUND).is_some();
         for (path, value) in later {
             // One a still newer version wrote means nothing here.
             if LATER.contains(&path.as_str())
@@ -68,6 +72,7 @@ impl Preferences {
             settings: serde_json::from_value(settings).map_err(detail)?,
             installation_id,
             private_before_ms: private_before_ms.unwrap_or(0),
+            told_background,
         }))
     }
 
@@ -83,6 +88,9 @@ impl Preferences {
         }
         if self.private_before_ms > 0 {
             later.insert(PRIVATE_BEFORE.to_owned(), self.private_before_ms.into());
+        }
+        if self.told_background {
+            later.insert(TOLD_BACKGROUND.to_owned(), true.into());
         }
         write_json(
             path,

@@ -35,7 +35,7 @@ impl Prompts {
 }
 
 impl Shell for Prompts {
-    fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         unreachable!("the chat never opens a folder picker by itself")
     }
     fn pick_tool_path(&self, _: ToolPickKind, _: &str) -> Result<Option<PathBuf>, String> {

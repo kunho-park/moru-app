@@ -3,6 +3,8 @@
     windows_subsystem = "windows"
 )]
 
+mod window;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,10 +24,10 @@ use moru_desktop::{
 };
 use moru_desktop::{ClaudeAccount, ClaudeStep, CodexAccount, CodexStep};
 use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
+use moru_desktop::{DropEvent, LauncherId, LauncherList};
 use moru_desktop::{
     FinishStep, JobAi, JobFacts, JobScope, JobsEvent, Order, Quote, ReviewPlaces, Sample, SeenPrice,
 };
-use moru_desktop::{LauncherId, LauncherList};
 use moru_desktop::{MapCopy, SharedMap};
 use moru_desktop::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 use moru_desktop::{ScanEvent, ScopePreview};
@@ -47,15 +49,9 @@ use uuid::Uuid;
 struct NativeShell(AppHandle);
 
 impl Shell for NativeShell {
-    fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String> {
-        let title = match purpose {
-            FolderPurpose::Modpack => "모드팩 폴더 선택",
-            FolderPurpose::Export => "내보낼 폴더 선택",
-            FolderPurpose::LauncherRoot(_) => "런처의 인스턴스 폴더 선택",
-            FolderPurpose::Map(title) | FolderPurpose::MapCopy(title) => title,
-        };
+    fn pick_folder(&self, purpose: FolderPurpose, title: &str) -> Result<Option<PathBuf>, String> {
         let mut dialog = self.0.dialog().file().set_title(title);
-        if matches!(purpose, FolderPurpose::Map(_) | FolderPurpose::MapCopy(_))
+        if matches!(purpose, FolderPurpose::Map | FolderPurpose::MapCopy)
             && let Some(saves) = saves(&self.0)
         {
             dialog = dialog.set_directory(saves);
@@ -70,7 +66,9 @@ impl Shell for NativeShell {
         let dialog = self.0.dialog().file().set_title(title);
         let picked = match kind {
             ToolPickKind::File => dialog.blocking_pick_file(),
-            ToolPickKind::MapZip => dialog.add_filter("ZIP", &["zip"]).blocking_pick_file(),
+            ToolPickKind::Zip => dialog
+                .add_filter("ZIP", &["zip", "mrpack"])
+                .blocking_pick_file(),
             ToolPickKind::Folder | ToolPickKind::OutputFolder => dialog.blocking_pick_folder(),
             ToolPickKind::SaveFile => dialog.blocking_save_file(),
         };
@@ -102,7 +100,7 @@ impl Shell for NativeShell {
             .map_err(|error| error.to_string())
     }
 
-    fn notify(&self, title: &str, body: &str, _: &str) {
+    fn notify(&self, title: &str, body: &str, job: &str) {
         let watched = self
             .0
             .get_webview_window("main")
@@ -116,6 +114,7 @@ impl Shell for NativeShell {
             .builder()
             .title(title)
             .body(body)
+            .extra("job", job)
             .show()
         {
             moru_core::warn!("a notification was not shown: {error}");
@@ -200,6 +199,7 @@ commands! {
     picture_preview(id:Uuid,regions:Vec<PictureRegion>,mode:PictureMode,model:String,target:String,overlay:Option<String>) -> PicturePreview;
     picture_save(id:Uuid,token:Uuid) -> Option<String>;
     choose_map(zip:bool) -> Option<String>;
+    open_dropped(token: Uuid) -> String;
     export_map(id:String,zip:bool) -> Option<MapCopy>;
     save_settings(settings: Settings) -> Settings;
     set_provider_key(provider: String, key: String) -> ();
@@ -285,6 +285,18 @@ commands! {
     clear_cache() -> Storage;
     open_data_folder() -> ();
     open_logs() -> ();
+}
+
+/// Tells the window what is dragged over it.
+#[tauri::command]
+fn watch_drops(
+    backend: State<'_, DesktopState>,
+    on_event: Channel<DropEvent>,
+) -> Result<(), String> {
+    backend.ready()?.watch_drops(move |event| {
+        let _ = on_event.send(event);
+    });
+    Ok(())
 }
 
 /// Tells the window about every job until another window asks.
@@ -502,6 +514,10 @@ fn main() -> std::process::ExitCode {
     // Only a release build carries the updater's key and feed.
     let updates = moru_desktop::updates_configured(&context.config().plugins.0);
     let mut builder = tauri::Builder::default()
+        // The first of all: a second moru ends here and shows the first one.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            window::bring_back(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init());
@@ -544,6 +560,18 @@ fn main() -> std::process::ExitCode {
                 tauri::async_runtime::spawn(workbench.keep_going());
             }
             app.manage(DesktopState(backend));
+            let handle = app.handle().clone();
+            let listening = app.notification().on_action(move |action| {
+                window::bring_back(&handle);
+                let told = action.notification();
+                let job = told.and_then(|told| told.extra().get("job")?.as_str());
+                if let (Some(job), Ok(workbench)) = (job, handle.state::<DesktopState>().ready()) {
+                    workbench.open_in_window(job);
+                }
+            });
+            if let Err(error) = listening {
+                moru_core::warn!("a click on a notification will open nothing: {error}");
+            }
             app.manage(if updates {
                 Updates::start(app.handle(), workbench)
             } else {
@@ -578,6 +606,11 @@ fn main() -> std::process::ExitCode {
                 })
                 .build()?;
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let Ok(workbench) = window.state::<DesktopState>().ready() {
+                window::on_event(window, event, workbench);
+            }
         })
         .invoke_handler(tauri::generate_handler![
             workspace_state,
@@ -616,6 +649,7 @@ fn main() -> std::process::ExitCode {
             picture_preview,
             picture_save,
             choose_map,
+            open_dropped,
             export_map,
             model_catalog,
             selected_instance,
@@ -694,14 +728,17 @@ fn main() -> std::process::ExitCode {
             open_data_folder,
             open_logs,
             watch_jobs,
+            watch_drops,
         ])
         .build(context)
         .expect("starting the moru desktop window")
-        .run(|_, event| {
-            if let tauri::RunEvent::Exit = event {
-                // Its answers have nowhere to go any more.
-                moru_llm::claude_code::stop_all();
-            }
+        .run(|_app, event| match event {
+            // Its answers have nowhere to go any more.
+            tauri::RunEvent::Exit => moru_llm::claude_code::stop_all(),
+            // The Dock icon stays while the window is closed.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => window::bring_back(_app),
+            _ => {}
         });
     std::process::ExitCode::SUCCESS
 }

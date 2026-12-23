@@ -15,7 +15,8 @@ use super::*;
 use crate::{Environment, Shell, ToolPickKind};
 
 /// A `level.dat` that says 1.20.1 and nothing else.
-const LEVEL: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xe3\x62\x60\xe0\x62\x60\x71\x49\
+pub(crate) const LEVEL: &[u8] =
+    b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xe3\x62\x60\xe0\x62\x60\x71\x49\
     \x2c\x49\x64\x66\xe0\x06\x51\x61\xa9\x45\xc5\x99\xf9\x79\x0c\x0c\xbc\x9d\
     \xcc\x0c\xec\x65\x30\x9e\xd7\x5e\x2e\x06\x76\xa8\x1c\x07\x03\x8b\x5f\x62\
     \x6e\x2a\x03\x9b\xa1\x9e\x91\x81\x9e\x21\x03\x03\x03\x00\x2e\xd9\x74\x85\
@@ -54,10 +55,10 @@ struct MapShell {
 }
 
 impl Shell for MapShell {
-    fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, purpose: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         Ok(Some(match purpose {
-            FolderPurpose::Map(_) | FolderPurpose::Modpack => self.map.clone(),
-            FolderPurpose::MapCopy(_) => self.exports.clone(),
+            FolderPurpose::Map | FolderPurpose::Modpack => self.map.clone(),
+            FolderPurpose::MapCopy => self.exports.clone(),
             _ => panic!("no other folder is asked for"),
         }))
     }
@@ -126,7 +127,7 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
     });
     let scenario = async {
         let refused = wb.choose_map(true).await.unwrap_err();
-        assert!(refused.starts_with("world-invalid:"), "{refused}");
+        assert!(refused.starts_with("pack-unknown:"), "{refused}");
         assert!(wb.selected_instance().await.unwrap().is_none());
         assert_eq!(wb.choose_map(false).await.unwrap(), Some(path_text(&map)));
         let chosen = wb.selected_instance().await.unwrap().unwrap();

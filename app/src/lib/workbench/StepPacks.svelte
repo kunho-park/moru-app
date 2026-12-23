@@ -106,10 +106,12 @@
             </button>
           </div>
 
-          <div class="drop-zone">
-            <FolderDown size={18} aria-hidden="true" />
-            <span>{t.dropAnywhere}</span>
-          </div>
+          {#if flow.takesDrops}
+            <div class="drop-zone">
+              <FolderDown size={18} aria-hidden="true" />
+              <span>{t.dropAnywhere}</span>
+            </div>
+          {/if}
         </section>
 
         <section class="split-right" aria-label={t.checkedLaunchers}>
@@ -307,10 +309,12 @@
           {/if}
         {/if}
 
-        <div class="drop-strip">
-          <FolderDown size={15} aria-hidden="true" />
-          <span>{t.dropAnywhere}</span>
-        </div>
+        {#if flow.takesDrops}
+          <div class="drop-strip">
+            <FolderDown size={15} aria-hidden="true" />
+            <span>{t.dropAnywhere}</span>
+          </div>
+        {/if}
       {/if}
     </div>
   {/if}

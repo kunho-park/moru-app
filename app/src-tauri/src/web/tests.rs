@@ -25,7 +25,7 @@ struct TestShell {
 }
 
 impl Shell for TestShell {
-    fn pick_folder(&self, _: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, _: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         unreachable!("A web command does not pick a folder");
     }
 

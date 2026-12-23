@@ -32,6 +32,50 @@ impl Workbench {
         self.0.shell.notify(title, &body, &job.record.id);
     }
 
+    /// What the tray icon's menu offers: the window back, and an end.
+    pub fn tray_words(&self) -> [&'static str; 2] {
+        let lang = Lang::of(&self.settings().ui_locale);
+        [
+            ["열기", "Open", "開く", "打开"],
+            ["끝내기", "Quit", "終了", "退出"],
+        ]
+        .map(|words| lang.pick(words))
+    }
+
+    /// The window closed while `id` goes on. Said the first time only, where
+    /// the person looks now.
+    pub fn tell_background(&self, id: &str) {
+        if lock(&self.0.preferences).told_background {
+            return;
+        }
+        if let Err(error) = self.change_preferences(|saved| saved.told_background = true) {
+            moru_core::warn!("that jobs go on without the window is told again: {error}");
+        }
+        let lang = Lang::of(&self.settings().ui_locale);
+        let title = lang.pick([
+            "창을 닫아도 번역은 계속돼요",
+            "Still translating",
+            "ウィンドウを閉じても翻訳は続きます",
+            "关闭窗口后翻译仍在继续",
+        ]);
+        let place = if cfg!(target_os = "macos") {
+            [
+                "메뉴 막대의 moru · 열기 · 끝내기",
+                "moru in the menu bar · Open · Quit",
+                "メニューバーの moru · 開く · 終了",
+                "菜单栏中的 moru · 打开 · 退出",
+            ]
+        } else {
+            [
+                "알림 영역의 moru · 열기 · 끝내기",
+                "moru in the notification area · Open · Quit",
+                "通知領域の moru · 開く · 終了",
+                "通知区域中的 moru · 打开 · 退出",
+            ]
+        };
+        self.0.shell.notify(title, lang.pick(place), id);
+    }
+
     pub(super) fn notify_finished(&self, job: &JobDir, after: &AfterView) {
         let lang = Lang::of(&self.settings().ui_locale);
         let map = job.record.options.map;

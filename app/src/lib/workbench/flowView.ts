@@ -258,6 +258,16 @@ export function donePrimaryAction(done: DoneView, locale: Locale, t: FlowCopy): 
       emblemTone: 'sage',
     };
   }
+  if (done.job.pack.zip) {
+    return {
+      kind: 'open-map-folder',
+      label: t.ctaOpenFolder,
+      secondaryKind: canRetry ? 'retry-left' : 'other-pack',
+      secondaryLabel: canRetry ? fmt(t.ctaRetryLeft, { n: num.format(leftCount) }) : t.ctaOtherPack,
+      headline: t.doneTitle,
+      emblemTone: 'sage',
+    };
+  }
   if (done.place.state === 'waiting' && done.place.hold === 'game_unsure') {
     return {
       kind: 'apply-now',
@@ -284,8 +294,8 @@ export function donePrimaryAction(done: DoneView, locale: Locale, t: FlowCopy): 
       label: t.ctaApplyGameNow,
       secondaryKind: 'other-pack',
       secondaryLabel: t.ctaOtherPack,
-      headline: done.place.state === 'failed' ? t.doneFailedPlaceTitle : t.doneTakenOutTitle,
-      emblemTone: done.place.state === 'failed' ? 'warn' : 'info',
+      headline: done.place.state === 'failed' ? t.doneFailedPlaceTitle : done.takenOut ? t.doneTakenOutTitle : t.doneTitle,
+      emblemTone: done.place.state === 'failed' ? 'warn' : done.takenOut ? 'info' : 'sage',
     };
   }
   if (done.unreviewed) {

@@ -30,7 +30,7 @@ impl FixtureShell {
 }
 
 impl Shell for FixtureShell {
-    fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String> {
+    fn pick_folder(&self, purpose: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         assert!(matches!(purpose, FolderPurpose::Modpack));
         Ok(Some(self.folder.clone()))
     }

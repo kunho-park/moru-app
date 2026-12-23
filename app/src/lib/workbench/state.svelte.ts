@@ -158,6 +158,7 @@ export class WorkbenchState {
   onModels: () => void = () => {};
   /** Jobs go on with the window closed. */
   runsWithoutWindow = $state(false);
+  takesDrops = $state(false);
   publishing = new SvelteSet<string>();
   /** Jobs whose mod packs are still uploading, followed until they are done. */
   #modShares = new Set<string>();
@@ -375,6 +376,7 @@ export class WorkbenchState {
       this.previewBuild = initial.preview;
       this.webOrigin = initial.web_origin;
       this.runsWithoutWindow = initial.runs_without_window;
+      this.takesDrops = initial.takes_drops ?? false;
       this.folder = initial.selected_folder;
       this.selectedInstance = initial.selected_instance;
       this.example = initial.selected_is_example ?? false;
@@ -906,7 +908,7 @@ export class WorkbenchState {
           run.accept(message);
           break;
         }
-        case 'placed': break;
+        case 'placed': case 'open': break;
         default: {
           const job = event.event === 'done' ? event.result.job : event.job;
           const run = this.runs.get(job.id);

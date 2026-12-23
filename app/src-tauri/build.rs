@@ -16,6 +16,7 @@ fn main() {
             "picture_preview",
             "picture_save",
             "choose_map",
+            "open_dropped",
             "export_map",
             "save_settings",
             "set_provider_key",
@@ -116,6 +117,7 @@ fn main() {
             "open_data_folder",
             "open_logs",
             "watch_jobs",
+            "watch_drops",
         ]),
     ))
     .expect("building the moru desktop manifest");

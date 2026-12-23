@@ -95,22 +95,26 @@ fn code(locale: &str) -> &str {
     locale.split('_').next().unwrap_or(locale)
 }
 
-const KOREAN_VOICE: &str = "- Unless the pack's own notes say otherwise, explanations, quests and guide books end in -합니다/-입니다 and instructions in -하세요, without exception. What is a sentence with its full stop stays one, a short subtitle too: `등불을 제작하세요.` Only titles, buttons and rows marked as tasks or goals end in a noun or -기, without 을/를 (`등불 40개 모으기`, `저장`). Dialogue takes the level its speaker would use, and keeps it.";
+const KOREAN_VOICE: &str = "- Unless the pack's own notes say otherwise, explanations, quests, guide books and messages end in -합니다/-입니다. Instructions end in -하세요, and so do the goals of advancements, as in the game itself (`등불 40개를 모으세요`), a short line with its full stop too. Titles, buttons and labels end in a noun, a task's title in a noun or -기 without 을/를 (`등불 40개 모으기`, `저장`).
+- Whoever talks keeps one level: 반말 (-어, -지) among friends and family, from children, in jokes and when somebody talks to himself; -어요 or -습니다 where one is polite to a guest, a customer or an audience. A diary is in -다 (`비가 왔다`), or in 반말 where it chats with its reader. A notice ends in a noun or -하십시오 (`출입 금지`).";
 const KOREAN: &str = "- Leave out what Korean leaves out: 당신, 너, 그것, 그녀, 이것은. The plural -들 only where it matters.
-- No English in Korean words: not `~에 의해`, `~을 가지고 있다`, `~하는 것이 가능하다`, `~되어진다`, `~할 수 있게 해 준다`, but the verb a Korean would use. Short sentences in Korean order, with the condition first.
+- No English in Korean words: not `~에 의해`, `~을 가지고 있다`, `~하는 것이 가능하다`, `~되어진다`, `~할 수 있게 해 준다`, but the verb a Korean would use. Say what happens, not what a thing grants or provides: `체력이 서서히 회복됩니다`, not `체력 재생을 제공합니다`; `더 빨리 달립니다`, not `이동 속도 증가를 부여합니다`. Short sentences in Korean order, with the condition first.
 - A particle fits the sound before it. After `{{ARG}}` or `{{VAR}}`, which may end either way, write both: `{{ARG}}을(를)`, `{{ARG}}이(가)`, `{{ARG}}(으)로`. Not in what somebody says: there the particle is left out (`{{ARG}} 봤어?`).
 - Counting: number, then unit, behind the thing: `열쇠 3개`, `늑대 두 마리`.
-- How someone died is told as the game tells it: `{{ARG1}}이(가) {{ARG3}}을(를) 사용한 {{ARG2}}에게 살해당했습니다`.";
+- How someone died is told as the game tells it: `{{ARG1}}이(가) {{ARG2}}에게 {{ARG3}}(으)로 살해당했습니다`. Where 에게 doesn't go with the verb, the killer is the subject: `{{ARG2}}이(가) {{ARG1}}을(를) 불태웠습니다`.";
 const KOREAN_NAMES: &str = "- Write what is only a sound in Hangul as it is pronounced, the names of characters too, but not user names. Do not mix halves: a name is translated whole or written by sound whole, unless that is how players say it. Mods and brands keep their own letters.
+- A weapon called Blade is a 검; 칼날 is only its edge.
 - No hyphens or middle dots; a space between the words of a name (`서리 망치`).";
 
-const JAPANESE_VOICE: &str = "- Unless the pack's own notes say otherwise, explanations, quests and guide books are in です・ます, a short subtitle too when it is a sentence with its full stop. Names, titles, buttons and rows marked as tasks or goals end in a noun or a plain verb（`灯籠を40個集める`、`保存`）. Dialogue takes the speech its speaker would use, with one first person throughout.";
+const JAPANESE_VOICE: &str = "- Unless the pack's own notes say otherwise, explanations, quests, guide books and messages are in です・ます, a short line with its full stop too. Names, titles, buttons, tasks and the goals of advancements end in a noun or a plain verb, as in the game itself（`灯籠を40個集める`、`保存`）.
+- Whoever talks keeps one level and one first person: plain speech among friends and family, from children, in jokes and when somebody talks to himself; です・ます where one is polite to a guest, a customer or an audience. A diary is in plain past（`雨が降った`）, a notice ends in a noun（`立入禁止`）.";
 const JAPANESE: &str = "- Leave out what Japanese leaves out: あなた、それ、彼、彼女. No 〜することができます where 〜できます or the verb alone will do; no passive that only copies English.
 - 、。！？「」 in full width, digits in half width, no spaces between Japanese words.
 - Counting with the right counter: `鍵を3本`、`オオカミ2匹`.";
 const JAPANESE_NAMES: &str = "- Katakana for what the Japanese game or its players write in katakana, and for what is only a sound; everyday words in kanji (`霜の槌`, not a string of katakana for plain words). A name is one or the other as a whole where possible. ・ only between the parts of a person's name.";
 
-const CHINESE_VOICE: &str = "- Unless the pack's own notes say otherwise, the player is 你, never 您, and explanations are plain and short. Tasks, goals and buttons begin with a verb（`收集40盏灯笼`、`保存`）. Dialogue sounds like its speaker.";
+const CHINESE_VOICE: &str = "- Unless the pack's own notes say otherwise, the player is 你, never 您, and explanations are plain and short. Tasks, goals and buttons begin with a verb（`收集40盏灯笼`、`保存`）.
+- Dialogue is spoken language, with the particles its speaker would use（吧、啊、呢）. A diary is short and plain, a notice has four to six characters（`禁止入内`）.";
 const SIMPLIFIED: &str = "- Simplified characters and the wording of mainland China and of the game's official 简体中文.
 - Leave out what Chinese leaves out: 你的, 它, 这个, 一个, 可以, 将, 当…时. No chains of 的, no 进行 with a verb, no 被 that only copies English.
 - ，。！？：；“”（） in full width, no space between Chinese and numbers or tokens.
@@ -122,7 +126,7 @@ const TRADITIONAL: &str = "- Traditional characters and the wording of Taiwan an
 - Counting with the right measure word: `3把鑰匙`、`兩隻狼`.";
 const TRADITIONAL_NAMES: &str = "- Two to five characters where the meaning fits in them, built like the game's own names (`終界珍珠`、`獄髓錠`). Translate the meaning; use sound only for what has none.";
 
-const ENGLISH_VOICE: &str = "- Unless the pack's own notes say otherwise, speak to the player as `you`, in plain, lively sentences with contractions. Tasks and goals begin with a verb. Dialogue sounds like its speaker.";
+const ENGLISH_VOICE: &str = "- Unless the pack's own notes say otherwise, speak to the player as `you`, in plain, lively sentences with contractions. Tasks and goals begin with a verb. Dialogue sounds like its speaker, a diary like notes to oneself, a notice has two or three words (`No Entry`).";
 const ENGLISH: &str = "- Names, titles and buttons in Title Case, everything else in sentence case.
 - Write what the original means, not its order or its honorifics: no `please` for a polite ending, no `it is said that` for a hearsay ending. Supply the subject English needs from the scene.";
 const ENGLISH_NAMES: &str = "- Title Case, two or three words, the way the game names things: `Frost Hammer`, `Block of Amber`. Translate what the words mean; romanize only what is a name of a person or a place, or only a sound.";

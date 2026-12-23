@@ -954,7 +954,7 @@ fn whoever_settles_names_sees_a_phrase_said_once_beside_the_name_it_shares() {
         ),
         ("quest.2", "Nine Dark Iron Nuggets and some Dark Iron."),
         ("item.a.key", "Blinding Dungeon Key"),
-        ("quest.3", "The way to the Blinding Dungeon is long."),
+        ("quest.3", "It drops in the Hollow's Blinding Dungeon."),
         ("quest.4", "A Lonely Phrase appears only once."),
         ("quest.5", "Forge Dark Iron at home. > Melt Dark Iron there"),
     ];

@@ -3,15 +3,15 @@
 //! said two ways within a family, and two things with one name. Both are found
 //! here without asking anyone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use indexmap::IndexMap;
 use moru_core::glossary::LangPair;
-use moru_core::quality::{self, says};
+use moru_core::quality::says;
 
 use super::LedgerEntry;
-use super::curate::rendering;
+use super::curate::name_in;
 use crate::prompt::Rendering;
 
 /// What the names around it say against a name.
@@ -123,9 +123,42 @@ fn unlike(locale: &str, entries: &[LedgerEntry]) -> Vec<(usize, usize)> {
     found
 }
 
+/// `line` as it reads once `name` is called `rendering`.
+fn called(line: &str, name: &str, rendering: &str) -> String {
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let chars: Vec<char> = line.chars().collect();
+    let name: Vec<char> = name.chars().map(fold).collect();
+    let mut said = String::with_capacity(line.len());
+    let mut at = 0;
+    while let Some(&c) = chars.get(at) {
+        let mut end = at + name.len();
+        let here = chars.get(at..end).is_some_and(|here| {
+            let same = here.iter().map(|&c| fold(c)).eq(name.iter().copied());
+            same && !name.is_empty() && (at == 0 || !chars[at - 1].is_alphanumeric())
+        });
+        // Its plural is the same thing.
+        end += usize::from(here && chars.get(end) == Some(&'s'));
+        if here && !chars.get(end).is_some_and(|c| c.is_alphanumeric()) {
+            said.push_str(rendering);
+            at = end;
+        } else {
+            said.push(c);
+            at += 1;
+        }
+    }
+    said
+}
+
 /// Row `row` of the table, numbered from one: `12. Ember Core (item) → 불씨
-/// 핵 [like 7]`. `about` is what the thing is.
-pub(super) fn line(row: usize, entries: &[LedgerEntry], about: &str, marks: &[Mark]) -> String {
+/// 핵 [like 7]: "Light the 불씨 핵."`. `about` is what the thing is, `lines`
+/// mention it.
+pub(super) fn line(
+    row: usize,
+    entries: &[LedgerEntry],
+    about: &str,
+    marks: &[Mark],
+    lines: &[String],
+) -> String {
     let entry = &entries[row];
     let mut line = format!("{}. {}", row + 1, entry.source);
     let meaning = entry.note.as_deref().unwrap_or_default();
@@ -145,6 +178,14 @@ pub(super) fn line(row: usize, entries: &[LedgerEntry], about: &str, marks: &[Ma
             }
         };
     }
+    for (index, context) in lines.iter().enumerate() {
+        line.push_str(if index == 0 { ": " } else { " / " });
+        let _ = write!(
+            line,
+            "\"{}\"",
+            called(context, &entry.source, entry.target())
+        );
+    }
     line
 }
 
@@ -156,11 +197,31 @@ pub(super) struct Renamed {
     pub why: Option<String>,
 }
 
+/// Whether the `fault` found with row `row` can be there: nothing has the
+/// same name unless a mark says so, and a family has a word in common.
+fn is_there(fault: &str, row: usize, entries: &[LedgerEntry], marks: &[Mark]) -> bool {
+    let unlike = |mark: &Mark| matches!(mark, Mark::Unlike(_));
+    let words = |row: usize| -> HashSet<String> {
+        let words = entries[row].source.split(' ').map(thing);
+        words.filter(|word| word.chars().count() > 2).collect()
+    };
+    match fault {
+        "same" => marks.iter().any(|mark| !unlike(mark)),
+        "family" => {
+            let own = words(row);
+            let mut others = (0..entries.len()).filter(|&other| other != row);
+            marks.iter().any(unlike) || others.any(|other| !own.is_disjoint(&words(other)))
+        }
+        _ => true,
+    }
+}
+
 /// Give the rows an answer names their new names, where a line can carry
-/// them.
+/// them and what it says against the old one can be seen.
 pub(super) fn renamed(
     pair: &LangPair,
     entries: &mut [LedgerEntry],
+    marks: &[Vec<Mark>],
     names: &IndexMap<String, Rendering>,
 ) -> Vec<Renamed> {
     let mut changed = Vec::new();
@@ -169,11 +230,16 @@ pub(super) fn renamed(
             .parse::<usize>()
             .ok()
             .and_then(|at| at.checked_sub(1));
-        let Some((row, entry)) = row.and_then(|row| Some((row, entries.get_mut(row)?))) else {
+        let Some(row) = row.filter(|&row| row < entries.len()) else {
             continue;
         };
-        let name = quality::tidied(pair, &entry.source, answer.to.trim().to_owned());
-        let Some(name) = rendering(&name).filter(|name| name != entry.target()) else {
+        let fault = answer.fault.as_deref();
+        if fault.is_some_and(|fault| !is_there(fault, row, entries, &marks[row])) {
+            continue;
+        }
+        let entry = &mut entries[row];
+        let name = name_in(pair, &entry.source, &answer.to);
+        let Some(name) = name.filter(|name| name != entry.target()) else {
             continue;
         };
         let keeps = name.to_lowercase() == entry.source.to_lowercase();
@@ -228,7 +294,7 @@ mod tests {
         assert_eq!(found[5][0], Mark::LikeKnown("Furnace".into()));
         assert_eq!(found[6], []);
         assert_eq!(
-            line(0, &entries, "item, among gems", &found[0]),
+            line(0, &entries, "item, among gems", &found[0], &[]),
             "1. Frost Shard (item, among gems) → 서리 조각 [like 2]"
         );
     }
@@ -249,8 +315,13 @@ mod tests {
             .collect();
         assert_eq!(unlike, [2, 3]);
         assert_eq!(
-            line(2, &entries, "block", &found[2]),
+            line(2, &entries, "block", &found[2], &[]),
             "3. Emberlink (block) → 불씨 연결기 [but Ember is 잉걸불]"
+        );
+        let lines = ["Two embers feed an Emberlink.".to_owned()];
+        assert_eq!(
+            line(0, &entries, "", &[], &lines),
+            "1. Ember → 잉걸불: \"Two 잉걸불 feed an Emberlink.\""
         );
     }
 
@@ -264,9 +335,10 @@ mod tests {
             entry("Mira", "미라"),
         ];
         let answer = r#"{"2": {"why": "조각과 다른 물건", "to": "서리 덩이"}, "3": "{{ARG}}",
-            "1": "서리 조각", "4": "Mira", "9": "무"}"#;
+            "1": "서リ 조각", "4": "Mira", "9": "무"}"#;
         let names = crate::prompt::parse_changes(answer).unwrap();
-        let renamed = renamed(&pair, &mut entries, &names);
+        let none = vec![Vec::new(); entries.len()];
+        let renamed = renamed(&pair, &mut entries, &none, &names);
         assert_eq!(renamed.len(), 2);
         let shard = Renamed {
             row: 1,
@@ -277,6 +349,12 @@ mod tests {
         let targets = entries.each_ref().map(LedgerEntry::target);
         assert_eq!(targets, ["서리 조각", "서리 덩이", "잉걸불", "Mira"]);
         assert_eq!(entries[3].rendering, None);
+        // `Mira` is nobody else, and shares no word with the others.
+        let answer = r#"{"4": {"fault": "same", "to": "미라 2세"}, "1": {"fault": "family", "to": "서릿발 조각"}}"#;
+        let names = crate::prompt::parse_changes(answer).unwrap();
+        super::renamed(&pair, &mut entries, &none, &names);
+        let targets = entries.each_ref().map(LedgerEntry::target);
+        assert_eq!(targets, ["서릿발 조각", "서리 덩이", "잉걸불", "Mira"]);
         // Nothing to change is an answer too.
         assert!(crate::prompt::parse_changes("{}").unwrap().is_empty());
     }

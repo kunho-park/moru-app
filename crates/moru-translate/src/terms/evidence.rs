@@ -25,6 +25,8 @@ const MAX_EXAMPLES: usize = 3;
 const MAX_EXPLAINED_CHARS: usize = 110;
 /// A word this short ties no names together.
 const MIN_WORD_CHARS: usize = 4;
+/// Words in names of the game that name nothing.
+const SMALL_WORDS: [&str; 5] = ["the", "and", "with", "from", "for"];
 
 /// Tags every mod loader and most mods share.
 const COMMON: [&str; 7] = [
@@ -190,14 +192,16 @@ impl Official {
         // The shortest name shows a word best.
         rules.sort_by_key(|rule| rule.source.split(' ').count());
         for rule in rules {
-            for word in rule.source.split(' ') {
-                let examples = words.entry(word.to_lowercase()).or_default();
-                if word.chars().count() >= MIN_WORD_CHARS && examples.len() < MAX_EXAMPLES {
+            let own = rule.source.split(' ').map(str::to_lowercase);
+            // `Ore`, `Egg` and `Ice` say what a thing is; `of` does not.
+            let own = own.filter(|word| word.chars().count() > 2);
+            for word in own.filter(|word| !SMALL_WORDS.contains(&word.as_str())) {
+                let examples = words.entry(word).or_default();
+                if examples.len() < MAX_EXAMPLES {
                     examples.push((rule.source.clone(), rule.target.clone()));
                 }
             }
         }
-        words.retain(|_, examples| !examples.is_empty());
         Official(words)
     }
 

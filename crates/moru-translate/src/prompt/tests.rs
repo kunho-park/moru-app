@@ -46,8 +46,11 @@ fn listed(texts: &[&str]) -> String {
 fn a_word_is_listed_as_a_name_only_where_it_may_be_one() {
     // Everyday words of the game are names when they are written as such.
     assert_eq!(listed(&["The cellar is infested with rats."]), "");
-    assert_eq!(listed(&["Go through the Drowned Gate."]), "");
     assert!(listed(&["It needs Mending to last."]).contains("Mending → 수선 (enchantment)"));
+    // A name with one of them in it says it as the game does, or in its way.
+    let part = listed(&["Go through the Drowned Gate."]);
+    assert!(part.contains("Drowned → 드라운드 (mob)"), "{part}");
+    assert!(!part.contains("## Decided names"), "{part}");
     assert!(listed(&["Killed by hoglins."]).contains("Hoglin → 호글린 (mob)"));
     // A pack's own name binds; the word in a sentence may be only the word.
     let both = listed(&["Swing &6Frost Hammers&r at the source of the noise."]);

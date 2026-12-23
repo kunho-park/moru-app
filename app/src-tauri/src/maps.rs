@@ -131,7 +131,7 @@ impl Workbench {
     /// Save a translated copy of the job's map into a folder the person
     /// picks: a world folder of its own, or a zip to share.
     pub async fn export_map(&self, id: String, zip: bool) -> Result<Option<MapCopy>, String> {
-        let lease = self.lease(&id, None)?;
+        let lease = self.lease_for_change(&id, None).await?;
         let job = self.fetch_job(id).await?;
         if !job.record.options.map {
             return Err("This job does not translate a map.".into());

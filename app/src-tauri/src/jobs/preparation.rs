@@ -142,7 +142,7 @@ impl Workbench {
         let this = self.clone();
         blocking(move || {
             this.call_off(&id);
-            let lease = this.lease(&id, None)?;
+            let lease = this.lease_to_change(&id)?;
             let mut job = this.open_job(&id)?;
             if this.is_mock(&job) {
                 return Err("Resume this test job in the toolbox with its original model script; no provider was called.".into());
@@ -344,7 +344,7 @@ impl Workbench {
     /// Stop a job no run has now, for now or for good.
     fn stop_waiting(&self, id: &str, state: JobState) -> Result<(), String> {
         self.call_off(id);
-        let lease = self.lease(id, None)?;
+        let lease = self.lease_to_change(id)?;
         let mut job = self.open_job(id)?;
         if !matches!(job.record.state, JobState::Running | JobState::Paused) {
             return Ok(());
@@ -396,7 +396,9 @@ impl<'a> Run<'a> {
         emit: Emit<'a>,
     ) -> Result<Self, String> {
         let token = Uuid::new_v4();
-        let lease = wb.lease(id, Some((token, control.clone())))?;
+        let lease = wb
+            .lease_in_turn(id, Some((token, control.clone())), || false)
+            .map_err(String::from)?;
         Ok(Self {
             wb,
             lease,

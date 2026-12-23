@@ -382,7 +382,7 @@ impl Workbench {
     pub(crate) fn withdraw_sharing(&self) {
         for id in self.job_ids() {
             // One that is held is on its way already.
-            let Ok(_lease) = self.lease(&id, None) else {
+            let Ok(_lease) = self.lease_to_change(&id) else {
                 continue;
             };
             let Ok(job) = self.open_job(&id) else {
@@ -457,7 +457,7 @@ impl Workbench {
         let this = self.clone();
         let job = id.clone();
         blocking(move || {
-            let _lease = this.lease(&job, None)?;
+            let _lease = this.lease_to_change(&job)?;
             let job = this.open_job(&job)?;
             if job.record.state != JobState::Completed {
                 return Err("Only a finished translation can be put to use.".into());
@@ -585,8 +585,11 @@ impl Workbench {
         let this = self.clone();
         let key = id.to_owned();
         let ready = blocking(move || {
-            // In use: looked at again soon.
-            let lease = this.lease(&key, None)?;
+            // Whoever reads it is through in a moment; a run keeps it, and the
+            // next look finds it.
+            let lease = this
+                .lease_in_turn(&key, None, || false)
+                .map_err(String::from)?;
             let job = this.open_job(&key)?;
             let mut after = After::load(&job.dir).ok_or("Nothing is left to do.")?;
             if job.record.state != JobState::Completed || !after.step(kind).due(now) {

@@ -373,7 +373,7 @@ impl Workbench {
     ) -> Result<T, String> {
         let this = self.clone();
         blocking(move || {
-            let _lease = this.lease(&id, None)?;
+            let _lease = this.lease_to_change(&id)?;
             let job = this.open_job(&id)?;
             call(Review::new(&job)).map_err(detail)
         })
@@ -453,7 +453,9 @@ impl Workbench {
         }
         let control = JobControl::new();
         let token = Uuid::new_v4();
-        let _lease = self.lease(&id, Some((token, control.clone())))?;
+        let _lease = self
+            .lease_for_change(&id, Some((token, control.clone())))
+            .await?;
         let job = self.fetch_job(id).await?;
         if self.is_mock(&job) {
             return Err("A scripted test job cannot send review rows to a live model.".into());
@@ -546,7 +548,7 @@ impl Workbench {
     ) -> Result<ReviewBatch, String> {
         let this = self.clone();
         blocking(move || {
-            let _lease = this.lease(&id, None)?;
+            let _lease = this.lease_to_change(&id)?;
             let job = this.open_job(&id)?;
             let batch = Review::new(&job).commit(&preview, &rows).map_err(detail)?;
             // The change is saved either way; a fix that can't be kept only
@@ -585,7 +587,7 @@ impl Workbench {
         id: String,
         options: Option<moru_runtime::ManualExportOptions>,
     ) -> Result<Option<ExportResult>, String> {
-        let lease = self.lease(&id, None)?;
+        let lease = self.lease_for_change(&id, None).await?;
         let job = self.fetch_job(id).await?;
         let Some(out) = self.pick(FolderPurpose::Export).await? else {
             return Ok(None);
@@ -631,7 +633,7 @@ impl Workbench {
     pub async fn refresh_export(&self, id: String) -> Result<Option<ExportResult>, String> {
         let this = self.clone();
         blocking(move || {
-            let _lease = this.lease(&id, None)?;
+            let _lease = this.lease_to_change(&id)?;
             let job = this.open_job(&id)?;
             this.refresh_auto_export(&job)
         })

@@ -229,7 +229,7 @@ impl Workbench {
         game_closed: bool,
         language: bool,
     ) -> Result<ApplyOutcome, String> {
-        let lease = self.lease(&id, None)?;
+        let lease = self.lease_for_change(&id, None).await?;
         let this = self.clone();
         blocking(move || {
             let _lease = lease;
@@ -247,7 +247,7 @@ impl Workbench {
     }
 
     pub async fn undo_apply(&self, id: String, game_closed: bool) -> Result<UndoOutcome, String> {
-        let lease = self.lease(&id, None)?;
+        let lease = self.lease_for_change(&id, None).await?;
         let this = self.clone();
         blocking(move || {
             let _lease = lease;

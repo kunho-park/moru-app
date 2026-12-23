@@ -1073,12 +1073,47 @@ impl Workbench {
     /// through. `None` while its translation only goes where it is used: that
     /// changes no row.
     fn lease_to_look(&self, id: &str) -> Result<Option<Lease>, String> {
+        match self.lease_in_turn(id, None, || self.finishing(id)) {
+            Ok(lease) => Ok(Some(lease)),
+            Err(_) if self.finishing(id) => Ok(None),
+            Err(held) => Err(held.into()),
+        }
+    }
+
+    /// The lease for what a person does with a job: whoever only reads it,
+    /// this window too, is through in a moment. What it is on its way to can
+    /// take minutes, and nobody waits for that.
+    fn lease_to_change(&self, id: &str) -> Result<Lease, String> {
+        self.lease_in_turn(id, None, || self.finishing(id))
+            .map_err(String::from)
+    }
+
+    /// The same from where nothing may block, for a run of `control` too.
+    async fn lease_for_change(
+        &self,
+        id: &str,
+        control: Option<(Uuid, JobControl)>,
+    ) -> Result<Lease, String> {
+        let (this, id) = (self.clone(), id.to_owned());
+        blocking(move || {
+            this.lease_in_turn(&id, control, || this.finishing(&id))
+                .map_err(String::from)
+        })
+        .await
+    }
+
+    /// The lease, after whatever else has it for a short while, or who keeps
+    /// it: a run, or anything else `for_long`.
+    fn lease_in_turn(
+        &self,
+        id: &str,
+        control: Option<(Uuid, JobControl)>,
+        for_long: impl Fn() -> bool,
+    ) -> Result<Lease, Held> {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
-            match self.try_lease(id, None, false) {
-                Ok(lease) => return Ok(Some(lease)),
-                Err(_) if self.finishing(id) => return Ok(None),
-                Err(Held::Here { runs: false }) if Instant::now() < until => {
+            match self.try_lease(id, control.clone(), false) {
+                Err(Held::Here { runs: false }) if Instant::now() < until && !for_long() => {
                     let operations = lock(&self.0.operations);
                     let soon = Duration::from_millis(200);
                     let _ = self
@@ -1086,7 +1121,7 @@ impl Workbench {
                         .released
                         .wait_timeout_while(operations, soon, |held| held.contains_key(id));
                 }
-                Err(held) => return Err(held.into()),
+                other => return other,
             }
         }
     }

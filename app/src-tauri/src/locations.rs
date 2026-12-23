@@ -743,7 +743,7 @@ impl Workbench {
     /// the job goes on there. `None` when they pick none.
     pub async fn relocate_job(&self, id: String) -> Result<Option<Job>, String> {
         const OTHER: &str = "other-pack: This is another pack than the job's.";
-        let lease = self.lease(&id, None)?;
+        let lease = self.lease_for_change(&id, None).await?;
         let job = self.fetch_job(id.clone()).await?;
         // A map can be one file.
         let was = Path::new(&job.record.modpack).extension();

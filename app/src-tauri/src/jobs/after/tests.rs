@@ -348,6 +348,38 @@ async fn a_window_that_reads_the_rows_stands_in_the_way_of_nothing() {
     assert_eq!(done.stand()[0], ("done", None));
 }
 
+/// Somebody has the job for a moment, as reading its rows does.
+fn hold(wb: &Workbench, id: &str) -> std::thread::JoinHandle<()> {
+    let lease = wb.lease(id, None).unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(lease);
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_a_person_does_waits_for_who_reads_the_job_right_then() {
+    let done = Finished::new().await;
+    let (wb, id) = (&done.wb, || done.id.clone());
+    let reads = || hold(wb, &done.id);
+    let mut readers = vec![reads()];
+    // Not left for the next look, which is a while away.
+    wb.finish_due(now_ms()).await;
+    assert_eq!(done.stand(), [("done", None), ("done", None)]);
+    readers.push(reads());
+    wb.take_step(id(), FinishStep::Place, false).await.unwrap();
+    assert_eq!(done.stand()[0], ("done", None));
+    readers.push(reads());
+    let undone = wb.undo_apply(id(), false).await;
+    assert!(matches!(undone, Ok(UndoOutcome::Undone { .. })));
+    readers.push(reads());
+    let again = wb.review_job(id(), Order::default()).await;
+    assert!(again.is_ok(), "{:?}", again.err());
+    for reader in readers {
+        reader.join().unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_pack_got_since_costs_and_sends_its_own_lines_alone() {
     let done = Finished::new().await;

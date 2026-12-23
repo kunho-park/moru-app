@@ -260,7 +260,7 @@ impl Workbench {
     pub async fn job_scope(&self, id: String) -> Result<JobScope, String> {
         let this = self.clone();
         blocking(move || {
-            let _lease = this.lease(&id, None)?;
+            let _lease = this.lease_to_change(&id)?;
             let job = this.open_job(&id)?;
             let scan = this.scan_job(&job, job.record.options.scope.as_ref())?;
             Ok(JobScope {
@@ -280,7 +280,7 @@ impl Workbench {
     pub async fn set_job_scope(&self, id: String, scope: Scope) -> Result<Job, String> {
         let this = self.clone();
         blocking(move || {
-            let _lease = this.lease(&id, None)?;
+            let _lease = this.lease_to_change(&id)?;
             let mut job = this.open_job(&id)?;
             if this.is_mock(&job) {
                 return Err("A scripted test job keeps what it started with.".into());

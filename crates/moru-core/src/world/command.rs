@@ -4,7 +4,7 @@
 //! https://minecraft.wiki/w/Commands
 
 use super::document::{At, Text};
-use super::place::{Cuboid, Order, Spot, Started, Step, Thing, brief, ticks};
+use super::place::{Cuboid, Order, Spot, Started, Step, Thing, brief, option, ticks};
 use super::slots::{Slot, Use};
 use super::text::Class;
 use super::visit::{Around, DIRECT_COMPONENTS, Lane, NEW_COMMANDS, Visitor, until};
@@ -159,6 +159,11 @@ impl Visitor<'_> {
                     "me" => "me",
                     _ => "teammsg",
                 };
+                let speaker = self.order().runner.as_deref();
+                if let Some(speaker) = speaker.and_then(|runner| option(runner, "name")) {
+                    let speaker = speaker.to_owned();
+                    self.found.speakers.push(speaker);
+                }
                 self.chat(args.rest(), name)
             }
             "tell" | "msg" | "w" => {
@@ -1035,13 +1040,10 @@ impl Visitor<'_> {
         let names = path_names(path);
         let last = names.last().map_or("", |name| bare(name));
         match last {
+            "CustomName" if around == Around::Block => self.name(value, "container", false),
             "CustomName" => {
-                let of = if around == Around::Block {
-                    "container"
-                } else {
-                    "entity"
-                };
-                self.name(value, of, false)
+                let hidden = self.names_a_tag(value, None)?;
+                self.name(value, "entity", hidden)
             }
             "custom_name" | "item_name" => self.name(value, "item", false),
             "Name" if names.iter().any(|name| name == "display") => self.name(value, "item", false),

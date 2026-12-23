@@ -109,15 +109,33 @@ impl Unit {
 
     /// The answer that keeps all of it.
     pub fn kept(&self) -> Answer {
-        self.lines
-            .iter()
-            .map(|parts| vec![None; parts.len()])
-            .collect()
+        let kept = |parts: &Vec<Part>| NewLine {
+            texts: vec![None; parts.len()],
+            ..NewLine::default()
+        };
+        self.lines.iter().map(kept).collect()
     }
 }
 
-/// What each piece of a unit becomes; `None` keeps it.
-pub(super) type Answer = Vec<Vec<Option<String>>>;
+/// What a line of a unit becomes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct NewLine {
+    /// The new text of each piece; `None` keeps it.
+    pub texts: Vec<Option<String>>,
+    /// The piece that goes to the place of each; empty when all stay.
+    pub order: Vec<usize>,
+    /// Words of their own after the piece in a place.
+    pub added: Vec<(usize, String)>,
+}
+
+impl NewLine {
+    pub fn is_kept(&self) -> bool {
+        self.texts.iter().all(Option::is_none) && self.order.is_empty() && self.added.is_empty()
+    }
+}
+
+/// What each line of a unit becomes.
+pub(super) type Answer = Vec<NewLine>;
 
 /// The translations to put into a copy.
 #[derive(Default)]
@@ -150,7 +168,7 @@ impl Answers {
                 .and_then(|name| self.name(name, of))
         {
             let mut answer = unit.kept();
-            answer[line][index] = Some(name.to_owned());
+            answer[line].texts[index] = Some(name.to_owned());
             return Some(answer);
         }
         let answers = self.units.get(unit)?;
@@ -187,6 +205,17 @@ pub(super) fn worded(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `text` is what map makers call things in their commands: `ball_2`,
+/// `door.left`, `hpBar`.
+pub(super) fn is_tag(text: &str) -> bool {
+    let inside = |c: char| c.is_ascii_alphanumeric() || "_-.[]:/=".contains(c);
+    text.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && text.chars().all(inside)
+        && (text.trim_matches('_').contains('_')
+            || (text.starts_with(|c: char| c.is_ascii_lowercase())
+                && text.contains(|c: char| c != '-' && !c.is_ascii_lowercase())))
 }
 
 const SLUG_CHARS: usize = 40;
@@ -338,7 +367,7 @@ pub(super) fn unspaced(c: char) -> bool {
     matches!(c, '\u{2e80}'..='\u{a4cf}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}')
 }
 
-fn hangul(c: char) -> bool {
+pub(super) fn hangul(c: char) -> bool {
     matches!(c, '\u{ac00}'..='\u{d7a3}')
 }
 
@@ -607,8 +636,10 @@ pub enum Refusal {
     LineBreak,
     /// A lore of so many lines came back with others.
     Lines(usize),
-    /// The marks between pieces came back in another order.
+    /// The marks between pieces came back in an order the map can't have.
     Order,
+    /// One of the marks is gone, or there twice, or new.
+    Marks,
     /// Words beside a value where no piece could hold them.
     NoPlace,
     /// A piece that does something when it is clicked came back empty.
@@ -646,7 +677,10 @@ impl fmt::Display for Refusal {
                 write!(f, "text must keep its {count} lines, blank ones included")
             }
             Refusal::Order => f.write_str(
-                "the styled pieces changed order; keep every tag and value in the order of the source",
+                "the styled pieces changed order; here every tag and value must stay in the order of the source",
+            ),
+            Refusal::Marks => f.write_str(
+                "every tag and value of the source must be there exactly once, on the line it was on, and the first of them first",
             ),
             Refusal::NoPlace => f.write_str(
                 "there are words beside a value where the source has none; move them to where the source has words",

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::copy::{self, Copied};
-use super::plan::{class_of, is_rows, place_key};
+use super::plan::{holds, is_rows, place_key};
 use super::save::Save;
 use super::scan::{self, Scanned};
 use crate::archive::{is_safe_name, split_member};
@@ -323,7 +323,7 @@ impl Open {
         let mut left: Vec<(usize, usize)> = places.into_values().flatten().collect();
         left.sort_unstable();
         if patch.fingerprint != self.scanned.fingerprint(&self.languages) {
-            let kind = |file, key| class_of(file, key).map(|(class, _)| discriminant(&class));
+            let kind = |file, key| holds(file, key).map(|row| discriminant(&row.class));
             let mut known: HashMap<_, Vec<usize>> = HashMap::new();
             for (index, row) in patch.rows.iter().enumerate() {
                 if let Some(kind) = kind(&row.file, &row.key) {

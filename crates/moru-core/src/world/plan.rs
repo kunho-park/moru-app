@@ -13,7 +13,7 @@ use super::place::brief;
 use super::scan::Kind;
 use super::sentence::{Sentence, refuse, visible};
 use super::slots::Slots;
-use super::text::{Answer, Answers, Board, Class, Named, Refusal, Unit, check, worded};
+use super::text::{Answer, Answers, Board, Class, Named, NewLine, Refusal, Unit, check, worded};
 use super::visit::{Found, Lane, Lost, Role, Site, SiteId};
 use crate::output::RefusedRow;
 use crate::parsers::Entries;
@@ -104,6 +104,8 @@ pub(super) struct Plan {
     units: IndexMap<Unit, Vec<UnitRows>>,
     /// The meaning of a place that doesn't have the first one.
     groups: HashMap<SiteId, usize>,
+    /// Rows with IDs in their text, by the text without them, and those.
+    shapes: HashMap<(Class, bool, String), (RowId, Vec<String>)>,
     pub left: Vec<Left>,
     /// Places with text, by what holds it.
     pub counts: BTreeMap<&'static str, usize>,
@@ -265,6 +267,7 @@ impl Plan {
             names: IndexMap::new(),
             units: IndexMap::new(),
             groups: HashMap::new(),
+            shapes: HashMap::new(),
             left: Vec::new(),
             counts: BTreeMap::new(),
         };
@@ -312,6 +315,8 @@ impl Plan {
             .flat_map(|part| &part.found.unread)
             .fold(String::new(), |all, one| all + &one.text + "\n");
 
+        let heard = found.iter().flat_map(|part| &part.found.speakers);
+        let heard: HashSet<&str> = heard.map(String::as_str).collect();
         // Every name, and what becomes of it.
         let mut shown: IndexMap<&str, Vec<(Placed<'_>, Named, String)>> = IndexMap::new();
         for place in &placed {
@@ -321,7 +326,7 @@ impl Plan {
             {
                 let entry = plan.names.entry(name.to_owned()).or_default();
                 entry.compared |= site.compared;
-                if site.role != Role::Follows {
+                if site.role != Role::Follows || heard.contains(name) {
                     entry.count += 1;
                     let key = site.key.clone();
                     shown.entry(name).or_default().push((*place, of, key));
@@ -527,7 +532,8 @@ impl Plan {
                     _ => key.clone(),
                 };
                 let at: Vec<SiteRef> = own.iter().map(|place| place.at).collect();
-                rows.push(plan.unit_rows(unit, *lane, own[0].area, &key, &at));
+                let moves = places.iter().all(|place| place.site.moves);
+                rows.push(plan.unit_rows(unit, moves, *lane, own[0].area, &key, &at));
             }
             plan.units.insert(unit.clone(), rows);
         }
@@ -574,10 +580,12 @@ impl Plan {
         self.left.extend(left.into_values());
     }
 
-    /// The rows of a unit with one of its meanings.
+    /// The rows of a unit with one of its meanings. `moves`: its pieces can
+    /// change places wherever it stands.
     fn unit_rows(
         &mut self,
         unit: &Unit,
+        moves: bool,
         lane: Lane,
         area: &str,
         key: &str,
@@ -600,10 +608,26 @@ impl Plan {
                 } else {
                     String::new()
                 };
-                let styled = if sentence.styled { STYLED } else { "" };
+                sentence.fixed = !moves && sentence.rearranges();
+                let styled = match (sentence.styled, sentence.fixed) {
+                    (false, _) => "",
+                    (true, false) => STYLED,
+                    (true, true) => STYLED_FIXED,
+                };
+                let (shape, ids) = sentence.shape();
+                let shape = (unit.class, sentence.fixed, shape);
+                if let Some((row, theirs)) = self.shapes.get(&shape) {
+                    self.places[*row].extend_from_slice(places);
+                    sentence.share(theirs, ids);
+                    return *row;
+                }
                 let text = std::mem::take(&mut sentence.text);
                 let key = format!("{base}{number}{styled}");
-                self.row(lane, area, key, text, places)
+                let row = self.row(lane, area, key, text, places);
+                if !ids.is_empty() {
+                    self.shapes.insert(shape, (row, ids));
+                }
+                row
             });
             rows.push((sentence, row));
         }
@@ -788,11 +812,8 @@ impl Plan {
                 sentence.address(unit, name, &mut answer);
             }
         }
-        answer
-            .iter()
-            .flatten()
-            .any(Option::is_some)
-            .then_some(answer)
+        let kept = answer.iter().all(NewLine::is_kept);
+        (!kept).then_some(answer)
     }
 }
 
@@ -856,6 +877,8 @@ fn meanings(
 
 /// Ends the key of a row whose text has marks in it.
 const STYLED: &str = ".styled";
+/// Or this, when the pieces between them can't change places.
+const STYLED_FIXED: &str = ".styled.fixed";
 /// Ends the key of a name that commands tell apart from others.
 const COMPARED: &str = ".compared";
 
@@ -877,13 +900,22 @@ pub(super) fn place_key<'k>(path: &str, key: &'k str) -> Cow<'k, str> {
     }
 }
 
-/// What a row holds, by its list and key, and whether it has marks.
-pub(super) fn class_of(path: &str, key: &str) -> Option<(Class, bool)> {
+/// What a row holds, by its list and key.
+pub(super) struct Holds {
+    pub class: Class,
+    /// It has marks.
+    styled: bool,
+    /// And they have to keep their order.
+    fixed: bool,
+}
+
+pub(super) fn holds(path: &str, key: &str) -> Option<Holds> {
     let lane = path.strip_prefix(ROWS_ROOT)?.split('/').next()?;
     let key = key.trim_end_matches('~');
-    let (key, styled) = match key.strip_suffix(STYLED) {
-        Some(key) => (key, true),
-        None => (key, false),
+    let (key, styled, fixed) = match (key.strip_suffix(STYLED), key.strip_suffix(STYLED_FIXED)) {
+        (Some(key), _) => (key, true, false),
+        (None, Some(key)) => (key, true, true),
+        (None, None) => (key, false, false),
     };
     let key = match key.rsplit_once('.') {
         Some((base, number)) if number.len() == 4 && number.bytes().all(|b| b.is_ascii_digit()) => {
@@ -912,7 +944,11 @@ pub(super) fn class_of(path: &str, key: &str) -> Option<(Class, bool)> {
         (_, "words") => Class::Kept,
         _ => Class::Text,
     };
-    Some((class, styled))
+    Some(Holds {
+        class,
+        styled,
+        fixed,
+    })
 }
 
 /// Whether `path` lists rows of a map, not of a file.
@@ -923,8 +959,8 @@ pub fn is_rows(path: &str) -> bool {
 /// Why a copy of the map would keep the source instead of `text`. Rows of
 /// anything else than a map are never refused here.
 pub fn refusal(path: &str, key: &str, source: &str, text: &str) -> Option<Refusal> {
-    let (class, styled) = class_of(path, key)?;
-    refuse(class, styled, source, text)
+    let row = holds(path, key)?;
+    refuse(row.class, row.styled, row.fixed, source, text)
 }
 
 /// The names in a map's list that a command could no longer tell apart, which

@@ -57,6 +57,21 @@ pub(super) struct At<'a> {
     pub map: SourceMap<'a>,
 }
 
+impl At<'_> {
+    /// Where it lies in the outermost document; `None` when a line of it goes
+    /// on in the next.
+    fn span(self) -> Option<Range<usize>> {
+        let (mut range, mut map) = (self.value.range(), self.map);
+        loop {
+            match map {
+                SourceMap::Direct(base) => return Some(base + range.start..base + range.end),
+                SourceMap::Nested(layer) => (range, _, map) = layer.up(range, ""),
+                SourceMap::Continued(_) => return None,
+            }
+        }
+    }
+}
+
 impl Node for At<'_> {
     fn kind(self) -> Kind {
         self.value.kind
@@ -93,38 +108,57 @@ impl Node for At<'_> {
     }
 }
 
+/// What changes in one document, gathered in any order.
+#[derive(Default)]
+struct Changes {
+    /// New bytes for a range. An empty range is a place between two bytes.
+    edits: Vec<(Range<usize>, Vec<u8>)>,
+    /// Ranges that get what another one has, with whatever changes in that.
+    moves: Vec<(Range<usize>, Range<usize>)>,
+}
+
 /// A string of the outermost NBT whose text holds edits.
 struct Opened {
     range: Range<usize>,
     text: String,
-    edits: Vec<(Range<usize>, String)>,
+    changes: Changes,
 }
 
 /// Replacements gathered while a document is read, in any order.
 #[derive(Default)]
 pub(super) struct Edits {
     /// In the text document being read.
-    text: Vec<(Range<usize>, String)>,
-    /// Whole strings of the NBT document.
-    nbt: Vec<(Range<usize>, Vec<u8>)>,
+    text: Changes,
+    /// In the NBT document: whole strings and elements of lists.
+    nbt: Changes,
     /// Strings of the NBT document that hold a text document, by offset: a
     /// component's text and the command it runs are read in turn.
     opened: BTreeMap<usize, Opened>,
+    /// Lists of the NBT document that grow: how long each was, by offset, and
+    /// how many elements it gets.
+    grown: BTreeMap<usize, (usize, usize)>,
     /// A replacement had no valid spelling where it had to go.
     pub refused: bool,
 }
 
 /// How much was gathered, to drop what a broken document added.
-pub(super) struct Mark(usize, usize);
+pub(super) struct Mark([usize; 4]);
 
 impl Edits {
     pub fn mark(&self) -> Mark {
-        Mark(self.text.len(), self.nbt.len())
+        Mark([
+            self.text.edits.len(),
+            self.text.moves.len(),
+            self.nbt.edits.len(),
+            self.nbt.moves.len(),
+        ])
     }
 
-    pub fn back_to(&mut self, mark: Mark) {
-        self.text.truncate(mark.0);
-        self.nbt.truncate(mark.1);
+    pub fn back_to(&mut self, Mark([edits, moves, nbt_edits, nbt_moves]): Mark) {
+        self.text.edits.truncate(edits);
+        self.text.moves.truncate(moves);
+        self.nbt.edits.truncate(nbt_edits);
+        self.nbt.moves.truncate(nbt_moves);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -137,7 +171,8 @@ impl Edits {
         loop {
             match map {
                 SourceMap::Direct(base) => {
-                    self.text.push((base + range.start..base + range.end, text));
+                    let range = base + range.start..base + range.end;
+                    self.text.edits.push((range, text.into_bytes()));
                     return;
                 }
                 SourceMap::Nested(layer) => (range, text, map) = layer.up(range, &text),
@@ -151,7 +186,8 @@ impl Edits {
                             let at = piece.original;
                             let start = at + start - piece.logical.start;
                             let end = at + end - piece.logical.start;
-                            self.text.push((start..end, std::mem::take(&mut text)));
+                            let text = std::mem::take(&mut text).into_bytes();
+                            self.text.edits.push((start..end, text));
                         }
                     }
                     return;
@@ -162,49 +198,121 @@ impl Edits {
 
     /// The text document `source` with what was gathered for it.
     pub fn write_text(self, source: &str) -> Option<String> {
-        (!self.text.is_empty()).then(|| spliced(source, self.text))
+        (!self.text.is_empty()).then(|| self.text.write_text(source))
     }
 
     /// The NBT document `source` with what was gathered for it; an error when
     /// a string outgrew what NBT can hold.
     pub fn write_nbt(mut self, source: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
         for opened in std::mem::take(&mut self.opened).into_values() {
-            let text = spliced(&opened.text, opened.edits);
-            self.nbt.push((opened.range, nbt::encoded_string(&text)?));
+            let text = opened.changes.write_text(&opened.text);
+            let string = nbt::encoded_string(&text)?;
+            self.nbt.edits.push((opened.range, string));
+        }
+        for (start, (length, more)) in std::mem::take(&mut self.grown) {
+            let length = i32::try_from(length + more).map_err(|_| "a list grew too long")?;
+            // After the type of its elements.
+            let range = start + 1..start + 5;
+            let length = length.to_be_bytes().to_vec();
+            self.nbt.edits.push((range, length));
         }
         if self.nbt.is_empty() {
             return Ok(None);
         }
-        self.nbt.sort_by_key(|(range, _)| range.start);
-        let mut output = Vec::with_capacity(source.len() + 64 * self.nbt.len());
-        let mut at = 0;
-        for (range, bytes) in self.nbt {
-            if range.start < at {
-                return Err("two replacements overlap");
-            }
-            output.extend_from_slice(&source[at..range.start]);
-            output.extend_from_slice(&bytes);
-            at = range.end;
-        }
-        output.extend_from_slice(&source[at..]);
+        let output = self.nbt.write(source)?;
         Tag::root(&output)?;
         Ok(Some(output))
     }
 }
 
-fn spliced(source: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
-    edits.sort_by_key(|(range, _)| range.start);
-    let mut output = String::with_capacity(source.len() + 32 * edits.len());
-    let mut at = 0;
-    for (range, text) in edits {
-        debug_assert!(range.start >= at, "two replacements overlap");
-        output.push_str(&source[at..range.start]);
-        output.push_str(&text);
-        at = range.end;
+impl Changes {
+    fn is_empty(&self) -> bool {
+        self.edits.is_empty() && self.moves.is_empty()
     }
-    output.push_str(&source[at..]);
-    output
+
+    fn write(mut self, source: &[u8]) -> Result<Vec<u8>, &'static str> {
+        // What goes between two bytes goes before what replaces the next.
+        self.edits
+            .sort_by_key(|(range, _)| (range.start, range.end));
+        self.moves.sort_by_key(|(slot, _)| slot.start);
+        let mut output = Vec::with_capacity(source.len() + 64 * self.edits.len());
+        self.copy(source, 0..source.len(), &mut output, 0)?;
+        Ok(output)
+    }
+
+    fn write_text(self, source: &str) -> String {
+        // Only whole characters are replaced and moved.
+        self.write(source.as_bytes())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_else(|| source.to_owned())
+    }
+
+    /// `range` of `source` with everything that changes in it. A range that
+    /// is moved is copied where it goes, so its own move is not looked at.
+    fn copy(
+        &self,
+        source: &[u8],
+        range: Range<usize>,
+        output: &mut Vec<u8>,
+        depth: usize,
+    ) -> Result<(), &'static str> {
+        if depth > MAX_MOVES {
+            return Err("moves inside of moves");
+        }
+        let moved = depth > 0;
+        let first = self
+            .edits
+            .partition_point(|(edit, _)| edit.start < range.start);
+        let mut edits = self.edits[first..]
+            .iter()
+            .take_while(|(edit, _)| edit.start < range.end)
+            // What goes in front of it belongs to the place, not to it.
+            .skip_while(|(edit, _)| moved && edit.is_empty() && edit.start == range.start)
+            .peekable();
+        let first = self
+            .moves
+            .partition_point(|(slot, _)| slot.start < range.start);
+        let mut moves = self.moves[first..]
+            .iter()
+            .take_while(|(slot, _)| slot.end <= range.end)
+            .filter(|(slot, _)| !(moved && *slot == range))
+            .peekable();
+        let mut at = range.start;
+        loop {
+            let edit = edits.peek().map(|(edit, _)| edit.clone());
+            let slot = moves.peek().map(|(slot, _)| slot.start);
+            let before_slot = |edit: &Range<usize>| {
+                slot.is_none_or(|slot| edit.start < slot || (edit.start == slot && edit.is_empty()))
+            };
+            if edit.as_ref().is_some_and(before_slot) {
+                let (edit, new) = edits.next().expect("one was there");
+                if edit.start < at {
+                    return Err("two replacements overlap");
+                }
+                output.extend_from_slice(&source[at..edit.start]);
+                output.extend_from_slice(new);
+                at = edit.end;
+            } else if let Some((slot, from)) = moves.next() {
+                if slot.start < at {
+                    continue;
+                }
+                output.extend_from_slice(&source[at..slot.start]);
+                self.copy(source, from.clone(), output, depth + 1)?;
+                at = slot.end;
+                // What changes in what was here is written where that went.
+                while edits.next_if(|(edit, _)| edit.start < at).is_some() {}
+            } else {
+                break;
+            }
+        }
+        output.extend_from_slice(&source[at..range.end]);
+        Ok(())
+    }
 }
+
+/// Components in the hover text of components, and so on.
+const MAX_MOVES: usize = 64;
 
 /// A node of a save: its string can be replaced where it lies, or read as a
 /// document of its own.
@@ -212,6 +320,12 @@ pub(super) trait Located: Node {
     /// `escapes`: whether the reader of this string knows `\n`, as JSON's and
     /// SNBT's since Java 1.21.5 do.
     fn replace(self, edits: &mut Edits, text: &str, escapes: bool);
+
+    /// Put what stands at `from` here, both elements of one list.
+    fn take_place(self, edits: &mut Edits, from: Self);
+
+    /// Put a string of its own after this element of `list`.
+    fn add_after(self, edits: &mut Edits, list: Self, text: &str, escapes: bool);
 
     /// Read the string's text; `false` when it isn't one that can be mapped.
     fn open<V: HasEdits>(
@@ -228,8 +342,32 @@ pub(super) trait HasEdits {
 impl Located for Tag<'_> {
     fn replace(self, edits: &mut Edits, text: &str, _: bool) {
         match nbt::encoded_string(text) {
-            Ok(bytes) => edits.nbt.push((self.range(), bytes)),
+            Ok(bytes) => edits.nbt.edits.push((self.range(), bytes)),
             Err(_) => edits.refused = true,
+        }
+    }
+
+    fn take_place(self, edits: &mut Edits, from: Self) {
+        edits.nbt.moves.push((self.range(), from.range()));
+    }
+
+    fn add_after(self, edits: &mut Edits, list: Self, text: &str, _: bool) {
+        let element = nbt::encoded_string(text).ok().and_then(|text| {
+            Some(match self.ty {
+                nbt::STRING => text,
+                // Among compounds a string is one with no name.
+                nbt::COMPOUND => [&[nbt::STRING, 0, 0], text.as_slice(), &[0]].concat(),
+                _ => return None,
+            })
+        });
+        match element {
+            Some(element) => {
+                let end = self.range().end;
+                edits.nbt.edits.push((end..end, element));
+                let length = list.list().count();
+                edits.grown.entry(list.start).or_insert((length, 0)).1 += 1;
+            }
+            None => edits.refused = true,
         }
     }
 
@@ -242,7 +380,8 @@ impl Located for Tag<'_> {
             return Ok(false);
         };
         let edits = visitor.edits();
-        let before = edits.opened.remove(&self.start).map(|opened| opened.edits);
+        let before = edits.opened.remove(&self.start);
+        let before = before.map(|opened| opened.changes);
         let outer = std::mem::replace(&mut edits.text, before.unwrap_or_default());
         let result = read(visitor, Text::whole(&text));
         let edits = visitor.edits();
@@ -253,7 +392,7 @@ impl Located for Tag<'_> {
                 Opened {
                     range: self.range(),
                     text: text.into_owned(),
-                    edits: inner,
+                    changes: inner,
                 },
             );
         }
@@ -274,6 +413,25 @@ impl Located for At<'_> {
             self.value.write_token(&mut token, text);
         }
         edits.put(self.value.range(), token, self.map);
+    }
+
+    fn take_place(self, edits: &mut Edits, from: Self) {
+        match (self.span(), from.span()) {
+            (Some(slot), Some(from)) => edits.text.moves.push((slot, from)),
+            _ => edits.refused = true,
+        }
+    }
+
+    fn add_after(self, edits: &mut Edits, _: Self, text: &str, escapes: bool) {
+        let unspelled = !escapes && self.value.is_snbt() && text.contains(char::is_control);
+        if unspelled || self.span().is_none() {
+            edits.refused = true;
+            return;
+        }
+        let mut element = String::from(",");
+        self.value.write_beside(&mut element, text);
+        let end = self.value.range().end;
+        edits.put(end..end, element, self.map);
     }
 
     fn open<V: HasEdits>(

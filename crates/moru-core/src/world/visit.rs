@@ -13,10 +13,12 @@ use super::document::{At, Edits, HasEdits, Located, Text};
 use super::flow::{self, Beside};
 use super::nbt::{LIST, Tag};
 use super::patch::mark;
-use super::place::{Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief};
+use super::place::{Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief, option};
 use super::sentence::Part;
 use super::slots::{Slot, Use};
-use super::text::{Answer, Answers, Board, Class, Named, SIGN_LINES, Unit, slug, worded};
+use super::text::{
+    Answer, Answers, Board, Class, Named, NewLine, SIGN_LINES, Unit, is_tag, slug, worded,
+};
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value::{self, Kind, Parse};
 
@@ -90,6 +92,8 @@ pub(super) struct Site {
     pub trail: Trail,
     /// What it is to the text it stands beside.
     pub beside: Option<Beside>,
+    /// Whether its pieces can change places, all but the first of a line.
+    pub moves: bool,
     /// Where a [`Role::Kept`] one is kept.
     pub slot: Option<Slot>,
 }
@@ -125,6 +129,9 @@ pub(super) struct Found {
     /// Names selectors and locks look for; `false` where they can't be
     /// written in another language.
     pub wanted: Vec<(String, bool)>,
+    /// Names chat shows in front of what a command says as those who have
+    /// them.
+    pub speakers: Vec<String>,
     /// Strings in commands and storage whose use can't be known.
     pub strays: Vec<Lost>,
     /// Commands and files this reader can't follow.
@@ -139,6 +146,10 @@ pub(super) struct Found {
     /// Which way the signs with text look.
     pub faces: Vec<([i32; 3], Option<Side>)>,
 }
+
+/// Gives the pieces of a text new ones. It hears what the text is to its
+/// message, and whether the pieces can change places.
+type Choose<'c> = dyn FnMut(Vec<Part>, Option<Beside>, bool) -> Option<NewLine> + 'c;
 
 impl Found {
     pub fn is_empty(&self) -> bool {
@@ -155,6 +166,7 @@ impl Found {
     pub fn add(&mut self, other: Found) {
         self.sites.extend(other.sites);
         self.wanted.extend(other.wanted);
+        self.speakers.extend(other.speakers);
         self.strays.extend(other.strays);
         self.unread.extend(other.unread);
         self.refused.extend(other.refused);
@@ -383,18 +395,23 @@ impl<'a> Visitor<'a> {
         key: &str,
     ) -> Parse<()> {
         let mut lines = Vec::with_capacity(nodes.len());
+        let mut moves = true;
         let mut beside = Vec::new();
         for node in nodes {
             let mut line = None;
-            self.flows(*node, encoded, &mut |parts, kind| {
+            self.flows(*node, encoded, &mut |parts, kind, own_moves| {
                 match line {
-                    None => line = Some(parts),
+                    None => {
+                        line = Some(parts);
+                        moves &= own_moves;
+                    }
                     Some(_) => beside.push((
                         Unit {
                             class: Class::Text,
                             lines: vec![parts],
                         },
                         kind,
+                        own_moves,
                     )),
                 }
                 None
@@ -405,19 +422,19 @@ impl<'a> Visitor<'a> {
             self.events(*node, encoded)?;
         }
         let unit = Unit { class, lines };
-        let answer = self.unit(&unit, lane, key, None);
+        let answer = self.unit(&unit, lane, key, None, moves);
         let hover = format!("{key}.hover");
         let answers: Vec<Option<Answer>> = beside
             .iter()
-            .map(|(unit, kind)| self.unit(unit, lane, &hover, *kind))
+            .map(|(unit, kind, moves)| self.unit(unit, lane, &hover, *kind, *moves))
             .collect();
         if answer.is_none() && answers.iter().all(Option::is_none) {
             return Ok(());
         }
-        let mut units = beside.iter().map(|(unit, _)| unit).zip(answers);
+        let mut units = beside.iter().map(|(unit, ..)| unit).zip(answers);
         for (index, node) in nodes.iter().enumerate() {
             let mut written = Vec::new();
-            let refused = self.flows(*node, encoded, &mut |_, _| {
+            let refused = self.flows(*node, encoded, &mut |_, _, _| {
                 if written.is_empty() {
                     written.push(&unit);
                     return answer.as_ref().map(|answer| answer[index].clone());
@@ -441,6 +458,7 @@ impl<'a> Visitor<'a> {
         lane: Lane,
         key: &str,
         beside: Option<Beside>,
+        moves: bool,
     ) -> Option<Answer> {
         if self.function.is_some()
             && matches!(self.role, Role::Shown | Role::Loose)
@@ -479,6 +497,7 @@ impl<'a> Visitor<'a> {
             book: self.books,
             trail,
             beside,
+            moves,
             slot: self.slot.clone(),
         });
         answer
@@ -502,7 +521,7 @@ impl<'a> Visitor<'a> {
         &mut self,
         node: N,
         encoded: bool,
-        choose: &mut dyn FnMut(Vec<Part>, Option<Beside>) -> Option<Vec<Option<String>>>,
+        choose: &mut Choose<'_>,
     ) -> Parse<Vec<usize>> {
         if node.kind() != Kind::String {
             return self.direct_flows(node, self.escapes, choose);
@@ -526,8 +545,8 @@ impl<'a> Visitor<'a> {
         if Read::of(&text, encoded) != Read::Plain {
             return Ok(refused);
         }
-        if let Some(chosen) =
-            choose(vec![Part::plain(&text)], None).and_then(|mut new| new.swap_remove(0))
+        if let Some(chosen) = choose(vec![Part::plain(&text)], None, false)
+            .and_then(|mut new| new.texts.swap_remove(0))
         {
             if encoded && Read::of(&chosen, true) != Read::Plain {
                 refused.push(0);
@@ -545,20 +564,44 @@ impl<'a> Visitor<'a> {
         &mut self,
         node: N,
         escapes: bool,
-        choose: &mut dyn FnMut(Vec<Part>, Option<Beside>) -> Option<Vec<Option<String>>>,
+        choose: &mut Choose<'_>,
     ) -> Parse<Vec<usize>> {
         let mut refused = Vec::new();
         for (index, (flow, beside)) in flow::read(node)?.into_iter().enumerate() {
-            let (parts, nodes): (Vec<Part>, Vec<Option<N>>) = flow
-                .into_iter()
-                .map(|piece| (piece.part, piece.node))
-                .unzip();
-            let Some(new) = choose(parts, beside) else {
+            let shown = flow
+                .iter()
+                .skip_while(|piece| piece.part.text().is_some_and(str::is_empty));
+            let mut lists = shown
+                .skip(1)
+                .map(|piece| piece.place.map(|(list, _)| list.start()));
+            let list = lists.next();
+            let moves = list.is_none_or(|list| list.is_some() && lists.all(|other| other == list));
+            let parts = flow.iter().map(|piece| piece.part.clone()).collect();
+            let Some(new) = choose(parts, beside, moves) else {
                 continue;
             };
-            for (node, new) in nodes.into_iter().zip(new) {
-                if let (Some(node), Some(new)) = (node, new) {
-                    node.replace(&mut self.edits, &new, escapes);
+            for (piece, text) in flow.iter().zip(&new.texts) {
+                if let (Some(node), Some(text)) = (piece.node, text) {
+                    node.replace(&mut self.edits, text, escapes);
+                }
+            }
+            for (at, &from) in new
+                .order
+                .iter()
+                .enumerate()
+                .filter(|(at, from)| at != *from)
+            {
+                match (flow[at].place, flow[from].place) {
+                    (Some((list, slot)), Some((other, from))) if list.start() == other.start() => {
+                        slot.take_place(&mut self.edits, from);
+                    }
+                    _ => self.edits.refused = true,
+                }
+            }
+            for (at, words) in &new.added {
+                match flow[*at].place {
+                    Some((list, slot)) => slot.add_after(&mut self.edits, list, words, escapes),
+                    None => self.edits.refused = true,
                 }
             }
             if std::mem::take(&mut self.edits.refused) {
@@ -571,7 +614,7 @@ impl<'a> Visitor<'a> {
     /// The whole visible text of a component.
     fn plain_text<N: Located>(&mut self, node: N, encoded: bool) -> Parse<String> {
         let mut plain = None;
-        self.flows(node, encoded, &mut |parts, _| {
+        self.flows(node, encoded, &mut |parts, _, _| {
             plain.get_or_insert_with(|| parts.iter().filter_map(Part::text).collect::<String>());
             None
         })?;
@@ -587,8 +630,8 @@ impl<'a> Visitor<'a> {
             return Ok(());
         };
         let unit = Unit::of(class, &text);
-        if let Some(answer) = self.unit(&unit, lane, key, None)
-            && let Some(Some(chosen)) = answer[0].first()
+        if let Some(answer) = self.unit(&unit, lane, key, None, false)
+            && let Some(Some(chosen)) = answer[0].texts.first()
         {
             node.replace(&mut self.edits, chosen, self.escapes);
             if std::mem::take(&mut self.edits.refused) {
@@ -885,23 +928,23 @@ impl<'a> Visitor<'a> {
                 let lines: Vec<N> = lines.into_iter().flatten().collect();
                 self.sign(&lines, id, "front", true)
             }
+            "CustomName" | "custom_name" if around == Around::Block => {
+                self.name(value, "container", false)
+            }
             "CustomName" | "custom_name" => {
                 let hidden = match id {
                     Some("marker") => true,
+                    _ if shown.is_some_and(N::is_true) => false,
                     // These show their names only when told to; the rest of
                     // the time commands use them to find the thing.
                     Some(
                         "armor_stand" | "ArmorStand" | "area_effect_cloud" | "AreaEffectCloud"
-                        | "interaction",
-                    ) => !shown.is_some_and(N::is_true),
-                    _ => false,
+                        | "interaction" | "item_display" | "block_display" | "text_display"
+                        | "item" | "Item",
+                    ) => true,
+                    _ => self.names_a_tag(value, id)?,
                 };
-                let of = if around == Around::Block {
-                    "container"
-                } else {
-                    "entity"
-                };
-                self.name(value, of, hidden)
+                self.name(value, "entity", hidden)
             }
             "text" if around == Around::Entity => {
                 self.component(value, Class::Text, encoded, Lane::Displays, "text")
@@ -1062,6 +1105,19 @@ impl<'a> Visitor<'a> {
         let result = self.component(node, class, encoded, Lane::Names, &key);
         self.role = role;
         result
+    }
+
+    /// Whether an entity's name is only there for commands to find it by.
+    pub fn names_a_tag<N: Located>(&mut self, name: N, id: Option<&str>) -> Parse<bool> {
+        let selected = || {
+            self.trail.iter().rev().find_map(|step| match step {
+                Step::Thing(thing) => option(&thing.id, "type"),
+                _ => None,
+            })
+        };
+        let known = id.is_some() || selected().is_some();
+        let text = self.plain_text(name, self.encoded())?;
+        Ok(is_tag(&text) || (!known && text.bytes().all(|c| c.is_ascii_lowercase())))
     }
 
     /// An item's `tag` before Java 1.20.5.
@@ -2004,8 +2060,8 @@ impl Visitor<'_> {
     /// Text a command takes as it stands, to the end of the line.
     fn raw_text(&mut self, document: Text<'_>, class: Class, key: &str) {
         let unit = Unit::of(class, document.text);
-        if let Some(answer) = self.unit(&unit, self.lane, key, None)
-            && let Some(Some(chosen)) = answer[0].first()
+        if let Some(answer) = self.unit(&unit, self.lane, key, None, false)
+            && let Some(Some(chosen)) = answer[0].texts.first()
         {
             if chosen.contains(char::is_control) || chosen.ends_with('\\') {
                 self.found.refused.push(unit);

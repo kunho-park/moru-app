@@ -2,6 +2,7 @@
 
 mod files;
 mod patch;
+mod pieces;
 mod sample;
 mod scenes;
 
@@ -758,6 +759,64 @@ fn a_name_stays_everywhere_when_one_place_cant_follow() {
 }
 
 #[test]
+fn a_name_no_one_ever_sees_is_no_work() {
+    let summon = |entity: &str, tag: &str| format!("summon {entity} ~ ~ ~ {{{tag}}}");
+    let name = |name: &str| format!(r#"CustomName:'{{"text":"{name}"}}'"#);
+    let lines = [
+        // Shown over its head, or when someone looks at it.
+        summon("pig", &name("Sir Oink")),
+        summon("pig", &name("bacon")),
+        summon("armor_stand", &(name("Shop") + ",CustomNameVisible:1b")),
+        summon("armor_stand", &(name("shop_2") + ",CustomNameVisible:1b")),
+        r#"data modify entity @e[type=cat,limit=1] CustomName set value '"tabby"'"#.to_owned(),
+        // Chat shows it.
+        summon("armor_stand", &name("Old Voice")),
+        r#"execute as @e[type=armor_stand,name="Old Voice"] run say Who goes there?"#.to_owned(),
+        // For commands.
+        summon("armor_stand", &name("Spawn Point")),
+        summon("item_display", &name("Left Arm")),
+        summon(
+            "text_display",
+            &(name("Title Card") + r#",text:'"Chapter One"'"#),
+        ),
+        summon("marker", &(name("Door") + ",CustomNameVisible:1b")),
+        summon("rabbit", &name("ball_2")),
+        summon("rabbit", &name("ballTwo")),
+        format!("data merge entity @s {{{}}}", name("froggit")),
+        r#"data modify entity @s CustomName set value '"froggit"'"#.to_owned(),
+    ];
+    let world = small(3465, "1.20.1", "", &lines.join("\n"));
+    let texts = rows(&scan(&world.root));
+    let texts: Vec<&str> = texts.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "bacon",
+            "Old Voice",
+            "Shop",
+            "shop_2",
+            "Sir Oink",
+            "tabby",
+            "Chapter One",
+            "Who goes there?",
+        ]
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        Some(
+            if text == "Old Voice" {
+                "늙은이"
+            } else {
+                text
+            }
+            .to_owned(),
+        )
+    });
+    let path = "datapacks/p/data/p/functions/f.mcfunction";
+    let written = std::fs::read_to_string(copy.path.join(path)).unwrap();
+    assert_eq!(written.matches("늙은이").count(), 2, "{written}");
+}
+
+#[test]
 fn selectors_only_follow_where_they_can_hold_another_language() {
     let guide = r#"{id:"minecraft:mob_spawner",x:1,y:1,z:1,SpawnData:{id:"minecraft:villager",CustomName:"Guide"}}"#;
     // Java 1.12's selectors take letters, digits and underscores only.
@@ -1270,7 +1329,7 @@ fn a_message_in_pieces_is_one_text_with_marks_where_they_meet() {
 }
 
 #[test]
-fn marks_stay_in_order_and_words_where_there_is_room_for_them() {
+fn marks_stay_and_words_go_where_there_is_room_for_them() {
     let refusal = |source: &str, text: &str| {
         super::refusal(
             "level.dat!/functions/p/p",
@@ -1281,23 +1340,30 @@ fn marks_stay_in_order_and_words_where_there_is_room_for_them() {
     };
     let find = "Find the <2>key<3> in the <4>castle";
     assert_eq!(refusal(find, "<2>열쇠<3>를 <4>성에서 찾으세요"), None);
+    assert_eq!(refusal(find, "<4>성<3>에서 <2>열쇠를 찾으세요"), None);
     for wrong in [
-        "<4>성<3>에서 <2>열쇠를 찾으세요",
         "<2>열쇠를 <3>성에서 찾으세요",
         "성에서 열쇠를 찾으세요",
+        "<4>성<3>에서 <2>열쇠를 <4>찾으세요",
+        "<4>성<3>에서 <2>열쇠를 <5>찾으세요",
     ] {
-        assert_eq!(refusal(find, wrong), Some(super::Refusal::Order), "{wrong}");
+        assert_eq!(refusal(find, wrong), Some(super::Refusal::Marks), "{wrong}");
     }
+    // The first piece is what the others are in.
+    assert_eq!(
+        refusal(
+            "<click:1>Yes<2> or <click:3>no",
+            "<click:3>아니요<2>나 <click:1>네"
+        ),
+        Some(super::Refusal::Marks)
+    );
     // Words in front of the first mark are the first piece's.
     assert_eq!(
         refusal("<click:1>Vote<2> now", "지금 <click:1>투표<2>하세요"),
         None
     );
     assert_eq!(refusal("Coins: %1$s", "코인: %1$s "), None);
-    assert_eq!(
-        refusal("Coins: %1$s", "코인 %1$s개"),
-        Some(super::Refusal::NoPlace)
-    );
+    assert_eq!(refusal("Coins: %1$s", "코인 %1$s개"), None);
     assert_eq!(
         refusal("%1$s joined", "Se unió %1$s"),
         Some(super::Refusal::NoPlace)

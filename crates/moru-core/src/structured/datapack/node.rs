@@ -17,6 +17,10 @@ pub(crate) trait Node: Copy {
     /// Every member of an object, in document order.
     fn members(self, visit: &mut dyn FnMut(&str, Self) -> Parse<()>) -> Parse<()>;
     fn items(self, visit: &mut dyn FnMut(Self) -> Parse<()>) -> Parse<()>;
+    /// [`Self::items`], each after what stands in the list for it.
+    fn elements(self, visit: &mut dyn FnMut(Self, Self) -> Parse<()>) -> Parse<()> {
+        self.items(&mut |item| visit(item, item))
+    }
     fn fields<const N: usize>(self, names: [&str; N]) -> Parse<[Option<Self>; N]>;
 }
 
@@ -83,8 +87,12 @@ impl Node for Tag<'_> {
     }
 
     fn items(self, visit: &mut dyn FnMut(Self) -> Parse<()>) -> Parse<()> {
+        self.elements(&mut |_, item| visit(item))
+    }
+
+    fn elements(self, visit: &mut dyn FnMut(Self, Self) -> Parse<()>) -> Parse<()> {
         for item in self.list() {
-            visit(item.unwrapped())?;
+            visit(item, item.unwrapped())?;
         }
         Ok(())
     }

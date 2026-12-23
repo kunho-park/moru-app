@@ -968,13 +968,13 @@ impl Workbench {
         Ok(job)
     }
 
-    /// Whether a pack is this host's to read: the QA host has its fixture and
-    /// what came out of it.
+    /// Whether a pack is this host's to read: the QA host has its fixture, what
+    /// is in it (a map in one file) and what came out of it.
     fn may_read(&self, pack: &Path) -> bool {
         match &self.0.environment {
             Environment::Native { .. } => true,
             Environment::Portable { fixture, .. } => {
-                pack == fixture
+                pack.starts_with(fixture)
                     || self.portable_launcher_instance(pack)
                     || self.zip_of(pack).is_some()
             }

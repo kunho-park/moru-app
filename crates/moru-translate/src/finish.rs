@@ -479,7 +479,7 @@ impl Finishing<'_> {
             self.job.ledger()?,
             self.job.label_rules()?,
         );
-        let sheet = Sheet::new(
+        let mut sheet = Sheet::new(
             pair,
             self.files,
             files,
@@ -488,6 +488,9 @@ impl Finishing<'_> {
             true,
             |_, _| false,
         );
+        for lines in cut_texts(self.scenes, &placed(self.scenes, &sheet), &sheet) {
+            sheet.join(lines);
+        }
         let book = Book::read(&sheet, |row| sheet.rows[row].delivered());
         agreed.name(book.rules(&agreed.covered()));
         if !sheet.map {
@@ -504,7 +507,7 @@ impl Finishing<'_> {
             }
         }
         let mut remembered: (Vec<(&str, &str)>, Vec<(&str, &str)>) = (Vec::new(), Vec::new());
-        for row in &sheet.rows {
+        for (at, row) in sheet.rows.iter().enumerate() {
             if row.base.status == EntryStatus::Skipped {
                 continue;
             }
@@ -520,11 +523,8 @@ impl Finishing<'_> {
                 quality.kept_source += 1;
                 continue;
             };
-            let rules = agreed.rules(&[(row.key, row.source())]);
-            let kinds: BTreeSet<FlawKind> = quality::flaws(pair, row.source(), text, &rules)
-                .into_iter()
-                .map(|flaw| flaw.kind)
-                .collect();
+            let flaws = sheet.flaws(at, &agreed, text, &|_| None, false);
+            let kinds: BTreeSet<FlawKind> = flaws.into_iter().map(|flaw| flaw.kind).collect();
             for kind in kinds {
                 *quality.open.entry(kind).or_default() += 1;
             }

@@ -1,0 +1,200 @@
+//! What a model has to be told about a language: its name, and what goes
+//! wrong most often when a game is translated into it.
+
+use std::borrow::Cow;
+
+use super::Tier;
+
+/// The English name of a Minecraft locale's language.
+pub fn language(locale: &str) -> Cow<'static, str> {
+    let locale = locale.to_ascii_lowercase();
+    let name = match locale.as_str() {
+        "en_us" => "English",
+        "en_gb" => "British English",
+        "es_es" => "Spanish as written in Spain",
+        "es_mx" => "Mexican Spanish",
+        "es_ar" => "Argentinian Spanish",
+        "fr_ca" => "Canadian French",
+        "pt_br" => "Brazilian Portuguese",
+        "pt_pt" => "European Portuguese",
+        "sr_cs" => "Serbian in Latin letters",
+        "sr_sp" => "Serbian in Cyrillic letters",
+        "zh_cn" => "Simplified Chinese",
+        "zh_tw" => "Traditional Chinese as written in Taiwan",
+        "zh_hk" => "Traditional Chinese as written in Hong Kong",
+        "lzh" => "Classical Chinese",
+        _ => match code(&locale) {
+            "af" => "Afrikaans",
+            "ar" => "Arabic",
+            "az" => "Azerbaijani",
+            "be" => "Belarusian",
+            "bg" => "Bulgarian",
+            "bs" => "Bosnian",
+            "ca" => "Catalan",
+            "cs" => "Czech",
+            "cy" => "Welsh",
+            "da" => "Danish",
+            "de" => "German",
+            "el" => "Greek",
+            "en" => "English",
+            "eo" => "Esperanto",
+            "es" => "Spanish",
+            "et" => "Estonian",
+            "eu" => "Basque",
+            "fa" => "Persian",
+            "fi" => "Finnish",
+            "fil" => "Filipino",
+            "fr" => "French",
+            "ga" => "Irish",
+            "gl" => "Galician",
+            "he" => "Hebrew",
+            "hi" => "Hindi",
+            "hr" => "Croatian",
+            "hu" => "Hungarian",
+            "hy" => "Armenian",
+            "id" => "Indonesian",
+            "is" => "Icelandic",
+            "it" => "Italian",
+            "ja" => "Japanese",
+            "ka" => "Georgian",
+            "kk" => "Kazakh",
+            "kn" => "Kannada",
+            "ko" => "Korean",
+            "la" => "Latin",
+            "lt" => "Lithuanian",
+            "lv" => "Latvian",
+            "mk" => "Macedonian",
+            "mn" => "Mongolian",
+            "ms" => "Malay",
+            "mt" => "Maltese",
+            "nl" => "Dutch",
+            "no" | "nb" => "Norwegian Bokmål",
+            "nn" => "Norwegian Nynorsk",
+            "pl" => "Polish",
+            "pt" => "Portuguese",
+            "ro" => "Romanian",
+            "ru" => "Russian",
+            "sk" => "Slovak",
+            "sl" => "Slovenian",
+            "sq" => "Albanian",
+            "sv" => "Swedish",
+            "ta" => "Tamil",
+            "th" => "Thai",
+            "tr" => "Turkish",
+            "tt" => "Tatar",
+            "uk" => "Ukrainian",
+            "uz" => "Uzbek",
+            "vi" => "Vietnamese",
+            _ => return Cow::Owned(format!("the language of Minecraft's locale {locale}")),
+        },
+    };
+    Cow::Borrowed(name)
+}
+
+fn code(locale: &str) -> &str {
+    locale.split('_').next().unwrap_or(locale)
+}
+
+const KOREAN_VOICE: &str = "- Unless the pack's own notes say otherwise, explanations, quests and guide books end in -합니다/-입니다 and instructions in -하세요, without exception; tasks, goals and buttons end in a noun or -기 (`등불 40개 모으기`, `저장`). Dialogue takes the level its speaker would use, and keeps it.";
+const KOREAN: &str = "- Leave out what Korean leaves out: 당신, 너, 그것, 그녀, 이것은. The plural -들 only where it matters.
+- No English in Korean words: not `~에 의해`, `~을 가지고 있다`, `~하는 것이 가능하다`, `~되어진다`, `~할 수 있게 해 준다`, but the verb a Korean would use. Short sentences in Korean order, with the condition first.
+- A particle fits the sound before it. After `{{ARG}}` or `{{VAR}}`, which may end either way, write both: `{{ARG}}을(를)`, `{{ARG}}이(가)`, `{{ARG}}(으)로`.
+- Counting: number, then unit, behind the thing: `열쇠 3개`, `늑대 두 마리`.";
+const KOREAN_NAMES: &str = "- Write what is only a sound in Hangul as it is pronounced, people's names too. Do not mix halves: a name is translated whole or written by sound whole, unless that is how players say it. Mods and brands keep their own letters.
+- No hyphens or middle dots; a space between the words of a name (`잿불 화로`).";
+
+const JAPANESE_VOICE: &str = "- Unless the pack's own notes say otherwise, explanations, quests and guide books are in です・ます, and names, tasks, goals and buttons end in a noun or a plain verb（`灯籠を40個集める`、`保存`）. Dialogue takes the speech its speaker would use, with one first person throughout.";
+const JAPANESE: &str = "- Leave out what Japanese leaves out: あなた、それ、彼、彼女. No 〜することができます where 〜できます or the verb alone will do; no passive that only copies English.
+- 、。！？「」 in full width, digits in half width, no spaces between Japanese words.
+- Counting with the right counter: `鍵を3本`、`オオカミ2匹`.";
+const JAPANESE_NAMES: &str = "- Katakana for what the Japanese game or its players write in katakana, and for what is only a sound; everyday words in kanji (`残り火の核`, not a string of katakana for a plain word). A name is one or the other as a whole where possible. ・ only between the parts of a person's name.";
+
+const CHINESE_VOICE: &str = "- Unless the pack's own notes say otherwise, the player is 你, never 您, and explanations are plain and short. Tasks, goals and buttons begin with a verb（`收集40盏灯笼`、`保存`）. Dialogue sounds like its speaker.";
+const SIMPLIFIED: &str = "- Simplified characters and the wording of mainland China and of the game's official 简体中文.
+- Leave out what Chinese leaves out: 你的, 它, 这个, 一个, 可以, 将, 当…时. No chains of 的, no 进行 with a verb, no 被 that only copies English.
+- ，。！？：；“”（） in full width, no space between Chinese and numbers or tokens.
+- Counting with the right measure word: `3把钥匙`、`两只狼`.";
+const SIMPLIFIED_NAMES: &str = "- Two to five characters where the meaning fits in them, built like the game's own names (`末影珍珠`、`下界合金锭`). Translate the meaning; use sound only for what has none.";
+const TRADITIONAL: &str = "- Traditional characters and the wording of Taiwan and of the game's official 繁體中文: 物品欄, 伺服器, 設定, 品質, 滑鼠, 螢幕, and not 物品欄位, 服務器, 設置, 質量, 鼠標, 屏幕.
+- Leave out what Chinese leaves out: 你的, 它, 這個, 一個, 可以, 將, 當…時. No chains of 的, no 進行 with a verb, no 被 that only copies English.
+- ，。！？：；「」（） in full width, no space between Chinese and numbers or tokens.
+- Counting with the right measure word: `3把鑰匙`、`兩隻狼`.";
+const TRADITIONAL_NAMES: &str = "- Two to five characters where the meaning fits in them, built like the game's own names (`終界珍珠`、`獄髓錠`). Translate the meaning; use sound only for what has none.";
+
+const ENGLISH_VOICE: &str = "- Unless the pack's own notes say otherwise, speak to the player as `you`, in plain, lively sentences with contractions. Tasks and goals begin with a verb. Dialogue sounds like its speaker.";
+const ENGLISH: &str = "- Names, titles and buttons in Title Case, everything else in sentence case.
+- Write what the original means, not its order or its honorifics: no `please` for a polite ending, no `it is said that` for a hearsay ending. Supply the subject English needs from the scene.";
+const ENGLISH_NAMES: &str = "- Title Case, two or three words, the way the game names things: `Ember Core`, `Block of Ash`. Translate what the words mean; romanize only what is a name of a person or a place, or only a sound.";
+
+const GERMAN: &str = "- The player is `du`. Buttons and tasks in the infinitive (`Speichern`, `40 Laternen sammeln`), explanations as sentences.
+- Names as German compounds, not English word order (`Glutkern`, not `Glut Kern`); no Title Case. „…“ as quotation marks.
+- Word a sentence so that a value the game fills in needs no case or gender.";
+const FRENCH: &str = "- The player is `vous`. Buttons and tasks in the infinitive (`Enregistrer`, `Collecter 40 lanternes`). Only the first word of a title has a capital.
+- A space before `!`, `?`, `:` and `;`, and « … » as quotation marks.
+- Word a sentence so that a value the game fills in needs no gender or article.";
+const SPANISH: &str = "- The player is `tú`, or `vos` and `ustedes` where the country says so. Buttons and tasks in the infinitive. Only the first word of a title has a capital. `¿…?` and `¡…!`.
+- Word a sentence so that a value the game fills in needs no gender or article.";
+const PORTUGUESE: &str = "- The player is `você`. Buttons and tasks in the infinitive or as the official translation has them. Only the first word of a title has a capital.
+- Word a sentence so that a value the game fills in needs no gender or article.";
+const RUSSIAN: &str = "- The player is `вы`, in lower case. Buttons and tasks in the infinitive (`Собрать 40 фонарей`). Only the first word of a title has a capital, «…» as quotation marks.
+- Word a sentence so that a value the game fills in needs no case: `Собрано: {{ARG}}`.";
+const OTHER: &str = "- Take the game's official translation as the model for how the player is addressed, for capitals and punctuation, and for how buttons and tasks are worded.
+- Word a sentence so that a value the game fills in needs no case, gender or article.";
+
+/// Notes for whoever translates into the language of `locale`.
+pub(super) fn notes(locale: &str, tier: Tier) -> &'static str {
+    // A small model follows the one thing that shows in every row.
+    if tier == Tier::Local {
+        return voice_notes(locale);
+    }
+    macro_rules! joined {
+        ($($part:expr),+) => {{
+            static TEXT: std::sync::LazyLock<String> =
+                std::sync::LazyLock::new(|| [$($part),+].join("\n"));
+            &TEXT
+        }};
+    }
+    match code(locale) {
+        "ko" => joined!(KOREAN_VOICE, KOREAN, KOREAN_NAMES),
+        "ja" => joined!(JAPANESE_VOICE, JAPANESE, JAPANESE_NAMES),
+        "zh" if locale.eq_ignore_ascii_case("zh_cn") => {
+            joined!(CHINESE_VOICE, SIMPLIFIED, SIMPLIFIED_NAMES)
+        }
+        "zh" => joined!(CHINESE_VOICE, TRADITIONAL, TRADITIONAL_NAMES),
+        "en" => joined!(ENGLISH_VOICE, ENGLISH, ENGLISH_NAMES),
+        _ => voice_notes(locale),
+    }
+}
+
+/// How a text in the language of `locale` speaks to the player.
+pub(super) fn voice_notes(locale: &str) -> &'static str {
+    match code(locale) {
+        "ko" => KOREAN_VOICE,
+        "ja" => JAPANESE_VOICE,
+        "zh" => CHINESE_VOICE,
+        "en" => ENGLISH_VOICE,
+        "de" => GERMAN,
+        "fr" => FRENCH,
+        "es" => SPANISH,
+        "pt" => PORTUGUESE,
+        "ru" => RUSSIAN,
+        _ => OTHER,
+    }
+}
+
+/// How the language of `locale` makes names.
+pub(super) fn name_notes(locale: &str) -> &'static str {
+    match code(locale) {
+        "ko" => KOREAN_NAMES,
+        "ja" => JAPANESE_NAMES,
+        "zh" if locale.eq_ignore_ascii_case("zh_cn") => SIMPLIFIED_NAMES,
+        "zh" => TRADITIONAL_NAMES,
+        "en" => ENGLISH_NAMES,
+        "de" => {
+            "- German compounds (`Glutkern`), hyphens only where a compound would be hard to read, a capital for each noun."
+        }
+        _ => {
+            "- The grammar of the language: its word order, its gender, its capitals, in the form a list of items shows."
+        }
+    }
+}

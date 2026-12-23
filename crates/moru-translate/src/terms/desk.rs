@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use indexmap::{IndexMap, IndexSet};
 use moru_core::entry::translation_filler;
 use moru_core::glossary::miner::{TermCandidate, clean_text, is_name_value, name_key_prefix};
-use moru_core::glossary::normalize_key_scope;
+use moru_core::glossary::{LangPair, normalize_key_scope};
+use moru_core::quality::{Mention, mention, says};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -487,7 +488,7 @@ impl Desk {
         from: &Sender,
         batch: u64,
         seen: u64,
-        locale: &str,
+        pair: &LangPair,
         base: Base<'_>,
         raise: bool,
         journal: Journal<'_>,
@@ -498,7 +499,7 @@ impl Desk {
         let mut found = Vec::new();
         for row in rows {
             // A copy or a blank says nothing about a term; its retry will.
-            if translation_filler(locale, row.source, row.output).is_some() {
+            if translation_filler(&pair.target, row.source, row.output).is_some() {
                 continue;
             }
             let source = clean_text(row.source);
@@ -570,13 +571,19 @@ impl Desk {
             if view.is_empty() {
                 continue;
             }
-            for rule in view
+            let ruled = view
                 .select([(row.key, row.source)], || false)
-                .unwrap_or_default()
-            {
-                if view.version_of(&rule) > seen
-                    || view.origin_of(&rule) == Some(LedgerOrigin::User)
-                    || row.output.contains(&rule.target)
+                .unwrap_or_default();
+            for rule in &ruled {
+                // Any meaning of a word that has two will do.
+                let said = ruled
+                    .iter()
+                    .filter(|other| other.source.eq_ignore_ascii_case(&rule.source))
+                    .any(|other| says(&pair.target, row.output, &other.target));
+                if view.version_of(rule) > seen
+                    || view.origin_of(rule) == Some(LedgerOrigin::User)
+                    || mention(&pair.source, &source, rule) != Some(Mention::Firm)
+                    || said
                 {
                     continue;
                 }
@@ -701,7 +708,7 @@ impl Desk {
         }
     }
 
-    /// Settle one call's questions by `answers` (`q1`, `q2`, … in the order
+    /// Settle one call's questions by `answers` (`1`, `2`, … in the order
     /// they were asked; `None` for an answer that could not be read). A
     /// choice must be one of the question's renderings or the ledger's own,
     /// or `null` to keep the term; a question without a usable answer is
@@ -722,7 +729,7 @@ impl Desk {
         let mut retry = Vec::new();
         let mut settled = Vec::new();
         for (index, question) in asked.iter().enumerate() {
-            let choice = answers.and_then(|answers| answers.get(&format!("q{}", index + 1)));
+            let choice = answers.and_then(|answers| answers.get(&(index + 1).to_string()));
             let decided = match choice {
                 Some(None) => Some(None),
                 Some(Some(text)) => {

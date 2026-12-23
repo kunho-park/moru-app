@@ -271,6 +271,9 @@ pub async fn run_whole_job(
         job.save()?;
     }
 
+    let scenes = crate::context::scenes(run.files, crew.scenes);
+    let brief = crate::brief::Brief::load(job)?;
+
     let config = LaneConfig {
         pair: LangPair::new(&record.source, &record.target),
         options: record.options.clone(),
@@ -290,7 +293,9 @@ pub async fn run_whole_job(
     .with_terms(terms.model, Some(&log))
     .with_spent(terms.spent)
     .with_previous(previous.as_ref())
-    .with_held(Some(&held));
+    .with_held(Some(&held))
+    .with_brief(brief.as_ref())
+    .with_scenes(&scenes);
     let outcome = {
         let (dir, saved, lane) = (&job.dir, &mut job.record, &lane);
         let mut trying = run.control.is_trying();
@@ -358,7 +363,8 @@ pub async fn run_whole_job(
     if outcome.has_result() && !tried {
         job.write_result(&json!({
             "job": job.record.id,
-            "artifact": lane.artifact(),
+            // Kept for readers of older results, which named the prompt.
+            "artifact": null,
             "stop": outcome.stop,
             "stats": outcome.stats,
             "entries": outcome.entries,

@@ -37,13 +37,18 @@ pub struct LedgerEntry {
     pub rendering: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub key_scope: Vec<String>,
+    /// Which meaning of the term this is, when it has more than one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub origin: LedgerOrigin,
     /// The ledger version this decision made.
     pub version: u64,
 }
 
-/// A decision's identity: the lowercased term and its key scope.
+/// What a question is about: the lowercased term and its key scope.
 pub(crate) type TermKey = (String, Vec<String>);
+/// A decision's identity: the same, and the meaning it is for.
+type EntryKey = (String, Vec<String>, Option<String>);
 
 impl LedgerEntry {
     /// What a translation of a line with the term must contain.
@@ -54,19 +59,25 @@ impl LedgerEntry {
     /// The decision as a glossary rule: uncredited in prompts, like the
     /// run's other own rules.
     pub fn rule(&self) -> TermRule {
-        TermRule::new(&self.source, self.target(), TermOrigin::Extracted)
-            .with_scope(&self.key_scope)
+        let mut rule = TermRule::new(&self.source, self.target(), TermOrigin::Extracted)
+            .with_scope(&self.key_scope);
+        rule.note.clone_from(&self.note);
+        rule
     }
 
-    pub(crate) fn key(&self) -> TermKey {
-        (self.source.to_lowercase(), self.key_scope.clone())
+    pub(crate) fn key(&self) -> EntryKey {
+        (
+            self.source.to_lowercase(),
+            self.key_scope.clone(),
+            self.note.clone(),
+        )
     }
 }
 
-/// A job's decisions, the latest one per term and scope.
+/// A job's decisions, the latest one per term, scope and meaning.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ledger {
-    entries: IndexMap<TermKey, LedgerEntry>,
+    entries: IndexMap<EntryKey, LedgerEntry>,
     version: u64,
 }
 
@@ -88,10 +99,17 @@ impl Ledger {
         self.entries.is_empty()
     }
 
-    /// The decision for `term` in `key_scope`, in any letter case.
+    /// The decision for `term` in `key_scope`, in any letter case; the first
+    /// of a term with several meanings.
     pub fn get(&self, term: &str, key_scope: &[String]) -> Option<&LedgerEntry> {
-        self.entries
-            .get(&(term.to_lowercase(), normalize_key_scope(key_scope)))
+        let (term, scope) = (term.to_lowercase(), normalize_key_scope(key_scope));
+        let plain = (term, scope, None);
+        self.entries.get(&plain).or_else(|| {
+            self.entries
+                .iter()
+                .find(|(key, _)| key.0 == plain.0 && key.1 == plain.1)
+                .map(|(_, entry)| entry)
+        })
     }
 
     /// Decisions made before, from the journal or a finished curation: each
@@ -116,6 +134,7 @@ impl Ledger {
             source: source.to_owned(),
             rendering,
             key_scope: normalize_key_scope(key_scope),
+            note: None,
             origin,
             version: self.version,
         };
@@ -130,6 +149,7 @@ impl Ledger {
                 source: rule.source.clone(),
                 rendering: Some(rule.target.clone()),
                 key_scope: Vec::new(),
+                note: None,
                 origin: LedgerOrigin::Rule,
                 version: self.version,
             };
@@ -175,7 +195,10 @@ impl LedgerView {
             if entry.origin == LedgerOrigin::Rule {
                 continue;
             }
-            decided.insert(entry.key(), (entry.version, entry.origin));
+            decided.insert(
+                (entry.source.to_lowercase(), entry.key_scope.clone()),
+                (entry.version, entry.origin),
+            );
             surfaces.insert(entry.source.to_lowercase());
         }
         LedgerView {

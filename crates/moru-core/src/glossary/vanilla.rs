@@ -160,7 +160,11 @@ impl Game {
     fn read(lang: IndexMap<String, String>) -> Self {
         let mut game = Game::default();
         for (key, text) in lang {
-            let mut parts = key.split('.');
+            // `entity.minecraft.villager.mason`: what villagers are by trade.
+            let trade = key
+                .strip_prefix("entity.minecraft.villager.")
+                .is_some_and(|trade| trade != "none");
+            let mut parts = key.split('.').take(if trade { 3 } else { usize::MAX });
             if let (Some(kind), Some("minecraft"), Some(_), None) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
                 && !TECHNICAL.contains(&key.as_str())
@@ -168,7 +172,8 @@ impl Game {
             {
                 let words = text.split_whitespace().map(str::to_lowercase);
                 game.words.extend(words);
-                let everyday = EVERYDAY_KINDS.contains(&CONTENT_KINDS[kind])
+                let everyday = trade
+                    || EVERYDAY_KINDS.contains(&CONTENT_KINDS[kind])
                     || EVERYDAY.contains(&key.as_str());
                 if everyday && !text.contains(' ') {
                     game.everyday.insert(text.clone());

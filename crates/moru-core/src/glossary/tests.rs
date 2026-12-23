@@ -426,9 +426,11 @@ fn the_game_names_its_content_not_its_interface() {
         "Luck",
         "The End",
         "Sharpness",
+        "Leatherworker",
     ] {
         assert!(game.names(name), "{name}");
     }
+    assert!(game.is_everyday("Mason") && !game.is_everyday("Villager"));
     // Options, colours, menus and pieces under content keys
     // (`item.minecraft.firework_star.red`, `item.minecraft.bundle.empty`).
     for text in ["Hold", "Right", "Upgrade", "Red", "Empty", "Thing", "Dyed"] {

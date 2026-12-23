@@ -323,32 +323,49 @@ impl Work {
             }
         }
         calls += usize::from(open.0 > 0);
-        self.batches = calls + (self.names as f64 * MENTIONED / most as f64).ceil() as usize;
+        // A curation settles most of the names other rows mention before.
+        let apart = match options.curate_terms {
+            true => 0.0,
+            false => self.names as f64 * MENTIONED / most as f64,
+        };
+        self.batches = calls + apart.ceil() as usize;
     }
 }
 
 /// Names that other rows mention, which go out in calls of their own.
 const MENTIONED: f64 = 0.4;
+// Counted on whole runs of a quest pack and a map with today's models.
 /// What a call of each part carries beside its rows, in tokens: its
-/// instructions with the brief, and the terms its rows mention.
-const TRANSLATE_PROMPT: f64 = 2_600.0;
-const TERMS_PROMPT: f64 = 2_600.0;
-const REVIEW_PROMPT: f64 = 1_700.0;
-/// The brief: a sample of the pack in, a page out.
-const BRIEF: (f64, f64) = (6_000.0, 900.0);
-/// One candidate's rule in a curation's answer.
-const TERM_ANSWER: f64 = 30.0;
-/// The JSON around one row, in a request and in an answer.
+/// instructions with the brief.
+const TRANSLATE_PROMPT: f64 = 2_300.0;
+const TERMS_PROMPT: f64 = 1_300.0;
+const REVIEW_PROMPT: f64 = 2_000.0;
+/// The brief: its instructions and at most this much of the pack in, a page
+/// out.
+const BRIEF_PROMPT: f64 = 700.0;
+const BRIEF_SAMPLE: f64 = 1_800.0;
+const BRIEF: f64 = 1_050.0;
+/// One candidate of a curation with its samples, and its rule.
+const CANDIDATE: f64 = 100.0;
+const TERM_ANSWER: f64 = 12.0;
+/// Some models count English far denser than others.
+const DENSE: f64 = 1.35;
+/// What one row takes beside its text: in an answer, and with the names it
+/// mentions and the lines around it for a translator and for a reviewer.
 const ROW: f64 = 8.0;
+const ASKED: f64 = 80.0;
+const READ: f64 = 50.0;
+/// What a reviewer thinks in a call when nothing is known of its model.
+const PONDERED: f64 = 2_300.0;
 /// Rows a check flags after translating, and rows a full review corrects.
 const FLAGGED: f64 = 0.06;
-const CORRECTED: f64 = 0.10;
+const CORRECTED: f64 = 0.05;
 /// The reason that comes with a correction.
 const REASON: f64 = 25.0;
 /// Rows that are translated again.
-const REDONE: f64 = 0.03;
+const REDONE: f64 = 0.015;
 /// Names in a hundred that reviewers or rows call differently.
-const DISPUTED: f64 = 0.04;
+const DISPUTED: f64 = 0.02;
 /// Rows a call of flagged rows, or of a round of redoing, takes.
 const LOOSE_ROWS: f64 = 12.0;
 /// Of the thinking a level allows, what a call uses.
@@ -373,14 +390,20 @@ pub fn estimate(
 ) -> Estimate {
     let mut parts = Vec::new();
     let mut add = |stage, role, calls: f64, input: f64, output: f64| {
-        if calls <= 0.0 {
-            return;
+        // A small pack may well do without a call that a large one makes.
+        let calls = if calls < 1.0 {
+            calls.round()
+        } else {
+            calls.ceil()
+        };
+        if calls > 0.0 {
+            parts.push((stage, role, calls, input, output));
         }
-        parts.push((stage, role, calls.ceil(), input, output));
     };
     let reviews = !options.review.is_off();
     if work.brief && (work.rows > 0 || reviews) {
-        add(Stage::Brief, Role::Terms, 1.0, BRIEF.0, BRIEF.1);
+        let sample = (work.tokens.max(work.scenes.tokens) * DENSE).min(BRIEF_SAMPLE);
+        add(Stage::Brief, Role::Terms, 1.0, BRIEF_PROMPT + sample, BRIEF);
     }
     if options.curate_terms && work.candidates > 0 {
         let candidates = work.candidates as f64;
@@ -389,18 +412,18 @@ pub fn estimate(
             Stage::Terms,
             Role::Terms,
             calls,
-            calls * TERMS_PROMPT,
+            calls * TERMS_PROMPT + candidates * CANDIDATE,
             candidates * TERM_ANSWER,
         );
     }
     if work.rows > 0 {
         let (calls, rows) = (work.batches as f64, work.rows as f64);
-        let input = calls * TRANSLATE_PROMPT + work.tokens + rows * ROW;
+        let input = calls * TRANSLATE_PROMPT + work.tokens * DENSE + rows * ASKED;
         let output = work.tokens * work.growth + rows * ROW;
         add(
             Stage::Translate,
             Role::Translate,
-            calls * REPAIRS,
+            (calls * REPAIRS).round().max(1.0),
             input * REPAIRS,
             output * REPAIRS,
         );
@@ -412,7 +435,7 @@ pub fn estimate(
         rows => (rows as f64, read.tokens / rows as f64),
     };
     let answered = average * work.growth + ROW + REASON;
-    let shown = average * (1.0 + work.growth) + 2.0 * ROW;
+    let shown = average * (DENSE + work.growth) + READ;
     match options.review {
         ReviewDepth::Off => {}
         ReviewDepth::Flagged => {
@@ -430,15 +453,14 @@ pub fn estimate(
         }
         ReviewDepth::Full => {
             let calls = read.calls as f64;
-            let input =
-                calls * REVIEW_PROMPT + read.tokens * (1.0 + work.growth) + rows * 2.0 * ROW;
+            let input = calls * REVIEW_PROMPT + rows * shown;
             let output = calls * 2.0 * ROW + rows * CORRECTED * answered;
             add(Stage::Review, Role::Review, calls, input, output);
         }
     }
     if reviews && rows > 0.0 {
-        let disputed = (work.names as f64 * DISPUTED).ceil();
-        let calls = (disputed / 40.0).ceil();
+        let disputed = work.names as f64 * DISPUTED;
+        let calls = (disputed / 40.0).ceil().min(disputed);
         add(
             Stage::Review,
             Role::Merge,
@@ -446,8 +468,8 @@ pub fn estimate(
             calls * REVIEW_PROMPT + disputed * 150.0,
             disputed * 20.0,
         );
-        let redone = (rows * REDONE).ceil();
-        let calls = (redone / LOOSE_ROWS).ceil();
+        let redone = rows * REDONE;
+        let calls = (redone / LOOSE_ROWS).ceil().min(redone);
         add(
             Stage::Redo,
             Role::Review,
@@ -466,7 +488,11 @@ pub fn estimate(
         .map(|(stage, role, calls, input, output)| {
             let price = price(role);
             let thinking = calls * price.map_or(0.0, |price| price.thinking as f64);
-            let expected = output + thinking * THOUGHT;
+            let thought = match (role, price) {
+                (Role::Review, None) => calls * PONDERED,
+                _ => thinking * THOUGHT,
+            };
+            let expected = output + thought;
             let cost = |output: f64| {
                 let rates = price?.rates;
                 Some((input * rates.input + output * rates.output) / 1_000_000.0)

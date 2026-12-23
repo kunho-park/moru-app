@@ -447,7 +447,15 @@ async fn pipeline(
     meter.attach(&job.checkpoint);
     let started = Instant::now();
     let before = meter.totals();
-    let told = Told::new(events);
+    let spent = match fresh {
+        true => UsageTotals::default(),
+        false => job.checkpoint.load().map_or_default(|state| state.usage),
+    };
+    let told = Told::new(events, || {
+        let mut total = spent;
+        total.add(&meter.totals().since(&before));
+        total
+    });
     let probes = control.is_trying().then(|| Probes::of(crew, control));
     let stages = Stages {
         job: job.handle(),
@@ -935,6 +943,8 @@ fn preparing(phase: &'static str) -> LaneEvent {
 /// and remembers the last request's number: every part counts on from it.
 struct Told<'a> {
     sink: EventSink<'a>,
+    /// What the job used so far. Each part only knows its own calls.
+    used: Box<dyn Fn() -> UsageTotals + Send + Sync + 'a>,
     requests: AtomicU64,
     lines: Mutex<Lines>,
 }
@@ -946,15 +956,20 @@ struct Lines {
 }
 
 impl<'a> Told<'a> {
-    fn new(sink: EventSink<'a>) -> Self {
+    fn new(sink: EventSink<'a>, used: impl Fn() -> UsageTotals + Send + Sync + 'a) -> Self {
         Told {
             sink,
+            used: Box::new(used),
             requests: AtomicU64::new(0),
             lines: Mutex::default(),
         }
     }
 
     fn hear(&self, event: &LaneEvent) {
+        if matches!(event, LaneEvent::Usage { .. }) {
+            let usage = (self.used)();
+            return (self.sink)(&LaneEvent::Usage { usage });
+        }
         let stage = match event {
             LaneEvent::BatchStarted { request_id, .. } => {
                 self.requests.fetch_max(*request_id, Ordering::Relaxed);

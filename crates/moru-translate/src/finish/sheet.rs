@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use moru_core::entry::{TranslationFiller, translation_filler};
 use moru_core::glossary::LangPair;
@@ -74,6 +75,8 @@ pub(super) struct Sheet<'a> {
     pub rows: Vec<Row<'a>>,
     /// The job is a map, whose equal names are often different things.
     pub map: bool,
+    /// The lines of each text that its file cuts into rows, by every line.
+    texts: HashMap<usize, Arc<[usize]>>,
     at: HashMap<&'a str, HashMap<&'a str, usize>>,
 }
 
@@ -136,8 +139,22 @@ impl<'a> Sheet<'a> {
             pair,
             rows,
             map,
+            texts: HashMap::new(),
             at,
         }
+    }
+
+    /// `lines` are one text: what the checks look for may be on any of them.
+    pub fn join(&mut self, lines: Vec<usize>) {
+        let lines: Arc<[usize]> = lines.into();
+        for &line in lines.iter() {
+            self.texts.insert(line, Arc::clone(&lines));
+        }
+    }
+
+    /// The other lines of the row's text.
+    pub fn beside(&self, row: usize) -> &[usize] {
+        self.texts.get(&row).map_or(&[], |lines| lines)
     }
 
     pub fn find(&self, file: &str, key: &str) -> Option<usize> {
@@ -188,7 +205,20 @@ impl<'a> Sheet<'a> {
 
     /// What the checks say of `text`, as the row's file would have it.
     pub fn judge(&self, row: usize, agreed: &Agreed<'_>, text: &str) -> Verdict {
-        let row = &self.rows[row];
+        self.judge_beside(row, agreed, text, &|_| None, false)
+    }
+
+    /// [`Sheet::judge`] beside what other lines of the row's text become,
+    /// for the text as a `whole` or for this line of it.
+    pub fn judge_beside<'t>(
+        &'t self,
+        at: usize,
+        agreed: &Agreed<'_>,
+        text: &'t str,
+        others: &dyn Fn(usize) -> Option<&'t str>,
+        whole: bool,
+    ) -> Verdict {
+        let row = &self.rows[at];
         let source = row.source();
         let issues = validate::check(
             &Validator::default(),
@@ -209,11 +239,27 @@ impl<'a> Sheet<'a> {
                 });
             }
         }
-        let rules = agreed.rules(&[(row.key, source)]);
+        let alone = [at];
+        let lines = Some(self.beside(at)).filter(|lines| !lines.is_empty());
+        let lines = lines.unwrap_or(&alone);
+        let source_of = |line: &usize| (self.rows[*line].key, self.rows[*line].source());
+        let sources: Vec<(&str, &str)> = lines.iter().map(source_of).collect();
+        let texts: Vec<(&str, &str)> = lines
+            .iter()
+            .map(|&line| {
+                let said = match line == at {
+                    true => Some(text),
+                    false => others(line).or_else(|| self.rows[line].delivered()),
+                };
+                (self.rows[line].source(), said.unwrap_or_default())
+            })
+            .collect();
+        let flaws = quality::flaws_by_line(self.pair, &texts, &agreed.rules(&sources));
         verdict.doubts.extend(
-            quality::flaws(self.pair, source, text, &rules)
+            flaws
                 .into_iter()
-                .map(|flaw| Doubt {
+                .filter(|(line, _)| whole || lines[*line] == at)
+                .map(|(_, flaw)| Doubt {
                     message: flaw.to_string(),
                     kind: Kind::Flaw(flaw),
                 }),

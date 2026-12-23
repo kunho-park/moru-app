@@ -265,7 +265,7 @@ impl Finishing<'_> {
                 .is_some_and(|memory| memory.is_reviewed(&pair, source, text))
         };
         let map = record.options.map;
-        let sheet = Sheet::new(&pair, self.files, &files, &state, map, pass.whole, kept);
+        let mut sheet = Sheet::new(&pair, self.files, &files, &state, map, pass.whole, kept);
         let together = Names::of(&files, &state);
         let ledger = self.job.ledger()?;
         let labels = self.job.label_rules()?;
@@ -283,6 +283,9 @@ impl Finishing<'_> {
             self.brief.as_deref(),
         );
         let placed = placed(self.scenes, &sheet);
+        for lines in cut_texts(self.scenes, &placed, &sheet) {
+            sheet.join(lines);
+        }
         let work = Work {
             run: &self,
             sheet: &sheet,
@@ -561,6 +564,36 @@ fn placed(scenes: &[Scene], sheet: &Sheet<'_>) -> Vec<Placed> {
             (!rows.is_empty()).then_some(Placed { scene, rows })
         })
         .collect()
+}
+
+/// The texts that their files cut into lines, each as its rows in order.
+/// What is said, and what stands about on a map, is whole line by line.
+fn cut_texts(scenes: &[Scene], placed: &[Placed], sheet: &Sheet<'_>) -> Vec<Vec<usize>> {
+    let mut texts = Vec::new();
+    for placed in placed {
+        let scene = &scenes[placed.scene];
+        if matches!(scene.kind, SceneKind::Dialogue | SceneKind::World) {
+            continue;
+        }
+        let row = |&(row, _): &(usize, usize)| &sheet.rows[row];
+        let lines: Vec<(&str, &str)> = placed
+            .rows
+            .iter()
+            .map(|at| (row(at).key, row(at).source()))
+            .collect();
+        let mut text = Vec::new();
+        for (at, on) in goes_on(&lines).into_iter().enumerate() {
+            text.push(placed.rows[at].0);
+            let next = placed.rows.get(at + 1);
+            if !on || next.is_none_or(|next| row(next).file != row(&placed.rows[at]).file) {
+                let text = std::mem::take(&mut text);
+                if text.len() > 1 {
+                    texts.push(text);
+                }
+            }
+        }
+    }
+    texts
 }
 
 /// A review under way.
@@ -923,24 +956,17 @@ impl Work<'_, '_> {
     /// `3.1` and `3.2` for the lines of one that is cut.
     fn numbers(&self, part: &Part, number: &mut usize) -> Vec<String> {
         let placed = &self.placed[part.scene];
-        let row = |at: usize| &self.sheet.rows[placed.rows[at].0];
-        let lines: Vec<(&str, &str)> = (0..placed.rows.len())
-            .map(|at| (row(at).key, row(at).source()))
-            .collect();
-        let apart = matches!(
-            self.run.scenes[placed.scene].kind,
-            SceneKind::Dialogue | SceneKind::World
-        );
-        let on = if apart {
-            vec![false; lines.len()]
-        } else {
-            goes_on(&lines)
+        let row = |at: usize| placed.rows[at].0;
+        // The next line of the same text.
+        let on = |at: usize| {
+            let lines = self.sheet.beside(row(at));
+            let place = lines.iter().position(|&line| line == row(at));
+            place.is_some_and(|place| lines.get(place + 1) == Some(&row(at + 1)))
         };
         let mut texts: Vec<Vec<usize>> = Vec::new();
         for &(at, _) in part.rows.iter().filter(|(_, asked)| *asked) {
             let last = texts.last().and_then(|text| text.last()).copied();
-            let joined = last
-                .is_some_and(|last| last + 1 == at && row(last).file == row(at).file && on[last]);
+            let joined = last.is_some_and(|last| last + 1 == at && on(last));
             match texts.last_mut() {
                 Some(text) if joined => text.push(at),
                 _ => texts.push(vec![at]),

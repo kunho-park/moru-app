@@ -234,6 +234,7 @@ async fn restart_private_job(withdrawn: bool) {
         if !withdrawn {
             // Same job, same transport. Only the person's own action reaches the
             // server: it asks which CurseForge files the jars are, then uploads.
+            wb.rename_job(id.clone(), "Fixture".into()).await.unwrap();
             assert!(wb.publish_job(id).await.is_err());
             assert_eq!(
                 *lock(&calls),

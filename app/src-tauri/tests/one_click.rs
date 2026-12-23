@@ -340,9 +340,8 @@ fn killed_at(part: Part, nth: usize) {
     stub.world().stall = Some((part, nth));
 
     let mut app = App::open(&pack, &data, &stub);
-    let mut settings = app.call("workspace_state", json!({}))["settings"].clone();
-    settings["translate_model"] = "ollama/fixture".into();
-    app.call("save_settings", json!({ "settings": settings }));
+    let patch = json!({"translate_model": "ollama/fixture"});
+    app.call("patch_settings", json!({ "patch": patch }));
     app.call("choose_folder", json!({}));
     let order = json!({"preset": "best", "apply": true, "share": true, "capUsd": null});
     let job = app.call(

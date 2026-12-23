@@ -33,6 +33,9 @@ use crate::scanner::{Inventory, entries_for};
 
 const FORMAT: &str = "moru-map-patch";
 const VERSION: u32 = 1;
+/// Which reader the rows are from. It grows by one whenever the texts of a map
+/// come to be other rows than before, or their rows get other keys.
+const READER: u32 = 1;
 /// What moru.gg takes.
 pub const MAX_BYTES: usize = 5 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 64 * 1024 * 1024;
@@ -65,6 +68,9 @@ pub struct PatchRow {
 pub struct Patch {
     format: String,
     version: u32,
+    /// [`READER`] of whoever made it.
+    #[serde(default)]
+    reader: u32,
     /// What the map is called.
     pub map: String,
     /// The game version that last saved it.
@@ -128,6 +134,7 @@ impl Patch {
         let patch = Patch {
             format: FORMAT.to_owned(),
             version: VERSION,
+            reader: READER,
             map: map.to_owned(),
             release: release.map(str::to_owned),
             fingerprint: fingerprint.to_owned(),
@@ -319,23 +326,32 @@ impl Open {
                 *used = true;
             }
         }
-        // Another version may have moved them, or say them in more places.
-        // Words that have one translation keep it there.
+        // Another version may have moved them, or say them in more places, and
+        // another reader may have called their places something else. Words
+        // that have one translation keep it there.
         let mut left: Vec<(usize, usize)> = places.into_values().flatten().collect();
         left.sort_unstable();
-        if patch.fingerprint != self.scanned.fingerprint() {
+        let same_reader = patch.reader == READER;
+        if !same_reader || patch.fingerprint != self.scanned.fingerprint() {
             let kind = |file, key| holds(file, key).map(|row| discriminant(&row.class));
+            // By what holds them; to another reader, that may be anything.
             let mut known: HashMap<_, Vec<usize>> = HashMap::new();
             for (index, row) in patch.rows.iter().enumerate() {
                 if let Some(kind) = kind(&row.file, &row.key) {
-                    let of = (kind, row.digest.clone());
+                    let of = (Some(kind), row.digest.clone());
+                    known.entry(of).or_default().push(index);
+                }
+                if !same_reader {
+                    let of = (None, row.digest.clone());
                     known.entry(of).or_default().push(index);
                 }
             }
             left.retain(|&(file, at)| {
                 let output = &files[file];
                 let same = output.source.get_index(at).and_then(|(key, text)| {
-                    known.get(&(kind(&output.source_path, key)?, digest(text)))
+                    let kind = kind(&output.source_path, key);
+                    let own = kind.and_then(|kind| known.get(&(Some(kind), digest(text))));
+                    own.or_else(|| known.get(&(None, digest(text))))
                 });
                 let Some([first, others @ ..]) = same.map(Vec::as_slice) else {
                     return true;

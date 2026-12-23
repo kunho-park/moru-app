@@ -156,6 +156,66 @@ fn another_version_gets_what_it_still_says() {
 }
 
 #[test]
+fn a_patch_from_another_reader_goes_by_its_words() {
+    let world = castle();
+    let (patch, direct) = shared_as(&world, |_, text| Some(loud(text)));
+    let json: serde_json::Value =
+        serde_json::from_slice(&gunzipped(&patch.write().unwrap())).unwrap();
+    // It called every place something else.
+    let other = |reader: Option<u32>| {
+        let mut json = json.clone();
+        for (index, row) in json["rows"].as_array_mut().unwrap().iter_mut().enumerate() {
+            row["key"] = format!("place{index}").into();
+        }
+        match reader {
+            Some(reader) => json["reader"] = reader.into(),
+            None => drop(json.as_object_mut().unwrap().remove("reader")),
+        }
+        Patch::read(&sample::gzip(json.to_string().as_bytes())).unwrap()
+    };
+    for (name, reader) in [("older", None), ("newer", Some(99))] {
+        let applied = apply(&world.root, &other(reader), &world.out.join(name)).unwrap();
+        assert_eq!((applied.unmatched, applied.missing), (0, 0), "{name}");
+        assert!(files_below(&applied.copied.path) == files_below(&direct.path));
+    }
+    // To this one, a row whose place isn't there has none.
+    let own = other(json["reader"].as_u64().map(|own| own as u32));
+    let error = apply(&world.root, &own, &world.out.join("own")).unwrap_err();
+    assert!(error.starts_with("patch-mismatch:"), "{error}");
+
+    // Words with two translations have none for a place nobody knows.
+    let mut json = json.clone();
+    json["reader"] = 99.into();
+    let rows = json["rows"].as_array_mut().unwrap();
+    let mut twice = rows[0].clone();
+    rows[0]["key"] = "somewhere".into();
+    twice["key"] = "elsewhere".into();
+    twice["text"] = "Something else".into();
+    rows.push(twice);
+    let patch = Patch::read(&sample::gzip(json.to_string().as_bytes())).unwrap();
+    let applied = apply(&world.root, &patch, &world.out.join("twice")).unwrap();
+    assert_eq!((applied.unmatched, applied.missing), (2, 1));
+}
+
+/// Patches go by the keys of rows, so whoever changes what a map's rows are
+/// has to raise the number of its reader, and then write the digest here.
+#[test]
+fn other_rows_are_another_readers() {
+    let worlds = [castle(), vault(), scores::board()];
+    let rows = worlds.iter().flat_map(|world| rows(&scan(&world.root)));
+    let rows: Vec<String> = rows.map(|(row, text)| format!("{row}={text}")).collect();
+    let world = small(3465, "1.20.1", "", "say Hello");
+    let (patch, _) = shared_as(&world, |_, text| Some(loud(text)));
+    let json: serde_json::Value =
+        serde_json::from_slice(&gunzipped(&patch.write().unwrap())).unwrap();
+    let digest = crate::world::patch::digest(&rows.join("\n"));
+    assert_eq!(
+        (json["reader"].as_u64(), digest.as_str()),
+        (Some(1), "c79425c254ebfc05")
+    );
+}
+
+#[test]
 fn a_fingerprint_stays_while_someone_plays_and_changes_with_the_map() {
     let world = castle();
     let before = info(&world.root).fingerprint;

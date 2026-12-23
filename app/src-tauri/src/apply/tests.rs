@@ -339,6 +339,7 @@ async fn a_game_that_cannot_be_checked_waits_for_the_person() {
 }
 
 /// The files an apply went without, as `(path, reason, rows)`.
+#[cfg(unix)]
 fn files(withheld: &Withheld) -> Vec<(&str, &str, usize)> {
     assert!(withheld.rows.is_empty(), "{:?}", withheld.rows);
     withheld

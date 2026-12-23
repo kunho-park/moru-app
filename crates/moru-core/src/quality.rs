@@ -105,7 +105,7 @@ pub fn flaws(pair: &LangPair, source: &str, translated: &str, terms: &[TermRule]
             about: String::new(),
         });
     }
-    if let Some((one, other)) = mixed_register(&pair.target, &shown) {
+    if let (Some(one), Some(other)) = registers(&pair.target, &shown) {
         flaws.push(Flaw {
             kind: FlawKind::Register,
             about: format!("'{one}' and '{other}'"),
@@ -213,19 +213,31 @@ fn odd_length(pair: &LangPair, source: &str, translated: &str) -> Option<FlawKin
     }
 }
 
-/// Two words of one text that address the reader differently.
-fn mixed_register(locale: &str, text: &str) -> Option<(String, String)> {
+/// A polite word of a text and a plain one, as far as it has them.
+type Registers<'t> = (Option<&'t str>, Option<&'t str>);
+
+/// How `text` talks to its reader, where that shows in its words.
+fn registers<'t>(locale: &str, text: &'t str) -> Registers<'t> {
+    let word = |word: &'static str| text.contains(word).then_some(word);
     match locale {
-        "ko_kr" => korean::mixed_register(text),
-        "ja_jp" => mixed_japanese(text),
-        "zh_cn" | "zh_tw" => {
-            (text.contains('你') && text.contains('您')).then(|| ("你".to_owned(), "您".to_owned()))
-        }
+        "ko_kr" => korean::registers(text),
+        "ja_jp" => japanese_registers(text),
+        "zh_cn" | "zh_tw" => (word("您"), word("你")),
+        _ => (None, None),
+    }
+}
+
+/// Whether `text`, as a file has it, is polite to its reader. `None` when it
+/// doesn't say, or is now one and now the other.
+pub fn is_polite(locale: &str, text: &str) -> Option<bool> {
+    match registers(locale, &plain(text)) {
+        (Some(_), None) => Some(true),
+        (None, Some(_)) => Some(false),
         _ => None,
     }
 }
 
-fn mixed_japanese(text: &str) -> Option<(String, String)> {
+fn japanese_registers(text: &str) -> Registers<'_> {
     const POLITE: [&str; 9] = [
         "です",
         "ます",
@@ -247,7 +259,7 @@ fn mixed_japanese(text: &str) -> Option<(String, String)> {
         "できる",
     ];
     if text.contains(['「', '『', '"', '“']) {
-        return None;
+        return (None, None);
     }
     let (mut polite, mut plain) = (None, None);
     for sentence in text.split(['。', '！', '？', '!', '?', '\n']) {
@@ -260,7 +272,7 @@ fn mixed_japanese(text: &str) -> Option<(String, String)> {
             plain.get_or_insert(*end);
         }
     }
-    Some((polite?.to_owned(), plain?.to_owned()))
+    (polite, plain)
 }
 
 /// `translated` with what has only one right form put right: Korean

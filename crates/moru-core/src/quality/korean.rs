@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use super::Registers;
 use crate::placeholder::{Piece, pieces};
 
 /// Particles as `after a consonant`, `after a vowel`, `for either`, the last
@@ -251,11 +252,12 @@ fn sound(word: &str) -> Option<End> {
 const POLITE: [&str; 4] = ["요", "죠", "시오", "십쇼"];
 
 /// Ends of sentences without politeness that no noun has.
-const PLAIN: [&str; 44] = [
+const PLAIN: [&str; 50] = [
     "한다", "된다", "는다", "이다", "있다", "없다", "았다", "었다", "였다", "했다", "겠다", "같다",
     "좋다", "싶다", "않다", "많다", "니라", "간다", "온다", "준다", "진다", "킨다", "린다", "하라",
     "마라", "어라", "아라", "거라", "해라", "하자", "거야", "이야", "잖아", "했어", "있어", "없어",
-    "됐어", "겠어", "같아", "할게", "을게", "는군", "구나", "해봐",
+    "됐어", "겠어", "같아", "할게", "을게", "는군", "구나", "봐", "줘", "을걸", "할걸", "는걸",
+    "을래", "할래",
 ];
 
 fn is_polite(word: &str) -> bool {
@@ -268,11 +270,18 @@ fn is_polite(word: &str) -> bool {
     formal || POLITE.iter().any(|end| word.ends_with(end))
 }
 
-/// A polite and a plain sentence end in one text, when it has both. A quote
+/// `말랐다`, `갔다`: no noun ends like a past.
+fn is_past(word: &str) -> bool {
+    word.strip_suffix('다')
+        .and_then(|stem| stem.chars().next_back())
+        .is_some_and(|c| is_syllable(c) && (c as u32 - '가' as u32) % 28 == 20)
+}
+
+/// The first polite and the first plain end of a sentence in `text`. A quote
 /// may well speak another way than the text around it.
-pub(super) fn mixed_register(text: &str) -> Option<(String, String)> {
+pub(super) fn registers(text: &str) -> Registers<'_> {
     if text.contains(['"', '“', '”', '「', '\'', '‘', '’']) {
-        return None;
+        return (None, None);
     }
     let (mut polite, mut plain) = (None, None);
     for sentence in text.split_inclusive(['.', '!', '?', '\n', '。', '…']) {
@@ -283,9 +292,9 @@ pub(super) fn mixed_register(text: &str) -> Option<(String, String)> {
             .unwrap_or_default();
         if is_polite(word) {
             polite.get_or_insert(word);
-        } else if PLAIN.iter().any(|end| word.ends_with(end)) {
+        } else if is_past(word) || PLAIN.iter().any(|end| word.ends_with(end)) {
             plain.get_or_insert(word);
         }
     }
-    Some((polite?.to_owned(), plain?.to_owned()))
+    (polite, plain)
 }

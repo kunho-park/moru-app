@@ -27,6 +27,10 @@ use crate::lane::LaneFile;
 /// Rows that go into one scene, unless one quest or book entry has more.
 const MAX_ROWS: usize = 30;
 const MAX_NOTE_CHARS: usize = 40;
+/// Things that two parts of a file have to share to be read side by side.
+const MIN_SHARED: usize = 3;
+/// Parts of a file that one thing is in at most.
+const MAX_PARTS: usize = 6;
 
 /// Every row of `files` in one scene: `known`, which a map's scan made, and
 /// for the rest scenes read from the files, quests in the `order` they have
@@ -62,6 +66,7 @@ struct FileScenes<'f> {
     place: String,
     /// Where its quests stand, when they are in files of their own.
     order: Option<&'f QuestOrder>,
+    quests: &'f QuestOrder,
     /// Who talks in it, as far as its keys say.
     speakers: HashSet<&'f str>,
 }
@@ -108,6 +113,7 @@ impl<'f> FileScenes<'f> {
             space,
             place,
             order: apart.then_some(order),
+            quests: order,
             speakers,
         }
     }
@@ -124,10 +130,23 @@ impl<'f> FileScenes<'f> {
             let last = pieces.get(line).filter(|last| **last > 0)?;
             Some(format!("piece {} of {}", piece + 1, last + 1))
         };
+        let found: Vec<(SceneKind, String)> =
+            rows.iter().map(|(key, _)| self.subject(key)).collect();
+        let stems = found
+            .iter()
+            .filter(|(kind, _)| *kind == SceneKind::Interface)
+            .map(|(_, stem)| stem.as_str());
+        let beside = match self.handler {
+            Some(Handler::Language) => beside(stems),
+            _ => HashMap::new(),
+        };
         let mut subjects: IndexMap<(SceneKind, String), Vec<(&'f str, &'f str)>> = IndexMap::new();
-        for &(key, text) in rows {
-            let (kind, stem) = self.subject(key);
-            subjects.entry((kind, stem)).or_default().push((key, text));
+        for ((kind, stem), &row) in found.iter().zip(rows) {
+            let stem = match stem.rsplit_once('.') {
+                Some((part, id)) if let Some(with) = beside.get(part) => format!("{with}.{id}"),
+                _ => stem.clone(),
+            };
+            subjects.entry((*kind, stem)).or_default().push(row);
         }
         // A tooltip alone is the interface's, a name alone just a name.
         let mut subjects: Vec<Subject<'f>> = subjects
@@ -151,7 +170,7 @@ impl<'f> FileScenes<'f> {
                         (read[0].0, self.placed(key).1, read)
                     });
                 }
-                let rows = rows
+                let mut rows: Vec<Placed<'f>> = rows
                     .into_iter()
                     .map(|(key, text)| {
                         let note = self.note(kind, key, text);
@@ -163,6 +182,17 @@ impl<'f> FileScenes<'f> {
                         Placed { key, text, note }
                     })
                     .collect();
+                // What stands beside a quest in the book tells what its title
+                // is about.
+                if kind == SceneKind::Quest
+                    && let Some(about) = self.quests.about(&self.file.path, &stem)
+                    && let Some(first) = rows.first_mut()
+                {
+                    let note = std::mem::take(&mut first.note);
+                    let parts = [note.as_str(), about].into_iter();
+                    let parts: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+                    first.note = parts.join("; ");
+                }
                 Subject {
                     kind,
                     place: self.placed(&stem),
@@ -513,6 +543,71 @@ fn stem(key: &str) -> String {
         .unwrap_or(segment)
     });
     bare.collect::<Vec<_>>().join(".")
+}
+
+/// Parts of a file that are about the same things, each with the first of
+/// them: `guide.entry` for `guide.page.text` when most of `guide.entry.mill`,
+/// `guide.entry.dam` and so on have a `guide.page.text.mill` too.
+fn beside<'s>(stems: impl Iterator<Item = &'s str>) -> HashMap<&'s str, &'s str> {
+    let mut parts: IndexMap<&str, usize> = IndexMap::new();
+    let mut things: IndexMap<&str, Vec<usize>> = IndexMap::new();
+    let mut seen = HashSet::new();
+    for (part, thing) in stems.filter_map(|stem| stem.rsplit_once('.')) {
+        if seen.insert((part, thing)) {
+            let entry = parts.entry(part);
+            let at = entry.index();
+            *entry.or_default() += 1;
+            things.entry(thing).or_default().push(at);
+        }
+    }
+    let mut shared: HashMap<(usize, usize), usize> = HashMap::new();
+    // What stands in more places is a word like `title`.
+    for places in things.values().filter(|places| places.len() <= MAX_PARTS) {
+        for (at, &part) in places.iter().enumerate() {
+            for &with in &places[..at] {
+                *shared.entry((part, with)).or_default() += 1;
+            }
+        }
+    }
+    let mut together: Vec<(usize, usize)> = shared
+        .into_iter()
+        .filter(|((part, with), both)| {
+            *both >= MIN_SHARED && both * 2 >= parts[*part].min(parts[*with])
+        })
+        .map(|(pair, _)| pair)
+        .collect();
+    together.sort_unstable();
+    let mut first: Vec<usize> = (0..parts.len()).collect();
+    for (part, with) in together {
+        if first[part] == part {
+            first[part] = first[with];
+        }
+    }
+    let of = |at: usize| *parts.get_index(at).expect("a part").0;
+    let others = first
+        .iter()
+        .enumerate()
+        .filter(|(part, with)| part != *with);
+    others.map(|(part, &with)| (of(part), of(with))).collect()
+}
+
+/// What the keys of texts like the one at `key` have in common:
+/// `quests.description` of `quests[3].description[0]`, `guide.page.text` of
+/// `guide.page.text.old_mill.2`.
+pub(crate) fn family(key: &str) -> String {
+    let base = piece(key).map_or(key, |(line, _)| line);
+    let segments = base.split(['.', '/', ':']).map(|part| numbered(part).0);
+    let named = |part: &&str| !part.is_empty() && !part.chars().any(|c| c.is_ascii_digit());
+    let mut segments: Vec<&str> = segments.filter(named).collect();
+    match (segments.first(), segments.last()) {
+        (Some(first), Some(last)) if FIELDS.contains(&last.to_lowercase().as_str()) => {
+            format!("{first}.{last}")
+        }
+        _ => {
+            segments.pop();
+            segments.join(".")
+        }
+    }
 }
 
 /// The quest a row is of: `quests[3]` of `quests[3].tasks[0].title`, nothing

@@ -515,10 +515,12 @@ fn parse_json(bytes: &[u8]) -> Option<serde_json::Value> {
 /// The ids a jar declares in fabric.mod.json, quilt.mod.json,
 /// (neoforge.)mods.toml or mcmod.info.
 pub fn declared_mod_ids<R: Read + Seek>(zip: &mut Archive<R>) -> BTreeSet<String> {
-    declared_mods_with(zip, &Inventory)
-        .expect("inventory scans cannot be interrupted")
-        .into_keys()
-        .collect()
+    declared_mods(zip).into_keys().collect()
+}
+
+/// The same with the name each goes by, when the loader metadata has one.
+pub fn declared_mods<R: Read + Seek>(zip: &mut Archive<R>) -> BTreeMap<String, Option<String>> {
+    declared_mods_with(zip, &Inventory).expect("inventory scans cannot be interrupted")
 }
 
 /// Declared id → the name it goes by, when the loader metadata has one.

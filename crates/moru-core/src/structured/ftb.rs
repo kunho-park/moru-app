@@ -178,12 +178,24 @@ pub(super) fn extract(path: &str, bytes: &[u8]) -> Result<Entries, String> {
     Ok(entries)
 }
 
+/// Fields of a quest or a task that hold the ID of something in the game.
+const THINGS: [&str; 7] = [
+    "icon",
+    "item",
+    "entity",
+    "biome",
+    "structure",
+    "dimension",
+    "to_observe",
+];
+
 pub(super) fn ids(path: &str, bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
     let format = Format::from_path(path)?;
     let source = format.source(bytes)?;
     let mut ids = Vec::new();
     format.strings(&source, &mut |key, value, _| {
-        if key == "id" || key.ends_with(".id") {
+        let field = key.rsplit('.').next().unwrap_or(key);
+        if field == "id" || THINGS.contains(&field) {
             ids.push((key.to_owned(), value.into_owned()));
         }
         Ok(())

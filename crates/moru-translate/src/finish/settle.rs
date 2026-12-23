@@ -16,6 +16,7 @@ use super::agreed::Agreed;
 use super::names::{Book, Renamed, Renames, renamed};
 use super::pass::{Declined, Found, Pass, seen};
 use super::sheet::{Kind, Sheet, Thing, Verdict};
+use super::tone::Voices;
 use crate::review::together::Names;
 use crate::review::{FindingCategory, RowId};
 
@@ -102,6 +103,14 @@ impl Settled {
     fn has(&self, row: usize) -> bool {
         self.changes.contains_key(&row) || self.refused.contains_key(&row)
     }
+
+    /// What `row` says with its change.
+    pub fn text<'t>(&'t self, sheet: &'t Sheet<'_>, row: usize) -> Option<&'t str> {
+        match self.changes.get(&row) {
+            Some(change) => Some(&change.text),
+            None => sheet.rows[row].delivered(),
+        }
+    }
 }
 
 /// What a review has to decide with.
@@ -112,6 +121,7 @@ pub(super) struct Desk<'d, 'a> {
     pub renames: &'d Renames,
     /// A map's names, which are only right together.
     pub together: &'d Names,
+    pub voices: &'d Voices,
 }
 
 impl Desk<'_, '_> {
@@ -123,6 +133,7 @@ impl Desk<'_, '_> {
         self.renamings(&mut settled);
         self.unusable(&mut settled);
         self.together(&mut settled);
+        self.strays(&mut settled);
         for round in 1..=rounds {
             self.redone(pass, round, &mut settled);
             self.together(&mut settled);
@@ -136,6 +147,10 @@ impl Desk<'_, '_> {
     pub fn close(&self, pass: &Pass) -> Settled {
         let mut settled = self.settle(pass, ROUNDS);
         for (row, refused) in std::mem::take(&mut settled.refused) {
+            if settled.changes.contains_key(&row) {
+                // Nothing was wrong with it but its tone.
+                continue;
+            }
             if let Some(Ok(change)) = self.renaming(row) {
                 settled.changes.insert(row, change);
                 continue;
@@ -166,10 +181,7 @@ impl Desk<'_, '_> {
     /// Lines that say the same as others, or the next number of a row of
     /// them, say it as most do. Names are decided elsewhere.
     fn evened(&self, settled: &mut Settled) {
-        let uneven = self.sheet.uneven(|at| match settled.changes.get(&at) {
-            Some(change) => Some(change.text.as_str()),
-            None => self.sheet.rows[at].delivered(),
-        });
+        let uneven = self.sheet.uneven(|at| settled.text(self.sheet, at));
         for (at, flaw) in uneven {
             let row = &self.sheet.rows[at];
             if !row.open || row.name.is_some() {
@@ -180,6 +192,30 @@ impl Desk<'_, '_> {
                 settled.changes.insert(at, change);
             }
         }
+    }
+
+    /// Lines that talk another way than the rest of their voice are asked for
+    /// again with nothing but that to say of them.
+    fn strays(&self, settled: &mut Settled) {
+        let text = |at: usize| settled.text(self.sheet, at);
+        let strays = self.voices.strays(&self.sheet.pair.target, text);
+        let open = |at: usize| self.sheet.rows[at].open && !settled.refused.contains_key(&at);
+        let strays: Vec<(usize, Refused)> = strays
+            .into_iter()
+            .filter(|(at, _)| open(*at))
+            .map(|(at, why)| {
+                let refused = Refused {
+                    tried: text(at).map(|text| self.sheet.shown(at, text)),
+                    why: vec![why],
+                    category: FindingCategory::Style,
+                    reason: None,
+                    usable: None,
+                    binding: false,
+                };
+                (at, refused)
+            })
+            .collect();
+        settled.refused.extend(strays);
     }
 
     /// Whether `found` can be taken as it is, before anything else about the

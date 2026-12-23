@@ -72,6 +72,85 @@ fn a_mods_rows_stand_with_what_they_are_about() {
     );
 }
 
+/// A guide in a language file has its titles in one part of it and its texts
+/// in another.
+#[test]
+fn titles_stand_with_the_text_they_are_of() {
+    let topics = ["mill", "dam", "weir"];
+    let rows: Vec<(String, &str)> = [
+        ("guide.entry.", "", "Grain"),
+        ("guide.entry.", ".description", "What it is made of"),
+        ("guide.page.headline.", "", "Grain"),
+        ("guide.page.text.", ".1", "Water turns the wheel."),
+        ("gui.confirm.", "", "Done"),
+    ]
+    .into_iter()
+    .flat_map(|(part, field, text)| {
+        topics.map(|topic| (format!("mill.{part}{topic}{field}"), text))
+    })
+    .collect();
+    let mut rows: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|(key, text)| (key.as_str(), *text))
+        .collect();
+    rows.push(("mill.gui.other.mill", "Mill"));
+    let found = shown(file(
+        "mods/mill.jar!/assets/mill/lang/en_us.json",
+        Handler::Language,
+        &rows,
+    ));
+    let keys: Vec<&str> = found[0]
+        .split("] ")
+        .skip(1)
+        .map(|row| row.split(',').next().unwrap_or(row))
+        .collect();
+    assert_eq!(
+        keys[..5],
+        [
+            "mill.guide.entry.mill",
+            "mill.guide.entry.mill.description",
+            "mill.guide.page.headline.mill",
+            "mill.guide.page.text.mill.1",
+            "mill.gui.confirm.mill",
+        ]
+    );
+    assert_eq!(keys.last(), Some(&"mill.gui.other.mill"));
+}
+
+#[test]
+fn a_quest_comes_with_what_its_book_shows_beside_it() {
+    let path = "config/ftbquests/quests/chapters/mill.snbt";
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(path).parent().unwrap()).unwrap();
+    let chapter = r#"{ id: "C1", quests: [
+        {
+            icon: { id: "minecraft:iron_pickaxe", Count: 1 }
+            id: "A1"
+            tasks: [
+                { id: "T1", type: "item", item: "mill:frost_hammer" }
+                { id: "T2", type: "item", item: { id: "itemfilters:or" } }
+                { id: "T3", type: "kill", entity: "minecraft:zombie" }
+            ]
+        }
+        { icon: "ftbquests:book", id: "A2", tasks: [{ id: "T4", type: "checkmark" }] }
+    ] }"#;
+    std::fs::write(dir.path().join(path), chapter).unwrap();
+    let rows = [
+        ("quests[0].title", "Breaking the Ice"),
+        ("quests[0].description[0]", "Go north."),
+        ("quests[1].title", "Rest"),
+    ];
+    let files = [file(path, Handler::FtbQuests, &rows)];
+    assert_eq!(
+        in_order(&files, &QuestOrder::read(dir.path(), &files)),
+        [
+            "Quests of the chapter \"mill\": [title; its icon: iron pickaxe; \
+             asks for: frost hammer, zombie] quests[0].title, [] quests[0].description[0], \
+             [title] quests[1].title"
+        ]
+    );
+}
+
 #[test]
 fn a_quest_is_its_title_its_text_in_order_and_its_tasks() {
     let found = shown(file(

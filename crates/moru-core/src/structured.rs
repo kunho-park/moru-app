@@ -32,9 +32,10 @@ pub(crate) fn extract(handler: Handler, path: &str, bytes: &[u8]) -> Result<Entr
     }
 }
 
-/// The IDs in a chapter of an FTB quest book, each with where it is
-/// (`quests[3].tasks[0].id`), in the file's order. A file that can't be read
-/// has none.
+/// The IDs in a chapter of an FTB quest book, those of its parts and of the
+/// game's things they show or ask for, each with where it is
+/// (`quests[3].tasks[0].id`, `quests[3].icon`), in the file's order. A file
+/// that can't be read has none.
 pub fn quest_ids(path: &str, bytes: &[u8]) -> Vec<(String, String)> {
     ftb::ids(path, bytes).unwrap_or_default()
 }

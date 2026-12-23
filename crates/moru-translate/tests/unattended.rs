@@ -138,6 +138,28 @@ async fn refused_again_it_sends_one_batch_and_leaves_the_job_as_it_was() {
 }
 
 #[tokio::test]
+async fn a_line_the_provider_declines_does_not_look_like_a_closed_provider() {
+    let root = tempfile::tempdir().unwrap();
+    let mut job = paused_job(root.path());
+    // The declined line is in the batch that goes first, on every try.
+    let model = ScriptedModel::new("test/plan", |messages: &Messages| {
+        if messages.user.contains("Bring 0 logs") {
+            Reply::error(
+                Some(400),
+                "The request was flagged by our moderation system.",
+            )
+        } else {
+            echo(messages)
+        }
+    });
+    let outcome = try_again(&mut job, &model, &|_| {}).await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert_eq!(outcome.stats.translated_entries, 5);
+    assert_eq!(outcome.stats.failed_entries, 1);
+    assert_eq!(on_disk(root.path()).state, JobState::Completed);
+}
+
+#[tokio::test]
 async fn let_through_it_runs_like_any_other_from_the_first_answer() {
     let root = tempfile::tempdir().unwrap();
     let mut job = paused_job(root.path());

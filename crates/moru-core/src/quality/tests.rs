@@ -225,6 +225,22 @@ fn a_reviewer_is_told_what_a_line_may_have_lost() {
 }
 
 #[test]
+fn a_name_has_not_one_letter_of_another_language() {
+    let mixed = |source: &str, target: &str, name: &str, called: &str| {
+        super::is_mixed(&LangPair::new(source, target), name, called)
+    };
+    assert!(mixed("en_us", "ja_jp", "Frost Forge", "가Frost Forge"));
+    assert!(mixed("en_us", "ko_kr", "Frost Forge", "서리의 대장간の"));
+    assert!(mixed("ko_kr", "en_us", "서리 망치", "Frost 망치"));
+    assert!(mixed("ja_jp", "ko_kr", "霜の槌", "霜 망치"));
+    // What stays as it is, and what the original shows itself.
+    assert!(!mixed("en_us", "ko_kr", "Create", "Create"));
+    assert!(!mixed("ko_kr", "en_us", "서리", "서리"));
+    assert!(!mixed("en_us", "ko_kr", "漢 Sword", "漢 검"));
+    assert!(!mixed("en_us", "ja_jp", "Frost Hammer", "霜のハンマー"));
+}
+
+#[test]
 fn letters_of_a_third_language_are_no_translation() {
     assert_eq!(
         found("ko_kr", "Open the gate", "대문을 打开해요", &[]),

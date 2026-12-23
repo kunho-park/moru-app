@@ -916,7 +916,7 @@ impl Work<'_, '_> {
                 prompt::Line::Row(prompt::Row {
                     id,
                     key: row.at.key.to_owned(),
-                    note: note_of(note, &shielded),
+                    note: note_of(self.sheet.pair, note, &shielded),
                     text: shielded.protected.trim().to_owned(),
                 })
             });

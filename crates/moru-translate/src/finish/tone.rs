@@ -61,7 +61,8 @@ impl Voices {
                 false => ("Speaks politely", "plainly"),
             };
             let said = format!(
-                "{here}, but {most} of the {} texts of this voice speak {there}: say it as they do",
+                "{here}, but {most} of the {} texts like it speak {there}: give it the voice that \
+                 \"This pack\" has for such a text, or else theirs, and keep its bite",
                 told.len()
             );
             let other = told.into_iter().filter(|(_, polite)| *polite != is_polite);

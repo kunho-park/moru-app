@@ -78,6 +78,46 @@ impl VanillaTerm {
     }
 }
 
+/// Beginnings of the keys of what the game writes on buttons, screens and
+/// keys, those a text most likely means first.
+const LABELS: [&str; 6] = [
+    "gui.",
+    "menu.",
+    "options.",
+    "key.",
+    "container.",
+    "selectWorld.",
+];
+
+type Labels = HashMap<String, String>;
+/// By the two locales of a pair.
+static ALL_LABELS: LazyLock<Mutex<HashMap<String, Labels>>> = LazyLock::new(Mutex::default);
+
+/// What the game shows its player for the button or key that is `text` in
+/// the source language of `pair`: `뒤로` for `Back`.
+pub fn label(pair: &LangPair, text: &str) -> Option<String> {
+    let of = format!("{} {}", pair.source, pair.target);
+    let mut all = ALL_LABELS.lock().unwrap_or_else(|e| e.into_inner());
+    let labels = all.entry(of).or_insert_with(|| {
+        let (Some(source), Some(target)) = (lang_file(&pair.source), lang_file(&pair.target))
+        else {
+            return Labels::new();
+        };
+        let mut labels = Labels::new();
+        for begins in LABELS {
+            let own = source.iter().filter(|(key, _)| key.starts_with(begins));
+            for (key, text) in own.filter(|(_, text)| !text.contains('%')) {
+                if let Some(shown) = target.get(key) {
+                    let bare = |text: &str| text.trim_end_matches(['.', '…']).to_owned();
+                    labels.entry(bare(text)).or_insert_with(|| bare(shown));
+                }
+            }
+        }
+        labels
+    });
+    labels.get(text).cloned()
+}
+
 /// Locales with a bundled lang file.
 pub fn locales() -> impl Iterator<Item = &'static str> {
     LANG_FILES.iter().map(|(locale, _)| *locale)

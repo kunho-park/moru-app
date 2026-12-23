@@ -49,11 +49,18 @@ static LITERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("quoted literal pattern compiles")
 });
 
-/// Whether a name has letters of a third language, `ナ` in a Korean one.
+/// Whether a name has letters of another language in it, `ナ` in a Korean
+/// one. A line may show a letter alone, a name has no use for one. What is
+/// all as in the source keeps its letters.
 pub fn is_mixed(pair: &LangPair, source: &str, name: &str) -> bool {
-    let mut flaws = Vec::new();
-    foreign(pair, source, name, &mut flaws);
-    flaws.iter().any(|flaw| flaw.kind == FlawKind::Script)
+    let (own, given) = (Script::of(&pair.target), Script::of(&pair.source));
+    let strange = |c: char| {
+        Script::of_char(c).is_some_and(|script| {
+            !belongs(script, own) && (belongs(script, given) || !source.contains(c))
+        })
+    };
+    name != source
+        && (name.chars().any(strange) || wrong_characters(&pair.target, source, name).is_some())
 }
 
 pub(super) fn foreign(pair: &LangPair, source: &str, translated: &str, flaws: &mut Vec<Flaw>) {

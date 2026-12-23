@@ -370,9 +370,9 @@ const BRIEF: f64 = 1_300.0;
 const CANDIDATE: f64 = 95.0;
 const TERM_ANSWER: f64 = 36.0;
 /// A settled name in the table that is read over, and what comes back of it:
-/// a few in a hundred get another name.
-const READ_OVER: f64 = 40.0;
-const RENAMED: f64 = 2.0;
+/// what it says, some thought, and for a few in a hundred another name.
+const READ_OVER: f64 = 80.0;
+const RENAMED: f64 = 60.0;
 /// Names that are asked about once more, side by side, in a hundred.
 const MARKED: f64 = 0.05;
 /// Some models count English far denser than others.
@@ -436,15 +436,23 @@ pub fn estimate(
     if options.curate_terms && work.candidates > 0 {
         let candidates = work.candidates as f64;
         let marked = (candidates * MARKED).floor().min(MAX_MARKED as f64);
+        // The quick preset does without a second look.
+        let looked = match options.review {
+            ReviewDepth::Flagged => 0.0,
+            ReviewDepth::Off | ReviewDepth::Full => 1.0,
+        };
+        let marked = marked * looked;
         let calls = (candidates / CHUNK_SIZE as f64).ceil()
-            + (candidates / ROWS_PER_TABLE as f64).ceil()
+            + (candidates / ROWS_PER_TABLE as f64).ceil() * looked
             + marked.min(1.0);
         add(
             Stage::Terms,
             Role::Terms,
             calls,
-            calls * TERMS_PROMPT + candidates * (CANDIDATE + READ_OVER) + marked * CANDIDATE,
-            candidates * (TERM_ANSWER + RENAMED) + marked * TERM_ANSWER,
+            calls * TERMS_PROMPT
+                + candidates * (CANDIDATE + READ_OVER * looked)
+                + marked * CANDIDATE,
+            candidates * (TERM_ANSWER + RENAMED * looked) + marked * TERM_ANSWER,
         );
     }
     if work.rows > 0 {
@@ -531,8 +539,12 @@ pub fn estimate(
             usd = usd.zip(cost(expected).zip(cost(output + thinking))).map(
                 |((some, most), (more, fullest))| (some + more, most + fullest.max(more * AT_MOST)),
             );
-            // Names go before the lines that use them.
-            let rounds: f64 = if stage == Stage::Translate { 2.0 } else { 1.0 };
+            // Names go before the lines that use them, and are given before
+            // they are read over.
+            let rounds: f64 = match stage {
+                Stage::Translate | Stage::Terms => 2.0,
+                _ => 1.0,
+            };
             let each = LATENCY + expected / calls / PACE;
             seconds += (calls / at_once).ceil().max(rounds.min(calls)) * each;
             total += calls as usize;

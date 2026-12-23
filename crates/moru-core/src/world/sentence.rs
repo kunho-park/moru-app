@@ -448,6 +448,30 @@ fn split<'t>(marks: &Regex, source: &str, target: &'t str) -> Result<Vec<Cow<'t,
     Ok(texts)
 }
 
+/// `text` with quotes that end no string: a macro puts it into a command as
+/// it is, inside either kind. Those the source has are fine there.
+fn curled(source: &str, text: String) -> String {
+    if !text.contains(['"', '\'']) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len() + 4);
+    for c in text.chars() {
+        let opens = out
+            .chars()
+            .next_back()
+            .is_none_or(|before| before.is_whitespace() || "([{<“‘".contains(before));
+        out.push(match (c, opens) {
+            ('"' | '\'', _) if source.contains(c) => c,
+            ('"', true) => '“',
+            ('"', false) => '”',
+            ('\'', true) => '‘',
+            ('\'', false) => '’',
+            _ => c,
+        });
+    }
+    out
+}
+
 impl Sentence {
     fn of(lines: Vec<(Line, String)>, styled: bool) -> Self {
         let (lines, texts): (Vec<Line>, Vec<String>) = lines.into_iter().unzip();
@@ -510,8 +534,11 @@ impl Sentence {
                 }
             }
         }
-        for (line, part, text) in new {
+        for (line, part, mut text) in new {
             let old = unit.lines[line][part].text().unwrap_or_default();
+            if unit.class == Class::Kept {
+                text = curled(old, text);
+            }
             if old != text && !(old.trim().is_empty() && text.trim().is_empty()) {
                 answer[line][part] = Some(text);
             }

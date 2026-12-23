@@ -456,7 +456,10 @@ impl<'a> Reader<'a> {
             }
             _ => {
                 let word = self.word()?;
-                if self.syntax == Syntax::Command
+                if word.contains("$(") {
+                    // Whatever a macro puts there.
+                    Kind::Other
+                } else if self.syntax == Syntax::Command
                     && matches!(word, "bool" | "uuid")
                     && self.rest.trim_ascii_start().starts_with('(')
                 {
@@ -487,11 +490,18 @@ impl<'a> Reader<'a> {
     }
 
     fn word(&mut self) -> Parse<&'a str> {
-        let len = self
-            .rest
-            .bytes()
-            .take_while(|byte| word_byte(*byte))
-            .count();
+        let bytes = self.rest.as_bytes();
+        let mut len = 0;
+        while let Some(&byte) = bytes.get(len) {
+            if word_byte(byte) {
+                len += 1;
+            } else if self.syntax == Syntax::Command && bytes[len..].starts_with(b"$(") {
+                let argument = bytes[len..].iter().position(|byte| *byte == b')');
+                len += 1 + argument.ok_or("an unfinished macro argument")?;
+            } else {
+                break;
+            }
+        }
         if len == 0 {
             Err("expected a component value")
         } else {

@@ -269,6 +269,7 @@ fn document(
         kind: touched.document.kind,
         path,
         version: save.version,
+        id: touched.document.id(),
     };
     if !is_nbt(piece.kind) {
         return visit(&piece, bytes, answers, refuse);
@@ -293,10 +294,11 @@ fn region_file(
     refuse: &mut dyn FnMut(Found),
 ) -> Result<Option<Files>> {
     let path = &save.files[touched.document.file].path;
-    let piece = Piece {
+    let mut piece = Piece {
         kind: touched.document.kind,
         path,
         version: save.version,
+        id: touched.document.id(),
     };
     let unreadable = |error: io::Error| format!("{path}: {error}");
     let mut files = Vec::new();
@@ -310,6 +312,7 @@ fn region_file(
             .record(&bytes)
             .map_err(|_| format!("world-changed: {path}"))?;
         let (compression, external) = (record.compression, record.external);
+        piece.id.chunk = slot.index;
         let name = external_file(save, path, at, slot.index);
         let new = if external {
             let data = name
@@ -357,10 +360,10 @@ fn pack(
     let mut archive = scan::open_pack(bytes).map_err(unreadable)?;
     let mut members = BTreeMap::new();
     for touched in documents {
-        let name = touched.document.member.as_deref().unwrap_or_default();
-        let Some(index) = archive.index_for_name(name) else {
+        let Some((index, name)) = &touched.document.member else {
             continue;
         };
+        let (index, name) = (*index, name.as_str());
         let bytes = scan::read_member(&mut archive, index).map_err(unreadable)?;
         if let Some(new) = document(save, name, &bytes, touched, answers, refuse)? {
             members.insert(name.to_owned(), new);

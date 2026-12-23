@@ -1,6 +1,7 @@
 //! Authored fixtures; no player's save and no published map.
 
 mod sample;
+mod scenes;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -694,10 +695,10 @@ fn a_name_stays_everywhere_when_one_place_cant_follow() {
         )
     };
     for (function, reason) in [
-        // The value is put in when the function runs.
+        // Which command it is comes in when the function runs.
         (
-            "$execute if entity @s[nbt={Item:{tag:{display:{Name:'{\"text\":\"Pass\"}'}},id:$(id)}}] run say hi",
-            Reason::UnreadCommand,
+            "$$(command) @s paper{display:{Name:'{\"text\":\"Pass\"}'}}",
+            Reason::Stored,
         ),
         ("function p:check {name:\"Pass\"}", Reason::Stored),
         (

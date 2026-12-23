@@ -9,6 +9,7 @@ mod export;
 mod glossary;
 mod llm;
 mod lock;
+mod map;
 mod publish;
 mod review;
 mod scan;
@@ -103,6 +104,11 @@ enum Command {
         /// `<stem>_overrides.zip` next to it for the overrides. Neither file may exist.
         #[arg(long)]
         zip: Option<PathBuf>,
+    },
+    /// What a map shows, and where.
+    Map {
+        #[command(subcommand)]
+        command: map::MapCommand,
     },
     /// Inspect, plan against and merge `moru.lock` files.
     Lock {
@@ -215,6 +221,7 @@ fn dispatch(
             hardcoded,
         }),
         Command::Export { entries, out, zip } => export::run(&entries, &out, zip.as_deref()),
+        Command::Map { command } => map::run(command),
         Command::Lock { command } => lock::run(command),
         Command::Bench { command } => bench::run(command),
         Command::Llm { command } => llm::run(command),

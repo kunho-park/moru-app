@@ -7,7 +7,7 @@ import { InstanceApplies } from './instanceApply';
 import {
   basename, errorDetail, errorText,
   type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobRefusal, type JobsEvent, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
-  type Locale, type MapCopy, type Order, type PreviousPreview, type Quote, type Scan, type Settings, type ExportOptions,
+  type Locale, type MapCopy, type Order, type PreviousPreview, type Quote, type Scan, type Settings, type SettingsPatch, type ExportOptions,
   type JobScope, type Scope, type Withheld,
 } from './ipc';
 import { mapCause } from './mapCopy';
@@ -20,7 +20,7 @@ import { matchingPacks, packIntent, type PackIntent } from './packIntent';
 import type { ToolGroup } from './toolboxCopy';
 import { chatState, runTool, stopReply, ToolCard, Turn, type TurnStop } from './chatTools.svelte';
 
-export type Surface = 'lanes' | 'terms' | 'review' | 'log' | 'publish';
+export type Surface = 'lanes' | 'review' | 'log';
 export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'pause' | 'cancel' | 'pictures' | 'map' | 'toolbox';
 export type SettingsPage = 'account' | 'models' | 'translation' | 'settings' | 'export' | 'glossary' | 'shortcuts';
 /** `page` picks a settings page; `tools` a toolbox group; `export` the export window's options. */
@@ -159,7 +159,6 @@ export class WorkbenchState {
   /** Jobs go on with the window closed. */
   runsWithoutWindow = $state(false);
   takesDrops = $state(false);
-  publishing = new SvelteSet<string>();
   /** Jobs whose mod packs are still uploading, followed until they are done. */
   #modShares = new Set<string>();
   /** A deletion is waiting for its native question or removing folders. */
@@ -250,10 +249,10 @@ export class WorkbenchState {
   #leasedClient(client: DesktopClient): DesktopClient {
     return {
       kind: client.kind,
-      call: (command, args, onEvent) => {
+      call: (command, args, ...listener) => {
         const id = jobArg(args);
-        if (!id || !Object.hasOwn(leased, command)) return client.call(command, args, onEvent);
-        const reply = this.serial(id, () => client.call(command, args, onEvent));
+        if (!id || !Object.hasOwn(leased, command)) return client.call(command, args, ...listener);
+        const reply = this.serial(id, () => client.call(command, args, ...listener));
         if (command === 'review_commit' || command === 'review_undo') void reply.then(() => this.#reviewed(id), () => {});
         return reply;
       },
@@ -407,11 +406,11 @@ export class WorkbenchState {
     else this.#setLocale(locale);
   }
 
-  async saveSettingsPatch(patch: Partial<Settings>): Promise<void> {
+  async saveSettingsPatch(patch: SettingsPatch): Promise<void> {
     this.#pendingWrites++;
     const save = this.#settingsWrite.then(async () => {
       if (!this.settings) throw new Error(this.text.offline);
-      const saved = await this.client.call('save_settings', { settings: { ...this.settings, ...patch } });
+      const saved = await this.client.call('patch_settings', { patch });
       // The check's figure counts the models at their levels: another one checks again.
       const repriced = estimateModels(saved) !== estimateModels(this.settings);
       if (repriced) this.scan = null;
@@ -450,6 +449,16 @@ export class WorkbenchState {
     const previous = this.jobs.find((candidate) => candidate.id === job.id);
     const next = { ...previous, ...job };
     this.jobs = [next, ...this.jobs.filter(({ id }) => id !== job.id)].sort((a, b) => b.updated_ms - a.updated_ms);
+    const { publication } = next;
+    if (publication && !publication.changed && (!previous?.publication || previous.publication.changed)) this.#shared(next);
+  }
+
+  /** The job's translation is on moru.gg now, by itself or by a press. */
+  #shared(job: Job): void {
+    this.existing.published(job.modpack, job.target);
+    if (job.publication?.sharing) this.#followModShare(job.id);
+    // Being there makes a private job's terms eligible.
+    void this.sendTermProposals();
   }
 
   showJob(id: string): void {
@@ -598,7 +607,6 @@ export class WorkbenchState {
     this.jobs = this.jobs.filter(job => !ids.has(job.id));
     for (const id of ids) {
       this.runs.delete(id);
-      this.publishing.delete(id);
       this.exporting.delete(id);
       this.#threads.delete(id);
       this.#lastExports.delete(id);
@@ -847,12 +855,9 @@ export class WorkbenchState {
   open(kind: WindowName, id = this.jobId): void {
     this.notice = null;
     if (kind === 'account') { this.openSettings('account'); return; }
-    if (kind === 'publish' && id && this.jobs.some(item => item.id === id)) {
-      if (this.jobId !== id) this.showJob(id);
-      this.close(); this.#showPane('publish'); return;
-    }
     const run = (kind === 'pause' || kind === 'cancel') && this.live && this.liveId === id ? this.live : undefined;
-    this.dialog = { kind, id, run: run ?? undefined };
+    // A pack or a map is picked for a new translation, whatever job is open.
+    this.dialog = { kind, id: kind === 'folder' || kind === 'map' ? null : id, run: run ?? undefined };
   }
 
   /** Settings is one surface: 계정 in the sidebar and 설정 › 계정 are the same page. */
@@ -888,6 +893,8 @@ export class WorkbenchState {
     this.#threads.set(job.id, draft);
     if (this.#draft === draft) this.#draft = new Thread();
     if (this.thread === draft || !this.jobId) this.showJob(job.id);
+    // What it was started with is the usual choice from now on.
+    void this.saveSettingsPatch({}).catch(() => {});
     return job;
   }
 
@@ -916,7 +923,6 @@ export class WorkbenchState {
           else run?.finish(undefined, event.error);
           if (this.liveId === job.id) { this.live = null; this.liveId = null; }
           this.#upsert(job);
-          if (job.publication) this.existing.published(job.modpack, job.target);
           void this.sendTermProposals();
         }
       }
@@ -1058,29 +1064,6 @@ export class WorkbenchState {
     if (!page) return;
     try { await this.client.call('open_provider_page', { page }); }
     catch (error) { this.notify('providerPageError', error); }
-  }
-
-  /** Publish a completed job, or send reviewed changes made after it was published. */
-  async publish(job: Job): Promise<void> {
-    if (job.is_example || job.is_mock || job.taken || job.state !== 'completed') return;
-    if (job.publication && !job.publication.changed) return;
-    this.publishing.add(job.id);
-    try {
-      const publication = await this.serial(job.id, () => this.client.call('publish_job', { id: job.id }));
-      const latest = this.jobs.find(item => item.id === job.id) ?? job;
-      this.#upsert({ ...latest, publication });
-      if (publication.sharing) this.#followModShare(job.id);
-      // Publishing makes a private job's terms eligible: send them as a finished run would.
-      void this.sendTermProposals();
-    } catch (error) {
-      // Registration may have succeeded even if its response was lost.
-      await this.#reloadJob(job.id);
-      throw error;
-    } finally {
-      // Published, or perhaps registered with the answer lost: moru.gg is asked again next time.
-      this.existing.published(job.modpack, job.target);
-      this.publishing.delete(job.id);
-    }
   }
 
   /** Mod packs still uploading after a publication returned: the receipt

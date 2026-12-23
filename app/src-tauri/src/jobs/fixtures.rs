@@ -15,7 +15,18 @@ use url::Url;
 
 use super::privacy_tests::FixtureShell;
 use super::*;
-use crate::Environment;
+use crate::{Environment, Publication};
+
+impl Workbench {
+    /// Share `id` the way its last step does, with the receipt for an answer.
+    pub(crate) async fn publish_job(&self, id: String) -> Result<Publication, String> {
+        let mut lease = self.lease(&id, None)?;
+        let job = self.fetch_job(id).await?;
+        let publication = self.publish_now(&job, &mut lease).await?;
+        self.step_done(&job, FinishStep::Share)?;
+        Ok(publication)
+    }
+}
 
 /// How the server answers its next requests.
 #[derive(Clone, Default)]

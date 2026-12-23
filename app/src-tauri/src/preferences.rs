@@ -29,6 +29,23 @@ const LATER: [&str; 10] = [
 const PRIVATE_BEFORE: &str = "private_before_ms";
 const TOLD_BACKGROUND: &str = "told_background";
 
+impl Settings {
+    /// These settings with `patch` over them. `translation` is a group: a
+    /// patch of it holds what changed in it alone, too.
+    pub(crate) fn patched(&self, patch: &Map<String, Value>) -> Result<Settings, String> {
+        let mut all = serde_json::to_value(self).map_err(detail)?;
+        for (name, value) in patch {
+            match (&mut all[name.as_str()], value) {
+                (Value::Object(group), Value::Object(changed)) if name == "translation" => {
+                    group.extend(changed.clone());
+                }
+                (setting, value) => *setting = value.clone(),
+            }
+        }
+        serde_json::from_value(all).map_err(detail)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Preferences {
     pub(crate) settings: Settings,
@@ -118,6 +135,22 @@ mod tests {
 
     use super::*;
     use moru_translate::Preset;
+
+    #[test]
+    fn a_patch_changes_what_it_names_and_nothing_else() {
+        let mut settings = Settings {
+            auto_upload: false,
+            ..Settings::default()
+        };
+        settings.translation.batch_size = 7;
+        let patch = |patch: Value| settings.patched(patch.as_object().unwrap());
+        let changed = patch(json!({"target": "ja_jp", "translation": {"slow": true}})).unwrap();
+        assert_eq!(changed.target, "ja_jp");
+        assert!(!changed.auto_upload && changed.translation.slow);
+        assert_eq!(changed.translation.batch_size, 7);
+        assert!(patch(json!({"autoUpload": true})).is_err());
+        assert!(patch(json!({"translation": {"fast": true}})).is_err());
+    }
 
     /// The names 2.0.1 accepts; it refuses the file for any other.
     const V2_0: [&str; 21] = [

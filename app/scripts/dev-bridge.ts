@@ -1,4 +1,5 @@
 import type { ServerWebSocket } from 'bun';
+import { missing, nativeCommands } from './nativeCommands';
 
 const site = 'http://127.0.0.1:5190';
 const endpoint = '/_moru/ipc';
@@ -9,6 +10,8 @@ if (!binary || !fixture) {
   throw new Error('Usage: bun app/scripts/dev-bridge.ts <host-binary> <fixture-folder> [--model-origin http://127.0.0.1:PORT] [--web-origin http://127.0.0.1:PORT] [--interactive]');
 }
 
+// The host reads its own envelope; what the installed app would turn down is turned down here.
+const commands = nativeCommands(await Bun.file(new URL('../src-tauri/src/main.rs', import.meta.url)).text());
 const host = Bun.spawn([binary, fixture, ...options], { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' });
 type SocketData = { requestId: number | null };
 const waiters = new Map<number, ServerWebSocket<SocketData>>();
@@ -54,15 +57,22 @@ function listen() {
         }
         let command: string;
         let args: object;
+        let listens: boolean;
         try {
           const request = JSON.parse(data);
           if (!request || typeof request.command !== 'string' || !request.args ||
               typeof request.args !== 'object' || Array.isArray(request.args)) {
             throw new Error('Invalid envelope');
           }
-          ({ command, args } = request);
+          ({ command, args, listens } = request);
         } catch {
           fail(socket, 'Invalid QA command envelope.');
+          return;
+        }
+        const needs = commands.get(command);
+        const without = needs && missing(command, needs, args, listens);
+        if (without) {
+          fail(socket, without);
           return;
         }
         const id = ++sequence;

@@ -48,7 +48,11 @@ impl Workbench {
         if lock(&self.0.preferences).told_background {
             return;
         }
-        if let Err(error) = self.change_preferences(|saved| saved.told_background = true) {
+        let told = self.change_preferences(|saved| {
+            saved.told_background = true;
+            Ok(())
+        });
+        if let Err(error) = told {
             moru_core::warn!("that jobs go on without the window is told again: {error}");
         }
         let lang = Lang::of(&self.settings().ui_locale);

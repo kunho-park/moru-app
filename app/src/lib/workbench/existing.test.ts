@@ -153,7 +153,7 @@ test('a publication of the pack, or 새 번역, asks moru.gg afresh', async () =
     created_ms: 1, updated_ms: 2,
   };
   wb.jobs = [job];
-  await wb.publish(job);
+  wb.keep({ ...job, publication: { url: 'https://moru.gg/ko/pack/mine', pack_id: 'mine' } });
   await wb.scanSelected();
   expect(asked()).toHaveLength(2);
   expect(wb.existing.offer(folder, 'ko_kr')).toEqual(found);

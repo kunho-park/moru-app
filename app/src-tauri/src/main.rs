@@ -12,6 +12,7 @@ use std::sync::Arc;
 use moru_cli::desktop::ToolSpec;
 use moru_core::raster::Candidate;
 use moru_desktop::Job;
+use moru_desktop::ScopePreview;
 use moru_desktop::ToolReply;
 use moru_desktop::{
     Account, CatalogEntry, ChatEvent, ChatResult, Environment, ExportResult, FolderPurpose,
@@ -22,7 +23,7 @@ use moru_desktop::{
     ChatGptAccount, ChatGptProfile, ProviderPage, ToolEvent, ToolPick, ToolPickKind, ToolResult,
     ToolStream,
 };
-use moru_desktop::{ClaudeAccount, ClaudeStep, CodexAccount, CodexStep};
+use moru_desktop::{ClaudeAccount, CodexAccount, CodexStep};
 use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
 use moru_desktop::{DropEvent, LauncherId, LauncherList};
 use moru_desktop::{
@@ -30,7 +31,6 @@ use moru_desktop::{
 };
 use moru_desktop::{MapCopy, SharedMap};
 use moru_desktop::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
-use moru_desktop::{ScanEvent, ScopePreview};
 use moru_desktop::{UpdateView, Updates};
 use moru_translate::Scope;
 use moru_translate::TermMessage;
@@ -197,7 +197,7 @@ commands! {
     choose_map(zip:bool) -> Option<String>;
     open_dropped(token: Uuid) -> String;
     export_map(id:String,zip:bool) -> Option<MapCopy>;
-    save_settings(settings: Settings) -> Settings;
+    patch_settings(patch: serde_json::Map<String, serde_json::Value>) -> Settings;
     set_provider_key(provider: String, key: String) -> ();
     set_custom_server(url: String, key: Option<String>) -> Settings;
     chatgpt_account() -> ChatGptAccount;
@@ -244,7 +244,6 @@ commands! {
     rename_job(id:String,name:String) -> Job;
     delete_jobs(ids:Vec<String>) -> JobDeletion;
     save_job_log(id:String) -> bool;
-    publish_job(id: String) -> Publication;
     await_mod_share(id: String) -> Option<Publication>;
     login_web(attempt_id:String) -> Option<Account>;
     cancel_web_login(attempt_id:String) -> ();
@@ -307,15 +306,14 @@ async fn watch_jobs(backend: State<'_, DesktopState>, on_event: Channel) -> Resu
 #[tauri::command]
 async fn scan_selected(
     backend: State<'_, DesktopState>,
+    webview: tauri::Webview,
     source: String,
     target: String,
-    on_event: Channel<ScanEvent>,
+    on_event: Option<JavaScriptChannelId>,
 ) -> Result<ScanSummary, String> {
     backend
         .ready()?
-        .scan_selected(source, target, move |event| {
-            let _ = on_event.send(event);
-        })
+        .scan_selected(source, target, listener(webview, on_event))
         .await
 }
 
@@ -373,14 +371,13 @@ async fn codex_login(
 #[tauri::command]
 async fn claude_login(
     backend: State<'_, DesktopState>,
+    webview: tauri::Webview,
     attempt_id: Uuid,
-    on_event: Channel<ClaudeStep>,
+    on_event: Option<JavaScriptChannelId>,
 ) -> Result<ClaudeAccount, String> {
     backend
         .ready()?
-        .claude_login(attempt_id, move |step| {
-            let _ = on_event.send(step);
-        })
+        .claude_login(attempt_id, listener(webview, on_event))
         .await
 }
 
@@ -616,7 +613,7 @@ fn main() -> std::process::ExitCode {
             choose_launcher_root,
             select_launcher_instance,
             scan_selected,
-            save_settings,
+            patch_settings,
             set_provider_key,
             set_custom_server,
             chatgpt_account,
@@ -682,7 +679,6 @@ fn main() -> std::process::ExitCode {
             rename_job,
             delete_jobs,
             save_job_log,
-            publish_job,
             await_mod_share,
             login_web,
             cancel_web_login,

@@ -41,7 +41,7 @@ function workbench(held?: Promise<void>) {
   const checks: unknown[] = [];
   const client = {
     kind: 'native',
-    call: async (command: string, args: { settings?: Settings }) => {
+    call: async (command: string, args: object) => {
       if (command === 'scan_selected') {
         const figure = figures[Math.min(checks.push(args), figures.length) - 1]!;
         await held;
@@ -51,7 +51,7 @@ function workbench(held?: Promise<void>) {
         };
         return scan;
       }
-      if (command === 'save_settings') return args.settings;
+      if (command === 'patch_settings') return { ...settings, ...(args as { patch: object }).patch };
       throw new Error(`unexpected ${command}`);
     },
   } as unknown as DesktopClient;

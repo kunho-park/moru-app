@@ -818,7 +818,27 @@ impl Workbench {
             .ok_or_else(|| "Choose a modpack folder first.".into())
     }
 
-    pub async fn save_settings(&self, mut settings: Settings) -> Result<Settings, String> {
+    /// `patch` holds what the person changed and nothing else: the window's
+    /// copy of the rest may be older than what a start or the chat has kept.
+    pub async fn patch_settings(
+        &self,
+        patch: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Settings, String> {
+        let settings = self.settings();
+        if patch.is_empty() {
+            return Ok(settings);
+        }
+        self.check_settings(&settings.patched(&patch)?).await?;
+        self.keep_settings(move |current| current.patched(&patch))
+            .await
+    }
+
+    pub(crate) async fn save_settings(&self, settings: Settings) -> Result<Settings, String> {
+        self.check_settings(&settings).await?;
+        self.keep_settings(move |_| Ok(settings)).await
+    }
+
+    async fn check_settings(&self, settings: &Settings) -> Result<(), String> {
         for model in [
             &settings.lead_model,
             &settings.translate_model,
@@ -831,32 +851,41 @@ impl Workbench {
                 self.resolve_model(model)?;
             }
         }
-        self.validate_model_efforts(&settings).await?;
-        settings.fallbacks.retain(|_, chain| !chain.is_empty());
-        self.validate_roles(&settings, &self.settings())?;
+        self.validate_model_efforts(settings).await?;
+        self.validate_roles(settings, &self.settings())?;
         models::check_saved_presets(&settings.presets)?;
         if !matches!(settings.ui_locale.as_str(), "ko" | "en" | "ja" | "zh-CN") {
             return Err("Unsupported app language.".into());
         }
-        settings.translation.validate()?;
+        settings.translation.validate()
+    }
+
+    async fn keep_settings(
+        &self,
+        change: impl FnOnce(&Settings) -> Result<Settings, String> + Send + 'static,
+    ) -> Result<Settings, String> {
         let this = self.clone();
         blocking(move || {
-            let before = this.settings();
-            let withdrawn = before.auto_upload && !settings.auto_upload;
+            let (mut withdrawn, mut stays_paused) = (false, false);
             let saved = this.change_preferences(|preferences| {
-                // Revoking is always allowed; granting is the chat prompt's job.
                 let current = &preferences.settings;
+                let mut settings = change(current)?;
+                settings.fallbacks.retain(|_, chain| !chain.is_empty());
+                // Revoking is always allowed; granting is the chat prompt's job.
                 settings
                     .approved_chat_models
                     .retain(|id| current.approved_chat_models.contains(id));
                 settings.custom_server = current.custom_server.clone();
                 settings.claude_path = current.claude_path.clone();
+                withdrawn = current.auto_upload && !settings.auto_upload;
+                stays_paused = current.translation.auto_resume && !settings.translation.auto_resume;
                 preferences.settings = settings;
                 if withdrawn {
                     preferences.private_before_ms = moru_translate::job::now_ms();
                 }
+                Ok(())
             })?;
-            if before.translation.auto_resume && !saved.translation.auto_resume {
+            if stays_paused {
                 this.call_off_tries();
             }
             if withdrawn {
@@ -869,19 +898,22 @@ impl Workbench {
 
     /// Apply one change to the latest settings and keep it on disk.
     fn change_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
-        self.change_preferences(|preferences| change(&mut preferences.settings))
+        self.change_preferences(|preferences| {
+            change(&mut preferences.settings);
+            Ok(())
+        })
     }
 
     fn change_preferences(
         &self,
-        change: impl FnOnce(&mut Preferences),
+        change: impl FnOnce(&mut Preferences) -> Result<(), String>,
     ) -> Result<Settings, String> {
         let mut current = lock(&self.0.preferences);
         let mut next = Preferences {
             settings: current.settings.clone(),
             ..*current
         };
-        change(&mut next);
+        change(&mut next)?;
         next.write(&self.0.data.join("workbench.json"))?;
         *current = next;
         Ok(current.settings.clone())

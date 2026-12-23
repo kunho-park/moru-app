@@ -86,14 +86,11 @@ test('an export that could not be rebuilt says why and what to do', async () => 
   expect(wb.notice).toEqual({ title: 'error', cause: '디스크 공간이 모자라요. 공간을 비운 뒤 다시 시도해 주세요.', detail });
 });
 
-test('what an upload left out stays listed once the mod packs have gone up too', async () => {
+test('the mod packs of a translation that shared itself are followed until they are up', async () => {
   const receipt = { url: 'https://moru.gg/ko/pack/1', pack_id: '1' };
   const shared: Publication = { ...receipt, mods: { shared: 3, skipped: 0, failed: 0 } };
-  const wb = workbench({
-    refresh_export: () => null, check_existing: () => null, propose_terms: () => null,
-    publish_job: () => ({ ...receipt, sharing: true, withheld }), await_mod_share: () => shared,
-  });
-  await wb.publish(job);
+  const wb = workbench({ await_mod_share: () => shared });
+  wb.keep({ ...job, publication: { ...receipt, sharing: true } });
   for (let turn = 0; turn < 50 && wb.jobs[0]?.publication?.sharing; turn++) await Promise.resolve();
-  expect(wb.jobs[0]?.publication).toEqual({ ...shared, withheld });
+  expect(wb.jobs[0]?.publication).toEqual(shared);
 });

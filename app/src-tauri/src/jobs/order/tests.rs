@@ -193,3 +193,27 @@ async fn a_review_that_was_called_off_leaves_the_translation_finished() {
     // Nothing about it is new: it is neither delivered nor told again.
     assert_eq!(job.after, after);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setting_saved_after_a_start_leaves_what_the_start_was_told() {
+    let root = tempfile::tempdir().unwrap();
+    write_pack(&root.path().join("pack"));
+    let (server, site) = (ModelServer::start().await, Site::start().await);
+    let told = Told::default();
+    let wb = open_told(root.path(), &server, "ollama/fixture", told, Some(&site)).await;
+    assert!(wb.settings().auto_upload);
+    let private = Order {
+        share: Some(false),
+        slow: Some(true),
+        ..Order::default()
+    };
+    run(&wb, private).await;
+    let patch = |patch: serde_json::Value| wb.patch_settings(patch.as_object().unwrap().clone());
+    let saved = patch(serde_json::json!({"target": "ja_jp", "translation": {"max_refine": 1}}));
+    let saved = saved.await.unwrap();
+    assert_eq!(
+        (saved.target.as_str(), saved.translation.max_refine),
+        ("ja_jp", 1)
+    );
+    assert!(!saved.auto_upload && saved.translation.slow);
+}

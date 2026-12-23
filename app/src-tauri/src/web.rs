@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use crate::jobs::{FinishStep, check_source, moved_on, stamp};
+use crate::jobs::{check_source, moved_on, stamp};
 use crate::locations::identity::pack_identity;
 use crate::locations::label;
 use crate::prompts::Lang;
@@ -607,22 +607,10 @@ impl Workbench {
     }
 
     /// Share a finished translation, or what changed in it since it was
-    /// shared. One that is up as it is comes back as it is.
-    pub async fn publish_job(&self, id: String) -> Result<Publication, String> {
-        let mut lease = self.lease(&id, None)?;
-        let job = self.fetch_job(id).await?;
-        let publication = self.publish_now(&job, &mut lease).await?;
-        let this = self.clone();
-        blocking(move || {
-            this.step_done(&job, FinishStep::Share)?;
-            Ok(publication)
-        })
-        .await
-    }
-
-    /// The caller holds the job's lease; mod packs take it along until they
-    /// are up. The same uploader's translation of the same version is updated
-    /// in place, so a call whose answer was lost may be made again.
+    /// shared; one that is up as it is comes back as it is. The caller holds
+    /// the job's lease; mod packs take it along until they are up. The same
+    /// uploader's translation of the same version is updated in place, so a
+    /// call whose answer was lost may be made again.
     pub(crate) async fn publish_now(
         &self,
         job: &JobDir,
@@ -719,8 +707,8 @@ impl Workbench {
             this.check_job_source(&job)?;
             // The same reader as the launcher list.
             let pack = pack_identity(path);
-            // A folder's own name says nothing about the pack, or names its
-            // owner: only the launcher's or the person's goes out.
+            // The launcher's name or the one the person gave: a folder's own
+            // says nothing about the pack, or who uses this computer.
             let Some(modpack_name) = pack.name.or_else(|| this.given_name(&job)) else {
                 return Ok(None);
             };

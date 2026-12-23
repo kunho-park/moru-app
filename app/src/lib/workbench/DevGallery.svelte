@@ -6,7 +6,7 @@
   import { flowSamples } from './flowSamples';
   import FlowSteps from './FlowSteps.svelte';
   import HistoryDrawer from './HistoryDrawer.svelte';
-  import type { DesktopClient, Job, Locale, ReviewBatch, ReviewRow, ReviewTerm, Settings, UpdateView } from './ipc';
+  import type { DesktopClient, Job, Locale, ReviewBatch, ReviewRow, ReviewTerm, Settings, SettingsPatch, UpdateView } from './ipc';
   import ManualExportModal from './ManualExportModal.svelte';
   import Review from './Review.svelte';
   import { ReviewDesk } from './ReviewDesk.svelte';
@@ -180,7 +180,7 @@
   // Dev-only mock desktop client so Review Desk and Settings render cleanly without Tauri.
   const mockClient: DesktopClient = {
     kind: 'offline',
-    async call(command, args) {
+    async call(command, args, ..._listener) {
       if (command === 'review_rows') return ((args as { id?: string }).id === 'job-map' ? sampleMapRows : sampleRows) as never;
       if (command === 'review_batches') return sampleBatches as never;
       if (command === 'review_terms') return sampleTerms as never;
@@ -190,7 +190,10 @@
         { id: 'openrouter/gemini-2.5-flash', name: 'Gemini 2.5 Flash', context_tokens: 1000000, input_usd_per_m: 0.15, output_usd_per_m: 0.6, tool_calls: true },
         { id: 'openai/gpt-4.1-mini', name: 'GPT-4.1 Mini', context_tokens: 128000, input_usd_per_m: 0.4, output_usd_per_m: 1.6, tool_calls: true },
       ] as never;
-      if (command === 'save_settings') return (args as { settings: Settings }).settings as never;
+      if (command === 'patch_settings') {
+        const { patch } = args as { patch: SettingsPatch };
+        return { ...sampleSettings, ...patch, translation: { ...sampleSettings.translation, ...patch.translation } } as never;
+      }
       if (command === 'chatgpt_account') return 'signed_out' as never;
       if (command === 'codex_account') return { state: 'connected', email: 'player@example.com', plan: 'Plus' } as never;
       if (command === 'model_catalog') return [] as never;

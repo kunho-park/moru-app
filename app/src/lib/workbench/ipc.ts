@@ -75,6 +75,8 @@ export type Settings = Record<ModelRole, string> & {
   /** Tell a person who looks elsewhere that a job is done or needs them. */
   notify: boolean;
 };
+/** What the person changed and nothing else. */
+export type SettingsPatch = Partial<Omit<Settings, 'translation'>> & { translation?: Partial<TranslationDefaults> };
 export type Account = { name: string };
 export type LauncherId = 'curseforge' | 'modrinth' | 'prism' | 'multimc';
 export type LauncherRoot = { launcher: LauncherId; path: string | null; custom: boolean; problem?: string | null };
@@ -555,7 +557,7 @@ type Commands = {
   codex_cancel: [{attemptId: string}, CodexAccount];
   codex_logout: [Empty, CodexAccount];
   claude_account: [Empty, ClaudeAccount];
-  claude_login: [{attemptId: string}, ClaudeAccount, ClaudeStep];
+  claude_login: [{attemptId: string}, ClaudeAccount, ClaudeStep?];
   claude_cancel: [{attemptId: string}, ClaudeAccount];
   /** The person points at the program; `reset` looks for one again. */
   claude_choose: [{reset: boolean}, ClaudeAccount];
@@ -572,7 +574,7 @@ type Commands = {
   choose_launcher_root: [{launcher: LauncherId; reset: boolean}, LauncherList];
   select_launcher_instance: [{id: string}, string];
   selected_instance: [Empty, InstanceMetadata | null];
-  scan_selected: [LanguagePair, Scan, { done: number; total: number | null; found: Partial<Record<TextKind, number>> }];
+  scan_selected: [LanguagePair, Scan, { done: number; total: number | null; found: Partial<Record<TextKind, number>> }?];
   cancel_scan: [Empty, null];
   picture_list: [Empty, {path:string; asset:string}[]];
   picture_open: [{path:string}, {id:string; width:number; height:number; png:string}];
@@ -584,7 +586,7 @@ type Commands = {
   open_dropped: [{ token: string }, string];
   /** Asks for a folder and saves the job's translated map in it under a name of its own. */
   export_map: [JobArg & { zip: boolean }, MapCopy | null];
-  save_settings: [{ settings: Settings }, Settings];
+  patch_settings: [{ patch: SettingsPatch }, Settings];
   set_provider_key: [{ provider: string; key: string }, null];
   /** `key`: absent keeps the saved one, empty removes it. An empty `url` forgets the server. */
   set_custom_server: [{ url: string; key?: string | null }, Settings];
@@ -634,7 +636,7 @@ type Commands = {
   review_replace: [JobArg & { filter: ReviewFilter; find: string; replacement: string; rows: RowId[] | null }, ReviewPreview];
   review_edit: [JobArg & { edits: { id: RowId; text: string }[] }, ReviewPreview];
   retranslate_quote: [JobArg & { rows: RowId[] }, Quote];
-  review_retranslate: [JobArg & { rows: RowId[]; price: SeenPrice }, ReviewPreview, RetranslateEvent];
+  review_retranslate: [JobArg & { rows: RowId[]; price: SeenPrice }, ReviewPreview, RetranslateEvent?];
   review_commit: [JobArg & { preview: ReviewPreview; rows: RowId[] }, ReviewBatch];
   review_batches: [JobArg, ReviewBatch[]];
   review_undo: [JobArg & { batch: number }, ReviewBatch];
@@ -656,7 +658,6 @@ type Commands = {
   term_candidates: [JobArg & { terms: string[] }, TermCandidates[]];
   send_term_proposals: [Empty, ProposalUpdate[]];
   save_job_log: [JobArg, boolean];
-  publish_job: [JobArg, Publication];
   await_mod_share: [JobArg, Publication | null];
   login_web: [{attemptId: string}, Account | null];
   cancel_web_login: [{attemptId: string}, null];
@@ -688,10 +689,15 @@ type Commands = {
 };
 
 type Cmd = keyof Commands;
-type EventFor<C extends Cmd> = Commands[C] extends [unknown, unknown, infer Message] ? Message : never;
+type EventFor<C extends Cmd> = Commands[C]['length'] extends 2 ? never
+  : Commands[C] extends [unknown, unknown, (infer Message)?] ? Message : never;
+/** The app turns down a call without the listener its command has, unless the command's event is optional (`Event?`). */
+type Listener<C extends Cmd> = Commands[C]['length'] extends 2 ? []
+  : Commands[C] extends [unknown, unknown, unknown] ? [onEvent: (event: EventFor<C>) => void]
+    : [onEvent?: (event: EventFor<C>) => void];
 export interface DesktopClient {
   readonly kind: 'native' | 'bridge' | 'offline';
-  call<C extends Cmd>(command: C, args: Commands[C][0], onEvent?: (event: EventFor<C>) => void): Promise<Commands[C][1]>;
+  call<C extends Cmd>(command: C, args: Commands[C][0], ...listener: Listener<C>): Promise<Commands[C][1]>;
 }
 
 const native: DesktopClient = {
@@ -727,7 +733,7 @@ const bridge: DesktopClient = {
       const connectTimeout = setTimeout(() => finish({ error: new Error('Desktop bridge did not connect.') }), 5_000);
       socket.onopen = () => {
         clearTimeout(connectTimeout);
-        socket.send(JSON.stringify({ command, args }));
+        socket.send(JSON.stringify({ command, args, listens: callback !== undefined }));
       };
       socket.onmessage = ({ data }) => {
         try {

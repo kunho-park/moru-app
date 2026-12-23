@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use moru_desktop::LauncherId;
 use moru_desktop::ToolReply;
-use moru_desktop::{Environment, FolderPurpose, Settings, Shell, Workbench, loopback_origin};
+use moru_desktop::{Environment, FolderPurpose, Shell, Workbench, loopback_origin};
 use moru_desktop::{FinishStep, Order, SeenPrice};
 use moru_desktop::{PictureMode, PictureRegion};
 use moru_desktop::{PresetChoice, Role};
@@ -240,8 +240,8 @@ enum Command {
         id: String,
         zip: bool,
     },
-    SaveSettings {
-        settings: Settings,
+    PatchSettings {
+        patch: serde_json::Map<String, serde_json::Value>,
     },
     SetProviderKey {
         provider: String,
@@ -455,9 +455,6 @@ enum Command {
     SaveJobLog {
         id: String,
     },
-    PublishJob {
-        id: String,
-    },
     AwaitModShare {
         id: String,
     },
@@ -659,7 +656,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ChooseMap { zip } => reply.finish(backend.choose_map(zip).await),
         OpenDropped { token } => reply.finish(backend.open_dropped(token).await),
         ExportMap { id, zip } => reply.finish(backend.export_map(id, zip).await),
-        SaveSettings { settings } => reply.finish(backend.save_settings(settings).await),
+        PatchSettings { patch } => reply.finish(backend.patch_settings(patch).await),
         SetProviderKey { provider, key } => {
             reply.finish(backend.set_provider_key(provider, key).await)
         }
@@ -807,7 +804,6 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         RenameJob { id, name } => reply.finish(backend.rename_job(id, name).await),
         DeleteJobs { ids } => reply.finish(backend.delete_jobs(ids).await),
         SaveJobLog { id } => reply.finish(backend.save_job_log(id).await),
-        PublishJob { id } => reply.finish(backend.publish_job(id).await),
         AwaitModShare { id } => reply.finish(backend.await_mod_share(id).await),
         LoginWeb { attempt_id } => reply.finish(backend.login_web(attempt_id).await),
         CancelWebLogin { attempt_id } => reply.finish(backend.cancel_web_login(attempt_id).await),

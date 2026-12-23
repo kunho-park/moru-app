@@ -4,7 +4,7 @@
   import ClaudeCodeAccount from './ClaudeCodeAccount.svelte';
   import { locales, roles } from './copy';
   import { flowCopy } from './flowCopy';
-  import { errorDetail, errorText, type Connections, type Model, type ModelRole, type PresetChoice, type Settings, type SpeechLevel, type TermStyle, type TranslationDefaults } from './ipc';
+  import { errorDetail, errorText, type Connections, type Model, type ModelRole, type PresetChoice, type Settings, type SettingsPatch, type SpeechLevel, type TermStyle, type TranslationDefaults } from './ipc';
   import ModelEfforts from './ModelEfforts.svelte';
   import { selectedEfforts, type EffortChoice } from './modelEfforts';
   import { PlanConnections } from './plans.svelte';
@@ -78,7 +78,7 @@
   let numberRows = $derived([['batch_size', copy.batchSize], ['max_batch_chars', copy.batchChars], ['max_refine', copy.repairs]] as const);
   const watchAccounts = () => untrack(() => plans.mount());
 
-  async function save(patch: Partial<Settings>) {
+  async function save(patch: SettingsPatch) {
     pending++;
     saved = false;
     problem = null;
@@ -207,7 +207,7 @@
   async function tune(change: Partial<TranslationDefaults>, compact = tuning.compact_short_batches) {
     const next = { translation: { ...tuning.translation, ...change }, compact_short_batches: compact };
     tuningDraft = next;
-    await save(next);
+    await save({ translation: change, compact_short_batches: compact });
     if (tuningDraft === next) tuningDraft = null;
   }
 

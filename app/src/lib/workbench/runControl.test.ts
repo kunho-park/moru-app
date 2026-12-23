@@ -56,7 +56,7 @@ async function workbench(scopePreview?: (scope: Scope) => Promise<ScopePreview>)
         case 'watch_jobs': send = onEvent as typeof send; return new Promise(() => {});
         case 'scan_selected': return Promise.resolve(scan);
         case 'scope_preview': return scopePreview!(args.scope as Scope);
-        case 'save_settings': return Promise.resolve(args.settings);
+        case 'patch_settings': return Promise.resolve({ ...settings, ...args.patch as object });
         case 'start_job': return Promise.resolve({ ...paused, id: 'job-2', now: { state: 'queued' } });
         case 'previous_translation': case 'list_launchers': return Promise.resolve(null);
         default: return Promise.reject(new Error(`unexpected ${command}`));

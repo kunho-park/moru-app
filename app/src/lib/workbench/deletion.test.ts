@@ -51,12 +51,10 @@ function workbench(reply: (ids: string[]) => Promise<JobDeletion>) {
 test('deleting the open job drops it and what the app kept for it, then opens a new translation', async () => {
   const { wb, calls } = workbench(async ids => ({ deleted: ids, refused: [] }));
   wb.showJob('a');
-  wb.publishing.add('b');
   await wb.deleteJobs(['a', 'b']);
   expect(calls).toEqual([['a', 'b']]);
   expect(wb.jobs.map(item => item.id)).toEqual(['c']);
   expect(wb.jobId).toBeNull();
-  expect(wb.publishing.has('b')).toBe(false);
   expect(wb.notice).toBeNull();
   expect(wb.deleting).toBe(false);
 });

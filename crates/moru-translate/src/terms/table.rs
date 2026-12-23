@@ -123,49 +123,21 @@ fn unlike(locale: &str, entries: &[LedgerEntry]) -> Vec<(usize, usize)> {
     found
 }
 
-/// `line` as it reads once `name` is called `rendering`.
-fn called(line: &str, name: &str, rendering: &str) -> String {
-    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
-    let chars: Vec<char> = line.chars().collect();
-    let name: Vec<char> = name.chars().map(fold).collect();
-    let mut said = String::with_capacity(line.len());
-    let mut at = 0;
-    while let Some(&c) = chars.get(at) {
-        let mut end = at + name.len();
-        let here = chars.get(at..end).is_some_and(|here| {
-            let same = here.iter().map(|&c| fold(c)).eq(name.iter().copied());
-            same && !name.is_empty() && (at == 0 || !chars[at - 1].is_alphanumeric())
-        });
-        // Its plural is the same thing.
-        end += usize::from(here && chars.get(end) == Some(&'s'));
-        if here && !chars.get(end).is_some_and(|c| c.is_alphanumeric()) {
-            said.push_str(rendering);
-            at = end;
-        } else {
-            said.push(c);
-            at += 1;
-        }
-    }
-    said
-}
-
-/// Row `row` of the table, numbered from one: `12. Ember Core (item) → 불씨
-/// 핵 [like 7]: "Light the 불씨 핵."`. `about` is what the thing is, `lines`
-/// mention it.
+/// Row `row` of the table, numbered from one: `12. Ember Core — item → 불씨
+/// 핵 [like 7]: "Light the Ember Core."`. `about` and `lines` are what is
+/// known of the thing, as [`Evidence`](super::evidence::Evidence) has them.
 pub(super) fn line(
     row: usize,
     entries: &[LedgerEntry],
     about: &str,
     marks: &[Mark],
-    lines: &[String],
+    lines: &str,
 ) -> String {
     let entry = &entries[row];
-    let mut line = format!("{}. {}", row + 1, entry.source);
-    let meaning = entry.note.as_deref().unwrap_or_default();
-    let about = [about, meaning].into_iter().filter(|part| !part.is_empty());
-    let about = about.collect::<Vec<_>>().join(": ");
-    if !about.is_empty() {
-        let _ = write!(line, " ({about})");
+    let mut line = format!("{}. {}{about}", row + 1, entry.source);
+    if let Some(meaning) = &entry.note {
+        let before = if about.is_empty() { " — " } else { ": " };
+        let _ = write!(line, "{before}{meaning}");
     }
     let _ = write!(line, " → {}", entry.target());
     for mark in marks.iter().take(2) {
@@ -178,14 +150,7 @@ pub(super) fn line(
             }
         };
     }
-    for (index, context) in lines.iter().enumerate() {
-        line.push_str(if index == 0 { ": " } else { " / " });
-        let _ = write!(
-            line,
-            "\"{}\"",
-            called(context, &entry.source, entry.target())
-        );
-    }
+    line.push_str(lines);
     line
 }
 
@@ -217,13 +182,25 @@ fn is_there(fault: &str, row: usize, entries: &[LedgerEntry], marks: &[Mark]) ->
 }
 
 /// Give the rows an answer names their new names, where a line can carry
-/// them and what it says against the old one can be seen.
-pub(super) fn renamed(
+/// them, nothing else is called so and what the answer says against the old
+/// one can be seen. `fixed` as for [`marks`].
+pub(super) fn renamed<'f>(
     pair: &LangPair,
     entries: &mut [LedgerEntry],
     marks: &[Vec<Mark>],
+    fixed: impl Iterator<Item = (&'f str, &'f str)>,
     names: &IndexMap<String, Rendering>,
 ) -> Vec<Renamed> {
+    let mut called: HashMap<String, Vec<String>> = HashMap::new();
+    let mut call = |source: &str, target: &str| {
+        called.entry(heard(target)).or_default().push(thing(source));
+    };
+    for entry in entries.iter() {
+        call(&entry.source, entry.target());
+    }
+    for (source, target) in fixed {
+        call(source, target);
+    }
     let mut changed = Vec::new();
     for (number, answer) in names {
         let row = number
@@ -238,8 +215,13 @@ pub(super) fn renamed(
             continue;
         }
         let entry = &mut entries[row];
+        let own = thing(&entry.source);
+        let is_free = |name: &str| {
+            let others = called.get(&heard(name)).into_iter().flatten();
+            others.into_iter().all(|other| *other == own)
+        };
         let name = name_in(pair, &entry.source, &answer.to);
-        let Some(name) = name.filter(|name| name != entry.target()) else {
+        let Some(name) = name.filter(|name| name != entry.target() && is_free(name)) else {
             continue;
         };
         let keeps = name.to_lowercase() == entry.source.to_lowercase();
@@ -294,8 +276,14 @@ mod tests {
         assert_eq!(found[5][0], Mark::LikeKnown("Furnace".into()));
         assert_eq!(found[6], []);
         assert_eq!(
-            line(0, &entries, "item, among gems", &found[0], &[]),
-            "1. Frost Shard (item, among gems) → 서리 조각 [like 2]"
+            line(
+                0,
+                &entries,
+                " — item, among gems",
+                &found[0],
+                ": \"A Frost Shard.\""
+            ),
+            "1. Frost Shard — item, among gems → 서리 조각 [like 2]: \"A Frost Shard.\""
         );
     }
 
@@ -315,13 +303,8 @@ mod tests {
             .collect();
         assert_eq!(unlike, [2, 3]);
         assert_eq!(
-            line(2, &entries, "block", &found[2], &[]),
-            "3. Emberlink (block) → 불씨 연결기 [but Ember is 잉걸불]"
-        );
-        let lines = ["Two embers feed an Emberlink.".to_owned()];
-        assert_eq!(
-            line(0, &entries, "", &[], &lines),
-            "1. Ember → 잉걸불: \"Two 잉걸불 feed an Emberlink.\""
+            line(2, &entries, " — block", &found[2], ""),
+            "3. Emberlink — block → 불씨 연결기 [but Ember is 잉걸불]"
         );
     }
 
@@ -334,11 +317,13 @@ mod tests {
             entry("Ember", "잉걸불"),
             entry("Mira", "미라"),
         ];
-        let answer = r#"{"2": {"why": "조각과 다른 물건", "to": "서리 덩이"}, "3": "{{ARG}}",
-            "1": "서リ 조각", "4": "Mira", "9": "무"}"#;
+        let answer = r#"{"2": {"why": "조각과 다른 물건", "to": "서리 덩이"},
+            "3": {"to": "{{ARG}}"}, "1": {"to": "서リ 조각"}, "4": {"to": "Mira"},
+            "9": {"to": "무"}}"#;
         let names = crate::prompt::parse_changes(answer).unwrap();
         let none = vec![Vec::new(); entries.len()];
-        let renamed = renamed(&pair, &mut entries, &none, &names);
+        let fixed = [("Furnace", "화로")];
+        let renamed = renamed(&pair, &mut entries, &none, fixed.into_iter(), &names);
         assert_eq!(renamed.len(), 2);
         let shard = Renamed {
             row: 1,
@@ -350,9 +335,12 @@ mod tests {
         assert_eq!(targets, ["서리 조각", "서리 덩이", "잉걸불", "Mira"]);
         assert_eq!(entries[3].rendering, None);
         // `Mira` is nobody else, and shares no word with the others.
-        let answer = r#"{"4": {"fault": "same", "to": "미라 2세"}, "1": {"fault": "family", "to": "서릿발 조각"}}"#;
+        // What the furnace is called is no name for an ember, and a name that
+        // is only read back stays.
+        let answer = r#"{"4": {"fault": "same", "to": "미라 2세"}, "2": "lump / a piece",
+            "3": {"fault": "sense", "to": "화로"}, "1": {"fault": "family", "to": "서릿발 조각"}}"#;
         let names = crate::prompt::parse_changes(answer).unwrap();
-        super::renamed(&pair, &mut entries, &none, &names);
+        super::renamed(&pair, &mut entries, &none, fixed.into_iter(), &names);
         let targets = entries.each_ref().map(LedgerEntry::target);
         assert_eq!(targets, ["서릿발 조각", "서리 덩이", "잉걸불", "Mira"]);
         // Nothing to change is an answer too.

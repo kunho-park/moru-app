@@ -491,6 +491,12 @@ impl<'a> Evidence<'a> {
     /// `Frostcap Oven — block of skies, in 3 rows: "…" / "…"; explained: "…";
     /// there is also frostcap mushroom (mushrooms)`.
     pub fn line(&self, candidate: &TermCandidate) -> String {
+        let (about, lines) = (self.about(candidate), self.lines(candidate));
+        format!("{}{about}{lines}", candidate.term)
+    }
+
+    /// ` — block of skies, in 3 rows`, as far as anything is known.
+    pub fn about(&self, candidate: &TermCandidate) -> String {
         let what = self.what(candidate);
         let rows = match candidate.count {
             0 | 1 => String::new(),
@@ -498,10 +504,16 @@ impl<'a> Evidence<'a> {
         };
         let about = [what, rows].into_iter().filter(|part| !part.is_empty());
         let about = about.collect::<Vec<_>>().join(", ");
-        let mut line = candidate.term.clone();
-        if !about.is_empty() {
-            line.push_str(&format!(" — {about}"));
+        match about.is_empty() {
+            true => about,
+            false => format!(" — {about}"),
         }
+    }
+
+    /// The lines that mention it, what explains it and what is named like
+    /// it: `: "…" / "…"; explained: "…"`.
+    pub fn lines(&self, candidate: &TermCandidate) -> String {
+        let mut line = String::new();
         for (index, context) in candidate.contexts.iter().enumerate() {
             line.push_str(if index == 0 { ": " } else { " / " });
             line.push_str(&format!("\"{context}\""));

@@ -156,7 +156,7 @@ pub struct Rendering {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// What was wrong with the name before, where the settled ones are read
-    /// over: `same`, `family`, `wrong` or `unsayable`.
+    /// over: `sense`, `kind`, `sound`, `same`, `family` or `unsayable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault: Option<String>,
 }
@@ -170,42 +170,45 @@ pub fn parse_decisions(answer: &str) -> Result<IndexMap<String, Vec<Rendering>>,
     let rows = json_repair::parse(answer)
         .and_then(rows)
         .ok_or_else(|| unreadable(answer))?;
-    let one = |value: Value| {
-        let said = |name: &str| {
-            let said = value.get(name)?.as_str()?;
-            let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
-            (!said.is_empty()).then_some(said)
-        };
-        let when = said("when");
-        let why = said("why").map(|why| why.chars().take(MAX_WHY_CHARS).collect());
-        let fault = said("fault");
-        text_of(value).map(|to| Rendering {
-            to,
-            when,
-            why,
-            fault,
-        })
-    };
     Ok(rows
         .into_iter()
         .filter_map(|(key, value)| {
             let renderings = match value {
-                Value::Array(items) => items.into_iter().filter_map(one).collect(),
-                value => one(value).into_iter().collect(),
+                Value::Array(items) => items.into_iter().filter_map(rendering).collect(),
+                value => rendering(value).into_iter().collect(),
             };
             Some((row_id(&key)?, renderings))
         })
         .collect())
 }
 
-/// What a call that only changes some rows wants changed, by number. An
-/// empty object changes nothing.
+fn rendering(value: Value) -> Option<Rendering> {
+    let said = |name: &str| {
+        let said = value.get(name)?.as_str()?;
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!said.is_empty()).then_some(said)
+    };
+    let when = said("when");
+    let why = said("why").map(|why| why.chars().take(MAX_WHY_CHARS).collect());
+    let fault = said("fault");
+    text_of(value).map(|to| Rendering {
+        to,
+        when,
+        why,
+        fault,
+    })
+}
+
+/// What a call that reads names over wants changed, by number. Of a name that
+/// stays it only says what the name says, or nothing.
 pub fn parse_changes(answer: &str) -> Result<IndexMap<String, Rendering>, ParseError> {
-    if matches!(json_repair::parse(answer), Some(Value::Object(object)) if object.is_empty()) {
-        return Ok(IndexMap::new());
-    }
-    let decisions = parse_decisions(answer)?.into_iter();
-    Ok(decisions
-        .filter_map(|(id, renderings)| Some((id, renderings.into_iter().next()?)))
+    let rows = match json_repair::parse(answer) {
+        Some(Value::Object(object)) if object.is_empty() => return Ok(IndexMap::new()),
+        answered => answered.and_then(rows).ok_or_else(|| unreadable(answer))?,
+    };
+    Ok(rows
+        .into_iter()
+        .filter(|(_, value)| value.get("to").is_some())
+        .filter_map(|(key, value)| Some((row_id(&key)?, rendering(value)?)))
         .collect())
 }

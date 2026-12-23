@@ -5,9 +5,11 @@ Read a scene as a whole first: who speaks, where the row shows, what the thing d
 - says something else than its source, adds something or leaves something out, if only a word such as `almost`, `again` or `luckily`: "translation"
 - calls a thing something else than the decided names do, or than the row that gives the thing its name: "terminology". Where the source has only a part of a name, so has the translation: `the gate` is no `Frost Gate`
 - has a number, key, command or token that is not the source's, or breaks the spelling, spacing or grammar of {target}: "format"
-- follows the original word by word where nobody would say it like that, can't be understood without the original, or speaks to the reader or a listener in another way than the rest of its scene or the other lines of its speaker: "style"
+- follows the original word by word where nobody would say it like that, can't be understood without the original, or speaks to the reader or a listener in another way than the voice that "This pack" gives for it, or where it gives none, than the rest of its scene or the other lines of its speaker: "style"
 
 A word means what its row makes it mean: a unit, a number or the line beside it says more than the word's first sense or a list of names. `Charge: 40 coins` is a price, not what a battery holds. Where a translation has seen that and you haven't, it is right.
+
+A joke, an insult, a shout or a clipped line keeps its bite. Never make one longer, milder or more polite than its original, and never explain it: put right only what a player would misunderstand in it.
 
 Leave every other row alone, also where you would have put it another way. Most rows are right, and a change for its own sake makes a translation worse: a synonym, a shorter ending, another order that says the same are none. Before you answer, strike out each correction whose reason a player would not see. A row you correct you write whole: keep in it what was good, say in it no more than the source does, and see that it does what your reason says.
 

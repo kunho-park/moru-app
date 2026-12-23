@@ -11,7 +11,6 @@
 //! from, and kept in the person's glossary as `extracted` rows.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -37,6 +36,7 @@ use super::{
 use crate::brief::Brief;
 use crate::budget::Role;
 use crate::caller::Caller;
+use crate::finish::ReviewDepth;
 use crate::job::{
     JobControl, JobDir, JobError, JobState, LedgerCall, Pause, ReadNames, UsageTotals,
     source_digest, write_record,
@@ -477,7 +477,10 @@ impl Settling<'_> {
         drop(running);
         let mut seen = HashSet::new();
         kept.retain(|entry| seen.insert(entry.key()));
-        let read = done == total && curator.read_over(&caller, &mut kept).await.is_some();
+        // The quick preset takes the names as they were given.
+        let quick = options.review == ReviewDepth::Flagged;
+        let read =
+            done == total && (quick || curator.read_over(&caller, &mut kept).await.is_some());
         if read {
             stage(total);
         }
@@ -520,6 +523,21 @@ fn by_family<'c>(
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by_key(|&index| (family(&families, index), index));
     order.into_iter().map(|index| candidates[index]).collect()
+}
+
+/// The names settled before that no other thing may have, `(source, target)`.
+/// Two things of one name are a riddle in an inventory. A mob shows which one
+/// it is.
+fn known<'b>(
+    pair: &LangPair,
+    base: &'b RunGlossary,
+) -> impl Iterator<Item = (&'b str, &'b str)> + use<'b> {
+    let game = vanilla::game(&pair.source);
+    let rules = base.rules().iter().filter(move |rule| {
+        let kind = game.as_ref().and_then(|game| game.kind(&rule.source));
+        rule.origin != TermOrigin::Vanilla || matches!(kind, Some("item" | "block"))
+    });
+    rules.map(|rule| (rule.source.as_str(), rule.target.as_str()))
 }
 
 /// Who says a line, by what the line says, where a scene tells.
@@ -606,7 +624,8 @@ impl Curator<'_> {
         marks: &[Vec<Mark>],
         names: &IndexMap<String, Rendering>,
     ) {
-        for renamed in table::renamed(self.settling.pair, entries, marks, names) {
+        let (pair, base) = (self.settling.pair, self.settling.base);
+        for renamed in table::renamed(pair, entries, marks, known(pair, base), names) {
             self.named(&entries[renamed.row], Some(renamed.before), renamed.why);
         }
         let mut settled = self.settled.lock().unwrap_or_else(|e| e.into_inner());
@@ -677,41 +696,54 @@ impl Curator<'_> {
 
     /// `Ember Core — item of ember, in 14 rows: "…" / "…" (said by Guide)`.
     fn line(&self, candidate: &TermCandidate) -> String {
-        let mut line = self.settling.evidence.line(candidate);
-        let mut said = candidate.contexts.iter();
-        if let Some(said) = said.find_map(|line| self.speakers.get(line)) {
-            let _ = write!(line, " ({said})");
-        }
-        line
+        let line = self.settling.evidence.line(candidate);
+        format!("{line}{}", self.said(candidate))
+    }
+
+    /// ` (said by Guide)` where somebody says a line that mentions it.
+    fn said(&self, candidate: &TermCandidate) -> String {
+        let mut lines = candidate.contexts.iter();
+        let said = lines.find_map(|line| self.speakers.get(line));
+        said.map_or_else(String::new, |said| format!(" ({said})"))
+    }
+
+    /// The candidate that `entry` settles.
+    fn settles(&self, entry: &LedgerEntry) -> Option<&TermCandidate> {
+        let at = self.settling.places.get(&entry.source.to_lowercase())?;
+        Some(self.settling.families[*at])
+    }
+
+    /// The table with `rows` of `entries`, each with what is known of it.
+    fn table(&self, entries: &[LedgerEntry], rows: &[usize], marks: &[Vec<Mark>]) -> String {
+        let evidence = &self.settling.evidence;
+        let lines = rows.iter().map(|&row| {
+            let Some(name) = self.settles(&entries[row]) else {
+                return table::line(row, entries, "", &marks[row], "");
+            };
+            // What is only a part of names has their list for its lines.
+            let lines = match name.kind.as_deref() {
+                Some(PART_OF_NAMES) => String::new(),
+                _ => evidence.lines(name) + &self.said(name),
+            };
+            table::line(row, entries, &evidence.about(name), &marks[row], &lines)
+        });
+        lines.collect::<Vec<_>>().join("\n")
     }
 
     /// Have the settled names read over as one table and give those a new
     /// name that need one; then ask, side by side, about those that others
     /// still speak against. `None` when the job stopped first.
     async fn read_over(&self, caller: &Caller<'_>, entries: &mut [LedgerEntry]) -> Option<()> {
-        let Settling {
-            families, places, ..
-        } = self.settling;
+        let places = &self.settling.places;
         let place = |entry: &LedgerEntry| places.get(&entry.source.to_lowercase()).copied();
         entries.sort_by_key(|entry| place(entry).unwrap_or(usize::MAX));
-        let candidate = |entry: &LedgerEntry| place(entry).map(|at| families[at]);
 
         let marks = self.marks(entries);
         let calls = (0..entries.len()).collect::<Vec<_>>();
         let calls = calls.chunks(ROWS_PER_TABLE).map(|rows| {
-            let names: Vec<&TermCandidate> = rows
-                .iter()
-                .filter_map(|&row| candidate(&entries[row]))
-                .collect();
-            let listed = rows.iter().map(|&row| {
-                let name = candidate(&entries[row]);
-                let about = name.map(|name| self.settling.evidence.what(name));
-                // What is only a part of names has their list for its lines.
-                let lines = name.filter(|name| name.kind.as_deref() != Some(PART_OF_NAMES));
-                let lines = lines.map_or(&[][..], |name| &name.contexts);
-                table::line(row, entries, &about.unwrap_or_default(), &marks[row], lines)
-            });
-            let listed = listed.collect::<Vec<_>>().join("\n");
+            let names = rows.iter().filter_map(|&row| self.settles(&entries[row]));
+            let names: Vec<&TermCandidate> = names.collect();
+            let listed = self.table(entries, rows, &marks);
             self.asking(prompt::names_again, &names, &listed)
         });
         let calls: Vec<Messages> = calls.collect();
@@ -728,20 +760,11 @@ impl Curator<'_> {
         if marked.is_empty() {
             return Some(());
         }
-        let names: Vec<&TermCandidate> = marked
-            .iter()
-            .filter_map(|&row| candidate(&entries[row]))
-            .collect();
-        let listed = marked.iter().map(|&row| {
-            let line = table::line(row, entries, "", &marks[row], &[]);
-            match candidate(&entries[row]) {
-                Some(candidate) => format!("{line}\n   {}", self.line(candidate)),
-                None => line,
-            }
-        });
+        let names = marked.iter().filter_map(|&row| self.settles(&entries[row]));
+        let names: Vec<&TermCandidate> = names.collect();
         let listed = format!(
             "What is marked here is still so. Put it right, unless it has to be so.\n{}",
-            listed.collect::<Vec<_>>().join("\n")
+            self.table(entries, &marked, &marks)
         );
         let messages = self.asking(prompt::names_again, &names, &listed);
         let names = self.new_names(caller, &messages).await?;
@@ -762,19 +785,11 @@ impl Curator<'_> {
             .filter(|candidate| candidate.kind.as_deref() == Some(PART_OF_NAMES))
             .map(|candidate| candidate.term.as_str())
             .collect();
-        let game = vanilla::game(&pair.source);
-        // Two things of one name are a riddle in an inventory. A mob shows
-        // which one it is.
-        let known = base.rules().iter().filter(|rule| {
-            let kind = game.as_ref().and_then(|game| game.kind(&rule.source));
-            rule.origin != TermOrigin::Vanilla || matches!(kind, Some("item" | "block"))
-        });
-        let known = known.map(|rule| (rule.source.as_str(), rule.target.as_str()));
         table::marks(
             &pair.target,
             entries,
             |source| parts.contains(source),
-            known,
+            known(pair, base),
         )
     }
 

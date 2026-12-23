@@ -169,7 +169,7 @@ async fn curation_asks_again_for_an_unreadable_answer_and_becomes_ledger_version
     let (model, asked) = curator(vec![
         "I cannot tell.".into(),
         json!({"1": "폭풍 해머", "2": null, "3": "공허의 등불"}).to_string(),
-        json!({"1": "폭풍 망치"}).to_string(),
+        json!({"1": {"fault": "sound", "to": "폭풍 망치"}, "2": "lantern / void lamp"}).to_string(),
     ]);
     let events = Mutex::new(Vec::new());
     let sink = |event: &LaneEvent| events.lock().unwrap().push(event.clone());
@@ -211,10 +211,11 @@ async fn curation_asks_again_for_an_unreadable_answer_and_becomes_ledger_version
     assert!(asked[0].user.contains("2. Ender Reactor — in 2 rows:"));
     // A name nobody mentions is settled with the others.
     assert!(asked[0].user.contains("3. Void Lantern — item of mod"));
-    // Then all of them are read over as one table, each in its lines.
-    let table = "## Names\n1. Storm Hammer (item of mod) → 폭풍 해머: \
-        \"Strike twice with the 폭풍 해머 to call lightning\"\n\
-        2. Void Lantern (item of mod) → 공허의 등불";
+    // Then all of them are read over as one table, with what tells the
+    // things apart.
+    let table = "## Names\n1. Storm Hammer — item of mod, in 2 rows → 폭풍 해머: \
+        \"Strike twice with the Storm Hammer to call lightning\" (said by Bram)\n\
+        2. Void Lantern — item of mod → 공허의 등불";
     assert!(asked[2].user.ends_with(table), "{}", asked[2].user);
     assert_eq!(curated.usage.calls, 3);
     assert_eq!(job.record.usage.calls, 3);
@@ -294,9 +295,9 @@ async fn two_things_of_one_name_are_asked_about_side_by_side() {
     assert_eq!(targets.collect::<Vec<_>>(), ["상고대 랜턴", "서리 랜턴"]);
     let asked = asked.lock().unwrap().clone();
     let last = "Put it right, unless it has to be so.\n\
-        1. Rime Lantern → 서리 랜턴 [like 2]\n   \
-        Rime Lantern — block of mod, in 2 rows: \"The Rime Lantern never melts in the sun.\"\n\
-        2. Frost Lantern → 서리 랜턴 [like 1]\n   Frost Lantern — block of mod";
+        1. Rime Lantern — block of mod, in 2 rows → 서리 랜턴 [like 2]: \
+        \"The Rime Lantern never melts in the sun.\"\n\
+        2. Frost Lantern — block of mod → 서리 랜턴 [like 1]";
     assert!(asked[2].user.ends_with(last), "{}", asked[2].user);
     // Each name was told when it was settled, and the one again that changed.
     let named = |source: &str, target: &str, before: Option<&str>, why: Option<&str>, rows| {

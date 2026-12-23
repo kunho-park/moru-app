@@ -1023,6 +1023,20 @@ fn line_breaks_and_continued_lines_keep_the_file_whole() {
         function_with(3465, source, long),
         "give @s paper{display:{Name:'{\"text\":\\\n    \"긴 편지\"\\\n    }'}} \\\n    2\nsay ok"
     );
+    // A file's last line has to have something, or the game finds nothing that
+    // the line before goes on to, and drops the function.
+    let friend = |_: &str, _: &str| Some("안녕, 친구!".to_owned());
+    for (source, expected) in [
+        ("say Hello \\\nthere", "say 안녕, 친구\\\n!"),
+        ("say Hello \\\nmy \\\nfriend", "say 안녕, 친구\\\n\\\n!"),
+        (
+            "tellraw @a \"Hello \\\nthere\"",
+            "tellraw @a \"안녕, 친구!\\\n\"",
+        ),
+        ("say \\\nHello", "say \\\n안녕, 친구!"),
+    ] {
+        assert_eq!(function_with(3578, source, friend), expected);
+    }
 }
 
 #[test]

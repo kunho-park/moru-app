@@ -2,6 +2,7 @@
 //! the same in many places is one row. A name that a command looks for is
 //! translated in the command too, or, when one place can't follow, nowhere.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use indexmap::IndexMap;
@@ -10,9 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use super::place::brief;
 use super::scan::Kind;
+use super::scores::{Sidebar, one_word};
 use super::sentence::{Sentence, refuse, visible};
 use super::slots::Slots;
-use super::text::{Answer, Answers, Board, Class, Named, Refusal, Unit, check, worded};
+use super::text::{Answer, Answers, Board, Class, Named, NewLine, Refusal, Unit, check, worded};
 use super::visit::{Found, Lane, Lost, Role, Site, SiteId};
 use crate::output::RefusedRow;
 use crate::parsers::Entries;
@@ -61,7 +63,8 @@ pub struct Left {
     pub reason: Reason,
     /// How often it stands in the map.
     pub count: usize,
-    /// One of the places, as rows are named.
+    /// One of the places, as rows are named. In a data pack that is off, the
+    /// file and the line of a function.
     pub place: String,
 }
 
@@ -85,6 +88,8 @@ pub(super) struct LaneRows {
     pub rows: Entries,
     /// Keys taken, before a unit's own numbering.
     taken: HashSet<String>,
+    /// The last number given to texts of one key.
+    numbers: HashMap<String, usize>,
 }
 
 /// The texts of a unit, and the row of each that has words.
@@ -97,10 +102,15 @@ pub(super) struct Plan {
     /// Where each row is read, the first place first.
     pub places: Vec<Vec<SiteRef>>,
     names: IndexMap<String, NameUse>,
+    /// The row of each name on the sidebar, and every name with a score that
+    /// they have to stay apart from.
+    scores: (IndexMap<String, RowId>, HashSet<String>),
     /// The rows of each unit, once for each meaning its places give it.
     units: IndexMap<Unit, Vec<UnitRows>>,
     /// The meaning of a place that doesn't have the first one.
     groups: HashMap<SiteId, usize>,
+    /// Rows with IDs in their text, by the text without them, and those.
+    shapes: HashMap<(Class, bool, String), (RowId, Vec<String>)>,
     pub left: Vec<Left>,
     /// Places with text, by what holds it.
     pub counts: BTreeMap<&'static str, usize>,
@@ -166,6 +176,7 @@ pub(super) fn source_kind(site: &Site) -> &'static str {
         (Class::Name(Named::Item), _) => "item_names",
         (Class::Name(Named::Container), _) => "container_names",
         (Class::Name(Named::Entity), _) => "entity_names",
+        (Class::Holder, _) => "level",
         (_, Lane::Displays) => "text_displays",
         (_, Lane::Functions) => "functions",
         (_, Lane::Advancements) => "advancements",
@@ -194,6 +205,14 @@ pub(super) fn spatial([x, y, z]: [i32; 3]) -> (u64, i32, i32, i32) {
         bits
     };
     (spread(x) | (spread(z) << 1), y, z, x)
+}
+
+/// `key`, `key~2`, `key~3`…
+fn numbered(key: &str, number: usize) -> String {
+    match number {
+        1 => key.to_owned(),
+        number => format!("{key}~{number}"),
+    }
 }
 
 /// Whether `text` stands in `among` as words of its own.
@@ -245,6 +264,7 @@ impl Plan {
         textures: &[Regex],
         blind: bool,
         slots: &Slots<'_>,
+        sidebar: &Sidebar,
         settings: &Settings,
     ) -> Plan {
         let mut plan = Plan {
@@ -252,8 +272,10 @@ impl Plan {
             rows: Vec::new(),
             places: Vec::new(),
             names: IndexMap::new(),
+            scores: (IndexMap::new(), sidebar.holders.clone()),
             units: IndexMap::new(),
             groups: HashMap::new(),
+            shapes: HashMap::new(),
             left: Vec::new(),
             counts: BTreeMap::new(),
         };
@@ -262,6 +284,9 @@ impl Plan {
         let mut placed: Vec<Placed<'_>> = Vec::new();
         for (document, part) in found.iter().enumerate() {
             for (index, site) in part.found.sites.iter().enumerate() {
+                if site.role == Role::Scored {
+                    continue;
+                }
                 if site.role == Role::Kept
                     && !site.slot.as_ref().is_some_and(|slot| slots.shows(slot))
                 {
@@ -301,6 +326,8 @@ impl Plan {
             .flat_map(|part| &part.found.unread)
             .fold(String::new(), |all, one| all + &one.text + "\n");
 
+        let heard = found.iter().flat_map(|part| &part.found.speakers);
+        let heard: HashSet<&str> = heard.map(String::as_str).collect();
         // Every name, and what becomes of it.
         let mut shown: IndexMap<&str, Vec<(Placed<'_>, Named, String)>> = IndexMap::new();
         for place in &placed {
@@ -310,7 +337,7 @@ impl Plan {
             {
                 let entry = plan.names.entry(name.to_owned()).or_default();
                 entry.compared |= site.compared;
-                if site.role != Role::Follows {
+                if site.role != Role::Follows || heard.contains(name) {
                     entry.count += 1;
                     let key = site.key.clone();
                     shown.entry(name).or_default().push((*place, of, key));
@@ -428,6 +455,33 @@ impl Plan {
             }
         }
 
+        // Names on the sidebar, which every command has to go on using.
+        for (name, line) in &sidebar.lines {
+            *plan.counts.entry("level").or_default() += 1;
+            let (document, index) = line.places[0];
+            let site = &found[document].found.sites[index];
+            let follows = line.made_up
+                && !blind
+                && !sidebar.is_completed(name)
+                && !mentions(&unread, name)
+                && !strays.iter().any(|stray| mentions(stray, name));
+            if follows {
+                let key = format!("{SCORE}{}{COMPARED}", super::text::slug(name));
+                let key = plan.free_key(Lane::Names, "", &key);
+                let words = name.replace('\u{a0}', " ");
+                let row = plan.row(Lane::Names, "", key, words, &line.places);
+                plan.scores.0.insert(name.clone(), row);
+            } else {
+                let area = &found[document].area;
+                plan.left.push(Left {
+                    text: name.clone(),
+                    reason: Reason::Score,
+                    count: line.places.len(),
+                    place: format!("{}#{}", lane_path(site.lane, area), site.key),
+                });
+            }
+        }
+
         // Text a command compares and never shows stays, wherever it stands.
         let shown_units: HashSet<&Unit> = placed
             .iter()
@@ -460,7 +514,9 @@ impl Plan {
             }
             everywhere.entry(unit).or_default().push(*place);
         }
-        let mut books: HashMap<String, SiteId> = HashMap::new();
+        // Two books with one title are two books.
+        let mut books: HashMap<(String, SiteId), usize> = HashMap::new();
+        let mut titles: HashMap<String, usize> = HashMap::new();
         let mut frozen = Vec::new();
         for (unit, places) in everywhere {
             let Site { lane, key, .. } = places[0].site;
@@ -498,25 +554,24 @@ impl Plan {
                 let Site {
                     lane, key, book, ..
                 } = own[0].site;
-                // Two books with one title are two books.
                 let key = match key.split_once('.') {
                     Some((title, part)) if *lane == Lane::Books => {
                         let owner = SiteId {
                             number: *book,
                             ..own[0].site.id
                         };
-                        let mut name = title.to_owned();
-                        let mut number = 1;
-                        while *books.entry(name.clone()).or_insert(owner) != owner {
-                            number += 1;
-                            name = format!("{title}~{number}");
-                        }
-                        format!("{name}.{part}")
+                        let number = books.entry((title.to_owned(), owner)).or_insert_with(|| {
+                            let last = titles.entry(title.to_owned()).or_insert(0);
+                            *last += 1;
+                            *last
+                        });
+                        format!("{}.{part}", numbered(title, *number))
                     }
                     _ => key.clone(),
                 };
                 let at: Vec<SiteRef> = own.iter().map(|place| place.at).collect();
-                rows.push(plan.unit_rows(unit, *lane, own[0].area, &key, &at));
+                let moves = places.iter().all(|place| place.site.moves);
+                rows.push(plan.unit_rows(unit, moves, *lane, own[0].area, &key, &at));
             }
             plan.units.insert(unit.clone(), rows);
         }
@@ -563,10 +618,12 @@ impl Plan {
         self.left.extend(left.into_values());
     }
 
-    /// The rows of a unit with one of its meanings.
+    /// The rows of a unit with one of its meanings. `moves`: its pieces can
+    /// change places wherever it stands.
     fn unit_rows(
         &mut self,
         unit: &Unit,
+        moves: bool,
         lane: Lane,
         area: &str,
         key: &str,
@@ -589,10 +646,26 @@ impl Plan {
                 } else {
                     String::new()
                 };
-                let styled = if sentence.styled { STYLED } else { "" };
+                sentence.fixed = !moves && sentence.rearranges();
+                let styled = match (sentence.styled, sentence.fixed) {
+                    (false, _) => "",
+                    (true, false) => STYLED,
+                    (true, true) => STYLED_FIXED,
+                };
+                let (shape, ids) = sentence.shape();
+                let shape = (unit.class, sentence.fixed, shape);
+                if let Some((row, theirs)) = self.shapes.get(&shape) {
+                    self.places[*row].extend_from_slice(places);
+                    sentence.share(theirs, ids);
+                    return *row;
+                }
                 let text = std::mem::take(&mut sentence.text);
                 let key = format!("{base}{number}{styled}");
-                self.row(lane, area, key, text, places)
+                let row = self.row(lane, area, key, text, places);
+                if !ids.is_empty() {
+                    self.shapes.insert(shape, (row, ids));
+                }
+                row
             });
             rows.push((sentence, row));
         }
@@ -609,6 +682,7 @@ impl Plan {
             path,
             rows: Entries::new(),
             taken: HashSet::new(),
+            numbers: HashMap::new(),
         });
         self.lanes.len() - 1
     }
@@ -616,14 +690,15 @@ impl Plan {
     /// `key`, or `key~2`… when another text has it already.
     fn free_key(&mut self, lane: Lane, area: &str, key: &str) -> String {
         let lane = self.lane(lane, area);
-        let taken = &mut self.lanes[lane].taken;
-        let mut free = key.to_owned();
-        let mut number = 1;
-        while !taken.insert(free.clone()) {
-            number += 1;
-            free = format!("{key}~{number}");
+        let LaneRows { taken, numbers, .. } = &mut self.lanes[lane];
+        let number = numbers.entry(key.to_owned()).or_insert(0);
+        loop {
+            *number += 1;
+            let free = numbered(key, *number);
+            if taken.insert(free.clone()) {
+                return free;
+            }
         }
-        free
     }
 
     fn row(
@@ -729,6 +804,37 @@ impl Plan {
                 }
             }
         }
+        let (rows, holders) = &self.scores;
+        for (name, &row) in rows {
+            let Some(text) = given(row) else { continue };
+            let why = if unwritable.contains(&Unit::of(Class::Holder, name)) {
+                Some(Refusal::Unwritable)
+            } else {
+                check(Class::Holder, self.source(row).2, text)
+            };
+            match why {
+                Some(why) => refuse(row, why),
+                None => drop(answers.holders.insert(name.clone(), one_word(text))),
+            }
+        }
+        // One name for two would add up their scores.
+        while !answers.holders.is_empty() {
+            let mut by_text: HashMap<&str, usize> = HashMap::new();
+            for name in holders {
+                let text = answers.holders.get(name).unwrap_or(name);
+                *by_text.entry(text).or_default() += 1;
+            }
+            let shared = |text: &String| by_text.get(text.as_str()).is_some_and(|many| *many > 1);
+            let collided = answers.holders.iter().filter(|(_, text)| shared(text));
+            let collided: Vec<String> = collided.map(|(name, _)| name.clone()).collect();
+            if collided.is_empty() {
+                break;
+            }
+            for name in collided {
+                answers.holders.remove(&name);
+                refuse(rows[&name], Refusal::SameName);
+            }
+        }
         for (unit, meanings) in &self.units {
             let mut all = Vec::with_capacity(meanings.len());
             for sentences in meanings {
@@ -750,6 +856,22 @@ impl Plan {
         refused.sort_by(|a, b| (&a.source_path, &a.key).cmp(&(&b.source_path, &b.key)));
         refused.dedup();
         (answers, refused)
+    }
+
+    /// How many rows have a translation a copy takes.
+    pub fn used<'t>(
+        &self,
+        translated: &dyn Fn(&str, &str) -> Option<&'t str>,
+        refused: &[RefusedRow],
+    ) -> usize {
+        let refused = refused.iter().map(|row| (&*row.source_path, &*row.key));
+        let refused: HashSet<(&str, &str)> = refused.collect();
+        let rows = (0..self.rows.len()).map(|row| self.source(row));
+        rows.filter(|&(path, key, source)| {
+            translated(path, key).is_some_and(|text| text != source)
+                && !refused.contains(&(path, key))
+        })
+        .count()
     }
 
     /// What a unit becomes, `None` when nothing in it changes. `refuse` hears
@@ -775,11 +897,8 @@ impl Plan {
                 sentence.address(unit, name, &mut answer);
             }
         }
-        answer
-            .iter()
-            .flatten()
-            .any(Option::is_some)
-            .then_some(answer)
+        let kept = answer.iter().all(NewLine::is_kept);
+        (!kept).then_some(answer)
     }
 }
 
@@ -843,16 +962,47 @@ fn meanings(
 
 /// Ends the key of a row whose text has marks in it.
 const STYLED: &str = ".styled";
+/// Or this, when the pieces between them can't change places.
+const STYLED_FIXED: &str = ".styled.fixed";
 /// Ends the key of a name that commands tell apart from others.
 const COMPARED: &str = ".compared";
+/// Begins the key of a name on the sidebar.
+const SCORE: &str = "score.";
 
-/// What a row holds, by its list and key, and whether it has marks.
-fn class_of(path: &str, key: &str) -> Option<(Class, bool)> {
+/// Where a row stands, by its list and key, without the words the map has for
+/// it: names, items and books are called by what they say.
+pub(super) fn place_key<'k>(path: &str, key: &'k str) -> Cow<'k, str> {
+    let lane = path.strip_prefix(ROWS_ROOT).unwrap_or_default();
+    match lane {
+        "names" => Cow::Borrowed(key.split('.').next().unwrap_or(key)),
+        "items" | "books" => {
+            let place = key.split_once('.').map_or(key, |(_, place)| place);
+            // `lore~2.0001`: the second lore of a thing of this name.
+            let parts = place
+                .split('.')
+                .map(|part| part.split('~').next().unwrap_or(part));
+            Cow::Owned(parts.collect::<Vec<_>>().join("."))
+        }
+        _ => Cow::Borrowed(key),
+    }
+}
+
+/// What a row holds, by its list and key.
+pub(super) struct Holds {
+    pub class: Class,
+    /// It has marks.
+    styled: bool,
+    /// And they have to keep their order.
+    fixed: bool,
+}
+
+pub(super) fn holds(path: &str, key: &str) -> Option<Holds> {
     let lane = path.strip_prefix(ROWS_ROOT)?.split('/').next()?;
     let key = key.trim_end_matches('~');
-    let (key, styled) = match key.strip_suffix(STYLED) {
-        Some(key) => (key, true),
-        None => (key, false),
+    let (key, styled, fixed) = match (key.strip_suffix(STYLED), key.strip_suffix(STYLED_FIXED)) {
+        (Some(key), _) => (key, true, false),
+        (None, Some(key)) => (key, true, true),
+        (None, None) => (key, false, false),
     };
     let key = match key.rsplit_once('.') {
         Some((base, number)) if number.len() == 4 && number.bytes().all(|b| b.is_ascii_digit()) => {
@@ -867,6 +1017,7 @@ fn class_of(path: &str, key: &str) -> Option<(Class, bool)> {
     let book = parts.clone().nth(1);
     let class = match (lane, parts.next_back()?) {
         (_, "hover") => Class::Text,
+        ("names", _) if key.starts_with(SCORE) => Class::Holder,
         ("names", _) => Class::Name(Named::Entity),
         ("items", _) => Class::Lore,
         ("books", _) => match book {
@@ -881,7 +1032,11 @@ fn class_of(path: &str, key: &str) -> Option<(Class, bool)> {
         (_, "words") => Class::Kept,
         _ => Class::Text,
     };
-    Some((class, styled))
+    Some(Holds {
+        class,
+        styled,
+        fixed,
+    })
 }
 
 /// Whether `path` lists rows of a map, not of a file.
@@ -892,8 +1047,8 @@ pub fn is_rows(path: &str) -> bool {
 /// Why a copy of the map would keep the source instead of `text`. Rows of
 /// anything else than a map are never refused here.
 pub fn refusal(path: &str, key: &str, source: &str, text: &str) -> Option<Refusal> {
-    let (class, styled) = class_of(path, key)?;
-    refuse(class, styled, source, text)
+    let row = holds(path, key)?;
+    refuse(row.class, row.styled, row.fixed, source, text)
 }
 
 /// The names in a map's list that a command could no longer tell apart, which
@@ -907,10 +1062,12 @@ pub fn conflicts<'t>(
     if path != NAMES {
         return Vec::new();
     }
-    let mut by_text: HashMap<&str, Vec<(&str, bool)>> = HashMap::new();
+    // Whoever has a score is never taken for a thing of the same name.
+    let mut by_text: HashMap<(bool, &str), Vec<(&str, bool)>> = HashMap::new();
     for (key, source) in rows {
         let text = translated(key).unwrap_or(source);
-        by_text.entry(text).or_default().push((key, text != source));
+        let names = by_text.entry((key.starts_with(SCORE), text)).or_default();
+        names.push((key, text != source));
     }
     let compared = |(key, _): &(&str, bool)| {
         key.split('~')

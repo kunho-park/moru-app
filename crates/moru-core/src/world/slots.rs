@@ -64,8 +64,28 @@ pub(super) enum Use {
     To(Slot),
     /// Its members are the arguments of this function.
     Arguments(String),
+    /// Gives whoever is called so a score in this objective.
+    Holder(String),
     /// Compares it, or takes it for an ID or a number.
     Other,
+}
+
+impl Use {
+    /// Where the words `below` what is used go on to.
+    fn onward(&self, below: &[String]) -> Option<Slot> {
+        match (self, below) {
+            (Use::To(next), below) => Some(
+                below
+                    .iter()
+                    .fold(next.clone(), |slot, name| slot.member(name)),
+            ),
+            (Use::Arguments(function), [name]) => Some(Slot::Argument {
+                function: function.clone(),
+                name: name.clone(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct Slots<'f> {
@@ -105,6 +125,28 @@ impl<'f> Slots<'f> {
         self.follow(slot, &mut HashSet::new()) == Some(true)
     }
 
+    /// Whether the words at `slot` come to be the name of someone with a
+    /// score in an objective that is `shown`.
+    pub fn holds_score(&self, slot: &Slot, shown: impl Fn(&str) -> bool) -> bool {
+        let mut seen = HashSet::new();
+        let mut next = vec![slot.clone()];
+        while let Some(slot) = next.pop() {
+            if seen.len() > 64 || !seen.insert(slot.clone()) {
+                continue;
+            }
+            for (used, becomes) in self.uses.get(slot.owner()).into_iter().flatten() {
+                let Some(below) = below(used, &slot) else {
+                    continue;
+                };
+                if matches!(becomes, Use::Holder(objective) if shown(objective)) {
+                    return true;
+                }
+                next.extend(becomes.onward(below));
+            }
+        }
+        false
+    }
+
     /// `None` when something else is done with them.
     fn follow(&self, slot: &Slot, seen: &mut HashSet<Slot>) -> Option<bool> {
         if !seen.insert(slot.clone()) || seen.len() > 64 {
@@ -123,25 +165,10 @@ impl<'f> Slots<'f> {
             let Some(below) = below(used, slot) else {
                 continue;
             };
-            shown |= match becomes {
-                Use::Words if below.is_empty() => true,
-                Use::To(next) => {
-                    let next = below
-                        .iter()
-                        .fold(next.clone(), |slot, name| slot.member(name));
-                    self.follow(&next, seen)?
-                }
-                Use::Arguments(function) => match below {
-                    [name] => {
-                        let argument = Slot::Argument {
-                            function: function.clone(),
-                            name: name.clone(),
-                        };
-                        self.follow(&argument, seen)?
-                    }
-                    _ => return None,
-                },
-                Use::Words | Use::Other => return None,
+            shown |= match becomes.onward(below) {
+                Some(next) => self.follow(&next, seen)?,
+                None if **becomes == Use::Words && below.is_empty() => true,
+                None => return None,
             };
         }
         Some(shown)

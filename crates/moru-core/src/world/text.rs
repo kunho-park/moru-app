@@ -22,6 +22,8 @@ pub(super) enum Class {
     Affix,
     /// What an item, an entity or a container is called.
     Name(Named),
+    /// Whoever has a score, one word in a command.
+    Holder,
     Lore,
     /// Any other component: messages, titles, displays.
     Text,
@@ -109,21 +111,41 @@ impl Unit {
 
     /// The answer that keeps all of it.
     pub fn kept(&self) -> Answer {
-        self.lines
-            .iter()
-            .map(|parts| vec![None; parts.len()])
-            .collect()
+        let kept = |parts: &Vec<Part>| NewLine {
+            texts: vec![None; parts.len()],
+            ..NewLine::default()
+        };
+        self.lines.iter().map(kept).collect()
     }
 }
 
-/// What each piece of a unit becomes; `None` keeps it.
-pub(super) type Answer = Vec<Vec<Option<String>>>;
+/// What a line of a unit becomes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct NewLine {
+    /// The new text of each piece; `None` keeps it.
+    pub texts: Vec<Option<String>>,
+    /// The piece that goes to the place of each; empty when all stay.
+    pub order: Vec<usize>,
+    /// Words of their own after the piece in a place.
+    pub added: Vec<(usize, String)>,
+}
+
+impl NewLine {
+    pub fn is_kept(&self) -> bool {
+        self.texts.iter().all(Option::is_none) && self.order.is_empty() && self.added.is_empty()
+    }
+}
+
+/// What each line of a unit becomes.
+pub(super) type Answer = Vec<NewLine>;
 
 /// The translations to put into a copy.
 #[derive(Default)]
 pub(super) struct Answers {
     /// By what has the name, in the order of [`Named`].
     pub names: HashMap<String, [Option<String>; 3]>,
+    /// Whoever has a score, as commands write it.
+    pub holders: HashMap<String, String>,
     /// The same words can have another translation where they mean something
     /// else: one answer for each group of places.
     pub units: HashMap<Unit, Vec<Option<Answer>>>,
@@ -150,7 +172,7 @@ impl Answers {
                 .and_then(|name| self.name(name, of))
         {
             let mut answer = unit.kept();
-            answer[line][index] = Some(name.to_owned());
+            answer[line].texts[index] = Some(name.to_owned());
             return Some(answer);
         }
         let answers = self.units.get(unit)?;
@@ -187,6 +209,17 @@ pub(super) fn worded(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `text` is what map makers call things in their commands: `ball_2`,
+/// `door.left`, `hpBar`.
+pub(super) fn is_tag(text: &str) -> bool {
+    let inside = |c: char| c.is_ascii_alphanumeric() || "_-.[]:/=".contains(c);
+    text.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && text.chars().all(inside)
+        && (text.trim_matches('_').contains('_')
+            || (text.starts_with(|c: char| c.is_ascii_lowercase())
+                && text.contains(|c: char| c != '-' && !c.is_ascii_lowercase())))
 }
 
 const SLUG_CHARS: usize = 40;
@@ -276,6 +309,7 @@ pub(super) fn speaker(text: &str) -> Option<Speaker<'_>> {
 
 /// Pixels a line of a sign has; a longer one is cut at its first word that
 /// doesn't fit.
+pub(super) const SIGN_LINES: u8 = 4;
 const SIGN_WIDTH: u32 = 90;
 const HANGING_SIGN_WIDTH: u32 = 60;
 /// What a sign's line kept before Java 1.8.
@@ -284,6 +318,8 @@ const PAGE_WIDTH: u32 = 114;
 const PAGE_LINES: usize = 14;
 const TITLE_UNITS: usize = 32;
 const AFFIX_UNITS: usize = 16;
+/// Of a name with a score, before Java 1.18.
+const HOLDER_UNITS: usize = 40;
 /// A book and quill's page.
 const QUILL_UNITS: usize = 1024;
 
@@ -337,7 +373,7 @@ pub(super) fn unspaced(c: char) -> bool {
     matches!(c, '\u{2e80}'..='\u{a4cf}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}')
 }
 
-fn hangul(c: char) -> bool {
+pub(super) fn hangul(c: char) -> bool {
     matches!(c, '\u{ac00}'..='\u{d7a3}')
 }
 
@@ -440,8 +476,10 @@ fn page_lines(text: &str) -> usize {
 // --- signs ---------------------------------------------------------------------
 
 /// The sign a text is on, as far as it decides how much a line holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Board {
+    /// The ones there is a place for: a command may give a sign fewer.
+    pub lines: u8,
     pub hanging: bool,
     /// Its text is bold, which makes every letter a pixel wider.
     pub bold: bool,
@@ -449,23 +487,53 @@ pub(super) struct Board {
     pub old: bool,
 }
 
+impl Default for Board {
+    fn default() -> Self {
+        Board {
+            lines: SIGN_LINES,
+            hanging: false,
+            bold: false,
+            old: false,
+        }
+    }
+}
+
 impl Board {
     const PARTS: [&str; 3] = ["hanging_", "bold_", "old_"];
+    const LINES: &str = "_lines_";
 
-    /// The last part of its row's key: `front`, `hanging_bold_back`.
+    /// The last part of its row's key: `front`, `hanging_bold_back`,
+    /// `2_lines_front`.
     pub fn key(self, side: &str) -> String {
         let own = [self.hanging, self.bold, self.old];
         let parts = Self::PARTS.iter().zip(own).filter(|(_, own)| *own);
-        parts.map(|(part, _)| *part).collect::<String>() + side
+        let key = parts.map(|(part, _)| *part).collect::<String>() + side;
+        if self.lines == SIGN_LINES {
+            key
+        } else {
+            format!("{}{}{key}", self.lines, Self::LINES)
+        }
     }
 
     pub fn of_key(mut part: &str) -> Self {
+        let fewer = part
+            .split_once(Self::LINES)
+            .and_then(|(lines, rest)| Some((lines.parse().ok()?, rest)));
+        let lines = fewer.map_or(SIGN_LINES, |(lines, rest)| {
+            part = rest;
+            lines
+        });
         let [hanging, bold, old] = Self::PARTS.map(|own| {
             let rest = part.strip_prefix(own);
             part = rest.unwrap_or(part);
             rest.is_some()
         });
-        Board { hanging, bold, old }
+        Board {
+            lines,
+            hanging,
+            bold,
+            old,
+        }
     }
 
     fn width(self) -> u32 {
@@ -489,10 +557,11 @@ impl Board {
     }
 
     pub fn too_long(self) -> Refusal {
+        let lines = self.lines;
         if self.hanging {
-            Refusal::HangingSignTooLong
+            Refusal::HangingSignTooLong { lines }
         } else {
-            Refusal::SignTooLong
+            Refusal::SignTooLong { lines }
         }
     }
 
@@ -501,14 +570,10 @@ impl Board {
     }
 }
 
-/// The lines `text` takes on a sign of `slots` lines whose text was
-/// `sources`. Line by line when it can stay so, broken anew when it can't.
-pub(super) fn fit_sign(
-    board: Board,
-    slots: usize,
-    sources: &[&str],
-    text: &str,
-) -> Option<Vec<String>> {
+/// The lines `text` takes on a sign whose text was `sources`. Line by line
+/// when it can stay so, broken anew when it can't.
+pub(super) fn fit_sign(board: Board, sources: &[&str], text: &str) -> Option<Vec<String>> {
+    let slots = usize::from(board.lines);
     let mut lines: Vec<&str> = text.split('\n').map(str::trim).collect();
     while lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
@@ -562,8 +627,12 @@ pub(super) fn fit_sign(
 /// Why a translation can't go where its source was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Refusal {
-    SignTooLong,
-    HangingSignTooLong,
+    SignTooLong {
+        lines: u8,
+    },
+    HangingSignTooLong {
+        lines: u8,
+    },
     PageTooLong,
     /// The game takes no more than `limit` characters.
     TooLong {
@@ -573,8 +642,10 @@ pub enum Refusal {
     LineBreak,
     /// A lore of so many lines came back with others.
     Lines(usize),
-    /// The marks between pieces came back in another order.
+    /// The marks between pieces came back in an order the map can't have.
     Order,
+    /// One of the marks is gone, or there twice, or new.
+    Marks,
     /// Words beside a value where no piece could hold them.
     NoPlace,
     /// A piece that does something when it is clicked came back empty.
@@ -590,11 +661,13 @@ pub enum Refusal {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Refusal::SignTooLong => f.write_str(
-                "text is too long for a sign (4 lines of about 10 full-width or 15 Latin characters); shorten it",
+            Refusal::SignTooLong { lines } => write!(
+                f,
+                "text is too long for a sign ({lines} line(s) of about 10 full-width or 15 Latin characters); shorten it",
             ),
-            Refusal::HangingSignTooLong => f.write_str(
-                "text is too long for a hanging sign (4 lines of about 6 full-width or 10 Latin characters); shorten it",
+            Refusal::HangingSignTooLong { lines } => write!(
+                f,
+                "text is too long for a hanging sign ({lines} line(s) of about 6 full-width or 10 Latin characters); shorten it",
             ),
             Refusal::PageTooLong => {
                 f.write_str("text is too long for a book page (14 lines); shorten it")
@@ -610,7 +683,10 @@ impl fmt::Display for Refusal {
                 write!(f, "text must keep its {count} lines, blank ones included")
             }
             Refusal::Order => f.write_str(
-                "the styled pieces changed order; keep every tag and value in the order of the source",
+                "the styled pieces changed order; here every tag and value must stay in the order of the source",
+            ),
+            Refusal::Marks => f.write_str(
+                "every tag and value of the source must be there exactly once, on the line it was on, and the first of them first",
             ),
             Refusal::NoPlace => f.write_str(
                 "there are words beside a value where the source has none; move them to where the source has words",
@@ -685,11 +761,26 @@ pub(super) fn check(class: Class, source: &str, text: &str) -> Option<Refusal> {
             length,
             limit: AFFIX_UNITS,
         }),
-        Class::Title | Class::Affix | Class::Name(_) | Class::Chat | Class::Lore | Class::Kept
+        Class::Holder if length > HOLDER_UNITS => Some(Refusal::TooLong {
+            length,
+            limit: HOLDER_UNITS,
+        }),
+        Class::Title
+        | Class::Affix
+        | Class::Name(_)
+        | Class::Holder
+        | Class::Chat
+        | Class::Lore
+        | Class::Kept
             if text.contains('\n') && !source.contains('\n') =>
         {
             Some(Refusal::LineBreak)
         }
+        // A selector, a name no list shows, everyone.
+        Class::Holder if text.trim_start().starts_with(['@', '#']) || text.trim() == "*" => {
+            Some(Refusal::ReadsAsCode)
+        }
+        Class::Holder => None,
         // A macro puts it into a string as it is, where that is an escape.
         Class::Kept if text.contains('\\') && !source.contains('\\') => Some(Refusal::ReadsAsCode),
         Class::Lore if source.contains('\n') && !same_lines(source, text) => {

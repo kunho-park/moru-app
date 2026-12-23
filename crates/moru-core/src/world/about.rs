@@ -248,6 +248,12 @@ impl Teller<'_, '_> {
                 return thing.unwrap_or_else(|| "a name".to_owned());
             }
             Class::Kept => return "put into a message".to_owned(),
+            Class::Holder => {
+                return match self.sidebar_line(at) {
+                    Some(line) => format!("on the sidebar, in the line \"{line}\""),
+                    None => "a line of the sidebar".to_owned(),
+                };
+            }
             _ => {}
         }
         if together == Together::Near {
@@ -267,6 +273,11 @@ impl Teller<'_, '_> {
             "score" => "shown for a score",
             _ => "",
         };
+        if matches!(last, "prefix" | "old_prefix" | "suffix" | "old_suffix")
+            && let Some(line) = self.sidebar_line(at)
+        {
+            return format!("on the sidebar, in the line \"{line}\"");
+        }
         let or = |other: &'static str| if by_key.is_empty() { other } else { by_key };
         match order(&site.trail).map_or("", |order| order.name) {
             "tellraw" | "tell" | "say" | "me" | "teammsg" => "chat",
@@ -286,6 +297,33 @@ impl Teller<'_, '_> {
             },
         }
         .to_owned()
+    }
+
+    /// The line of the sidebar that a text of a team in the scoreboard's file
+    /// is a part of: what stands before the name, the name, what follows it.
+    fn sidebar_line(&self, at: SiteRef) -> Option<String> {
+        let sites = &self.found[at.0].found.sites;
+        let parts = |site: &'_ Site| -> Option<(String, String)> {
+            let (team, part) = site.key.rsplit_once('.')?;
+            Some((team.to_owned(), part.to_owned()))
+        };
+        let (team, _) = parts(&sites[at.1]).filter(|(team, _)| team.starts_with("team."))?;
+        let of_team = |site: &&Site| parts(site).is_some_and(|(own, _)| own == team);
+        let before = sites[..at.1].iter().rev().take_while(of_team).count();
+        let mut line = String::new();
+        let mut named = false;
+        for (index, site) in sites.iter().enumerate().skip(at.1 - before) {
+            let Some((_, part)) = parts(site).filter(|(own, _)| *own == team) else {
+                break;
+            };
+            match part.as_str() {
+                "score" if !named && self.sidebar.stands_at((at.0, index), site) => named = true,
+                "prefix" | "old_prefix" | "suffix" | "old_suffix" => {}
+                _ => continue,
+            }
+            line.push_str(&visible_name(site));
+        }
+        named.then(|| brief(&line, 2 * WHEN_CHARS))
     }
 
     /// What makes it run, from the far end of the way.
@@ -602,7 +640,7 @@ impl Teller<'_, '_> {
     /// What has a name, in a list of them.
     pub fn owner(&self, at: SiteRef) -> String {
         match self.site(at).unit.class {
-            Class::Name(_) => self.what(Together::File, at),
+            Class::Name(_) | Class::Holder => self.what(Together::File, at),
             _ => "speaks in chat".to_owned(),
         }
     }

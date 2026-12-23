@@ -149,7 +149,7 @@ impl Workbench {
         let picked = DirectoryGrant::capture(out)?;
         self.check_job_source(job)?;
         let name = self.export_name(job);
-        let path = moru_runtime::map_copy_path(job, &name, picked.checked()?, zip);
+        let path = moru_runtime::map_copy_path(&job.record.target, &name, picked.checked()?, zip);
         let MapExport {
             path,
             translated,

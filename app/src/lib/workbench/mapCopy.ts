@@ -47,6 +47,9 @@ const reasons: Record<MapReason, Words> = {
   texture: ['리소스팩이 쓰는 이름', 'The resource pack uses this name', 'リソースパックが使う名前', '资源包使用此名称'],
   unread_chunks: ['읽지 못한 청크에도 있을 수 있는 이름', 'May also be in unreadable chunks', '読み込めないチャンクにもある可能性', '可能也在无法读取的区块中'],
   game: ['게임이 따로 쓰는 이름', 'The game uses this name', 'ゲームが特別に使う名前', '游戏有特殊用途的名称'],
+  argument: ['맵이 다른 명령어로 넘기는 문구', 'The map passes it on to other commands', 'マップが別のコマンドに渡す文言', '地图会传给其他命令的文字'],
+  disabled: ['맵에서 꺼 둔 데이터팩의 글', 'In a data pack that is turned off', 'オフになっているデータパックの文言', '位于已关闭的数据包中'],
+  score: ['점수를 세는 명령어가 쓰는 이름', 'Commands count scores by this name', 'スコアを数えるコマンドが使う名前', '记分命令使用此名称'],
 };
 
 /** Errors by their code: the cause, and what to do. */

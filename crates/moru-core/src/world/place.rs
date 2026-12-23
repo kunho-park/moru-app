@@ -160,6 +160,23 @@ pub(super) fn order(trail: &[Step]) -> Option<&Order> {
     })
 }
 
+/// What a selector asks for: with `type`, the `villager` of
+/// `@e[type=villager,name=!Bob]`.
+pub(super) fn option<'s>(selector: &'s str, key: &str) -> Option<&'s str> {
+    let (_, options) = selector.split_once('[')?;
+    let value = options
+        .split([',', ']'])
+        .find_map(|option| {
+            option
+                .trim()
+                .strip_prefix(key)?
+                .trim_start()
+                .strip_prefix('=')
+        })?
+        .trim();
+    (!value.starts_with('!')).then(|| value.trim_matches(['"', '\'']))
+}
+
 /// What a command, a file or a block starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Started {

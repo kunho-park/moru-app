@@ -17,7 +17,9 @@ pub use deliver::{
     ExportKind, Exported, JobPublication, ManualExportOptions, ModShare, ModShareOutcome, PackName,
     PendingMods, PublishError, export_job, export_job_with_options, publish_job,
 };
-pub use map::{MapExport, export_map, map_copy_path};
+pub use map::{
+    MapExport, MapPatch, MapPatched, apply_map_patch, export_map, map_copy_path, map_patch,
+};
 pub use moru_translate::JobGlossary;
 
 pub fn default_data_dir() -> Result<PathBuf, String> {

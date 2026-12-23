@@ -11,6 +11,10 @@ use crate::structured::datapack::value::{Kind, Parse};
 pub(super) struct Piece<N> {
     pub part: Part,
     pub node: Option<N>,
+    /// The list it is in and its element there, when that is all the element
+    /// has. Such pieces can change places: what they look like and what they
+    /// do goes along, and what they inherit is the same everywhere in a list.
+    pub place: Option<(N, N)>,
 }
 
 /// What a text beside the message is to it.
@@ -43,7 +47,8 @@ type Later<N> = Vec<(N, Option<Beside>)>;
 fn walk<N: Node>(node: N, flow: &mut Vec<Piece<N>>, beside: &mut Later<N>) -> Parse<()> {
     match node.kind() {
         Kind::String => push(node, None, flow),
-        Kind::List => node.items(&mut |item| walk(item, flow, beside)),
+        // The first one is what the others inherit from.
+        Kind::List => walk_list(node, 1, flow, beside),
         Kind::Object => {
             let parts = component::parts(node)?;
             let [text] = node.fields(["text"])?;
@@ -57,10 +62,11 @@ fn walk<N: Node>(node: N, flow: &mut Vec<Piece<N>>, beside: &mut Later<N>) -> Pa
                 flow.push(Piece {
                     part: Part::Value,
                     node: None,
+                    place: None,
                 });
             }
             if let Some(extra) = parts.extra {
-                extra.items(&mut |item| walk(item, flow, beside))?;
+                walk_list(extra, 0, flow, beside)?;
             }
             if let Some(with) = parts.with {
                 with.items(&mut |item| {
@@ -79,10 +85,30 @@ fn walk<N: Node>(node: N, flow: &mut Vec<Piece<N>>, beside: &mut Later<N>) -> Pa
             flow.push(Piece {
                 part: Part::Value,
                 node: None,
+                place: None,
             });
             Ok(())
         }
     }
+}
+
+/// The elements of a list, of which those from `free` on have places.
+fn walk_list<N: Node>(
+    list: N,
+    free: usize,
+    flow: &mut Vec<Piece<N>>,
+    beside: &mut Later<N>,
+) -> Parse<()> {
+    let mut index = 0;
+    list.elements(&mut |element, item| {
+        let before = flow.len();
+        walk(item, flow, beside)?;
+        if let [piece] = &mut flow[before..] {
+            piece.place = (index >= free).then_some((list, element));
+        }
+        index += 1;
+        Ok(())
+    })
 }
 
 /// The game shows a key it doesn't know as it is, so a map can have its text
@@ -103,6 +129,7 @@ fn push<N: Node>(node: N, event: Option<&'static str>, flow: &mut Vec<Piece<N>>)
         flow.push(Piece {
             part: Part::Text { text, event },
             node: Some(node),
+            place: None,
         });
     }
     Ok(())

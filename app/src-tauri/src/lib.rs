@@ -7,6 +7,7 @@ mod existing;
 mod jobs;
 mod launchers;
 mod locations;
+mod maps;
 mod models;
 mod picture_models;
 mod pictures;
@@ -17,7 +18,6 @@ mod toolbox;
 mod translation_defaults;
 mod updater;
 mod web;
-mod worlds;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -46,6 +46,7 @@ pub use jobs::{
 };
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
+pub use maps::MapCopy;
 pub use models::{CatalogEntry, Connections, PresetChoice, PresetResult, Role};
 pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 pub use review_actions::ReviewAiEvent;
@@ -55,7 +56,6 @@ pub use translation_defaults::TranslationDefaults;
 pub use updater::Updates;
 pub use updater::{UpdateView, updates_configured};
 pub use web::{Account, Candidate, ProposalSummary, ProposalUpdate, Publication, TermCandidates};
-pub use worlds::{WorldChange, WorldProposal, WorldScan};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 1.4.0 (Electron) owns `gg.moru.desktop`; an id of our own keeps both installed.
@@ -83,8 +83,11 @@ pub const fn bundled() -> bool {
 #[derive(Clone, Copy)]
 pub enum FolderPurpose {
     Modpack,
-    World,
+    /// A Minecraft world folder to translate; the dialog's title.
+    Map(&'static str),
     Export,
+    /// Where the translated copy of a map goes; the dialog's title.
+    MapCopy(&'static str),
     LauncherRoot(LauncherId),
 }
 
@@ -101,6 +104,8 @@ pub enum ToolPickKind {
     Folder,
     OutputFolder,
     SaveFile,
+    /// The zip a map is shared as.
+    MapZip,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -312,6 +317,8 @@ pub struct Job {
     updated_ms: u64,
     is_example: bool,
     is_mock: bool,
+    /// Translates a Minecraft map: its result is a copy, and never published.
+    is_map: bool,
     /// Started slow (느긋하게): its lane calls go to the batch endpoint.
     slow: bool,
     auto_publish: bool,
@@ -344,7 +351,6 @@ struct Inner {
     scanned: Mutex<Option<jobs::Scanned>>,
     auto: jobs::AutoResume,
     launcher_gate: Mutex<launchers::MetadataCache>,
-    world_source: Mutex<Option<worlds::WorldSelection>>,
     pictures: Mutex<pictures::PictureDesk>,
     local_account: Mutex<Option<(Account, DesktopToken)>>,
     web_login: web::WebLoginAttempts,
@@ -414,7 +420,6 @@ impl Workbench {
             scanned: Mutex::new(None),
             auto: Default::default(),
             launcher_gate: Mutex::new(Default::default()),
-            world_source: Mutex::new(None),
             pictures: Mutex::new(Default::default()),
             local_account: Mutex::new(None),
             web_login: Default::default(),
@@ -567,7 +572,7 @@ impl Workbench {
             .to_str()
             .ok_or("The folder path must be valid Unicode.")?
             .to_owned();
-        let grant = locations::DirectoryGrant::capture(&path)?;
+        let grant = locations::DirectoryGrant::source(&path)?;
         let metadata = metadata.unwrap_or_else(|| grant.metadata());
         *lock(&self.0.selected) = Some(Selection {
             path,
@@ -732,6 +737,7 @@ impl Workbench {
             updated_ms: *updated_ms,
             is_example: self.is_example(job),
             is_mock: self.is_mock(job),
+            is_map: job.record.options.map,
             // A route without a batch endpoint streams whatever the option.
             slow: job.record.options.slow && models::batch_route(model),
             auto_publish: job.record.options.auto_publish,

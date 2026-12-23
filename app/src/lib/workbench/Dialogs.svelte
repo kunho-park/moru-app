@@ -2,18 +2,19 @@
   import ExportPanel from './ExportPanel.svelte';
   import type { Key } from './copy';
   import LauncherPicker from './LauncherPicker.svelte';
+  import MapExport from './MapExport.svelte';
+  import MapPicker from './MapPicker.svelte';
   import PublicationPanel from './PublicationPanel.svelte';
   import Notice from './Notice.svelte';
   import PictureReview from './PictureReview.svelte';
   import Toolbox from './Toolbox.svelte';
-  import WorldCopy from './WorldCopy.svelte';
   import { jobName, type DialogRequest, type WindowName, type WorkbenchState } from './state.svelte';
   import Window from './Window.svelte';
 
   let { wb, request }: { wb: WorkbenchState; request: DialogRequest } = $props();
   const titles: Record<WindowName, Key> = {
     settings: 'settings', models: 'models', account: 'account', export: 'export', publish: 'publish',
-    pictures: 'pictures', world: 'world',
+    pictures: 'pictures', map: 'map',
     toolbox: 'toolbox',
     folder: 'installedPacks', pause: 'pause', cancel: 'cancelJob',
   };
@@ -28,8 +29,6 @@
   <Toolbox {wb} {close} />
 {:else if request.kind === 'pictures'}
   <PictureReview {wb} {close} />
-{:else if request.kind === 'world'}
-  <WorldCopy {wb} {close} />
 {:else}
 <Window title={wb.text[titles[request.kind]]} subtitle={job ? jobName(job) : undefined} closeLabel={wb.text.close}
   {close} locked={busy} width={request.kind === 'export' ? 600 : 560}>
@@ -37,6 +36,9 @@
     {#if request.kind === 'folder'}
       {#if wb.notice}<Notice text={wb.text} notice={wb.notice} />{/if}
       <LauncherPicker {wb} query={request.text} onSelect={() => wb.finishPackPick(request)} />
+    {:else if request.kind === 'map'}
+      {#if wb.notice}<Notice text={wb.text} notice={wb.notice} />{/if}
+      <MapPicker {wb} />
     {:else if request.kind === 'pause' || request.kind === 'cancel'}
       {#if request.run && request.run === wb.live && request.run.canInterrupt && (request.kind === 'cancel' ? request.run.signal !== 'cancel' : !request.run.signal)}
         {@const mode = request.kind}
@@ -52,7 +54,7 @@
         <p class="factline">{job ? wb.text[wb.jobStatus(job)] : wb.text.noJob}</p>
       {/if}
     {:else if request.kind === 'export'}
-      {#key request.id}<ExportPanel {wb} {job} {close} bind:busy />{/key}
+      {#key request.id}{#if job?.is_map}<MapExport {wb} {job} bind:busy />{:else}<ExportPanel {wb} {job} {close} bind:busy />{/if}{/key}
     {:else if request.kind === 'publish'}
       <PublicationPanel {wb} {job} {close} bind:busy />
     {/if}

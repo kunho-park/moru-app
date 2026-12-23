@@ -55,9 +55,10 @@ enum Command {
         #[arg(long)]
         no_dedup: bool,
     },
-    /// Scan a modpack for translatable files. Reads only; nothing is
-    /// written into the modpack.
+    /// Scan a modpack or a map for text to translate. Reads only; nothing is
+    /// written into either.
     Scan {
+        /// The modpack folder, or a map's world folder or zip.
         modpack_path: PathBuf,
         /// Source locale (xx_yy).
         #[arg(long, default_value = "en_us")]
@@ -80,7 +81,8 @@ enum Command {
         #[arg(long)]
         hardcoded: bool,
     },
-    /// Write the resource pack (and lang overrides) for translated entries.
+    /// Write the resource pack (and lang overrides) for translated entries,
+    /// or a map's translated copy.
     Export {
         /// JSON file: `{"modpack_root", "files": [{"source_path", "fresh",
         /// "full", "namespace"}]}`, optionally with `source_locale`,
@@ -93,7 +95,8 @@ enum Command {
         #[arg(long)]
         entries: PathBuf,
         /// New or empty output directory; `resourcepack/`, `overrides/` and
-        /// `moru.lock` go below it.
+        /// `moru.lock` go below it. For a map, the copy itself: a new world
+        /// folder, or a zip when the name ends in `.zip`.
         #[arg(long)]
         out: PathBuf,
         /// Also zip the trees: this path for the resource pack,
@@ -137,8 +140,9 @@ enum Command {
         #[command(subcommand)]
         command: tm::TmCommand,
     },
-    /// Translate a modpack's language files as a resumable job, then export
-    /// the resource pack and overrides with moru.lock beside them.
+    /// Translate a modpack or a map as a resumable job, then export the
+    /// resource pack and overrides with moru.lock beside them, or the map's
+    /// translated copy.
     Translate(translate::TranslateArgs),
     /// Preview, validate, apply or undo edits to a saved translation.
     Review(review::ReviewArgs),

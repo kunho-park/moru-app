@@ -44,7 +44,7 @@
 {#if !view}
   {#if entry.loading}<p class="factline" role="status">{text.checking}</p>{/if}
   {#if entry.error}<Notice text={wb.text} notice={{ title: 'error', detail: entry.error }} />{/if}
-{:else if view.blocked !== 'example' && view.blocked !== 'not_completed'}
+{:else if view.blocked !== 'example' && view.blocked !== 'map' && view.blocked !== 'not_completed'}
   <section class="record-card apply" aria-label={text.title}>
     {#if applied}
       <Check size={18} strokeWidth={1.5} class="ok-text shrink-0" aria-hidden="true" />

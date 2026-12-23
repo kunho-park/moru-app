@@ -2,8 +2,7 @@
 //! the text a generated building shows. Signs, books in lecterns and
 //! containers, item names and lore, and entity names; jigsaw targets,
 //! commands, loot table IDs and every other tag stay. Only the chosen strings
-//! are rewritten, using the world copy's NBT views and component rules, and
-//! the gzip header is kept.
+//! are rewritten, and the gzip header is kept.
 //! https://minecraft.wiki/w/Structure_file
 
 use std::{
@@ -15,12 +14,9 @@ use std::{
 use flate2::{Compression, Crc, bufread::GzDecoder, write::DeflateEncoder};
 use serde_json::value::RawValue;
 
-use super::{Picks, eligible};
+use super::{Picks, eligible, literals};
 use crate::parsers::Entries;
-use crate::world::{
-    fields,
-    nbt::{self, LIST, STRING, Tag},
-};
+use crate::world::nbt::{self, LIST, STRING, Tag};
 
 /// The game reads any size; this keeps one archive member from filling memory.
 const MAX_NBT: usize = 64 * 1024 * 1024;
@@ -123,7 +119,7 @@ impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
             if let Some(messages) = data.get(name).and_then(|text| text.get(b"messages")) {
                 for (line, message) in messages.list().take(4).enumerate() {
                     self.at(format_args!("sign.{index}.{side}.{line}"), |template| {
-                        template.component(fields::list_value(message), template.codec);
+                        template.component(message.unwrapped(), template.codec);
                     });
                 }
             }
@@ -220,7 +216,7 @@ impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
     fn lines(&mut self, lore: Tag<'_>, codec: Codec) {
         for (line, text) in lore.list().enumerate() {
             self.at(format_args!("lore.{line}"), |template| {
-                template.component(fields::list_value(text), codec);
+                template.component(text.unwrapped(), codec);
             });
         }
     }
@@ -230,7 +226,7 @@ impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
     fn book(&mut self, content: Tag<'_>, written: bool) {
         if let Some(pages) = content.get(b"pages") {
             for (page, value) in pages.list().enumerate() {
-                let Some(value) = raw(fields::list_value(value)) else {
+                let Some(value) = raw(value.unwrapped()) else {
                     continue;
                 };
                 self.at(format_args!("pages.{page}"), |template| {
@@ -303,7 +299,6 @@ impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
     }
 
     fn component(&mut self, tag: Tag<'_>, codec: Codec) {
-        let mut dynamic = false;
         match codec {
             Codec::Legacy => {
                 if tag.ty != STRING {
@@ -317,12 +312,10 @@ impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
                     && let Ok(raw) = serde_json::from_str::<&RawValue>(&text)
                 {
                     let mut tokens = Vec::new();
-                    if fields::json(raw, 0, &mut dynamic, &mut |token, literal| {
-                        tokens.push((token, literal.to_owned()));
-                        Ok(())
-                    })
-                    .is_err()
-                    {
+                    let read = literals::json(raw, 0, &mut |token, literal| {
+                        tokens.push((token, literal));
+                    });
+                    if read.is_none() {
                         return;
                     }
                     let mut edits = Vec::new();
@@ -358,10 +351,8 @@ impl<'t, F: FnMut(&str, &str) -> Option<&'t str>> Template<'_, F> {
             }
             Codec::Direct => {
                 let mut leaves = Vec::new();
-                // Only `select` could fail, and it doesn't.
-                let _ = fields::direct(tag, &mut dynamic, &mut |leaf, literal| {
-                    leaves.push((leaf.range(), literal.to_owned()));
-                    Ok(())
+                literals::nbt(tag, &mut |leaf, literal| {
+                    leaves.push((leaf.range(), literal))
                 });
                 for (ordinal, (span, literal)) in leaves.into_iter().enumerate() {
                     if let Some(target) = self.choose(ordinal + 1, &literal) {
@@ -438,7 +429,7 @@ fn splice(nbt: &[u8], mut patches: Patches) -> Vec<u8> {
 
 /// The member's header, kept byte for byte, and the inflated NBT. The game
 /// reads structure templates only as gzip.
-fn inflate(bytes: &[u8]) -> Result<(&[u8], Vec<u8>), String> {
+pub(crate) fn inflate(bytes: &[u8]) -> Result<(&[u8], Vec<u8>), String> {
     let header = header_len(bytes).ok_or("a structure template must be gzip-compressed NBT")?;
     let mut decoder = GzDecoder::new(bytes);
     let mut nbt = Vec::new();
@@ -476,7 +467,7 @@ fn header_len(bytes: &[u8]) -> Option<usize> {
     (end <= bytes.len()).then_some(end)
 }
 
-fn deflate(header: &[u8], nbt: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn deflate(header: &[u8], nbt: &[u8]) -> Result<Vec<u8>, String> {
     let failed = |error: io::Error| format!("could not compress the structure template: {error}");
     let mut encoder = DeflateEncoder::new(header.to_vec(), Compression::default());
     encoder.write_all(nbt).map_err(failed)?;

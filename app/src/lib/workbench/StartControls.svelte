@@ -27,7 +27,7 @@
   let subject = $derived(job?.id ?? (wb.checked && wb.checkId));
   let quota = $derived(model?.startsWith(`${chatgptProvider}/`) || model?.startsWith('openai-codex/'));
   let pending = $derived(!job && wb.checked ? wb.checked.pending : null);
-  let hasDestination = $derived(Boolean(wb.webOrigin && !(job ? job.is_example || job.is_mock : wb.example)));
+  let hasDestination = $derived(Boolean(wb.webOrigin && !(job ? job.is_example || job.is_mock || job.is_map : wb.example || wb.selectedInstance?.map)));
   // A pack known by no name, such as a vanilla game folder, is never published.
   let unnamed = $derived(!job && !wb.selectedInstance?.name);
   let canPublish = $derived(hasDestination && !unnamed && Boolean(wb.settings?.auto_upload) && (!job || job.auto_publish));

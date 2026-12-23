@@ -31,7 +31,7 @@ pub(crate) enum Blocker {
     Publishing,
     Applying,
     Translating,
-    /// Other work: an export, a review, a tool, a picture or a world copy.
+    /// Other work: an export, a review, a tool or a picture.
     Working,
 }
 

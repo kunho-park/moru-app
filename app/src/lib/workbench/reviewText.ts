@@ -164,6 +164,17 @@ const rules: Rule[] = [
   [/^text is too long here \((\d+), at most (\d+)\); shorten it$/, (m, t) => `${t.tooLong} · ${m[1]} / ${m[2]}`],
   [/^text reads as code here; it must stay plain text$/, (_, t) => t.readsAsCode],
   [/^text breaks the line; it must stay on one line$/, (_, t) => t.oneLine],
+  // What a translated copy of a map can't take, as moru-core's `world/text.rs` says it.
+  [/^text is too long for a sign \(/, (_, t) => t.mapSign],
+  [/^text is too long for a hanging sign \(/, (_, t) => t.mapHangingSign],
+  [/^text is too long for a book page \(/, (_, t) => t.mapPage],
+  [/^text must keep its (\d+) lines, blank ones included$/, (m, t) => t.mapLines.replace('{n}', m[1]!)],
+  [/^the styled pieces changed order;/, (_, t) => t.mapOrder],
+  [/^there are words beside a value where the source has none;/, (_, t) => t.mapPlace],
+  [/^a piece that can be clicked is empty;/, (_, t) => t.mapEvent],
+  [/^target selectors \(@p, @a\) changed;/, (_, t) => t.mapSelector],
+  [/^another name in this map has the same translation,/, (_, t) => t.mapSameName],
+  [/^text can't be written in every place its source stands in$/, (_, t) => t.mapUnwritable],
 ];
 
 /** Translate known native messages; `source` maps protected tokens back to its literals. Unknown provider text stays under details. */

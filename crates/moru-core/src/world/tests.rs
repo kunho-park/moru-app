@@ -1,843 +1,2020 @@
-//! Authored fixtures; no user saves or generated third-party world data.
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
+//! Authored fixtures; no player's save and no published map.
 
-use flate2::{
-    Compression,
-    write::{GzEncoder, ZlibEncoder},
-};
+mod sample;
 
-use super::{
-    FieldKind, WorldChange, copy_reviewed,
-    nbt::{self, Tag},
-    scan, snapshot, verify,
-};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use sample::{World, chunk_text, files_below, gzipped_text, sectors, zipped};
+
+use super::{Copied, Reason, translate};
+use crate::output::FileOutput;
+use crate::parsers::Entries;
+use crate::scanner::{ScanResult, Scanner};
 
 const TERRAIN: &str = "region/r.0.0.mca";
-const ENTITY: &str = "dimensions/moru/quest/intro/entities/r.-1.2.mca";
-const OLD: &str = "DIM-1/region/r.0.0.mca";
-const UNCHANGED: &str = "DIM1/region/r.-1.1.mca";
-const PLAYER: &str = "playerdata/region/r.0.0.mca";
-const COMMANDS: &str = "dimensions/moru/quest/data/commands/region/r.0.0.mca";
-const EXTERNAL: &str = "region/c.2.0.mcc";
-const SECTOR: usize = 4096;
+const ENTITIES: &str = "entities/r.0.0.mca";
+const NETHER: &str = "DIM-1/region/r.-1.0.mca";
 
-struct World {
-    _dir: tempfile::TempDir,
-    source: PathBuf,
-    output: PathBuf,
+fn scan(path: &Path) -> ScanResult {
+    Scanner::new("en_us", "ko_kr", &[]).scan(path).unwrap()
 }
 
-impl World {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("demo");
-        let output = dir.path().join("out");
-        fs::create_dir(&source).unwrap();
-        fs::create_dir(&output).unwrap();
-        let world = Self {
-            _dir: dir,
-            source,
-            output,
-        };
-        world.file("session.lock", "☃".as_bytes());
-        world.file(
-            "level.dat",
-            &gzip(&root(&compound(&[named(
-                10,
-                "Data",
-                compound(&[
-                    named(3, "version", int(19133)),
-                    named(3, "DataVersion", int(4325)),
-                    named(8, "LevelName", string("Original name")),
-                    named(
-                        10,
-                        "Player",
-                        compound(&[named(8, "Private", string("Don't translate"))]),
-                    ),
-                ]),
-            )]))),
-        );
-        world
-    }
-
-    fn file(&self, path: &str, contents: &[u8]) {
-        let target = self.source.join(path);
-        fs::create_dir_all(target.parent().unwrap()).unwrap();
-        fs::write(target, contents).unwrap();
-    }
-
-    fn sample() -> Self {
-        let world = Self::new();
-        world.file(
-            TERRAIN,
-            &anvil(&[
-                (0, 3, &terrain("Exit", "Turn", "West")),
-                (1, 2, &untouched()),
-                (2, 0x82, &[]),
-                (3, 4, b"unknown bytes"),
-            ]),
-        );
-        world.file(EXTERNAL, b"separate compressed data");
-        world.file(OLD, &anvil(&[(0, 1, &legacy("Shop", "Rare", "Journal"))]));
-        world.file(
-            ENTITY,
-            &anvil(&[
-                (0, 2, &entities("First", "Compass", "Keeper")),
-                (1000, 1, &untouched()),
-            ]),
-        );
-        world.file(UNCHANGED, &anvil(&[(0, 1, &untouched())]));
-        world.file(PLAYER, b"opaque player bytes");
-        world.file(COMMANDS, b"opaque command storage");
-        world.file("data/other.dat", b"not a target");
-        fs::create_dir(world.source.join("empty")).unwrap();
-        world
-    }
-}
-
-fn named(ty: u8, name: &str, payload: Vec<u8>) -> Vec<u8> {
-    let mut tag = vec![ty];
-    tag.extend(string(name));
-    tag.extend(payload);
-    tag
-}
-
-fn compound(members: &[Vec<u8>]) -> Vec<u8> {
-    let mut body: Vec<_> = members.iter().flatten().copied().collect();
-    body.push(0);
-    body
-}
-
-fn list(ty: u8, children: &[Vec<u8>]) -> Vec<u8> {
-    let mut body = vec![ty];
-    body.extend_from_slice(&i32::try_from(children.len()).unwrap().to_be_bytes());
-    for child in children {
-        body.extend_from_slice(child);
-    }
-    body
-}
-
-fn string(text: &str) -> Vec<u8> {
-    nbt::encoded_string(text).unwrap()
-}
-fn int(value: i32) -> Vec<u8> {
-    value.to_be_bytes().to_vec()
-}
-fn root(compound: &[u8]) -> Vec<u8> {
-    [b"\x0a\0\0".as_slice(), compound].concat()
-}
-
-fn gzip(data: &[u8]) -> Vec<u8> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(data).unwrap();
-    encoder.finish().unwrap()
-}
-
-fn anvil(chunks: &[(usize, u8, &[u8])]) -> Vec<u8> {
-    let mut out = vec![0; 2 * SECTOR];
-    out[SECTOR..].fill(0xD5);
-    for &(slot, compression, chunk) in chunks {
-        let payload = match compression {
-            1 => gzip(chunk),
-            2 => {
-                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-                encoder.write_all(chunk).unwrap();
-                encoder.finish().unwrap()
-            }
-            _ => chunk.to_vec(),
-        };
-        let sector = out.len() / SECTOR;
-        let allocated = (5 + payload.len()).div_ceil(SECTOR);
-        out[slot * 4..slot * 4 + 4].copy_from_slice(
-            &u32::try_from((sector << 8) | allocated)
+/// `path#key` and text of every row, a map's lists without their root.
+fn rows(scan: &ScanResult) -> Vec<(String, String)> {
+    scan.all_translation_pairs()
+        .flat_map(|pair| {
+            let path = pair.source_path.trim_start_matches(super::ROWS_ROOT);
+            scan.source_entries(pair)
                 .unwrap()
-                .to_be_bytes(),
-        );
-        out.extend_from_slice(&u32::try_from(payload.len() + 1).unwrap().to_be_bytes());
-        out.push(compression);
-        out.extend_from_slice(&payload);
-        out.resize((sector + allocated) * SECTOR, 0xEE);
+                .into_iter()
+                .map(move |(key, text)| (format!("{path}#{key}"), text))
+        })
+        .collect()
+}
+
+fn listed(rows: &[(String, String)]) -> Vec<(&str, &str)> {
+    rows.iter()
+        .map(|(row, text)| (row.as_str(), text.as_str()))
+        .collect()
+}
+
+fn pairs(rows: &Entries) -> impl Iterator<Item = (&str, &str)> {
+    rows.iter().map(|(key, text)| (key.as_str(), text.as_str()))
+}
+
+/// Every row with what `translation` makes of its text.
+fn outputs(
+    scan: &ScanResult,
+    translation: impl Fn(&str, &str) -> Option<String>,
+) -> Vec<FileOutput> {
+    scan.all_translation_pairs()
+        .map(|pair| {
+            let source = scan.source_entries(pair).unwrap();
+            let fresh: Entries = source
+                .iter()
+                .filter_map(|(key, text)| Some((key.clone(), translation(key, text)?)))
+                .collect();
+            FileOutput {
+                source_path: pair.source_path.clone(),
+                full: fresh.clone(),
+                fresh,
+                source,
+                ..FileOutput::default()
+            }
+        })
+        .collect()
+}
+
+fn copy_to<F: Fn(&str, &str) -> Option<String>>(
+    source: &Path,
+    out: &Path,
+    name: &str,
+    translation: F,
+) -> Copied {
+    let files = outputs(&scan(source), translation);
+    translate(source, &files, &out.join(name), "en_us", "ko_kr").unwrap()
+}
+
+/// The keys of the rows a copy refused, each with its one reason.
+fn refused(copy: &Copied) -> Vec<(&str, String)> {
+    let rows = copy.refused.iter();
+    rows.map(|row| (row.key.as_str(), row.reasons.join("\n")))
+        .collect()
+}
+
+/// The words of `text` in capitals, its codes and arguments as they are:
+/// different from the source everywhere, and no wider than it.
+fn loud(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(['§', '$', '%', '@']) {
+        out.push_str(&rest[..at].to_uppercase());
+        let kept = if rest[at..].starts_with("$(") {
+            rest[at..].find(')').unwrap() + 1
+        } else {
+            rest[at..].chars().take(2).map(char::len_utf8).sum()
+        };
+        out.push_str(&rest[at..at + kept]);
+        rest = &rest[at + kept..];
     }
-    out
+    out + &rest.to_uppercase()
 }
 
-fn payload(data: &[u8], slot: usize) -> (u8, Vec<u8>) {
-    use std::io::Read;
-    let record = sectors(data, slot);
-    let len = u32::from_be_bytes(record[..4].try_into().unwrap()) as usize;
-    let mut raw = Vec::new();
-    let payload = &record[5..4 + len];
-    match record[4] {
-        1 => {
-            flate2::read::GzDecoder::new(payload)
-                .read_to_end(&mut raw)
-                .unwrap();
-        }
-        2 => {
-            flate2::read::ZlibDecoder::new(payload)
-                .read_to_end(&mut raw)
-                .unwrap();
-        }
-        _ => raw.extend_from_slice(payload),
-    }
-    (record[4], raw)
-}
-
-fn sectors(data: &[u8], slot: usize) -> &[u8] {
-    let entry = u32::from_be_bytes(data[slot * 4..slot * 4 + 4].try_into().unwrap());
-    let start = (entry >> 8) as usize * SECTOR;
-    let end = start + (entry & 255) as usize * SECTOR;
-    &data[start..end]
-}
-
-fn action() -> Vec<u8> {
-    named(
-        10,
-        "click_event",
-        compound(&[
-            named(8, "action", string("run_command")),
-            named(8, "command", string("/say DO NOT SHARE")),
-        ]),
-    )
-}
-
-fn terrain(exit: &str, turn: &str, west: &str) -> Vec<u8> {
-    let sign = compound(&[
-        named(8, "id", string("minecraft:sign")),
-        named(3, "x", int(3)),
-        named(3, "y", int(73)),
-        named(3, "z", int(9)),
-        named(
-            10,
-            "front_text",
-            compound(&[
-                named(
-                    9,
-                    "messages",
-                    list(
-                        10,
-                        &[
-                            // Direct component + modern wrapper + two empty lines.
-                            compound(&[
-                                action(),
-                                named(8, "text", string(exit)),
-                                named(
-                                    9,
-                                    "extra",
-                                    list(
-                                        10,
-                                        &[compound(&[named(
-                                            8,
-                                            "translate",
-                                            string("quest.direction.key"),
-                                        )])],
-                                    ),
-                                ),
-                            ]),
-                            compound(&[named(8, "", string(turn))]),
-                            compound(&[named(8, "", string(""))]),
-                            compound(&[named(8, "", string(""))]),
-                        ],
-                    ),
-                ),
-                named(
-                    9,
-                    "filtered_messages",
-                    list(8, &[string("Do not send filtered message")]),
-                ),
-                named(8, "color", string("blue")),
-                named(1, "has_glowing_text", vec![1]),
-            ]),
-        ),
-        named(
-            10,
-            "back_text",
-            compound(&[named(
-                9,
-                "messages",
-                list(8, &[string("Back"), string(""), string(""), string("")]),
-            )]),
-        ),
-    ]);
-    let hanging = compound(&[
-        named(8, "id", string("minecraft:hanging_sign")),
-        named(
-            10,
-            "front_text",
-            compound(&[named(
-                9,
-                "messages",
-                list(8, &[string(west), string(""), string(""), string("")]),
-            )]),
-        ),
-    ]);
-    let command = compound(&[
-        named(8, "id", string("minecraft:command_block")),
-        named(8, "Text1", string("Command block fake sign")),
-        action(),
-    ]);
-    root(&compound(&[
-        named(3, "DataVersion", int(4325)),
-        named(3, "xPos", int(0)),
-        named(3, "zPos", int(0)),
-        named(
-            9,
-            "sections",
-            list(
-                10,
-                &[compound(&[named(
-                    10,
-                    "block_states",
-                    compound(&[
-                        named(
-                            9,
-                            "palette",
-                            list(
-                                10,
-                                &[compound(&[named(8, "Name", string("minecraft:blue_wool"))])],
-                            ),
-                        ),
-                        named(
-                            12,
-                            "data",
-                            [int(1), 0x1234_5678_9abc_def0u64.to_be_bytes().to_vec()].concat(),
-                        ),
-                    ]),
-                )])],
-            ),
-        ),
-        named(9, "block_entities", list(10, &[sign, hanging, command])),
-    ]))
-}
-
-fn legacy(shop: &str, lore: &str, journal: &str) -> Vec<u8> {
-    let sign_line = format!(
-        r#"{{"extra" : [{{"translate":"sign.original"}}], "clickEvent" : {{"action":"run_command", "value":"/say secret"}}, "text" : "{shop}"}}"#
+/// Java 1.20.1: components are JSON in strings.
+fn castle() -> World {
+    let world = World::new(
+        3465,
+        "1.20.1",
+        r#",LevelName:"§lOld Castle",CustomBossEvents:{"castle:siege":{Name:'{"text":"The Siege"}',Value:3}},
+           Player:{Inventory:[{Slot:0b,id:"minecraft:tripwire_hook",Count:1b,
+             tag:{display:{Name:'{"text":"Golden Key","color":"gold"}'}}}]}"#,
     );
-    let sign = compound(&[
-        named(8, "id", string("Sign")),
-        named(8, "Text1", string(&sign_line)),
-    ]);
-    let lectern = compound(&[
-        named(8, "id", string("minecraft:lectern")),
-        named(3, "Page", int(1)),
-        named(
-            10,
-            "Book",
-            compound(&[
-                named(8, "id", string("minecraft:written_book")),
-                named(
-                    10,
-                    "tag",
-                    compound(&[
-                        named(
-                            9,
-                            "pages",
-                            list(
-                                8,
-                                &[
-                                    string(r#"{"text":"Old page"}"#),
-                                    string(&format!(r#""{journal}""#)),
-                                ],
-                            ),
-                        ),
-                        named(8, "author", string("Private author")),
-                    ]),
-                ),
-            ]),
-        ),
-    ]);
-    let frame = compound(&[
-        named(8, "id", string("minecraft:item_frame")),
-        named(
-            10,
-            "Item",
-            compound(&[
-                named(8, "id", string("minecraft:map")),
-                named(
-                    10,
-                    "tag",
-                    compound(&[named(
-                        10,
-                        "display",
-                        compound(&[
-                            named(8, "Name", string(r#"{"text":"Treasure Map"}"#)),
-                            named(
-                                9,
-                                "Lore",
-                                list(8, &[string(&format!(r#"{{"text":"{lore}"}}"#))]),
-                            ),
-                        ]),
-                    )]),
-                ),
-            ]),
-        ),
-    ]);
-    root(&compound(&[
-        named(3, "DataVersion", int(2586)),
-        named(
-            10,
-            "Level",
-            compound(&[
-                named(9, "TileEntities", list(10, &[sign, lectern])),
-                named(9, "Entities", list(10, &[frame])),
-            ]),
-        ),
-    ]))
-}
-
-fn entities(first: &str, compass: &str, keeper: &str) -> Vec<u8> {
-    let displayed = compound(&[
-        named(8, "id", string("minecraft:item_display")),
-        named(
-            10,
-            "item",
-            compound(&[
-                named(8, "id", string("minecraft:compass")),
-                named(
-                    10,
-                    "components",
-                    compound(&[
-                        named(
-                            10,
-                            "minecraft:custom_name",
-                            compound(&[
-                                named(8, "text", string(compass)),
-                                named(8, "color", string("red")),
-                            ]),
-                        ),
-                        named(
-                            9,
-                            "minecraft:lore",
-                            list(8, &[string("North"), string("South")]),
-                        ),
-                        named(
-                            10,
-                            "minecraft:custom_data",
-                            compound(&[named(8, "text", string("Item custom data"))]),
-                        ),
-                    ]),
-                ),
-            ]),
-        ),
-    ]);
-    let text = compound(&[
-        named(8, "id", string("minecraft:text_display")),
-        named(
-            9,
-            "text",
-            list(
-                10,
-                &[
-                    compound(&[named(8, "", string(first))]),
-                    compound(&[named(8, "text", string(" direction"))]),
-                ],
+    world.region(
+        TERRAIN,
+        &[
+            (
+                0,
+                2,
+                r#"{DataVersion:3465,xPos:0,zPos:0,Status:"full",
+  sections:[{Y:0b,block_states:{palette:[{Name:"minecraft:oak_sign"}],data:[L;1L,2L]}}],
+  block_entities:[
+    {id:"minecraft:sign",x:3,y:64,z:3,is_waxed:0b,
+      front_text:{color:"black",messages:['{"text":"Welcome to"}','{"text":"the old"}','{"text":"castle"}','{"text":""}']},
+      back_text:{color:"black",messages:['{"text":""}','{"text":""}','{"text":""}','{"text":""}']}},
+    {id:"minecraft:hanging_sign",x:4,y:64,z:3,
+      front_text:{messages:['""','{"text":"Shop","clickEvent":{"action":"run_command","value":"tellraw @s {\\"text\\":\\"Closed today\\"}"}}','""','""']}},
+    {id:"minecraft:lectern",x:5,y:64,z:3,Page:0,Book:{id:"minecraft:written_book",Count:1b,
+      tag:{title:"Old Diary",author:"Mira",pages:['{"text":"Day one.\\nIt rained."}','["",{"text":"Day two","bold":true},{"text":"\\n\\nThe gate was shut."}]']}}},
+    {id:"minecraft:chest",x:6,y:64,z:3,CustomName:'{"text":"Supply Chest"}',Items:[
+      {Slot:0b,id:"minecraft:tripwire_hook",Count:1b,tag:{display:{Name:'{"text":"Golden Key","color":"gold"}',Lore:['{"text":"Opens the gate"}','{"text":"of the old castle"}']}}},
+      {Slot:1b,id:"minecraft:writable_book",Count:1b,tag:{pages:["Write your name here"]}},
+      {Slot:2b,id:"minecraft:shulker_box",Count:1b,tag:{BlockEntityTag:{Items:[{Slot:0b,id:"minecraft:paper",Count:1b,tag:{display:{Name:'{"text":"Torn Map"}'}}}]}}}]},
+    {id:"minecraft:command_block",x:7,y:64,z:3,Command:"/give @p tripwire_hook{display:{Name:'{\"text\":\"Golden Key\",\"color\":\"gold\"}'}} 1",LastOutput:'{"text":"Gave Golden Key"}',CustomName:'{"text":"@"}'},
+    {id:"minecraft:command_block",x:8,y:64,z:3,Command:"execute as @e[type=villager,name=\"Old Guide\"] run tellraw @a [\"\",{\"text\":\"<Old Guide> Take the \\\"key\\\"\\nand go\"}]"},
+    {id:"minecraft:command_block",x:9,y:64,z:3,Command:"clear @p tripwire_hook{display:{Name:'{\"text\":\"Golden Key\",\"color\":\"gold\"}'}} 1"},
+    {id:"minecraft:spawner",x:10,y:64,z:3,SpawnData:{entity:{id:"minecraft:zombie",CustomName:'{"text":"Gate Keeper"}'}}}
+  ]}"#,
             ),
+            (1, 1, r#"{DataVersion:3465,block_entities:[]}"#),
+            (
+                40,
+                4,
+                r#"{DataVersion:3465,block_entities:[{id:"minecraft:sign",x:130,y:70,z:20,front_text:{messages:['{"text":"North tower"}','{"text":""}','{"text":""}','{"text":""}']}}]}"#,
+            ),
+        ],
+    );
+    world.region(
+        ENTITIES,
+        &[(
+            0,
+            2,
+            r#"{DataVersion:3465,Position:[I;0,0],Entities:[
+  {id:"minecraft:villager",Pos:[1.5d,64.0d,2.5d],CustomName:'{"text":"Old Guide"}',Tags:["guide"],
+    Offers:{Recipes:[{buy:{id:"minecraft:tripwire_hook",Count:1b,tag:{display:{Name:'{"text":"Golden Key","color":"gold"}'}}},buyB:{id:"minecraft:air",Count:0b},sell:{id:"minecraft:bread",Count:3b,tag:{display:{Name:'{"text":"Warm Bread"}'}}}}]}},
+  {id:"minecraft:armor_stand",Pos:[2.0d,64.0d,2.0d],CustomName:'{"text":"spawn_point"}'},
+  {id:"minecraft:text_display",Pos:[3.0d,66.0d,2.0d],text:'{"text":"Choose a door"}'},
+  {id:"minecraft:item_frame",Pos:[4.0d,65.0d,2.0d],Item:{id:"minecraft:filled_map",Count:1b,tag:{display:{Name:'{"text":"Castle Map"}'}}}},
+  {id:"minecraft:chest_minecart",Pos:[5.0d,64.0d,2.0d],Items:[{Slot:0b,id:"minecraft:written_book",Count:1b,tag:{title:"Rules",author:"Mira",pages:['{"text":"Do not dig."}']}}]},
+  {id:"minecraft:command_block_minecart",Pos:[6.0d,64.0d,2.0d],Command:"say The cart is leaving, @p!"}
+  ]}"#,
+        )],
+    );
+    world.region(
+        NETHER,
+        &[(
+            31,
+            3,
+            r#"{DataVersion:2586,Level:{TileEntities:[{id:"minecraft:sign",x:-10,y:40,z:5,Text1:'{"text":"Turn back"}',Text2:'{"text":""}',Text3:'{"text":""}',Text4:'{"text":""}'}],Entities:[]}}"#,
+        )],
+    );
+    world.data(
+        "data/scoreboard.dat",
+        r#"{DataVersion:3465,data:{
+  Objectives:[{Name:"gold",CriteriaName:"dummy",DisplayName:'{"text":"Gold Found"}',RenderType:"integer"},
+    {Name:"timer",CriteriaName:"dummy",DisplayName:'{"text":"timer"}',RenderType:"integer"},
+    {Name:"Lives",CriteriaName:"dummy",DisplayName:'{"text":"Lives"}',RenderType:"integer"}],
+  DisplaySlots:{sidebar:"Lives"},
+  Teams:[{Name:"red",DisplayName:'{"text":"Red Team"}',MemberNamePrefix:'{"text":"[Red] "}',MemberNameSuffix:'{"text":""}',Players:["Mira"]}],
+  PlayerScores:[{Name:"Golden Key",Objective:"gold",Score:3}]}}"#,
+    );
+    world.data(
+        "data/command_storage_castle.dat",
+        r#"{DataVersion:3465,data:{contents:{lines:{first:'{"text":"The storm is near"}',mode:"night"}}}}"#,
+    );
+    world.file(
+        "datapacks/quest/pack.mcmeta",
+        r#"{"pack":{"pack_format":15,"description":"Quests"}}"#,
+    );
+    world.file(
+        "datapacks/quest/data/quest/functions/intro.mcfunction",
+        INTRO,
+    );
+    world.file(
+        "datapacks/quest/data/quest/advancements/gate.json",
+        r#"{"display":{"icon":{"item":"minecraft:tripwire_hook","nbt":"{display:{Name:'{\"text\":\"Golden Key\",\"color\":\"gold\"}'}}"},"title":"Open Sesame","description":{"text":"Open the gate"}},
+ "criteria":{"key":{"trigger":"minecraft:inventory_changed","conditions":{"items":[{"items":["minecraft:tripwire_hook"],"nbt":"{display:{Name:'{\"text\":\"Golden Key\",\"color\":\"gold\"}'}}"}]}}}}"#,
+    );
+    world.file(
+        "datapacks/quest/data/quest/loot_tables/chests/gate.json",
+        r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:iron_sword","functions":[
+ {"function":"minecraft:set_name","name":{"text":"Rusty Blade"}},
+ {"function":"minecraft:set_lore","lore":["Found by the gate"]}]}]}]}"#,
+    );
+    world.file(
+        "datapacks/extra.zip",
+        zipped(&[
+            (
+                "pack.mcmeta",
+                br#"{"pack":{"pack_format":15,"description":""}}"#,
+            ),
+            (
+                "data/extra/functions/bell.mcfunction",
+                b"title @a actionbar {\"text\":\"The bell rings\"}\n",
+            ),
+        ]),
+    );
+    world.file(
+        "resources.zip",
+        zipped(&[
+            (
+                "pack.mcmeta",
+                br#"{"pack":{"pack_format":15,"description":"Castle"}}"#,
+            ),
+            ("assets/quest/textures/item/key.png", b"\x89PNG not really"),
+            (
+                "assets/quest/lang/en_us.json",
+                br#"{"quest.done":"Quest complete"}"#,
+            ),
+        ]),
+    );
+    world.file("icon.png", b"\x89PNG icon");
+    world.file("poi/r.0.0.mca", b"");
+    std::fs::create_dir(world.root.join("advancements")).unwrap();
+    world
+}
+
+const INTRO: &str = r#"# The first thing anyone hears
+tellraw @a {"text":"The gates are open","color":"yellow"}
+execute as @a at @s run title @s subtitle ["Find the ",{"text":"Golden Key","color":"gold"}]
+bossbar set castle:siege name "The Second Siege"
+scoreboard objectives add deaths deathCount {"text":"Times Fallen"}
+team modify red prefix {"text":"[Crimson] "}
+tell @a[tag=late] You are late
+summon minecraft:zombie ~ ~ ~ {CustomName:'{"text":"Night Watch"}',CustomNameVisible:1b}
+$tellraw @a {"text":"Welcome, $(name)!"}
+setblock 1 64 1 oak_sign{front_text:{messages:['{"text":"Beware"}','{"text":""}','{"text":""}','{"text":""}']}}
+data modify entity @e[type=villager,name="Old Guide",limit=1] CustomName set value '{"text":"Old Guide"}'
+scoreboard players set Golden\ Key gold 3
+execute if entity @a[name=Mira] run say Mira is here
+"#;
+
+/// Java 1.21.8: components are NBT, and a list of mixed ones wraps its strings.
+fn vault() -> World {
+    let world = World::new(4440, "1.21.8", "");
+    world.region(
+        TERRAIN,
+        &[(
+            0,
+            2,
+            r#"{DataVersion:4440,xPos:0,zPos:0,sections:[],block_entities:[
+  {id:"minecraft:sign",x:3,y:64,z:3,front_text:{messages:["Mind the","gap","",""]},back_text:{messages:["","","",""]}},
+  {id:"minecraft:hanging_sign",x:4,y:64,z:3,front_text:{messages:["",{text:"Inn",click_event:{action:"run_command",command:"say Come in"}},"",""]}},
+  {id:"minecraft:lectern",x:5,y:64,z:3,Book:{id:"minecraft:written_book",count:1,components:{"minecraft:written_book_content":
+    {title:{raw:"Field Notes"},author:"Mira",pages:[{raw:"Day one"},{raw:{text:"Day two",bold:1b,extra:[" and three"]}}]}}}},
+  {id:"minecraft:chest",x:6,y:64,z:3,CustomName:"Lost Property",Items:[
+    {Slot:0b,id:"minecraft:trial_key",count:1,components:{"minecraft:custom_name":{text:"Vault Key",color:"gold"},"minecraft:lore":["For the vault",{text:"Keep it dry"}],"minecraft:custom_data":{quest:"vault_key"}}},
+    {Slot:1b,id:"minecraft:shulker_box",count:1,components:{"minecraft:container":[{slot:0,item:{id:"minecraft:paper",count:1,components:{"minecraft:item_name":"Torn Page"}}}]}}]},
+  {id:"minecraft:command_block",x:7,y:64,z:3,Command:"give @p trial_key[custom_name={text:\"Vault Key\",color:\"gold\"},lore=[\"For the vault\",{text:'Keep it dry'}]] 1"},
+  {id:"minecraft:command_block",x:8,y:64,z:3,Command:"execute if items entity @p weapon.mainhand trial_key[custom_name={text:\"Vault Key\",color:\"gold\"}] run title @p title \"You may enter\""},
+  {id:"minecraft:command_block",x:9,y:64,z:3,Command:"dialog show @a {type:notice,title:'Gate keeper',body:[{type:plain_message,contents:\"Who goes there?\"}],action:{label:Leave,action:{type:run_command,command:\"say Goodbye\"}}}"}
+  ]}"#,
+        )],
+    );
+    world.region(
+        ENTITIES,
+        &[(
+            0,
+            2,
+            r#"{DataVersion:4440,Entities:[
+  {id:"minecraft:villager",Pos:[1.5d,64.0d,2.5d],CustomName:"Rina",Offers:{Recipes:[
+    {buy:{id:"minecraft:trial_key",count:1,components:{"minecraft:custom_name":{text:"Vault Key",color:"gold"}}},sell:{id:"minecraft:map",count:1,components:{"minecraft:custom_name":"Vault Map"}}}]}},
+  {id:"minecraft:text_display",Pos:[3.0d,66.0d,2.0d],text:["Floor ",{text:"Two",bold:1b}]}
+  ]}"#,
+        )],
+    );
+    world.data(
+        "data/scoreboard.dat",
+        r#"{DataVersion:4440,data:{Objectives:[{Name:"keys",DisplayName:"Keys Found",format:{type:"fixed",value:{text:"many"}}}],Teams:[],PlayerScores:[]}}"#,
+    );
+    let pack = |path: &str, contents: &str| {
+        world.file(&format!("datapacks/vault/data/vault/{path}"), contents);
+    };
+    pack(
+        "function/start.mcfunction",
+        "tellraw @a [{text:\"The vault \",color:gold},'is open',{\"text\":\"\\u0021\"}]\n\
+         execute as @e[type=villager,name=Rina] run say Hello\n\
+         $tellraw @a {text:\"Room $(room) is next\",hover_event:{action:show_text,value:\"Go there\"}}\n\
+         item replace entity @p hotbar.0 with paper[item_name='Torn Page',written_book_content={pages:[]}]\n\
+         function vault:line {who:\"Rina\"}\n",
+    );
+    pack(
+        "dialog/rules.json",
+        r#"{"type":"minecraft:confirmation","title":"House rules","body":{"type":"minecraft:plain_message","contents":{"text":"No running."}},"yes":{"label":"Agree"},"no":{"label":"Refuse","tooltip":"You can't stay"}}"#,
+    );
+    pack(
+        "jukebox_song/theme.json",
+        r#"{"sound_event":"vault:theme","description":"Song of the Vault","length_in_seconds":90,"comparator_output":3}"#,
+    );
+    pack(
+        "recipe/lamp.json",
+        r#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:coal"],"result":{"id":"minecraft:torch","count":1,"components":{"minecraft:custom_name":"Old Lamp"}}}"#,
+    );
+    pack(
+        "predicate/has_key.json",
+        r#"{"condition":"minecraft:entity_properties","entity":"this","predicate":{"equipment":{"mainhand":{"components":{"minecraft:custom_name":{"text":"Vault Key","color":"gold"}}}}}}"#,
+    );
+    world
+}
+
+#[test]
+fn every_source_of_a_1_20_map_becomes_a_row() {
+    let world = castle();
+    let scan = scan(&world.root);
+    assert_eq!(
+        listed(&rows(&scan)),
+        [
+            ("names#item.castle_map", "Castle Map"),
+            ("names#entity.gate_keeper", "Gate Keeper"),
+            ("names#item.golden_key.compared", "Golden Key"),
+            ("names#entity.night_watch", "Night Watch"),
+            ("names#entity.old_guide.compared", "Old Guide"),
+            ("names#item.rusty_blade", "Rusty Blade"),
+            ("names#container.supply_chest", "Supply Chest"),
+            ("names#item.torn_map", "Torn Map"),
+            ("names#item.warm_bread", "Warm Bread"),
+            ("items#golden_key.lore", "Opens the gate\nof the old castle"),
+            ("items#rusty_blade.lore", "Found by the gate"),
+            ("books#rules.title", "Rules"),
+            ("books#rules.page.1", "Do not dig."),
+            ("books#old_diary.title", "Old Diary"),
+            ("books#old_diary.page.1", "Day one.\nIt rained."),
+            (
+                "books#old_diary.page.2.styled",
+                "Day two<2>\n\nThe gate was shut."
+            ),
+            ("books#book.quill.1", "Write your name here"),
+            (
+                "signs/overworld#3_64_3.front",
+                "Welcome to\nthe old\ncastle"
+            ),
+            ("signs/overworld#4_64_3.hanging_front", "Shop"),
+            ("signs/overworld#130_70_20.front", "North tower"),
+            ("signs/quest/quest#intro#10.front", "Beware"),
+            ("signs/the_nether#-10_40_5.front", "Turn back"),
+            ("displays/overworld#3_66_2.text", "Choose a door"),
+            ("commands/overworld#6_64_2.say", "The cart is leaving, @p!"),
+            ("commands/overworld#4_64_3.tellraw", "Closed today"),
+            (
+                "commands/overworld#8_64_3.tellraw",
+                "Take the \"key\"\nand go"
+            ),
+            ("functions/extra/extra#bell#1.actionbar", "The bell rings"),
+            (
+                "functions/quest/quest#intro#2.tellraw",
+                "The gates are open"
+            ),
+            (
+                "functions/quest/quest#intro#3.subtitle.styled",
+                "Find the <2>Golden Key"
+            ),
+            ("functions/quest/quest#intro#4.bossbar", "The Second Siege"),
+            ("functions/quest/quest#intro#5.objective", "Times Fallen"),
+            ("functions/quest/quest#intro#6.prefix", "[Crimson]"),
+            ("functions/quest/quest#intro#7.tell", "You are late"),
+            ("functions/quest/quest#intro#9.tellraw", "Welcome, $(name)!"),
+            ("functions/quest/quest#intro#13.say", "Mira is here"),
+            ("advancements/quest/quest#gate.title", "Open Sesame"),
+            ("advancements/quest/quest#gate.description", "Open the gate"),
+            ("level#objective.gold.name", "Gold Found"),
+            ("level#objective.lives.name", "Lives"),
+            ("level#team.red.name", "Red Team"),
+            ("level#team.red.prefix", "[Red]"),
+            ("level#level.name", "§lOld Castle"),
+            ("level#bossbar.castle_siege.name", "The Siege"),
+            ("storage#castle.lines.first.text", "The storm is near"),
+            (
+                "resources.zip!/assets/quest/lang/en_us.json#quest.done",
+                "Quest complete"
+            ),
+        ]
+    );
+    let map = scan.map.unwrap();
+    assert_eq!(
+        (
+            map.name.as_str(),
+            map.release.as_deref(),
+            map.regions,
+            map.chunks
         ),
-        named(8, "CustomName", string(keeper)),
-        named(5, "view_range", 0x7fc0_4242u32.to_be_bytes().to_vec()),
-    ]);
-    let mob = compound(&[
-        named(8, "id", string("minecraft:zombie")),
-        named(8, "CustomName", string("Lookalike")),
-        named(9, "Passengers", list(10, &[displayed, text])),
-    ]);
-    root(&compound(&[
-        named(3, "DataVersion", int(4325)),
-        named(9, "Entities", list(10, &[mob])),
-    ]))
+        ("Old Castle", Some("1.20.1"), 3, 5)
+    );
+    assert_eq!(map.sources["signs"], 5);
+    assert_eq!(map.sources["item_names"], 8);
+    assert_eq!((map.unreadable.chunks(), map.left.len()), (0, 0));
 }
 
-fn untouched() -> Vec<u8> {
-    root(&compound(&[named(
-        8,
-        "text",
-        string("Not an actual entity"),
-    )]))
+#[test]
+fn every_source_of_a_1_21_map_becomes_a_row() {
+    let world = vault();
+    let scan = scan(&world.root);
+    assert_eq!(
+        listed(&rows(&scan)),
+        [
+            ("names#container.lost_property", "Lost Property"),
+            ("names#item.old_lamp", "Old Lamp"),
+            ("names#item.torn_page", "Torn Page"),
+            ("names#item.vault_key.compared", "Vault Key"),
+            ("names#item.vault_map", "Vault Map"),
+            ("items#vault_key.lore", "For the vault\nKeep it dry"),
+            ("books#field_notes.title", "Field Notes"),
+            ("books#field_notes.page.1", "Day one"),
+            ("books#field_notes.page.2.styled", "Day two<2> and three"),
+            ("signs/overworld#3_64_3.front", "Mind the\ngap"),
+            ("signs/overworld#4_64_3.hanging_front", "Inn"),
+            ("displays/overworld#3_66_2.text.styled", "Floor <2>Two"),
+            ("commands/overworld#4_64_3.say", "Come in"),
+            ("commands/overworld#8_64_3.title", "You may enter"),
+            ("commands/overworld#9_64_3.dialog.title", "Gate keeper"),
+            (
+                "commands/overworld#9_64_3.dialog.body.1.contents",
+                "Who goes there?"
+            ),
+            ("commands/overworld#9_64_3.dialog.action.label", "Leave"),
+            (
+                "commands/overworld#9_64_3.dialog.action.action.say",
+                "Goodbye"
+            ),
+            (
+                "functions/vault/vault#start#1.tellraw.styled",
+                "The vault <2>is open<3>!"
+            ),
+            ("functions/vault/vault#start#2.say", "Hello"),
+            (
+                "functions/vault/vault#start#3.tellraw",
+                "Room $(room) is next"
+            ),
+            ("functions/vault/vault#start#3.tellraw.hover", "Go there"),
+            ("dialogs/vault/vault#rules.title", "House rules"),
+            ("dialogs/vault/vault#rules.body.contents", "No running."),
+            ("dialogs/vault/vault#rules.yes.label", "Agree"),
+            ("dialogs/vault/vault#rules.no.label", "Refuse"),
+            ("dialogs/vault/vault#rules.no.tooltip", "You can't stay"),
+            (
+                "descriptions/vault/vault#theme.description",
+                "Song of the Vault"
+            ),
+            ("level#objective.keys.name", "Keys Found"),
+            ("level#objective.keys.score", "many"),
+        ]
+    );
+    // A function passes her name on, and nothing says what for.
+    let left = scan.map.unwrap().left;
+    assert_eq!(
+        left.iter()
+            .map(|left| (left.text.as_str(), left.reason))
+            .collect::<Vec<_>>(),
+        [("Rina", Reason::Stored)]
+    );
 }
 
-fn pick(scan: &super::WorldScan, source: &str, text: &str) -> WorldChange {
-    let field = scan
-        .fields
-        .iter()
-        .find(|field| field.source == source)
-        .unwrap_or_else(|| panic!("missing {source}"));
-    WorldChange {
-        id: field.id.clone(),
-        text: text.into(),
+/// The texts of a map, without the keys they are listed by.
+fn texts(path: &Path) -> Vec<String> {
+    let mut texts: Vec<String> = rows(&scan(path))
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+    texts.sort();
+    texts
+}
+
+#[test]
+fn a_copy_without_translations_is_the_same_save() {
+    for world in [castle(), vault()] {
+        // A language file is added even when its text stays the same.
+        let own = |key: &str, text: &str| (key != "quest.done").then(|| text.to_owned());
+        let same = copy_to(&world.root, &world.out, "same", own);
+        assert_eq!((same.changed, same.translated), (0, 0));
+        assert_eq!(files_below(&world.root), files_below(&same.path));
+        let none = copy_to(&world.root, &world.out, "none", |_, _| None);
+        assert_eq!(files_below(&world.root), files_below(&none.path));
+        assert!(same.refused.is_empty() && none.refused.is_empty());
+        let time = |path: &Path| {
+            std::fs::metadata(path.join(TERRAIN))
+                .unwrap()
+                .modified()
+                .unwrap()
+        };
+        assert_eq!(time(&world.root), time(&same.path));
+    }
+    // Folders without files are part of a save too.
+    let world = castle();
+    let copy = copy_to(&world.root, &world.out, "copy", |_, _| None);
+    assert!(copy.path.join("advancements").is_dir());
+}
+
+#[test]
+fn a_translated_copy_has_every_text_and_nothing_else_changed() {
+    for world in [castle(), vault()] {
+        let before = files_below(&world.root);
+        let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(loud(text)));
+        assert_eq!(
+            files_below(&world.root),
+            before,
+            "the source stays as it was"
+        );
+        assert!(copy.refused.is_empty(), "{:?}", copy.refused);
+        assert!(copy.left.iter().all(|left| left.reason == Reason::Stored));
+
+        let mut expected: Vec<String> = texts(&world.root).iter().map(|text| loud(text)).collect();
+        expected.sort();
+        let mut found = texts(&copy.path);
+        // The world's pack keeps its English beside the new Korean.
+        if let Some(english) = found.iter_mut().find(|text| *text == "Quest complete") {
+            *english = loud(english);
+        }
+        found.sort();
+        assert_eq!(found, expected);
+
+        let after: BTreeMap<_, _> = files_below(&copy.path).into_iter().collect();
+        for (path, bytes) in &before {
+            let same = after[path] == *bytes;
+            let opaque = ["icon.png", "session.lock", "pack.mcmeta", "poi/r.0.0.mca"]
+                .iter()
+                .any(|name| path.ends_with(name));
+            assert!(same || !opaque, "{path} changed");
+        }
     }
 }
 
 #[test]
-fn scoped_scan_and_byte_exact_world_copy() {
-    let world = World::sample();
-    let reviewed = scan(&world.source).unwrap();
-    assert_eq!((reviewed.regions, reviewed.chunks), (4, 8));
-    let mut found: Vec<_> = reviewed
-        .fields
-        .iter()
-        .map(|field| field.source.as_str())
-        .collect();
-    found.sort_unstable();
+fn only_the_chunks_with_text_are_written_again() {
+    let world = castle();
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(loud(text)));
+    let before = world.read(TERRAIN);
+    let after = std::fs::read(copy.path.join(TERRAIN)).unwrap();
+    assert_eq!(sectors(&before, 1), sectors(&after, 1));
+    // The timestamps, the locations and each record's compression.
     assert_eq!(
-        found,
-        [
-            " direction",
-            "Back",
-            "Compass",
-            "Exit",
-            "First",
-            "Journal",
-            "Keeper",
-            "North",
-            "Old page",
-            "Rare",
-            "Shop",
-            "South",
-            "Treasure Map",
-            "Turn",
-            "West"
-        ]
+        before[sample::SECTOR..2 * sample::SECTOR],
+        after[sample::SECTOR..2 * sample::SECTOR]
     );
-    assert_eq!(
-        reviewed
-            .unsupported
-            .iter()
-            .map(|c| (c.compression, c.external, c.count))
-            .collect::<Vec<_>>(),
-        [(2, true, 1), (4, false, 1)]
-    );
-    let terrain_before = fs::read(world.source.join(TERRAIN)).unwrap();
-    let old_before = fs::read(world.source.join(OLD)).unwrap();
-    let entity_before = fs::read(world.source.join(ENTITY)).unwrap();
-    let copy = copy_reviewed(
-        &world.source,
-        &reviewed.digest,
-        &world.output,
-        &[
-            pick(&reviewed, "Exit", "출구"),
-            pick(&reviewed, "West", "서쪽"),
-            pick(&reviewed, "Shop", "상"),
-            pick(&reviewed, "Rare", "희귀"),
-            pick(&reviewed, "Journal", "일지"),
-            pick(&reviewed, "First", "첫 번째"),
-            pick(&reviewed, "Compass", "나침반"),
-            pick(&reviewed, "Keeper", "관리인"),
-        ],
+    assert_eq!((sectors(&after, 0)[4], sectors(&after, 40)[4]), (2, 4));
+    let source = chunk_text(&before, 0);
+    let mut expected = source.clone();
+    for (from, to) in [
+        ("Welcome to", "WELCOME TO"),
+        ("the old\\\"}", "THE OLD\\\"}"),
+        ("\\\"castle\\\"", "\\\"CASTLE\\\""),
+        ("\\\"Shop\\\"", "\\\"SHOP\\\""),
+        ("Closed today", "CLOSED TODAY"),
+        ("Old Diary", "OLD DIARY"),
+        ("Day one.\\\\nIt rained.", "DAY ONE.\\\\nIT RAINED."),
+        ("Day two", "DAY TWO"),
+        ("The gate was shut.", "THE GATE WAS SHUT."),
+        ("Supply Chest", "SUPPLY CHEST"),
+        ("Opens the gate", "OPENS THE GATE"),
+        ("of the old castle", "OF THE OLD CASTLE"),
+        ("Write your name here", "WRITE YOUR NAME HERE"),
+        ("Torn Map", "TORN MAP"),
+        ("Golden Key", "GOLDEN KEY"),
+        ("Gave GOLDEN KEY", "Gave Golden Key"),
+        ("Old Guide", "OLD GUIDE"),
+        ("Take the", "TAKE THE"),
+        ("key\\\\\\\"\\\\nand go", "KEY\\\\\\\"\\\\nAND GO"),
+        ("Gate Keeper", "GATE KEEPER"),
+    ] {
+        assert!(expected.contains(from), "{from}");
+        expected = expected.replace(from, to);
+    }
+    assert_eq!(chunk_text(&after, 0), expected);
+}
+
+/// One word for each test name, so a mix-up shows.
+fn korean(_: &str, text: &str) -> Option<String> {
+    Some(
+        match text {
+            "Golden Key" => "황금 열쇠",
+            "Old Guide" => "늙은 \"안내자\"",
+            "Vault Key" => "금고 열쇠",
+            "Take the \"key\"\nand go" => "\"열쇠\"를\n가져가",
+            _ => return None,
+        }
+        .to_owned(),
     )
-    .unwrap();
-    assert_eq!(copy, world.output.canonicalize().unwrap().join("demo-moru"));
-    let terrain_after = fs::read(copy.join(TERRAIN)).unwrap();
-    let old_after = fs::read(copy.join(OLD)).unwrap();
-    let entity_after = fs::read(copy.join(ENTITY)).unwrap();
+}
+
+#[test]
+fn a_name_changes_in_every_command_trade_and_test_that_compares_it() {
+    let world = castle();
+    let copy = copy_to(&world.root, &world.out, "copy", korean);
+    let count = |text: &str, name: &str| text.matches(name).count();
+    let terrain = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
+    // The chest's key, `give` and `clear`; the log of a command stays.
     assert_eq!(
-        payload(&terrain_after, 0),
-        (3, terrain("출구", "Turn", "서쪽"))
+        (count(&terrain, "황금 열쇠"), count(&terrain, "Golden Key")),
+        (3, 1)
     );
-    assert_eq!(payload(&old_after, 0), (1, legacy("상", "희귀", "일지")));
+    assert!(terrain.contains(r#"\"text\":\"Gave Golden Key\""#));
+    assert!(
+        terrain.contains(r#"name=\"늙은 \\\"안내자\\\"\"]"#),
+        "{terrain}"
+    );
+    assert!(
+        terrain.contains(r#"<늙은 \\\"안내자\\\"> \\\"열쇠\\\"를\\n가져가"#),
+        "{terrain}"
+    );
+    let entities = chunk_text(&std::fs::read(copy.path.join(ENTITIES)).unwrap(), 0);
     assert_eq!(
-        payload(&entity_after, 0),
-        (2, entities("첫 번째", "나침반", "관리인"))
+        (
+            count(&entities, "황금 열쇠"),
+            count(&entities, "Golden Key")
+        ),
+        (1, 0)
     );
-    assert_eq!(sectors(&entity_before, 1000), sectors(&entity_after, 1000));
-    for slot in 1..=3 {
+    assert!(
+        entities.contains(r#"CustomName:"{\"text\":\"늙은 \\\"안내자\\\"\"}""#),
+        "{entities}"
+    );
+    let level = gzipped_text(&std::fs::read(copy.path.join("level.dat")).unwrap());
+    assert!(level.contains("황금 열쇠") && !level.contains("Golden Key"));
+    let read = |path: &str| {
+        std::fs::read_to_string(copy.path.join("datapacks/quest/data/quest").join(path)).unwrap()
+    };
+    let advancement = read("advancements/gate.json");
+    assert_eq!(
+        (
+            count(&advancement, "황금 열쇠"),
+            count(&advancement, "Golden Key")
+        ),
+        (2, 0)
+    );
+    let intro = read("functions/intro.mcfunction");
+    assert!(intro.contains(
+        r#"entity @e[type=villager,name="늙은 \"안내자\"",limit=1] CustomName set value '{"text":"늙은 \\"안내자\\""}'"#
+    ), "{intro}");
+    // Who holds a score is no name, whatever it reads.
+    assert!(intro.contains(r"scoreboard players set Golden\ Key gold 3"));
+    let scores = gzipped_text(&std::fs::read(copy.path.join("data/scoreboard.dat")).unwrap());
+    assert!(scores.contains(r#"{Name:"Golden Key",Objective:"gold""#));
+
+    let world = vault();
+    let copy = copy_to(&world.root, &world.out, "copy", korean);
+    let terrain = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
+    assert_eq!(
+        (count(&terrain, "금고 열쇠"), count(&terrain, "Vault Key")),
+        (3, 0)
+    );
+    assert!(terrain.contains(r#"{quest:"vault_key"}"#));
+    let predicate = "datapacks/vault/data/vault/predicate/has_key.json";
+    let predicate = std::fs::read_to_string(copy.path.join(predicate)).unwrap();
+    assert!(predicate.contains(r#""minecraft:custom_name":{"text":"금고 열쇠","color":"gold"}"#));
+}
+
+/// A map of one chunk with these block entities, and one function.
+fn small(version: i32, release: &str, blocks: &str, function: &str) -> World {
+    let world = World::new(version, release, "");
+    world.region(
+        TERRAIN,
+        &[(
+            0,
+            2,
+            &format!("{{DataVersion:{version},block_entities:[{blocks}]}}"),
+        )],
+    );
+    world.file("datapacks/p/data/p/functions/f.mcfunction", function);
+    world
+}
+
+fn left(world: &World) -> Vec<(String, Reason)> {
+    scan(&world.root)
+        .map
+        .unwrap()
+        .left
+        .into_iter()
+        .map(|left| (left.text, left.reason))
+        .collect()
+}
+
+#[test]
+fn a_name_stays_everywhere_when_one_place_cant_follow() {
+    let chest = |name: &str| {
+        format!(
+            r#"{{id:"minecraft:chest",x:1,y:1,z:1,Items:[{{Slot:0b,id:"minecraft:paper",Count:1b,tag:{{display:{{Name:'{{"text":"{name}"}}'}}}}}}]}}"#
+        )
+    };
+    for (function, reason) in [
+        // The value is put in when the function runs.
+        (
+            "$execute if entity @s[nbt={Item:{tag:{display:{Name:'{\"text\":\"Pass\"}'}},id:$(id)}}] run say hi",
+            Reason::UnreadCommand,
+        ),
+        ("function p:check {name:\"Pass\"}", Reason::Stored),
+        (
+            "data modify storage p:x wanted set value '{\"text\":\"Pass\"}'\ndata modify storage p:x plain set value \"Pass\"",
+            Reason::Stored,
+        ),
+        (
+            "say who has it, @a[nbt={Inventory:[{tag:{display:{Name:'{\"text\":\"Pass\"}'}}}]}]?",
+            Reason::UnreadCommand,
+        ),
+        ("some_mod:check \"Pass", Reason::UnreadCommand),
+    ] {
+        let world = small(3465, "1.20.1", &chest("Pass"), function);
+        let scan = scan(&world.root);
+        assert!(
+            !rows(&scan).iter().any(|(_, text)| text == "Pass"),
+            "{function}"
+        );
+        assert_eq!(left(&world), [("Pass".to_owned(), reason)], "{function}");
+    }
+    // Only the same words count: a passport is no pass.
+    let world = small(
+        3465,
+        "1.20.1",
+        &chest("Pass"),
+        "function p:check {name:\"Passport\"}",
+    );
+    assert_eq!(left(&world), []);
+
+    // The resource pack draws it by name.
+    let world = small(3465, "1.20.1", &chest("Royal Pass"), "");
+    world.file(
+        "resources.zip",
+        zipped(&[(
+            "assets/minecraft/optifine/cit/pass.properties",
+            b"type=item\nitems=paper\nnbt.display.Name=ipattern:*royal pass*\n",
+        )]),
+    );
+    assert_eq!(left(&world), [("Royal Pass".to_owned(), Reason::Texture)]);
+
+    // A chunk this version of moru can't read could hold the other one.
+    let world = small(
+        3465,
+        "1.20.1",
+        &chest("Pass"),
+        "clear @p paper{display:{Name:'{\"text\":\"Pass\"}'}}",
+    );
+    assert_eq!(left(&world), []);
+    world.region("region/r.1.0.mca", &[(3, 127, "{}")]);
+    assert_eq!(left(&world), [("Pass".to_owned(), Reason::UnreadChunks)]);
+    assert_eq!(
+        scan(&world.root).map.unwrap().unreadable.compressions,
+        BTreeMap::from([(127, 1)])
+    );
+}
+
+#[test]
+fn selectors_only_follow_where_they_can_hold_another_language() {
+    let guide = r#"{id:"minecraft:mob_spawner",x:1,y:1,z:1,SpawnData:{id:"minecraft:villager",CustomName:"Guide"}}"#;
+    // Java 1.12's selectors take letters, digits and underscores only.
+    let world = small(
+        1343,
+        "1.12.2",
+        guide,
+        "execute @e[name=Guide] ~ ~ ~ say Hello there",
+    );
+    assert_eq!(left(&world), [("Guide".to_owned(), Reason::Command)]);
+    let named: Vec<_> = rows(&scan(&world.root))
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(named, ["Hello there"]);
+    // `testfor` compares NBT, which holds anything.
+    let world = small(
+        1343,
+        "1.12.2",
+        guide,
+        "testfor @e[type=villager] {CustomName:\"Guide\"}",
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, _| {
+        Some("안내자".to_owned())
+    });
+    let function = copy.path.join("datapacks/p/data/p/functions/f.mcfunction");
+    assert_eq!(
+        std::fs::read_to_string(function).unwrap(),
+        "testfor @e[type=villager] {CustomName:\"안내자\"}"
+    );
+
+    // Players keep their own names, and a negated test is still one.
+    let mob = r#"{id:"minecraft:spawner",x:1,y:1,z:1,SpawnData:{entity:{id:"minecraft:villager",CustomName:'{"text":"Guide"}'}}}"#;
+    let world = small(
+        3465,
+        "1.20.1",
+        mob,
+        "kill @e[type=villager,name=!Guide]\nsay hi\ntag @a[name=Guide] add x\ntellraw @a {\"selector\":\"@e[name=Guide]\"}",
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        (text == "Guide").then(|| "안내자".to_owned())
+    });
+    let function = copy.path.join("datapacks/p/data/p/functions/f.mcfunction");
+    assert_eq!(
+        std::fs::read_to_string(function).unwrap(),
+        "kill @e[type=villager,name=!\"안내자\"]\nsay hi\ntag @a[name=Guide] add x\ntellraw @a {\"selector\":\"@e[name=\\\"안내자\\\"]\"}"
+    );
+}
+
+#[test]
+fn names_a_command_tells_apart_never_get_one_translation() {
+    let item = |slot: u8, name: &str| {
+        format!(
+            r#"{{Slot:{slot}b,id:"minecraft:paper",Count:1b,tag:{{display:{{Name:'{{"text":"{name}"}}'}}}}}}"#
+        )
+    };
+    let chest = format!(
+        r#"{{id:"minecraft:chest",x:1,y:1,z:1,Items:[{},{},{},{}]}}"#,
+        item(0, "Red Key"),
+        item(1, "Crimson Key"),
+        item(2, "Bread"),
+        item(3, "Loaf"),
+    );
+    let world = small(
+        3465,
+        "1.20.1",
+        &chest,
+        "clear @p paper{display:{Name:'{\"text\":\"Red Key\"}'}}",
+    );
+    let translation = |_: &str, text: &str| {
+        Some(
+            if text.ends_with("Key") {
+                "빨간 열쇠"
+            } else {
+                "빵"
+            }
+            .to_owned(),
+        )
+    };
+    let copy = copy_to(&world.root, &world.out, "copy", translation);
+    let terrain = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
+    assert!(terrain.contains("Red Key") && terrain.contains("Crimson Key"));
+    // Nothing tells these two apart, so they may share a word.
+    assert_eq!(terrain.matches('빵').count(), 2);
+    let same_name = super::Refusal::SameName;
+    assert_eq!(
+        refused(&copy),
+        ["item.crimson_key", "item.red_key.compared"].map(|key| (key, same_name.to_string()))
+    );
+
+    // The job sees it too, by the names' own rows.
+    let scan = scan(&world.root);
+    let pair = scan.all_translation_pairs().next().unwrap();
+    let names = scan.source_entries(pair).unwrap();
+    let texts: Entries = names
+        .iter()
+        .map(|(key, text)| (key.clone(), translation(key, text).unwrap()))
+        .collect();
+    assert_eq!(
+        super::conflicts(&pair.source_path, pairs(&names), |key| texts
+            .get(key)
+            .map(String::as_str)),
+        ["item.crimson_key", "item.red_key.compared"].map(|key| (key, same_name))
+    );
+}
+
+/// What `translation` makes of a function in a save of `version`.
+fn function_with(
+    version: i32,
+    source: &str,
+    translation: impl Fn(&str, &str) -> Option<String>,
+) -> String {
+    let world = small(version, "1", "", source);
+    let copy = copy_to(&world.root, &world.out, "copy", translation);
+    std::fs::read_to_string(copy.path.join("datapacks/p/data/p/functions/f.mcfunction")).unwrap()
+}
+
+#[test]
+fn every_layer_of_escapes_is_kept() {
+    let said = |_: &str, text: &str| {
+        let score = if text.contains("%1$s") { "%1$s" } else { "" };
+        Some(format!("그는 \"네\"라고 \\ 했다{score}"))
+    };
+    for (version, source, expected) in [
+        (
+            3465,
+            r#"tellraw @a {"text":"He said \"yes\""}"#,
+            r#"tellraw @a {"text":"그는 \"네\"라고 \\ 했다"}"#,
+        ),
+        // JSON in SNBT, in either quote.
+        (
+            3465,
+            r#"summon pig ~ ~ ~ {CustomName:'{"text":"It\u0027s \\"Bob\\""}'}"#,
+            r#"summon pig ~ ~ ~ {CustomName:'{"text":"그는 \\"네\\"라고 \\\\ 했다"}'}"#,
+        ),
+        (
+            3465,
+            r#"summon pig ~ ~ ~ {CustomName:"{\"text\":\"Bob\",\"color\":\"\u0072ed\"}"}"#,
+            r#"summon pig ~ ~ ~ {CustomName:"{\"text\":\"그는 \\\"네\\\"라고 \\\\ 했다\",\"color\":\"\u0072ed\"}"}"#,
+        ),
+        // A command in a component in SNBT.
+        (
+            3465,
+            r#"setblock 1 2 3 oak_sign{front_text:{messages:['{"text":"","clickEvent":{"action":"run_command","value":"tellraw @s \\"Hey\\""}}','""','""','""']}}"#,
+            r#"setblock 1 2 3 oak_sign{front_text:{messages:['{"text":"","clickEvent":{"action":"run_command","value":"tellraw @s \\"그는 \\\\\\"네\\\\\\"라고 \\\\\\\\ 했다\\""}}','""','""','""']}}"#,
+        ),
+        // SNBT since 1.21.5, a bare word included.
+        (
+            4440,
+            r#"give @s paper[custom_name={text:Letter,color:'\x72ed'}]"#,
+            r#"give @s paper[custom_name={text:'그는 "네"라고 \\ 했다',color:'\x72ed'}]"#,
+        ),
+        // A line of dialogue in a macro keeps its argument.
+        (
+            4440,
+            r#"$execute as $(who) run tellraw @a ["",{text:"<Bob> Hi"},{"score":{"name":"$(who)","objective":"x"}}]"#,
+            r#"$execute as $(who) run tellraw @a ["",{text:"<그는 \"네\"라고 \\ 했다> 그는 \"네\"라고 \\ 했다"},{"score":{"name":"$(who)","objective":"x"}}]"#,
+        ),
+    ] {
+        assert_eq!(function_with(version, source, said), expected, "{source}");
         assert_eq!(
-            sectors(&terrain_before, slot),
-            sectors(&terrain_after, slot)
+            function_with(version, source, |_, text| Some(text.to_owned())),
+            source
         );
     }
-    assert_eq!(&terrain_before[..2 * SECTOR], &terrain_after[..2 * SECTOR]);
+}
+
+#[test]
+fn line_breaks_and_continued_lines_keep_the_file_whole() {
+    let two = |_: &str, _: &str| Some("하나\n둘".to_owned());
+    // JSON writes the break; the lines around stay where they were.
     assert_eq!(
-        terrain_before,
-        fs::read(world.source.join(TERRAIN)).unwrap()
+        function_with(
+            3465,
+            "\u{feff}# x\r\n\ttellraw @a {\"text\":\"One\\nTwo\"}\r\nkill @e[type=pig]\r\n",
+            two
+        ),
+        "\u{feff}# x\r\n\ttellraw @a {\"text\":\"하나\\n둘\"}\r\nkill @e[type=pig]\r\n"
     );
-    assert_eq!(old_before, fs::read(world.source.join(OLD)).unwrap());
-    assert_eq!(entity_before, fs::read(world.source.join(ENTITY)).unwrap());
-    for path in [
-        PLAYER,
-        COMMANDS,
-        EXTERNAL,
-        UNCHANGED,
-        "level.dat",
-        "session.lock",
-        "data/other.dat",
+    // Before 1.21.5 SNBT has no spelling for it, so the text stays.
+    let give = "give @s written_book{title:\"T\",author:\"A\",pages:['{\"text\":\"One\"}']}";
+    assert!(function_with(3465, give, two).contains(r#"{"text":"하나\\n둘"}"#));
+    assert_eq!(function_with(3465, "say One", two), "say One");
+    // A command over several lines is one command.
+    let source = "give @s paper{display:{Name:'{\"text\":\\\n    \"Long \\\n    Letter\"}'}} \\\n    2\nsay ok";
+    let long = |_: &str, text: &str| (text == "Long Letter").then(|| "긴 편지".to_owned());
+    assert_eq!(
+        function_with(3465, source, long),
+        "give @s paper{display:{Name:'{\"text\":\\\n    \"긴 편지\"\\\n    }'}} \\\n    2\nsay ok"
+    );
+}
+
+#[test]
+fn chat_commands_keep_their_selectors_and_stay_on_one_line() {
+    let world = small(3465, "1.20.1", "", "say Run, @p! @a[distance=..5] saw you");
+    for (text, fits) in [
+        ("@p, 뛰어! @a[distance=..5]가 봤어", true),
+        ("뛰어, @p!", false),
+        ("뛰어, @p! @a가 봤어", false),
+        ("@p, 뛰어!\n@a[distance=..5]가 봤어", false),
+    ] {
+        let copy = copy_to(
+            &world.root,
+            &world.out,
+            text.split('\n').next().unwrap(),
+            |_, _| Some(text.to_owned()),
+        );
+        let function = copy.path.join("datapacks/p/data/p/functions/f.mcfunction");
+        let expected = if fits {
+            text
+        } else {
+            "Run, @p! @a[distance=..5] saw you"
+        };
+        assert_eq!(
+            std::fs::read_to_string(function).unwrap(),
+            format!("say {expected}")
+        );
+        assert_eq!(copy.refused.is_empty(), fits, "{text}");
+        assert_eq!(
+            super::refusal(
+                "level.dat!/functions/p/p",
+                "f#1.say",
+                "Run, @p! @a[distance=..5] saw you",
+                text
+            )
+            .is_none(),
+            fits
+        );
+    }
+}
+
+fn sign(lines: [&str; 4]) -> String {
+    let lines = lines
+        .map(|line| format!("'{{\"text\":\"{line}\"}}'"))
+        .join(",");
+    format!(r#"{{id:"minecraft:sign",x:1,y:1,z:1,front_text:{{messages:[{lines}]}}}}"#)
+}
+
+/// The lines of the copy's first sign, and why its row was refused.
+fn sign_with(lines: [&str; 4], translation: &str) -> (Vec<String>, Vec<String>) {
+    let world = small(3465, "1.20.1", &sign(lines), "");
+    let copy = copy_to(&world.root, &world.out, "copy", |_, _| {
+        Some(translation.to_owned())
+    });
+    let text = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
+    let lines = text
+        .split("\\\"text\\\":\\\"")
+        .skip(1)
+        .map(|rest| rest.split("\\\"").next().unwrap().to_owned())
+        .collect();
+    let why = refused(&copy).into_iter().map(|(_, why)| why).collect();
+    (lines, why)
+}
+
+#[test]
+fn a_sign_is_one_sentence_broken_to_fit_its_board() {
+    // Line for line while it fits.
+    assert_eq!(
+        sign_with(["Welcome to", "the castle", "", ""], "성에 온 걸\n환영해요").0,
+        ["성에 온 걸", "환영해요", "", ""]
+    );
+    // Broken anew when it doesn't, over the free lines too.
+    assert_eq!(
+        sign_with(
+            ["", "Beware of", "the dragon", ""],
+            "성 안에 사는 무서운 용을\n언제나 조심하세요 모두"
+        )
+        .0,
+        ["", "성 안에 사는 무서운", "용을 언제나", "조심하세요 모두"]
+    );
+    // A rule drawn around it stays around it.
+    assert_eq!(
+        sign_with(
+            ["=======", "Keep out", "", "======="],
+            "=======\n절대로 들어오지\n마세요 여러분\n======="
+        )
+        .0,
+        ["=======", "절대로 들어오지", "마세요 여러분", "======="]
+    );
+    // Inside a Korean word only when the words don't fit otherwise.
+    assert_eq!(
+        sign_with(
+            ["=====", "Keep out", "please", "====="],
+            "=====\n절대로 이 안에\n들어오지 마세요 여러분\n====="
+        )
+        .0,
+        [
+            "=====",
+            "절대로 이 안에 들어",
+            "오지 마세요 여러분",
+            "====="
+        ]
+    );
+    // Never cut: too long for four lines leaves the source, with the reason.
+    let long = "이 표지판에는 도저히 다 들어갈 수 없을 만큼 긴 글이 적혀 있어요";
+    let (lines, refused) = sign_with(["Read me", "", "", ""], &long.repeat(2));
+    assert_eq!(lines, ["Read me", "", "", ""]);
+    let reason = super::Refusal::SignTooLong;
+    assert_eq!(refused, [reason.to_string()]);
+    let row = ("level.dat!/signs/overworld", "1_1_1.front");
+    assert_eq!(
+        super::refusal(row.0, row.1, "Read me", &long.repeat(2)),
+        Some(reason)
+    );
+    assert_eq!(super::refusal(row.0, row.1, "Read me", "읽어 보세요"), None);
+    // A hanging sign has two thirds of the room.
+    let line = "여기는 여관입니다";
+    assert_eq!(
+        super::refusal(row.0, "1_1_1.front", "Inn", &line.repeat(4)),
+        None
+    );
+    assert_eq!(
+        super::refusal(row.0, "1_1_1.hanging_front", "Inn", &line.repeat(4)),
+        Some(super::Refusal::HangingSignTooLong)
+    );
+}
+
+#[test]
+fn a_signs_room_depends_on_its_letters_and_its_age() {
+    let signs = "level.dat!/signs/overworld";
+    let too_long = Some(super::Refusal::SignTooLong);
+    // Forty syllables fill a sign, and a bold one holds fewer.
+    let world = small(
+        3465,
+        "1.20.1",
+        r#"{id:"minecraft:sign",x:1,y:1,z:1,front_text:{messages:['""','["",{"text":"Keep out","bold":"true"}]','""','""']}}"#,
+        "",
+    );
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [("signs/overworld#1_1_1.bold_front", "Keep out")]
+    );
+    let forty = "가나다라마바사아자차".repeat(4);
+    assert_eq!(
+        super::refusal(signs, "1_1_1.front", "Keep out", &forty),
+        None
+    );
+    assert_eq!(
+        super::refusal(signs, "1_1_1.bold_front", "Keep out", &forty),
+        too_long
+    );
+
+    // Java 1.7 cut a line after 15 characters, however narrow they are.
+    let old = |version| {
+        small(
+            version,
+            "1.7.10",
+            r#"{id:"Sign",x:1,y:1,z:1,Text1:"To the hill",Text2:"",Text3:"",Text4:""}"#,
+            "",
+        )
+    };
+    let line = "Till it is still, little Bill";
+    let world = old(0);
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [("signs/overworld#1_1_1.old_front", "To the hill")]
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, _| {
+        Some(line.to_owned())
+    });
+    let text = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
+    assert!(
+        text.contains(r#"Text1:"Till it is",Text2:"still, little",Text3:"Bill",Text4:"""#),
+        "{text}"
+    );
+    // A chunk from then in a world a newer game plays has the usual room.
+    let world = old(3465);
+    let copy = copy_to(&world.root, &world.out, "copy", |_, _| {
+        Some(line.to_owned())
+    });
+    let text = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
+    assert!(
+        text.contains(r#"Text1:"Till it is still, little",Text2:"Bill""#),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_message_in_pieces_is_one_text_with_marks_where_they_meet() {
+    for (source, text, translation, expected) in [
+        // Words move between the pieces, and a piece can end up empty.
+        (
+            r#"["",{"text":"Adjust "},{"text":"Voice Acting ","color":"gold"},"in ",{"text":"Music","color":"gold"}," now"]"#,
+            "Adjust <2>Voice Acting <3>in <4>Music<5> now",
+            "<2>성우 음량<3>을 <4>음악<5>에서 지금 조정하세요",
+            r#"["",{"text":""},{"text":"성우 음량","color":"gold"},"을 ",{"text":"음악","color":"gold"},"에서 지금 조정하세요"]"#,
+        ),
+        // A value has room for words where the source has some.
+        (
+            r#"["You have ",{"score":{"name":"@s","objective":"gold"}}," coins"]"#,
+            "You have %1$s coins",
+            "코인 %1$s개가 있어요",
+            r#"["코인 ",{"score":{"name":"@s","objective":"gold"}},"개가 있어요"]"#,
+        ),
+        (
+            r#"["",{"selector":"@s"}," joined"]"#,
+            "<1>%1$s joined",
+            "<1>Se unió %1$s",
+            r#"["Se unió ",{"selector":"@s"},""]"#,
+        ),
+        // What is clicked keeps its words, and white space around it all stays.
+        (
+            r#"["  Click ",{"text":"here","clickEvent":{"action":"open_url","value":"https://a.b"}}," to vote \n"]"#,
+            "Click <click:2>here<3> to vote",
+            "투표하려면 <click:2>여기<3>를 누르세요",
+            r#"["  투표하려면 ",{"text":"여기","clickEvent":{"action":"open_url","value":"https://a.b"}},"를 누르세요 \n"]"#,
+        ),
+        // A letter a colour: no one could translate those one by one.
+        (
+            r##"[{"text":"G","color":"#ff0000"},{"text":"o","color":"#ee0000"},{"text":"l","color":"#dd0000"},{"text":"d","color":"#cc0000"},{"text":" "},{"text":"K"},{"text":"e"},{"text":"y"}]"##,
+            "Gold Key",
+            "황금 열쇠",
+            r##"[{"text":"","color":"#ff0000"},{"text":"황","color":"#ee0000"},{"text":"","color":"#dd0000"},{"text":"금","color":"#cc0000"},{"text":" "},{"text":""},{"text":"열"},{"text":"쇠"}]"##,
+        ),
+    ] {
+        let source = format!("tellraw @a {source}");
+        let world = small(3465, "1.20.1", "", &source);
+        let key = if text.contains(['<', '%']) {
+            "f#1.tellraw.styled"
+        } else {
+            "f#1.tellraw"
+        };
+        assert_eq!(
+            listed(&rows(&scan(&world.root))),
+            [(format!("functions/p/p#{key}").as_str(), text)]
+        );
+        assert_eq!(
+            super::refusal("level.dat!/functions/p/p", key, text, translation),
+            None
+        );
+        let written = function_with(3465, &source, |_, _| Some(translation.to_owned()));
+        assert_eq!(written, format!("tellraw @a {expected}"));
+    }
+    // Words that look like marks keep their place among other ones, and a key
+    // the game doesn't know is a text.
+    for (source, text, translation, expected) in [
+        (
+            r#"["Pick: ",{"text":"<1> Easy ","insertion":"1"},{"text":"<2> Hard"},{"selector":"@s"}]"#,
+            "Pick: <_click:2><1> Easy <_3><2> Hard<_value:1>",
+            "선택: <_click:2><1> 쉬움 <_3><2> 어려움<_value:1>",
+            r#"["선택: ",{"text":"<1> 쉬움 ","insertion":"1"},{"text":"<2> 어려움"},{"selector":"@s"}]"#,
+        ),
+        (
+            r#"{"translate":"Well done, %s!","with":[{"selector":"@s"}]}"#,
+            "Well done, %s!",
+            "%s님, 잘했어요!",
+            r#"{"translate":"%s님, 잘했어요!","with":[{"selector":"@s"}]}"#,
+        ),
+    ] {
+        let source = format!("tellraw @a {source}");
+        let world = small(3465, "1.20.1", "", &source);
+        let rows = rows(&scan(&world.root));
+        let [(row, source_text)] = rows.as_slice() else {
+            panic!("{rows:?}");
+        };
+        assert_eq!(source_text, text);
+        let key = row.strip_prefix("functions/p/p#").unwrap();
+        assert_eq!(
+            super::refusal("level.dat!/functions/p/p", key, text, translation),
+            None
+        );
+        let written = function_with(3465, &source, |_, _| Some(translation.to_owned()));
+        assert_eq!(written, format!("tellraw @a {expected}"));
+    }
+    // Every line of a longer message is a text of its own.
+    let world = small(
+        3465,
+        "1.20.1",
+        "",
+        r#"tellraw @a ["\n","Thanks for playing\n",{"text":"Map by ","color":"gold"},"Mira",{"text":"\n\n"},"Goodbye"]"#,
+    );
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [
+            ("functions/p/p#f#1.tellraw.0001", "Thanks for playing"),
+            ("functions/p/p#f#1.tellraw.0002.styled", "Map by <2>Mira"),
+            ("functions/p/p#f#1.tellraw.0003", "Goodbye"),
+        ]
+    );
+}
+
+#[test]
+fn marks_stay_in_order_and_words_where_there_is_room_for_them() {
+    let refusal = |source: &str, text: &str| {
+        super::refusal(
+            "level.dat!/functions/p/p",
+            "f#1.tellraw.styled",
+            source,
+            text,
+        )
+    };
+    let find = "Find the <2>key<3> in the <4>castle";
+    assert_eq!(refusal(find, "<2>열쇠<3>를 <4>성에서 찾으세요"), None);
+    for wrong in [
+        "<4>성<3>에서 <2>열쇠를 찾으세요",
+        "<2>열쇠를 <3>성에서 찾으세요",
+        "성에서 열쇠를 찾으세요",
+    ] {
+        assert_eq!(refusal(find, wrong), Some(super::Refusal::Order), "{wrong}");
+    }
+    // Words in front of the first mark are the first piece's.
+    assert_eq!(
+        refusal("<click:1>Vote<2> now", "지금 <click:1>투표<2>하세요"),
+        None
+    );
+    assert_eq!(refusal("Coins: %1$s", "코인: %1$s "), None);
+    assert_eq!(
+        refusal("Coins: %1$s", "코인 %1$s개"),
+        Some(super::Refusal::NoPlace)
+    );
+    assert_eq!(
+        refusal("%1$s joined", "Se unió %1$s"),
+        Some(super::Refusal::NoPlace)
+    );
+    assert_eq!(
+        refusal(
+            "Click <click:2>here<3> to vote",
+            "<click:2> <3>눌러서 투표하세요"
+        ),
+        Some(super::Refusal::Event)
+    );
+
+    // On a sign and a page the pieces have the room of all of them.
+    let world = small(
+        3465,
+        "1.20.1",
+        r#"{id:"minecraft:sign",x:1,y:1,z:1,front_text:{messages:['["Press ",{"text":"Start","color":"red"}]','"now"','""','""']}},
+           {id:"minecraft:lectern",x:2,y:1,z:1,Book:{id:"minecraft:written_book",Count:1b,tag:{title:"T",author:"A",pages:['["One",{"text":"Two","bold":true}]']}}}"#,
+        "",
+    );
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [
+            ("books#t.title", "T"),
+            ("books#t.page.1.styled", "One<2>Two"),
+            ("signs/overworld#1_1_1.front.styled", "Press <2>Start\nnow"),
+        ]
+    );
+    let half = "가나다라마바사아자차카타".repeat(8);
+    let long = |key: &str, text: &str| {
+        Some(match key {
+            "1_1_1.front.styled" => "지금 바로 <2>시작 단추를\n눌러요".to_owned(),
+            "t.page.1.styled" => format!("{half}<2>{half}"),
+            _ => text.to_owned(),
+        })
+    };
+    let copy = copy_to(&world.root, &world.out, "long", long);
+    assert_eq!(copy.changed, 0);
+    assert_eq!(
+        refused(&copy),
+        [
+            ("t.page.1.styled", super::Refusal::PageTooLong),
+            ("1_1_1.front.styled", super::Refusal::SignTooLong),
+        ]
+        .map(|(key, why)| (key, why.to_string()))
+    );
+    let copy = copy_to(&world.root, &world.out, "short", |key, _| {
+        Some(
+            if key == "1_1_1.front.styled" {
+                "지금 <2>시작\n눌러요"
+            } else {
+                "하나<2>둘"
+            }
+            .to_owned(),
+        )
+    });
+    let text = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
+    assert!(
+        text.contains(r#"["[\"지금 \",{\"text\":\"시작\",\"color\":\"red\"}]","\"눌러요\""#),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_items_lore_is_one_text_that_keeps_its_lines() {
+    let lore = r#"'""','{"text":"9 Sharp Damage"}','""','{"text":"  Forged when the old king,"}','{"text":"  long dead, was young"}'"#;
+    let item = |lore: &str| {
+        format!(
+            r#"{{id:"minecraft:chest",x:1,y:1,z:1,Items:[{{Slot:0b,id:"minecraft:stick",Count:1b,tag:{{display:{{Lore:[{lore}]}}}}}}]}}"#
+        )
+    };
+    let world = small(3465, "1.20.1", &item(lore), "");
+    let source = "9 Sharp Damage\n\nForged when the old king,\nlong dead, was young";
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [("items#stick.lore", source)]
+    );
+    let lines = |name: &str, translation: &str| {
+        let copy = copy_to(&world.root, &world.out, name, |_, _| {
+            Some(translation.to_owned())
+        });
+        let text = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
+        let lines: Vec<String> = text
+            .split("\\\"text\\\":\\\"")
+            .skip(1)
+            .map(|rest| rest.split("\\\"").next().unwrap().to_owned())
+            .collect();
+        let why: Vec<_> = refused(&copy).into_iter().map(|(_, why)| why).collect();
+        (lines, why)
+    };
+    // The indent is the lore's own, whatever comes back.
+    assert_eq!(
+        lines(
+            "kept",
+            "날카로운 피해 9\n\n오래전 죽은 늙은 왕이\n 젊었을 때 벼린 것"
+        ),
+        (
+            [
+                "날카로운 피해 9",
+                "  오래전 죽은 늙은 왕이",
+                "  젊었을 때 벼린 것"
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            Vec::new()
+        )
+    );
+    // A line more, a line less, or the blank one somewhere else.
+    let reason = super::Refusal::Lines(4);
+    for (name, wrong) in [
+        ("more", "피해 9\n\n늙은 왕이\n젊었을 때\n벼린 것"),
+        ("less", "피해 9\n\n늙은 왕이 젊었을 때 벼린 것"),
+        ("moved", "피해 9\n늙은 왕이\n\n젊었을 때 벼린 것"),
     ] {
         assert_eq!(
-            fs::read(world.source.join(path)).unwrap(),
-            fs::read(copy.join(path)).unwrap()
+            super::refusal("level.dat!/items", "stick.lore", source, wrong),
+            Some(reason)
         );
+        let (kept, refused) = lines(name, wrong);
+        assert_eq!(kept[0], "9 Sharp Damage");
+        assert_eq!(refused, [reason.to_string()]);
     }
-    assert!(copy.join("empty").is_dir());
+    // Where the colour changes in a line is marked.
+    let world = small(
+        3465,
+        "1.20.1",
+        &item(r#"'["+5 ",{"text":"Speed"}," when held"]','"Heavy"'"#),
+        "",
+    );
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [("items#stick.lore.styled", "+5 <2>Speed<3> when held\nHeavy"),]
+    );
 }
 
 #[test]
-fn direct_book_pages_keep_filtering_and_segmentation() {
-    let world = World::new();
-    fn book(first: &str, second: &str) -> Vec<u8> {
-        let block = compound(&[
-            named(8, "id", string("minecraft:lectern")),
-            named(3, "Page", int(1)),
-            named(
-                10,
-                "Book",
-                compound(&[
-                    named(8, "id", string("minecraft:written_book")),
-                    named(
-                        10,
-                        "components",
-                        compound(&[named(
-                            10,
-                            "minecraft:written_book_content",
-                            compound(&[
-                                named(
-                                    9,
-                                    "pages",
-                                    list(
-                                        10,
-                                        &[
-                                            compound(&[
-                                                named(8, "filtered", string("Filtered value")),
-                                                named(
-                                                    10,
-                                                    "raw",
-                                                    compound(&[
-                                                        action(),
-                                                        named(8, "text", string(first)),
-                                                    ]),
-                                                ),
-                                            ]),
-                                            compound(&[named(8, "", string(second))]),
-                                        ],
-                                    ),
-                                ),
-                                named(8, "title", string("Do not translate title")),
-                                named(8, "author", string("Do not translate author")),
-                            ]),
-                        )]),
-                    ),
-                ]),
-            ),
-        ]);
-        root(&compound(&[named(9, "block_entities", list(10, &[block]))]))
-    }
-    world.file(
-        TERRAIN,
-        &anvil(&[(0, 2, &book("Open page", "Another page"))]),
-    );
-    let reviewed = scan(&world.source).unwrap();
+fn a_page_or_a_title_past_its_room_is_refused() {
+    let books = "level.dat!/books";
+    let page = "가나다라마바사아자차카타".repeat(14);
     assert_eq!(
-        reviewed
-            .fields
-            .iter()
-            .map(|field| (field.kind, field.part, field.source.as_str()))
-            .collect::<Vec<_>>(),
+        super::refusal(books, "diary.page.1", "Day one", &page),
+        None
+    );
+    assert_eq!(
+        super::refusal(books, "diary.page.1", "Day one", &format!("{page}끝")),
+        Some(super::Refusal::PageTooLong)
+    );
+    assert_eq!(
+        super::refusal(books, "diary.title", "Diary", &"가".repeat(32)),
+        None
+    );
+    assert_eq!(
+        super::refusal(books, "diary~2.title", "Diary", &"가".repeat(33)),
+        Some(super::Refusal::TooLong {
+            length: 33,
+            limit: 32
+        })
+    );
+    assert_eq!(
+        super::refusal("level.dat!/names", "item.key", "Key", "열쇠\n하나"),
+        Some(super::Refusal::LineBreak)
+    );
+    assert_eq!(
+        super::refusal("level.dat!/names", "item.key", "Key", "{열쇠}"),
+        Some(super::Refusal::ReadsAsCode)
+    );
+    assert_eq!(
+        super::refusal("mods/a.jar!/assets/a/lang/en_us.json", "k", "Key", &page),
+        None
+    );
+    // A book can be called like a part of a key.
+    assert_eq!(
+        super::refusal(books, "title.page.1", "Day one", &page),
+        None
+    );
+    assert_eq!(
+        super::refusal(
+            "level.dat!/signs/quest/quest",
+            "old#3.front",
+            "Go",
+            &"i".repeat(30)
+        ),
+        None
+    );
+}
+
+#[test]
+fn chunks_past_a_region_files_room_go_to_files_of_their_own() {
+    // Noise that zlib can't shrink, large enough that the chunk only just fits.
+    let mut state = 1u32;
+    let noise: Vec<String> = (0..260_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            format!("{}", state as i32)
+        })
+        .collect();
+    let chunk = |text: &str| {
+        format!(
+            r#"{{DataVersion:3465,noise:[I;{}],block_entities:[{}]}}"#,
+            noise.join(","),
+            sign([text, "", "", ""])
+        )
+    };
+    let world = small(3465, "1.20.1", "", "");
+    world.region(
+        TERRAIN,
+        &[(33, 3, &chunk("Exit")), (34, 2, "{DataVersion:3465}")],
+    );
+    let grown = small(3465, "1.20.1", "", "");
+    grown.region(
+        TERRAIN,
+        &[(33, 2, &chunk("Exit")), (34, 2, "{DataVersion:3465}")],
+    );
+    for world in [&world, &grown] {
+        let copy = copy_to(&world.root, &world.out, "copy", |_, _| {
+            Some("출구".to_owned())
+        });
+        assert_eq!(copy.changed, 1);
+        let text = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 33);
+        assert!(text.contains("출구"));
+    }
+    // One more sector than a location can say.
+    let mut bytes = world.read(TERRAIN);
+    let slot = super::region::slots(&bytes)[0];
+    let large = vec![7u8; 255 * sample::SECTOR];
+    let outside = super::region::replace(&mut bytes, slot, 3, large.clone().into()).unwrap();
+    assert_eq!(outside.as_deref(), Some(large.as_slice()));
+    let slot = super::region::slots(&bytes)[0];
+    let record = slot.record(&bytes).unwrap();
+    assert_eq!((record.compression, record.external), (3, true));
+
+    // Read back from there, translated there, and the region file is the same.
+    let outside = small(3465, "1.20.1", "", "");
+    let mut region = sample::anvil(&[(33, 2, vec![0])]);
+    let at = sample::SECTOR * 2;
+    region[at..at + 5].copy_from_slice(&[0, 0, 0, 1, 0x82]);
+    outside.file(TERRAIN, &region);
+    outside.file(
+        "region/c.1.1.mcc",
+        sample::zlib(&sample::nbt(&format!(
+            "{{DataVersion:3465,block_entities:[{}]}}",
+            sign(["Exit", "", "", ""])
+        ))),
+    );
+    assert_eq!(
+        listed(&rows(&scan(&outside.root))),
+        [("signs/overworld#1_1_1.front", "Exit")]
+    );
+    let copy = copy_to(&outside.root, &outside.out, "copy", |_, _| {
+        Some("출구".to_owned())
+    });
+    assert_eq!(std::fs::read(copy.path.join(TERRAIN)).unwrap(), region);
+    let data = std::fs::read(copy.path.join("region/c.1.1.mcc")).unwrap();
+    let mut buffer = Vec::new();
+    assert!(sample::text(super::region::inflate(2, &data, &mut buffer).unwrap()).contains("출구"));
+}
+
+#[test]
+fn lz4_chunks_are_read_and_written_the_way_the_game_does() {
+    // Two blocks and one that doesn't compress.
+    let mut data = b"castle gate ".repeat(9_000);
+    data.extend((0..70_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8));
+    let packed = super::region::deflate(4, &data).unwrap();
+    assert_eq!(&packed[..9], b"LZ4Block\x26");
+    let mut buffer = Vec::new();
+    assert_eq!(
+        super::region::inflate(4, &packed, &mut buffer).unwrap(),
+        data
+    );
+    let mut broken = packed.into_owned();
+    broken[60] ^= 1;
+    assert_eq!(
+        super::region::inflate(4, &broken, &mut buffer),
+        Err(super::region::Unread::Damaged)
+    );
+}
+
+#[test]
+fn damaged_files_are_counted_and_copied_as_they_are() {
+    let world = castle();
+    let mut region = world.read(TERRAIN);
+    // A record that says it is longer than its sectors, and one past the end.
+    let start = 2 * sample::SECTOR;
+    region[start..start + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    region[5 * 4..5 * 4 + 4].copy_from_slice(&[0, 0xFF, 0, 1]);
+    world.file("region/r.5.5.mca", &region);
+    world.file("region/r.6.6.mca", b"");
+    world.file("data/map_3.dat", b"not gzip");
+    world.file("datapacks/broken.zip", b"PK");
+    let found = scan(&world.root);
+    let unreadable = found.map.unwrap().unreadable;
+    assert_eq!(unreadable.damaged_chunks, 2);
+    assert_eq!(unreadable.files, ["data/map_3.dat", "datapacks/broken.zip"]);
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(loud(text)));
+    for path in ["region/r.6.6.mca", "data/map_3.dat", "datapacks/broken.zip"] {
+        assert_eq!(
+            world.read(path),
+            std::fs::read(copy.path.join(path)).unwrap()
+        );
+    }
+    let after = std::fs::read(copy.path.join("region/r.5.5.mca")).unwrap();
+    assert_eq!(sectors(&region, 0), sectors(&after, 0));
+    assert!(chunk_text(&after, 40).contains("NORTH TOWER"));
+}
+
+#[test]
+fn a_26_1_world_is_read_where_it_keeps_things_now() {
+    let world = World::new(4786, "26.1", "");
+    let sign = r#"{DataVersion:4786,block_entities:[{id:"minecraft:sign",x:1,y:1,z:1,front_text:{messages:["PLACE","","",""]}}]}"#;
+    for (dimension, place) in [
+        ("minecraft/overworld", "Meadow"),
+        ("minecraft/the_nether", "Furnace"),
+        ("castle/deep/cellar", "Cellar"),
+    ] {
+        world.region(
+            &format!("dimensions/{dimension}/region/r.0.0.mca"),
+            &[(0, 2, &sign.replace("PLACE", place))],
+        );
+    }
+    world.data(
+        "data/minecraft/custom_boss_events.dat",
+        r#"{DataVersion:4786,data:{"castle:siege":{name:"The Siege"}}}"#,
+    );
+    world.data(
+        "data/castle/command_storage.dat",
+        r#"{DataVersion:4786,data:{contents:{hint:{text:"Look up"}}}}"#,
+    );
+    world.data(
+        "players/data/00000000-0000-0000-0000-000000000000.dat",
+        r#"{DataVersion:4786,Inventory:[{id:"minecraft:paper",count:1,components:{"minecraft:custom_name":"Private note"}}]}"#,
+    );
+    world.file(
+        "resourcepacks/resources.zip",
+        zipped(&[(
+            "assets/castle/lang/en_us.json",
+            br#"{"castle.door":"Door"}"#,
+        )]),
+    );
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
         [
-            (FieldKind::BookPage, Some(1), "Open page"),
-            (FieldKind::BookPage, Some(2), "Another page"),
+            ("signs/castle_deep_cellar#1_1_1.front", "Cellar"),
+            ("signs/overworld#1_1_1.front", "Meadow"),
+            ("signs/the_nether#1_1_1.front", "Furnace"),
+            ("level#bossbar.castle_siege.name", "The Siege"),
+            ("storage#castle.hint.text", "Look up"),
+            (
+                "resourcepacks/resources.zip!/assets/castle/lang/en_us.json#castle.door",
+                "Door"
+            ),
         ]
     );
-    let out = copy_reviewed(
-        &world.source,
-        &reviewed.digest,
-        &world.output,
-        &[pick(&reviewed, "Open page", "첫째 쪽\n열기")],
-    )
-    .unwrap();
-    assert_eq!(
-        payload(&fs::read(out.join(TERRAIN)).unwrap(), 0),
-        (2, book("첫째 쪽\n열기", "Another page"))
-    );
 }
 
 #[test]
-fn stale_unreviewed_unsafe_or_overlong_changes_are_not_published() {
-    let world = World::sample();
-    let reviewed = scan(&world.source).unwrap();
-    let safe = || pick(&reviewed, "Turn", "돌기");
-    let reject = |digest, parent: &Path, changes: &[WorldChange], code: &str| {
-        assert!(
-            copy_reviewed(&world.source, digest, parent, changes)
-                .unwrap_err()
-                .starts_with(code)
-        );
-        assert!(fs::read_dir(&world.output).unwrap().next().is_none());
+fn the_worlds_resource_pack_gains_the_language_and_loses_nothing() {
+    let world = castle();
+    let before = world.read("resources.zip");
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        (text == "Quest complete").then(|| "퀘스트 완료".to_owned())
+    });
+    assert_eq!(copy.changed, 1);
+    let read = |bytes: Vec<u8>| {
+        crate::archive::Archive::from_bytes(bytes)
+            .unwrap()
+            .files()
+            .unwrap()
     };
-    reject("wrong digest", &world.output, &[safe()], "world-changed:");
-    reject(
-        &reviewed.digest,
-        &world.source,
-        &[safe()],
-        "world-destination:",
+    let (before, mut after) = (
+        read(before),
+        read(std::fs::read(copy.path.join("resources.zip")).unwrap()),
     );
-    reject(
-        &reviewed.digest,
-        &world.output,
-        &[safe(), safe()],
-        "world-changed:",
+    let (name, _, korean) = after.pop().unwrap();
+    assert_eq!(after, before);
+    assert_eq!(name, "assets/quest/lang/ko_kr.json");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&korean).unwrap(),
+        serde_json::json!({"quest.done": "퀘스트 완료"})
     );
-    reject(
-        &reviewed.digest,
-        &world.output,
-        &[WorldChange {
-            id: "../../unreviewed#0:0:0".into(),
-            text: "No".into(),
-        }],
-        "world-changed:",
-    );
-    reject(
-        &reviewed.digest,
-        &world.output,
-        &[pick(&reviewed, "West", "Too wide for the hanging sign")],
-        "world-text:",
-    );
-    reject(
-        &reviewed.digest,
-        &world.output,
-        &[pick(&reviewed, "Turn", "Two\nlines")],
-        "world-text:",
-    );
-    reject(
-        &reviewed.digest,
-        &world.output,
-        &[pick(&reviewed, "Journal", &"1234567890".repeat(60))],
-        "world-text:",
-    );
-    fs::write(world.source.join(PLAYER), b"opaque player data!").unwrap();
-    assert!(
-        verify(&world.source, &reviewed.digest)
-            .unwrap_err()
-            .starts_with("world-changed:")
-    );
-    reject(&reviewed.digest, &world.output, &[safe()], "world-changed:");
 }
 
-#[test]
-fn existing_destination_is_never_replaced() {
-    let world = World::sample();
-    let reviewed = scan(&world.source).unwrap();
-    let existing = world.output.join("demo-moru");
-    fs::create_dir(&existing).unwrap();
-    assert!(
-        copy_reviewed(
-            &world.source,
-            &reviewed.digest,
-            &world.output,
-            &[pick(&reviewed, "Turn", "돌기")]
-        )
-        .unwrap_err()
-        .starts_with("world-destination:")
-    );
-    assert!(existing.is_dir());
-    let scratch = tempfile::tempdir_in(&world.output).unwrap();
-    assert!(crate::output::publish_new_directory(scratch.path(), &existing).is_err());
-    assert!(existing.is_dir() && scratch.path().is_dir());
-}
-
-#[test]
-fn chunk_growth_updates_only_its_own_location() {
-    let world = World::new();
-    fn large(padding: usize, text: &str) -> Vec<u8> {
-        root(&compound(&[
-            named(
-                7,
-                "raw",
-                [int(padding.try_into().unwrap()), vec![0xBA; padding]].concat(),
-            ),
-            named(
-                9,
-                "Entities",
-                list(
-                    10,
-                    &[compound(&[
-                        named(8, "id", string("minecraft:text_display")),
-                        named(8, "text", string(text)),
-                    ])],
-                ),
-            ),
-        ]))
+/// A save's files as members of a zip, below `prefix`, with the zip's own.
+fn shared(world: &World, prefix: &str, name: &str) -> std::path::PathBuf {
+    let files = files_below(&world.root);
+    let named: Vec<(String, &[u8])> = files
+        .iter()
+        .map(|(path, bytes)| (format!("{prefix}{path}"), bytes.as_slice()))
+        .collect();
+    let mut members: Vec<(&str, &[u8])> = named
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), *bytes))
+        .collect();
+    if !prefix.is_empty() {
+        members.insert(0, ("Read me first.txt", b"Thanks for playing"));
     }
-    let padding = SECTOR - 6 - large(0, "Start").len();
-    let before = anvil(&[(0, 3, &large(padding, "Start")), (5, 1, &untouched())]);
-    world.file(ENTITY, &before);
-    let reviewed = scan(&world.source).unwrap();
-    let out = copy_reviewed(
-        &world.source,
-        &reviewed.digest,
-        &world.output,
-        &[pick(&reviewed, "Start", "Translation grows")],
-    )
-    .unwrap();
-    let after = fs::read(out.join(ENTITY)).unwrap();
-    assert_ne!(&before[..4], &after[..4]);
-    assert_eq!(&before[4..], &after[4..before.len()]);
-    assert_eq!(payload(&after, 0), (3, large(padding, "Translation grows")));
+    let path = world.root.parent().unwrap().join(name);
+    std::fs::write(&path, zipped(&members)).unwrap();
+    path
 }
 
 #[test]
-fn requires_java_level_and_rejects_old_session_lock() {
-    let world = World::new();
-    world.file("session.lock", &1u64.to_be_bytes());
-    assert!(
-        scan(&world.source)
-            .unwrap_err()
-            .starts_with("world-lock-format:")
-    );
-    world.file("session.lock", "☃".as_bytes());
-    world.file("level.dat", b"not a Java level file");
-    assert!(
-        scan(&world.source)
-            .unwrap_err()
-            .starts_with("world-invalid:")
-    );
-    assert!(Tag::root(&[0x0a, 0, 0, 9, 0, 0, 0, 0, 0, 0, 1, 0]).is_err());
+fn a_shared_zip_is_read_and_written_as_one() {
+    let world = castle();
+    let folder: Vec<_> = rows(&scan(&world.root));
+    for (prefix, name) in [("Old Castle v2/", "download.zip"), ("", "Old Castle.zip")] {
+        let source = shared(&world, prefix, name);
+        let before = std::fs::read(&source).unwrap();
+        let found = scan(&source);
+        assert_eq!(rows(&found), folder);
+        let map = found.map.unwrap();
+        let expected = if prefix.is_empty() {
+            "Old Castle"
+        } else {
+            "Old Castle v2"
+        };
+        assert_eq!(
+            (map.name.as_str(), map.release.as_deref()),
+            (expected, Some("1.20.1"))
+        );
+        assert_eq!(
+            super::cover(&source),
+            Some(super::Cover {
+                name: expected.to_owned(),
+                release: Some("1.20.1".to_owned()),
+                icon: Some(b"\x89PNG icon".to_vec()),
+            })
+        );
+
+        // Nothing translated: the same members in the same order.
+        let read = |path: &Path| {
+            crate::archive::Archive::open(path)
+                .unwrap()
+                .files()
+                .unwrap()
+        };
+        let same = copy_to(&source, &world.out, &format!("same {name}"), |_, _| None);
+        let bytes = |path: &Path| {
+            read(path)
+                .into_iter()
+                .map(|file| file.2)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bytes(&source), bytes(&same.path));
+
+        let copy = copy_to(&source, &world.out, &format!("한글 {name}"), |_, text| {
+            Some(loud(text))
+        });
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+        let translated = copy_to(
+            &world.root,
+            &world.out,
+            &format!("folder {name}.d"),
+            |_, text| Some(loud(text)),
+        );
+        let stem = format!("한글 {}", name.trim_end_matches(".zip"));
+        let inside = |path: &str| {
+            // The folder gets the copy's name, so unpacking both keeps both.
+            if prefix.is_empty() {
+                path.to_owned()
+            } else {
+                format!("{stem}/{path}")
+            }
+        };
+        let mut expected: BTreeMap<String, Vec<u8>> = files_below(&translated.path)
+            .into_iter()
+            .map(|(path, bytes)| (inside(&path), bytes))
+            .collect();
+        if !prefix.is_empty() {
+            expected.insert(
+                "Read me first.txt".to_owned(),
+                b"Thanks for playing".to_vec(),
+            );
+        }
+        let found: BTreeMap<String, Vec<u8>> = read(&copy.path)
+            .into_iter()
+            .map(|(name, _, bytes)| (name, bytes))
+            .collect();
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            expected.keys().collect::<Vec<_>>()
+        );
+        for (name, bytes) in &expected {
+            // Zips made twice differ in their times only.
+            assert!(name.ends_with(".zip") || found[name] == *bytes, "{name}");
+        }
+        // From a zip to a folder and from a folder to a zip.
+        let unpacked = copy_to(&source, &world.out, &format!("un{name}.d"), |_, text| {
+            Some(loud(text))
+        });
+        assert_eq!(texts(&unpacked.path), texts(&translated.path));
+        let packed = copy_to(
+            &world.root,
+            &world.out,
+            &format!("packed {name}"),
+            |_, text| Some(loud(text)),
+        );
+        assert_eq!(texts(&packed.path), texts(&translated.path));
+    }
 }
 
 #[test]
-fn detached_backup_does_not_gain_a_lock_and_detects_one_appearing() {
-    let world = World::sample();
-    let lock = world.source.join("session.lock");
-    fs::remove_file(&lock).unwrap();
-    let reviewed = scan(&world.source).unwrap();
-    verify(&world.source, &reviewed.digest).unwrap();
-    let copy = copy_reviewed(
-        &world.source,
-        &reviewed.digest,
-        &world.output,
-        &[pick(&reviewed, "Turn", "돌기")],
-    )
-    .unwrap();
-    assert!(!lock.exists() && !copy.join("session.lock").exists());
-    let snapshot = snapshot::Snapshot::open(&world.source).unwrap();
-    fs::write(lock, "☃").unwrap();
-    assert!(
-        snapshot
-            .verify_inventory()
-            .unwrap_err()
-            .starts_with("world-changed:")
+fn a_copy_never_replaces_anything_nor_goes_into_its_source() {
+    let world = castle();
+    let files = outputs(&scan(&world.root), |_, text| Some(loud(text)));
+    let refused = |destination: &Path| {
+        let error = translate(&world.root, &files, destination, "en_us", "ko_kr").unwrap_err();
+        assert!(error.starts_with("world-destination:"), "{error}");
+    };
+    let taken = world.out.join("taken");
+    std::fs::create_dir(&taken).unwrap();
+    refused(&taken);
+    std::fs::write(world.out.join("taken.zip"), "mine").unwrap();
+    refused(&world.out.join("taken.zip"));
+    assert_eq!(
+        std::fs::read_to_string(world.out.join("taken.zip")).unwrap(),
+        "mine"
     );
+    refused(&world.root);
+    refused(&world.root.join("copy"));
+    refused(&world.root.join("datapacks/copy.zip"));
+    refused(&world.out.join("missing/copy"));
+    // Nothing half made is left behind.
+    assert_eq!(std::fs::read_dir(&world.out).unwrap().count(), 2);
+}
+
+#[test]
+fn only_a_java_save_is_a_map_and_only_one_at_a_time() {
+    let error = |path: &Path| {
+        Scanner::new("en_us", "ko_kr", &[])
+            .scan(path)
+            .unwrap_err()
+            .0
+    };
+    let world = castle();
+    let parent = world.root.parent().unwrap();
+    // The folder an unpacked zip leaves around the world.
+    std::fs::remove_dir(&world.out).unwrap();
+    assert!(super::holds_save(parent).unwrap());
+    // A second world next to it, and a modpack that has worlds.
+    let second = parent.join("Second");
+    std::fs::create_dir(&second).unwrap();
+    std::fs::copy(world.root.join("level.dat"), second.join("level.dat")).unwrap();
+    assert_eq!(
+        error(parent),
+        "world-several: There is more than one world here. Choose one: Old Castle, Second"
+    );
+    std::fs::create_dir(parent.join("mods")).unwrap();
+    assert!(!super::holds_save(parent).unwrap());
+    assert!(scan(parent).map.is_none());
+
+    let bedrock = parent.join("bedrock");
+    std::fs::create_dir_all(bedrock.join("db")).unwrap();
+    std::fs::write(bedrock.join("db/CURRENT"), "MANIFEST").unwrap();
+    std::fs::write(bedrock.join("level.dat"), [10, 0, 0, 0, 1, 2]).unwrap();
+    assert!(error(&bedrock).starts_with("world-bedrock:"));
+    std::fs::write(second.join("level.dat"), "not a level").unwrap();
+    assert!(error(&second).starts_with("world-invalid:"));
+    // Any other zip, and one with two worlds.
+    let zip = parent.join("other.zip");
+    std::fs::write(&zip, zipped(&[("readme.txt", b"hi")])).unwrap();
+    assert!(!super::holds_save(&zip).unwrap());
+    std::fs::write(&zip, zipped(&[("A/level.dat", b""), ("B/level.dat", b"")])).unwrap();
+    assert!(error(&zip).contains("Choose one: A, B"));
+    // A modpack's zip carries its worlds deeper down.
+    std::fs::write(&zip, zipped(&[("overrides/saves/A/level.dat", b"")])).unwrap();
+    assert!(!super::holds_save(&zip).unwrap());
+}
+
+#[test]
+fn a_decorated_game_version_is_read_plain() {
+    for (written, release) in [
+        ("§a1.20.4", Some("1.20.4")),
+        ("§l§61.21 §rPre-Release 1", Some("1.21 Pre-Release 1")),
+        ("24w14a", Some("24w14a")),
+        ("§cBest played with friends!", None),
+    ] {
+        let world = World::new(3700, written, "");
+        assert_eq!(super::release(&world.root).as_deref(), release);
+        assert_eq!(scan(&world.root).map.unwrap().release.as_deref(), release);
+    }
+}
+
+#[test]
+fn a_disabled_data_pack_is_no_work() {
+    let world = World::new(
+        3465,
+        "1.20.1",
+        r#",DataPacks:{Enabled:["vanilla","file/on"],Disabled:["file/off","file/off.zip"]}"#,
+    );
+    let function = |text: &str| format!("tellraw @a \"{text}\"");
+    world.file(
+        "datapacks/on/data/a/functions/f.mcfunction",
+        function("Loaded"),
+    );
+    world.file(
+        "datapacks/off/data/a/functions/f.mcfunction",
+        function("Not loaded"),
+    );
+    world.file(
+        "datapacks/off.zip",
+        zipped(&[(
+            "data/a/functions/f.mcfunction",
+            function("Not loaded").as_bytes(),
+        )]),
+    );
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [("functions/on/a#f#1.tellraw", "Loaded")]
+    );
+}
+
+#[test]
+fn a_1_12_map_keeps_its_plain_names_and_old_commands() {
+    let world = small(
+        1343,
+        "1.12.2",
+        r#"{id:"minecraft:command_block",x:1,y:2,z:3,Command:"/give @p minecraft:paper 1 0 {display:{Name:\"§6Old Key\",Lore:[\"Do not lose it\"]}}"},
+           {id:"minecraft:command_block",x:1,y:2,z:4,Command:"/testfor @p {Inventory:[{id:\"minecraft:paper\",tag:{display:{Name:\"§6Old Key\"}}}]}"},
+           {id:"minecraft:sign",x:1,y:2,z:5,Text1:"{\"text\":\"Go\"}",Text2:"{\"text\":\"\"}",Text3:"{\"text\":\"\"}",Text4:"{\"text\":\"\"}"}"#,
+        "",
+    );
+    world.file(
+        "data/functions/map/intro.mcfunction",
+        "scoreboard objectives add gold dummy Gold Found\nsay §lReady?",
+    );
+    world.data(
+        "data/scoreboard.dat",
+        r#"{data:{Objectives:[{Name:"keys",DisplayName:"[Keys]"}],Teams:[{Name:"red",DisplayName:"Reds",Prefix:"",MemberNamePrefix:"§c[Red] ",MemberNameSuffix:"§r"}],PlayerScores:[]}}"#,
+    );
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [
+            ("names#item.old_key.compared", "§6Old Key"),
+            ("items#old_key.lore", "Do not lose it"),
+            ("signs/overworld#1_2_5.front", "Go"),
+            ("functions/world/map#intro#1.old_name", "Gold Found"),
+            ("functions/world/map#intro#2.say", "§lReady?"),
+            ("level#objective.keys.old_name", "[Keys]"),
+            ("level#team.red.old_name", "Reds"),
+            ("level#team.red.old_prefix", "§c[Red] "),
+        ]
+    );
+    // Longer ones would keep players from joining.
+    let limit = |key, limit: usize| {
+        let refused = |text: &str| super::refusal("level.dat!/level", key, "§c[Red] ", text);
+        assert_eq!(refused(&"가".repeat(limit)), None);
+        assert_eq!(
+            refused(&"가".repeat(limit + 1)),
+            Some(super::Refusal::TooLong {
+                length: limit + 1,
+                limit
+            })
+        );
+    };
+    limit("objective.keys.old_name", 32);
+    limit("team.red.old_prefix", 16);
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(loud(text)));
+    let text = chunk_text(&std::fs::read(copy.path.join(TERRAIN)).unwrap(), 0);
+    assert_eq!(text.matches("§6OLD KEY").count(), 2);
+    assert_eq!(
+        std::fs::read_to_string(copy.path.join("data/functions/map/intro.mcfunction")).unwrap(),
+        "scoreboard objectives add gold dummy GOLD FOUND\nsay §lREADY?"
+    );
+}
+
+#[test]
+fn speakers_are_names_and_their_lines_are_text() {
+    let guide = r#"{id:"minecraft:spawner",x:1,y:1,z:1,SpawnData:{entity:{id:"minecraft:villager",CustomName:'{"text":"Guide"}'}}}"#;
+    let world = small(
+        3465,
+        "1.20.1",
+        guide,
+        "tellraw @a {\"text\":\"§7<§6Guide§7> Welcome\"}\n\
+         tellraw @a [\"\",{\"text\":\"<Guide>\",\"color\":\"gold\"},{\"text\":\" Follow me\"}]\n\
+         say <Mira> Not yet\n\
+         tellraw @a {\"text\":\"<Click here>\"}\n\
+         tellraw @a {\"text\":\"1 < 2 and 3 > 2\"}",
+    );
+    assert_eq!(
+        listed(&rows(&scan(&world.root))),
+        [
+            ("names#entity.guide", "Guide"),
+            ("names#entity.mira", "Mira"),
+            ("functions/p/p#f#1.tellraw", "Welcome"),
+            ("functions/p/p#f#2.tellraw", "Follow me"),
+            ("functions/p/p#f#3.say", "Not yet"),
+            ("functions/p/p#f#4.tellraw", "Click here"),
+            ("functions/p/p#f#5.tellraw", "1 < 2 and 3 > 2"),
+        ]
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| {
+        Some(match text {
+            "Guide" => "안내자".to_owned(),
+            "Welcome" => "환영해요".to_owned(),
+            _ => loud(text),
+        })
+    });
+    assert_eq!(
+        std::fs::read_to_string(copy.path.join("datapacks/p/data/p/functions/f.mcfunction"))
+            .unwrap(),
+        "tellraw @a {\"text\":\"§7<§6안내자§7> 환영해요\"}\n\
+         tellraw @a [\"\",{\"text\":\"<안내자>\",\"color\":\"gold\"},{\"text\":\" FOLLOW ME\"}]\n\
+         say <MIRA> NOT YET\n\
+         tellraw @a {\"text\":\"<CLICK HERE>\"}\n\
+         tellraw @a {\"text\":\"1 < 2 AND 3 > 2\"}"
+    );
+}
+
+#[test]
+fn a_detached_save_needs_no_lock_and_an_old_one_has_none() {
+    let world = castle();
+    std::fs::remove_file(world.root.join("session.lock")).unwrap();
+    assert!(scan(&world.root).map.is_some());
+    // Before 1.16 the file only said when the world was opened.
+    world.file("session.lock", 1u64.to_be_bytes());
+    let copy = copy_to(&world.root, &world.out, "copy", |_, _| None);
+    assert_eq!(
+        std::fs::read(copy.path.join("session.lock")).unwrap(),
+        1u64.to_be_bytes()
+    );
+}
+
+#[test]
+fn a_save_that_changes_while_it_is_read_is_not_used() {
+    let world = castle();
+    let save = super::save::Save::open(&world.root).unwrap();
+    world.file("data/new.dat", "x");
+    assert!(save.verify().unwrap_err().starts_with("world-changed:"));
 }
 
 #[cfg(unix)]
 #[test]
-fn symlink_is_not_copied_or_followed() {
-    let world = World::new();
-    std::os::unix::fs::symlink(&world.output, world.source.join("alias")).unwrap();
-    assert!(scan(&world.source).unwrap_err().contains("Symbolic links"));
+fn links_are_neither_copied_nor_followed() {
+    let world = castle();
+    std::os::unix::fs::symlink(&world.out, world.root.join("alias")).unwrap();
+    let error = Scanner::new("en_us", "ko_kr", &[])
+        .scan(&world.root)
+        .unwrap_err();
+    assert!(error.0.contains("links"), "{error}");
 }
 
 // A real separate process is necessary: POSIX F_SETLK is scoped per process.
 #[cfg(unix)]
 #[test]
 fn java_lock_child() {
-    use std::io::Read;
+    use std::io::{Read, Write};
     let Some(path) = std::env::var_os("MORU_TEST_WORLD_LOCK") else {
         return;
     };
-    let lock = fs::File::options()
+    let lock = std::fs::File::options()
         .read(true)
         .write(true)
         .open(path)
@@ -851,16 +2028,14 @@ fn java_lock_child() {
 
 #[cfg(unix)]
 #[test]
-fn active_java_lock_blocks_scan_copy_and_model_rescan() {
-    use std::{
-        io::{BufRead, BufReader},
-        process::{Command, Stdio},
-    };
-    let world = World::sample();
-    let reviewed = scan(&world.source).unwrap();
+fn a_world_open_in_minecraft_is_neither_read_nor_copied() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let world = castle();
+    let files = outputs(&scan(&world.root), |_, _| None);
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "world::tests::java_lock_child", "--nocapture"])
-        .env("MORU_TEST_WORLD_LOCK", world.source.join("session.lock"))
+        .env("MORU_TEST_WORLD_LOCK", world.root.join("session.lock"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -872,23 +2047,20 @@ fn active_java_lock_blocks_scan_copy_and_model_rescan() {
         .take(10)
         .any(|line| line.unwrap().contains("MORU_TEST_LOCK_READY"));
     assert!(ready);
-    assert!(scan(&world.source).unwrap_err().starts_with("world-open:"));
-    assert!(
-        verify(&world.source, &reviewed.digest)
-            .unwrap_err()
-            .starts_with("world-open:")
-    );
-    assert!(
-        copy_reviewed(
-            &world.source,
-            &reviewed.digest,
-            &world.output,
-            &[pick(&reviewed, "Turn", "돌기")]
-        )
-        .unwrap_err()
-        .starts_with("world-open:")
-    );
+    let error = Scanner::new("en_us", "ko_kr", &[])
+        .scan(&world.root)
+        .unwrap_err();
+    assert!(error.0.starts_with("world-open:"), "{error}");
+    let error = translate(
+        &world.root,
+        &files,
+        &world.out.join("copy"),
+        "en_us",
+        "ko_kr",
+    )
+    .unwrap_err();
+    assert!(error.starts_with("world-open:"), "{error}");
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
-    assert!(fs::read_dir(&world.output).unwrap().next().is_none());
+    assert!(std::fs::read_dir(&world.out).unwrap().next().is_none());
 }

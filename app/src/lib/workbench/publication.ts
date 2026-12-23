@@ -223,10 +223,10 @@ export function updateOffer(publication: Publication | null | undefined, signedI
   return publication.anonymous ? 'anonymousPost' : 'accountPost';
 }
 
-type PublicationJob = Pick<Job, 'state' | 'is_example' | 'is_mock' | 'publication' | 'publication_pending'>;
+type PublicationJob = Pick<Job, 'state' | 'is_example' | 'is_mock' | 'is_map' | 'publication' | 'publication_pending'>;
 
 export function publicationStage(job: PublicationJob, origin: string | null, failed: boolean) {
-  if (job.state !== 'completed' || job.is_example || job.is_mock) return 'ineligible';
+  if (job.state !== 'completed' || job.is_example || job.is_mock || job.is_map) return 'ineligible';
   if (job.publication) return job.publication.changed && origin ? 'changed' : 'published';
   if (job.publication_pending) return 'unconfirmed';
   if (!origin) return 'unavailable';

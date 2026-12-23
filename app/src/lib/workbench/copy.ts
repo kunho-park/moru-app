@@ -11,7 +11,7 @@ const index = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 } as const;
 const words = {
   workbench: ['번역 작업대', 'Translation workbench', '翻訳ワークベンチ', '翻译工作台'],
   pictures: ['이미지 번역 · 베타', 'Image translation · Beta', '画像翻訳 · ベータ', '图片翻译 · 测试版'],
-  world: ['월드 복사본 번역', 'Translate a world copy', 'ワールドのコピーを翻訳', '翻译世界副本'],
+  map: ['맵 번역', 'Translate a map', 'マップを翻訳', '翻译地图'],
   toolbox: ['도구 모음', 'Toolbox', 'ツールボックス', '工具箱'],
   mockJob: ['모의 번역', 'Scripted translation', '模擬翻訳', '模拟翻译'],
   mockNotPublic: ['모의 번역 · 공개 안 함', 'Scripted · Not published', '模擬翻訳 · 公開しない', '模拟翻译 · 不发布'],
@@ -300,6 +300,7 @@ const words = {
   kindScripts: ['스크립트', 'Scripts', 'スクリプト', '脚本'],
   kindMenus: ['메뉴', 'Menus', 'メニュー', '菜单'],
   kindData: ['발전 과제 · 데이터', 'Advancements and data', '進捗・データ', '进度与数据'],
+  kindWorld: ['맵 속 글', 'Text in the map', 'マップ内の文', '地图内的文本'],
   leftOut: ['뺀 {n}줄', '{n} lines left out', '除外 {n} 行', '已排除 {n} 行'],
   leftOutPart: ['일부 뺌', 'Partly left out', '一部を除外', '部分排除'],
   allLeftOut: ['모두 뺌', 'Everything left out', 'すべて除外', '已全部排除'],

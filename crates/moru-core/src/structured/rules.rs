@@ -104,6 +104,10 @@ fn refusals(handler: Handler, path: &str, key: &str, source: &str, target: &str)
         Handler::Datapack => datapack::check(path, key, source, target, &mut reasons),
         Handler::FtbQuests => ftb::check(path, key, source, target, &mut reasons),
         Handler::KubeJsDisplayName => kubejs::check(source, target, &mut reasons),
+        Handler::World => {
+            let refusal = crate::world::refusal(path, key, source, target);
+            reasons.0.extend(refusal.map(|why| why.to_string()));
+        }
         // A page is rebuilt from the tags that came back, whatever they are.
         Handler::Guide | Handler::Language => {}
         _ => narrative::check(handler, key, source, target, &mut reasons),

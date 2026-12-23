@@ -7,7 +7,7 @@ export const actions = [
   ['pause', '일시정지', 'pause'], ['resume', '이어서', 'resume'], ['review', '검수', 'review'],
   ['export', '내보내기', 'export'], ['publish', '올리기', 'publish'], ['logs', '로그', 'log'],
   ['models', '모델', 'models'], ['settings', '설정', 'settings'], ['account', '로그인', 'discord'],
-  ['pictures', '이미지', 'pictures'], ['world', '월드', 'world'],
+  ['pictures', '이미지', 'pictures'], ['map', '맵', 'map'],
   ['toolbox', '도구', 'toolbox'],
 ] as const satisfies readonly (readonly [string, string, Key])[];
 export type Command = typeof actions[number][0];

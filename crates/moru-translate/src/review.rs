@@ -7,6 +7,7 @@ mod materialize;
 mod retranslate;
 mod storage;
 mod terms;
+mod together;
 mod validate;
 
 use std::borrow::Cow;
@@ -33,6 +34,7 @@ pub use storage::Held;
 pub(crate) use storage::lock_job;
 use storage::{BaseFiles, BaseRow, Baseline, Current, Edit, JobStamp, Journal, Snapshot};
 pub use terms::ReviewTerm;
+use together::Names;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RowId {
@@ -417,7 +419,7 @@ impl<'a> Review<'a> {
                 ));
             }
         })?;
-        Ok(preview)
+        Ok(preview.judged(&files, &state))
     }
 
     pub fn propose_manual(&self, edits: &[ManualEdit]) -> Result<ReviewPreview, ReviewError> {
@@ -442,7 +444,7 @@ impl<'a> Review<'a> {
                 &glossary,
             ));
         }
-        Ok(preview)
+        Ok(preview.judged(&files, &state))
     }
 
     /// Use the lane's batch prompts and protection with a caller-supplied
@@ -567,6 +569,14 @@ impl<'a> Review<'a> {
                 baseline: change.baseline.clone(),
                 text: change.after.clone(),
                 warnings: issues.into_iter().map(|issue| issue.message).collect(),
+            });
+        }
+        let changes = saved.iter().map(|edit| (&edit.id, edit.text.as_str()));
+        let conflicts = Names::of(&files, &state).conflicts(changes);
+        if let Some((id, issue)) = conflicts.into_iter().next() {
+            return Err(ReviewError::InvalidEdit {
+                id: id.clone(),
+                issues: vec![issue],
             });
         }
         journal.commit(saved)

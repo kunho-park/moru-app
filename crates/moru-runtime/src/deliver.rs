@@ -12,6 +12,7 @@ use moru_core::lock::{self, Modpack, Origin};
 use moru_core::output::{self, FileOutput, OutputConfig, RowRule, mcmeta};
 use moru_core::scanner::{Scanner, minecraft_version, mod_category};
 use moru_core::text::{one_line, prefix};
+use moru_core::world;
 use moru_translate::job::RESULT_FILE;
 use moru_translate::review::{Review, ReviewFilter, Withheld};
 use moru_translate::scope::{self, FileWork};
@@ -57,10 +58,13 @@ pub struct PackName {
 impl PackName {
     /// The modpack folder's own name, without a version.
     pub fn folder(job: &JobDir) -> Self {
+        let path = Path::new(&job.record.modpack);
+        // A map's zip, or the folder it was unpacked into, can be called anything.
+        let map = job.record.options.map.then(|| world::cover(path)).flatten();
         Self {
-            name: Path::new(&job.record.modpack)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
+            name: map
+                .map(|cover| cover.name)
+                .or_else(|| Some(path.file_name()?.to_string_lossy().into_owned()))
                 .unwrap_or_default(),
             version: None,
         }
@@ -81,7 +85,7 @@ const VERSION_UNITS: usize = 24;
 
 /// Export file and folder names in the language the pack translates into:
 /// the game's resource-pack list shows a ZIP's file name.
-struct Names {
+pub(crate) struct Names {
     /// `<pack> 한글패치 <version>`, for the files and, shorter, their folder.
     base: String,
     folder: String,
@@ -92,7 +96,7 @@ struct Names {
 }
 
 impl Names {
-    fn new(target: &str, pack: &PackName) -> Self {
+    pub(crate) fn new(target: &str, pack: &PackName) -> Self {
         let locale = target.to_lowercase();
         let language = locale.split('_').next().unwrap_or_default();
         let (overrides, bilingual) = match language {
@@ -159,7 +163,7 @@ impl Names {
         }
     }
 
-    fn folder(&self, n: usize) -> String {
+    pub(crate) fn folder(&self, n: usize) -> String {
         numbered(&self.folder, n)
     }
 }
@@ -297,6 +301,14 @@ fn prepare(
 ) -> Result<Prepared, String> {
     let record = &job.record;
     let root = Path::new(&record.modpack);
+    if record.options.map {
+        return Err(if publish.is_some() {
+            "moru.gg takes translations of modpacks, not of maps. Save a translated copy instead."
+        } else {
+            "This job translates a map. Save a translated copy of it instead."
+        }
+        .into());
+    }
     if publish.is_some()
         && minecraft_version::detect(root)
             .is_some_and(|version| Some(&version) != record.options.minecraft_version.as_ref())

@@ -59,6 +59,9 @@ struct Component {
 }
 
 pub fn detect(root: &Path) -> Option<String> {
+    if let Some(version) = crate::world::release(root) {
+        return Some(version);
+    }
     let dot = root.join(".minecraft");
     let game = root.join("minecraft");
     let parent = matches!(root.file_name()?.to_str(), Some("minecraft" | ".minecraft"))

@@ -17,8 +17,8 @@ const categories = {
 } satisfies Record<ToolGroup | 'all', Words>;
 
 const tools: Record<string, readonly [ToolGroup, ...Words]> = {
-  'scan': ['pack', '모드팩 번역 항목 찾기', 'Scan a modpack', 'Modpack の翻訳対象を探す', '扫描整合包'],
-  'translate': ['pack', '모드팩 번역하기', 'Translate a modpack', 'Modpack を翻訳', '翻译整合包'],
+  'scan': ['pack', '모드팩·맵 번역 항목 찾기', 'Scan a modpack or map', 'Modpack・マップの翻訳対象を探す', '扫描整合包或地图'],
+  'translate': ['pack', '모드팩·맵 번역하기', 'Translate a modpack or map', 'Modpack・マップを翻訳', '翻译整合包或地图'],
   'export': ['pack', '번역 파일로 리소스팩 만들기', 'Build a pack from translation data', '翻訳データからリソースパックを作成', '用翻译数据生成资源包'],
   'publish': ['pack', '번역을 moru.gg에 공개하기', 'Publish a translation to moru.gg', '翻訳を moru.gg で公開', '将翻译发布到 moru.gg'],
   'lock show': ['pack', 'moru.lock 내용 보기', 'Inspect moru.lock', 'moru.lock の内容を表示', '查看 moru.lock'],
@@ -60,6 +60,7 @@ const tools: Record<string, readonly [ToolGroup, ...Words]> = {
   'placeholder restore': ['diagnostics', '자리표시자 복원 확인하기', 'Check placeholder restoration', 'プレースホルダーの復元を確認', '检查占位符恢复'],
   'batch': ['diagnostics', '문구가 묶이는 방식 확인하기', 'Inspect prompt batches', '翻訳文のバッチ分けを確認', '检查提示词分批'],
   'bench make-pack': ['diagnostics', '성능 검사용 모드팩 만들기', 'Build a benchmark modpack', '計測用の Modpack を作成', '生成性能测试整合包'],
+  'bench make-map': ['diagnostics', '성능 검사용 맵 만들기', 'Build a benchmark map', '計測用のマップを作成', '生成性能测试地图'],
   'agent run': ['diagnostics', '에이전트 스크립트 재생하기', 'Replay a scripted agent run', 'エージェントのスクリプトを再生', '回放智能体脚本'],
 };
 
@@ -70,6 +71,7 @@ const fields: Record<string, Words> = {
   batch: ['검수 적용 번호', 'Edit batch number', '一括修正の番号', '批量修改编号'],
   batch_size: ['묶음당 문구 수', 'Entries per batch', 'バッチごとの文の上限', '每批条目数'],
   cache_dir: ['스캔 캐시 폴더', 'Scan cache folder', 'スキャンキャッシュのフォルダー', '扫描缓存文件夹'],
+  chunks: ['리전당 청크 수', 'Chunks per region', 'リージョンあたりのチャンク数', '每个区域的区块数'],
   csv: ['용어집 CSV', 'Glossary CSV', '用語集 CSV', '术语表 CSV'],
   curseforge_id: ['CurseForge 프로젝트 ID', 'CurseForge project ID', 'CurseForge プロジェクト ID', 'CurseForge 项目 ID'],
   data_dir: ['모루 데이터 폴더', 'moru data folder', 'moru データフォルダー', 'moru 数据文件夹'],
@@ -96,9 +98,9 @@ const fields: Record<string, Words> = {
   minecraft_version: ['마인크래프트 버전', 'Minecraft version', 'Minecraft バージョン', 'Minecraft 版本'],
   mock: ['테스트 응답 스크립트', 'Scripted model responses', 'モデル応答テスト用スクリプト', '模拟模型响应脚本'],
   model: ['모델', 'Model', 'モデル', '模型'],
-  modpack: ['모드팩 폴더', 'Modpack folder', 'Modpack フォルダー', '整合包文件夹'],
-  modpack_path: ['모드팩 폴더', 'Modpack folder', 'Modpack フォルダー', '整合包文件夹'],
-  modpack_root: ['원본 모드팩 폴더', 'Original modpack folder', '元の Modpack フォルダー', '原始整合包文件夹'],
+  modpack: ['모드팩 폴더·맵', 'Modpack folder or map', 'Modpack フォルダー・マップ', '整合包文件夹或地图'],
+  modpack_path: ['모드팩 폴더·맵', 'Modpack folder or map', 'Modpack フォルダー・マップ', '整合包文件夹或地图'],
+  modpack_root: ['원본 모드팩 폴더·맵', 'Original modpack folder or map', '元の Modpack フォルダー・マップ', '原始整合包文件夹或地图'],
   modpack_version: ['모드팩 버전', 'Modpack version', 'Modpack バージョン', '整合包版本'],
   name: ['공개할 모드팩 이름', 'Public modpack name', '公開する Modpack 名', '公开的整合包名称'],
   no_browser: ['로그인 링크를 복사해 열기', 'Copy the sign-in link instead', 'ログインリンクをコピーして開く', '复制登录链接后打开'],
@@ -114,6 +116,7 @@ const fields: Record<string, Words> = {
   prompt: ['보낼 메시지', 'Message to send', '送るメッセージ', '要发送的消息'],
   provider: ['모델 제공사', 'Model provider', 'モデル提供元', '模型提供商'],
   reasoning: ['추론 강도', 'Reasoning effort', '推論の強さ', '推理强度'],
+  regions: ['리전 파일 수', 'Number of region files', 'リージョンファイルの数', '区域文件数量'],
   replacement: ['바꿀 문구', 'Replace with', '置換後の文', '替换为'],
   resume: ['이어서 번역할 작업', 'Job to resume', '再開するジョブ', '要继续的任务'],
   rows: ['선택한 문구 ID JSON', 'Selected row IDs JSON', '選んだ行の ID の JSON', '所选条目 ID JSON'],
@@ -136,6 +139,7 @@ const fields: Record<string, Words> = {
   web: ['웹 서비스 주소', 'Web service URL', 'Web サービスの URL', '网站服务地址'],
   zip: ['리소스팩 ZIP 저장 위치', 'Resource pack ZIP location', 'リソースパック ZIP の保存先', '资源包 ZIP 保存位置'],
   'bench make-pack/dir': ['테스트 팩을 둘 상위 폴더', 'Parent folder for test pack', '計測用パックの親フォルダー', '测试包的上级文件夹'],
+  'bench make-map/dir': ['테스트 맵을 둘 상위 폴더', 'Parent folder for test map', '計測用マップの親フォルダー', '测试地图的上级文件夹'],
   'export/entries': ['번역 결과 목록 JSON', 'Translation manifest JSON', '翻訳結果のマニフェスト JSON', '翻译清单 JSON'],
   'golden check/dir': ['기준 데이터 폴더', 'Reference cases folder', '基準ケースのフォルダー', '基准用例文件夹'],
   'tm import-v1/file': ['이전 모루의 tm.sqlite3', 'moru v1 tm.sqlite3', '旧版 moru の tm.sqlite3', 'moru v1 的 tm.sqlite3'],

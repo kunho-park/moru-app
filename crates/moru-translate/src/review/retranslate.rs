@@ -267,7 +267,7 @@ pub(super) async fn preview(
         }
     }
     preview.stopped = stopped;
-    Ok(preview)
+    Ok(preview.judged(&files, &state))
 }
 
 fn call_error(error: CallError) -> String {

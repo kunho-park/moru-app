@@ -50,7 +50,9 @@ enum ReviewCommand {
     Batches,
     /// Revert a batch if no later edits to those rows conflict.
     Undo { batch: u64 },
-    /// Write the reviewed result to a fresh directory.
+    /// Write the reviewed result to a fresh directory. A map's copy goes into
+    /// an existing one; a new path is the copy itself, a zip when it ends in
+    /// `.zip`.
     Export { out: PathBuf },
 }
 
@@ -172,6 +174,11 @@ fn run_inner(args: ReviewArgs, modpack_root: Option<&Path>) -> Result<ExitCode, 
         }
         ReviewCommand::Batches => print(&review.batches().map_err(err)?),
         ReviewCommand::Undo { batch } => print(&review.undo(batch).map_err(err)?),
+        ReviewCommand::Export { out } if job.record.options.map => {
+            let exported = moru_runtime::export_map(&job, &out)?;
+            crate::print_withheld(&exported.withheld);
+            print(&exported)
+        }
         ReviewCommand::Export { out } => {
             let exported = moru_runtime::export_job(&job, &out)?;
             crate::print_withheld(&exported.withheld);

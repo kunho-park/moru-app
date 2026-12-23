@@ -677,6 +677,12 @@ impl Workbench {
         if self.is_example(job) || self.is_mock(job) {
             return Err("Tutorial and scripted test jobs cannot be published.".into());
         }
+        if job.record.options.map {
+            return Err(
+                "moru.gg takes translations of modpacks, not of maps. Save a translated copy instead."
+                    .into(),
+            );
+        }
         if job.record.state != JobState::Completed {
             return Err("Only completed jobs can be published.".into());
         }

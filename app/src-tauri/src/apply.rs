@@ -81,6 +81,8 @@ pub enum Blocked {
     NotCompleted,
     /// The tutorial pack lives in the app.
     Example,
+    /// A map's translation is a copy of the map.
+    Map,
     NoInstance,
     /// The instance folder moved or was replaced.
     Moved,
@@ -258,6 +260,10 @@ impl Workbench {
             state.blocked = Some(Blocked::Example);
             return Ok(state);
         }
+        if job.record.options.map {
+            state.blocked = Some(Blocked::Map);
+            return Ok(state);
+        }
         let notes = Notes::new(self, job)?;
         let instance = match self.instance_for(job, &notes) {
             Ok(instance) => instance,
@@ -304,6 +310,9 @@ impl Workbench {
     ) -> Result<ApplyOutcome, String> {
         if self.is_example(job) {
             return Err("The tutorial translation is not applied to an instance.".into());
+        }
+        if job.record.options.map {
+            return Err("This job translates a map. Save a translated copy of it instead.".into());
         }
         if job.record.state != JobState::Completed {
             return Err("Only a finished translation can be applied.".into());

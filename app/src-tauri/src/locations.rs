@@ -9,7 +9,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use moru_cli::desktop_inputs::{directory, regular_file, save_path};
+use moru_cli::desktop_inputs::{self, directory, regular_file, save_path};
 use moru_core::text::{one_line, prefix};
 use moru_runtime::{ExportKind, PackName};
 use moru_translate::review::Review;
@@ -39,14 +39,22 @@ pub(crate) struct DirectoryGrant {
 
 impl DirectoryGrant {
     pub(crate) fn capture(path: &Path) -> Result<Self, String> {
-        let path = directory(path)?;
+        Self::of(directory(path)?)
+    }
+
+    /// What a job reads: a folder, or a map's zip.
+    pub(crate) fn source(path: &Path) -> Result<Self, String> {
+        Self::of(desktop_inputs::source(path)?)
+    }
+
+    fn of(path: PathBuf) -> Result<Self, String> {
         let metadata = path.symlink_metadata().map_err(detail)?;
         let identity = DirectoryIdentity::read(&path, &metadata).ok_or(REVOKED)?;
         Ok(Self { path, identity })
     }
 
     pub(crate) fn checked(&self) -> Result<&Path, String> {
-        if Self::capture(&self.path)? != *self {
+        if Self::source(&self.path)? != *self {
             return Err(REVOKED.into());
         }
         Ok(&self.path)
@@ -56,7 +64,7 @@ impl DirectoryGrant {
         let Ok(path) = self.checked() else {
             return InstanceMetadata::default();
         };
-        let facts = instance_metadata(path);
+        let facts = crate::maps::metadata(path).unwrap_or_else(|| instance_metadata(path));
         if self.checked().is_err() {
             InstanceMetadata::default()
         } else {
@@ -165,10 +173,16 @@ pub struct InstanceMetadata {
     pub minecraft_version: Option<String>,
     pub loader: Option<String>,
     pub icon: Option<String>,
+    /// A Minecraft map, not a modpack.
+    #[serde(default)]
+    pub map: bool,
 }
 
 fn icon(path: &Path) -> Option<String> {
-    let bytes = bounded(path, ICON_LIMIT).ok()?;
+    thumbnail(bounded(path, ICON_LIMIT).ok()?)
+}
+
+pub(crate) fn thumbnail(bytes: Vec<u8>) -> Option<String> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_limits(png::Limits {
         bytes: 8 * 1024 * 1024,
@@ -234,6 +248,7 @@ pub(crate) fn instance_metadata(root: &Path) -> InstanceMetadata {
         minecraft_version: pack.minecraft_version,
         loader: pack.loader,
         icon: ICON_FILES.iter().find_map(|file| icon(&root.join(file))),
+        map: false,
     }
 }
 
@@ -608,11 +623,33 @@ impl Workbench {
             || (manual
                 && (path.starts_with(&job.record.modpack)
                     || self.0.environment.portable()
-                        && path.parent() != Some(self.0.data.join("exports").as_path())))
+                        && !path
+                            .strip_prefix(self.0.data.join("exports"))
+                            .is_ok_and(|inside| inside.components().count() <= 1)))
         {
             return Err("Invalid export location.".into());
         }
         Ok(())
+    }
+
+    /// Remember the folder of a map's copy, which the person chose, as the
+    /// job's export.
+    pub(crate) fn keep_map_copy(
+        &self,
+        job: &JobDir,
+        folder: &Path,
+    ) -> Result<DirectoryGrant, String> {
+        let grant = DirectoryGrant::capture(folder)?;
+        self.check_export(job, &grant, true)?;
+        let revision = Some(Review::new(job).revision().map_err(detail)?);
+        Notes::new(self, job)?.put(
+            "manual",
+            ManualExport {
+                grant: grant.clone(),
+                revision,
+            },
+        )?;
+        Ok(grant)
     }
 
     /// The fresher export folder, and whether it is the automatic one.
@@ -735,7 +772,10 @@ impl Workbench {
                 wb.check_instance(&selected.grant, None)?;
                 selected.grant
             };
-            wb.0.shell.open_directory(grant.checked()?)
+            let path = grant.checked()?;
+            // A map's zip shows in the folder it is in.
+            let folder = if path.is_file() { path.parent() } else { None };
+            wb.0.shell.open_directory(folder.unwrap_or(path))
         })
         .await
     }

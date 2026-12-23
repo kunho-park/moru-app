@@ -2,6 +2,7 @@
 
 pub mod assets;
 mod deliver;
+mod map;
 pub mod mods;
 mod mojang;
 pub mod originals;
@@ -16,6 +17,7 @@ pub use deliver::{
     ExportKind, Exported, JobPublication, ManualExportOptions, ModShare, ModShareOutcome, PackName,
     PendingMods, PublishError, export_job, export_job_with_options, publish_job,
 };
+pub use map::{MapExport, export_map, map_copy_path};
 
 pub fn default_data_dir() -> Result<PathBuf, String> {
     let env = |name: &str| {

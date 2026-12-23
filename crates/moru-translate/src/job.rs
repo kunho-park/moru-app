@@ -259,6 +259,10 @@ pub struct JobOptions {
     /// What the last scan found in it, kept with every run.
     #[serde(default, skip_serializing_if = "LeftOut::is_empty")]
     pub left_out: LeftOut,
+    /// The source is a Minecraft map, not a modpack: its translation is a
+    /// copy of the map, and moru.gg has no place for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub map: bool,
 }
 
 /// A model a job may move to, with the reasoning level it was approved at.
@@ -295,6 +299,7 @@ impl Default for JobOptions {
             slow: false,
             scope: None,
             left_out: LeftOut::default(),
+            map: false,
         }
     }
 }

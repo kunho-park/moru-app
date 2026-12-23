@@ -41,7 +41,7 @@
           {@const asks = asking?.has(task.request_id) ?? false}
           <li data-state={row.status}>
             <button class="request" data-worker-request={task.request_id} type="button" aria-expanded={open} aria-controls={open ? itemId : undefined}
-              aria-label={`${text.request} #${task.request_id} · ${text[task.stage]} · ${laneName(task.file)} · ${text[row.status]}${asks ? ` · ${termText.asking}` : ''}`}
+              aria-label={`${text.request} #${task.request_id} · ${text[task.stage]} · ${laneName(task.file, wb.locale)} · ${text[row.status]}${asks ? ` · ${termText.asking}` : ''}`}
               onclick={() => workers?.select(task.request_id)}>
               <span class="rail" aria-hidden="true"><span></span></span>
               <span class="overview">

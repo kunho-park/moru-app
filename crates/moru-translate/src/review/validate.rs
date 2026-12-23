@@ -114,16 +114,20 @@ pub(super) fn check(
             blocking: true,
         });
     }
-    issues.extend(
-        rule.refusals(file, key, source, after)
-            .into_iter()
-            .map(|message| ReviewIssue {
-                code: "file_format".to_owned(),
-                message,
-                blocking: true,
-            }),
-    );
+    let refusals = rule.refusals(file, key, source, after);
+    issues.extend(refusals.into_iter().map(refused));
     issues
+}
+
+pub(super) const FILE_FORMAT: &str = "file_format";
+
+/// A text the row's file can't hold.
+pub(super) fn refused(message: String) -> ReviewIssue {
+    ReviewIssue {
+        code: FILE_FORMAT.to_owned(),
+        message,
+        blocking: true,
+    }
 }
 
 fn positional_args(text: &ProtectedText) -> impl Iterator<Item = &str> {

@@ -10,7 +10,7 @@ use serde_json::value::RawValue;
 
 use super::command::SourceMap;
 
-pub(super) type Parse<T> = Result<T, &'static str>;
+pub(crate) type Parse<T> = Result<T, &'static str>;
 const MAX_DEPTH: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,7 +20,7 @@ enum Syntax {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Object,
     List,
     String,
@@ -28,14 +28,14 @@ pub(super) enum Kind {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Value<'a> {
+pub(crate) struct Value<'a> {
     raw: &'a str,
     syntax: Syntax,
-    pub(super) start: usize,
-    pub(super) kind: Kind,
+    pub(crate) start: usize,
+    pub(crate) kind: Kind,
 }
 
-pub(super) fn parse_command(source: &str, base: usize) -> Parse<Value<'_>> {
+pub(crate) fn parse_command(source: &str, base: usize) -> Parse<Value<'_>> {
     let mut reader = Reader {
         rest: source,
         at: base,
@@ -49,7 +49,7 @@ pub(super) fn parse_command(source: &str, base: usize) -> Parse<Value<'_>> {
 }
 
 /// Any JSON value, spanned from its first byte in `source` (after `base`).
-pub(super) fn parse_json(source: &str, base: usize) -> Result<Value<'_>, serde_json::Error> {
+pub(crate) fn parse_json(source: &str, base: usize) -> Result<Value<'_>, serde_json::Error> {
     let raw = serde_json::from_str::<&RawValue>(source)?.get();
     let kind = match raw.as_bytes()[0] {
         b'{' => Kind::Object,
@@ -65,7 +65,7 @@ pub(super) fn parse_json(source: &str, base: usize) -> Result<Value<'_>, serde_j
     })
 }
 
-pub(super) fn parse_advancement(source: &str, base: usize) -> Result<Value<'_>, String> {
+pub(crate) fn parse_advancement(source: &str, base: usize) -> Result<Value<'_>, String> {
     // Advancement components remain inline JSON, even in Java 1.21.5+.
     let value =
         parse_json(source, base).map_err(|error| format!("invalid advancement JSON: {error}"))?;
@@ -113,8 +113,8 @@ impl Quote {
 }
 
 /// The decoded text of a string token that holds another document.
-pub(super) struct Layer<'a> {
-    pub(super) text: String,
+pub(crate) struct Layer<'a> {
+    pub(crate) text: String,
     /// The enclosing text's offset of every byte boundary in `text`, and of
     /// its end (the closing quote).
     offsets: Vec<usize>,
@@ -122,28 +122,40 @@ pub(super) struct Layer<'a> {
     parent: SourceMap<'a>,
 }
 
-impl Layer<'_> {
+impl<'a> Layer<'a> {
     /// The file range and text that replace `range` of this layer's text
     /// with `text`, escaped for every enclosing token.
-    pub(super) fn lift(&self, range: Range<usize>, text: String) -> Option<(Range<usize>, String)> {
-        let (mut layer, mut range, mut text) = (self, range, text);
+    pub(crate) fn lift(&self, range: Range<usize>, text: String) -> Option<(Range<usize>, String)> {
+        let (mut range, mut text, mut map) = self.up(range, &text);
         loop {
-            range = layer.offsets[range.start]..layer.offsets[range.end];
-            text = layer.quote.escape(&text);
-            match layer.parent {
+            match map {
                 SourceMap::Direct(base) => {
                     return Some((base + range.start..base + range.end, text));
                 }
-                SourceMap::Nested(parent) => layer = parent,
+                SourceMap::Nested(parent) => (range, text, map) = parent.up(range, &text),
                 // Only command lines continue, and they hold no layers.
                 SourceMap::Continued(_) => return None,
             }
         }
     }
+
+    /// The same replacement in the enclosing text: its range, the text
+    /// escaped once, and where that text lies.
+    pub(crate) fn up(
+        &self,
+        range: Range<usize>,
+        text: &str,
+    ) -> (Range<usize>, String, SourceMap<'a>) {
+        (
+            self.offsets[range.start]..self.offsets[range.end],
+            self.quote.escape(text),
+            self.parent,
+        )
+    }
 }
 
 impl<'a> Value<'a> {
-    pub(super) fn fields<const N: usize>(self, names: [&str; N]) -> Parse<[Option<Self>; N]> {
+    pub(crate) fn fields<const N: usize>(self, names: [&str; N]) -> Parse<[Option<Self>; N]> {
         let mut result = [None; N];
         if self.kind == Kind::Object {
             self.inside().series(b'}', |reader| {
@@ -160,7 +172,7 @@ impl<'a> Value<'a> {
     }
 
     /// Every member of an object, in document order.
-    pub(super) fn members(
+    pub(crate) fn members(
         self,
         mut visit: impl FnMut(Cow<'a, str>, Self) -> Parse<()>,
     ) -> Parse<()> {
@@ -176,7 +188,7 @@ impl<'a> Value<'a> {
         Ok(())
     }
 
-    pub(super) fn items(self, mut visit: impl FnMut(Self) -> Parse<()>) -> Parse<()> {
+    pub(crate) fn items(self, mut visit: impl FnMut(Self) -> Parse<()>) -> Parse<()> {
         if self.kind == Kind::List {
             self.inside()
                 .series(b']', |reader| visit(reader.value(0)?))?;
@@ -184,7 +196,7 @@ impl<'a> Value<'a> {
         Ok(())
     }
 
-    pub(super) fn text(self) -> Parse<Option<Cow<'a, str>>> {
+    pub(crate) fn text(self) -> Parse<Option<Cow<'a, str>>> {
         if self.kind == Kind::String {
             string(self.raw, self.syntax)
         } else {
@@ -192,12 +204,20 @@ impl<'a> Value<'a> {
         }
     }
 
-    pub(super) fn range(self) -> Range<usize> {
+    pub(crate) fn raw(self) -> &'a str {
+        self.raw
+    }
+
+    pub(crate) fn is_snbt(self) -> bool {
+        self.syntax == Syntax::Command
+    }
+
+    pub(crate) fn range(self) -> Range<usize> {
         self.start..self.start + self.raw.len()
     }
 
     /// Leave the last character for the final physical line of a continued token.
-    pub(super) fn write_head(self, output: &mut String, text: &str) -> char {
+    pub(crate) fn write_head(self, output: &mut String, text: &str) -> char {
         let quote = match self.raw.as_bytes()[0] {
             b'\'' => '\'',
             b'"' => '"',
@@ -236,7 +256,7 @@ impl<'a> Value<'a> {
     /// The whole token for `text`. JSON as [`Self::write_head`] writes it;
     /// SNBT as the reader before Java 1.21.5 takes it: in this token's quotes,
     /// or double quotes for a bare word that `text` can't stay.
-    pub(super) fn write_token(self, output: &mut String, text: &str) {
+    pub(crate) fn write_token(self, output: &mut String, text: &str) {
         if self.syntax == Syntax::Json {
             let last = self.write_head(output, text);
             output.push(last);
@@ -259,7 +279,7 @@ impl<'a> Value<'a> {
     /// Decode a quoted string token whose text is read again. `parent` maps
     /// this token's enclosing text. `None` for a bare word, another kind of
     /// value, or an escape this reader leaves alone.
-    pub(super) fn layer<'m>(self, parent: SourceMap<'m>) -> Option<Layer<'m>> {
+    pub(crate) fn layer<'m>(self, parent: SourceMap<'m>) -> Option<Layer<'m>> {
         let quote = match (self.kind, self.syntax, self.raw.as_bytes()[0]) {
             (Kind::String, Syntax::Json, _) => Quote::Json,
             (Kind::String, Syntax::Command, quote @ (b'"' | b'\'')) => {
@@ -492,7 +512,7 @@ fn is_bare_string(word: &str) -> bool {
         && !word.eq_ignore_ascii_case("false")
 }
 
-pub(super) fn quoted_len(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn quoted_len(bytes: &[u8]) -> Option<usize> {
     let quote = *bytes.first()?;
     let mut at = 1;
     loop {

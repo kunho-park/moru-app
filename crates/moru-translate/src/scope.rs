@@ -11,6 +11,7 @@ use moru_core::archive;
 use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::handlers::{self, Handler, handler_for};
 use moru_core::scanner::{ModJar, PACK_ROOTS, ScanResult, normalize_mod_id};
+use moru_core::world;
 use serde::{Deserialize, Serialize};
 
 use crate::job::JobOptions;
@@ -29,6 +30,8 @@ pub enum TextKind {
     Menus,
     /// Advancements, loot, structures, functions and other data files.
     Data,
+    /// What a map itself says: its signs, books, items and commands.
+    World,
 }
 
 impl TextKind {
@@ -44,6 +47,7 @@ impl TextKind {
             Some(Handler::KubeJsDisplayName) => Self::Scripts,
             Some(Handler::Menu) => Self::Menus,
             Some(Handler::Datapack | Handler::Origins | Handler::PuffishSkills) => Self::Data,
+            Some(Handler::World) => Self::World,
             Some(Handler::Language) | None => Self::Language,
         }
     }
@@ -258,14 +262,15 @@ pub struct Existing {
     pub lines: usize,
 }
 
-/// One mod jar, or one of the pack's own folders and archives, with the text
-/// found in it.
+/// One mod jar, one of the pack's own folders and archives, or one list of a
+/// map's rows, with the text found in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Unit {
     /// What a scope leaves the mod out by; empty for the pack's own places,
     /// which it leaves out by `root`.
     pub ids: Vec<String>,
-    /// What the scan paths in it start with: `mods/<file>.jar!/`, `config/`.
+    /// What the scan paths in it start with: `mods/<file>.jar!/`, `config/`,
+    /// `level.dat!/signs/`. A list that is not parted is a whole path.
     pub root: String,
     /// The name the mod declares.
     pub name: Option<String>,
@@ -285,6 +290,10 @@ pub struct UnitFile {
 
 /// The folder or archive a scan path belongs to, as the start of the path.
 fn root(path: &str) -> &str {
+    if let Some(list) = path.strip_prefix(world::ROWS_ROOT) {
+        let below = list.find('/').map_or(0, |at| list.len() - at - 1);
+        return &path[..path.len() - below];
+    }
     if let Some(root) = jar_root(path) {
         return root;
     }

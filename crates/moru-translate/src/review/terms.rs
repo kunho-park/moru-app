@@ -98,7 +98,7 @@ impl Review<'_> {
                 issues,
             ));
         })?;
-        Ok(preview)
+        Ok(preview.judged(&snapshot.files, &state))
     }
 }
 

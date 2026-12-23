@@ -1,7 +1,7 @@
 //! What a job leaves out: what the scan says about it, and that no run,
 //! review or export of the job touches it until it is put back.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -17,8 +17,15 @@ use moru_translate::{
     EntryStatus, JobControl, JobOptions, JobRun, LaneOutcome, Reply, Scope, ScriptedModel,
     StaticTerms, Stop, TextKind, TransportPolicy, lane_files, run_job,
 };
+use serde_json::json;
 
 const MODEL: &str = "test/echo";
+/// A map's `level.dat` that says 1.20.1 and nothing else.
+const LEVEL: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xe3\x62\x60\xe0\x62\x60\x71\x49\
+    \x2c\x49\x64\x66\xe0\x06\x51\x61\xa9\x45\xc5\x99\xf9\x79\x0c\x0c\xbc\x9d\
+    \xcc\x0c\xec\x65\x30\x9e\xd7\x5e\x2e\x06\x76\xa8\x1c\x07\x03\x8b\x5f\x62\
+    \x6e\x2a\x03\x9b\xa1\x9e\x91\x81\x9e\x21\x03\x03\x03\x00\x2e\xd9\x74\x85\
+    \x46\x00\x00\x00";
 
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -252,6 +259,97 @@ fn the_scan_says_what_is_work_and_where_the_rest_comes_from() {
         ]
     );
     assert_eq!(config.existing, [from(Origin::InPlace, 1)]);
+}
+
+#[tokio::test]
+async fn a_map_is_left_out_list_by_list_and_keeps_the_name_a_person_gave() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, jobs) = (dir.path().join("Keys"), dir.path().join("jobs"));
+    let key = |name: &str| format!("paper{{display:{{Name:'{{\"text\":\"{name}\"}}'}}}}");
+    write(
+        &root.join("datapacks/keys/data/keys/functions/give.mcfunction"),
+        &format!(
+            "give @p {}\ngive @p {}\nclear @p {}\ntellraw @a {{\"text\":\"Open the map\"}}\n",
+            key("Red Key"),
+            key("Crimson Key"),
+            key("Red Key"),
+        ),
+    );
+    fs::write(root.join("level.dat"), LEVEL).unwrap();
+    let scanned = scan(&root);
+    let (files, _) = lane_files(&scanned, None);
+    let units = scope::units(&scanned, &files, &|| false).unwrap();
+    let lists: Vec<_> = units
+        .iter()
+        .map(|unit| (unit.root.as_str(), lines(unit)))
+        .collect();
+    assert_eq!(
+        lists,
+        [
+            ("level.dat!/names", vec![("", TextKind::World, 2, 0)]),
+            (
+                "level.dat!/functions/",
+                vec![("keys/keys", TextKind::World, 1, 0)]
+            ),
+        ]
+    );
+
+    // Both keys come back as one name, which the command can't tell apart.
+    let alike = || {
+        ScriptedModel::new(MODEL, |messages: &Messages| {
+            let entries = user_fields(&messages.user).swap_remove("entries").unwrap();
+            let entries: BTreeMap<String, String> = serde_json::from_str(&entries).unwrap();
+            let translations: BTreeMap<_, _> = entries
+                .into_iter()
+                .map(|(key, text)| match text.as_str() {
+                    "Open the map" => (key, "지도 열기"),
+                    _ => (key, "빨간 열쇠"),
+                })
+                .collect();
+            Reply::text(json!({ "translations": translations }).to_string())
+        })
+    };
+    let functions = Scope {
+        files: BTreeSet::from(["level.dat!/functions/".to_owned()]),
+        ..Scope::default()
+    };
+    let mut job = new_job(&jobs, &root, functions);
+    job.record.options.map = true;
+    let model = alike();
+    let outcome = run(&mut job, &root, &model).await;
+    assert!(!sent(&model).contains("Open the map"));
+    assert_eq!(outcome.stats.left_out_entries, 1);
+    assert_eq!(outcome.stats.failed_entries, 2);
+
+    let review = Review::new(&job);
+    let failed = review.list(ReviewFilter::Failed).unwrap();
+    let red = failed
+        .iter()
+        .find(|row| row.source_text == "Red Key")
+        .unwrap();
+    let edit = ManualEdit {
+        id: red.id.clone(),
+        text: "빨간 열쇠".to_owned(),
+    };
+    let preview = review.propose_manual(&[edit]).unwrap();
+    review
+        .commit(&preview, std::slice::from_ref(&red.id))
+        .unwrap();
+
+    // The next run brings the same clash: the other name gives way.
+    job.record.options.scope = Some(Scope::default());
+    let model = alike();
+    run(&mut job, &root, &model).await;
+    assert!(sent(&model).contains("Open the map"));
+    let rows = Review::new(&job).list(ReviewFilter::All).unwrap();
+    let row = |text: &str| rows.iter().find(|row| row.source_text == text).unwrap();
+    assert_eq!(
+        (row("Red Key").status, row("Red Key").reviewed),
+        (EntryStatus::Passed, true)
+    );
+    let crimson = row("Crimson Key");
+    assert_eq!(crimson.status, EntryStatus::Failed);
+    assert!(crimson.errors[0].starts_with("another name in this map"));
 }
 
 #[test]

@@ -530,6 +530,7 @@ pub(super) enum Window {
     Models,
     Settings,
     Packs,
+    Map,
 }
 
 #[derive(Clone, Copy, Deserialize, JsonSchema, Serialize)]
@@ -565,7 +566,7 @@ pub(super) struct OpenWindow {
 
 impl Forwarded for OpenWindow {
     const NAME: &'static str = "open_window";
-    const DESCRIPTION: &'static str = "Open a window or panel for the person with values filled: review, export, publish, account (Discord sign-in), models, settings, or packs (installed packs and a folder picker).";
+    const DESCRIPTION: &'static str = "Open a window or panel for the person with values filled: review, export, publish, account (Discord sign-in), models, settings, packs (installed packs and a folder picker), or map (pick a Minecraft map: its world folder or its ZIP).";
 
     fn check(&self) -> Result<(), String> {
         optional("query", self.query.as_deref(), 200)
@@ -581,11 +582,14 @@ pub(super) struct Export {
     /// One resource pack per mod.
     #[serde(skip_serializing_if = "Option::is_none")]
     per_mod: Option<bool>,
+    /// A map's copy as a ZIP to share instead of a world folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zip: Option<bool>,
 }
 
 impl Forwarded for Export {
     const NAME: &'static str = "export";
-    const DESCRIPTION: &'static str = "Save this finished job's translation files; the person picks the folder in the app's dialog.";
+    const DESCRIPTION: &'static str = "Save this finished job's translation files, or a translated copy of its map; the person picks the folder in the app's dialog.";
     const WAIT: Duration = PERSON;
 }
 
@@ -652,6 +656,7 @@ pub(super) enum TextPart {
     Scripts,
     Menus,
     Data,
+    World,
 }
 
 #[derive(Deserialize, JsonSchema, Serialize)]

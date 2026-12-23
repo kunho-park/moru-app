@@ -30,7 +30,7 @@ const sent = (scope: Scope) => units.flatMap(unit => unit.files.filter(file => !
 
 test('mods, places and kinds are listed with what goes, the most first', () => {
   const scope: Scope = { mods: ['jade'], kinds: ['books'] };
-  expect(unitRows(units, scope).map(row => [unitName(row.unit), row.lines, row.sent, row.existing, row.out])).toEqual([
+  expect(unitRows(units, scope).map(row => [unitName(row.unit, 'en'), row.lines, row.sent, row.existing, row.out])).toEqual([
     ['Create', 940, 900, 100, 'part'], ['config', 307, 307, 0, 'none'], ['jade', 5, 0, 60, 'all'], ['Extra.zip', 2, 2, 0, 'none'],
   ]);
   expect(kindRows(units, scope).map(row => [row.kind, row.lines, row.out])).toEqual([
@@ -79,7 +79,27 @@ test('a kind left out holds a mod out until the kind is back', () => {
 });
 
 test('mods are found by id, name or folder, however they are typed', () => {
-  const { found, unknown } = findUnits(units, ['Create', 'JADE', 'config', 'Twilight Forest', '']);
+  const { found, unknown } = findUnits(units, ['Create', 'JADE', 'config', 'Twilight Forest', ''], 'en');
   expect(found).toEqual([create, jade, config]);
   expect(unknown).toEqual(['Twilight Forest', '']);
+});
+
+test('a map is left out list by list, each called what holds its rows', () => {
+  const signs: ScopeUnit = {
+    ids: [], root: 'level.dat!/signs/', name: null, existing: [],
+    files: [
+      { path: 'overworld', kind: 'world', lines: 300, existing: 0 }, { path: 'the_nether', kind: 'world', lines: 12, existing: 0 },
+    ],
+  };
+  const names: ScopeUnit = {
+    ids: [], root: 'level.dat!/names', name: null, existing: [], files: [{ path: '', kind: 'world', lines: 40, existing: 0 }],
+  };
+  const map = [signs, names];
+  expect(unitRows(map, {}).map(row => unitName(row.unit, 'ko'))).toEqual(['표지판', '이름']);
+  expect(findUnits(map, ['표지판', 'level.dat!/names'], 'ko').found).toEqual(map);
+  expect(pickUnit(map, {}, signs, true)).toEqual({ files: ['level.dat!/signs/'] });
+  const out = pickUnit(map, {}, names, true);
+  expect(out).toEqual({ files: ['level.dat!/names'] });
+  expect(leftOut(map, out)).toEqual({ files: 1, lines: 40 });
+  expect(leftOut(map, pickFile(map, {}, signs, signs.files[1]!, true))).toEqual({ files: 1, lines: 12 });
 });

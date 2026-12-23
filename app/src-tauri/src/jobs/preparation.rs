@@ -54,7 +54,8 @@ impl Workbench {
             let id = Uuid::new_v4().simple().to_string();
             let mut run = Run::new(&wb, &id, JobControl::new(), &emit)?;
             let settings = wb.settings();
-            let upload = allow_upload && settings.auto_upload && !selection.is_example;
+            let map = selection.metadata.map;
+            let upload = allow_upload && settings.auto_upload && !selection.is_example && !map;
             let now = now_ms();
             let mut job = JobDir::create(
                 &wb.jobs_dir(),
@@ -66,6 +67,7 @@ impl Workbench {
                     model: settings.translate_model.clone(),
                     // A crash, pause or closed dialog before approval cannot grant sharing.
                     options: JobOptions {
+                        map,
                         scope: scope.map(Scope::normalized),
                         ..new_job_options(&settings, slow)
                     },
@@ -290,10 +292,13 @@ impl<'a> Run<'a> {
             if let Err(error) = self.wb.propose_finished(&job) {
                 eprintln!("warning: the job's terms will not be offered to moru.gg: {error}");
             }
-            self.phase("export");
-            match self.wb.export_into(&job, &job.dir.join("exports")) {
-                Ok(files) => export = Some(files),
-                Err(error) => export_error = Some(error),
+            // A map's copy can be gigabytes: it is made where the person wants it.
+            if !job.record.options.map {
+                self.phase("export");
+                match self.wb.export_into(&job, &job.dir.join("exports")) {
+                    Ok(files) => export = Some(files),
+                    Err(error) => export_error = Some(error),
+                }
             }
             let sharing_enabled = || {
                 job.record.options.auto_publish && lock(&self.wb.0.preferences).settings.auto_upload
@@ -411,6 +416,11 @@ impl<'a> Run<'a> {
             job.record.options.scope = Some(scope);
         }
         require_files(&scan)?;
+        if job.record.options.map != scan.map.is_some() {
+            return Err(
+                "The source changed between a modpack and a map. Start a new translation.".into(),
+            );
+        }
         job.record.options.left_out.clone_from(&scan.left_out);
         job.record
             .options
@@ -425,16 +435,19 @@ impl<'a> Run<'a> {
         // The name the launcher list shows and a publication carries. A pack
         // without one, such as a vanilla game folder, is published only under
         // the job's own name: its folders say nothing about it, or name its
-        // owner.
+        // owner. A map is never published.
+        let map = scan.map.as_ref().map(|map| map.name.clone());
         let name = pack_identity(&folder)
             .name
-            .or_else(|| self.wb.given_name(job));
+            .or_else(|| self.wb.given_name(job))
+            .filter(|_| map.is_none());
         let upload = upload && name.is_some();
         if name.is_none() && job.record.options.auto_publish {
             job.record.options.auto_publish = false;
             job.save().map_err(detail)?;
         }
-        let place = name
+        let place = map
+            .or(name)
             .or_else(|| Some(folder.file_name()?.to_str()?.to_owned()))
             .unwrap_or_else(|| path_text(&folder));
         let Some(previous) = self.previous(job, &scan, &folder, &pair)? else {
@@ -692,7 +705,8 @@ impl<'a> Run<'a> {
         if let Some(saved) = Previous::load(&job.dir).map_err(detail)? {
             return Ok(Some(saved));
         }
-        if !job.record.options.reuse_previous || self.wb.is_example(job) {
+        // The memory answers for the lines of a map's earlier version.
+        if !job.record.options.reuse_previous || job.record.options.map || self.wb.is_example(job) {
             return Ok(Some(Previous::default()));
         }
         self.phase("previous");

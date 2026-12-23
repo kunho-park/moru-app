@@ -4,6 +4,8 @@
 //! Quests — so scan timings can be compared on the same bytes. The same
 //! arguments always produce the same files.
 
+mod map;
+
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
@@ -19,6 +21,16 @@ pub enum BenchCommand {
         /// How many mod jars.
         #[arg(long, default_value_t = 300)]
         jars: usize,
+    },
+    /// Write a deterministic synthetic map into an empty folder.
+    MakeMap {
+        dir: std::path::PathBuf,
+        /// How many region files.
+        #[arg(long, default_value_t = 200)]
+        regions: usize,
+        /// How many chunks each has, 1024 at most.
+        #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u64).range(1..=1024))]
+        chunks: u64,
     },
 }
 
@@ -256,7 +268,7 @@ fn mod_jar(index: usize) -> (String, Vec<Member>) {
     (jar_name, members)
 }
 
-fn make_pack(dir: &Path, jars: usize) -> Result<ExitCode, String> {
+fn empty(dir: &Path) -> Result<(), String> {
     if dir.exists()
         && fs::read_dir(dir)
             .map_err(|error| format!("{}: {error}", dir.display()))?
@@ -265,6 +277,11 @@ fn make_pack(dir: &Path, jars: usize) -> Result<ExitCode, String> {
     {
         return Err(format!("{} is not empty", dir.display()));
     }
+    Ok(())
+}
+
+fn make_pack(dir: &Path, jars: usize) -> Result<ExitCode, String> {
+    empty(dir)?;
     let mut total = 0u64;
     let mut namespaces = Vec::new();
     for index in 0..jars {
@@ -360,5 +377,10 @@ fn make_pack(dir: &Path, jars: usize) -> Result<ExitCode, String> {
 pub fn run(command: BenchCommand) -> Result<ExitCode, String> {
     match command {
         BenchCommand::MakePack { dir, jars } => make_pack(&dir, jars),
+        BenchCommand::MakeMap {
+            dir,
+            regions,
+            chunks,
+        } => map::make(&dir, regions, chunks as usize),
     }
 }

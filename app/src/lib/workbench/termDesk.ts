@@ -1,4 +1,4 @@
-import type { TermCandidates, TermMessage, TermProposals } from './ipc';
+import type { Locale, TermCandidates, TermMessage, TermProposals } from './ipc';
 import { laneName } from './laneFiles.svelte';
 import type { TermText } from './termCopy';
 
@@ -93,17 +93,17 @@ export function recentTurns(turns: readonly TermTurn[], limit: number): { shown:
 export type TermParty = { name: string; request: number | null; file: string | null };
 
 /** A lane by its mod and request; the checker and the term agent by role. */
-export function speaker(from: Party, text: TermText): TermParty {
-  if (from.kind === 'lane') return { name: laneName(from.file), request: from.request_id, file: from.file };
+export function speaker(from: Party, text: TermText, locale?: Locale): TermParty {
+  if (from.kind === 'lane') return { name: laneName(from.file, locale), request: from.request_id, file: from.file };
   return { name: from.kind === 'checker' ? text.checker : text.agent, request: null, file: null };
 }
 
 /** Where an answer went: the asking lane, or the channel for the checker's questions. */
-export function recipient(message: TermMessage, thread: TermThread, text: TermText): TermParty {
+export function recipient(message: TermMessage, thread: TermThread, text: TermText, locale?: Locale): TermParty {
   const to = message.to;
   if (to.kind !== 'lane') return { name: to.kind === 'channel' ? text.channel : text.agent, request: null, file: null };
   const file = thread.lanes.get(message.id) ?? null;
-  return { name: file === null ? '' : laneName(file), request: to.request_id, file };
+  return { name: file === null ? '' : laneName(file, locale), request: to.request_id, file };
 }
 
 /** Each question's term once, newest first: what moru.gg is asked about. */

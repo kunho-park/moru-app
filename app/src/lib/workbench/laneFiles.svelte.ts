@@ -1,4 +1,6 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import type { Locale } from './ipc';
+import { mapList } from './mapCopy';
 import type { WorkerRequest } from './workerTranscript';
 
 type Progress = { done: number; total: number };
@@ -60,8 +62,10 @@ export function modName(jar: string): string {
 }
 
 /** A lane is named after what a player knows: the mod's jar, the folder that holds
- * `lang/`, or the kind of content. Never a bare `en_us.json`. */
-export function laneName(path: string): string {
+ * `lang/`, or the kind of content; a map's list of rows after what holds them. Never a bare `en_us.json`. */
+export function laneName(path: string, locale: Locale = 'en'): string {
+  const list = mapList(path, locale);
+  if (list) return list;
   const archives = path.replaceAll('\\', '/').split('!/');
   const parts = (archives.at(-1) ?? '').split('/').filter(Boolean);
   const file = parts.at(-1) ?? path;

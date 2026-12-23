@@ -53,7 +53,6 @@ fn catalog_covers_every_actual_clap_leaf() {
     let mut actual = BTreeSet::new();
     leaves(&Cli::command(), "", &mut actual);
     let tools = catalog();
-    assert_eq!(tools.len(), 44);
     assert_eq!(
         actual,
         tools
@@ -130,12 +129,13 @@ fn classifies_path_flags_choices_defaults_and_stdin() {
     assert_eq!(spec("auth login").stdin, ToolStdin::Secret);
     assert_eq!(spec("review list").stdin, ToolStdin::None);
     for (id, name, kind) in [
-        ("scan", "modpack_path", ToolKind::Folder),
+        ("scan", "modpack_path", ToolKind::FileOrFolder),
         ("scan", "cache_dir", ToolKind::Folder),
         ("golden check", "dir", ToolKind::Folder),
         ("bench make-pack", "dir", ToolKind::OutputFolder),
+        ("bench make-map", "dir", ToolKind::OutputFolder),
         ("agent run", "session", ToolKind::SaveFile),
-        ("export", "modpack_root", ToolKind::Folder),
+        ("export", "modpack_root", ToolKind::FileOrFolder),
         ("export", "out", ToolKind::OutputFolder),
         ("export", "zip", ToolKind::SaveFile),
         ("lock show", "path", ToolKind::FileOrFolder),

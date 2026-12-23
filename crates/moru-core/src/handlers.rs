@@ -7,6 +7,8 @@ use crate::parsers::{Entries, Format, ParserError};
 /// One handler, in priority order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Handler {
+    /// The text of a Minecraft map, which is in its save and not in a file.
+    World,
     FtbQuests,
     KubeJsDisplayName,
     Menu,
@@ -39,7 +41,8 @@ pub fn suffix(path: &str) -> String {
 impl Handler {
     /// Highest priority first: the first handler that claims a path owns
     /// it.
-    pub const REGISTRY: [Handler; 13] = [
+    pub const REGISTRY: [Handler; 14] = [
+        Handler::World,
         Handler::FtbQuests,
         Handler::KubeJsDisplayName,
         Handler::Menu,
@@ -57,6 +60,7 @@ impl Handler {
 
     pub fn name(self) -> &'static str {
         match self {
+            Handler::World => "map",
             Handler::FtbQuests => "ftbquests",
             Handler::KubeJsDisplayName => "kubejs_display_name",
             Handler::Menu => "menu",
@@ -93,6 +97,7 @@ impl Handler {
         let suffix = || suffix(path);
         let name = file_name(path);
         match self {
+            Handler::World => crate::world::is_rows(&path[1..]),
             Handler::Menu => crate::structured::menu::accepts(path),
             Handler::Datapack => crate::structured::datapack::accepts(path),
             Handler::Guide => crate::structured::guide::accepts(path),

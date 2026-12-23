@@ -4,7 +4,7 @@
 
 # moru
 
-Translate Minecraft modpacks into any language.
+Translate Minecraft modpacks and maps into any language.
 
 [![Release](https://img.shields.io/github/v/release/kunho-park/moru-app?sort=semver)](https://github.com/kunho-park/moru-app/releases)
 [![Downloads](https://img.shields.io/github/downloads/kunho-park/moru-app/total)](https://github.com/kunho-park/moru-app/releases)
@@ -22,7 +22,8 @@ Translate Minecraft modpacks into any language.
 moru finds the text in a Minecraft modpack (mod language files, quest books, guide books, scripts, loot and structures),
 translates it from any language into any other with the model you pick, and packs the result as a resource pack, plus an
 overrides archive when the pack needs one. Ask in the chat ("translate this pack") or use the buttons. Finished translations
-can go up on [moru.gg](https://moru.gg), where anyone can download them.
+can go up on [moru.gg](https://moru.gg), where anyone can download them. A Java Edition map goes the same way and comes out as
+a translated copy of the world.
 
 ## Install
 
@@ -190,15 +191,31 @@ Text a mod builds in Java can't be changed by any language file or resource pack
 and shows *Text in code N · mods M*; with *Untranslatable reports* on and signed in, one short report per mod goes to
 moru.gg, whose mod page shows the count.
 
-### World and picture tools
+### Text in a map
 
-- `/world`: choose a closed Java save or an extracted backup, review sign faces, lectern pages, display entities and framed
-  item names, and write only the selected changes into a **new** copy of the save.
+`/map` takes a world folder or the zip it is shared as. The text goes through the same glossary, checks and review as a
+modpack's:
+
+- signs, written books and book-and-quills, item names and lore wherever an item can be (chests, nested shulker boxes and
+  bundles, item frames, mobs, villager trades, players' inventories), names of mobs and containers, text displays
+- what commands show or name (`tellraw`, `title`, `bossbar`, `scoreboard`, `team`, `say`, `give`, `summon`, `setblock`, `data`,
+  `dialog` …) in command blocks, command block minecarts and functions
+- the map's data packs, the language files in its `resources.zip`, its name, scoreboard, boss bars and command storage
+
+A sentence in several colours is one line in review, with a mark where each piece begins (`Find the <2>Golden Key`). A
+translation too long for its sign or page goes back to the model to be shortened. A name that commands look for, as in
+`@e[name="Guide"]`, is translated in the commands too; when one of them can't follow, it stays in the source language and is
+listed with the reason. Selectors, scores, coordinates and IDs never change.
+
+*Save as a world folder* or *Save as a ZIP* writes a **new** copy named after the map, in which every chunk without translated
+text is byte for byte the original. The map itself is only read. It has to be closed in Minecraft and last saved by 1.2 or later;
+Bedrock worlds can't be read. Map translations aren't published to moru.gg.
+
+### Pictures
+
 - `/pictures` (beta): choose a static PNG, set text boxes by hand or let a vision model read them in one call, and save the
   result as a separate ZIP to enable above the original resource pack. Masked redraw is a separate, confirmed step. Both keep
-  the original size and every pixel outside the chosen regions.
-
-Neither publishes to moru.gg.
+  the original size and every pixel outside the chosen regions. Nothing is published to moru.gg.
 
 ### Toolbox and command line
 
@@ -206,7 +223,8 @@ Neither publishes to moru.gg.
 and diagnostics. On the command line:
 
 - `moru translate path/to/modpack --target ko_kr --model …` translates; validated lines of the same language pair and
-  glossary are reused (`--no-tm` skips the memory).
+  glossary are reused (`--no-tm` skips the memory). A map's folder or zip works in its place, and the copy goes into `--out`,
+  as a zip when that ends in `.zip`.
 - `moru tm import-v1 [tm.sqlite3]` brings in 1.x's translation memory.
 - `moru review JOB list --filter failed` shows the lines that need work; `replace` and `edit` preview, `apply` saves and
   `undo` reverts a batch; `moru review JOB export OUTPUT` writes installable archives.
@@ -225,11 +243,12 @@ cargo test
 cargo run -p moru-cli -- golden check                           # compare with 1.4.0's recorded behaviour
 cargo run --release -p moru-cli -- scan path/to/modpack --timings
 cargo run -p moru-cli -- translate path/to/modpack --target ko_kr --model anthropic/claude-sonnet-4-5
+cargo run -p moru-cli -- translate path/to/map.zip --target ko_kr --model anthropic/claude-sonnet-4-5
 (cd app && bun install && bun x tauri dev)                       # native workbench (bun run dev starts only the web UI)
 ```
 
 ```
-crates/moru-core/   scanning, parsers, placeholders, batching, validation, export, moru.lock
+crates/moru-core/   scanning, parsers, maps, placeholders, batching, validation, export, moru.lock
 crates/moru-translate/  the translation lane: prompts, retries, pause and resume
 crates/moru-cli/    the moru command
 app/                native Tauri workbench with a Svelte UI

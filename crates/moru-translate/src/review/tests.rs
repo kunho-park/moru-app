@@ -9,6 +9,7 @@ use indexmap::IndexMap;
 use moru_core::glossary::{TermOrigin, TermRule};
 use moru_core::lock::{self, Lock, Origin};
 use moru_core::output::{self, OutputConfig};
+use moru_core::world;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -2057,4 +2058,170 @@ async fn a_run_merges_in_no_more_calls_than_its_queue_counted() {
     assert_eq!(merger.requests().len(), counted.merges.len());
     assert_eq!(result.merge_model.as_deref(), Some("anthropic/merger"));
     assert_eq!(result.preview.changes.len(), 30);
+}
+
+#[test]
+fn an_edit_a_map_cant_take_beside_its_other_rows_is_blocked() {
+    let name = |key: &str, source: &str, text: Option<&str>, status| EntryResult {
+        file: "level.dat!/names".to_owned(),
+        ..row(key, source, text, status)
+    };
+    let rows = [
+        name("item.brot", "Brot", Some("Pan"), EntryStatus::Passed),
+        name(
+            "item.karminschluessel",
+            "Karminschlüssel",
+            Some("Llave carmesí"),
+            EntryStatus::Passed,
+        ),
+        name("item.laib", "Laib", Some("Hogaza"), EntryStatus::Passed),
+        name(
+            "item.roter_schluessel.compared",
+            "Roter Schlüssel",
+            Some("Llave roja"),
+            EntryStatus::Passed,
+        ),
+        name("item.tor", "Tor", Some("Llave roja"), EntryStatus::Failed),
+    ];
+    let fixture = Fixture::new(&rows);
+    let review = Review::new(&fixture.job);
+    let blocked = |preview: &ReviewPreview| -> Vec<String> {
+        preview
+            .changes
+            .iter()
+            .flat_map(|change| &change.issues)
+            .filter(|issue| issue.blocking)
+            .map(|issue| issue.message.clone())
+            .collect()
+    };
+    // Nothing compares bread, so two of them may share a word; the failed row
+    // keeps its source in the copy and is no rival to the red key.
+    let fine = review
+        .propose_manual(&[edit(&rows[2], "Pan"), edit(&rows[3], "Llave encarnada")])
+        .unwrap();
+    assert_eq!(blocked(&fine), [""; 0]);
+    review.commit(&fine, &select(&fine)).unwrap();
+
+    let same = review
+        .propose_manual(&[edit(&rows[1], "Llave encarnada")])
+        .unwrap();
+    assert!(blocked(&same)[0].starts_with("another name in this map has the same translation"));
+    assert!(matches!(
+        review.commit(&same, &select(&same)),
+        Err(ReviewError::InvalidEdit { id: refused, .. }) if refused == id(&rows[1])
+    ));
+    // Trading the two names is no conflict, but half of the trade is.
+    let trade = review
+        .propose_manual(&[
+            edit(&rows[1], "Llave encarnada"),
+            edit(&rows[3], "Llave carmesí"),
+        ])
+        .unwrap();
+    assert_eq!(blocked(&trade), [""; 0]);
+    let selected = select(&trade);
+    assert!(review.commit(&trade, &selected[..1]).is_err());
+    review.commit(&trade, &selected).unwrap();
+    assert_eq!(
+        text(&review, "item.karminschluessel").as_deref(),
+        Some("Llave encarnada")
+    );
+}
+
+/// Suggests `answers`, each for the key it names, and hands every row of the
+/// request to `see`.
+fn suggesting(
+    answers: &'static [(&str, &str)],
+    see: impl Fn(&serde_json::Value) + Send + Sync + 'static,
+) -> ScriptedModel {
+    ScriptedModel::new(MODEL, move |messages| {
+        let input: serde_json::Value = serde_json::from_str(&messages.user).unwrap();
+        let rows = input["rows"].as_array().unwrap();
+        let reply = rows.iter().enumerate().map(|(index, row)| {
+            see(row);
+            let after = answers.iter().find(|(key, _)| row["key"] == *key);
+            json!({"row": index, "category": "format", "after": after.map(|(_, text)| text)})
+        });
+        Reply::text(serde_json::Value::from_iter(reply).to_string())
+    })
+}
+
+#[tokio::test]
+async fn ai_review_hears_what_a_map_cant_take_and_gives_no_two_names_one_translation() {
+    let name = |key: &str, source: &str| EntryResult {
+        file: world::NAMES.to_owned(),
+        errors: vec![world::Refusal::SameName.to_string()],
+        ..row(key, source, Some("Llave roja"), EntryStatus::Failed)
+    };
+    let long = "Lee esto por favor ".repeat(6);
+    let rows = [
+        name("item.key", "Karminschlüssel"),
+        name("item.red.compared", "Roter Schlüssel"),
+        EntryResult {
+            file: "level.dat!/signs/overworld".to_owned(),
+            ..row("1_1_1.front", "Lies mich", Some(&long), EntryStatus::Failed)
+        },
+    ];
+    let fixture = Fixture::new(&rows);
+    let review = Review::new(&fixture.job);
+    let blocked = |review: &AiReview| -> Vec<bool> {
+        let changes = review.preview.changes.iter();
+        changes
+            .map(|change| change.issues.iter().any(|issue| issue.blocking))
+            .collect()
+    };
+
+    let model = suggesting(
+        &[("item.key", "Llave carmesí"), ("1_1_1.front", "Léeme")],
+        |row| {
+            let why = row["refused"][0].as_str().unwrap();
+            let expected = match row["key"].as_str().unwrap() {
+                "1_1_1.front" => "text is too long for a sign",
+                _ => "another name in this map has the same translation",
+            };
+            assert!(why.starts_with(expected), "{why}");
+        },
+    );
+    let first = ai(&review, &[id(&rows[0]), id(&rows[2])], alone(&model)).await;
+    assert_eq!(blocked(&first), [false, false]);
+
+    // Not applied yet, the first name is taken all the same.
+    let model = suggesting(&[("item.red.compared", "Llave carmesí")], |_| {});
+    let second = ai(&review, &[id(&rows[1])], alone(&model)).await;
+    assert_eq!(blocked(&second), [true]);
+    let saved = review.ai_saved().unwrap().unwrap();
+    assert_eq!(blocked(&saved), [true, false, true]);
+
+    // Without the one it clashed with, the other can be applied.
+    review.dismiss_ai(&[id(&rows[1])]).unwrap();
+    let saved = review.ai_saved().unwrap().unwrap();
+    assert_eq!(blocked(&saved), [false, false]);
+    review
+        .commit(&saved.preview, &select(&saved.preview))
+        .unwrap();
+    assert_eq!(text(&review, "1_1_1.front").as_deref(), Some("Léeme"));
+}
+
+#[test]
+fn rows_a_map_no_longer_has_are_listed_one_by_one() {
+    let line = |file: &str, key: &str| EntryResult {
+        file: file.to_owned(),
+        ..row(key, "Lies mich", Some("Léeme"), EntryStatus::Passed)
+    };
+    let rows = [
+        line("level.dat!/signs/overworld", "1_1_1.front"),
+        line("level.dat!/signs/the_nether", "2_1_1.front"),
+    ];
+    let mut fixture = Fixture::new(&rows);
+    fixture.job.record.options.map = true;
+    fixture.job.save().unwrap();
+    let scanned = fixture.write_sources(&rows[..1]);
+    let (outputs, withheld) = Review::new(&fixture.job).file_outputs(&scanned).unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(withheld.files, []);
+    assert_eq!(withheld.rows.len(), 1);
+    assert_eq!(withheld.rows[0].id, id(&rows[1]));
+    assert_eq!(
+        withheld.rows[0].reasons,
+        ["the source text changed after the translation"]
+    );
 }

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use moru_cli::desktop::ToolSpec;
 use moru_core::raster::Candidate;
 use moru_desktop::Job;
+use moru_desktop::MapCopy;
 use moru_desktop::ToolReply;
 use moru_desktop::{
     Account, CatalogEntry, ChatEvent, ChatResult, Environment, ExportResult, FolderPurpose,
@@ -23,10 +24,7 @@ use moru_desktop::{
 };
 use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
 use moru_desktop::{LauncherId, LauncherList};
-use moru_desktop::{
-    PictureMode, PictureOriginal, PicturePreview, PictureRegion, WorldChange, WorldProposal,
-    WorldScan,
-};
+use moru_desktop::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 use moru_desktop::{UpdateView, Updates};
 use moru_translate::Scope;
 use moru_translate::TermMessage;
@@ -48,14 +46,17 @@ impl Shell for NativeShell {
     fn pick_folder(&self, purpose: FolderPurpose) -> Result<Option<PathBuf>, String> {
         let title = match purpose {
             FolderPurpose::Modpack => "모드팩 폴더 선택",
-            FolderPurpose::World => "복사해 번역할 Minecraft 월드 선택",
             FolderPurpose::Export => "내보낼 폴더 선택",
             FolderPurpose::LauncherRoot(_) => "런처의 인스턴스 폴더 선택",
+            FolderPurpose::Map(title) | FolderPurpose::MapCopy(title) => title,
         };
-        self.0
-            .dialog()
-            .file()
-            .set_title(title)
+        let mut dialog = self.0.dialog().file().set_title(title);
+        if matches!(purpose, FolderPurpose::Map(_) | FolderPurpose::MapCopy(_))
+            && let Some(saves) = saves(&self.0)
+        {
+            dialog = dialog.set_directory(saves);
+        }
+        dialog
             .blocking_pick_folder()
             .map(|path| path.into_path().map_err(|error| error.to_string()))
             .transpose()
@@ -65,6 +66,7 @@ impl Shell for NativeShell {
         let dialog = self.0.dialog().file().set_title(title);
         let picked = match kind {
             ToolPickKind::File => dialog.blocking_pick_file(),
+            ToolPickKind::MapZip => dialog.add_filter("ZIP", &["zip"]).blocking_pick_file(),
             ToolPickKind::Folder | ToolPickKind::OutputFolder => dialog.blocking_pick_folder(),
             ToolPickKind::SaveFile => dialog.blocking_save_file(),
         };
@@ -131,6 +133,19 @@ impl Shell for NativeShell {
     }
 }
 
+/// The vanilla launcher's world folder, where most people keep their maps.
+fn saves(app: &AppHandle) -> Option<PathBuf> {
+    let paths = app.path();
+    let game = if cfg!(target_os = "linux") {
+        paths.home_dir().ok()?.join(".minecraft")
+    } else if cfg!(target_os = "macos") {
+        paths.data_dir().ok()?.join("minecraft")
+    } else {
+        paths.data_dir().ok()?.join(".minecraft")
+    };
+    Some(game.join("saves")).filter(|saves| saves.is_dir())
+}
+
 struct DesktopState(Result<Workbench, String>);
 
 impl DesktopState {
@@ -161,9 +176,8 @@ commands! {
     picture_analyze(id:Uuid,model:String,source:String,target:String) -> Vec<PictureRegion>;
     picture_preview(id:Uuid,regions:Vec<PictureRegion>,mode:PictureMode,model:String,target:String,overlay:Option<String>) -> PicturePreview;
     picture_save(id:Uuid,token:Uuid) -> Option<String>;
-    world_scan() -> Option<Arc<WorldScan>>;
-    world_translate(digest:String,source:String,target:String,model:String) -> WorldProposal;
-    world_copy(digest:String,changes:Vec<WorldChange>) -> Option<String>;
+    choose_map(zip:bool) -> Option<String>;
+    export_map(id:String,zip:bool) -> Option<MapCopy>;
     save_settings(settings: Settings) -> Settings;
     set_provider_key(provider: String, key: String) -> ();
     set_custom_server(url: String, key: Option<String>) -> Settings;
@@ -518,9 +532,8 @@ fn main() -> std::process::ExitCode {
             picture_analyze,
             picture_preview,
             picture_save,
-            world_scan,
-            world_translate,
-            world_copy,
+            choose_map,
+            export_map,
             model_catalog,
             selected_instance,
             model_facts,

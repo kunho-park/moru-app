@@ -4,6 +4,7 @@ import {
   type ExportOptions, type Job, type LanguagePair, type ReviewPreview, type ReviewRow, type ReviewTerm, type Scan, type ToolReply,
   type LeftOut, type Scope, type ScopeUnit, type Withheld,
 } from './ipc';
+import { unreadableChunks } from './mapCopy';
 import { matchingPacks } from './packIntent';
 import { chatgptProvider, hasBatchRoute, isLocalProvider } from './providers';
 import type { ReviewDesk } from './ReviewDesk.svelte';
@@ -127,6 +128,7 @@ const cancelled = 'Cancelled by the user.';
 const noJob = 'This conversation has no job. Its translation starts with start_translation.';
 const jobConversation = 'This conversation is about a job. A new translation starts from 새 번역 in the sidebar.';
 const noPack = 'No pack is attached. Use find_packs and attach_pack first.';
+const mapCopy = 'A map is never published or applied: its translation is a copy of the map, saved with export.';
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 function text(value: unknown): string | undefined {
@@ -142,7 +144,10 @@ function clip(value: string | null | undefined, max = 300): string | null {
 function packFacts(wb: WorkbenchState) {
   if (!wb.folder) return null;
   const pack = wb.selectedInstance;
-  return { name: wb.folderName, version: pack?.version ?? null, minecraft: pack?.minecraft_version ?? null, loader: pack?.loader ?? null, example: wb.example || undefined };
+  return {
+    name: wb.folderName, version: pack?.version ?? null, minecraft: pack?.minecraft_version ?? null, loader: pack?.loader ?? null,
+    minecraft_map: pack?.map || undefined, example: wb.example || undefined,
+  };
 }
 
 function checkFacts(scan: Scan) {
@@ -150,6 +155,7 @@ function checkFacts(scan: Scan) {
     source: scan.source, target: scan.target, files: scan.files, lines: scan.entries, translated: scan.existing,
     left: scan.pending, unsupported_files: scan.unsupported.length, manual_review: scan.manual_review.length,
     minecraft: scan.minecraft_version, left_out: scan.left_out?.files ? scan.left_out : undefined,
+    map: scan.map ? { ...scan.map.sources, kept_in_source: scan.map.left.length, unreadable_chunks: unreadableChunks(scan.map) || undefined } : undefined,
   };
 }
 
@@ -164,8 +170,8 @@ function jobFacts(wb: WorkbenchState, job: Job) {
   return {
     name: jobName(job), state: wb.jobStatus(job), source: job.source, target: job.target, model: job.model,
     version: job.instance?.version ?? null, published: job.publication ? !job.publication.changed || 'changed since' : false,
-    example: job.is_example || undefined, scripted: job.is_mock || undefined, left_out: job.left_out?.files ? job.left_out : undefined,
-    waits_for: job.pause?.reason,
+    minecraft_map: job.is_map || undefined, example: job.is_example || undefined, scripted: job.is_mock || undefined,
+    left_out: job.left_out?.files ? job.left_out : undefined, waits_for: job.pause?.reason,
     ai_review: wb.reviewDesk?.id === job.id && wb.reviewDesk.aiRun ? { done: wb.reviewDesk.aiRun.done, total: wb.reviewDesk.aiRun.total } : undefined,
     resumes_by_itself: job.auto_resume?.at_ms ? new Date(job.auto_resume.at_ms).toISOString() : undefined,
   };
@@ -218,8 +224,8 @@ function previewFacts(preview: ReviewPreview) {
 
 /** The checked pack's start row would publish; the chat can only keep a translation private. */
 function publishes(wb: WorkbenchState, job: Job | null): boolean {
-  if (job) return Boolean(wb.webOrigin && !job.is_example && !job.is_mock && wb.settings?.auto_upload && job.auto_publish);
-  return Boolean(wb.webOrigin && !wb.example && wb.selectedInstance?.name && wb.settings?.auto_upload);
+  if (job) return Boolean(wb.webOrigin && !job.is_example && !job.is_mock && !job.is_map && wb.settings?.auto_upload && job.auto_publish);
+  return Boolean(wb.webOrigin && !wb.example && wb.selectedInstance?.name && !wb.selectedInstance.map && wb.settings?.auto_upload);
 }
 
 /** Once the person answered the start dialog, or none was needed: the lanes run. */
@@ -357,6 +363,7 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
     case 'find_existing': {
       if (jobId) return failed(jobConversation);
       if (!turn.folder) return failed(noPack);
+      if (wb.selectedInstance?.map) return failed('moru.gg has translations of modpacks, not of maps.');
       const found = await wb.existing.fetch(turn.folder, turn.pair.target);
       const site = wb.webOrigin?.replace(/^https?:\/\//, '') ?? 'moru.gg';
       if (!found) {
@@ -571,6 +578,15 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
     case 'export': {
       if (!job) return failed(noJob);
       if (job.state !== 'completed') return failed('Only a finished job can be exported.');
+      if (job.is_map) {
+        const saved = await wb.saveMap(job.id, args.zip === true);
+        if (!saved) return declined;
+        card.summary = basename(saved.path);
+        return done({
+          saved: basename(saved.path), zip: saved.zip, translated: saved.translated, kept_in_source: saved.left.length,
+          ...leftBehind(saved.withheld),
+        });
+      }
       const options: ExportOptions = { bilingual: args.bilingual === true, per_mod: args.per_mod === true };
       const result = await wb.exportFiles(job.id, options);
       if (!result) return declined;
@@ -579,6 +595,7 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
     }
     case 'apply_to_instance': case 'undo_apply': {
       if (!job) return failed(noJob);
+      if (job.is_map) return failed(mapCopy);
       if (job.state !== 'completed') return failed('Only a finished job can be applied to its instance.');
       // Never says the game is closed: only the person's own answer in the app can.
       const outcome = card.tool === 'apply_to_instance'
@@ -614,6 +631,7 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
     case 'publish': {
       if (!job) return failed(noJob);
       if (job.is_example || job.is_mock) return failed('Tutorial and scripted test jobs are never published.');
+      if (job.is_map) return failed(mapCopy);
       if (job.state !== 'completed') return failed('Only a finished job can be published.');
       if (!wb.webOrigin) return failed('This app has no site to publish to.');
       if (job.publication_pending) return failed('An earlier publication is still being confirmed.');
@@ -637,12 +655,12 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       if (typeof pack === 'string') return failed(pack);
       const query = text(args.query)?.trim().toLocaleLowerCase();
       const rows = unitRows(pack.units, pack.scope)
-        .filter(({ unit }) => !query || [unitName(unit), unit.root, ...unit.ids].some(name => name.toLocaleLowerCase().includes(query)));
+        .filter(({ unit }) => !query || [unitName(unit, wb.locale), unit.root, ...unit.ids].some(name => name.toLocaleLowerCase().includes(query)));
       card.summary = count('mods', rows.length);
       return done({
         total: rows.length,
         mods: rows.slice(0, 40).map(({ unit, lines, existing, out }) => ({
-          id: unit.ids[0] ?? unit.root, name: unitName(unit), lines, already_translated: existing, left_out: out === 'none' ? undefined : out,
+          id: unit.ids[0] ?? unit.root, name: unitName(unit, wb.locale), lines, already_translated: existing, left_out: out === 'none' ? undefined : out,
         })),
         kinds: kindRows(pack.units, pack.scope).map(({ kind, lines, existing, out }) => (
           { kind, lines, already_translated: existing, left_out: out === 'none' ? undefined : out })),
@@ -653,7 +671,7 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       if (typeof pack === 'string') return failed(pack);
       const names = Array.isArray(args.mods) ? args.mods.filter((name): name is string => typeof name === 'string') : [];
       const kinds = textKinds.filter(kind => Array.isArray(args.kinds) && args.kinds.includes(kind));
-      const { found, unknown } = findUnits(pack.units, names);
+      const { found, unknown } = findUnits(pack.units, names, wb.locale);
       if (unknown.length) return failed(`Not in this pack: ${unknown.slice(0, 5).join(', ')}. pack_contents finds its mods.`);
       const out = args.put_back !== true;
       let { scope } = pack;
@@ -734,7 +752,7 @@ async function open(wb: WorkbenchState, turn: Turn, card: ToolCard, job: Job | n
       card.summary = wb.text.publish;
       return done({ opened: 'publish' });
     }
-    case 'account': case 'models':
+    case 'account': case 'models': case 'map':
       wb.open(window);
       card.summary = wb.text[window];
       return done({ opened: window });
@@ -779,7 +797,7 @@ export function cardDetail(wb: WorkbenchState, card: ToolCard): string | null {
     case 'open_window': {
       const names: Record<string, string> = {
         review: wb.text.review, export: wb.text.export, publish: wb.text.publish, account: wb.text.account,
-        models: wb.text.models, settings: wb.text.settings, packs: wb.text.installedPacks,
+        models: wb.text.models, settings: wb.text.settings, packs: wb.text.installedPacks, map: wb.text.map,
       };
       return typeof args.window === 'string' ? names[args.window] ?? null : null;
     }

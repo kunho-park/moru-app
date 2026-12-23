@@ -1,6 +1,6 @@
 //! `moru export`: generate the resource pack (and lang overrides) for
 //! translated entries, optionally zipped the way the desktop export names
-//! its archives.
+//! its archives, or the translated copy of a map.
 
 use std::collections::HashSet;
 use std::fs;
@@ -15,6 +15,7 @@ use moru_core::handlers::Handler;
 use moru_core::lock::{self, Modpack, Origin};
 use moru_core::output::{self, FileOutput, OutputConfig};
 use moru_core::parsers::Entries;
+use moru_core::world;
 use serde_json::{Value, json};
 
 use crate::desktop_inputs;
@@ -158,6 +159,7 @@ fn files_of(input: &Value) -> Result<Vec<FileOutput>, String> {
 struct Manifest {
     config: OutputConfig,
     files: Vec<FileOutput>,
+    map: bool,
 }
 
 fn manifest(entries: &Path, selected_root: Option<&Path>) -> Result<Manifest, String> {
@@ -174,10 +176,18 @@ fn manifest(entries: &Path, selected_root: Option<&Path>) -> Result<Manifest, St
             Path::new(string_field(&input, "modpack_root")?.ok_or("`modpack_root` is required")?)
         }
     };
-    let root = desktop_inputs::directory(root)?;
+    let root = desktop_inputs::source(root)?;
     let config = config_of(&input, &root)?;
     let files = files_of(&input)?;
     golden::validate_export_paths(&config, &files).map_err(|error| error.to_string())?;
+    // A map is read from its own list of files, never by a path from here.
+    if root.is_file() || world::holds_save(&root)? {
+        return Ok(Manifest {
+            config,
+            files,
+            map: true,
+        });
+    }
 
     let verify_file = |name| match golden::confined_file(&root, name) {
         Ok(_) => Ok(()),
@@ -204,7 +214,11 @@ fn manifest(entries: &Path, selected_root: Option<&Path>) -> Result<Manifest, St
             verify_file("pack.mcmeta")?;
         }
     }
-    Ok(Manifest { config, files })
+    Ok(Manifest {
+        config,
+        files,
+        map: false,
+    })
 }
 
 pub(crate) fn preflight_selected(entries: &Path, source_root: &Path) -> Result<(), String> {
@@ -365,11 +379,33 @@ pub(crate) fn run_selected(
 }
 
 fn run_manifest(
-    Manifest { mut config, files }: Manifest,
+    Manifest {
+        mut config,
+        files,
+        map,
+    }: Manifest,
     requested_out: &Path,
     zip: Option<&Path>,
     allow_empty: bool,
 ) -> Result<ExitCode, String> {
+    if map {
+        if zip.is_some() {
+            return Err("a map's copy is a zip when the name of --out ends in .zip".to_owned());
+        }
+        let copied = world::translate(
+            Path::new(&config.modpack_root),
+            &files,
+            &desktop_inputs::save_path(requested_out)?,
+            &config.source_locale,
+            &config.target_locale,
+        )?;
+        crate::print_json(&json!(copied));
+        return Ok(if copied.refused.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     let (out, create) = output_destination(requested_out, allow_empty)?;
     let zips = zip
         .map(|path| archive_destinations(path, requested_out, &out))

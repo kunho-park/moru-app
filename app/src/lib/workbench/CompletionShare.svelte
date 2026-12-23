@@ -2,6 +2,7 @@
   import { Check, ExternalLink, Send } from '@lucide/svelte';
   import ExportReceipt from './ExportReceipt.svelte';
   import InstanceApply from './InstanceApply.svelte';
+  import MapExport from './MapExport.svelte';
   import type { Job } from './ipc';
   import { currentCounts, exclusionNote, modShareNote, publicationCopy, publicationStage, publishRefusal, siteHost, withheldNote } from './publication';
   import { jobName, type WorkbenchState } from './state.svelte';
@@ -28,7 +29,7 @@
   }
 </script>
 
-{#key job.id}<ExportReceipt {wb} {job} /><InstanceApply {wb} {job} />{/key}
+{#key job.id}{#if job.is_map}<MapExport {wb} {job} />{:else}<ExportReceipt {wb} {job} /><InstanceApply {wb} {job} />{/if}{/key}
 {#if stage !== 'ineligible'}
   <section class="record-card share-card" aria-label={text.share}>
     {#if stage === 'published'}

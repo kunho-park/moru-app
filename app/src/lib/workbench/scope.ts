@@ -1,13 +1,15 @@
 import type { Key } from './copy';
-import { basename, type LeftOut, type Scope, type ScopeFile, type ScopeUnit, type TextKind } from './ipc';
+import { basename, type LeftOut, type Locale, type Scope, type ScopeFile, type ScopeUnit, type TextKind } from './ipc';
+import { mapList } from './mapCopy';
 
 // What a job leaves out, decided as the app's own `scope.rs` does: by mod, by
 // kind of text and by file. Every change here names only what it is about, so
 // the rest of the pack, and what an update adds, stays in.
 
-export const textKinds: readonly TextKind[] = ['language', 'quests', 'books', 'scripts', 'menus', 'data'];
+export const textKinds: readonly TextKind[] = ['language', 'quests', 'books', 'scripts', 'menus', 'data', 'world'];
 export const kindWords = {
   language: 'kindLanguage', quests: 'kindQuests', books: 'kindBooks', scripts: 'kindScripts', menus: 'kindMenus', data: 'kindData',
+  world: 'kindWorld',
 } as const satisfies Record<TextKind, Key>;
 
 /** How much of a mod, a place or a kind is left out. */
@@ -59,9 +61,10 @@ export function kindRows(units: readonly ScopeUnit[], scope: Scope): KindRow[] {
   });
 }
 
-/** What a mod or a place is called: the name it declares, else its id, else its folder or archive. */
-export function unitName(unit: ScopeUnit): string {
-  return unit.name ?? unit.ids[0] ?? basename(unit.root.replace(/!?\/$/, ''));
+/** What a mod or a place is called: the name it declares, else its id, else its folder or archive; a map's list by
+ * what holds its rows. */
+export function unitName(unit: ScopeUnit, locale: Locale): string {
+  return unit.name ?? unit.ids[0] ?? mapList(unit.root.replace(/\/$/, ''), locale) ?? basename(unit.root.replace(/!?\/$/, ''));
 }
 
 /** Files and lines left out, as the app counts them. */
@@ -135,15 +138,15 @@ export function pickFile(units: readonly ScopeUnit[], scope: Scope, unit: ScopeU
   });
 }
 
-/** Mods or places a person or the chat model names, by id, by declared name or by folder; `unknown` ones match nothing. */
-export function findUnits(units: readonly ScopeUnit[], names: readonly string[]): { found: ScopeUnit[]; unknown: string[] } {
+/** Mods or places a person or the chat model names, by id, by the name shown or by folder; `unknown` ones match nothing. */
+export function findUnits(units: readonly ScopeUnit[], names: readonly string[], locale: Locale): { found: ScopeUnit[]; unknown: string[] } {
   const plain = (name: string) => name.toLocaleLowerCase().replace(/[\s_'’-]+/g, '');
   const found = new Set<ScopeUnit>();
   const unknown: string[] = [];
   for (const name of names) {
     const wanted = plain(name);
     const matches = wanted ? units.filter(unit =>
-      [...unit.ids, unit.name ?? '', unit.root, unit.root.replace(/!?\/$/, '')].some(known => plain(known) === wanted)) : [];
+      [...unit.ids, unitName(unit, locale), unit.root, unit.root.replace(/!?\/$/, '')].some(known => plain(known) === wanted)) : [];
     if (matches.length) for (const unit of matches) found.add(unit); else unknown.push(name);
   }
   return { found: [...found], unknown };

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use moru_core::archive::{NewMember, write_zip};
+use moru_translate::model::user_fields;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -122,8 +123,7 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
         json!({"term_rules": []})
     } else if user.contains("[[ ## questions ## ]]") {
         json!({"answers": {}})
-    } else {
-        let (_, entries) = user.split_once("[[ ## entries ## ]]\n")?;
+    } else if let Some((_, entries)) = user.split_once("[[ ## entries ## ]]\n") {
         let entries: Map<String, Value> = serde_json::from_str(entries.lines().next()?).ok()?;
         let translations: Map<String, Value> = entries
             .into_iter()
@@ -135,6 +135,10 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
             })
             .collect();
         json!({ "translations": translations })
+    } else {
+        // A line asked again alone, with what was wrong.
+        let source = user_fields(user).swap_remove("source")?;
+        json!({ "fixed_translation": format!("번역 {source}") })
     }
     .to_string();
     if ollama {
@@ -162,7 +166,8 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
     respond(&mut stream, 200, "text/event-stream", &reply).await
 }
 
-/// A reviewer's suggestions; a merge changes none of them.
+/// A reviewer's suggestions, short where the file takes no more; a merge
+/// changes none of them.
 fn reviewed(state: &ServerState, rows: &[Value]) -> Value {
     let garbled = |key: &Value| matches!(&*lock(&state.answer), Answer::Garble(bad) if key == bad);
     if rows.iter().any(|row| garbled(&row["key"])) {
@@ -174,7 +179,11 @@ fn reviewed(state: &ServerState, rows: &[Value]) -> Value {
         .map(|(n, row)| {
             lock(&state.lines).push(row["key"].as_str().unwrap_or_default().to_owned());
             let source = row["source"].as_str().unwrap_or_default();
-            json!({"row": n, "category": "format", "after": format!("번역 {source}")})
+            let after = match row.get("refused") {
+                Some(_) => "짧게".to_owned(),
+                None => format!("번역 {source}"),
+            };
+            json!({"row": n, "category": "format", "after": after})
         })
         .collect()
 }

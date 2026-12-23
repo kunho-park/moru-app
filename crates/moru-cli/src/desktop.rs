@@ -102,6 +102,7 @@ fn route(id: &str) -> Option<Route> {
         | "lock plan"
         | "lock merge"
         | "bench make-pack"
+        | "bench make-map"
         | "llm models"
         | "llm providers"
         | "agent run"
@@ -144,7 +145,7 @@ fn command() -> clap::Command {
         Arg::new("modpack_root")
             .long("modpack-root")
             .value_parser(value_parser!(PathBuf))
-            .help("Independently selected modpack folder; not a path from a manifest.")
+            .help("Independently selected modpack folder or map; not a path from a manifest.")
     };
     Cli::command()
         .no_binary_name(true)
@@ -331,13 +332,13 @@ fn field(id: &str, depth: usize, arg: &Arg) -> ToolField {
 
 fn path_kind(id: &str, name: &str) -> ToolKind {
     match (id, name) {
-        (_, "data_dir" | "modpack_root")
-        | ("golden check", "dir")
-        | ("scan", "modpack_path" | "cache_dir")
-        | ("translate", "modpack") => ToolKind::Folder,
-        ("bench make-pack", "dir") | ("export" | "review export" | "translate", "out") => {
-            ToolKind::OutputFolder
+        (_, "data_dir") | ("golden check", "dir") | ("scan", "cache_dir") => ToolKind::Folder,
+        // A map can be the zip it was shared as.
+        (_, "modpack_root") | ("scan", "modpack_path") | ("translate", "modpack") => {
+            ToolKind::FileOrFolder
         }
+        ("bench make-pack" | "bench make-map", "dir")
+        | ("export" | "review export" | "translate", "out") => ToolKind::OutputFolder,
         ("agent run", "session")
         | ("export", "zip")
         | ("lock merge" | "glossary export" | "tm export", "out") => ToolKind::SaveFile,

@@ -28,6 +28,7 @@ use moru_core::glossary::{LangPair, TermOrigin, TermRule, vanilla};
 use moru_core::output::RowRule;
 use moru_core::placeholder::{self, ProtectedText};
 use moru_core::validator::{self, IssueType, Severity, Validator};
+use moru_core::world;
 use moru_llm::StopReason;
 use serde::{Deserialize, Serialize};
 
@@ -671,6 +672,11 @@ impl<'a> Lane<'a> {
     pub fn with_held(mut self, held: Option<&'a Held>) -> Self {
         self.held = held;
         self
+    }
+
+    fn is_held(&self, file: &str, key: &str, source: &str) -> bool {
+        self.held
+            .is_some_and(|held| held.contains(file, key, source))
     }
 
     /// The lane's own calls, without what the run spent before it.
@@ -1932,6 +1938,29 @@ impl<'a> Lane<'a> {
         let game_text = |key: &str| game.as_ref().is_some_and(|game| game.defines(key));
         let ledger = self.desk.view();
         let rule = RowRule::of(&file.rel);
+        // What a map can't take of rows that are fine one by one.
+        let sources = file
+            .source
+            .iter()
+            .map(|(key, text)| (key.as_str(), text.as_str()));
+        let conflicts: HashMap<String, String> = world::conflicts(&file.rel, sources, |key| {
+            file.translated
+                .get(key)
+                .or_else(|| file.finals.get(key))
+                .map(String::as_str)
+        })
+        .into_iter()
+        // A name settled in review keeps its translation; the others give way.
+        .filter(|(key, _)| !self.is_held(&file.rel, key, &file.source[*key]))
+        .map(|(key, refusal)| (key.to_owned(), refusal.to_string()))
+        .collect();
+        for row in &mut file.entries {
+            if let Some(conflict) = conflicts.get(&row.key) {
+                row.status = EntryStatus::Failed;
+                row.errors.push(conflict.clone());
+                file.finals.shift_remove(&row.key);
+            }
+        }
         for start in (0..file.translated.len()).step_by(PREP_CHUNK) {
             self.preparing("validate", Some(offset + start), Some(total));
             tokio::task::yield_now().await;
@@ -1983,6 +2012,7 @@ impl<'a> Lane<'a> {
             for (key, translated) in part {
                 let source = &file.source[key];
                 let mut found = rule.refusals(&file.rel, key, source, translated);
+                found.extend(conflicts.get(key).cloned());
                 let refused = !found.is_empty();
                 found.extend(issues.remove(key.as_str()).unwrap_or_default());
                 found.extend(bindings.labels.mismatch(key, source, translated));

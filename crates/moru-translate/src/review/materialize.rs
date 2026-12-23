@@ -70,8 +70,8 @@ pub(super) fn outputs(
     let mut withheld = Withheld::default();
     for (file, rows) in files {
         let current_source = by_path.get(file.as_str()).map(|file| &file.source);
-        let missing = current_source
-            .is_none()
+        // A map's lists are no files of it: one that is gone had its text changed.
+        let missing = (current_source.is_none() && !record.options.map)
             .then(|| unreadable(Path::new(&record.modpack), &file))
             .flatten();
         let mut left_behind = 0;

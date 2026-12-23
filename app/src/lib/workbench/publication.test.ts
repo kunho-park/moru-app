@@ -17,6 +17,7 @@ test('only completed real translation jobs can offer sharing', () => {
     { ...example, state: 'running' as const },
     { ...example, is_example: true },
     { ...example, is_mock: true },
+    { ...example, is_map: true },
   ]) expect(publicationStage(job, site, false)).toBe('ineligible');
 });
 

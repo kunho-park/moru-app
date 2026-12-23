@@ -135,6 +135,8 @@ pub enum Route {
     SkipJarData,
     /// An override-type file inside an archive.
     SkipExtracted,
+    /// Rows of a map, which only its translated copy takes.
+    World,
 }
 
 impl Route {
@@ -144,6 +146,7 @@ impl Route {
             Route::Override => "override",
             Route::SkipJarData => "skip_jar_data",
             Route::SkipExtracted => "skip_extracted",
+            Route::World => "world",
         }
     }
 }
@@ -160,6 +163,9 @@ const OVERRIDE_MARKERS: [&str; 5] = [
 /// the game reads directly become overrides; everything else, including
 /// lang files inside jars and zipped packs, goes into the resource pack.
 pub fn route_for(source_path: &str) -> Route {
+    if crate::world::is_rows(source_path) {
+        return Route::World;
+    }
     let norm = source_path.replace('\\', "/").to_lowercase();
     let in_archive = norm.contains(archive::MEMBER_SEPARATOR);
     if in_archive
@@ -489,7 +495,7 @@ pub fn generate_trees(config: &OutputConfig, files: &[FileOutput]) -> io::Result
                 }
                 continue;
             }
-            Route::SkipExtracted => continue,
+            Route::SkipExtracted | Route::World => continue,
             Route::ResourcePack | Route::Override => {}
         }
         if file.fresh.is_empty() {
@@ -617,7 +623,8 @@ fn write_structured(
 
 /// The name `moru.lock` gives a translated file: where it lands in the
 /// export, `resourcepack/<path in the pack>` or `overrides/<path in the
-/// modpack>`. `None` for files no channel delivers.
+/// modpack>`. A map's rows are named by their list, since they land all over
+/// its copy. `None` for files no channel delivers.
 pub fn file_id(config: &OutputConfig, source_path: &str, namespace: &str) -> Option<String> {
     let id = match route_for(source_path) {
         Route::ResourcePack
@@ -636,6 +643,7 @@ pub fn file_id(config: &OutputConfig, source_path: &str, namespace: &str) -> Opt
             "{OVERRIDES_DIRNAME}/{}",
             override_pack_path(config, source_path)
         ),
+        Route::World => format!("map/{source_path}"),
         Route::SkipJarData | Route::SkipExtracted => return None,
     };
     Some(id.replace('\\', "/"))
@@ -906,17 +914,33 @@ fn write_override(config: &OutputConfig, file: &FileOutput) -> Result<Option<Str
             Err(error) => return Err(at(relative, error).to_string()),
         }
     };
-    let contents = match (format, target) {
-        (Format::Json, Some(target)) => {
-            parsers::json::dump_preserving_target(&original, &target, &file.full)
-        }
-        (Format::Lang, Some(target)) => {
-            parsers::lang::dump_preserving_target(&original, &target, &file.full)
-        }
-        (_, None) => format.dump_text(&original, &file.full),
-    };
+    let contents = localized(format, &original, target.as_deref(), &file.full);
     write_file(&output, contents).map_err(|error| cause(&error))?;
     Ok(Some(output))
+}
+
+/// `original` translated, on top of the target language's own file when there
+/// is one.
+fn localized(format: Format, original: &str, target: Option<&str>, full: &Entries) -> String {
+    match (format, target) {
+        (Format::Json, Some(target)) => {
+            parsers::json::dump_preserving_target(original, target, full)
+        }
+        (Format::Lang, Some(target)) => {
+            parsers::lang::dump_preserving_target(original, target, full)
+        }
+        (_, None) => format.dump_text(original, full),
+    }
+}
+
+/// The language file called `name`; `None` when that isn't one.
+pub(crate) fn language_file(
+    name: &str,
+    original: &str,
+    target: Option<&str>,
+    full: &Entries,
+) -> Option<String> {
+    Format::for_path(name).map(|format| localized(format, original, target, full))
 }
 
 /// Publish an entire staged output without ever replacing an existing destination.

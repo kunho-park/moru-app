@@ -5,7 +5,7 @@ mod support;
 
 use moru_web_client::{
     CancellationToken, DesktopToken, MapMatch, MapMetadata, MapQuery, MapUpload, Operation,
-    PackArchive, PublicModel, WebClient, WebError,
+    PackArchive, PublicModel, Refusal, RefusalReason, WebClient, WebError,
 };
 use serde_json::json;
 use support::{FIRST, Server, TOKEN, check_anonymous, slot};
@@ -120,6 +120,55 @@ async fn a_site_from_before_maps_is_told_apart_from_a_refusal() {
         Err(WebError::InvalidInput(_))
     ));
     api.assert_idle().await;
+}
+
+#[tokio::test]
+async fn a_file_the_site_does_not_take_is_named() {
+    let (api, object) = (Server::bind().await, Server::bind().await);
+    let client = WebClient::new(&api.origin(), VERSION, None).unwrap();
+    let temp = tempdir().unwrap();
+    let map = upload(temp.path(), PATCH);
+    let cancel = CancellationToken::new();
+    let named = |reason, file: &str| {
+        let file = file.to_owned();
+        WebError::Refused(Refusal { reason, file })
+    };
+    for (body, expected) in [
+        (
+            json!({"error": "map_patch contains a program or a mod: mods/create.jar",
+                "refused": {"kind": "map_patch", "reason": "program", "path": "mods/create.jar\n"}}),
+            named(RefusalReason::Program, "mods/create.jar"),
+        ),
+        (
+            json!({"error": "map_patch is not a gzip file",
+                "refused": {"kind": "map_patch", "reason": "format", "path": null}}),
+            named(RefusalReason::Format, "map_patch"),
+        ),
+        (
+            json!({"error": "?", "refused": {"kind": "map_patch", "reason": "haunted", "path": "a"}}),
+            named(RefusalReason::Other, "a"),
+        ),
+        (
+            json!({"error": "map_name is required"}),
+            WebError::Http {
+                operation: Operation::RegisterMap,
+                status: 400,
+                retry_after: None,
+            },
+        ),
+    ] {
+        let server = async {
+            let slots = api.request().await;
+            let grant = slot(&object.origin(), FIRST, "map_patch", None);
+            slots.reply("200 OK", json!({"uploads": [grant]})).await;
+            object.request().await.reply_raw("200 OK", &[], b"").await;
+            api.request().await.reply("400 Bad Request", body).await;
+        };
+        let (result, ()) = tokio::join!(client.upload_map(&map, &cancel), server);
+        assert_eq!(result, Err(expected));
+    }
+    let shown = named(RefusalReason::Program, "mods/create.jar").to_string();
+    assert_eq!(shown, "refused-program: mods/create.jar");
 }
 
 #[tokio::test]

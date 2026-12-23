@@ -109,7 +109,7 @@ test('a folder that is not a map says what to choose instead', async () => {
   expect(wb.notice?.detail).toBe(raw);
 });
 
-test('a finished map is saved as a folder or a ZIP and never published', async () => {
+test('a finished map is saved as a folder or a ZIP', async () => {
   const { wb, commands } = workbench();
   wb.jobs = [job];
   await wb.saveMap(job.id, false);
@@ -119,14 +119,12 @@ test('a finished map is saved as a folder or a ZIP and never published', async (
   expect(wb.jobs[0]?.export_directory).toBe('/saves/Old Castle 한글패치');
   await wb.saveMap(job.id, true);
   expect(wb.jobs[0]?.export_directory).toBe('/saves');
-  await wb.publish(wb.jobs[0]!);
   expect(commands()).toEqual(['export_map', 'export_map']);
   wb.showJob(job.id);
-  expect(wb.commands).not.toContain('publish');
   expect(wb.commands).toContain('export');
 });
 
-test('the chat saves a map’s copy, and never publishes or applies one', async () => {
+test('the chat saves a map’s copy, and never applies one', async () => {
   const { wb, calls } = workbench();
   wb.jobs = [job];
   wb.showJob(job.id);
@@ -139,6 +137,6 @@ test('the chat saves a map’s copy, and never publishes or applies one', async 
       left_out: [{ file: 'level.dat!/signs/overworld', key: '1_64_1.front', reason: tooLong }],
     },
   });
-  for (const tool of ['publish', 'apply_to_instance']) expect((await run(tool)).status).toBe('failed');
+  expect((await run('apply_to_instance')).status).toBe('failed');
   expect(calls).toEqual([{ command: 'export_map', args: { id: job.id, zip: true } }]);
 });

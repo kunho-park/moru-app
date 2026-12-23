@@ -17,6 +17,7 @@ use super::order::{Approved, LIMIT_UNHELD, NEEDS_APPROVAL, Order, PRICE_UNSEEN, 
 use super::quotes::Pays;
 use super::*;
 use crate::locations::identity::pack_identity;
+use crate::maps::keep_shared;
 use crate::models::ApprovedClient;
 use crate::taken::made_here;
 use crate::translation_defaults::MAX_CONCURRENT;
@@ -52,6 +53,10 @@ impl Workbench {
     ) -> Result<Job, String> {
         let pair = pair(source, target)?;
         let selection = self.selection()?;
+        let keep = match &order.keep {
+            Some(id) if selection.metadata.map => Some(self.map_patch(id).await?),
+            _ => None,
+        };
         let this = self.clone();
         blocking(move || {
             // The run scans for itself.
@@ -101,6 +106,9 @@ impl Workbench {
             this.bind_job_instance(&job, &selection)?;
             if selection.is_example {
                 fs::write(job.dir.join("example"), b"").map_err(detail)?;
+            }
+            if let Some(patch) = keep {
+                Workbench::start_from(&job, &patch)?;
             }
             approved.save(&job.dir)?;
             job.record.state = JobState::Running;
@@ -738,12 +746,17 @@ impl Run<'_> {
         folder: &Path,
         pair: &LangPair,
     ) -> Result<bool, String> {
+        if self.wb.is_example(job) || Previous::load(&job.dir).map_err(detail)?.is_some() {
+            return Ok(true);
+        }
         // The memory answers for the lines of a map's earlier version.
-        if !job.record.options.reuse_previous
-            || job.record.options.map
-            || self.wb.is_example(job)
-            || Previous::load(&job.dir).map_err(detail)?.is_some()
-        {
+        if job.record.options.map {
+            if let Some(previous) = keep_shared(job, scan, pair)? {
+                previous.save(&job.dir).map_err(detail)?;
+            }
+            return Ok(true);
+        }
+        if !job.record.options.reuse_previous {
             return Ok(true);
         }
         self.phase("previous");

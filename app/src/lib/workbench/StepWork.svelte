@@ -240,7 +240,7 @@
                   <span class="milestone-dot-idle"></span>
                 {/if}
               </span>
-              <span>{stageLabel(stage.id, t)}</span>
+              <span>{work.job.pack.map && stage.id === 'place' ? t.stage_place_map : stageLabel(stage.id, t)}</span>
               <span class="milestone-count">{stageCount(stage)}</span>
             </li>
           {/each}

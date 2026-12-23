@@ -5,13 +5,18 @@ use std::path::Path;
 
 use moru_cli::desktop_inputs::{directory, source};
 use moru_core::world::{self, Left};
-use moru_runtime::MapExport;
+use moru_runtime::{MapExport, PackName};
 use moru_translate::JobDir;
 use moru_translate::review::Withheld;
 use serde::Serialize;
 
 use crate::locations::{DirectoryGrant, InstanceMetadata, NAME_UNITS, label, thumbnail};
 use crate::{Environment, FolderPurpose, ToolPickKind, Workbench, blocking, path_text};
+
+mod shared;
+
+pub use shared::SharedMap;
+pub(crate) use shared::{Kept as KeptPatch, keep_shared, kept_of};
 
 /// A translated copy of a job's map.
 #[derive(Debug, Serialize)]
@@ -42,7 +47,52 @@ pub(crate) fn metadata(path: &Path) -> Option<InstanceMetadata> {
     })
 }
 
+/// What the map at `path` is called by its maker, and its own release when
+/// that is part of the name. Never its folder's name, which is the person's.
+pub(crate) fn title(path: &Path) -> Option<PackName> {
+    let cover = world::cover(path)?;
+    let title = label(&cover.title?, NAME_UNITS)?;
+    let release = title.rsplit_once(' ').and_then(|(name, last)| {
+        let number = last.trim_matches(['(', ')', '[', ']']);
+        let number = number.strip_prefix(['v', 'V']).unwrap_or(number);
+        let dotted = number.contains('.')
+            && number
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+        // Many are called after the game version they are for.
+        let games = cover
+            .release
+            .as_deref()
+            .is_some_and(|release| release == number || release.starts_with(&format!("{number}.")));
+        let name = name.trim_end_matches([' ', '-', '–', '|']);
+        (dotted && !games && !name.is_empty()).then(|| (name.to_owned(), number.to_owned()))
+    });
+    Some(match release {
+        Some((name, version)) => PackName {
+            name,
+            version: Some(version),
+        },
+        None => PackName {
+            name: title,
+            version: None,
+        },
+    })
+}
+
 impl Workbench {
+    /// What moru.gg lists the job's map under: what the person called it,
+    /// else what its maker did.
+    pub(crate) fn map_name(&self, job: &JobDir) -> Option<PackName> {
+        let made = title(Path::new(&job.record.modpack));
+        match self.given_name(job) {
+            Some(name) => Some(PackName {
+                name,
+                version: made.and_then(|made| made.version),
+            }),
+            None => made,
+        }
+    }
+
     /// The one of a dialog's titles in the person's language: Korean,
     /// English, Japanese, Chinese.
     fn title(&self, [ko, en, ja, zh]: [&'static str; 4]) -> &'static str {

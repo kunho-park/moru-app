@@ -111,6 +111,10 @@ struct SiteState {
     registered: Mutex<Vec<Value>>,
     /// The record of the one translation it offers for downloading.
     offered: Mutex<Option<Vec<u8>>>,
+    /// The last patch that went up, and the maps' translations as they were
+    /// registered, each with its own.
+    patch: Mutex<Vec<u8>>,
+    maps: Mutex<Vec<(Value, Vec<u8>)>>,
 }
 
 impl Site {
@@ -140,6 +144,11 @@ impl Site {
     pub(crate) fn registered(&self) -> Vec<Value> {
         lock(&self.state.registered).clone()
     }
+
+    /// The translations of maps it has, each with its patch.
+    pub(crate) fn maps(&self) -> Vec<(Value, Vec<u8>)> {
+        lock(&self.state.maps).clone()
+    }
 }
 
 async fn serve_site(mut stream: TcpStream, state: Arc<SiteState>, origin: Url) -> Option<()> {
@@ -148,7 +157,8 @@ async fn serve_site(mut stream: TcpStream, state: Arc<SiteState>, origin: Url) -
     if let Some(Refusal { status, body }) = refusal {
         return respond(&mut stream, status, "application/json", body).await;
     }
-    let path = first.split(' ').nth(1)?.split('?').next()?;
+    let asked = first.split(' ').nth(1)?;
+    let path = asked.split('?').next()?;
     let (status, reply) = match (first.split(' ').next()?, path) {
         ("POST", "/api/upload-url") => {
             let asked: Value = serde_json::from_slice(&body).ok()?;
@@ -157,10 +167,10 @@ async fn serve_site(mut stream: TcpStream, state: Arc<SiteState>, origin: Url) -
                 .iter()
                 .map(|file| {
                     let kind = file["kind"].as_str().unwrap_or_default();
-                    let name = if kind == "moru_lock" {
-                        "moru.lock".to_owned()
-                    } else {
-                        format!("{kind}.zip")
+                    let name = match kind {
+                        "moru_lock" => "moru.lock".to_owned(),
+                        "map_patch" => "map_patch.moru-map".to_owned(),
+                        _ => format!("{kind}.zip"),
                     };
                     let key = format!("translations/11111111-1111-4111-8111-111111111111/{name}");
                     json!({"kind": kind, "url": format!("{origin}files/{key}"), "object_key": key})
@@ -168,7 +178,64 @@ async fn serve_site(mut stream: TcpStream, state: Arc<SiteState>, origin: Url) -
                 .collect();
             (200, json!({ "uploads": uploads }))
         }
-        ("PUT", path) if path.starts_with("/files/") => (200, Value::Null),
+        ("PUT", path) if path.starts_with("/files/") => {
+            if path.ends_with(".moru-map") {
+                *lock(&state.patch) = body;
+            }
+            (200, Value::Null)
+        }
+        ("POST", "/api/maps") => {
+            let map: Value = serde_json::from_slice(&body).ok()?;
+            let mut maps = lock(&state.maps);
+            let patch = lock(&state.patch).clone();
+            let same = |(own, _): &(Value, Vec<u8>)| own["fingerprint"] == map["fingerprint"];
+            let at = maps.iter().position(same).unwrap_or(maps.len());
+            maps.truncate(at);
+            maps.push((map, patch));
+            (201, map_listing(&origin, at))
+        }
+        ("GET", "/api/maps/lookup") => {
+            let maps = lock(&state.maps);
+            let found = maps.iter().enumerate().map(|(at, (map, _))| {
+                let mut listing = map_listing(&origin, at);
+                let print = map["fingerprint"].as_str().unwrap();
+                let matched = if asked.contains(print) {
+                    "fingerprint"
+                } else {
+                    "name"
+                };
+                for (key, value) in [
+                    ("match", json!(matched)),
+                    ("map_name", map["map_name"].clone()),
+                    ("fingerprint", map["fingerprint"].clone()),
+                    ("source_lang", map["source_lang"].clone()),
+                    ("target_lang", map["target_lang"].clone()),
+                    ("rows", map["rows"].clone()),
+                    ("download_count", json!(7)),
+                ] {
+                    listing[key] = value;
+                }
+                listing
+            });
+            (200, json!({ "candidates": found.collect::<Vec<_>>() }))
+        }
+        ("GET", path) if path.starts_with("/api/maps/") => {
+            let at = path.strip_prefix("/api/maps/map-")?.split('/').next()?;
+            let moved = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {origin}files/{at}.moru-map\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            return stream.write_all(moved.as_bytes()).await.ok();
+        }
+        ("GET", path) if path.ends_with(".moru-map") => {
+            let at = path.strip_prefix("/files/")?.strip_suffix(".moru-map")?;
+            let patch = lock(&state.maps).get(at.parse::<usize>().ok()?)?.1.clone();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                patch.len()
+            );
+            stream.write_all(head.as_bytes()).await.ok()?;
+            return stream.write_all(&patch).await.ok();
+        }
         ("GET", "/api/packs/fixture-pack/lock") => {
             let moved = format!(
                 "HTTP/1.1 302 Found\r\nLocation: {origin}files/moru.lock\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -199,6 +266,14 @@ async fn serve_site(mut stream: TcpStream, state: Arc<SiteState>, origin: Url) -
         _ => (404, json!({"error": "Not found"})),
     };
     respond(&mut stream, status, "application/json", &reply.to_string()).await
+}
+
+fn map_listing(origin: &Url, at: usize) -> Value {
+    json!({
+        "translation_id": format!("map-{at}"),
+        "map_slug": format!("map-{at}"),
+        "url": format!("{origin}ko/map/map-{at}"),
+    })
 }
 
 /// A request's first line and its body.

@@ -262,6 +262,8 @@ enum Command {
         source: String,
         target: String,
         scope: Scope,
+        #[serde(default)]
+        shared: Option<String>,
     },
     JobScope {
         id: String,
@@ -295,6 +297,16 @@ enum Command {
     },
     RelocateJob {
         id: String,
+    },
+    SharedMap {
+        source: String,
+        target: String,
+    },
+    TakeMap {
+        id: String,
+        url: String,
+        source: String,
+        target: String,
     },
     Storage {},
     ClearCache {},
@@ -658,7 +670,8 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             source,
             target,
             scope,
-        } => reply.finish(backend.scope_preview(source, target, scope).await),
+            shared,
+        } => reply.finish(backend.scope_preview(source, target, scope, shared).await),
         JobScope { id } => reply.finish(backend.job_scope(id).await),
         SetJobScope { id, scope } => reply.finish(backend.set_job_scope(id, scope).await),
         SetAutoResume { id, on } => reply.finish(backend.set_auto_resume(id, on).await),
@@ -691,6 +704,13 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         PlayOptions { id } => reply.finish(backend.play_options(id).await),
         Play { id } => reply.finish(backend.play(id).await),
         RelocateJob { id } => reply.finish(backend.relocate_job(id).await),
+        SharedMap { source, target } => reply.finish(backend.shared_map(source, target).await),
+        TakeMap {
+            id,
+            url,
+            source,
+            target,
+        } => reply.finish(backend.take_map(id, url, source, target).await),
         Storage {} => reply.finish(backend.storage().await),
         ClearCache {} => reply.finish(backend.clear_cache().await),
         OpenDataFolder {} => reply.finish(backend.open_data_folder().await),

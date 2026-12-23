@@ -1059,7 +1059,7 @@ export class WorkbenchState {
 
   /** Publish a completed job, or send reviewed changes made after it was published. */
   async publish(job: Job): Promise<void> {
-    if (job.is_example || job.is_mock || job.is_map || job.taken || job.state !== 'completed') return;
+    if (job.is_example || job.is_mock || job.taken || job.state !== 'completed') return;
     if (job.publication && !job.publication.changed) return;
     this.publishing.add(job.id);
     try {
@@ -1148,7 +1148,7 @@ export class WorkbenchState {
         case 'resume': return this.canResume();
         case 'review': return this.reviewDesk !== null;
         case 'export': return job?.state === 'completed';
-        case 'publish': return job?.state === 'completed' && !job.is_example && !job.is_mock && !job.is_map;
+        case 'publish': return job?.state === 'completed' && !job.is_example && !job.is_mock && !job.taken;
         case 'logs': return Boolean(this.run?.log.length);
         default: return true;
       }

@@ -61,9 +61,13 @@ impl Workbench {
         self.existing_translation_at(selection.path, target).await
     }
 
-    /// Open the page of a translation [`Workbench::existing_translation`] offered.
+    /// Open the page of a translation of a pack or a map that
+    /// [`Workbench::existing_translation`] or [`Workbench::shared_map`]
+    /// offered.
     pub async fn open_existing(&self, pack_id: String, url: String) -> Result<(), String> {
-        let url = self.pack_page(&pack_id, &url)?;
+        let url = self
+            .map_page(&url)
+            .or_else(|_| self.pack_page(&pack_id, &url))?;
         let shell = self.0.shell.clone();
         blocking(move || shell.open_browser(&url)).await
     }

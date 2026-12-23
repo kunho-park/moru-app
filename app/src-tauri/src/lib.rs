@@ -57,7 +57,7 @@ pub use jobs::{
 };
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
-pub use maps::MapCopy;
+pub use maps::{MapCopy, SharedMap};
 pub use models::{
     AiConnection, AiKind, AiState, CatalogEntry, Connections, ModelPair, PresetChoice,
     PresetResult, Role,
@@ -378,7 +378,7 @@ pub struct Job {
     updated_ms: u64,
     is_example: bool,
     is_mock: bool,
-    /// Translates a Minecraft map: its result is a copy, and never published.
+    /// Translates a Minecraft map: its result is a copy of it.
     is_map: bool,
     /// Started slow (느긋하게): its lane calls go to the batch endpoint.
     slow: bool,
@@ -423,6 +423,7 @@ struct Inner {
     selected: Mutex<Option<Selection>>,
     /// The start page's last scan.
     scanned: Mutex<Option<jobs::Scanned>>,
+    map_patch: maps::KeptPatch,
     keeper: jobs::Keeper,
     finishing: jobs::Finishing,
     /// Held while a job is made, so two clicks make one.
@@ -509,6 +510,7 @@ impl Workbench {
             preferences: Mutex::new(preferences),
             selected: Mutex::new(None),
             scanned: Mutex::new(None),
+            map_patch: Mutex::default(),
             keeper: Default::default(),
             finishing: Default::default(),
             starting: Mutex::new(()),

@@ -171,7 +171,7 @@ impl WebClient {
                 32 * 1024,
             )?;
             self.put_all(artifacts, grants).await?;
-            self.post("/api/maps", body, Operation::RegisterMap, &[201])
+            self.register("/api/maps", body, Operation::RegisterMap)
                 .await
         })
         .await

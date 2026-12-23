@@ -10,7 +10,6 @@ use std::sync::Arc;
 use moru_cli::desktop::ToolSpec;
 use moru_core::raster::Candidate;
 use moru_desktop::Job;
-use moru_desktop::MapCopy;
 use moru_desktop::ToolReply;
 use moru_desktop::{
     Account, CatalogEntry, ChatEvent, ChatResult, Environment, ExportResult, FolderPurpose,
@@ -25,6 +24,7 @@ use moru_desktop::{ClaudeAccount, ClaudeStep, CodexAccount, CodexStep};
 use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
 use moru_desktop::{FinishStep, JobAi, JobScope, JobsEvent, Order, Quote, SeenPrice};
 use moru_desktop::{LauncherId, LauncherList};
+use moru_desktop::{MapCopy, SharedMap};
 use moru_desktop::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 use moru_desktop::{ScanEvent, ScopePreview};
 use moru_desktop::{UpdateView, Updates};
@@ -258,7 +258,7 @@ commands! {
     previous_translation(folder: String, source: String, target: String) -> Option<ScopePreview>;
     chat_reply(call: Uuid, reply: ToolReply) -> ();
     chat_cancel(turn: Uuid) -> ();
-    scope_preview(source: String, target: String, scope: Scope) -> ScopePreview;
+    scope_preview(source: String, target: String, scope: Scope, shared: Option<String>) -> ScopePreview;
     job_scope(id: String) -> JobScope;
     set_job_scope(id: String, scope: Scope) -> Job;
     set_auto_resume(id: String, on: Option<bool>) -> Job;
@@ -270,6 +270,8 @@ commands! {
     retranslate_quote(id: String, rows: Vec<RowId>) -> Quote;
     take_step(id: String, step: FinishStep, game_closed: bool) -> Job;
     relocate_job(id: String) -> Option<Job>;
+    shared_map(source: String, target: String) -> Option<SharedMap>;
+    take_map(id: String, url: String, source: String, target: String) -> Job;
     ai_connections() -> Vec<AiConnection>;
     use_ai(provider: String) -> Settings;
     play_options(id: String) -> Option<Play>;
@@ -671,6 +673,8 @@ fn main() -> std::process::ExitCode {
             retranslate_quote,
             take_step,
             relocate_job,
+            shared_map,
+            take_map,
             ai_connections,
             use_ai,
             play_options,

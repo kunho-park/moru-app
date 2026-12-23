@@ -1,10 +1,13 @@
 import type { Locale, SignInCause, TextKind, JobNeed } from './ipc';
 import type { FixCategory, FollowUp, JobStatus, PackState, StageId } from './flow';
+import { moreWords, problemKeys, problemWords } from './flowWords';
 
 const col: Record<Locale, number> = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 };
 type Entry = readonly [string, string, string, string];
 
 const words = {
+  ...problemWords,
+  ...moreWords,
   // Topbar & navigation
   backToPacks: ['내 모드팩', 'My modpacks', 'マイ Modpack', '我的整合包'],
   chatOpen: ['말로 시키기', 'Ask moru', '言葉で頼む', '对话操作'],
@@ -486,6 +489,7 @@ export function fixLabel(fix: 'see_price' | 'sign_in' | 'top_up' | 'choose_ai' |
 }
 
 const problemMap: Record<string, FlowKey> = {
+  ...problemKeys,
   'key-refused': 'prob_key_refused',
   'folder-gone': 'prob_folder_gone',
   unreadable: 'prob_unreadable',
@@ -495,9 +499,10 @@ const problemMap: Record<string, FlowKey> = {
   retry: 'prob_retry',
 };
 
-export function problemText(code: string, t: FlowCopy): string {
-  const key = problemMap[code];
-  return key ? t[key] : t.prob_generic;
+/** `detail`: the raw text, `code: words`, where the words name the file it is about. */
+export function problemText(code: string, t: FlowCopy, detail = ''): string {
+  const key = problemMap[code] ?? (code.startsWith('signin-') ? 'prob_signin' : 'prob_generic');
+  return fmt(t[key], { file: detail.replace(`${code}: `, '') });
 }
 
 export function signInCauseText(cause: SignInCause | null, t: FlowCopy, baseCopy: Record<string, string>): string {

@@ -89,7 +89,7 @@ impl Workbench {
         saved.sharing = false;
         tokio::spawn(async move {
             saved.facts.mods = Some(pending.share(&web, &CancellationToken::new()).await);
-            let receipt = dir.join("publication.json");
+            let receipt = dir.join(super::RECEIPT_FILE);
             if let Err(error) = blocking(move || write_json(&receipt, &saved)).await {
                 eprintln!("warning: the mod-pack counts were not kept with the receipt: {error}");
             }

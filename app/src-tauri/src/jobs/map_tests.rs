@@ -1,5 +1,5 @@
-//! A map through the app: chosen, checked, translated by an ordinary job and
-//! saved as a copy, with nothing of it applied or published anywhere.
+//! A map through the app: chosen, checked, translated by an ordinary job,
+//! saved as a copy and shared without a word of the map.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use url::Url;
 
-use super::fixtures::{Answer, ModelServer, Refusal, go_on, now, open, run, unpriced};
+use super::fixtures::{
+    Answer, ModelServer, Refusal, Site, Told, go_on, now, open, open_told, run, unpriced,
+};
 use super::privacy_tests::{listener, serve};
 use super::*;
 use crate::{Environment, Shell, ToolPickKind};
@@ -25,10 +27,23 @@ execute as @a run tellraw @s {\"text\":\"Open the map\"}
 title @a title {\"text\":\"Trail Compass\"}
 ";
 
+/// The same, of a world its maker called `§6The Old Castle§r v1.2`.
+const CASTLE: &[u8] =
+    b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xe3\x62\x60\xe0\x62\x60\x71\x49\x2c\x49\
+    \x64\x66\xe0\x06\x51\x61\xa9\x45\xc5\x99\xf9\x79\x0c\x0c\xbc\x9d\xcc\x0c\xec\x65\
+    \x30\x9e\xd7\x5e\x0e\x06\x4e\x9f\xd4\xb2\xd4\x1c\xbf\xc4\xdc\x54\x06\xc9\x43\xcb\
+    \xcd\x42\x32\x52\x15\xfc\x73\x52\x14\x9c\x13\x8b\x4b\x72\x52\x0f\x2d\x2f\x52\x28\
+    \x33\xd4\x33\xe2\x62\x60\x87\x1a\xc1\xc1\xc0\x02\x56\xcb\x06\x14\x35\xd0\x33\x64\
+    \x60\x60\x00\x00\x13\xd0\xf3\xa7\x6d\x00\x00\x00";
+
 /// A world whose one function says `text`.
 fn write_map(map: &Path, text: &str) {
+    write_world(map, LEVEL, text);
+}
+
+fn write_world(map: &Path, level: &[u8], text: &str) {
     fs::create_dir_all(map.join(FUNCTION).parent().unwrap()).unwrap();
-    fs::write(map.join("level.dat"), LEVEL).unwrap();
+    fs::write(map.join("level.dat"), level).unwrap();
     fs::write(map.join(FUNCTION), text).unwrap();
 }
 
@@ -201,8 +216,9 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
         );
         assert_eq!(fs::read_to_string(map.join(FUNCTION)).unwrap(), INTRO);
 
+        // Nobody gave this world a name, and its folder's is the person's.
         let error = wb.publish_job(id.clone()).await.err().unwrap();
-        assert!(error.contains("not of maps"), "{error}");
+        assert!(error.starts_with("share-unnamed: "), "{error}");
         let state = json!(wb.apply_state(id.clone()).await.unwrap());
         assert_eq!(state["blocked"], "map");
         assert!(wb.apply_to_instance(id.clone(), true, false).await.is_err());
@@ -310,4 +326,142 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
     tokio::time::timeout(Duration::from_secs(60), scenario)
         .await
         .unwrap();
+}
+
+/// A computer with a world of the old castle that says `text`, and moru.gg.
+async fn castle(text: &str, site: &Site) -> (tempfile::TempDir, ModelServer, Workbench) {
+    let temp = tempfile::tempdir().unwrap();
+    write_world(&temp.path().join("pack"), CASTLE, text);
+    let server = ModelServer::start().await;
+    let told = Told::default();
+    let wb = open_told(temp.path(), &server, "ollama/fixture", told, Some(site)).await;
+    (temp, server, wb)
+}
+
+async fn shared(wb: &Workbench) -> Option<crate::SharedMap> {
+    let offered = wb.shared_map("en_us".into(), "ko_kr".into()).await;
+    offered.unwrap()
+}
+
+fn copied(root: &Path) -> String {
+    let copy = root.join("pack 한글패치").join(FUNCTION);
+    fs::read_to_string(copy).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_map_goes_to_the_site_and_the_next_person_takes_it() {
+    let site = Site::start().await;
+    let (_mine, _server, wb) = castle(INTRO, &site).await;
+    assert_eq!(shared(&wb).await, None);
+    let job = run(&wb, Order::default()).await;
+    assert!(job.is_map && job.auto_publish);
+    wb.finish_due(now_ms()).await;
+    let after = json!(now(&wb, &job.id).after);
+    assert_eq!(after["share"]["state"], "done", "{after}");
+    let [(listed, patch)] = &*site.maps() else {
+        panic!("one map went up");
+    };
+    assert_eq!(listed["map_name"], "The Old Castle");
+    assert_eq!(listed["version"], "1.2");
+    assert_eq!(listed["minecraft_version"], "1.20.1");
+    assert_eq!(listed["rows"], 3);
+    let patch = moru_core::world::patch::Patch::read(patch).unwrap();
+    assert_eq!(patch.map, "The Old Castle", "not the folder's name");
+    let texts: Vec<_> = patch.rows.iter().map(|row| row.text.as_deref()).collect();
+    assert_eq!(
+        texts,
+        [
+            Some("번역 Open the map"),
+            Some("번역 Trail Compass"),
+            Some("번역 §6The Old Castle§r v1.2")
+        ]
+    );
+    // It is up as it is: another press sends nothing.
+    let receipt = wb.publish_job(job.id.clone()).await.unwrap();
+    assert!(!receipt.changed);
+    assert_eq!(site.maps().len(), 1);
+    // 2.0 would not know what to make of a map's receipt.
+    let dir = wb.open_job(&job.id).unwrap().dir;
+    assert!(!dir.join("publication.json").exists());
+
+    // The very same map: all of it, without a model.
+    let (theirs, server, wb) = castle(INTRO, &site).await;
+    let offer = shared(&wb).await.expect("the site has it");
+    assert_eq!((offer.exact, offer.lines, offer.of), (true, 3, 3));
+    assert_eq!(
+        (offer.name.as_str(), offer.downloads),
+        ("The Old Castle", 7)
+    );
+    let page = offer.url.clone();
+    let taken = wb
+        .take_map(offer.id, offer.url, "en_us".into(), "ko_kr".into())
+        .await
+        .unwrap();
+    assert_eq!((taken.state, taken.is_map), (JobState::Completed, true));
+    assert_eq!(taken.taken.unwrap().url, page);
+    let own = copied(theirs.path());
+    assert!(own.contains("번역 Open the map") && own.contains("번역 Trail Compass"));
+    assert_eq!(server.requests(), 0);
+    let error = wb.publish_job(taken.id).await.err().unwrap();
+    assert!(error.starts_with("taken: "), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_release_of_a_shared_map_costs_only_its_new_lines() {
+    let site = Site::start().await;
+    let (_mine, _server, wb) = castle(INTRO, &site).await;
+    run(&wb, Order::default()).await;
+    wb.finish_due(now_ms()).await;
+
+    let more = format!("{INTRO}tellraw @a {{\"text\":\"Turn back\"}}\n");
+    let (theirs, server, wb) = castle(&more, &site).await;
+    let offer = shared(&wb).await.expect("an earlier release is there");
+    assert_eq!((offer.exact, offer.lines, offer.of), (false, 3, 4));
+    let numbers = |shared: Option<String>| {
+        wb.scope_preview("en_us".into(), "ko_kr".into(), Scope::default(), shared)
+    };
+    let kept = json!(numbers(Some(offer.id.clone())).await.unwrap());
+    assert_eq!(kept["previous"]["reused"], 3);
+    assert_eq!(kept["offers"][0]["quote"]["lines"], 1);
+    // Translating it anew counts everything again.
+    let anew = json!(numbers(None).await.unwrap());
+    assert_eq!(anew["previous"], Value::Null);
+    assert_eq!(anew["offers"][0]["quote"]["lines"], 4);
+
+    let order = Order {
+        keep: Some(offer.id),
+        ..Order::default()
+    };
+    let job = run(&wb, order).await;
+    assert_eq!(job.state, JobState::Completed);
+    assert_eq!(
+        server.take_lines(),
+        BTreeSet::from(["Turn back".to_owned()])
+    );
+    wb.finish_due(now_ms()).await;
+    let own = copied(theirs.path());
+    assert!(own.contains("번역 Open the map") && own.contains("번역 Turn back"));
+    // The whole of it is the next one's.
+    assert_eq!(site.maps().last().unwrap().0["rows"], 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_map_nobody_named_is_shared_once_the_person_names_it() {
+    let site = Site::start().await;
+    let temp = tempfile::tempdir().unwrap();
+    write_map(&temp.path().join("pack"), INTRO);
+    let server = ModelServer::start().await;
+    let told = Told::default();
+    let wb = open_told(temp.path(), &server, "ollama/fixture", told, Some(&site)).await;
+    let id = run(&wb, Order::default()).await.id;
+    wb.finish_due(now_ms()).await;
+    let share = |id: &str| json!(now(&wb, id).after)["share"].clone();
+    assert_eq!(share(&id)["hold"], "name");
+    assert!(site.maps().is_empty());
+    wb.rename_job(id.clone(), "Castle of Mira".into())
+        .await
+        .unwrap();
+    wb.finish_due(now_ms()).await;
+    assert_eq!(share(&id)["state"], "done");
+    assert_eq!(site.maps()[0].0["map_name"], "Castle of Mira");
 }

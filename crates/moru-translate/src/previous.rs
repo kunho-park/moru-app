@@ -25,6 +25,7 @@ use moru_core::output::{self, OutputConfig, RowRule};
 use moru_core::parsers::Entries;
 use moru_core::placeholder;
 use moru_core::validator::{Severity, Validator};
+use moru_core::world::patch::Patch;
 use serde::{Deserialize, Serialize};
 
 use crate::job::{JobDir, JobError, JobState, UsageTotals, source_digest, write_atomic};
@@ -271,6 +272,72 @@ impl Previous {
             });
         }
         Some(previous)
+    }
+
+    /// The rows of a map's `files` that somebody else's `patch` translates,
+    /// each once the checks a fresh answer goes through accept it.
+    /// `fingerprint` is the map's own.
+    pub fn of_map(
+        patch: &Patch,
+        files: &[LaneFile],
+        fingerprint: &str,
+        pair: &LangPair,
+    ) -> Previous {
+        let mut previous = Previous::default();
+        let same = |theirs: &str, own: &str| theirs.eq_ignore_ascii_case(own);
+        if !same(&patch.source, &pair.source) || !same(&patch.target, &pair.target) {
+            return previous;
+        }
+        let texts: Vec<(&str, &Entries)> = files
+            .iter()
+            .map(|file| (file.path.as_str(), &file.source))
+            .collect();
+        let mut offered: Vec<(Entries, Entries)> = Vec::new();
+        offered.resize_with(files.len(), Default::default);
+        for (file, at, row) in patch.fit(&texts, fingerprint).rows {
+            let LaneFile {
+                source, existing, ..
+            } = &files[file];
+            let Some((key, own)) = source.get_index(at) else {
+                continue;
+            };
+            let existing = existing.get(key).map(String::as_str);
+            if classify_entry(&pair.target, key, own, existing) != EntryAction::Translate {
+                continue;
+            }
+            let (new, same) = &mut offered[file];
+            match &row.text {
+                Some(text) => new.insert(key.clone(), text.clone()),
+                // Whoever translated it left it as it is.
+                None => same.insert(key.clone(), own.clone()),
+            };
+        }
+        let mut rows = 0;
+        for (file, (new, same)) in files.iter().zip(offered) {
+            let mut kept = passing(&pair.target, &file.path, &file.source, new);
+            kept.extend(same);
+            if kept.is_empty() {
+                continue;
+            }
+            rows += kept.len();
+            let row = |(key, text): (String, String)| {
+                let row = Row {
+                    source: source_digest(&file.source[&key]),
+                    text,
+                    origin: Origin::Model,
+                    model: patch.model.clone(),
+                };
+                (key, row)
+            };
+            let kept = kept.into_iter().map(row).collect();
+            previous.rows.insert(file.path.clone(), kept);
+        }
+        previous.sources.push(Taken {
+            kind: Kind::Site,
+            version: None,
+            rows,
+        });
+        previous
     }
 
     /// `files` as a job's term work sees them: a kept row counts as a

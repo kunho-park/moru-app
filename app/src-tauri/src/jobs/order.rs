@@ -36,6 +36,8 @@ pub struct Order {
     /// The provider that takes a job over from here on; only for one that
     /// goes on.
     pub ai: Option<String>,
+    /// The translation of a map on moru.gg whose lines a new job keeps.
+    pub keep: Option<String>,
     #[serde(flatten)]
     pub price: SeenPrice,
 }

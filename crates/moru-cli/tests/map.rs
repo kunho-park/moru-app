@@ -260,14 +260,15 @@ fn a_map_job_pauses_resumes_and_ends_in_a_copy() {
     assert!(here.status.success(), "{here:?}");
     assert!(Path::new(&at("here/level.dat")).is_file());
 
-    // moru.gg has no place for a map.
-    let refused = Command::new(env!("CARGO_BIN_EXE_moru"))
+    // Its patch is what goes to moru.gg, which nobody answers for here.
+    let sent = Command::new(env!("CARGO_BIN_EXE_moru"))
         .args(["publish", job, "--name", "Ruins", "--data-dir", &data])
         .args(["--web", "http://127.0.0.1:9"])
         .output()
         .unwrap();
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("not of maps"));
+    assert!(!sent.status.success());
+    let error = String::from_utf8_lossy(&sent.stderr);
+    assert!(error.contains("request upload slots"), "{error}");
 
     // The same map as it is shared, answered from the memory alone.
     let members: Vec<(String, &Vec<u8>)> = before

@@ -224,12 +224,14 @@ impl SentTerm {
 
 impl Workbench {
     /// Whether a job's terms may go to moru.gg: the person takes part, and
-    /// the job publishes, as reports require. A private job's terms stay.
+    /// the job publishes, as reports require. A private job's terms stay, and
+    /// so do a map's: nothing of its own text goes out.
     pub(super) fn proposes(&self, job: &JobDir) -> bool {
         self.settings().propose_terms
             && self.web_origin().is_some()
             && !self.is_example(job)
             && !self.is_mock(job)
+            && !job.record.options.map
             && self.publishes(job)
     }
 

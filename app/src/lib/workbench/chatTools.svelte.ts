@@ -134,7 +134,7 @@ const noJob = 'This conversation has no job. Its translation starts with start_t
 const jobConversation = 'This conversation is about a job. A new translation starts from 새 번역 in the sidebar.';
 const noPack = 'No pack is attached. Use find_packs and attach_pack first.';
 const noAi = 'No AI is connected. The person connects one on the first screen or in the settings.';
-const mapCopy = 'A map is never published or applied: its translation is a copy of the map, saved with export.';
+const mapCopy = 'A map is never applied: its translation is a copy of the map, saved with export.';
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 function text(value: unknown): string | undefined {
@@ -365,7 +365,12 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
     case 'find_existing': {
       if (jobId) return failed(jobConversation);
       if (!turn.folder) return failed(noPack);
-      if (wb.selectedInstance?.map) return failed('moru.gg has translations of modpacks, not of maps.');
+      if (wb.selectedInstance?.map) {
+        const shared = await wb.client.call('shared_map', turn.pair);
+        if (!shared) return done({ found: false });
+        card.summary = `${shared.name}${shared.version ? ` ${shared.version}` : ''} · ${wb.number(shared.lines)} / ${wb.number(shared.of)}`;
+        return done({ found: true, exact: shared.exact, lines_that_fit: shared.lines, of: shared.of, downloads: shared.downloads, page: shared.url });
+      }
       const found = await wb.existing.fetch(turn.folder, turn.pair.target);
       const site = wb.webOrigin?.replace(/^https?:\/\//, '') ?? 'moru.gg';
       if (!found) {
@@ -627,7 +632,6 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
     case 'publish': {
       if (!job) return failed(noJob);
       if (job.is_example || job.is_mock) return failed('Tutorial and scripted test jobs are never published.');
-      if (job.is_map) return failed(mapCopy);
       if (job.state !== 'completed') return failed('Only a finished job can be published.');
       if (!wb.webOrigin) return failed('This app has no site to publish to.');
       if (job.taken) return failed('This translation came from moru.gg and is there already.');

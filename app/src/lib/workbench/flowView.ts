@@ -225,7 +225,7 @@ export function workRecoveryAction(work: WorkView, locale: Locale, t: FlowCopy):
 export type DonePrimary = {
   kind: 'play-game' | 'open-launcher' | 'other-pack' | 'open-map-folder' | 'apply-now' | 'retry-left' | 'review-all';
   label: string;
-  secondaryKind: 'other-pack' | 'save-zip' | 'play-game' | 'open-launcher' | null;
+  secondaryKind: 'other-pack' | 'save-zip' | 'retry-left' | 'play-game' | 'open-launcher' | null;
   secondaryLabel: string | null;
   headline: string;
   emblemTone: 'sage' | 'warn' | 'info';
@@ -240,12 +240,14 @@ export function donePrimaryAction(done: DoneView, locale: Locale, t: FlowCopy): 
       ? { kind: 'open-launcher' as const, label: fmt(t.ctaOpenLauncher, { launcher }) }
       : { kind: 'other-pack' as const, label: t.ctaOtherPack };
 
+  const leftCount = done.quality?.left ?? done.left.reduce((sum, item) => sum + item.lines, 0);
+  const canRetry = done.left.length > 0 && !done.retry.running && !done.takenFrom;
   if (done.copy) {
     return {
       kind: 'open-map-folder',
       label: t.ctaOpenMapFolder,
-      secondaryKind: 'save-zip',
-      secondaryLabel: t.ctaSaveZip,
+      secondaryKind: canRetry ? 'retry-left' : 'save-zip',
+      secondaryLabel: canRetry ? fmt(t.ctaRetryLeft, { n: num.format(leftCount) }) : t.ctaSaveZip,
       headline: t.doneMapTitle,
       emblemTone: 'sage',
     };
@@ -290,8 +292,7 @@ export function donePrimaryAction(done: DoneView, locale: Locale, t: FlowCopy): 
       emblemTone: 'info',
     };
   }
-  if (done.left.length > 0 && !done.retry.running) {
-    const leftCount = done.quality?.left ?? done.left.reduce((sum, item) => sum + item.lines, 0);
+  if (canRetry) {
     return {
       kind: 'retry-left',
       label: fmt(t.ctaRetryLeft, { n: num.format(leftCount) }),

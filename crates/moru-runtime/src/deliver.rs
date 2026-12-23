@@ -317,12 +317,7 @@ fn prepare(
     let record = &job.record;
     let root = Path::new(&record.modpack);
     if record.options.map {
-        return Err(if publish.is_some() {
-            "moru.gg takes translations of modpacks, not of maps. Save a translated copy instead."
-        } else {
-            "This job translates a map. Save a translated copy of it instead."
-        }
-        .into());
+        return Err("This job translates a map. Save a translated copy of it instead.".into());
     }
     // A job from before the pack's own files could be read for it knows no
     // version to compare.
@@ -716,6 +711,32 @@ fn spent_by_role(
             (role, model, usage)
         })
         .collect()
+}
+
+/// The job in `root` whose publication was `approved`, as it was then.
+pub(crate) fn still_approved(root: &Path, approved: &JobRecord) -> Result<JobDir, String> {
+    let job = JobDir::open(root, &approved.id).map_err(err)?;
+    let source = Path::new(&approved.modpack);
+    if job.record != *approved || source.canonicalize().map_err(err)? != source {
+        return Err("The job or its source changed after publication was approved.".into());
+    }
+    if job.dir.join("toolbox-mock").try_exists().map_err(err)?
+        || job.dir.join("example").try_exists().map_err(err)?
+    {
+        return Err("Tutorial and scripted test jobs cannot be published.".into());
+    }
+    Ok(job)
+}
+
+/// What all the job's calls come to at public API prices; `None` when none
+/// of its models has one.
+pub(crate) fn listed_cost(job: &JobDir) -> Result<Option<f64>, String> {
+    let attempts = job.checkpoint.usage_by_model().map_err(err)?;
+    let spent = spent_by_role(&job.record, attempts);
+    let priced = spent
+        .iter()
+        .filter_map(|(_, model, spent)| list_price(model, spent));
+    Ok(priced.reduce(|sum, usd| sum + usd))
 }
 
 /// What the calls to `provider/model` come to at its public API price, the
@@ -1239,15 +1260,15 @@ impl PublishError {
         match self {
             Self::Upload(
                 WebError::Cancelled
-                | WebError::Timeout(Operation::RegisterPack)
-                | WebError::Network(Operation::RegisterPack)
+                | WebError::Timeout(Operation::RegisterPack | Operation::RegisterMap)
+                | WebError::Network(Operation::RegisterPack | Operation::RegisterMap)
                 | WebError::Protocol {
-                    operation: Operation::RegisterPack,
+                    operation: Operation::RegisterPack | Operation::RegisterMap,
                     ..
                 },
             ) => true,
             Self::Upload(WebError::Http {
-                operation: Operation::RegisterPack,
+                operation: Operation::RegisterPack | Operation::RegisterMap,
                 status,
                 ..
             }) => !matches!(*status, 400 | 401 | 403 | 429),
@@ -1307,16 +1328,7 @@ pub async fn publish_job(
         .ok_or_else(|| "invalid job directory".to_owned())?
         .to_owned();
     let staging = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let job = JobDir::open(&root, &approved.id).map_err(err)?;
-        let source = Path::new(&approved.modpack);
-        if job.record != approved || source.canonicalize().map_err(err)? != source {
-            return Err("The job or its source changed after publication was approved.".into());
-        }
-        if job.dir.join("toolbox-mock").try_exists().map_err(err)?
-            || job.dir.join("example").try_exists().map_err(err)?
-        {
-            return Err("Tutorial and scripted test jobs cannot be published.".into());
-        }
+        let job = still_approved(&root, &approved)?;
         let dir = TempDir::new().map_err(err)?;
         // Upload slots go by kind; the staged files share the export names.
         let names = Names::new(

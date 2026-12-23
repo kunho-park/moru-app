@@ -40,6 +40,9 @@ pub use proposals::{ProposalSummary, ProposalUpdate};
 
 const SITE: &str = "https://moru.gg";
 const ACCOUNT_CACHE: &str = "account-moru.gg.json";
+const RECEIPT_FILE: &str = "publication.json";
+/// 2.0 reads the other one of every job, and knows no map's page.
+const MAP_RECEIPT_FILE: &str = "map-publication.json";
 const DISCORD_INVITE: &str = "https://discord.gg/UBkvjNgvYX";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -277,7 +280,7 @@ impl Workbench {
         }
     }
 
-    fn web_client(&self, token: Option<DesktopToken>) -> Result<WebClient, String> {
+    pub(crate) fn web_client(&self, token: Option<DesktopToken>) -> Result<WebClient, String> {
         let origin = self
             .web_origin()
             .ok_or("No local web origin was configured for the QA host.")?;
@@ -629,6 +632,9 @@ impl Workbench {
         if let Some(receipt) = previous.clone().filter(|receipt| !receipt.changed) {
             return Ok(receipt);
         }
+        if job.record.options.map {
+            return self.publish_map(job).await;
+        }
         let mut metadata = self.prepare_publication(job).await?;
         let web = self.web_client(self.web_token().await?)?;
         if let Some(Some(pack_id)) = previous
@@ -652,16 +658,55 @@ impl Workbench {
         .await
     }
 
-    async fn prepare_publication(&self, job: &JobDir) -> Result<PackMetadata, Unshared> {
+    fn check_publishable(&self, job: &JobDir) -> Result<(), String> {
         if self.is_example(job) || self.is_mock(job) {
-            return Err("Tutorial and scripted test jobs cannot be published."
-                .to_owned()
-                .into());
+            return Err("Tutorial and scripted test jobs cannot be published.".into());
         }
         made_here(job)?;
         if job.record.state != JobState::Completed {
-            return Err("Only completed jobs can be published.".to_owned().into());
+            return Err("Only completed jobs can be published.".into());
         }
+        Ok(())
+    }
+
+    /// A map goes up as its patch alone. The site updates the same
+    /// uploader's patch of the same text and languages in place.
+    async fn publish_map(&self, job: &JobDir) -> Result<Publication, Unshared> {
+        self.check_publishable(job)?;
+        let _publishing = self.busy(crate::updater::Activity::Publishing);
+        let (this, id) = (self.clone(), job.record.id.clone());
+        let name = blocking(move || {
+            let job = this.open_job(&id)?;
+            this.check_job_source(&job)?;
+            Ok(this.map_name(&job))
+        })
+        .await?
+        .ok_or(Unshared::Unnamed)?;
+        let web = self.web_client(self.web_token().await?)?;
+        let held = stamp(job)?;
+        let done = moru_runtime::publish_map(job, name, &web, &CancellationToken::new()).await?;
+        let mut publication = Publication {
+            url: self.map_page(&done.receipt.url)?.to_string(),
+            pack_id: done.receipt.translation_id,
+            facts: PublicationFacts {
+                stamp: held,
+                withheld_rows: Some(done.withheld.count()),
+                review_revision: Some(done.review_revision),
+                anonymous: Some(!web.signed_in()),
+                ..PublicationFacts::default()
+            },
+            changed: false,
+            sharing: false,
+            withheld: None,
+        };
+        write_json(&job.dir.join(MAP_RECEIPT_FILE), &publication)
+            .map_err(|error| format!("Could not save the receipt: {error}"))?;
+        publication.withheld = Some(done.withheld);
+        Ok(publication)
+    }
+
+    async fn prepare_publication(&self, job: &JobDir) -> Result<PackMetadata, Unshared> {
+        self.check_publishable(job)?;
         let id = job.record.id.clone();
         let this = self.clone();
         blocking(move || {
@@ -739,7 +784,7 @@ impl Workbench {
             if dir.canonicalize().map_err(detail)? != dir {
                 return Err("The app-owned job directory moved.".into());
             }
-            write_json(&dir.join("publication.json"), &publication)?;
+            write_json(&dir.join(RECEIPT_FILE), &publication)?;
             // A published job's terms go to moru.gg too, once.
             if let Err(error) = this
                 .open_job(&id)
@@ -770,7 +815,10 @@ impl Workbench {
     }
 
     pub(crate) fn receipt(&self, job: &JobDir) -> Result<Option<Publication>, String> {
-        let saved = job.dir.join("publication.json");
+        let map = job.record.options.map;
+        let saved = job
+            .dir
+            .join(if map { MAP_RECEIPT_FILE } else { RECEIPT_FILE });
         let found: Option<Publication> = read_json(&saved)?;
         let Some(receipt) = found else {
             return Ok(None);
@@ -783,8 +831,12 @@ impl Workbench {
         if !self.is_site_url(&url) {
             return Ok(None);
         }
-        let mut publication =
-            self.validate_receipt(receipt.pack_id, &receipt.url, receipt.facts)?;
+        let mut publication = if map {
+            let url = self.map_page(&receipt.url)?.to_string();
+            Publication { url, ..receipt }
+        } else {
+            self.validate_receipt(receipt.pack_id, &receipt.url, receipt.facts)?
+        };
         let facts = &publication.facts;
         // Unreadable review history surfaces where it is used, not in the list.
         publication.changed =
@@ -812,8 +864,23 @@ impl Workbench {
 
     /// `url` checked to be the page of pack `pack_id` on the configured site.
     pub(crate) fn pack_page(&self, pack_id: &str, url: &str) -> Result<Url, String> {
+        let (url, id) = self.site_page("pack", url)?;
+        if !safe_id(pack_id) || id != pack_id {
+            return Err("The publication link does not point to the registered pack.".into());
+        }
+        Ok(url)
+    }
+
+    /// `url` checked to be a map's page on the configured site.
+    pub(crate) fn map_page(&self, url: &str) -> Result<Url, String> {
+        self.site_page("map", url).map(|(url, _)| url)
+    }
+
+    /// `url` checked to be a page of `kind` on the configured site, and what
+    /// it is the page of.
+    fn site_page(&self, kind: &str, url: &str) -> Result<(Url, String), String> {
         let mut url = Url::parse(url)
-            .map_err(|_| "The publication receipt did not contain a valid pack address.")?;
+            .map_err(|_| "The publication receipt did not contain a valid address.")?;
         let local = self
             .web_origin()
             .and_then(|origin| Url::parse(origin).ok())
@@ -827,7 +894,7 @@ impl Workbench {
             && url.username().is_empty()
             && url.password().is_none()
             && url.fragment().is_none();
-        if !safe_id(pack_id) || (!self.is_site_url(&url) && !project) || url.query().is_some() {
+        if (!self.is_site_url(&url) && !project) || url.query().is_some() {
             return Err(
                 "The website returned an unexpected publication receipt; no link was opened."
                     .into(),
@@ -835,21 +902,21 @@ impl Workbench {
         }
         let mut segments = url
             .path_segments()
-            .ok_or("The publication link has no pack path.")?;
-        let pack = match segments.next() {
-            Some("pack") => Some("pack"),
-            Some("ko" | "en" | "ja" | "zh" | "zh-cn" | "zh-CN") => segments.next(),
-            _ => None,
-        };
-        if pack != Some("pack") || segments.next() != Some(pack_id) || segments.next().is_some() {
-            return Err("The publication link does not point to the registered pack.".into());
+            .ok_or("The publication link has no path.")?;
+        let mut found = segments.next();
+        if let Some("ko" | "en" | "ja" | "zh" | "zh-cn" | "zh-CN") = found {
+            found = segments.next();
         }
+        let id = match (found, segments.next(), segments.next()) {
+            (Some(found), Some(id), None) if found == kind && !id.is_empty() => id.to_owned(),
+            _ => return Err(format!("The publication link does not point to a {kind}.")),
+        };
         if project {
             let mut loopback = local.expect("projection requires a local origin");
             loopback.set_path(url.path());
             url = loopback;
         }
-        Ok(url)
+        Ok((url, id))
     }
 
     /// What the site is told of a run that was shared: counts, and for text

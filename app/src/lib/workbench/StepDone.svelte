@@ -284,13 +284,27 @@
             <CircleAlert size={18} class="warning-text" aria-hidden="true" />
             <div class="notice-box-body">
               <strong class="notice-box-title">{t.shareFailedTitle}</strong>
+              {#if done.share.problem}<span class="notice-box-sub">{problemText(done.share.problem.code, t, done.share.problem.detail)}</span>{/if}
               {#if done.share.problem}<RawError detail={done.share.problem.detail} label={t.rawDetails} />{/if}
               <div class="action-bar">
                 <button type="button" class="btn btn-sm btn-secondary" onclick={() => void flow.share()}>{t.shareRetryNow}</button>
               </div>
             </div>
           </div>
-        {:else if done.share.state === 'off' && !done.copy}
+        {:else if done.takenFrom}
+          <div class="share-plate">
+            <div class="share-url">
+              <Globe size={18} aria-hidden="true" />
+              <div class="share-text">
+                <strong>{t.takenTitle}</strong>
+                <span class="share-url-text" title={done.takenFrom}>{done.takenFrom}</span>
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-ghost" onclick={() => void flow.openSite()}>
+              <ExternalLink size={14} aria-hidden="true" />{t.shareOpenSite}
+            </button>
+          </div>
+        {:else if done.share.state === 'off'}
           <div class="share-plate">
             <div class="share-url">
               <Globe size={18} aria-hidden="true" />

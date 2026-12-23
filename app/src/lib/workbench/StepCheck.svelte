@@ -7,6 +7,7 @@
   import { loaderLabel } from './launcherCopy';
   import PackAvatar from './PackAvatar.svelte';
   import RawError from './RawError.svelte';
+  import SharedMapView from './SharedMapView.svelte';
 
   let { flow, locale }: { flow: Flow; locale: Locale } = $props();
 
@@ -104,6 +105,9 @@
             </div>
           {/if}
 
+        {:else if check.state === 'shared_map'}
+          <SharedMapView {flow} {locale} view={check} part="action" />
+
         {:else if check.state === 'nothing'}
           <h1 class="hero-title">
             {check.why === 'translated' ? t.nothingTranslatedTitle
@@ -163,6 +167,9 @@
             <p class="shared-strong">{t.sharedCostFree}</p>
             <p class="fact-line">{fmt(t.sharedInstead, { lines: num.format(check.lines) })}</p>
           </div>
+
+        {:else if check.state === 'shared_map'}
+          <SharedMapView {flow} {locale} view={check} part="facts" />
 
         {:else if check.state === 'nothing'}
           <div class="stat-grid">

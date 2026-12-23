@@ -48,7 +48,7 @@ pub struct PreviousPreview {
 
 impl Scan {
     /// Lines to translate that `previous` keeps.
-    pub(super) fn kept_by(&self, previous: &Previous, target: &str) -> usize {
+    pub(crate) fn kept_by(&self, previous: &Previous, target: &str) -> usize {
         let kept = |file: &LaneFile, key: &str, text: &str| {
             previous.get(&file.path, key, text).is_some()
                 && classify_entry(

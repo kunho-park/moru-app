@@ -208,6 +208,8 @@ export type Quote = {
 export type JobOffer = JobCrew & { preset: Preset; quote: Quote; slow: Quote | null };
 /** The choices a run starts with and the price its button showed; one left out is the person's usual. */
 export type Order = {
+  /** The translation of a map on moru.gg whose lines a new job keeps. */
+  keep?: string;
   preset?: Preset; review?: ReviewDepth; apply?: boolean; share?: boolean; slow?: boolean; scope?: Scope;
   /** The provider that takes a job over that goes on. */
   ai?: string;
@@ -493,6 +495,10 @@ export type AiConnection = {
   detail: string | null;
   models: { fast: string; strong: string } | null;
 };
+/** A map's translation on moru.gg. `exact`: made from the very same text. `lines` of the map's `of` lines fit. */
+export type SharedMap = {
+  id: string; name: string; version: string | null; url: string; exact: boolean; lines: number; of: number; author: string | null; downloads: number;
+};
 /** An AI that can go on with a job, and what is left at its price. */
 export type JobAi = AiConnection & { crew: JobCrew; quote: Quote };
 /** What a job waits for that only the person can put right: a price nobody showed them, the cap that was reached, the
@@ -568,6 +574,9 @@ type Commands = {
   /** `gameClosed`: the person's own word. */
   take_step: [JobArg & { step: FinishStep; gameClosed: boolean }, Job];
   relocate_job: [JobArg, Job | null];
+  /** The best translation moru.gg has for the chosen map. */
+  shared_map: [LanguagePair, SharedMap | null];
+  take_map: [LanguagePair & { id: string; url: string }, Job];
   /** Answers once another window watches instead. */
   watch_jobs: [Empty, null, JobsEvent];
   ai_connections: [Empty, AiConnection[]];
@@ -631,7 +640,7 @@ type Commands = {
   /** Restarts into the new version; while work runs it returns what it waits for. */
   update_install: [Empty, UpdateView];
   /** The attached pack's numbers with `scope` left out of it. */
-  scope_preview: [LanguagePair & { scope: Scope }, ScopePreview];
+  scope_preview: [LanguagePair & { scope: Scope; shared?: string | null }, ScopePreview];
   /** The pack of a job that is not running, by mod and kind. */
   job_scope: [JobArg, JobScope];
   /** For the job's next run; a finished job stays finished, and rejects what needs a run of its own. */

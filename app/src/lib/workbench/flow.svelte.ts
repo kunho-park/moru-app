@@ -34,6 +34,8 @@ type Look = {
   scan: Scan | null;
   shared: ExistingTranslation | null;
   previous: ScopePreview['previous'];
+  /** The translation of the map on moru.gg that the job keeps the lines of. */
+  keep: string | null;
   view: CheckView;
 };
 /** What a finished job's screen reads once it opens. */
@@ -209,7 +211,7 @@ export class LiveFlow implements Flow {
     const stages: StageId[] = ['brief', 'terms', 'translate'];
     if (job.crew.depth !== 'off') stages.push('review', 'redo');
     if (job.apply && !job.is_example) stages.push('place');
-    if (job.auto_publish && !job.is_example && !job.is_map) stages.push('share');
+    if (job.auto_publish && !job.is_example) stages.push('share');
     return stages;
   }
   #status(job: Job): JobStatus {
@@ -369,7 +371,7 @@ export class LiveFlow implements Flow {
     const turn = ++this.#turn;
     const stale = () => turn !== this.#turn;
     const { client, pair } = this.wb;
-    this.#look = { pack, scan: null, shared: null, previous: null, view: { pack, state: 'checking', done: 0, total: null, found: {} } };
+    this.#look = { pack, scan: null, shared: null, previous: null, keep: null, view: { pack, state: 'checking', done: 0, total: null, found: {} } };
     this.step = 'check';
     const asks = this.wb.settings?.check_existing && this.wb.webOrigin && !this.wb.example && !pack.map;
     const looking = asks ? client.call('existing_translation', { folder: pack.path, target: pair.target }).catch(() => null) : Promise.resolve(null);
@@ -378,6 +380,8 @@ export class LiveFlow implements Flow {
         if (!stale() && this.#look?.view.state === 'checking') this.#show({ pack, state: 'checking', ...event });
       });
       const shared = await looking;
+      const map = pack.map && scan.pending && this.wb.settings?.check_existing && this.wb.webOrigin
+        ? await client.call('shared_map', pair).catch(() => null) : null;
       if (stale()) return;
       this.wb.scan = scan;
       const same = (job: Job) => job.modpack === pack.path && job.target === pair.target && job.state === 'completed' &&
@@ -393,6 +397,7 @@ export class LiveFlow implements Flow {
         this.#shared.set(this.wb.launchers?.instances.find(found => found.path === pack.path)?.id ?? pack.path, shared);
         this.#show({ pack, state: 'shared', shared, lines, taking: null, problem: null }, look);
       }
+      else if (map) this.#show({ pack, state: 'shared_map', shared: map, taking: false, problem: null }, look);
       else {
         this.#look = { ...this.#look!, ...look };
         this.step = 'start';
@@ -419,7 +424,7 @@ export class LiveFlow implements Flow {
   #checked(scan: Scan): void {
     const pack = this.#factsOf(scan.folder, this.wb.selectedInstance);
     this.#turn++;
-    this.#look = { pack, scan, shared: null, previous: this.wb.previous?.preview ?? null, view: { pack, state: 'checking', done: 0, total: null, found: {} } };
+    this.#look = { pack, scan, shared: null, previous: this.wb.previous?.preview ?? null, keep: null, view: { pack, state: 'checking', done: 0, total: null, found: {} } };
     if (this.step !== 'work' && this.step !== 'done') this.step = 'start';
   }
   cancelCheck(): void {
@@ -429,9 +434,31 @@ export class LiveFlow implements Flow {
     this.step = 'packs';
   }
   async checkAgain(): Promise<void> { if (this.#look) await this.#check(this.#look.pack); }
-  translateAnyway(): void { if (this.#look?.scan) this.step = 'start'; }
+  translateAnyway(): void {
+    if (!this.#look?.scan) return;
+    this.#look = { ...this.#look, keep: null };
+    this.step = 'start';
+  }
+  async translateRest(): Promise<void> {
+    const look = this.#look;
+    if (look?.view.state !== 'shared_map') return;
+    this.#look = { ...look, keep: look.view.shared.id };
+    this.step = 'start';
+    await this.#recount();
+  }
   async takeShared(): Promise<void> {
     const look = this.#look;
+    if (look?.view.state === 'shared_map') {
+      const { view } = look;
+      const { id, url } = view.shared;
+      this.#show({ ...view, taking: true, problem: null });
+      try {
+        const job = await this.wb.client.call('take_map', { id, url, ...this.wb.pair });
+        this.wb.keep(job);
+        this.openJob(job.id);
+      } catch (error) { this.#show({ ...view, taking: false, problem: problemOf(error) }); }
+      return;
+    }
     if (look?.view.state !== 'shared') return;
     const { view } = look;
     const { shared } = view;
@@ -481,7 +508,7 @@ export class LiveFlow implements Flow {
       unreadable: scan.unsupported, map: scan.map ?? null, units: scan.units ?? [], scope,
       leftOut: { ...(scan.left_out ?? { files: 0, lines: 0 }), mods: scope.mods?.length ?? 0 },
       offers: this.#offers, chosen: this.#chosen, slow: this.#slow && Boolean(offer?.slow),
-      apply: look.pack.map || this.#apply, share: this.wb.example || look.pack.map || !this.wb.webOrigin ? null : this.#share,
+      apply: look.pack.map || this.#apply, share: this.wb.example || !this.wb.webOrigin ? null : this.#share,
       speech: settings.translation.speech_level, terms: settings.translation.term_style,
       blocked: !this.#offers?.length ? 'no_ai' : !scan.pending ? 'nothing' : this.#counting ? 'counting' : this.#beginning ? 'starting'
         : cost?.unpriced && settings.translation.budget_usd !== null ? 'limit_unpriced' : null,
@@ -507,7 +534,7 @@ export class LiveFlow implements Flow {
     this.#look = { ...look, scan: { ...look.scan, scope } };
     this.#counting = true;
     try {
-      const numbers = await this.wb.client.call('scope_preview', { ...this.wb.pair, scope });
+      const numbers = await this.wb.client.call('scope_preview', { ...this.wb.pair, scope, shared: look.keep });
       if (turn === this.#turn) this.#count(numbers);
     } catch (error) { this.#look = look; this.#problem = problemOf(error); }
     finally { this.#counting = false; }
@@ -523,7 +550,7 @@ export class LiveFlow implements Flow {
     const { cost } = start.slow && offer.slow ? offer.slow : offer;
     const order: Order = {
       preset: start.chosen, apply: start.apply, slow: start.slow, scope: start.scope, capUsd: cost.capUsd, unpriced: cost.unpriced !== null,
-      ...(start.share === null ? {} : { share: start.share }),
+      ...(start.share === null ? {} : { share: start.share }), ...(this.#look?.keep ? { keep: this.#look.keep } : {}),
     };
     this.#beginning = true;
     this.#problem = null;
@@ -686,6 +713,7 @@ export class LiveFlow implements Flow {
       job: this.#card(job), place: follow(after?.place),
       share: { ...follow(after?.share), url: publication?.url ?? job.taken?.url ?? null, anonymous: publication?.anonymous ?? !this.wb.account },
       applied: read?.applied ?? null, restart: this.#placedWhilePlaying.has(job.id), copy: after?.copy ?? null,
+      takenFrom: job.taken?.url ?? null,
       quality: quality && {
         lines: quality.rows, reviewed: quality.read, corrected, terms: quality.names || null, left: quality.kept_source,
       },

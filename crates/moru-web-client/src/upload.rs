@@ -441,7 +441,7 @@ impl WebClient {
             256 * 1024,
         )?;
         self.put_all(artifacts, grants).await?;
-        self.post("/api/translations", body, Operation::RegisterPack, &[201])
+        self.register("/api/translations", body, Operation::RegisterPack)
             .await
     }
 

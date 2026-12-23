@@ -157,24 +157,45 @@ impl Workbench {
         })
     }
 
-    /// The start page's numbers with `scope` left out of the selected pack.
+    /// The start page's numbers with `scope` left out of the selected pack,
+    /// and for a map with the lines of moru.gg's translation `shared` kept.
     pub async fn scope_preview(
         &self,
         source: String,
         target: String,
         scope: Scope,
+        shared: Option<String>,
     ) -> Result<ScopePreview, String> {
         let pair = pair(source, target)?;
-        let folder = self.selection()?.path;
+        let selection = self.selection()?;
+        let patch = match &shared {
+            Some(id) if selection.metadata.map => Some(self.map_patch(id).await?),
+            _ => None,
+        };
         let this = self.clone();
         blocking(move || {
             let mut kept = lock(&this.0.scanned);
-            let scanned = this.scanned(&mut kept, &folder, &pair)?;
+            let scanned = this.scanned(&mut kept, &selection.path, &pair)?;
             scanned.scope = scope.normalized();
             scanned.scan.rescope(Some(&scanned.scope));
+            if selection.metadata.map {
+                scanned.previous =
+                    patch.map(|patch| crate::maps::kept_of(&patch, &scanned.scan, &pair));
+            }
             Ok(this.preview(scanned))
         })
         .await
+    }
+
+    /// What `read` makes of the kept scan of `folder`.
+    pub(crate) fn with_scan<T>(
+        &self,
+        folder: &Path,
+        pair: &LangPair,
+        read: impl FnOnce(&Scan) -> T,
+    ) -> Result<T, String> {
+        let mut kept = lock(&self.0.scanned);
+        Ok(read(&self.scanned(&mut kept, folder, pair)?.scan))
     }
 
     fn preview(&self, scanned: &Scanned) -> ScopePreview {

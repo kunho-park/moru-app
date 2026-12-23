@@ -50,6 +50,10 @@ const site = {
   pack_id: 'hollow-era-2', version: '1.0.0', modpack_version: '4.1.5', target: 'ko_kr', url: 'https://moru.gg/ko/pack/hollow-era-2',
   exact: true, lock: null, files: 312, downloads: 1842,
 };
+const mapShared = (lines: number) => ({
+  id: 'ruins-1', name: 'The Lost Ruins of Eldoria', version: '1.2', url: 'https://moru.gg/ko/map/the-lost-ruins', exact: lines === 664, lines,
+  of: 664, author: 'Mira', downloads: 214,
+});
 const packs = [
   row('hollow', hollow, { state: 'shared', shared: site, playedAt: now - 2 * 60 * minute }),
   row('sky', facts('All the Sky 10', { version: '2.41', minecraft: '1.21.1', loader: 'NeoForge' }), {
@@ -154,7 +158,7 @@ const others: WorkView['others'] = [
 const followed = (over: Partial<FollowUp> = {}): FollowUp => ({ state: 'done', hold: null, at: null, problem: null, ...over });
 const done: DoneView = {
   job: finished, place: followed(), share: { ...followed(), url: site.url, anonymous: true },
-  applied: { language: 'ko_kr', resourcePack: 'moru-ko_kr.zip', manualDatapack: false }, restart: false, copy: null,
+  applied: { language: 'ko_kr', resourcePack: 'moru-ko_kr.zip', manualDatapack: false }, restart: false, copy: null, takenFrom: null,
   quality: { lines: 14431, reviewed: 14431, corrected: 312, terms: 428, left: 0 }, left: [], unreviewed: false, reviewCost: null,
   retry: { cost: null, running: null, fixed: null, problem: null }, play: 'start', spentUsd: 0.27, payer: key, problem: null,
 };
@@ -181,7 +185,7 @@ function sample(step: Step, views: Views): Flow {
   const wait = async () => {};
   return {
     step, runsWithoutWindow: true, connect: connected, packs: library, check: null, start: null, work: null, done: null, past, ...views,
-    chatRun: () => null, deleteJob: wait,
+    chatRun: () => null, deleteJob: wait, translateRest: wait,
     go: quiet, openJob: quiet, findAi: wait, useAi: wait, signIn: wait, cancelSignIn: quiet, saveKey: wait, later: quiet,
     pickPack: wait, pickFolder: wait, pickMap: wait, findPacks: wait, setLauncherFolder: wait,
     cancelCheck: quiet, checkAgain: wait, takeShared: wait, translateAnyway: quiet,
@@ -231,6 +235,9 @@ export const flowSamples = {
   '2-scanning': checked({ pack: hollow, state: 'checking', done: 264, total: 412, found: { language: 214, quests: 47, books: 1128, scripts: 31 } }),
   '2-found-morugg': checked({ pack: hollow, state: 'shared', shared: site, lines: 14431, taking: null, problem: null }),
   '2-taking': checked({ pack: hollow, state: 'shared', shared: site, lines: 14431, taking: { bytes: 1_800_000, total: 2_910_000 }, problem: null }),
+  '2-map-shared': checked({ pack: ruins, state: 'shared_map', shared: mapShared(664), taking: false, problem: null }),
+  '2-map-shared-part': checked({ pack: ruins, state: 'shared_map', shared: mapShared(580), taking: false, problem: null }),
+  '2-map-taking': checked({ pack: ruins, state: 'shared_map', shared: mapShared(664), taking: true, problem: null }),
   '2-already-done': checked({ pack: hollow, state: 'nothing', why: 'translated', lines: 14431, files: 412, job: { ...finished, applied: false } }),
   '2-nothing': checked({ pack: hollow, state: 'nothing', why: 'empty', lines: 0, files: 412, job: null }),
   '2-failed': checked({ pack: hollow, state: 'failed', problem: { code: 'folder-gone', detail: 'No such file or directory (os error 2)' } }),
@@ -286,6 +293,9 @@ export const flowSamples = {
     copy: { directory: `${ruins.path} (한국어)`, path: `${ruins.path} (한국어)`, zip: false },
     share: { ...followed(), url: 'https://moru.gg/ko/map/the-lost-ruins', anonymous: true },
     quality: { lines: 664, reviewed: 664, corrected: 29, terms: 64, left: 0 },
+  }),
+  '5-done-taken': ended({
+    share: { ...followed({ state: 'off' }), url: site.url, anonymous: true }, takenFrom: site.url, quality: null, spentUsd: 0, payer: free,
   }),
   '5-done-partial': ended({ ...leftOver, job: { ...finished, left: 42 } }),
   '5-done-retrying': ended({ ...leftOver, retry: { ...leftOver.retry, running: { done: 12, total: 42 } } }),

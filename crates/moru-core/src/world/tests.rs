@@ -1916,6 +1916,7 @@ fn a_shared_zip_is_read_and_written_as_one() {
             super::cover(&source),
             Some(super::Cover {
                 name: expected.to_owned(),
+                title: Some("Old Castle".to_owned()),
                 release: Some("1.20.1".to_owned()),
                 icon: Some(b"\x89PNG icon".to_vec()),
             })

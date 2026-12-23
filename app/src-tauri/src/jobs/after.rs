@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use moru_core::jar::HardcodedMod;
 use moru_runtime::PublishError;
-use moru_web_client::WebError;
+use moru_web_client::{RefusalReason, WebError};
 use serde::Deserialize;
 
 use super::keeper::{LOOK, MINUTE_MS};
@@ -293,6 +293,10 @@ impl From<WebError> for Taken {
                 Some(retry_after.unwrap_or(Duration::from_secs(30 * 60))),
             ),
             WebError::Http { status: 500.., .. } => Taken::Wait(Hold::Network, text, None),
+            // It was lost on the way, and goes up whole the next time.
+            WebError::Refused(refusal) if refusal.reason == RefusalReason::Missing => {
+                Taken::Wait(Hold::Network, text, None)
+            }
             WebError::NotOffered(_) => {
                 Taken::Wait(Hold::Site, text, Some(Duration::from_secs(24 * 60 * 60)))
             }
@@ -340,7 +344,7 @@ impl Workbench {
     /// The job's translation came from moru.gg: only the game is left.
     pub(crate) fn begin_taken(&self, job: &JobDir) -> Result<(), String> {
         let after = After {
-            files: Step::when(true),
+            files: Step::when(!job.record.options.map),
             place: Step::when(job.record.options.apply),
             told: true,
             ..After::default()

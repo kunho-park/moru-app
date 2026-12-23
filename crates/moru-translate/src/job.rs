@@ -314,7 +314,7 @@ pub struct JobOptions {
     #[serde(default, skip_serializing_if = "LeftOut::is_empty")]
     pub left_out: LeftOut,
     /// The source is a Minecraft map, not a modpack: its translation is a
-    /// copy of the map, and moru.gg has no place for it.
+    /// copy of the map, and moru.gg gets the translated lines alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub map: bool,
     /// How much of the result reviewers read again before the job is done

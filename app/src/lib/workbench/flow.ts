@@ -1,6 +1,6 @@
 import type { Range } from './flowFigures';
 import type {
-  AiConnection, CodexStep, ExistingTranslation, JobNeed, LauncherId, LeftOut, MapInfo, Preset, PreviousPreview, RowId, Scope, ScopeUnit,
+  AiConnection, CodexStep, ExistingTranslation, JobNeed, LauncherId, LeftOut, MapInfo, Preset, PreviousPreview, RowId, Scope, ScopeUnit, SharedMap,
   SignInCause, SpeechLevel, TermStyle, TextKind,
 } from './ipc';
 
@@ -123,6 +123,8 @@ export type CheckView = { pack: PackFacts } & (
   /** moru.gg has a translation of this pack. `lines`: what translating it anew would send. */
   | { state: 'shared'; shared: ExistingTranslation; lines: number; taking: { bytes: number; total: number | null } | 'applying' | null;
       problem: Problem | null }
+  /** moru.gg has a translation that fits this map, whole or in part. */
+  | { state: 'shared_map'; shared: SharedMap; taking: boolean; problem: Problem | null }
   /** Nothing to translate: a job did all of it, the pack came translated, or it holds no text. */
   | { state: 'nothing'; why: 'translated' | 'existing' | 'empty'; lines: number; files: number; job: JobCard | null }
   | { state: 'failed'; problem: Problem }
@@ -256,6 +258,8 @@ export type DoneView = {
   applied: { language: string | null; resourcePack: string | null; manualDatapack: boolean } | null;
   /** The game ran while it went in: it has to start again to show it. */
   restart: boolean;
+  /** The page on moru.gg it came from, when nobody here made it. */
+  takenFrom: string | null;
   /** A map's copy: the folder that opens. */
   copy: { directory: string; path: string; zip: boolean } | null;
   quality: {
@@ -339,6 +343,8 @@ export interface Flow {
   checkAgain(): Promise<void>;
   /** The translation moru.gg has: downloaded, checked and put into the game. */
   takeShared(): Promise<void>;
+  /** Keep the lines of a map that moru.gg has, and translate the others. */
+  translateRest(): Promise<void>;
   translateAnyway(): void;
 
   setLanguages(source: string, target: string): void;

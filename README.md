@@ -217,7 +217,11 @@ change.
 
 *Save as a world folder* or *Save as a ZIP* writes a **new** copy named after the map, in which every chunk without translated
 text is byte for byte the original. The map itself is only read. It has to be closed in Minecraft and last saved by 1.2 or later;
-Bedrock worlds can't be read. Map translations aren't published to moru.gg.
+Bedrock worlds can't be read.
+
+A map's translation can go up on [moru.gg](https://moru.gg) too: the translated lines alone, never the map or its original text.
+Whoever opens the same map gets it as a copy at once; for another version of the map, moru says how many lines fit and
+translates only the rest.
 
 ### Pictures
 

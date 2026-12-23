@@ -25,7 +25,7 @@ async fn scan(wb: &Workbench) -> ScanSummary {
 }
 
 async fn preview(wb: &Workbench, scope: Scope) -> ScopePreview {
-    wb.scope_preview("en_us".into(), "ko_kr".into(), scope)
+    wb.scope_preview("en_us".into(), "ko_kr".into(), scope, None)
         .await
         .unwrap()
 }

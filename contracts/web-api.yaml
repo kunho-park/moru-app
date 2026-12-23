@@ -74,6 +74,11 @@ info:
     translated rows and digests of their source text, never the text itself
     nor anything else of the map. A server before v11 answers 400 `unknown
     file kind: map_patch`. A v10 app calls none of these.
+    Since v11 the files of a registration are looked into before it is
+    taken: an archive with a program, a mod .jar, an encrypted file, a path
+    that leads outside its folder or a decompression bomb answers 400 with
+    `refused` beside `error` (RefusedUpload) and is deleted from storage.
+    Every translation the app exports passes.
     Every `source_lang` / `target_lang` / `lang` / `source` locale is one of
     the locales Minecraft ships (any language to any other; the server keeps
     the list from the game's pack.mcmeta, currently 145 codes from 26.3,
@@ -104,6 +109,11 @@ paths:
         5 MB, ungrouped only) is presigned as
         translations/{uuid}/map_patch.moru-map; its PUT carries
         `Content-Type: application/gzip`.
+        A URL takes one PUT body of exactly the `size` asked for, with the
+        content type of its kind (application/zip for archives,
+        application/json for a lock); storage answers 403 to anything else.
+        An archive is at most 500 MB, the files of one request together at
+        most 2100 MB.
       security: [{ apiToken: [] }]
       requestBody:
         required: true
@@ -164,6 +174,7 @@ paths:
                         url: { type: string, description: presigned PUT URL }
                         object_key: { type: string }
                         group: { type: string, description: Present when supplied for this file }
+        "400": { description: "invalid file kinds, groups or sizes, or files too large together" }
   /api/translations:
     post:
       summary: Register uploaded pack metadata (after presigned upload completes)
@@ -204,7 +215,11 @@ paths:
                   url: { type: string, description: public pack page }
                   modpack_slug: { type: string }
                   project_kind: { type: string, enum: [modpack, mod] }
-        "400": { description: invalid registration metadata or file kinds }
+        "400":
+          description: invalid registration metadata or file kinds, or a file that is refused
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RefusedUpload" }
         "401": { description: authentication required, including anonymous desktop mod registrations }
         "403":
           description: pack_id is not owned by the caller
@@ -261,7 +276,11 @@ paths:
                   translation_id: { type: string }
                   map_slug: { type: string }
                   url: { type: string, description: public map page }
-        "400": { description: invalid metadata or files }
+        "400":
+          description: invalid metadata or files, or a file that is refused
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RefusedUpload" }
         "401": { description: authentication required }
         "403": { description: a moderator took this translation down }
         "404": { description: map_id names no map }
@@ -512,7 +531,8 @@ paths:
         count as uploads on the leaderboard, profile or Discord linked-role
         metadata. Mod packs registered individually via /api/translations
         earn the standalone mod-upload points. Individual failures do not
-        roll back successful mods.
+        roll back successful mods; a mod whose file is refused is one of
+        them, with the RefusedUpload wording as its `error`.
       security: [{ apiToken: [] }]
       requestBody:
         required: true
@@ -916,6 +936,25 @@ components:
       scheme: bearer
       description: Desktop API token issued via /auth/desktop-login
   schemas:
+    RefusedUpload:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string, example: "overrides contains a program or a mod: mods/create.jar" }
+        refused:
+          type: object
+          description: absent when something other than a file is wrong
+          required: [kind, reason, path]
+          properties:
+            kind: { type: string, description: the file kind as sent }
+            reason:
+              type: string
+              enum: [program, path, encrypted, bomb, format, size, missing]
+              description: >
+                format = another kind of archive or no gzip file; size = over
+                the limit of its kind; missing = nothing was uploaded under the
+                key.
+            path: { type: [string, "null"], description: "the file inside the archive, null when it is the archive itself" }
     CurseForgeSearchResult:
       type: object
       properties:
@@ -1214,9 +1253,9 @@ components:
             out of a patch when the map names none; the fingerprint says
             which text the patch is for.
         minecraft_version: { type: string, maxLength: 50, description: game version the map was last saved with }
-        author: { type: string, maxLength: 200, description: "the map's maker, stored with a new map only" }
-        summary: { type: string, maxLength: 5000, description: "Markdown, stored with a new map only" }
-        original_link: { type: string, maxLength: 500, description: http(s) page the original map comes from }
+        author: { type: string, maxLength: 200, description: "the map's maker, stored with a new map only; ignored without an account" }
+        summary: { type: string, maxLength: 5000, description: "Markdown, stored with a new map only; ignored without an account" }
+        original_link: { type: string, maxLength: 500, description: "http(s) page the original map comes from; ignored without an account" }
         map_download_link: { type: string, maxLength: 500, description: "http(s); needs an account" }
         thumbnail_key: { type: string, description: "object_key of a map_thumbnail, stored with a new map only; needs an account" }
         source_lang: { type: string, default: en_us }

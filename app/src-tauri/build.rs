@@ -102,6 +102,8 @@ fn main() {
             "retranslate_quote",
             "take_step",
             "relocate_job",
+            "shared_map",
+            "take_map",
             "ai_connections",
             "use_ai",
             "play_options",

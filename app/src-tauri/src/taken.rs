@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use moru_core::glossary::LangPair;
 use moru_core::lock::Lock;
 use moru_translate::job::now_ms;
 use moru_translate::previous::{self, Kind, Previous, Source};
@@ -14,13 +15,15 @@ use moru_web_client::{CancellationToken, WebClient};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::jobs::Scan;
 use crate::{
-    ExistingTranslation, Job, VERSION, Workbench, blocking, detail, path_text, read_json,
-    write_json,
+    ExistingTranslation, Job, Selection, VERSION, Workbench, blocking, detail, path_text,
+    read_json, write_json,
 };
 
 /// In the folder of a job whose translation came from moru.gg.
 const TAKEN_FILE: &str = "taken.json";
+pub(crate) const GONE: &str = "taken-gone: moru.gg has no such translation of this now.";
 const LOOKUPS_FILE: &str = "site-lookups.json";
 /// The site takes so many lookups an hour from one address: what it said
 /// holds this long in the list.
@@ -30,6 +33,7 @@ const LOOKUPS_AT_ONCE: usize = 60;
 /// Where a taken translation came from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Taken {
+    /// The site's id of the pack, or of a map's translation.
     pub pack_id: String,
     pub url: String,
 }
@@ -134,7 +138,6 @@ impl Workbench {
         target: String,
         tell: impl Fn(TakeEvent) + Send + Sync,
     ) -> Result<Job, String> {
-        const GONE: &str = "taken-gone: moru.gg has no such translation of this pack now.";
         let pair = crate::jobs::pair(source, target)?;
         let selection = self.selection()?;
         if selection.is_example || selection.metadata.map {
@@ -169,47 +172,63 @@ impl Workbench {
             };
             let rows =
                 Previous::decide(&[source], &scan.files, &naming, || false).expect("never stopped");
-            if rows.reused() == 0 {
-                return Err(GONE.into());
-            }
-            let now = now_ms();
-            let id = Uuid::new_v4().simple().to_string();
-            let _lease = this.lease(&id, None)?;
-            let mut job = JobDir::create(
-                &this.jobs_dir(),
-                JobRecord {
-                    id,
-                    modpack: path_text(folder),
-                    source: pair.source,
-                    target: pair.target,
-                    model: format!("moru.gg/{pack_id}"),
-                    options: JobOptions {
-                        minecraft_version: scan.version.clone(),
-                        scope: Some(Scope::default()),
-                        apply: this.settings().auto_apply,
-                        ..JobOptions::default()
-                    },
-                    // Nothing shows it before all of it is there.
-                    state: JobState::Cancelled,
-                    pause: None,
-                    usage: Default::default(),
-                    created_ms: now,
-                    updated_ms: now,
-                },
-            )
-            .map_err(detail)?;
-            this.bind_job_instance(&job, &selection)?;
             let from = Taken {
                 pack_id,
                 url: offered.url,
             };
-            write_json(&job.dir.join(TAKEN_FILE), &from)?;
-            previous::finish(&mut job, &scan.files, &rows).map_err(detail)?;
-            this.begin_taken(&job)?;
-            Ok(job.record.id)
+            this.keep_taken(&selection, pair, &scan, &rows, from)
         })
         .await?;
         self.finish_job(id.clone(), now_ms()).await;
         self.view_of(id).await
+    }
+
+    /// Keep `rows`, moru.gg's translation of `selection`, as a finished job
+    /// and return its id.
+    pub(crate) fn keep_taken(
+        &self,
+        selection: &Selection,
+        pair: LangPair,
+        scan: &Scan,
+        rows: &Previous,
+        from: Taken,
+    ) -> Result<String, String> {
+        if rows.reused() == 0 {
+            return Err(GONE.into());
+        }
+        let map = selection.metadata.map;
+        let now = now_ms();
+        let id = Uuid::new_v4().simple().to_string();
+        let _lease = self.lease(&id, None)?;
+        let mut job = JobDir::create(
+            &self.jobs_dir(),
+            JobRecord {
+                id,
+                modpack: path_text(&selection.path),
+                source: pair.source,
+                target: pair.target,
+                model: format!("moru.gg/{}", from.pack_id),
+                options: JobOptions {
+                    minecraft_version: scan.version.clone(),
+                    scope: Some(Scope::default()),
+                    map,
+                    // All a map's translation comes to is its copy.
+                    apply: map || self.settings().auto_apply,
+                    ..JobOptions::default()
+                },
+                // Nothing shows it before all of it is there.
+                state: JobState::Cancelled,
+                pause: None,
+                usage: Default::default(),
+                created_ms: now,
+                updated_ms: now,
+            },
+        )
+        .map_err(detail)?;
+        self.bind_job_instance(&job, selection)?;
+        write_json(&job.dir.join(TAKEN_FILE), &from)?;
+        previous::finish(&mut job, &scan.files, rows).map_err(detail)?;
+        self.begin_taken(&job)?;
+        Ok(job.record.id)
     }
 }

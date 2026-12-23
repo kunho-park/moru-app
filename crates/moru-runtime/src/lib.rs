@@ -18,7 +18,8 @@ pub use deliver::{
     PendingMods, PublishError, export_job, export_job_with_options, publish_job,
 };
 pub use map::{
-    MapExport, MapPatch, MapPatched, apply_map_patch, export_map, map_copy_path, map_patch,
+    MapExport, MapPatch, MapPatched, MapPublication, apply_map_patch, export_map, map_copy_path,
+    map_patch, publish_map,
 };
 pub use moru_translate::JobGlossary;
 

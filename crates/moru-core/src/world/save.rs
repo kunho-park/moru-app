@@ -219,6 +219,9 @@ pub fn holds_save(path: &Path) -> Result<bool> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cover {
     pub name: String,
+    /// What its maker called it, as the game's world list shows it but
+    /// without the colours. None for a world nobody named.
+    pub title: Option<String>,
     /// The game version that last saved it.
     pub release: Option<String>,
     /// Its picture in the game's world list, a PNG file.
@@ -228,16 +231,21 @@ pub struct Cover {
 /// The cover of the map at `path`; `None` when there is no single save.
 pub fn cover(path: &Path) -> Option<Cover> {
     let place = locate(path).ok()??;
+    let nbt = place.level().unwrap_or_default();
+    let level = Tag::root(&nbt).ok();
+    let data = level.as_ref().and_then(|level| level.get(b"Data"));
     Some(Cover {
         name: place.name(path),
-        release: place.release(),
+        title: data.and_then(titled),
+        release: data.and_then(saved_by),
         icon: place.file("icon.png", MAX_ICON),
     })
 }
 
 /// The game version that last saved the world at `path`.
 pub fn release(path: &Path) -> Option<String> {
-    locate(path).ok()??.release()
+    let nbt = locate(path).ok()??.level()?;
+    saved_by(Tag::root(&nbt).ok()?.get(b"Data")?)
 }
 
 impl Place {
@@ -272,29 +280,52 @@ impl Place {
         (read.ok()? as u64 <= limit).then_some(bytes)
     }
 
-    fn release(&self) -> Option<String> {
+    /// Its `level.dat`, unpacked.
+    fn level(&self) -> Option<Vec<u8>> {
         let level = self.file(LEVEL, MAX_LEVEL)?;
         let mut nbt = Vec::new();
         region::bounded(MultiGzDecoder::new(level.as_slice()), &mut nbt).ok()?;
-        saved_by(Tag::root(&nbt).ok()?.get(b"Data")?)
+        Some(nbt)
     }
 }
 
-/// The game version in a `level.dat`. Map makers colour it for the world
-/// list, and what they write instead of one is none.
-fn saved_by(data: Tag<'_>) -> Option<String> {
-    let name = data.get(b"Version")?.get(b"Name")?.string()?;
-    let mut parts = name.split('§');
+/// `text` without the colour codes map makers put into what the world list
+/// shows.
+fn plain(text: &str) -> String {
+    let mut parts = text.split('§');
     let mut plain = parts.next().unwrap_or_default().to_owned();
     for part in parts {
         plain.extend(part.chars().skip(1));
     }
-    let plain = plain.trim();
+    plain.trim().to_owned()
+}
+
+/// A world's name, unless it is the one the game gives every new world.
+fn titled(data: Tag<'_>) -> Option<String> {
+    const NEW: [&str; 6] = [
+        "world",
+        "new world",
+        "새로운 세계",
+        "新規ワールド",
+        "新的世界",
+        "nouveau monde",
+    ];
+    let name = plain(&data.get(b"LevelName")?.string()?);
+    let known = name.to_lowercase();
+    // A second one is called `New World (1)`.
+    let own = known.split(" (").next().unwrap_or_default();
+    (!name.is_empty() && !NEW.contains(&own)).then_some(name)
+}
+
+/// The game version in a `level.dat`; what map makers write instead of one
+/// is none.
+fn saved_by(data: Tag<'_>) -> Option<String> {
+    let plain = plain(&data.get(b"Version")?.get(b"Name")?.string()?);
     let named = plain.starts_with(|c: char| c.is_ascii_digit())
         && plain
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '));
-    named.then(|| plain.to_owned())
+    named.then_some(plain)
 }
 
 fn zipped_name(path: &Path, outer: Option<&(Zipped, Inner)>, prefix: &str) -> String {

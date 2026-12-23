@@ -1,8 +1,8 @@
 import { beforeEach, expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
-import { flowCopy } from './flowCopy';
-import { workRecoveryAction } from './flowView';
+import { flowCopy, problemText } from './flowCopy';
+import { donePrimaryAction, workRecoveryAction } from './flowView';
 import type { AiConnection, DesktopClient, Job, JobAi, JobEvent, JobsEvent, Quote, RunResult, Scan, Settings } from './ipc';
 import { translationDefaults } from './translationDefaults';
 
@@ -25,7 +25,7 @@ Object.assign(globalThis, {
 });
 // Dynamic: the compile plugin above must be registered before these modules load.
 const { WorkbenchState } = await import('./state.svelte');
-const { LiveFlow } = await import('./flow.svelte');
+const { LiveFlow, problemOf } = await import('./flow.svelte');
 
 const folder = '/packs/Alpha';
 const model = 'anthropic/fixture';
@@ -181,6 +181,56 @@ test('a job that was given up goes on, and shows a price first only when nobody 
   expect([flow.work?.rest?.cost.capUsd, flow.work?.problem, shown]).toEqual([3, null, false]);
   await flow.resume();
   expect([orders('resume_job').length, flow.work?.job.status]).toEqual([2, 'queued']);
+});
+
+test('a map that moru.gg has is taken as it is, or only its other lines are translated', async () => {
+  const instance = { name: 'Ruins', version: null, minecraft_version: '1.20.1', loader: null, icon: null, map: true };
+  const shared = { id: 'ruins-1', name: 'Ruins', version: '1.2', url: 'https://moru.gg/ko/map/ruins', exact: false, lines: 80, of: 100, author: null, downloads: 3 };
+  const looks = { ...settings, check_existing: true };
+  const answers = {
+    workspace_state: () => ({
+      version: '1', jobs: [], selected_folder: null, selected_instance: null, preview: false, web_origin: 'https://moru.gg', settings: looks,
+      account: null, runs_without_window: false,
+    }),
+    choose_map: () => folder, selected_instance: () => instance, shared_map: () => shared,
+    scope_preview: ({ shared: kept }: Record<string, unknown>) => ({
+      scope: {}, files: 1, entries: 100, existing: 0, pending: 100, left_out: { files: 0, lines: 0 }, offers: scan.offers,
+      previous: kept ? { reused: 80, translate: 20, sources: [{ kind: 'site', rows: 80 }] } : null,
+    }),
+    take_map: () => ({
+      ...job, state: 'completed', is_map: true, now: { state: 'done' }, taken: { pack_id: 'ruins-1', url: shared.url },
+      after: { files: { state: 'off', hold: null, at_ms: null, error: null }, place: { state: 'done', hold: null, at_ms: null, error: null },
+        share: { state: 'off', hold: null, at_ms: null, error: null }, copy: { directory: '/packs/Alpha 한글패치', path: '/packs/Alpha 한글패치', zip: false } },
+    }),
+  };
+  const taking = await opened([], answers);
+  await taking.flow.pickMap(false);
+  expect([taking.flow.step, taking.flow.check]).toMatchObject(['check', { state: 'shared_map', shared: { lines: 80, of: 100 } }]);
+  await taking.flow.takeShared();
+  expect(taking.orders('take_map')).toEqual([{ id: 'ruins-1', url: shared.url, source: 'en_us', target: 'ko_kr' }]);
+  expect([taking.flow.step, taking.flow.done?.takenFrom, donePrimaryAction(taking.flow.done!, 'ko', flowCopy('ko')).kind]).toEqual(['done', shared.url, 'open-map-folder']);
+
+  const rest = await opened([], answers);
+  await rest.flow.pickMap(false);
+  await rest.flow.translateRest();
+  expect([rest.flow.step, rest.flow.start?.lines, rest.flow.start?.kept, rest.flow.start?.share]).toEqual(['start', 20, 80, true]);
+  await rest.flow.begin();
+  expect(rest.orders('start_job')[0]).toMatchObject({ order: { keep: 'ruins-1', apply: true, share: true } });
+  // Translating all of it anew keeps nothing.
+  const anew = await opened([], answers);
+  await anew.flow.pickMap(false);
+  anew.flow.translateAnyway();
+  await anew.flow.begin();
+  expect((anew.orders('start_job')[0]!.order as { keep?: string }).keep).toBeUndefined();
+});
+
+test('a file the site refuses is named in the words of the language', () => {
+  const refused = problemOf('refused-program: mods/create.jar');
+  for (const [locale, words] of [['ko', '받지 않았어요'], ['en', 'did not take it'], ['ja', '受け付けられませんでした'], ['zh-CN', '未接受']] as const) {
+    const text = problemText(refused.code, flowCopy(locale), refused.detail);
+    expect(text).toContain('mods/create.jar');
+    expect(text).toContain(words);
+  }
 });
 
 test('a job that ended while the person was elsewhere waits on the first screen until it is opened', async () => {

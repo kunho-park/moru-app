@@ -231,6 +231,95 @@ fn letters_in_many_colours_are_one_text() {
 }
 
 #[test]
+fn letters_are_dealt_out_around_what_stays() {
+    let line = |pieces: &[&str]| {
+        let pieces = pieces.iter().map(|text| format!(r#"{{"text":"{text}"}}"#));
+        format!("tellraw @a [{}]", pieces.collect::<Vec<_>>().join(","))
+    };
+    for (pieces, translation, expected) in [
+        // A rule drawn above a title, and the points behind it.
+        (
+            ["---------\\nS", "C", "O", "R", "E", ":"].as_slice(),
+            "---------\n점수판:",
+            ["---------\\n점", "수", "", "판", "", ":"].as_slice(),
+        ),
+        // As long a line as the source's wouldn't end where that does.
+        (
+            &["Race to the hill ", "0", ":", "3"],
+            "언덕까지 0:3",
+            &["언덕까지 ", "0", ":", "3"],
+        ),
+        // A code and the letter it colours are one.
+        (
+            &["§lG", "o", "l", "d", "!"],
+            "§l황§o금!",
+            &["§l황", "", "§o금", "", "!"],
+        ),
+    ] {
+        let source = pieces.concat().replace("\\n", "\n");
+        let (written, _) = function(&line(pieces), &[(source.trim(), translation)]);
+        let expected: Vec<&str> = expected.to_vec();
+        assert_eq!(written, line(&expected), "{translation}");
+    }
+
+    // One word in many colours is a piece of its sentence.
+    let (written, _) = function(
+        &line(&[
+            "In the deep ",
+            "G",
+            "o",
+            "l",
+            "d",
+            " sleeps",
+            " till it is found",
+        ]),
+        &[(
+            "In the deep <2>Gold<3> sleeps<4> till it is found",
+            "깊은 곳에서 <2>황금<3>은<4> 누가 찾을 때까지 잠들어 있어요",
+        )],
+    );
+    assert_eq!(
+        written,
+        line(&[
+            "깊은 곳에서 ",
+            "황",
+            "",
+            "금",
+            "",
+            "은",
+            " 누가 찾을 때까지 잠들어 있어요"
+        ])
+    );
+    // A letter that looks different is still in its word.
+    let (written, _) = function(
+        &line(&["W", "elcome to a d", "ar", "k cellar", ", ", "Mira"]),
+        &[(
+            "Welcome to a dark cellar<2>, <3>Mira",
+            "어두운 지하실이에요<2>, <3>미라",
+        )],
+    );
+    assert_eq!(
+        written,
+        line(&["어", "두운 지하", "실", "이에요", ", ", "미라"])
+    );
+}
+
+#[test]
+fn a_page_in_many_letters_keeps_what_is_written_below_it() {
+    let page = |text: [&str; 4]| {
+        let [a, b, c, d] = text;
+        format!(
+            r#"give @p written_book{{title:"T",author:"A",pages:['[{{"text":"{a}"}},{{"text":"{b}"}},{{"text":"{c}"}},{{"text":"{d}"}}]']}}"#
+        )
+    };
+    let (written, _) = function(
+        &page(["G", "o", "l", "d\\\\n"]),
+        &[("Gold\n", "황금\n열쇠"), ("T", "T")],
+    );
+    assert_eq!(written, page(["황", "", "금", "\\\\n열쇠"]));
+}
+
+#[test]
 fn a_message_that_only_names_another_function_is_the_same_text() {
     let error = |name: &str| {
         format!(

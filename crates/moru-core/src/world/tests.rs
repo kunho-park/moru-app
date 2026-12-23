@@ -1259,7 +1259,7 @@ fn a_message_in_pieces_is_one_text_with_marks_where_they_meet() {
             r##"[{"text":"G","color":"#ff0000"},{"text":"o","color":"#ee0000"},{"text":"l","color":"#dd0000"},{"text":"d","color":"#cc0000"},{"text":" "},{"text":"K"},{"text":"e"},{"text":"y"}]"##,
             "Gold Key",
             "황금 열쇠",
-            r##"[{"text":"","color":"#ff0000"},{"text":"황","color":"#ee0000"},{"text":"","color":"#dd0000"},{"text":"금","color":"#cc0000"},{"text":" "},{"text":""},{"text":"열"},{"text":"쇠"}]"##,
+            r##"[{"text":"황","color":"#ff0000"},{"text":"금","color":"#ee0000"},{"text":"","color":"#dd0000"},{"text":" ","color":"#cc0000"},{"text":"열"},{"text":""},{"text":"쇠"},{"text":""}]"##,
         ),
     ] {
         let source = format!("tellraw @a {source}");

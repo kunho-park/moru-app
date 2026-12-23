@@ -238,7 +238,11 @@ fn tokenized(source: &ProtectedText, text: &str) -> String {
     if placeholder::tokens(text).next().is_some() {
         return text.to_owned();
     }
-    let own = placeholder::shield(text);
+    let mut own = placeholder::shield(text);
+    if own.placeholders.is_empty() && !source.placeholders.is_empty() {
+        // Coloured letter by letter, unlike its source.
+        own = placeholder::protect(text);
+    }
     let collapsed = source.collapsed_positional_arg();
     let numbered = |code: &str| {
         let collapsed = collapsed.as_ref()?;

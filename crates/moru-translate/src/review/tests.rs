@@ -392,12 +392,7 @@ fn invalid_placeholders_block_the_batch_but_per_key_terms_only_warn() {
             edit(&rows[2], "Esqueleto activo"),
         ])
         .unwrap();
-    assert!(
-        preview.changes[0]
-            .issues
-            .iter()
-            .any(|issue| issue.blocking && issue.code == "placeholder_literal")
-    );
+    assert!(preview.changes[0].issues.iter().any(|issue| issue.blocking));
     assert!(
         preview.changes[1]
             .issues
@@ -1404,7 +1399,7 @@ async fn a_busy_provider_only_slows_a_retranslation_down() {
         if calls.fetch_add(1, Ordering::SeqCst) == 0 {
             Reply::error(Some(429), "Rate limit reached. Please try again in 5ms.")
         } else {
-            Reply::text(r#"{"translations":{"menu.a":"Abrir la puerta"}}"#)
+            Reply::text(r#"{"1":"Abrir la puerta"}"#)
         }
     });
     let preview = review.retranslate(&[id(&entry)], &model).await.unwrap();

@@ -92,6 +92,10 @@ impl ReviewDepth {
     pub fn is_off(&self) -> bool {
         *self == ReviewDepth::Off
     }
+
+    pub fn parse(value: &str) -> Option<ReviewDepth> {
+        serde_json::from_value(value.into()).ok()
+    }
 }
 
 /// What became of a job's rows, for the person and for moru.gg.
@@ -983,16 +987,9 @@ impl Work<'_, '_> {
                 Ok(answer) => answer,
                 Err(NoAnswer::Unsent) => return Vec::new(),
                 Err(NoAnswer::Unusable(_)) => {
-                    let Some((first, second)) = plan::halves(parts) else {
-                        return Vec::new();
-                    };
-                    let (mut read, more) = futures_util::future::join(
-                        self.read_call(desk, first),
-                        self.read_call(desk, second),
-                    )
-                    .await;
-                    read.extend(more);
-                    return read;
+                    let calls = plan::smaller(parts).into_iter();
+                    let calls = calls.map(|call| self.read_call(desk, call));
+                    return futures_util::future::join_all(calls).await.concat();
                 }
             };
             let mut rows = ReadRows::new();
@@ -1412,17 +1409,17 @@ impl Work<'_, '_> {
                     .map(|(at, text)| (asked[at], text))
                     .collect(),
                 Err(NoAnswer::Unsent) => return 0,
-                Err(NoAnswer::Unusable(_)) => match plan::halves(parts) {
-                    Some((first, second)) => {
-                        let (first, second) = futures_util::future::join(
-                            self.redo_call(agreed, round, first, open, changes),
-                            self.redo_call(agreed, round, second, open, changes),
-                        )
-                        .await;
-                        return first + second;
+                Err(NoAnswer::Unusable(_)) => {
+                    let calls = plan::smaller(parts);
+                    if !calls.is_empty() {
+                        let calls = calls.into_iter();
+                        let calls =
+                            calls.map(|call| self.redo_call(agreed, round, call, open, changes));
+                        let redone = futures_util::future::join_all(calls).await;
+                        return redone.into_iter().sum();
                     }
-                    None => HashMap::new(),
-                },
+                    HashMap::new()
+                }
             };
             let rows: Vec<Redone> = asked
                 .iter()

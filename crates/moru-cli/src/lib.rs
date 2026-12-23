@@ -15,6 +15,7 @@ mod review;
 mod scan;
 mod tm;
 mod translate;
+mod whole;
 
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -146,11 +147,13 @@ enum Command {
         #[command(subcommand)]
         command: tm::TmCommand,
     },
-    /// Translate a modpack or a map as a resumable job, then export the
-    /// resource pack and overrides with moru.lock beside them, or the map's
-    /// translated copy.
+    /// Translate a modpack or a map as a resumable job: settle its names,
+    /// translate it, read it over and correct it. Then export the resource
+    /// pack and overrides with moru.lock beside them, or the map's translated
+    /// copy.
     Translate(translate::TranslateArgs),
-    /// Preview, validate, apply or undo edits to a saved translation.
+    /// Have a saved translation read over by a model (`--all`), or preview,
+    /// validate, apply and undo edits to it.
     Review(review::ReviewArgs),
     /// Publish a completed job's validated, reviewed translation to moru.gg.
     Publish(publish::PublishArgs),

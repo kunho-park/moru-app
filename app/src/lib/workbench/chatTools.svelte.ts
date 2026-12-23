@@ -164,7 +164,10 @@ function checkFacts(scan: Scan) {
     source: scan.source, target: scan.target, files: scan.files, lines: scan.entries, translated: scan.existing,
     left: scan.pending, unsupported_files: scan.unsupported.length, manual_review: scan.manual_review.length,
     minecraft: scan.minecraft_version, left_out: scan.left_out?.files ? scan.left_out : undefined,
-    map: scan.map ? { ...scan.map.sources, kept_in_source: scan.map.left.length, unreadable_chunks: unreadableChunks(scan.map) || undefined } : undefined,
+    map: scan.map ? {
+      ...scan.map.sources, kept_in_source: scan.map.left.length, unreadable_chunks: unreadableChunks(scan.map) || undefined,
+      unreadable_files: scan.map.unreadable.files.length || undefined,
+    } : undefined,
   };
 }
 

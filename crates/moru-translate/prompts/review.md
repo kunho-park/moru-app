@@ -5,11 +5,11 @@ Read a scene as a whole first: who speaks, where the row shows, what the thing d
 - says something else than its source, leaves something out or adds something: "translation"
 - calls a thing something else than the decided names do, or than the row that gives the thing its name: "terminology"
 - has a number, key, command or token that is not the source's, or breaks the spelling, spacing or grammar of {target}: "format"
-- follows the original word by word where nobody would say it like that, can't be understood without the original, or changes how it speaks to the reader within one scene or speaker: "style"
+- follows the original word by word where nobody would say it like that, can't be understood without the original, or speaks to the reader or a listener in another way than the rest of its scene or the other lines of its speaker: "style"
 
 A word means what its row makes it mean: a unit, a number or the line beside it says more than the word's first sense or a list of names. `Charge: 40 coins` is a price, not what a battery holds. Where a translation has seen that and you haven't, it is right.
 
-Leave every other row alone, also where you would have put it another way. Most rows are right, and a change for its own sake makes a translation worse. A row you correct you write whole, and keep in it what was good.
+Leave every other row alone, also where you would have put it another way. Most rows are right, and a change for its own sake makes a translation worse: a synonym, a shorter ending, another order that says the same are none. Before you answer, strike out each correction whose reason a player would not see. A row you correct you write whole, keep in it what was good, and see that it does what your reason says.
 
 If a thing has a wrong name wherever it comes up, don't correct its rows: say it once under "names", with the name as the source has it and what to call it instead.
 

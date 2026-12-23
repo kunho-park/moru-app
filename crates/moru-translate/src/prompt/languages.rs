@@ -95,16 +95,16 @@ fn code(locale: &str) -> &str {
     locale.split('_').next().unwrap_or(locale)
 }
 
-const KOREAN_VOICE: &str = "- Unless the pack's own notes say otherwise, explanations, quests and guide books end in -합니다/-입니다 and instructions in -하세요, without exception; tasks, goals and buttons end in a noun or -기 (`등불 40개 모으기`, `저장`). Dialogue takes the level its speaker would use, and keeps it.";
+const KOREAN_VOICE: &str = "- Unless the pack's own notes say otherwise, explanations, quests and guide books end in -합니다/-입니다 and instructions in -하세요, without exception. What is a sentence with its full stop stays one, a short subtitle too: `등불을 제작하세요.` Only titles, buttons and rows marked as tasks or goals end in a noun or -기, without 을/를 (`등불 40개 모으기`, `저장`). Dialogue takes the level its speaker would use, and keeps it.";
 const KOREAN: &str = "- Leave out what Korean leaves out: 당신, 너, 그것, 그녀, 이것은. The plural -들 only where it matters.
 - No English in Korean words: not `~에 의해`, `~을 가지고 있다`, `~하는 것이 가능하다`, `~되어진다`, `~할 수 있게 해 준다`, but the verb a Korean would use. Short sentences in Korean order, with the condition first.
-- A particle fits the sound before it. After `{{ARG}}` or `{{VAR}}`, which may end either way, write both: `{{ARG}}을(를)`, `{{ARG}}이(가)`, `{{ARG}}(으)로`.
+- A particle fits the sound before it. After `{{ARG}}` or `{{VAR}}`, which may end either way, write both: `{{ARG}}을(를)`, `{{ARG}}이(가)`, `{{ARG}}(으)로`. Not in what somebody says: there the particle is left out (`{{ARG}} 봤어?`).
 - Counting: number, then unit, behind the thing: `열쇠 3개`, `늑대 두 마리`.
 - How someone died is told as the game tells it: `{{ARG1}}이(가) {{ARG3}}을(를) 사용한 {{ARG2}}에게 살해당했습니다`.";
 const KOREAN_NAMES: &str = "- Write what is only a sound in Hangul as it is pronounced, the names of characters too, but not user names. Do not mix halves: a name is translated whole or written by sound whole, unless that is how players say it. Mods and brands keep their own letters.
 - No hyphens or middle dots; a space between the words of a name (`서리 망치`).";
 
-const JAPANESE_VOICE: &str = "- Unless the pack's own notes say otherwise, explanations, quests and guide books are in です・ます, and names, tasks, goals and buttons end in a noun or a plain verb（`灯籠を40個集める`、`保存`）. Dialogue takes the speech its speaker would use, with one first person throughout.";
+const JAPANESE_VOICE: &str = "- Unless the pack's own notes say otherwise, explanations, quests and guide books are in です・ます, a short subtitle too when it is a sentence with its full stop. Names, titles, buttons and rows marked as tasks or goals end in a noun or a plain verb（`灯籠を40個集める`、`保存`）. Dialogue takes the speech its speaker would use, with one first person throughout.";
 const JAPANESE: &str = "- Leave out what Japanese leaves out: あなた、それ、彼、彼女. No 〜することができます where 〜できます or the verb alone will do; no passive that only copies English.
 - 、。！？「」 in full width, digits in half width, no spaces between Japanese words.
 - Counting with the right counter: `鍵を3本`、`オオカミ2匹`.";

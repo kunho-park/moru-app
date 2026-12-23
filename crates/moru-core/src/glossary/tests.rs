@@ -944,6 +944,43 @@ fn a_name_counts_once_it_is_mentioned_and_a_phrase_once_it_recurs() {
     assert!(of("Lonely Phrase").is_none());
 }
 
+/// `Piece of Dark Iron` may not get the name of `Dark Iron Nugget`.
+#[test]
+fn whoever_settles_names_sees_a_phrase_said_once_beside_the_name_it_shares() {
+    let rows = [
+        (
+            "quest.1",
+            "Smelt a Piece of Dark Iron for a Dark Iron Nugget.",
+        ),
+        ("quest.2", "Nine Dark Iron Nuggets and some Dark Iron."),
+        ("item.a.key", "Blinding Dungeon Key"),
+        ("quest.3", "The way to the Blinding Dungeon is long."),
+        ("quest.4", "A Lonely Phrase appears only once."),
+        ("quest.5", "Forge Dark Iron at home."),
+    ];
+    let mined = |alone| {
+        let found =
+            miner::mine_candidates_controlled(rows, [], None, DEFAULT_MIN_COUNT, alone, || false);
+        let mut terms: Vec<String> = found.unwrap().into_iter().map(|name| name.term).collect();
+        terms.sort();
+        terms
+    };
+    assert_eq!(
+        mined(false),
+        ["Blinding Dungeon", "Dark Iron", "Dark Iron Nugget"]
+    );
+    assert_eq!(
+        mined(true),
+        [
+            "Blinding Dungeon",
+            "Blinding Dungeon Key",
+            "Dark Iron",
+            "Dark Iron Nugget",
+            "Piece of Dark Iron"
+        ]
+    );
+}
+
 #[test]
 fn settled_names_codes_and_tooltips_are_left_out() {
     let found = mine(

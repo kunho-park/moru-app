@@ -292,7 +292,7 @@ async fn two_things_of_one_name_are_asked_about_side_by_side() {
     let targets = curated.entries.iter().map(LedgerEntry::target);
     assert_eq!(targets.collect::<Vec<_>>(), ["상고대 랜턴", "서리 랜턴"]);
     let asked = asked.lock().unwrap().clone();
-    let last = "Tell them apart, unless they are one thing.\n\
+    let last = "Put it right, unless it has to be so.\n\
         1. Rime Lantern → 서리 랜턴 [like 2]\n   \
         Rime Lantern — block of mod, in 2 rows: \"The Rime Lantern never melts in the sun.\"\n\
         2. Frost Lantern → 서리 랜턴 [like 1]\n   Frost Lantern — block of mod";

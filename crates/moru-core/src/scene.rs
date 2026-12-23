@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::structured::quest_ids;
 
+/// How a row's note begins when somebody says the row.
+pub const SAID_BY: &str = "said by ";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneKind {

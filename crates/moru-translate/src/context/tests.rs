@@ -52,6 +52,9 @@ fn a_mods_rows_stand_with_what_they_are_about() {
             ("death.attack.mill:cold", "%s froze"),
             ("dialogue.mill.miller.1", "Who goes there?"),
             ("dialogue.mill.miller.2", "Oh, you again"),
+            ("guard.dialogue.night/1", "Halt!"),
+            ("guard.farewell/1", "Off with you."),
+            ("welcome/1", "Good morning."),
         ],
     ));
     assert_eq!(
@@ -61,7 +64,10 @@ fn a_mods_rows_stand_with_what_they_are_about() {
             "Names of the mod mill, all of the kind item: [] item.mill.lamp",
             "Things of the mod mill, each with the lines that explain it: [name] attribute.name.mill.grit, [] attribute.name.mill.grit.desc, [name] attribute.name.mill.heft, [] attribute.name.mill.heft.desc",
             "Interface and messages of the mod mill: [death.attack.cold] death.attack.mill:cold",
-            "Dialogue `dialogue.mill.miller` of the mod mill, one of these lines at a time: [] dialogue.mill.miller.1, [] dialogue.mill.miller.2",
+            "Dialogue `dialogue.mill.miller` of the mod mill, one of these lines at a time: [said by miller] dialogue.mill.miller.1, [said by miller] dialogue.mill.miller.2",
+            "Dialogue `guard.dialogue.night` of the mod mill, one of these lines at a time: [said by guard] guard.dialogue.night/1",
+            "Dialogue `guard.farewell` of the mod mill, one of these lines at a time: [said by guard] guard.farewell/1",
+            "Dialogue `welcome` of the mod mill, one of these lines at a time: [] welcome/1",
         ]
     );
 }

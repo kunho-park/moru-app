@@ -4,16 +4,15 @@ mod proposals;
 
 pub(crate) use mods::ModShares;
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::io;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use moru_core::jar::HardcodedMod;
 use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
-use moru_runtime::{JobPublication, ModShare, ModShareOutcome};
+use moru_runtime::{JobPublication, ModShare, ModShareOutcome, PublishError};
 use moru_translate::review::{Review, Withheld};
 use moru_translate::{JobDir, JobState};
 use moru_web_client::{
@@ -24,13 +23,13 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use crate::jobs::check_source;
+use crate::jobs::{FinishStep, check_source};
 use crate::locations::identity::pack_identity;
 use crate::locations::label;
 use crate::prompts::Lang;
 use crate::{
-    Environment, Lease, Settings, VERSION, Workbench, blocking, detail, keychain_entry, lock,
-    read_json, safe_id, write_json,
+    Environment, Lease, VERSION, Workbench, blocking, detail, keychain_entry, lock, read_json,
+    safe_id, write_json,
 };
 
 pub(crate) use candidates::Candidates;
@@ -40,10 +39,6 @@ pub use proposals::{ProposalSummary, ProposalUpdate};
 
 const SITE: &str = "https://moru.gg";
 const ACCOUNT_CACHE: &str = "account-moru.gg.json";
-const PENDING_RECEIPT: &str = "publication-pending.json";
-const PUBLISH_UNCERTAIN: &str = "Moru may already have registered this pack. Check the site; this job will not be submitted again.";
-const UPDATE_UNCERTAIN: &str =
-    "Moru may already have registered this update. Check the site before sending it again.";
 const DISCORD_INVITE: &str = "https://discord.gg/UBkvjNgvYX";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -236,6 +231,35 @@ impl Publication {
             (Some(false), true) => Some(Some(self.pack_id.clone())),
             (Some(true), false) => Some(None),
             _ => None,
+        }
+    }
+}
+
+/// Why a translation is not on moru.gg yet.
+#[derive(Debug)]
+pub(crate) enum Unshared {
+    /// Neither the pack nor the job has a name to list it under.
+    Unnamed,
+    Refused(PublishError),
+}
+
+impl From<String> for Unshared {
+    fn from(error: String) -> Self {
+        Self::Refused(error.into())
+    }
+}
+
+impl From<PublishError> for Unshared {
+    fn from(error: PublishError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<Unshared> for String {
+    fn from(error: Unshared) -> Self {
+        match error {
+            Unshared::Unnamed => "share-unnamed: Name the translation to share it.".into(),
+            Unshared::Refused(error) => error.to_string(),
         }
     }
 }
@@ -545,17 +569,11 @@ impl Workbench {
 
     pub async fn open_pack(&self, id: String) -> Result<(), String> {
         let job = self.fetch_job(id).await?;
-        let origin = self.web_origin().ok_or("No web origin is configured.")?;
-        let url = if let Some(publication) = self.receipt(&job)? {
-            Url::parse(&publication.url).map_err(detail)?
-        } else if self.publication_pending(&job)? {
-            Url::parse(origin)
-                .and_then(|origin| origin.join("/ko/modpacks"))
-                .map_err(detail)?
-        } else {
-            return Err("This job has no saved publication.".into());
-        };
-        self.open_site(url).await
+        let publication = self
+            .receipt(&job)?
+            .ok_or("This job has no saved publication.")?;
+        self.open_site(Url::parse(&publication.url).map_err(detail)?)
+            .await
     }
 
     async fn open_site(&self, url: Url) -> Result<(), String> {
@@ -580,111 +598,65 @@ impl Workbench {
         blocking(move || shell.open_browser(&url)).await
     }
 
-    /// Publish a completed job, or send reviewed changes made after its
-    /// publication. An unchanged publication is returned as it is.
+    /// Share a finished translation, or what changed in it since it was
+    /// shared. One that is up as it is comes back as it is.
     pub async fn publish_job(&self, id: String) -> Result<Publication, String> {
         let mut lease = self.lease(&id, None)?;
         let job = self.fetch_job(id).await?;
-        let previous = self.receipt(&job)?;
+        let publication = self.publish_now(&job, &mut lease).await?;
+        let this = self.clone();
+        blocking(move || {
+            this.step_done(&job, FinishStep::Share)?;
+            Ok(publication)
+        })
+        .await
+    }
+
+    /// The caller holds the job's lease; mod packs take it along until they
+    /// are up. The same uploader's translation of the same version is updated
+    /// in place, so a call whose answer was lost may be made again.
+    pub(crate) async fn publish_now(
+        &self,
+        job: &JobDir,
+        lease: &mut Lease,
+    ) -> Result<Publication, Unshared> {
+        let previous = self.receipt(job)?;
         if let Some(receipt) = previous.clone().filter(|receipt| !receipt.changed) {
             return Ok(receipt);
         }
-        if previous.is_none() && self.pending_for_origin(&job)? {
-            return Err(PUBLISH_UNCERTAIN.into());
-        }
-        let mut metadata = self.prepare_publication(&job).await?;
+        let mut metadata = self.prepare_publication(job).await?;
         let web = self.web_client(self.web_token().await?)?;
-        let origin = self.web_origin().unwrap_or_default();
-        let lang = Lang::of(&self.settings().ui_locale);
-        let target = previous
+        if let Some(Some(pack_id)) = previous
             .as_ref()
-            .map(|receipt| receipt.revision_target(&web));
-        if let Some(Some(pack_id)) = &target {
-            metadata.pack_id = pack_id.clone();
+            .map(|receipt| receipt.revision_target(&web))
+        {
+            metadata.pack_id = pack_id;
         }
-        let name = &metadata.modpack_name;
-        let (title, place) = match target {
-            None => (
-                lang.pick(["번역 공개", "Publish translation", "翻訳を公開", "发布翻译"]),
-                lang.pick(["새 게시물", "New post", "新しい投稿", "新帖子"]),
-            ),
-            Some(Some(_)) => (
-                lang.pick([
-                    "변경 사항 공개",
-                    "Publish changes",
-                    "変更を公開",
-                    "发布更改",
-                ]),
-                lang.pick([
-                    "같은 게시물 · 새 버전",
-                    "Same post · new version",
-                    "同じ投稿 · 新しいバージョン",
-                    "同一帖子 · 新版本",
-                ]),
-            ),
-            Some(None) => (
-                lang.pick(["번역 공개", "Publish translation", "翻訳を公開", "发布翻译"]),
-                lang.pick(["다른 게시물", "Separate post", "別の投稿", "另一帖子"]),
-            ),
-        };
-        let question = match lang {
-            Lang::Ko => format!("‘{name}’ 번역을 {origin}에 올릴까요?"),
-            Lang::En => format!("Publish ‘{name}’ to {origin}?"),
-            Lang::Ja => format!("‘{name}’ の翻訳を {origin} に公開しますか？"),
-            Lang::Zh => format!("将‘{name}’的翻译发布到 {origin} 吗？"),
-        };
-        // Mods shared with the pack, counted before the question asks.
+        // Mods nobody could name never hold back the pack itself.
         let share = self
-            .mod_share(&job, &web, metadata.loader.clone(), None)
+            .mod_share(job, &web, metadata.loader.clone())
             .await
             .unwrap_or_default();
-        let place = match share.as_ref().map(|share| share.identities.len()) {
-            Some(mods) if mods > 0 => {
-                let mods = crate::prompts::count(mods);
-                match lang {
-                    Lang::Ko => format!("{place} · 모드별 팩 {mods}개"),
-                    Lang::En => format!("{place} · {mods} mod packs"),
-                    Lang::Ja => format!("{place} · Mod 別パック {mods}"),
-                    Lang::Zh => format!("{place} · 模组单独包 {mods} 个"),
-                }
-            }
-            _ => place.to_owned(),
-        };
-        self.approve(title, format!("{question}\n{place}")).await?;
-        let this = self.clone();
-        let job = blocking(move || {
-            let current = this.open_job(&job.record.id)?;
-            if current.record != job.record {
-                return Err("The job changed during approval. Check it before publishing.".into());
-            }
-            this.check_job_source(&current)?;
-            Ok(current)
-        })
-        .await?;
-        let update = previous.is_some();
         self.register(
-            &job,
+            job,
             metadata,
             &web,
             &CancellationToken::new(),
-            update,
-            share.as_ref().map(|share| (share, &mut lease)),
+            share.as_ref().map(|share| (share, lease)),
         )
         .await
     }
 
-    async fn prepare_publication(&self, job: &JobDir) -> Result<PackMetadata, String> {
+    async fn prepare_publication(&self, job: &JobDir) -> Result<PackMetadata, Unshared> {
         if self.is_example(job) || self.is_mock(job) {
-            return Err("Tutorial and scripted test jobs cannot be published.".into());
-        }
-        if job.record.options.map {
             return Err(
-                "moru.gg takes translations of modpacks, not of maps. Save a translated copy instead."
+                "Tutorial and scripted test jobs cannot be published."
+                    .to_owned()
                     .into(),
             );
         }
         if job.record.state != JobState::Completed {
-            return Err("Only completed jobs can be published.".into());
+            return Err("Only completed jobs can be published.".to_owned().into());
         }
         let id = job.record.id.clone();
         let this = self.clone();
@@ -692,12 +664,14 @@ impl Workbench {
             let job = this.open_job(&id)?;
             let path = Path::new(&job.record.modpack);
             this.check_job_source(&job)?;
-            // The same reader as the launcher list and the start prompt.
+            // The same reader as the launcher list.
             let pack = pack_identity(path);
-            let modpack_name = pack.name.or_else(|| this.given_name(&job)).ok_or(
-                "The selected modpack does not have a usable name. Rename the job, then publish it.",
-            )?;
-            Ok(PackMetadata {
+            // A folder's own name says nothing about the pack, or names its
+            // owner: only the launcher's or the person's goes out.
+            let Some(modpack_name) = pack.name.or_else(|| this.given_name(&job)) else {
+                return Ok(None);
+            };
+            Ok(Some(PackMetadata {
                 modpack_name,
                 modpack_version: pack
                     .version
@@ -718,108 +692,30 @@ impl Workbench {
                 source_lang: job.record.source,
                 target_lang: job.record.target,
                 ..Default::default()
-            })
+            }))
         })
-        .await
+        .await?
+        .ok_or(Unshared::Unnamed)
     }
 
-    /// `approved_mods`: the jars the run's approval named for sharing; the
-    /// run shares none when it named none. Mod packs still uploading keep
-    /// `lease` until they are done.
-    pub(crate) async fn publish_approved(
-        &self,
-        job: &JobDir,
-        approved_mods: Option<&BTreeSet<String>>,
-        lease: &mut Lease,
-    ) -> Result<Publication, String> {
-        if let Some(publication) = self.reusable_publication(job)? {
-            return Ok(publication);
-        }
-        let metadata = self.prepare_publication(job).await?;
-        let web = self.web_client(self.web_token().await?)?;
-        // Identification failures never hold back the pack itself.
-        let share = match approved_mods.filter(|jars| !jars.is_empty()) {
-            Some(jars) => self
-                .mod_share(job, &web, metadata.loader.clone(), Some(jars))
-                .await
-                .unwrap_or_default(),
-            None => None,
-        };
-        self.publish_new(
-            job,
-            metadata,
-            &web,
-            &CancellationToken::new(),
-            share.as_ref().map(|share| (share, lease)),
-        )
-        .await
-    }
-
-    /// The caller must already hold the job lease and have approved
-    /// publication; mod packs take that lease along until they are done.
-    pub(crate) async fn publish_new(
-        &self,
-        job: &JobDir,
-        metadata: PackMetadata,
-        web: &WebClient,
-        cancel: &CancellationToken,
-        share: Option<(&ModShare, &mut Lease)>,
-    ) -> Result<Publication, String> {
-        if let Some(publication) = self.reusable_publication(job)? {
-            return Ok(publication);
-        }
-        self.register(job, metadata, web, cancel, false, share)
-            .await
-    }
-
-    /// Upload and register under an approved lease. An update replaces the
-    /// saved receipt only once the site confirms the new version.
+    /// Upload and register. An update replaces the saved receipt only once
+    /// the site confirms the new version.
     async fn register(
         &self,
         job: &JobDir,
         metadata: PackMetadata,
         web: &WebClient,
         cancel: &CancellationToken,
-        update: bool,
         share: Option<(&ModShare, &mut Lease)>,
-    ) -> Result<Publication, String> {
-        // A lost update response can only add a version to the same pack,
-        // so an update may be sent again; a lost first registration may not.
-        let uncertain = if update {
-            UPDATE_UNCERTAIN
-        } else {
-            PUBLISH_UNCERTAIN
-        };
-        if job.record.state != JobState::Completed || self.is_example(job) || self.is_mock(job) {
-            return Err("Only completed jobs outside tutorials and tests can be published.".into());
-        }
+    ) -> Result<Publication, Unshared> {
         let publishing = self.busy(crate::updater::Activity::Publishing);
         let dir = job.dir.clone();
         let path = Path::new(&job.record.modpack).to_owned();
-        let pending = job.dir.join(PENDING_RECEIPT);
-        let origin = self
-            .web_origin()
-            .ok_or("No web origin is configured.")?
-            .to_owned();
-        let marker = pending.clone();
         // A translation applied to the instance is read as it was before.
         let _originals = self.lend_originals(job)?;
-        blocking(move || {
-            check_source(&path)?;
-            write_json(&marker, &origin)
-        })
-        .await?;
+        blocking(move || check_source(&path)).await?;
         let (share, lease) = share.unzip();
-        let mut outcome = match moru_runtime::publish_job(job, metadata, web, cancel, share).await {
-            Ok(outcome) => outcome,
-            Err(error) if error.may_have_registered() => {
-                return Err(format!("{uncertain} {error}"));
-            }
-            Err(error) => {
-                blocking(move || remove_if_present(&pending)).await?;
-                return Err(detail(error));
-            }
-        };
+        let mut outcome = moru_runtime::publish_job(job, metadata, web, cancel, share).await?;
         // Nothing to upload: the first receipt already says what happened.
         if let Some(done) = outcome
             .pending_mods
@@ -830,9 +726,8 @@ impl Workbench {
             outcome.pending_mods = None;
         }
         let facts = PublicationFacts::of(&outcome, web);
-        let publication = self
-            .validate_receipt(outcome.receipt.pack_id, &outcome.receipt.url, facts)
-            .map_err(|error| format!("{uncertain} {error}"))?;
+        let publication =
+            self.validate_receipt(outcome.receipt.pack_id, &outcome.receipt.url, facts)?;
         let this = self.clone();
         let id = job.record.id.clone();
         let result = blocking(move || {
@@ -840,8 +735,6 @@ impl Workbench {
                 return Err("The app-owned job directory moved.".into());
             }
             write_json(&dir.join("publication.json"), &publication)?;
-            // A valid receipt now takes precedence even if marker cleanup fails.
-            let _ = remove_if_present(&pending);
             // A published job's terms go to moru.gg too, once.
             if let Err(error) = this
                 .open_job(&id)
@@ -853,7 +746,7 @@ impl Workbench {
         })
         .await;
         let mut publication =
-            result.map_err(|error| format!("{uncertain} Could not save the receipt: {error}"))?;
+            result.map_err(|error| format!("Could not save the receipt: {error}"))?;
         publication.withheld = Some(outcome.withheld);
         // The pack's receipt is kept and returned at once: a crash from here
         // leaves a published job, at most without its mod-pack counts.
@@ -869,26 +762,6 @@ impl Workbench {
             );
         }
         Ok(publication)
-    }
-
-    fn reusable_publication(&self, job: &JobDir) -> Result<Option<Publication>, String> {
-        let found = self.receipt(job)?;
-        if found.is_none() && self.pending_for_origin(job)? {
-            return Err(PUBLISH_UNCERTAIN.into());
-        }
-        Ok(found)
-    }
-
-    pub(crate) fn publication_pending(&self, job: &JobDir) -> Result<bool, String> {
-        Ok(self.pending_for_origin(job)? && self.receipt(job)?.is_none())
-    }
-
-    fn pending_for_origin(&self, job: &JobDir) -> Result<bool, String> {
-        let Some(origin) = self.web_origin() else {
-            return Ok(false);
-        };
-        let found: Option<String> = read_json(&job.dir.join(PENDING_RECEIPT))?;
-        Ok(found.as_deref() == Some(origin))
     }
 
     pub(crate) fn receipt(&self, job: &JobDir) -> Result<Option<Publication>, String> {
@@ -975,29 +848,28 @@ impl Workbench {
         Ok(url)
     }
 
+    /// What the site is told of a run that was shared: counts, and for text
+    /// in a mod's code its own short strings. Never a local path, a
+    /// provider's error, a log or a stack.
     pub(crate) async fn report_run(
         &self,
         job: &JobDir,
-        approved: &Settings,
         failed: usize,
         unsupported: usize,
         hardcoded: &[HardcodedMod],
     ) -> Result<(), String> {
-        // The upload confirmation covers counts, and for code-bound text the
-        // mod's own short strings (A27). Never attach a local path, a
-        // provider error body, a log or a stack.
         if self.web_origin().is_none() || self.is_example(job) || self.is_mock(job) {
             return Ok(());
         }
-        let current = self.settings();
-        let failures = (approved.report_errors && current.report_errors && failed > 0).then(|| {
+        let settings = self.settings();
+        let failures = (settings.report_errors && failed > 0).then(|| {
             (
                 ReportKind::Bug,
                 "translation-rows-failed",
                 format!("{failed} translation rows failed validation or processing"),
             )
         });
-        let untranslatable = approved.report_untranslatable && current.report_untranslatable;
+        let untranslatable = settings.report_untranslatable;
         let files = (untranslatable && unsupported > 0).then(|| {
             (
                 ReportKind::Untranslatable,
@@ -1049,14 +921,6 @@ impl Workbench {
             }
         }
         Ok(())
-    }
-}
-
-fn remove_if_present(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(detail(error)),
     }
 }
 

@@ -5,9 +5,10 @@ use moru_translate::JobState;
 use serde_json::{Map, Value, json};
 
 use super::*;
-use crate::jobs::JobEvent;
+use crate::jobs::Order;
+use crate::jobs::fixtures::{go_on, listen, react, run, stats};
 use crate::jobs::privacy_tests::{FixtureShell, listener, serve};
-use crate::{Environment, Settings, lock};
+use crate::{Environment, Job, Settings, lock};
 
 const MANIFEST: &str = "GET /api/glossary/manifest?lang=ko_kr&source=en_us HTTP/1.1";
 const GLOSSARY: &str = "GET /snapshots/glossary.json HTTP/1.1";
@@ -36,12 +37,13 @@ async fn fixture(model: Url, web: Url) -> (tempfile::TempDir, Workbench) {
             model_origin: Some(model),
             web_origin: Some(web),
         },
-        Arc::new(FixtureShell(pack, Box::new(|| true))),
+        FixtureShell::new(pack),
     )
     .unwrap();
     wb.choose_folder().await.unwrap().unwrap();
     wb.save_settings(Settings {
         translate_model: "ollama/fixture".into(),
+        review: Some(moru_translate::ReviewDepth::Off),
         ..Settings::default()
     })
     .await
@@ -129,13 +131,11 @@ fn expire(wb: &Workbench) {
         .unwrap();
 }
 
-async fn start(wb: &Workbench) -> crate::jobs::JobResult {
-    wb.start_job("en_us".into(), "ko_kr".into(), false, None, None, |_| {})
-        .await
-        .unwrap()
+async fn start(wb: &Workbench) -> Job {
+    run(wb, Order::default()).await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_fresh_job_takes_in_community_terms_once_and_the_persons_rows_win() {
     let (model_socket, model_origin) = listener().await;
     let (web_socket, web_origin) = listener().await;
@@ -143,9 +143,10 @@ async fn a_fresh_job_takes_in_community_terms_once_and_the_persons_rows_win() {
     let sent = Mutex::new(Vec::<String>::new());
     let calls = Mutex::new(Vec::<String>::new());
     let scenario = async {
+        let heard = listen(&wb);
         let first = start(&wb).await;
-        assert_eq!(first.job.state, JobState::Completed);
-        assert_eq!(first.stats.translated_entries, 2);
+        assert_eq!(first.state, JobState::Completed);
+        assert_eq!(stats(&heard)["translated_entries"], 2);
         assert_eq!(*lock(&calls), [MANIFEST, GLOSSARY, TM_MANIFEST, TM]);
         {
             let sent = lock(&sent);
@@ -167,7 +168,7 @@ async fn a_fresh_job_takes_in_community_terms_once_and_the_persons_rows_win() {
             );
         }
         let saved = wb
-            .open_job(&first.job.id)
+            .open_job(&first.id)
             .unwrap()
             .load_glossary(&en_ko())
             .unwrap()
@@ -191,12 +192,12 @@ async fn a_fresh_job_takes_in_community_terms_once_and_the_persons_rows_win() {
         )));
 
         // Within six hours another job reads nothing.
-        assert_eq!(start(&wb).await.job.state, JobState::Completed);
+        assert_eq!(start(&wb).await.state, JobState::Completed);
         assert_eq!(lock(&calls).len(), 4);
 
         // Later the manifests are read again; unchanged versions download nothing.
         expire(&wb);
-        assert_eq!(start(&wb).await.job.state, JobState::Completed);
+        assert_eq!(start(&wb).await.state, JobState::Completed);
         assert_eq!(lock(&calls)[4..], [MANIFEST, TM_MANIFEST]);
     };
     tokio::select! {
@@ -206,7 +207,7 @@ async fn a_fresh_job_takes_in_community_terms_once_and_the_persons_rows_win() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_job_keeps_its_saved_glossary_and_reads_nothing() {
     let (model_socket, model_origin) = listener().await;
     let (web_socket, web_origin) = listener().await;
@@ -215,37 +216,20 @@ async fn a_resumed_job_keeps_its_saved_glossary_and_reads_nothing() {
     let calls = Mutex::new(Vec::<String>::new());
     let scenario = async {
         // Paused once its glossary is saved, before any model request.
-        let control = Arc::new(Mutex::new(None::<String>));
         let controls = wb.clone();
-        let paused = wb
-            .start_job(
-                "en_us".into(),
-                "ko_kr".into(),
-                false,
-                None,
-                None,
-                move |event| match event {
-                    JobEvent::Started { control_id, .. } => {
-                        *lock(&control) = Some(control_id.to_owned());
-                    }
-                    JobEvent::Preparing {
-                        phase: "memory", ..
-                    } => {
-                        controls
-                            .pause_job(lock(&control).as_deref().unwrap())
-                            .unwrap();
-                    }
-                    _ => {}
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(paused.job.state, JobState::Paused);
+        let _heard = react(&wb, move |event| {
+            if event["message"]["phase"] == "memory" {
+                controls.pause_job(event["id"].as_str().unwrap()).unwrap();
+            }
+        });
+        let paused = start(&wb).await;
+        assert_eq!(paused.state, JobState::Paused);
         assert_eq!(*lock(&calls), [MANIFEST, GLOSSARY, TM_MANIFEST, TM]);
         // Even with the pair due again, the resumed run uses what it saved.
         expire(&wb);
-        let done = wb.resume_job(paused.job.id, false, |_| {}).await.unwrap();
-        assert_eq!(done.job.state, JobState::Completed);
+        let _heard = listen(&wb);
+        let done = go_on(&wb, &paused.id, Order::default()).await;
+        assert_eq!(done.state, JobState::Completed);
         assert_eq!(lock(&calls).len(), 4);
         assert!(lock(&sent)[0].contains("- **Rune Kiln** → **룬 가마**"));
     };
@@ -256,7 +240,7 @@ async fn a_resumed_job_keeps_its_saved_glossary_and_reads_nothing() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failing_site_never_fails_the_job() {
     let (model_socket, model_origin) = listener().await;
     let (web_socket, web_origin) = listener().await;
@@ -264,9 +248,10 @@ async fn a_failing_site_never_fails_the_job() {
     let sent = Mutex::new(Vec::<String>::new());
     let calls = Mutex::new(Vec::<String>::new());
     let scenario = async {
+        let heard = listen(&wb);
         let done = start(&wb).await;
-        assert_eq!(done.job.state, JobState::Completed);
-        assert_eq!(done.stats.translated_entries, 2);
+        assert_eq!(done.state, JobState::Completed);
+        assert_eq!(stats(&heard)["translated_entries"], 2);
         assert_eq!(*lock(&calls), [MANIFEST]);
         // The run went on with the person's rows alone.
         let glossary = lock(&sent)[0].clone();
@@ -279,7 +264,7 @@ async fn a_failing_site_never_fails_the_job() {
             "{glossary}"
         );
         // A failed read waits as long as a finished one.
-        assert_eq!(start(&wb).await.job.state, JobState::Completed);
+        assert_eq!(start(&wb).await.state, JobState::Completed);
         assert_eq!(lock(&calls).len(), 1);
     };
     let down = |first: &str, _: &[u8]| {
@@ -293,16 +278,16 @@ async fn a_failing_site_never_fails_the_job() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn stopping_during_the_read_stops_the_job_and_leaves_the_pair_due() {
     let (model_socket, model_origin) = listener().await;
     let (web_socket, web_origin) = listener().await;
     let (_temp, wb) = fixture(model_origin, web_origin.clone()).await;
     let sent = Mutex::new(Vec::<String>::new());
     let calls = Mutex::new(Vec::<String>::new());
-    let control = Arc::new(Mutex::new(None::<String>));
+    let running = Arc::new(Mutex::new(None::<String>));
     let web = {
-        let (wb, control) = (wb.clone(), control.clone());
+        let (wb, running) = (wb.clone(), running.clone());
         let mut answer = site(&web_origin, &calls);
         // The run is cancelled while its first read is in flight.
         serve(
@@ -310,7 +295,7 @@ async fn stopping_during_the_read_stops_the_job_and_leaves_the_pair_due() {
             "200 OK",
             "application/json",
             move |first, body| {
-                if let Some(id) = lock(&control).take() {
+                if let Some(id) = lock(&running).take() {
                     wb.cancel_job(&id).unwrap();
                 }
                 answer(first, body)
@@ -318,27 +303,19 @@ async fn stopping_during_the_read_stops_the_job_and_leaves_the_pair_due() {
         )
     };
     let scenario = async {
-        let slot = control.clone();
-        let cancelled = wb
-            .start_job(
-                "en_us".into(),
-                "ko_kr".into(),
-                false,
-                None,
-                None,
-                move |event| {
-                    if let JobEvent::Started { control_id, .. } = event {
-                        *lock(&slot) = Some(control_id.to_owned());
-                    }
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(cancelled.job.state, JobState::Cancelled);
-        assert_eq!(cancelled.job.usage.calls, 0);
+        let slot = running.clone();
+        let _heard = react(&wb, move |event| {
+            if event["message"]["event"] == "job" {
+                *lock(&slot) = event["id"].as_str().map(str::to_owned);
+            }
+        });
+        let cancelled = start(&wb).await;
+        let _heard = listen(&wb);
+        assert_eq!(cancelled.state, JobState::Cancelled);
+        assert_eq!(cancelled.usage.calls, 0);
         assert_eq!(*lock(&calls), [MANIFEST]);
         // A stopped read is no attempt: the next run reads the pair.
-        assert_eq!(start(&wb).await.job.state, JobState::Completed);
+        assert_eq!(start(&wb).await.state, JobState::Completed);
         assert_eq!(lock(&calls)[1..], [MANIFEST, GLOSSARY, TM_MANIFEST, TM]);
     };
     tokio::select! {
@@ -348,7 +325,7 @@ async fn stopping_during_the_read_stops_the_job_and_leaves_the_pair_due() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_silent_site_costs_the_run_its_budget_and_no_more() {
     let (_model, model_origin) = listener().await;
     // Bound but never accepted: every request hangs.
@@ -369,7 +346,7 @@ async fn a_silent_site_costs_the_run_its_budget_and_no_more() {
     assert!(memory.get_meta(&synced_meta(&en_ko())).unwrap().is_some());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_glossary_the_store_cannot_read_is_left_as_it_is() {
     let (_model, model_origin) = listener().await;
     let (web, web_origin) = listener().await;

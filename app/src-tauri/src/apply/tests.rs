@@ -315,8 +315,10 @@ async fn a_running_game_stops_both_apply_and_undo() {
 async fn a_game_that_cannot_be_checked_waits_for_the_person() {
     let f = Fixture::new();
     let job = f.job("one");
-    // Played before (options.txt) but no log to look at.
-    fs::remove_dir_all(f.pack.join("logs")).unwrap();
+    // Something else stands where the log would be.
+    let log = f.pack.join("logs/latest.log");
+    fs::remove_file(&log).unwrap();
+    fs::create_dir(&log).unwrap();
     let before = f.snapshot();
     assert_eq!(f.state("one").await.game, GameState::Unknown);
     assert!(matches!(

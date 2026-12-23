@@ -11,7 +11,7 @@ use moru_core::jar::HardcodedMod;
 use moru_runtime::mods::{self, Identities};
 use moru_runtime::{ModShare, PendingMods};
 use moru_translate::review::{Review, ReviewFilter};
-use moru_translate::{EntryStatus, JobDir, LaneFile};
+use moru_translate::{EntryStatus, JobDir};
 use moru_web_client::{
     AppReport, CancellationToken, ReportKind, ReportMod, Untranslatable, WebClient,
 };
@@ -46,17 +46,6 @@ const SAMPLE_CHARS: usize = 300;
 fn jar_of(path: &str) -> Option<&str> {
     let (archive, _) = split_member(path)?;
     archive.ends_with(".jar").then_some(archive)
-}
-
-/// Jars the lane files take text from.
-pub(crate) fn jars_of_files(files: &[LaneFile]) -> Vec<String> {
-    files
-        .iter()
-        .filter(|file| !file.source.is_empty())
-        .filter_map(|file| jar_of(&file.path).map(str::to_owned))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
 }
 
 /// Jars with a translated row in the job's review: what a publication can
@@ -137,24 +126,19 @@ impl Workbench {
 
     /// What a publication of `job` shares per mod: none while per-mod
     /// sharing is off or the person is signed out, as the site requires an
-    /// account for it. `approved` limits it to the jars a run's approval
-    /// named. Identification failures only leave jars out.
+    /// account for it. Identification failures only leave jars out.
     pub(crate) async fn mod_share(
         &self,
         job: &JobDir,
         web: &WebClient,
         loader: Option<String>,
-        approved: Option<&BTreeSet<String>>,
     ) -> Result<Option<ModShare>, String> {
         if !self.settings().share_mods || !web.signed_in() {
             return Ok(None);
         }
         let id = job.record.id.clone();
         let this = self.clone();
-        let mut jars = blocking(move || translated_jars(&this.open_job(&id)?)).await?;
-        if let Some(approved) = approved {
-            jars.retain(|jar| approved.contains(jar));
-        }
+        let jars = blocking(move || translated_jars(&this.open_job(&id)?)).await?;
         let identities = self
             .identify_jars(Path::new(&job.record.modpack), &jars, web)
             .await;
@@ -162,28 +146,6 @@ impl Workbench {
             identities: identities.found,
             loader,
         }))
-    }
-
-    /// The jars a run starting now would share with its publication, for
-    /// its approval to name; none when it would share none per mod.
-    pub(crate) async fn mod_share_plan(
-        &self,
-        root: &Path,
-        files: &[LaneFile],
-    ) -> Result<Option<BTreeSet<String>>, String> {
-        if !self.settings().share_mods {
-            return Ok(None);
-        }
-        let Some(token) = self.web_token().await? else {
-            return Ok(None);
-        };
-        let web = self.web_client(Some(token))?;
-        let jars = jars_of_files(files);
-        if jars.is_empty() {
-            return Ok(Some(BTreeSet::new()));
-        }
-        let identities = self.identify_jars(root, &jars, &web).await;
-        Ok(Some(identities.found.into_keys().collect()))
     }
 
     /// The untranslatable reports of a run's hardcoded mods, each naming its
@@ -390,23 +352,5 @@ mod tests {
         assert_eq!(reports.len(), MAX_HARDCODED_REPORTS);
         let first = serde_json::to_value(&reports[0]).unwrap();
         assert_eq!(first["mod"]["id"], "mod20");
-    }
-
-    #[test]
-    fn jars_come_from_archive_members_only() {
-        let file = |path: &str| LaneFile {
-            path: path.to_owned(),
-            handler: "language".to_owned(),
-            namespace: "a".to_owned(),
-            source: [("k".to_owned(), "v".to_owned())].into_iter().collect(),
-            existing: Default::default(),
-        };
-        let files = [
-            file("mods/a.jar!/assets/a/lang/en_us.json"),
-            file("mods/a.jar!/assets/b/lang/en_us.json"),
-            file("kubejs/assets/x/lang/en_us.json"),
-            file("resourcepacks/p.zip!/assets/p/lang/en_us.json"),
-        ];
-        assert_eq!(jars_of_files(&files), ["mods/a.jar"]);
     }
 }

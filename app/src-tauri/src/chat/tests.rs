@@ -1,6 +1,5 @@
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use futures_util::future::BoxFuture;
@@ -10,12 +9,11 @@ use moru_translate::{JobDir, JobOptions, JobRecord, JobState};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 use url::Url;
 
 use super::*;
-use crate::{Environment, FolderPurpose, JobEvent, JobResult, Shell, ToolPickKind};
+use crate::jobs::{Order, SeenPrice};
+use crate::{Environment, FolderPurpose, Shell, ToolPickKind};
 
 /// Records every native prompt; `None` fails the test if one appears.
 struct Prompts {
@@ -318,8 +316,6 @@ async fn converse_turn(
 }
 
 type Act = Arc<dyn Fn(Workbench, String, Value) -> BoxFuture<'static, Value> + Send + Sync>;
-/// Translations the window started; they run on after the chat's answer.
-type Runs = Arc<Mutex<Vec<JoinHandle<Result<JobResult, String>>>>>;
 
 /// Stands in for the window: logs what the chat sends and answers each
 /// call with what `act` did through the workbench.
@@ -361,51 +357,10 @@ fn failed(error: impl std::fmt::Display) -> Value {
     json!({"status": "failed", "error": error.to_string()})
 }
 
-/// Starts the job the way the window's start row does and answers once the
-/// person answered the start dialog, or none was needed: the run goes on.
-async fn start(wb: Workbench, runs: Runs) -> Value {
-    let (approved, answered) = oneshot::channel::<()>();
-    let approved = Mutex::new(Some(approved));
-    let asked = AtomicBool::new(false);
-    let mut run = tokio::spawn(async move {
-        wb.start_job(
-            "en_us".into(),
-            "ko_kr".into(),
-            false,
-            None,
-            None,
-            move |event| {
-                if let JobEvent::Preparing {
-                    phase: "approval", ..
-                } = event
-                {
-                    asked.store(true, Ordering::SeqCst);
-                } else if asked.load(Ordering::SeqCst)
-                    && let Some(approved) = approved.lock().unwrap().take()
-                {
-                    let _ = approved.send(());
-                }
-            },
-        )
-        .await
-    });
-    if answered.await.is_ok() {
-        runs.lock().unwrap().push(run);
-        return done(json!({"started": true}));
-    }
-    match (&mut run).await.unwrap() {
-        Err(error) if error == "Cancelled by the user." => json!({"status": "declined"}),
-        Err(error) => failed(error),
-        Ok(result) => {
-            done(json!({"finished": serde_json::to_value(result).unwrap()["job"]["state"]}))
-        }
-    }
-}
-
 /// The calls the window makes for the tools these tests use.
-fn act(runs: Runs, job: Option<String>) -> Act {
+fn act(job: Option<String>) -> Act {
     Arc::new(move |wb: Workbench, tool: String, args: Value| {
-        let (runs, job) = (runs.clone(), job.clone());
+        let job = job.clone();
         Box::pin(async move {
             let check = |wb: Workbench| async move {
                 match wb.scan_selected("en_us".into(), "ko_kr".into()).await {
@@ -432,7 +387,20 @@ fn act(runs: Runs, job: Option<String>) -> Act {
                     }
                 }
                 "check_pack" | "estimate" => check(wb).await,
-                "start_translation" => start(wb, runs).await,
+                // The window starts it at the price its card shows.
+                "start_translation" => {
+                    let order = Order {
+                        price: SeenPrice {
+                            cap_usd: args["cap"].as_f64(),
+                            unpriced: false,
+                        },
+                        ..Order::default()
+                    };
+                    match wb.start_job("en_us".into(), "ko_kr".into(), order).await {
+                        Ok(job) => done(json!({"started": true, "job": job})),
+                        Err(error) => failed(error),
+                    }
+                }
                 "list_rows" => {
                     let id = job.expect("a job conversation");
                     let filter = serde_json::from_value(args["filter"].clone()).unwrap();
@@ -505,8 +473,8 @@ async fn translator(server: TcpListener, calls: Arc<Mutex<usize>>) {
     }
 }
 
-#[tokio::test]
-async fn the_chat_finds_attaches_estimates_and_starts_a_local_translation_without_a_prompt() {
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chat_finds_attaches_estimates_and_starts_one_local_translation() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let alpha = root.join("launchers/curseforge/Alpha");
@@ -532,17 +500,14 @@ async fn the_chat_finds_attaches_estimates_and_starts_a_local_translation_withou
         call("attach_pack", json!({"pack_id": id})),
         call("estimate", json!({})),
         call("start_translation", json!({})),
+        // It asks for more than one message may.
+        call("start_translation", json!({})),
         ScriptedTurn::text("번역을 시작했어요."),
     ]);
     let log = Arc::new(Mutex::new(Vec::new()));
-    let runs = Arc::new(Mutex::new(Vec::new()));
-    converse(
-        &wb,
-        &model,
-        window(&wb, log.clone(), act(runs.clone(), None)),
-    )
-    .await
-    .unwrap();
+    converse(&wb, &model, window(&wb, log.clone(), act(None)))
+        .await
+        .unwrap();
 
     let log = log.lock().unwrap().clone();
     assert_eq!(
@@ -552,6 +517,7 @@ async fn the_chat_finds_attaches_estimates_and_starts_a_local_translation_withou
             format!("call attach_pack {{\"pack_id\":\"{id}\"}}"),
             "call estimate {}".to_owned(),
             "call start_translation {}".to_owned(),
+            "refused start_translation: One message starts one run, and this one did. The person asks for the next.".to_owned(),
             "text 번역을 시작했어요.".to_owned(),
         ]
     );
@@ -560,26 +526,25 @@ async fn the_chat_finds_attaches_estimates_and_starts_a_local_translation_withou
     assert_eq!(attached["status"], "done");
     assert_eq!(attached["result"]["pending"], 1);
     assert_eq!(result(&model, 3)["result"]["pending"], 1);
-    assert_eq!(
-        result(&model, 4),
-        json!({"status": "done", "result": {"started": true}})
-    );
+    assert_eq!(result(&model, 4)["result"]["started"], true);
 
-    let run = runs.lock().unwrap().pop().expect("the translation runs");
-    let finished = serde_json::to_value(run.await.unwrap().unwrap()).unwrap();
+    // The run goes on after the chat's answer.
+    assert!(wb.run_due(moru_translate::job::now_ms()).await);
     serving.abort();
-    assert_eq!(finished["job"]["state"], "completed");
+    let state = serde_json::to_value(wb.workspace_state().await.unwrap()).unwrap();
+    assert_eq!(state["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(state["jobs"][0]["state"], "completed");
     assert!(*requests.lock().unwrap() >= 1);
-    assert_eq!(shell.count(), 0, "a local model kept private never asks");
+    assert_eq!(shell.count(), 0);
 }
 
 #[tokio::test]
-async fn a_paid_translation_asks_and_a_declined_prompt_starts_nothing() {
+async fn a_paid_run_nobody_saw_the_price_of_starts_nothing_and_may_be_asked_again() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let pack = root.join("pack");
     lang(&pack, json!({"gui.fixture.map": "Open the map"}));
-    let shell = Prompts::new(Some(false));
+    let shell = Prompts::new(None);
     // The installed app's host: paid models resolve there without a key.
     let wb = Workbench::new(
         root.join("data"),
@@ -590,8 +555,7 @@ async fn a_paid_translation_asks_and_a_declined_prompt_starts_nothing() {
     )
     .unwrap();
     wb.save_settings(Settings {
-        translate_model: "dashscope/qwen-plus".into(),
-        ui_locale: "en".into(),
+        translate_model: "anthropic/claude-haiku-4-5".into(),
         ..Settings::default()
     })
     .await
@@ -601,33 +565,20 @@ async fn a_paid_translation_asks_and_a_declined_prompt_starts_nothing() {
     let model = scripted(vec![
         call("check_pack", json!({})),
         call("start_translation", json!({})),
+        // A refused start is no run: the next one is still sent.
+        call("start_translation", json!({})),
         ScriptedTurn::text("Nothing started."),
     ]);
     let log = Arc::new(Mutex::new(Vec::new()));
-    let runs = Arc::new(Mutex::new(Vec::new()));
-    converse(&wb, &model, window(&wb, log, act(runs.clone(), None)))
+    converse(&wb, &model, window(&wb, log, act(None)))
         .await
         .unwrap();
-
-    assert_eq!(result(&model, 2), json!({"status": "declined"}));
-    let seen = shell.seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 1, "the person answered the start once");
-    assert_eq!(seen[0].0, "Start translation");
-    // qwen-plus has no rates, so the chat's start asks without a total cap, naming it.
-    assert!(
-        seen[0]
-            .1
-            .starts_with("Translate 1 lines without a total spending cap?\n"),
-        "{}",
-        seen[0].1
-    );
-    assert!(seen[0].1.contains("dashscope/qwen-plus"), "{}", seen[0].1);
-    assert!(runs.lock().unwrap().is_empty());
-    let state = serde_json::to_value(wb.workspace_state().await.unwrap()).unwrap();
-    for job in state["jobs"].as_array().unwrap() {
-        assert_ne!(job["state"], "running");
-        assert_eq!(job["usage"]["calls"], 0);
+    for n in [2, 3] {
+        assert_eq!(result(&model, n)["status"], "failed");
+        assert!(result_text(&model, n).contains("price-unseen: "));
     }
+    assert!(wb.workspace_state().await.unwrap().jobs.is_empty());
+    assert_eq!(shell.count(), 0);
 }
 
 #[tokio::test]
@@ -644,7 +595,7 @@ async fn a_path_is_refused_and_a_path_shaped_id_attaches_nothing() {
     converse(
         &wb,
         &model,
-        window(&wb, log.clone(), act(Arc::default(), None)),
+        window(&wb, log.clone(), act(None)),
     )
     .await
     .unwrap();
@@ -699,7 +650,7 @@ async fn text_from_a_pack_reaches_the_model_only_as_escaped_data() {
     converse(
         &wb,
         &model,
-        window(&wb, log, act(Arc::default(), Some("demo".into()))),
+        window(&wb, log, act(Some("demo".into()))),
     )
     .await
     .unwrap();

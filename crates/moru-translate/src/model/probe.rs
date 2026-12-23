@@ -67,10 +67,13 @@ impl<M: TranslationModel> TranslationModel for Probe<M> {
                     };
                     refused.insert(refusal).clone()
                 }
-                _ => {
-                    self.control.let_through();
-                    message
-                }
+                _ if self.control.let_through() => message,
+                // Somebody's own work took the run's place meanwhile.
+                _ => AssistantMessage {
+                    stop_reason: StopReason::Aborted,
+                    content: Vec::new(),
+                    ..message
+                },
             }
         })
     }

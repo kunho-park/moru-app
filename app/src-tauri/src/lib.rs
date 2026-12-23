@@ -12,6 +12,7 @@ mod maps;
 mod models;
 mod picture_models;
 mod pictures;
+mod preferences;
 mod prompts;
 mod review_actions;
 mod signin;
@@ -30,7 +31,8 @@ use std::time::Duration;
 
 use moru_llm::Effort;
 use moru_translate::{
-    JobBudget, JobControl, JobDir, JobRecord, JobState, Pause, Scope, UsageTotals,
+    JobBudget, JobControl, JobDir, JobRecord, JobState, Pause, Quality, ReviewDepth, Scope,
+    UsageTotals,
 };
 use moru_web_client::DesktopToken;
 use serde::de::DeserializeOwned;
@@ -44,20 +46,20 @@ pub use chatgpt::{ChatGptAccount, ChatGptProfile};
 pub use codex::{CodexAccount, CodexStep};
 pub use existing::ExistingTranslation;
 pub use jobs::{
-    AutoEvent, ExportResult, JobDeletion, JobEvent, JobResult, JobScope, PreviousPreview,
-    ScanSummary, ScopePreview,
+    ExportResult, FinishStep, JobDeletion, JobEvent, JobResult, JobScope, JobsEvent, Order, Preset,
+    PreviousPreview, Quote, ScanSummary, ScopePreview, SeenPrice,
 };
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
 pub use maps::MapCopy;
 pub use models::{CatalogEntry, Connections, PresetChoice, PresetResult, Role};
 pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
-pub use review_actions::ReviewAiEvent;
 pub use toolbox::{ToolEvent, ToolPick, ToolResult, ToolStream};
 pub use translation_defaults::TranslationDefaults;
 #[cfg(feature = "native")]
 pub use updater::Updates;
 pub use updater::{UpdateView, updates_configured};
+use preferences::Preferences;
 pub use web::{Account, Candidate, ProposalSummary, ProposalUpdate, Publication, TermCandidates};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -163,6 +165,9 @@ pub trait Shell: Send + Sync + 'static {
     fn open_directory(&self, _path: &Path) -> Result<(), String> {
         Err("Opening folders is not available in this host.".into())
     }
+    /// Tell a person who looks elsewhere about job `id`; one who has the
+    /// window in front of them sees it there.
+    fn notify(&self, _title: &str, _body: &str, _id: &str) {}
 }
 
 pub enum Environment {
@@ -229,6 +234,15 @@ pub struct Settings {
     pub compact_short_batches: bool,
     /// What new jobs translate with.
     pub translation: TranslationDefaults,
+    /// The AI new jobs use, by its provider's id; the role models a person
+    /// named come first. Empty until one is chosen.
+    pub ai: String,
+    /// The recipe new jobs follow.
+    pub preset: Preset,
+    /// How much reviewers read, when it is not the preset's own.
+    pub review: Option<ReviewDepth>,
+    /// A finished translation goes into the game it came from.
+    pub auto_apply: bool,
     /// Before translating, ask moru.gg whether the pack is translated already.
     pub check_existing: bool,
     pub auto_upload: bool,
@@ -259,6 +273,10 @@ impl Default for Settings {
             custom_server: String::new(),
             compact_short_batches: true,
             translation: TranslationDefaults::default(),
+            ai: String::new(),
+            preset: Preset::default(),
+            review: None,
+            auto_apply: true,
             check_existing: true,
             auto_upload: true,
             share_mods: true,
@@ -268,12 +286,6 @@ impl Default for Settings {
             ui_locale: "ko".into(),
         }
     }
-}
-
-#[derive(Default, Deserialize, Serialize)]
-struct Preferences {
-    settings: Settings,
-    installation_id: Uuid,
 }
 
 #[derive(Clone)]
@@ -297,7 +309,7 @@ pub struct WorkspaceState {
     account: Option<Account>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Job {
     id: String,
     modpack: String,
@@ -316,8 +328,8 @@ pub struct Job {
     state: JobState,
     pause: Option<Pause>,
     usage: UsageTotals,
-    /// The cap of a paid job that has not finished, and once the budget
-    /// paused it, what is left.
+    /// The cap of a paid job that has not finished, and what is left once it
+    /// stopped there.
     budget: Option<JobBudget>,
     created_ms: u64,
     updated_ms: u64,
@@ -329,7 +341,6 @@ pub struct Job {
     slow: bool,
     auto_publish: bool,
     publication: Option<Publication>,
-    publication_pending: bool,
     /// Its translation is in its instance: it is deleted only after undo.
     applied: bool,
     /// Terms offered to moru.gg's shared glossary and what it took.
@@ -337,8 +348,18 @@ pub struct Job {
     /// What the job leaves out; none in jobs from before there was a choice.
     scope: Option<Scope>,
     left_out: jobs::LeftView,
-    /// How it goes on by itself while its provider's limit has it paused.
-    auto_resume: Option<jobs::AutoView>,
+    /// Where it stands, and whether it goes on by itself.
+    now: jobs::Now,
+    goes_on: bool,
+    /// Who translates, settles terms, reviews and merges.
+    crew: jobs::RunCrew,
+    /// What its run may cost, when that is more than was agreed to. It keeps
+    /// to the cap.
+    over_usd: Option<f64>,
+    /// What became of its rows.
+    quality: Option<Quality>,
+    /// Its files, the game and moru.gg, once it is finished.
+    after: Option<jobs::AfterView>,
 }
 
 /// Each lease's key, with the control of one that is a run.
@@ -355,7 +376,10 @@ struct Inner {
     selected: Mutex<Option<Selection>>,
     /// The start page's last scan.
     scanned: Mutex<Option<jobs::Scanned>>,
-    auto: jobs::AutoResume,
+    keeper: jobs::Keeper,
+    finishing: jobs::Finishing,
+    /// Held while a job is made, so two clicks make one.
+    starting: Mutex<()>,
     launcher_gate: Mutex<launchers::MetadataCache>,
     pictures: Mutex<pictures::PictureDesk>,
     local_account: Mutex<Option<(Account, DesktopToken)>>,
@@ -401,14 +425,14 @@ impl Workbench {
         let data = data.canonicalize().map_err(detail)?;
         jobs::sweep_deleted(&data.join("jobs"));
         let preferences_path = data.join("workbench.json");
-        let preferences = match read_json(&preferences_path)? {
+        let preferences = match Preferences::read(&preferences_path)? {
             Some(preferences) => preferences,
             None => {
                 let preferences = Preferences {
                     installation_id: Uuid::new_v4(),
                     ..Default::default()
                 };
-                write_json(&preferences_path, &preferences)?;
+                preferences.write(&preferences_path)?;
                 preferences
             }
         };
@@ -426,7 +450,9 @@ impl Workbench {
             preferences: Mutex::new(preferences),
             selected: Mutex::new(None),
             scanned: Mutex::new(None),
-            auto: Default::default(),
+            keeper: Default::default(),
+            finishing: Default::default(),
+            starting: Mutex::new(()),
             launcher_gate: Mutex::new(Default::default()),
             pictures: Mutex::new(Default::default()),
             local_account: Mutex::new(None),
@@ -509,7 +535,7 @@ impl Workbench {
         profile: Option<String>,
         new_account: Option<bool>,
     ) -> Result<ChatGptAccount, String> {
-        Ok(self
+        let account = self
             .0
             .chatgpt
             .login(
@@ -518,7 +544,19 @@ impl Workbench {
                 profile,
                 new_account.unwrap_or(false),
             )
-            .await?)
+            .await?;
+        self.signed_in().await;
+        Ok(account)
+    }
+
+    /// What waited for a sign-in goes on.
+    async fn signed_in(&self) {
+        let this = self.clone();
+        let _ = blocking(move || {
+            this.account_changed();
+            Ok(())
+        })
+        .await;
     }
 
     pub async fn chatgpt_cancel(&self, attempt_id: Uuid) -> Result<ChatGptAccount, String> {
@@ -542,7 +580,7 @@ impl Workbench {
         step: impl Fn(CodexStep) + Send + Sync + 'static,
     ) -> Result<CodexAccount, String> {
         let shell = self.0.shell.clone();
-        Ok(self
+        let account = self
             .0
             .codex
             .login(
@@ -551,7 +589,9 @@ impl Workbench {
                 device.unwrap_or(false),
                 step,
             )
-            .await?)
+            .await?;
+        self.signed_in().await;
+        Ok(account)
     }
 
     pub async fn codex_cancel(&self, attempt_id: Uuid) -> Result<CodexAccount, String> {
@@ -663,29 +703,47 @@ impl Workbench {
         settings.translation.validate()?;
         let this = self.clone();
         blocking(move || {
-            this.change_settings(|current| {
+            let before = this.settings();
+            let withdrawn = before.auto_upload && !settings.auto_upload;
+            let saved = this.change_preferences(|preferences| {
                 // Revoking is always allowed; granting is the chat prompt's job.
-                let approved = &current.approved_chat_models;
+                let current = &preferences.settings;
                 settings
                     .approved_chat_models
-                    .retain(|id| approved.contains(id));
+                    .retain(|id| current.approved_chat_models.contains(id));
                 settings.custom_server = current.custom_server.clone();
-                *current = settings;
-            })
+                preferences.settings = settings;
+                if withdrawn {
+                    preferences.private_before_ms = moru_translate::job::now_ms();
+                }
+            })?;
+            if before.translation.auto_resume && !saved.translation.auto_resume {
+                this.call_off_tries();
+            }
+            if withdrawn {
+                this.withdraw_sharing();
+            }
+            Ok(saved)
         })
         .await
     }
 
     /// Apply one change to the latest settings and keep it on disk.
     fn change_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+        self.change_preferences(|preferences| change(&mut preferences.settings))
+    }
+
+    fn change_preferences(
+        &self,
+        change: impl FnOnce(&mut Preferences),
+    ) -> Result<Settings, String> {
         let mut current = lock(&self.0.preferences);
-        let mut settings = current.settings.clone();
-        change(&mut settings);
-        let next = Preferences {
-            settings,
-            installation_id: current.installation_id,
+        let mut next = Preferences {
+            settings: current.settings.clone(),
+            ..*current
         };
-        write_json(&self.0.data.join("workbench.json"), &next)?;
+        change(&mut next);
+        next.write(&self.0.data.join("workbench.json"))?;
         *current = next;
         Ok(current.settings.clone())
     }
@@ -756,6 +814,7 @@ impl Workbench {
             *state
         };
         let location = self.job_locations(job);
+        let (now, goes_on) = self.now(job);
         Ok(Job {
             id: id.clone(),
             modpack: modpack.clone(),
@@ -783,14 +842,19 @@ impl Workbench {
             is_map: job.record.options.map,
             // A route without a batch endpoint streams whatever the option.
             slow: job.record.options.slow && models::batch_route(model),
-            auto_publish: job.record.options.auto_publish,
+            auto_publish: self.shares(job),
             publication: self.receipt(job)?,
-            publication_pending: self.publication_pending(job)?,
             applied: self.has_apply(job),
             term_proposals: self.term_proposals(job),
             scope: job.record.options.scope.clone(),
             left_out: (&job.record.options.left_out).into(),
-            auto_resume: self.auto_view(job),
+            now,
+            goes_on,
+            crew: jobs::RunCrew::of_job(&job.record),
+            over_usd: jobs::over_usd(job),
+            // Unreadable, the result is shown without it.
+            quality: Quality::load(job).ok().flatten(),
+            after: self.after_view(job),
         })
     }
 
@@ -873,10 +937,9 @@ impl Workbench {
         let mut in_the_way = false;
         for (held, control) in &*operations {
             if let Some((_, control)) = control
-                && control.is_trying()
                 && (run || held == key)
+                && control.give_way()
             {
-                control.cancel();
                 in_the_way |= held == key;
             }
         }
@@ -893,9 +956,9 @@ impl Workbench {
             .0
     }
 
-    /// Native yes/no prompt, only before money is spent, something is
-    /// published or saved data is deleted: a short question and its numbers,
-    /// never an explanation.
+    /// Native yes/no prompt, only before saved data is deleted or something
+    /// no button showed the price of is paid for: a short question and its
+    /// numbers, never an explanation.
     async fn approve(&self, title: &'static str, message: String) -> Result<(), String> {
         let gate = self
             .0

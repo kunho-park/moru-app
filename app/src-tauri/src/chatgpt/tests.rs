@@ -291,8 +291,9 @@ async fn manual_reauthorization_omits_identity_hints_and_cancels_its_listener() 
     let (send, receive) = oneshot::channel();
     let app = chatgpt.clone();
     let login = tokio::spawn(async move {
-        app.login_manual(
+        app.start_login(
             move |url| send.send(url).map_err(|_| "fixture browser closed".into()),
+            None,
             None,
             false,
         )
@@ -342,8 +343,9 @@ async fn dropping_a_manual_login_abandons_only_its_attempt() {
     let inner = chatgpt.clone();
     let task = tokio::spawn(async move {
         inner
-            .login_manual(
+            .start_login(
                 move |_| send.send(()).map_err(|_| "fixture closed".into()),
+                None,
                 None,
                 false,
             )
@@ -532,7 +534,7 @@ async fn disabled_runtime_does_not_open_browser_or_keychain() {
     assert!(!chatgpt.configured());
     assert_eq!(
         chatgpt
-            .login_manual(|_| panic!("disabled browser"), None, true)
+            .start_login(|_| panic!("disabled browser"), None, None, true)
             .await
             .unwrap(),
         ChatGptAccount::Unavailable

@@ -23,7 +23,7 @@ impl Lang {
         }
     }
 
-    pub(crate) fn pick(self, [ko, en, ja, zh]: [&str; 4]) -> &str {
+    pub(crate) fn pick<'a>(self, [ko, en, ja, zh]: [&'a str; 4]) -> &'a str {
         match self {
             Self::Ko => ko,
             Self::En => en,
@@ -31,42 +31,6 @@ impl Lang {
             Self::Zh => zh,
         }
     }
-}
-
-/// The prompt before a paid retranslation of `rows` selected lines with
-/// `chain`, its own model first: what `cost` says the lines may cost, then
-/// each fallback with its price, as a job's start question names them.
-pub(crate) fn retranslate(
-    lang: Lang,
-    chain: &[Model],
-    rows: usize,
-    cost: &str,
-) -> (&'static str, String) {
-    let title = lang.pick([
-        "고른 줄 다시 번역",
-        "Retranslate lines",
-        "選んだ行を再翻訳",
-        "重新翻译所选行",
-    ]);
-    let model = &chain[0];
-    let (name, rows) = (&model.name, count(rows));
-    let question = match lang {
-        Lang::Ko => format!("{name} 모델로 {rows}줄을 다시 번역할까요?"),
-        Lang::En => format!("Retranslate {rows} lines with {name}?"),
-        Lang::Ja => format!("{name} で {rows} 行を再翻訳しますか？"),
-        Lang::Zh => format!("使用 {name} 重新翻译 {rows} 行吗？"),
-    };
-    let mut message = format!("{question}\n{}/{} · {cost}", model.provider, model.id);
-    let label = lang.pick(["대체", "Fallback", "代替", "备用"]);
-    for fallback in &chain[1..] {
-        message.push_str(&format!(
-            "\n{label} {}/{} · {}",
-            fallback.provider,
-            fallback.id,
-            price(lang, fallback)
-        ));
-    }
-    (title, message)
 }
 
 /// What a job deletion asks about: the jobs by state, how many of them are

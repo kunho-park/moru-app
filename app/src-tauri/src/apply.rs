@@ -34,6 +34,7 @@ use moru_translate::{JobDir, JobState};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 
+use crate::jobs::FinishStep;
 use crate::jobs::lock::JobLock;
 use crate::locations::identity::GAME_DIRS;
 use crate::locations::{DirectoryGrant, Instance, Notes};
@@ -235,12 +236,17 @@ impl Workbench {
             let _gate = this.apply_gate()?;
             let _applying = this.busy(crate::updater::Activity::Applying);
             let job = this.open_job(&id)?;
-            this.undo(&job, game_closed)
+            let outcome = this.undo(&job, game_closed)?;
+            if matches!(outcome, UndoOutcome::Undone { .. }) {
+                // What the person took out stays out.
+                this.drop_step(&job, FinishStep::Place)?;
+            }
+            Ok(outcome)
         })
         .await
     }
 
-    fn apply_gate(&self) -> Result<JobLock, String> {
+    pub(crate) fn apply_gate(&self) -> Result<JobLock, String> {
         JobLock::try_take(&self.jobs_dir(), GATE)
             .map_err(detail)?
             .ok_or_else(|| "Another apply is still running.".into())
@@ -283,15 +289,15 @@ impl Workbench {
                 .and_then(|name| name.to_str())
                 .map(str::to_owned)
         });
-        if job.record.state != JobState::Completed {
-            state.blocked = Some(Blocked::NotCompleted);
-            return Ok(state);
-        }
+        // One applied before the job went on can still be taken out.
         state.applied = self
             .applied_receipt(job, &notes, &instance.grant)?
             .map(|receipt| summary(job, &receipt));
-        state.other_job =
-            state.applied.is_none() && self.applied_elsewhere(job, &instance.grant)?;
+        if job.record.state != JobState::Completed {
+            state.blocked = Some(Blocked::NotCompleted);
+        }
+        state.other_job = state.applied.is_none()
+            && self.applied_elsewhere(job, &instance.grant)?.is_some();
         let root = open_root(&instance.grant)?;
         let game = game_folder(&root).map_err(detail)?;
         state.game = game::state(&path.join(game));
@@ -302,7 +308,21 @@ impl Workbench {
         Ok(state)
     }
 
-    fn apply(
+    /// Whether the game runs where the job's translation goes.
+    pub(crate) fn game_of(&self, job: &JobDir) -> Result<GameState, String> {
+        let grant = self.instance_for(job, &Notes::new(self, job)?)?.grant;
+        let game = game_folder(&open_root(&grant)?).map_err(detail)?;
+        Ok(game::state(&grant.checked()?.join(game)))
+    }
+
+    /// The job whose translation is in this job's instance, when it is
+    /// another one's.
+    pub(crate) fn applied_before(&self, job: &JobDir) -> Result<Option<JobDir>, String> {
+        let grant = self.instance_for(job, &Notes::new(self, job)?)?.grant;
+        self.applied_elsewhere(job, &grant)
+    }
+
+    pub(crate) fn apply(
         &self,
         job: &JobDir,
         game_closed: bool,
@@ -319,7 +339,7 @@ impl Workbench {
         }
         let notes = Notes::new(self, job)?;
         let grant = self.instance_for(job, &notes)?.grant;
-        if self.applied_elsewhere(job, &grant)? {
+        if self.applied_elsewhere(job, &grant)?.is_some() {
             return Ok(ApplyOutcome::OtherJob);
         }
         let root = open_root(&grant)?;
@@ -425,7 +445,7 @@ impl Workbench {
         })
     }
 
-    fn undo(&self, job: &JobDir, game_closed: bool) -> Result<UndoOutcome, String> {
+    pub(crate) fn undo(&self, job: &JobDir, game_closed: bool) -> Result<UndoOutcome, String> {
         let notes = Notes::new(self, job)?;
         let grant = self.instance_for(job, &notes)?.grant;
         let Some(receipt) = self.applied_receipt(job, &notes, &grant)? else {
@@ -459,8 +479,12 @@ impl Workbench {
         Store::of(job).receipt(&note).map(Some)
     }
 
-    /// Whether another job's translation is applied to the instance.
-    fn applied_elsewhere(&self, job: &JobDir, grant: &DirectoryGrant) -> Result<bool, String> {
+    /// Another job whose translation is applied to the instance.
+    fn applied_elsewhere(
+        &self,
+        job: &JobDir,
+        grant: &DirectoryGrant,
+    ) -> Result<Option<JobDir>, String> {
         for entry in fs::read_dir(self.jobs_dir()).map_err(detail)? {
             let entry = entry.map_err(detail)?;
             let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
@@ -478,10 +502,10 @@ impl Workbench {
                 .flatten()
                 .flatten();
             if note.is_some_and(|note| note.grant == *grant) {
-                return Ok(true);
+                return Ok(Some(other));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// While a translation from this job's source language is in its

@@ -809,7 +809,7 @@ struct ControlInner {
     meter: Meter,
     /// Nobody asked for the run just now ([`JobControl::unattended`]).
     unattended: bool,
-    /// The provider let a call of it through.
+    /// Cancelled with [`JobControl::THROUGH`], for whoever waits for it.
     through: CancellationToken,
 }
 
@@ -833,6 +833,9 @@ impl JobControl {
     const PAUSE: u8 = 1;
     const CANCEL: u8 = 2;
     const PROVIDER_STOP: u8 = 4;
+    /// The provider let a call of an unattended run through. Set or
+    /// [`JobControl::CANCEL`]led while it only tried, never both.
+    const THROUGH: u8 = 8;
 
     pub fn new() -> Self {
         JobControl::default()
@@ -852,12 +855,44 @@ impl JobControl {
 
     /// An unattended run nothing of which has got through yet.
     pub fn is_trying(&self) -> bool {
-        self.inner.unattended && !self.inner.through.is_cancelled()
+        self.inner.unattended && self.flags() & Self::THROUGH == 0
     }
 
     /// The provider takes calls again: the run is like any other from here.
-    pub fn let_through(&self) {
-        self.inner.through.cancel();
+    /// `false` when it gave way first ([`JobControl::give_way`]).
+    pub fn let_through(&self) -> bool {
+        let through = !self.inner.unattended || self.claim(Self::THROUGH);
+        if through {
+            self.inner.through.cancel();
+        }
+        through
+    }
+
+    /// End an unattended run that only tries, for work somebody asked for:
+    /// its job stays as it was. `false` when a call of it already got
+    /// through, or somebody asked for the run itself.
+    pub fn give_way(&self) -> bool {
+        let gives = self.inner.unattended && self.claim(Self::CANCEL);
+        if gives {
+            self.inner.cancel.cancel();
+            self.inner.stopped.cancel();
+        }
+        gives
+    }
+
+    /// Set `flag` unless the other one of a try's two ends is set.
+    fn claim(&self, flag: u8) -> bool {
+        let other = (Self::THROUGH | Self::CANCEL) & !flag;
+        self.inner
+            .flags
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
+                (flags & other == 0).then_some(flags | flag)
+            })
+            .is_ok()
+    }
+
+    fn flags(&self) -> u8 {
+        self.inner.flags.load(Ordering::Acquire)
     }
 
     pub fn pause(&self) {
@@ -879,15 +914,15 @@ impl JobControl {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.inner.flags.load(Ordering::Acquire) & Self::PAUSE != 0
+        self.flags() & Self::PAUSE != 0
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.inner.flags.load(Ordering::Acquire) & Self::CANCEL != 0
+        self.flags() & Self::CANCEL != 0
     }
 
     pub fn is_stopping(&self) -> bool {
-        self.inner.flags.load(Ordering::Acquire) != 0
+        self.flags() & !Self::THROUGH != 0
     }
 
     /// User closed admission. Unlike `cancelled`, this also wakes preflight

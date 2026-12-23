@@ -19,7 +19,8 @@ use moru_web_client::{CancellationToken, WebClient};
 use serde::Serialize;
 use tokio::runtime::Handle;
 
-use super::{Scan, ScanWork, StartEstimate};
+use super::quotes::Offer;
+use super::{Scan, ScanWork};
 use crate::existing::{release, same_release};
 use crate::locations::identity::{PackIdentity, pack_identity, version};
 use crate::{InstanceMetadata, VERSION, Workbench, blocking, canonical_dir, path_text, safe_id};
@@ -43,8 +44,8 @@ pub struct PreviousPreview {
     translate: usize,
     /// Where the kept lines come from, in the order tried.
     sources: Vec<Taken>,
-    #[serde(flatten)]
-    estimate: StartEstimate,
+    /// What the rest comes to with each preset.
+    offers: Vec<Offer>,
 }
 
 impl PreviousPreview {
@@ -52,13 +53,13 @@ impl PreviousPreview {
         reused: usize,
         translate: usize,
         sources: Vec<Taken>,
-        estimate: StartEstimate,
+        offers: Vec<Offer>,
     ) -> Self {
         Self {
             reused,
             translate,
             sources,
-            estimate,
+            offers,
         }
     }
 }

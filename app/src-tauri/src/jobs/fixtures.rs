@@ -27,8 +27,6 @@ pub(crate) enum Answer {
     Silence,
     /// It closes the connection.
     HangUp,
-    /// Nonsense for a review call that asks about this key.
-    Garble(&'static str),
 }
 
 #[derive(Clone)]
@@ -38,7 +36,7 @@ pub(crate) struct Refusal {
 }
 
 /// An OpenAI-compatible server: `custom/…` models are paid ones to the app,
-/// so each run asks for approval; `ollama/…` ones are local and never do.
+/// at a price nobody knows; `ollama/…` ones are local.
 pub(crate) struct ModelServer {
     pub(crate) origin: Url,
     state: Arc<ServerState>,
@@ -108,7 +106,7 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
     state.requests.fetch_add(1, Ordering::SeqCst);
     let mode = lock(&state.answer).clone();
     match mode {
-        Answer::Echo | Answer::Garble(_) => {}
+        Answer::Echo => {}
         Answer::Refuse(Refusal { status, body }) => {
             return respond(&mut stream, status, "application/json", body).await;
         }
@@ -169,10 +167,6 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
 /// A reviewer's suggestions, short where the file takes no more; a merge
 /// changes none of them.
 fn reviewed(state: &ServerState, rows: &[Value]) -> Value {
-    let garbled = |key: &Value| matches!(&*lock(&state.answer), Answer::Garble(bad) if key == bad);
-    if rows.iter().any(|row| garbled(&row["key"])) {
-        return json!("not a review");
-    }
     rows.iter()
         .enumerate()
         .filter(|(_, row)| row.get("suggestion").is_none())
@@ -261,12 +255,21 @@ pub(crate) fn write_pack(pack: &Path) {
     fs::write(quests.join("one.snbt"), "{\n\ttitle: \"Punch a tree\"\n}\n").unwrap();
 }
 
+/// Notifications: title and body.
+pub(crate) type Told = Arc<Mutex<Vec<(String, String)>>>;
+
 /// The workbench on `root`'s data, `pack` chosen and `model` translating.
-pub(crate) async fn open(
+/// Nothing it does asks a native question.
+pub(crate) async fn open(root: &Path, server: &ModelServer, model: &str) -> Workbench {
+    open_told(root, server, model, Told::default()).await
+}
+
+/// [`open`], with what a person who looks elsewhere is told in `told`.
+pub(crate) async fn open_told(
     root: &Path,
     server: &ModelServer,
     model: &str,
-    confirm: impl Fn() -> bool + Send + Sync + 'static,
+    told: Told,
 ) -> Workbench {
     let pack = root.canonicalize().unwrap().join("pack");
     let wb = Workbench::new(
@@ -276,7 +279,10 @@ pub(crate) async fn open(
             model_origin: Some(server.origin.clone()),
             web_origin: None,
         },
-        Arc::new(FixtureShell(pack, Box::new(confirm))),
+        Arc::new(FixtureShell {
+            folder: pack,
+            told,
+        }),
     )
     .unwrap();
     // These runs are about something else: their pair counts as just synced.
@@ -289,4 +295,73 @@ pub(crate) async fn open(
     settings.translate_model = model.into();
     wb.save_settings(settings).await.unwrap();
     wb
+}
+
+/// What a start of the paid `custom/…` model comes with: nobody knows its
+/// price, and the person saw that.
+pub(crate) fn unpriced() -> Order {
+    Order {
+        price: SeenPrice {
+            cap_usd: None,
+            unpriced: true,
+        },
+        ..Order::default()
+    }
+}
+
+/// Start the chosen pack and see its run through.
+pub(crate) async fn run(wb: &Workbench, order: Order) -> Job {
+    let job = wb
+        .start_job("en_us".into(), "ko_kr".into(), order)
+        .await
+        .unwrap();
+    assert!(wb.run_due(now_ms()).await, "the run was next");
+    now(wb, &job.id)
+}
+
+/// Go on with a job and see that run through.
+pub(crate) async fn go_on(wb: &Workbench, id: &str, order: Order) -> Job {
+    wb.resume_job(id.into(), order).await.unwrap();
+    assert!(wb.run_due(now_ms()).await, "the run was next");
+    now(wb, id)
+}
+
+pub(crate) fn now(wb: &Workbench, id: &str) -> Job {
+    wb.view(&wb.open_job(id).unwrap(), true).unwrap()
+}
+
+/// What the window hears about the jobs, as it gets it.
+pub(crate) type Heard = Arc<Mutex<Vec<Value>>>;
+
+pub(crate) fn listen(wb: &Workbench) -> Heard {
+    react(wb, |_| {})
+}
+
+/// [`listen`], and do something about each message as it comes.
+pub(crate) fn react(wb: &Workbench, act: impl Fn(&Value) + Send + Sync + 'static) -> Heard {
+    let heard = Heard::default();
+    let sink = heard.clone();
+    wb.0.keeper.hear(move |event: JobsEvent<'_>| {
+        let event = serde_json::to_value(event).unwrap();
+        act(&event);
+        lock(&sink).push(event);
+    });
+    heard
+}
+
+/// The kinds of messages heard since the last call, each run of one once.
+pub(crate) fn events(heard: &Heard) -> Vec<String> {
+    let mut events: Vec<String> = std::mem::take(&mut *lock(heard))
+        .iter()
+        .map(|event| event["event"].as_str().unwrap().to_owned())
+        .collect();
+    events.dedup();
+    events
+}
+
+/// The last run's numbers, as the window heard them.
+pub(crate) fn stats(heard: &Heard) -> Value {
+    let heard = lock(heard);
+    let done = heard.iter().rev().find(|event| event["event"] == "done");
+    done.expect("the run ended")["result"]["stats"].clone()
 }

@@ -7,10 +7,9 @@
 //!   and inode), or a Java process whose working folder is the game folder.
 //! - macOS: `/usr/sbin/lsof` lists the processes that hold the file.
 //!
-//! A folder without the log has not run the game since it was cleared; one that
-//! was played (an `options.txt` or a `logs` folder) but has no log is unknown.
-//! So is any check that fails or takes too long: then the person says whether
-//! the game is closed.
+//! A folder without the log runs no game: the game makes it as it starts.
+//! A check that fails or takes too long is unknown: then the person says
+//! whether the game is closed.
 
 use std::fs;
 use std::io;
@@ -36,19 +35,15 @@ pub(super) fn state(game: &Path) -> GameState {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn without_log(game: &Path) -> GameState {
-    #[cfg(target_os = "linux")]
-    if linux::scan(None, game) == GameState::Running {
-        return GameState::Running;
-    }
-    let played = ["logs", "options.txt"]
-        .iter()
-        .any(|name| fs::symlink_metadata(game.join(name)).is_ok());
-    if played {
-        GameState::Unknown
-    } else {
-        GameState::Closed
-    }
+    // It can be deleted under a running game here.
+    linux::scan(None, game)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn without_log(_: &Path) -> GameState {
+    GameState::Closed
 }
 
 #[cfg(target_os = "linux")]

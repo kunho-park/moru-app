@@ -1,5 +1,6 @@
-//! The cap a paid run holds to ([`moru_translate::budget`]): the number its
-//! approval shows, and what is left once the budget pauses the job.
+//! The cap a paid run holds to ([`moru_translate::budget`]): the number on
+//! the button that starts it, and what is left once the budget pauses the
+//! job.
 
 use moru_core::glossary::LangPair;
 use moru_core::parsers::Entries;
@@ -15,7 +16,7 @@ use std::borrow::Cow;
 
 use super::{RunFallbacks, Scan, ScanWork, TermWork};
 use crate::models::{free_api, is_local_provider, plan::is_plan, rated};
-use crate::prompts::{Lang, usd};
+use crate::Settings;
 
 /// The rates a run's calls bill at `cost` at most, as every hold prices
 /// them: its card in force, never off-peak, and its long-context tier only
@@ -111,6 +112,7 @@ impl ScanWork {
 
     /// Expected and conservative cost at `model`'s flat rates
     /// ([`ScanWork::priced`]); `None` when its card has none.
+    #[cfg(test)]
     pub(super) fn estimate(&self, model: &Model) -> Option<(f64, f64)> {
         self.estimate_at(model, None)
     }
@@ -154,7 +156,7 @@ impl Scan {
 pub(crate) struct RunBudget {
     /// The lines the run still sends to the model.
     pub(crate) work: ScanWork,
-    /// What the confirm shows the run may cost: [`RunModels::estimate`].
+    /// What the run is shown to cost: [`RunModels::estimate`].
     pub(crate) estimate: Option<(f64, f64)>,
     /// What the job's journal says its calls cost so far.
     pub(crate) spent: f64,
@@ -165,41 +167,9 @@ pub(crate) struct RunBudget {
 }
 
 impl RunBudget {
-    /// The confirm's budget numbers, after the estimate: the cap, and what
-    /// the job already spent when it spent anything.
-    pub(crate) fn words(&self, lang: Lang) -> Option<String> {
-        if let Some(model) = &self.unpriced_model {
-            let unknown = lang.pick(["단가 미확인", "Price unknown", "単価不明", "单价未知"]);
-            return Some(match self.cap {
-                Some(cap) => {
-                    let label = lang.pick([
-                        "단가 확인 모델만 상한",
-                        "Priced models only, cap",
-                        "単価が判明したモデルのみ上限",
-                        "仅已知单价的模型限额",
-                    ]);
-                    format!("{unknown}: {model} · {label} {}", usd(cap))
-                }
-                None => format!("{unknown}: {model}"),
-            });
-        }
-        let cap = usd(self.cap?);
-        Some(if self.spent > 0.0 {
-            let spent = usd(self.spent);
-            match lang {
-                Lang::Ko => format!("지출 {spent} · 상한 {cap}"),
-                Lang::En => format!("Spent {spent} · Cap {cap}"),
-                Lang::Ja => format!("支出 {spent} · 上限 {cap}"),
-                Lang::Zh => format!("已花费 {spent} · 上限 {cap}"),
-            }
-        } else {
-            match lang {
-                Lang::Ko => format!("상한 {cap}"),
-                Lang::En => format!("Cap {cap}"),
-                Lang::Ja => format!("上限 {cap}"),
-                Lang::Zh => format!("上限 {cap}"),
-            }
-        })
+    /// Whether any of its calls may be billed.
+    pub(crate) fn bills(&self) -> bool {
+        self.cap.is_some() || self.unpriced_model.is_some()
     }
 
     /// The budget the run's calls hold to.
@@ -556,6 +526,45 @@ fn cents_up(usd: f64) -> f64 {
 /// instructions (Korean, about 44 KB) and a full batch of 8,000 characters
 /// at up to 3 bytes each, with room for its glossary.
 const CALL_PROMPT_TOKENS: u64 = 80_000;
+
+/// What a job with `options` that has not begun asks to spend for `work`.
+pub(super) fn fresh(
+    work: &ScanWork,
+    models: &RunModels<'_>,
+    options: &JobOptions,
+    setting: Option<u32>,
+) -> RunBudget {
+    let cap = models.active_models().any(priced_api).then(|| {
+        let reconciles = options.term_questions || models.terms.chunks > 0;
+        let rest = models.rest_usd(work, work, options.batch_size, reconciles);
+        cap(setting, 0.0, rest, false, models.largest_call())
+    });
+    let (estimate, unpriced) = models.quote(work);
+    RunBudget {
+        estimate,
+        unpriced_model: unpriced.map(|model| format!("{}/{}", model.provider, model.id)),
+        work: work.clone(),
+        spent: 0.0,
+        cap,
+    }
+}
+
+/// The most one call to any of `chain` can hold.
+pub(super) fn largest_call(chain: &[Model], settings: &Settings) -> f64 {
+    chain
+        .iter()
+        .filter(|model| priced_api(model))
+        .map(|model| {
+            let id = format!("{}/{}", model.provider, model.id);
+            Billed {
+                model,
+                effort: settings.model_efforts.get(&id).copied(),
+                card: Cow::Borrowed(&model.cost),
+            }
+            .largest()
+        })
+        .fold(0.0, f64::max)
+}
 
 /// What a run asks to spend: the rest of `scan` after `previous` and the
 /// job's journal, what it is shown to cost, and the cap for every model it

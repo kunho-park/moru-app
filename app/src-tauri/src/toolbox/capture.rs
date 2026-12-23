@@ -19,7 +19,7 @@ const FILE_BYTES: usize = 32 * 1024 * 1024;
 const CHUNK: usize = 8 * 1024;
 
 struct StreamCapture {
-    file: Option<BufWriter<File>>,
+    file: BufWriter<File>,
     bytes: usize,
     viewed: usize,
     events: usize,
@@ -28,14 +28,9 @@ struct StreamCapture {
 }
 
 impl StreamCapture {
-    fn new(dir: &Path, transient: bool) -> Result<Self, String> {
-        let file = if transient {
-            None
-        } else {
-            Some(BufWriter::new(tempfile::tempfile_in(dir).map_err(detail)?))
-        };
+    fn new(dir: &Path) -> Result<Self, String> {
         Ok(Self {
-            file,
+            file: BufWriter::new(tempfile::tempfile_in(dir).map_err(detail)?),
             bytes: 0,
             viewed: 0,
             events: 0,
@@ -54,14 +49,10 @@ pub(super) struct Capture<'a> {
 impl<'a> Capture<'a> {
     pub(super) fn new(
         dir: &Path,
-        transient: bool,
         emit: &'a (dyn Fn(ToolEvent) + Send + Sync),
     ) -> Result<Self, String> {
         Ok(Self {
-            streams: Mutex::new([
-                StreamCapture::new(dir, transient)?,
-                StreamCapture::new(dir, transient)?,
-            ]),
+            streams: Mutex::new([StreamCapture::new(dir)?, StreamCapture::new(dir)?]),
             emit,
             stopped: CancellationToken::new(),
         })
@@ -76,12 +67,7 @@ impl<'a> Capture<'a> {
         if entry.overflowed {
             return;
         }
-        if text.len() > FILE_BYTES - entry.bytes
-            || entry
-                .file
-                .as_mut()
-                .is_some_and(|file| file.write_all(text.as_bytes()).is_err())
-        {
+        if text.len() > FILE_BYTES - entry.bytes || entry.file.write_all(text.as_bytes()).is_err() {
             entry.overflowed = true;
             entry.truncated = true;
             self.stopped.cancel();
@@ -121,11 +107,7 @@ impl<'a> Capture<'a> {
         let mut state = lock(&self.streams);
         let entry = &mut state[stream.index()];
         if !entry.overflowed && text.len() <= FILE_BYTES - entry.bytes {
-            if entry
-                .file
-                .as_mut()
-                .is_some_and(|file| file.write_all(text.as_bytes()).is_err())
-            {
+            if entry.file.write_all(text.as_bytes()).is_err() {
                 entry.overflowed = true;
                 entry.truncated = true;
             } else {
@@ -148,10 +130,8 @@ impl<'a> Capture<'a> {
             if stream.overflowed {
                 return Ok(None);
             }
-            stream
-                .file
-                .map(|file| file.into_inner().map(Mutex::new).map_err(detail))
-                .transpose()
+            let file = stream.file.into_inner().map_err(detail)?;
+            Ok(Some(Mutex::new(file)))
         };
         Ok((
             SavedStreams {
@@ -260,7 +240,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let viewed = Mutex::new(String::new());
         let emit = |event: ToolEvent| lock(&viewed).push_str(&event.text);
-        let capture = Capture::new(dir.path(), false, &emit).unwrap();
+        let capture = Capture::new(dir.path(), &emit).unwrap();
         let text = "한".repeat(VIEW_BYTES / 2);
         capture.push(ToolStream::Stdout, &text);
         let (saved, truncated) = capture.finish().unwrap();

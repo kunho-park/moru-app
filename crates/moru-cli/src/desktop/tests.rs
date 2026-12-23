@@ -32,7 +32,7 @@ fn os_args(args: &[&str]) -> Vec<OsString> {
 }
 
 #[test]
-fn catalog_covers_every_actual_clap_leaf() {
+fn catalog_covers_every_procedure_the_apps_own_screens_do_not() {
     fn leaves(command: &clap::Command, prefix: &str, ids: &mut BTreeSet<String>) {
         for sub in command.get_subcommands() {
             let id = if prefix.is_empty() {
@@ -52,6 +52,18 @@ fn catalog_covers_every_actual_clap_leaf() {
     // independently from the desktop traversal/allowlist.
     let mut actual = BTreeSet::new();
     leaves(&Cli::command(), "", &mut actual);
+    for own in [
+        "auth login",
+        "auth logout",
+        "auth status",
+        "llm chat",
+        "publish",
+        "review retranslate",
+        "translate",
+    ] {
+        assert!(actual.remove(own), "{own}");
+        assert!(argv(own, &Map::new()).is_err(), "{own}");
+    }
     let tools = catalog();
     assert_eq!(
         actual,
@@ -59,22 +71,6 @@ fn catalog_covers_every_actual_clap_leaf() {
             .iter()
             .map(|tool| tool.id.clone())
             .collect::<BTreeSet<_>>()
-    );
-    assert_eq!(
-        tools
-            .iter()
-            .filter(|tool| is_live(&tool.id))
-            .map(|tool| tool.id.as_str())
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            "auth login",
-            "auth logout",
-            "auth status",
-            "llm chat",
-            "publish",
-            "review retranslate",
-            "translate",
-        ]),
     );
     for tool in tools {
         let names: BTreeSet<_> = tool
@@ -112,11 +108,7 @@ fn generated_fields_round_trip_for_every_procedure() {
                 (field.name.clone(), value)
             })
             .collect();
-        let result = if is_live(&tool.id) {
-            validate_fields(&tool.id, &fields)
-        } else {
-            argv(&tool.id, &fields).map(|_| ())
-        };
+        let result = argv(&tool.id, &fields);
         assert!(result.is_ok(), "{}: {result:?}", tool.id);
     }
 }
@@ -124,9 +116,6 @@ fn generated_fields_round_trip_for_every_procedure() {
 #[test]
 fn classifies_path_flags_choices_defaults_and_stdin() {
     assert_eq!(spec("placeholder restore").stdin, ToolStdin::Json);
-    assert_eq!(spec("publish").stdin, ToolStdin::Secret);
-    assert_eq!(spec("llm chat").stdin, ToolStdin::Secret);
-    assert_eq!(spec("auth login").stdin, ToolStdin::Secret);
     assert_eq!(spec("review list").stdin, ToolStdin::None);
     for (id, name, kind) in [
         ("scan", "modpack_path", ToolKind::FileOrFolder),
@@ -142,12 +131,9 @@ fn classifies_path_flags_choices_defaults_and_stdin() {
         ("lock merge", "out", ToolKind::SaveFile),
         ("tm import-v1", "file", ToolKind::File),
         ("review apply", "rows", ToolKind::File),
-        ("review retranslate", "data_dir", ToolKind::Folder),
         ("review export", "out", ToolKind::OutputFolder),
         ("glossary add", "scope", ToolKind::MultiText),
         ("review list", "filter", ToolKind::Choice),
-        ("llm chat", "reasoning", ToolKind::Choice),
-        ("translate", "max_concurrent", ToolKind::Number),
     ] {
         assert_eq!(option(id, name).kind, kind, "{id}: {name}");
     }
@@ -158,16 +144,6 @@ fn classifies_path_flags_choices_defaults_and_stdin() {
     assert_eq!(
         option("review list", "filter").default.as_deref(),
         Some("all")
-    );
-    assert_eq!(
-        option("translate", "speech_level").choices,
-        ["auto", "polite", "banmal", "hage"]
-    );
-    assert!(
-        option("llm chat", "reasoning")
-            .choices
-            .iter()
-            .any(|choice| choice == "xhigh")
     );
     // Parser placement is internal and never part of the native IPC JSON.
     let serialized = serde_json::to_value(option("glossary add", "scope")).unwrap();
@@ -295,58 +271,15 @@ fn rejects_wrong_shapes_paths_and_nonprocedures() {
 }
 
 #[test]
-fn live_requests_validate_but_never_enter_cli_dispatch() {
-    let dir = tempfile::tempdir().unwrap();
-    let rows = dir.path().join("rows.json");
-    let rows = rows.to_str().unwrap();
-    for (id, value, args) in [
-        (
-            "auth login",
-            json!({"provider": "openai", "api_key": true}),
-            vec!["auth", "login", "--api-key", "openai"],
-        ),
-        (
-            "auth logout",
-            json!({"provider": "openai"}),
-            vec!["auth", "logout", "openai"],
-        ),
-        ("auth status", json!({}), vec!["auth", "status"]),
-        (
-            "llm chat",
-            json!({"provider": "custom", "model": "fixture", "prompt": "--help", "reasoning": "high"}),
-            vec![
-                "llm",
-                "chat",
-                "--provider=custom",
-                "--model=fixture",
-                "--",
-                "--help",
-            ],
-        ),
-        (
-            "translate",
-            json!({"resume": "fixture"}),
-            vec!["translate", "--resume=fixture"],
-        ),
-        (
-            "review retranslate",
-            json!({"job": "fixture", "rows": rows}),
-            vec!["review", "fixture", "retranslate", rows],
-        ),
-        (
-            "publish",
-            json!({"job": "fixture", "name": "Fixture"}),
-            vec!["publish", "--name=Fixture", "fixture"],
-        ),
+fn a_procedure_of_the_apps_own_never_enters_the_worker() {
+    for args in [
+        &["auth", "login", "openai", "--device"][..],
+        &["llm", "chat", "--provider=custom", "--model=fixture", "--", "--help"],
+        &["translate", "--resume=fixture"],
+        &["review", "fixture", "retranslate", "rows.json"],
+        &["publish", "--name=Fixture", "fixture"],
     ] {
-        let values = values(value);
-        assert!(validate_fields(id, &values).is_ok(), "{id}");
-        assert!(argv(id, &values).is_err(), "{id}");
-        assert_eq!(
-            worker(os_args(&args)).unwrap_err(),
-            "procedure is not available in the local worker",
-            "{id}"
-        );
+        assert!(worker(os_args(args)).is_err(), "{args:?}");
     }
 }
 

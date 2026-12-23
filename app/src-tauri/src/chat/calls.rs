@@ -36,6 +36,12 @@ enum Status {
     Failed,
 }
 
+impl ToolReply {
+    pub(super) fn is_done(&self) -> bool {
+        self.status == Status::Done
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Chats {
     calls: Mutex<HashMap<Uuid, oneshot::Sender<ToolReply>>>,

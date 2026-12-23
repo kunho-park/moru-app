@@ -1,3 +1,4 @@
+mod connections;
 mod custom;
 mod local;
 pub(crate) mod plan;
@@ -5,6 +6,7 @@ mod presets;
 mod recommend;
 mod roles;
 
+pub use connections::ModelPair;
 pub(crate) use presets::check_saved as check_saved_presets;
 pub use presets::{PresetChoice, PresetResult, SavedPreset};
 pub use roles::{Connections, Role};
@@ -291,13 +293,16 @@ impl Workbench {
         }
         let entry = provider_entry(&provider);
         let key = key.to_owned();
+        let this = self.clone();
         blocking(move || {
             if key.is_empty() {
                 KeyringBackend.delete(&entry)
             } else {
                 KeyringBackend.set(&entry, &key)
             }
-            .map_err(|_| "Could not update the OS keychain.".into())
+            .map_err(|_| "Could not update the OS keychain.")?;
+            this.account_changed();
+            Ok(())
         })
         .await
     }
@@ -369,7 +374,7 @@ impl Workbench {
         {
             return Ok(model.clone());
         }
-        Err("This model is not in the supported public API catalog.".into())
+        Err("model-unknown: This model is not in the supported public API catalog.".into())
     }
 
     fn local_route(&self, provider: &str) -> Result<(Url, Protocol), String> {
@@ -472,7 +477,7 @@ impl Workbench {
     pub(crate) async fn provider_key(&self, provider: &str) -> Result<String, String> {
         self.lookup_provider_key(provider)
             .await?
-            .ok_or_else(|| format!("Save an API key for {provider} in Settings first."))
+            .ok_or_else(|| format!("key-missing: Save an API key for {provider} in Settings first."))
     }
 
     pub(crate) async fn provider_key_ready(&self, provider: &str) -> Result<bool, String> {

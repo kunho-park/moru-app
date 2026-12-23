@@ -371,52 +371,16 @@ fn native_credentials_ignore_legacy_scope_and_cannot_be_committed_or_read_after_
 }
 
 #[tokio::test]
-async fn publication_receipts_and_pending_attempts_are_scoped_and_do_not_reupload() {
+async fn a_receipt_counts_only_for_its_own_site_and_is_never_uploaded_again() {
     let mut fixture = Fixture::new(Some(Url::parse("http://127.0.0.1:9").unwrap()));
     let job = fixture.job();
-    let marker = job.dir.join(PENDING_RECEIPT);
     let receipt = job.dir.join("publication.json");
     write_json(
         &receipt,
         &json!({"url": "http://127.0.0.1:4194/ko/pack/fixture", "pack_id": "fixture"}),
     )
     .unwrap();
-    write_json(&marker, &SITE).unwrap();
     assert!(fixture.wb.receipt(&job).unwrap().is_none());
-    assert!(!fixture.wb.publication_pending(&job).unwrap());
-
-    let cancel = CancellationToken::new();
-    cancel.cancel();
-    let web = fixture.wb.web_client(None).unwrap();
-    assert!(
-        fixture
-            .wb
-            .publish_new(&job, PackMetadata::default(), &web, &cancel, None)
-            .await
-            .is_err()
-    );
-    assert!(!fixture.wb.publication_pending(&job).unwrap());
-
-    write_json(&marker, &fixture.wb.web_origin().unwrap()).unwrap();
-    assert!(fixture.wb.publication_pending(&job).unwrap());
-    assert_eq!(
-        fixture
-            .wb
-            .publish_job(job.record.id.clone())
-            .await
-            .err()
-            .unwrap(),
-        PUBLISH_UNCERTAIN
-    );
-    assert!(fixture.prompts.try_recv().is_err());
-    let wb = fixture.wb.clone();
-    let id = job.record.id.clone();
-    let check = tokio::spawn(async move { wb.open_pack(id).await });
-    assert_eq!(
-        fixture.opened().await.as_str(),
-        "http://127.0.0.1:9/ko/modpacks"
-    );
-    check.await.unwrap().unwrap();
 
     let facts = PublicationFacts {
         excluded_source_files: Some(16),
@@ -434,8 +398,7 @@ async fn publication_receipts_and_pending_attempts_are_scoped_and_do_not_reuploa
         .wb
         .validate_receipt("fixture".into(), "https://moru.gg/ko/pack/fixture", facts)
         .unwrap();
-    // A valid 0.1.3 receipt has no local facts. Its presence still prevents
-    // a second registration, including when its marker survived.
+    // A valid 0.1.3 receipt has no local facts and still says it is there.
     write_json(&receipt, &json!({"pack_id": "fixture", "url": saved.url})).unwrap();
     let legacy = fixture.wb.publish_job(job.record.id.clone()).await.unwrap();
     assert_eq!(legacy.url, saved.url);
@@ -443,9 +406,8 @@ async fn publication_receipts_and_pending_attempts_are_scoped_and_do_not_reuploa
     assert_eq!(legacy.facts.withheld_rows, None);
     assert!(!legacy.changed);
 
-    // Unchanged since publication: the receipt is reused without a prompt.
+    // Unchanged since publication: the receipt is reused.
     write_json(&receipt, &saved).unwrap();
-    assert!(!fixture.wb.publication_pending(&job).unwrap());
     let reopened = fixture.wb.publish_job(job.record.id).await.unwrap();
     assert_eq!(reopened.url, saved.url);
     assert_eq!(reopened.facts.excluded_source_files, Some(16));
@@ -626,13 +588,11 @@ async fn the_receipt_returns_while_mod_packs_upload_and_the_job_stays_held() {
         let id = id.clone();
         async move { wb.publish_job(id).await }
     });
-    fixture.accept("번역 공개").await;
     let published = timeout(LIMIT, publish).await.unwrap().unwrap().unwrap();
     // The pack's receipt is kept and returned before the mod packs are done.
     assert!(published.sharing);
     assert!(published.facts.mods.is_none());
     assert!(job.dir.join("publication.json").is_file());
-    assert!(!job.dir.join(PENDING_RECEIPT).exists());
     let (batch, answer) = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
     assert_eq!(batch["mods"][0]["curseforge_id"], 4242);
 
@@ -683,14 +643,13 @@ async fn the_receipt_returns_while_mod_packs_upload_and_the_job_stays_held() {
 
 #[tokio::test]
 async fn a_batch_whose_answer_is_lost_counts_as_unknown() {
-    let (mut fixture, job, mut batches, site) = sharing_fixture().await;
+    let (fixture, job, mut batches, site) = sharing_fixture().await;
     let id = job.record.id.clone();
     let wb = fixture.wb.clone();
     let publish = tokio::spawn({
         let id = id.clone();
         async move { wb.publish_job(id).await }
     });
-    fixture.accept("번역 공개").await;
     timeout(LIMIT, publish).await.unwrap().unwrap().unwrap();
     let (_, answer) = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
     answer.send(None).unwrap();
@@ -756,7 +715,6 @@ async fn reviewed_changes_after_publishing_update_the_same_pack_only_when_offere
     };
 
     let first = publish(&fixture);
-    fixture.accept("번역 공개").await;
     let first = first.await.unwrap().unwrap();
     let registration = registrations.recv().await.unwrap();
     assert!(registration.get("pack_id").is_none());
@@ -793,7 +751,6 @@ async fn reviewed_changes_after_publishing_update_the_same_pack_only_when_offere
     review.commit(&preview, &rows).unwrap();
     assert!(fixture.wb.receipt(&job).unwrap().unwrap().changed);
     let update = publish(&fixture);
-    fixture.accept("변경 사항 공개").await;
     let updated = update.await.unwrap().unwrap();
     let registration = registrations.recv().await.unwrap();
     assert_eq!(registration["pack_id"], "fixture-pack");
@@ -808,7 +765,6 @@ async fn reviewed_changes_after_publishing_update_the_same_pack_only_when_offere
     review.undo(1).unwrap();
     *lock(&fixture.wb.0.local_account) = None;
     let separate = publish(&fixture);
-    fixture.accept("번역 공개").await;
     let separate = separate.await.unwrap().unwrap();
     let registration = registrations.recv().await.unwrap();
     assert!(registration.get("pack_id").is_none());
@@ -818,9 +774,9 @@ async fn reviewed_changes_after_publishing_update_the_same_pack_only_when_offere
 }
 
 #[tokio::test]
-async fn manual_publish_rechecks_bound_directory_and_version_after_approval() {
+async fn another_folder_or_version_in_the_packs_place_is_never_published() {
     for replace_directory in [false, true] {
-        let mut fixture = Fixture::new(Some(Url::parse("http://127.0.0.1:9").unwrap()));
+        let fixture = Fixture::new(Some(Url::parse("http://127.0.0.1:9").unwrap()));
         let launcher = fixture.pack.join("minecraftinstance.json");
         fs::write(&launcher, br#"{"gameVersion":"1.21"}"#).unwrap();
         let mut job = fixture.job();
@@ -830,9 +786,6 @@ async fn manual_publish_rechecks_bound_directory_and_version_after_approval() {
         wb.select(fixture.pack.clone(), false).unwrap();
         wb.bind_job_instance(&job, &wb.selection().unwrap())
             .unwrap();
-        let id = job.record.id.clone();
-        let pending = tokio::spawn(async move { wb.publish_job(id).await });
-        fixture.prompt("번역 공개").await;
         let expected = if replace_directory {
             fs::rename(&fixture.pack, fixture.pack.with_extension("old")).unwrap();
             fs::create_dir(&fixture.pack).unwrap();
@@ -840,12 +793,10 @@ async fn manual_publish_rechecks_bound_directory_and_version_after_approval() {
             "folder moved or was replaced"
         } else {
             fs::remove_file(&launcher).unwrap();
-            "Minecraft version has changed"
+            "version-changed: "
         };
-        fixture.choices.send(true).unwrap();
-        let failure = pending.await.unwrap().err().unwrap();
+        let failure = wb.publish_job(job.record.id.clone()).await.err().unwrap();
         assert!(failure.contains(expected), "{failure}");
-        assert!(!job.dir.join(PENDING_RECEIPT).exists());
         assert!(!job.dir.join("publication.json").exists());
     }
 }
@@ -854,7 +805,7 @@ async fn manual_publish_rechecks_bound_directory_and_version_after_approval() {
 async fn publication_carries_the_launcher_name_version_game_and_loader() {
     let api = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let origin = Url::parse(&format!("http://{}", api.local_addr().unwrap())).unwrap();
-    let mut fixture = Fixture::new(Some(origin.clone()));
+    let fixture = Fixture::new(Some(origin.clone()));
     let (sent, mut registrations) = async_mpsc::unbounded_channel();
     let site = tokio::spawn(serve_site(api, origin, sent));
     let file = "kubejs/assets/fixture/lang/en_us.json";
@@ -897,7 +848,6 @@ async fn publication_carries_the_launcher_name_version_game_and_loader() {
     let wb = fixture.wb.clone();
     let id = job.record.id.clone();
     let publishing = tokio::spawn(async move { wb.publish_job(id).await });
-    fixture.accept("번역 공개").await;
     publishing.await.unwrap().unwrap();
     let registration = registrations.recv().await.unwrap();
     assert_eq!(registration["modpack_name"], name.replace("  ", " "));
@@ -961,7 +911,7 @@ async fn a_vanilla_game_folder_is_published_only_under_the_jobs_own_name() {
             .await
             .err()
             .unwrap();
-        assert!(refused.contains("does not have a usable name"), "{refused}");
+        assert!(refused.starts_with("share-unnamed: "), "{refused}");
         // Refused before anything is asked or sent.
         assert!(fixture.prompts.try_recv().is_err());
 

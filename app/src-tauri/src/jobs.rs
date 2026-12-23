@@ -18,32 +18,38 @@ use moru_translate::review::{
 };
 use moru_translate::scope::Unit;
 use moru_translate::{
-    JobControl, JobDir, JobOptions, JobRecord, JobRun, JobState, LaneEvent, LaneFile, LeftOut,
+    Budget, JobControl, JobDir, JobOptions, JobRecord, JobRun, JobState, LaneEvent, LaneFile, LeftOut,
     Scope, Stats, TermMessage, TmMemory, TranslationModel, TransportPolicy,
 };
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::models::{is_local_provider, plan::is_plan};
-use crate::prompts::{Lang, count, price, retranslate, usd};
 use crate::review_actions::retranslate_chain;
-use crate::{
-    FolderPurpose, Job, Lease, Publication, Settings, Workbench, blocking, detail, lock, path_text,
-};
+use crate::{FolderPurpose, Job, Lease, Settings, Workbench, blocking, detail, lock, path_text};
 
-mod auto;
+mod after;
 mod budget;
 #[cfg(test)]
 pub(crate) mod fixtures;
 mod hardcoded;
+mod keeper;
 pub(crate) mod lock;
+mod notices;
+mod order;
 mod preparation;
 mod previous;
+mod quotes;
 mod removal;
 mod scope;
 
-pub use auto::AutoEvent;
-pub(crate) use auto::{AutoResume, AutoView};
+pub use after::FinishStep;
+pub(crate) use after::{AfterView, Finishing};
+pub use keeper::JobsEvent;
+pub(crate) use keeper::{Keeper, Now};
+pub(crate) use order::{RunCrew, over_usd};
+pub use order::{Order, Preset, SeenPrice};
+pub use quotes::Quote;
 pub(crate) use hardcoded::{
     HardcodedView, short as hardcoded_short, utf16_prefix as hardcoded_utf16_prefix,
 };
@@ -66,8 +72,8 @@ pub struct ScanSummary {
     unsupported: Vec<String>,
     manual_review: Vec<String>,
     minecraft_version: Option<String>,
-    #[serde(flatten)]
-    estimate: StartEstimate,
+    /// What translating it comes to with each preset; none without an AI.
+    offers: Vec<quotes::Offer>,
     /// Mods whose classes hold display text no language file reaches.
     hardcoded: Vec<HardcodedView>,
     /// The whole pack by mod and kind; the numbers above are without what
@@ -77,19 +83,6 @@ pub struct ScanSummary {
     left_out: LeftView,
     /// What a map holds, when one was scanned.
     map: Option<MapInfo>,
-}
-
-/// What the start row shows a new job with today's settings may cost: the
-/// start question's figure ([`budget::RunModels::estimate`]), streamed and,
-/// where the route has a batch endpoint, slow.
-#[derive(Debug, Clone, Copy, Default, Serialize)]
-pub(crate) struct StartEstimate {
-    estimate_expected_usd: Option<f64>,
-    estimate_conservative_usd: Option<f64>,
-    slow_expected_usd: Option<f64>,
-    slow_conservative_usd: Option<f64>,
-    unpriced_api: bool,
-    slow_unpriced_api: bool,
 }
 
 #[derive(Serialize)]
@@ -109,16 +102,13 @@ pub struct ExportResult {
     pub(crate) withheld: Option<Withheld>,
 }
 
-#[derive(Serialize)]
+/// What a run came to. The files, the game and moru.gg follow by themselves
+/// ([`after`]).
+#[derive(Clone, Serialize)]
 pub struct JobResult {
-    job: Job,
+    pub(crate) job: Job,
     stats: Stats,
     unsupported_files: Vec<String>,
-    export: Option<ExportResult>,
-    export_error: Option<String>,
-    publication: Option<Publication>,
-    publication_error: Option<String>,
-    report_warning: Option<String>,
     hardcoded: Vec<HardcodedView>,
 }
 
@@ -139,14 +129,9 @@ pub enum JobEvent<'a> {
         total: Option<usize>,
     },
     Lane(&'a LaneEvent),
-    /// The pack is published; its mod packs may still be uploading.
-    Published {
-        event: &'static str,
-        publication: &'a Publication,
-    },
 }
 
-/// A running retranslation, after its approval: first the id `cancel_job`
+/// A running retranslation: first the id `cancel_job`
 /// takes, then the rows settled so far after each slice, and each move its
 /// model's chain made.
 #[derive(Serialize)]
@@ -181,7 +166,7 @@ pub(crate) struct Scan {
 /// The JSON around one line in a batch request, as an estimate counts it.
 const LINE_FRAMING: usize = 12;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ScanWork {
     entries: usize,
     existing: usize,
@@ -253,6 +238,7 @@ impl ScanWork {
 }
 
 impl Scan {
+    #[cfg(test)]
     pub(crate) fn from_result(
         scan: &ScanResult,
         version: Option<String>,
@@ -300,9 +286,8 @@ impl Scan {
         )
     }
 
-    // Quote the eligible entries before checkpoint/TM reuse. No work is a
-    // known zero, but a model without flat token rates has no other quote.
-    pub(crate) fn estimate(&self, model: &moru_llm::Model) -> Option<(f64, f64)> {
+    #[cfg(test)]
+    fn estimate(&self, model: &moru_llm::Model) -> Option<(f64, f64)> {
         self.work.estimate(model)
     }
 }
@@ -433,34 +418,6 @@ impl RunFallbacks {
             },
         }
     }
-
-    fn local(&self) -> bool {
-        self.translate
-            .iter()
-            .chain(&self.terms)
-            .all(|(model, _)| is_local_provider(&model.provider))
-    }
-
-    /// One line per model, after the model line.
-    fn lines(&self, lang: Lang, terms: bool) -> String {
-        let label = if terms {
-            lang.pick(["용어 대체", "Terms fallback", "用語の代替", "术语备用"])
-        } else {
-            lang.pick(["대체", "Fallback", "代替", "备用"])
-        };
-        let chain = if terms { &self.terms } else { &self.translate };
-        chain
-            .iter()
-            .map(|(model, _)| {
-                format!(
-                    "\n{label} {}/{} · {}",
-                    model.provider,
-                    model.id,
-                    price(lang, model)
-                )
-            })
-            .collect()
-    }
 }
 
 impl Workbench {
@@ -490,7 +447,7 @@ impl Workbench {
                 unsupported: scan.unsupported.clone(),
                 minecraft_version: scan.version.clone(),
                 manual_review: scan.manual_review.clone(),
-                estimate: this.start_estimate(scan, &pair),
+                offers: this.offers(scan, &pair),
                 hardcoded: hardcoded::views(&scan.hardcoded),
                 units: scan.units.clone(),
                 left_out: (&scan.left_out).into(),
@@ -501,51 +458,6 @@ impl Workbench {
             Ok(summary)
         })
         .await
-    }
-
-    /// The start row's [`StartEstimate`] for `scan`: what the start question
-    /// of a new job with today's settings will show, the term calls it
-    /// would make included.
-    pub(crate) fn start_estimate(&self, scan: &Scan, pair: &LangPair) -> StartEstimate {
-        let settings = self.settings();
-        let Ok(model) = self.resolve_model(&settings.translate_model) else {
-            return StartEstimate::default();
-        };
-        // The options `start_job` gives a new job, read as its approval reads
-        // them; a new job has no glossary yet, so it curates if it may.
-        let options = preparation::new_job_options(&settings, Some(false));
-        let Ok(Some(terms)) = TermWork::for_job(
-            scan,
-            &pair.target,
-            &options,
-            &settings.translate_model,
-            options.curate_terms,
-            |id| self.resolve_model(id),
-            || false,
-        ) else {
-            return StartEstimate::default();
-        };
-        let fallbacks = RunFallbacks::resolve(self, &options, &terms);
-        let streamed = budget::RunModels::of_job(&model, &options, pair, &terms, &fallbacks);
-        // Slow figures only where the route has a batch endpoint.
-        let (slow, slow_unpriced_api) =
-            budget::Slow::of(&model, pair).map_or((None, false), |slow| {
-                let models = budget::RunModels {
-                    slow: Some(slow),
-                    ..streamed
-                };
-                let (amount, unknown) = models.quote(&scan.work);
-                (amount, unknown.is_some())
-            });
-        let (streamed, unknown) = streamed.quote(&scan.work);
-        StartEstimate {
-            estimate_expected_usd: streamed.map(|pair| pair.0),
-            estimate_conservative_usd: streamed.map(|pair| pair.1),
-            slow_expected_usd: slow.map(|pair| pair.0),
-            slow_conservative_usd: slow.map(|pair| pair.1),
-            unpriced_api: unknown.is_some(),
-            slow_unpriced_api,
-        }
     }
 
     pub(crate) fn scan_current(
@@ -604,175 +516,6 @@ impl Workbench {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn approve_run(
-        &self,
-        pair: &LangPair,
-        place: &str,
-        model: &moru_llm::Model,
-        scan: &Scan,
-        upload: bool,
-        settings: &Settings,
-        resume: bool,
-        terms: &TermWork,
-        fallbacks: &RunFallbacks,
-        budget: &budget::RunBudget,
-        mods: Option<usize>,
-        slow: bool,
-    ) -> Result<(), String> {
-        let lang = Lang::of(&settings.ui_locale);
-        if let (Some(model), Some(limit)) =
-            (&budget.unpriced_model, settings.translation.budget_usd)
-        {
-            let cap = usd(f64::from(limit));
-            return Err(match lang {
-                Lang::Ko => format!(
-                    "{model}의 API 단가를 몰라 {cap} 상한을 적용할 수 없어요. 단가가 있는 모델을 쓰거나, ‘견적만큼’에서 총비용 상한 없이 진행할지 확인해 주세요."
-                ),
-                Lang::En => format!(
-                    "The API price for {model} is unknown, so the {cap} cap cannot be enforced. Use a priced model or choose ‘As estimated’ to approve a run without a total cap."
-                ),
-                Lang::Ja => format!(
-                    "{model} の API 単価が不明なため、上限 {cap} を適用できません。単価が判明しているモデルを使うか、「見積もりどおり」で総額の上限なしの実行を確認してください。"
-                ),
-                Lang::Zh => format!(
-                    "{model} 的 API 单价未知，无法执行 {cap} 的上限。请使用单价已知的模型，或选择“按估算”后确认不设总额上限。"
-                ),
-            });
-        }
-        // Only spending or publishing asks: local models kept private start at once.
-        let term_model = terms.model.as_ref().unwrap_or(model);
-        let calls = terms.chunks + terms.answers;
-        if budget.unpriced_model.is_none()
-            && is_local_provider(&model.provider)
-            && (calls == 0 || is_local_provider(&term_model.provider))
-            && fallbacks.local()
-            && !upload
-        {
-            return Ok(());
-        }
-        let origin = if upload {
-            Some(
-                self.web_origin()
-                    .ok_or("No local publishing origin was configured for this host.")?,
-            )
-        } else {
-            None
-        };
-        // The lines the model is still sent, as the start row and the estimate
-        // count them; a resume leaves out what the journal already paid for.
-        let (files, _, _, _) = scan.counts();
-        let (files, lines) = (count(files), count(budget.work.pending));
-        let title = if resume {
-            lang.pick([
-                "이어서 번역",
-                "Resume translation",
-                "翻訳を再開",
-                "继续翻译",
-            ])
-        } else {
-            lang.pick(["번역 시작", "Start translation", "翻訳を開始", "开始翻译"])
-        };
-        let (name, pair) = (&model.name, format!("{} → {}", pair.source, pair.target));
-        let question = match (lang, budget.unpriced_model.is_some()) {
-            (Lang::Ko, true) => format!("총비용 상한 없이 {lines}줄을 번역할까요?"),
-            (Lang::En, true) => format!("Translate {lines} lines without a total spending cap?"),
-            (Lang::Ja, true) => format!("総額の上限なしで {lines} 行を翻訳しますか？"),
-            (Lang::Zh, true) => format!("不设总费用上限，翻译 {lines} 行吗？"),
-            (Lang::Ko, false) => format!("{name} 모델로 {lines}줄을 번역할까요?"),
-            (Lang::En, false) => format!("Translate {lines} lines with {name}?"),
-            (Lang::Ja, false) => format!("{name} で {lines} 行を翻訳しますか？"),
-            (Lang::Zh, false) => format!("使用 {name} 翻译 {lines} 行吗？"),
-        };
-        let mut counts = match lang {
-            // A map's lines are in lists of its own making, not in files.
-            _ if scan.map.is_some() => format!("{place} · {pair}"),
-            Lang::Ko => format!("{place} · {pair} · 파일 {files}"),
-            Lang::En => format!("{place} · {pair} · {files} files"),
-            Lang::Ja => format!("{place} · {pair} · ファイル {files}"),
-            Lang::Zh => format!("{place} · {pair} · 文件 {files}"),
-        };
-        if scan.work.reused > 0 {
-            let kept = count(scan.work.reused);
-            counts.push_str(&match lang {
-                Lang::Ko => format!(" · 이전 번역 {kept}줄 재사용"),
-                Lang::En => format!(" · {kept} lines kept from the previous translation"),
-                Lang::Ja => format!(" · 前の翻訳から {kept} 行を再利用"),
-                Lang::Zh => format!(" · 沿用上一版译文 {kept} 行"),
-            });
-        }
-        if scan.left_out.lines > 0 {
-            let left = count(scan.left_out.lines);
-            counts.push_str(&match lang {
-                Lang::Ko => format!(" · 뺀 줄 {left}"),
-                Lang::En => format!(" · {left} lines left out"),
-                Lang::Ja => format!(" · 除外 {left} 行"),
-                Lang::Zh => format!(" · 排除 {left} 行"),
-            });
-        }
-        // The figure the start row and the budget pause card show, from the
-        // same function; the price where it has none (the card has no flat
-        // rates).
-        let mut cost = match budget.estimate {
-            Some((expected, conservative)) => {
-                format!("≈ {} – {}", usd(expected), usd(conservative))
-            }
-            // Slow mode's lane calls bill at the batch card.
-            None if slow => price(
-                lang,
-                &moru_llm::Model {
-                    cost: moru_llm::batch::batch_cost(model),
-                    ..model.clone()
-                },
-            ),
-            None => price(lang, model),
-        };
-        if slow {
-            cost.push_str(lang.pick([
-                " · 배치 API · 최대 24시간",
-                " · Batch API · up to 24 h",
-                " · バッチ API · 最大 24 時間",
-                " · 批量 API · 最长 24 小时",
-            ]));
-        }
-        if let Some(words) = budget.words(lang) {
-            cost = format!("{cost} · {words}");
-        }
-        let mut publish = match (lang, origin) {
-            (Lang::Ko, Some(origin)) => format!("{origin}에 공개"),
-            (Lang::En, Some(origin)) => format!("Publish to {origin}"),
-            (Lang::Ja, Some(origin)) => format!("{origin} に公開"),
-            (Lang::Zh, Some(origin)) => format!("发布到 {origin}"),
-            (_, None) => lang
-                .pick(["공개 안 함", "Not published", "公開しない", "不发布"])
-                .into(),
-        };
-        // Signed in, each identified mod's own pack goes along.
-        if let Some(mods) = mods.filter(|&mods| upload && mods > 0) {
-            let mods = count(mods);
-            publish.push_str(&match lang {
-                Lang::Ko => format!(" · 모드별 팩 {mods}개"),
-                Lang::En => format!(" · {mods} mod packs"),
-                Lang::Ja => format!(" · Mod 別パック {mods}"),
-                Lang::Zh => format!(" · 模组单独包 {mods} 个"),
-            });
-        }
-        let mut model = format!("{}/{} · {cost}", model.provider, model.id);
-        model.push_str(&fallbacks.lines(lang, false));
-        if let Some(term_model) = &terms.model
-            && calls > 0
-        {
-            let label = lang.pick(["용어", "Terms", "用語", "术语"]);
-            model.push_str(&format!(
-                "\n{label} {}/{}",
-                term_model.provider, term_model.id
-            ));
-            model.push_str(&fallbacks.lines(lang, true));
-        }
-        self.approve(title, format!("{question}\n{counts}\n{model}\n{publish}"))
-            .await
-    }
-
     pub(crate) async fn fetch_job(&self, id: String) -> Result<JobDir, String> {
         let this = self.clone();
         blocking(move || this.open_job(&id)).await
@@ -823,15 +566,16 @@ impl Workbench {
             .await
     }
 
-    /// One approval covers the whole selection, sent a few model batches at
-    /// a time through the retranslation's chain ([`retranslate_chain`]).
-    /// Each slice has its own deadline and reports progress; a cancel, or a
-    /// provider that stopped answering, keeps the finished slices and sends
-    /// nothing more.
+    /// Translate `rows` again, a few model batches at a time through the
+    /// retranslation's chain ([`retranslate_chain`]), up to the `price` that
+    /// was shown for them. Each slice has its own deadline and reports
+    /// progress; a cancel, the cap, or a provider that stopped answering
+    /// keeps the finished slices and sends nothing more.
     pub async fn review_retranslate(
         &self,
         id: String,
         rows: Vec<RowId>,
+        price: SeenPrice,
         emit: impl Fn(RetranslateEvent) + Send + Sync,
     ) -> Result<ReviewPreview, String> {
         const TIMED_OUT: &str =
@@ -857,17 +601,22 @@ impl Workbench {
         let settings = self.settings();
         let (role, chain) = retranslate_chain(&settings, &job.record);
         let chain = self.resolve_chain(&chain)?;
-        self.approve_retranslate(&job, &chain, &rows, &settings)
-            .await?;
+        if quotes::pays_for(&chain) == quotes::Pays::Money
+            && price.cap_usd.is_none()
+            && !price.unpriced
+        {
+            return Err(order::PRICE_UNSEEN.into());
+        }
+        control.set_budget(Budget::new(price.cap_usd, 0.0));
         // Each model connects when the chain first calls it.
-        let model = self.lazy_chain(role, chain, &settings);
+        let model = self.lazy_chain(role, chain, &settings, &control);
         let moved = || {
             for switch in model.take_switches() {
                 emit(RetranslateEvent::ModelSwitched(switch));
             }
         };
         let review = Review::new(&job);
-        // After approval every outcome is a preview; unsent rows say why.
+        // From here every outcome is a preview; unsent rows say why.
         let mut preview = review.empty_preview().map_err(detail)?;
         let total = rows.len();
         emit(RetranslateEvent::Control {
@@ -916,36 +665,24 @@ impl Workbench {
         Ok(preview)
     }
 
-    /// Before a paid retranslation of `rows` on `chain`, one question: the
-    /// lines, what they may cost at the dearest of its models and each
-    /// fallback with its price. A chain on this computer goes without
-    /// asking.
-    pub(crate) async fn approve_retranslate(
-        &self,
-        job: &JobDir,
-        chain: &[moru_llm::Model],
-        rows: &[RowId],
-        settings: &Settings,
-    ) -> Result<(), String> {
-        if chain.iter().all(|model| is_local_provider(&model.provider)) {
-            return Ok(());
-        }
-        let calls = Review::new(job).retranslate_calls(rows).map_err(detail)?;
-        let work = ScanWork {
-            pending: calls.rows,
-            batches: calls.batches,
-            bytes: calls.bytes + calls.rows * LINE_FRAMING,
-            ..ScanWork::default()
-        };
-        let lang = Lang::of(&settings.ui_locale);
-        let cost = match work.estimate_chain(chain, settings) {
-            Some((expected, conservative)) => {
-                format!("≈ {} – {}", usd(expected), usd(conservative))
-            }
-            None => price(lang, &chain[0]),
-        };
-        let (title, message) = retranslate(lang, chain, rows.len(), &cost);
-        self.approve(title, message).await
+    /// What translating `rows` again may cost, for the button that does it.
+    pub async fn retranslate_quote(&self, id: String, rows: Vec<RowId>) -> Result<Quote, String> {
+        let this = self.clone();
+        blocking(move || {
+            let job = this.open_job(&id)?;
+            let settings = this.settings();
+            let (_, chain) = retranslate_chain(&settings, &job.record);
+            let chain = this.resolve_chain(&chain)?;
+            let calls = Review::new(&job).retranslate_calls(&rows).map_err(detail)?;
+            let work = ScanWork {
+                pending: calls.rows,
+                batches: calls.batches,
+                bytes: calls.bytes + calls.rows * LINE_FRAMING,
+                ..ScanWork::default()
+            };
+            Ok(quotes::retranslation(&chain, &work, &settings))
+        })
+        .await
     }
 
     pub async fn review_commit(
@@ -1092,10 +829,11 @@ fn pair(source: String, target: String) -> Result<LangPair, String> {
 fn require_files(scan: &Scan) -> Result<(), String> {
     if !scan.files.iter().any(|file| !file.source.is_empty()) {
         return Err(if scan.left.is_empty() {
-            "No supported source entries were found for this language pair.".into()
+            "nothing-to-translate: Nothing in this pack is in the source language."
         } else {
-            "Everything in this pack is left out of the translation.".into()
-        });
+            "nothing-to-translate: Everything in this pack is left out of the translation."
+        }
+        .into());
     }
     Ok(())
 }

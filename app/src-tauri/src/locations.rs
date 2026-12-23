@@ -23,7 +23,7 @@ use crate::{
 
 pub(crate) mod identity;
 
-const REVOKED: &str = "The folder moved or was replaced. Choose the original folder again.";
+pub(crate) const REVOKED: &str = "The folder moved or was replaced. Choose the original folder again.";
 const NOTE_LIMIT: usize = 64 * 1024;
 /// The longest pack name moru.gg keeps, in UTF-16 units.
 pub(crate) const NAME_UNITS: usize = 200;
@@ -54,7 +54,8 @@ impl DirectoryGrant {
     }
 
     pub(crate) fn checked(&self) -> Result<&Path, String> {
-        if Self::source(&self.path)? != *self {
+        // A folder that is gone and one whose drive is away are the same here.
+        if self.path.symlink_metadata().is_err() || Self::source(&self.path)? != *self {
             return Err(REVOKED.into());
         }
         Ok(&self.path)
@@ -619,10 +620,15 @@ impl Workbench {
         manual: bool,
     ) -> Result<(), String> {
         let path = grant.checked()?;
+        let map = Path::new(&job.record.modpack);
+        // A map's copy goes beside it; a zip is known by the folder it is in.
+        let beside = job.record.options.map
+            && (path.parent() == map.parent() || Some(path) == map.parent());
         if (!manual && path.parent() != Some(job.dir.join("exports").as_path()))
             || (manual
-                && (path.starts_with(&job.record.modpack)
+                && (path.starts_with(map)
                     || self.0.environment.portable()
+                        && !beside
                         && !path
                             .strip_prefix(self.0.data.join("exports"))
                             .is_ok_and(|inside| inside.components().count() <= 1)))
@@ -632,8 +638,7 @@ impl Workbench {
         Ok(())
     }
 
-    /// Remember the folder of a map's copy, which the person chose, as the
-    /// job's export.
+    /// Remember the folder of a map's copy as the job's export.
     pub(crate) fn keep_map_copy(
         &self,
         job: &JobDir,
@@ -786,6 +791,7 @@ impl Workbench {
             let name = label(&name, NAME_UNITS).ok_or("Enter a job name.")?;
             let job = wb.open_job(&id)?;
             Notes::new(&wb, &job)?.put("name", name)?;
+            wb.job_named(&job)?;
             wb.view(&job, true)
         })
         .await

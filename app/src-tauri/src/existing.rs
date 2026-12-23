@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use moru_translate::JobDir;
 use moru_web_client::{CancellationToken, CompatibleQuery, CompatibleTranslation, WebClient};
 use serde::Serialize;
 use url::Url;
@@ -157,6 +158,18 @@ impl Workbench {
             downloads: candidate.download_count,
         })
     }
+}
+
+/// In the folder of a job whose translation came from moru.gg.
+const TAKEN_FILE: &str = "taken.json";
+
+/// Why a job cannot translate or review anything: its translation was taken
+/// from moru.gg whole, and nothing of it was made here.
+pub(crate) fn taken_refusal(job: &JobDir) -> Option<&'static str> {
+    job.dir
+        .join(TAKEN_FILE)
+        .is_file()
+        .then_some("taken: This translation came from moru.gg. Translate the pack to change it.")
 }
 
 /// Which published version to offer for `installed`: the one made for it,

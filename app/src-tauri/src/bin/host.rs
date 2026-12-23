@@ -10,6 +10,7 @@ use std::sync::Arc;
 use moru_desktop::LauncherId;
 use moru_desktop::ToolReply;
 use moru_desktop::{Environment, FolderPurpose, Settings, Shell, Workbench, loopback_origin};
+use moru_desktop::{FinishStep, Order, SeenPrice};
 use moru_desktop::{PictureMode, PictureRegion};
 use moru_desktop::{PresetChoice, Role};
 use moru_desktop::{ProviderPage, ToolPickKind, ToolStream};
@@ -245,12 +246,7 @@ enum Command {
     StartJob {
         source: String,
         target: String,
-        #[serde(default)]
-        allow_upload: bool,
-        #[serde(default)]
-        slow: Option<bool>,
-        #[serde(default)]
-        scope: Option<Scope>,
+        order: Order,
     },
     ScopePreview {
         source: String,
@@ -268,11 +264,24 @@ enum Command {
         id: String,
         on: Option<bool>,
     },
-    WatchAutoResume {},
+    WatchJobs {},
     ResumeJob {
         id: String,
+        order: Order,
+    },
+    ReviewJob {
+        id: String,
+        order: Order,
+    },
+    JobQuote {
+        id: String,
+        scope: Option<Scope>,
+    },
+    TakeStep {
+        id: String,
+        step: FinishStep,
         #[serde(default)]
-        allow_upload: bool,
+        game_closed: bool,
     },
     PauseJob {
         id: String,
@@ -299,9 +308,14 @@ enum Command {
         id: String,
         edits: Vec<ManualEdit>,
     },
+    RetranslateQuote {
+        id: String,
+        rows: Vec<RowId>,
+    },
     ReviewRetranslate {
         id: String,
         rows: Vec<RowId>,
+        price: SeenPrice,
     },
     ReviewCommit {
         id: String,
@@ -332,17 +346,6 @@ enum Command {
         term: ReviewTerm,
         find: String,
         rows: Option<Vec<RowId>>,
-    },
-    ReviewAi {
-        id: String,
-        rows: Option<Vec<RowId>>,
-    },
-    ReviewAiSaved {
-        id: String,
-    },
-    ReviewAiDismiss {
-        id: String,
-        rows: Vec<RowId>,
     },
     ExportJob {
         id: String,
@@ -593,19 +596,8 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         StartJob {
             source,
             target,
-            allow_upload,
-            slow,
-            scope,
-        } => {
-            let events = reply.clone();
-            reply.finish(
-                backend
-                    .start_job(source, target, allow_upload, slow, scope, move |event| {
-                        events.event(event)
-                    })
-                    .await,
-            );
-        }
+            order,
+        } => reply.finish(backend.start_job(source, target, order).await),
         ScopePreview {
             source,
             target,
@@ -614,22 +606,18 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         JobScope { id } => reply.finish(backend.job_scope(id).await),
         SetJobScope { id, scope } => reply.finish(backend.set_job_scope(id, scope).await),
         SetAutoResume { id, on } => reply.finish(backend.set_auto_resume(id, on).await),
-        WatchAutoResume {} => {
+        WatchJobs {} => {
             let events = reply.clone();
-            reply.finish(
-                backend
-                    .watch_auto_resume(move |event| events.event(event))
-                    .await,
-            );
+            reply.finish(backend.watch_jobs(move |event| events.event(event)).await);
         }
-        ResumeJob { id, allow_upload } => {
-            let events = reply.clone();
-            reply.finish(
-                backend
-                    .resume_job(id, allow_upload, move |event| events.event(event))
-                    .await,
-            );
-        }
+        ResumeJob { id, order } => reply.finish(backend.resume_job(id, order).await),
+        ReviewJob { id, order } => reply.finish(backend.review_job(id, order).await),
+        JobQuote { id, scope } => reply.finish(backend.job_quote(id, scope).await),
+        TakeStep {
+            id,
+            step,
+            game_closed,
+        } => reply.finish(backend.take_step(id, step, game_closed).await),
         PauseJob { id } => reply.finish(backend.pause_job(&id)),
         CancelJob { id } => reply.finish(backend.cancel_job(&id)),
         SetJobConcurrency { id, limit } => reply.finish(backend.set_job_concurrency(&id, limit)),
@@ -646,11 +634,12 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
                 .await,
         ),
         ReviewEdit { id, edits } => reply.finish(backend.review_edit(id, edits).await),
-        ReviewRetranslate { id, rows } => {
+        RetranslateQuote { id, rows } => reply.finish(backend.retranslate_quote(id, rows).await),
+        ReviewRetranslate { id, rows, price } => {
             let events = reply.clone();
             reply.finish(
                 backend
-                    .review_retranslate(id, rows, move |event| events.event(event))
+                    .review_retranslate(id, rows, price, move |event| events.event(event))
                     .await,
             )
         }
@@ -669,16 +658,6 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             find,
             rows,
         } => reply.finish(backend.review_term_replace(id, term, find, rows).await),
-        ReviewAi { id, rows } => {
-            let events = reply.clone();
-            reply.finish(
-                backend
-                    .review_ai(id, rows, move |event| events.event(event))
-                    .await,
-            );
-        }
-        ReviewAiSaved { id } => reply.finish(backend.review_ai_saved(id).await),
-        ReviewAiDismiss { id, rows } => reply.finish(backend.review_ai_dismiss(id, rows).await),
         ExportJob { id, options } => reply.finish(backend.export_job(id, options).await),
         ExportManifest { id } => reply.finish(backend.export_manifest(id).await),
         RefreshExport { id } => reply.finish(backend.refresh_export(id).await),
@@ -988,15 +967,13 @@ mod tests {
 
     #[test]
     fn only_the_expected_typed_arguments_are_accepted() {
-        let request: Request = serde_json::from_str(r#"{"request_id":5,"command":"start_job","args":{"source":"en_us","target":"ko_kr","allowUpload":true}}"#).unwrap();
+        let request: Request = serde_json::from_str(r#"{"request_id":5,"command":"start_job","args":{"source":"en_us","target":"ko_kr","order":{"preset":"best","share":false,"capUsd":0.31}}}"#).unwrap();
         assert_eq!(request.request_id, 5);
-        assert!(matches!(
-            request.command,
-            Command::StartJob {
-                allow_upload: true,
-                ..
-            }
-        ));
+        let Command::StartJob { order, .. } = request.command else {
+            panic!("a start");
+        };
+        assert_eq!((order.share, order.price.cap_usd), (Some(false), Some(0.31)));
+        assert!(serde_json::from_str::<Request>(r#"{"command":"start_job","args":{"source":"en_us","target":"ko_kr","order":{"cap_usd":9}}}"#).is_err());
         assert!(
             serde_json::from_str::<Request>(r#"{"command":"workspace_state","args":{}}"#).is_ok()
         );

@@ -8,10 +8,12 @@ use std::mem;
 use moru_core::scanner::normalize_mod_id;
 use moru_translate::previous::{self, Previous, Source};
 use moru_translate::scope::{FileWork, Unit};
-use moru_translate::{LeftOut, Pause, PauseReason, Scope};
+use moru_translate::{LeftOut, Scope};
 
 use super::*;
 use crate::locations::identity::pack_identity;
+
+const NEEDS_RUN: &str = "scope-needs-run: This would translate more. Start it with its price.";
 
 /// The scan the start page shows, kept so a changed choice costs no new
 /// scan. A job scans the pack again before it sends anything.
@@ -48,8 +50,7 @@ pub struct ScopePreview {
     existing: usize,
     pending: usize,
     left_out: LeftView,
-    #[serde(flatten)]
-    estimate: StartEstimate,
+    offers: Vec<super::quotes::Offer>,
     previous: Option<PreviousPreview>,
 }
 
@@ -184,14 +185,14 @@ impl Workbench {
             let scope = scope.normalized();
             scanned.scan.rescope(Some(&scope));
             let (files, entries, existing, pending) = scanned.scan.counts();
-            let estimate = this.start_estimate(&scanned.scan, &scanned.pair);
+            let offers = this.offers(&scanned.scan, &scanned.pair);
             Ok(ScopePreview {
                 files,
                 entries,
                 existing,
                 pending,
                 left_out: (&scanned.scan.left_out).into(),
-                estimate,
+                offers,
                 previous: this.previous_preview(scanned),
                 scope,
             })
@@ -210,7 +211,7 @@ impl Workbench {
                 reused,
                 translate,
                 previous.sources.clone(),
-                self.start_estimate(&scanned.scan, &scanned.pair),
+                self.offers(&scanned.scan, &scanned.pair),
             )
         })
     }
@@ -257,13 +258,21 @@ impl Workbench {
             let _lease = this.lease(&id, None)?;
             let job = this.open_job(&id)?;
             let scan = this.scan_job(&job, job.record.options.scope.as_ref())?;
-            this.scope_of(&job, scan)
+            let left = this.rest_of(&job, &scan)?;
+            Ok(JobScope {
+                scope: job.record.options.scope.unwrap_or_default(),
+                left_out: (&scan.left_out).into(),
+                pending: left.pending,
+                units: scan.units,
+            })
         })
         .await
     }
 
-    /// Change what a job leaves out of its next run. A finished job waits for
-    /// that run: what it already translated is not sent again.
+    /// Change what a job leaves out. One that stopped keeps it for its next
+    /// run. A finished one stays finished: it can leave more out, or take
+    /// back what is translated already, and anything else is a run of its
+    /// own, with a price ([`Workbench::resume_job`]).
     pub async fn set_job_scope(&self, id: String, scope: Scope) -> Result<Job, String> {
         let this = self.clone();
         blocking(move || {
@@ -282,16 +291,13 @@ impl Workbench {
             }
             let scan = this.scan_job(&job, Some(&scope))?;
             require_files(&scan)?;
+            if job.record.state == JobState::Completed
+                && this.rest_of(&job, &scan)?.pending > 0
+            {
+                return Err(NEEDS_RUN.into());
+            }
             job.record.options.scope = Some(scope);
             job.record.options.left_out = scan.left_out;
-            if job.record.state == JobState::Completed {
-                job.record.state = JobState::Paused;
-                job.record.pause = Some(Pause {
-                    reason: PauseReason::User,
-                    resume_at_ms: None,
-                    detail: String::new(),
-                });
-            }
             job.record.updated_ms = now_ms();
             job.save().map_err(detail)?;
             this.view(&job, true)
@@ -299,7 +305,7 @@ impl Workbench {
         .await
     }
 
-    fn scan_job(&self, job: &JobDir, scope: Option<&Scope>) -> Result<Scan, String> {
+    pub(super) fn scan_job(&self, job: &JobDir, scope: Option<&Scope>) -> Result<Scan, String> {
         self.check_bound_instance(job)?;
         let pair = LangPair::new(&job.record.source, &job.record.target);
         let folder = Path::new(&job.record.modpack);
@@ -308,7 +314,8 @@ impl Workbench {
             .expect("uninterrupted scan"))
     }
 
-    fn scope_of(&self, job: &JobDir, scan: Scan) -> Result<JobScope, String> {
+    /// What a run of `job` over `scan` would still send.
+    fn rest_of(&self, job: &JobDir, scan: &Scan) -> Result<ScanWork, String> {
         let previous = Previous::load(&job.dir)
             .map_err(detail)?
             .unwrap_or_default();
@@ -317,13 +324,7 @@ impl Workbench {
             .exists()
             .then(|| job.checkpoint.load())
             .flatten();
-        let rest = scan.rest(job, &previous, journal.as_ref());
-        Ok(JobScope {
-            scope: job.record.options.scope.clone().unwrap_or_default(),
-            left_out: (&scan.left_out).into(),
-            pending: rest.pending,
-            units: scan.units,
-        })
+        Ok(scan.rest(job, &previous, journal.as_ref()))
     }
 }
 

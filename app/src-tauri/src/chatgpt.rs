@@ -491,15 +491,6 @@ impl ChatGpt {
         .await
     }
 
-    pub(crate) async fn login_manual(
-        &self,
-        launch: impl FnOnce(url::Url) -> Result<(), String> + Send + 'static,
-        profile: Option<String>,
-        new_account: bool,
-    ) -> AccountResult {
-        self.start_login(launch, None, profile, new_account).await
-    }
-
     async fn start_login(
         &self,
         launch: impl FnOnce(url::Url) -> Result<(), String> + Send + 'static,

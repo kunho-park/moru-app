@@ -108,14 +108,6 @@ impl From<Problem> for String {
     }
 }
 
-/// An error as a person reads it where nothing takes its cause off.
-pub(crate) fn plain(error: &str) -> &str {
-    error
-        .strip_prefix(CODE)
-        .and_then(|coded| coded.split_once(": "))
-        .map_or(error, |(_, text)| text)
-}
-
 /// What a failed request made with an account says about that account.
 fn cause_of(failure: &Failure) -> Cause {
     let any = |flags: u32| failure.flags & flags != 0;
@@ -303,12 +295,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_problem_crosses_with_its_cause_and_reads_without_it() {
+    fn a_problem_crosses_with_its_cause() {
         let crossed = String::from(Problem::new(Cause::NotEligible, "요금제: 쓸 수 없어요."));
         assert_eq!(crossed, "signin-not-eligible: 요금제: 쓸 수 없어요.");
-        assert_eq!(plain(&crossed), "요금제: 쓸 수 없어요.");
-        for other in ["Cancelled by the user.", "chat-connect: offline", "signin"] {
-            assert_eq!(plain(other), other);
-        }
     }
 }

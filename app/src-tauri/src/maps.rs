@@ -6,6 +6,7 @@ use std::path::Path;
 use moru_cli::desktop_inputs::{directory, source};
 use moru_core::world::{self, Left};
 use moru_runtime::MapExport;
+use moru_translate::JobDir;
 use moru_translate::review::Withheld;
 use serde::Serialize;
 
@@ -16,9 +17,9 @@ use crate::{Environment, FolderPurpose, ToolPickKind, Workbench, blocking, path_
 #[derive(Debug, Serialize)]
 pub struct MapCopy {
     /// The folder that opens: the copy itself, or the one its zip is in.
-    directory: String,
-    path: String,
-    zip: bool,
+    pub(crate) directory: String,
+    pub(crate) path: String,
+    pub(crate) zip: bool,
     /// Texts that differ from the map's, each counted once.
     translated: usize,
     /// Rows the copy goes without, to fix in review.
@@ -117,33 +118,55 @@ impl Workbench {
                     "The QA host may export only under its disposable data directory.".into(),
                 );
             }
-            let picked = DirectoryGrant::capture(&out)?;
-            this.check_job_source(&job)?;
-            let name = this.export_name(&job);
-            let path = moru_runtime::map_copy_path(&job, &name, picked.checked()?, zip);
-            let MapExport {
-                path,
-                translated,
-                withheld,
-                left,
-                ..
-            } = moru_runtime::export_map(&job, &path)?;
-            // The copy is there whatever happens to its folder from here on.
-            let folder = if zip { &out } else { &path };
-            let open_error = this
-                .keep_map_copy(&job, folder)
+            let (mut copy, kept) = this.copy_map(&job, &out, zip)?;
+            copy.open_error = kept
                 .and_then(|folder| this.0.shell.open_directory(folder.checked()?))
                 .err();
-            Ok(Some(MapCopy {
-                directory: path_text(dunce::simplified(folder)),
-                path: path_text(dunce::simplified(&path)),
-                zip,
-                translated,
-                withheld,
-                left,
-                open_error,
-            }))
+            Ok(Some(copy))
         })
         .await
+    }
+
+    /// Write a translated copy of the job's map beside the map, where the
+    /// game or the person looks for it.
+    pub(crate) fn copy_map_beside(&self, job: &JobDir) -> Result<MapCopy, String> {
+        let map = Path::new(&job.record.modpack);
+        let out = map.parent().ok_or("The map is in no folder.")?;
+        let (mut copy, kept) = self.copy_map(job, out, map.is_file())?;
+        copy.open_error = kept.err();
+        Ok(copy)
+    }
+
+    /// Write the copy into `out` under a free name, and keep its folder with
+    /// the job.
+    fn copy_map(
+        &self,
+        job: &JobDir,
+        out: &Path,
+        zip: bool,
+    ) -> Result<(MapCopy, Result<DirectoryGrant, String>), String> {
+        let picked = DirectoryGrant::capture(out)?;
+        self.check_job_source(job)?;
+        let name = self.export_name(job);
+        let path = moru_runtime::map_copy_path(job, &name, picked.checked()?, zip);
+        let MapExport {
+            path,
+            translated,
+            withheld,
+            left,
+            ..
+        } = moru_runtime::export_map(job, &path)?;
+        // The copy is there whatever happens to its folder from here on.
+        let folder = if zip { out } else { &path };
+        let copy = MapCopy {
+            directory: path_text(dunce::simplified(folder)),
+            path: path_text(dunce::simplified(&path)),
+            zip,
+            translated,
+            withheld,
+            left,
+            open_error: None,
+        };
+        Ok((copy, self.keep_map_copy(job, folder)))
     }
 }

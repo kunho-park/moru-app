@@ -2,13 +2,12 @@
 //! saved as a copy, with nothing of it applied or published anywhere.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use url::Url;
 
-use super::fixtures::{Answer, ModelServer, Refusal, open};
+use super::fixtures::{Answer, ModelServer, Refusal, go_on, now, open, run, unpriced};
 use super::privacy_tests::{listener, serve};
 use super::*;
 use crate::{Environment, Shell, ToolPickKind};
@@ -96,7 +95,7 @@ fn reply(_: &str, body: &[u8]) -> String {
     )
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -145,25 +144,40 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
         assert_eq!(scan.map.unwrap().sources["functions"], 2);
         wb.save_settings(Settings {
             translate_model: "ollama/fixture".into(),
+            review: Some(moru_translate::ReviewDepth::Off),
             ..Settings::default()
         })
         .await
         .unwrap();
-        // The setting to upload is on, and still a map stays here.
-        let done = wb
-            .start_job("en_us".into(), "ko_kr".into(), true, None, None, |_| {})
-            .await
-            .unwrap();
-        assert_eq!(done.job.state, JobState::Completed);
-        assert!(done.job.is_map && !done.job.auto_publish);
-        assert_eq!(done.stats.translated_entries, 2);
-        assert!(done.export.is_none() && done.export_error.is_none());
-        assert!(done.publication.is_none() && done.publication_error.is_none());
-        let id = done.job.id;
+        let done = run(
+            &wb,
+            Order {
+                share: Some(false),
+                ..Order::default()
+            },
+        )
+        .await;
+        assert_eq!(done.state, JobState::Completed);
+        assert!(done.is_map && !done.auto_publish);
+        let id = done.id;
 
         let translated = INTRO
             .replace("Open the map", "지도 열기")
             .replace("Trail Compass", "탐험 나침반");
+        // The copy is beside the map by itself, and nothing else is made.
+        wb.finish_due(now_ms()).await;
+        let after = json!(now(&wb, &id).after);
+        let beside = root.join("Old Castle 한글패치");
+        assert_eq!(after["place"]["state"], "done");
+        assert_eq!(
+            after["copy"],
+            json!({"directory": path_text(&beside), "path": path_text(&beside), "zip": false})
+        );
+        assert_eq!((&after["files"]["state"], &after["share"]["state"]), (&json!("off"), &json!("off")));
+        assert_eq!(fs::read_to_string(beside.join(FUNCTION)).unwrap(), translated);
+        assert!(lock(&shell.opened).is_empty(), "nothing opens by itself");
+        wb.open_export_folder(id.clone()).await.unwrap();
+        assert_eq!(lock(&shell.opened).pop(), Some(beside));
         for (zip, name) in [
             (false, "Old Castle 한글패치"),
             (true, "Old Castle 한글패치.zip"),
@@ -217,7 +231,7 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_map_is_parted_waits_out_a_limit_and_is_reviewed_at_one_go() {
+async fn a_map_is_parted_waits_out_a_limit_and_takes_a_fix_made_by_hand() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     // The game takes 32 characters for a book's title, and 31 are used.
@@ -227,13 +241,7 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
 ";
     write_map(&root.join("pack"), story);
     let server = ModelServer::start().await;
-    let asked = Arc::new(AtomicUsize::new(0));
-    let questions = asked.clone();
-    let wb = open(&root, &server, "custom/fixture", move || {
-        questions.fetch_add(1, Ordering::SeqCst);
-        true
-    })
-    .await;
+    let wb = open(&root, &server, "custom/fixture").await;
     let scenario = async {
         let scan = wb
             .scan_selected("en_us".into(), "ko_kr".into())
@@ -252,37 +260,33 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
             files: BTreeSet::from(["level.dat!/books".to_owned()]),
             ..Scope::default()
         };
-        let paused = wb
-            .start_job(
-                "en_us".into(),
-                "ko_kr".into(),
-                true,
-                None,
-                Some(scope),
-                |_| {},
-            )
-            .await
-            .unwrap()
-            .job;
-        assert_eq!(paused.state, JobState::Paused);
-        let due = json!(paused)["auto_resume"]["at_ms"].as_u64().unwrap();
+        let paused = run(
+            &wb,
+            Order {
+                scope: Some(scope),
+                ..unpriced()
+            },
+        )
+        .await;
+        let Now::Waiting { at_ms, .. } = paused.now else {
+            panic!("{:?}", paused.now)
+        };
         let id = paused.id;
         server.answers(Answer::Echo);
-        assert!(wb.resume_due(due).await);
-        let job = wb.view(&wb.open_job(&id).unwrap(), true).unwrap();
+        assert!(wb.run_due(at_ms).await);
+        let job = now(&wb, &id);
         assert_eq!((job.state, job.left_out.lines), (JobState::Completed, 2));
         assert_eq!(
             server.take_lines(),
             BTreeSet::from(["Open the map".to_owned()])
         );
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
 
-        wb.set_job_scope(id.clone(), Scope::default())
-            .await
-            .unwrap();
-        let done = wb.resume_job(id.clone(), false, |_| {}).await.unwrap();
-        assert_eq!(done.job.state, JobState::Completed);
-        assert_eq!(done.stats.failed_entries, 1);
+        let whole = Order {
+            scope: Some(Scope::default()),
+            ..unpriced()
+        };
+        let done = go_on(&wb, &id, whole).await;
+        assert_eq!(done.state, JobState::Completed);
         assert!(!server.take_lines().contains("Open the map"));
         let job = wb.open_job(&id).unwrap();
         let copy = moru_runtime::export_map(&job, &root.join("before")).unwrap();
@@ -292,14 +296,14 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
             "text is too long here (34, at most 32); shorten it"
         );
 
-        // The reviewer hears why, and one question covers it.
-        let before = asked.load(Ordering::SeqCst);
-        let end = wb.review_ai(id.clone(), None, |_| {}).await.unwrap();
-        assert_eq!((end.reviewed, end.failed), (1, 0));
-        assert_eq!(asked.load(Ordering::SeqCst), before + 1);
-        let saved = wb.review_ai_saved(id.clone()).await.unwrap().unwrap();
-        let rows = vec![saved.preview.changes[0].id.clone()];
-        wb.review_commit(id, saved.preview, rows).await.unwrap();
+        // Shortened by hand, it goes in.
+        let edit = ManualEdit {
+            id: copy.withheld.rows[0].id.clone(),
+            text: "짧게".into(),
+        };
+        let rows = vec![edit.id.clone()];
+        let preview = wb.review_edit(id.clone(), vec![edit]).await.unwrap();
+        wb.review_commit(id, preview, rows).await.unwrap();
         let copy = moru_runtime::export_map(&job, &root.join("after")).unwrap();
         assert!(copy.withheld.is_empty(), "{:?}", copy.withheld);
         assert_eq!(
@@ -314,8 +318,7 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
             story
         );
     };
-    tokio::select! {
-        _ = wb.watch_auto_resume(|_| {}) => unreachable!(),
-        result = tokio::time::timeout(Duration::from_secs(60), scenario) => result.unwrap(),
-    }
+    tokio::time::timeout(Duration::from_secs(60), scenario)
+        .await
+        .unwrap();
 }

@@ -25,7 +25,6 @@ struct Front {
 struct Written<'a> {
     front: Front,
     job: &'a str,
-    artifact: Option<&'a str>,
     stop: &'a Stop,
     stats: &'a Stats,
     entries: Vec<&'a EntryResult>,
@@ -65,11 +64,7 @@ fn read(job: &JobDir) -> Result<Option<Stored>, JobError> {
 /// Keep `outcome` as the job's result. Rows of the files the job leaves out
 /// for now stay as the run before had them: what review made of them still
 /// holds when they come back.
-pub(crate) fn write(
-    job: &JobDir,
-    outcome: &LaneOutcome,
-    artifact: Option<&str>,
-) -> Result<(), JobError> {
+pub(crate) fn write(job: &JobDir, outcome: &LaneOutcome) -> Result<(), JobError> {
     let options = &job.record.options;
     let covered: HashSet<&str> = outcome
         .entries
@@ -93,7 +88,6 @@ pub(crate) fn write(
             scope: scope_of(options),
         },
         job: &job.record.id,
-        artifact,
         stop: &outcome.stop,
         stats: &outcome.stats,
         entries: outcome.entries.iter().chain(&left).collect(),

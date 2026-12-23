@@ -39,9 +39,9 @@ const MAX_HEAD_CHARS: usize = 40;
 const MAX_TARGET_CHARS: usize = 64;
 const EXAMPLE_CHARS: usize = 80;
 
-/// What the rules batch tells the model about its entries. Keeping a brand
-/// is a valid answer here, so the batch never gets the unchanged retry.
-pub const CONTEXT: &str = "recurring labels: each value is a name that starts many entries across the modpack as `Name: ...` (examples below); the one rendering returned for a name is used in every one of them; keeping a mod or brand name in its original form is valid";
+/// The heading of the call that settles the heads. Keeping a brand is a
+/// valid answer here, so the call never gets the unchanged retry.
+pub const HEADING: &str = "Labels that begin many rows as `Label: …`, each with a row that has it. What you write for one is used in all of them; the name of a mod or a brand may stay as it is";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabelRule {
@@ -119,41 +119,13 @@ pub fn normalize(head: &str) -> String {
         .collect()
 }
 
-/// The rules batch key of a head, `label.better_blockz`. Distinct heads
-/// never share one: without its underscores it is the normalized head.
-pub fn batch_key(head: &str) -> String {
-    let mut key = String::from("label.");
-    let mut gap = false;
-    for c in head.chars() {
-        if !c.is_alphanumeric() {
-            gap = true;
-            continue;
-        }
-        if gap && !key.ends_with('.') {
-            key.push('_');
-        }
-        gap = false;
-        key.extend(c.to_lowercase());
+/// A row that has the head, for the call that settles it.
+pub fn example(candidate: &Candidate) -> String {
+    let example = clean_text(&candidate.example);
+    match example.char_indices().nth(EXAMPLE_CHARS) {
+        Some((end, _)) => format!("in \"{}…\"", &example[..end]),
+        None => format!("in \"{example}\""),
     }
-    key
-}
-
-/// The rules batch's context: what the values are, one example each.
-pub fn context<'a>(candidates: impl IntoIterator<Item = &'a Candidate>) -> String {
-    let mut context = CONTEXT.to_owned();
-    context.push_str("\nexamples:");
-    for candidate in candidates {
-        let example = clean_text(&candidate.example);
-        context.push_str("\n- ");
-        match example.char_indices().nth(EXAMPLE_CHARS) {
-            Some((end, _)) => {
-                context.push_str(&example[..end]);
-                context.push('…');
-            }
-            None => context.push_str(&example),
-        }
-    }
-    context
 }
 
 /// A usable rendering of a head: one line of at most 64 characters without
@@ -418,8 +390,8 @@ impl LabelRules {
 #[cfg(test)]
 mod tests {
     use super::{
-        LabelRule, LabelRules, MAX_TARGET_CHARS, batch_key, candidates, context, infer, label,
-        normalize, target,
+        LabelRule, LabelRules, MAX_TARGET_CHARS, candidates, example, infer, label, normalize,
+        target,
     };
 
     fn rules(pairs: &[(&str, &str)]) -> LabelRules {
@@ -467,8 +439,6 @@ mod tests {
             assert_eq!(label(text), None, "{text}");
         }
         assert_eq!(normalize("Better-Blockz"), normalize("better blockz"));
-        assert_eq!(batch_key("Better Blockz"), "label.better_blockz");
-        assert_eq!(batch_key("Mr. Crayfish's"), "label.mr_crayfish_s");
     }
 
     #[test]
@@ -501,8 +471,7 @@ mod tests {
             })
             .is_none()
         );
-        let context = context(&found);
-        assert!(context.ends_with("examples:\n- Better Blockz: Azur\n- Chisel: Basalt"));
+        assert_eq!(example(&found[0]), "in \"Better Blockz: Azur\"");
     }
 
     #[test]

@@ -129,8 +129,8 @@ pub(crate) struct Pass {
     pub(super) read: HashMap<String, HashMap<String, String>>,
     pub(super) found: Vec<Found>,
     pub(super) names: Vec<Renaming>,
-    /// Names somebody was asked to settle.
-    pub(crate) asked: HashSet<String>,
+    /// Things somebody was asked to name: in lower case, with their kind.
+    pub(crate) asked: HashSet<(String, String)>,
     /// By round.
     pub(super) redone: Vec<(u8, Redone)>,
     pub(super) unread: usize,

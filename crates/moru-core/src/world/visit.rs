@@ -5,13 +5,17 @@
 //! https://minecraft.wiki/w/Entity_format
 //! https://minecraft.wiki/w/Data_component_format
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use super::blocks::{Blocks, Cell, Side, Wired};
 use super::document::{At, Edits, HasEdits, Located, Text};
-use super::flow;
+use super::flow::{self, Beside};
 use super::nbt::{LIST, Tag};
+use super::place::{Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief};
 use super::sentence::Part;
-use super::text::{Answer, Answers, Board, Class, Unit, slug, worded};
+use super::slots::{Slot, Use};
+use super::text::{Answer, Answers, Board, Class, Named, Unit, slug, worded};
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value::{self, Kind, Parse};
 
@@ -21,6 +25,9 @@ pub(super) const DIRECT_COMPONENTS: i32 = 4298;
 pub(super) const NEW_COMMANDS: i32 = 1444;
 /// Deeper than any real item or entity nests.
 const MAX_DEPTH: usize = 96;
+/// As much of a button's words, and of a command, as tells which one it is.
+const CLICKED_CHARS: usize = 40;
+const COMMAND_CHARS: usize = 120;
 
 /// Which list of rows a text goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -48,11 +55,27 @@ pub(super) enum Role {
     Follows,
     /// A component in command storage, which may be anything's name.
     Loose,
+    /// A plain string that is text only when showing it is all that is done
+    /// with it.
+    Kept,
+}
+
+/// The document being read, and which of its texts one is: the same every
+/// time the document is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct SiteId {
+    /// Index into the save's files.
+    pub file: usize,
+    /// Index in a zipped data pack.
+    pub member: usize,
+    pub chunk: usize,
+    pub number: usize,
 }
 
 /// One unit where it was met.
 #[derive(Debug)]
 pub(super) struct Site {
+    pub id: SiteId,
     pub unit: Unit,
     pub lane: Lane,
     pub key: String,
@@ -62,6 +85,34 @@ pub(super) struct Site {
     pub compared: bool,
     /// Which of the document's books a title or a page is from.
     pub book: usize,
+    /// How the reader got to it.
+    pub trail: Trail,
+    /// What it is to the text it stands beside.
+    pub beside: Option<Beside>,
+    /// Where a [`Role::Kept`] one is kept.
+    pub slot: Option<Slot>,
+}
+
+/// Words moru can't translate, and where they are.
+#[derive(Clone, Debug)]
+pub(super) struct Lost {
+    pub text: String,
+    pub lane: Lane,
+    pub area: String,
+    pub key: String,
+}
+
+/// A command block, by what its chunk says of it.
+#[derive(Clone, Debug)]
+pub(super) struct CommandAt {
+    pub at: [i32; 3],
+    pub cell: Cell,
+    /// It needs no redstone.
+    pub always: bool,
+    /// Its command, short.
+    pub says: String,
+    /// What the command tests, when that is all it does.
+    pub test: Option<(Vec<String>, Option<Cuboid>)>,
 }
 
 /// What reading a document turned up.
@@ -72,11 +123,18 @@ pub(super) struct Found {
     /// written in another language.
     pub wanted: Vec<(String, bool)>,
     /// Strings in commands and storage whose use can't be known.
-    pub strays: Vec<String>,
+    pub strays: Vec<Lost>,
     /// Commands and files this reader can't follow.
-    pub unread: Vec<String>,
+    pub unread: Vec<Lost>,
     /// Units whose translation had no valid spelling where they stand.
     pub refused: Vec<Unit>,
+    /// What becomes of the words in a slot.
+    pub uses: Vec<(Slot, Use)>,
+    pub starts: Vec<Start>,
+    pub commands: Vec<CommandAt>,
+    pub wired: Vec<Wired>,
+    /// Which way the signs with text look.
+    pub faces: Vec<([i32; 3], Option<Side>)>,
 }
 
 impl Found {
@@ -85,6 +143,23 @@ impl Found {
             && self.wanted.is_empty()
             && self.strays.is_empty()
             && self.unread.is_empty()
+            && self.uses.is_empty()
+            && self.starts.is_empty()
+            && self.commands.is_empty()
+    }
+
+    /// Everything `other` has, after what is here.
+    pub fn add(&mut self, other: Found) {
+        self.sites.extend(other.sites);
+        self.wanted.extend(other.wanted);
+        self.strays.extend(other.strays);
+        self.unread.extend(other.unread);
+        self.refused.extend(other.refused);
+        self.uses.extend(other.uses);
+        self.starts.extend(other.starts);
+        self.commands.extend(other.commands);
+        self.wired.extend(other.wired);
+        self.faces.extend(other.faces);
     }
 }
 
@@ -115,6 +190,28 @@ pub(super) struct Visitor<'a> {
     escapes: bool,
     depth: usize,
     books: usize,
+    /// The document, and how many texts were met in it.
+    next: SiteId,
+    pub(super) trail: Vec<Step>,
+    /// The trail as texts share it, until it changes.
+    shared: Option<Trail>,
+    things: usize,
+    items: usize,
+    /// Where the next thing stands, or what finds it.
+    pub(super) standing: Option<(Option<[i32; 3]>, String)>,
+    /// Where the last selector looks for players.
+    pub(super) area: Option<Cuboid>,
+    /// The command being read tells whether it changed anything.
+    pub(super) stores_success: bool,
+    /// The last command, read to its end.
+    ran: Option<Box<Order>>,
+    /// The function its lines are from.
+    function: Option<String>,
+    /// Arguments of the function in words that go somewhere else.
+    handed_on: Vec<String>,
+    /// Those the texts of the line print.
+    printed: Vec<String>,
+    slot: Option<Slot>,
 }
 
 impl HasEdits for Visitor<'_> {
@@ -139,7 +236,87 @@ impl<'a> Visitor<'a> {
             escapes: version >= DIRECT_COMPONENTS,
             depth: 0,
             books: 0,
+            next: SiteId::default(),
+            trail: Vec::new(),
+            shared: None,
+            things: 0,
+            items: 0,
+            standing: None,
+            area: None,
+            stores_success: false,
+            ran: None,
+            function: None,
+            handed_on: Vec::new(),
+            printed: Vec::new(),
+            slot: None,
         }
+    }
+
+    /// What is read next is this document, or this chunk of it.
+    pub fn of_document(&mut self, id: SiteId) {
+        self.next = id;
+    }
+
+    /// Lines read next are of the function `id`.
+    pub fn of_function(&mut self, id: &str) {
+        self.function = Some(id.to_owned());
+    }
+
+    /// Read what `step` leads to.
+    pub fn step<R>(&mut self, step: Step, read: impl FnOnce(&mut Self) -> R) -> R {
+        self.trail.push(step);
+        self.shared = None;
+        let result = read(self);
+        self.trail.pop();
+        self.shared = None;
+        result
+    }
+
+    /// The trail is no longer the one that was shared.
+    pub(super) fn changed(&mut self) {
+        self.shared = None;
+    }
+
+    fn way(&mut self) -> Trail {
+        let trail = &self.trail;
+        self.shared
+            .get_or_insert_with(|| trail.as_slice().into())
+            .clone()
+    }
+
+    pub(super) fn next_thing(&mut self) -> usize {
+        self.things += 1;
+        self.things
+    }
+
+    /// Read an item, its name and all.
+    fn of_item<R>(&mut self, id: Option<&str>, read: impl FnOnce(&mut Self) -> R) -> R {
+        self.items += 1;
+        let id = id.map(|id| id.strip_prefix("minecraft:").unwrap_or(id));
+        let item = Item {
+            id: id.unwrap_or_default().to_owned(),
+            number: self.items,
+        };
+        self.step(Step::Item(item), read)
+    }
+
+    pub fn start(&mut self, what: Started, after: Option<u32>) {
+        let trail = self.way();
+        self.found.starts.push(Start { what, after, trail });
+    }
+
+    fn lost(&self, text: &str) -> Lost {
+        Lost {
+            text: text.to_owned(),
+            lane: self.lane,
+            area: String::new(),
+            key: self.key.clone(),
+        }
+    }
+
+    pub fn unread(&mut self, text: &str) {
+        let lost = self.lost(text);
+        self.found.unread.push(lost);
     }
 
     /// Commands here run in the game version `version`.
@@ -206,13 +383,16 @@ impl<'a> Visitor<'a> {
         let mut beside = Vec::new();
         for node in nodes {
             let mut line = None;
-            self.flows(*node, encoded, &mut |parts| {
+            self.flows(*node, encoded, &mut |parts, kind| {
                 match line {
                     None => line = Some(parts),
-                    Some(_) => beside.push(Unit {
-                        class: Class::Text,
-                        lines: vec![parts],
-                    }),
+                    Some(_) => beside.push((
+                        Unit {
+                            class: Class::Text,
+                            lines: vec![parts],
+                        },
+                        kind,
+                    )),
                 }
                 None
             })?;
@@ -222,19 +402,19 @@ impl<'a> Visitor<'a> {
             self.events(*node, encoded)?;
         }
         let unit = Unit { class, lines };
-        let answer = self.unit(&unit, lane, key);
+        let answer = self.unit(&unit, lane, key, None);
         let hover = format!("{key}.hover");
         let answers: Vec<Option<Answer>> = beside
             .iter()
-            .map(|unit| self.unit(unit, lane, &hover))
+            .map(|(unit, kind)| self.unit(unit, lane, &hover, *kind))
             .collect();
         if answer.is_none() && answers.iter().all(Option::is_none) {
             return Ok(());
         }
-        let mut units = beside.iter().zip(answers);
+        let mut units = beside.iter().map(|(unit, _)| unit).zip(answers);
         for (index, node) in nodes.iter().enumerate() {
             let mut written = Vec::new();
-            let refused = self.flows(*node, encoded, &mut |_| {
+            let refused = self.flows(*node, encoded, &mut |_, _| {
                 if written.is_empty() {
                     written.push(&unit);
                     return answer.as_ref().map(|answer| answer[index].clone());
@@ -252,13 +432,28 @@ impl<'a> Visitor<'a> {
     }
 
     /// Record a unit; the answer holds what each of its pieces becomes.
-    fn unit(&mut self, unit: &Unit, lane: Lane, key: &str) -> Option<Answer> {
+    fn unit(
+        &mut self,
+        unit: &Unit,
+        lane: Lane,
+        key: &str,
+        beside: Option<Beside>,
+    ) -> Option<Answer> {
+        if self.function.is_some()
+            && matches!(self.role, Role::Shown | Role::Loose)
+            && matches!(unit.class, Class::Text | Class::Chat)
+        {
+            let printed = unit.texts().flat_map(arguments).map(str::to_owned);
+            self.printed.extend(printed);
+        }
         if !unit.texts().any(worded) {
             return None;
         }
-        let answer = self
-            .answers
-            .and_then(|answers| answers.of(unit, self.role == Role::Loose));
+        self.next.number += 1;
+        let id = self.next;
+        let answer = self.answers.and_then(|answers| {
+            answers.of(unit, id, matches!(self.role, Role::Loose | Role::Kept))
+        });
         let mut site = String::with_capacity(self.key.len() + key.len() + 1);
         if matches!(lane, Lane::Names | Lane::Items | Lane::Books) {
             site.push_str(key);
@@ -269,7 +464,9 @@ impl<'a> Visitor<'a> {
             }
             site.push_str(key);
         }
+        let trail = self.way();
         self.found.sites.push(Site {
+            id,
             unit: unit.clone(),
             lane,
             key: site,
@@ -277,6 +474,9 @@ impl<'a> Visitor<'a> {
             role: self.role,
             compared: self.compared,
             book: self.books,
+            trail,
+            beside,
+            slot: self.slot.clone(),
         });
         answer
     }
@@ -299,7 +499,7 @@ impl<'a> Visitor<'a> {
         &mut self,
         node: N,
         encoded: bool,
-        choose: &mut dyn FnMut(Vec<Part>) -> Option<Vec<Option<String>>>,
+        choose: &mut dyn FnMut(Vec<Part>, Option<Beside>) -> Option<Vec<Option<String>>>,
     ) -> Parse<Vec<usize>> {
         if node.kind() != Kind::String {
             return self.direct_flows(node, self.escapes, choose);
@@ -324,7 +524,7 @@ impl<'a> Visitor<'a> {
             return Ok(refused);
         }
         if let Some(chosen) =
-            choose(vec![Part::plain(&text)]).and_then(|mut new| new.swap_remove(0))
+            choose(vec![Part::plain(&text)], None).and_then(|mut new| new.swap_remove(0))
         {
             if encoded && Read::of(&chosen, true) != Read::Plain {
                 refused.push(0);
@@ -342,15 +542,17 @@ impl<'a> Visitor<'a> {
         &mut self,
         node: N,
         escapes: bool,
-        choose: &mut dyn FnMut(Vec<Part>) -> Option<Vec<Option<String>>>,
+        choose: &mut dyn FnMut(Vec<Part>, Option<Beside>) -> Option<Vec<Option<String>>>,
     ) -> Parse<Vec<usize>> {
         let mut refused = Vec::new();
-        for (index, flow) in flow::read(node)?.into_iter().enumerate() {
+        for (index, (flow, beside)) in flow::read(node)?.into_iter().enumerate() {
             let (parts, nodes): (Vec<Part>, Vec<Option<N>>) = flow
                 .into_iter()
                 .map(|piece| (piece.part, piece.node))
                 .unzip();
-            let Some(new) = choose(parts) else { continue };
+            let Some(new) = choose(parts, beside) else {
+                continue;
+            };
             for (node, new) in nodes.into_iter().zip(new) {
                 if let (Some(node), Some(new)) = (node, new) {
                     node.replace(&mut self.edits, &new, escapes);
@@ -366,7 +568,7 @@ impl<'a> Visitor<'a> {
     /// The whole visible text of a component.
     fn plain_text<N: Located>(&mut self, node: N, encoded: bool) -> Parse<String> {
         let mut plain = None;
-        self.flows(node, encoded, &mut |parts| {
+        self.flows(node, encoded, &mut |parts, _| {
             plain.get_or_insert_with(|| parts.iter().filter_map(Part::text).collect::<String>());
             None
         })?;
@@ -382,7 +584,7 @@ impl<'a> Visitor<'a> {
             return Ok(());
         };
         let unit = Unit::of(class, &text);
-        if let Some(answer) = self.unit(&unit, lane, key)
+        if let Some(answer) = self.unit(&unit, lane, key, None)
             && let Some(Some(chosen)) = answer[0].first()
         {
             node.replace(&mut self.edits, chosen, self.escapes);
@@ -416,8 +618,22 @@ impl<'a> Visitor<'a> {
         match node.kind() {
             Kind::List => self.nested(|visitor| node.items(&mut |item| visitor.event_fields(item))),
             Kind::Object => self.nested(|visitor| {
+                let [storage, path, interpret] = node.fields(["storage", "nbt", "interpret"])?;
+                if let (Some(storage), Some(path)) = (id_of(&storage)?, id_of(&path)?) {
+                    let shown = if interpret.is_some_and(N::is_true) {
+                        Use::Other
+                    } else {
+                        Use::Words
+                    };
+                    let slot = Slot::stored(&storage, &path);
+                    visitor.found.uses.push((slot, shown));
+                }
                 node.members(&mut |key, value| match key {
-                    "clickEvent" | "click_event" => visitor.click(value),
+                    "clickEvent" | "click_event" => {
+                        let words = visitor.plain_text(node, false)?;
+                        let step = Step::Click(brief(&words, CLICKED_CHARS));
+                        visitor.step(step, |visitor| visitor.click(value))
+                    }
                     "hoverEvent" | "hover_event" => visitor.hover(value),
                     "extra" | "with" | "separator" => visitor.event_fields(value),
                     "selector" | "entity" => visitor.selector_string(value),
@@ -481,6 +697,24 @@ impl<'a> Visitor<'a> {
         components.map_or(Ok(()), |components| {
             self.item_components(components, id.as_deref())
         })
+    }
+
+    /// Where a command starts out: the middle of the block that holds it, or
+    /// wherever its player is.
+    fn ground(&self) -> Spot {
+        let mut steps = self.trail.iter().rev();
+        let mut step = steps.next();
+        if let Some(Step::Click(_)) = step {
+            step = steps.next();
+        }
+        match step {
+            Some(Step::Thing(Thing {
+                block: true,
+                at: Some(at),
+                ..
+            })) => Spot::in_block(*at),
+            _ => Spot::Unknown,
+        }
     }
 
     /// A string holding SNBT.
@@ -553,6 +787,8 @@ impl<'a> Visitor<'a> {
                 self.placed(thing, around)?;
             }
         }
+        self.at = None;
+        self.surroundings(root);
         Ok(())
     }
 
@@ -563,7 +799,36 @@ impl<'a> Visitor<'a> {
         if let Some([x, y, z]) = self.at {
             write!(self.key, "{x}_{y}_{z}").expect("writing to a String");
         }
-        self.tree(thing, around, None)
+        self.standing = Some((self.at, String::new()));
+        let result = self.tree(thing, around, None);
+        self.standing = None;
+        result
+    }
+
+    /// The blocks that tell when and how the texts of this chunk are read.
+    fn surroundings(&mut self, root: Tag<'_>) {
+        let signs = self
+            .found
+            .sites
+            .iter()
+            .filter(|site| matches!(site.unit.class, Class::Sign(_)) && site.trail.len() == 1);
+        let mut signs: Vec<[i32; 3]> = signs.filter_map(|site| site.at).collect();
+        signs.dedup();
+        if self.answers.is_some() || (signs.is_empty() && self.found.commands.is_empty()) {
+            return;
+        }
+        let blocks = Blocks::new(root, self.version);
+        for at in signs {
+            if let Cell::Sign(face) = blocks.at(at) {
+                self.found.faces.push((at, face));
+            }
+        }
+        if let Some(first) = self.found.commands.first() {
+            self.found.wired = blocks.wiring(first.at[0] >> 4, first.at[2] >> 4);
+            for command in &mut self.found.commands {
+                command.cell = blocks.at(command.at);
+            }
+        }
     }
 
     pub fn tree<N: Located>(&mut self, node: N, around: Around, id: Option<&str>) -> Parse<()> {
@@ -579,12 +844,30 @@ impl<'a> Visitor<'a> {
     /// Anything the game or a mod keeps: names, signs, books and commands are
     /// told by their keys, and what nests in it is looked through.
     fn compound<N: Located>(&mut self, node: N, around: Around, id: Option<&str>) -> Parse<()> {
-        let [own, shown] = node.fields(["id", "CustomNameVisible"])?;
+        let [own] = node.fields(["id"])?;
         let own = id_of(&own)?;
         let id = own
             .as_deref()
             .or(id)
             .map(|id| id.strip_prefix("minecraft:").unwrap_or(id));
+        if around == Around::Other {
+            return self.members(node, around, id);
+        }
+        let (at, selector) = self.standing.take().unwrap_or_default();
+        let thing = Thing {
+            id: id.map_or(selector, str::to_owned),
+            block: around == Around::Block,
+            at,
+            dimension: super::place::order(&self.trail).and_then(|order| order.dimension.clone()),
+            number: self.next_thing(),
+        };
+        self.step(Step::Thing(thing), |visitor| {
+            visitor.members(node, around, id)
+        })
+    }
+
+    fn members<N: Located>(&mut self, node: N, around: Around, id: Option<&str>) -> Parse<()> {
+        let [shown] = node.fields(["CustomNameVisible"])?;
         let encoded = self.encoded();
         node.members(&mut |key, value| match key {
             "front_text" => self.sign_side(value, id, "front"),
@@ -603,12 +886,13 @@ impl<'a> Visitor<'a> {
             }
             "CustomName" | "custom_name" => {
                 let hidden = match id {
-                    Some("marker" | "interaction" | "area_effect_cloud" | "AreaEffectCloud") => {
-                        true
-                    }
-                    // An armor stand shows its name only when told to; the rest
-                    // of the time commands use it to find the stand.
-                    Some("armor_stand" | "ArmorStand") => !shown.is_some_and(N::is_true),
+                    Some("marker") => true,
+                    // These show their names only when told to; the rest of
+                    // the time commands use them to find the thing.
+                    Some(
+                        "armor_stand" | "ArmorStand" | "area_effect_cloud" | "AreaEffectCloud"
+                        | "interaction",
+                    ) => !shown.is_some_and(N::is_true),
                     _ => false,
                 };
                 let of = if around == Around::Block {
@@ -626,8 +910,33 @@ impl<'a> Visitor<'a> {
                 if matches!(lane, Lane::Signs | Lane::Displays) {
                     self.lane = Lane::Commands;
                 }
+                self.ran = None;
                 let result = self.nested_command(value);
                 self.lane = lane;
+                if let [
+                    Step::Thing(Thing {
+                        block: true,
+                        at: Some(at),
+                        ..
+                    }),
+                ] = self.trail.as_slice()
+                {
+                    let at = *at;
+                    let [auto] = node.fields(["auto"])?;
+                    let says = value.string()?.map(|says| brief(&says, COMMAND_CHARS));
+                    let test = self
+                        .ran
+                        .take()
+                        .filter(|order| order.name.is_empty() && !order.when.is_empty())
+                        .map(|order| (order.when, order.area));
+                    self.found.commands.push(CommandAt {
+                        at,
+                        cell: Cell::Other,
+                        always: auto.is_some_and(N::is_true),
+                        says: says.unwrap_or_default(),
+                        test,
+                    });
+                }
                 result
             }
             "tag" if value.kind() == Kind::Object => self.tag(value, id),
@@ -745,13 +1054,18 @@ impl<'a> Visitor<'a> {
             self.role = Role::Follows;
         }
         let key = format!("{of}.{}", slug(&text));
-        let result = self.component(node, Class::Name, encoded, Lane::Names, &key);
+        let class = Class::Name(Named::of(of));
+        let result = self.component(node, class, encoded, Lane::Names, &key);
         self.role = role;
         result
     }
 
     /// An item's `tag` before Java 1.20.5.
     pub fn tag<N: Located>(&mut self, tag: N, id: Option<&str>) -> Parse<()> {
+        self.of_item(id, |visitor| visitor.read_tag(tag, id))
+    }
+
+    fn read_tag<N: Located>(&mut self, tag: N, id: Option<&str>) -> Parse<()> {
         let id = id.map(|id| id.strip_prefix("minecraft:").unwrap_or(id));
         let [display, title] = tag.fields(["display", "title"])?;
         let mut label = None;
@@ -796,6 +1110,14 @@ impl<'a> Visitor<'a> {
     }
 
     pub fn item_component_list<N: Located>(
+        &mut self,
+        components: &[(String, N)],
+        id: Option<&str>,
+    ) -> Parse<()> {
+        self.of_item(id, |visitor| visitor.read_components(components, id))
+    }
+
+    fn read_components<N: Located>(
         &mut self,
         components: &[(String, N)],
         id: Option<&str>,
@@ -1012,10 +1334,13 @@ impl<'a> Visitor<'a> {
 
     /// A name a selector or a lock compares with; write it like the rest.
     fn wanted<N: Located>(&mut self, node: N, name: String, writable: bool) {
-        if writable && let Some(chosen) = self.answers.and_then(|answers| answers.name(&name)) {
+        let answers = self.answers.filter(|_| writable);
+        if let Some(chosen) = answers.and_then(|answers| answers.name(&name, Named::Entity)) {
             node.replace(&mut self.edits, chosen, self.escapes);
             if std::mem::take(&mut self.edits.refused) {
-                self.found.refused.push(Unit::of(Class::Name, &name));
+                self.found
+                    .refused
+                    .push(Unit::of(Class::Name(Named::Entity), &name));
             }
         }
         self.found.wanted.push((name, writable));
@@ -1047,6 +1372,7 @@ impl<'a> Visitor<'a> {
             || options.iter().any(|option| {
                 matches!(option.trim().text, "type=player" | "type=minecraft:player")
             });
+        let mut ranges = HashMap::new();
         for option in options {
             let Some(equals) = option.text.find('=') else {
                 continue;
@@ -1058,14 +1384,48 @@ impl<'a> Visitor<'a> {
             }
             match key {
                 "name" if !players => self.wanted_name(operand)?,
+                "distance" | "x" | "y" | "z" | "dx" | "dy" | "dz" | "r" => {
+                    ranges.insert(key.to_owned(), operand.text.to_owned());
+                }
                 "nbt" => {
                     let value = operand.value(value::parse_command(operand.text, operand.at)?);
-                    self.comparing(|visitor| visitor.tree(value, Around::Entity, None))?;
+                    let standing = self.standing.take();
+                    let read = self.comparing(|visitor| visitor.tree(value, Around::Entity, None));
+                    self.standing = standing;
+                    read?;
                 }
                 _ => {}
             }
         }
+        if players {
+            self.area = self.searched(&ranges);
+        }
         Ok(())
+    }
+
+    /// The box a selector's ranges leave, when they start somewhere known.
+    fn searched(&self, ranges: &HashMap<String, String>) -> Option<Cuboid> {
+        let number = |key: &str| ranges.get(key).map(|value| value.parse::<f64>().ok());
+        let own = match super::place::order(&self.trail)?.spot {
+            Spot::At(at) => at.map(Some),
+            Spot::Unknown => [None; 3],
+        };
+        let mut corner = [0.0; 3];
+        for (axis, key) in ["x", "y", "z"].into_iter().enumerate() {
+            corner[axis] = number(key).unwrap_or(own[axis])?;
+        }
+        let size = ["dx", "dy", "dz"].map(number);
+        if size.iter().any(Option::is_some) {
+            let size = size.map(|size| size.unwrap_or(Some(0.0)));
+            return Some(Cuboid::along(corner, [size[0]?, size[1]?, size[2]?]));
+        }
+        // `..5`, `2..5`, and before Java 1.13 `r=5`.
+        let reach = match (ranges.get("distance"), ranges.get("r")) {
+            (Some(range), _) => range.rsplit("..").next()?.parse().ok()?,
+            (None, Some(range)) => range.parse().ok()?,
+            _ => return None,
+        };
+        (reach < 512.0).then(|| Cuboid::around(corner, reach))
     }
 
     fn wanted_name(&mut self, operand: Text<'_>) -> Parse<()> {
@@ -1081,7 +1441,8 @@ impl<'a> Visitor<'a> {
             return Ok(());
         }
         let name = operand.text.to_owned();
-        if writable && let Some(chosen) = self.answers.and_then(|answers| answers.name(&name)) {
+        let answers = self.answers.filter(|_| writable);
+        if let Some(chosen) = answers.and_then(|answers| answers.name(&name, Named::Entity)) {
             let bare = chosen
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'));
@@ -1109,9 +1470,11 @@ impl<'a> Visitor<'a> {
                     let text = text.into_owned();
                     let plain = self.plain_text(node, true)?;
                     if plain != text {
-                        self.found.strays.push(plain);
+                        let lost = self.lost(&plain);
+                        self.found.strays.push(lost);
                     }
-                    self.found.strays.push(text);
+                    let lost = self.lost(&text);
+                    self.found.strays.push(lost);
                 }
                 Ok(())
             }
@@ -1125,28 +1488,16 @@ impl<'a> Visitor<'a> {
 
     // --- command storage ------------------------------------------------------
 
-    /// What a map keeps in command storage: items and components are what
-    /// they are anywhere, and a plain string could be an ID.
-    pub fn stored<N: Located>(&mut self, node: N) -> Parse<()> {
+    /// What a map keeps in command storage at `slot`: items and components
+    /// are what they are anywhere, and a plain string could be an ID.
+    pub fn stored<N: Located>(&mut self, node: N, slot: &Slot) -> Parse<()> {
         match node.kind() {
-            Kind::String => {
-                let text = node
-                    .string()?
-                    .map(|text| text.into_owned())
-                    .unwrap_or_default();
-                let component = text.trim_start().starts_with(['{', '['])
-                    && Read::of(&text, true) == Read::Json;
-                if component {
-                    self.loose(node)
-                } else {
-                    self.strays(node)
-                }
-            }
+            Kind::String => self.kept(node, slot),
             Kind::List => self.nested(|visitor| {
                 let mut index = 0;
                 node.items(&mut |item| {
                     index += 1;
-                    visitor.within(&format!("{index}"), |visitor| visitor.stored(item))
+                    visitor.within(&format!("{index}"), |visitor| visitor.stored(item, slot))
                 })
             }),
             Kind::Object => {
@@ -1160,11 +1511,112 @@ impl<'a> Visitor<'a> {
                 }
                 self.nested(|visitor| {
                     node.members(&mut |key, value| {
-                        visitor.within(&slug(key), |visitor| visitor.stored(value))
+                        let slot = slot.member(key);
+                        visitor.within(&slug(key), |visitor| visitor.stored(value, &slot))
                     })
                 })
             }
             Kind::Other => Ok(()),
+        }
+    }
+
+    /// A file of command storage: its contents by the rest of their IDs.
+    pub fn storage_file(&mut self, namespace: &str, contents: Tag<'_>) -> Parse<()> {
+        self.nested(|visitor| {
+            contents.members(&mut |name, value| {
+                let slot = Slot::stored(&format!("{namespace}:{name}"), "");
+                visitor.within(&slug(name), |visitor| visitor.stored(value, &slot))
+            })
+        })
+    }
+
+    /// The arguments a command gives the function `id`.
+    pub fn given<N: Located>(&mut self, id: Option<&str>, node: N) -> Parse<()> {
+        let Some(function) = id.filter(|id| !id.starts_with('#')) else {
+            return self.strays(node);
+        };
+        self.nested(|visitor| {
+            node.members(&mut |name, value| {
+                if value.kind() != Kind::String {
+                    return visitor.strays(value);
+                }
+                let slot = Slot::Argument {
+                    function: function.to_owned(),
+                    name: name.to_owned(),
+                };
+                visitor.within(&slug(name), |visitor| visitor.kept(value, &slot))
+            })
+        })
+    }
+
+    /// A string a map keeps for later: a component, or words that may be
+    /// anything.
+    fn kept<N: Located>(&mut self, node: N, slot: &Slot) -> Parse<()> {
+        let Some(text) = node.string()?.map(|text| text.into_owned()) else {
+            return Ok(());
+        };
+        if text.trim_start().starts_with(['{', '[', '"']) && Read::of(&text, true) == Read::Json {
+            return self.loose(node);
+        }
+        if let Some(function) = &self.function {
+            for name in arguments(&text) {
+                let own = Slot::Argument {
+                    function: function.clone(),
+                    name: name.to_owned(),
+                };
+                self.found.uses.push((own, Use::To(slot.clone())));
+                self.handed_on.push(name.to_owned());
+            }
+        }
+        let role = std::mem::replace(&mut self.role, Role::Kept);
+        self.slot = Some(slot.clone());
+        let result = self.string(node, Class::Kept, self.lane, "words");
+        self.slot = None;
+        self.role = role;
+        result
+    }
+
+    /// Line `number` of a function.
+    pub fn function_line(&mut self, number: u32, line: Text<'_>) {
+        self.printed.clear();
+        self.handed_on.clear();
+        self.step(Step::Line(number), |visitor| visitor.command(line));
+        if line.text.starts_with('$') {
+            self.macro_line(line.text);
+        }
+    }
+
+    /// What a macro line does with the arguments of its function.
+    fn macro_line(&mut self, line: &str) {
+        let Some(function) = self.function.clone() else {
+            return;
+        };
+        let mut left: HashMap<&str, (usize, bool)> = HashMap::new();
+        for name in arguments(line) {
+            left.entry(name).or_default().0 += 1;
+        }
+        for name in std::mem::take(&mut self.printed) {
+            if let Some((count, shown)) = left.get_mut(name.as_str()) {
+                *count = count.saturating_sub(1);
+                *shown = true;
+            }
+        }
+        for name in std::mem::take(&mut self.handed_on) {
+            if let Some((count, _)) = left.get_mut(name.as_str()) {
+                *count = count.saturating_sub(1);
+            }
+        }
+        for (name, (count, shown)) in left {
+            let slot = Slot::Argument {
+                function: function.clone(),
+                name: name.to_owned(),
+            };
+            if shown {
+                self.found.uses.push((slot.clone(), Use::Words));
+            }
+            if count > 0 {
+                self.found.uses.push((slot, Use::Other));
+            }
         }
     }
 
@@ -1186,7 +1638,7 @@ impl<'a> Visitor<'a> {
     /// What an item's lore and pages are called by follows its name.
     pub fn loot<N: Located>(&mut self, node: N) -> Parse<()> {
         let key = self.key.clone();
-        let result = self.loot_entry(node);
+        let result = self.of_item(None, |visitor| visitor.loot_entry(node));
         self.key = key;
         result
     }
@@ -1200,19 +1652,25 @@ impl<'a> Visitor<'a> {
                     visitor.loot_function(node, &function)?;
                 } else if let Some(name) = id_of(&name)? {
                     visitor.key = slug(name.rsplit(['/', ':']).next().unwrap_or(&name));
+                    return visitor.of_item(Some(&name), |visitor| visitor.loot_members(node));
                 }
-                node.members(&mut |key, value| match key {
-                    "pools" | "entries" | "children" | "functions" | "modifier" | "on_pass"
-                    | "on_fail" => visitor.loot_entry(value),
-                    "value" if value.kind() == Kind::Object => visitor.loot_entry(value),
-                    "conditions" | "condition" | "predicate" | "item_filter" => {
-                        visitor.comparing(|visitor| visitor.predicate(value))
-                    }
-                    _ => Ok(()),
-                })
+                visitor.loot_members(node)
             }),
             _ => Ok(()),
         }
+    }
+
+    fn loot_members<N: Located>(&mut self, node: N) -> Parse<()> {
+        node.members(&mut |key, value| match key {
+            "pools" | "entries" | "children" | "functions" | "modifier" | "on_pass" | "on_fail" => {
+                self.loot_entry(value)
+            }
+            "value" if value.kind() == Kind::Object => self.loot_entry(value),
+            "conditions" | "condition" | "predicate" | "item_filter" => {
+                self.comparing(|visitor| visitor.predicate(value))
+            }
+            _ => Ok(()),
+        })
     }
 
     fn loot_function<N: Located>(&mut self, node: N, function: &str) -> Parse<()> {
@@ -1230,7 +1688,7 @@ impl<'a> Visitor<'a> {
                     self.key = slug(&text);
                 }
                 let key = format!("item.{}", slug(&text));
-                self.component(name, Class::Name, false, Lane::Names, &key)
+                self.component(name, Class::Name(Named::Item), false, Lane::Names, &key)
             }
             ("set_lore", _, Some(lore), _) => {
                 let label = self.key.clone();
@@ -1381,6 +1839,13 @@ fn json<'t>(document: Text<'t>) -> Parse<value::Value<'t>> {
         .or_else(|_| value::parse_command(document.text, document.at))
 }
 
+/// The names of the arguments a macro puts into `text`: `$(name)`.
+pub(super) fn arguments(text: &str) -> impl Iterator<Item = &str> {
+    text.split("$(")
+        .skip(1)
+        .filter_map(|rest| Some(rest.split_once(')')?.0))
+}
+
 fn id_of<N: Located>(id: &Option<N>) -> Parse<Option<String>> {
     Ok(match id {
         Some(id) => id.string()?.map(|id| id.into_owned()),
@@ -1461,17 +1926,38 @@ impl Visitor<'_> {
             self.found.wanted.len(),
             self.found.strays.len(),
         );
+        let (uses, starts, way) = (
+            self.found.uses.len(),
+            self.found.starts.len(),
+            self.trail.len(),
+        );
         let key = self.key.clone();
         let state = (self.role, self.compared, self.escapes, self.depth);
+        let around = (
+            self.standing.take(),
+            std::mem::take(&mut self.stores_success),
+        );
+        let order = Order::new(self.ground());
+        self.trail.push(Step::Order(Box::new(order)));
+        self.shared = None;
         if self.run(document).is_err() {
             self.edits.back_to(mark);
             self.found.sites.truncate(sites);
             self.found.wanted.truncate(wanted);
             self.found.strays.truncate(strays);
+            self.found.uses.truncate(uses);
+            self.found.starts.truncate(starts);
             (self.role, self.compared, self.escapes, self.depth) = state;
             self.key = key;
-            self.found.unread.push(document.text.to_owned());
+            self.trail.truncate(way + 1);
+            self.unread(document.text);
         }
+        self.ran = match self.trail.pop() {
+            Some(Step::Order(order)) => Some(order),
+            _ => None,
+        };
+        self.shared = None;
+        (self.standing, self.stores_success) = around;
     }
 
     /// A component as a command takes it.
@@ -1496,7 +1982,7 @@ impl Visitor<'_> {
             let end = until(bytes, start, b" \t").unwrap_or(start + 1);
             let selector = &document.text[start..end];
             if selector.contains("name") || selector.contains("nbt") {
-                self.found.unread.push(selector.to_owned());
+                self.unread(selector);
             }
             from = end.max(start + 1);
         }
@@ -1514,7 +2000,7 @@ impl Visitor<'_> {
     /// Text a command takes as it stands, to the end of the line.
     fn raw_text(&mut self, document: Text<'_>, class: Class, key: &str) {
         let unit = Unit::of(class, document.text);
-        if let Some(answer) = self.unit(&unit, self.lane, key)
+        if let Some(answer) = self.unit(&unit, self.lane, key, None)
             && let Some(Some(chosen)) = answer[0].first()
         {
             if chosen.contains(char::is_control) || chosen.ends_with('\\') {

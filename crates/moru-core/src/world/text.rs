@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use super::sentence::Part;
+use super::visit::SiteId;
 use crate::glossary::miner::name_key_prefix;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -20,12 +21,36 @@ pub(super) enum Class {
     /// What a team puts around its members' names before Java 1.13.
     Affix,
     /// What an item, an entity or a container is called.
-    Name,
+    Name(Named),
     Lore,
     /// Any other component: messages, titles, displays.
     Text,
     /// The rest of a command's line, as chat prints it.
     Chat,
+    /// Words a map puts into a text later, with quotes around them that they
+    /// must not end.
+    Kept,
+}
+
+/// What has a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Named {
+    Item,
+    Entity,
+    Container,
+}
+
+impl Named {
+    pub const ALL: [Named; 3] = [Named::Item, Named::Entity, Named::Container];
+
+    /// By the first part of the name's key.
+    pub fn of(kind: &str) -> Self {
+        match kind {
+            "item" => Named::Item,
+            "container" => Named::Container,
+            _ => Named::Entity,
+        }
+    }
 }
 
 /// What is said in one place: the pieces of its components, one list per
@@ -97,29 +122,43 @@ pub(super) type Answer = Vec<Vec<Option<String>>>;
 /// The translations to put into a copy.
 #[derive(Default)]
 pub(super) struct Answers {
-    pub names: HashMap<String, String>,
-    pub units: HashMap<Unit, Answer>,
+    /// By what has the name, in the order of [`Named`].
+    pub names: HashMap<String, [Option<String>; 3]>,
+    /// The same words can have another translation where they mean something
+    /// else: one answer for each group of places.
+    pub units: HashMap<Unit, Vec<Option<Answer>>>,
+    /// The group of a place that is not in the first one.
+    pub groups: HashMap<SiteId, usize>,
 }
 
 impl Answers {
-    pub fn name(&self, name: &str) -> Option<&str> {
-        self.names.get(name).map(String::as_str)
+    pub fn name(&self, name: &str, of: Named) -> Option<&str> {
+        self.names.get(name)?[of as usize].as_deref()
     }
 
     /// `loose`: a component that may be anything's name takes the name's
     /// translation.
-    pub fn of(&self, unit: &Unit, loose: bool) -> Option<Answer> {
-        if (loose || unit.class == Class::Name)
+    pub fn of(&self, unit: &Unit, place: SiteId, loose: bool) -> Option<Answer> {
+        let named = match unit.class {
+            Class::Name(of) => Some(of),
+            _ => loose.then_some(Named::Item),
+        };
+        if let Some(of) = named
             && let Some((line, index)) = unit.only()
             && let Some(name) = unit.lines[line][index]
                 .text()
-                .and_then(|name| self.name(name))
+                .and_then(|name| self.name(name, of))
         {
             let mut answer = unit.kept();
             answer[line][index] = Some(name.to_owned());
             return Some(answer);
         }
-        self.units.get(unit).cloned()
+        let answers = self.units.get(unit)?;
+        let group = match answers.len() {
+            1 => 0,
+            _ => self.groups.get(&place).copied().unwrap_or(0),
+        };
+        answers.get(group)?.clone()
     }
 }
 
@@ -294,7 +333,7 @@ pub(super) fn width(text: &str) -> u32 {
 }
 
 /// Han and kana run on without spaces, so a line may end after any of them.
-fn unspaced(c: char) -> bool {
+pub(super) fn unspaced(c: char) -> bool {
     matches!(c, '\u{2e80}'..='\u{a4cf}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}')
 }
 
@@ -646,11 +685,13 @@ pub(super) fn check(class: Class, source: &str, text: &str) -> Option<Refusal> {
             length,
             limit: AFFIX_UNITS,
         }),
-        Class::Title | Class::Affix | Class::Name | Class::Chat | Class::Lore
+        Class::Title | Class::Affix | Class::Name(_) | Class::Chat | Class::Lore | Class::Kept
             if text.contains('\n') && !source.contains('\n') =>
         {
             Some(Refusal::LineBreak)
         }
+        // A macro puts it into a string as it is, where that is an escape.
+        Class::Kept if text.contains('\\') && !source.contains('\\') => Some(Refusal::ReadsAsCode),
         Class::Lore if source.contains('\n') && !same_lines(source, text) => {
             Some(Refusal::Lines(source.split('\n').count()))
         }

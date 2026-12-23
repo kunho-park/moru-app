@@ -8,11 +8,11 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand};
 use indexmap::IndexMap;
 use moru_core::glossary::community::{self, HttpReply, MAX_SNAPSHOT_BYTES, SnapshotHttp};
-use moru_core::glossary::filter::render_terms;
 use moru_core::glossary::harvest::{build_term_rules, collect_translated_terms};
 use moru_core::glossary::miner::{DEFAULT_MAX_TERMS, DEFAULT_MIN_COUNT, mine_candidates};
 use moru_core::glossary::{GlossaryStore, LangPair, TermOrigin, TermRule};
 use moru_core::tm::{self, Tm};
+use moru_translate::prompt::Name;
 use serde_json::json;
 
 use crate::print_json;
@@ -367,7 +367,15 @@ fn select(
     if json {
         print_json(&json!(picked));
     } else {
-        println!("{}", render_terms(&picked));
+        let names: Vec<Name<'_>> = picked
+            .iter()
+            .map(|rule| Name {
+                rule,
+                kind: None,
+                sure: true,
+            })
+            .collect();
+        print!("{}", moru_translate::prompt::names(&names));
     }
     Ok(ExitCode::SUCCESS)
 }

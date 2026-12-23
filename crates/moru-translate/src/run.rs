@@ -24,7 +24,7 @@ use moru_core::scene::Scene;
 use moru_core::tm::Tm;
 use serde_json::json;
 
-use crate::brief::Brief;
+use crate::brief::{self, Brief, BriefRun};
 use crate::context;
 use crate::finish::{self, Finishing};
 use crate::job::{
@@ -172,6 +172,7 @@ pub async fn run_job_with_terms(
     let source = Source {
         files: run.files,
         scenes: &[],
+        pack: None,
         again: false,
         words: Words::Ready {
             terms: run.terms,
@@ -338,6 +339,7 @@ pub async fn run_whole_job(
     let source = Source {
         files: run.files,
         scenes: run.scenes,
+        pack: run.pack,
         again: run.again,
         words: Words::Job {
             glossary: run.glossary,
@@ -364,6 +366,7 @@ pub fn checkpoint_header(record: &JobRecord) -> serde_json::Value {
 struct Source<'a> {
     files: &'a [LaneFile],
     scenes: &'a [Scene],
+    pack: Option<&'a PackFacts>,
     again: bool,
     words: Words<'a>,
 }
@@ -608,6 +611,7 @@ impl Stages<'_> {
         let Source {
             files,
             scenes,
+            pack,
             words,
             ..
         } = source;
@@ -630,6 +634,19 @@ impl Stages<'_> {
             (true, Some(_)) => Before::Whole,
         };
         let stopped = |stop| self.stopped(stop, before);
+        // A row an earlier version keeps counts as installed: its names bind
+        // the new rows, and nothing about it is asked again.
+        let installed = previous
+            .as_ref()
+            .filter(|previous| previous.reused() > 0)
+            .map(|previous| previous.as_installed(files));
+        let open = installed.as_deref().unwrap_or(files);
+        let scenes = context::scenes(files, scenes);
+        let wanted = settled.is_none() && matches!(words, Words::Job { .. });
+        let brief = match self.brief(open, &scenes, pack, wanted).await {
+            Ok(brief) => brief,
+            Err(pause) => return Ok(stopped(self.paused(pause))),
+        };
         let (glossary, keyed);
         let mut keeps = None;
         let (terms, memory): (&dyn TermSource, Option<&TmMemory>) = match words {
@@ -644,11 +661,11 @@ impl Stages<'_> {
                     JobGlossary::Fresh { terms, .. }
                         if self.job.record.options.curate_terms && settled.is_none() =>
                     {
-                        let curated =
-                            match self.curate(terms, files, previous.as_ref(), store).await? {
-                                Ok(curated) => curated,
-                                Err(stop) => return Ok(stopped(stop)),
-                            };
+                        let brief = brief.as_ref();
+                        let curated = match self.curate(terms, open, &scenes, brief, store).await? {
+                            Ok(curated) => curated,
+                            Err(stop) => return Ok(stopped(stop)),
+                        };
                         // The journal has its decisions now.
                         replayed = self.replay()?;
                         curated
@@ -689,8 +706,16 @@ impl Stages<'_> {
         let outcome = match settled {
             Some(outcome) => outcome,
             None => {
-                self.translate(files, terms, memory, previous.as_ref(), &state, counted)
-                    .await?
+                self.translate(
+                    files,
+                    &scenes,
+                    brief.as_ref(),
+                    terms,
+                    memory,
+                    previous.as_ref(),
+                    &state,
+                )
+                .await?
             }
         };
         if outcome.stop != Stop::Completed {
@@ -702,13 +727,12 @@ impl Stages<'_> {
         }
         let depth = self.job.record.options.review;
         let review = finish::Review::of(depth, state, translated, self.again);
-        let scenes = context::scenes(files, scenes);
         let reviewer = self.crew.reviewer.unwrap_or(self.crew.translator);
         let finishing = Finishing {
             job: &self.job,
             files,
             scenes: &scenes,
-            brief: brief_text(&self.job),
+            brief: brief.map(|brief| brief.text()),
             terms,
             memory,
             store: keeps,
@@ -743,26 +767,49 @@ impl Stages<'_> {
         })
     }
 
+    /// The brief of an earlier run, or, when `wanted`, a new one. One that
+    /// can't be read is none.
+    async fn brief(
+        &self,
+        files: &[LaneFile],
+        scenes: &[Scene],
+        pack: Option<&PackFacts>,
+        wanted: bool,
+    ) -> Result<Option<Brief>, Pause> {
+        let saved = Brief::load(&self.job).ok().flatten();
+        if saved.is_some() || !wanted {
+            return Ok(saved);
+        }
+        let run = BriefRun {
+            files,
+            scenes,
+            pack,
+            model: self.crew.terms.unwrap_or(self.crew.translator),
+            control: self.control,
+            events: self.events,
+            transport: &self.transport,
+        };
+        brief::write(&self.job, run).await
+    }
+
     /// Curate a fresh job's vocabulary: the rules it adds to the glossary,
     /// or why the run stops.
     async fn curate(
         &self,
         base: &RunGlossary,
         files: &[LaneFile],
-        previous: Option<&Previous>,
+        scenes: &[Scene],
+        brief: Option<&Brief>,
         store: Option<&GlossaryStore>,
     ) -> Result<Result<Vec<TermRule>, Stop>, JobError> {
-        // A row an earlier version keeps counts as installed: its names bind
-        // the new rows, and it is not settled again.
-        let installed = previous
-            .filter(|previous| previous.reused() > 0)
-            .map(|previous| previous.as_installed(files));
         let mut job = self.job.handle();
         let curation = curate_job(
             &mut job,
             base,
             CurateRun {
-                files: installed.as_deref().unwrap_or(files),
+                files,
+                scenes,
+                brief,
                 model: self.crew.terms.unwrap_or(self.crew.translator),
                 control: self.control,
                 events: self.events,
@@ -780,15 +827,17 @@ impl Stages<'_> {
         })
     }
 
-    /// Translate what is left. `counted` is the run's meter so far.
+    /// Translate what is left.
+    #[allow(clippy::too_many_arguments)]
     async fn translate(
         &self,
         files: &[LaneFile],
+        scenes: &[Scene],
+        brief: Option<&Brief>,
         terms: &dyn TermSource,
         memory: Option<&TmMemory>,
         previous: Option<&Previous>,
         state: &CheckpointState,
-        counted: UsageTotals,
     ) -> Result<LaneOutcome, JobError> {
         let control = self.control;
         let job = &self.job;
@@ -815,8 +864,10 @@ impl Stages<'_> {
             Some(&job.checkpoint),
             Some(state),
         )
+        .with_scenes(scenes)
+        .with_brief(brief)
         .with_terms(self.crew.terms, Some(&log))
-        .with_spent(counted.since(&self.before))
+        .with_spent(control.meter().totals().since(&self.before))
         .with_previous(previous)
         .with_held(Some(&held));
         let outcome = {
@@ -837,7 +888,7 @@ impl Stages<'_> {
         // A try that got nothing leaves the last result standing.
         let settled = outcome.stop == Stop::Completed;
         if settled || (outcome.has_result() && !control.is_trying()) {
-            result::write(job, &outcome, lane.artifact())?;
+            result::write(job, &outcome)?;
         }
         Ok(outcome)
     }
@@ -847,7 +898,10 @@ impl Stages<'_> {
         if self.control.is_cancelled() {
             return Stop::Cancelled;
         }
-        let pause = by_hand();
+        self.paused(by_hand())
+    }
+
+    fn paused(&self, pause: Pause) -> Stop {
         (self.events)(&LaneEvent::Paused {
             pause: pause.clone(),
         });
@@ -867,19 +921,6 @@ impl Stages<'_> {
             counted: UsageTotals::default(),
         }
     }
-}
-
-/// The job's brief as its reviewers get it. One that can't be read is none.
-fn brief_text(job: &JobDir) -> Option<String> {
-    let brief = Brief::load(job).ok().flatten()?;
-    let mut text = brief.about;
-    for voice in brief.voices {
-        text.push_str(&format!("\n{}: {}", voice.who, voice.how));
-    }
-    for rule in brief.rules {
-        text.push_str(&format!("\n- {rule}"));
-    }
-    Some(text)
 }
 
 fn preparing(phase: &'static str) -> LaneEvent {
@@ -919,11 +960,6 @@ impl<'a> Told<'a> {
                 self.requests.fetch_max(*request_id, Ordering::Relaxed);
                 None
             }
-            LaneEvent::Preparing {
-                phase: "terms",
-                done: Some(done),
-                total: Some(total),
-            } => Some((Stage::Terms, *done, *total)),
             LaneEvent::Progress { file, done, .. } => {
                 let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
                 lines.done.insert(file.clone(), *done);

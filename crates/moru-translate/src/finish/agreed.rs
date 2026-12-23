@@ -37,19 +37,19 @@ impl<'a> Agreed<'a> {
         }
     }
 
-    /// The rules a row's source text mentions.
-    pub fn rules(&self, key: &str, source: &str) -> Vec<TermRule> {
-        let row = || std::iter::once((key, source));
+    /// The rules the rows `texts` (`key, source`) mention.
+    pub fn rules(&self, texts: &[(&str, &str)]) -> Vec<TermRule> {
+        let rows = || texts.iter().copied();
         let mut rules = match self.glossary {
-            Some(glossary) => glossary.select(row()),
+            Some(glossary) => glossary.select(rows()),
             None => Vec::new(),
         };
         rules.retain(|rule| !self.decided.supersedes(rule));
-        rules.extend(self.names.select(row()));
-        rules.extend(self.labels.terms(row()));
+        rules.extend(self.names.select(rows()));
+        rules.extend(self.labels.terms(rows()));
         rules.extend(
             self.decided
-                .select(row(), || false)
+                .select(rows(), || false)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|rule| self.decided.prompts(rule)),
@@ -61,40 +61,47 @@ impl<'a> Agreed<'a> {
         &self.labels
     }
 
-    /// Whether what `name` is called at `key` is settled by someone else: the
+    /// What `name` is called at `key` when someone else settles that: the
     /// person, everybody who shares a glossary, the game for its own things,
     /// or a mod that came translated.
-    pub fn is_fixed(&self, key: &str, name: &str) -> bool {
-        self.glossary
-            .and_then(|glossary| covering_rule(glossary, key, name))
-            .is_some_and(|rule| match rule.origin {
-                TermOrigin::Extracted => rule.from_mod,
-                TermOrigin::Vanilla => {
-                    vanilla::game(self.source_locale).is_some_and(|game| game.defines(key))
-                }
-                _ => true,
-            })
+    pub fn fixed(&self, key: &str, name: &str) -> Option<String> {
+        let rule = covering_rule(self.glossary?, key, name)?;
+        let theirs = match rule.origin {
+            TermOrigin::Extracted => rule.from_mod,
+            TermOrigin::Vanilla => {
+                vanilla::game(self.source_locale).is_some_and(|game| game.defines(key))
+            }
+            _ => true,
+        };
+        theirs.then_some(rule.target)
     }
 
-    /// What this job itself calls `name` so far, if it settled that before.
-    pub fn settled(&self, key: &str, name: &str) -> Option<String> {
-        if let Some(entry) = self
-            .ledger
-            .get(name, &[])
-            .filter(|entry| entry.origin != LedgerOrigin::Rule)
-        {
-            return Some(entry.target().to_owned());
+    /// What this job itself settled that `name` is called at `key`: nothing,
+    /// one name, or one for each meaning it has.
+    pub fn settled(&self, key: &str, name: &str) -> Vec<String> {
+        let wanted = name.to_lowercase();
+        let mut settled: Vec<String> = Vec::new();
+        let decided = self.decided.select([(key, name)], || false);
+        for rule in decided.unwrap_or_default() {
+            if rule.source.to_lowercase() == wanted && !settled.contains(&rule.target) {
+                settled.push(rule.target);
+            }
         }
-        covering_rule(self.glossary?, key, name)
-            .filter(|rule| rule.origin == TermOrigin::Extracted && !rule.from_mod)
-            .map(|rule| rule.target)
+        if settled.is_empty() {
+            let covering = self
+                .glossary
+                .and_then(|glossary| covering_rule(glossary, key, name));
+            let own = covering
+                .filter(|rule| rule.origin == TermOrigin::Extracted && !rule.from_mod)
+                .map(|rule| rule.target);
+            settled.extend(own);
+        }
+        settled
     }
 
-    /// The name a decision of the ledger gave the thing `name` is, both as
-    /// they are spelled.
-    pub fn decided(&self, name: &str) -> Option<(String, String)> {
-        let entry = self.ledger.get(name, &[])?;
-        Some((entry.source.clone(), entry.target().to_owned()))
+    /// The name a decision of the ledger gave the thing `name` is in `scope`.
+    pub fn decided(&self, name: &str, scope: &[String]) -> Option<&LedgerEntry> {
+        self.ledger.get(name, scope)
     }
 
     /// What the job's saved glossary called `name` before any decision since.
@@ -102,16 +109,17 @@ impl<'a> Agreed<'a> {
         covering_rule(self.glossary?, "", name).map(|rule| rule.target)
     }
 
-    /// Every name some rule or decision covers, in lower case.
+    /// Every name a rule or decision covers wherever it stands, in lower
+    /// case.
     pub fn covered(&self) -> HashSet<String> {
         let rules = self.glossary.map_or(&[][..], StaticTerms::rules);
-        let mut covered: HashSet<String> = rules
+        let decided = self.ledger.rules();
+        rules
             .iter()
+            .chain(&decided)
             .filter(|rule| rule.key_scope.is_empty())
             .flat_map(|rule| rule.surfaces().into_iter().map(str::to_lowercase))
-            .collect();
-        covered.extend(self.decided.surfaces().cloned());
-        covered
+            .collect()
     }
 
     /// Hold everything to what the job's own rows call their things.
@@ -119,13 +127,13 @@ impl<'a> Agreed<'a> {
         self.names = StaticTerms::new(names);
     }
 
-    /// Decide what `name` is called from here on.
-    pub fn decide(&mut self, name: &str, rendering: &str) -> LedgerEntry {
+    /// Decide what `name` is called in `scope` from here on.
+    pub fn decide(&mut self, name: &str, scope: &[String], rendering: &str) -> LedgerEntry {
         let keeps = name.eq_ignore_ascii_case(rendering);
         self.ledger.decide(
             name,
             (!keeps).then(|| rendering.to_owned()),
-            &[],
+            scope,
             LedgerOrigin::Answer,
         )
     }

@@ -84,9 +84,12 @@ impl TermSource for RunGlossary {
     }
 }
 
-/// The run glossary's fingerprint, the memory's `glossary_version` (v1's
-/// formula): a glossary change invalidates the machine rows written under
-/// the old one.
+/// Changes when rows are translated in another way, so that nobody gets a
+/// text back that today's prompts and checks would not have made.
+const TRANSLATED_BY: &str = "scenes 1";
+
+/// The run glossary's fingerprint, the memory's `glossary_version`: a
+/// glossary change invalidates the machine rows written under the old one.
 pub fn glossary_version(rules: &[TermRule]) -> String {
     glossary_version_controlled(rules, || false).expect("not stopped")
 }
@@ -107,10 +110,15 @@ fn glossary_version_controlled(rules: &[TermRule], stop: impl Fn() -> bool) -> O
         line.push_str(&rule.key_scope.join(","));
         line.push('=');
         line.push_str(&rule.target);
+        if let Some(note) = &rule.note {
+            line.push('#');
+            line.push_str(note);
+        }
         lines.push(line);
     }
     lines.sort_unstable();
     let mut digest = Sha256::new();
+    digest.update(TRANSLATED_BY);
     for (i, line) in lines.iter().enumerate() {
         if stop() {
             return None;

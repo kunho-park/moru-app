@@ -1179,10 +1179,10 @@ pub struct LedgerRecord {
     pub call: LedgerCall,
     #[serde(default)]
     pub entries: Vec<LedgerEntry>,
-    /// The names a [`LedgerCall::Review`] was asked about, those it left as
-    /// they were included.
+    /// The names a [`LedgerCall::Review`] was asked about, each with the kind
+    /// of thing it names, those it left as they were included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub asked: Vec<String>,
+    pub asked: Vec<(String, String)>,
 }
 
 /// A `curated` record: one finished chunk of a curation still under way.
@@ -1539,7 +1539,7 @@ impl Checkpoint {
     pub(crate) fn record_names(
         &self,
         pair: &LangPair,
-        asked: &[String],
+        asked: &[(String, String)],
         entries: &[LedgerEntry],
     ) -> io::Result<()> {
         self.append(Self::record(

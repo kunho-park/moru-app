@@ -20,6 +20,7 @@ pub mod quality;
 pub mod raster;
 pub mod scanner;
 pub mod scene;
+mod script;
 mod structured;
 pub mod text;
 pub mod tm;

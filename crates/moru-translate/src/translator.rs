@@ -1,13 +1,14 @@
-//! One batch through the model: translate, then repair what the
-//! deterministic checks reject (v1's `BatchTranslator`).
+//! One batch through the model: translate, then repair what the checks
+//! refuse.
 //!
-//! Missing keys are asked again together; entries whose placeholders broke
-//! are refined one by one with the checker's errors, up to `max_refine`
-//! passes. A refine result is kept only when it improves the entry. In slow
-//! mode a pass's calls go out at once, as one round of a remote batch. A
-//! repair call that never went out because the job stopped admitting calls
+//! A repair is one call for every row of the batch that needs it: those that
+//! were not answered, those that lost a token or that their file's writer
+//! refuses, and, once, those that the rules of [`moru_core::quality`] find
+//! fault with. A new answer is kept unless it is worse than the one before.
+//! A repair call that never went out because the job stopped admitting calls
 //! ends the repairs: the answers so far are kept, the rest stay failing.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use indexmap::IndexMap;
@@ -21,7 +22,7 @@ use crate::lane::{
 };
 use crate::limits::{self, Limit};
 use crate::model::{self, BoxFuture, TranslationModel};
-use crate::prompt::{self, Prompts, RefineInputs, TranslateInputs};
+use crate::prompt::{self, Ask, Messages, Prompts, Row};
 
 /// Why a model call gave no usable answer.
 #[derive(Debug, Clone, PartialEq)]
@@ -133,8 +134,40 @@ pub fn classify(message: &AssistantMessage) -> CallError {
     })
 }
 
-/// Translations and the keys still failing, with their errors.
-pub type BatchAnswer = (IndexMap<String, String>, IndexMap<String, Vec<String>>);
+/// What a call and its repairs came to, by row number.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchAnswer {
+    pub translations: IndexMap<String, String>,
+    /// The rows that cannot be used, with why; one without a translation
+    /// was never answered.
+    pub failed: IndexMap<String, Vec<String>>,
+    /// Rows that were asked for once more for having come back as they were.
+    pub retried: HashSet<String>,
+}
+
+/// What is wrong with an answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Verdict {
+    /// Why the row cannot be used like this.
+    pub errors: Vec<String>,
+    /// What should be better about it.
+    pub flaws: Vec<String>,
+    /// The source came back.
+    pub copied: bool,
+}
+
+impl Verdict {
+    pub fn error(message: impl Into<String>) -> Self {
+        Verdict {
+            errors: vec![message.into()],
+            ..Verdict::default()
+        }
+    }
+
+    fn weight(&self) -> (usize, usize) {
+        (self.errors.len(), self.flaws.len())
+    }
+}
 
 pub(crate) struct WorkerEvents<'a> {
     pub file: &'a str,
@@ -299,8 +332,8 @@ fn unsent(error: &CallError, admission_closed: bool) -> bool {
     }
 }
 
-/// What is wrong with an answer by its key, once its tokens are all there.
-pub type Refusals<'a> = &'a (dyn Fn(&str, &str) -> Vec<String> + Send + Sync);
+/// Judges the answer to a row by the row's number.
+pub type Check<'a> = &'a (dyn Fn(&str, &str) -> Verdict + Send + Sync);
 
 /// Where a call the provider refused for sending too much at once waits
 /// for its next try.
@@ -313,37 +346,26 @@ pub struct Translator<'a> {
     pub model: &'a dyn TranslationModel,
     pub model_id: &'a str,
     pub prompts: &'a Prompts,
-    pub source_lang: &'a str,
-    pub target_lang: &'a str,
-    pub style: &'a str,
+    /// Passes over the rows that cannot be used; what should only be better
+    /// gets the first of them.
     pub max_refine: usize,
     pub session: &'a str,
-    /// What the file's writer would refuse: repaired like a broken
-    /// placeholder, with these as the errors.
-    pub refusals: Refusals<'a>,
+    pub check: Check<'a>,
     /// After every call, once the job's meter counted it.
     pub on_call: &'a (dyn Fn(&AssistantMessage) + Send + Sync),
     /// Without one, a throttled call fails like any the server dropped.
     pub pace: Option<&'a dyn Pace>,
-    /// Send each repair pass's calls at once rather than one after another.
-    pub together: bool,
 }
 
-/// What one repair pass works from.
-struct Pass<'p, 'e> {
-    context: &'p str,
-    glossary: &'p str,
-    entries: &'p IndexMap<String, String>,
-    events: Option<&'p WorkerEvents<'e>>,
-    admission_closed: &'p (dyn Fn() -> bool + Sync + 'p),
+/// One call's rows, and who hears of it.
+struct Call<'c, 'e> {
+    ask: &'c Ask,
+    stage: WorkerStage,
+    events: Option<&'c WorkerEvents<'e>>,
 }
-
-/// The keys still failing after a pass, and whether a call came back unsent
-/// because admission closed.
-type Repaired = (IndexMap<String, Vec<String>>, bool);
 
 impl Translator<'_> {
-    async fn call(&self, messages: prompt::Messages) -> Result<String, CallError> {
+    async fn call(&self, messages: Messages) -> Result<String, CallError> {
         let request = model::request(self.model_id, &messages, self.session);
         loop {
             let message = self.model.complete(&request).await;
@@ -367,382 +389,152 @@ impl Translator<'_> {
         }
     }
 
-    async fn translate(
+    /// One call: its rows' answers, each with its verdict. A number nobody
+    /// asked for is left out.
+    async fn answers(
         &self,
-        context: &str,
-        glossary: &str,
-        entries: &IndexMap<String, String>,
-        stage: WorkerStage,
-        events: Option<&WorkerEvents<'_>>,
-    ) -> Result<BatchAnswer, CallError> {
-        let messages = self.prompts.translate(&TranslateInputs {
-            source_lang: self.source_lang,
-            target_lang: self.target_lang,
-            context,
-            glossary,
-            style_directives: self.style,
-            entries,
-        });
-        let mut call = ActiveCall::start(
-            events,
-            stage,
-            entries.len(),
-            entries.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        call: Call<'_, '_>,
+        messages: Messages,
+    ) -> Result<IndexMap<String, (String, Verdict)>, CallError> {
+        let rows: Vec<&Row> = call.ask.rows().collect();
+        let mut shown = ActiveCall::start(
+            call.events,
+            call.stage,
+            rows.len(),
+            rows.iter().map(|row| (row.key.as_str(), row.text.as_str())),
         );
-        let text = call.receive(self.call(messages).await)?;
-        let answer = call.receive(
+        let text = shown.receive(self.call(messages).await)?;
+        let mut answer = shown.receive(
             prompt::parse_translations(&text).map_err(|error| CallError::Output(error.message)),
         )?;
-        let samples = call.replies(
-            entries
-                .keys()
-                .map(|k| (k.as_str(), answer.get(k).map(String::as_str))),
+        let samples = shown.replies(
+            rows.iter()
+                .map(|row| (row.key.as_str(), answer.get(&row.id).map(String::as_str))),
         );
-        let (translations, failed) = initial_state(entries, answer, self.refusals);
-        call.validated(
-            entries.len(),
-            failed.len(),
-            samples,
-            entries.keys().map(|k| failed.get(k)),
-        );
-        Ok((translations, failed))
+        let judged: IndexMap<String, (String, Verdict)> = rows
+            .iter()
+            .filter_map(|row| {
+                let text = answer.swap_remove(&row.id)?;
+                let text = strip_invented_formatting(&row.text, &text);
+                let verdict = (self.check)(&row.id, &text);
+                Some((row.id.clone(), (text, verdict)))
+            })
+            .collect();
+        let missing = unanswered();
+        let errors: Vec<Option<&Vec<String>>> = rows
+            .iter()
+            .map(|row| match judged.get(&row.id) {
+                Some((_, verdict)) => (!verdict.errors.is_empty()).then_some(&verdict.errors),
+                None => Some(&missing),
+            })
+            .collect();
+        let failed = errors.iter().flatten().count();
+        shown.validated(rows.len(), failed, samples, errors.into_iter());
+        Ok(judged)
     }
 
-    async fn refine(
-        &self,
-        source: &str,
-        bad: &str,
-        errors: &str,
-        glossary: &str,
-    ) -> Result<String, CallError> {
-        let messages = self.prompts.refine(&RefineInputs {
-            source,
-            bad_translation: bad,
-            validation_errors: errors,
-            glossary,
-            target_lang: self.target_lang,
-        });
-        let answer = self.call(messages).await?;
-        prompt::parse_fixed_translation(&answer).map_err(|error| CallError::Output(error.message))
-    }
-
-    /// Translate `entries`, then repair failures. Any call failing fails
-    /// the whole batch, as one module call did in v1.
-    pub async fn run(
-        &self,
-        context: &str,
-        glossary: &str,
-        entries: &IndexMap<String, String>,
-    ) -> Result<BatchAnswer, CallError> {
-        self.run_observed(
-            context,
-            glossary,
-            entries,
-            WorkerStage::Translate,
-            None,
-            || false,
-        )
-        .await
+    /// Translate the rows of `ask`, then repair what the checks refuse. A
+    /// call that fails, fails the whole batch.
+    pub async fn run(&self, ask: &Ask) -> Result<BatchAnswer, CallError> {
+        self.run_observed(ask, WorkerStage::Translate, None, || false)
+            .await
     }
 
     pub(crate) async fn run_observed(
         &self,
-        context: &str,
-        glossary: &str,
-        entries: &IndexMap<String, String>,
+        ask: &Ask,
         stage: WorkerStage,
         events: Option<&WorkerEvents<'_>>,
         admission_closed: impl Fn() -> bool + Sync,
     ) -> Result<BatchAnswer, CallError> {
-        let (mut translations, mut failed) = self
-            .translate(context, glossary, entries, stage, events)
-            .await?;
-        for _ in 0..self.max_refine {
-            if failed.is_empty() || admission_closed() {
+        let call = Call { ask, stage, events };
+        let mut answers = self.answers(call, self.prompts.translate(ask)).await?;
+        let mut retried = HashSet::new();
+        for pass in 0..self.max_refine {
+            // By number: what is wrong with it, nothing for a row that was
+            // never answered.
+            let wrong: IndexMap<String, Vec<String>> = ask
+                .rows()
+                .filter_map(|row| {
+                    let problems = match answers.get(&row.id) {
+                        None => Vec::new(),
+                        Some((_, verdict)) if !verdict.errors.is_empty() => verdict.errors.clone(),
+                        Some((_, verdict)) if pass == 0 && !verdict.flaws.is_empty() => {
+                            verdict.flaws.clone()
+                        }
+                        Some(_) => return None,
+                    };
+                    Some((row.id.clone(), problems))
+                })
+                .collect();
+            if wrong.is_empty() || admission_closed() {
                 break;
             }
-            let pass = Pass {
-                context,
-                glossary,
-                entries,
-                events,
-                admission_closed: &admission_closed,
-            };
-            let (still_failed, stopped) = if self.together {
-                self.repair_together(&pass, &mut translations, &failed)
-                    .await?
+            let now: IndexMap<String, String> = answers
+                .iter()
+                .map(|(id, (text, _))| (id.clone(), text.clone()))
+                .collect();
+            let again = ask.only(|id| wrong.contains_key(id), &now);
+            let unanswered = wrong.keys().all(|id| !answers.contains_key(id));
+            let (stage, messages) = if unanswered {
+                (WorkerStage::Missing, self.prompts.translate(&again))
             } else {
-                self.repair_in_turn(&pass, &mut translations, &failed)
-                    .await?
-            };
-            failed = still_failed;
-            if stopped {
-                break;
-            }
-        }
-        Ok((translations, failed))
-    }
-
-    /// v1's pass: the missing keys' call, then one refine call per key.
-    async fn repair_in_turn(
-        &self,
-        pass: &Pass<'_, '_>,
-        translations: &mut IndexMap<String, String>,
-        failed: &IndexMap<String, Vec<String>>,
-    ) -> Result<Repaired, CallError> {
-        let mut still_failed: IndexMap<String, Vec<String>> = IndexMap::new();
-        let missing = missing_of(pass.entries, translations, failed);
-        let mut stopped = false;
-        if !missing.is_empty() {
-            match self
-                .translate(
-                    pass.context,
-                    pass.glossary,
-                    &missing,
-                    WorkerStage::Missing,
-                    pass.events,
-                )
-                .await
-            {
-                Ok((retried, retry_failed)) => {
-                    translations.extend(retried);
-                    still_failed.extend(retry_failed);
-                }
-                Err(error) if unsent(&error, (pass.admission_closed)()) => {
-                    stopped = true;
-                    still_failed.extend(still_missing(failed, &missing));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        for (key, errors) in failed.iter().filter(|(key, _)| !missing.contains_key(*key)) {
-            if stopped || (pass.admission_closed)() {
-                still_failed.insert(key.clone(), errors.clone());
-                continue;
-            }
-            let source = pass.entries[key].as_str();
-            let mut call = ActiveCall::start(
-                pass.events,
-                WorkerStage::Refine,
-                1,
-                std::iter::once((key.as_str(), source)),
-            );
-            let fixed = match self
-                .refine(
-                    source,
-                    &translations[key],
-                    &errors.join("; "),
-                    pass.glossary,
-                )
-                .await
-            {
-                Err(error) if unsent(&error, (pass.admission_closed)()) => {
-                    stopped = true;
-                    still_failed.insert(key.clone(), errors.clone());
-                    continue;
-                }
-                fixed => call.receive(fixed)?,
-            };
-            let samples = call.replies(std::iter::once((key.as_str(), Some(fixed.as_str()))));
-            self.apply_fix(
-                pass.entries,
-                translations,
-                &mut still_failed,
-                key,
-                errors,
-                fixed,
-            );
-            let errors = still_failed.get(key);
-            call.validated(
-                1,
-                usize::from(errors.is_some()),
-                samples,
-                std::iter::once(errors),
-            );
-        }
-        Ok((still_failed, stopped))
-    }
-
-    /// The same pass with every call out at once: in slow mode it is one
-    /// round of a remote batch, not one round per key.
-    async fn repair_together(
-        &self,
-        pass: &Pass<'_, '_>,
-        translations: &mut IndexMap<String, String>,
-        failed: &IndexMap<String, Vec<String>>,
-    ) -> Result<Repaired, CallError> {
-        let mut still_failed: IndexMap<String, Vec<String>> = IndexMap::new();
-        let missing = missing_of(pass.entries, translations, failed);
-        let wrong: Vec<(&String, &Vec<String>)> = failed
-            .iter()
-            .filter(|(key, _)| !missing.contains_key(*key))
-            .collect();
-        let retry = async {
-            if missing.is_empty() {
-                return None;
-            }
-            Some(
-                self.translate(
-                    pass.context,
-                    pass.glossary,
-                    &missing,
-                    WorkerStage::Missing,
-                    pass.events,
-                )
-                .await,
-            )
-        };
-        let current: &IndexMap<String, String> = translations;
-        let refines = futures_util::future::join_all(wrong.iter().map(|(key, errors)| {
-            let source = pass.entries[*key].as_str();
-            let bad = current[*key].as_str();
-            async move {
-                let call = ActiveCall::start(
-                    pass.events,
+                (
                     WorkerStage::Refine,
-                    1,
-                    std::iter::once((key.as_str(), source)),
-                );
-                let fixed = self
-                    .refine(source, bad, &errors.join("; "), pass.glossary)
-                    .await;
-                (call, fixed)
-            }
-        }));
-        let (retried, fixes) = futures_util::future::join(retry, refines).await;
-        // Answers apply in v1's order: the missing keys, then each refine.
-        let mut stopped = false;
-        match retried {
-            None => {}
-            Some(Ok((retried, retry_failed))) => {
-                translations.extend(retried);
-                still_failed.extend(retry_failed);
-            }
-            Some(Err(CallError::Aborted)) if (pass.admission_closed)() => {
-                stopped = true;
-                still_failed.extend(still_missing(failed, &missing));
-            }
-            Some(Err(error)) => return Err(error),
-        }
-        for ((key, errors), (mut call, fixed)) in wrong.into_iter().zip(fixes) {
-            let fixed = match fixed {
-                Err(error) if unsent(&error, (pass.admission_closed)()) => {
-                    stopped = true;
-                    still_failed.insert(key.clone(), errors.clone());
-                    continue;
+                    self.prompts.repair(&again, &now, &wrong),
+                )
+            };
+            let call = Call {
+                ask: &again,
+                stage,
+                events,
+            };
+            let fixed = match self.answers(call, messages).await {
+                Ok(fixed) => fixed,
+                // The answers so far are paid for and stay.
+                Err(error) if unsent(&error, admission_closed()) => break,
+                // One that cannot be read put nothing right.
+                Err(CallError::Output(_)) => IndexMap::new(),
+                Err(error) => return Err(error),
+            };
+            for id in wrong.keys() {
+                if answers.get(id).is_some_and(|(_, verdict)| verdict.copied) {
+                    retried.insert(id.clone());
                 }
-                fixed => call.receive(fixed)?,
-            };
-            let samples = call.replies(std::iter::once((key.as_str(), Some(fixed.as_str()))));
-            self.apply_fix(
-                pass.entries,
-                translations,
-                &mut still_failed,
-                key,
-                errors,
-                fixed,
-            );
-            let errors = still_failed.get(key);
-            call.validated(
-                1,
-                usize::from(errors.is_some()),
-                samples,
-                std::iter::once(errors),
-            );
+            }
+            for (id, (text, verdict)) in fixed {
+                let better = answers
+                    .get(&id)
+                    .is_none_or(|(_, before)| verdict.weight() <= before.weight());
+                if better {
+                    answers.insert(id, (text, verdict));
+                }
+            }
         }
-        Ok((still_failed, stopped))
-    }
-
-    /// Keep a refine result only when it has fewer errors than before.
-    fn apply_fix(
-        &self,
-        entries: &IndexMap<String, String>,
-        translations: &mut IndexMap<String, String>,
-        still_failed: &mut IndexMap<String, Vec<String>>,
-        key: &str,
-        errors: &[String],
-        fixed: String,
-    ) {
-        let fixed = strip_invented_formatting(&entries[key], &fixed);
-        let new_errors = answer_errors(&entries[key], key, Some(&fixed), self.refusals);
-        if new_errors.is_empty() || new_errors.len() < errors.len() {
-            let value = if fixed.is_empty() {
-                translations.get(key).cloned().unwrap_or_default()
-            } else {
-                fixed
-            };
-            translations.insert(key.to_owned(), value);
+        let mut result = BatchAnswer {
+            retried,
+            ..BatchAnswer::default()
+        };
+        for row in ask.rows() {
+            match answers.swap_remove(&row.id) {
+                Some((text, verdict)) => {
+                    if !verdict.errors.is_empty() {
+                        result.failed.insert(row.id.clone(), verdict.errors);
+                    }
+                    result.translations.insert(row.id.clone(), text);
+                }
+                None => {
+                    result.failed.insert(row.id.clone(), unanswered());
+                }
+            }
         }
-        if !new_errors.is_empty() {
-            still_failed.insert(key.to_owned(), new_errors);
-        }
+        Ok(result)
     }
 }
 
-/// Failing keys without any answer: asked again together.
-fn missing_of(
-    entries: &IndexMap<String, String>,
-    translations: &IndexMap<String, String>,
-    failed: &IndexMap<String, Vec<String>>,
-) -> IndexMap<String, String> {
-    failed
-        .keys()
-        .filter(|key| !translations.contains_key(*key))
-        .map(|key| (key.clone(), entries[key].clone()))
-        .collect()
-}
-
-/// The missing keys' errors, for a pass whose missing call never went out.
-fn still_missing(
-    failed: &IndexMap<String, Vec<String>>,
-    missing: &IndexMap<String, String>,
-) -> Vec<(String, Vec<String>)> {
-    failed
-        .iter()
-        .filter(|(key, _)| missing.contains_key(*key))
-        .map(|(key, errors)| (key.clone(), errors.clone()))
-        .collect()
-}
-
-/// What is wrong with an answer: its tokens first, then what the writer of
-/// its file refuses.
-fn answer_errors(
-    source: &str,
-    key: &str,
-    answer: Option<&str>,
-    refusals: Refusals<'_>,
-) -> Vec<String> {
-    let errors = check_protected(source, answer);
-    match answer {
-        Some(answer) if errors.is_empty() => refusals(key, answer),
-        _ => errors,
-    }
-}
-
-/// Drop keys the model invented, strip formatting tokens it added, and
-/// collect what the deterministic checks reject.
-fn initial_state(
-    entries: &IndexMap<String, String>,
-    answer: IndexMap<String, String>,
-    refusals: Refusals<'_>,
-) -> BatchAnswer {
-    let translations: IndexMap<String, String> = answer
-        .into_iter()
-        .filter_map(|(key, value)| {
-            let source = entries.get(&key)?;
-            let value = strip_invented_formatting(source, &value);
-            Some((key, value))
-        })
-        .collect();
-    let failed = entries
-        .iter()
-        .filter_map(|(key, source)| {
-            let answer = translations.get(key).map(String::as_str);
-            let errors = answer_errors(source, key, answer, refusals);
-            (!errors.is_empty()).then(|| (key.clone(), errors))
-        })
-        .collect();
-    (translations, failed)
+/// The problem of a row its call has no answer for.
+fn unanswered() -> Vec<String> {
+    check_protected("", None)
 }
 
 #[cfg(test)]

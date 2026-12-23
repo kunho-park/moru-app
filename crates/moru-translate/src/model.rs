@@ -10,14 +10,13 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use indexmap::IndexMap;
 use moru_llm::retry::{self, ErrorFacts};
 use moru_llm::{
     AssistantMessage, Block, Message, Protocol, Request, StopReason, Usage, UserContent,
 };
 use serde::Deserialize;
 
-use crate::prompt::Messages;
+use crate::prompt::{self, Messages};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -97,12 +96,10 @@ impl<T: TranslationModel + ?Sized> TranslationModel for &T {
     }
 }
 
-/// v1's sampling defaults (`dspy_modules/lm.py`).
 const TEMPERATURE: f64 = 0.3;
 const MAX_TOKENS: u64 = 8192;
 /// Ollama's own window is 4096 tokens below 24 GiB and it truncates an
-/// oversized prompt silently; the compiled instructions plus a batch need
-/// about 16k.
+/// oversized prompt silently.
 const OLLAMA_NUM_CTX: u64 = 32768;
 /// A runner idle for Ollama's default 5 minutes is unloaded, and pack runs
 /// have longer gaps between calls.
@@ -335,8 +332,8 @@ impl TranslationModel for ScriptedModel {
 /// ```
 ///
 /// Each request takes the first unused turn whose `match` (if any) occurs in
-/// its user message. A turn answers `text`, an `error`, or `echo` (every
-/// entry back as `<target>: <source>`), after `delay_ms`. With no turn left
+/// its user message. A turn answers `text`, an `error`, or `echo` (every row
+/// back as `<target>: <source>`), after `delay_ms`. With no turn left
 /// the model echoes (`"then": "echo"`, the default) or fails (`"fail"`).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -389,56 +386,15 @@ impl MockTurn {
     }
 }
 
-/// The `[[ ## field ## ]]` values of a user message the lane rendered.
-pub fn user_fields(user: &str) -> IndexMap<String, String> {
-    let mut fields = IndexMap::new();
-    let mut current: Option<(String, Vec<&str>)> = None;
-    for line in user.split('\n') {
-        let header = line
-            .strip_prefix("[[ ## ")
-            .and_then(|rest| rest.strip_suffix(" ## ]]"));
-        if let Some(name) = header {
-            if let Some((name, lines)) = current.take() {
-                fields.insert(name, lines.join("\n"));
-            }
-            current = Some((name.to_owned(), Vec::new()));
-        } else if let Some((_, lines)) = current.as_mut() {
-            lines.push(line);
-        }
-    }
-    if let Some((name, lines)) = current {
-        fields.insert(name, lines.join("\n"));
-    }
-    // The answer instruction trails the last field after a blank line.
-    if let Some(last) = fields.values_mut().last()
-        && let Some(cut) = last.rfind("\n\nRespond with a JSON object")
-    {
-        last.truncate(cut);
-    }
-    for value in fields.values_mut() {
-        let trimmed = value.trim_end_matches('\n').len();
-        value.truncate(trimmed);
-    }
-    fields
-}
-
-/// Every entry back as `<target>: <source>`: a stand-in translation that
+/// Every row back as `<target>: <source>`: a stand-in translation that
 /// keeps every placeholder.
 pub fn echo(messages: &Messages) -> Reply {
-    let fields = user_fields(&messages.user);
-    let target = fields.get("target_lang").cloned().unwrap_or_default();
-    if let Some(entries) = fields.get("entries") {
-        let entries: IndexMap<String, String> = serde_json::from_str(entries).unwrap_or_default();
-        let out: IndexMap<String, String> = entries
-            .into_iter()
-            .map(|(key, value)| (key, format!("{target}: {value}")))
-            .collect();
-        return Reply::text(crate::prompt::translations_answer(&out));
-    }
-    let source = fields.get("source").cloned().unwrap_or_default();
-    Reply::text(
-        serde_json::json!({ "fixed_translation": format!("{target}: {source}") }).to_string(),
-    )
+    let target = prompt::target_of(messages).unwrap_or_default();
+    let rows = prompt::asked(&messages.user).into_iter().map(|row| {
+        let text = format!("{target}: {}", row.text);
+        (row.id, text)
+    });
+    Reply::text(prompt::answer(rows))
 }
 
 /// Shares one scripted model between a job and the test that inspects it.

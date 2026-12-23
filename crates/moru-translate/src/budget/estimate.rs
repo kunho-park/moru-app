@@ -240,7 +240,7 @@ impl Work {
                 .div_ceil(options.batch_size.max(1))
                 .max(bytes.div_ceil(options.max_batch_chars.max(1)));
         }
-        work.candidates = curate::mine(unsettled, &[], || false)
+        work.candidates = curate::mine(&pair.source, unsettled, &[], || false)
             .map_or(0, |mined| mined.len().min(MAX_CANDIDATES));
         let sources: HashMap<&str, &LaneFile> = files
             .iter()

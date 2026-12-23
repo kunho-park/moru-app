@@ -4,6 +4,7 @@ use std::path::Path;
 use indexmap::IndexMap;
 use moru_core::batching::Entries;
 use moru_core::entry::{EntryAction, classify_entry};
+use moru_core::glossary::LangPair;
 use moru_core::glossary::store::RunGlossary;
 use moru_core::handlers::{Handler, handler_for};
 use moru_core::lines;
@@ -180,6 +181,7 @@ fn packed<'r, 'a>(
 /// The call for `rows`, numbered from one, each scene with what stands next
 /// to them now.
 fn ask<'r, 'a>(
+    pair: &LangPair,
     scenes: &[Scene],
     rows: &[&'r Subject<'a>],
     current: &dyn Fn(&str) -> Option<(String, String)>,
@@ -201,7 +203,11 @@ fn ask<'r, 'a>(
                 lines.push(Line::Row(Row {
                     id: id.clone(),
                     key: place.key.clone(),
-                    note: note_of(scene.notes.get(at).map_or("", String::as_str), &row.text),
+                    note: note_of(
+                        pair,
+                        scene.notes.get(at).map_or("", String::as_str),
+                        &row.text,
+                    ),
                     text: row.text.protected.trim().to_owned(),
                 }));
                 asked.insert(id, row);
@@ -320,7 +326,7 @@ pub(super) async fn preview(
             Some((cut(source), cut(&text)))
         };
         for call in packed(&record, rows.values()) {
-            let (mut ask, asked) = ask(&scenes, &call, &current);
+            let (mut ask, asked) = ask(pair, &scenes, &call, &current);
             let texts: Vec<(&str, &str)> = asked
                 .values()
                 .map(|row| (row.row.key, row.row.source))

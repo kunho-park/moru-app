@@ -10,6 +10,7 @@ use indexmap::IndexMap;
 use moru_core::batching::Entries;
 use moru_core::entry::translation_filler;
 use moru_core::glossary::miner::clean_text;
+use moru_core::glossary::vanilla;
 use moru_core::glossary::{LangPair, TermOrigin, TermRule};
 use moru_core::placeholder::{self, ProtectedText};
 use moru_core::quality;
@@ -420,7 +421,7 @@ impl<'a> Lane<'a> {
                         Line::Row(Row {
                             id,
                             key: key.to_owned(),
-                            note: note_of(note, sent),
+                            note: note_of(self.pair(), note, sent),
                             text: sent.protected.trim().to_owned(),
                         })
                     }
@@ -917,9 +918,16 @@ static MEASURE_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("measure pattern compiles")
 });
 
+/// A button or a key that a text quotes.
+static QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|[\s(])(?:"([^"{}\n]{2,32})"|“([^”{}\n]{2,32})”|'([^'{}\n]{2,32})')"#)
+        .expect("quote pattern compiles")
+});
+
 /// The scene's note, and what a token of the row stands for where that can
-/// be told: `{{VAR}}` is `{player}`.
-pub(crate) fn note_of(note: &str, text: &ProtectedText) -> String {
+/// be told: `{{VAR}}` is `{player}`. What the row quotes from the game's own
+/// screens has a name there.
+pub(crate) fn note_of(pair: &LangPair, note: &str, text: &ProtectedText) -> String {
     let mut note = match text.lines() {
         1 => note.to_owned(),
         lines if note.is_empty() => format!("{lines} lines"),
@@ -947,6 +955,16 @@ pub(crate) fn note_of(note: &str, text: &ProtectedText) -> String {
         }
         note.push_str(&format!("a value in {}", &label[1]));
     }
+    let quoted = QUOTED_RE.captures_iter(&text.protected);
+    let quoted = quoted.filter_map(|found| Some(found.iter().skip(1).flatten().next()?.as_str()));
+    for button in quoted {
+        if let Some(label) = vanilla::label(pair, button) {
+            if !note.is_empty() {
+                note.push_str(", ");
+            }
+            note.push_str(&format!("the game's own \"{button}\" is \"{label}\""));
+        }
+    }
     // The note ends at the bracket.
     note.replace(['[', ']', '\n'], " ")
 }
@@ -966,7 +984,8 @@ mod tests {
 
     #[test]
     fn a_label_says_what_its_value_is_measured_in() {
-        let note = |note: &str, text: &str| note_of(note, &placeholder::shield(text));
+        let pair = LangPair::new("en_us", "ko_kr");
+        let note = |note: &str, text: &str| note_of(&pair, note, &placeholder::shield(text));
         assert_eq!(
             note("gui.light", "Light: %s kg"),
             "gui.light, a value in kg"
@@ -975,5 +994,9 @@ mod tests {
         assert_eq!(note("gui.left", "Left: %s"), "gui.left");
         assert_eq!(note("", "Wait %d more"), "{{ARG}} is a number");
         assert_eq!(note("", "Hello {player}"), "{{VAR}} is {player}");
+        assert_eq!(
+            note("hint", "Press \"Back\" or 'Nothing at all'."),
+            "hint, the game's own \"Back\" is \"뒤로\""
+        );
     }
 }

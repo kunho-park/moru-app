@@ -702,6 +702,17 @@ test('what goes wrong shows on the screen it is about, or on whichever is open',
   expect([await flow.saveZip(), flow.done!.problem?.code]).toEqual([false, 'disk-full']);
 });
 
+test('what could not be read of a map is listed before it is translated', async () => {
+  const lang = 'resources.zip!/assets/story/lang/en_us.json';
+  const map = {
+    name: 'Ruins', release: '1.20.1', regions: 1, chunks: 4, sources: { signs: 3 }, left: [],
+    unreadable: { compressions: {}, damaged_chunks: 0, files: [lang, 'datapacks/story.zip'] },
+  };
+  const { flow } = await opened([], { choose_map: () => folder, scan_selected: () => ({ ...scan, unsupported: ['datapacks/story.zip'], map }) });
+  await flow.pickMap(true);
+  expect(flow.start?.unreadable).toEqual(['datapacks/story.zip', lang]);
+});
+
 test('until a target is picked, packs are translated into the language of the window', async () => {
   const { wb } = await opened([], { patch_settings: ({ patch }) => ({ ...wb.settings, ...patch as Partial<Settings> }) });
   expect(wb.pair.target).toBe('ko_kr');

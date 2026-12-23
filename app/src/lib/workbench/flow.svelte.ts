@@ -660,7 +660,7 @@ export class LiveFlow implements Flow {
     return {
       pack: look.pack, source: scan.source, target: scan.target, lines, kept, keptFrom: look.previous?.sources ?? [], existing: scan.existing,
       kinds: kindRows(scan.units ?? [], scope).filter(row => files.has(row.kind)).map(({ kind, lines }) => ({ kind, files: files.get(kind) ?? 0, lines })),
-      unreadable: scan.unsupported, map: scan.map ?? null, units: scan.units ?? [], scope,
+      unreadable: [...new Set([...scan.unsupported, ...scan.map?.unreadable.files ?? []])], map: scan.map ?? null, units: scan.units ?? [], scope,
       leftOut: { ...(scan.left_out ?? { files: 0, lines: 0 }), mods: scope.mods?.length ?? 0 },
       offers: this.#offers, chosen: this.#chosen, slow: slow && Boolean(offer?.slow),
       apply: look.pack.zip ? null : look.pack.map || this.#on('apply'),

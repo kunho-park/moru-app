@@ -9,8 +9,6 @@ const words = {
   chooseZip: ['ZIP 고르기', 'Choose ZIP', 'ZIP を選択', '选择 ZIP'],
   regions: ['리전 파일', 'Region files', 'リージョンファイル', '区域文件'],
   sources: ['찾은 문구', 'Text found', '見つかった文言', '找到的文本'],
-  unreadableChunks: ['읽지 못한 청크', 'Unreadable chunks', '読み込めないチャンク', '无法读取的区块'],
-  unreadableFiles: ['읽지 못한 파일', 'Unreadable files', '読み込めないファイル', '无法读取的文件'],
   left: ['원문으로 두는 문구', 'Kept in the source language', '原文のまま残す文言', '保留原文的文本'],
   places: ['{n}곳', '{n} places', '{n} か所', '{n} 处'],
   saveFolder: ['월드 폴더로 저장', 'Save as a world folder', 'ワールドフォルダーとして保存', '保存为世界文件夹'],
